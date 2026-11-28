@@ -88,3 +88,10 @@ list(sys.call(), substitute(a), match.call(), nargs(), missing(b),
 [[4]]
 [1] 4
 
+[[1]]
+[1] "unused argument (z = 2)"
+
+[[2]]
+(function (a) 
+a)(1, z = 2)
+

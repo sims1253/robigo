@@ -1,4 +1,4 @@
-# do.call evaluates the call it builds without compiling it (eval.c's
+# do.call evaluates the call it builds without the call compiler (eval.c's
 # LANGSXP case, apply::eval_call): what the called function sees is GNU R's.
 f <- function(a, b = 2, ...) list(sys.call(), substitute(a), match.call(), nargs(), missing(b), parent.frame())
 x <- 10
@@ -32,4 +32,5 @@ fib <- function(n) if (n < 2) n else Recall(n - 1) + Recall(n - 2)
 print(do.call(fib, list(10)))
 print(do.call(do.call, list(paste, list("x", "y"))))
 print(tryCatch(do.call("nosuchfunction", list()), error = function(c) conditionMessage(c)))
-print(tryCatch(do.call(f, list(1, 2, 3, c = 4)), error = function(c) conditionMessage(c))[1:4])
+print(do.call(f, list(1, 2, 3, c = 4))[1:4])
+print(tryCatch(do.call(h, list(1, z = 2)), error = function(c) list(conditionMessage(c), conditionCall(c))))

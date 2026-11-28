@@ -235,8 +235,9 @@ pub struct Hooks {
     /// BCODESXP). Defaults to `eval`'s default.
     pub eval_bytecode: EvalFn,
     /// `eval(call, rho)` of a call made at run time (`do.call`'s): eval's
-    /// LANGSXP case, the function found and applied without compiling the
-    /// call, which is new each time. Defaults to `eval`'s default.
+    /// LANGSXP case, the function found and applied without the call
+    /// compiler or its cache (the call is new each time; a language special
+    /// still compiles its own form). Defaults to `eval`'s default.
     pub eval_call: EvalFn,
     /// `R_forceAndCall(call, n, rho)` for a call a builtin makes (`lapply`'s
     /// and `vapply`'s `FUN(X[[i]], ...)`, `mapply`'s) and for

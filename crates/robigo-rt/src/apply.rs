@@ -395,15 +395,20 @@ pub fn do_force_and_call(
 }
 
 /// `eval(call, rho)` for a call made at run time (complex assignment's
-/// getter and setter calls): `eval`'s LANGSXP case, the function found
-/// from `rho` and applied, without compiling the call (it is new each
-/// time; its arguments are evaluated as compiled code).
+/// getter and setter calls, `do.call`'s): `eval`'s LANGSXP case, the
+/// function found from `rho` and applied, without the call compiler or
+/// its cache (the call is new each time; its arguments are evaluated as
+/// compiled code, and a language special such as `quote` or `<-` still
+/// compiles its own form). Byte code is inactive while it runs, as in
+/// `eval`.
 // R: eval.c:eval (LANGSXP)
 pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.set_visible(true);
     crate::eval::tick(cx)?;
     let depthsave = cx.eval_depth();
     cx.eval_depth_at(depthsave + 1)?;
+    // R_BCIntActive = 0, saved and restored
+    let bc_saved = cx.bc_deactivate();
     // the call's `eval` one level deeper with no protection more
     // (robigo_rtcore's ppacct)
     let r = cx.with_pp_excess(-1, |cx| {
@@ -468,6 +473,7 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
             })
         })
     });
+    cx.bc_restore(bc_saved);
     cx.set_eval_depth(depthsave);
     r
 }
