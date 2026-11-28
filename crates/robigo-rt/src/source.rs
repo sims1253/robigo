@@ -454,7 +454,8 @@ fn parse_text(
         // unread
         Some(f) => {
             let read = &src[..consumed];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], &directives, out)
+            let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
+            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)
         }
         None => crate::reader::lower_all(cx, &exprs, known_utf8, out),
     }
