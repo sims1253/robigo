@@ -107,3 +107,50 @@ z.R:30:6: unexpected input
 s.R:5:1: unexpected input
 5: 1e
     ^ 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a"b.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (a	b.R:7:8) | a	b.R 7 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (B.R:1:8) | B.R 1 8 
+simpleError | unexpected input in "y <- 1e" | 
+simpleError | a.R:1:6: unexpected input
+0: y <- 2
+1: z <- 1e
+        ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (a.R:0:8) | a.R 0 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a"b.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:7:8) | <input> 7 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (<input>:1:8) | <input> 1 8 
+simpleError | unexpected input in "y <- 1e" | 
+simpleError | a.R:1:6: unexpected input
+0: y <- 2
+1: z <- 1e
+        ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:0:8) | <input> 0 8 
+[1] "a\"b.R"

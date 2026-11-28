@@ -112,11 +112,11 @@ impl Positions {
             // SkipComment: `maybeLine = (ParseState.xxcolno == 1)` once the
             // `#` is read; then "line", a number and an optional "file"
             if c == b'#' && s.col == 1 && !in_string(i) {
-                if let Some((n, file, _)) = robigo_syntax::line_directive(&src[i + 1..]) {
+                if let Some((n, file)) = robigo_syntax::line_directive(&src[i + 1..]) {
                     pending = Some(n);
-                    if let Some(f) = file {
+                    if let Some(filename) = file {
                         let nl = src[i..].iter().position(|&b| b == b'\n').map_or(src.len(), |k| i + k + 1);
-                        aliases.push(Alias { from: nl, filename: f.to_vec() });
+                        aliases.push(Alias { from: nl, filename });
                     }
                 }
             }

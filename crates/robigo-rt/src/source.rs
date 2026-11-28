@@ -428,7 +428,9 @@ fn parse_text(
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),
                 robigo_syntax::ErrorStyle::RError => cx.error(&e.message),
                 robigo_syntax::ErrorStyle::Condition => {
-                    let f = crate::reader::error_filename(cx, src, known_utf8, srcfile, &in_string, e.offset);
+                    // getFilename at the raise: where the lexer has read to
+                    let at = frontier.map_or(e.offset, |f| f.0).max(e.offset);
+                    let f = crate::reader::error_filename(cx, src, known_utf8, srcfile, &in_string, at);
                     crate::parse_cond::signal(cx, source, &e, &String::from_utf8_lossy(&f))
                 }
             });

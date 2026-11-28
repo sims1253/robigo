@@ -324,36 +324,31 @@ pub struct LineDirective {
 }
 
 /// After a `#` that starts a line: `line N`, optionally `"file"`, as
-/// processLineDirective reads it: (N, the file, bytes taken), or None
-/// when it is no directive ("#line" not followed by a number).
+/// processLineDirective reads it (N by NumericValue's rules and `atoi`, the
+/// file by StringValue's, its escapes decoded, when a `"` follows the
+/// number after spaces), or None when it is no directive ("#line" not
+/// followed by a number). Only the directive's line is read.
 // R: gram.y:SkipComment, processLineDirective
-pub fn line_directive(rest: &[u8]) -> Option<(i32, Option<&[u8]>, usize)> {
+pub fn line_directive(rest: &[u8]) -> Option<(i32, Option<Vec<u8>>)> {
     let r = rest.strip_prefix(b"line")?;
-    let mut j = 0;
-    let space = |b: u8| b == b' ' || b == b'\t' || b == b'\x0c';
-    while j < r.len() && space(r[j]) {
-        j += 1;
-    }
-    if j >= r.len() || !r[j].is_ascii_digit() {
+    let r = &r[..r.iter().position(|&b| b == b'\n').unwrap_or(r.len())];
+    // SkipSpace, then a digit starts NumericValue
+    let j = r.iter().position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))?;
+    if !r[j].is_ascii_digit() {
         return None;
     }
-    // NumericValue, then atoi(yytext): the leading digits
-    let start = j;
-    while j < r.len() && r[j].is_ascii_digit() {
-        j += 1;
-    }
-    let n: i32 = std::str::from_utf8(&r[start..j]).ok()?.parse().ok()?;
-    while j < r.len() && !matches!(r[j], b'\n' | b'"') && !r[j].is_ascii_alphanumeric() {
-        j += 1;
-    }
-    let file = if j < r.len() && r[j] == b'"' {
-        let s = j + 1;
-        let e = r[s..].iter().position(|&b| b == b'"' || b == b'\n').map_or(r.len(), |k| s + k);
-        Some(&r[s..e])
-    } else {
-        None
+    let text = lexable(r);
+    let toks = lexer::Lexer::new(Source::new(&text, r)).lex().ok()?.toks;
+    let num = toks.first()?;
+    // atoi(yytext): the leading digits
+    let digits = r[num.span.start as usize..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let n: i32 = std::str::from_utf8(&r[j..j + digits]).ok()?.parse().ok()?;
+    // SkipSpace; a `"` is StringValue
+    let file = match toks.get(1) {
+        Some(lexer::Token { tok: lexer::Tok::Str(s), span }) if r[span.start as usize] == b'"' => Some(s.to_vec()),
+        _ => None,
     };
-    Some((n, file, j))
+    Some((n, file))
 }
 
 /// The `#line` directives the lexer has read by byte `upto`, and what they
@@ -386,17 +381,22 @@ impl LineMap {
             k > 0 && p < spans[k - 1].1
         };
         let mut dirs = Vec::new();
+        // the physical line of byte `p`
+        let mut phys = 1;
         for p in 0..upto {
+            if p > 0 && raw[p - 1] == b'\n' {
+                phys += 1;
+            }
             if raw[p] != b'#' || (p > 0 && raw[p - 1] != b'\n') || in_token(p) {
                 continue;
             }
-            if let Some((line, file, _)) = line_directive(&raw[p + 1..]) {
+            if let Some((line, file)) = line_directive(&raw[p + 1..]) {
                 let at = raw[p..].iter().position(|&b| b == b'\n').map_or(raw.len(), |k| p + k + 1);
                 if at > upto {
                     break;
                 }
-                let phys = raw[..at].iter().filter(|&&b| b == b'\n').count() + 1;
-                dirs.push((LineDirective { at, line, file: file.map(<[u8]>::to_vec) }, phys));
+                // (`at` starts the line after the directive's)
+                dirs.push((LineDirective { at, line, file }, phys + 1));
             }
         }
         LineMap { dirs }
@@ -455,10 +455,18 @@ pub fn format_parse_error_since<'a>(src: impl Into<Source<'a>>, srcname: &str, e
     // R_ParseErrorFile: the parse's file, as a directive renamed it
     let file = map.file(e.end).map(String::from_utf8_lossy);
     let srcname = file.as_deref().unwrap_or(srcname);
-    let prefix = if srcname.is_empty() { String::new() } else { format!("{srcname}:") };
-    let mut msg = format!("{}{}:{}: {}", prefix, line, col, e.message);
     let start = start.max(map.context_start(e.end)).min(e.end).min(src.raw.len());
     let context = parse_context(&src.raw[start..], e.end - start);
+    if line == 0 {
+        // parseError's `linenum` 0 (a `#line 0`): no position
+        return match context.len() {
+            0 => e.message.clone(),
+            1 => format!("{} in \"{}\"", e.message, context[0]),
+            len => format!("{} in:\n\"{}\n{}\"", e.message, context[len - 2], context[len - 1]),
+        };
+    }
+    let prefix = if srcname.is_empty() { String::new() } else { format!("{srcname}:") };
+    let mut msg = format!("{}{}:{}: {}", prefix, line, col, e.message);
     let ctx_line = map.line(parse_context_line(src.text, e.end), e.end.saturating_sub(1));
     match context.len() {
         0 => {}

@@ -37,3 +37,21 @@ writeLines(c("x <- 1", "#line 30 \"z.R\"", "y <- 1e"), f)
 tryCatch(parse(f), error = function(e) cat(sub(f, "F", conditionMessage(e), fixed = TRUE), "\n"))
 tryCatch(parse(f, keep.source = FALSE), error = function(e) cat(sub(f, "F", conditionMessage(e), fixed = TRUE), "\n"))
 str2 <- tryCatch(str2lang("x\n#line 5 \"s.R\"\n1e"), error = function(e) cat(conditionMessage(e), "\n"))
+# the directive read with the lexer's rules: a number by NumericValue, a
+# file only when a `"` follows it (StringValue, escapes decoded); a
+# condition's file where the lexer stands; `#line 0` is parseError's
+# line 0
+for (ks in c(TRUE, FALSE)) {
+  t("x <- 1\n#line 7 # \"comment\"\ny <- 1e", ks)
+  t("x <- 1\n#line 7L \"a.R\"\ny <- 1e", ks)
+  t("x <- 1\n#line 7.5 \"a.R\"\ny <- 1e", ks)
+  t("x <- 1\n#line 7 \"a\\\"b.R\"\ny <- 1e", ks)
+  t("x <- 1\n#line 7 \"a\\tb.R\"\ny <- '\\q'", ks)
+  t("x <- 1\n#line 7 'a.R'\ny <- 1e", ks)
+  t("f(1 |> 2\n#line 20 \"B.R\"\n)", ks)
+  t("x <- 1\n#line 0 \"a.R\"\ny <- 1e", ks)
+  t("x <- 1\n#line 0 \"a.R\"\ny <- 2\nz <- 1e", ks)
+  t("x <- 1\n#line 0 \"a.R\"\ny <- '\\q'", ks)
+}
+x <- parse(text = "#line 7 \"a\\\"b.R\"\nf <- function() 1", keep.source = TRUE)
+print(attr(attr(x, "srcref")[[1]], "srcfile")$filename)
