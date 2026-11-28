@@ -95,3 +95,6 @@ pf(c(b("x <- (\n#line 7 "), 0xe2))
 pf(c(b("x <- (\n#line "), 0xe2, 0x80))
 pf(c(b("x <- 1\n#line 7 \"a.R\" "), 0xe2))
 pf(c(b("{\n#line 7 \"a.R\" "), 0xe2))
+# ... before the number: the input ends at the character, as at a token's start
+pf(c(b("#line 31 \"prior.R\"\n{\n#line "), 0xe2))
+pf(c(b("{\n#line "), 0xe2))

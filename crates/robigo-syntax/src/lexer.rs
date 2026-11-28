@@ -503,7 +503,15 @@ impl<'a> Lexer<'a> {
                         // (`xxcolno == 1`) is a directive, read to its
                         // line's end
                         if (i == 0 || bytes[i - 1] == b'\n') && bytes[i..].starts_with(b"#line") {
-                            i = self.line_directive(i)?;
+                            match self.line_directive(i)? {
+                                Ok(at) => i = at,
+                                // the input ends at an invalid character
+                                // there, as where a token starts
+                                Err(at) => {
+                                    i = at;
+                                    break;
+                                }
+                            }
                         }
                         // `position` over the raw bytes lowers to memchr.
                         // No newline until the end of input: the comment
@@ -584,18 +592,25 @@ impl<'a> Lexer<'a> {
     /// leading digits; read as far as NumericValue reads, an `ERROR`
     /// included), SkipSpace, and a `"` file by StringValue's (whose
     /// `raiseLexError` is raised). Not a directive unless a digit follows.
-    /// Where the comment's scan goes on: past what the directive read.
+    /// Where the comment's scan goes on (past what the directive read), or,
+    /// when SkipSpace's first read meets an invalid character the input
+    /// cuts short, that character: processLineDirective returns R_EOF
+    /// there, and the input ends as at a token's start.
     // R: gram.y:processLineDirective, SkipSpace
     #[cold]
     #[inline(never)]
-    fn line_directive(&mut self, hash: usize) -> Result<usize, ParseError> {
+    fn line_directive(&mut self, hash: usize) -> Result<Result<usize, usize>, ParseError> {
         let save = self.pos;
         self.pos = hash + 5;
-        self.skip_space()?;
+        if self.skip_space()? {
+            let at = self.pos;
+            self.pos = save;
+            return Ok(Err(at));
+        }
         let num = self.pos;
         if !self.bytes.get(num).is_some_and(u8::is_ascii_digit) {
             self.pos = save;
-            return Ok(hash);
+            return Ok(Ok(hash));
         }
         let _ = self.number();
         let digits = self.bytes[num..].iter().take_while(|b| b.is_ascii_digit()).count();
@@ -603,7 +618,11 @@ impl<'a> Lexer<'a> {
         // LONG_MAX, the cast keeps the low 32 bits
         let line = self.src[num..num + digits].parse::<i64>().unwrap_or(i64::MAX) as i32;
         self.pos = self.pos.min(self.bytes.len());
-        self.skip_space()?;
+        if self.skip_space()? {
+            // (the end of input is where the character starts)
+            self.eof_line_col = Some(self.source.r_line_col(self.pos));
+            self.pos = self.bytes.len();
+        }
         let file = if self.bytes.get(self.pos) == Some(&b'"') {
             let start = self.pos;
             self.pos += 1;
@@ -624,13 +643,15 @@ impl<'a> Lexer<'a> {
         let at = self.bytes[read..].iter().position(|&b| b == b'\n').map_or(self.bytes.len(), |k| read + k + 1);
         self.line_directives.push(LineDirective { at, line, file });
         self.pos = save;
-        Ok(read)
+        Ok(Ok(read))
     }
 
     /// SkipSpace: spaces, tabs, form feeds and (a UTF-8 session's
-    /// `iswblank`, glibc's) the Unicode blanks.
+    /// `iswblank`, glibc's) the Unicode blanks. True when it stopped at
+    /// invalid UTF-8 the input cuts short (`mbcs_get_next` ran out: R_EOF),
+    /// left at its first byte.
     // R: gram.y:SkipSpace
-    fn skip_space(&mut self) -> Result<(), ParseError> {
+    fn skip_space(&mut self) -> Result<bool, ParseError> {
         // (a malformed number can stop inside a character: its first byte
         // read, the next is no character's start)
         if self.pos < self.bytes.len() && !self.src.is_char_boundary(self.pos) {
@@ -645,15 +666,12 @@ impl<'a> Lexer<'a> {
                 // invalid UTF-8: mbcs_get_next raises, or runs out of input
                 // (EOF)
                 self.mbcs_get_next(self.pos)?;
-                // (the end of input is where the character starts)
-                self.eof_line_col = Some(self.source.r_line_col(self.pos));
-                self.pos = self.bytes.len();
-                break;
+                return Ok(true);
             } else {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn raw_string(&mut self, start: usize) -> Result<StrTok<'a>, ParseError> {

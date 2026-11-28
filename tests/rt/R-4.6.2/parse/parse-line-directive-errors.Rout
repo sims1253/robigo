@@ -220,3 +220,11 @@ simpleError | <text>:7:8: unexpected end of input |
 invalidMBCS | invalid multibyte character in parser (<input>:3:0) | 3 
 ok
 simpleError | a.R:7:0: unexpected end of input | 
+simpleError | prior.R:32:7: unexpected end of input
+31: {
+32: #line 
+          ^ | 
+simpleError | <text>:2:7: unexpected end of input
+1: {
+2: #line 
+         ^ | 
