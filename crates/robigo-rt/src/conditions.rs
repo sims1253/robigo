@@ -2173,12 +2173,23 @@ pub fn onintr_hook(cx: &mut Cx) -> RResult<()> {
         cx.set_visible(false);
         return Ok(());
     }
-    let try_user_error = cx.scope(|cx, s| -> RResult<bool> {
+    Err(interrupt_to_top(cx))
+}
+
+/// onintrEx's end once no handler took the interrupt: the console's
+/// newline and the jump to the top level, trying the user's error
+/// handling unless `options(interrupt)` is set.
+// R: errors.c:onintrEx
+fn interrupt_to_top(cx: &mut Cx) -> RError {
+    let try_user_error = match cx.scope(|cx, s| -> RResult<bool> {
         let h = get_option1(cx, s, b"interrupt")?;
         Ok(h.bind(cx).sexptype() == NILSXP)
-    })?;
+    }) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     cx.reprintf(b"\n");
-    Err(jump_to_top_ex(cx, true, try_user_error, true, true, false, None))
+    jump_to_top_ex(cx, true, try_user_error, true, true, false, None)
 }
 
 /// `onintrNoResume()` (`onintrEx(FALSE)`), the console read's interrupt
@@ -2190,15 +2201,7 @@ pub fn onintr_no_resume(cx: &mut Cx) -> RError {
     if let Err(e) = signal_interrupt(cx) {
         return e;
     }
-    let try_user_error = match cx.scope(|cx, s| -> RResult<bool> {
-        let h = get_option1(cx, s, b"interrupt")?;
-        Ok(h.bind(cx).sexptype() == NILSXP)
-    }) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    cx.reprintf(b"\n");
-    jump_to_top_ex(cx, true, try_user_error, true, true, false, None)
+    interrupt_to_top(cx)
 }
 
 /// `signalInterrupt()`: the handlers for `interrupt` or `condition`,

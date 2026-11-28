@@ -86,11 +86,12 @@ impl StdinBuf {
     }
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
     /// `fgets(buf, len, stdin)`'s bytes: through the next newline, at most
     /// `len - 1`; None at the end of the input (or a read error, as
-    /// `fgets`'s NULL).
-    fn fgets(&mut self, len: usize) -> Option<Vec<u8>> {
+    /// `fgets`'s NULL). Borrowed from a byte input, read into a new buffer
+    /// from stdin.
+    fn fgets(&mut self, len: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
             Input::Bytes(b) => {
                 if b.is_empty() {
@@ -102,7 +103,7 @@ impl Input<'_> {
                 };
                 let (read, rest) = b.split_at(n);
                 *b = rest;
-                Some(read.to_vec())
+                Some(std::borrow::Cow::Borrowed(read))
             }
             Input::Stdin(r) => {
                 let mut line = Vec::new();
@@ -122,7 +123,7 @@ impl Input<'_> {
                         break;
                     }
                 }
-                (!line.is_empty()).then_some(line)
+                (!line.is_empty()).then_some(std::borrow::Cow::Owned(line))
             }
         }
     }
@@ -449,26 +450,30 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
     }
     let len = CONSOLE_BUFFER_SIZE;
     // interactive: the wait for input takes a user interrupt (sys-std.c's
-    // R_checkActivityEx with handleInterrupt)
-    if interactive
-        && let Input::Stdin(r) = input
-        && !r.buffered()
-        && !r.eof
-        && r_wait(cx)
-    {
-        return Ok(Read::Reset);
+    // R_checkActivityEx with handleInterrupt), one already pending first
+    // (the input buffered or at its end, there is no wait)
+    if interactive && let Input::Stdin(r) = input {
+        let wait = !r.buffered() && !r.eof;
+        if (wait && r_wait(cx))
+            || (!wait && cx.take_user_interrupt() && {
+                interrupt_at_top(cx);
+                true
+            })
+        {
+            return Ok(Read::Reset);
+        }
     }
     let Some(read) = input.fgets(len) else { return Ok(Read::End) };
-    if interactive {
-        // Rf_ReplIteration takes the buffer up to its first NUL
-        let ll = read.iter().position(|&b| b == 0).unwrap_or(read.len());
-        return Ok(Read::Line(read[..ll].to_vec()));
-    }
     // feof: fgets stopped at the end of the input, not at a newline or the
     // end of the buffer
     let eof = !read.ends_with(b"\n") && read.len() < len - 1;
+    // Rf_ReplIteration (and strlen) take the buffer up to its first NUL
     let ll = read.iter().position(|&b| b == 0).unwrap_or(read.len());
-    let mut buf = read[..ll].to_vec();
+    let mut buf = read.into_owned();
+    buf.truncate(ll);
+    if interactive {
+        return Ok(Read::Line(buf));
+    }
     // remove CR in CRLF ending
     if buf.ends_with(b"\r\n") {
         buf.truncate(buf.len() - 2);
