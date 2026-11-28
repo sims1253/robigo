@@ -234,6 +234,10 @@ pub struct Hooks {
     /// marks the promise, `robigo_heap::extra::promise::BYTECODE`; M1 makes no
     /// BCODESXP). Defaults to `eval`'s default.
     pub eval_bytecode: EvalFn,
+    /// `eval(call, rho)` of a call made at run time (`do.call`'s): eval's
+    /// LANGSXP case, the function found and applied without compiling the
+    /// call, which is new each time. Defaults to `eval`'s default.
+    pub eval_call: EvalFn,
     /// `R_forceAndCall(call, n, rho)` for a call a builtin makes (`lapply`'s
     /// and `vapply`'s `FUN(X[[i]], ...)`, `mapply`'s) and for
     /// `forceAndCall`. Defaults to an error, as `eval`'s does.
@@ -271,6 +275,7 @@ impl Default for Hooks {
         Hooks {
             eval: no_eval,
             eval_bytecode: no_eval,
+            eval_call: no_eval,
             force_and_call: |cx, _, _, _, _| Err(not_yet(cx, "'forceAndCall'")),
             force_and_call_indexed: |cx, call, env, _, _, out| cx.force_and_call(call, 1, env, out),
             apply: no_apply,
@@ -401,6 +406,13 @@ impl Cx {
     #[inline]
     pub fn eval(&mut self, expr: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
         (self.iso().hooks.get().eval)(self, expr, env, out)
+    }
+
+    /// `eval(call, env)` of a call made at run time, through
+    /// [`Hooks::eval_call`]: not compiled.
+    #[inline]
+    pub fn eval_call(&mut self, call: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+        (self.iso().hooks.get().eval_call)(self, call, env, out)
     }
 
     /// `eval` of the expression a byte-code promise holds, through

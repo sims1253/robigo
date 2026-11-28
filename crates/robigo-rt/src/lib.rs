@@ -209,6 +209,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     let mut h = cx.hooks();
     h.eval = eval::eval;
     h.eval_bytecode = eval::eval_bytecode;
+    h.eval_call = apply::eval_call;
     h.apply = call::apply_hook;
     h.force_and_call = apply::force_and_call;
     h.force_and_call_indexed = apply::force_and_call_indexed;
