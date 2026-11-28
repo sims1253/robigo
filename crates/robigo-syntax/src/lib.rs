@@ -306,8 +306,6 @@ pub fn parse_context_line(src: &str, end: usize) -> usize {
     line_col(src, floor_char_boundary(src, end.min(src.len()) - 1)).0
 }
 
-/// `raiseParseError`'s message (R: gram.y): the message text with the
-/// `(<file>:<line>:<col>)` suffix that the format strings append.
 /// Where `e` stands, for the `#line` directive in effect there: the end of
 /// input after it, else its token.
 fn error_at(src: Source<'_>, e: &ParseError) -> usize {
@@ -372,6 +370,8 @@ impl LineMap {
     }
 }
 
+/// `raiseParseError`'s message (R: gram.y): the message text with the
+/// `(<file>:<line>:<col>)` suffix that the format strings append.
 pub fn condition_message<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &ParseError) -> Vec<u8> {
     let (line, col) = error_line_col(src, e);
     let mut msg = e.message_bytes().to_vec();
