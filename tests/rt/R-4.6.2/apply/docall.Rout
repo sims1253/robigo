@@ -1,0 +1,97 @@
+[[1]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(1:3, b = 4)
+
+[[2]]
+[1] 1 2 3
+
+[[3]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(a = 1:3, b = 4)
+
+[[4]]
+[1] 2
+
+[[5]]
+[1] FALSE
+
+[1] TRUE
+[[1]]
+f(x)
+
+[[2]]
+x
+
+[[3]]
+f(a = x)
+
+[[4]]
+[1] 1
+
+[[5]]
+[1] TRUE
+
+[[1]]
+f(x + 1)
+
+[[2]]
+x + 1
+
+[[3]]
+f(a = x + 1)
+
+[1] TRUE
+[1] "y"
+[1] "a-b"
+y
+[[1]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(base::quote(x))
+
+[[2]]
+base::quote(x)
+
+[[3]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(a = base::quote(x))
+
+(function (a) 
+a)()
+[1] TRUE
+[1] FALSE
+[1] 4
+[1] 5
+[1] 3
+[1] FALSE
+exit
+[1] "body"
+[1] 55
+[1] "x y"
+[1] "could not find function \"nosuchfunction\""
+[[1]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(1, 2, 3, c = 4)
+
+[[2]]
+[1] 1
+
+[[3]]
+(function (a, b = 2, ...) 
+list(sys.call(), substitute(a), match.call(), nargs(), missing(b), 
+    parent.frame()))(a = 1, b = 2, 3, c = 4)
+
+[[4]]
+[1] 4
+
+[[1]]
+[1] "unused argument (z = 2)"
+
+[[2]]
+(function (a) 
+a)(1, z = 2)
+
