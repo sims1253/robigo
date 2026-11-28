@@ -453,13 +453,15 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
     // R_checkActivityEx with handleInterrupt), one already pending first
     // (the input buffered or at its end, there is no wait)
     if interactive && let Input::Stdin(r) = input {
-        let wait = !r.buffered() && !r.eof;
-        if (wait && r_wait(cx))
-            || (!wait && cx.take_user_interrupt() && {
-                interrupt_at_top(cx);
-                true
-            })
-        {
+        let interrupted = if !r.buffered() && !r.eof {
+            r_wait(cx)
+        } else if cx.take_user_interrupt() {
+            interrupt_at_top(cx);
+            true
+        } else {
+            false
+        };
+        if interrupted {
             return Ok(Read::Reset);
         }
     }
