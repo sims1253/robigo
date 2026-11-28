@@ -55,3 +55,15 @@ for (ks in c(TRUE, FALSE)) {
 }
 x <- parse(text = "#line 7 \"a\\\"b.R\"\nf <- function() 1", keep.source = TRUE)
 print(attr(attr(x, "srcref")[[1]], "srcfile")$filename)
+# processLineDirective reads in the lexer: SkipSpace (glibc's Unicode
+# blanks too), NumericValue as far as it reads (an ERROR included), atoi;
+# a bad escape in the file is raised as the lexer reaches the directive
+for (s in c("7e", "7e+", "0x", "7.5.5", "7L", "7i", "07", "1e3", "7..", "7abc", "0x1g"))
+  cat(s, "|", tryCatch(conditionMessage(tryCatch(parse(text = paste0("#line ", s, " \"a.R\"\n1e"), keep.source = TRUE), error = function(e) e)), error = function(e) "?"), "\n")
+print(tryCatch(parse(text="#line 7 \"a.R\"\n1e"), error=function(e) conditionMessage(e)))
+print(tryCatch(parse(text="#line 7 \"a.R\"\n1e"), error=function(e) conditionMessage(e)))
+print(tryCatch(parse(text="x <- 1\n#line 7 \"a\\q.R\"\n1"), error=function(e) conditionMessage(e)))
+print(tryCatch(parse(text="x <- 1\n#line 7 \"a\\q.R\"\n1", keep.source = FALSE), error=function(e) conditionMessage(e)))
+x <- parse(text = "#line 7 \"a\\tb.R\"\nf <- function() 1", keep.source = TRUE)
+print(attr(attr(x, "srcref")[[1]], "srcfile")$filename)
+print(unclass(attr(x, "srcref")[[1]]))

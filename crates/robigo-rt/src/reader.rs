@@ -153,9 +153,10 @@ pub fn lower_all_src(
     known: bool,
     srcfile: Root<'_>,
     in_string: &[bool],
+    directives: &[robigo_syntax::LineDirective],
     out: Out<'_>,
 ) -> RResult<()> {
-    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i]);
+    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
         let files = src_files(cx, s, &pos, srcfile, known)?;
@@ -282,12 +283,14 @@ pub(crate) fn error_filename(
     known: bool,
     srcfile: Option<Root<'_>>,
     in_string: &[bool],
+    directives: &[robigo_syntax::LineDirective],
     at: usize,
 ) -> Vec<u8> {
     let Some(f) = srcfile.filter(|f| f.bind(cx).sexptype() == ENVSXP) else {
         return crate::parse_cond::NO_SRCFILE.as_bytes().to_vec();
     };
-    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string.get(i) == Some(&true));
+    let pos =
+        crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string.get(i) == Some(&true), directives);
     // the last alias read before `at` names the file (an alias's filename
     // is its directive's string; one equal to the current name makes none,
     // and the name is the same)
@@ -334,11 +337,11 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     let known = cx.locale().utf8;
     let text = robigo_syntax::lexable(src);
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known);
-    let in_string = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        Ok(l) => string_bytes(&l.toks, src),
-        Err(_) => vec![false; src.len()],
+    let (in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
+        Ok(l) => (string_bytes(&l.toks, src), l.line_directives),
+        Err(_) => (vec![false; src.len()], Vec::new()),
     };
-    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i]);
+    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], &directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
         // NewEnvironment(R_NilValue, R_NilValue, R_EmptyEnv): PS_SRCFILE and

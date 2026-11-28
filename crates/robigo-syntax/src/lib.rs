@@ -19,7 +19,7 @@ pub mod lexer;
 pub mod parse_data;
 pub mod parser;
 
-pub use lexer::is_valid_name;
+pub use lexer::{LineDirective, is_valid_name};
 
 pub use arena::Arena;
 pub use ast::{Arg, ConditionValue, Const, ErrorExpr, ErrorStyle, Expr, Formal, ParseError, Span, StrMark};
@@ -313,51 +313,12 @@ fn error_at(src: Source<'_>, e: &ParseError) -> usize {
     if e.at_eof { src.raw.len() } else { e.offset }
 }
 
-/// A `#line N "file"` directive the lexer read: from byte `at` on (past
-/// its newline) the lines are numbered from `line`, and the parse's file
-/// is `file` (a directive without one keeps the file it had).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LineDirective {
-    pub at: usize,
-    pub line: i32,
-    pub file: Option<Vec<u8>>,
-}
-
-/// After a `#` that starts a line: `line N`, optionally `"file"`, as
-/// processLineDirective reads it (N by NumericValue's rules and `atoi`, the
-/// file by StringValue's, its escapes decoded, when a `"` follows the
-/// number after spaces), or None when it is no directive ("#line" not
-/// followed by a number). Only the directive's line is read.
-// R: gram.y:SkipComment, processLineDirective
-pub fn line_directive(rest: &[u8]) -> Option<(i32, Option<Vec<u8>>)> {
-    let r = rest.strip_prefix(b"line")?;
-    let r = &r[..r.iter().position(|&b| b == b'\n').unwrap_or(r.len())];
-    // SkipSpace, then a digit starts NumericValue
-    let j = r.iter().position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))?;
-    if !r[j].is_ascii_digit() {
-        return None;
-    }
-    let text = lexable(r);
-    let toks = lexer::Lexer::new(Source::new(&text, r)).lex().ok()?.toks;
-    let num = toks.first()?;
-    // atoi(yytext): the leading digits
-    let digits = r[num.span.start as usize..].iter().take_while(|b| b.is_ascii_digit()).count();
-    let n: i32 = std::str::from_utf8(&r[j..j + digits]).ok()?.parse().ok()?;
-    // SkipSpace; a `"` is StringValue
-    let file = match toks.get(1) {
-        Some(lexer::Token { tok: lexer::Tok::Str(s), span }) if r[span.start as usize] == b'"' => Some(s.to_vec()),
-        _ => None,
-    };
-    Some((n, file))
-}
-
 /// The `#line` directives the lexer has read by byte `upto`, and what they
 /// make of a parse error: its line numbers (`xxlineno`, which
 /// processLineDirective sets), its file (`setParseFilename`) and where its
 /// context starts (the directive blanks the context buffer: "Context
-/// report shouldn't show the directive"). Built for an error only: a
-/// source without "#line" has none, and otherwise its tokens say which
-/// `#` at the start of a line begins a comment.
+/// report shouldn't show the directive"). Built for an error only (the
+/// source lexed again), and only for a source that holds "#line".
 // R: gram.y:SkipComment, processLineDirective, setParseFilename
 struct LineMap {
     /// Each directive, with the physical line its `at` starts.
@@ -371,34 +332,17 @@ impl LineMap {
         if !raw[..upto].windows(5).any(|w| w == b"#line") {
             return LineMap { dirs: Vec::new() };
         }
-        // a `#` inside a token (a string, a backquoted name) is no comment
-        let spans: Vec<(usize, usize)> = match lexer::Lexer::new(src).lex() {
-            Ok(l) => l.toks.iter().map(|t| (t.span.start as usize, t.span.end as usize)).collect(),
-            Err(_) => Vec::new(),
-        };
-        let in_token = |p: usize| {
-            let k = spans.partition_point(|&(s, _)| s <= p);
-            k > 0 && p < spans[k - 1].1
-        };
-        let mut dirs = Vec::new();
-        // the physical line of byte `p`
-        let mut phys = 1;
-        for p in 0..upto {
-            if p > 0 && raw[p - 1] == b'\n' {
-                phys += 1;
-            }
-            if raw[p] != b'#' || (p > 0 && raw[p - 1] != b'\n') || in_token(p) {
-                continue;
-            }
-            if let Some((line, file)) = line_directive(&raw[p + 1..]) {
-                let at = raw[p..].iter().position(|&b| b == b'\n').map_or(raw.len(), |k| p + k + 1);
-                if at > upto {
-                    break;
-                }
-                // (`at` starts the line after the directive's)
-                dirs.push((LineDirective { at, line, file }, phys + 1));
-            }
-        }
+        let Ok(lexed) = lexer::Lexer::new(src).lex() else { return LineMap { dirs: Vec::new() } };
+        // each directive with the physical line its `at` starts
+        let dirs = lexed
+            .line_directives
+            .into_iter()
+            .take_while(|d| d.at <= upto)
+            .map(|d| {
+                let phys = raw[..d.at].iter().filter(|&&b| b == b'\n').count() + 1;
+                (d, phys)
+            })
+            .collect();
         LineMap { dirs }
     }
 

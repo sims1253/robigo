@@ -64,14 +64,22 @@ impl Positions {
     /// multibyte characters count their bytes twice). They differ: text of
     /// unknown encoding in a UTF-8 session has the double count and a
     /// column per byte (recorded on GNU R 4.6.2, C.UTF-8 and C).
+    /// `directives` are the lexer's `#line` directives
+    /// ([`robigo_syntax::lexer::Lexed::line_directives`]): each sets the
+    /// line once its line is read, and one with a file makes an alias.
     // R: gram.y:xxgetc, SkipComment, processLineDirective
-    pub(crate) fn new(src: &[u8], known_utf8: bool, mbcs: bool, in_string: impl Fn(usize) -> bool) -> Positions {
+    pub(crate) fn new(
+        src: &[u8],
+        known_utf8: bool,
+        mbcs: bool,
+        in_string: impl Fn(usize) -> bool,
+        directives: &[robigo_syntax::LineDirective],
+    ) -> Positions {
         let mut after = Vec::with_capacity(src.len());
-        let mut aliases = Vec::new();
+        let aliases =
+            directives.iter().filter_map(|d| d.file.clone().map(|filename| Alias { from: d.at, filename })).collect();
+        let mut directives = directives.iter().peekable();
         let mut s = START;
-        // a `#line` directive read: its line number, applied once its
-        // newline is read
-        let mut pending: Option<i32> = None;
         let mut i = 0;
         while i < src.len() {
             let c = src[i];
@@ -80,10 +88,12 @@ impl Positions {
                 s.col = 0;
                 s.byte = 0;
                 s.parsed += 1;
-                if let Some(n) = pending.take() {
-                    // processLineDirective: "we don't change xxparseno here:
-                    // it counts parsed lines, not official lines"
-                    s.line = n;
+                // processLineDirective, its line read: "we don't change
+                // xxparseno here: it counts parsed lines, not official lines"
+                while let Some(d) = directives.next_if(|d| d.at <= i + 1) {
+                    if d.at == i + 1 {
+                        s.line = d.line;
+                    }
                 }
             } else {
                 // "We only advance the column for the 1st byte in UTF-8, so
@@ -109,17 +119,6 @@ impl Positions {
                 s.byte += utf8_len(c) - 1;
             }
             after.push(s);
-            // SkipComment: `maybeLine = (ParseState.xxcolno == 1)` once the
-            // `#` is read; then "line", a number and an optional "file"
-            if c == b'#' && s.col == 1 && !in_string(i) {
-                if let Some((n, file)) = robigo_syntax::line_directive(&src[i + 1..]) {
-                    pending = Some(n);
-                    if let Some(filename) = file {
-                        let nl = src[i..].iter().position(|&b| b == b'\n').map_or(src.len(), |k| i + k + 1);
-                        aliases.push(Alias { from: nl, filename });
-                    }
-                }
-            }
             i += 1;
         }
         let end = after.last().copied().unwrap_or(START);
@@ -194,8 +193,13 @@ pub(crate) unsafe fn make(cx: &Cx, v: [i32; 8], srcfile: Sexp, class: Sexp) -> R
 mod tests {
     use super::*;
 
+    /// The lexer's directives in `src`.
+    fn dirs(src: &str) -> Vec<robigo_syntax::LineDirective> {
+        robigo_syntax::lexer::Lexer::new(src).lex().unwrap().line_directives
+    }
+
     fn pos(src: &str) -> Positions {
-        Positions::new(src.as_bytes(), true, true, |_| false)
+        Positions::new(src.as_bytes(), true, true, |_| false, &dirs(src))
     }
 
     /// GNU R 4.6.2's srcrefs for `f <- function(x) {\n  y <- x + 1\n  y * 2\n}`
@@ -253,15 +257,15 @@ mod tests {
         let in_str = |i: usize| i >= open && i <= close;
         let t = src.find("t <-").unwrap();
         // a UTF-8 session, the text known to be UTF-8
-        let p = Positions::new(src.as_bytes(), true, true, in_str);
+        let p = Positions::new(src.as_bytes(), true, true, in_str, &[]);
         assert_eq!(p.fields(0, close), [1, 1, 1, 13, 1, 9, 1, 1]);
         assert_eq!(p.fields(t, t + 5), [1, 16, 1, 21, 12, 17, 1, 1]);
         // a UTF-8 session, text of unknown encoding: a column per byte
-        let p = Positions::new(src.as_bytes(), false, true, in_str);
+        let p = Positions::new(src.as_bytes(), false, true, in_str, &[]);
         assert_eq!(p.fields(0, close), [1, 1, 1, 13, 1, 11, 1, 1]);
         assert_eq!(p.fields(t, t + 5), [1, 16, 1, 21, 14, 19, 1, 1]);
         // the C locale: neither
-        let p = Positions::new(src.as_bytes(), false, false, in_str);
+        let p = Positions::new(src.as_bytes(), false, false, in_str, &[]);
         assert_eq!(p.fields(0, close), [1, 1, 1, 11, 1, 11, 1, 1]);
         assert_eq!(p.fields(t, t + 5), [1, 14, 1, 19, 14, 19, 1, 1]);
     }
@@ -272,7 +276,7 @@ mod tests {
         let src = "x <- \"\n#line 9\"\ny <- 1 #line 9\n";
         let open = src.find('"').unwrap();
         let close = src.rfind('"').unwrap();
-        let p = Positions::new(src.as_bytes(), true, true, |i| i > open && i < close);
+        let p = Positions::new(src.as_bytes(), true, true, |i| i > open && i < close, &dirs(src));
         assert!(p.aliases.is_empty());
         let y = src.find("y <-").unwrap();
         assert_eq!(p.after(y).line, 3);

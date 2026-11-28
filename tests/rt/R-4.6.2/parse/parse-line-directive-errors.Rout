@@ -154,3 +154,38 @@ simpleError | a.R:1:6: unexpected input
         ^ | 
 unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:0:8) | <input> 0 8 
 [1] "a\"b.R"
+7e | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+7e+ | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+0x | unexpected input in "1e" 
+7.5.5 | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+7L | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+7i | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+07 | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+1e3 | a.R:1:1: unexpected input
+1: 1e
+    ^ 
+7.. | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+7abc | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+0x1g | unexpected input in "1e" 
+[1] "a.R:7:1: unexpected input\n7: 1e\n    ^"
+[1] "a.R:7:1: unexpected input\n7: 1e\n    ^"
+[1] "'\\q' is an unrecognized escape in character string (<input>:2:12)"
+[1] "'\\q' is an unrecognized escape in character string (<input>:2:12)"
+[1] "a\tb.R"
+[1]  7  1  7 17  1 17  2  2
