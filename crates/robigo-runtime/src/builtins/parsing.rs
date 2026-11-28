@@ -102,7 +102,7 @@ pub fn parse_condition<'a>(
         call.clone(),
         value,
         Value::str(srcname),
-        Value::int(line as i32),
+        Value::int(line),
         Value::int(col as i32),
     ]);
     cond.attrs = Some(Box::new(Attrs(
