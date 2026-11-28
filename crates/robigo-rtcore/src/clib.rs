@@ -1955,9 +1955,10 @@ mod tests {
             checks += 1;
             false
         });
+        // (the writer joined first: it writes to an fd the guard owns)
+        t.join().unwrap();
         assert_eq!(ready.unwrap(), super::Ready::Input);
         assert!(checks >= 1);
-        t.join().unwrap();
         // a panicking check: the thread's mask comes back all the same
         let r = std::panic::catch_unwind(|| super::wait_readable_or(fds[0], || panic!("check")));
         assert!(r.is_err());
