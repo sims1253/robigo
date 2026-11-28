@@ -591,7 +591,7 @@ impl<'a> Lexer<'a> {
     fn line_directive(&mut self, hash: usize) -> Result<usize, ParseError> {
         let save = self.pos;
         self.pos = hash + 5;
-        self.skip_space();
+        self.skip_space()?;
         let num = self.pos;
         if !self.bytes.get(num).is_some_and(u8::is_ascii_digit) {
             self.pos = save;
@@ -599,14 +599,24 @@ impl<'a> Lexer<'a> {
         }
         let _ = self.number();
         let digits = self.bytes[num..].iter().take_while(|b| b.is_ascii_digit()).count();
-        // atoi
-        let line = self.src[num..num + digits].parse::<i64>().map_or(i32::MAX, |n| n.min(i32::MAX as i64) as i32);
+        // atoi, glibc's `(int) strtol(s, NULL, 10)`: strtol saturates at
+        // LONG_MAX, the cast keeps the low 32 bits
+        let line = self.src[num..num + digits].parse::<i64>().unwrap_or(i64::MAX) as i32;
         self.pos = self.pos.min(self.bytes.len());
-        self.skip_space();
+        self.skip_space()?;
         let file = if self.bytes.get(self.pos) == Some(&b'"') {
             let start = self.pos;
             self.pos += 1;
-            Some(self.string_body('"', start, false)?.to_vec())
+            match self.string_body('"', start, false) {
+                Ok(s) => Some(s.to_vec()),
+                Err(e) if e.style == ErrorStyle::Condition => return Err(e),
+                // INCOMPLETE_STRING, StringValue's return at the end of
+                // input: no file, and the directive's line still applies
+                Err(_) => {
+                    self.pos = self.bytes.len();
+                    None
+                }
+            }
         } else {
             None
         };
@@ -620,7 +630,13 @@ impl<'a> Lexer<'a> {
     /// SkipSpace: spaces, tabs, form feeds and (a UTF-8 session's
     /// `iswblank`, glibc's) the Unicode blanks.
     // R: gram.y:SkipSpace
-    fn skip_space(&mut self) {
+    fn skip_space(&mut self) -> Result<(), ParseError> {
+        // (a malformed number can stop inside a character: its first byte
+        // read, the next is no character's start)
+        if self.pos < self.bytes.len() && !self.src.is_char_boundary(self.pos) {
+            self.pos += 1;
+            return Err(self.lex_err("invalidMBCS", "invalid multibyte character in parser"));
+        }
         while let Some(c) = self.peek_char() {
             if matches!(c, ' ' | '\t' | '\x0c' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}')
             {
@@ -629,6 +645,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        Ok(())
     }
 
     fn raw_string(&mut self, start: usize) -> Result<StrTok<'a>, ParseError> {

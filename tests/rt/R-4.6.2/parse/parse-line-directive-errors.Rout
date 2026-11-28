@@ -189,3 +189,27 @@ unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>
 [1] "'\\q' is an unrecognized escape in character string (<input>:2:12)"
 [1] "a\tb.R"
 [1]  7  1  7 17  1 17  2  2
+invalidMBCS | invalid multibyte character in parser (<input>:1:9) | 1 
+simpleError | a.R:7:1: unexpected input
+7: 1e
+    ^ | 
+simpleError | <text>:7:0: unexpected end of input | 
+simpleError | <text>:7:0: unexpected end of input | 
+simpleError | a.R:1:1: unexpected input
+1: 1e
+    ^ | 
+simpleError | a.R:-2147483648:1: unexpected input
+-2147483648: 1e
+              ^ | 
+simpleError | a.R:-1:1: unexpected input
+-1: 1e
+     ^ | 
+simpleError | a.R:-2147483648:1: unexpected input
+2147483647: x
+-2147483648: 1e
+             ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:-1:8) | -1 
+simpleError | a.R:-2147483647:6: unexpected input
+-2147483648: x
+-2147483647: y <- 1e
+                  ^ | 

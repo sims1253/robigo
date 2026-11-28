@@ -26,7 +26,7 @@ pub enum ParseStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
     /// `R_ParseError`: the line of the error (1-based).
-    pub line: usize,
+    pub line: i32,
     /// `R_ParseErrorCol`.
     pub col: usize,
     /// `R_ParseErrorMsg`: the message without position or context.

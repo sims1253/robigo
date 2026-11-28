@@ -185,7 +185,7 @@ pub fn parse_file(i: &mut Interp, raw: &[u8], srcfile: &Value) -> RResult<Result
     let failed = |i: &mut Interp, e: &robigo_syntax::ParseError| -> RResult<Result<Value, (String, usize)>> {
         match e.style {
             robigo_syntax::ErrorStyle::Grammar => {
-                Ok(Err((e.message.clone(), robigo_syntax::error_line_col(source_text, e).0)))
+                Ok(Err((e.message.clone(), robigo_syntax::error_line_col(source_text, e).0.max(0) as usize)))
             }
             _ => {
                 let name = parse_filename(srcfile);

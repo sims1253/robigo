@@ -67,3 +67,18 @@ print(tryCatch(parse(text="x <- 1\n#line 7 \"a\\q.R\"\n1", keep.source = FALSE),
 x <- parse(text = "#line 7 \"a\\tb.R\"\nf <- function() 1", keep.source = TRUE)
 print(attr(attr(x, "srcref")[[1]], "srcfile")$filename)
 print(unclass(attr(x, "srcref")[[1]]))
+# a number that stops inside a character; an unfinished file string
+# (INCOMPLETE_STRING: no file, the line still set); atoi's int, which a
+# newline increments past INT_MAX
+m <- function(e) cat(class(e)[1], "|", conditionMessage(e), "|", e$lineno, "\n")
+t <- function(txt) tryCatch({parse(text = txt); cat("ok\n")}, error = m)
+t("#line 7e \"a.R\"\n1e")
+t("#line 7  \"a.R\"\n1e")
+t('x <- (\n#line 7 "abc')
+t('x <- (\n#line 7 "abc\n')
+t("#line 4294967297 \"a.R\"\n1e")
+t("#line 2147483648 \"a.R\"\n1e")
+t("#line 99999999999999999999 \"a.R\"\n1e")
+t("#line 2147483647 \"a.R\"\nx\n1e")
+t("#line 4294967295 \"a.R\"\nx <- '\\q'")
+t("#line 2147483648 \"a.R\"\nx\ny <- 1e")

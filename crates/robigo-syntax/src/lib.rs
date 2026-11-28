@@ -206,7 +206,8 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// `xxcolno` after that character was read, so a column per byte unless
 /// the input is known to be UTF-8), or, at end of input, the position
 /// after the virtual trailing newline that the lexer appends.
-pub fn error_line_col<'a>(src: impl Into<Source<'a>>, e: &ParseError) -> (usize, usize) {
+/// The line is gram.y's `int` (a `#line` can make it zero or negative).
+pub fn error_line_col<'a>(src: impl Into<Source<'a>>, e: &ParseError) -> (i32, usize) {
     let src = src.into();
     let (line, col) = physical_line_col(src, e);
     (LineMap::new(src, e.end).line(line, error_at(src, e)), col)
@@ -351,11 +352,12 @@ impl LineMap {
         self.dirs.iter().rev().find(|(d, _)| d.at <= pos)
     }
 
-    /// Physical line `phys`, of a byte at `pos`, as the directives number it.
-    fn line(&self, phys: usize, pos: usize) -> usize {
+    /// Physical line `phys`, of a byte at `pos`, as the directives number it
+    /// (`xxlineno`, an `int` that each newline increments).
+    fn line(&self, phys: usize, pos: usize) -> i32 {
         match self.at(pos) {
-            Some((d, start)) => (d.line as i64 + phys as i64 - *start as i64).max(0) as usize,
-            None => phys,
+            Some((d, start)) => d.line.wrapping_add(phys.saturating_sub(*start) as i32),
+            None => phys as i32,
         }
     }
 
@@ -424,7 +426,7 @@ pub fn format_parse_error_since<'a>(src: impl Into<Source<'a>>, srcname: &str, e
             let width = ctx_line.to_string().len() + 1;
             msg.push_str(&format!(
                 "\n{}: {}\n{}: {}\n{}^",
-                ctx_line - 1,
+                ctx_line.wrapping_sub(1),
                 context[len - 2],
                 ctx_line,
                 context[len - 1],
