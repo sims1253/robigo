@@ -208,6 +208,12 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// after the virtual trailing newline that the lexer appends.
 pub fn error_line_col<'a>(src: impl Into<Source<'a>>, e: &ParseError) -> (usize, usize) {
     let src = src.into();
+    let (line, col) = physical_line_col(src, e);
+    (LineMap::new(src, e.end).line(line, error_at(src, e)), col)
+}
+
+/// [`error_line_col`] before `#line` directives renumber the lines.
+fn physical_line_col(src: Source<'_>, e: &ParseError) -> (usize, usize) {
     if let Some(fixed) = e.fixed_line_col {
         return fixed;
     }
@@ -301,6 +307,125 @@ pub fn parse_context_line(src: &str, end: usize) -> usize {
 
 /// `raiseParseError`'s message (R: gram.y): the message text with the
 /// `(<file>:<line>:<col>)` suffix that the format strings append.
+/// Where `e` stands, for the `#line` directive in effect there: the end of
+/// input after it, else its token.
+fn error_at(src: Source<'_>, e: &ParseError) -> usize {
+    if e.at_eof { src.raw.len() } else { e.offset }
+}
+
+/// A `#line N "file"` directive the lexer read: from byte `at` on (past
+/// its newline) the lines are numbered from `line`, and the parse's file
+/// is `file` (a directive without one keeps the file it had).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineDirective {
+    pub at: usize,
+    pub line: i32,
+    pub file: Option<Vec<u8>>,
+}
+
+/// After a `#` that starts a line: `line N`, optionally `"file"`, as
+/// processLineDirective reads it: (N, the file, bytes taken), or None
+/// when it is no directive ("#line" not followed by a number).
+// R: gram.y:SkipComment, processLineDirective
+pub fn line_directive(rest: &[u8]) -> Option<(i32, Option<&[u8]>, usize)> {
+    let r = rest.strip_prefix(b"line")?;
+    let mut j = 0;
+    let space = |b: u8| b == b' ' || b == b'\t' || b == b'\x0c';
+    while j < r.len() && space(r[j]) {
+        j += 1;
+    }
+    if j >= r.len() || !r[j].is_ascii_digit() {
+        return None;
+    }
+    // NumericValue, then atoi(yytext): the leading digits
+    let start = j;
+    while j < r.len() && r[j].is_ascii_digit() {
+        j += 1;
+    }
+    let n: i32 = std::str::from_utf8(&r[start..j]).ok()?.parse().ok()?;
+    while j < r.len() && !matches!(r[j], b'\n' | b'"') && !r[j].is_ascii_alphanumeric() {
+        j += 1;
+    }
+    let file = if j < r.len() && r[j] == b'"' {
+        let s = j + 1;
+        let e = r[s..].iter().position(|&b| b == b'"' || b == b'\n').map_or(r.len(), |k| s + k);
+        Some(&r[s..e])
+    } else {
+        None
+    };
+    Some((n, file, j))
+}
+
+/// The `#line` directives the lexer has read by byte `upto`, and what they
+/// make of a parse error: its line numbers (`xxlineno`, which
+/// processLineDirective sets), its file (`setParseFilename`) and where its
+/// context starts (the directive blanks the context buffer: "Context
+/// report shouldn't show the directive"). Built for an error only: a
+/// source without "#line" has none, and otherwise its tokens say which
+/// `#` at the start of a line begins a comment.
+// R: gram.y:SkipComment, processLineDirective, setParseFilename
+struct LineMap {
+    /// Each directive, with the physical line its `at` starts.
+    dirs: Vec<(LineDirective, usize)>,
+}
+
+impl LineMap {
+    fn new(src: Source<'_>, upto: usize) -> LineMap {
+        let raw = src.raw;
+        let upto = upto.min(raw.len());
+        if !raw[..upto].windows(5).any(|w| w == b"#line") {
+            return LineMap { dirs: Vec::new() };
+        }
+        // a `#` inside a token (a string, a backquoted name) is no comment
+        let spans: Vec<(usize, usize)> = match lexer::Lexer::new(src).lex() {
+            Ok(l) => l.toks.iter().map(|t| (t.span.start as usize, t.span.end as usize)).collect(),
+            Err(_) => Vec::new(),
+        };
+        let in_token = |p: usize| {
+            let k = spans.partition_point(|&(s, _)| s <= p);
+            k > 0 && p < spans[k - 1].1
+        };
+        let mut dirs = Vec::new();
+        for p in 0..upto {
+            if raw[p] != b'#' || (p > 0 && raw[p - 1] != b'\n') || in_token(p) {
+                continue;
+            }
+            if let Some((line, file, _)) = line_directive(&raw[p + 1..]) {
+                let at = raw[p..].iter().position(|&b| b == b'\n').map_or(raw.len(), |k| p + k + 1);
+                if at > upto {
+                    break;
+                }
+                let phys = raw[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+                dirs.push((LineDirective { at, line, file: file.map(<[u8]>::to_vec) }, phys));
+            }
+        }
+        LineMap { dirs }
+    }
+
+    /// The directive in effect at byte `pos`.
+    fn at(&self, pos: usize) -> Option<&(LineDirective, usize)> {
+        self.dirs.iter().rev().find(|(d, _)| d.at <= pos)
+    }
+
+    /// Physical line `phys`, of a byte at `pos`, as the directives number it.
+    fn line(&self, phys: usize, pos: usize) -> usize {
+        match self.at(pos) {
+            Some((d, start)) => (d.line as i64 + phys as i64 - *start as i64).max(0) as usize,
+            None => phys,
+        }
+    }
+
+    /// The file the last directive with one names, by byte `pos`.
+    fn file(&self, pos: usize) -> Option<&[u8]> {
+        self.dirs.iter().rev().filter(|(d, _)| d.at <= pos).find_map(|(d, _)| d.file.as_deref())
+    }
+
+    /// Where the context buffer starts for an error at `pos`.
+    fn context_start(&self, pos: usize) -> usize {
+        self.at(pos).map_or(0, |(d, _)| d.at)
+    }
+}
+
 pub fn condition_message<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &ParseError) -> Vec<u8> {
     let (line, col) = error_line_col(src, e);
     let mut msg = e.message_bytes().to_vec();
@@ -324,12 +449,17 @@ pub fn format_parse_error<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &Par
 // R: gram.y:R_Parse1File, source.c:parseError
 pub fn format_parse_error_since<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &ParseError, start: usize) -> String {
     let src = src.into();
-    let (line, col) = error_line_col(src, e);
+    let map = LineMap::new(src, e.end);
+    let (line, col) = physical_line_col(src, e);
+    let line = map.line(line, error_at(src, e));
+    // R_ParseErrorFile: the parse's file, as a directive renamed it
+    let file = map.file(e.end).map(String::from_utf8_lossy);
+    let srcname = file.as_deref().unwrap_or(srcname);
     let prefix = if srcname.is_empty() { String::new() } else { format!("{srcname}:") };
     let mut msg = format!("{}{}:{}: {}", prefix, line, col, e.message);
-    let start = start.min(e.end).min(src.raw.len());
+    let start = start.max(map.context_start(e.end)).min(e.end).min(src.raw.len());
     let context = parse_context(&src.raw[start..], e.end - start);
-    let ctx_line = parse_context_line(src.text, e.end);
+    let ctx_line = map.line(parse_context_line(src.text, e.end), e.end.saturating_sub(1));
     match context.len() {
         0 => {}
         1 => {

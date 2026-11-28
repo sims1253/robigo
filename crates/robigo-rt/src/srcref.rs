@@ -112,7 +112,7 @@ impl Positions {
             // SkipComment: `maybeLine = (ParseState.xxcolno == 1)` once the
             // `#` is read; then "line", a number and an optional "file"
             if c == b'#' && s.col == 1 && !in_string(i) {
-                if let Some((n, file, _)) = line_directive(&src[i + 1..]) {
+                if let Some((n, file, _)) = robigo_syntax::line_directive(&src[i + 1..]) {
                     pending = Some(n);
                     if let Some(f) = file {
                         let nl = src[i..].iter().position(|&b| b == b'\n').map_or(src.len(), |k| i + k + 1);
@@ -162,39 +162,6 @@ fn utf8_len(c: u8) -> i32 {
         0xFC..=0xFD => 6,
         _ => 1,
     }
-}
-
-/// After a `#` that starts a line: `line N`, optionally `"file"`, as
-/// processLineDirective reads it: (N, the file, bytes taken), or None
-/// when it is no directive ("#line" not followed by a number).
-// R: gram.y:SkipComment, processLineDirective
-fn line_directive(rest: &[u8]) -> Option<(i32, Option<&[u8]>, usize)> {
-    let r = rest.strip_prefix(b"line")?;
-    let mut j = 0;
-    let space = |b: u8| b == b' ' || b == b'\t' || b == b'\x0c';
-    while j < r.len() && space(r[j]) {
-        j += 1;
-    }
-    if j >= r.len() || !r[j].is_ascii_digit() {
-        return None;
-    }
-    // NumericValue, then atoi(yytext): the leading digits
-    let start = j;
-    while j < r.len() && r[j].is_ascii_digit() {
-        j += 1;
-    }
-    let n: i32 = std::str::from_utf8(&r[start..j]).ok()?.parse().ok()?;
-    while j < r.len() && !matches!(r[j], b'\n' | b'"') && !r[j].is_ascii_alphanumeric() {
-        j += 1;
-    }
-    let file = if j < r.len() && r[j] == b'"' {
-        let s = j + 1;
-        let e = r[s..].iter().position(|&b| b == b'"' || b == b'\n').map_or(r.len(), |k| s + k);
-        Some(&r[s..e])
-    } else {
-        None
-    };
-    Some((n, file, j))
 }
 
 /// makeSrcref: the INTSXP of `v`, its "srcfile" attribute `srcfile` and
