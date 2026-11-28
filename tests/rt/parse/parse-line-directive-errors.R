@@ -82,3 +82,16 @@ t("#line 99999999999999999999 \"a.R\"\n1e")
 t("#line 2147483647 \"a.R\"\nx\n1e")
 t("#line 4294967295 \"a.R\"\nx <- '\\q'")
 t("#line 2147483648 \"a.R\"\nx\ny <- 1e")
+# invalid UTF-8 where SkipSpace reads: mbcs_get_next raises invalidMBCS, or
+# runs out of input at the character's start
+pf <- function(bytes) {
+  tryCatch({parse(text = rawToChar(as.raw(bytes)), keep.source = FALSE); cat("ok\n")}, error = function(e) m(e))
+}
+b <- function(s) as.integer(charToRaw(s))
+pf(c(b("#line 7 "), 0x80, b("\n1e\n")))
+pf(c(b("#line "), 0x80, b(" 7\n1e\n")))
+pf(c(b("#line 7"), 0x80, b("\"a.R\"\n1e\n")))
+pf(c(b("x <- (\n#line 7 "), 0xe2))
+pf(c(b("x <- (\n#line "), 0xe2, 0x80))
+pf(c(b("x <- 1\n#line 7 \"a.R\" "), 0xe2))
+pf(c(b("{\n#line 7 \"a.R\" "), 0xe2))

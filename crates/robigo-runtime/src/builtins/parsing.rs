@@ -178,14 +178,14 @@ pub fn try_parse_text<'a>(
 /// parser raises itself are raised. An environment `srcfile` turns on
 /// source references, as for `parse()`.
 // R: gram.y:R_ParseFile, R_Parse
-pub fn parse_file(i: &mut Interp, raw: &[u8], srcfile: &Value) -> RResult<Result<Value, (String, usize)>> {
+pub fn parse_file(i: &mut Interp, raw: &[u8], srcfile: &Value) -> RResult<Result<Value, (String, i32)>> {
     let src = robigo_syntax::lexable(raw);
     let source_text = robigo_syntax::Source::new(&src, raw);
     let arena = robigo_syntax::Arena::new();
-    let failed = |i: &mut Interp, e: &robigo_syntax::ParseError| -> RResult<Result<Value, (String, usize)>> {
+    let failed = |i: &mut Interp, e: &robigo_syntax::ParseError| -> RResult<Result<Value, (String, i32)>> {
         match e.style {
             robigo_syntax::ErrorStyle::Grammar => {
-                Ok(Err((e.message.clone(), robigo_syntax::error_line_col(source_text, e).0.max(0) as usize)))
+                Ok(Err((e.message.clone(), robigo_syntax::error_line_col(source_text, e).0)))
             }
             _ => {
                 let name = parse_filename(srcfile);

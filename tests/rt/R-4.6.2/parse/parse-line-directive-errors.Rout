@@ -213,3 +213,10 @@ simpleError | a.R:-2147483647:6: unexpected input
 -2147483648: x
 -2147483647: y <- 1e
                   ^ | 
+invalidMBCS | invalid multibyte character in parser (<input>:1:9) | 1 
+invalidMBCS | invalid multibyte character in parser (<input>:1:7) | 1 
+invalidMBCS | invalid multibyte character in parser (<input>:1:8) | 1 
+simpleError | <text>:7:8: unexpected end of input | 
+invalidMBCS | invalid multibyte character in parser (<input>:3:0) | 3 
+ok
+simpleError | a.R:7:0: unexpected end of input | 

@@ -641,6 +641,14 @@ impl<'a> Lexer<'a> {
             if matches!(c, ' ' | '\t' | '\x0c' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}')
             {
                 self.pos += c.len_utf8();
+            } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
+                // invalid UTF-8: mbcs_get_next raises, or runs out of input
+                // (EOF)
+                self.mbcs_get_next(self.pos)?;
+                // (the end of input is where the character starts)
+                self.eof_line_col = Some(self.source.r_line_col(self.pos));
+                self.pos = self.bytes.len();
+                break;
             } else {
                 break;
             }
