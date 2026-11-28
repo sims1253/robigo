@@ -25,7 +25,9 @@ pub enum ParseStatus {
 /// `R_ParseErrorMsg` after a failed parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
-    /// `R_ParseError`: the line of the error (1-based).
+    /// `R_ParseError`: the line of the error, gram.y's `int` as `#line`
+    /// directives number it (1-based without one; zero or negative after
+    /// one).
     pub line: i32,
     /// `R_ParseErrorCol`.
     pub col: usize,

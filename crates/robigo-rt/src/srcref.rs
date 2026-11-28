@@ -56,8 +56,8 @@ const START: Pos = Pos { line: 1, byte: 0, col: 0, parsed: 1 };
 
 impl Positions {
     /// The state after each byte of `src` (as the lexer reads it; `in_string`
-    /// says whether a byte lies inside a string constant, where a `#` is no
-    /// comment and so no `#line` directive). Two flags, each GNU R's:
+    /// says whether a byte lies inside a string constant, whose multibyte
+    /// characters count their bytes twice). Two flags, each GNU R's:
     /// `known_utf8` is the parse's `known_to_be_utf8` (whether a byte from
     /// 0x80 advances the column only as a UTF-8 lead byte), and `mbcs` the
     /// session's `mbcslocale` (a UTF-8 locale here: whether a string's
@@ -90,6 +90,8 @@ impl Positions {
                 s.parsed += 1;
                 // processLineDirective, its line read: "we don't change
                 // xxparseno here: it counts parsed lines, not official lines"
+                // (a directive's `at` is past its newline, or the end of a
+                // text that ends on its line: that one sets no line here)
                 while let Some(d) = directives.next_if(|d| d.at <= i + 1) {
                     if d.at == i + 1 {
                         s.line = d.line;

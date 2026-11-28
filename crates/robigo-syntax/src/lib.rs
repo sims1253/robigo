@@ -332,14 +332,17 @@ impl LineMap {
             return LineMap { dirs: Vec::new() };
         }
         let Ok(lexed) = lexer::Lexer::new(src).lex() else { return LineMap { dirs: Vec::new() } };
-        // each directive with the physical line its `at` starts
+        // each directive with the physical line its `at` starts, the
+        // newlines counted once, from the previous directive's `at` on
+        let (mut seen, mut lines) = (0, 1);
         let dirs = lexed
             .line_directives
             .into_iter()
             .take_while(|d| d.at <= upto)
             .map(|d| {
-                let phys = raw[..d.at].iter().filter(|&&b| b == b'\n').count() + 1;
-                (d, phys)
+                lines += raw[seen..d.at].iter().filter(|&&b| b == b'\n').count();
+                seen = d.at;
+                (d, lines)
             })
             .collect();
         LineMap { dirs }
@@ -444,6 +447,25 @@ mod tests {
     fn source(raw: &[u8], f: impl FnOnce(Source<'_>)) {
         let text = lexable(raw);
         f(Source::new(&text, raw));
+    }
+
+    /// A `#line` directive renumbers an error's lines, names its file and
+    /// starts its context (recorded: GNU R 4.6.2's
+    /// `parse(text = "x <- 1\n#line 7 \"other.R\"\ny <- 2\nz <- 1e")`, and
+    /// two directives, the second without a file).
+    #[test]
+    fn a_line_directive_renumbers_an_error() {
+        let parse_err = |src: &str| crate::parser::Parser::new(&Arena::new(), src).unwrap().program().unwrap_err();
+        let src = "x <- 1\n#line 7 \"other.R\"\ny <- 2\nz <- 1e\n";
+        let e = parse_err(src);
+        assert_eq!(error_line_col(src, &e), (8, 6));
+        assert_eq!(
+            format_parse_error(src, "<text>", &e),
+            "other.R:8:6: unexpected input\n7: y <- 2\n8: z <- 1e\n        ^"
+        );
+        let src = "#line 7 \"a.R\"\nx <- 1\n#line 20\ny <- 1e\n";
+        let e = parse_err(src);
+        assert_eq!(format_parse_error(src, "<text>", &e), "a.R:20:6: unexpected input\n20: y <- 1e\n          ^");
     }
 
     #[test]
