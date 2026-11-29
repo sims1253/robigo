@@ -79,16 +79,15 @@ fn rt_conformance() {
 /// freeze check report: the probe is no case, and a full-check tally of its
 /// own would count for the step's cases (Sol's R1 on the check-cost PR).
 fn has_rt_home_tools(bin: &Path, checkout: &Path) -> Result<bool, String> {
-    let out = db_tree::command_in(bin, checkout)
-        .env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT")
-        .env_remove("R_HOME")
-        .args([
+    // (the test below writes fake binaries: a spawn retried past ETXTBSY)
+    let out = robigo_conformance::output_retrying(
+        db_tree::command_in(bin, checkout).env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT").env_remove("R_HOME").args([
             "-e",
             "h <- R.home(); cat(any(file.exists(file.path(h, c('.rt-home', '.rt-home-db')))) && \
              file.exists(file.path(h, 'library/tools/libs/tools.so')))",
-        ])
-        .output()
-        .map_err(|e| format!("running {}: {e}", bin.display()))?;
+        ]),
+    )
+    .map_err(|e| format!("running {}: {e}", bin.display()))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     match (out.status.success(), out.stdout.as_slice()) {
         (true, b"TRUE") => Ok(true),

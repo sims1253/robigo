@@ -894,6 +894,35 @@ fn thread_index() -> usize {
     h.finish() as usize
 }
 
+/// `cmd.spawn()`, again while it fails with ETXTBSY: a binary a test has
+/// just written can be held open for writing by a child another thread of
+/// this process forked before the file was closed (its copy of the
+/// descriptor lives until that child execs), so its exec briefly fails with
+/// "Text file busy". The retry outlasts that window, as Go's os/exec does.
+pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc_etxtbsy()) && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// [`spawn_retrying`], then the child's output, as `cmd.output()`.
+pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn_retrying(cmd)?.wait_with_output()
+}
+
+/// ETXTBSY (Linux and the BSDs: 26).
+const fn libc_etxtbsy() -> i32 {
+    26
+}
+
 /// Run `cmd` (of the binary `bin`), killed after `timeout`: (stdout,
 /// stderr, exit status, timed out, how long it ran). With a slot pool
 /// (`ROBIGO_CONF_SLOTS_DIR`) it first waits for a slot, and its time and
@@ -905,10 +934,7 @@ fn run_command(mut cmd: Command, o: &Options, timeout: Duration) -> (Vec<u8>, Ve
     // the spawn (a loaded machine may run the child before this thread
     // gets back from spawning it and its readers)
     let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut child = spawn_retrying(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
         .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
