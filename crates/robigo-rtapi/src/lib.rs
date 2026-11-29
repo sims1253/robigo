@@ -35,6 +35,7 @@
 
 #![allow(unsafe_code)]
 
+pub mod boot;
 pub mod entry;
 
 mod altrep;
