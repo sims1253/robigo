@@ -254,7 +254,8 @@ const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 const BOOTED_BY: &str = "ROBIGO_RTAPI_BOOTED_BY";
 
 /// The variables whose values are paths the parent's working directory
-/// resolves, made absolute for the child, which runs in a private home
+/// resolves (the compiler's too: the support objects are built in the
+/// child), made absolute for the child, which runs in a private home
 /// ([`for_child`]).
 const PATH_VARS: &[&str] = &[
     "ROBIGO_ORACLE_LIBRARY",
@@ -263,20 +264,24 @@ const PATH_VARS: &[&str] = &[
     "ROBIGO_RESEARCH_CACHE",
     "ROBIGO_GC_FREEZE_CHECK_REPORT",
     "ROBIGO_GC_PIN_REPORT",
+    "CC",
 ];
 
 /// `var`'s value `v` as the child must see it to mean what it means here:
 /// a path made absolute against this process's working directory. Values
-/// that are no path stay: an empty one (no report, the default), and
+/// that are no path stay: an empty report (none, the default), and
 /// ROBIGO_GC_PIN_REPORT's `0` (off) and `1` (to stderr: diag.rs). An empty
-/// ROBIGO_ORACLE_LIBRARY names the working directory (its readers join
-/// onto it), so it becomes this one.
+/// directory (ROBIGO_ORACLE_LIBRARY, ROBIGO_RSRC, ROBIGO_RESEARCH_CACHE)
+/// names the working directory (its readers join onto it), so it becomes
+/// this one. `CC` is a path only with a `/` in it; a bare name is looked up
+/// in PATH, as here.
 fn for_child(var: &str, v: std::ffi::OsString) -> std::ffi::OsString {
     let cwd = || std::env::current_dir().expect("the working directory").into_os_string();
     match (var, v.to_str()) {
-        ("ROBIGO_ORACLE_LIBRARY", Some("")) => cwd(),
+        ("ROBIGO_ORACLE_LIBRARY" | "ROBIGO_RSRC" | "ROBIGO_RESEARCH_CACHE", Some("")) => cwd(),
         (_, Some("")) => v,
         ("ROBIGO_GC_PIN_REPORT", Some("0" | "1")) => v,
+        ("CC", _) if !v.as_encoded_bytes().contains(&b'/') => v,
         _ => std::path::absolute(&v).expect("an absolute path").into_os_string(),
     }
 }
