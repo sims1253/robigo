@@ -248,6 +248,15 @@ const BOOTED: &str = "ROBIGO_RTAPI_BOOTED";
 /// parent made: base's database tree of cargo's robigo-rt.
 const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 
+/// The variable that names, in a child of [`booted`], the process that
+/// started it: a process whose parent is another (a descendant that
+/// inherited the markers) is no child of [`booted`].
+const BOOTED_BY: &str = "ROBIGO_RTAPI_BOOTED_BY";
+
+/// The variables whose values are paths the parent's working directory
+/// resolves, made absolute for the child, which runs in a private home.
+const PATH_VARS: &[&str] = &["ROBIGO_ORACLE_LIBRARY", "ROBIGO_BC_CROSSCHECK_REPORT", "ROBIGO_RSRC"];
+
 /// How long a child of [`booted`] may run before it is killed with its
 /// process group and reported as hung (rdb_crosscheck's compiles of base's
 /// closures are the longest; a tortured boot without
@@ -287,8 +296,17 @@ pub fn booted(f: impl FnOnce()) {
     }
 }
 
+/// Whether this process is the child [`booted`] started for test `name`,
+/// and runs that one test alone: the marker names the test, the process
+/// that started it is this one's parent, and its arguments are exactly
+/// those [`run_child`] gave (so libtest runs this test and no other, on
+/// one test thread: the condition the environment's writes rest on).
 fn in_booted_child(name: &str) -> bool {
+    let parent = std::os::unix::process::parent_id().to_string();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     std::env::var_os(BOOTED).is_some_and(|v| v == name)
+        && std::env::var_os(BOOTED_BY).is_some_and(|v| v == parent.as_str())
+        && args == ["--exact", name, "--test-threads=1", "--nocapture"]
 }
 
 /// The tree a [`Session::new`] starts from; panics outside a child of
@@ -308,12 +326,16 @@ fn run_child(name: &str) {
     let checkout = db_tree::ensure_db_tree(Path::new(env!("CARGO_BIN_EXE_robigo-rt")));
     let home = checkout.join(".robigo/rt-home-db");
     let exe = std::env::current_exe().expect("the test binary");
-    let log = std::env::temp_dir().join(format!("robigo-rtapi-booted-{}-{name}.log", std::process::id()));
+    // (in a directory of its own: a fixed name in the temporary directory
+    // could meet another run's)
+    let logs = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "booted-log");
+    let log = logs.join("out.log");
     let out = std::fs::File::create(&log).expect("the booted test's log");
     let err = out.try_clone().expect("the booted test's log");
     let mut cmd = db_tree::command_in(&exe, &checkout);
     cmd.args(["--exact", name, "--test-threads=1", "--nocapture"])
         .env(BOOTED, name)
+        .env(BOOTED_BY, std::process::id().to_string())
         .env(BOOT_HOME, &home)
         // (boot::export_r_home's, which prepare_env makes again: the same)
         .env("R_HOME", &home)
@@ -325,11 +347,13 @@ fn run_child(name: &str) {
         .env("LC_ALL", "C.UTF-8")
         .env("TZ", "UTC")
         .env_remove("TZDIR")
-        .current_dir(db_tree::private_home())
-        .process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err);
+        .current_dir(db_tree::private_home());
+    for var in PATH_VARS {
+        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            cmd.env(var, std::path::absolute(&v).expect("an absolute path"));
+        }
+    }
+    cmd.process_group(0).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
     let mut child = cmd.spawn().expect("the booted test's process");
     let pid = child.id() as i32;
     // the leader's end observed without reaping it (waitid's WNOWAIT): its
@@ -364,8 +388,10 @@ fn run_child(name: &str) {
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     let status = child.wait().expect("the booted test's status");
-    let text = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&log);
+    // (bytes: a child's output need not be UTF-8)
+    let bytes = std::fs::read(&log).unwrap_or_else(|e| panic!("{name}: reading its output {}: {e}", log.display()));
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let _ = std::fs::remove_dir_all(&logs);
     assert!(ended, "{name}: no end in {CHILD_SECS} s in its own process; its output:\n{text}");
     assert!(status.success(), "{name} failed in its own process ({status}); its output:\n{text}");
     // (libtest's summary of the one test: an exact name that matched none
@@ -402,7 +428,8 @@ fn prepare_env_once(home: &Path) {
     DONE.call_once(|| {
         // SAFETY: prepare_env's contract, that no other thread reads or
         // writes the environment meanwhile. This process is a child of
-        // `booted` (boot_home checked its marker), which runs one test
+        // `booted` (boot_home checked its marker, its parent and its
+        // arguments), which runs one test
         // (`--exact NAME --test-threads=1`): libtest runs it on a thread of
         // its own, this one, and its main thread waits in a channel's
         // `recv` until the test ends (library/test's run_tests, its
@@ -603,13 +630,5 @@ impl Session {
     pub fn stderr(&mut self) -> String {
         self.iso.cx().flush_console();
         String::from_utf8_lossy(&self.err.take()).into_owned()
-    }
-}
-
-impl Drop for Session {
-    /// The session's temporary directory removed, as R_CleanUp removes it
-    /// (`R_CleanTempDir`; a bare session has none).
-    fn drop(&mut self) {
-        robigo_rtbuiltins::sysutils::clean_temp_dir(self.iso.cx());
     }
 }
