@@ -377,9 +377,9 @@ mod tests {
         let f = dir.join("long");
         // (the lines go to a store of the test's own: setenv while libtest
         // runs other tests' threads would break process_renviron's contract)
-        let mut set: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut set: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut sink = |n: &[u8], v: &[u8]| {
-            set.push((n.to_vec(), v.len()));
+            set.push((n.to_vec(), v.to_vec()));
             true
         };
         let mut long = b"ROBIGO_RENVIRON_LONG=".to_vec();
@@ -392,7 +392,7 @@ mod tests {
         assert!(read_renviron(f.as_os_str().as_bytes(), &mut sink));
         assert_eq!(
             set,
-            [(b"ROBIGO_RENVIRON_SHORT".to_vec(), BUF_SIZE - 2 - 22)],
+            [(b"ROBIGO_RENVIRON_SHORT".to_vec(), vec![b'a'; BUF_SIZE - 2 - 22])],
             "the long line ignored, the short one set"
         );
         let _ = std::fs::remove_dir_all(&dir);
