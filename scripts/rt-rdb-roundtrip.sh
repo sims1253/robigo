@@ -9,7 +9,9 @@
 # a few records (a forced promise's PRENV, R_NilValue, becomes the base
 # environment, serialize.c's ReadItem_Iterative), so its re-serialization of
 # those is not their bytes either, and robigo-rt's must be GNU R's.
-# Then crates/robigo-rtapi/tests/lazyload.rs: base's own lazyLoad of the same
+# Then crates/robigo-rtapi/tests/rdb_crosscheck.rs: every closure of base.rdb
+# compared with the from-source compiler's code (V3's crosscheck), in a
+# session with base started GNU R's way. Then crates/robigo-rtapi/tests/lazyload.rs: base's own lazyLoad of the same
 # databases on robigo-rt (makeLazy, lazyLoadDBfetch) against GNU R's lazyLoad
 # of them (PKG.lazyload, written beside by GNU R in the image).
 #   scripts/rt-rdb-roundtrip.sh [DIR]              # DIR: where to copy (default .robigo/oracle-lib)
@@ -99,9 +101,13 @@ else
     robigo-oracle:4.6.2 sh -c "$make_data"
 fi
 [ -n "$data_only" ] && exit 0
-# both tests run, each reported; the script fails if either does
+# every test runs, each reported; the script fails if any does (V3's
+# crosscheck of base.rdb's closures, in a session with base started GNU R's
+# way, with ROBIGO_BC_CROSSCHECK on, as CI's rt job runs it)
 status=0
 ROBIGO_ORACLE_LIBRARY=$dir cargo test --release -p robigo-rt --test rdb_roundtrip -- --nocapture || status=1
+ROBIGO_ORACLE_LIBRARY=$dir ROBIGO_BC_CROSSCHECK=1 \
+  cargo test --release -p robigo-rtapi --test rdb_crosscheck -- --nocapture || status=1
 ROBIGO_ORACLE_LIBRARY=$dir cargo test --release -p robigo-rtapi --test lazyload -- --nocapture || status=1
-[ "$status" = 0 ] && echo "rt-rdb-roundtrip: both tests passed" || echo "rt-rdb-roundtrip: a test failed (above)" >&2
+[ "$status" = 0 ] && echo "rt-rdb-roundtrip: every test passed" || echo "rt-rdb-roundtrip: a test failed (above)" >&2
 exit "$status"
