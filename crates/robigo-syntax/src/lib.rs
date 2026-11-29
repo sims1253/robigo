@@ -19,7 +19,7 @@ pub mod lexer;
 pub mod parse_data;
 pub mod parser;
 
-pub use lexer::is_valid_name;
+pub use lexer::{LineDirective, is_valid_name};
 
 pub use arena::Arena;
 pub use ast::{Arg, ConditionValue, Const, ErrorExpr, ErrorStyle, Expr, Formal, ParseError, Span, StrMark};
@@ -206,8 +206,15 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// `xxcolno` after that character was read, so a column per byte unless
 /// the input is known to be UTF-8), or, at end of input, the position
 /// after the virtual trailing newline that the lexer appends.
-pub fn error_line_col<'a>(src: impl Into<Source<'a>>, e: &ParseError) -> (usize, usize) {
+/// The line is gram.y's `int` (a `#line` can make it zero or negative).
+pub fn error_line_col<'a>(src: impl Into<Source<'a>>, e: &ParseError) -> (i32, usize) {
     let src = src.into();
+    let (line, col) = physical_line_col(src, e);
+    (LineMap::new(src, e.end).line(line, error_at(src, e)), col)
+}
+
+/// [`error_line_col`] before `#line` directives renumber the lines.
+fn physical_line_col(src: Source<'_>, e: &ParseError) -> (usize, usize) {
     if let Some(fixed) = e.fixed_line_col {
         return fixed;
     }
@@ -299,6 +306,73 @@ pub fn parse_context_line(src: &str, end: usize) -> usize {
     line_col(src, floor_char_boundary(src, end.min(src.len()) - 1)).0
 }
 
+/// Where `e` stands, for the `#line` directive in effect there: the end of
+/// input after it, else its token.
+fn error_at(src: Source<'_>, e: &ParseError) -> usize {
+    if e.at_eof { src.raw.len() } else { e.offset }
+}
+
+/// The `#line` directives the lexer has read by byte `upto`, and what they
+/// make of a parse error: its line numbers (`xxlineno`, which
+/// processLineDirective sets), its file (`setParseFilename`) and where its
+/// context starts (the directive blanks the context buffer: "Context
+/// report shouldn't show the directive"). Built for an error only (the
+/// source lexed again), and only for a source that holds "#line".
+// R: gram.y:SkipComment, processLineDirective, setParseFilename
+struct LineMap {
+    /// Each directive, with the physical line its `at` starts.
+    dirs: Vec<(LineDirective, usize)>,
+}
+
+impl LineMap {
+    fn new(src: Source<'_>, upto: usize) -> LineMap {
+        let raw = src.raw;
+        let upto = upto.min(raw.len());
+        if !raw[..upto].windows(5).any(|w| w == b"#line") {
+            return LineMap { dirs: Vec::new() };
+        }
+        let Ok(lexed) = lexer::Lexer::new(src).lex() else { return LineMap { dirs: Vec::new() } };
+        // each directive with the physical line its `at` starts, the
+        // newlines counted once, from the previous directive's `at` on
+        let (mut seen, mut lines) = (0, 1);
+        let dirs = lexed
+            .line_directives
+            .into_iter()
+            .take_while(|d| d.at <= upto)
+            .map(|d| {
+                lines += raw[seen..d.at].iter().filter(|&&b| b == b'\n').count();
+                seen = d.at;
+                (d, lines)
+            })
+            .collect();
+        LineMap { dirs }
+    }
+
+    /// The directive in effect at byte `pos`.
+    fn at(&self, pos: usize) -> Option<&(LineDirective, usize)> {
+        self.dirs.iter().rev().find(|(d, _)| d.at <= pos)
+    }
+
+    /// Physical line `phys`, of a byte at `pos`, as the directives number it
+    /// (`xxlineno`, an `int` that each newline increments).
+    fn line(&self, phys: usize, pos: usize) -> i32 {
+        match self.at(pos) {
+            Some((d, start)) => d.line.wrapping_add(phys.saturating_sub(*start) as i32),
+            None => phys as i32,
+        }
+    }
+
+    /// The file the last directive with one names, by byte `pos`.
+    fn file(&self, pos: usize) -> Option<&[u8]> {
+        self.dirs.iter().rev().filter(|(d, _)| d.at <= pos).find_map(|(d, _)| d.file.as_deref())
+    }
+
+    /// Where the context buffer starts for an error at `pos`.
+    fn context_start(&self, pos: usize) -> usize {
+        self.at(pos).map_or(0, |(d, _)| d.at)
+    }
+}
+
 /// `raiseParseError`'s message (R: gram.y): the message text with the
 /// `(<file>:<line>:<col>)` suffix that the format strings append.
 pub fn condition_message<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &ParseError) -> Vec<u8> {
@@ -324,12 +398,25 @@ pub fn format_parse_error<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &Par
 // R: gram.y:R_Parse1File, source.c:parseError
 pub fn format_parse_error_since<'a>(src: impl Into<Source<'a>>, srcname: &str, e: &ParseError, start: usize) -> String {
     let src = src.into();
-    let (line, col) = error_line_col(src, e);
+    let map = LineMap::new(src, e.end);
+    let (line, col) = physical_line_col(src, e);
+    let line = map.line(line, error_at(src, e));
+    // R_ParseErrorFile: the parse's file, as a directive renamed it
+    let file = map.file(e.end).map(String::from_utf8_lossy);
+    let srcname = file.as_deref().unwrap_or(srcname);
+    let start = start.max(map.context_start(e.end)).min(e.end).min(src.raw.len());
+    let context = parse_context(&src.raw[start..], e.end - start);
+    if line == 0 {
+        // parseError's `linenum` 0 (a `#line 0`): no position
+        return match context.len() {
+            0 => e.message.clone(),
+            1 => format!("{} in \"{}\"", e.message, context[0]),
+            len => format!("{} in:\n\"{}\n{}\"", e.message, context[len - 2], context[len - 1]),
+        };
+    }
     let prefix = if srcname.is_empty() { String::new() } else { format!("{srcname}:") };
     let mut msg = format!("{}{}:{}: {}", prefix, line, col, e.message);
-    let start = start.min(e.end).min(src.raw.len());
-    let context = parse_context(&src.raw[start..], e.end - start);
-    let ctx_line = parse_context_line(src.text, e.end);
+    let ctx_line = map.line(parse_context_line(src.text, e.end), e.end.saturating_sub(1));
     match context.len() {
         0 => {}
         1 => {
@@ -342,7 +429,7 @@ pub fn format_parse_error_since<'a>(src: impl Into<Source<'a>>, srcname: &str, e
             let width = ctx_line.to_string().len() + 1;
             msg.push_str(&format!(
                 "\n{}: {}\n{}: {}\n{}^",
-                ctx_line - 1,
+                ctx_line.wrapping_sub(1),
                 context[len - 2],
                 ctx_line,
                 context[len - 1],
@@ -360,6 +447,25 @@ mod tests {
     fn source(raw: &[u8], f: impl FnOnce(Source<'_>)) {
         let text = lexable(raw);
         f(Source::new(&text, raw));
+    }
+
+    /// A `#line` directive renumbers an error's lines, names its file and
+    /// starts its context (recorded: GNU R 4.6.2's
+    /// `parse(text = "x <- 1\n#line 7 \"other.R\"\ny <- 2\nz <- 1e")`, and
+    /// two directives, the second without a file).
+    #[test]
+    fn a_line_directive_renumbers_an_error() {
+        let parse_err = |src: &str| crate::parser::Parser::new(&Arena::new(), src).unwrap().program().unwrap_err();
+        let src = "x <- 1\n#line 7 \"other.R\"\ny <- 2\nz <- 1e\n";
+        let e = parse_err(src);
+        assert_eq!(error_line_col(src, &e), (8, 6));
+        assert_eq!(
+            format_parse_error(src, "<text>", &e),
+            "other.R:8:6: unexpected input\n7: y <- 2\n8: z <- 1e\n        ^"
+        );
+        let src = "#line 7 \"a.R\"\nx <- 1\n#line 20\ny <- 1e\n";
+        let e = parse_err(src);
+        assert_eq!(format_parse_error(src, "<text>", &e), "a.R:20:6: unexpected input\n20: y <- 1e\n          ^");
     }
 
     #[test]

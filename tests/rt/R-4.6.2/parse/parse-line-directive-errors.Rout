@@ -1,0 +1,230 @@
+== keep.source = TRUE 
+simpleError | other.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (other.R:7:8) | other.R 7 8 
+simpleError | other.R:8:6: unexpected input
+7: y <- 2
+8: z <- 1e
+        ^ | 
+simpleError | other.R:9:6: unexpected input
+8: w <- 3
+9: z <- 1e
+        ^ | 
+simpleError | other.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | b.R:20:6: unexpected input
+20: y <- 1e
+          ^ | 
+simpleError | a.R:20:3: unexpected ')'
+20: + )
+       ^ | 
+simpleError | <text>:2:6: unexpected input
+1: x <- 1 #line 7
+2: y <- 1e
+        ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (o.R:7:6) | o.R 7 6 
+simpleError | o.R:9:0: unexpected end of input
+7: f(
+8: 
+  ^ | 
+== keep.source = FALSE 
+simpleError | other.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:7:8) | <input> 7 8 
+simpleError | other.R:8:6: unexpected input
+7: y <- 2
+8: z <- 1e
+        ^ | 
+simpleError | other.R:9:6: unexpected input
+8: w <- 3
+9: z <- 1e
+        ^ | 
+simpleError | other.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | b.R:20:6: unexpected input
+20: y <- 1e
+          ^ | 
+simpleError | a.R:20:3: unexpected ')'
+20: + )
+       ^ | 
+simpleError | <text>:2:6: unexpected input
+1: x <- 1 #line 7
+2: y <- 1e
+        ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (<input>:7:6) | <input> 7 6 
+simpleError | o.R:9:0: unexpected end of input
+7: f(
+8: 
+  ^ | 
+simpleError | <text>:3:6: unexpected input
+2: #line 9"
+3: y <- 1e
+        ^ | 
+simpleError | <text>:3:6: unexpected input
+2: #line 9 "q.R"`
+3: y <- 1e
+        ^ | 
+simpleError | <text>:1:6: unexpected input
+1: x <- 1e
+         ^ | 
+ok
+ok
+simpleError | q.R:10:0: unexpected end of input
+9: 
+   ^ | 
+simpleError | <text>:3:6: unexpected input
+2:  #line 9 "q.R"
+3: y <- 1e
+        ^ | 
+simpleError | q.R:9:14: unexpected input
+9:         y <- 1e
+                 ^ | 
+simpleError | q.R:9:6: unexpected input
+9: y <- 1e
+         ^ | 
+simpleError | <text>:3:6: unexpected input
+2: #line x "q.R"
+3: y <- 1e
+        ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (q.R:9:11) | q.R 9 11 
+repeatedFormal | repeated formal argument 'a' (q.R:9:13) | q.R 9 13 
+z.R:30:6: unexpected input
+30: y <- 1e
+          ^ 
+z.R:30:6: unexpected input
+30: y <- 1e
+          ^ 
+s.R:5:1: unexpected input
+5: 1e
+    ^ 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a"b.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (a	b.R:7:8) | a	b.R 7 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (B.R:1:8) | B.R 1 8 
+simpleError | unexpected input in "y <- 1e" | 
+simpleError | a.R:1:6: unexpected input
+0: y <- 2
+1: z <- 1e
+        ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (a.R:0:8) | a.R 0 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+simpleError | a"b.R:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:7:8) | <input> 7 8 
+simpleError | <text>:7:6: unexpected input
+7: y <- 1e
+         ^ | 
+RHSnotFnCall | The pipe operator requires a function call as RHS (<input>:1:8) | <input> 1 8 
+simpleError | unexpected input in "y <- 1e" | 
+simpleError | a.R:1:6: unexpected input
+0: y <- 2
+1: z <- 1e
+        ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:0:8) | <input> 0 8 
+[1] "a\"b.R"
+7e | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+7e+ | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+0x | unexpected input in "1e" 
+7.5.5 | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+7L | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+7i | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+07 | a.R:7:1: unexpected input
+7: 1e
+    ^ 
+1e3 | a.R:1:1: unexpected input
+1: 1e
+    ^ 
+7.. | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+7abc | <text>:7:1: unexpected input
+7: 1e
+    ^ 
+0x1g | unexpected input in "1e" 
+[1] "a.R:7:1: unexpected input\n7: 1e\n    ^"
+[1] "a.R:7:1: unexpected input\n7: 1e\n    ^"
+[1] "'\\q' is an unrecognized escape in character string (<input>:2:12)"
+[1] "'\\q' is an unrecognized escape in character string (<input>:2:12)"
+[1] "a\tb.R"
+[1]  7  1  7 17  1 17  2  2
+invalidMBCS | invalid multibyte character in parser (<input>:1:9) | 1 
+simpleError | a.R:7:1: unexpected input
+7: 1e
+    ^ | 
+simpleError | <text>:7:0: unexpected end of input | 
+simpleError | <text>:7:0: unexpected end of input | 
+simpleError | a.R:1:1: unexpected input
+1: 1e
+    ^ | 
+simpleError | a.R:-2147483648:1: unexpected input
+-2147483648: 1e
+              ^ | 
+simpleError | a.R:-1:1: unexpected input
+-1: 1e
+     ^ | 
+simpleError | a.R:-2147483648:1: unexpected input
+2147483647: x
+-2147483648: 1e
+             ^ | 
+unrecognizedEscape | '\q' is an unrecognized escape in character string (<input>:-1:8) | -1 
+simpleError | a.R:-2147483647:6: unexpected input
+-2147483648: x
+-2147483647: y <- 1e
+                  ^ | 
+invalidMBCS | invalid multibyte character in parser (<input>:1:9) | 1 
+invalidMBCS | invalid multibyte character in parser (<input>:1:7) | 1 
+invalidMBCS | invalid multibyte character in parser (<input>:1:8) | 1 
+simpleError | <text>:7:8: unexpected end of input | 
+invalidMBCS | invalid multibyte character in parser (<input>:3:0) | 3 
+ok
+simpleError | a.R:7:0: unexpected end of input | 
+simpleError | prior.R:32:7: unexpected end of input
+31: {
+32: #line 
+          ^ | 
+simpleError | <text>:2:7: unexpected end of input
+1: {
+2: #line 
+         ^ | 

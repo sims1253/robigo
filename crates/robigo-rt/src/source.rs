@@ -352,14 +352,14 @@ fn parse_text(
     let text = robigo_syntax::lexable(src);
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8);
     let arena = robigo_syntax::Arena::new();
-    let (warnings, in_string) = match robigo_syntax::lexer::Lexer::new(source).lex() {
+    let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
         // the string bytes only for source references (their positions and
         // the error's srcfile)
         Ok(l) => {
             let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, src) } else { Vec::new() };
-            (l.warnings, m)
+            (l.warnings, m, l.line_directives)
         }
-        Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }]),
+        Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
     };
     // `conn`: the open file connection the text came from ([`ConnRead`]).
     // R_ParseConn reads it through con_getc, so whatever the parse signals
@@ -428,7 +428,9 @@ fn parse_text(
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),
                 robigo_syntax::ErrorStyle::RError => cx.error(&e.message),
                 robigo_syntax::ErrorStyle::Condition => {
-                    let f = crate::reader::error_filename(cx, src, known_utf8, srcfile, &in_string, e.offset);
+                    // getFilename at the raise: where the lexer has read to
+                    let at = frontier.map_or(e.offset, |f| f.0).max(e.offset);
+                    let f = crate::reader::error_filename(cx, src, known_utf8, srcfile, &in_string, &directives, at);
                     crate::parse_cond::signal(cx, source, &e, &String::from_utf8_lossy(&f))
                 }
             });
@@ -452,7 +454,8 @@ fn parse_text(
         // unread
         Some(f) => {
             let read = &src[..consumed];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], out)
+            let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
+            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)
         }
         None => crate::reader::lower_all(cx, &exprs, known_utf8, out),
     }

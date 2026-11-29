@@ -70,8 +70,7 @@ pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> R
         let filename = s.capture(cx, |cx, o| {
             cx.build(o, |cx| cx.mk_string(filename.as_bytes(), robigo_rtcore::Encoding::Native))
         })?;
-        let lineno =
-            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| line as i32)?.finish().as_ref())))?;
+        let lineno = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| line)?.finish().as_ref())))?;
         let colno = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| col as i32)?.finish().as_ref())))?;
         let call = match e.call.as_deref() {
             None => None,

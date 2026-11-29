@@ -450,7 +450,7 @@ impl<'a> Parser<'a> {
 
     pub fn new(arena: &'a Arena, src: impl Into<Source<'a>>) -> Result<Self, ParseError> {
         let src = src.into();
-        let Lexed { toks, warnings, eof_line_col, eof_in_comment } = Lexer::new(src).lex()?;
+        let Lexed { toks, warnings, eof_line_col, eof_in_comment, .. } = Lexer::new(src).lex()?;
         let saw_placeholder = toks.iter().any(|t| matches!(t.tok, Tok::Placeholder));
         Ok(Parser {
             lex_error: lex_error_of(&toks),

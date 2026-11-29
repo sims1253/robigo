@@ -217,6 +217,19 @@ pub struct Lexer<'a> {
     /// produced before the real end of the input (`mbcs_get_next` ran
     /// out of bytes): the parser reports it there.
     pub eof_line_col: Option<(usize, usize)>,
+    /// The `#line` directives read, in order.
+    pub line_directives: Vec<LineDirective>,
+}
+
+/// A `#line N "file"` directive the lexer read: from byte `at` on (past
+/// its line) the lines are numbered from `line`, and the parse's file is
+/// `file` (a directive without one keeps the file it had).
+// R: gram.y:processLineDirective
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineDirective {
+    pub at: usize,
+    pub line: i32,
+    pub file: Option<Vec<u8>>,
 }
 
 /// The tokens of a source and what the parser needs to know about how
@@ -228,6 +241,8 @@ pub struct Lexed<'a> {
     pub eof_in_comment: bool,
     /// See [`Lexer::eof_line_col`].
     pub eof_line_col: Option<(usize, usize)>,
+    /// See [`Lexer::line_directives`].
+    pub line_directives: Vec<LineDirective>,
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -295,6 +310,7 @@ impl<'a> Lexer<'a> {
             warnings: Vec::new(),
             eof_in_comment: false,
             eof_line_col: None,
+            line_directives: Vec::new(),
         }
     }
 
@@ -460,6 +476,7 @@ impl<'a> Lexer<'a> {
             warnings: self.warnings,
             eof_in_comment: self.eof_in_comment,
             eof_line_col: self.eof_line_col,
+            line_directives: self.line_directives,
         })
     }
 
@@ -482,6 +499,20 @@ impl<'a> Lexer<'a> {
                 match bytes[i] {
                     b'\t' | b'\r' | 0x0c => i += 1,
                     b'#' => {
+                        // SkipComment: `#line` at the start of a line
+                        // (`xxcolno == 1`) is a directive, read to its
+                        // line's end
+                        if (i == 0 || bytes[i - 1] == b'\n') && bytes[i..].starts_with(b"#line") {
+                            match self.line_directive(i)? {
+                                Ok(at) => i = at,
+                                // the input ends at an invalid character
+                                // there, as where a token starts
+                                Err(at) => {
+                                    i = at;
+                                    break;
+                                }
+                            }
+                        }
                         // `position` over the raw bytes lowers to memchr.
                         // No newline until the end of input: the comment
                         // is unterminated (`EndOfFile = 2` in gram.y).
@@ -554,6 +585,93 @@ impl<'a> Lexer<'a> {
             _ => self.operator(start)?,
         };
         Ok(Token { tok, span: Span::new(start, self.pos) })
+    }
+
+    /// processLineDirective after the `#line` of the comment at `hash`:
+    /// SkipSpace, a number by NumericValue's rules (its `atoi`: the
+    /// leading digits; read as far as NumericValue reads, an `ERROR`
+    /// included), SkipSpace, and a `"` file by StringValue's (whose
+    /// `raiseLexError` is raised). Not a directive unless a digit follows.
+    /// Where the comment's scan goes on (past what the directive read), or,
+    /// when SkipSpace's first read meets an invalid character the input
+    /// cuts short, that character: processLineDirective returns R_EOF
+    /// there, and the input ends as at a token's start.
+    // R: gram.y:processLineDirective, SkipSpace
+    #[cold]
+    #[inline(never)]
+    fn line_directive(&mut self, hash: usize) -> Result<Result<usize, usize>, ParseError> {
+        let save = self.pos;
+        self.pos = hash + 5;
+        if self.skip_space()? {
+            let at = self.pos;
+            self.pos = save;
+            return Ok(Err(at));
+        }
+        let num = self.pos;
+        if !self.bytes.get(num).is_some_and(u8::is_ascii_digit) {
+            self.pos = save;
+            return Ok(Ok(hash));
+        }
+        let _ = self.number();
+        let digits = self.bytes[num..].iter().take_while(|b| b.is_ascii_digit()).count();
+        // atoi, glibc's `(int) strtol(s, NULL, 10)`: strtol saturates at
+        // LONG_MAX, the cast keeps the low 32 bits
+        let line = self.src[num..num + digits].parse::<i64>().unwrap_or(i64::MAX) as i32;
+        self.pos = self.pos.min(self.bytes.len());
+        if self.skip_space()? {
+            // (the end of input is where the character starts)
+            self.eof_line_col = Some(self.source.r_line_col(self.pos));
+            self.pos = self.bytes.len();
+        }
+        let file = if self.bytes.get(self.pos) == Some(&b'"') {
+            let start = self.pos;
+            self.pos += 1;
+            match self.string_body('"', start, false) {
+                Ok(s) => Some(s.to_vec()),
+                Err(e) if e.style == ErrorStyle::Condition => return Err(e),
+                // INCOMPLETE_STRING, StringValue's return at the end of
+                // input: no file, and the directive's line still applies
+                Err(_) => {
+                    self.pos = self.bytes.len();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let read = self.pos.min(self.bytes.len());
+        let at = self.bytes[read..].iter().position(|&b| b == b'\n').map_or(self.bytes.len(), |k| read + k + 1);
+        self.line_directives.push(LineDirective { at, line, file });
+        self.pos = save;
+        Ok(Ok(read))
+    }
+
+    /// SkipSpace: spaces, tabs, form feeds and (a UTF-8 session's
+    /// `iswblank`, glibc's) the Unicode blanks. True when it stopped at
+    /// invalid UTF-8 the input cuts short (`mbcs_get_next` ran out: R_EOF),
+    /// left at its first byte.
+    // R: gram.y:SkipSpace
+    fn skip_space(&mut self) -> Result<bool, ParseError> {
+        // (a malformed number can stop inside a character: its first byte
+        // read, the next is no character's start)
+        if self.pos < self.bytes.len() && !self.src.is_char_boundary(self.pos) {
+            self.pos += 1;
+            return Err(self.lex_err("invalidMBCS", "invalid multibyte character in parser"));
+        }
+        while let Some(c) = self.peek_char() {
+            if matches!(c, ' ' | '\t' | '\x0c' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}')
+            {
+                self.pos += c.len_utf8();
+            } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
+                // invalid UTF-8: mbcs_get_next raises, or runs out of input
+                // (EOF)
+                self.mbcs_get_next(self.pos)?;
+                return Ok(true);
+            } else {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     fn raw_string(&mut self, start: usize) -> Result<StrTok<'a>, ParseError> {

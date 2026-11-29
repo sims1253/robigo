@@ -53,6 +53,7 @@ closure Ops.numeric_version version.R
 closure Sys.getenv getenv.R
 closure Sys.getpid getenv.R
 closure Sys.setenv getenv.R
+closure Sys.time datetime.R
 closure Sys.unsetenv getenv.R
 closure [.Date dates.R
 closure [.factor factor.R
@@ -454,6 +455,7 @@ internal NextMethod
 internal Sys.getenv
 internal Sys.getpid
 internal Sys.setenv
+internal Sys.time
 internal Sys.unsetenv
 internal activeBindingFunction
 internal anyDuplicated
