@@ -251,8 +251,9 @@ pub fn r_fgetc_lines(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(t)
 }
 
-/// A file's bytes as a text connection gives them to `parse(file)`
-/// (`Rconn_fgetc`): CR and CR LF are each one LF. Bytes without a CR are
+/// A file's bytes as a connection gives them to `parse(file)`
+/// (`Rconn_fgetc`): CR and CR LF are each one LF, and a CR right after a CR
+/// is held as an LF (so CR CR LF is three). Bytes without a CR are
 /// borrowed.
 // R: main/connections.c:Rconn_fgetc
 pub fn text_connection_lines(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -264,8 +265,14 @@ pub fn text_connection_lines(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     while i < raw.len() {
         if raw[i] == b'\r' {
             t.push(b'\n');
-            if raw.get(i + 1) == Some(&b'\n') {
-                i += 1;
+            match raw.get(i + 1) {
+                Some(b'\n') => i += 1,
+                // `con->save = (c != '\r') ? c : '\n'`: the held CR, an LF
+                Some(b'\r') => {
+                    t.push(b'\n');
+                    i += 1;
+                }
+                _ => {}
             }
         } else {
             t.push(raw[i]);
@@ -492,6 +499,19 @@ mod tests {
     fn source(raw: &[u8], f: impl FnOnce(Source<'_>)) {
         let text = lexable(raw);
         f(Source::new(&text, raw));
+    }
+
+    /// The two ways a file's line ends reach the lexer: R_fgetc's (R_ReplFile)
+    /// drops a CR before an LF only; a connection's (Rconn_fgetc) makes CR
+    /// and CR LF one LF each and holds a CR after a CR as an LF.
+    #[test]
+    fn line_ends_as_r_fgetc_and_rconn_fgetc_give_them() {
+        assert_eq!(&*r_fgetc_lines(b"a\r\nb\rc\r\r\n"), b"a\nb\rc\r\n");
+        assert!(matches!(r_fgetc_lines(b"a\rb\n"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*text_connection_lines(b"a\r\nb\rc"), b"a\nb\nc");
+        assert_eq!(&*text_connection_lines(b"x\r\r\n)\n"), b"x\n\n\n)\n");
+        assert_eq!(&*text_connection_lines(b"x\r\r\r\n"), b"x\n\n\n");
+        assert_eq!(&*text_connection_lines(b"x\r"), b"x\n");
     }
 
     /// A `#line` directive renumbers an error's lines, names its file and
