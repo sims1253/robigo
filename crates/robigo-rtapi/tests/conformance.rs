@@ -176,6 +176,9 @@ fn a_lost_crosscheck_record_fails_the_run() {
     o.filter = Some("tests/rt/lost".into());
     o.slots = None;
     o.times = None;
+    // (the caller's case lists name the checkout's cases, not this tree's)
+    o.case_timeouts.clear();
+    o.skip.clear();
     // the case runs as the plain binary does, whatever mode the step that
     // runs this test is in (rt-ci runs the crates' tests under gctorture,
     // the moving collector, ...: under them the case would time out, and a

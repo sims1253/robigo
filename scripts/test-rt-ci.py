@@ -2,6 +2,7 @@
 """Check scripts/rt-ci.py: which crates the `rt` job tests, and its premise check."""
 import importlib.util
 import os
+import sys
 import unittest
 from pathlib import Path
 
@@ -123,7 +124,7 @@ class RtCi(unittest.TestCase):
                          ["conformance under M1's loader with the boot heap's freeze off (ROBIGO_RT_BOOT=m1, "
                           "ROBIGO_GC_FREEZE=0)",
                           "conformance under gctorture (E3)",
-                          f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, M1's loader (ROBIGO_RT_BOOT=m1, E3)"])
+                          f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
         self.assertEqual([t for t, s in where.items() if s == "builtin-diff"],
                          ["builtin differential and its planted divergences (A4, scripts/builtin-diff.py ci)"])
         self.assertEqual([t for t, s in where.items() if s == "feature-builds"],
@@ -516,7 +517,7 @@ class RtCi(unittest.TestCase):
         # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step per
         # boot under the moving collector and gctorture from the creation
         crates = ["robigo-rt", "robigo-rtapi", "robigo-rtcore"]
-        plans = rt.steps(crates) + rt.full_move_steps() + rt.freeze_check_steps()
+        plans = rt.steps(crates) + rt.full_move_steps() + rt.freeze_check_steps() + rt.boot_move_steps()
         torture = ("ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_RETRY_TORTURE")
         seen = 0
         for title, env, cmd in plans:
@@ -524,8 +525,11 @@ class RtCi(unittest.TestCase):
                 seen += 1
                 self.assertEqual(env.get("ROBIGO_TORTURE_AFTER_START"), "1", title)
                 if "ROBIGO_GC_MOVE" in env:
-                    self.assertEqual(env.get("ROBIGO_GC_FREEZE"), "0", title)
-        self.assertGreaterEqual(seen, 5)
+                    # (named either way, and never with the freeze's check,
+                    # which the heap refuses under a mover)
+                    self.assertIn(env.get("ROBIGO_GC_FREEZE"), ("0", "1"), title)
+                    self.assertEqual(env.get("ROBIGO_GC_FREEZE_CHECK", "0"), "0", title)
+        self.assertGreaterEqual(seen, 6)
         starts = [(t, e, c) for t, e, c in rt.steps(crates) if t.startswith("the start tortured")]
         self.assertEqual(sorted(e["ROBIGO_RT_BOOT"] for _t, e, _c in starts), ["m1", "rdb"])
         for title, env, cmd in starts:
@@ -1018,17 +1022,78 @@ class RtCi(unittest.TestCase):
                and rt.CONFORMANCE in c and "ROBIGO_GCTORTURE" not in e]
         boots = sorted(e.get("ROBIGO_RT_BOOT", "rdb") for e, _ in off)
         self.assertEqual(boots, ["m1", "rdb"])
-        # every step of the moving collector turns it off explicitly, and no
-        # step but those and the freeze-off ones does
-        for t, e, _ in [*rt.steps(["robigo-rt"]), *rt.full_move_steps()]:
+        # every step of the moving collector names the freeze: on for the
+        # conformance under young:16 and --full-move (the boot heap frozen,
+        # docs/ledger/g3/2026-11-29-h-mover-freeze.md), off where the boot
+        # objects are to move (the start-torture steps, the crates' mover
+        # step, --boot-move); no other step turns it off but the freeze-off
+        # ones
+        moving = {}
+        for t, e, _ in [*rt.steps(["robigo-rt"]), *rt.full_move_steps(), *rt.boot_move_steps()]:
             if "ROBIGO_GC_MOVE" in e:
-                self.assertEqual(e.get("ROBIGO_GC_FREEZE"), "0", t)
+                moving[t] = e.get("ROBIGO_GC_FREEZE")
             elif e.get("ROBIGO_GC_FREEZE") == "0":
                 self.assertIn("freeze off", t)
-        # a step that names the freeze on is the check's
+        self.assertEqual(sorted(t for t, f in moving.items() if f == "1"),
+                         ["conformance under ROBIGO_GC_MOVE=1 with gctorture (every collection moves everything), "
+                          "the boot heap frozen",
+                          f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
+        self.assertEqual(set(moving.values()), {"0", "1"})
+        # the crates' mover step moves everything with the freeze off from
+        # the end of each spawned start (the boot objects move there, per PR)
+        crates_mover = moving.get("ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture")
+        self.assertEqual(crates_mover, "0")
+        env = next(e for t, e, _ in rt.steps(["robigo-rt"])
+                   if t == "ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture")
+        self.assertEqual((env["ROBIGO_GC_MOVE"], env["ROBIGO_TORTURE_AFTER_START"]), ("1", "1"))
+        # a step that names the freeze on without a mover is the check's
         for t, e, _ in rt.steps(["robigo-rt"]):
-            if e.get("ROBIGO_GC_FREEZE") == "1":
+            if e.get("ROBIGO_GC_FREEZE") == "1" and "ROBIGO_GC_MOVE" not in e:
                 self.assertIn("ROBIGO_GC_FREEZE_CHECK", e, t)
+
+    def test_the_boot_move_run_moves_the_boot_objects_over_what_fits(self):
+        # --boot-move: the nightly's slice with the freeze off under the
+        # default boot, so base and the compiler move after the start; the
+        # cases that do not finish there are named, each still run by
+        # --full-move, which skips nothing
+        night = rt.boot_move_steps()
+        self.assertEqual(night[0][2], ["scripts/rt-home.sh"])
+        self.assertEqual(night[1], rt.release_build())
+        self.assertEqual(night[2], rt.db_tree(rt.rt_binary()))
+        # the witness, after the tree: the binary's own stats say the boot
+        # objects moved
+        _, wenv, wcmd = night[3]
+        self.assertEqual(wcmd, [sys.executable, "-c", rt.BOOT_MOVE_WITNESS, rt.rt_binary()])
+        self.assertEqual((wenv["ROBIGO_GC_MOVE"], wenv["ROBIGO_GC_FREEZE"], wenv["ROBIGO_GC_STATS"], wenv["ROBIGO_RT_BOOT"],
+                          wenv["ROBIGO_TORTURE_AFTER_START"]),
+                         ("1", "0", "1", "rdb", "1"))
+        self.assertIn(f">= {rt.BOOT_MOVE_WITNESS_MIN}", rt.BOOT_MOVE_WITNESS)
+        _, env, cmd = night[4]
+        self.assertIn(rt.CONFORMANCE, cmd)
+        self.assertEqual((env["ROBIGO_GC_MOVE"], env["ROBIGO_GC_FREEZE"], env["ROBIGO_GCTORTURE"]), ("1", "0", "1"))
+        self.assertEqual((env["ROBIGO_RT_BOOT"], env["ROBIGO_GC_FREEZE_CHECK"]), ("rdb", "0"))
+        skip = env["ROBIGO_CONF_SKIP"].split(",")
+        self.assertEqual(skip, rt.BOOT_MOVE_SKIP)
+        self.assertEqual(skip, sorted(set(skip)))
+        named = dict(item.rsplit("=", 1) for item in env["ROBIGO_CONF_TIMEOUTS"].split(",") if item)
+        self.assertFalse(set(named) & set(skip), "a skipped case given an allowance")
+        # each skipped case is one --full-move runs: a case id, ratcheted,
+        # enabled in its environment (the timeout names' rules, applied to
+        # the skips under --full-move's environment); and --full-move skips
+        # nothing
+        full = [(t, e, c) for t, e, c in rt.full_move_steps() if rt.CONFORMANCE in c]
+        self.assertEqual(len(full), 1)
+        self.assertEqual(full[0][1]["ROBIGO_CONF_SKIP"], "")
+        probe = [(full[0][0], {**full[0][1], "ROBIGO_CONF_TIMEOUTS": ",".join(f"{c}=600" for c in skip)}, full[0][2])]
+        self.assertEqual(self.list_name_problems(probe, HERE.parent), [])
+        yml = (HERE.parent / ".github" / "workflows" / "nightly.yml").read_text()
+        self.assertIn("run: python3 scripts/rt-ci.py --boot-move", yml)
+        import contextlib, io
+        for flags in (["--boot-move", "--full-move"], ["--boot-move", "--shard", "modes"]):
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(err):
+                rt.main(flags)
+            self.assertEqual(e.exception.code, 2, flags)
 
     def test_full_move_and_shard_are_refused_together(self):
         # --full-move runs the nightly's one step: with --shard as well the
@@ -1397,18 +1462,19 @@ class RtCi(unittest.TestCase):
         moving = [e for t, e, c in steps if "ROBIGO_GC_MOVE" in e and "--exact" in c]
         self.assertEqual(len(moving), 1)
         self.assertEqual(moving[0]["ROBIGO_GC_MOVE"], rt.GC_MOVE_YOUNG)
-        # under M1's loader with the freeze off, INTERIM(L5): the rdb boot's
-        # unfrozen heap is marked at every collection (five cases over their
-        # limits), and the freeze on would leave the boot objects unmoved
-        # (H's ruling on the flip); the default boot fails this test
-        self.assertEqual((moving[0].get("ROBIGO_RT_BOOT"), moving[0]["ROBIGO_GC_FREEZE"]), ("m1", "0"))
+        # under the default boot with the boot heap frozen: the frozen
+        # objects stay where they are and the rest moves (the council's
+        # ruling, docs/ledger/g3/2026-11-29-h-mover-freeze.md); --boot-move
+        # moves the boot objects
+        self.assertEqual((moving[0]["ROBIGO_RT_BOOT"], moving[0]["ROBIGO_GC_FREEZE"]), ("rdb", "1"))
+        self.assertEqual({k: moving[0][k] for k in rt.MOVING_PINNED}, rt.MOVING_PINNED)
         # (and the plain gctorture step, which names GCTORTURE_FIRST at its
         # own limit: started first, not given longer)
         plain = [e for t, e, c in steps if t == "conformance under gctorture (E3)"]
         # (every default-timeout step names DEFAULT_STEP_SLOW: set apart)
         named = [t for t, e, _ in steps if "ROBIGO_CONF_TIMEOUTS" in e and "ROBIGO_CONF_TIMEOUT" in e]
         self.assertEqual(sorted(named), sorted(["conformance under gctorture (E3)",
-                                                f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, M1's loader (ROBIGO_RT_BOOT=m1, E3)"]))
+                                                f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"]))
         first = dict(item.rsplit("=", 1) for item in plain[0]["ROBIGO_CONF_TIMEOUTS"].split(","))
         self.assertEqual(first, {c: str(s) for c, s in {**rt.GCTORTURE_FIRST, **rt.GCTORTURE_SLOW}.items()})
         # GCTORTURE_SLOW's get longer (c-stack-overflow.R's interim 780 s);
@@ -1440,10 +1506,11 @@ class RtCi(unittest.TestCase):
         self.assertEqual(len(full), 4)
         _, env, cmd = full[3]
         self.assertEqual((env["ROBIGO_GC_MOVE"], env["ROBIGO_GCTORTURE"]), ("1", "1"))
-        # the nightly's modes under M1's loader, INTERIM(L5), as before the
-        # flip (the foreman's ruling): under rdb 18 cases time out
-        self.assertEqual(env.get("ROBIGO_RT_BOOT"), "m1")
-        self.assertIn("ROBIGO_RT_BOOT=m1", full[3][0])
+        # the default boot with the boot heap frozen (--boot-move moves the
+        # boot objects)
+        self.assertEqual((env["ROBIGO_RT_BOOT"], env["ROBIGO_GC_FREEZE"]), ("rdb", "1"))
+        self.assertEqual({k: env[k] for k in rt.MOVING_PINNED}, rt.MOVING_PINNED)
+        self.assertIn("the boot heap frozen", full[3][0])
         self.assertIn(rt.CONFORMANCE, cmd)
         named = dict(item.rsplit("=", 1) for item in env["ROBIGO_CONF_TIMEOUTS"].split(","))
         self.assertEqual(set(named), set(rt.FULL_MOVE_SLOW))
