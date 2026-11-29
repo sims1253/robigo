@@ -69,7 +69,9 @@
 //!   ROBIGO_MATERIALIZE=1        §15.3 E5, §16), passed on to the binary:
 //!                               the cases whose recording depends on what
 //!                               the mode changes (their `.requires` names
-//!                               `inplace-identity` or `promise-identity`)
+//!                               `inplace-identity` or `promise-identity`),
+//!                               and under ROBIGO_NO_INPLACE=1 those whose
+//!                               loops it makes too slow (`inplace-speed`),
 //!                               are not run, and ROBIGO_CONF_UPDATE is
 //!                               refused
 //!   ROBIGO_GCTORTURE=1          a collection at every allocation (with or
@@ -365,6 +367,10 @@ pub const RT: Column = Column {
 /// cost is allocations times the heap) or at each build (retry torture,
 /// `ROBIGO_RETRY_TORTURE=1`) does not finish it in the case timeout, so it
 /// does not run under either; a smaller case covers its paths there.
+/// `inplace-speed`: a loop of replacements on a large object, each written
+/// in place: under `ROBIGO_NO_INPLACE=1` every write copies its target, so
+/// the loop is quadratic and does not finish in the case timeout, though
+/// its values do not change; the case does not run there.
 /// `r-home-tools`: it loads tools' native code from the
 /// binary's `R_HOME` tree (`library/tools/libs/tools.so`, which
 /// `scripts/rt-home.sh` builds), so it runs where the caller found that
@@ -381,6 +387,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "collection-schedule",
     "default-vsize",
     "inplace-identity",
+    "inplace-speed",
     "promise-identity",
     "r-home-tools",
     "volume",
@@ -398,6 +405,7 @@ pub fn identity_features() -> (Vec<&'static str>, bool) {
     let mut f = Vec::new();
     if !inplace {
         f.push("inplace-identity");
+        f.push("inplace-speed");
     }
     if !materialize {
         f.push("promise-identity");

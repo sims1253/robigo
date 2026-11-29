@@ -33,7 +33,7 @@ fn root() -> PathBuf {
 /// observation or torture modes, so it always keeps the production
 /// identities and collection schedule.
 fn features() -> Vec<&'static str> {
-    let mut f = vec!["inplace-identity", "promise-identity", "collection-schedule"];
+    let mut f = vec!["inplace-identity", "inplace-speed", "promise-identity", "collection-schedule"];
     if cfg!(feature = "bytecode-fidelity") {
         f.push("bytecode-fidelity");
     }

@@ -821,6 +821,10 @@ rejects an unknown token, so it cannot hold a reason. The reasons are here,
 one row per tagged case. A case is tagged only when its recording depends on
 what the mode gives up, never because it fails there (a case that gives a
 different value under a mode whose change is unobservable is a finding).
+The one other reason is cost: a cost tag (`volume`, `inplace-speed`) keeps
+a case out of a mode that multiplies the cost of each step past the case
+timeout, its values unchanged; the work it names lives in a case of its
+own, so the rest of the assertions still run there.
 The tags with no table yet (`volume`, `default-vsize`, `promise-identity`,
 `bytecode-fidelity`, `r-home-tools`) are described by
 `robigo_conformance::KNOWN_FEATURES`.
@@ -840,6 +844,17 @@ which has no such mode, always runs it.
 | tests/rt/capi/inplace-identity.R | a native observer compares the object bound before and after each write (`rt_assign_copies`) |
 | tests/rt/capi/dispatch-inplace.R | the same observer on a method's write to an argument only the generic's promise references |
 | tests/rt/capi/link-lifetime.R | the same observer on when stack links end (STARTASSIGN, INCLNKSTK) |
+
+**`inplace-speed`**: the case's loops write a large object in place, once
+per iteration. Its recording does not depend on that, but under
+`ROBIGO_NO_INPLACE=1` every write copies its target, so the loops are
+quadratic and the case outlasts its timeout there; it does not run in that
+mode. Keep such loops in a case of their own, so the rest of the
+assertions still run under the mode.
+
+| case | the loops |
+|---|---|
+| tests/r/subset/copy-semantics-loops.R | `big[i] <- i` over 50,000 doubles, then growing, list, named and matrix loops of 10,000 to 20,000 writes: about 93 s under the mode against the 20 s timeout, 0.15 s in the default mode (#1026) |
 
 **`collection-schedule`**: the recording depends on where collections
 happen. The case is not run under gctorture (`ROBIGO_GCTORTURE=1`, a
