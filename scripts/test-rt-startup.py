@@ -35,7 +35,7 @@ def start(instr, anon, rss, heap=None):
 
 
 class Verdict(unittest.TestCase):
-    MAIN = {"interim": start(15_000_000, 1_500, 9_800, 3_456_959),
+    MAIN = {"rdb-nocache": start(15_000_000, 1_500, 9_800, 3_456_959),
             "rdb-jit": start(95_000_000, 6_800, 15_600, 9_947_143)}
 
     def fails(self, new):
@@ -53,8 +53,8 @@ class Verdict(unittest.TestCase):
 
     def test_the_malloc_peak_is_judged_and_the_anonymous_peak_only_reported(self):
         # 0.5% of 3,456,959 bytes is 17,285: above the 16 KiB floor
-        self.assertEqual(self.fails({"interim": start(15_000_000, 1_500, 9_800, 3_456_959 + 17_284)}), [])
-        f = self.fails({"interim": start(15_000_000, 1_500, 9_800, 3_456_959 + 17_285)})
+        self.assertEqual(self.fails({"rdb-nocache": start(15_000_000, 1_500, 9_800, 3_456_959 + 17_284)}), [])
+        f = self.fails({"rdb-nocache": start(15_000_000, 1_500, 9_800, 3_456_959 + 17_285)})
         self.assertEqual(len(f), 1)
         self.assertIn("peak malloc'd bytes", f[0])
         # a small start: the 16 KiB floor holds
@@ -67,17 +67,17 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.fails({"rdb-jit": start(95_000_000, 6_800, 15_600, None)}), [])
 
     def test_peak_rss_is_loose(self):
-        self.assertEqual(self.fails({"interim": start(15_000_000, 1_500, 9_800 * 1.05)}), [])
-        f = self.fails({"interim": start(15_000_000, 1_500, 9_800 * 1.05 + 1)})
+        self.assertEqual(self.fails({"rdb-nocache": start(15_000_000, 1_500, 9_800 * 1.05)}), [])
+        f = self.fails({"rdb-nocache": start(15_000_000, 1_500, 9_800 * 1.05 + 1)})
         self.assertEqual(len(f), 1)
         self.assertIn("peak RSS", f[0])
 
     def test_a_start_main_lacks_is_not_judged(self):
         self.assertEqual(su.verdict({"rdb-nojit": start(1, 1, 1)}, self.MAIN), [])
-        self.assertEqual(su.verdict({"interim": start(10**12, 10**9, 10**9)}, {}), [])
+        self.assertEqual(su.verdict({"rdb-nocache": start(10**12, 10**9, 10**9)}, {}), [])
         # a record main has only in part
-        self.assertEqual(su.verdict({"interim": start(10**12, 10**9, 10**9)}, {"interim": {"instr": 1}}), [])
-        self.assertEqual(len(su.table([{"name": "interim"}], {"interim": start(1, 2, 3)}, {"interim": {"instr": 1}})), 3)
+        self.assertEqual(su.verdict({"rdb-nocache": start(10**12, 10**9, 10**9)}, {"rdb-nocache": {"instr": 1}}), [])
+        self.assertEqual(len(su.table([{"name": "rdb-nocache"}], {"rdb-nocache": start(1, 2, 3)}, {"rdb-nocache": {"instr": 1}})), 3)
 
     def test_a_start_s_cache_hits_are_read_from_its_stats_line(self):
         self.assertEqual(su.cache_hits("x\ntranslation cache: hit 430, no stub 2, no database 0\n"), 430)
@@ -85,10 +85,10 @@ class Verdict(unittest.TestCase):
         self.assertIsNone(su.cache_hits("no such line\n"))
 
     def test_a_bars_files_starts_are_checked_before_measuring(self):
-        ok = [{"name": "interim", "gnur": "jit"}, {"name": "rdb-nojit", "gnur": "nojit"}]
+        ok = [{"name": "rdb-nocache", "gnur": "jit"}, {"name": "rdb-nojit", "gnur": "nojit"}]
         self.assertEqual(su.spec_errors(ok), [])
         bad = su.spec_errors([{"name": "rdb-jti", "gnur": "jit"}, {"name": "rdb-pkgs"},
-                              {"name": "interim", "gnur": "noJIT"}, {"name": "interim"}, {"gnur": "jit"}])
+                              {"name": "rdb-nocache", "gnur": "noJIT"}, {"name": "rdb-nocache"}, {"gnur": "jit"}])
         self.assertEqual(len(bad), 5, bad)
         self.assertIn("no such start", bad[0])
         self.assertIn("reserved", bad[1])
@@ -102,8 +102,8 @@ class Verdict(unittest.TestCase):
             su.run("/nonexistent", ["rdb-pkgs"])
 
     def test_table_has_a_row_per_entry(self):
-        lines = su.table([{"name": "interim", "gnur": "jit"}], {"interim": start(1, 2, 3)},
-                         {"interim": start(1, 2, 3)}, {"jit": start(4, 5, 6)})
+        lines = su.table([{"name": "rdb-nocache", "gnur": "jit"}], {"rdb-nocache": start(1, 2, 3)},
+                         {"rdb-nocache": start(1, 2, 3)}, {"jit": start(4, 5, 6)})
         self.assertEqual(len(lines), 3)
         self.assertIn("(jit)", lines[2])
 
@@ -184,22 +184,21 @@ class Layout(unittest.TestCase):
 
 class Boots(unittest.TestCase):
     """Every start names its boot for both binaries, so no measurement
-    depends on a binary's default (L's default-boot flip changes M1_BOOT,
-    here only), and the gate never compares two boots."""
+    depends on a binary's default, and the gate never compares two
+    boots."""
 
     def test_every_start_names_its_boot(self):
         for n, env in su.STARTS.items():
             if env is not None:
                 self.assertIn("ROBIGO_RT_BOOT", env, n)
-        self.assertEqual(su.STARTS["interim"]["ROBIGO_RT_BOOT"], su.M1_BOOT)
-        self.assertEqual(set(su.BOOTS), {"m1", "rdb"})
-        self.assertEqual(su.BOOTS["m1"], su.M1_BOOT)
+        self.assertEqual({env["ROBIGO_RT_BOOT"] for env in su.STARTS.values() if env is not None}, {"rdb"})
+        self.assertEqual(su.BOOTS, {"rdb": "rdb"})
 
     def test_the_default_start_is_marked(self):
         self.assertEqual(su.DEFAULT_START, "rdb-jit")
         v = {"instr": 1.0, "anon_kib": 1.0, "rss_kib": 1.0}
-        rows = su.table([{"name": "interim"}, {"name": "rdb-jit"}], {"interim": v, "rdb-jit": v})
-        self.assertTrue(rows[2].startswith("| interim |"))
+        rows = su.table([{"name": "rdb-nocache"}, {"name": "rdb-jit"}], {"rdb-nocache": v, "rdb-jit": v})
+        self.assertTrue(rows[2].startswith("| rdb-nocache |"))
         self.assertTrue(rows[3].startswith("| rdb-jit (default) |"))
 
 
@@ -236,7 +235,7 @@ class ReallocsRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             with unittest.mock.patch.object(su.subprocess, "run", side_effect=sp.TimeoutExpired("valgrind", 1)):
                 with self.assertRaises(SystemExit) as cm:
-                    su.reallocs("bin", ["interim"], home, False, "valgrind")
+                    su.reallocs("bin", ["rdb-nocache"], home, False, "valgrind")
                 self.assertIn("ran over", str(cm.exception))
 
             def no_totals(cmd, **kw):
@@ -246,7 +245,7 @@ class ReallocsRun(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stderr="")
             with unittest.mock.patch.object(su.subprocess, "run", side_effect=no_totals):
                 with self.assertRaises(SystemExit) as cm:
-                    su.reallocs("bin", ["interim"], home, False, "valgrind")
+                    su.reallocs("bin", ["rdb-nocache"], home, False, "valgrind")
                 self.assertIn("no total", str(cm.exception))
 
 
@@ -291,7 +290,7 @@ class LogicalPeak(unittest.TestCase):
         # main's binary before H's line: not reported, never None-valued counts
         self.assertIsNone(su.gc_peak_of("robigo gc: collections 0 (entry 0)\n"))
         v = {"instr": 1.0, "anon_kib": 1.0, "rss_kib": 1.0, "heap_bytes": 2048, "gc_peak": None}
-        row = su.table([{"name": "interim"}], {"interim": v}, {"interim": dict(v, gc_peak=su.gc_peak_of(line))})[2]
+        row = su.table([{"name": "rdb-nocache"}], {"rdb-nocache": v}, {"rdb-nocache": dict(v, gc_peak=su.gc_peak_of(line))})[2]
         self.assertIn("| - | 120.6 |", row)
 
     def peak(self, prog):
@@ -327,9 +326,9 @@ class LogicalPeak(unittest.TestCase):
         a, b = self.peak(base), self.peak(more)
         self.assertGreaterEqual(b - a, 256 << 10)
         self.assertLess(b - a, (256 << 10) + 4096)
-        main = {"interim": start(1, 1, 1, a)}
-        self.assertEqual(su.verdict({"interim": start(1, 1, 1, a)}, main), [])
-        f = su.verdict({"interim": start(1, 1, 1, b)}, main)
+        main = {"rdb-nocache": start(1, 1, 1, a)}
+        self.assertEqual(su.verdict({"rdb-nocache": start(1, 1, 1, a)}, main), [])
+        f = su.verdict({"rdb-nocache": start(1, 1, 1, b)}, main)
         self.assertEqual(len(f), 1)
         self.assertIn(f"{b - a:+,}", f[0])
 
@@ -786,7 +785,7 @@ class Trees(unittest.TestCase):
             su.build_trees("/nonexistent", self.d)
         self.assertIn("perf-rt-build", str(e.exception))
         with self.assertRaises(SystemExit):
-            su.run("/nonexistent", ["interim"], self.d, trees=True)
+            su.run("/nonexistent", ["rdb-nocache"], self.d, trees=True)
 
 
 class AllocatorCalls(unittest.TestCase):

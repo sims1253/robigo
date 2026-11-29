@@ -89,18 +89,15 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from scratch import scratch_dir  # noqa: E402
 
-# ROBIGO_RT_BOOT's value for M1's interim loader (INTERIM(L5), until the PR
-# that deletes it): since L's default-boot flip rdb is the binary's default
-# (unset or empty). Every start and every row names its boot, so no
-# measurement depends on a binary's default, and the gate never compares two
-# boots (BOOTS: rt-bars' --boot)
-M1_BOOT = "m1"
-BOOTS = {"m1": M1_BOOT, "rdb": "rdb"}
+# ROBIGO_RT_BOOT's values the rows and starts may name: rdb, the binary's
+# default since L's default-boot flip (M1's interim loader's start went with
+# its steps, 2026-11-29). Every start and every row names its boot, so no
+# measurement depends on a binary's default (BOOTS: rt-bars' --boot)
+BOOTS = {"rdb": "rdb"}
 # the start bar 5 is judged on, and the default boot's
 DEFAULT_START = "rdb-jit"
 # a start by name: the environment it runs with, over BASE
 STARTS = {
-    "interim": {"ROBIGO_RT_BOOT": M1_BOOT},
     "rdb-jit": {"ROBIGO_RT_BOOT": "rdb"},
     "rdb-nojit": {"ROBIGO_RT_BOOT": "rdb", "R_ENABLE_JIT": "0"},
     # (the rdb starts above are the defaults, with the translation cache
@@ -872,9 +869,9 @@ def make_trees(binary, checkout, home):
             raise SystemExit(f"rt-startup: {' '.join(cmd)} failed:\n{(p.stdout + p.stderr)[-3000:]}")
 
 
-# the tree each boot reads (ROBIGO_RT_CHECKOUT's .robigo): M1's interim
-# loader sources base from rt-home, the rdb boot loads rt-home-db's database
-BOOT_TREES = {M1_BOOT: os.path.join(".robigo", "rt-home"), "rdb": os.path.join(".robigo", "rt-home-db")}
+# the tree each boot reads (ROBIGO_RT_CHECKOUT's .robigo): the rdb boot
+# loads rt-home-db's database
+BOOT_TREES = {"rdb": os.path.join(".robigo", "rt-home-db")}
 
 
 def trees_home(binary, trees=False, checkout=ROOT):

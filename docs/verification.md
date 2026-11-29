@@ -54,7 +54,7 @@ swept by process id.
 | text oracle | `cargo test -p robigo-text` | number and string formatting against GNU R 4.6.2's `format.info()`, `format()`, `encodeString()`, `print()` and `as.character()` in C.UTF-8 and C, and collation against its ICU root collator (`order()` of 10,000 generated strings and the signs of 20,000 pairs, recorded in the oracle image) (`crates/robigo-text/oracle/record.sh` records them) |
 | parse corpus | `scripts/parse-corpus.py check` | parse trees and parse errors of the fastr/gnur-tests/gnur-examples corpora and GNU R's own sources against GNU R's dumps (`tests/parse/passing/` ratchets) |
 | conformance | `cargo test --release -p robigo-cli --test conformance` | `tests/r/**/*.R`: stdout, stderr, exit status as bytes, under the interpreter, the VM and the VM with JIT |
-| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | `robigo-rt` on `tests/rt/**/*.R` and its ratcheted `tests/r` cases, against GNU R 4.6.2 (§ Oracles, "Ratchet columns"), under its default boot: base from the database tree (`.robigo/rt-home-db`, which the default boot needs: without it a start exits 2 naming the script). `ROBIGO_RT_BOOT=m1` runs M1's loader instead (INTERIM(L5): rt-ci keeps steps that run it, the start-torture pair and M1's conformance steps, until its deletion). The cases that load tools' native code (`.requires` `r-home-tools`) run when `robigo-rt`'s `R_HOME` tree has it: `scripts/rt-home.sh` builds `library/tools/libs/tools.so` from GNU R's sources against robigo's headers for the natives (`crates/robigo-rtapi/internal`), and `scripts/rt-home-db.sh`'s tree copies it, as the rt job does before its conformance steps |
+| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | `robigo-rt` on `tests/rt/**/*.R` and its ratcheted `tests/r` cases, against GNU R 4.6.2 (§ Oracles, "Ratchet columns"), under its default boot: base from the database tree (`.robigo/rt-home-db`, which the default boot needs: without it a start exits 2 naming the script). `ROBIGO_RT_BOOT=m1` runs M1's loader instead (INTERIM(L5): no rt-ci step runs it; its last callers, tests, move off it before its code goes). The cases that load tools' native code (`.requires` `r-home-tools`) run when `robigo-rt`'s `R_HOME` tree has it: `scripts/rt-home.sh` builds `library/tools/libs/tools.so` from GNU R's sources against robigo's headers for the natives (`crates/robigo-rtapi/internal`), and `scripts/rt-home-db.sh`'s tree copies it, as the rt job does before its conformance steps |
 | rt boot from base's database | `scripts/rt-home-db.sh --robigo-rt "$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/release/robigo-rt" && ROBIGO_RT_HOME_DB=1 cargo test --release -p robigo-rtapi --test boot_db` | robigo-rt's default boot (`ROBIGO_RT_BOOT` unset, or `rdb`): `scripts/rt-home-db.sh` runs base's database rule (`makebasedb.R`, robigo-rt booted from base's source) into a copy of the `R_HOME` tree and installs `baseloader.R` as its base file; the test boots from it (byte-code closures, baseloader.R's symbols and S3 table, base's 1407 names) and pins the system profile's lines that still stop. The rt job runs both after the `R_HOME` tree |
 | rt translation cache with source references | `scripts/rt-srcref-tcache.sh --robigo-rt BIN` | a tree built with `R_KEEP_PKG_SOURCE=yes` (about 35 s with its cache): the compiler's functions keep their srcrefs through its database, and the closures `compiler:::make.codeBuf` makes (MAKECLOSURE) get the srcref that is their pool constant (`identical()`), with the translation cache on (hits), off and in verify mode (none differing). The cache reads only the tree's own databases, so no smaller database stands in. A release check, not yet in CI |
 | corpora | `scripts/corpus.py run NAME` | below |
@@ -1010,8 +1010,8 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    start is over. That variable is a test hook, not a GNU R setting: GNU R
    reads `R_GCTORTURE` in InitMemory and tortures its whole start, and
    robigo-rt refuses the variable at its start when no torture mode is set.
-   The start keeps two steps of its own, M1's loader and the rdb boot, each
-   under `ROBIGO_GC_MOVE=1` and gctorture from the heap's creation. Then
+   The start keeps a step of its own, the rdb boot under `ROBIGO_GC_MOVE=1`
+   and gctorture from the heap's creation. Then
    `scripts/rt-stress.sh` (E3: the stress script in fresh
    processes; the ledger's runs take 30 per profile),
    `scripts/rt-overshoot.py` (E4: every slice's overshoot against max(32
@@ -1033,36 +1033,17 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    `ROBIGO_POISON_DEAD=1` (C1-PZ: a dead slot, a register after its last
    use or a slot a scope's restore freed, holds a poison naming where it
    died, and a read of it panics; `tests/poison.rs` plants an early clear
-   and checks that it is caught). Every pull
-   request but a docs-only one runs it, and with it **base-subset**:
-   `scripts/base-subset.sh --check` inside the GNU R 4.6.2 oracle image
-   (robigo-rt's checked-in base subset is what this tree traces: its
-   names, kinds and defining files; which scripts reach each name is the
-   job's artifact `base-subset-reached-by`, kept out of the file so that a
-   new case changes it only where it reaches a new name; for the same
-   reason the committed files carry no counts, which the generator prints
-   to the log, so two pull requests that each add a name merge to the file
-   the generator makes, or conflict where they add next to each other). It
-   fails for one of two reasons, and says which:
-   - **a stale list:** the inputs now reach other names
-     (scripts/base-subset-stale.py lists those gained, with the inputs that
-     reach them, and those lost). Run `scripts/base-subset.sh` and commit
-     the three `proto/base-*.txt` files. `scripts/regen-expected.sh` warns
-     when it records a case that is such an input
-     (`Rscript scripts/base-subset.R --inputs` lists them);
-   - **a traced run that differs from the untraced one:** the case prints
-     something the tracer changes. Regenerating cannot fix that: change the
-     case, or leave it out of the inputs. The message names the first line
-     that differs.
+   and checks that it is caught). Every pull request but a docs-only one
+   runs it.
 
-   The artifact keeps the full diffs and the two transcripts. The modes of
-   `docs/g3.md` §16 add steps here.
+   The modes of `docs/g3.md` §16 add steps here.
 
-   **Steps under M1's loader, INTERIM(L5).** rt-ci keeps steps that run
-   M1's loader as well as the default boot (the start-torture pair, M1's
-   conformance steps) until the loader is deleted. No verification step
-   requires it any more (`docs/ledger/g3/2026-11-23-l5-flip.md`, "Deleting
-   M1's loader"). The nightly's `--freeze-check` runs the default boot: the
+   **M1's loader, INTERIM(L5).** rt-ci's steps that ran it, its start, the
+   base-subset job and the `interim` start row went on 2026-11-29. Its
+   remaining callers are tests: the in-process test sessions that bind base
+   through it, and robigo-rtapi's front-end tests, which boot it. They move
+   to GNU R's boot before its code goes (the council's ruling;
+   `docs/ledger/g3/2026-11-23-l5-flip.md`, "Deleting M1's loader"). The nightly's `--freeze-check` runs the default boot: the
    check's direct loop at every collection and its full check at every 16th
    (`ROBIGO_GC_FREEZE_CHECK=1,16`). The full check at every collection over
    rdb's 42k frozen objects ran over 100 minutes without finishing the
@@ -1179,8 +1160,7 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
         of, never failed: the next change that grows it fails the bar.
       - **The starts** (`[[startup]]` in `m1-bars.toml`, `perf.py rt-starts`, a
         step of its own in perf-rt with its own JSON):
-        - each robigo-rt start (interim, rdb-jit, the default, and the
-          others), with its boot named for both binaries, is measured at 15
+        - each robigo-rt start (rdb-jit, the default, and the others), with its boot named for both binaries, is measured at 15
           heap layouts: a home path 35 to 133 characters long, with glibc
           malloc's `top_pad`, the same for both binaries;
         - instructions are the mean over them, in a fixed environment (`scripts/rt-startup.py`,
@@ -1195,7 +1175,7 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
         Tables built at a start are pre-sized; a start that steps by ~80k
         instructions is realloc/memcpy until shown otherwise.
         `scripts/rt-startup.py --robigo-rt BIN --trees --reallocs [--starts
-        interim,rdb-jit]` lists each start's top growth reallocs (callgrind
+        rdb-jit,rdb-nojit]` lists each start's top growth reallocs (callgrind
         `--separate-callers`, realloc's inclusive cost by the function that
         grew the buffer, as a share of the start): the functions to
         pre-size.
