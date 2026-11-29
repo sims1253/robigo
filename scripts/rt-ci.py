@@ -250,6 +250,16 @@ FULL_MOVE_SLOW = {
     # 2.4M collections of a ~5k-object live heap: ~470 s here, ~536 s for
     # main's whole step on CI, so 600 s fails on a slow runner
     "tests/r/memory/finalizers-self-ref-envs.R": 1200,
+    # On the nightlies of 2026-11-27 and 11-28 (runs 45984641144,
+    # 46133794093) the first three were killed at 600 s and the other two
+    # passed at over half of it; measured alone in this step's settings on
+    # the 24-CPU workstation, eleven at once (load 23-40, 2026-11-29, main
+    # ffef56b2f), each given about twice the larger of that and CI's:
+    "tests/r/conditions/c-stack-overflow.R": 1500,  # 309 s here; > 600 s on CI
+    "tests/r/env/cycle_reclamation.R": 3000,  # 1,493 s
+    "tests/rt/jit/early-bytecode-depth.R": 1800,  # 902 s; 480 s and > 600 s on CI
+    "tests/rt/jit/serialize-write.R": 1700,  # 821 s; 455-588 s on CI
+    "tests/r/lang/tailcall-frames.R": 1200,  # 517 s; 461-466 s on CI
 }
 
 
@@ -524,6 +534,11 @@ FREEZE_CHECK_SLOW = {
     "tests/rt/jit/active-binding-read.R": 2900,  # 1,431 s
     "tests/rt/jit/serialize-write.R": 3600,  # 1,795 s
     "tests/r/memory/finalizers-self-ref-envs.R": 4400,  # 2,180 s
+    # killed at 600 s on the nightlies of 2026-11-27 and 11-28; measured
+    # alone as FULL_MOVE_SLOW's (eleven at once, load 23-40, 2026-11-29)
+    "tests/r/env/cycle_reclamation.R": 4200,  # 2,053 s
+    "tests/rt/jit/early-bytecode-depth.R": 2500,  # 1,233 s
+    "tests/r/lang/tailcall-frames.R": 1800,  # 867 s
 }
 
 
