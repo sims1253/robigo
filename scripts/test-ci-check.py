@@ -13,7 +13,7 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "base-subset", "build", "perf-base", "release-tests", "test", "bytecode-fidelity", "counters",
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test", "bytecode-fidelity", "counters",
         "corpora", "fuzz", "cran", "smoke", "package-gate", "perf", "perf-rt-build", "perf-rt", "rt-corpora"]
 
 
@@ -37,7 +37,7 @@ class Rule(unittest.TestCase):
         self.assertTrue(passes(needs()))
 
     def test_light_pull_request_skips_heavy_jobs_and_the_gate(self):
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", base_subset="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", package_gate="skipped",
                                     **SKIP_HEAVY)))
 
@@ -57,7 +57,7 @@ class Rule(unittest.TestCase):
         self.assertFalse(passes(needs("false", "false", "true", perf_rt_build="skipped", package_gate="skipped",
                                      **SKIP_HEAVY)))
         self.assertFalse(passes(needs(perf_rt_build="failure")))
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", base_subset="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", package_gate="skipped",
                                     **SKIP_HEAVY)))
 
@@ -67,15 +67,10 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs("false", "false", "true", package_gate="skipped", **{job: "skipped"},
                                           **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", base_subset="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped",
                                     package_gate="skipped", **SKIP_HEAVY)))
-
-    def test_base_subset_skips_with_rt_only(self):
-        self.assertFalse(passes(needs("false", "false", "true", base_subset="skipped", package_gate="skipped",
-                                     **SKIP_HEAVY)))
-        self.assertFalse(passes(needs(base_subset="failure")))
 
     def test_rt_skipped_without_reason_fails(self):
         self.assertFalse(passes(needs(rt="skipped")))
@@ -132,7 +127,6 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_gctorture="skipped",
                                     rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
-                                    base_subset="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped",
                                     package_gate="skipped", **SKIP_HEAVY)))

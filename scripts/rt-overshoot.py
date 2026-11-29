@@ -25,8 +25,7 @@ exit with the bytes allocated since. The programs:
   scripts/idiom-vs-r.py runs (`SETUP; g <- function() { for (i in 1:N)
   { BODY }; NULL }; g()`).
 
-Each runs under the default boot, but those BOOTS names, each with its
-reason (printed with the table).
+Each runs under the default boot (rdb, pinned).
 
 Prints a table of the worst programs and a summary; exits 1 if any
 overshoot passes the bound. A program's exit status does not matter (a
@@ -59,18 +58,6 @@ OVERSHOOT = re.compile(
 DUE_AT_EXIT = re.compile(
     r"^robigo gc: due at exit: (\d+) bytes since \(live (\d+) bytes\), over max\(32 MiB, 10% live\) (\d)$", re.M
 )
-
-
-# The programs that run under a boot other than the default, each with the
-# boot and why. Every other program boots the default (rdb) and is held to
-# the bound there; a named one must still pass under its boot. INTERIM(L5):
-# an entry goes when its cure lands, and M1's loader cannot be deleted while
-# one names it (docs/ledger/g3/2026-11-23-l5-flip.md, the deletion list).
-# None today: benchmarks/rt/mem/strings1e6.R, the one entry the flip made
-# (paste0's loop had no safepoint, so under rdb it overshot 34.1 MB past a
-# 33.55 MB bound), runs under rdb since paste collects between its elements
-# (Cx::fill_strings, B's paste poll): 48 bytes.
-BOOTS = {}
 
 
 def bound(live):
@@ -158,20 +145,20 @@ def programs(tmp, report=None):
 def run(bin_, name, path, profile, libs):
     env = dict(os.environ, ROBIGO_GC_STATS="1", ROBIGO_RT_PROFILE=profile, RT_CAPI_LIBS=libs,
                R_DEFAULT_PACKAGES="NULL", LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC")
-    boot = BOOTS.get(name, (None, ""))[0]
-    if boot:
-        env["ROBIGO_RT_BOOT"] = boot
+    # (the default boot, pinned: an exported ROBIGO_RT_BOOT would choose
+    # another)
+    env["ROBIGO_RT_BOOT"] = "rdb"
     try:
         p = subprocess.run([bin_, path], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            timeout=1800)
         err = p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
-        return {"program": name, "profile": profile, "boot": boot, "error": "timeout"}
+        return {"program": name, "profile": profile, "error": "timeout"}
     m = OVERSHOOT.search(err)
     c = COLLECTIONS.search(err)
     if not m or not c:
-        return {"program": name, "profile": profile, "boot": boot, "error": "no report (exit %d)" % p.returncode}
-    r = {"program": name, "profile": profile, "boot": boot, "exit": p.returncode, "collections": int(c.group(1)), "max": int(m.group(1)),
+        return {"program": name, "profile": profile, "error": "no report (exit %d)" % p.returncode}
+    r = {"program": name, "profile": profile, "exit": p.returncode, "collections": int(c.group(1)), "max": int(m.group(1)),
          "live": int(m.group(2)), "total": int(m.group(3)), "over": int(m.group(4)), "exit_due": None}
     d = DUE_AT_EXIT.search(err)
     if d:
@@ -211,14 +198,12 @@ def main():
     ok = [r for r in ok if r["program"] not in report]
     print(f"rt-overshoot: {bin_}, {len(progs)} programs x {len(a.profiles.split(','))} profiles")
     print()
-    print("| program | profile | boot | collections | max overshoot | live after | bound | max / bound | over |")
-    print("|---|---|---|---:|---:|---:|---:|---:|---:|")
-    # (the worst, and every program BOOTS names, wherever it ranks)
-    for r in [r for i, r in enumerate(ok) if i < a.top or r["boot"]]:
-        print(f"| {r['program']} | {r['profile']} | {r['boot'] or 'default'} | {r['collections']} | {r['max']:,} | "
+    print("| program | profile | collections | max overshoot | live after | bound | max / bound | over |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    # (the worst)
+    for r in ok[:a.top]:
+        print(f"| {r['program']} | {r['profile']} | {r['collections']} | {r['max']:,} | "
               f"{r['live']:,} | {bound(r['live']):,} | {r['ratio']:.4f} | {r['over']} |")
-    for name, (boot, why) in sorted(BOOTS.items()):
-        print(f"boot {boot}: {name}: {why} (INTERIM(L5))")
     over = [r for r in ok if r["over"]]
     due = [r for r in ok if r["exit_due"]]
     print()

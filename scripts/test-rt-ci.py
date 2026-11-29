@@ -28,7 +28,6 @@ def meta(*pkgs):
 # (every ROBIGO_CONF_* variable, and these)
 CALLER_ENV = ("GITHUB_ACTIONS", "XDG_RUNTIME_DIR", "RT_CI_MIN_FREE_GB")
 CPUS = 8
-BRANCH_CHANGES = rt.branch_changes
 
 
 class RtCi(unittest.TestCase):
@@ -54,11 +53,6 @@ class RtCi(unittest.TestCase):
         cpus = mock.patch.object(os, "cpu_count", return_value=CPUS)
         cpus.start()
         self.addCleanup(cpus.stop)
-        # main() looks at this checkout's own branch for base-subset's
-        # inputs: no test may depend on what the branch under test changes
-        changes = mock.patch.object(rt, "branch_changes", return_value=[])
-        changes.start()
-        self.addCleanup(changes.stop)
 
     def test_the_cache_mutation_starts_are_memory_capped(self):
         # every robigo-rt start of scripts/rt-tcache-mutate.py goes through
@@ -121,9 +115,7 @@ class RtCi(unittest.TestCase):
                          "modes")
         self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "modes")
         self.assertEqual([t for t, s in where.items() if s == "gctorture"],
-                         ["conformance under M1's loader with the boot heap's freeze off (ROBIGO_RT_BOOT=m1, "
-                          "ROBIGO_GC_FREEZE=0)",
-                          "conformance under gctorture (E3)",
+                         ["conformance under gctorture (E3)",
                           f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
         self.assertEqual([t for t, s in where.items() if s == "builtin-diff"],
                          ["builtin differential and its planted divergences (A4, scripts/builtin-diff.py ci)"])
@@ -512,10 +504,10 @@ class RtCi(unittest.TestCase):
                         and not (rt.CONFORMANCE in cmd and "--exact" in cmd):
                     self.assertTrue(rt.crate_test_threads(cmd), f"{shard}: {title}: {cmd}")
 
-    def test_the_torture_steps_torture_the_cases_and_one_step_per_boot_the_start(self):
+    def test_the_torture_steps_torture_the_cases_and_one_step_the_start(self):
         # every conformance step under a torture mode holds it through the
-        # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step per
-        # boot under the moving collector and gctorture from the creation
+        # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step
+        # under the moving collector and gctorture from the creation
         crates = ["robigo-rt", "robigo-rtapi", "robigo-rtcore"]
         plans = rt.steps(crates) + rt.full_move_steps() + rt.freeze_check_steps() + rt.boot_move_steps()
         torture = ("ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_RETRY_TORTURE")
@@ -531,7 +523,7 @@ class RtCi(unittest.TestCase):
                     self.assertEqual(env.get("ROBIGO_GC_FREEZE_CHECK", "0"), "0", title)
         self.assertGreaterEqual(seen, 6)
         starts = [(t, e, c) for t, e, c in rt.steps(crates) if t.startswith("the start tortured")]
-        self.assertEqual(sorted(e["ROBIGO_RT_BOOT"] for _t, e, _c in starts), ["m1", "rdb"])
+        self.assertEqual(sorted(e["ROBIGO_RT_BOOT"] for _t, e, _c in starts), ["rdb"])
         for title, env, cmd in starts:
             self.assertEqual(env["ROBIGO_TORTURE_AFTER_START"], "0", title)
             self.assertEqual((env["R_GCTORTURE"], env["R_GCTORTURE_WAIT"], env["ROBIGO_GCTORTURE"], env["ROBIGO_GC_MOVE"]),
@@ -664,39 +656,25 @@ class RtCi(unittest.TestCase):
                                  f"{name}: {title}: the tree was written by another build")
         self.assertGreater(checked, 20)
 
-    def test_only_the_overshoot_programs_named_leave_the_default_boot(self):
-        # E4 runs every program under the default boot but those
-        # rt-overshoot's BOOTS names (INTERIM(L5), the foreman's ruling on
-        # the flip): each named one is a program it runs, names a boot that
-        # is not the default, and says why; run() sets ROBIGO_RT_BOOT for
-        # those alone, and never for the others
+    def test_the_overshoot_programs_run_the_default_boot(self):
+        # E4 runs every program under the default boot, pinned: run() sets
+        # ROBIGO_RT_BOOT=rdb whatever the caller exported
         import tempfile
         from unittest import mock
         spec = importlib.util.spec_from_file_location("rt_overshoot", HERE / "rt-overshoot.py")
         ov = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ov)
-        # (none since paste collects in its loop: strings1e6.R, the flip's
-        # one entry, runs under the default boot)
-        self.assertEqual(set(ov.BOOTS), set())
         with tempfile.TemporaryDirectory() as tmp:
             names = [n for n, _p in ov.programs(tmp)]
-        for name, (boot, why) in ov.BOOTS.items():
-            self.assertIn(name, names)
-            self.assertIn(boot, ("m1", "stage0"), name)
-            self.assertTrue(why.strip(), name)
         seen = {}
 
         def fake(cmd, env, **_kw):
             seen[cmd[1]] = env.get("ROBIGO_RT_BOOT")
             return mock.Mock(returncode=0, stderr=b"")
-        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(ov.subprocess, "run", side_effect=fake):
-            os.environ.pop("ROBIGO_RT_BOOT", None)
-            for name in names[:3] + list(ov.BOOTS):
-                r = ov.run("/bin/robigo-rt", name, name, "eval", "/libs")
-                self.assertEqual(r["boot"], ov.BOOTS.get(name, (None, ""))[0], name)
-        for name, boot in seen.items():
-            self.assertEqual(boot, ov.BOOTS[name][0] if name in ov.BOOTS else None, name)
-        self.assertEqual(len(seen), 3 + len(ov.BOOTS))
+        with mock.patch.dict(os.environ, {"ROBIGO_RT_BOOT": "m1"}), mock.patch.object(ov.subprocess, "run", side_effect=fake):
+            for name in names[:3]:
+                ov.run("/bin/robigo-rt", name, name, "eval", "/libs")
+        self.assertEqual(seen, {name: "rdb" for name in names[:3]})
 
     # Every file that runs a robigo-rt binary, and how that binary gets base's
     # database tree written by itself (a binary naming no boot boots rdb once
@@ -817,127 +795,6 @@ class RtCi(unittest.TestCase):
             tr.ensure(b, d)
             self.assertEqual(ran, ["scripts/rt-home.sh", "scripts/rt-home-db.sh"])
 
-    def test_base_subsets_check_is_owed_when_a_branch_changes_its_inputs(self):
-        owed = rt.base_subset_owed
-        for path in ("tests/rt/env/large-frames.R", "tests/rt/a.R", "benchmarks/rt/calls-rows.toml",
-                     "scripts/base-subset.sh", "scripts/base-subset-trace.R", "crates/robigo-rt/proto/base-wide.txt",
-                     "scripts/r-src.sh", "scripts/base-wide.R", "benchmarks/suite/calls.R",
-                     "tests/rt/capi/support/eval.c", "tests/rt/R-4.6.2/capi/eval.Rstatus", "tests/rt/R-4.7.0/capi/eval.Rstatus", "scripts/oracle-run.sh",
-                     "scripts/perf.py", "scripts/oracle-versions"):
-            self.assertEqual(owed(["docs/x.md", path]), path)
-        for path in ("tests/rt/env/large-frames.Rout", "tests/r/basics/a.R", "benchmarks/rt/other.toml",
-                     "crates/robigo-rt/proto/other.txt", "crates/robigo-rt/src/base-subset.rs", "scripts/rt-ci.py"):
-            self.assertIsNone(owed([path]), path)
-        self.assertIsNone(owed([]))
-        # git cannot say: owed
-        self.assertIn("cannot compare", owed(None))
-
-    def test_branch_changes_see_commits_edits_and_new_files(self):
-        import subprocess, shutil, tempfile
-        from unittest import mock
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
-        # (the caller's git config stays out: signing, hooks, templates)
-        genv = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        def git(*a):
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
-                            "-c", "core.hooksPath=" + os.devnull, *a], cwd=d, check=True, capture_output=True, env=genv)
-        git("init", "-q", "-b", "main")
-        for f in ("kept", "edited"):
-            open(os.path.join(d, f), "w").write("1\n")
-        git("add", "kept", "edited")
-        git("commit", "-q", "-m", "base")
-        git("branch", "base")
-        open(os.path.join(d, "committed"), "w").write("1\n")
-        git("add", "committed")
-        git("commit", "-q", "-m", "change")
-        open(os.path.join(d, "edited"), "w").write("2\n")
-        open(os.path.join(d, "untracked"), "w").write("1\n")
-        isolated = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
-                                                "GIT_CONFIG_NOSYSTEM": "1"})
-        isolated.start()
-        self.addCleanup(isolated.stop)
-        self.assertEqual(BRANCH_CHANGES(d, "base"), ["committed", "edited", "untracked"])
-        self.assertIsNone(BRANCH_CHANGES(d, "no-such-branch"))
-        # a staged change the worktree undoes is still a change (the commit
-        # pushed will carry it)
-        open(os.path.join(d, "kept"), "w").write("2\n")
-        git("add", "kept")
-        open(os.path.join(d, "kept"), "w").write("1\n")
-        self.assertIn("kept", BRANCH_CHANGES(d, "base"))
-        # a name that is not UTF-8
-        bad = os.fsdecode(b"caf\xe9.R")
-        open(os.path.join(os.fsencode(d), b"caf\xe9.R"), "w").close()
-        self.assertIn(bad, BRANCH_CHANGES(d, "base"))
-        # no git at all: git cannot say
-        from unittest import mock
-        with mock.patch.dict(os.environ, {"PATH": ""}):
-            self.assertIsNone(BRANCH_CHANGES(d, "base"))
-
-    def test_a_local_run_adds_base_subsets_check_or_stops_with_the_cure(self):
-        import contextlib, io
-        from unittest import mock
-        def main(owed, problem, argv=()):
-            out = io.StringIO()
-            # main's premise mocked: no `cargo metadata` run, whatever the workspace
-            with mock.patch.object(rt, "metadata", return_value={"target_directory": "/x", "packages": []}), \
-                    mock.patch.object(rt, "rt_crates", return_value=["robigo-rt"]), \
-                    mock.patch.object(rt, "leaks", return_value=[]), \
-                    mock.patch.object(rt, "branch_changes", return_value=[]), \
-                    mock.patch.object(rt, "base_subset_owed", return_value=owed), \
-                    mock.patch.object(rt, "oracle_problem", return_value=problem), \
-                    mock.patch.object(rt, "run_steps", return_value=0) as run, \
-                    mock.patch.dict(os.environ, {"RT_CI_MIN_FREE_GB": "0"}), contextlib.redirect_stdout(out):
-                status = rt.main(list(argv))
-            plan = run.call_args[0][0] if run.called else None
-            return status, plan, out.getvalue()
-        status, plan, _ = main(None, None)
-        self.assertEqual(status, 0)
-        self.assertNotIn(rt.BASE_SUBSET_STEP, plan)
-        status, plan, _ = main("tests/rt/a.R", None)
-        self.assertEqual(plan[-1], rt.BASE_SUBSET_STEP)
-        # no oracle: the run fails at its start (never a warning), naming the cure
-        status, plan, out = main("tests/rt/a.R", "there is no robigo-oracle:4.6.2 image; scripts/build-oracle.sh --pull 4.6.2")
-        self.assertEqual((status, plan), (2, None))
-        self.assertIn("tests/rt/a.R", out)
-        self.assertIn("scripts/build-oracle.sh --pull 4.6.2", out)
-        # CI's shards never run it (CI has its own base-subset job)
-        status, plan, _ = main("tests/rt/a.R", "missing", ["--shard", "modes"])
-        self.assertEqual(status, 0)
-        self.assertNotIn(rt.BASE_SUBSET_STEP, plan)
-
-    def test_the_oracle_cure_names_the_pull(self):
-        from unittest import mock
-        import subprocess
-        def fake(cmd, **kw):
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        with mock.patch.object(rt.subprocess, "run", fake):
-            problem = rt.oracle_problem()
-        self.assertIn("robigo-oracle:4.6.2", problem)
-        self.assertIn("scripts/build-oracle.sh --pull 4.6.2", problem)
-        self.assertIn("scripts/build-oracle.sh --image 4.6.2", problem)
-        with mock.patch.object(rt.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertIn("no docker", rt.oracle_problem())
-        # the version, image and cure follow the checkout's rt pin
-        with mock.patch.object(rt, "rt_pin", return_value="4.7.0"), mock.patch.object(rt.subprocess, "run", fake):
-            problem = rt.oracle_problem()
-        for want in ("robigo-oracle:4.7.0", "GNU R 4.7.0", "--pull 4.7.0", "oracle_4_7_0=", "--image 4.7.0"):
-            self.assertIn(want, problem)
-        def r470(cmd, **kw):
-            # (docker is not asked: a matching Rscript is enough)
-            self.assertEqual(cmd[0], "Rscript", "docker was consulted though Rscript matched")
-            return subprocess.CompletedProcess(cmd, 0, "4.7.0", "")
-        with mock.patch.object(rt, "rt_pin", return_value="4.7.0"), mock.patch.object(rt.subprocess, "run", r470):
-            self.assertIsNone(rt.oracle_problem())
-        # the pin read from a checkout's scripts/oracle-versions
-        import tempfile, shutil
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
-        os.makedirs(os.path.join(d, "scripts"))
-        with open(os.path.join(d, "scripts", "oracle-versions"), "w") as f:
-            f.write("# pins\ngated=4.5.0\nrt=9.8.7\n")
-        self.assertEqual(rt.rt_pin(d), "9.8.7")
-
     def test_the_lint_job_runs_lint_job_sh_and_nothing_else(self):
         # the workflow's lint job and scripts/lint-job.sh, which delegates
         # run before pushing, are one list: the job's only command is the
@@ -978,8 +835,8 @@ class RtCi(unittest.TestCase):
         errors, _ = rt.bc_report_check(path, 5)
         self.assertEqual(len(errors), 1)
         self.assertIn("compared 4 closures, fewer than the 5", errors[0])
-        # the plain report's floor is one comparison; the rdb one's is set
-        self.assertEqual(rt.BC_FLOORS.get(rt.BC_REPORT, 1), 1)
+        # the rdb report's floor is set
+        self.assertEqual(list(rt.BC_FLOORS), [rt.BC_REPORT_RDB])
         self.assertGreater(rt.BC_FLOORS[rt.BC_REPORT_RDB], 46000)
         self.assertLessEqual(rt.BC_FLOORS[rt.BC_REPORT_RDB], 97485)   # the count on b0c49e869
 
@@ -1015,13 +872,13 @@ class RtCi(unittest.TestCase):
         self.assertIn(rt.CONFORMANCE, built[1][1])
         self.assertNotIn("debug assertions", " ".join(t for t, _, _ in rt.steps(["robigo-rt"])))
 
-    def test_the_freeze_off_is_tested_under_each_boot(self):
+    def test_the_freeze_off_is_tested_under_the_default_boot(self):
         # the freeze is on by default (step 2); the heap without it is the
-        # conformance under each boot with it off
+        # conformance with it off, under the default boot
         off = [(e, c) for t, e, c in rt.steps(["robigo-rt"]) if e.get("ROBIGO_GC_FREEZE") == "0"
                and rt.CONFORMANCE in c and "ROBIGO_GCTORTURE" not in e]
         boots = sorted(e.get("ROBIGO_RT_BOOT", "rdb") for e, _ in off)
-        self.assertEqual(boots, ["m1", "rdb"])
+        self.assertEqual(boots, ["rdb"])
         # every step of the moving collector names the freeze: on for the
         # conformance under young:16 and --full-move (the boot heap frozen,
         # docs/ledger/g3/2026-11-29-h-mover-freeze.md), off where the boot
@@ -1227,10 +1084,9 @@ class RtCi(unittest.TestCase):
         # leave every assertion above green, and V3's gate (`main` failing on
         # an unexpected or untranslated closure) would leave CI unnoticed
         cross = [e for e, _ in own if "ROBIGO_BC_CROSSCHECK" in e]
-        self.assertEqual(len(cross), 2)
-        # (one per boot, each with a report of its own)
-        self.assertEqual(sorted(e.get("ROBIGO_RT_BOOT", "rdb") for e in cross), ["m1", "rdb"])
-        self.assertEqual(len({e["ROBIGO_BC_CROSSCHECK_REPORT"] for e in cross}), 2)
+        self.assertEqual(len(cross), 1)
+        # (under the default boot, with its report)
+        self.assertEqual((cross[0]["ROBIGO_RT_BOOT"], cross[0]["ROBIGO_BC_CROSSCHECK_REPORT"]), ("rdb", rt.BC_REPORT_RDB))
         for title, _, cmd in steps:
             # (a build-only step, --no-run, runs no test at all)
             if cmd[0] == "cargo" and rt.CONFORMANCE not in cmd[-1:] and "--exact" not in cmd and "--no-run" not in cmd:

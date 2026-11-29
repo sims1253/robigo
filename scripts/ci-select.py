@@ -133,7 +133,7 @@ def summary(mode, why, rows, gate, stacked=None):
                "starts no run: push, or close and reopen the pull request, after it. `Check` fails until then. "
                f"(Not stacked, this diff would be `{mode}`: {why})")
         run = "lint and rt (with rdb-data)" if rt else "lint"
-        skip = (f"{heavy}, {pkg}, miri, bytecode-fidelity, base-subset, perf-rt-build, perf-rt, rt-corpora"
+        skip = (f"{heavy}, {pkg}, miri, bytecode-fidelity, perf-rt-build, perf-rt, rt-corpora"
                 + ("" if rt else ", rt and rdb-data"))
         mode = "stacked"
     elif mode == "full":

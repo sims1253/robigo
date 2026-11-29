@@ -264,7 +264,7 @@ class Acceptance(unittest.TestCase):
                             '[[bar]]\nrow = "paste"\nagainst = "today"\nmax = 1.0\nmet = false\nceiling = 2.0\n'
                             '[[rss]]\nprogram = "p.R"\nagainst = []\n')
             a = SimpleNamespace(bars=str(bars), robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
-                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="m1")
+                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="rdb")
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(perf.cmd_rt_bars(a), 1)
@@ -324,7 +324,7 @@ class Machine(unittest.TestCase):
             g.write_text(json.dumps({"version": perf.pins()["rt"], "cpu_signature": "0000000000000000",
                                      "cpu": "elsewhere", "cache_model": perf.PINNED_CACHE, "instr": {}, "rss": {}}))
             a = SimpleNamespace(bars=perf.RT_BARS, robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
-                                out=os.path.join(tmp, "out.json"), gnur=str(g), cycles=False, boot="m1")
+                                out=os.path.join(tmp, "out.json"), gnur=str(g), cycles=False, boot="rdb")
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(perf.cmd_rt_bars(a), 1)
@@ -338,7 +338,7 @@ class Pin(unittest.TestCase):
             bars.write_text('[gnur]\nversion = "9.9.9"\nsource = "x"\n[gnur.instr]\n[today]\n[[bar]]\n'
                             'row = "plain"\nagainst = "gnur"\nmax = 1.0\n[[rss]]\nprogram = "p.R"\nagainst = []\n')
             a = SimpleNamespace(bars=str(bars), robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
-                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="m1")
+                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="rdb")
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(perf.cmd_rt_bars(a), 1)
@@ -441,7 +441,7 @@ class AddressShifts(unittest.TestCase):
 
             out = Path(tmp, "out.json")
             a = SimpleNamespace(rows=str(rows), filter=None, no_r=True, no_robigo=False, cycles=False,
-                                shifts=list(perf.ADDRESS_SHIFTS), json=str(out), boot="m1")
+                                shifts=list(perf.ADDRESS_SHIFTS), json=str(out), boot="rdb")
             with redirect_stdout(io.StringIO()):
                 ivr.cmd_rows(a, Fake())
             doc = json.loads(out.read_text())["rows"]
@@ -483,7 +483,7 @@ class RtStarts(unittest.TestCase):
     """perf.py rt-starts: the starts ([[startup]]) as an invocation of their
     own, with their own JSON, beside rt-bars in the one perf-rt job."""
 
-    BARS = '[[startup]]\nname = "interim"\n[[startup]]\nname = "rdb-jit"\ngnur = "jit"\n'
+    BARS = '[[startup]]\nname = "rdb-nocache"\n[[startup]]\nname = "rdb-jit"\ngnur = "jit"\n'
 
     def run_starts(self, bars, new_instr, gnur=None):
         su = perf.rt_startup()
@@ -510,8 +510,8 @@ class RtStarts(unittest.TestCase):
     def test_both_binaries_are_measured_from_their_own_trees_into_its_own_json(self):
         rc, calls, doc, out = self.run_starts(self.BARS, 1000.0)
         self.assertEqual(rc, 0)
-        self.assertEqual(calls, [("new-bin", ["interim", "rdb-jit"], "t-new.tar"),
-                                 ("main-bin", ["interim", "rdb-jit"], "t-main.tar")])
+        self.assertEqual(calls, [("new-bin", ["rdb-nocache", "rdb-jit"], "t-new.tar"),
+                                 ("main-bin", ["rdb-nocache", "rdb-jit"], "t-main.tar")])
         self.assertEqual(set(doc), {"new", "main", "binaries", "lengths"})
         self.assertIn("| rdb-jit (default) |", out)
         self.assertIn("0 failure(s)", out)
@@ -871,7 +871,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
         bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\n[gnur.instr]\nplain = 1000.0\n'
                 '[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
                 '[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
-        for boot, missing in (("rdb", "rt-home-db"), ("m1", "rt-home")):
+        for boot, missing in (("rdb", "rt-home-db"),):
             with self.subTest(boot=boot), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "bars.toml").write_text(bars)
                 others = tuple(t for t in ("rt-home", "rt-home-db") if t != missing)
@@ -898,7 +898,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
             # rt-starts' run() takes its home from it too
             with patch.object(su, "trees_home", return_value=tmp) as th, patch.object(su, "measure", return_value={}), \
                     patch.object(su, "require_cache_used"):
-                su.run("bin", ["interim"], tmp, 1, trees="t.tar")
+                su.run("bin", ["rdb-nocache"], tmp, 1, trees="t.tar")
             th.assert_called_once_with("bin", "t.tar", tmp)
 
     def test_an_unknown_boot_is_refused_before_anything_runs(self):

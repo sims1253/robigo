@@ -259,10 +259,6 @@ row = "guard-while" # a while loop
 row = "guard-repeat" # a repeat loop left by break
 
 [[startup]]
-name = "interim"
-gnur = "jit"
-
-[[startup]]
 name = "rdb-jit"
 gnur = "jit"
 

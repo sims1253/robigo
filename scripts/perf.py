@@ -8,7 +8,7 @@
     scripts/perf.py compare BASE.json NEW.json [--threshold PCT]
     scripts/perf.py recheck BASE.json NEW.json [--robigo BIN]   # compare, re-measuring what is slower
     scripts/perf.py report FILE.json [--markdown]
-    scripts/perf.py rt-bars --robigo-rt BIN [--main BIN] [--gnur FILE] [--boot m1|rdb] [--cycles] [--out FILE]
+    scripts/perf.py rt-bars --robigo-rt BIN [--main BIN] [--gnur FILE] [--boot rdb] [--cycles] [--out FILE]
         # the M1 bars' rows and peak RSS, both binaries under one boot
     scripts/perf.py rt-starts --robigo-rt BIN [--main BIN] [--trees TAR --main-trees TAR] [--gnur FILE] [--out FILE]
         # the starts ([[startup]]), each binary from its own R_HOME trees: packed ones, or built afresh in a
@@ -1124,8 +1124,7 @@ def main():
     p.add_argument("--gnur", help="GNU R's side, measured on this machine by `rt-gnur` (default: the bars file's)")
     p.add_argument("--cycles", action="store_true", help="also estimated cycles (PINNED_CACHE), reported only")
     p.add_argument("--boot", choices=sorted(rt_startup().BOOTS), default="rdb",
-                   help="robigo-rt's boot for the rows, both binaries (default rdb, the binary's default; m1: "
-                        "M1's interim loader)")
+                   help="robigo-rt's boot for the rows, both binaries (rdb, the binary's default)")
     p.add_argument("--trees", help="the R_HOME trees robigo-rt's build wrote, a tarball (rt-startup.py "
                                    "--pack-trees); built here in a scratch directory when not given (not in CI)")
     p.add_argument("--main-trees", help="the same for main's binary")

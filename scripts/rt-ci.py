@@ -134,9 +134,8 @@ FREEZE_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-freeze-check-
 
 
 # where the byte-code crosscheck step writes (V3: one line per translated
-# closure whose code differs from the from-source compiler's)
-BC_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-bc-crosscheck-{os.getpid()}.txt")
-# the same under the rdb boot (base's closures from base.rdb, so many more)
+# closure whose code differs from the from-source compiler's; base's
+# closures from base.rdb)
 BC_REPORT_RDB = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-bc-crosscheck-rdb-{os.getpid()}.txt")
 # The fewest closures each crosscheck report must compare. Under the rdb
 # boot base.rdb's closures and, since #942, the compiler namespace's: 97,485
@@ -144,9 +143,7 @@ BC_REPORT_RDB = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-bc-crosscheck
 # count is fixed for a given tree. The floor catches lost coverage (a boot
 # that stops loading the compiler's namespace compares about half), not
 # noise. Counts recorded before the report's records were written whole
-# (95,302 on #961, CI's 93,591) were low by merged lines. The plain
-# crosscheck compares 191 (the cases' own closures): any comparison at all
-# is its floor.
+# (95,302 on #961, CI's 93,591) were low by merged lines.
 BC_FLOORS = {BC_REPORT_RDB: 96000}
 
 # the kinds of line the crosscheck writes (crates/robigo-rt/src/compile/crosscheck.rs),
@@ -416,14 +413,14 @@ SLOW = {"ROBIGO_CONF_TIMEOUT": "600"}
 # The torture modes' conformance steps torture each case, not its start:
 # the runtime holds them until the start is over (robigo-heap's
 # ROBIGO_TORTURE_AFTER_START, a test hook; GNU R itself tortures the start,
-# init_gctorture in InitMemory). The start keeps its own steps, one per boot
-# (START_TORTURE), under the moving collector and gctorture from the start.
+# init_gctorture in InitMemory). The start keeps its own step, the rdb boot
+# (start_torture_step), under the moving collector and gctorture from the start.
 AFTER_START = {"ROBIGO_TORTURE_AFTER_START": "1"}
 
 # The start itself, tortured: under the moving collector and gctorture from
-# the heap's creation (no ROBIGO_TORTURE_AFTER_START), each boot runs this,
-# whose start is the point (stage 0 or the rdb loader and its lazy-load
-# fetches, the system profile, the compiler's load when the JIT is on): an
+# the heap's creation (no ROBIGO_TORTURE_AFTER_START), the rdb boot runs
+# this, whose start is the point (the rdb loader and its lazy-load fetches,
+# the system profile, the compiler's load when the JIT is on): an
 # unrooted object anywhere in it is moved under its holder and read as
 # poison. The JIT is on (R_ENABLE_JIT=3, set, not the default's), so the
 # compiler's namespace loads in the start; the script then fetches a few of
@@ -433,21 +430,20 @@ START_SCRIPT = ('invisible(lapply(c("paste", "format", "sprintf", "regmatches", 
                 'function(f) get(f, baseenv()))); '
                 'f <- function(n) { s <- 0; for (i in seq_len(n)) s <- s + i; s }; '
                 'stopifnot(f(10) == 55, f(20) == 210); cat("started\\n")')
-# (GNU R's boot, rdb's, loads the compiler's namespace in the start when the
-# JIT is on, main.c R_init_jit_enabled; M1's loader sets the JIT up without it)
+# (GNU R's boot loads the compiler's namespace in the start when the JIT is
+# on, main.c R_init_jit_enabled)
 START_COMPILER = 'stopifnot("compiler" %in% loadedNamespaces()); '
 
 
-def start_torture_step(boot):
-    """The step that runs START_SCRIPT under `boot` (ROBIGO_RT_BOOT's value,
-    "m1" for M1's loader, INTERIM(L5)) with the start tortured."""
-    name = {"m1": "M1's loader", "rdb": "the rdb boot"}[boot]
-    return (f"the start tortured: {name} under ROBIGO_GC_MOVE=1 and gctorture from the heap's creation",
+def start_torture_step():
+    """The step that runs START_SCRIPT under the default boot (rdb, pinned)
+    with the start tortured."""
+    return ("the start tortured: the rdb boot under ROBIGO_GC_MOVE=1 and gctorture from the heap's creation",
             # (set outright: an inherited hold or R_GCTORTURE=0 would take
             # the start's torture away)
-            {"ROBIGO_RT_BOOT": boot, "R_GCTORTURE": "1", "R_GCTORTURE_WAIT": "1", "ROBIGO_GCTORTURE": "1",
+            {"ROBIGO_RT_BOOT": "rdb", "R_GCTORTURE": "1", "R_GCTORTURE_WAIT": "1", "ROBIGO_GCTORTURE": "1",
              "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, "ROBIGO_TORTURE_AFTER_START": "0", "R_ENABLE_JIT": "3"},
-            [rt_binary(), "--vanilla", "-e", (START_COMPILER if boot == "rdb" else "") + START_SCRIPT])
+            [rt_binary(), "--vanilla", "-e", START_COMPILER + START_SCRIPT])
 
 
 # TEMPORARY (2026-11-23): two cases given 60 s in the conformance steps
@@ -724,16 +720,14 @@ def steps(crates):
         # names the source tree, the script and the binary) and those tests
         # run instead of skipping on a fresh checkout (TREE_RUNS)
         db_tree(rt_binary()),
-        start_torture_step("m1"),
-        start_torture_step("rdb"),
+        start_torture_step(),
         ("the crates' tests (quick profile)", TREE_RUNS, [*crate, *pkgs, *skip]),
         ("boot from base's database (ROBIGO_RT_BOOT=rdb)", {"ROBIGO_RT_HOME_DB": "1"},
          [*test, "-p", "robigo-rtapi", "--test", "boot_db", *skip]),
         # the default boot (L5: base from the tree's base.rdb, as GNU R
         # boots): the ratcheted conformance under it, plain and with the
         # byte-code crosscheck, each failing on a ratcheted case that fails
-        # or an unexpected or untranslated closure; M1's loader keeps one
-        # step (ROBIGO_RT_BOOT=m1, INTERIM(L5) until the PR that deletes it).
+        # or an unexpected or untranslated closure.
         # The tree has its translation cache (C1, crates/robigo-rt/src/tcache.rs,
         # beside it: rt-home-db.sh), so these steps run with it; the crosscheck
         # step compares every cached translation with a fresh one too. The
@@ -765,12 +759,9 @@ def steps(crates):
          "from-source compiler's)",
          {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_BC_CROSSCHECK": "1", "ROBIGO_BC_CROSSCHECK_REPORT": BC_REPORT_RDB},
          conformance),
-        ("conformance under M1's loader (ROBIGO_RT_BOOT=m1, INTERIM(L5))", {"ROBIGO_RT_BOOT": "m1"}, conformance),
         # the boot heap's freeze is on by default (the steps above run with
-        # it, its check off); the heap without it, under each boot
+        # it, its check off); the heap without it
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
-        ("conformance under M1's loader with the boot heap's freeze off (ROBIGO_RT_BOOT=m1, ROBIGO_GC_FREEZE=0)",
-         {"ROBIGO_RT_BOOT": "m1", **FREEZE_OFF}, conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity
         # the mode gives up (robigo-conformance's KNOWN_FEATURES)
@@ -789,8 +780,8 @@ def steps(crates):
         # checked at every collection here, where every allocation collects
         # (the move modes below leave the freeze off). The robigo-rt these
         # tests spawn tortures each case, not its start (AFTER_START, as the
-        # torture conformance steps; the start's own torture is the two
-        # start-torture steps'): a tortured rdb start costs ~8 s, and cli.rs
+        # torture conformance steps; the start's own torture is the
+        # start-torture step's): a tortured rdb start costs ~8 s, and cli.rs
         # and alloc.rs spawn dozens. The in-process tests torture from the
         # heap's creation (only robigo-rtapi's front end reads the variable)
         ("gctorture (collect at every allocation) and the GC stats check",
@@ -861,13 +852,6 @@ def steps(crates):
         # E9: the slice under a small vector heap and limit, and allocations
         # refused once after visible effects (ROBIGO_FAIL_ALLOC_AT)
         ("conformance under a small vector limit (E9)", {"R_VSIZE": "4M", "R_MAX_VSIZE": "16M"}, conformance),
-        # V3: every closure whose body is GNU R's byte code translated and
-        # compared with the from-source compiler's code of its source;
-        # `main` fails the job on an unexpected difference (the expected
-        # ones are the from-source port's known gaps, counted)
-        ("conformance under M1's loader with ROBIGO_BC_CROSSCHECK=1 (translated byte code against the from-source "
-         "compiler's; ROBIGO_RT_BOOT=m1, INTERIM(L5))",
-         {"ROBIGO_RT_BOOT": "m1", "ROBIGO_BC_CROSSCHECK": "1", "ROBIGO_BC_CROSSCHECK_REPORT": BC_REPORT}, conformance),
         ("injected allocation failures (E9, scripts/rt-fail-alloc.py)", {},
          ["python3", "scripts/rt-fail-alloc.py", "--points", "400"]),
         # A4 (docs/g3.md §16, ROBIGO_BUILTIN_DIFF): every row of
@@ -1054,12 +1038,6 @@ def shard_of(title):
         return None
     if title.startswith("conformance under gctorture") or title.startswith("conformance under ROBIGO_GC_MOVE"):
         return "gctorture"
-    # the boot heap's freeze off under M1's loader: with E3's freeze check,
-    # in the freeze's shard (modes was at its budget: the foreman,
-    # 2026-11-22). Its twin under the default boot stays in modes, where
-    # base's database tree is built
-    if title.startswith("conformance under M1's loader with the boot heap's freeze off"):
-        return "gctorture"
     if title.startswith("builtin differential"):
         return "builtin-diff"
     if "RETRY_TORTURE" in title or "POISON_DEAD" in title:
@@ -1177,112 +1155,6 @@ def crate_test_threads(cmd):
             and not (CONFORMANCE in cmd and "--exact" in cmd))
 
 
-# CI's base-subset job (scripts/base-subset.sh --check, in the oracle image)
-# checks that the base subset still traces from the tree's inputs. A local
-# run (no --shard) runs it too when the branch changes one of those inputs
-# against its merge base with origin/main (about 7 min, on those branches
-# only), so the push does not find out first.
-BASE_SUBSET_INPUTS = (
-    "tests/rt/**/*.R",
-    "tests/rt/R-*/**/*.Rstatus",          # the traced cases' recorded status (the rt pin's)
-    "tests/rt/capi/support/*.c",           # the C API cases' package code
-    "benchmarks/rt/calls-rows.toml",
-    "benchmarks/suite/calls.R",
-    "benchmarks/suite/fib.R",
-    "benchmarks/suite/binarytrees.R",
-    "scripts/base-subset*",
-    "scripts/base-wide.R",
-    "scripts/oracle-run.sh",
-    "scripts/oracle-pins.sh",
-    "scripts/oracle-versions",             # the oracle's pin
-    "scripts/perf.py",                     # rows_with_setups, which makes the d2s/e7 row scripts
-    "crates/robigo-rt/proto/base-*.txt",
-    "scripts/r-src.sh",
-)
-BASE_SUBSET_STEP = ("base subset, its inputs changed on this branch (scripts/base-subset.sh --check)", {},
-                    ["scripts/base-subset.sh", "--check"])
-
-
-def rt_pin(root=ROOT):
-    """robigo-rt's GNU R version, scripts/oracle-versions' `rt=` line (as
-    base-subset.sh and ci-image.sh read it)."""
-    with open(os.path.join(root, "scripts", "oracle-versions")) as f:
-        for line in f:
-            if line.startswith("rt="):
-                return line.split("=", 1)[1].strip()
-    raise SystemExit("rt-ci: scripts/oracle-versions has no rt= line")
-
-
-def branch_changes(root=ROOT, base="origin/main"):
-    """The paths this checkout changes against its merge base with `base`:
-    its commits, the staged and the unstaged edits, each on its own (a later
-    edit that undoes a staged or committed one leaves the path changed for
-    the commit that will be pushed), and untracked files. None when git
-    cannot say (no git, no `base`): the caller then owes every check."""
-    def git(*args):
-        try:
-            p = subprocess.run(["git", *args], cwd=root, capture_output=True)
-        except OSError:
-            return None
-        return p.stdout if p.returncode == 0 else None
-    mb = git("merge-base", "HEAD", base)
-    if mb is None:
-        return None
-    mb = os.fsdecode(mb).strip()
-    lists = [git("diff", "--name-only", "-z", "--no-renames", mb, "HEAD"),
-             git("diff", "--name-only", "-z", "--no-renames", "--cached"),
-             git("diff", "--name-only", "-z", "--no-renames"),
-             git("ls-files", "--others", "--exclude-standard", "-z")]
-    if any(x is None for x in lists):
-        return None
-    # (paths as the filesystem's bytes allow: a non-UTF-8 name decodes too)
-    return sorted({os.fsdecode(p) for x in lists for p in x.split(b"\0") if p})
-
-
-# base_subset_owed's reason when git cannot say what the branch changes (a
-# shallow clone, no origin/main): the check is owed, without a changed input
-GIT_CANNOT_COMPARE = "git cannot compare this checkout with origin/main"
-
-
-def base_subset_owed(changed):
-    """Why base-subset's check is owed (the first changed input, or
-    GIT_CANNOT_COMPARE), or None."""
-    if changed is None:
-        return GIT_CANNOT_COMPARE
-    pats = [ci_select.glob_re(p) for p in BASE_SUBSET_INPUTS]
-    for path in changed:
-        if any(r.match(path) for r in pats):
-            return path
-    return None
-
-
-def oracle_problem():
-    """None when scripts/base-subset.sh can run GNU R at the rt pin (its
-    Rscript on PATH, or docker's robigo-oracle:<pin>), else what is missing
-    and the cure."""
-    rt = rt_pin()
-    image = f"robigo-oracle:{rt}"
-    # (from the checkout, as base-subset.sh runs it, and --vanilla: a
-    # caller's .Rprofile must not answer for the R that will run)
-    try:
-        p = subprocess.run(["Rscript", "--vanilla", "-e", "cat(format(getRversion()))"], cwd=ROOT,
-                           capture_output=True, text=True)
-        if p.returncode == 0 and p.stdout.strip() == rt:
-            return None
-    except OSError:    # (missing, or there but not executable: no usable Rscript)
-        pass
-    try:
-        if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0:
-            return None
-    except OSError:
-        return (f"there is no docker for {image} (and no GNU R {rt} Rscript on PATH): "
-                "install docker, or run on a machine with it")
-    ref = "oracle_" + rt.replace(".", "_")
-    return (f"there is no {image} image (and no GNU R {rt} Rscript on PATH). The cure, two minutes: "
-            f"scripts/build-oracle.sh --pull {rt} (docker pull of CI's image, the {ref}= line of "
-            f"scripts/ci-image.sh refs, tagged {image}); or build it: scripts/build-oracle.sh --image {rt}")
-
-
 def metadata():
     p = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
                        cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
@@ -1359,16 +1231,6 @@ def main(argv):
     plan = (full_move_steps() if a.full_move else freeze_check_steps() if a.freeze_check else
             boot_move_steps() if a.boot_move else shard_steps(crates, a.shard) if a.shard else
             builds_first(steps(crates)))
-    if not (a.full_move or a.freeze_check or a.boot_move or a.shard):
-        owed = base_subset_owed(branch_changes())
-        if owed:
-            problem = oracle_problem()
-            if problem:
-                why = (f"this branch changes base-subset's inputs ({owed})" if owed != GIT_CANNOT_COMPARE
-                       else f"{GIT_CANNOT_COMPARE}, so it is owed whatever the branch changes")
-                print(f"::error::rt-ci: base-subset's check is owed ({why}), and {problem}")
-                return 2
-            plan = [*plan, BASE_SUBSET_STEP]
     done = []
     try:
         return run_steps(plan, done)
