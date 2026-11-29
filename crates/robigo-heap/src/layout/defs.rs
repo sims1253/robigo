@@ -333,9 +333,8 @@ pub mod flags {
     /// makes the object ordinary again. The store barrier's fast path tests
     /// it with [`BARRIER`] (a store into a frozen object takes the slow
     /// path, which notes a frozen value overwritten), and "is this frozen"
-    /// is this bit. The moving collector's modes use the same bit as their
-    /// `OLD` mark (`gc/mover.rs`): they never run with a freeze (the freeze
-    /// is off under them, and they cannot start after it). Was the second
+    /// is this bit. The moving collector's `OLD` mark is a bit of its own
+    /// ([`super::extra::MOVED`]). Was the second
     /// header mark color, retired when marks moved to the side bitmaps
     /// (docs/core.md §10); RGenGC's "write-barrier unprotected" role it was
     /// kept for is `extra::SEEN_BY_C`'s.
