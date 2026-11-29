@@ -8,7 +8,10 @@
 //! warnings are `R_ShowMessage`'s, which this early reach stdout (as the
 //! oracle shows; the console is not set up yet). robigo-rt reads
 //! them in the same place, before the isolate exists, so the writes are
-//! the process's own `setenv` (no other thread yet).
+//! the process's own `setenv`: each reader here is an `unsafe fn` whose
+//! caller vouches that no other thread reads or writes the environment
+//! meanwhile (the binary's front end, before any other thread exists; a
+//! test child of its own, `crate::boot::prepare_env`).
 
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -144,15 +147,14 @@ fn putenv_value(b: &[u8]) -> Vec<u8> {
 }
 
 /// `setenv(name, value, 1)`; whether it worked.
-fn setenv(name: &[u8], value: &[u8]) -> bool {
+///
+/// # Safety
+/// No other thread reads or writes the environment meanwhile.
+unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) else { return false };
-    // SAFETY: start-up, before any other thread exists (the front end's
-    // `run`, before the isolate): nothing reads the environment at the same
-    // time; both strings are NUL-terminated.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0
-    }
+    // SAFETY: the caller's contract: nothing reads the environment at the
+    // same time; both strings are NUL-terminated.
+    unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 }
 }
 
 /// `Renviron_warning` before R runs: `R_ShowMessage`, the message and a
@@ -169,8 +171,18 @@ fn warn(msg: &[u8]) {
 
 /// `process_Renviron(filename)`: each line of the file put in the
 /// environment; whether the file could be opened.
+///
+/// # Safety
+/// No other thread reads or writes the environment meanwhile.
 // R: Renviron.c:process_Renviron
-pub fn process_renviron(filename: &[u8]) -> bool {
+pub unsafe fn process_renviron(filename: &[u8]) -> bool {
+    // SAFETY: the caller's contract, for each `setenv`
+    read_renviron(filename, &mut |n, v| unsafe { setenv(n, v) })
+}
+
+/// [`process_renviron`] with each `NAME=VALUE` given to `set` (`setenv`;
+/// a test's own store), whose result is whether it worked.
+fn read_renviron(filename: &[u8], set: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> bool {
     let Ok(data) = std::fs::read(OsStr::from_bytes(filename)) else { return false };
     let line_prefix: &[u8] = b"\n      ";
     let ignored_msg: &[u8] = b"\n   They were ignored\n";
@@ -233,7 +245,7 @@ pub fn process_renviron(filename: &[u8]) -> bool {
         let eq = eq.unwrap();
         let lhs = rmspace(&s[..eq]);
         let rhs = findterm(rmspace(&s[eq + 1..]));
-        if !lhs.is_empty() && !rhs.is_empty() && !setenv(lhs, &putenv_value(&rhs)) {
+        if !lhs.is_empty() && !rhs.is_empty() && !set(lhs, &putenv_value(&rhs)) {
             warn(format!("problem in setting variable '{}' in Renviron", String::from_utf8_lossy(lhs)).as_bytes());
         }
     }
@@ -247,26 +259,34 @@ pub fn process_renviron(filename: &[u8]) -> bool {
 }
 
 /// `process_system_Renviron`: `R_HOME/etc/Renviron`, which must be there.
+///
+/// # Safety
+/// As for [`process_renviron`].
 // R: Renviron.c:process_system_Renviron
-pub fn process_system_renviron(home: &std::path::Path) {
+pub unsafe fn process_system_renviron(home: &std::path::Path) {
     let mut f = home.as_os_str().as_bytes().to_vec();
     f.extend_from_slice(b"/etc/Renviron");
     if f.len() + 1 > libc::PATH_MAX as usize {
         warn(b"path to system Renviron is too long: skipping");
         return;
     }
-    if !process_renviron(&f) {
+    // SAFETY: the caller's contract
+    if !unsafe { process_renviron(&f) } {
         warn(b"cannot find system Renviron");
     }
 }
 
 /// `process_site_Renviron`: `R_ENVIRON` (when set; empty reads nothing),
 /// else `R_HOME/etc/Renviron.site`.
+///
+/// # Safety
+/// As for [`process_renviron`].
 // R: Renviron.c:process_site_Renviron
-pub fn process_site_renviron(home: &std::path::Path) {
+pub unsafe fn process_site_renviron(home: &std::path::Path) {
     if let Some(p) = getenv(b"R_ENVIRON") {
         if !p.is_empty() {
-            process_renviron(&p);
+            // SAFETY: the caller's contract
+            unsafe { process_renviron(&p) };
         }
         return;
     }
@@ -276,23 +296,58 @@ pub fn process_site_renviron(home: &std::path::Path) {
         warn(b"path to Renviron.site is too long: skipping");
         return;
     }
-    process_renviron(&f);
+    // SAFETY: the caller's contract
+    unsafe { process_renviron(&f) };
 }
 
 /// `process_user_Renviron`: `R_ENVIRON_USER` (when set; empty reads
-/// nothing; `~` expanded), else `./.Renviron`, else `~/.Renviron`.
+/// nothing; `~` expanded as `R_ExpandFileName` does before R runs), else
+/// `./.Renviron`, else `~/.Renviron`.
+///
+/// # Safety
+/// As for [`process_renviron`].
 // R: Renviron.c:process_user_Renviron
-pub fn process_user_renviron(expand: impl Fn(&[u8]) -> Vec<u8>) {
+pub unsafe fn process_user_renviron() {
     if let Some(s) = getenv(b"R_ENVIRON_USER") {
         if !s.is_empty() {
-            process_renviron(&expand(&s));
+            // SAFETY: the caller's contract
+            unsafe { process_renviron(&expand_tilde(&s)) };
         }
         return;
     }
-    if process_renviron(b".Renviron") {
+    // SAFETY: the caller's contract
+    if unsafe { process_renviron(b".Renviron") } {
         return;
     }
-    process_renviron(&expand(b"~/.Renviron"));
+    // SAFETY: the caller's contract
+    unsafe { process_renviron(&expand_tilde(b"~/.Renviron")) };
+}
+
+/// `R_ExpandFileName` as it is before R runs (no readline yet: the unix
+/// version): `~` and `~/...` from `HOME` (else the password database),
+/// `~user/...` from the password database, anything else as it is.
+// R: sys-unix.c:R_ExpandFileName_unix
+fn expand_tilde(s: &[u8]) -> Vec<u8> {
+    if s.first() != Some(&b'~') {
+        return s.to_vec();
+    }
+    let end = s.iter().position(|&b| b == b'/').unwrap_or(s.len());
+    let user = &s[1..end];
+    let home = if user.is_empty() {
+        std::env::var_os("HOME")
+            .map(|h| h.into_encoded_bytes())
+            .filter(|h| !h.is_empty())
+            .or_else(|| robigo_rtcore::clib::passwd_home(None))
+    } else {
+        robigo_rtcore::clib::passwd_home(Some(user))
+    };
+    match home {
+        Some(mut h) => {
+            h.extend_from_slice(&s[end..]);
+            h
+        }
+        None => s.to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -320,16 +375,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("robigo-renviron-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("long");
+        // (the lines go to a store of the test's own: setenv while libtest
+        // runs other tests' threads would break process_renviron's contract)
+        let mut set: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut sink = |n: &[u8], v: &[u8]| {
+            set.push((n.to_vec(), v.len()));
+            true
+        };
         let mut long = b"ROBIGO_RENVIRON_LONG=".to_vec();
         long.resize(BUF_SIZE - 1, b'a');
         std::fs::write(&f, &long).unwrap();
-        assert!(process_renviron(f.as_os_str().as_bytes()));
-        assert!(std::env::var_os("ROBIGO_RENVIRON_LONG").is_none());
+        assert!(read_renviron(f.as_os_str().as_bytes(), &mut sink));
         let mut short = b"ROBIGO_RENVIRON_SHORT=".to_vec();
         short.resize(BUF_SIZE - 2, b'a');
         std::fs::write(&f, &short).unwrap();
-        assert!(process_renviron(f.as_os_str().as_bytes()));
-        assert_eq!(std::env::var_os("ROBIGO_RENVIRON_SHORT").map(|v| v.len()), Some(BUF_SIZE - 2 - 22));
+        assert!(read_renviron(f.as_os_str().as_bytes(), &mut sink));
+        assert_eq!(
+            set,
+            [(b"ROBIGO_RENVIRON_SHORT".to_vec(), BUF_SIZE - 2 - 22)],
+            "the long line ignored, the short one set"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
