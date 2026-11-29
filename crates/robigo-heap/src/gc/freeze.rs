@@ -2181,8 +2181,8 @@ mod tests {
         }
     }
 
-    /// The mover's OLD, the bit the freeze calls FROZEN, is cleared when the
-    /// heap stops moving (Sol r1 S3).
+    /// The mover's OLD (`extra::MOVED`) is cleared when the heap stops
+    /// moving (Sol r1 S3), and is not the freeze's FROZEN.
     #[test]
     #[cfg(not(miri))]
     fn stopping_the_mover_clears_its_old_bit() {
@@ -2194,21 +2194,17 @@ mod tests {
             let head = c.alloc_node(LISTSXP, nil, nil, nil).unwrap();
             let mut roots = One(head);
             c.collect(&mut roots);
-            let mut moved = 0usize;
-            c.for_each_live_object(|p| {
-                if *p.add(header::OFF_FLAGS) & flags::FROZEN != 0 {
-                    moved += 1;
-                }
-            });
-            assert!(moved > 0, "the moving collection marked its copies OLD");
+            let count = |c: &Core, bit: &dyn Fn(*mut u8) -> bool| {
+                let mut n = 0usize;
+                c.for_each_live_object(|p| n += bit(p) as usize);
+                n
+            };
+            let old = |p: *mut u8| *(p.add(header::OFF_EXTRA) as *const u16) & crate::extra::MOVED != 0;
+            let frozen = |p: *mut u8| *p.add(header::OFF_FLAGS) & flags::FROZEN != 0;
+            assert!(count(&c, &old) > 0, "the moving collection marked its copies OLD");
+            assert_eq!(count(&c, &frozen), 0, "OLD is not FROZEN");
             c.set_gc_move(false);
-            let mut old = 0usize;
-            c.for_each_live_object(|p| {
-                if *p.add(header::OFF_FLAGS) & flags::FROZEN != 0 {
-                    old += 1;
-                }
-            });
-            assert_eq!(old, 0, "no object keeps the mover's OLD");
+            assert_eq!(count(&c, &old), 0, "no object keeps the mover's OLD");
         }
     }
 

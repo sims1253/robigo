@@ -2949,6 +2949,33 @@ fn an_old_object_moves_at_the_nth_collection_only() {
     assert_eq!(c.young_collections(), 3);
 }
 
+/// OLD dies with its object: a fresh object in the slot a dead copy left
+/// is young, so the next young collection moves it (OLD is a header bit,
+/// which an allocation writes whole).
+#[test]
+fn a_fresh_object_in_a_dead_copys_slot_is_young() {
+    let mut c = young_core(16);
+    let mut roots: Vec<Sexp> = (0..128).map(|i| int_vec(&mut c, &[i])).collect();
+    gc(&mut c, &mut roots); // young: each moves once, and is old now
+    // every other copy dies and its slot is swept; the others keep their
+    // blocks in this heap (an empty block may go to another test's heap)
+    let (dead, mut keep): (Vec<(usize, Sexp)>, Vec<(usize, Sexp)>) =
+        roots.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    let olds: std::collections::HashSet<usize> = dead.iter().map(|(_, x)| x.addr()).collect();
+    let mut kept: Vec<Sexp> = keep.drain(..).map(|(_, x)| x).collect();
+    gc(&mut c, &mut kept);
+    let mut roots: Vec<Sexp> = (0..4096).map(|i| int_vec(&mut c, &[i])).collect();
+    let before: Vec<usize> = roots.iter().map(|x| x.addr()).collect();
+    assert!(before.iter().any(|a| olds.contains(a)), "a fresh object takes a dead copy's slot");
+    roots.extend(kept);
+    gc(&mut c, &mut roots);
+    for (i, (x, a)) in roots.iter().zip(&before).enumerate() {
+        assert_ne!(x.addr(), *a, "object {i} (reused slot: {}) is young and moved", olds.contains(a));
+        unsafe { assert_eq!(ints(*x), &[i as i32]) };
+    }
+    assert_eq!(c.young_collections(), 3);
+}
+
 /// What a C word may point at stays where it is, young or not, and what
 /// only it reaches moves, with its fields forwarded: the pins are taken
 /// before anything moves.

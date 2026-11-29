@@ -502,8 +502,8 @@ pub mod gp {
 }
 
 /// robigo's bits of the header's `extra` word (+6): what a bit means
-/// depends on the type, so each type has its map, and [`SEEN_BY_C`] is in
-/// all of them. A fresh allocation writes the whole header, so every bit
+/// depends on the type, so each type has its map, and [`SEEN_BY_C`] and
+/// [`MOVED`] are in all of them. A fresh allocation writes the whole header, so every bit
 /// starts clear. Each map's bits are checked not to overlap; the bits a
 /// map leaves free are listed with it.
 pub mod extra {
@@ -513,14 +513,21 @@ pub mod extra {
     /// such an object. Set it with `Sexp::mark_seen_by_c`, which keeps the
     /// other bits. On every type.
     pub const SEEN_BY_C: u16 = 1 << 4;
-    /// The bits code tests without knowing the type: [`SEEN_BY_C`], and the
-    /// code-source marks of [`cell`], which every setter's write barrier
-    /// tests on whatever node it writes into (robigo-rtcore's
-    /// `note_code_write`, the C API's setters). Every map but the one that
-    /// sets a bit leaves it clear, so these reads see 0 on other types.
-    pub const TYPE_BLIND: u16 = SEEN_BY_C | cell::AST_SOURCE | cell::FORMALS_SOURCE;
+    /// Under `ROBIGO_GC_MOVE=young:N`: a moving collection copied this
+    /// object (it is the copy), so the young collections leave it where it
+    /// is (robigo-heap's `gc/mover.rs`, its `OLD`). A fresh allocation
+    /// writes the whole header, so every fresh object, at whatever address,
+    /// starts young. On every type.
+    pub const MOVED: u16 = 1 << 15;
+    /// The bits code tests without knowing the type: [`SEEN_BY_C`] and
+    /// [`MOVED`], and the code-source marks of [`cell`], which every
+    /// setter's write barrier tests on whatever node it writes into
+    /// (robigo-rtcore's `note_code_write`, the C API's setters). Every map
+    /// but the one that sets a bit leaves it clear, so these reads see 0 on
+    /// other types.
+    pub const TYPE_BLIND: u16 = SEEN_BY_C | MOVED | cell::AST_SOURCE | cell::FORMALS_SOURCE;
 
-    /// A closure. Free: 6, 8-12, 15.
+    /// A closure. Free: 6, 8-12.
     pub mod closure {
         /// GNU R's RDEBUG (`sxpinfo.debug`).
         pub const DEBUG: u16 = 1 << 0;
@@ -551,7 +558,7 @@ pub mod extra {
         ]));
     }
 
-    /// A promise. Free: 0-3, 6, 14, 15.
+    /// A promise. Free: 0-3, 6, 14.
     pub mod promise {
         /// PRCODE is byte code: compiled code made the promise.
         pub const BYTECODE: u16 = 1 << 5;
@@ -565,7 +572,7 @@ pub mod extra {
     }
 
     /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0-3, 6,
-    /// 8-12, 14, 15.
+    /// 8-12, 14.
     pub mod cell {
         /// On a `function` call that base's loader binds: the closure it
         /// makes is installed byte code (robigo-rt's `jit::installed_literal`).
@@ -584,13 +591,14 @@ pub mod extra {
         pub const FORMALS_SOURCE: u16 = 1 << 13;
         const _: () = assert!(super::super::disjoint(&[
             super::SEEN_BY_C as u64,
+            super::MOVED as u64,
             BYTECODE as u64,
             AST_SOURCE as u64,
             FORMALS_SOURCE as u64
         ]));
     }
 
-    /// An environment. Free: 0-3, 5, 8-12, 14.
+    /// An environment. Free: 0-3, 5, 8-12.
     pub mod env {
         /// On a slot frame: the closure call that made the frame is still
         /// running, so its supplied arguments are also held by the call's
@@ -600,11 +608,11 @@ pub mod extra {
         /// context's `cloenv` or `sysparent` read as one), where no count
         /// shows it, so the frame is never recycled (robigo-rtcore's
         /// `env::recycle`, D5). Sticky until the frame is reused.
-        pub const ESCAPED: u16 = 1 << 15;
+        pub const ESCAPED: u16 = 1 << 14;
         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, CALL_LIVE as u64, ESCAPED as u64]));
     }
 
-    /// A vector. Free: 0, 5, 6, 8-12, 14, 15.
+    /// A vector. Free: 0, 5, 6, 8-12, 14.
     pub mod vector {
         /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on.
         pub const TRACE: u16 = 1 << 1;
@@ -629,7 +637,7 @@ pub mod extra {
     }
 
     /// A code object (robigo-rt's `code.rs`: a VECSXP), which has the
-    /// vector bits too. Free: 0, 5, 6, 9-12, 14, 15.
+    /// vector bits too. Free: 0, 5, 6, 9-12, 14.
     pub mod code {
         /// The code object holds weak cache words (inline caches that
         /// name an object without keeping it alive: docs/g3.md §6.1, the

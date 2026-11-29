@@ -53,13 +53,25 @@ pub(super) const FORWARDED: u8 = 0xFE;
 pub const POISON_TYPE: u8 = 0xDB;
 
 /// Under `ROBIGO_GC_MOVE=young:N`: a moving collection copied this object
-/// (it is the copy), so the young collections leave it where it is. Fresh
-/// objects have it clear. The header bit the boot heap's freeze uses as
-/// [`flags::FROZEN`]: the moving modes never run with a freeze (the freeze
-/// is off under them, and they cannot start after one), so the two never
-/// meet. A copy made by any later code path that copies flags keeps it,
-/// which only means the copy waits for a full collection to move.
-pub(super) const OLD: u8 = flags::FROZEN;
+/// (it is the copy), so the young collections leave it where it is: the
+/// header's `extra` bit [`crate::extra::MOVED`], on every type. Fresh
+/// objects have it clear (an allocation writes the whole header), at
+/// whatever address, so a slot a dead copy leaves starts young again. A
+/// bit of its own, not one of the flags (the byte is full): the boot heap's
+/// [`flags::FROZEN`] means something else and the two may meet. A copy made
+/// by a later code path that copies `extra` keeps it, which only means the
+/// copy waits for a full collection to move.
+pub(super) const OLD: u16 = crate::extra::MOVED;
+
+/// Mark `q` [`OLD`].
+///
+/// # Safety
+/// `q` is an allocated object's header.
+#[inline(always)]
+unsafe fn set_old(q: *mut u8) {
+    // SAFETY: the caller's contract: the `extra` word of an aligned header.
+    unsafe { *(q.add(header::OFF_EXTRA) as *mut u16) |= OLD }
+}
 
 /// `ROBIGO_GC_MOVE`: off (unset, empty or `0`), `Some(0)` for `1` (every
 /// collection moves everything), `Some(n)` for `young:n` (every n-th moving
@@ -172,11 +184,11 @@ impl Core {
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
         if !on && self.gc_move {
-            // OLD is the bit the boot heap's freeze uses as FROZEN: a heap
-            // that stops moving keeps none of it (Sol r1 S3)
+            // a heap that stops moving keeps none of OLD (Sol r1 S3): a
+            // later start finds every object young
             self.for_each_live_object(|p| {
                 // SAFETY: a live object's header is readable and writable.
-                unsafe { *p.add(header::OFF_FLAGS) &= !OLD };
+                unsafe { *(p.add(header::OFF_EXTRA) as *mut u16) &= !OLD };
             });
         }
         self.gc_move = on;
@@ -299,7 +311,7 @@ impl Core {
             // most first visits are to old objects: marked here, as
             // `mark_obj` marks; only a young object or an old copy takes the
             // call
-            if f & OLD != 0 {
+            if p.extra() & OLD != 0 {
                 self.set_mark(p);
                 return p;
             }
@@ -384,7 +396,7 @@ impl Core {
                 self.young.moved.large.push(base);
                 q
             };
-            *q.add(header::OFF_FLAGS) |= OLD;
+            set_old(q);
             forward_to(p.0, q);
             self.mark_stack.push(Sexp(q));
             self.stats.moved += 1;
@@ -519,7 +531,7 @@ impl Core {
                 let cells = self.charge_copy(p);
                 let q = self.heap.alloc_or_abort(size, cells);
                 std::ptr::copy_nonoverlapping(p, q, size);
-                *q.add(header::OFF_FLAGS) |= OLD;
+                set_old(q);
                 self.mark_copy(q);
                 forward_to(p, q);
             }
@@ -540,7 +552,7 @@ impl Core {
             // collection's mark.
             unsafe {
                 std::ptr::copy_nonoverlapping(p, q, size);
-                *q.add(header::OFF_FLAGS) |= OLD;
+                set_old(q);
                 *((q as usize - DATA_OFF) as *mut u64).add(1) = self.epoch;
                 forward_to(p, q);
             }
@@ -732,6 +744,9 @@ unsafe fn forward_to(p: *mut u8, q: *mut u8) {
     unsafe {
         *p.add(header::OFF_TYPE) = FORWARDED;
         *p.add(header::OFF_FLAGS) = 0;
+        // (no OLD either: `mark_young` sends an old copy to the forwarding
+        // test only when OLD is clear)
+        *(p.add(header::OFF_EXTRA) as *mut u16) = 0;
         *(p.add(header::OFF_LINK) as *mut *mut u8) = q;
     }
 }
