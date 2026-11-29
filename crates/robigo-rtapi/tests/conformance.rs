@@ -80,7 +80,7 @@ fn rt_conformance() {
 /// own would count for the step's cases (Sol's R1 on the check-cost PR).
 fn has_rt_home_tools(bin: &Path, checkout: &Path) -> Result<bool, String> {
     // (the test below writes fake binaries: a spawn retried past ETXTBSY)
-    let out = robigo_conformance::output_retrying(
+    let out = conf::output_retrying(
         db_tree::command_in(bin, checkout).env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT").env_remove("R_HOME").args([
             "-e",
             "h <- R.home(); cat(any(file.exists(file.path(h, c('.rt-home', '.rt-home-db')))) && \

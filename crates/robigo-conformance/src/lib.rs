@@ -894,33 +894,15 @@ fn thread_index() -> usize {
     h.finish() as usize
 }
 
-/// `cmd.spawn()`, again while it fails with ETXTBSY: a binary a test has
-/// just written can be held open for writing by a child another thread of
-/// this process forked before the file was closed (its copy of the
-/// descriptor lives until that child execs), so its exec briefly fails with
-/// "Text file busy". The retry outlasts that window, as Go's os/exec does.
-/// With the child, the moment of the attempt that started it (the retries'
-/// waits are not its time).
-pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<(std::process::Child, Instant)> {
+/// `f`, again while it fails with ETXTBSY: a binary a test has just written
+/// can be held open for writing by a child another thread of this process
+/// forked before the file was closed (its copy of the descriptor lives
+/// until that child execs), so its exec briefly fails with "Text file
+/// busy". The retry outlasts that window, as Go's os/exec does.
+fn retry_etxtbsy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut tries = 0;
     loop {
-        let start = Instant::now();
-        match cmd.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            r => return r.map(|c| (c, start)),
-        }
-    }
-}
-
-/// `cmd.output()` (stdin empty, as `output` makes it), again while its
-/// spawn fails with ETXTBSY ([`spawn_retrying`]).
-pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    let mut tries = 0;
-    loop {
-        match cmd.output() {
+        match f() {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -928,6 +910,22 @@ pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Outpu
             r => return r,
         }
     }
+}
+
+/// `cmd.spawn()`, retried past ETXTBSY ([`retry_etxtbsy`]): the child, and
+/// the moment of the attempt that started it (the retries' waits are not
+/// its time).
+pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<(std::process::Child, Instant)> {
+    retry_etxtbsy(|| {
+        let start = Instant::now();
+        cmd.spawn().map(|c| (c, start))
+    })
+}
+
+/// `cmd.output()` (stdin empty, as `output` makes it), retried past
+/// ETXTBSY ([`retry_etxtbsy`]).
+pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    retry_etxtbsy(|| cmd.output())
 }
 
 /// Run `cmd` (of the binary `bin`), killed after `timeout`: (stdout,
