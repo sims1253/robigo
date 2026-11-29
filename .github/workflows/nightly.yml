@@ -176,8 +176,9 @@ jobs:
           retention-days: 14
 
   # the boot heap's freeze: CI's E3 checks its invariant at every 16th
-  # collection (docs/ledger/g3/2026-11-21-h-boot-freeze-check.md); here at
-  # every collection, the cases that need it given longer
+  # collection (docs/ledger/g3/2026-11-21-h-boot-freeze-check.md); here its
+  # direct check at every collection and its full check at the freezing one
+  # and every 16th after, the cases that need it given longer
   # (scripts/rt-ci.py's FREEZE_CHECK_SLOW)
   rt-freeze-check:
     needs: [check, rt-image]
@@ -207,7 +208,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
-      - name: rt conformance under gctorture, the freeze checked at every collection, M1's loader
+      - name: rt conformance under gctorture, the freeze checked at every collection (in full at every 16th)
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
         run: python3 scripts/rt-ci.py --freeze-check
