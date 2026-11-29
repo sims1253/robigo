@@ -821,6 +821,10 @@ rejects an unknown token, so it cannot hold a reason. The reasons are here,
 one row per tagged case. A case is tagged only when its recording depends on
 what the mode gives up, never because it fails there (a case that gives a
 different value under a mode whose change is unobservable is a finding).
+The one other reason is cost: a cost tag (`volume`, `inplace-speed`) keeps
+a case out of a mode that multiplies the cost of each step past the case
+timeout, its values unchanged; the work it names lives in a case of its
+own, so the rest of the assertions still run there.
 The tags with no table yet (`volume`, `default-vsize`, `promise-identity`,
 `bytecode-fidelity`, `r-home-tools`) are described by
 `robigo_conformance::KNOWN_FEATURES`.
