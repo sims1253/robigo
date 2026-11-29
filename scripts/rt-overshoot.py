@@ -60,8 +60,6 @@ DUE_AT_EXIT = re.compile(
 )
 
 
-
-
 def bound(live):
     return max(BOUND_FLOOR, live // 10)
 

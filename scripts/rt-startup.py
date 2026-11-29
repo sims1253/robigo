@@ -957,10 +957,13 @@ _fixed = {}
 
 def clean_env():
     """A measured run's environment: FIXED_ENV and BASE, nothing else but
-    ROBIGO_RSRC, the pinned GNU R sources the interim boot loads base's R
-    code from (scripts/r-src.sh's tree). That is reached through a symlink
-    whose path has a fixed length (a scratch directory under /tmp), so
-    wherever the sources are, the environment is the same size."""
+    ROBIGO_RSRC, the pinned GNU R sources (scripts/r-src.sh's tree), reached
+    through a symlink whose path has a fixed length (a scratch directory
+    under /tmp), so wherever the sources are, the environment is the same
+    size. INTERIM(L5): only M1's loader read it, and no start boots M1 any
+    more; it goes with M1's code, whose PR measures the starts again
+    (dropping it changes every measured run's environment, which moves the
+    counts this file's layout shifts spread)."""
     if "rsrc" not in _fixed:
         real = os.environ.get("ROBIGO_RSRC") or subprocess.run(
             [os.path.join(ROOT, "scripts", "r-src.sh")], cwd=ROOT, capture_output=True, text=True,

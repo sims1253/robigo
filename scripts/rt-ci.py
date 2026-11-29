@@ -418,9 +418,9 @@ SLOW = {"ROBIGO_CONF_TIMEOUT": "600"}
 AFTER_START = {"ROBIGO_TORTURE_AFTER_START": "1"}
 
 # The start itself, tortured: under the moving collector and gctorture from
-# the heap's creation (no ROBIGO_TORTURE_AFTER_START), each boot runs this,
-# whose start is the point (stage 0 or the rdb loader and its lazy-load
-# fetches, the system profile, the compiler's load when the JIT is on): an
+# the heap's creation (no ROBIGO_TORTURE_AFTER_START), the rdb boot runs
+# this, whose start is the point (the rdb loader and its lazy-load fetches,
+# the system profile, the compiler's load when the JIT is on): an
 # unrooted object anywhere in it is moved under its holder and read as
 # poison. The JIT is on (R_ENABLE_JIT=3, set, not the default's), so the
 # compiler's namespace loads in the start; the script then fetches a few of

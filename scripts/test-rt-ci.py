@@ -504,7 +504,7 @@ class RtCi(unittest.TestCase):
                         and not (rt.CONFORMANCE in cmd and "--exact" in cmd):
                     self.assertTrue(rt.crate_test_threads(cmd), f"{shard}: {title}: {cmd}")
 
-    def test_the_torture_steps_torture_the_cases_and_one_step_per_boot_the_start(self):
+    def test_the_torture_steps_torture_the_cases_and_one_step_the_start(self):
         # every conformance step under a torture mode holds it through the
         # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step per
         # boot under the moving collector and gctorture from the creation
@@ -872,7 +872,7 @@ class RtCi(unittest.TestCase):
         self.assertIn(rt.CONFORMANCE, built[1][1])
         self.assertNotIn("debug assertions", " ".join(t for t, _, _ in rt.steps(["robigo-rt"])))
 
-    def test_the_freeze_off_is_tested_under_each_boot(self):
+    def test_the_freeze_off_is_tested_under_the_default_boot(self):
         # the freeze is on by default (step 2); the heap without it is the
         # conformance with it off, under the default boot
         off = [(e, c) for t, e, c in rt.steps(["robigo-rt"]) if e.get("ROBIGO_GC_FREEZE") == "0"
