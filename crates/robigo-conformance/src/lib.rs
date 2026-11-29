@@ -902,6 +902,40 @@ fn thread_index() -> usize {
     h.finish() as usize
 }
 
+/// `f`, again while it fails with ETXTBSY: a binary a test has just written
+/// can be held open for writing by a child another thread of this process
+/// forked before the file was closed (its copy of the descriptor lives
+/// until that child execs), so its exec briefly fails with "Text file
+/// busy". The retry outlasts that window, as Go's os/exec does.
+fn retry_etxtbsy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// `cmd.spawn()`, retried past ETXTBSY ([`retry_etxtbsy`]): the child, and
+/// the moment of the attempt that started it (the retries' waits are not
+/// its time).
+pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<(std::process::Child, Instant)> {
+    retry_etxtbsy(|| {
+        let start = Instant::now();
+        cmd.spawn().map(|c| (c, start))
+    })
+}
+
+/// `cmd.output()` (stdin empty, as `output` makes it), retried past
+/// ETXTBSY ([`retry_etxtbsy`]).
+pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    retry_etxtbsy(|| cmd.output())
+}
+
 /// Run `cmd` (of the binary `bin`), killed after `timeout`: (stdout,
 /// stderr, exit status, timed out, how long it ran). With a slot pool
 /// (`ROBIGO_CONF_SLOTS_DIR`) it first waits for a slot, and its time and
@@ -910,13 +944,9 @@ fn run_command(mut cmd: Command, o: &Options, timeout: Duration) -> (Vec<u8>, Ve
     let bin = &o.bin;
     let slot = take_slot(&o.slots);
     // the case's clock from the moment it may run: the slot taken, before
-    // the spawn (a loaded machine may run the child before this thread
-    // gets back from spawning it and its readers)
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    // the spawn that started it (a loaded machine may run the child before
+    // this thread gets back from spawning it and its readers)
+    let (mut child, start) = spawn_retrying(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
         .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
