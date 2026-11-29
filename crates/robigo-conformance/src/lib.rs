@@ -69,7 +69,9 @@
 //!   ROBIGO_MATERIALIZE=1        §15.3 E5, §16), passed on to the binary:
 //!                               the cases whose recording depends on what
 //!                               the mode changes (their `.requires` names
-//!                               `inplace-identity` or `promise-identity`)
+//!                               `inplace-identity` or `promise-identity`),
+//!                               and under ROBIGO_NO_INPLACE=1 those whose
+//!                               loops it makes too slow (`inplace-speed`),
 //!                               are not run, and ROBIGO_CONF_UPDATE is
 //!                               refused
 //!   ROBIGO_GCTORTURE=1          a collection at every allocation (with or
