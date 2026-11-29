@@ -13,6 +13,7 @@
     scripts/rt-ci.py --list     # the rt crates, one per line
     scripts/rt-ci.py --check    # the premise check alone
     scripts/rt-ci.py --full-move  # the nightly's run: every collection moves everything
+    scripts/rt-ci.py --boot-move  # the nightly's run: the same with the freeze off (the boot objects move)
     scripts/rt-ci.py --freeze-check  # the nightly's run: gctorture, the freeze checked at every collection
 
 The rt crates are the workspace members under the `rt` rule of
@@ -248,8 +249,12 @@ GC_MOVE_YOUNG = "young:16"
 # The cases still run: only their timeout differs.
 FULL_MOVE_SLOW = {
     # 2.4M collections of a ~5k-object live heap: ~470 s here, ~536 s for
-    # main's whole step on CI, so 600 s fails on a slow runner
-    "tests/r/memory/finalizers-self-ref-envs.R": 1200,
+    # main's whole step on CI, so 600 s fails on a slow runner; with the boot
+    # heap frozen (the default boot since 2026-11-29) every full collection
+    # also forwards the 42k frozen objects' fields: 1,319 s alone (load 4-8)
+    "tests/r/memory/finalizers-self-ref-envs.R": 2700,
+    # the same: killed at 600 s in the composed run, 769 s alone (load 4-8)
+    "tests/r/jit/loop-closed-form.R": 1600,
     # On the nightlies of 2026-11-27 and 11-28 (runs 45984641144,
     # 46133794093) the first three were killed at 600 s and the other two
     # passed at over half of it; measured alone in this step's settings on
@@ -507,17 +512,103 @@ def full_move_steps():
         ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
-        # Under M1's loader, INTERIM(L5), as the young:16 step: under rdb
-        # every collection moves a live heap that holds base and the
-        # compiler, and 18 ratcheted cases timed out (docs/verification.md,
-        # "Steps under M1's loader"); an rdb step over the cases that fit is
-        # A1's (runner PR 3)
+        # the default boot with the boot heap frozen, as the young:16 step
+        # (docs/ledger/g3/2026-11-29-h-mover-freeze.md): everything but the
+        # frozen objects moves at every collection
         ("conformance under ROBIGO_GC_MOVE=1 with gctorture (every collection moves everything), "
-         "M1's loader (ROBIGO_RT_BOOT=m1)",
-         {"ROBIGO_RT_BOOT": "m1", "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START, **SLOW,
+         "the boot heap frozen",
+         {**MOVING_PINNED, "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_ON, **AFTER_START, **SLOW,
           "ROBIGO_CONF_TIMEOUTS": full_slow},
          conformance_command()),
     ])
+
+
+# What the moving conformance plans pin, whatever the caller's shell says:
+# the default boot (not M1's loader, which an exported ROBIGO_RT_BOOT=m1
+# would select), no freeze check (refused under a mover: the start would
+# abort) and no skips but their own.
+MOVING_PINNED = {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_GC_FREEZE_CHECK": "0", "ROBIGO_CONF_SKIP": ""}
+
+
+# The cases --boot-move does not run: with the freeze off every collection
+# moves the boot heap too (base and the compiler, 42k objects), and these did
+# not finish in their time there (docs/verification.md, "The boot objects
+# moved after the start": 18 on the flip's branch, 9 more on main 7e97e9f9a,
+# 2026-11-29, each at 600 s or its allowance, none with a wrong output). Each still runs in --full-move (test-rt-ci checks
+# it). The list may only shrink: a case that fits again leaves it, and a new
+# case that does not fit is given an allowance or made smaller, not listed.
+BOOT_MOVE_SKIP = [
+    "tests/r/basics/for-seq-by.R",
+    "tests/r/basics/for-seq-length.R",
+    "tests/r/basics/frame-self-cycles.R",
+    "tests/r/conditions/c-stack-overflow.R",
+    "tests/r/conditions/eval-depth-limit.R",
+    "tests/r/env/cycle_reclamation.R",
+    "tests/r/jit/loop-closed-form-super.R",
+    "tests/r/jit/loop-closed-form.R",
+    "tests/r/jit/loop-seq-length.R",
+    "tests/r/jit/loop-vectors.R",
+    "tests/r/jit/native-closures-lists.R",
+    "tests/r/jit/native-closures-setindex.R",
+    "tests/r/jit/native-closures-state.R",
+    "tests/r/jit/nested-arith-args.R",
+    "tests/r/lang/exec-tail-frames.R",
+    "tests/r/lang/tailcall-frames.R",
+    "tests/r/memory/auto-cycles.R",
+    "tests/r/memory/finalizers-self-ref-envs.R",
+    "tests/r/subset/copy-semantics-loops.R",
+    "tests/rt/jit/serialize-write.R",
+    "tests/rt/memory/freeze-phase1-parent.R",
+    "tests/rt/parse/parse-grammar-error-remainder.R",
+    "tests/rt/parse/parse-if-else-lookahead.R",
+    "tests/rt/rng/rngkind.R",
+    "tests/rt/rng/set-seed.R",
+    "tests/rt/sort/random.R",
+    "tests/rt/stress/finalizer-depths.R",
+]
+
+
+def boot_move_steps():
+    """The nightly's boot-move run (`--boot-move`): the conformance slice
+    under gctorture, every collection moving everything, the boot heap's
+    freeze off, so that the boot objects (base and the compiler) move after
+    the start too. The steps that move with the freeze on leave them where
+    they are; this keeps a stale pointer into one caught (the council's
+    ruling, docs/ledger/g3/2026-11-29-h-mover-freeze.md). One collection
+    after the start moves 42,727 objects here and 339 with the freeze on."""
+    return every_cpu([
+        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        release_build(),
+        db_tree(rt_binary()),
+        # the witness: the boot objects do move here, every night (a step
+        # whose freeze came back on would pass its cases and move none)
+        ("one collection after the start moves the boot objects (the witness, ROBIGO_GC_STATS)",
+         {**MOVING_PINNED, "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START, "ROBIGO_GC_STATS": "1",
+          "ROBIGO_GCTORTURE": "0", "R_DEFAULT_PACKAGES": "NULL"},
+         [sys.executable, "-c", BOOT_MOVE_WITNESS, rt_binary()]),
+        ("conformance under ROBIGO_GC_MOVE=1 with gctorture, the boot heap's freeze off (the boot objects move)",
+         {**MOVING_PINNED, "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START, **SLOW,
+          "ROBIGO_CONF_TIMEOUTS": case_timeouts({k: v for k, v in FULL_MOVE_SLOW.items() if k not in BOOT_MOVE_SKIP}),
+          "ROBIGO_CONF_SKIP": ",".join(BOOT_MOVE_SKIP)},
+         conformance_command()),
+    ])
+
+
+# --boot-move's witness: robigo-rt (argv[1]) collects once after its start
+# (the step's environment: the mover on, held until the start is over, so
+# that only that collection's moves count; the freeze off; ROBIGO_GC_STATS),
+# and the stats it prints at exit must say the collection moved at least
+# BOOT_MOVE_WITNESS_MIN objects: the boot heap is 42,388 frozen objects with
+# the freeze on (339 moved then), 42,727 moved with it off (2026-11-29).
+BOOT_MOVE_WITNESS_MIN = 40000
+BOOT_MOVE_WITNESS = f"""
+import re, subprocess, sys
+p = subprocess.run([sys.argv[1], "--vanilla", "-e", "invisible(gc())"], capture_output=True, text=True)
+m = re.search(r"robigo gc: moved ([0-9]+) objects", p.stderr)
+n = int(m.group(1)) if m else -1
+print(f"rt: the boot-move witness: one collection after the start moved {{n}} objects (at least {BOOT_MOVE_WITNESS_MIN})")
+sys.exit(0 if p.returncode == 0 and n >= {BOOT_MOVE_WITNESS_MIN} else 1)
+"""
 
 
 # The cases that need longer than the slow modes' 600 s in the nightly's
@@ -539,6 +630,10 @@ FREEZE_CHECK_SLOW = {
     "tests/r/env/cycle_reclamation.R": 4200,  # 2,053 s
     "tests/rt/jit/early-bytecode-depth.R": 2500,  # 1,233 s
     "tests/r/lang/tailcall-frames.R": 1800,  # 867 s
+    # ratcheted for robigo-rt on 2026-11-29 (#1071): killed at 600 s in this
+    # run on the workstation (load 25-30, main 7e97e9f9a); 1,137 s alone
+    # under --full-move's old settings (M1's loader, the freeze off)
+    "tests/r/jit/loop-closed-form.R": 2400,
 }
 
 
@@ -710,14 +805,13 @@ def steps(crates):
          {**TREE_RUNS, **{"ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": "1", **FREEZE_OFF, **AFTER_START}},
          [*crate, *pkgs, *skip]),
         # H8: the young objects at each collection, everything at every N-th;
-        # the nightly runs it with every collection moving everything. Under
-        # M1's loader, INTERIM(L5): with the freeze off the rdb boot's heap
-        # (base and the compiler, 42k objects) is marked at every collection,
-        # and five cases passed their limits (H's ruling on the flip,
-        # docs/verification.md's E3 paragraph); the freeze on would leave the
-        # boot objects unmoved, which is what the step is for
-        (f"conformance under ROBIGO_GC_MOVE={GC_MOVE_YOUNG} with gctorture, M1's loader (ROBIGO_RT_BOOT=m1, E3)",
-         {"ROBIGO_RT_BOOT": "m1", "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": GC_MOVE_YOUNG, **FREEZE_OFF, **AFTER_START, **slow,
+        # the nightly runs it with every collection moving everything. The
+        # default boot with the boot heap frozen (the council's ruling,
+        # docs/ledger/g3/2026-11-29-h-mover-freeze.md): the frozen objects
+        # stay where they are and the rest moves; the boot objects move in
+        # the start-torture steps and in the nightly's --boot-move
+        (f"conformance under ROBIGO_GC_MOVE={GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)",
+         {**MOVING_PINNED, "ROBIGO_GCTORTURE": "1", "ROBIGO_GC_MOVE": GC_MOVE_YOUNG, **FREEZE_ON, **AFTER_START, **slow,
           "ROBIGO_CONF_TIMEOUTS": case_timeouts({**GCTORTURE_FIRST, **YOUNG_MOVE_FIRST, **YOUNG_MOVE_SLOW})}, conformance),
         # D5's frame recycling (docs/g3.md §16): every frame that would be recycled
         # is poisoned and held back instead, so a frame that escaped without
@@ -1191,6 +1285,9 @@ def main(argv):
     ap.add_argument("--freeze-check", action="store_true",
                     help="only the conformance slice under gctorture with the freeze checked at every collection "
                          "(the nightly's run)")
+    ap.add_argument("--boot-move", action="store_true",
+                    help="only the conformance slice with every collection moving everything, the boot heap's "
+                         "freeze off (the nightly's run)")
     ap.add_argument("--shard", choices=SHARDS, help="only this CI job's steps (default: every step)")
     a = ap.parse_args(argv)
     if a.full_move and a.shard:
@@ -1198,6 +1295,8 @@ def main(argv):
         ap.error("--full-move and --shard select different steps: give one")
     if a.freeze_check and (a.shard or a.full_move):
         ap.error("--freeze-check, --full-move and --shard select different steps: give one")
+    if a.boot_move and (a.shard or a.full_move or a.freeze_check):
+        ap.error("--boot-move, --freeze-check, --full-move and --shard select different steps: give one")
 
     meta = metadata()
     crates = rt_crates(meta, rt_patterns(ci_select.load()))
@@ -1229,8 +1328,10 @@ def main(argv):
             # (workflow commands on stdout: Actions annotates only those)
             print(f"::error::{problem}")
             return 2
-    plan = (full_move_steps() if a.full_move else freeze_check_steps() if a.freeze_check else shard_steps(crates, a.shard) if a.shard else builds_first(steps(crates)))
-    if not (a.full_move or a.freeze_check or a.shard):
+    plan = (full_move_steps() if a.full_move else freeze_check_steps() if a.freeze_check else
+            boot_move_steps() if a.boot_move else shard_steps(crates, a.shard) if a.shard else
+            builds_first(steps(crates)))
+    if not (a.full_move or a.freeze_check or a.boot_move or a.shard):
         owed = base_subset_owed(branch_changes())
         if owed:
             problem = oracle_problem()

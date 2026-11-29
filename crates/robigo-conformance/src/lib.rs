@@ -22,6 +22,10 @@
 //!
 //! Environment ([`Options::from_env`]):
 //!   ROBIGO_CONF_FILTER=substr   only run cases whose path contains it
+//!   ROBIGO_CONF_SKIP=a,b        do not run these cases (ids, as
+//!                               ROBIGO_CONF_TIMEOUTS names them): a step
+//!                               that runs the slice in a mode some cases do
+//!                               not finish in names them (scripts/rt-ci.py)
 //!   ROBIGO_CONF_DIFF=1          print diffs for failures
 //!   ROBIGO_CONF_UPDATE=1        add markers for passing cases (gated runs)
 //!   ROBIGO_CONF_SWEEP=1         also run the suites a column runs only for
@@ -452,6 +456,8 @@ pub struct Options {
     /// Cases that may run longer than `timeout` (`ROBIGO_CONF_TIMEOUTS`):
     /// repository-relative path -> timeout.
     pub case_timeouts: BTreeMap<String, Duration>,
+    /// Cases not run (`ROBIGO_CONF_SKIP`): repository-relative paths.
+    pub skip: BTreeSet<String>,
     /// Where to write each case's wall time (`ROBIGO_CONF_TIMES_REPORT`).
     pub times: Option<PathBuf>,
     /// The machine-wide pool of case slots (`ROBIGO_CONF_SLOTS_DIR`, sized
@@ -503,6 +509,10 @@ impl Options {
             Err(_) => BTreeMap::new(),
             Ok(s) => parse_case_timeouts(&s)?,
         };
+        let skip = match std::env::var("ROBIGO_CONF_SKIP") {
+            Err(_) => BTreeSet::new(),
+            Ok(s) => s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
+        };
         let jobs = match std::env::var("ROBIGO_CONF_JOBS") {
             Err(_) => 2,
             Ok(s) => match s.parse::<usize>() {
@@ -522,6 +532,7 @@ impl Options {
             jobs,
             timeout,
             case_timeouts,
+            skip,
             times: std::env::var_os("ROBIGO_CONF_TIMES_REPORT").filter(|p| !p.is_empty()).map(PathBuf::from),
             slots: slots_from_env()?,
             env: column.case_env(),
@@ -1164,7 +1175,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             let id = case_id(root, &p);
             if filtered(&p) {
                 any_match = true;
-                if run_all || marks.contains(&id) {
+                if (run_all || marks.contains(&id)) && !o.skip.contains(&id) {
                     jobs.push((suite.dir, p));
                 }
             }
@@ -1191,6 +1202,17 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
              as tests/r/a/b.R, of an enabled case in {})",
             suite_dirs(column)
         ));
+    }
+    // (the same for the skips: a misspelt one would run its case)
+    if let Some(name) = o.skip.iter().find(|c| !ids.contains(c.as_str())) {
+        return Err(format!(
+            "ROBIGO_CONF_SKIP names {name}, which is no case's id (a path from the repository root, \
+             as tests/r/a/b.R, of an enabled case in {})",
+            suite_dirs(column)
+        ));
+    }
+    if !o.skip.is_empty() {
+        eprintln!("not run (ROBIGO_CONF_SKIP): {} case(s)", o.skip.len());
     }
     if !any_match {
         return Err(format!("no enabled conformance scripts in {} match {:?}", suite_dirs(column), o.filter));
@@ -1233,13 +1255,14 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     let ran: BTreeSet<&str> = outcomes.iter().map(|r| r.id.as_str()).collect();
     let all_listed: BTreeSet<&String> = listed.values().flatten().collect();
     // Positive control: every marker of an enabled script the filter
-    // selects names a script that ran. A marker the results never match
-    // (ids spelled differently) would require nothing, silently.
+    // selects, and the skips do not name, names a script that ran. A marker
+    // the results never match (ids spelled differently) would require
+    // nothing, silently.
     let expected: Vec<&&String> = all_listed
         .iter()
         .filter(|id| {
             let p = root.join(id.as_str());
-            filtered(&p) && enabled(&p, &o.features)
+            filtered(&p) && enabled(&p, &o.features) && !o.skip.contains(id.as_str())
         })
         .collect();
     let unmatched: Vec<&&&String> = expected.iter().filter(|id| !ran.contains(id.as_str())).collect();
@@ -1525,6 +1548,7 @@ mod boot_record_tests {
             jobs: 1,
             timeout: Duration::from_secs(10),
             case_timeouts: BTreeMap::new(),
+            skip: Default::default(),
             times: None,
             slots: None,
             // (as a crosscheck step's environment gives every case)
@@ -1561,6 +1585,7 @@ mod boot_record_tests {
             jobs: 1,
             timeout: Duration::from_secs(1),
             case_timeouts: BTreeMap::new(),
+            skip: Default::default(),
             times: None,
             slots: None,
             env: Vec::new(),

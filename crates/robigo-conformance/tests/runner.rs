@@ -247,6 +247,7 @@ fn opts(column: &Column, bin: PathBuf) -> Options {
         jobs: 2,
         timeout: std::time::Duration::from_secs(20),
         case_timeouts: Default::default(),
+        skip: Default::default(),
         times: None,
         slots: None,
         env: Vec::new(),
@@ -776,6 +777,27 @@ fn a_case_timeout_applies_to_the_case_its_id_names() {
         let err = run(f.root(), &RT, &o).expect_err(name);
         assert!(err.contains(&format!("ROBIGO_CONF_TIMEOUTS names {name}, which is no case's id")), "{err}");
     }
+}
+
+/// `ROBIGO_CONF_SKIP` leaves the cases it names out of the run, a ratcheted
+/// one too (not a regression: it is not run), and refuses a name that is
+/// no case's id, which would run its case.
+#[test]
+fn a_skipped_case_is_not_run() {
+    let f = rt_tree("skip");
+    f.mark(&RT, "tests/rt", "tests/rt/smoke/one.R");
+    let mut o = opts(&RT, cat());
+    o.filter = Some("tests/rt/smoke".into());
+    let all: Vec<String> = ids(&run(f.root(), &RT, &o).unwrap()).into_iter().map(String::from).collect();
+    assert!(all.iter().any(|c| c == "tests/rt/smoke/one.R"), "{all:?}");
+    o.skip.insert("tests/rt/smoke/one.R".into());
+    let r = run(f.root(), &RT, &o).unwrap();
+    assert!(!ids(&r).contains(&"tests/rt/smoke/one.R"), "skipped: {:?}", ids(&r));
+    assert_eq!(ids(&r).len(), all.len() - 1);
+    o.skip.clear();
+    o.skip.insert("tests/rt/smoke/gone.R".into());
+    let err = run(f.root(), &RT, &o).expect_err("a misspelt skip");
+    assert!(err.contains("ROBIGO_CONF_SKIP names tests/rt/smoke/gone.R, which is no case's id"), "{err}");
 }
 
 /// A filter must name a case of the column's suites; one that names only
