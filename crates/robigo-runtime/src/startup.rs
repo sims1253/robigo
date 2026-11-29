@@ -264,7 +264,9 @@ fn load_profile(interp: &mut Interp, src: &str, name: &str, env: &Env) -> bool {
 }
 
 fn read_profile(path: &str) -> Option<String> {
-    std::fs::read_to_string(crate::builtins::io::expand_file_name(path)).ok()
+    // R_ReplFile reads it with R_fgetc (the CR of a CR LF dropped)
+    let raw = std::fs::read(crate::builtins::io::expand_file_name(path)).ok()?;
+    String::from_utf8(robigo_syntax::r_fgetc_lines(&raw).into_owned()).ok()
 }
 
 /// Call `name()` in the global environment if `env` binds it to a closure.

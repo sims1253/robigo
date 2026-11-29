@@ -879,7 +879,9 @@ fn parse_cmd(args: &[String]) -> ExitCode {
         eprint!("{}", USAGE);
         return ExitCode::from(2);
     };
-    let src = String::from_utf8_lossy(&std::fs::read(path).expect("read file")).into_owned();
+    // (as parse(file) reads it, through a text connection)
+    let raw = std::fs::read(path).expect("read file");
+    let src = String::from_utf8_lossy(&robigo_syntax::text_connection_lines(&raw)).into_owned();
     let arena = robigo_syntax::Arena::new();
     match robigo_syntax::parse_program(&arena, &src) {
         Ok(exprs) => {

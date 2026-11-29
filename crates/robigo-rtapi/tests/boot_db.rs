@@ -220,6 +220,9 @@ fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
     };
     let crlf = run("crlf", "cat(\"a\\n\")\r\ncat(\"b\\n\")\r\n");
     let lone = run("lone", "cat(\"a\\n\")\r\nx <- 1\r 2\r\ncat(\"b\\n\")\r\n");
+    // a NUL is the end of token()'s C string: bison's end of file, and the
+    // end of the context, which shows nothing
+    let nul = run("nul", "cat(\"a\\n\")\nx <- 1 \0 2\ncat(\"b\\n\")\n");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(crlf, ("a\nb\nscript ran\n".to_string(), String::new(), Some(0)));
     assert_eq!(
@@ -230,6 +233,7 @@ fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
             Some(1)
         )
     );
+    assert_eq!(nul, ("a\n".to_string(), "Error: 2:8: unexpected end of file\nExecution halted\n".to_string(), Some(1)));
 }
 
 /// A user profile's errors as GNU R 4.6.2 handles them (recorded on the

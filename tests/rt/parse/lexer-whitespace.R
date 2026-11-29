@@ -15,3 +15,6 @@ f("x <-\r 1")
 f("x\r\ny")
 f("{x\r}")
 f("1 +\r\n2")
+# every candidate between the tokens of a valid assignment
+for (cp in c(0x85, 0xA0, 0x1680, 0x180E, 0x2000:0x200B, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF))
+  cat(sprintf("U+%04X", cp), "=>", tryCatch(paste(deparse(parse(text = paste0("x <-", intToUtf8(cp), " 1"), keep.source = FALSE)), collapse = " "), error = function(e) sub("\n.*", "", conditionMessage(e))), "\n")

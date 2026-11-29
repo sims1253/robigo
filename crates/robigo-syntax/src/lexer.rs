@@ -1480,6 +1480,9 @@ impl<'a> Lexer<'a> {
                 }
                 return Ok(Tok::Special(&self.src[start..i]));
             }
+            // a NUL is the C string's end: token() returns 0, bison's end of
+            // file
+            0 => return Err(self.err("unexpected end of file", start, false)),
             // a byte token() returns as itself, no token of the grammar
             // (a control character, CR): bison's undefined token
             b if b < 0x80 => return Err(self.err("unexpected invalid token", start, false)),

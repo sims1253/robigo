@@ -28,7 +28,10 @@ pub fn load_base_report(interp: &mut Interp) -> Result<Vec<BootFailure>, String>
     if std::env::var("ROBIGO_BASE").as_deref() != Ok("src") {
         if let Some(home) = crate::startup::init_r_home() {
             let loader = std::path::Path::new(&home).join("library/base/R/base");
-            if let Ok(src) = std::fs::read_to_string(&loader) {
+            // (R_ReplFile's R_fgetc: the CR of a CR LF dropped)
+            if let Ok(raw) = std::fs::read(&loader)
+                && let Ok(src) = String::from_utf8(robigo_syntax::r_fgetc_lines(&raw).into_owned())
+            {
                 return load_base_lazily(interp, &src);
             }
         }

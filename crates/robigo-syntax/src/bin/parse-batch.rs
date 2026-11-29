@@ -31,23 +31,10 @@ fn transcode_latin1(bytes: &[u8]) -> String {
 /// translation turns CR and CRLF into LF before the parser sees a single
 /// byte. Files without a CR (almost all) pass through unmoved.
 fn strip_cr(raw: Vec<u8>) -> Vec<u8> {
-    if !raw.contains(&b'\r') {
-        return raw;
+    match robigo_syntax::text_connection_lines(&raw) {
+        std::borrow::Cow::Borrowed(_) => raw,
+        std::borrow::Cow::Owned(t) => t,
     }
-    let mut t = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'\r' {
-            t.push(b'\n');
-            if i + 1 < raw.len() && raw[i + 1] == b'\n' {
-                i += 1;
-            }
-        } else {
-            t.push(raw[i]);
-        }
-        i += 1;
-    }
-    t
 }
 
 /// A cheap checksum over the trees keeps the optimizer from eliding the

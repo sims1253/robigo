@@ -1286,19 +1286,8 @@ fn restore_global_env(cx: &mut Cx, quiet: bool) -> bool {
 fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, exprs: &mut usize) -> bool {
     // R_Parse1File reads the file with R_fgetc, which drops the CR of a
     // CR LF (a lone CR stays, and the lexer rejects it)
-    // R: unix/sys-std.c:R_fgetc
-    let crlf;
-    let bytes = if bytes.windows(2).any(|w| w == b"\r\n") {
-        crlf = bytes
-            .iter()
-            .enumerate()
-            .filter(|&(i, &b)| !(b == b'\r' && bytes.get(i + 1) == Some(&b'\n')))
-            .map(|(_, &b)| b)
-            .collect::<Vec<u8>>();
-        &crlf[..]
-    } else {
-        bytes
-    };
+    let bytes = robigo_syntax::r_fgetc_lines(bytes);
+    let bytes = &bytes[..];
     let text = robigo_syntax::lexable(bytes);
     let source = robigo_syntax::Source::new(&text, bytes);
     let arena = robigo_syntax::Arena::new();
