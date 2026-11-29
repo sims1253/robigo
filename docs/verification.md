@@ -1060,11 +1060,16 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
 
    **Steps under M1's loader, INTERIM(L5).** rt-ci keeps steps that run
    M1's loader as well as the default boot (the start-torture pair, M1's
-   conformance steps) until the loader is deleted. One verification step
-   still *requires* it, and blocks that deletion
-   (`docs/ledger/g3/2026-11-23-l5-flip.md`): the nightly's `--freeze-check`,
-   the freeze's check at every collection, not yet measured over rdb's 42k
-   frozen objects.
+   conformance steps) until the loader is deleted. No verification step
+   requires it any more (`docs/ledger/g3/2026-11-23-l5-flip.md`, "Deleting
+   M1's loader"). The nightly's `--freeze-check` runs the default boot: the
+   check's direct loop at every collection and its full check at every 16th
+   (`ROBIGO_GC_FREEZE_CHECK=1,16`). The full check at every collection over
+   rdb's 42k frozen objects ran over 100 minutes without finishing the
+   slice (3.7M full checks, none failing), past the job's 120; at `1,16`
+   the slice took 35.8 minutes, no check failing, one ratcheted case
+   (`tests/r/lang/exec-tail-frames.R`) killed at 600 s, now given 1,200
+   (241 s alone) (M1's loader at every collection: 29.6).
 
    **The moving steps and the frozen boot heap.** The young:16 step and the
    nightly's `--full-move` run under the default boot with the boot heap

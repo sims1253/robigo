@@ -524,7 +524,7 @@ class RtCi(unittest.TestCase):
             if rt.CONFORMANCE in cmd and "--exact" in cmd and any(k in env for k in torture):
                 seen += 1
                 self.assertEqual(env.get("ROBIGO_TORTURE_AFTER_START"), "1", title)
-                if "ROBIGO_GC_MOVE" in env:
+                if env.get("ROBIGO_GC_MOVE", "0") not in ("", "0"):
                     # (named either way, and never with the freeze's check,
                     # which the heap refuses under a mover)
                     self.assertIn(env.get("ROBIGO_GC_FREEZE"), ("0", "1"), title)
@@ -1109,9 +1109,10 @@ class RtCi(unittest.TestCase):
         # CI's E3 checks every 16th collection for the first 524,288
         # collections and every 64th after, with a full check (I2, I3,
         # the comparison) at the first check and every 16th after; the
-        # nightly's --freeze-check every one, its slow cases named and given
-        # longer (the ledger's amendment to #948 (c), and its notes of
-        # 2026-11-24 and 2026-11-27)
+        # nightly's --freeze-check its direct check at every collection and
+        # its full one at the freezing collection and every 16th after, its
+        # slow cases named and given longer (the ledger's amendment to #948
+        # (c), and its notes of 2026-11-24 and 2026-11-27)
         e3 = [e for t, e, _ in rt.steps(["robigo-rt"]) if t == "conformance under gctorture (E3)"]
         self.assertEqual(e3[0]["ROBIGO_GC_FREEZE_CHECK"], "16,16,524288")
         # the check runs on the freeze (on by default; named, so the step
@@ -1128,14 +1129,17 @@ class RtCi(unittest.TestCase):
         self.assertEqual(night[1], rt.release_build())
         self.assertEqual(night[2], rt.db_tree(rt.rt_binary()))
         _, env, cmd = night[3]
-        self.assertEqual((env["ROBIGO_GC_FREEZE_CHECK"], env["ROBIGO_GCTORTURE"], env["ROBIGO_GC_FREEZE"]), ("1", "1", "1"))
-        # (under M1's loader, INTERIM(L5), as the nightly ran before the flip)
-        self.assertEqual(env.get("ROBIGO_RT_BOOT"), "m1")
-        self.assertIn("ROBIGO_RT_BOOT=m1", night[3][0])
+        # the direct loop at every collection, the full check at every 16th
+        # (the full check at every collection over rdb's frozen heap does
+        # not fit the nightly's job); the default boot, pinned
+        self.assertEqual(rt.FREEZE_CHECK_NIGHTLY, "1,16")
+        self.assertEqual((env["ROBIGO_GC_FREEZE_CHECK"], env["ROBIGO_GCTORTURE"], env["ROBIGO_GC_FREEZE"]),
+                         (rt.FREEZE_CHECK_NIGHTLY, "1", "1"))
+        self.assertEqual((env["ROBIGO_RT_BOOT"], env["ROBIGO_GC_MOVE"]), ("rdb", "0"))
+        self.assertIn("in full at every 16th", night[3][0])
         # a failed check fails the step, whatever the case's output (S14)
         self.assertEqual(env["ROBIGO_GC_FREEZE_CHECK_REPORT"], rt.FREEZE_REPORT)
         self.assertEqual(e3[0]["ROBIGO_GC_FREEZE_CHECK_REPORT"], rt.FREEZE_REPORT)
-        self.assertNotIn("ROBIGO_GC_MOVE", env)
         self.assertIn(rt.CONFORMANCE, cmd)
         named = dict(item.rsplit("=", 1) for item in env["ROBIGO_CONF_TIMEOUTS"].split(","))
         self.assertEqual(set(named), set(rt.FREEZE_CHECK_SLOW))

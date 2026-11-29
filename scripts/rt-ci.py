@@ -14,7 +14,7 @@
     scripts/rt-ci.py --check    # the premise check alone
     scripts/rt-ci.py --full-move  # the nightly's run: every collection moves everything
     scripts/rt-ci.py --boot-move  # the nightly's run: the same with the freeze off (the boot objects move)
-    scripts/rt-ci.py --freeze-check  # the nightly's run: gctorture, the freeze checked at every collection
+    scripts/rt-ci.py --freeze-check  # the nightly's run: gctorture, the freeze's direct check at every collection
 
 The rt crates are the workspace members under the `rt` rule of
 scripts/ci-selection.toml, so the selection and this job cannot drift apart.
@@ -612,11 +612,16 @@ sys.exit(0 if p.returncode == 0 and n >= {BOOT_MOVE_WITNESS_MIN} else 1)
 
 
 # The cases that need longer than the slow modes' 600 s in the nightly's
-# every-collection freeze check (`--freeze-check`), and how long they get:
-# there every allocation traces the heap three times (the collection, the
-# check's independent trace, its comparison). Measured under gctorture at
-# ROBIGO_GC_FREEZE_CHECK=1 on the 24-CPU workstation, the seven at once
-# (load 35-40, 2026-11-21; jit.R alone: 536 s), each given about twice that:
+# freeze check (`--freeze-check`), and how long they get: there every
+# collection runs the check's direct loop over the frozen objects, and
+# every 16th its full check too (the independent trace and the
+# comparison). Measured under gctorture at ROBIGO_GC_FREEZE_CHECK=1 under
+# M1's loader on the 24-CPU workstation, the seven at once (load 35-40,
+# 2026-11-21; jit.R alone: 536 s), each given about twice that; under the
+# default boot (rdb, the compiler frozen, ROBIGO_GC_FREEZE_CHECK=1,16;
+# 2026-11-29, main ba6bb64b7, the slice at once on 24 CPUs) most take far
+# less (jit.R 1.6 s, serialize-write.R 161 s), and the ones the rdb run
+# needs are named below it:
 FREEZE_CHECK_SLOW = {
     "tests/r/jit/loop-closed-form-super.R": 1500,  # 719 s
     "tests/rt/bytecode/jit.R": 2400,  # 1,150 s
@@ -629,30 +634,53 @@ FREEZE_CHECK_SLOW = {
     # alone as FULL_MOVE_SLOW's (eleven at once, load 23-40, 2026-11-29)
     "tests/r/env/cycle_reclamation.R": 4200,  # 2,053 s
     "tests/rt/jit/early-bytecode-depth.R": 2500,  # 1,233 s
-    "tests/r/lang/tailcall-frames.R": 1800,  # 867 s
-    # ratcheted for robigo-rt on 2026-11-29 (#1071): killed at 600 s in this
-    # run on the workstation (load 25-30, main 7e97e9f9a); 1,137 s alone
-    # under --full-move's old settings (M1's loader, the freeze off)
+    "tests/r/lang/tailcall-frames.R": 2500,  # 867 s under M1; 1,211 s under rdb
+    # ratcheted for robigo-rt on 2026-11-29 (#1071): killed at 600 s under
+    # M1's loader (load 25-30, main 7e97e9f9a); 1,146 s under rdb
     "tests/r/jit/loop-closed-form.R": 2400,
+    # under rdb, in the slice at once (ba6bb64b7, 2026-11-29): the first
+    # timed out, the others finished under 600 s and are given headroom:
+    "tests/r/lang/exec-tail-frames.R": 1200,  # killed at 600 s; 241 s alone
+    "tests/r/memory/auto-cycles.R": 1000,  # 477 s
+    "tests/r/jit/nested-arith-args.R": 900,  # 407 s
+    "tests/rt/stress/finalizer-depths.R": 800,  # 372 s
+    "tests/r/jit/loop-vectors.R": 800,  # 352 s
+    "tests/rt/rng/set-seed.R": 700,  # 306 s
 }
 
 
+# --freeze-check's period: the direct loop at every collection, the full
+# check (the independent trace, I2, I3, the comparison) at every 16th. The
+# full check at every collection over the default boot's 42k frozen
+# objects ran over 100 minutes without finishing the slice (3.7M full
+# checks, none failing; 2026-11-29), past the nightly job's 120; at 1,16
+# the slice took 35.8 minutes (M1's loader at 1: 29.6). CI's E3 step checks
+# every 16th collection, and its full check every 16th check (its
+# ROBIGO_GC_FREEZE_CHECK=16,16,524288).
+FREEZE_CHECK_NIGHTLY = "1,16"
+
+
 def freeze_check_steps():
-    """The nightly's every-collection freeze check (`--freeze-check`): the
-    conformance slice under gctorture with the freeze's invariant checked at
-    every collection. CI's E3 step checks every 16th (the ledger's amendment
-    to #948 (c), docs/ledger/g3/2026-11-21-h-boot-freeze-check.md); this run
-    keeps the every-collection check, moved, not lost."""
+    """The nightly's freeze check (`--freeze-check`): the conformance slice
+    under gctorture with the freeze's direct check (each ordinary child of
+    a frozen object marked) at every collection, and its full check (the
+    frozen graph's reachability and list, against an independent trace) at
+    the freezing collection and every 16th after (FREEZE_CHECK_NIGHTLY).
+    CI's E3 step checks every 16th collection (the ledger's amendment to
+    #948 (c), docs/ledger/g3/2026-11-21-h-boot-freeze-check.md); this run
+    keeps the direct check at every collection, and the full check far
+    more often than E3's."""
     return every_cpu([
         # (the tools cases need the tree: without it they skip, Sol r7 S13)
         ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
-        # (under M1's loader, INTERIM(L5), as the nightly ran before the
-        # flip: the check at every collection over rdb's 42k frozen objects
-        # is A1's to measure and add, runner PR 3)
-        ("conformance under gctorture, the freeze checked at every collection, M1's loader (ROBIGO_RT_BOOT=m1)",
-         {"ROBIGO_RT_BOOT": "m1", "ROBIGO_GCTORTURE": "1", **FREEZE_ON, "ROBIGO_GC_FREEZE_CHECK": "1", "ROBIGO_GC_FREEZE_CHECK_REPORT": FREEZE_REPORT,
+        # (the default boot, pinned: an exported ROBIGO_RT_BOOT=m1 would
+        # check M1's smaller boot heap instead; and no mover, under which
+        # the heap refuses the check at its start)
+        ("conformance under gctorture, the freeze checked at every collection (in full at every 16th)",
+         {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_GC_MOVE": "0", "ROBIGO_GCTORTURE": "1", **FREEZE_ON, "ROBIGO_GC_FREEZE_CHECK": FREEZE_CHECK_NIGHTLY,
+          "ROBIGO_GC_FREEZE_CHECK_REPORT": FREEZE_REPORT,
           **AFTER_START, **SLOW, "ROBIGO_CONF_TIMEOUTS": case_timeouts(FREEZE_CHECK_SLOW)},
          conformance_command()),
     ])
@@ -1283,8 +1311,8 @@ def main(argv):
     ap.add_argument("--full-move", action="store_true",
                     help="only the conformance slice with every collection moving everything (the nightly's run)")
     ap.add_argument("--freeze-check", action="store_true",
-                    help="only the conformance slice under gctorture with the freeze checked at every collection "
-                         "(the nightly's run)")
+                    help="only the conformance slice under gctorture with the freeze's direct check at every "
+                         "collection, its full check at the freezing one and every 16th after (the nightly's run)")
     ap.add_argument("--boot-move", action="store_true",
                     help="only the conformance slice with every collection moving everything, the boot heap's "
                          "freeze off (the nightly's run)")
