@@ -1236,6 +1236,7 @@ impl Core {
         // Core::hold_torture_until_armed; every other one never holds)
         (c.force_wait, c.force_gap) = torture_from_env();
         c.retrigger();
+        freeze::refuse_check_under_mover(c.freeze_on, c.freeze_check, c.gc_move);
         c
     }
 
@@ -3253,8 +3254,6 @@ impl Core {
             // (with the freeze on, an empty frozen list is checked too: a stray
             // FROZEN bit is an I3 failure, Sol r1 S6)
             let mut due = false;
-            // (`freeze_enabled`, not `freeze_on`: the freeze does not run
-            // under the mover's modes, Sol r2 S6)
             if self.freeze_check != 0 && (!self.frozen.is_empty() || self.freeze_enabled()) {
                 self.freeze_check_count = self.freeze_check_count.saturating_add(1);
                 let period = if self.freeze_grow != 0 && self.stats.collections >= self.freeze_grow {

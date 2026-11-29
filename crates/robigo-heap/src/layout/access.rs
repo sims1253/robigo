@@ -354,9 +354,10 @@ impl Sexp {
     pub unsafe fn mark_seen_by_c(self) {
         // SAFETY: the caller's contract. An immortal object never moves, so
         // it needs no mark, and is not written (H5: shared objects are
-        // immutable).
+        // immutable); a frozen one is the isolate's own, and may become
+        // ordinary later (a thaw), when it must not move under C.
         unsafe {
-            if !self.has_flag(flags::IMMORTAL) {
+            if self.flags() & (flags::IMMORTAL | flags::FROZEN) != flags::IMMORTAL {
                 self.set_extra(self.extra() | extra::SEEN_BY_C)
             }
         }
