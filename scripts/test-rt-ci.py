@@ -506,8 +506,8 @@ class RtCi(unittest.TestCase):
 
     def test_the_torture_steps_torture_the_cases_and_one_step_the_start(self):
         # every conformance step under a torture mode holds it through the
-        # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step per
-        # boot under the moving collector and gctorture from the creation
+        # start (ROBIGO_TORTURE_AFTER_START=1); the start keeps one step
+        # under the moving collector and gctorture from the creation
         crates = ["robigo-rt", "robigo-rtapi", "robigo-rtcore"]
         plans = rt.steps(crates) + rt.full_move_steps() + rt.freeze_check_steps() + rt.boot_move_steps()
         torture = ("ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_RETRY_TORTURE")
