@@ -1,0 +1,139 @@
+//! GNU R's start after the front end's settings (`setup_Rmainloop`): base
+//! (stage 0: R_ReplFile of `R_HOME`'s `library/base/R/base`, the source
+//! tree's or baseloader.R's `..lazyLoad` from base.rdb), the system profile,
+//! the rest of the start (`.OptRequireMethods`, the site and user profiles,
+//! `.RData`, `.First`, `.First.sys`), the warnings deferred to its end,
+//! `R_init_jit_enabled`, then the boot boundary and the arming of what
+//! waits for the start to be over. One function, so that every caller that
+//! starts R starts it the same way (the council's ruling on deleting M1's
+//! loader, 2026-11-29: the binary first, then the in-process test
+//! sessions).
+
+use robigo_rtcore::Cx;
+use std::path::Path;
+
+/// What the front end settled before the start (its command line and
+/// environment).
+pub struct Opts {
+    /// `--no-site-file` not given.
+    pub site_file: bool,
+    /// `--no-init-file` not given.
+    pub init_file: bool,
+    /// `--restore` (`.RData` restored).
+    pub restore: bool,
+    /// `--quiet` (`R_Quiet`): no greeting.
+    pub quiet: bool,
+    /// The locale categories `setlocale` failed for (`Rf_initialize_R`'s),
+    /// reported as warnings at the start's end.
+    pub failed_locales: Vec<&'static str>,
+}
+
+/// How the start ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Started {
+    /// R is ready for the session.
+    Ready,
+    /// An error in base's file, a profile or the rest of the start, or in
+    /// loading the compiler: R halts (`check_session_exit`'s
+    /// `R_CleanUp(SA_NOSAVE, 1, 0)`, no `.Last`), "Execution halted" written.
+    Halt,
+    /// `R_Suicide`: base's file did not open, or the JIT's start could not
+    /// go on (its message written).
+    Suicide,
+}
+
+/// Start R in `cx` from the tree `home`, after `robigo_rt::install` and
+/// `crate::install`: everything `setup_Rmainloop` does but run the
+/// session. Halt and suicide are the caller's to carry out (the binary
+/// exits). An `Err` is robigo's own failure to start (a stage 0 the
+/// runtime could not run), not R's.
+///
+/// The caller prepares what `Rf_initialize_R` and the front end settle
+/// first: the isolate's locale, `R_Interactive`, the temporary directory,
+/// the environment the start reads (`R_HOME` naming `home`, which base's R
+/// code reads through `R.home()`; the variables `etc/Renviron` sets), and
+/// the grant of environment writes the system profile's `Sys.setenv`
+/// needs. It also holds the heap's torture through the start, if it holds
+/// it (`Cx::hold_torture_until_armed`), before `robigo_rt::install`, which
+/// samples the hold for retry torture; this arms it at the start's end,
+/// where ROBIGO_FAIL_ALLOC_AT is armed.
+pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
+    match robigo_rt::base::stage0(cx, home)? {
+        // an error in base's file or the system profile, and R halts
+        // (check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0), no .Last)
+        robigo_rt::base::Stage0::Halt => {
+            cx.reprintf(b"Execution halted\n");
+            return Ok(Started::Halt);
+        }
+        // R_Suicide: base's file did not open
+        robigo_rt::base::Stage0::Suicide => return Ok(Started::Suicide),
+        robigo_rt::base::Stage0::Done { exprs, stubs } => {
+            // setup_Rmainloop after the system profile: .OptRequireMethods,
+            // the site and user profiles, .RData, .First, .First.sys; an
+            // error there halts R (check_session_exit: R_CleanUp(SA_NOSAVE,
+            // 1, 0), no .Last)
+            let a = robigo_rt::base::AfterProfile {
+                site_file: o.site_file,
+                init_file: o.init_file,
+                restore: o.restore,
+                quiet: o.quiet,
+            };
+            if !robigo_rt::base::after_profile(cx, home, a) {
+                cx.reprintf(b"Execution halted\n");
+                return Ok(Started::Halt);
+            }
+            if std::env::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
+                eprintln!("robigo-rt: stage 0: {exprs} expressions; {stubs} names.c entries not implemented");
+            }
+        }
+    }
+    Ok(finish(cx, &o.failed_locales, true))
+}
+
+/// The start's end, after base: the deferred `setlocale` failures as
+/// warnings (quiet when neither LANG nor LC_ALL is set and not empty), then
+/// "During startup - " and every warning the start collected; with `jit`,
+/// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
+/// boot boundary (with the freeze on, the first collection after it
+/// freezes what the boot left reachable: robigo-heap's freeze.rs) and the
+/// arming of ROBIGO_FAIL_ALLOC_AT and ROBIGO_TORTURE_AFTER_START's torture.
+/// INTERIM(L5): public for M1's loader, which runs no stage 0 and sets the
+/// JIT up when the evaluator is installed (`jit` false); `start` is the
+/// one caller once it goes.
+// R: main.c:setup_Rmainloop
+pub fn finish(cx: &mut Cx, failed_locales: &[&'static str], jit: bool) -> Started {
+    let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+    if (set("LANG") || set("LC_ALL")) && !failed_locales.is_empty() {
+        for c in failed_locales {
+            let _ = cx.warning(&format!("Setting {c} failed, using \"C\"\n"));
+        }
+    }
+    // (every warning the start collected: .First.sys's for a default
+    // package not found, the profiles', the deferred ones)
+    if !cx.collected_warnings().is_empty() {
+        cx.reprintf(b"During startup - ");
+        robigo_rt::repl::print_warnings(cx);
+    }
+    // setup_Rmainloop's last step: R_init_jit_enabled
+    if jit {
+        match robigo_rt::base::init_jit(cx) {
+            robigo_rt::base::JitStart::Done => {}
+            robigo_rt::base::JitStart::Halt => {
+                cx.reprintf(b"Execution halted\n");
+                return Started::Halt;
+            }
+            robigo_rt::base::JitStart::Suicide => return Started::Suicide,
+        }
+    }
+    // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
+    // turns it off) this is the boot boundary: the first collection after
+    // it freezes what the boot left reachable, so no later collection traces
+    // it (robigo-heap's freeze.rs,
+    // docs/ledger/g3/2026-11-21-h-boot-freeze-check.md)
+    cx.freeze_boot_heap();
+    // E9's ROBIGO_FAIL_ALLOC_AT counts the script's allocations, not base's;
+    // ROBIGO_TORTURE_AFTER_START=1's torture starts here too
+    cx.arm_fail_alloc();
+    robigo_rt::arm_torture_after_start(cx);
+    Started::Ready
+}
