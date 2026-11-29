@@ -1279,16 +1279,17 @@ class RtCi(unittest.TestCase):
     # them: keep the two in step). r-home-tools and bytecode-fidelity depend
     # on the build, not the environment, so a step neither keeps nor turns
     # them off.
-    KNOWN = {"bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity", "promise-identity",
-             "r-home-tools", "volume"}
-    BY_ENVIRONMENT = {"collection-schedule", "default-vsize", "inplace-identity", "promise-identity", "volume"}
+    KNOWN = {"bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity", "inplace-speed",
+             "promise-identity", "r-home-tools", "volume"}
+    BY_ENVIRONMENT = {"collection-schedule", "default-vsize", "inplace-identity", "inplace-speed", "promise-identity",
+                      "volume"}
 
     @staticmethod
     def kept_features(env):
         on = lambda name: env.get(name) == "1"
         kept = set()
         if not on("ROBIGO_NO_INPLACE"):
-            kept.add("inplace-identity")
+            kept |= {"inplace-identity", "inplace-speed"}
         if not on("ROBIGO_MATERIALIZE"):
             kept.add("promise-identity")
         if not on("ROBIGO_GCTORTURE") and not on("ROBIGO_RETRY_TORTURE"):

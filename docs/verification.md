@@ -841,6 +841,17 @@ which has no such mode, always runs it.
 | tests/rt/capi/dispatch-inplace.R | the same observer on a method's write to an argument only the generic's promise references |
 | tests/rt/capi/link-lifetime.R | the same observer on when stack links end (STARTASSIGN, INCLNKSTK) |
 
+**`inplace-speed`**: the case's loops write a large object in place, once
+per iteration. Its recording does not depend on that, but under
+`ROBIGO_NO_INPLACE=1` every write copies its target, so the loops are
+quadratic and the case outlasts its timeout there; it does not run in that
+mode. Keep such loops in a case of their own, so the rest of the
+assertions still run under the mode.
+
+| case | the loops |
+|---|---|
+| tests/r/subset/copy-semantics-loops.R | `big[i] <- i` over 50,000 doubles, then growing, list, named and matrix loops of 10,000 to 20,000 writes: about 93 s under the mode against the 20 s timeout, 0.15 s in the default mode (#1026) |
+
 **`collection-schedule`**: the recording depends on where collections
 happen. The case is not run under gctorture (`ROBIGO_GCTORTURE=1`, a
 collection at every allocation) or retry torture
