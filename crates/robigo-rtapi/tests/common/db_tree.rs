@@ -237,6 +237,11 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
         let c = std::path::absolute(&c).map_err(|e| format!("ROBIGO_RESEARCH_CACHE: {e}"))?;
         cmd.env("ROBIGO_RESEARCH_CACHE", c);
     }
+    // (and a compiler named by a path, which the script runs: a bare name
+    // is looked up in PATH there as here)
+    if let Some(cc) = std::env::var_os("CC").filter(|c| c.as_encoded_bytes().contains(&b'/')) {
+        cmd.env("CC", std::path::absolute(&cc).map_err(|e| format!("CC: {e}"))?);
+    }
     let o = cmd.output().map_err(|e| format!("running {script}: {e}"))?;
     if !o.status.success() {
         let err = String::from_utf8_lossy(&o.stderr);
