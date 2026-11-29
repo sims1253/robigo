@@ -254,8 +254,41 @@ const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 const BOOTED_BY: &str = "ROBIGO_RTAPI_BOOTED_BY";
 
 /// The variables whose values are paths the parent's working directory
-/// resolves, made absolute for the child, which runs in a private home.
-const PATH_VARS: &[&str] = &["ROBIGO_ORACLE_LIBRARY", "ROBIGO_BC_CROSSCHECK_REPORT", "ROBIGO_RSRC"];
+/// resolves, made absolute for the child, which runs in a private home
+/// ([`for_child`]).
+const PATH_VARS: &[&str] = &[
+    "ROBIGO_ORACLE_LIBRARY",
+    "ROBIGO_BC_CROSSCHECK_REPORT",
+    "ROBIGO_RSRC",
+    "ROBIGO_RESEARCH_CACHE",
+    "ROBIGO_GC_FREEZE_CHECK_REPORT",
+    "ROBIGO_GC_PIN_REPORT",
+];
+
+/// `var`'s value `v` as the child must see it to mean what it means here:
+/// a path made absolute against this process's working directory. Values
+/// that are no path stay: an empty one (no report, the default), and
+/// ROBIGO_GC_PIN_REPORT's `0` (off) and `1` (to stderr: diag.rs). An empty
+/// ROBIGO_ORACLE_LIBRARY names the working directory (its readers join
+/// onto it), so it becomes this one.
+fn for_child(var: &str, v: std::ffi::OsString) -> std::ffi::OsString {
+    let cwd = || std::env::current_dir().expect("the working directory").into_os_string();
+    match (var, v.to_str()) {
+        ("ROBIGO_ORACLE_LIBRARY", Some("")) => cwd(),
+        (_, Some("")) => v,
+        ("ROBIGO_GC_PIN_REPORT", Some("0" | "1")) => v,
+        _ => std::path::absolute(&v).expect("an absolute path").into_os_string(),
+    }
+}
+
+/// A directory removed when this goes, a panic's unwinding included.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// How long a child of [`booted`] may run before it is killed with its
 /// process group and reported as hung (rdb_crosscheck's compiles of base's
@@ -328,8 +361,8 @@ fn run_child(name: &str) {
     let exe = std::env::current_exe().expect("the test binary");
     // (in a directory of its own: a fixed name in the temporary directory
     // could meet another run's)
-    let logs = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "booted-log");
-    let log = logs.join("out.log");
+    let logs = RemoveOnDrop(db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "booted-log"));
+    let log = logs.0.join("out.log");
     let out = std::fs::File::create(&log).expect("the booted test's log");
     let err = out.try_clone().expect("the booted test's log");
     let mut cmd = db_tree::command_in(&exe, &checkout);
@@ -349,8 +382,8 @@ fn run_child(name: &str) {
         .env_remove("TZDIR")
         .current_dir(db_tree::private_home());
     for var in PATH_VARS {
-        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            cmd.env(var, std::path::absolute(&v).expect("an absolute path"));
+        if let Some(v) = std::env::var_os(var) {
+            cmd.env(var, for_child(var, v));
         }
     }
     cmd.process_group(0).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
@@ -391,7 +424,7 @@ fn run_child(name: &str) {
     // (bytes: a child's output need not be UTF-8)
     let bytes = std::fs::read(&log).unwrap_or_else(|e| panic!("{name}: reading its output {}: {e}", log.display()));
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    let _ = std::fs::remove_dir_all(&logs);
+    drop(logs);
     assert!(ended, "{name}: no end in {CHILD_SECS} s in its own process; its output:\n{text}");
     assert!(status.success(), "{name} failed in its own process ({status}); its output:\n{text}");
     // (libtest's summary of the one test: an exact name that matched none
