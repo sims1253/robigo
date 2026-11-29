@@ -258,7 +258,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         if body.is_err()
             && let Some(e) = err
         {
-            cx.warning(&format!("Problem closing connection:  {e}"))?;
+            cx.warning(&e)?;
         }
     }
     let (mut lines, oenc, last) = body?;
@@ -509,7 +509,7 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         if body.is_err()
             && let Some(e) = err
         {
-            cx.warning(&format!("Problem closing connection:  {e}"))?;
+            cx.warning(&e)?;
         }
     }
     let res = body?;

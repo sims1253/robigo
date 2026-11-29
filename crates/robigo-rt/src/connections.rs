@@ -36,6 +36,7 @@ use std::ffi::{CString, c_char, c_int};
 use std::fs::File;
 use std::io::{Read, Write};
 
+pub mod binary;
 pub mod readers;
 pub mod scan;
 mod stdio;
@@ -2642,6 +2643,21 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
     r.map_err(|m| cx.error(&m))
 }
 
+/// `translateChar0(s)` (`CHAR(s)` with `use_bytes`; the same for a "bytes"
+/// string): the string's bytes in the native encoding, "NA" for
+/// `NA_character_`.
+// R: sysutils.c:translateChar0
+fn translate_char0<'a>(cx: &Cx, c: Char<'a>, use_bytes: bool) -> std::borrow::Cow<'a, [u8]> {
+    if c == cx.na_string() {
+        return std::borrow::Cow::Borrowed(b"NA");
+    }
+    if use_bytes {
+        return std::borrow::Cow::Borrowed(c.bytes());
+    }
+    robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
+        .unwrap_or(std::borrow::Cow::Borrowed(c.bytes()))
+}
+
 /// `writeLines(text, con, sep, useBytes)`: each string then `sep`, to the
 /// connection (opened in mode "wt" and closed again if it was not open);
 /// to the console for `stdout()` and `stderr()`.
@@ -2659,17 +2675,6 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     let use_bytes = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 3));
     if use_bytes == NA_INTEGER {
         return Err(cx.error("invalid 'useBytes' argument"));
-    }
-    // translateChar0 (CHAR for a "bytes" string) or CHAR
-    fn bytes_of<'a>(cx: &Cx, c: Char<'a>, use_bytes: bool) -> std::borrow::Cow<'a, [u8]> {
-        if c == cx.na_string() {
-            return std::borrow::Cow::Borrowed(b"NA");
-        }
-        if use_bytes {
-            return std::borrow::Cow::Borrowed(c.bytes());
-        }
-        robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
-            .unwrap_or(std::borrow::Cow::Borrowed(c.bytes()))
     }
     let use_bytes = use_bytes != 0;
     let wasopen = flags(cx, n)?.isopen;
@@ -2691,7 +2696,7 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             if sep.is_empty() {
                 return Err(cx.error("'Rf_translateChar0' must be called on a CHARSXP, but got 'NULL'"));
             }
-            bytes_of(cx, sep.get(0), use_bytes).into_owned()
+            translate_char0(cx, sep.get(0), use_bytes).into_owned()
         };
         if args.get(cx, 0).as_vector::<Char<'_>>().is_none() {
             return Err(altrep(cx));
@@ -2701,7 +2706,7 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             {
                 let text = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked");
                 for i in 0..text.len() {
-                    buf.extend_from_slice(&bytes_of(cx, text.get(i), use_bytes));
+                    buf.extend_from_slice(&translate_char0(cx, text.get(i), use_bytes));
                     buf.extend_from_slice(&sep);
                 }
             }
@@ -2721,9 +2726,8 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             let mut slots = table(cx).slots.borrow_mut();
             match usize::try_from(n).ok().and_then(|i| slots.get_mut(i)).and_then(|s| s.as_deref_mut()) {
                 None => Err("invalid connection".to_string()),
-                Some(c) => {
-                    (0..text.len()).try_for_each(|i| rconn_printf(c, &[&bytes_of(cx, text.get(i), use_bytes), &sep]))
-                }
+                Some(c) => (0..text.len())
+                    .try_for_each(|i| rconn_printf(c, &[&translate_char0(cx, text.get(i), use_bytes), &sep])),
             }
         };
         r.map_err(|m| cx.error(&m))?;
