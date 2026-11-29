@@ -1388,7 +1388,13 @@ fn dummy_fgetc_conv(con: &mut Connection, ic: &mut InConv) -> i32 {
 /// (R: gram.c:con_getc).
 pub(super) fn con_read_all_parse(i: &mut Interp, n: i32) -> RResult<Vec<u8>> {
     let con = i.conns.get(n)?;
-    if con.inconv.is_none() && !matches!(con.kind, ConnKind::Gz { xz: Some(_), .. }) {
+    // (pushed-back lines and a saved character come back as they are:
+    // Rconn_fgetc's character loop)
+    if con.inconv.is_none()
+        && !matches!(con.kind, ConnKind::Gz { xz: Some(_), .. })
+        && con.pushback.is_empty()
+        && con.save == -1000
+    {
         // Rconn_fgetc's CR and CR LF mapping, which the lexer relies on
         let raw = con_read_all(i, n)?;
         return Ok(match robigo_syntax::text_connection_lines(&raw) {
