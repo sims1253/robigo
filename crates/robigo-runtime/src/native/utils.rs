@@ -111,6 +111,8 @@ fn edit(i: &mut Interp, call: &Value, args: &[Arg]) -> RResult<Value> {
     let Ok(raw) = std::fs::read(&path) else {
         return Err(Flow::error_call(call.clone(), "unable to open file to read"));
     };
+    // R_ParseFile reads it with R_fgetc (the CR of a CR LF dropped)
+    let raw = robigo_syntax::r_fgetc_lines(&raw);
     let exprs = match crate::builtins::parsing::parse_file(i, &raw, &srcfile)? {
         Ok(v) => v,
         Err((msg, line)) => {

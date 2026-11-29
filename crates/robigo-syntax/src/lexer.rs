@@ -245,6 +245,22 @@ pub struct Lexed<'a> {
     pub line_directives: Vec<LineDirective>,
 }
 
+/// Whether the UTF-8 bytes `a b c` are one of glibc's `iswblank`
+/// characters beyond ASCII (U+1680, U+2000 to U+2006, U+2008 to U+200A,
+/// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
+/// 4.6.2's SkipSpace skips in a UTF-8 session.
+// R: gram.y:SkipSpace
+fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
+    matches!(
+        (a, b, c),
+        (0xe1, 0x9a, 0x80)
+            | (0xe2, 0x80, 0x80..=0x86)
+            | (0xe2, 0x80, 0x88..=0x8a)
+            | (0xe2, 0x81, 0x9f)
+            | (0xe3, 0x80, 0x80)
+    )
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '.'
 }
@@ -496,8 +512,11 @@ impl<'a> Lexer<'a> {
                 if i >= len {
                     break;
                 }
+                // SkipSpace: space, tab, form feed and (a UTF-8 session's
+                // iswblank, glibc's) the Unicode blanks; not CR, not U+00A0
+                // R: gram.y:SkipSpace
                 match bytes[i] {
-                    b'\t' | b'\r' | 0x0c => i += 1,
+                    b'\t' | 0x0c => i += 1,
                     b'#' => {
                         // SkipComment: `#line` at the start of a line
                         // (`xxcolno == 1`) is a directive, read to its
@@ -524,7 +543,7 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
-                    0xc2 if i + 1 < len && bytes[i + 1] == 0xa0 => i += 2, // U+00A0
+                    0xe1..=0xe3 if i + 2 < len && is_unicode_blank(bytes[i], bytes[i + 1], bytes[i + 2]) => i += 3,
                     _ => break,
                 }
             }
@@ -659,8 +678,8 @@ impl<'a> Lexer<'a> {
             return Err(self.lex_err("invalidMBCS", "invalid multibyte character in parser"));
         }
         while let Some(c) = self.peek_char() {
-            if matches!(c, ' ' | '\t' | '\x0c' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}')
-            {
+            let b = |k: usize| self.byte_at(self.pos + k);
+            if matches!(c, ' ' | '\t' | '\x0c') || is_unicode_blank(b(0), b(1), b(2)) {
                 self.pos += c.len_utf8();
             } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
                 // invalid UTF-8: mbcs_get_next raises, or runs out of input
@@ -1461,6 +1480,12 @@ impl<'a> Lexer<'a> {
                 }
                 return Ok(Tok::Special(&self.src[start..i]));
             }
+            // a NUL is the C string's end: token() returns 0, bison's end of
+            // file
+            0 => return Err(self.err("unexpected end of file", start, false)),
+            // a byte token() returns as itself, no token of the grammar
+            // (a control character, CR): bison's undefined token
+            b if b < 0x80 => return Err(self.err("unexpected invalid token", start, false)),
             _ => return Err(self.err("unexpected input", start, false)),
         };
         self.pos += len;

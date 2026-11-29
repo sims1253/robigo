@@ -1284,6 +1284,10 @@ fn restore_global_env(cx: &mut Cx, quiet: bool) -> bool {
 /// the result is `check_session_exit`'s (false: R halts).
 // R: main.c:R_LoadProfile, R_ReplFile
 fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, exprs: &mut usize) -> bool {
+    // R_Parse1File reads the file with R_fgetc, which drops the CR of a
+    // CR LF (a lone CR stays, and the lexer rejects it)
+    let bytes = robigo_syntax::r_fgetc_lines(bytes);
+    let bytes = &bytes[..];
     let text = robigo_syntax::lexable(bytes);
     let source = robigo_syntax::Source::new(&text, bytes);
     let arena = robigo_syntax::Arena::new();

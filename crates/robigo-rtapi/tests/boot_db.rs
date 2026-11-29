@@ -203,6 +203,39 @@ fn the_start_up_files_are_read_as_gnu_r_reads_them() {
     assert_eq!((out2.as_str(), err2.as_str(), status2), ("", halted.as_str(), Some(1)));
 }
 
+/// A user profile with CR LF line ends: R_Parse1File reads it with
+/// R_fgetc, which drops the CR before a LF; a lone CR stays, and the lexer
+/// rejects it as bison's undefined token, the CR shown in the context
+/// (recorded with GNU R 4.6.2 on the oracle). #1062.
+#[test]
+fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
+    let dir = std::env::temp_dir().join(format!("robigo-boot-db-crlf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("s.R");
+    std::fs::write(&script, "cat(\"script ran\\n\")\n").unwrap();
+    let run = |name: &str, text: &str| {
+        let f = dir.join(name);
+        std::fs::write(&f, text).unwrap();
+        boot(&[script.as_os_str()], &[("R_PROFILE_USER", f.as_os_str()), ("R_ENVIRON_USER", "".as_ref())])
+    };
+    let crlf = run("crlf", "cat(\"a\\n\")\r\ncat(\"b\\n\")\r\n");
+    let lone = run("lone", "cat(\"a\\n\")\r\nx <- 1\r 2\r\ncat(\"b\\n\")\r\n");
+    // a NUL is the end of token()'s C string: bison's end of file, and the
+    // end of the context, which shows nothing
+    let nul = run("nul", "cat(\"a\\n\")\nx <- 1 \0 2\ncat(\"b\\n\")\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(crlf, ("a\nb\nscript ran\n".to_string(), String::new(), Some(0)));
+    assert_eq!(
+        lone,
+        (
+            "a\n".to_string(),
+            "Error: 2:7: unexpected invalid token\n2: x <- 1\r\n          ^\nExecution halted\n".to_string(),
+            Some(1)
+        )
+    );
+    assert_eq!(nul, ("a\n".to_string(), "Error: 2:8: unexpected end of file\nExecution halted\n".to_string(), Some(1)));
+}
+
 /// A user profile's errors as GNU R 4.6.2 handles them (recorded on the
 /// oracle): `R_LoadProfile`'s SETJMP, not R_ReplFile's, takes them, so the
 /// statements before a syntax error run, the error (with the failing
