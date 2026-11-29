@@ -287,8 +287,9 @@ impl Cx {
 
     /// Take a pending user interrupt (a SIGINT [`note_sigint`] noted, or
     /// [`Cx::set_interrupt_pending`]) unless interrupts are suspended,
-    /// without running the hook: true when there was one. The console's
-    /// read takes it so (sys-std.c's `handleInterrupt`, `onintrNoResume`).
+    /// without running the hook: true when there was one, which the caller
+    /// then delivers (it is no longer pending). The console's read takes it
+    /// so (sys-std.c's `handleInterrupt`, `onintrNoResume`).
     #[inline]
     pub fn take_user_interrupt(&mut self) -> bool {
         let st = self.ctxs();

@@ -152,17 +152,18 @@ fn an_interrupt_at_the_interactive_prompt_starts_a_new_statement() {
     let want = ("> + > [1] 2\n> [1] 5\n> \n", "\n", Some(0));
     // GNU R's transcript under the default boot (the system profile's
     // options(keep.source = interactive()) included)
-    let (out, err, status) = interrupt_session("");
+    let (out, err, status) = interrupt_session();
     assert_eq!((out.as_str(), err.as_str(), status), want);
 }
 
 /// [`an_interrupt_at_the_interactive_prompt_starts_a_new_statement`]'s
-/// session under `boot` (ROBIGO_RT_BOOT): (stdout, stderr, status).
-fn interrupt_session(boot: &str) -> (String, String, Option<i32>) {
+/// session under the default boot: (stdout, stderr, status).
+fn interrupt_session() -> (String, String, Option<i32>) {
     use std::io::Write;
     let mut cmd = db_tree::rt_command();
     cmd.args(["--no-readline", "--interactive", "--no-save", "--quiet"])
-        .env("ROBIGO_RT_BOOT", boot)
+        // (the default boot, whatever the caller's mode)
+        .env("ROBIGO_RT_BOOT", "")
         .env("LANGUAGE", "en")
         .env("LC_ALL", "C.UTF-8")
         .env("TZ", "UTC")

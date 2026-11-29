@@ -1933,9 +1933,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // (ppoll and the signal mask are not Miri's)
     fn wait_readable_or_checks_before_it_waits() {
+        use std::os::fd::{FromRawFd, OwnedFd};
         let mut fds = [0; 2];
         // SAFETY: a valid array of two fds for pipe to fill.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // closed however the test ends
+        // SAFETY: both fds were just opened by pipe and are owned here only.
+        let _guard = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         // nothing to read: a pending interrupt is taken, not waited past
         assert_eq!(super::wait_readable_or(fds[0], || true).unwrap(), super::Ready::Interrupt);
         // input: the wait ends with it, after at least one check
@@ -1951,9 +1955,10 @@ mod tests {
             checks += 1;
             false
         });
+        // (the writer joined first: it writes to an fd the guard owns)
+        t.join().unwrap();
         assert_eq!(ready.unwrap(), super::Ready::Input);
         assert!(checks >= 1);
-        t.join().unwrap();
         // a panicking check: the thread's mask comes back all the same
         let r = std::panic::catch_unwind(|| super::wait_readable_or(fds[0], || panic!("check")));
         assert!(r.is_err());
@@ -1963,11 +1968,6 @@ mod tests {
         unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut now) };
         // SAFETY: `now` was filled in above.
         assert_eq!(unsafe { libc::sigismember(&now, libc::SIGINT) }, 0);
-        // SAFETY: both fds are open and ours.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
     }
 
     use super::wcstod_of;
