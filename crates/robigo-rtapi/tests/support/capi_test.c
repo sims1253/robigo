@@ -6,6 +6,7 @@
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -559,4 +560,20 @@ SEXP rt_altrep_list(SEXP v)
     R_set_altrep_Length_method(c, data1_length);
     R_set_altlist_Elt_method(c, list_elt);
     return new_counted(c, v);
+}
+
+/* ---- printing external pointers and weak references ------------------- */
+
+/* an external pointer to the address `addr` (a double), its tag and
+ * protected value R_NilValue (pointers_and_weak_references_print) */
+SEXP rt_extptr(SEXP addr)
+{
+    return R_MakeExternalPtr((void *)(uintptr_t)asReal(addr), R_NilValue, R_NilValue);
+}
+
+/* a weak reference whose key, value and finalizer are R_NilValue
+ * (pointers_and_weak_references_print) */
+SEXP rt_weakref(void)
+{
+    return R_MakeWeakRef(R_NilValue, R_NilValue, R_NilValue, FALSE);
 }

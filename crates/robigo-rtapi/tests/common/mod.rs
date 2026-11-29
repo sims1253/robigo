@@ -1,15 +1,28 @@
-//! A session for the C API's tests: an isolate with the evaluator, the C
-//! API and base (GNU R 4.6.2's own R code from the pinned tree), its console
-//! captured, and `tests/support/capi_test.c` loaded: built once per test
-//! binary with `cc -fPIC -shared` against GNU R's public headers, robigo's
-//! `Rinternals.h` in front, as a package is.
+//! A session for the C API's tests: an isolate with the evaluator and the
+//! C API, its console captured, and `tests/support/capi_test.c` loaded:
+//! built once per test binary with `cc -fPIC -shared` against GNU R's public
+//! headers, robigo's `Rinternals.h` in front, as a package is.
+//!
+//! A [`Session::new`] has base, started GNU R's way ([`robigo_rtapi::boot`]:
+//! base's database tree of cargo's robigo-rt, the system profile and the
+//! rest of the start, the JIT's start), and so only in a process of its own:
+//! the start writes the process environment (the Renviron files, the system
+//! profile's `Sys.setenv`), which no test may do while libtest runs others
+//! beside it. A test that needs one is wrapped in [`booted`], which runs it
+//! again alone in a child of the test binary (the council's ruling 3 on
+//! deleting M1's loader, 2026-11-29). A [`Session::bare`] has no base and
+//! runs anywhere.
 
 #![allow(dead_code)]
+
+#[path = "db_tree.rs"]
+pub mod db_tree;
 
 use robigo_rt::Profile;
 use robigo_rtcore::{Console, Cx, OwnedIsolate, RError, Ref, SharedBuf, View};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// The repository root.
 pub fn root() -> PathBuf {
@@ -175,6 +188,11 @@ pub fn remove_stale_objects(dir: &Path, keep: &Path) {
     }
 }
 
+/// `p` as an R string literal.
+pub fn lit(p: &Path) -> String {
+    format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// A described value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -218,6 +236,186 @@ pub fn peek_message(cx: &Cx, e: &RError) -> String {
     }
 }
 
+// ---- booted children ---------------------------------------------------------
+
+/// The variable that makes a process a child of [`booted`]: its value is
+/// the one test the child runs. A test binary started from that child for
+/// another test (capi.rs's death tests) does not take itself for one, and
+/// the child's other children (cc) are no test binaries.
+const BOOTED: &str = "ROBIGO_RTAPI_BOOTED";
+
+/// The variable that names, in a child of [`booted`], the `R_HOME` tree the
+/// parent made: base's database tree of cargo's robigo-rt.
+const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
+
+/// How long a child of [`booted`] may run before it is killed with its
+/// process group and reported as hung (rdb_crosscheck's compiles of base's
+/// closures are the longest; a tortured boot without
+/// `ROBIGO_TORTURE_AFTER_START` takes seconds per session).
+const CHILD_SECS: u64 = 1800;
+
+/// The running test's name: libtest runs every test on a thread named for
+/// it, whatever `--test-threads` (library/test's `run_test`), and its main
+/// thread waits for it.
+pub fn this_test() -> String {
+    match std::thread::current().name() {
+        Some(n) if n != "main" => n.to_owned(),
+        n => panic!("robigo: a booted test runs on the thread libtest names for it, not on {n:?}"),
+    }
+}
+
+/// Run the calling test's body `f` with base started GNU R's way: in this
+/// process when it is the test's own child (the marker names this test),
+/// else in that child, which this starts: the test binary again with
+/// `--exact NAME --test-threads=1 --nocapture`, in a process group of its
+/// own, killed with its children after [`CHILD_SECS`], its output relayed
+/// (shown on a failure, or with `--nocapture`). The child's environment is
+/// set here, on its command: base's database tree of cargo's robigo-rt
+/// (made once per test process, [`db_tree::ensure_db_tree`], and named to
+/// the child), `R_HOME` and its directories as the front end exports them
+/// (`boot::export_r_home`), the conformance cases' settings
+/// (`R_DEFAULT_PACKAGES=NULL`, `LANGUAGE=en`, `C.UTF-8`, UTC; robigo-
+/// conformance's `command`), none of the user's start-up variables, a
+/// private `HOME`, also its working directory ([`db_tree::command_in`]).
+/// The observation modes stay: a step's torture applies to the child.
+pub fn booted(f: impl FnOnce()) {
+    let name = this_test();
+    if in_booted_child(&name) {
+        f();
+    } else {
+        run_child(&name);
+    }
+}
+
+fn in_booted_child(name: &str) -> bool {
+    std::env::var_os(BOOTED).is_some_and(|v| v == name)
+}
+
+/// The tree a [`Session::new`] starts from; panics outside a child of
+/// [`booted`] (or on another thread than its test's).
+fn boot_home() -> PathBuf {
+    let name = this_test();
+    assert!(
+        in_booted_child(&name),
+        "robigo: Session::new starts base, which writes the process environment: it runs only in a child \
+         process of its own test; wrap the body of `{name}` in common::booted(|| ...)"
+    );
+    PathBuf::from(std::env::var_os(BOOT_HOME).expect("robigo: a booted child without its tree"))
+}
+
+fn run_child(name: &str) {
+    use std::os::unix::process::CommandExt;
+    let checkout = db_tree::ensure_db_tree(Path::new(env!("CARGO_BIN_EXE_robigo-rt")));
+    let home = checkout.join(".robigo/rt-home-db");
+    let exe = std::env::current_exe().expect("the test binary");
+    let log = std::env::temp_dir().join(format!("robigo-rtapi-booted-{}-{name}.log", std::process::id()));
+    let out = std::fs::File::create(&log).expect("the booted test's log");
+    let err = out.try_clone().expect("the booted test's log");
+    let mut cmd = db_tree::command_in(&exe, &checkout);
+    cmd.args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(BOOTED, name)
+        .env(BOOT_HOME, &home)
+        // (boot::export_r_home's, which prepare_env makes again: the same)
+        .env("R_HOME", &home)
+        .env("R_SHARE_DIR", home.join("share"))
+        .env("R_INCLUDE_DIR", home.join("include"))
+        .env("R_DOC_DIR", home.join("doc"))
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .env("LANGUAGE", "en")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env_remove("TZDIR")
+        .current_dir(db_tree::private_home())
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    let mut child = cmd.spawn().expect("the booted test's process");
+    let pid = child.id() as i32;
+    // the leader's end observed without reaping it (waitid's WNOWAIT): its
+    // zombie keeps the group's id, so the kill below cannot reach a group
+    // that reused it (robigo-rtcore's fork_tests.rs `isolated`)
+    let until = Instant::now() + Duration::from_secs(CHILD_SECS);
+    let ended = loop {
+        // SAFETY: a zeroed siginfo is plain data, valid as an out-argument.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: P_PID of our own child, not reaped (WNOWAIT); `info` a
+        // live out-argument.
+        let r = unsafe {
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG)
+        };
+        // SAFETY: waitid filled `info` when it returned 0.
+        if r == 0 && unsafe { info.si_pid() } == pid {
+            break true;
+        }
+        if r != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            panic!("{name}: waitid: {}", std::io::Error::last_os_error());
+        }
+        if Instant::now() >= until {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // the group's other members (what the test left running), killed, as is
+    // the leader if it did not end; only then the leader reaped
+    let others = group_members(pid);
+    if !ended || !others.is_empty() {
+        // SAFETY: our own process group, its id held by the unreaped leader.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let status = child.wait().expect("the booted test's status");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    assert!(ended, "{name}: no end in {CHILD_SECS} s in its own process; its output:\n{text}");
+    assert!(status.success(), "{name} failed in its own process ({status}); its output:\n{text}");
+    // (libtest's summary of the one test: an exact name that matched none
+    // says "0 passed")
+    assert!(text.contains("test result: ok. 1 passed"), "{name}: its own process ran no such test:\n{text}");
+    assert!(others.is_empty(), "{name}: processes {others:?} of its group outlived it");
+    print!("{text}");
+}
+
+/// The processes of process group `pgid` other than `pgid` itself, from
+/// `/proc/<pid>/stat` (its 5th field).
+fn group_members(pgid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        if pid == pgid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // after the command's closing parenthesis: state, ppid, pgrp
+        let fields: Vec<&str> = stat.rsplit_once(')').map_or("", |(_, r)| r).split_whitespace().collect();
+        if fields.get(2).and_then(|g| g.parse::<i32>().ok()) == Some(pgid) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// The front end's environment for a start from `home`
+/// (`boot::prepare_env`: `R_HOME` and its directories, the system, site
+/// and user Renviron files), once per process, before its first isolate.
+fn prepare_env_once(home: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        // SAFETY: prepare_env's contract, that no other thread reads or
+        // writes the environment meanwhile. This process is a child of
+        // `booted` (boot_home checked its marker), which runs one test
+        // (`--exact NAME --test-threads=1`): libtest runs it on a thread of
+        // its own, this one, and its main thread waits in a channel's
+        // `recv` until the test ends (library/test's run_tests, its
+        // concurrency-1 loop), reading nothing; the Rust runtime starts no
+        // thread. The threads the booted tests start come after their
+        // Session::new: dynload.rs's `handshake` thread, which reads clib's
+        // lock (`env_lock_is_free`), never the environment. (capi.rs's
+        // `child_export_without_isolate` thread is in a test that boots
+        // nothing.) The support objects the sessions load start none.
+        unsafe { robigo_rtapi::boot::prepare_env(home, true) }
+    });
+}
+
 pub struct Session {
     pub iso: OwnedIsolate,
     pub out: SharedBuf,
@@ -225,22 +423,107 @@ pub struct Session {
 }
 
 impl Session {
-    /// A session in profile `p` with the support library loaded.
+    /// A session in profile `p` with base started as robigo-rt starts it
+    /// for an Rscript (`--no-echo --no-restore`, not interactive; the
+    /// binary's `run`, its `boot::start` options) from base's database
+    /// tree, and the support library loaded. Only in a child of
+    /// [`booted`] (it panics elsewhere). `ROBIGO_TORTURE_AFTER_START=1`
+    /// holds the environment's torture through the start, as the binary
+    /// holds it (rt-ci's torture steps set it): the start is tortured
+    /// otherwise, as GNU R's is.
     pub fn new(p: Profile) -> Session {
+        Session::start(Some(p))
+    }
+
+    /// [`Session::new`] whose profiles are GNU R's JIT decisions (none
+    /// forced), as the binary's.
+    pub fn jit() -> Session {
+        Session::start(None)
+    }
+
+    fn start(p: Option<Profile>) -> Session {
+        let home = boot_home();
+        prepare_env_once(&home);
+        if let Err(m) = robigo_rt::torture_after_start_check() {
+            panic!("robigo-rt: {m}");
+        }
+        let mut iso = OwnedIsolate::new();
+        // SAFETY: EnvWrites::assume's contract, for this process (a child
+        // of `booted`, boot_home checked): the writes happen on this thread,
+        // the test's. Of the process's other threads, libtest's main thread
+        // waits in `recv` for the test's end and reads nothing; dynload.rs's
+        // `handshake` thread reads clib's lock only, never the environment;
+        // no other test runs here. A test's isolates live one at a time (a
+        // Session per profile, each dropped before the next), and on a glibc
+        // older than 2.41 clib's writer refuses a write while several live.
+        // The support objects (tests/support/*.c) start no threads.
+        iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
+        let (console, out, err) = Console::capture();
+        let cx = iso.cx();
+        // (the binary's order: the hold before the start allocates)
+        if robigo_heap::torture_after_start_from_env() {
+            cx.hold_torture_until_armed();
+        }
+        cx.replace_console(console);
+        // the binary's setup before boot::start (robigo-rtapi's main.rs run)
+        let loc = robigo_rtcore::clib::env_locale();
+        let utf8 = if loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
+            true
+        } else if loc.codeset == b"ANSI_X3.4-1968" {
+            false
+        } else {
+            panic!("robigo-rt: a locale whose codeset is '{}'", String::from_utf8_lossy(&loc.codeset))
+        };
+        cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: loc.collate_c });
+        cx.set_locale_names(loc.names);
+        cx.set_no_echo(true);
+        robigo_rtbuiltins::sysutils::seed_rand();
+        robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).unwrap_or_else(|m| panic!("Fatal error: {m}"));
+        robigo_rt::install_with(cx, p);
+        robigo_rtbuiltins::sysutils::set_interactive(cx, false);
+        robigo_rtapi::install(cx);
+        let o = robigo_rtapi::boot::Opts {
+            site_file: true,
+            init_file: true,
+            restore: false,
+            quiet: true,
+            failed_locales: loc.failed,
+        };
+        let started = robigo_rtapi::boot::start(cx, &home, o);
+        cx.flush_console();
+        let (o, e) = (out.take(), err.take());
+        // (a start that wrote anything, a warning say, is no clean start)
+        if started != Ok(robigo_rtapi::boot::Started::Ready) || !o.is_empty() || !e.is_empty() {
+            panic!(
+                "starting R from {}: {started:?}; its console:\n{}{}",
+                home.display(),
+                String::from_utf8_lossy(&o),
+                String::from_utf8_lossy(&e)
+            );
+        }
+        let mut s = Session { iso, out, err };
+        // (the path as an R string literal)
+        s.val(&format!("invisible(dyn.load({}))", lit(support_so())));
+        // (the library's log is per thread: a test that failed before it
+        // read the log must not leave entries for the next one)
+        s.val("invisible(.Call(\"rt_log_take\"))");
+        s
+    }
+
+    /// A session in profile `p` without base (the evaluator, its
+    /// primitives and internals, and the C API), the support library loaded
+    /// through `.Internal(dyn.load(...))`: anywhere, several at once. Its
+    /// isolate is not given the process environment.
+    pub fn bare(p: Profile) -> Session {
         let mut iso = OwnedIsolate::new();
         let (console, out, err) = Console::capture();
         let cx = iso.cx();
         cx.replace_console(console);
         robigo_rt::install_with(cx, Some(p));
         robigo_rtapi::install(cx);
-        robigo_rt::base::load(cx, &rsrc()).expect("loading base");
         let mut s = Session { iso, out, err };
-        // (the path as an R string literal)
-        let so = support_so().display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        s.val(&format!("invisible(dyn.load(\"{so}\"))"));
-        // (the library's log is per thread: a test that failed before it
-        // read the log must not leave entries for the next one)
-        s.val("invisible(.Call(\"rt_log_take\"))");
+        s.val(&format!(".Internal(dyn.load({}, TRUE, TRUE, \"\"))", lit(support_so())));
+        s.val(".Call(\"rt_log_take\")");
         s
     }
 
@@ -310,9 +593,23 @@ impl Session {
         }
     }
 
+    /// The console's output stream since the last call.
+    pub fn stdout(&mut self) -> String {
+        self.iso.cx().flush_console();
+        String::from_utf8_lossy(&self.out.take()).into_owned()
+    }
+
     /// The console's error stream since the last call.
     pub fn stderr(&mut self) -> String {
         self.iso.cx().flush_console();
         String::from_utf8_lossy(&self.err.take()).into_owned()
+    }
+}
+
+impl Drop for Session {
+    /// The session's temporary directory removed, as R_CleanUp removes it
+    /// (`R_CleanTempDir`; a bare session has none).
+    fn drop(&mut self) {
+        robigo_rtbuiltins::sysutils::clean_temp_dir(self.iso.cx());
     }
 }

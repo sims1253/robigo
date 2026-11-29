@@ -11,7 +11,8 @@
 //! `ROBIGO_RT_BOOT=m1` or `stage0` needs neither.
 //!
 //! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
-//! binaries that use it do not need `common`'s C API session.
+//! binaries that use it do not need `common`'s C API session, which has it
+//! as `common::db_tree` (its booted children start from such a tree).
 
 #![allow(dead_code)]
 

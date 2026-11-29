@@ -1,6 +1,7 @@
 //! The C API over robigo-rt (docs/g3.md §3 item 6, §6.5, §11): package C
 //! code (`tests/support/capi_test.c`, built as a package is) called through
-//! `.Call` in a session with base loaded.
+//! `.Call` in a session with base started GNU R's way, each such test in a
+//! child process of its own (`common::booted`).
 //!
 //! - E8 across a C frame, in both profiles: an `on.exit` that catches its
 //!   own error during an unwind leaves the outer condition; an
@@ -110,34 +111,40 @@ fn every_export_is_a_dynamic_symbol() {
 /// frame that evaluated `f`.
 #[test]
 fn e8_an_on_exit_that_catches_its_own_error_leaves_the_outer_condition_across_a_c_frame() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("f <- function() { on.exit(.Call(\"rt_catch_inner\")); .Call(\"rt_error\", \"outer\") }");
-        assert_eq!(s.err(".Call(\"rt_eval_call\", f)"), "outer", "{p:?}");
-        assert_eq!(s.log(), ["inner caught"], "{p:?}");
-    }
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("f <- function() { on.exit(.Call(\"rt_catch_inner\")); .Call(\"rt_error\", \"outer\") }");
+            assert_eq!(s.err(".Call(\"rt_eval_call\", f)"), "outer", "{p:?}");
+            assert_eq!(s.log(), ["inner caught"], "{p:?}");
+        }
+    });
 }
 
 /// E8 2: the cleanup of an `R_UnwindProtect` catches an error of its own;
 /// the original exit resumes and reaches the catcher.
 #[test]
 fn e8_an_unwind_protect_cleanup_that_catches_resumes_the_original_continuation() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        assert_eq!(s.err(".Call(\"rt_unwind_catching_cleanup\")"), "original", "{p:?}");
-        assert_eq!(s.log(), ["cleanup: jump", "cleanup: caught its own"], "{p:?}");
-    }
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            assert_eq!(s.err(".Call(\"rt_unwind_catching_cleanup\")"), "original", "{p:?}");
+            assert_eq!(s.log(), ["cleanup: jump", "cleanup: caught its own"], "{p:?}");
+        }
+    });
 }
 
 /// E8 3: `R_ExecWithCleanup`'s cleanup (its `CTXT_CCODE` record's `cend`)
 /// runs before the jump, while the routine's frame is still there.
 #[test]
 fn e8_a_c_contexts_cend_runs_before_the_jump() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        assert_eq!(s.err(".Call(\"rt_exec_with_cleanup_fails\")"), "from the body", "{p:?}");
-        assert_eq!(s.log(), ["cleanup: before the jump"], "{p:?}");
-    }
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            assert_eq!(s.err(".Call(\"rt_exec_with_cleanup_fails\")"), "from the body", "{p:?}");
+            assert_eq!(s.log(), ["cleanup: before the jump"], "{p:?}");
+        }
+    });
 }
 
 // ---- re-entry --------------------------------------------------------------------
@@ -147,17 +154,19 @@ fn e8_a_c_contexts_cend_runs_before_the_jump() {
 /// the levels below; under gctorture every allocating export collects too.
 #[test]
 fn nested_native_reentry_keeps_every_levels_objects() {
-    for torture in [false, true] {
-        let mut s = Session::new(Profile::Eval);
-        s.val("g <- function(n) .Call(\"rt_nested\", g, n)");
-        if torture {
-            s.cx().gc_torture(1, 0);
+    booted(|| {
+        for torture in [false, true] {
+            let mut s = Session::new(Profile::Eval);
+            s.val("g <- function(n) .Call(\"rt_nested\", g, n)");
+            if torture {
+                s.cx().gc_torture(1, 0);
+            }
+            // each level sums 0..63 = 2016
+            assert_eq!(s.val("g(30L)"), int(2016 * 31), "torture {torture}");
+            s.cx().gc_torture(0, 0);
+            assert_eq!(s.cx().pp_top(), 0, "the protect stack is balanced");
         }
-        // each level sums 0..63 = 2016
-        assert_eq!(s.val("g(30L)"), int(2016 * 31), "torture {torture}");
-        s.cx().gc_torture(0, 0);
-        assert_eq!(s.cx().pp_top(), 0, "the protect stack is balanced");
-    }
+    });
 }
 
 /// `vapply` copies each value FUN returns into its answer as it comes; a
@@ -166,14 +175,16 @@ fn nested_native_reentry_keeps_every_levels_objects() {
 /// both profiles, through the closure and the `.Internal`.
 #[test]
 fn vapply_of_a_package_altrep_result_is_not_implemented_yet() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("f <- function(i) .Call(\"rt_altrep_one\"); g <- function(...) .Internal(vapply(1:2, f, 0L, FALSE))");
-        for src in ["vapply(1:2, f, 0L)", "g()"] {
-            let m = s.err(src);
-            assert!(m.contains("vapply() of a package ALTREP result of FUN"), "{p:?} {src}: {m}");
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("f <- function(i) .Call(\"rt_altrep_one\"); g <- function(...) .Internal(vapply(1:2, f, 0L, FALSE))");
+            for src in ["vapply(1:2, f, 0L)", "g()"] {
+                let m = s.err(src);
+                assert!(m.contains("vapply() of a package ALTREP result of FUN"), "{p:?} {src}: {m}");
+            }
         }
-    }
+    });
 }
 
 /// Printing or deparsing a package ALTREP vector (its length and elements
@@ -182,56 +193,58 @@ fn vapply_of_a_package_altrep_result_is_not_implemented_yet() {
 /// top and inside a list.
 #[test]
 fn printing_a_package_altrep_vector_is_not_implemented_yet() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
-        for (src, want) in [
-            ("print(z)", "printing a package ALTREP vector (the object) is not implemented yet"),
-            ("print(list(a = z))", "printing a package ALTREP vector (the object) is not implemented yet"),
-            ("deparse(z)", "deparse of a package ALTREP vector (the object) is not implemented yet"),
-            ("cat(z)", "cat() of a package ALTREP vector is not implemented yet"),
-            ("cat(\"x\", fill = 20, labels = z)", "cat() of a package ALTREP vector is not implemented yet"),
-            ("cat(\"x\", \"y\", sep = z)", "cat() of a package ALTREP vector is not implemented yet"),
-            (
-                ".Internal(encodeString(z, 0L, \"\", 0L, TRUE))",
-                "encodeString() of a package ALTREP vector is not implemented yet",
-            ),
-            // as an attribute's value (names and dimnames go through the same
-            // check, print_value_rec's and deparse2buff's attribute walk)
-            (
-                "x <- c(1, 2); attr(x, \"w\") <- z; print(x)",
-                "printing a package ALTREP vector (its attribute 'w') is not implemented yet",
-            ),
-            (
-                "x <- c(1, 2); attr(x, \"w\") <- z; deparse(x)",
-                "deparse of a package ALTREP vector (its attribute 'w') is not implemented yet",
-            ),
-            // an S4 object's slots are not read: GNU R prints its line
-            // (below, not an error)
-            // a function's source text (useSource)
-            (
-                "f <- quote(function(x) x); f[[4]] <- z; deparse(f, control = \"useSource\")",
-                "deparse of a package ALTREP vector is not implemented yet",
-            ),
-        ] {
-            let m = s.err(src);
-            assert!(m.contains(want), "{p:?} {src}: {m}");
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
+            for (src, want) in [
+                ("print(z)", "printing a package ALTREP vector (the object) is not implemented yet"),
+                ("print(list(a = z))", "printing a package ALTREP vector (the object) is not implemented yet"),
+                ("deparse(z)", "deparse of a package ALTREP vector (the object) is not implemented yet"),
+                ("cat(z)", "cat() of a package ALTREP vector is not implemented yet"),
+                ("cat(\"x\", fill = 20, labels = z)", "cat() of a package ALTREP vector is not implemented yet"),
+                ("cat(\"x\", \"y\", sep = z)", "cat() of a package ALTREP vector is not implemented yet"),
+                (
+                    ".Internal(encodeString(z, 0L, \"\", 0L, TRUE))",
+                    "encodeString() of a package ALTREP vector is not implemented yet",
+                ),
+                // as an attribute's value (names and dimnames go through the same
+                // check, print_value_rec's and deparse2buff's attribute walk)
+                (
+                    "x <- c(1, 2); attr(x, \"w\") <- z; print(x)",
+                    "printing a package ALTREP vector (its attribute 'w') is not implemented yet",
+                ),
+                (
+                    "x <- c(1, 2); attr(x, \"w\") <- z; deparse(x)",
+                    "deparse of a package ALTREP vector (its attribute 'w') is not implemented yet",
+                ),
+                // an S4 object's slots are not read: GNU R prints its line
+                // (below, not an error)
+                // a function's source text (useSource)
+                (
+                    "f <- quote(function(x) x); f[[4]] <- z; deparse(f, control = \"useSource\")",
+                    "deparse of a package ALTREP vector is not implemented yet",
+                ),
+            ] {
+                let m = s.err(src);
+                assert!(m.contains(want), "{p:?} {src}: {m}");
+            }
+            // an S4 object holding a package ALTREP vector in a slot prints as
+            // GNU R prints it, without reading the slot
+            // (robigo-rt has no asS4 yet: the bit is set from here)
+            s.val("o <- 1; attr(o, \"slot\") <- z");
+            s.cx()
+                .scope(|cx, sc| {
+                    let sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"o")?.as_ref())))?;
+                    let g = sc.root(cx, cx.global_env());
+                    let v = sc.capture(cx, |cx, o| cx.find_var(sym, g, o))?;
+                    cx.set_s4_bit(v, true);
+                    Ok::<_, robigo_rtcore::RError>(())
+                })
+                .unwrap();
+            s.val("print(o)");
         }
-        // an S4 object holding a package ALTREP vector in a slot prints as
-        // GNU R prints it, without reading the slot
-        // (robigo-rt has no asS4 yet: the bit is set from here)
-        s.val("o <- 1; attr(o, \"slot\") <- z");
-        s.cx()
-            .scope(|cx, sc| {
-                let sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"o")?.as_ref())))?;
-                let g = sc.root(cx, cx.global_env());
-                let v = sc.capture(cx, |cx, o| cx.find_var(sym, g, o))?;
-                cx.set_s4_bit(v, true);
-                Ok::<_, robigo_rtcore::RError>(())
-            })
-            .unwrap();
-        s.val("print(o)");
-    }
+    });
 }
 
 /// The attribute setters read a package ALTREP vector's length through its
@@ -240,79 +253,84 @@ fn printing_a_package_altrep_vector_is_not_implemented_yet() {
 /// does; where GNU R would read its elements, robigo says it cannot.
 #[test]
 fn the_attribute_setters_read_a_package_altrep_length() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        // production identities: a setter writes an unshared package
-        // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
-        // through its Duplicate method, which robigo refuses)
-        s.cx().set_no_inplace(false);
-        s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
-        s.val("zi <- .Call(\"rt_altrep_int\", 5:6); zr <- .Call(\"rt_altrep_real\", c(1, 2, 1))");
-        s.val("zl <- .Call(\"rt_altrep_list\", list(c(\"a\", \"b\"), NULL))");
-        for (src, want) in [
-            ("x <- c(1, 2); names(x) <- z; length(names(x))", int(2)),
-            ("x <- c(1, 2); attr(x, \"names\") <- z; length(names(x))", int(2)),
-            ("x <- c(1, 2); dim(x) <- 2L; names(x) <- z; length(dimnames(x)[[1]])", int(2)),
-            ("m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); length(dimnames(m)[[1]])", int(2)),
-            ("x <- c(1, 2); comment(x) <- z; length(attr(x, \"comment\"))", int(2)),
-            ("x <- c(1, 2); class(x) <- character(0); length(x)", int(2)),
-            ("d <- list(1:2); attr(d, \"row.names\") <- zi; length(attr(d, \"row.names\"))", int(2)),
-            ("y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); names(y) <- c(\"a\", \"b\"); length(names(y))", int(2)),
-            ("y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); dim(y) <- 2L; dim(y)", int(2)),
-        ] {
-            assert_eq!(s.val(src), want, "{p:?} {src}");
-        }
-        for (src, want) in [
-            // the case the print refusal could not reach before
-            (
-                "dn <- list(c(\"a\", \"b\")); names(dn) <- .Call(\"rt_altrep_str\", \"axis\"); \
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            // production identities: a setter writes an unshared package
+            // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
+            // through its Duplicate method, which robigo refuses)
+            s.cx().set_no_inplace(false);
+            s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
+            s.val("zi <- .Call(\"rt_altrep_int\", 5:6); zr <- .Call(\"rt_altrep_real\", c(1, 2, 1))");
+            s.val("zl <- .Call(\"rt_altrep_list\", list(c(\"a\", \"b\"), NULL))");
+            for (src, want) in [
+                ("x <- c(1, 2); names(x) <- z; length(names(x))", int(2)),
+                ("x <- c(1, 2); attr(x, \"names\") <- z; length(names(x))", int(2)),
+                ("x <- c(1, 2); dim(x) <- 2L; names(x) <- z; length(dimnames(x)[[1]])", int(2)),
+                ("m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); length(dimnames(m)[[1]])", int(2)),
+                ("x <- c(1, 2); comment(x) <- z; length(attr(x, \"comment\"))", int(2)),
+                ("x <- c(1, 2); class(x) <- character(0); length(x)", int(2)),
+                ("d <- list(1:2); attr(d, \"row.names\") <- zi; length(attr(d, \"row.names\"))", int(2)),
+                (
+                    "y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); names(y) <- c(\"a\", \"b\"); length(names(y))",
+                    int(2),
+                ),
+                ("y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); dim(y) <- 2L; dim(y)", int(2)),
+            ] {
+                assert_eq!(s.val(src), want, "{p:?} {src}");
+            }
+            for (src, want) in [
+                // the case the print refusal could not reach before
+                (
+                    "dn <- list(c(\"a\", \"b\")); names(dn) <- .Call(\"rt_altrep_str\", \"axis\"); \
                  x <- 1:2; dim(x) <- 2L; dimnames(x) <- dn; print(x)",
-                "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
-            ),
-            (
-                "dn <- list(c(\"a\", \"b\"), NULL); names(dn) <- z; \
+                    "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
+                ),
+                (
+                    "dn <- list(c(\"a\", \"b\"), NULL); names(dn) <- z; \
                  m <- matrix(1:4, 2); dimnames(m) <- dn; print(m)",
-                "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
-            ),
-            ("x <- c(1, 2); attr(x, \"names\") <- pairlist(z)", "incompatible 'names' argument"),
-            (
-                "x <- c(1, 2); names(x) <- z; print(x)",
-                "printing a package ALTREP vector (its attribute 'names') is not implemented yet",
-            ),
-            (
-                "x <- c(1, 2); names(x) <- z; deparse(x)",
-                "deparse of a package ALTREP vector (its attribute 'names') is not implemented yet",
-            ),
-            (
-                "m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); print(m)",
-                "printing a package ALTREP vector (an element of its attribute 'dimnames') is not implemented yet",
-            ),
-            // GNU R reads the elements
-            ("x <- c(1, 2); attr(x, \"names\") <- zi", "coercing a package ALTREP vector"),
-            ("m <- matrix(1:4, 2); dimnames(m) <- list(zi, NULL)", "coercing a package ALTREP vector"),
-            ("x <- c(1, 2, 3); names(x) <- z", "recycling package ALTREP names is not implemented yet"),
-            ("x <- pairlist(a = 1, b = 2); names(x) <- z", "package ALTREP names of a pairlist or call"),
-            ("x <- c(1, 2); class(x) <- z", "a package ALTREP class attribute is not implemented yet"),
-            ("m <- matrix(1:4, 2); dimnames(m) <- zl", "a package ALTREP list as dimnames is not implemented yet"),
-            ("x <- 1:3; attr(x, \"tsp\") <- zr", "a package ALTREP 'tsp' attribute is not implemented yet"),
-            (
-                "d <- list(1:2); attr(d, \"row.names\") <- .Call(\"rt_altrep_real\", c(NA, -2))",
-                "row names from a package ALTREP double vector is not implemented yet",
-            ),
-            // a shared one is copied first (its Duplicate method)
-            ("y <- z; names(y) <- c(\"a\", \"b\")", "'duplicate' of an ALTREP object is not implemented yet"),
-            // the length GNU R reads, not 1
-            ("x <- 1; names(x) <- z", "'names' attribute [2] must be the same length as the vector [1]"),
-            (
-                "y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); dim(y) <- 3L",
-                "dims [product 3] do not match the length of object [2]",
-            ),
-            ("x <- 1:2; attr(x, \"tsp\") <- zi", "'tsp' attribute must be numeric of length three"),
-        ] {
-            let m = s.err(src);
-            assert!(m.contains(want), "{p:?} {src}: {m}");
+                    "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
+                ),
+                ("x <- c(1, 2); attr(x, \"names\") <- pairlist(z)", "incompatible 'names' argument"),
+                (
+                    "x <- c(1, 2); names(x) <- z; print(x)",
+                    "printing a package ALTREP vector (its attribute 'names') is not implemented yet",
+                ),
+                (
+                    "x <- c(1, 2); names(x) <- z; deparse(x)",
+                    "deparse of a package ALTREP vector (its attribute 'names') is not implemented yet",
+                ),
+                (
+                    "m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); print(m)",
+                    "printing a package ALTREP vector (an element of its attribute 'dimnames') is not implemented yet",
+                ),
+                // GNU R reads the elements
+                ("x <- c(1, 2); attr(x, \"names\") <- zi", "coercing a package ALTREP vector"),
+                ("m <- matrix(1:4, 2); dimnames(m) <- list(zi, NULL)", "coercing a package ALTREP vector"),
+                ("x <- c(1, 2, 3); names(x) <- z", "recycling package ALTREP names is not implemented yet"),
+                ("x <- pairlist(a = 1, b = 2); names(x) <- z", "package ALTREP names of a pairlist or call"),
+                ("x <- c(1, 2); class(x) <- z", "a package ALTREP class attribute is not implemented yet"),
+                ("m <- matrix(1:4, 2); dimnames(m) <- zl", "a package ALTREP list as dimnames is not implemented yet"),
+                ("x <- 1:3; attr(x, \"tsp\") <- zr", "a package ALTREP 'tsp' attribute is not implemented yet"),
+                (
+                    "d <- list(1:2); attr(d, \"row.names\") <- .Call(\"rt_altrep_real\", c(NA, -2))",
+                    "row names from a package ALTREP double vector is not implemented yet",
+                ),
+                // a shared one is copied first (its Duplicate method)
+                ("y <- z; names(y) <- c(\"a\", \"b\")", "'duplicate' of an ALTREP object is not implemented yet"),
+                // the length GNU R reads, not 1
+                ("x <- 1; names(x) <- z", "'names' attribute [2] must be the same length as the vector [1]"),
+                (
+                    "y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); dim(y) <- 3L",
+                    "dims [product 3] do not match the length of object [2]",
+                ),
+                ("x <- 1:2; attr(x, \"tsp\") <- zi", "'tsp' attribute must be numeric of length three"),
+            ] {
+                let m = s.err(src);
+                assert!(m.contains(want), "{p:?} {src}: {m}");
+            }
         }
-    }
+    });
 }
 
 /// datetime.c's builtins read a package ALTREP input (`x`, `tz`, `format`,
@@ -321,77 +339,82 @@ fn the_attribute_setters_read_a_package_altrep_length() {
 /// of checks; a numeric one GNU R's type check refuses first.
 #[test]
 fn the_datetime_builtins_refuse_a_package_altrep_input() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.cx().set_no_inplace(false);
-        s.val("zi <- .Call(\"rt_altrep_int\", 5:6); zr <- .Call(\"rt_altrep_real\", c(1, 2, 1))");
-        s.val("lt0 <- .Internal(as.POSIXlt(0, \"UTC\"))");
-        for (src, want) in [
-            // datetime.c's XLENGTH(x) after the time zone's checks
-            (".Internal(as.POSIXlt(zr, \"UTC\"))", "as.POSIXlt() of a package ALTREP vector is not implemented yet"),
-            (
-                ".Internal(Date2POSIXlt(zr, \"UTC\"))",
-                "Date2POSIXlt() of a package ALTREP vector is not implemented yet",
-            ),
-            (
-                "lt <- .Internal(as.POSIXlt(0, \"UTC\")); lt$min <- zi; .Internal(POSIXlt2Date(lt))",
-                "POSIXlt2Date() of a \"POSIXlt\" list with a package ALTREP component is not implemented yet",
-            ),
-            (
-                "lt <- .Internal(as.POSIXlt(0, \"UTC\")); lt$isdst <- zi; .Internal(as.POSIXct(lt, \"UTC\"))",
-                "as.POSIXct() of a \"POSIXlt\" list with a package ALTREP component is not implemented yet",
-            ),
-            (
-                ".Internal(Date2POSIXlt(0, .Call(\"rt_altrep_str\", \"UTC\")))",
-                "Date2POSIXlt() of a package ALTREP 'tz' is not implemented yet",
-            ),
-            (
-                ".Internal(as.POSIXlt(0, .Call(\"rt_altrep_str\", \"UTC\")))",
-                "a package ALTREP 'tz' is not implemented yet",
-            ),
-            // isString first: a numeric one is invalid, its methods not run
-            (".Internal(as.POSIXlt(0, zi))", "invalid 'tz' value"),
-            (".Internal(Date2POSIXlt(0, zi))", "invalid 'tz' value"),
-            (
-                ".Internal(strptime(.Call(\"rt_altrep_str\", \"2000-01-01\"), \"%Y-%m-%d\", \"UTC\"))",
-                "strptime() of a package ALTREP 'x' is not implemented yet",
-            ),
-            (
-                ".Internal(strptime(\"2000-01-01\", .Call(\"rt_altrep_str\", \"%Y-%m-%d\"), \"UTC\"))",
-                "strptime() of a package ALTREP 'format' is not implemented yet",
-            ),
-            (
-                "lt <- .Internal(as.POSIXlt(0, \"UTC\")); attr(lt, \"tzone\") <- .Call(\"rt_altrep_str\", \"UTC\"); \
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.cx().set_no_inplace(false);
+            s.val("zi <- .Call(\"rt_altrep_int\", 5:6); zr <- .Call(\"rt_altrep_real\", c(1, 2, 1))");
+            s.val("lt0 <- .Internal(as.POSIXlt(0, \"UTC\"))");
+            for (src, want) in [
+                // datetime.c's XLENGTH(x) after the time zone's checks
+                (
+                    ".Internal(as.POSIXlt(zr, \"UTC\"))",
+                    "as.POSIXlt() of a package ALTREP vector is not implemented yet",
+                ),
+                (
+                    ".Internal(Date2POSIXlt(zr, \"UTC\"))",
+                    "Date2POSIXlt() of a package ALTREP vector is not implemented yet",
+                ),
+                (
+                    "lt <- .Internal(as.POSIXlt(0, \"UTC\")); lt$min <- zi; .Internal(POSIXlt2Date(lt))",
+                    "POSIXlt2Date() of a \"POSIXlt\" list with a package ALTREP component is not implemented yet",
+                ),
+                (
+                    "lt <- .Internal(as.POSIXlt(0, \"UTC\")); lt$isdst <- zi; .Internal(as.POSIXct(lt, \"UTC\"))",
+                    "as.POSIXct() of a \"POSIXlt\" list with a package ALTREP component is not implemented yet",
+                ),
+                (
+                    ".Internal(Date2POSIXlt(0, .Call(\"rt_altrep_str\", \"UTC\")))",
+                    "Date2POSIXlt() of a package ALTREP 'tz' is not implemented yet",
+                ),
+                (
+                    ".Internal(as.POSIXlt(0, .Call(\"rt_altrep_str\", \"UTC\")))",
+                    "a package ALTREP 'tz' is not implemented yet",
+                ),
+                // isString first: a numeric one is invalid, its methods not run
+                (".Internal(as.POSIXlt(0, zi))", "invalid 'tz' value"),
+                (".Internal(Date2POSIXlt(0, zi))", "invalid 'tz' value"),
+                (
+                    ".Internal(strptime(.Call(\"rt_altrep_str\", \"2000-01-01\"), \"%Y-%m-%d\", \"UTC\"))",
+                    "strptime() of a package ALTREP 'x' is not implemented yet",
+                ),
+                (
+                    ".Internal(strptime(\"2000-01-01\", .Call(\"rt_altrep_str\", \"%Y-%m-%d\"), \"UTC\"))",
+                    "strptime() of a package ALTREP 'format' is not implemented yet",
+                ),
+                (
+                    "lt <- .Internal(as.POSIXlt(0, \"UTC\")); attr(lt, \"tzone\") <- .Call(\"rt_altrep_str\", \"UTC\"); \
                  .Internal(as.POSIXct(lt, \"UTC\"))",
-                "a \"POSIXlt\" list whose 'tzone' is a package ALTREP vector is not implemented yet",
-            ),
-            (
-                ".Internal(as.POSIXct(.Call(\"rt_altrep_list\", unclass(lt0)), \"UTC\"))",
-                "a package ALTREP \"POSIXlt\" list is not implemented yet",
-            ),
-            (
-                "lt <- unclass(lt0); names(lt) <- .Call(\"rt_altrep_str\", names(lt)); .Internal(as.POSIXct(lt, \"UTC\"))",
-                "a \"POSIXlt\" list whose names are a package ALTREP vector is not implemented yet",
-            ),
-            (
-                "x <- \"2000-01-01\"; names(x) <- .Call(\"rt_altrep_str\", \"a\"); \
+                    "a \"POSIXlt\" list whose 'tzone' is a package ALTREP vector is not implemented yet",
+                ),
+                (
+                    ".Internal(as.POSIXct(.Call(\"rt_altrep_list\", unclass(lt0)), \"UTC\"))",
+                    "a package ALTREP \"POSIXlt\" list is not implemented yet",
+                ),
+                (
+                    "lt <- unclass(lt0); names(lt) <- .Call(\"rt_altrep_str\", names(lt)); .Internal(as.POSIXct(lt, \"UTC\"))",
+                    "a \"POSIXlt\" list whose names are a package ALTREP vector is not implemented yet",
+                ),
+                (
+                    "x <- \"2000-01-01\"; names(x) <- .Call(\"rt_altrep_str\", \"a\"); \
                  .Internal(strptime(x, c(\"%Y-%m-%d\", \"%Y\"), \"UTC\"))",
-                "recycling package ALTREP names is not implemented yet",
-            ),
-            (
-                ".Internal(format.POSIXlt(lt0, .Call(\"rt_altrep_str\", \"%Y\"), FALSE, 0L))",
-                "format.POSIXlt() of a package ALTREP 'format' is not implemented yet",
-            ),
-            (
-                "lt <- lt0; y <- lt$year; names(y) <- .Call(\"rt_altrep_str\", \"a\"); lt$year <- y; \
+                    "recycling package ALTREP names is not implemented yet",
+                ),
+                (
+                    ".Internal(format.POSIXlt(lt0, .Call(\"rt_altrep_str\", \"%Y\"), FALSE, 0L))",
+                    "format.POSIXlt() of a package ALTREP 'format' is not implemented yet",
+                ),
+                (
+                    "lt <- lt0; y <- lt$year; names(y) <- .Call(\"rt_altrep_str\", \"a\"); lt$year <- y; \
                  .Internal(format.POSIXlt(lt, \"%Y\", FALSE, 0L))",
-                "format.POSIXlt() of year names that are a package ALTREP vector is not implemented yet",
-            ),
-        ] {
-            let m = s.err(src);
-            assert!(m.contains(want), "{p:?} {src}: {m}");
+                    "format.POSIXlt() of year names that are a package ALTREP vector is not implemented yet",
+                ),
+            ] {
+                let m = s.err(src);
+                assert!(m.contains(want), "{p:?} {src}: {m}");
+            }
         }
-    }
+    });
 }
 
 /// The setters run a package class's Length method as many times as GNU R
@@ -399,39 +422,53 @@ fn the_datetime_builtins_refuse_a_package_altrep_input() {
 /// package: `R CMD SHLIB`, a counter in the Length method).
 #[test]
 fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        // production identities: a setter writes an unshared package
-        // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
-        // through its Duplicate method, which robigo refuses)
-        s.cx().set_no_inplace(false);
-        for (setup, assign, calls) in [
-            ("x <- c(1, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(x) <- z", 2),
-            ("x <- 1; z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(x) <- z", 3),
-            ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(y) <- c(\"u\", \"v\")", 2),
-            ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "attr(y, \"names\") <- pairlist(\"u\", \"v\")", 6),
-            ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "dim(y) <- 2L", 1),
-            ("m <- matrix(1:4, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "dimnames(m) <- list(z, NULL)", 2),
-            ("m <- matrix(1:6, 3); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "dimnames(m) <- list(z, NULL)", 2),
-            ("x <- 1; z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "comment(x) <- z", 2),
-            ("d <- list(1:2); z <- .Call(\"rt_altrep_int\", 5:6)", "attr(d, \"row.names\") <- z", 0),
-            ("x <- 1:2; z <- .Call(\"rt_altrep_int\", 5:6)", "attr(x, \"tsp\") <- z", 1),
-            // isVectorizable stops at the first element longer than 1
-            ("x <- c(1, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "attr(x, \"names\") <- pairlist(z, z)", 1),
-        ] {
-            s.val(setup);
-            let v = if setup.starts_with("y <-") { "y" } else { "z" };
-            s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})"));
-            // (an error or not: GNU R's count is the same either way; NULL
-            // last, so that describing the result reads no length)
-            let _ = s.run(&format!("{assign}; NULL"));
-            assert_eq!(
-                s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})")),
-                int(calls),
-                "{p:?} {setup}; {assign}"
-            );
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            // production identities: a setter writes an unshared package
+            // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
+            // through its Duplicate method, which robigo refuses)
+            s.cx().set_no_inplace(false);
+            for (setup, assign, calls) in [
+                ("x <- c(1, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(x) <- z", 2),
+                ("x <- 1; z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(x) <- z", 3),
+                ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(y) <- c(\"u\", \"v\")", 2),
+                ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "attr(y, \"names\") <- pairlist(\"u\", \"v\")", 6),
+                ("y <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "dim(y) <- 2L", 1),
+                (
+                    "m <- matrix(1:4, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))",
+                    "dimnames(m) <- list(z, NULL)",
+                    2,
+                ),
+                (
+                    "m <- matrix(1:6, 3); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))",
+                    "dimnames(m) <- list(z, NULL)",
+                    2,
+                ),
+                ("x <- 1; z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "comment(x) <- z", 2),
+                ("d <- list(1:2); z <- .Call(\"rt_altrep_int\", 5:6)", "attr(d, \"row.names\") <- z", 0),
+                ("x <- 1:2; z <- .Call(\"rt_altrep_int\", 5:6)", "attr(x, \"tsp\") <- z", 1),
+                // isVectorizable stops at the first element longer than 1
+                (
+                    "x <- c(1, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))",
+                    "attr(x, \"names\") <- pairlist(z, z)",
+                    1,
+                ),
+            ] {
+                s.val(setup);
+                let v = if setup.starts_with("y <-") { "y" } else { "z" };
+                s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})"));
+                // (an error or not: GNU R's count is the same either way; NULL
+                // last, so that describing the result reads no length)
+                let _ = s.run(&format!("{assign}; NULL"));
+                assert_eq!(
+                    s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})")),
+                    int(calls),
+                    "{p:?} {setup}; {assign}"
+                );
+            }
         }
-    }
+    });
 }
 
 /// cpp11's `unwind_protect`: the cleanup leaves `R_UnwindProtect` by its
@@ -441,16 +478,18 @@ fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
 /// collections read only live segments.
 #[test]
 fn cpp11s_cleanup_longjmp_past_r_unwind_protect() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("token <- .Call(\"rt_make_token\")");
-        for i in 0..20 {
-            assert_eq!(s.err(&format!(".Call(\"rt_cpp11\", token, \"cpp11 {i}\")")), format!("cpp11 {i}"), "{p:?}");
-            assert_eq!(s.log(), ["longjmp landed, stack as before"], "{p:?}");
-            assert_eq!(s.val(".Call(\"rt_collect\")"), int(1));
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("token <- .Call(\"rt_make_token\")");
+            for i in 0..20 {
+                assert_eq!(s.err(&format!(".Call(\"rt_cpp11\", token, \"cpp11 {i}\")")), format!("cpp11 {i}"), "{p:?}");
+                assert_eq!(s.log(), ["longjmp landed, stack as before"], "{p:?}");
+                assert_eq!(s.val(".Call(\"rt_collect\")"), int(1));
+            }
+            assert_eq!(s.cx().pp_top(), 0);
         }
-        assert_eq!(s.cx().pp_top(), 0);
-    }
+    });
 }
 
 // ---- L8 ----------------------------------------------------------------------------
@@ -460,14 +499,16 @@ fn cpp11s_cleanup_longjmp_past_r_unwind_protect() {
 /// finalized during the call (GNU R 4.6.2: FALSE for all seven).
 #[test]
 fn pin_premature_no_argument_is_finalized_during_an_export() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("renv <- new.env()");
-        s.cx().gc_torture(1, 0);
-        let v = s.val(".Call(\"capi_pp_probe\", renv)");
-        s.cx().gc_torture(0, 0);
-        assert_eq!(v, Val::Lgl(vec![0; 7]), "{p:?}");
-    }
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("renv <- new.env()");
+            s.cx().gc_torture(1, 0);
+            let v = s.val(".Call(\"capi_pp_probe\", renv)");
+            s.cx().gc_torture(0, 0);
+            assert_eq!(v, Val::Lgl(vec![0; 7]), "{p:?}");
+        }
+    });
 }
 
 /// Experiment A's external-buffer probe: an external pointer held only by a
@@ -475,8 +516,10 @@ fn pin_premature_no_argument_is_finalized_during_an_export() {
 /// does (both TRUE).
 #[test]
 fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
-    let mut s = Session::new(Profile::Eval);
-    assert_eq!(s.val(".Call(\"capi_eb_probe\")"), Val::Lgl(vec![1, 1]));
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(s.val(".Call(\"capi_eb_probe\")"), Val::Lgl(vec![1, 1]));
+    });
 }
 
 /// L8's allocation parity, by experiment A's method: an external pointer
@@ -486,31 +529,37 @@ fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
 /// (its `R_PreserveObject` of the value) do allocate.
 #[test]
 fn paths_gnu_r_serves_without_allocating_never_collect() {
-    let mut s = Session::new(Profile::Eval);
-    s.val(
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.val(
         "bound <- 1; v <- c(a = 1); d <- structure(list(), row.names = c(\"a\", \"b\")); n <- \"no.one.has.this.name\"",
     );
-    s.cx().gc_torture(1, 0);
-    for (what, x) in [
-        ("install known", "1"),
-        ("mkChar cached", "1"),
-        ("ScalarLogical", "1"),
-        ("setAttrib existing", "v"),
-        ("getAttrib row.names", "d"),
-        ("getAttrib absent", "v"),
-        ("defineVar bound", "v"),
-        ("PROTECT", "v"),
-    ] {
-        assert_eq!(
-            s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")),
-            Val::Lgl(vec![0]),
-            "{what} collected"
-        );
-    }
-    for (what, x) in [("new name", "n"), ("cons", "v"), ("tryEval constant", "1L")] {
-        assert_eq!(s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")), Val::Lgl(vec![1]), "{what} did not");
-    }
-    s.cx().gc_torture(0, 0);
+        s.cx().gc_torture(1, 0);
+        for (what, x) in [
+            ("install known", "1"),
+            ("mkChar cached", "1"),
+            ("ScalarLogical", "1"),
+            ("setAttrib existing", "v"),
+            ("getAttrib row.names", "d"),
+            ("getAttrib absent", "v"),
+            ("defineVar bound", "v"),
+            ("PROTECT", "v"),
+        ] {
+            assert_eq!(
+                s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")),
+                Val::Lgl(vec![0]),
+                "{what} collected"
+            );
+        }
+        for (what, x) in [("new name", "n"), ("cons", "v"), ("tryEval constant", "1L")] {
+            assert_eq!(
+                s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")),
+                Val::Lgl(vec![1]),
+                "{what} did not"
+            );
+        }
+        s.cx().gc_torture(0, 0);
+    });
 }
 
 /// An `R_alloc` block is C's: its address stays valid across a full
@@ -518,8 +567,10 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
 /// it).
 #[test]
 fn an_r_alloc_block_keeps_its_address_across_a_collection() {
-    let mut s = Session::new(Profile::Eval);
-    assert_eq!(s.val(".Call(\"rt_r_alloc_survives\")"), Val::Lgl(vec![1]));
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(s.val(".Call(\"rt_r_alloc_survives\")"), Val::Lgl(vec![1]));
+    });
 }
 
 // ---- misuse --------------------------------------------------------------------------
@@ -539,14 +590,17 @@ fn in_child() -> bool {
     std::env::var_os("ROBIGO_RTAPI_CHILD").is_some()
 }
 
-/// Child: isolate A's object handed by C to an export of isolate B.
+/// Child: isolate A's object handed by C to an export of isolate B. Two
+/// isolates without base ([`Session::bare`]): two booted ones could not both
+/// start where the C library is older than glibc 2.41 (CI's), whose second
+/// start's system profile `Sys.setenv` is refused while the first lives.
 #[test]
 fn child_cross_isolate_object() {
     if !in_child() {
         return;
     }
-    let mut a = Session::new(Profile::Eval);
-    let mut b = Session::new(Profile::Eval);
+    let mut a = Session::bare(Profile::Eval);
+    let mut b = Session::bare(Profile::Eval);
     a.val(".Call(\"rt_stash\")");
     b.val(".Call(\"rt_use_stash\")");
 }
@@ -593,23 +647,25 @@ fn an_export_outside_any_isolate_aborts_with_a_message() {
 
 #[test]
 fn accessor_errors_are_gnu_rs() {
-    let mut s = Session::new(Profile::Eval);
-    assert_eq!(
-        s.err(".Call(\"rt_integer_of\", \"a\")"),
-        "INTEGER() can only be applied to a 'integer', not a 'character'"
-    );
-    assert_eq!(s.err(".Call(\"rt_over_unprotect\")"), "unprotect(): only 0 protected items");
-    assert_eq!(s.err(".Call(\"nope\")"), "C symbol name \"nope\" not in load table");
-    assert_eq!(
-        s.err(".Call(\"rt_noop3\", 1, 2, 3, PACKAGE = \"other\")"),
-        "\"rt_noop3\" not available for .Call() for package \"other\""
-    );
-    assert_eq!(s.val(".Call(\"rt_warn\")"), int(1));
-    // dotcode.c's MAX_ARGS: a 66th argument is GNU R's error, raised
-    // before the native entry
-    let many = vec!["1"; 66].join(", ");
-    assert_eq!(s.err(&format!(".Call(\"rt_noop3\", {many})")), "too many arguments in foreign function call");
-    assert_eq!(s.val(&format!(".Call(\"rt_noop3\", {})", vec!["1"; 65].join(", "))), Val::Null);
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(
+            s.err(".Call(\"rt_integer_of\", \"a\")"),
+            "INTEGER() can only be applied to a 'integer', not a 'character'"
+        );
+        assert_eq!(s.err(".Call(\"rt_over_unprotect\")"), "unprotect(): only 0 protected items");
+        assert_eq!(s.err(".Call(\"nope\")"), "C symbol name \"nope\" not in load table");
+        assert_eq!(
+            s.err(".Call(\"rt_noop3\", 1, 2, 3, PACKAGE = \"other\")"),
+            "\"rt_noop3\" not available for .Call() for package \"other\""
+        );
+        assert_eq!(s.val(".Call(\"rt_warn\")"), int(1));
+        // dotcode.c's MAX_ARGS: a 66th argument is GNU R's error, raised
+        // before the native entry
+        let many = vec!["1"; 66].join(", ");
+        assert_eq!(s.err(&format!(".Call(\"rt_noop3\", {many})")), "too many arguments in foreign function call");
+        assert_eq!(s.val(&format!(".Call(\"rt_noop3\", {})", vec!["1"; 65].join(", "))), Val::Null);
+    });
 }
 
 /// `coerceVector` to a code no type names, below 256 too (30 is NEWSXP):
@@ -620,57 +676,65 @@ fn accessor_errors_are_gnu_rs() {
 // R: coerce.c:coerceVector, coerce.c:coercePairList, memory.c:allocVector3
 #[test]
 fn coerce_vector_to_an_unnamed_type_warns_as_type2char_does() {
-    let mut s = Session::new(Profile::Eval);
-    s.stderr();
-    let run = |s: &mut Session, x: &str, t: u32| {
-        s.val(&format!(
-            "w <- character(); tryCatch(withCallingHandlers(.Call(\"rt_coerce_to\", {x}, {t}), \
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        let run = |s: &mut Session, x: &str, t: u32| {
+            s.val(&format!(
+                "w <- character(); tryCatch(withCallingHandlers(.Call(\"rt_coerce_to\", {x}, {t}), \
              warning = function(c) {{ w <<- c(w, conditionMessage(c)); invokeRestart(\"muffleWarning\") }}), \
              error = function(e) c(w, conditionMessage(e)))"
-        ))
-    };
-    assert_eq!(
-        run(&mut s, "1:2", 30),
-        Val::Str(vec![
-            "type 30 is unimplemented in 'type2char'".into(),
-            "cannot coerce type 'integer' to vector of type 'unknown type #30'".into(),
-        ])
-    );
-    assert_eq!(run(&mut s, "new.env()", 30), Val::Str(vec!["environments cannot be coerced to other types".into()]));
-    assert_eq!(
-        run(&mut s, "pairlist(1, 2)", 30),
-        Val::Str(vec![
-            "type 30 is unimplemented in 'type2char'".into(),
-            "invalid type/length (unknown type #30/2) in vector allocation".into(),
-        ])
-    );
-    // intCHARSXP (73): allocVector allocates it, so coercePairList's own
-    // error, without a warning; an atomic source still names it
-    assert_eq!(
-        run(&mut s, "pairlist(1)", 73),
-        Val::Str(vec!["unimplemented type 'pairlist' in 'coercePairList'\n".into()])
-    );
-    assert_eq!(
-        run(&mut s, "1:2", 73),
-        Val::Str(vec![
-            "type 73 is unimplemented in 'type2char'".into(),
-            "cannot coerce type 'integer' to vector of type 'unknown type #73'".into(),
-        ])
-    );
-    // a vectorizable list, as a pairlist: allocVector first
-    assert_eq!(run(&mut s, "list(1)", 73), Val::Str(vec!["unimplemented type 'list' in 'coerceVectorList'\n".into()]));
-    assert_eq!(
-        run(&mut s, "list(1)", 30),
-        Val::Str(vec![
-            "type 30 is unimplemented in 'type2char'".into(),
-            "invalid type/length (unknown type #30/1) in vector allocation".into(),
-        ])
-    );
-    // a named type GNU R cannot allocate: allocVector's error, no warning
-    assert_eq!(
-        run(&mut s, "pairlist(1)", 3),
-        Val::Str(vec!["invalid type/length (closure/1) in vector allocation".into()])
-    );
+            ))
+        };
+        assert_eq!(
+            run(&mut s, "1:2", 30),
+            Val::Str(vec![
+                "type 30 is unimplemented in 'type2char'".into(),
+                "cannot coerce type 'integer' to vector of type 'unknown type #30'".into(),
+            ])
+        );
+        assert_eq!(
+            run(&mut s, "new.env()", 30),
+            Val::Str(vec!["environments cannot be coerced to other types".into()])
+        );
+        assert_eq!(
+            run(&mut s, "pairlist(1, 2)", 30),
+            Val::Str(vec![
+                "type 30 is unimplemented in 'type2char'".into(),
+                "invalid type/length (unknown type #30/2) in vector allocation".into(),
+            ])
+        );
+        // intCHARSXP (73): allocVector allocates it, so coercePairList's own
+        // error, without a warning; an atomic source still names it
+        assert_eq!(
+            run(&mut s, "pairlist(1)", 73),
+            Val::Str(vec!["unimplemented type 'pairlist' in 'coercePairList'\n".into()])
+        );
+        assert_eq!(
+            run(&mut s, "1:2", 73),
+            Val::Str(vec![
+                "type 73 is unimplemented in 'type2char'".into(),
+                "cannot coerce type 'integer' to vector of type 'unknown type #73'".into(),
+            ])
+        );
+        // a vectorizable list, as a pairlist: allocVector first
+        assert_eq!(
+            run(&mut s, "list(1)", 73),
+            Val::Str(vec!["unimplemented type 'list' in 'coerceVectorList'\n".into()])
+        );
+        assert_eq!(
+            run(&mut s, "list(1)", 30),
+            Val::Str(vec![
+                "type 30 is unimplemented in 'type2char'".into(),
+                "invalid type/length (unknown type #30/1) in vector allocation".into(),
+            ])
+        );
+        // a named type GNU R cannot allocate: allocVector's error, no warning
+        assert_eq!(
+            run(&mut s, "pairlist(1)", 3),
+            Val::Str(vec!["invalid type/length (closure/1) in vector allocation".into()])
+        );
+    });
 }
 
 /// `allocVector` of a code no type names: type2char's warning, then GNU
@@ -679,26 +743,28 @@ fn coerce_vector_to_an_unnamed_type_warns_as_type2char_does() {
 // R: memory.c:allocVector3, util.c:type2char
 #[test]
 fn alloc_vector_of_an_unknown_type_names_the_callers_code() {
-    let mut s = Session::new(Profile::Eval);
-    s.stderr();
-    for t in [30, 999] {
-        assert_eq!(
-            s.val(&format!(
-                "w <- NULL; tryCatch(withCallingHandlers(.Call(\"rt_alloc_type\", {t}, 1), \
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        for t in [30, 999] {
+            assert_eq!(
+                s.val(&format!(
+                    "w <- NULL; tryCatch(withCallingHandlers(.Call(\"rt_alloc_type\", {t}, 1), \
                  warning = function(c) {{ w <<- conditionMessage(c); invokeRestart(\"muffleWarning\") }}), \
                  error = function(e) c(w, conditionMessage(e)))"
-            )),
-            Val::Str(vec![
-                format!("type {t} is unimplemented in 'type2char'"),
-                format!("invalid type/length (unknown type #{t}/1) in vector allocation"),
-            ])
+                )),
+                Val::Str(vec![
+                    format!("type {t} is unimplemented in 'type2char'"),
+                    format!("invalid type/length (unknown type #{t}/1) in vector allocation"),
+                ])
+            );
+        }
+        // a type that has a name keeps it, without a warning
+        assert_eq!(
+            s.val("tryCatch(.Call(\"rt_alloc_type\", 8, 1), error = function(e) conditionMessage(e))"),
+            Val::Str(vec!["invalid type/length (builtin/1) in vector allocation".into()])
         );
-    }
-    // a type that has a name keeps it, without a warning
-    assert_eq!(
-        s.val("tryCatch(.Call(\"rt_alloc_type\", 8, 1), error = function(e) conditionMessage(e))"),
-        Val::Str(vec!["invalid type/length (builtin/1) in vector allocation".into()])
-    );
+    });
 }
 
 /// `coerceVector` to a type code no SEXPTYPE has, past robigo's `u8`
@@ -707,22 +773,24 @@ fn alloc_vector_of_an_unknown_type_names_the_callers_code() {
 /// case records it).
 #[test]
 fn coerce_vector_to_an_unknown_type_names_the_callers_code() {
-    let mut s = Session::new(Profile::Eval);
-    s.stderr();
-    assert_eq!(s.val(".Call(\"rt_coerce_to\", 1:2, 14)"), Val::Real(vec![1.0, 2.0]));
-    assert_eq!(
-        s.val(
-            "w <- NULL; tryCatch(withCallingHandlers(.Call(\"rt_coerce_to\", 1:2, 999), \
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        assert_eq!(s.val(".Call(\"rt_coerce_to\", 1:2, 14)"), Val::Real(vec![1.0, 2.0]));
+        assert_eq!(
+            s.val(
+                "w <- NULL; tryCatch(withCallingHandlers(.Call(\"rt_coerce_to\", 1:2, 999), \
              warning = function(c) { w <<- conditionMessage(c); invokeRestart(\"muffleWarning\") }), \
              error = function(e) c(w, conditionMessage(e)))"
-        ),
-        Val::Str(vec![
-            "type 999 is unimplemented in 'type2char'".into(),
-            "cannot coerce type 'integer' to vector of type 'unknown type #999'".into(),
-        ])
-    );
-    // the warning was muffled and the error caught: nothing reached the console
-    assert_eq!(s.stderr(), "");
+            ),
+            Val::Str(vec![
+                "type 999 is unimplemented in 'type2char'".into(),
+                "cannot coerce type 'integer' to vector of type 'unknown type #999'".into(),
+            ])
+        );
+        // the warning was muffled and the error caught: nothing reached the console
+        assert_eq!(s.stderr(), "");
+    });
 }
 
 /// eval.c's `check_stack_balance` after a `.Call` that leaves an object
@@ -732,15 +800,17 @@ fn coerce_vector_to_an_unknown_type_names_the_callers_code() {
 /// protects its statement first, tests/rt/capi/ppacct-*.R).
 #[test]
 fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
-    let mut s = Session::new(Profile::Eval);
-    s.stderr();
-    s.val("invisible(.Call(\"rt_stash\"))");
-    assert_eq!(s.stderr(), "");
-    s.val("invisible(.Call(\"rt_leave_protected\"))");
-    assert_eq!(
-        s.stderr(),
-        "Warning: stack imbalance in '.Call', 2 then 3\nWarning: stack imbalance in 'invisible', 1 then 2\n"
-    );
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        s.val("invisible(.Call(\"rt_stash\"))");
+        assert_eq!(s.stderr(), "");
+        s.val("invisible(.Call(\"rt_leave_protected\"))");
+        assert_eq!(
+            s.stderr(),
+            "Warning: stack imbalance in '.Call', 2 then 3\nWarning: stack imbalance in 'invisible', 1 then 2\n"
+        );
+    });
 }
 
 /// `R_UnwindProtect` with `R_NilValue` for its continuation, which is not
@@ -749,10 +819,12 @@ fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
 /// runs.
 #[test]
 fn unwind_protect_with_r_nil_value_is_setcars_bad_value() {
-    let mut s = Session::new(Profile::Eval);
-    s.log();
-    assert_eq!(s.err(".Call(\"rt_unwind_nil\")"), "bad value");
-    assert_eq!(s.log(), ["fun"]);
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.log();
+        assert_eq!(s.err(".Call(\"rt_unwind_nil\")"), "bad value");
+        assert_eq!(s.log(), ["fun"]);
+    });
 }
 
 /// `error()` formats into `min(BUFSIZE, R_WarnLength)` bytes, and
@@ -760,23 +832,27 @@ fn unwind_protect_with_r_nil_value_is_setcars_bad_value() {
 /// default 1000, all 1500 at 2000.
 #[test]
 fn errors_from_c_are_bounded_by_warning_length() {
-    let mut s = Session::new(Profile::Eval);
-    assert_eq!(s.err(".Call(\"rt_error_n\", 1500L)").len(), 999);
-    s.val("invisible(options(warning.length = 2000L))");
-    assert_eq!(s.err(".Call(\"rt_error_n\", 1500L)").len(), 1500);
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(s.err(".Call(\"rt_error_n\", 1500L)").len(), 999);
+        s.val("invisible(options(warning.length = 2000L))");
+        assert_eq!(s.err(".Call(\"rt_error_n\", 1500L)").len(), 1500);
+    });
 }
 
 /// `Rprintf` of a text longer than its buffer writes all of it.
 #[test]
 fn rprintf_writes_a_long_text_whole() {
-    let mut s = Session::new(Profile::Eval);
-    s.cx().flush_console();
-    s.out.take();
-    s.val("invisible(.Call(\"rt_print_n\", 20000L))");
-    s.cx().flush_console();
-    let out = s.out.take();
-    assert_eq!(out.len(), 20000);
-    assert!(out.iter().all(|&b| b == b'x'));
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.cx().flush_console();
+        s.out.take();
+        s.val("invisible(.Call(\"rt_print_n\", 20000L))");
+        s.cx().flush_console();
+        let out = s.out.take();
+        assert_eq!(out.len(), 20000);
+        assert!(out.iter().all(|&b| b == b'x'));
+    });
 }
 
 /// An index matrix that is a package ALTREP vector (integer, double or
@@ -784,26 +860,28 @@ fn rprintf_writes_a_long_text_whole() {
 /// refuses any package ALTREP subscript: in `x[m]` and in `x[m] <- v`.
 #[test]
 fn a_package_altrep_index_matrix_is_not_implemented_yet() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        // production identities: `dim<-` writes an unshared package ALTREP
-        // vector in place (under ROBIGO_NO_INPLACE it would copy it, through
-        // its Duplicate method, which robigo refuses)
-        s.cx().set_no_inplace(false);
-        s.val("x <- matrix(1:4, 2, dimnames = list(c(\"a\", \"b\"), c(\"c\", \"d\")))");
-        s.val("mi <- .Call(\"rt_altrep_int\", c(1L, 2L)); dim(mi) <- c(1L, 2L)");
-        s.val("mr <- .Call(\"rt_altrep_real\", c(1, 2)); dim(mr) <- c(1L, 2L)");
-        s.val("ms <- .Call(\"rt_altrep_str\", c(\"a\", \"d\")); dim(ms) <- c(1L, 2L)");
-        for m in ["mi", "mr", "ms"] {
-            for src in [format!("x[{m}]"), format!("y <- x; y[{m}] <- 0L")] {
-                let e = s.err(&src);
-                assert!(
-                    e.contains("robigo: subscripting with an ALTREP object is not implemented yet"),
-                    "{p:?} {src}: {e}"
-                );
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            // production identities: `dim<-` writes an unshared package ALTREP
+            // vector in place (under ROBIGO_NO_INPLACE it would copy it, through
+            // its Duplicate method, which robigo refuses)
+            s.cx().set_no_inplace(false);
+            s.val("x <- matrix(1:4, 2, dimnames = list(c(\"a\", \"b\"), c(\"c\", \"d\")))");
+            s.val("mi <- .Call(\"rt_altrep_int\", c(1L, 2L)); dim(mi) <- c(1L, 2L)");
+            s.val("mr <- .Call(\"rt_altrep_real\", c(1, 2)); dim(mr) <- c(1L, 2L)");
+            s.val("ms <- .Call(\"rt_altrep_str\", c(\"a\", \"d\")); dim(ms) <- c(1L, 2L)");
+            for m in ["mi", "mr", "ms"] {
+                for src in [format!("x[{m}]"), format!("y <- x; y[{m}] <- 0L")] {
+                    let e = s.err(&src);
+                    assert!(
+                        e.contains("robigo: subscripting with an ALTREP object is not implemented yet"),
+                        "{p:?} {src}: {e}"
+                    );
+                }
             }
         }
-    }
+    });
 }
 
 /// Byte code whose constants are a package ALTREP list translates without
@@ -814,13 +892,36 @@ fn a_package_altrep_index_matrix_is_not_implemented_yet() {
 /// found unsafe for NULL, ALTREP and long lists, and which was dropped.
 #[test]
 fn byte_code_with_altrep_constants_translates() {
-    for p in PROFILES {
-        let mut s = Session::new(p);
-        s.val("k <- .Call(\"rt_altrep_list\", list(NULL))");
+    booted(|| {
+        for p in PROFILES {
+            let mut s = Session::new(p);
+            s.val("k <- .Call(\"rt_altrep_list\", list(NULL))");
+            assert_eq!(
+                s.val("f <- .Internal(bcClose(NULL, .Internal(mkCode(c(12L, 17L, 1L), k)), globalenv())); f()"),
+                Val::Null,
+                "{p:?}"
+            );
+        }
+    });
+}
+
+// ---- printing ------------------------------------------------------------------------
+
+/// An external pointer prints its address and a weak reference its kind,
+/// as print.c's PrintSpecial-free cases do ("<pointer: %p>", glibc's `%p`
+/// of NULL being "(nil)"; "<weak reference>"), at the top level and in a
+/// list: values no R code makes with an address of its choosing, so their
+/// case is here, not in tests/rt.
+#[test]
+fn pointers_and_weak_references_print() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        let _ = s.stdout();
+        s.val("p0 <- .Call(\"rt_extptr\", 0); p <- .Call(\"rt_extptr\", 4660); w <- .Call(\"rt_weakref\")");
+        s.val("print(p0); print(p); print(w); print(list(p0, w))");
         assert_eq!(
-            s.val("f <- .Internal(bcClose(NULL, .Internal(mkCode(c(12L, 17L, 1L), k)), globalenv())); f()"),
-            Val::Null,
-            "{p:?}"
+            s.stdout(),
+            "<pointer: (nil)>\n<pointer: 0x1234>\n<weak reference>\n[[1]]\n<pointer: (nil)>\n\n[[2]]\n<weak reference>\n\n"
         );
-    }
+    });
 }
