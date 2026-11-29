@@ -250,8 +250,9 @@ FULL_MOVE_SLOW = {
     # 2.4M collections of a ~5k-object live heap: ~470 s here, ~536 s for
     # main's whole step on CI, so 600 s fails on a slow runner
     "tests/r/memory/finalizers-self-ref-envs.R": 1200,
-    # Killed at 600 s on the nightlies of 2026-11-27 and 11-28 (runs
-    # 45984641144, 46133794093); measured alone in this step's settings on
+    # On the nightlies of 2026-11-27 and 11-28 (runs 45984641144,
+    # 46133794093) the first three were killed at 600 s and the other two
+    # passed at over half of it; measured alone in this step's settings on
     # the 24-CPU workstation, eleven at once (load 23-40, 2026-11-29, main
     # ffef56b2f), each given about twice the larger of that and CI's:
     "tests/r/conditions/c-stack-overflow.R": 1500,  # 309 s here; > 600 s on CI
@@ -286,10 +287,6 @@ YOUNG_MOVE_SLOW = {
     "tests/r/memory/finalizers-self-ref-envs.R": 1200,
     "tests/rt/jit/active-binding-read.R": 1200,
     "tests/rt/jit/serialize-write.R": 1200,
-    # under 600 s on CI, but killed at 600 s in four local runs of this step
-    # at load 25-50 (2026-11-28/29); 429 s alone, eleven cases at once, load
-    # 23-40
-    "tests/r/env/cycle_reclamation.R": 1200,
     # (tests/rt/jit/lazy-promise-code.R, 347 s here, is `volume` since #966:
     # its small twin runs in this step instead, in about a second)
 }
