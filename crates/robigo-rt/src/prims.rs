@@ -291,6 +291,8 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("writeLines", crate::connections::do_writelines, Inline::None, 111, 4),
     builtin("readLines", crate::connections::readers::do_readlines, Inline::None, 11, 6),
     builtin("readChar", crate::connections::readers::do_readchar, Inline::None, 11, 3),
+    builtin("readBin", crate::connections::binary::do_readbin, Inline::None, 11, 6),
+    builtin("writeBin", crate::connections::binary::do_writebin, Inline::None, 211, 5),
     builtin("readDCF", crate::connections::readers::do_readdcf, Inline::None, 11, 3),
     builtin("scan", crate::connections::scan::do_scan, Inline::None, 11, 19),
     builtin("textConnection", crate::connections::readers::do_textconnection, Inline::None, 11, 5),

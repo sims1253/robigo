@@ -1049,7 +1049,10 @@ fn materialize_args_slow(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> R
 ///   (`R_compute_identical` reads the data only of two vectors of one type
 ///   and length; robigo-rtbuiltins' reads it by element);
 /// - `serialize`, which writes a compact sequence's state
-///   (`Serialized_state`), expanded or not.
+///   (`Serialized_state`), expanded or not;
+/// - `readBin` and `writeBin`, which read their scalars with `asInteger`,
+///   `asLogical` and `asVecSize` (robigo's `writeBin` reads the object by
+///   element, as `memcpy` of its expansion gives the same bytes).
 ///
 /// `list` (`do_makelist`) only stores its arguments, but it materializes
 /// them here: the builtins that take a list of values (`attributes<-`,
@@ -1108,6 +1111,8 @@ fn reads_by_element(name: &str) -> bool {
             | "putconst"
             | "serialize"
             | "serializeb"
+            | "readBin"
+            | "writeBin"
             | "serializeToConn"
     )
 }

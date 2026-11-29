@@ -1,0 +1,67 @@
+ [1] 01 00 00 00 02 00 00 00 03 00 00 00
+[1] 01 ff 00 2c
+[1] 01 00 ff ff 00 00 70 11
+ [1] 01 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff 00 00 00 80 ff ff ff ff
+[1] 00 00 00 01 00 00 01 02
+[1] 00 01 01 02
+ [1] 01 00 00 00 00 00 00 00 00 00 00 80
+[1] 01 00
+ [1] 00 00 00 00 00 00 f0 3f 00 00 00 00 00 00 04 c0 a2 07 00 00 00 00 f0 7f 00
+[26] 00 00 00 00 00 f8 7f 00 00 00 00 00 00 f0 7f
+ [1] 00 00 80 3f 00 00 20 c0 00 00 80 7f 00 00 c0 7f
+ [1] 00 00 00 00 00 00 00 80 ff 3f 00 00 00 00 00 00 00 00 00 00 00 00 00 a0 00
+[26] c0 00 00 00 00 00 00 00 a8 aa aa aa aa aa aa fd 3f 00 00 00 00 00 00 00 10
+[51] 3d 00 00 00 00 c0 ff 7f 00 00 00 00 00 00
+[1] 40 09 21 fb 54 44 2d 18
+[1] 40 49 0f db
+ [1] 00 00 00 00 00 00 40 00 c9 0f da a2 21 68 c0 00
+ [1] 00 00 00 00 00 00 f0 3f 00 00 00 00 00 00 00 40 a2 07 00 00 00 00 f0 7f 00
+[26] 00 00 00 00 00 00 00
+ [1] 3f f0 00 00 00 00 00 00 40 00 00 00 00 00 00 00
+[1] 00 ff 10
+[1] 01 02
+ [1] 61 62 63 00 00 4e 41 00 7a 00
+[1] c3 a9 74 c3 a9 00
+[1] c3 a9 74 c3 a9 00
+raw(0)
+raw(0)
+[1] 01 00 00 00 02 00 00 00
+[1] "writeBin(matrix(1:4, 2), raw()): can only write vector objects"
+[1] "writeBin(1L, raw(), size = 3): size 3 is unknown on this machine"
+[1] "writeBin(1, raw(), size = 2): size 2 is unknown on this machine"
+[1] "writeBin(1 + (0+0i), raw(), size = 8): size changing is not supported for complex vectors"
+[1] "writeBin(as.raw(1), raw(), size = 2): size changing is not supported for raw vectors"
+[1] "no error"
+[1] "no error"
+[1] "writeBin(1L, raw(), endian = \"middle\"): invalid 'endian' argument"
+[1] "writeBin(list(1), raw()): can only write vector objects"
+[1] "writeBin(quote(x), raw()): can only write vector objects"
+[1] "writeBin(1L, raw(), useBytes = NA): invalid 'useBytes' argument"
+[1] "force(expr): invalid 'swap' argument"
+[1] "force(expr): 'x' is not an atomic vector type"
+[1] "force(expr): 'x' is not an atomic vector type"
+$value
+NULL
+
+$visible
+[1] FALSE
+
+NULL
+$value
+NULL
+
+$visible
+[1] TRUE
+
+[1] 37
+ [1] 01 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 f8 3f 00 00 00 00 00
+[26] 00 00 40 61 62 00 63 00 00 01 00 02
+[1] 01 02 03 04 05
+[1] "writeBin(7:8, con): can only write to a binary connection"
+[1] FALSE
+[1] "writeBin(1L, con): can only write to a binary connection"
+[1] "writeBin(1L, con): cannot write to this connection"
+[1] "writeBin(1L, stdout()): can only write to a binary connection"
+[1] "writeBin(1L, 99L): invalid connection"
+[1] "writeBin(1L, con): can only write to a binary connection"
+[1] 10 20 30

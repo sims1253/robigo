@@ -1,0 +1,551 @@
+//! connections.c's binary reads and writes: `readBin` and `writeBin`, of a
+//! raw vector or a binary connection, through the connection's own
+//! `con->read` and `con->write` (past the text buffer and the pushback, as
+//! GNU R's do).
+
+use super::{NA_INTEGER, close_conn, conn_read_raw, conn_write, flags, open_with_mode, translate_char0, with_conn};
+use robigo_numerics::ldouble::LDouble;
+use robigo_rtbuiltins::builtin::as_vec_size;
+use robigo_rtbuiltins::coerce::vector::as_integer_warn;
+use robigo_rtbuiltins::util::{as_logical, is_vector_atomic, not_yet};
+use robigo_rtcore::types::*;
+use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
+
+/// `BLOCK`: the elements one `con->read` of `readBin` asks for at most.
+const BLOCK: usize = 8096;
+
+/// `con->read(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
+/// read (a read the system fails reads none, as `fread` does; robigo-rt's
+/// own refusals are errors).
+fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
+    let r = with_conn(cx, ncon, |c| match conn_read_raw(c, buf) {
+        Ok(k) => Ok(k),
+        Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
+        Err(_) => Ok(0),
+    })?;
+    r.map_err(|m| cx.error(&m))
+}
+
+/// `con->write(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
+/// wrote (a write the system fails writes none; robigo-rt's own refusals
+/// are errors).
+fn write_bytes(cx: &mut Cx, ncon: i32, buf: &[u8]) -> RResult<usize> {
+    let r = with_conn(cx, ncon, |c| match conn_write(c, buf) {
+        Ok(k) => Ok(k),
+        Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
+        Err(_) => Ok(0),
+    })?;
+    r.map_err(|m| cx.error(&m))
+}
+
+/// `swapb(p, size)`: the bytes of each `size`-byte element of `buf`
+/// reversed.
+// R: connections.c:swapb
+fn swap_each(buf: &mut [u8], size: usize) {
+    if size > 1 {
+        buf.chunks_exact_mut(size).for_each(<[u8]>::reverse);
+    }
+}
+
+/// The bytes of raw vector `x` (not a package ALTREP one).
+fn raw_bytes<'g>(cx: &'g Cx, x: Root<'_>) -> &'g [u8] {
+    x.bind(cx).as_vector::<u8>().and_then(|v| v.dataptr_or_null()).expect("a raw vector in standard storage")
+}
+
+/// Where `readBin` reads from: the bytes of a raw vector (and how far it
+/// has read them, `np`), or a connection.
+enum Source<'r> {
+    Raw { bytes: Root<'r>, np: usize },
+    Conn(i32),
+}
+
+impl Source<'_> {
+    /// Up to `n` elements of `size` bytes, appended to `out`: `rawRead`, or
+    /// `con->read(p, size, n, con)` in blocks of [`BLOCK`] elements, which
+    /// stops at the first block that comes back short. How many it read.
+    // R: connections.c:rawRead, do_readbin
+    fn read(&mut self, cx: &mut Cx, size: usize, n: usize, out: &mut Vec<u8>) -> RResult<usize> {
+        match self {
+            Source::Raw { bytes, np } => {
+                let bytes = raw_bytes(cx, *bytes);
+                let m = n.min((bytes.len() - *np) / size);
+                out.extend_from_slice(&bytes[*np..*np + m * size]);
+                *np += m * size;
+                Ok(m)
+            }
+            Source::Conn(ncon) => {
+                let (ncon, mut m, mut n0) = (*ncon, 0, n);
+                while n0 > 0 {
+                    let n1 = n0.min(BLOCK);
+                    let at = out.len();
+                    out.resize(at + n1 * size, 0);
+                    let k = read_bytes(cx, ncon, &mut out[at..])?;
+                    // fread's items: whole elements only
+                    let m0 = k / size;
+                    out.truncate(at + m0 * size);
+                    m += m0;
+                    if m0 < n1 {
+                        break;
+                    }
+                    n0 -= n1;
+                }
+                Ok(m)
+            }
+        }
+    }
+
+    /// One string: `rawOneString` (to the next NUL or the end of the bytes,
+    /// never none) or `readOneString` (to a NUL, at most 10000 bytes; none
+    /// at the end of the input, with a warning for the bytes read before
+    /// it).
+    // R: connections.c:rawOneString, readOneString
+    fn string(&mut self, cx: &mut Cx) -> RResult<Option<Vec<u8>>> {
+        match self {
+            Source::Raw { bytes, np } => {
+                let bytes = raw_bytes(cx, *bytes);
+                let rest = &bytes[*np..];
+                let s = match rest.iter().position(|&b| b == 0) {
+                    Some(z) => {
+                        *np += z + 1;
+                        rest[..z].to_vec()
+                    }
+                    None => {
+                        *np = bytes.len();
+                        rest.to_vec()
+                    }
+                };
+                Ok(Some(s))
+            }
+            Source::Conn(ncon) => {
+                let ncon = *ncon;
+                let mut buf = Vec::new();
+                while buf.len() < 10000 {
+                    let mut b = [0u8; 1];
+                    if read_bytes(cx, ncon, &mut b)? == 0 {
+                        if !buf.is_empty() {
+                            cx.warning("incomplete string at end of file has been discarded")?;
+                        }
+                        return Ok(None);
+                    }
+                    if b[0] == 0 {
+                        return Ok(Some(buf));
+                    }
+                    buf.push(b[0]);
+                }
+                cx.warning("null terminator not found: breaking string at 10000 bytes")?;
+                Ok(Some(buf))
+            }
+        }
+    }
+}
+
+/// `CHECK_INT_SIZES`: an integer's size, NA for `def`; 1, 2, 4 or 8.
+fn check_int_size(cx: &mut Cx, size: i32, def: i32) -> RResult<i32> {
+    let size = if size == NA_INTEGER { def } else { size };
+    match size {
+        1 | 2 | 4 | 8 => Ok(size),
+        _ => Err(cx.error(&format!("size {size} is unknown on this machine"))),
+    }
+}
+
+/// `readBin(con, what, n, size, signed, swap)`: up to `n` elements of type
+/// `what` from a raw vector or a binary connection, fewer at its end.
+// R: connections.c:do_readbin
+pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "readBin", 6, true)?;
+    let mut src = match args.get(cx, 0).sexptype() {
+        RAWSXP if args.get(cx, 0).is_package_altrep() => {
+            return Err(not_yet(cx, Some(call), "readBin() of a package ALTREP raw vector"));
+        }
+        RAWSXP => Source::Raw { bytes: args.root(0), np: 0 },
+        _ => {
+            let n = as_integer_warn(cx, args.root(0))?;
+            if flags(cx, n)?.text {
+                return Err(cx.error("can only read from a binary connection"));
+            }
+            Source::Conn(n)
+        }
+    };
+    let what: Vec<u8> = {
+        let w = args.get(cx, 1);
+        match w.as_vector::<Char<'_>>() {
+            Some(v) if v.len() == 1 => v.get(0).bytes().to_vec(),
+            _ => return Err(cx.error("invalid 'what' argument")),
+        }
+    };
+    let n = match as_vec_size(cx, args, 2)? {
+        Ok(Some(n)) => n,
+        Ok(None) => return Err(cx.error("invalid 'n' argument")),
+        Err(m) => return Err(cx.error(m)),
+    };
+    let size = as_integer_warn(cx, args.root(3))?;
+    let signd = as_logical(cx, args.get(cx, 4));
+    if signd == NA_INTEGER {
+        return Err(cx.error("invalid 'signed' argument"));
+    }
+    let swap = as_logical(cx, args.get(cx, 5));
+    if swap == NA_INTEGER {
+        return Err(cx.error("invalid 'swap' argument"));
+    }
+    let (signd, swap) = (signd != 0, swap != 0);
+    let ncon = match src {
+        Source::Conn(ncon) => Some(ncon),
+        Source::Raw { .. } => None,
+    };
+    let wasopen = match ncon {
+        Some(ncon) => flags(cx, ncon)?.isopen,
+        None => true,
+    };
+    if let Some(ncon) = ncon
+        && !wasopen
+    {
+        // Documented behaviour
+        if !open_with_mode(cx, ncon, "rb")? {
+            return Err(cx.error("cannot open the connection"));
+        }
+    }
+    // the read; an error in it closes a connection readBin opened (the
+    // context's cend, con_cleanup's checkClose)
+    let body = read_bin(cx, &mut src, &what, n, size, signd, swap);
+    if let Some(ncon) = ncon
+        && !wasopen
+    {
+        let err = with_conn(cx, ncon, close_conn)?;
+        if body.is_err()
+            && let Some(w) = err
+        {
+            cx.warning(&w)?;
+        }
+    }
+    let res = body?;
+    cx.build(out, |cx| {
+        Ok(match &res {
+            Read::Str(v) => {
+                let mut r = cx.alloc_vector::<Char<'_>>(v.len())?;
+                for (i, s) in v.iter().enumerate() {
+                    r.set(i, cx.mk_char(s, Encoding::Native)?);
+                }
+                r.finish().into()
+            }
+            Read::Int(v) => cx.alloc_copy::<i32>(v)?.finish().into(),
+            Read::Lgl(v) => cx.alloc_with::<Lgl>(v.len(), |i| Lgl(v[i]))?.finish().into(),
+            Read::Real(v) => cx.alloc_copy::<f64>(v)?.finish().into(),
+            Read::Cplx(v) => cx.alloc_copy::<Rcomplex>(v)?.finish().into(),
+            Read::Raw(v) => cx.alloc_copy::<u8>(v)?.finish().into(),
+        })
+    })
+}
+
+/// What `readBin` read (`xlengthgets(ans, m)`: the elements it read).
+enum Read {
+    Str(Vec<Vec<u8>>),
+    Int(Vec<i32>),
+    Lgl(Vec<i32>),
+    Real(Vec<f64>),
+    Cplx(Vec<Rcomplex>),
+    Raw(Vec<u8>),
+}
+
+/// `do_readbin`'s read, after the connection is open: the size checks, the
+/// elements of the type's own size read as they are, other sizes element
+/// by element. (GNU R allocates the `n` elements first; this grows to what
+/// it reads, so an `n` too large to allocate reads what there is.)
+// R: connections.c:do_readbin
+fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, signd: bool, swap: bool) -> RResult<Read> {
+    if let Source::Conn(ncon) = *src
+        && !flags(cx, ncon)?.canread
+    {
+        return Err(cx.error("cannot read from this connection"));
+    }
+    if what == b"character" {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            match src.string(cx)? {
+                Some(s) => v.push(s),
+                None => break,
+            }
+        }
+        return Ok(Read::Str(v));
+    }
+    let mut bytes = Vec::new();
+    if what == b"complex" {
+        let size = if size == NA_INTEGER { 16 } else { size };
+        if size != 16 {
+            return Err(cx.error("size changing is not supported for complex vectors"));
+        }
+        let m = src.read(cx, 16, n, &mut bytes)?;
+        if swap {
+            swap_each(&mut bytes, 8);
+        }
+        let v = (0..m)
+            .map(|i| {
+                let e = |k: usize| f64::from_ne_bytes(bytes[16 * i + k..16 * i + k + 8].try_into().unwrap());
+                Rcomplex { r: e(0), i: e(8) }
+            })
+            .collect();
+        return Ok(Read::Cplx(v));
+    }
+    // mode 1 (an integer result) or 2 (a double one)
+    let (sizedef, int_mode, size) = match what {
+        b"integer" | b"int" | b"logical" => (4, true, check_int_size(cx, size, 4)?),
+        b"raw" => {
+            let size = if size == NA_INTEGER { 1 } else { size };
+            if size != 1 {
+                return Err(cx.error("raw is always of size 1"));
+            }
+            (1, true, 1)
+        }
+        b"numeric" | b"double" => {
+            let size = if size == NA_INTEGER { 8 } else { size };
+            if !matches!(size, 4 | 8 | 16) {
+                return Err(cx.error(&format!("size {size} is unknown on this machine")));
+            }
+            (8, false, size)
+        }
+        _ => return Err(cx.error("invalid 'what' argument")),
+    };
+    if !signd && (!int_mode || size > 2) {
+        cx.warning("'signed = FALSE' is only valid for integers of sizes 1 and 2")?;
+    }
+    let size = size as usize;
+    let m = if size == sizedef {
+        src.read(cx, size, n, &mut bytes)?
+    } else {
+        // element by element, as `con->read(&u, size, 1, con)`
+        let mut m = 0;
+        while m < n && src.read(cx, size, 1, &mut bytes)? == 1 {
+            m += 1;
+        }
+        m
+    };
+    if swap {
+        swap_each(&mut bytes, size);
+    }
+    let chunks = bytes.chunks_exact(size);
+    debug_assert_eq!(chunks.len(), m);
+    Ok(match (what, size) {
+        (b"raw", _) => Read::Raw(bytes),
+        (b"numeric" | b"double", 8) => Read::Real(chunks.map(|b| f64::from_ne_bytes(b.try_into().unwrap())).collect()),
+        // (double) of a float
+        (b"numeric" | b"double", 4) => {
+            Read::Real(chunks.map(|b| f32::from_ne_bytes(b.try_into().unwrap()) as f64).collect())
+        }
+        // (double) of an x87 long double
+        (b"numeric" | b"double", _) => {
+            Read::Real(chunks.map(|b| LDouble::from_bytes(b.try_into().unwrap()).to_f64()).collect())
+        }
+        (_, s) => {
+            let f: fn(&[u8], bool) -> i32 = match s {
+                1 => |b, signd| if signd { b[0] as i8 as i32 } else { b[0] as i32 },
+                2 => |b, signd| {
+                    let b = [b[0], b[1]];
+                    if signd { i16::from_ne_bytes(b) as i32 } else { u16::from_ne_bytes(b) as i32 }
+                },
+                4 => |b, _| i32::from_ne_bytes(b.try_into().unwrap()),
+                // (int) of a long
+                _ => |b, _| i64::from_ne_bytes(b.try_into().unwrap()) as i32,
+            };
+            let v = chunks.map(|b| f(b, signd)).collect();
+            if what == b"logical" { Read::Lgl(v) } else { Read::Int(v) }
+        }
+    })
+}
+
+/// `writeBin(object, con, size, swap, useBytes)`: the elements of an atomic
+/// vector as bytes, to a raw vector (returned, visible) or a binary
+/// connection (invisible NULL).
+// R: connections.c:do_writebin
+pub fn do_writebin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "writeBin", 5, true)?;
+    if !is_vector_atomic(args.get(cx, 0)) {
+        return Err(cx.error("'x' is not an atomic vector type"));
+    }
+    let ncon = if args.get(cx, 1).sexptype() == RAWSXP {
+        None
+    } else {
+        let n = as_integer_warn(cx, args.root(1))?;
+        let f = flags(cx, n)?;
+        if f.text {
+            return Err(cx.error("can only write to a binary connection"));
+        }
+        if !f.canwrite {
+            return Err(cx.error("cannot write to this connection"));
+        }
+        Some(n)
+    };
+    let wasopen = match ncon {
+        Some(n) => flags(cx, n)?.isopen,
+        None => true,
+    };
+    let size = as_integer_warn(cx, args.root(2))?;
+    let swap = as_logical(cx, args.get(cx, 3));
+    if swap == NA_INTEGER {
+        return Err(cx.error("invalid 'swap' argument"));
+    }
+    let use_bytes = as_logical(cx, args.get(cx, 4));
+    if use_bytes == NA_INTEGER {
+        return Err(cx.error("invalid 'useBytes' argument"));
+    }
+    let (swap, use_bytes) = (swap != 0, use_bytes != 0);
+    if args.get(cx, 0).len() == Some(0) {
+        // (R_Visible as the call left it: visible)
+        match ncon {
+            None => cx.build(out, |cx| Ok(cx.alloc_vector::<u8>(0)?.finish().into()))?,
+            Some(_) => out.set(cx, cx.nil()),
+        }
+        return Ok(());
+    }
+    if let Some(n) = ncon
+        && !wasopen
+    {
+        // Documented behaviour
+        if !open_with_mode(cx, n, "wb")? {
+            return Err(cx.error("cannot open the connection"));
+        }
+    }
+    let body = write_bin(cx, call, args.root(0), ncon, wasopen, size, swap, use_bytes);
+    if let Some(n) = ncon
+        && !wasopen
+    {
+        // endcontext and checkClose, or con_cleanup's checkClose
+        if let Some(w) = with_conn(cx, n, close_conn)? {
+            cx.warning(&w)?;
+        }
+    }
+    match body? {
+        Some(bytes) => {
+            cx.build(out, |cx| Ok(cx.alloc_copy::<u8>(&bytes)?.finish().into()))?;
+            cx.set_visible(true);
+        }
+        None => {
+            out.set(cx, cx.nil());
+            cx.set_visible(false);
+        }
+    }
+    Ok(())
+}
+
+/// `do_writebin`'s write, after the connection is open: the bytes, for a
+/// raw vector (`Some`), or written to connection `ncon` (`None`).
+// R: connections.c:do_writebin
+#[allow(clippy::too_many_arguments)]
+fn write_bin(
+    cx: &mut Cx,
+    call: Root<'_>,
+    object: Root<'_>,
+    ncon: Option<i32>,
+    wasopen: bool,
+    size: i32,
+    swap: bool,
+    use_bytes: bool,
+) -> RResult<Option<Vec<u8>>> {
+    if let Some(n) = ncon
+        && !wasopen
+        && !flags(cx, n)?.canwrite
+    {
+        return Err(cx.error("cannot write to this connection"));
+    }
+    if object.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, Some(call), "writeBin() of a package ALTREP vector"));
+    }
+    let typ = object.bind(cx).sexptype();
+    if typ == STRSXP {
+        // each string with its NUL (translateChar0, the same as CHAR for
+        // "bytes" strings)
+        let string = |cx: &Cx, i: usize| {
+            let v = object.bind(cx).as_vector::<Char<'_>>().expect("a character vector");
+            let mut s = translate_char0(cx, v.get(i), use_bytes).into_owned();
+            s.push(0);
+            s
+        };
+        let len = object.bind(cx).len().unwrap_or(0);
+        let Some(n) = ncon else { return Ok(Some((0..len).flat_map(|i| string(cx, i)).collect())) };
+        for i in 0..len {
+            let s = string(cx, i);
+            if write_bytes(cx, n, &s)? == 0 {
+                cx.warning("problem writing to connection")?;
+                break;
+            }
+        }
+        return Ok(None);
+    }
+    let size = match typ {
+        LGLSXP | INTSXP => check_int_size(cx, size, 4)?,
+        REALSXP => {
+            let size = if size == NA_INTEGER { 8 } else { size };
+            if !matches!(size, 4 | 8 | 16) {
+                return Err(cx.error(&format!("size {size} is unknown on this machine")));
+            }
+            size
+        }
+        CPLXSXP => {
+            if size != NA_INTEGER && size != 16 {
+                return Err(cx.error("size changing is not supported for complex vectors"));
+            }
+            16
+        }
+        _ => {
+            if size != NA_INTEGER && size != 1 {
+                return Err(cx.error("size changing is not supported for raw vectors"));
+            }
+            1
+        }
+    } as usize;
+    let mut buf = encode(object.bind(cx), size).map_err(|m| cx.error(&m))?;
+    if swap {
+        // a complex's parts swapped each
+        swap_each(&mut buf, if typ == CPLXSXP { 8 } else { size });
+    }
+    let Some(n) = ncon else { return Ok(Some(buf)) };
+    let len = buf.len() / size;
+    if write_bytes(cx, n, &buf)? / size < len {
+        cx.warning("problem writing to connection")?;
+    }
+    Ok(None)
+}
+
+/// The elements of a logical, integer, double, complex or raw vector as
+/// `size`-byte C values, in the machine's order (not a package ALTREP
+/// vector: an instance of robigo's own classes computes its elements); the
+/// error `R_Calloc` gives when the buffer cannot be allocated.
+// R: connections.c:do_writebin, memory.c:R_chk_calloc
+fn encode(x: Ref<'_>, size: usize) -> Result<Vec<u8>, String> {
+    let len = x.len().unwrap_or(0);
+    let mut buf = Vec::new();
+    if len.checked_mul(size).is_none_or(|b| buf.try_reserve_exact(b).is_err()) {
+        return Err(format!("'R_Calloc' could not allocate memory ({len} of {size} bytes)"));
+    }
+    let int = |buf: &mut Vec<u8>, x: i32| match size {
+        4 => buf.extend_from_slice(&x.to_ne_bytes()),
+        // (long)
+        8 => buf.extend_from_slice(&(x as i64).to_ne_bytes()),
+        // (short)
+        2 => buf.extend_from_slice(&(x as i16).to_ne_bytes()),
+        // (signed char): compiler-defined conversion behavior
+        _ => buf.push(x as i8 as u8),
+    };
+    match x.view() {
+        View::Lgl(v) => (0..v.len()).for_each(|i| int(&mut buf, v.get(i).0)),
+        View::Int(v) => (0..v.len()).for_each(|i| int(&mut buf, v.get(i))),
+        View::Real(v) => {
+            for x in (0..v.len()).map(|i| v.get(i)) {
+                match size {
+                    8 => buf.extend_from_slice(&x.to_ne_bytes()),
+                    // (float)
+                    4 => buf.extend_from_slice(&(x as f32).to_ne_bytes()),
+                    // (long double), its padding the static's zeros
+                    _ => buf.extend_from_slice(&LDouble::from_f64(x).to_bytes()),
+                }
+            }
+        }
+        View::Cplx(v) => {
+            for x in (0..v.len()).map(|i| v.get(i)) {
+                buf.extend_from_slice(&x.r.to_ne_bytes());
+                buf.extend_from_slice(&x.i.to_ne_bytes());
+            }
+        }
+        View::Raw(v) => buf.extend((0..v.len()).map(|i| v.get(i))),
+        _ => unreachable!("an atomic vector"),
+    }
+    Ok(buf)
+}
