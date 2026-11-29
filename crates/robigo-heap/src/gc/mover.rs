@@ -141,6 +141,24 @@ impl Visitor for Forward {
     }
 }
 
+/// [`Core::forward_heap`]'s check of a frozen object that is not in the
+/// log: none of its edges leads to an object this collection moved.
+struct UnloggedFrozen(Sexp);
+
+impl Visitor for UnloggedFrozen {
+    #[inline]
+    fn edge(&mut self, e: &mut Sexp) {
+        // SAFETY: as in `Forward::edge`.
+        if !e.is_null() && unsafe { e.typ() } == FORWARDED {
+            super::freeze::check_failed(format!(
+                "robigo: freeze check failed (I1): frozen {:#x} is not in the log but names {:#x}, which a moving collection moved",
+                self.0.addr(),
+                e.addr()
+            ));
+        }
+    }
+}
+
 /// A young collection's marking visitor: each edge is marked, and takes
 /// the address of the object's copy when the marker moved it.
 pub(super) struct MarkYoung<'a>(pub(super) &'a mut Core);
@@ -183,6 +201,7 @@ impl Core {
             !on || (!self.boundary_drawn() && self.frozen.is_empty()),
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
+        super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, on);
         if !on && self.gc_move {
             // a heap that stops moving keeps none of OLD (Sol r1 S3): a
             // later start finds every object young
@@ -210,6 +229,7 @@ impl Core {
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
         assert!(every >= 1, "robigo: a young moving policy needs a full collection every N >= 1");
+        super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, true);
         self.gc_move = true;
         self.young.full_every = every;
     }
@@ -623,6 +643,12 @@ impl Core {
                 let x = Sexp(p);
                 if x.typ() == FORWARDED {
                     return;
+                }
+                if x.flags() & (flags::FROZEN | flags::BARRIER) == flags::FROZEN | flags::BARRIER {
+                    // a frozen object not in the log names no movable object
+                    // (the freeze's I1): an edge to an old copy is a breach,
+                    // reported, not repaired
+                    x.trace_fields(&mut UnloggedFrozen(x));
                 }
                 x.trace_fields(f);
                 // a weak reference's fields are the weak pass's, not

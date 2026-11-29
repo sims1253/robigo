@@ -3,8 +3,7 @@
 //!
 //! **On by default** since the fold (step 2,
 //! docs/ledger/g3/2026-11-23-h-freeze-fold.md): `ROBIGO_GC_FREEZE=0` turns
-//! it off ([`Core::freeze_enabled`]), and the moving collector's modes leave
-//! it off. Off, none of it runs.
+//! it off ([`Core::freeze_enabled`]). Off, none of it runs.
 //!
 //! **Lazy:** the embedder draws the boot boundary at the end of its boot
 //! ([`Core::freeze_boundary`]): a flag, and the blocks in use marked, no
@@ -52,8 +51,17 @@
 //! of a value base holds copies it (premise 7 measured no perf row doing
 //! one). An unfrozen object keeps that count: shared, sticky.
 //!
-//! The moving collector's modes (`ROBIGO_GC_MOVE`) leave the freeze off,
-//! so that they still move the whole heap.
+//! **Under the moving collector** (`ROBIGO_GC_MOVE`, chosen before the
+//! boundary: a mover never starts after it) the frozen objects stay where
+//! they are, immortal, and the movers move the rest
+//! (docs/ledger/g3/2026-11-29-h-mover-freeze.md): every edge from a frozen
+//! object to a movable one is in the log (I1), which a young collection
+//! marks from and rewrites and a full one forwards; the forwarding checks
+//! that no frozen object outside the log names a moved one. A thawed
+//! object is young, so it moves at the next young collection, unless C
+//! was handed it (marked [`crate::extra::SEEN_BY_C`] under the mover even
+//! while frozen). The freeze's check does not run under a mover (refused).
+//! A step that must move the boot objects too runs with the freeze off.
 //!
 //! **Frozen garbage thaws:** the frozen-reachability pass
 //! ([`Core::frozen_pass`], docs/ledger/g3/2026-11-23-h-frozen-pass.md), at
@@ -334,10 +342,12 @@ impl<R: Trace + ?Sized> Trace for FreezeView<'_, R> {
 
 impl Core {
     /// Whether the freeze runs in this heap: `ROBIGO_GC_FREEZE` unset or `1`
-    /// (`0` turns it off), and not under the moving collector's modes, which the heap
-    /// selected when it was made or by its setters (both set `gc_move`).
+    /// (`0` turns it off). The moving collector's modes run with it: the
+    /// frozen objects are immortal, so they never move, and every edge from
+    /// one to a movable object is in the log, which the movers forward (the
+    /// freeze ledger's I1).
     pub fn freeze_enabled(&self) -> bool {
-        self.freeze_on && !self.gc_move
+        self.freeze_on
     }
 
     /// Turn the freeze on or off for this heap, as `ROBIGO_GC_FREEZE` does
@@ -353,8 +363,10 @@ impl Core {
             !self.boundary_drawn() && self.frozen.is_empty(),
             "robigo: the freeze is switched before the boot boundary"
         );
-        if on && !self.freeze_on {
-            (self.freeze_check, self.freeze_full, self.freeze_grow) = freeze_check_from_env();
+        let check = if on && !self.freeze_on { Some(freeze_check_from_env()) } else { None };
+        refuse_check_under_mover(on, check.map_or(self.freeze_check, |c| c.0), self.gc_move);
+        if let Some(c) = check {
+            (self.freeze_check, self.freeze_full, self.freeze_grow) = c;
         }
         self.freeze_on = on;
     }
@@ -505,8 +517,7 @@ impl Core {
     /// never frozen. Returns how many objects are frozen when it ends: those
     /// it froze less those the thaw at its end made ordinary again (the
     /// weak keys' and external data's frozen referrers). Run once, after a
-    /// full collection, so that only survivors are frozen. Nothing under
-    /// the moving collector's modes.
+    /// full collection, so that only survivors are frozen.
     ///
     /// # Safety
     /// Every edge `roots` shows is null or a live object of this heap, as
@@ -1022,6 +1033,10 @@ impl Core {
         // SAFETY: the caller's contract.
         unsafe {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER | flags::FROZEN, false);
+            // young again: the moving modes' next young collection moves it
+            // (a stale pointer into the boot heap meets the move or the
+            // death of what it named)
+            x.set_extra(x.extra() & !crate::extra::MOVED);
             if x.typ() == CHARSXP && x.gp() & gp::charsxp::CACHED != 0 {
                 self.immortal_chars -= 1;
             }
@@ -1180,10 +1195,26 @@ pub(super) fn note_full_check(n: u64) {
     }
 }
 
+/// The freeze's check does not run under the moving collector: it takes
+/// addresses before marking, and a young collection copies while it marks
+/// (the council's ruling, 2026-11-29). A mistyped check must not silently
+/// not check, so the combination stops the process. Called with the
+/// settings proposed, before a setter changes any of them, so a caught
+/// panic leaves the heap as it was.
+///
+/// # Panics
+/// If the freeze is on with its check and collections move objects.
+pub(super) fn refuse_check_under_mover(freeze_on: bool, freeze_check: u32, gc_move: bool) {
+    assert!(
+        !(freeze_on && freeze_check != 0 && gc_move),
+        "robigo: ROBIGO_GC_FREEZE_CHECK does not run under ROBIGO_GC_MOVE (set ROBIGO_GC_FREEZE_CHECK=0 or ROBIGO_GC_FREEZE=0)"
+    );
+}
+
 /// A failed check: the message appended to `ROBIGO_GC_FREEZE_CHECK_REPORT`
 /// when it names a file (scripts/rt-ci.py fails a step whose report has a
 /// line, whatever the case's own output: Sol r7 S14), then a panic.
-fn check_failed(msg: String) -> ! {
+pub(super) fn check_failed(msg: String) -> ! {
     if let Some(path) = std::env::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
         // (one write of the whole line, as `note_full_check`'s)
@@ -1206,6 +1237,17 @@ mod tests {
     }
 
     /// A root set whose freeze roots are a part of it, as the embedder's.
+    /// A heap with the freeze on and no mover, whatever `ROBIGO_GC_MOVE`
+    /// says (rt-ci's mover step runs these tests): a test of the composed
+    /// modes chooses its own ([`composed`]).
+    fn freeze_core() -> Box<Core> {
+        let mut c = Core::new();
+        // SAFETY: stopping the mover has no condition.
+        unsafe { c.set_gc_move(false) };
+        c.set_freeze_enabled(true);
+        c
+    }
+
     struct WithFreeze {
         all: Vec<Sexp>,
         freeze: Sexp,
@@ -1222,13 +1264,12 @@ mod tests {
         }
     }
 
-    /// The freeze is on unless `ROBIGO_GC_FREEZE=0` (or a moving mode)
-    /// says otherwise (step 2); off, the boundary marks nothing and no
-    /// collection freezes.
+    /// The freeze is on unless `ROBIGO_GC_FREEZE=0` says otherwise (step
+    /// 2); off, the boundary marks nothing and no collection freezes.
     #[test]
     fn the_freeze_is_on_by_default_and_off_draws_no_boundary() {
         let mut c = Core::new();
-        if std::env::var_os("ROBIGO_GC_FREEZE").is_none() && std::env::var_os("ROBIGO_GC_MOVE").is_none() {
+        if std::env::var_os("ROBIGO_GC_FREEZE").is_none() {
             assert!(c.freeze_enabled(), "on by default");
         }
         c.set_freeze_enabled(false);
@@ -1248,8 +1289,7 @@ mod tests {
     /// not one, and ending it makes the boot blocks ordinary again.
     #[test]
     fn the_boundary_puts_later_objects_outside_the_boot_blocks() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1280,8 +1320,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn the_first_collection_after_the_boundary_freezes_the_boot_objects_only() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1303,7 +1342,7 @@ mod tests {
             c.collect(&mut roots);
             assert!(c.is_frozen(head) && c.is_frozen(cell) && c.is_frozen(leaf), "the boot objects froze");
             let spine = head.cdr();
-            assert!(!c.is_frozen(spine) && !c.is_frozen(later), "the later ones did not");
+            assert!(!c.is_frozen(spine) && !c.is_frozen(spine.car()), "the later ones did not");
             assert_eq!(head.flags() & flags::BARRIER, 0, "their frozen referrer is logged");
             assert!(c.boot_boundary.is_none(), "the boundary ended");
             c.check_frozen();
@@ -1320,8 +1359,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn the_boundary_is_drawn_once_and_no_mover_starts_after_it() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1342,15 +1380,164 @@ mod tests {
         }
     }
 
+    /// A heap that moves objects as `young` says (`ROBIGO_GC_MOVE=young:16`,
+    /// else `=1`) with the freeze on, both chosen before the boundary (the
+    /// composed modes, 2026-11-29), and a boot graph `head -> cell -> leaf`
+    /// drawn behind the boundary: `head` is the freeze root. With `premove`
+    /// a collection before the boundary moves the graph once, so its
+    /// objects carry OLD when they freeze.
+    ///
+    /// # Safety
+    /// Nothing; the heap is fresh.
+    unsafe fn composed(young: bool, premove: bool) -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
+        let mut c = freeze_core();
+        if !c.freeze_enabled() || c.freeze_check != 0 {
+            return None;
+        }
+        // SAFETY: nothing has been handed to C; fresh objects of this heap.
+        unsafe {
+            if young {
+                c.set_gc_move_young(16)
+            } else {
+                c.set_gc_move(true)
+            }
+            c.set_torture(false);
+            let nil = c.nil();
+            let leaf = c.alloc_vector(INTSXP, 3).unwrap();
+            let cell = c.alloc_node(LISTSXP, leaf, nil, nil).unwrap();
+            let mut head = c.alloc_node(LISTSXP, cell, nil, nil).unwrap();
+            if premove {
+                let mut roots = WithFreeze { all: vec![head], freeze: head };
+                c.collect(&mut roots);
+                head = roots.all[0];
+            }
+            let (cell, leaf) = (head.car(), head.car().car());
+            c.freeze_boundary(nil.addr(), &[]);
+            Some((c, head, cell, leaf))
+        }
+    }
+
+    /// The first collection after the boundary, young and full: the boot
+    /// objects freeze where they are, a later object only a frozen parent
+    /// reaches moves, the parent (logged) names the copy, and the old copy
+    /// is poison. Stopping the mover then keeps every FROZEN bit (Sol r1 on
+    /// #1072).
+    #[test]
+    #[cfg(not(miri))]
+    fn the_first_collection_after_the_boundary_freezes_and_moves() {
+        for young in [true, false] {
+            // SAFETY: fresh objects of this heap, rooted by `roots` or the
+            // frozen head.
+            unsafe {
+                let Some((mut c, head, cell, leaf)) = composed(young, false) else { return };
+                let nil = c.nil();
+                let later = c.alloc_vector(REALSXP, 4).unwrap();
+                let spine = c.alloc_node(LISTSXP, later, nil, nil).unwrap();
+                head.store(head.as_ptr().add(crate::layout::node::OFF_CDR) as *mut Sexp, spine);
+                let mut roots = WithFreeze { all: vec![head], freeze: head };
+                c.collect(&mut roots);
+                assert!(c.is_frozen(head) && c.is_frozen(cell) && c.is_frozen(leaf), "young {young}: frozen");
+                assert_eq!((roots.all[0], head.car(), cell.car()), (head, cell, leaf), "young {young}: in place");
+                assert_ne!(head.cdr(), spine, "young {young}: the later spine moved");
+                assert_eq!(spine.typ(), crate::gc::mover::POISON_TYPE, "young {young}: its old copy is poison");
+                assert_eq!(head.flags() & flags::BARRIER, 0, "young {young}: its frozen parent is logged");
+                assert_eq!(head.cdr().car().typ(), REALSXP);
+                c.check_frozen();
+                c.set_gc_move(false);
+                assert!(c.is_frozen(head) && c.is_frozen(cell) && c.is_frozen(leaf), "stopping keeps FROZEN");
+            }
+        }
+    }
+
+    /// A thaw makes a frozen object ordinary and young: the collection
+    /// that thaws it moves it, a young-only one too though the object was
+    /// a copy (OLD) when it froze, and every edge, the frozen referrer's
+    /// too, follows the copy; one C was handed (SEEN_BY_C) stays where it
+    /// is.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_thawed_object_moves_unless_c_has_it() {
+        for (young, seen) in [(true, false), (false, false), (true, true), (false, true)] {
+            // SAFETY: fresh objects of this heap, rooted by `roots`.
+            unsafe {
+                let Some((mut c, head, cell, _)) = composed(young, true) else { return };
+                let mut roots = WithFreeze { all: vec![head, cell], freeze: head };
+                c.collect(&mut roots);
+                assert!(c.is_frozen(cell));
+                assert_ne!(cell.extra() & crate::extra::MOVED, 0, "({young}, {seen}): a copy (OLD) froze");
+                if seen {
+                    cell.mark_seen_by_c();
+                    assert!(cell.seen_by_c(), "a frozen object handed to C is marked under the mover");
+                }
+                c.request_unfreeze(cell);
+                c.collect(&mut roots);
+                let now = roots.all[1];
+                assert!(!c.is_frozen(now), "({young}, {seen}): thawed");
+                assert_eq!(head.car(), now, "({young}, {seen}): the frozen referrer follows");
+                assert_eq!(now != cell, !seen, "({young}, {seen}): moved unless C has it");
+                assert_eq!(now.extra() & crate::extra::MOVED != 0, !seen, "({young}, {seen}): OLD only on a copy");
+                c.check_frozen();
+            }
+        }
+    }
+
+    /// The forwarding pass checks I1: a frozen object not in the log that
+    /// names an object the collection moved is a failed check, not a
+    /// silent repair (a raw store that skipped the barrier).
+    #[test]
+    #[cfg(not(miri))]
+    fn an_unlogged_frozen_parent_of_a_moved_object_fails_the_check() {
+        // SAFETY: fresh objects of this heap; the raw store is the planted
+        // defect.
+        unsafe {
+            let Some((mut c, head, _, _)) = composed(false, false) else { return };
+            let mut roots = WithFreeze { all: vec![head], freeze: head };
+            c.collect(&mut roots);
+            assert_ne!(head.flags() & flags::BARRIER, 0, "head is not logged");
+            let x = c.alloc_vector(INTSXP, 1).unwrap();
+            *(head.as_ptr().add(crate::layout::node::OFF_CDR) as *mut Sexp) = x;
+            roots.all.push(x);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.collect(&mut roots)));
+            let msg = r.expect_err("the check fails");
+            let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(msg.contains("(I1)") && msg.contains("not in the log"), "{msg}");
+        }
+    }
+
+    /// The freeze's check does not run under a mover: the combination stops
+    /// the process, whichever is set last, through the public setters, and
+    /// a caught panic leaves the settings as they were.
+    #[test]
+    fn the_freeze_check_is_refused_under_a_mover() {
+        let mut c = Core::new();
+        // (not the mover the environment may have chosen: rt-ci's mover
+        // step runs these tests with ROBIGO_GC_MOVE=1)
+        // SAFETY: stopping the mover has no condition.
+        unsafe { c.set_gc_move(false) };
+        c.set_freeze_enabled(true);
+        c.freeze_check = 1;
+        // SAFETY: nothing has been handed to C.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { c.set_gc_move(true) }));
+        assert!(r.is_err(), "a mover after the check");
+        assert!(!c.gc_move(), "and no mover was installed");
+        // SAFETY: as above.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { c.set_gc_move_young(4) }));
+        assert!(r.is_err() && !c.gc_move(), "nor a young one");
+        // (`set_freeze_enabled` reads the check from the environment:
+        // tests/freeze_check_env.rs, a binary of its own)
+    }
+
     /// Sol step 2 r3 S13: an eager freeze that froze nothing draws no
     /// boundary, so a mover may still start (as on main).
     #[test]
     fn an_empty_eager_freeze_leaves_the_mover_free() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
+        // (the freeze's check is refused under a mover: rt-ci's check step
+        // runs these tests with ROBIGO_GC_FREEZE_CHECK=1)
+        c.freeze_check = 0;
         let nil = c.nil();
         // SAFETY: the heap's own immortal nil; nothing collects.
         unsafe {
@@ -1380,8 +1567,7 @@ mod tests {
     /// collected with a half-frozen graph. Under Miri as well.
     #[test]
     fn a_panic_in_the_eager_freeze_poisons_the_heap() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1403,8 +1589,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn a_panic_in_the_lazy_freeze_poisons_the_heap() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1426,8 +1611,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn a_pinned_leaf_leaves_the_frozen_list_without_a_pass() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1454,8 +1638,7 @@ mod tests {
     /// ordinary object into a frozen one logs it.
     #[test]
     fn a_frozen_graph_keeps_the_invariant_through_a_store() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1501,8 +1684,7 @@ mod tests {
     fn a_check_between_two_passes_changes_neither() {
         // (frozen after the first pass, after the second, the passes run)
         fn run(check: bool) -> Option<(Vec<bool>, Vec<bool>, u64)> {
-            let mut c = Core::new();
-            c.set_freeze_enabled(true);
+            let mut c = freeze_core();
             if !c.freeze_enabled() {
                 return None;
             }
@@ -1558,8 +1740,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn a_failing_check_leaves_no_bit_set() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1593,8 +1774,7 @@ mod tests {
     #[cfg(not(miri))]
     #[should_panic(expected = "unmarked after marking")]
     fn the_periodic_check_reports_a_missing_remembered_entry() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             panic!("unmarked after marking (a moving mode: the freeze is off)");
         }
@@ -1644,8 +1824,7 @@ mod tests {
         ] {
             assert_eq!(crate::gc::parse_freeze_check(bad), None, "{bad}");
         }
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1679,8 +1858,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn the_freezing_collection_is_a_full_check() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1713,8 +1891,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn the_period_widens_fourfold_after_k_collections() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1757,8 +1934,7 @@ mod tests {
         }
 
         // Freezing after K collections still forces the freezing collection in full.
-        let mut c2 = Core::new();
-        c2.set_freeze_enabled(true);
+        let mut c2 = freeze_core();
         if !c2.freeze_enabled() {
             return;
         }
@@ -1790,8 +1966,7 @@ mod tests {
     /// check has run (`plant` changes the heap after the first one): the
     /// checked collections it took, or the panic's message.
     unsafe fn checks_until_full(plant: impl FnOnce(&mut Core, Sexp, Sexp)) -> Result<u64, String> {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return Err("a moving mode: the freeze is off".into());
         }
@@ -1869,8 +2044,7 @@ mod tests {
     #[cfg(not(miri))]
     #[should_panic(expected = "has FROZEN but is not on the frozen list")]
     fn the_periodic_check_reports_a_stray_frozen_bit() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             panic!("has FROZEN but is not on the frozen list (a moving mode: the freeze is off)");
         }
@@ -1896,8 +2070,7 @@ mod tests {
     /// reachability decides.
     #[test]
     fn a_weak_key_after_the_freeze_thaws_and_its_container_thaws_when_cut_off() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1943,8 +2116,7 @@ mod tests {
     /// container thaws at the next pass.
     #[test]
     fn an_earlier_weak_key_stays_ordinary_and_its_cut_off_container_thaws() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -1983,8 +2155,7 @@ mod tests {
     /// only for its reachability.
     #[test]
     fn external_data_stays_ordinary_and_its_cut_off_container_thaws() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2016,8 +2187,7 @@ mod tests {
     /// and its reachability through them is the key's, as in GNU R.
     #[test]
     fn a_weak_key_stays_ordinary_and_its_referrers_are_logged() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2049,8 +2219,7 @@ mod tests {
     /// object does (the pass's bar, table (b)).
     #[test]
     fn only_a_frozen_value_overwritten_in_a_frozen_object_is_dirty() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2079,8 +2248,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is unreachable from the freeze roots")]
     fn the_check_reports_a_frozen_edge_cut_without_a_note() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             panic!("is unreachable from the freeze roots (a moving mode: the freeze is off)");
         }
@@ -2103,8 +2271,7 @@ mod tests {
     /// event (an ordinary value overwritten). Another RAWSXP is frozen.
     #[test]
     fn a_no_freeze_raw_vector_stays_ordinary_and_its_replacement_is_not_dirty() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2131,8 +2298,7 @@ mod tests {
     /// S1) is pinned: no pass thaws it, even cut off from the freeze roots.
     #[test]
     fn a_frozen_object_made_immortal_is_pinned() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2159,8 +2325,7 @@ mod tests {
     /// freeze roots thaws nothing (Sol r1 S5).
     #[test]
     fn a_shortened_frozen_vector_is_dirty_and_a_pass_without_freeze_roots_thaws_nothing() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2187,6 +2352,8 @@ mod tests {
     #[cfg(not(miri))]
     fn stopping_the_mover_clears_its_old_bit() {
         let mut c = Core::new();
+        // (as in `an_empty_eager_freeze_leaves_the_mover_free`)
+        c.freeze_check = 0;
         let nil = c.nil();
         // SAFETY: fresh objects of this heap, rooted by `roots`.
         unsafe {
@@ -2213,8 +2380,7 @@ mod tests {
     /// runs the pass (Sol r2 S5).
     #[test]
     fn a_pass_without_freeze_roots_leaves_the_dirty_note() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2242,8 +2408,7 @@ mod tests {
     /// through the holder (Sol r2 S8).
     #[test]
     fn a_new_immortal_holder_of_a_frozen_object_is_logged() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2269,8 +2434,7 @@ mod tests {
     /// thaws its child leaves the child traced through it (Sol r2 S8).
     #[test]
     fn pinning_a_frozen_container_is_dirty_and_logs_it() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2326,8 +2490,7 @@ mod tests {
     /// path runs (Sol r4 S13: the comparison, not the cut's own note).
     #[test]
     fn an_unknown_snapshot_makes_a_path_write_alone_run_the_pass() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }
@@ -2358,8 +2521,7 @@ mod tests {
     /// pass runs (Sol r3 S11).
     #[test]
     fn a_deferred_pass_is_not_a_check_failure_and_an_unknown_snapshot_counts_a_path_write() {
-        let mut c = Core::new();
-        c.set_freeze_enabled(true);
+        let mut c = freeze_core();
         if !c.freeze_enabled() {
             return;
         }

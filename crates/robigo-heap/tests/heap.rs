@@ -2637,6 +2637,9 @@ fn every_object_carries_its_heaps_id() {
 /// A heap whose every collection moves what it may (`ROBIGO_GC_MOVE=1`).
 fn moving_core() -> Box<Core> {
     let mut c = core();
+    // (the mover alone: the freeze's check, which rt-ci's check step turns
+    // on, is refused under it; the composed modes are freeze.rs's tests)
+    c.set_freeze_enabled(false);
     // SAFETY: nothing has been handed to C yet.
     unsafe { c.set_gc_move(true) };
     c.set_torture(false);
@@ -2877,6 +2880,8 @@ fn objects_c_has_seen_or_pins_do_not_move() {
 /// everything at every `every`-th (`ROBIGO_GC_MOVE=young:every`).
 fn young_core(every: u32) -> Box<Core> {
     let mut c = core();
+    // (as in `moving_core`)
+    c.set_freeze_enabled(false);
     // SAFETY: nothing has been handed to C yet.
     unsafe { c.set_gc_move_young(every) };
     c.set_torture(false);
