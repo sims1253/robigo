@@ -37,6 +37,7 @@
 
 pub mod boot;
 pub mod entry;
+pub mod renviron;
 
 mod altrep;
 mod connections;

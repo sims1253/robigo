@@ -12,8 +12,6 @@
 
 #![deny(unsafe_code)]
 
-mod renviron;
-
 use robigo_rt::repl::run_session;
 
 /// The commit this binary was built from (build.rs's `ROBIGO_RT_COMMIT`), as
@@ -108,20 +106,12 @@ fn init_r_home() -> RHome {
     if std::env::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
         println!("WARNING: ignoring environment value of R_HOME");
     }
-    let vars = [
-        ("R_HOME", home.path().to_path_buf()),
-        ("R_SHARE_DIR", home.path().join("share")),
-        ("R_INCLUDE_DIR", home.path().join("include")),
-        ("R_DOC_DIR", home.path().join("doc")),
-    ];
-    for (var, value) in vars {
-        // SAFETY: the first thing main does, before any other thread
-        // exists to read the environment.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var(var, value)
-        };
-    }
+    // SAFETY: the first thing main does, before any other thread exists
+    // to read the environment.
+    #[allow(unsafe_code)]
+    unsafe {
+        robigo_rtapi::boot::export_r_home(home.path())
+    };
     home
 }
 
@@ -167,33 +157,6 @@ struct Startup {
     site_file: bool,
     init_file: bool,
     restore: bool,
-}
-
-/// `R_ExpandFileName` as it is before R runs (no readline yet: the unix
-/// version): `~` and `~/...` from `HOME` (else the password database),
-/// `~user/...` from the password database, anything else as it is.
-// R: sys-unix.c:R_ExpandFileName_unix
-fn expand_tilde(s: &[u8]) -> Vec<u8> {
-    if s.first() != Some(&b'~') {
-        return s.to_vec();
-    }
-    let end = s.iter().position(|&b| b == b'/').unwrap_or(s.len());
-    let user = &s[1..end];
-    let home = if user.is_empty() {
-        std::env::var_os("HOME")
-            .map(|h| h.into_encoded_bytes())
-            .filter(|h| !h.is_empty())
-            .or_else(|| robigo_rtcore::clib::passwd_home(None))
-    } else {
-        robigo_rtcore::clib::passwd_home(Some(user))
-    };
-    match home {
-        Some(mut h) => {
-            h.extend_from_slice(&s[end..]);
-            h
-        }
-        None => s.to_vec(),
-    }
 }
 
 /// How base boots (`ROBIGO_RT_BOOT`): GNU R's boot, `R_ReplFile` of
@@ -316,7 +279,11 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // check below, after the options as R's script checks R_HOME after its
     // argument loop, with that error alone)
     if boot() != Boot::M1 && home.is_made() {
-        renviron::process_system_renviron(home.path());
+        // SAFETY: before the isolate, before any other thread exists.
+        #[allow(unsafe_code)]
+        unsafe {
+            robigo_rtapi::renviron::process_system_renviron(home.path())
+        };
     }
     // Rscript's options: R's start-up options, then FILE or -e EXPR, then
     // the script's arguments (commandArgs(), not yet read by anything).
@@ -451,8 +418,12 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // Rf_initialize_R's site and user Renviron, after the options and
     // before any input is read, unless --no-environ
     if boot() != Boot::M1 && st.environ {
-        renviron::process_site_renviron(home.path());
-        renviron::process_user_renviron(expand_tilde);
+        // SAFETY: as for the system Renviron above.
+        #[allow(unsafe_code)]
+        unsafe {
+            robigo_rtapi::renviron::process_site_renviron(home.path());
+            robigo_rtapi::renviron::process_user_renviron();
+        }
     }
     let src = if !exprs.is_empty() {
         // R -e: the expressions, one per line

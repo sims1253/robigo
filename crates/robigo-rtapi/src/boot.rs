@@ -12,6 +12,51 @@
 use robigo_rtcore::Cx;
 use std::path::Path;
 
+/// The front end's `R_HOME` exported (m2m3-plan F7b), as GNU R's `R` script
+/// exports its own `R_HOME_DIR` with `R_SHARE_DIR`, `R_INCLUDE_DIR` and
+/// `R_DOC_DIR` under it: always the tree's.
+///
+/// # Safety
+/// No other thread reads or writes the environment meanwhile, directly or
+/// through libc (`getenv` in a library's code, `tzset`, `setlocale`): the
+/// caller accounts for every other thread of the process (the binary: the
+/// first thing its `main` does, before any thread exists).
+// R: scripts/R.sh.in
+pub unsafe fn export_r_home(home: &Path) {
+    let vars = [
+        ("R_HOME", home.to_path_buf()),
+        ("R_SHARE_DIR", home.join("share")),
+        ("R_INCLUDE_DIR", home.join("include")),
+        ("R_DOC_DIR", home.join("doc")),
+    ];
+    for (var, value) in vars {
+        // SAFETY: the caller's contract.
+        unsafe { std::env::set_var(var, value) };
+    }
+}
+
+/// The environment the start reads, prepared as the binary's front end
+/// prepares it for a start from `home`: `R_HOME` and its directories
+/// ([`export_r_home`]), then `Rf_initialize_R`'s system Renviron and,
+/// unless `--no-environ` (`environ` false), the site and the user's
+/// (`crate::renviron`). The binary does the same steps around its options;
+/// an in-process test that starts R (a child of the test binary of its
+/// own) calls this before [`start`].
+///
+/// # Safety
+/// As for [`export_r_home`].
+pub unsafe fn prepare_env(home: &Path, environ: bool) {
+    // SAFETY: the caller's contract, for each call.
+    unsafe {
+        export_r_home(home);
+        crate::renviron::process_system_renviron(home);
+        if environ {
+            crate::renviron::process_site_renviron(home);
+            crate::renviron::process_user_renviron();
+        }
+    }
+}
+
 /// What the front end settled before the start (its command line and
 /// environment).
 pub struct Opts {
