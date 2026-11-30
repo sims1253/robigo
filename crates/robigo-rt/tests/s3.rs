@@ -3,7 +3,8 @@
 //! variables, the internal generics' dispatch through the hook, handler and
 //! restart stacks, the error report with its traceback, and warnings.
 //! These run without base's R code: the conditions are raised and handled
-//! through the `.Internal`s that `conditions.R` calls.
+//! through the `.Internal`s that `conditions.R` calls, and the system
+//! profile's `options(showErrorCalls = TRUE)` is the prelude's.
 
 mod common;
 
@@ -134,6 +135,8 @@ NextMethod <- function (generic = NULL, object = NULL, ...) .Internal(NextMethod
 parent.frame <- function(n = 1) .Internal(parent.frame(n))
 sys.call <- function(which = 0) .Internal(sys.call(which))
 environment <- function(fun = NULL) .Internal(environment(fun))
+# Common.R's, for a script (not interactive): the reports' "Calls:" lines
+.Internal(options(showErrorCalls = TRUE))
 "#;
 
 fn strs(v: &[&str]) -> Val {

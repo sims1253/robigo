@@ -1,12 +1,14 @@
 //! options.c: the option list `.Options` (a tagged pairlist bound in base),
 //! `.Internal(options(...))` and `.Internal(getOption(x))`.
 //!
-//! [`init_options`] makes the list GNU R has when an Rscript's code starts:
-//! `InitOptions`' entries, then those the system profile sets (`Common.R`,
-//! then `Rprofile.unix`). `Rprofile.unix`'s come from the environment
-//! `Renviron` leaves (each variable when it is set, else the configure
-//! value `Renviron` substitutes) and from `R_HOME`: the oracle build's
-//! values, as `.Platform`'s are (robigo-rt has no installation of its own).
+//! [`init_options`] is `InitOptions`: the 31 options it sets, in its order,
+//! from the C state where GNU R has one (`R_NoEcho`, `R_Quiet`, the error
+//! reports' settings, ...) and from `R_KEEP_PKG_SOURCE`,
+//! `R_KEEP_PKG_PARSE_DATA` and `R_C_BOUNDS_CHECK`. The rest of an Rscript's
+//! initial list is the system profile's (`Common.R`'s `warn`, `scipen`,
+//! `defaultPackages`, ..., `Rprofile.unix`'s `papersize`, `browser`,
+//! `useFancyQuotes`, ...), which the start runs from the tree; without a
+//! profile they are unset, as in GNU R.
 //!
 //! Options robigo-rt does not honor yet ([`UNHONORED`]: `verbose` and
 //! `warnPartialMatchDollar`) cannot be set: GNU R's checks of the value
@@ -29,153 +31,64 @@ enum Init {
     Str(&'static [u8]),
     Int(i32),
     Lgl(i32),
-    /// `!R_NoEcho` ([`Cx::no_echo`]), as the start-up options left it.
-    Echo,
-    /// `options(defaultPackages = ...)` from `R_DEFAULT_PACKAGES`.
-    DefaultPackages,
-    /// `Sys.getenv(name)` after the system Renviron's line
-    /// `name=${v1-${v2-...default}}` ([`renviron`]): name, the variables,
-    /// the default as the line has it.
-    Renviron(&'static str, &'static [&'static str], &'static [u8]),
-    /// `Sys.getenv(var, unset)`.
-    Getenv(&'static str, &'static [u8]),
-    /// `Rprofile.unix`'s `papersize`.
-    Papersize,
-    /// `R_KeepSource`: `R_KEEP_PKG_SOURCE` is `yes`.
-    KeepPkgSource,
 }
 
-/// `InitOptions()`'s list, then `Common.R`'s and `Rprofile.unix`'s
-/// settings, in order.
-// R: options.c:InitOptions, library/profile/Common.R, Rprofile.unix
-const INIT: &[(&str, Init)] = &[
-    ("prompt", Init::Str(b"> ")),
-    ("continue", Init::Str(b"+ ")),
-    ("expressions", Init::Int(5000)),
-    ("width", Init::Int(80)),
-    ("deparse.cutoff", Init::Int(60)),
-    ("digits", Init::Int(7)),
-    // !R_NoEcho
-    ("echo", Init::Echo),
-    ("quiet", Init::Lgl(1)),
-    ("verbose", Init::Lgl(0)),
-    ("check.bounds", Init::Lgl(0)),
-    // R_KeepSource, overridden by Common.R's keep.source = interactive()
-    // (FALSE: robigo-rt is never interactive)
-    ("keep.source", Init::Lgl(0)),
-    ("keep.source.pkgs", Init::KeepPkgSource),
-    ("keep.parse.data", Init::Lgl(1)),
-    ("keep.parse.data.pkgs", Init::Lgl(0)),
-    ("warning.length", Init::Int(1000)),
-    ("nwarnings", Init::Int(50)),
-    ("OutDec", Init::Str(b".")),
-    ("CBoundsCheck", Init::Lgl(0)),
-    ("matprod", Init::Str(b"default")),
-    ("PCRE_study", Init::Lgl(0)),
-    ("PCRE_use_JIT", Init::Lgl(1)),
-    ("PCRE_limit_recursion", Init::Lgl(i32::MIN)),
-    ("max.contour.segments", Init::Int(25000)),
-    ("warnPartialMatchDollar", Init::Lgl(0)),
-    ("warnPartialMatchArgs", Init::Lgl(0)),
-    ("warnPartialMatchAttr", Init::Lgl(0)),
-    ("showWarnCalls", Init::Lgl(0)),
-    ("showErrorCalls", Init::Lgl(1)),
-    ("showNCalls", Init::Int(50)),
-    ("browserNLdisabled", Init::Lgl(0)),
-    ("rl_word_breaks", Init::Str(b" \t\n\"\\'`><=;,|&{()}")),
-    // Common.R
-    ("warn", Init::Int(0)),
-    ("timeout", Init::Int(60)),
-    ("encoding", Init::Str(b"native.enc")),
-    ("show.error.messages", Init::Lgl(1)),
-    ("scipen", Init::Int(0)),
-    ("max.print", Init::Int(99999)),
-    ("add.smooth", Init::Lgl(1)),
-    ("catch.script.errors", Init::Lgl(0)),
-    ("defaultPackages", Init::DefaultPackages),
-    // Rprofile.unix, over the system Renviron's lines (the oracle build's:
-    // etc/Renviron of R 4.6.2 in the oracle image)
-    ("papersize", Init::Papersize),
-    ("printcmd", Init::Renviron("R_PRINTCMD", &["R_PRINTCMD"], b"'/usr/bin/lpr'")),
-    ("dvipscmd", Init::Getenv("DVIPS", b"dvips")),
-    ("texi2dvi", Init::Renviron("R_TEXI2DVICMD", &["R_TEXI2DVICMD", "TEXI2DVI"], b"'texi2dvi'")),
-    ("browser", Init::Renviron("R_BROWSER", &["R_BROWSER"], b"'xdg-open'")),
-    // file.path(R.home(), "bin", "pager"), the oracle build's R_HOME
-    ("pager", Init::Str(b"/usr/lib/R/bin/pager")),
-    ("pdfviewer", Init::Renviron("R_PDFVIEWER", &["R_PDFVIEWER"], b"'/usr/bin/xdg-open'")),
-    ("useFancyQuotes", Init::Lgl(1)),
-];
-
-/// `Rprofile.unix`'s `papersize`: `R_PAPERSIZE_USER` (which Renviron sets
-/// from the user's `R_PAPERSIZE`) when not empty, else from `LC_PAPER`:
-/// "letter" for a locale name with `_US` or `_CA`, else "a4". The isolate's
-/// locales (`C`, `C.UTF-8`) are neither, and are never empty, so "a4".
-// R: library/profile/Rprofile.unix
-fn papersize() -> Vec<u8> {
-    let user = renviron("R_PAPERSIZE_USER", &["R_PAPERSIZE"], b"");
-    if user.is_empty() { b"a4".to_vec() } else { user }
+/// Whether the environment variable `var` is `yes` (`getenv(var)` and
+/// `strcmp(p, "yes") == 0`).
+fn env_yes(var: &str) -> i32 {
+    std::env::var_os(var).is_some_and(|v| v == "yes") as i32
 }
 
-/// `Sys.getenv(name)` once the system Renviron's line
-/// `name=${vars[0]-${vars[1]-...default}}` has run: the first of the
-/// variables that is set (empty or not), else the default; an expansion
-/// that is empty is not assigned, so `name` keeps what it had; a value is
-/// stored through `Putenv`.
-// R: Renviron.c:process_Renviron, findterm, subterm
-fn renviron(name: &str, vars: &[&str], default: &[u8]) -> Vec<u8> {
-    let rhs = vars.iter().find_map(std::env::var_os).map_or_else(|| default.to_vec(), |v| v.into_encoded_bytes());
-    if rhs.is_empty() {
-        return std::env::var_os(name).map_or_else(Vec::new, |v| v.into_encoded_bytes());
-    }
-    putenv_value(&rhs)
-}
-
-/// `Putenv`'s processing of a value: quotes around sections removed (a
-/// quote after a backslash kept), outside quotes a backslash dropped (a
-/// doubled one kept once, one before a newline dropped with it), inside
-/// them a backslash before the quote character dropped.
-// R: Renviron.c:Putenv
-fn putenv_value(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    let (mut inquote, mut quote) = (false, 0u8);
-    let mut p = 0;
-    while p < b.len() {
-        let c = b[p];
-        let prev = if p > 0 { b[p - 1] } else { 0 };
-        let next = b.get(p + 1).copied().unwrap_or(0);
-        if !inquote && (c == b'"' || c == b'\'') && (p == 0 || prev != b'\\') {
-            inquote = true;
-            quote = c;
-        } else if inquote && c == quote && prev != b'\\' {
-            inquote = false;
-        } else if !inquote && c == b'\\' {
-            if next == b'\n' {
-                p += 1;
-            } else if next == b'\\' {
-                out.push(c);
-            }
-        } else if !(inquote && c == b'\\' && next == quote) {
-            out.push(c);
-        }
-        p += 1;
-    }
-    out
-}
-
-/// `Sys.getenv(var, unset)`.
-fn getenv_or(var: &str, unset: &[u8]) -> Vec<u8> {
-    std::env::var_os(var).map_or_else(|| unset.to_vec(), |v| v.into_encoded_bytes())
-}
-
-/// The packages of `R_DEFAULT_PACKAGES` as `Common.R` reads it.
-fn default_packages() -> Vec<String> {
-    match std::env::var("R_DEFAULT_PACKAGES").as_deref() {
-        Err(_) | Ok("") => {
-            ["datasets", "utils", "grDevices", "graphics", "stats", "methods"].map(String::from).to_vec()
-        }
-        Ok("NULL") => Vec::new(),
-        Ok(s) => s.split(',').map(|p| p.trim_start_matches([' ', '\t']).to_string()).collect(),
-    }
+/// `InitOptions()`'s list, in its order, with the values it reads from the
+/// C state and the environment now.
+// R: options.c:InitOptions
+fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
+    let r = cx.report_options();
+    let keep_source = env_yes("R_KEEP_PKG_SOURCE");
+    [
+        ("prompt", Init::Str(b"> ")),
+        ("continue", Init::Str(b"+ ")),
+        ("expressions", Init::Int(cx.expressions())),
+        ("width", Init::Int(80)),
+        ("deparse.cutoff", Init::Int(60)),
+        ("digits", Init::Int(7)),
+        ("echo", Init::Lgl(!cx.no_echo() as i32)),
+        ("quiet", Init::Lgl(cx.quiet() as i32)),
+        // R_Verbose: robigo-rt has none (options(verbose = ) is refused),
+        // so R_DefParams' FALSE
+        ("verbose", Init::Lgl(0)),
+        // no checking
+        ("check.bounds", Init::Lgl(0)),
+        // R_KeepSource (keep.source is overridden in Common.R)
+        ("keep.source", Init::Lgl(keep_source)),
+        ("keep.source.pkgs", Init::Lgl(keep_source)),
+        ("keep.parse.data", Init::Lgl(1)),
+        ("keep.parse.data.pkgs", Init::Lgl(env_yes("R_KEEP_PKG_PARSE_DATA"))),
+        ("warning.length", Init::Int(r.warn_length.get() as i32)),
+        ("nwarnings", Init::Int(cx.nwarnings() as i32)),
+        // OutDec
+        ("OutDec", Init::Str(b".")),
+        // R_CBoundsCheck
+        ("CBoundsCheck", Init::Lgl(env_yes("R_C_BOUNDS_CHECK"))),
+        // R_Matprod: MATPROD_DEFAULT
+        ("matprod", Init::Str(b"default")),
+        // R_PCRE_study: -2 (HAVE_PCRE2), FALSE
+        ("PCRE_study", Init::Lgl(0)),
+        ("PCRE_use_JIT", Init::Lgl(1)),
+        ("PCRE_limit_recursion", Init::Lgl(i32::MIN)),
+        ("max.contour.segments", Init::Int(25000)),
+        ("warnPartialMatchDollar", Init::Lgl(0)),
+        ("warnPartialMatchArgs", Init::Lgl(cx.warn_partial_match_args() as i32)),
+        ("warnPartialMatchAttr", Init::Lgl(cx.warn_partial_match_attr() as i32)),
+        ("showWarnCalls", Init::Lgl(r.show_warn_calls.get() as i32)),
+        ("showErrorCalls", Init::Lgl(r.show_error_calls.get() as i32)),
+        ("showNCalls", Init::Int(r.n_show_calls.get() as i32)),
+        // R_DisableNLinBrowser
+        ("browserNLdisabled", Init::Lgl(0)),
+        // HAVE_RL_COMPLETION_MATCHES (the oracle build has readline): the
+        // value from Rf_initialize_R
+        ("rl_word_breaks", Init::Str(b" \t\n\"\\'`><=;,|&{()}")),
+    ]
 }
 
 /// The `.Options` symbol.
@@ -183,35 +96,18 @@ fn options_sym(cx: &Cx) -> Result<Sym<'_>, NeedGc> {
     cx.install(b".Options")
 }
 
-/// Bind `.Options` in base to the initial option list.
+/// Bind `.Options` in base to `InitOptions()`' list ([`init_list`]).
+// R: options.c:InitOptions
 pub fn init_options(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
         let l = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let mut head = cx.nil();
-                for (name, init) in INIT.iter().rev() {
+                for (name, init) in init_list(cx).iter().rev() {
                     let v: Ref<'_> = match init {
-                        Init::Str(b) => cx.mk_string(b, robigo_rtcore::Encoding::Native)?,
-                        Init::Renviron(name, vars, default) => {
-                            cx.mk_string(&renviron(name, vars, default), Encoding::Native)?
-                        }
-                        Init::Getenv(var, unset) => cx.mk_string(&getenv_or(var, unset), Encoding::Native)?,
-                        Init::Papersize => cx.mk_string(&papersize(), Encoding::Native)?,
+                        Init::Str(b) => cx.mk_string(b, Encoding::Native)?,
                         Init::Int(i) => cx.alloc_copy(&[*i])?.finish().into(),
                         Init::Lgl(i) => cx.alloc_copy(&[Lgl(*i)])?.finish().into(),
-                        Init::Echo => cx.alloc_copy(&[Lgl(!cx.no_echo() as i32)])?.finish().into(),
-                        Init::KeepPkgSource => {
-                            let yes = std::env::var_os("R_KEEP_PKG_SOURCE").is_some_and(|v| v == "yes");
-                            cx.alloc_copy(&[Lgl(yes as i32)])?.finish().into()
-                        }
-                        Init::DefaultPackages => {
-                            let p = default_packages();
-                            let mut v = cx.alloc_vector::<Char<'_>>(p.len())?;
-                            for (i, n) in p.iter().enumerate() {
-                                v.set(i, cx.mk_char(n.as_bytes(), Encoding::Native)?);
-                            }
-                            v.finish().into()
-                        }
                     };
                     head = cx.cons_tagged(v, head, cx.install(name.as_bytes())?)?;
                 }
@@ -611,6 +507,9 @@ fn check_option<'s>(
                 // R_NoEcho = !k: the console reads it at each prompt (NA
                 // is true, so echoes)
                 cx.set_no_echo(k == 0);
+            } else if name == b"quiet" {
+                // R_Quiet = k
+                cx.set_quiet(k != 0);
             }
             lgl(cx, s, k)?
         }
@@ -766,22 +665,4 @@ fn check_option<'s>(
         // anything else: duplicate(argi)
         _ => s.root(cx, argi.bind(cx)),
     }))
-}
-
-#[cfg(test)]
-mod renviron_tests {
-    use super::putenv_value;
-
-    /// Putenv's processing, on the values GNU R 4.6.2 was probed with (the
-    /// options it then reports: tests/rt/options/startup.R's ledger).
-    #[test]
-    fn putenv_processes_quotes_and_backslashes() {
-        let p = |s: &[u8]| String::from_utf8(putenv_value(s)).unwrap();
-        assert_eq!(p(b"'custom-browser'"), "custom-browser");
-        assert_eq!(p(b"\"my browser\" --new"), "my browser --new");
-        assert_eq!(p(b"a\\\\b"), "a\\b");
-        assert_eq!(p(b"tex\\ me"), "tex me");
-        assert_eq!(p(b"it's"), "its");
-        assert_eq!(p(b"'a\\'b'"), "a'b");
-    }
 }

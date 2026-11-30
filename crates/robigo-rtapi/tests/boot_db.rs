@@ -904,18 +904,16 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("sys before\n", pmsg.as_str(), Some(1)));
 
     // 4. Missing system profile: skipped without error; with JIT off the
-    //    script runs cleanly, with JIT on compiler fails to load as in GNU R.
+    //    script runs cleanly, with JIT on compiler fails to load as in GNU R
+    //    (whose message has ASCII quotes: no Rprofile.unix, so no
+    //    options(useFancyQuotes = TRUE)).
     std::fs::remove_file(&prof_path).unwrap();
     let r = boot_bin(&bin, script_args, &[("R_ENABLE_JIT", "0".as_ref())]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
-    // (with Rprofile removed, GNU R 4.6.2 has no options(useFancyQuotes = TRUE)
-    // and prints ASCII `'compiler'`; robigo-rt's InitOptions still seeds
-    // Rprofile.unix's options, which only M1's deleted loader needed: #1083
-    // removes them and re-pins this line to GNU R's ASCII quotes)
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!(
         (r.0.as_str(), r.1.as_str(), r.2),
-        ("", "Error: package \u{2018}compiler\u{2019} does not have a namespace\nExecution halted\n", Some(1))
+        ("", "Error: package 'compiler' does not have a namespace\nExecution halted\n", Some(1))
     );
 
     // 5. ROBIGO_BOOT_VERBOSE=1 on a clean boot (Rprofile restored).

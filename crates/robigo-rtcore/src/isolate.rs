@@ -1030,8 +1030,9 @@ pub(crate) struct CodeStamps {
 /// (`warning.length`), `R_ShowErrorMessages` (`show.error.messages`;
 /// `R_tryEvalSilent` turns it off for its evaluation), `R_ShowErrorCalls`
 /// (`showErrorCalls`), `R_ShowWarnCalls` (`showWarnCalls`) and
-/// `R_NShowCalls` (`showNCalls`). The defaults are those of an Rscript
-/// session (`options()`' initial list).
+/// `R_NShowCalls` (`showNCalls`). The defaults are GNU R's (Defn.h),
+/// which `InitOptions` copies into `options()`' list: the system profile's
+/// `Common.R` then sets `showErrorCalls` when R is not interactive.
 #[derive(Debug)]
 pub struct ReportOptions {
     pub warn_length: Cell<usize>,
@@ -1046,7 +1047,7 @@ impl Default for ReportOptions {
         ReportOptions {
             warn_length: Cell::new(1000),
             show_error_messages: Cell::new(true),
-            show_error_calls: Cell::new(true),
+            show_error_calls: Cell::new(false),
             show_warn_calls: Cell::new(false),
             n_show_calls: Cell::new(50),
         }
