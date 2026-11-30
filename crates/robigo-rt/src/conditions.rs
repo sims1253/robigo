@@ -737,8 +737,9 @@ pub(crate) fn try_cmpfun(
 /// read as cmp.R reads it then (`compilerOptions$suppressAll`, which `!`
 /// and `if` take, their errors included) and a `notifyCompilerError` that
 /// was replaced or traced runs. It runs only after a failed compile.
-/// Nothing runs when the compiler is not loaded: INTERIM(L5), the source
-/// boot's JIT compiles without it, where GNU R's loads it at boot.
+/// Nothing runs when the compiler is not loaded: an isolate without base
+/// (a test's) compiles without it, where a started R has loaded it with the
+/// JIT (`R_init_jit_enabled`, `enableJIT`, `compilePKGS`).
 // R: cmp.R:tryCmpfun, notifyCompilerError; conditions.R:tryCatchOne
 fn notify_compiler_error(cx: &mut Cx, s: Scope<'_>, result: Root<'_>) -> RResult<()> {
     let pkg = sym(cx, s, b"compiler")?;

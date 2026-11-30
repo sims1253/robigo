@@ -1,9 +1,8 @@
-# cmp.R's cmpfun, run from source on robigo-rt (the compiler package's
-# namespace is made from the pinned tarball's cmp.R), gives GNU R's byte
-# code: disassemble() prints the opcodes and constants as cmp.R decodes
-# them (bcDecode), through dput. The compiled closure keeps its formals,
-# body() and environment. Closures stay inside local(): the base-subset
-# tracer rewrites closures bound in the global environment.
+# cmp.R's cmpfun, run on robigo-rt (the compiler package's namespace
+# lazy-loaded from compiler.rdb), gives GNU R's byte code: disassemble()
+# prints the opcodes and constants as cmp.R decodes them (bcDecode),
+# through dput. The compiled closure keeps its formals, body() and
+# environment.
 local({
   f <- function(x, y = 2) x + y
   g <- compiler::cmpfun(f)

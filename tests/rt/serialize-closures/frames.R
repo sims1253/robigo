@@ -1,7 +1,6 @@
 # serialize() of closures over a closure frame (an unhashed environment
 # whose bindings robigo-rt keeps in slots): GNU R's bytes in each format and
-# version. (Apart from tests/rt/serialize, whose cases scripts/base-subset.sh
-# traces: its tracer rewrites the closures it sees.)
+# version.
 hex <- function(x) paste(as.character(x), collapse = "")
 show <- function(name, v) {
   for (ver in c(2L, 3L)) {

@@ -3,7 +3,7 @@
 # uncompressed, into an environment, the old-style S4 warning, and the
 # errors.
 # (the data beside the case: the conformance runner's cwd is its directory,
-# regen's the checkout, base-subset.sh's a directory below the checkout)
+# regen's the checkout)
 d <- "data"
 for (up in c("", "../", "../../", "../../../", "../../../../", "../../../../../"))
     if (!dir.exists(d)) d <- paste0(up, "tests/rt/serialize/data")
