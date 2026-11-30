@@ -910,8 +910,8 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
     // (with Rprofile removed, GNU R 4.6.2 has no options(useFancyQuotes = TRUE)
     // and prints ASCII `'compiler'`; robigo-rt's InitOptions still seeds
-    // Rprofile.unix's options, which only M1's deleted loader needed: a
-    // follow-up removes them)
+    // Rprofile.unix's options, which only M1's deleted loader needed: #1083
+    // removes them and re-pins this line to GNU R's ASCII quotes)
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!(
         (r.0.as_str(), r.1.as_str(), r.2),
