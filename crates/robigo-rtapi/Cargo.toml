@@ -24,7 +24,7 @@ cc = "1"
 robigo-conformance = { path = "../robigo-conformance" }
 # GNU R's lazy-load databases read record by record (tests/rdb_crosscheck.rs,
 # with robigo-rt's tests/common/rdb.rs): robigo-rt's own zlib
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+flate2.workspace = true
 
 # The runtime's binary lives here, above the C API, so that packages it
 # dlopens find the exports (docs/g3.md §14.1: heap -> rtcore -> rtbuiltins

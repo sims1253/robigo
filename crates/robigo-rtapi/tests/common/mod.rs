@@ -188,9 +188,12 @@ pub fn remove_stale_objects(dir: &Path, keep: &Path) {
     }
 }
 
-/// `p` as an R string literal.
+/// `p` as an R string literal: a path that is UTF-8 and has no control
+/// character (one that is not would be another path, or no literal).
 pub fn lit(p: &Path) -> String {
-    format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))
+    let s = p.to_str().unwrap_or_else(|| panic!("lit: {} is not UTF-8", p.display()));
+    assert!(!s.chars().any(char::is_control), "lit: {s:?} has a control character");
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// A described value.
@@ -437,7 +440,8 @@ fn run_child(name: &str) {
     assert!(status.success(), "{name} failed in its own process ({status}); its output:\n{text}");
     // (libtest's summary of the one test: an exact name that matched none
     // says "0 passed")
-    assert!(text.contains("test result: ok. 1 passed"), "{name}: its own process ran no such test:\n{text}");
+    assert!(text.contains("test result: ok."), "{name}: its own process reported no passing run:\n{text}");
+    assert!(text.contains("1 passed; 0 failed"), "{name}: its own process ran no such test:\n{text}");
     assert!(others.is_empty(), "{name}: processes {others:?} of its group outlived it");
     print!("{text}");
 }

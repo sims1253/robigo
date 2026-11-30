@@ -28,6 +28,9 @@ use rdb::{exit_message, get_namespace, in_hook, inflate_record, rdx_records};
 use robigo_rt::serialize::unserialize_bytes;
 use robigo_rtcore::{Locale, Ref, View};
 
+/// At least this many closures are read from base.rdb.
+const CROSSCHECK_CLOSURES: usize = 1000;
+
 /// At least this many of base.rdb's closures are compared (Same or
 /// Expected).
 const CROSSCHECK_COMPARED: usize = 1100;
@@ -118,7 +121,7 @@ fn crosscheck(dir: &std::path::Path) {
     let n = |v: &str| verdicts.get(v).copied().unwrap_or(0);
     // (the verdicts' counts, printed whether the test passes or not)
     println!("base.rdb crosscheck: {closures} closures, {} failure(s); {verdicts:?}", failures.len());
-    assert!(closures > 1000, "{closures} closures");
+    assert!(closures >= CROSSCHECK_CLOSURES, "{closures} closures, fewer than {CROSSCHECK_CLOSURES}");
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(n("Unexpected"), 0, "unexpected differences (the report has them): {verdicts:?}");
     // GNU R's compiler's code is never malformed: a refusal is a
