@@ -225,7 +225,7 @@ fn not_yet_internal(cx: &mut Cx, call: Root<'_>, _: Args<'_>, _: Root<'_>, _: Ou
 mod tests {
     use super::*;
 
-    /// mkRbase's `sed -e "s:@WHICH@:...:"` has no `g`: the first occurrence
+    /// `RSRC_SHA256` is the tarball scripts/r-src.sh pins.
     #[test]
     fn the_pin_is_r_src_sh_s() {
         let sh = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/r-src.sh")).unwrap();
