@@ -141,6 +141,8 @@ pub struct Isolate {
     pub(crate) report_options: ReportOptions,
     /// `R_NoEcho` ([`Cx::no_echo`]).
     pub(crate) no_echo: Cell<bool>,
+    /// `R_Quiet` ([`Cx::quiet`]).
+    pub(crate) quiet: Cell<bool>,
     /// Where `Rprintf` and `REprintf` write (`console.rs`); holds no object.
     pub(crate) console: std::cell::RefCell<crate::console::Console>,
     /// Active `sink()` hooks installed by the runtime (`console.rs`); `None`
@@ -821,6 +823,20 @@ impl Cx {
         self.iso().no_echo.set(on);
     }
 
+    /// GNU R's `R_Quiet`: no greeting at the start, and `.RData` restored
+    /// quietly. The start-up options set it (`--quiet`, or `--no-echo`:
+    /// true for Rscript, this default, false for `R -f FILE`), `options()`'
+    /// initial `quiet` is it, and `options(quiet = )` sets it from then on.
+    #[inline(always)]
+    pub fn quiet(&self) -> bool {
+        self.iso().quiet.get()
+    }
+
+    /// Set `R_Quiet` ([`Cx::quiet`]).
+    pub fn set_quiet(&self, on: bool) {
+        self.iso().quiet.set(on);
+    }
+
     /// A new stamp for a code object an evaluator made from R objects:
     /// never 0, never repeated in the isolate, increasing.
     #[inline]
@@ -1324,6 +1340,7 @@ impl OwnedIsolate {
             code: CodeStamps::default(),
             report_options: ReportOptions::default(),
             no_echo: Cell::new(true),
+            quiet: Cell::new(true),
             console: std::cell::RefCell::new(crate::console::Console::std()),
             out_sink: Cell::new(None),
             err_sink: Cell::new(None),

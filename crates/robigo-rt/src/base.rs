@@ -349,14 +349,13 @@ Type 'q()' to quit R.\n\n"
 
 /// What `setup_Rmainloop` does after the system profile and the locks,
 /// as R_common_command_line's options leave it: whether to read the site
-/// profile (`LoadSiteFile`) and the user's (`LoadInitFile`), to restore
-/// `.RData` (`RestoreAction`), and `R_Quiet`.
+/// profile (`LoadSiteFile`) and the user's (`LoadInitFile`), and to restore
+/// `.RData` (`RestoreAction`). `R_Quiet` is the isolate's ([`Cx::quiet`]).
 #[derive(Clone, Copy, Debug)]
 pub struct AfterProfile {
     pub site_file: bool,
     pub init_file: bool,
     pub restore: bool,
-    pub quiet: bool,
 }
 
 /// `setup_Rmainloop` after the system profile and the locks: the call of
@@ -380,7 +379,7 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
         return false;
     }
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
-    if !a.quiet {
+    if !cx.quiet() {
         print_greeting(cx);
     }
     // the file a set R_PROFILE or R_PROFILE_USER names (None: unset; an
@@ -450,7 +449,7 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
         }
     }
     // R_InitialData: R_RestoreGlobalEnvFromFile(".RData", R_Quiet)
-    if a.restore && !restore_global_env(cx, a.quiet) {
+    if a.restore && !restore_global_env(cx, cx.quiet()) {
         return false;
     }
     // .First: found from and called in the global environment; .First.sys:

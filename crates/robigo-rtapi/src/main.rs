@@ -513,8 +513,10 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     }
     cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c });
     cx.set_locale_names(env_loc.names);
-    // R_NoEcho before InitOptions, whose `echo` is its negation
+    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
+    // negation and `quiet` the second
     cx.set_no_echo(!echo);
+    cx.set_quiet(r_quiet);
     // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
     // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
     robigo_rtbuiltins::sysutils::seed_rand();
@@ -539,7 +541,6 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
         site_file: st.site_file,
         init_file: st.init_file,
         restore: st.restore,
-        quiet: r_quiet,
         failed_locales: env_loc.failed,
     };
     let started = match robigo_rtapi::boot::start(cx, home.path(), o) {
