@@ -5,9 +5,8 @@
 //! `.RData`, `.First`, `.First.sys`), the warnings deferred to its end,
 //! `R_init_jit_enabled`, then the boot boundary and the arming of what
 //! waits for the start to be over. One function, so that every caller that
-//! starts R starts it the same way (the council's ruling on deleting M1's
-//! loader, 2026-11-29: the binary first, then the in-process test
-//! sessions).
+//! starts R starts it the same way: the binary and the in-process test
+//! sessions (robigo-rtapi's `tests/common`).
 
 use robigo_rtcore::Cx;
 use std::path::Path;
@@ -136,21 +135,19 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
             }
         }
     }
-    Ok(finish(cx, &o.failed_locales, true))
+    Ok(finish(cx, &o.failed_locales))
 }
 
 /// The start's end, after base: the deferred `setlocale` failures as
 /// warnings (quiet when neither LANG nor LC_ALL is set and not empty), then
-/// "During startup - " and every warning the start collected; with `jit`,
+/// "During startup - " and every warning the start collected;
 /// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
 /// boot boundary (with the freeze on, the first collection after it
 /// freezes what the boot left reachable: robigo-heap's freeze.rs) and the
 /// arming of ROBIGO_FAIL_ALLOC_AT and ROBIGO_TORTURE_AFTER_START's torture.
-/// INTERIM(L5): public for M1's loader, which runs no stage 0 and sets the
-/// JIT up when the evaluator is installed (`jit` false); `start` is the
-/// one caller once it goes.
+/// [`start`]'s end, its one caller.
 // R: main.c:setup_Rmainloop
-pub fn finish(cx: &mut Cx, failed_locales: &[&'static str], jit: bool) -> Started {
+fn finish(cx: &mut Cx, failed_locales: &[&'static str]) -> Started {
     let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
     if (set("LANG") || set("LC_ALL")) && !failed_locales.is_empty() {
         for c in failed_locales {
@@ -164,15 +161,13 @@ pub fn finish(cx: &mut Cx, failed_locales: &[&'static str], jit: bool) -> Starte
         robigo_rt::repl::print_warnings(cx);
     }
     // setup_Rmainloop's last step: R_init_jit_enabled
-    if jit {
-        match robigo_rt::base::init_jit(cx) {
-            robigo_rt::base::JitStart::Done => {}
-            robigo_rt::base::JitStart::Halt => {
-                cx.reprintf(b"Execution halted\n");
-                return Started::Halt;
-            }
-            robigo_rt::base::JitStart::Suicide => return Started::Suicide,
+    match robigo_rt::base::init_jit(cx) {
+        robigo_rt::base::JitStart::Done => {}
+        robigo_rt::base::JitStart::Halt => {
+            cx.reprintf(b"Execution halted\n");
+            return Started::Halt;
         }
+        robigo_rt::base::JitStart::Suicide => return Started::Suicide,
     }
     // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
     // turns it off) this is the boot boundary: the first collection after

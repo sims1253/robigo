@@ -282,7 +282,7 @@ fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
         }
         // (a JIT-compiled closure whose code was not kept, or a forced
         // profile: an installed closure's code is made with it)
-        if let Some(code) = compile::compile_closure_bc(cx, op, false)? {
+        if let Some(code) = compile::compile_closure_bc(cx, op)? {
             let f = op.bind(cx).sexp();
             // SAFETY: a rooted closure and its code: a traced word. A
             // BCODESXP body is byte code GNU R holds: marked so, the next

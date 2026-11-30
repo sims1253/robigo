@@ -1536,7 +1536,7 @@ fn closure_srcref(cx: &mut Cx, act: &Act, a: Reg, ks: u16) -> RResult<()> {
 // R: dstruct.c:mkCLOSXP
 fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
     // (the instruction whole: its fields read here, not at the call)
-    let (a, kf, kb, kc, ks, installed) = (i.a, i.e, i.f, i.c, i.b, i.g == 1);
+    let (a, kf, kb, kc, ks) = (i.a, i.e, i.f, i.c, i.b);
     // SAFETY: the rooted code object's constant.
     let body = unsafe { View::of(act.obj(R_CODE)).k(kb) };
     // SAFETY: as above.
@@ -1556,31 +1556,11 @@ fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
     unsafe {
         if kc != 0 {
             crate::jit::set_compiled(x, View::of(act.obj(R_CODE)).k(kc));
-        } else if installed {
-            x.set_extra(x.extra() | robigo_heap::extra::closure::BYTECODE);
         }
         act.set(a, Slot::object(x));
     }
     if ks != 0 {
         closure_srcref(cx, act, a, ks)?;
-    }
-    if installed && crate::prims::state(cx).forced != Some(Profile::Eval) {
-        // base's installed byte code: compiled as base's build compiled it
-        // (its provenance is known here only)
-        let f = act.root(a);
-        match crate::compile::compile_closure_bc(cx, f, true)? {
-            // SAFETY: the rooted closure and its code.
-            Some(code) => unsafe { crate::jit::set_compiled(f.bind(cx).sexp(), code) },
-            None => {
-                // (cmp.R compiled every closure of base: a gap of the port)
-                let x = f.bind(cx).sexp();
-                // SAFETY: the rooted closure.
-                unsafe {
-                    crate::jit::decompile(cx, x);
-                    x.set_gp(x.gp() | crate::jit::NOJIT_MASK);
-                }
-            }
-        }
     }
     Ok(())
 }

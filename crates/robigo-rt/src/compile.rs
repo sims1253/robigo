@@ -296,14 +296,13 @@ unsafe fn source_body(cx: &Cx, f: Sexp) -> Sexp {
 }
 
 /// `cmpfun(f)` for closure `op` (rooted) under the `Bc` profile: its body
-/// compiled with cmp.R's decisions for its environment as it is now;
-/// `installed`: base's installed byte code (base's shipped definitions).
+/// compiled with cmp.R's decisions for its environment as it is now.
 /// None when cmp.R returns the closure uncompiled (it may call
 /// `browser()`, a compiler error) and when an error ends the compile
 /// (tryCmpfun's handler, [`crate::conditions::try_cmpfun`]; not around
 /// a translation of GNU R's byte code, which cmp.R does not make).
 // R: cmp.R:cmpfun, tryCmpfun, make.functionContext, funEnv
-pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>, installed: bool) -> RResult<Option<Sexp>> {
+pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
     // A byte-code body's translation is kept on the BCODESXP, and every
     // closure `function` makes from it shares it, as GNU R's MKCLOSURE
     // shares the body. It depends on the byte code, its constant pool and
@@ -328,18 +327,17 @@ pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>, installed: bool) -> 
         }
     }
     // SAFETY: a rooted closure.
-    let translated = installed || unsafe { op.bind(cx).sexp().cdr().typ() == BCODESXP };
-    if translated {
+    if unsafe { op.bind(cx).sexp().cdr().typ() == BCODESXP } {
         // GNU R's byte code, which GNU R runs as it is: no cmp.R, no
         // tryCmpfun (an error of the translation is robigo's, and shows)
-        return compile_closure_body(cx, op, installed);
+        return compile_closure_body(cx, op);
     }
-    crate::conditions::try_cmpfun(cx, |cx| compile_closure_body(cx, op, installed))
+    crate::conditions::try_cmpfun(cx, |cx| compile_closure_body(cx, op))
 }
 
 /// [`compile_closure_bc`] past its kept translation: `op`'s body
 /// translated or compiled, then cmp.R's warnings.
-fn compile_closure_body(cx: &mut Cx, op: Root<'_>, installed: bool) -> RResult<Option<Sexp>> {
+fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
     // (the crosscheck's finding of the last attempt: an attempt a fold
     // retries compared code without the fold's value)
     let mut check = None;
@@ -355,13 +353,13 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>, installed: bool) -> RResult<O
             unsafe {
                 if f.cdr().typ() == BCODESXP {
                     if crosscheck::enabled() {
-                        check = Some(crosscheck_closure(cx, f, installed)?);
+                        check = Some(crosscheck_closure(cx, f)?);
                     }
                     // V3: GNU R's byte code, translated
                     return translate_code(cx, f.cdr(), Some(f.car()), None);
                 }
                 let (formals, body) = (f.car(), source_body(cx, f));
-                let mut cenv = Cenv::of_env(cx, f.tag(), installed)?;
+                let mut cenv = Cenv::of_env(cx, f.tag())?;
                 let st = prims::state(cx);
                 if !function_context(cx, st, &mut cenv, formals, body, Some(&mut prelude))? {
                     return Err(Need::Fail);
@@ -409,18 +407,17 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>, installed: bool) -> RResult<O
 /// the translation its own on the promises' byte code (`MAKEPROM`'s
 /// BCODESXPs, translated at their first force), so neither replaces the
 /// other's. A compile that would force
-/// a lazy binding, or that cmp.R declines, is skipped. `installed`: base's
-/// installed byte code (provenance, as for [`compile_closure_bc`]).
+/// a lazy binding, or that cmp.R declines, is skipped.
 ///
 /// # Safety
 /// `f` is a live closure whose body is a BCODESXP; nothing collects.
-unsafe fn crosscheck_closure(cx: &Cx, f: Sexp, installed: bool) -> Result<crosscheck::Finding, Need> {
+unsafe fn crosscheck_closure(cx: &Cx, f: Sexp) -> Result<crosscheck::Finding, Need> {
     // (its compile from source is no compile of GNU R's: cmp.R's warnings
     // there are not given)
     let warnings = &prims::state(cx).compile_warnings;
     let mark = warnings.len();
     // SAFETY: the caller's contract.
-    let r = unsafe { crosscheck_closure_in(cx, f, installed) };
+    let r = unsafe { crosscheck_closure_in(cx, f) };
     warnings.truncate(mark);
     r
 }
@@ -429,7 +426,7 @@ unsafe fn crosscheck_closure(cx: &Cx, f: Sexp, installed: bool) -> Result<crossc
 ///
 /// # Safety
 /// As for [`crosscheck_closure`].
-unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, installed: bool) -> Result<crosscheck::Finding, Need> {
+unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp) -> Result<crosscheck::Finding, Need> {
     use crosscheck::{Finding, Verdict};
     // SAFETY: the caller's contract.
     unsafe {
@@ -443,7 +440,7 @@ unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, installed: bool) -> Result<cro
             })
             .unwrap_or_else(|_| "<a closure>".to_owned());
         let source = (|| -> Result<Option<Built>, Need> {
-            let mut cenv = Cenv::of_env(cx, f.tag(), installed)?;
+            let mut cenv = Cenv::of_env(cx, f.tag())?;
             if !function_context(cx, st, &mut cenv, formals, body, None)? {
                 return Ok(None);
             }
@@ -579,7 +576,7 @@ pub fn crosscheck_installed(cx: &mut Cx, f: Root<'_>) -> RResult<Option<crossche
         unsafe {
             let f = f.bind(cx).sexp();
             if f.cdr().typ() == BCODESXP {
-                check = Some(crosscheck_closure(cx, f, true)?);
+                check = Some(crosscheck_closure(cx, f)?);
             }
         }
         Ok(cx.nil().sexp())
@@ -941,7 +938,7 @@ fn compile_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Se
             prims::state(cx).compile_warnings.clear();
             // SAFETY: rooted objects; nothing collects in this interval.
             unsafe {
-                let mut cenv = Cenv::of_env(cx, env, false)?;
+                let mut cenv = Cenv::of_env(cx, env)?;
                 let st = prims::state(cx);
                 let locals = match prelude.found(cx, st, &cenv, &[e])? {
                     Some(l) => l,
@@ -2723,7 +2720,7 @@ impl<'g> Comp<'g> {
             return Ok(None);
         }
         // SAFETY: the caller's contract.
-        let def = unsafe { self.bc.as_ref().unwrap().fun_def(cx, st, f)? };
+        let def = unsafe { self.bc.as_ref().unwrap().fun_def(cx, f)? };
         // checkCall's NA for a binding that is no function: `if (NA)`, a
         // compiler error
         let Some(def) = def else { return Err(Need::Fail) };
@@ -3497,9 +3494,6 @@ impl<'g> Comp<'g> {
                         if let Some(code) = self.nested_function(formals, a[1].0)? {
                             i.c = self.k(code);
                         }
-                    } else if crate::jit::installed_literal(e) {
-                        // a closure of base's installed byte code
-                        i.g = 1;
                     }
                     if tail.vis() {
                         i.fl |= F_VIS;

@@ -5,8 +5,9 @@
 //!
 //! - **Installed byte code.** GNU R byte-compiles every closure of base when
 //!   base is built (`_R_COMPILE_PKGS_=1`: `makebasedb.R` writes each closure
-//!   through `R_cmpfun1`, serialize.c:1040). The closures the base loader
-//!   binds are byte code from their first call ([`installed`]).
+//!   through `R_cmpfun1`, serialize.c:1040). The closures base's database
+//!   holds have that byte code as their bodies (BCODESXPs), which robigo-rt
+//!   translates at their first call ([`crate::compile`]).
 //! - **The JIT.** A closure GNU R has not compiled is checked at every call
 //!   (`R_CheckJIT`, eval.c:1569, from `R_execClosure`): by its score
 //!   ([`score`], `JIT_score`), its environment and `R_JIT_STRATEGY`, it is
@@ -25,7 +26,8 @@
 //! A closure's `NOJIT` and `MAYBEJIT` are its gp bits 5 and 6 (GNU R's,
 //! which `duplicate` copies, duplicate.c:309-310). Whether GNU R holds its
 //! body as byte code is robigo's mark [`robigo_heap::extra::closure::BYTECODE`] in
-//! the header (M1 makes no BCODESXP): set when the closure is compiled,
+//! the header (a closure robigo-rt compiles keeps its source body, where GNU
+//! R's holds a BCODESXP): set when the closure is compiled,
 //! copied by `duplicate` with the body (GNU R's copy shares the BCODESXP),
 //! cleared by `environment<-` (builtin.c:323-325, which keeps the two gp
 //! bits). The compiled code itself is the closure's code object in its 4th
@@ -37,10 +39,10 @@
 //! From the variables GNU R reads: `R_ENABLE_JIT` (the JIT level, default
 //! 3; 0 is off), `R_JIT_STRATEGY` (0-4), `R_MIN_JIT_SCORE` (default 50) and
 //! `R_DISABLE_BYTECODE` (no byte code at all, installed code included),
-//! each parsed as C's `atoi`. Booted GNU R's way, the JIT is off while R
-//! starts ([`at_startup`]) and set up at the end of `setup_Rmainloop`
-//! ([`init_jit_enabled`]); under M1's loader they are read once, when the
-//! evaluator is installed.
+//! each parsed as C's `atoi`, once when the evaluator is installed (an
+//! isolate without base, a test's, keeps them). Starting R, the JIT is off
+//! while R starts ([`at_startup`]) and set up at the end of
+//! `setup_Rmainloop` ([`init_jit_enabled`]).
 
 #![allow(unsafe_code)]
 
@@ -118,8 +120,7 @@ pub fn cmpfun1(cx: &mut Cx, fun: Root<'_>, out: Out<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// The settings while R starts, GNU R's way (`ROBIGO_RT_BOOT` stage0 or
-/// rdb): `R_jit_enabled` 0 ("has to be 0 during R startup"),
+/// The settings while R starts: `R_jit_enabled` 0 ("has to be 0 during R startup"),
 /// `R_compile_pkgs` and `R_disable_bytecode` 0; the strategy and minimum
 /// score as `R_CheckJIT`'s first call reads them, at base's first closure
 /// call, the JIT still off (so `R_ENABLE_JIT=1` does not pick
@@ -131,7 +132,6 @@ pub fn at_startup(cx: &mut Cx) {
     let st = prims::state(cx);
     st.jit.set(Config::from_vars(Some(0), get("R_JIT_STRATEGY"), get("R_MIN_JIT_SCORE"), None));
     st.compile_pkgs.set(0);
-    st.gnu_boot.set(true);
 }
 
 /// `R_init_jit_enabled()`, the last step of `setup_Rmainloop`: base's
@@ -380,29 +380,6 @@ pub unsafe fn decompile(cx: &Cx, f: Sexp) {
             f.set_aux(cx.nil().sexp());
         }
     }
-}
-
-/// The closures base's loader binds are installed byte code: compiled
-/// from their first call. Known by provenance, the function literal the
-/// loader binds carries [`extra::cell::BYTECODE`] ([`mark_installed_literal`]);
-/// the closure its `function` makes is compiled.
-///
-/// # Safety
-/// `call` is a live `function` call.
-#[inline(always)]
-pub unsafe fn installed_literal(call: Sexp) -> bool {
-    // SAFETY: the caller's contract.
-    unsafe { call.extra() & extra::cell::BYTECODE != 0 }
-}
-
-/// Mark the loader's function literal `call` (a `function` call) as one
-/// whose closure is installed byte code.
-///
-/// # Safety
-/// `call` is a live call, never seen by R code.
-pub unsafe fn mark_installed_literal(call: Sexp) {
-    // SAFETY: the caller's contract.
-    unsafe { call.set_extra(call.extra() | extra::cell::BYTECODE) }
 }
 
 /// `R_CheckJIT(fun)`: true when the call about to run closure `f`'s body

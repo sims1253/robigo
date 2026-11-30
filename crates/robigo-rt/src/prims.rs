@@ -543,17 +543,8 @@ pub struct RtState {
     /// `R_compile_pkgs` (`compilePKGS`, `_R_COMPILE_PKGS_`): a logical,
     /// NA included.
     pub compile_pkgs: std::cell::Cell<i32>,
-    /// Whether R starts GNU R's way (`ROBIGO_RT_BOOT` stage0 or rdb,
-    /// [`crate::jit::at_startup`]): the compiler's namespace then comes from
-    /// base's `loadNamespace`, M1's loader making it otherwise
-    /// ([`crate::ns::load_namespace`]).
-    pub gnu_boot: std::cell::Cell<bool>,
     /// GNU R's JIT cache ([`crate::jitcache`]).
     pub jit_cache: std::cell::RefCell<crate::jitcache::Cache>,
-    /// Base's shipped bindings of cmp.R's `safeBaseInternals`, by their
-    /// index there (the loader's lazy bindings): the definitions base's
-    /// installed byte code inlines, whatever base binds later.
-    pub shipped: std::cell::RefCell<Vec<Option<Global>>>,
     pub syms: Syms,
     /// The primitive table, by `PRIMOFFSET`.
     pub defs: Vec<PrimDef>,
@@ -610,14 +601,6 @@ pub struct RtState {
     /// The translation cache's per-isolate state: its writer's capture and
     /// a verification under way (`crate::tcache`).
     pub tcache: crate::tcache::State,
-    /// INTERIM(L5): the pinned GNU R tree the wide base loader reads its
-    /// definitions from on first use ([`crate::base::load`]).
-    /// (A `OnceCell`, set once by the boot's load: 8 bytes smaller than a
-    /// `RefCell<Option<_>>`, so `RtState` keeps main's size with the
-    /// translation cache's word. A start's instruction count follows the
-    /// heap's layout, which `RtState`'s size is one lever on: see the
-    /// ledger, "A start's count follows the heap's layout" (H, #984).)
-    pub base_src: std::cell::OnceCell<std::path::PathBuf>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.
@@ -670,19 +653,6 @@ impl BySym {
         if !keep {
             self.0[i] = u32::try_from(off).expect("robigo: a primitive offset past u32");
         }
-    }
-}
-
-impl RtState {
-    /// Base's shipped binding of the safe base internal `sym`, raw (a
-    /// promise until forced), if the loader bound it.
-    ///
-    /// # Safety
-    /// `sym` is a live symbol of `cx`'s isolate.
-    pub unsafe fn shipped(&self, cx: &Cx, sym: Sexp) -> Option<Sexp> {
-        // SAFETY: a symbol.
-        let i = unsafe { crate::cenv::safe_internal(cx, sym) }?;
-        self.shipped.borrow().get(i)?.as_ref().map(|g| g.bind(cx).sexp())
     }
 }
 
