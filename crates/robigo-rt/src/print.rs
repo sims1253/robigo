@@ -12,8 +12,9 @@
 //!
 //! Matrices and arrays are printarray.rs's (printarray.c), the array-like
 //! lists here. Not here yet, each raising "not implemented" where GNU R
-//! would print: primitives (`PrintSpecial` reads `.ArgsEnv`, which
-//! the base subset does not bind) and S4 objects with `methods` loaded.
+//! would print: primitives (`PrintSpecial` reads `.ArgsEnv`, which the
+//! boot binds but this printer does not read yet) and S4 objects with
+//! `methods` loaded.
 //! `PrintInit` reads `digits`, `scipen`, `max.print`, `width` and
 //! `deparse.cutoff` from `options()`.
 

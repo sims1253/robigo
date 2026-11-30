@@ -93,7 +93,8 @@ fn r_home_defaults_to_the_checkout_s_tree() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert!(Path::new(&got[0]).is_absolute(), "{got:?}");
-    // compared lexically: the tree need not exist (a clean checkout)
+    // compared lexically: `R_HOME` is spelled as the front end resolved it,
+    // not canonicalized (no symlinks resolved)
     assert_eq!(normalized(Path::new(&got[0])), normalized(&std::path::absolute(tree).unwrap()), "{got:?}");
     for (i, d) in ["share", "include", "doc"].iter().enumerate() {
         assert_eq!(got[i + 1], format!("{}/{d}", got[0]));
