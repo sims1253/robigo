@@ -1,6 +1,6 @@
-# The tracer of scripts/base-subset.sh: R_PROFILE_USER for a GNU R 4.6.2
+# The tracer of scripts/rt-build-reach.sh: R_PROFILE_USER for a GNU R 4.6.2
 # run of one script, which writes the base functions the script reaches to
-# $ROBIGO_SUBSET_OUT, one key per line:
+# $ROBIGO_REACH_OUT, one key per line:
 #
 #   closure:NAME     a closure of base was entered
 #   primitive:NAME   a primitive of base was called, or passed to a
@@ -29,11 +29,10 @@
 # (`.Last.sys`) does not count, nor does the callback's own work.
 #
 # The JIT stays off (R_ENABLE_JIT=0): compiling would run the compiler's
-# R code. scripts/base-subset.R checks that a traced run prints exactly what
-# an untraced one does.
+# R code.
 local({
-  out <- Sys.getenv("ROBIGO_SUBSET_OUT")
-  if (!nzchar(out)) stop("base-subset-trace.R: ROBIGO_SUBSET_OUT is not set")
+  out <- Sys.getenv("ROBIGO_REACH_OUT")
+  if (!nzchar(out)) stop("rt-build-reach-trace.R: ROBIGO_REACH_OUT is not set")
   base <- baseenv()
   E <- new.env(parent = emptyenv()) # the keys reached
   INTERNAL <- get(".Internal", base)
@@ -324,7 +323,7 @@ local({
       assign(n, g, envir = base)
       if (locked) lockBinding(n, base)
     }
-    addTaskCallback(callback, name = "robigo-base-subset")
+    addTaskCallback(callback, name = "robigo-build-reach")
     clean(character())
     invisible()
   }

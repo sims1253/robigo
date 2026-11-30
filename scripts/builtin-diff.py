@@ -367,7 +367,7 @@ def tree(d):
     return out[:1] + sorted(out[1:])
 
 
-def run_isolated(cmd, env, batch, out, ncases, key, rsrc=None, timeout=CASE_TIMEOUT):
+def run_isolated(cmd, env, batch, out, ncases, key, timeout=CASE_TIMEOUT):
     """An External row: one process per case in its own directory, whose
     files after the case go to `<id>.files`. The directory is the row's
     alone for the whole run (an exclusive lock on `<root>.lock`: another run
@@ -379,7 +379,7 @@ def run_isolated(cmd, env, batch, out, ncases, key, rsrc=None, timeout=CASE_TIME
     with open(root + ".lock", "a+") as lock:
         lock_row(lock, root + ".lock")
         try:
-            return run_cases(cmd, env, batch, out, ncases, root, rsrc, timeout)
+            return run_cases(cmd, env, batch, out, ncases, root, timeout)
         finally:
             remove_tree(root)
 
@@ -412,7 +412,7 @@ def lock_row(lock, path, first=5.0, every=60.0, step=0.2):
     lock.flush()
 
 
-def run_cases(cmd, env, batch, out, ncases, root, rsrc, timeout):
+def run_cases(cmd, env, batch, out, ncases, root, timeout):
     """run_isolated's cases, in `root`, which its caller holds."""
     lost = {}
     base = {k: env[k] for k in (*ENV, "R_ENABLE_JIT", "A4_LABEL", "ROBIGO_TRANSLATION_CACHE", "ROBIGO_RT_CHECKOUT",
@@ -426,10 +426,6 @@ def run_cases(cmd, env, batch, out, ncases, root, rsrc, timeout):
         # directory's mode is part of `<id>.files`)
         for d in (root, cwd, home, tmp):
             os.chmod(d, 0o777 & ~UMASK)
-        if rsrc:
-            # robigo-rt finds GNU R's sources under HOME (no ROBIGO_RSRC in Sys.getenv())
-            os.makedirs(os.path.join(home, ".cache", "robigo-research"))
-            os.symlink(os.path.dirname(rsrc), os.path.join(home, ".cache", "robigo-research", "rsrc"))
         e = {**base, "PATH": CLEAN_PATH, "HOME": home, "TMPDIR": tmp, "A4_BATCH": batch, "A4_OUT": out,
              "A4_FROM": str(i), "A4_TO": str(i)}
         nxt, timed_out, text, status = one_run(cmd, e, cwd, out, i, i, timeout)
@@ -700,7 +696,7 @@ def rt_env(a, **extra):
     tree's .rtc; the diff is about builtins, not starts), and the boot named
     (boot_env)."""
     env = {k: v for k, v in os.environ.items() if k != "R_HOME"}
-    env.update(ENV, A4_LABEL="robigo-rt", ROBIGO_RSRC=a.rsrc, ROBIGO_TRANSLATION_CACHE="0", **boot_env(a.boot), **extra)
+    env.update(ENV, A4_LABEL="robigo-rt", ROBIGO_TRANSLATION_CACHE="0", **boot_env(a.boot), **extra)
     return env
 
 
@@ -717,7 +713,7 @@ def run_rt(a, row, jit, rt_bin, prefix):
     t0 = time.monotonic()
     if row.isolated:
         lost_r = run_isolated([*prefix, rt_bin, "--vanilla", DRIVER], env, os.path.join(d, "batch.rds"), out,
-                              len(cases), row.key(a.seed, jit), rsrc=a.rsrc)
+                              len(cases), row.key(a.seed, jit))
     else:
         lost_r = run_batch([*prefix, rt_bin, "--vanilla", DRIVER], env, os.path.join(d, "batch.rds"), out,
                            len(cases), work)
@@ -898,7 +894,6 @@ def cmd_run(a):
     timed("GNU R's side (cache misses only)", t0)
     rt_bin = a.robigo_rt or default_rt()
     rt_trees.ensure(rt_bin)    # (its database tree, for the rdb boot)
-    a.rsrc = r_source()
     prefix = ["unshare", "-rn"] if unshare_works() else []
     jobs = [(r, j) for r in rows for j in r.jits]
     if a.timing:
@@ -1000,7 +995,6 @@ def cmd_show(a):
     ensure_oracle(a, [row])
     rt_bin = a.robigo_rt or default_rt()
     rt_trees.ensure(rt_bin)
-    a.rsrc = r_source()
     r = run_rt(a, row, jit, rt_bin, ["unshare", "-rn"] if unshare_works() else [])
     kind, call = {i: (k, c) for i, k, c in r["cases"]}[a.id]
     print(f"#{a.id} {kind}: {call}\nclass: {r['res'][a.id]}")
@@ -1043,7 +1037,6 @@ def cmd_plant(a):
     # (the plain binary's tree, which the planted one boots too: the cases
     # name no boot, so rdb, the default; ci's run made it already)
     rt_trees.ensure(base_rt)
-    a.rsrc = r_source()
     ok = True
     try:
         for row in rows:

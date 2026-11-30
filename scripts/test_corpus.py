@@ -173,7 +173,6 @@ class RtRuntimeTests(unittest.TestCase):
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("miss", b"2")]), \
                  patch.object(corpus, "run_case", side_effect=fake_run), \
-                 patch.object(corpus, "rt_sources", return_value=None), \
                  contextlib.redirect_stdout(io.StringIO()):
                 pin = corpus.pins()["rt"]
                 corpus.write_expected("fixture", {"case": dict(rec, out=corpus.enc(b"old"))})
@@ -213,7 +212,6 @@ class RtRuntimeTests(unittest.TestCase):
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("big", b"2")]), \
                  patch.object(corpus, "run_case", side_effect=fake_run), \
-                 patch.object(corpus, "rt_sources", return_value=None), \
                  contextlib.redirect_stdout(io.StringIO()):
                 corpus.write_expected("fixture", {"case": rec, "big": big}, corpus.expected_file({}, corpus.pins()["rt"]))
                 self.assertEqual(self.run_rt(), 0, "a listed case's marker is no regression")
@@ -275,7 +273,7 @@ class PinTests(unittest.TestCase):
                     self.assertIn("= line", r.stderr)
 
     def test_the_shell_reads_the_same_pins(self):
-        # regen-expected.sh, ci-image.sh, base-subset.sh and the rt builtins'
+        # regen-expected.sh, ci-image.sh and the rt builtins'
         # record.sh read them through scripts/oracle-pins.sh
         out = subprocess.run(["sh", "-c", ". scripts/oracle-pins.sh && printf '%s %s' \"$gated\" \"$rt\""],
                              cwd=corpus.ROOT, capture_output=True, text=True, check=True).stdout

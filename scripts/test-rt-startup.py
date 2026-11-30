@@ -138,9 +138,7 @@ class Layout(unittest.TestCase):
                                                    "ROBIGO_RT_BOOT": "rdb"}):
             after = su.clean_env()
         self.assertEqual(before, after)
-        self.assertEqual(set(after) - set(su.BASE), {"PATH", "HOME", "ROBIGO_RSRC"})
-        # the sources' link: a fixed-length path, whatever the sources' own
-        self.assertEqual(len(after["ROBIGO_RSRC"]), len("/tmp/rs-") + 12 + len("/rsrc"))
+        self.assertEqual(set(after) - set(su.BASE), {"PATH", "HOME"})
 
     def test_measure_boots_each_shift_and_takes_its_figures(self):
         seen = {"instr": [], "memory": []}
