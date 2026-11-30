@@ -11,7 +11,8 @@
 # those is not their bytes either, and robigo-rt's must be GNU R's.
 # Then crates/robigo-rtapi/tests/rdb_crosscheck.rs: every closure of base.rdb
 # compared with the from-source compiler's code (V3's crosscheck), in a
-# session with base started GNU R's way. Then crates/robigo-rtapi/tests/lazyload.rs: base's own lazyLoad of the same
+# session with base started GNU R's way. Then
+# crates/robigo-rtapi/tests/lazyload.rs: base's own lazyLoad of the same
 # databases on robigo-rt (makeLazy, lazyLoadDBfetch) against GNU R's lazyLoad
 # of them (PKG.lazyload, written beside by GNU R in the image).
 #   scripts/rt-rdb-roundtrip.sh [DIR]              # DIR: where to copy (default .robigo/oracle-lib)

@@ -353,7 +353,7 @@ jobs:
       # report also has the closures the session's own start translated,
       # robigo-rt's base.rdb's, as the conformance crosscheck step's starts;
       # the test prints the counts of GNU R's base.rdb alone)
-      - name: GNU R's lazy-load databases (rdb_roundtrip, base.rdb's closures translated and crosschecked; lazyload)
+      - name: GNU R's lazy-load databases (rdb_roundtrip, rdb_crosscheck, lazyload)
         run: |
           report="$RUNNER_TEMP/bc-crosscheck-base.txt"
           status=0
@@ -366,6 +366,14 @@ jobs:
             cargo test --release --locked -p robigo-rtapi --test lazyload -- --nocapture || status=$?
           if [ -f "$report" ]; then sed 's/: .*//' "$report" | sort | uniq -c; fi
           exit "$status"
+      # (the crosscheck's report names each closure: kept when the step fails)
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: bc-crosscheck-base
+          path: ${{ runner.temp }}/bc-crosscheck-base.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
 
   # the two long conformance runs under gctorture, plain and with

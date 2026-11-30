@@ -24,7 +24,7 @@ mod common;
 mod rdb;
 
 use common::*;
-use rdb::{get_namespace, in_hook, inflate_record, message, rdx_records};
+use rdb::{exit_message, get_namespace, in_hook, inflate_record, rdx_records};
 use robigo_rt::serialize::unserialize_bytes;
 use robigo_rtcore::{Locale, Ref, View};
 
@@ -90,7 +90,7 @@ fn crosscheck(dir: &std::path::Path) {
                 let o = s.out(cx);
                 let v = o.root();
                 if let Err(e) = unserialize_bytes(cx, data, Some(hin), o) {
-                    failures.push(format!("{name}: unserialize: {}", message(cx, e)));
+                    failures.push(format!("{name}: unserialize: {}", exit_message(cx, e)));
                     return;
                 }
                 if !matches!(v.bind(cx).view(), View::Closure(_)) {
@@ -110,7 +110,7 @@ fn crosscheck(dir: &std::path::Path) {
                         *verdicts.entry(verdict.to_owned()).or_default() += 1;
                     }
                     Ok(None) => *verdicts.entry("no byte code".to_owned()).or_default() += 1,
-                    Err(e) => failures.push(format!("{name}: {}", message(cx, e))),
+                    Err(e) => failures.push(format!("{name}: {}", exit_message(cx, e))),
                 }
             });
         }

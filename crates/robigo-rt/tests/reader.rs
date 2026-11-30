@@ -117,7 +117,7 @@ fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     robigo_rt::install(cx);
-    assert!(std::env::var_os("ROBIGO_NO_GRANT_A").is_none());
+    assert!(std::env::var_os("ROBIGO_NO_GRANT_A").is_none() && std::env::var_os("ROBIGO_NO_GRANT_B").is_none());
     let home = std::env::var_os("HOME");
     assert!(home.is_some(), "the test needs HOME set");
     let (_, err, ok) =

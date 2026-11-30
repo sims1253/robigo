@@ -281,7 +281,7 @@ fn for_child(var: &str, v: std::ffi::OsString) -> std::ffi::OsString {
         ("ROBIGO_ORACLE_LIBRARY" | "ROBIGO_RSRC" | "ROBIGO_RESEARCH_CACHE", Some("")) => cwd(),
         (_, Some("")) => v,
         ("ROBIGO_GC_PIN_REPORT", Some("0" | "1")) => v,
-        ("CC", _) if !v.as_encoded_bytes().contains(&b'/') => v,
+        ("CC", _) if !db_tree::cc_is_path(&v) => v,
         _ => std::path::absolute(&v).expect("an absolute path").into_os_string(),
     }
 }
@@ -296,10 +296,13 @@ impl Drop for RemoveOnDrop {
 }
 
 /// How long a child of [`booted`] may run before it is killed with its
-/// process group and reported as hung (rdb_crosscheck's compiles of base's
-/// closures are the longest; a tortured boot without
+/// process group and reported as hung: well below every CI job that runs
+/// these tests (the rt job's 28 minutes is the shortest), so a hang reports
+/// its child's output before the runner kills the job, and far above the
+/// longest child measured (rdb_crosscheck's compiles of base's closures,
+/// about 20 s on the quick profile; a tortured boot without
 /// `ROBIGO_TORTURE_AFTER_START` takes seconds per session).
-const CHILD_SECS: u64 = 1800;
+const CHILD_SECS: u64 = 600;
 
 /// The running test's name: libtest runs every test on a thread named for
 /// it, whatever `--test-threads` (library/test's `run_test`), and its main

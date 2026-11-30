@@ -211,6 +211,12 @@ pub fn ensure_db_tree(bin: &Path) -> PathBuf {
     }
 }
 
+/// Whether `CC`'s value `v` names a path: only with a `/` in it. A bare name
+/// is looked up in PATH where a spawn runs it, as here.
+pub fn cc_is_path(v: &std::ffi::OsStr) -> bool {
+    v.as_encoded_bytes().contains(&b'/')
+}
+
 fn make(bin: &Path) -> Result<PathBuf, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script = "scripts/rt-test-tree.sh";
@@ -239,7 +245,7 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
     }
     // (and a compiler named by a path, which the script runs: a bare name
     // is looked up in PATH there as here)
-    if let Some(cc) = std::env::var_os("CC").filter(|c| c.as_encoded_bytes().contains(&b'/')) {
+    if let Some(cc) = std::env::var_os("CC").filter(|c| cc_is_path(c)) {
         cmd.env("CC", std::path::absolute(&cc).map_err(|e| format!("CC: {e}"))?);
     }
     let o = cmd.output().map_err(|e| format!("running {script}: {e}"))?;

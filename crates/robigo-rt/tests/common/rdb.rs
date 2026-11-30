@@ -4,6 +4,10 @@
 //! this file by its path (`#[path = ...] mod rdb;`). The hooks restore each
 //! persistent name and namespace reference to a stand-in environment of its
 //! own, and write the same name back.
+//!
+//! Compiled into robigo-rtapi's test target too: every `use` here resolves
+//! against robigo-rtapi's dependencies as well (its Cargo.toml keeps flate2
+//! for this file), and moving or renaming the file breaks that crate's tests.
 
 #![allow(dead_code)]
 
@@ -12,8 +16,9 @@ use robigo_rtcore::{Args, Cx, Global, Out, RError, RResult, Ref, Root, View};
 use std::cell::RefCell;
 use std::io::Read;
 
-/// The message of the error `e`, its exit resolved.
-pub fn message(cx: &mut Cx, e: RError) -> String {
+/// The message of the error `e`, its exit resolved (unlike robigo-rt's
+/// `common::message`, with no `[call head]` prefix).
+pub fn exit_message(cx: &mut Cx, e: RError) -> String {
     let (v, _, _) = cx.exit_objects(&e);
     let m = match v.as_vector::<robigo_rtcore::Char<'_>>() {
         Some(s) if s.len() == 1 => String::from_utf8_lossy(s.get(0).bytes()).into_owned(),
@@ -120,7 +125,7 @@ pub fn rdx_records(cx: &mut Cx, pkg: &str, rdx: &[u8], rdb_len: usize) -> Vec<(S
         let idx = o.root();
         let what = format!("{pkg}.rdx");
         if let Err(e) = unserialize_bytes(cx, gunzip(&what, rdx), None, o) {
-            panic!("{what} does not unserialize: {}", message(cx, e));
+            panic!("{what} does not unserialize: {}", exit_message(cx, e));
         }
         let mut v = Vec::new();
         let l = idx.bind(cx).as_vector::<Ref<'_>>().unwrap_or_else(|| panic!("{what}: not a list"));
@@ -140,7 +145,10 @@ pub fn rdx_records(cx: &mut Cx, pkg: &str, rdx: &[u8], rdb_len: usize) -> Vec<(S
                     "{what}: {name}'s key {k:?} is not an offset and a length"
                 );
                 let (off, len) = (k[0] as usize, k[1] as usize);
-                assert!(off + len <= rdb_len, "{what}: {name} at {off}+{len} runs past the .rdb's {rdb_len} bytes");
+                assert!(
+                    off.checked_add(len).is_some_and(|end| end <= rdb_len),
+                    "{what}: {name} at {off}+{len} runs past the .rdb's {rdb_len} bytes"
+                );
                 v.push((name, off, len));
             }
         }
