@@ -345,21 +345,35 @@ jobs:
           name: rdb-oracle-lib
           path: .robigo/oracle-lib
       # with V3's test: every closure of base.rdb translated; its closures
-      # also compared with the from-source compiler's code, reported only
+      # also compared with the from-source compiler's code in a session with
+      # base started GNU R's way (rdb_crosscheck), reported
       # (docs/ledger/g3/2026-11-17-v3-bcodesxp-ir.md)
       # (the classes' counts printed whether the test passes or not: they
-      # matter most when it fails; the step keeps the test's status)
-      - name: GNU R's lazy-load databases (rdb_roundtrip, base.rdb's closures translated; lazyload)
+      # matter most when it fails; the step keeps the test's status. The
+      # report also has the closures the session's own start translated,
+      # robigo-rt's base.rdb's, as the conformance crosscheck step's starts;
+      # the test prints the counts of GNU R's base.rdb alone)
+      - name: GNU R's lazy-load databases (rdb_roundtrip, rdb_crosscheck, lazyload)
         run: |
           report="$RUNNER_TEMP/bc-crosscheck-base.txt"
           status=0
-          ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" ROBIGO_BC_CROSSCHECK=1 ROBIGO_BC_CROSSCHECK_REPORT="$report" \
+          ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
             cargo test --profile quick --locked -p robigo-rt --test rdb_roundtrip -- --nocapture || status=$?
+          ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" ROBIGO_BC_CROSSCHECK=1 ROBIGO_BC_CROSSCHECK_REPORT="$report" \
+            cargo test --profile quick --locked -p robigo-rtapi --test rdb_crosscheck -- --nocapture || status=$?
           # (L4's makeLazy: base's lazyLoad of the same databases, through the binary)
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
             cargo test --release --locked -p robigo-rtapi --test lazyload -- --nocapture || status=$?
           if [ -f "$report" ]; then sed 's/: .*//' "$report" | sort | uniq -c; fi
           exit "$status"
+      # (the crosscheck's report names each closure: kept when the step fails)
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: bc-crosscheck-base
+          path: ${{ runner.temp }}/bc-crosscheck-base.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
 
   # the two long conformance runs under gctorture, plain and with

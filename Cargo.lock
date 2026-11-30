@@ -1105,6 +1105,7 @@ name = "robigo-rtapi"
 version = "0.0.1"
 dependencies = [
  "cc",
+ "flate2",
  "libc",
  "robigo-conformance",
  "robigo-heap",

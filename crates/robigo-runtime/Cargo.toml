@@ -28,7 +28,7 @@ cranelift-frontend = "0.137"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
 cranelift-native = "0.137"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+flate2.workspace = true
 # Only to turn on zlib-rs's `std` feature (flate2 leaves it off): with it
 # zlib-rs detects AVX2 at run time and checksums inflated lazy-load data
 # with its SIMD adler32 instead of the scalar one.

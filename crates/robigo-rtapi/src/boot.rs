@@ -36,12 +36,16 @@ pub unsafe fn export_r_home(home: &Path) {
 }
 
 /// The environment the start reads, prepared as the binary's front end
-/// prepares it for a start from `home`: `R_HOME` and its directories
-/// ([`export_r_home`]), then `Rf_initialize_R`'s system Renviron and,
-/// unless `--no-environ` (`environ` false), the site and the user's
-/// (`crate::renviron`). The binary does the same steps around its options;
-/// an in-process test that starts R (a child of the test binary of its
-/// own) calls this before [`start`].
+/// prepares it for a start from a made `home` (a tree with base's files
+/// and `etc/Renviron`): `R_HOME` and its directories ([`export_r_home`]),
+/// then `Rf_initialize_R`'s system Renviron and, unless `--no-environ`
+/// (`environ` false), the site and the user's (`crate::renviron`). The
+/// binary does the same steps around its options, and more that a caller
+/// of this does not need: it warns about an `R_HOME` the environment names
+/// before replacing it, and from a tree that is not there it reads no
+/// Renviron, so that its start stops with the missing tree's error alone.
+/// An in-process test that starts R (a child of the test binary of its
+/// own) passes a made tree and calls this before [`start`].
 ///
 /// # Safety
 /// As for [`export_r_home`].

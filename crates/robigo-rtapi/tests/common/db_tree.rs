@@ -11,7 +11,8 @@
 //! `ROBIGO_RT_BOOT=m1` or `stage0` needs neither.
 //!
 //! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
-//! binaries that use it do not need `common`'s C API session.
+//! binaries that use it do not need `common`'s C API session, which has it
+//! as `common::db_tree` (its booted children start from such a tree).
 
 #![allow(dead_code)]
 
@@ -210,6 +211,12 @@ pub fn ensure_db_tree(bin: &Path) -> PathBuf {
     }
 }
 
+/// Whether `CC`'s value `v` names a path: only with a `/` in it. A bare name
+/// is looked up in PATH where a spawn runs it, as here.
+pub fn cc_is_path(v: &std::ffi::OsStr) -> bool {
+    v.as_encoded_bytes().contains(&b'/')
+}
+
 fn make(bin: &Path) -> Result<PathBuf, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script = "scripts/rt-test-tree.sh";
@@ -228,6 +235,18 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
     // HOME stays, where rt-home.sh finds GNU R's sources and cargo its own
     for v in USER_VARS {
         cmd.env_remove(v);
+    }
+    // (the script runs in the checkout: a relative cache resolves where
+    // this process, and its booted children, resolve it; an empty one is
+    // r-src.sh's default, `${ROBIGO_RESEARCH_CACHE:-...}`)
+    if let Some(c) = std::env::var_os("ROBIGO_RESEARCH_CACHE").filter(|c| !c.is_empty()) {
+        let c = std::path::absolute(&c).map_err(|e| format!("ROBIGO_RESEARCH_CACHE: {e}"))?;
+        cmd.env("ROBIGO_RESEARCH_CACHE", c);
+    }
+    // (and a compiler named by a path, which the script runs: a bare name
+    // is looked up in PATH there as here)
+    if let Some(cc) = std::env::var_os("CC").filter(|c| cc_is_path(c)) {
+        cmd.env("CC", std::path::absolute(&cc).map_err(|e| format!("CC: {e}"))?);
     }
     let o = cmd.output().map_err(|e| format!("running {script}: {e}"))?;
     if !o.status.success() {

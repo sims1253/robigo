@@ -379,7 +379,10 @@ GNU R's round trip of each record (unserialize, serialize, the
 persistent names kept), and runs `crates/robigo-rt/tests/rdb_roundtrip.rs`:
 every record must come back from robigo-rt's unserialize and serialize as
 GNU R's round trip has it (M3's L1 bar). It reports the records with byte
-code apart while robigo-rt has no BCODESXP.
+code apart while robigo-rt has no BCODESXP. With `ROBIGO_BC_CROSSCHECK=1` it
+also runs `crates/robigo-rtapi/tests/rdb_crosscheck.rs`: V3's crosscheck of
+every closure of GNU R's base.rdb against the from-source compiler, in a
+session with base started GNU R's way (at least 1100 compared).
 
 What GNU R's own build of base, compiler and tools needs (L4):
 `scripts/rt-build-reach.sh` runs each R step of the build under GNU R
@@ -1039,10 +1042,15 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    The modes of `docs/g3.md` §16 add steps here.
 
    **M1's loader, INTERIM(L5).** rt-ci's steps that ran it, its start, the
-   base-subset job and the `interim` start row went on 2026-11-29. Its
-   remaining callers are tests: the in-process test sessions that bind base
-   through it, and robigo-rtapi's front-end tests, which boot it. They move
-   to GNU R's boot before its code goes (the council's ruling;
+   base-subset job and the `interim` start row went on 2026-11-29, and the
+   in-process test sessions moved off it the same day: a Rust test that
+   needs base runs alone in a child process of its test binary, which starts
+   base GNU R's way from base's database tree of cargo's robigo-rt
+   (robigo-rtapi's `tests/common`, `booted` and `Session::new`; the
+   council's ruling 3: the start writes the process environment, which no
+   test may do beside others). Its remaining callers are robigo-rtapi's
+   front-end tests, which boot it (`ROBIGO_RT_BOOT=m1`). They move to GNU
+   R's boot before its code goes (the council's ruling;
    `docs/ledger/g3/2026-11-23-l5-flip.md`, "Deleting M1's loader"). The nightly's `--freeze-check` runs the default boot: the
    check's direct loop at every collection and its full check at every 16th
    (`ROBIGO_GC_FREEZE_CHECK=1,16`). The full check at every collection over
