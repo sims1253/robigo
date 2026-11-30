@@ -104,6 +104,15 @@ pub fn command_in(bin: &Path, checkout: &Path) -> Command {
     for v in USER_VARS {
         cmd.env_remove(v);
     }
+    // GNU R's sources stay where the caller's HOME has them, which the
+    // private HOME would hide: a booted test child (common's `booted`)
+    // compiles the support objects against their headers (robigo-rt's
+    // `base::source_dir`, common's `include_flags`)
+    if std::env::var_os("ROBIGO_RSRC").is_none() && std::env::var_os("ROBIGO_RESEARCH_CACHE").is_none() {
+        if let Some(h) = std::env::var_os("HOME") {
+            cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));
+        }
+    }
     cmd
 }
 
