@@ -1,8 +1,8 @@
 //! `robigo-rt [--vanilla] FILE | -e EXPR ...`: Rscript's top level over G3's
-//! runtime (`docs/g3.md` §14.2, M1): the isolate made, the evaluator and the
-//! C API installed, the base subset bound from the pinned GNU R sources
-//! (`robigo_rt::base`), and the script run as Rscript runs it
-//! (`robigo_rt::repl`). `robigo-rt --quiet [--no-save] -f FILE` runs it as
+//! runtime (`docs/g3.md` §14.2): the isolate made, the evaluator and the C
+//! API installed, R started GNU R's way from robigo-rt's `R_HOME` tree
+//! (`robigo_rtapi::boot::start`: base from its database, the profiles), and
+//! the script run as Rscript runs it (`robigo_rt::repl`). `robigo-rt --quiet [--no-save] -f FILE` runs it as
 //! `R -f FILE` does instead, echoing each line after its prompt (R CMD
 //! check's transcripts), and with neither a FILE nor `-e`, a stdin that is
 //! not a terminal is read the same way (`R --vanilla --no-echo < script`, as
@@ -53,7 +53,7 @@ use std::os::unix::ffi::OsStrExt;
 const USAGE: &str = "Usage: robigo-rt [--vanilla] [options] file [args]\n   or: robigo-rt [--vanilla] [options] -e expr [-e expr2 ...] [args]\n   or: robigo-rt --quiet [options] -f file [--args args]\n";
 
 fn main() {
-    // an unknown boot is a mistake, not M1's loader by default; read once,
+    // an unknown boot is a mistake, not the default boot; read once,
     // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
     match boot_checked() {
         Ok(b) => {
@@ -138,7 +138,7 @@ fn default_r_home() -> RHome {
         },
     };
     // the tree with base's database (scripts/rt-home-db.sh), or with
-    // ROBIGO_RT_BOOT=stage0 or m1 the source tree (scripts/rt-home.sh)
+    // ROBIGO_RT_BOOT=stage0 the source tree (scripts/rt-home.sh)
     let rdb = boot() == Boot::Rdb;
     let h = checkout.join(if rdb { ".robigo/rt-home-db" } else { ".robigo/rt-home" });
     let h = std::path::absolute(&h).unwrap_or(h);
@@ -159,29 +159,26 @@ struct Startup {
     restore: bool,
 }
 
-/// How base boots (`ROBIGO_RT_BOOT`): GNU R's boot, `R_ReplFile` of
-/// R_HOME's `library/base/R/base`, of the tree with base's database (`rdb`,
-/// the default) or of the checkout's source tree (`stage0`); or INTERIM(L5)
-/// M1's lazy loader of the pinned sources (`m1`), until the PR that
-/// deletes it. An installed tree is what it is.
+/// Which of the checkout's trees base boots from (`ROBIGO_RT_BOOT`): GNU
+/// R's boot, `R_ReplFile` of R_HOME's `library/base/R/base`, of the tree
+/// with base's database (`rdb`, the default) or of the checkout's source
+/// tree (`stage0`). An installed tree is what it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boot {
-    M1,
     Stage0,
     Rdb,
 }
 
 /// `ROBIGO_RT_BOOT`'s boot; unset or empty is GNU R's from base's
-/// database (`rdb`), any other value than `rdb`, `stage0` or `m1` an error
-/// (a typo must not choose a boot silently).
+/// database (`rdb`), any other value than `rdb` or `stage0` an error (a
+/// typo must not choose a boot silently).
 fn boot_checked() -> Result<Boot, String> {
     match std::env::var_os("ROBIGO_RT_BOOT") {
         None => Ok(Boot::Rdb),
         Some(v) if v.is_empty() || v == "rdb" => Ok(Boot::Rdb),
         Some(v) if v == "stage0" => Ok(Boot::Stage0),
-        Some(v) if v == "m1" => Ok(Boot::M1),
         Some(v) => Err(format!(
-            "ROBIGO_RT_BOOT is '{}': it is 'rdb' (the default, also when unset), 'stage0' or 'm1' (M1's loader)",
+            "ROBIGO_RT_BOOT is '{}': it is 'rdb' (the default, also when unset) or 'stage0'",
             v.to_string_lossy()
         )),
     }
@@ -207,11 +204,11 @@ fn has_base_db(h: &std::path::Path) -> bool {
     has_base(h) && ["base.rdb", "base.rdx"].iter().all(|f| h.join("library/base/R").join(f).is_file())
 }
 
-/// The start-up error when robigo-rt's tree is not there, when stage 0 is
-/// to read it: GNU R's script's "R_HOME ('...') not found" (it checks its
-/// own home at start-up; robigo-rt's M1 loader reads no tree, so the check
-/// waits for what does), with the command that makes the tree: for the
-/// database tree the default boot needs, with this binary named.
+/// The start-up error when robigo-rt's tree is not there: GNU R's script's
+/// "R_HOME ('...') not found" (it checks its own home at start-up; robigo-rt
+/// checks it where stage 0 is to read it), with the command that makes the
+/// tree: for the database tree the default boot needs, with this binary
+/// named.
 // R: scripts/R.sh.in ("R_HOME may have moved, so check")
 fn missing_tree(home: &RHome, boot: Boot) -> Option<String> {
     match home {
@@ -273,12 +270,10 @@ fn common_option(b: &[u8]) -> bool {
 
 fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // Rf_initialize_R's system Renviron, before the options are read
-    // (INTERIM(L5): GNU R's boot only; M1's loader gives the options their
-    // values itself)
     // (not read from a tree that is not there: the start stops at the
     // check below, after the options as R's script checks R_HOME after its
     // argument loop, with that error alone)
-    if boot() != Boot::M1 && home.is_made() {
+    if home.is_made() {
         // SAFETY: before the isolate, before any other thread exists.
         #[allow(unsafe_code)]
         unsafe {
@@ -417,7 +412,7 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     st.restore = restore.unwrap_or(r_mode);
     // Rf_initialize_R's site and user Renviron, after the options and
     // before any input is read, unless --no-environ
-    if boot() != Boot::M1 && st.environ {
+    if st.environ {
         // SAFETY: as for the system Renviron above.
         #[allow(unsafe_code)]
         unsafe {
@@ -535,46 +530,24 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // GNU R's start (robigo_rtapi::boot: base from R_HOME's library/base/R/base,
     // the source tree's, ROBIGO_RT_BOOT=stage0, or baseloader.R's ..lazyLoad
     // from base.rdb, ROBIGO_RT_BOOT=rdb; the profiles; the JIT's start; the
-    // boot boundary) beside M1's loader until L5's bar
-    let started = if boot() != Boot::M1 {
-        if let Some(e) = missing_tree(home, boot()) {
-            eprintln!("robigo-rt: {e}");
+    // boot boundary)
+    if let Some(e) = missing_tree(home, boot()) {
+        eprintln!("robigo-rt: {e}");
+        return 2;
+    }
+    let o = robigo_rtapi::boot::Opts {
+        site_file: st.site_file,
+        init_file: st.init_file,
+        restore: st.restore,
+        quiet: r_quiet,
+        failed_locales: env_loc.failed,
+    };
+    let started = match robigo_rtapi::boot::start(cx, home.path(), o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("robigo-rt: stage 0: {e}");
             return 2;
         }
-        let o = robigo_rtapi::boot::Opts {
-            site_file: st.site_file,
-            init_file: st.init_file,
-            restore: st.restore,
-            quiet: r_quiet,
-            failed_locales: env_loc.failed,
-        };
-        match robigo_rtapi::boot::start(cx, home.path(), o) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("robigo-rt: stage 0: {e}");
-                return 2;
-            }
-        }
-    } else {
-        // (the pinned sources M1's loader reads: stage 0 reads R_HOME's)
-        let dir = match robigo_rt::base::source_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("robigo-rt: {e}");
-                return 2;
-            }
-        };
-        if let Err(e) = robigo_rt::base::load(cx, &dir) {
-            eprintln!("robigo-rt: loading base: {e}");
-            return 2;
-        }
-        // INTERIM(L5): M1's loader runs no profiles; the greeting where
-        // setup_Rmainloop prints it, after base and before the session;
-        // it set the JIT up when the evaluator was installed
-        if !r_quiet {
-            robigo_rt::base::print_greeting(cx);
-        }
-        robigo_rtapi::boot::finish(cx, &env_loc.failed, false)
     };
     match started {
         robigo_rtapi::boot::Started::Ready => {}

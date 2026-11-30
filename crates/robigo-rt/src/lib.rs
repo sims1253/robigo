@@ -1,6 +1,6 @@
 //! robigo-rt: G3's runtime (`docs/g3.md`): the evaluator and its two
 //! profiles, contexts and unwinding, S3 dispatch, the condition system and
-//! the loader of the base R subset (`proto/base-subset.txt`).
+//! GNU R's start of base.
 //!
 //! # The evaluator (V1)
 //!
@@ -17,10 +17,10 @@
 //! # Base and the top level (L1)
 //!
 //! [`reader`] parses source text into language objects (`R_ParseVector`
-//! for C callers, no srcrefs); [`base`] binds GNU R 4.6.2's own base R code
-//! from the pinned source tarball, the closures of `proto/base-bound.txt`
-//! as lazy bindings, and the bound's primitives and internals robigo-rt
-//! lacks as "not implemented yet"; [`repl`] is Rscript's top level (the
+//! for C callers, no srcrefs); [`base`] is GNU R's start of base: names.c's
+//! primitives and internals robigo-rt lacks bound as "not implemented yet",
+//! then `R_HOME`'s `library/base/R/base` (baseloader.R, which binds base
+//! lazily from `base.rdb`) and the profiles; [`repl`] is Rscript's top level (the
 //! console loop, printing through [`print`], error and warning reports),
 //! which the `robigo-rt` binary runs.
 //!
@@ -175,9 +175,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         forced,
         jit: std::cell::Cell::new(jit::Config::from_env()),
         compile_pkgs: std::cell::Cell::new(jit::compile_pkgs_from_env()),
-        gnu_boot: std::cell::Cell::new(false),
         jit_cache: Default::default(),
-        shipped: Default::default(),
         syms,
         defs,
         objs,
@@ -198,7 +196,6 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
-        base_src: Default::default(),
     });
     // the connection table and the lazy-load databases' cache (L1)
     cx.set_ext(connections::Connections::new());
@@ -332,14 +329,11 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
     defs.extend_from_slice(&st.defs);
     let mut names = Vec::with_capacity(st.names.len() + more);
     names.extend_from_slice(&st.names);
-    let shipped = st.shipped.borrow().iter().map(|g| g.as_ref().map(|g| cx.global(g.bind(cx)))).collect();
     prims::RtState {
         forced: st.forced,
         jit: st.jit.clone(),
         compile_pkgs: st.compile_pkgs.clone(),
-        gnu_boot: st.gnu_boot.clone(),
         jit_cache: std::cell::RefCell::new(st.jit_cache.borrow_mut().take()),
-        shipped: std::cell::RefCell::new(shipped),
         syms: st.syms,
         defs,
         objs,
@@ -362,7 +356,6 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
-        base_src: st.base_src.clone(),
     }
 }
 

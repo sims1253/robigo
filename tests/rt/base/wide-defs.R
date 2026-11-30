@@ -1,6 +1,6 @@
-# INTERIM(L5): the wide base's definitions that are not the last
-# assignment alone. The inner names of a chain (`licence <- license <-`),
-# which M1's loader dropped:
+# Base's definitions that are not a top-level assignment's alone (a loader
+# that bound each name from its last assignment got them wrong). The inner
+# names of a chain (`licence <- license <-`):
 identical(license, licence)
 identical(numeric, double)
 c(is.function(objects), is.function(`[.simple.list`))

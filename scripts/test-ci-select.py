@@ -71,7 +71,7 @@ class Selection(unittest.TestCase):
     def test_rt_crates_and_tests_run_the_rt_slice(self):
         # G3's runtime crates: the binary does not link them (scripts/rt-ci.py
         # checks it), so only lint, miri, bytecode-fidelity and the rt job run
-        for p in ("crates/robigo-rt/src/lib.rs", "crates/robigo-rt/proto/base-subset.txt",
+        for p in ("crates/robigo-rt/src/lib.rs", "crates/robigo-rt/src/base.rs",
                   "crates/robigo-rtcore/Cargo.toml", "crates/robigo-rtbuiltins/src/arith.rs",
                   "crates/robigo-rtapi/src/lib.rs", "crates/robigo-heap/src/gc.rs",
                   "crates/robigo-heap/shim.c", "crates/robigo-heap-derive/src/lib.rs",

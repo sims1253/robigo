@@ -349,25 +349,32 @@ fn a_user_s_default_packages_warn_as_in_gnu_r() {
     );
 }
 
-/// An unknown `ROBIGO_RT_BOOT` (a typo) is an error, not the default boot;
-/// empty is unset.
+/// An unknown `ROBIGO_RT_BOOT` (a typo, or `m1`, M1's deleted loader) is
+/// an error, not the default boot; empty is unset.
 #[test]
 fn an_unknown_boot_is_an_error() {
-    let o = db_tree::rt_command()
-        .args(["--vanilla", "-e", "1"])
-        .env("ROBIGO_RT_BOOT", "rbd")
-        .env_remove("R_HOME")
-        .output()
-        .unwrap();
-    assert_eq!(
-        (String::from_utf8_lossy(&o.stdout).as_ref(), String::from_utf8_lossy(&o.stderr).as_ref(), o.status.code()),
-        (
-            "",
-            "robigo-rt: ROBIGO_RT_BOOT is 'rbd': it is 'rdb' (the default, also when unset), 'stage0' or 'm1' (M1's \
-             loader)\n",
-            Some(2)
-        )
-    );
+    for boot in ["rbd", "m1"] {
+        let o = db_tree::rt_command()
+            .args(["--vanilla", "-e", "1"])
+            .env("ROBIGO_RT_BOOT", boot)
+            .env_remove("R_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+                o.status.code()
+            ),
+            (
+                String::new(),
+                format!(
+                    "robigo-rt: ROBIGO_RT_BOOT is '{boot}': it is 'rdb' (the default, also when unset) or 'stage0'\n"
+                ),
+                Some(2)
+            )
+        );
+    }
 }
 
 #[test]
@@ -902,8 +909,9 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     let r = boot_bin(&bin, script_args, &[("R_ENABLE_JIT", "0".as_ref())]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
     // (with Rprofile removed, GNU R 4.6.2 has no options(useFancyQuotes = TRUE)
-    // and prints ASCII `'compiler'`; robigo-rt still seeds Rprofile.unix's
-    // options in InitOptions for INTERIM(L5) M1's loader)
+    // and prints ASCII `'compiler'`; robigo-rt's InitOptions still seeds
+    // Rprofile.unix's options, which only M1's deleted loader needed: #1083
+    // removes them and re-pins this line to GNU R's ASCII quotes)
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!(
         (r.0.as_str(), r.1.as_str(), r.2),

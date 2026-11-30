@@ -2,8 +2,7 @@
 # (R_bcEncode: the version installed, a version mismatch, an unknown
 # instruction), disassemble, bcVersion, the constant buffer's growconst,
 # putconst (which writes its buffer in place, through every reference) and
-# getconst, and is.builtin.internal. Closures stay inside local(): the
-# base-subset tracer rewrites closures bound in the global environment.
+# getconst, and is.builtin.internal.
 print(.Internal(bcVersion()))
 mk <- function(code, constants) .Internal(mkCode(code, constants))
 for (v in c(8L, 9L, 12L, 13L)) print(.Internal(disassemble(mk(c(v, 16L, 0L, 1L), list(42L)))))

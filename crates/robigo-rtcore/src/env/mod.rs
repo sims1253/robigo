@@ -124,12 +124,6 @@ pub(crate) struct EnvState {
     search_epoch: Cell<u64>,
     #[trace(skip = "a flag")]
     dirty_image: Cell<bool>,
-    /// INTERIM(L5): how deep the wide base loader's lazy definitions run
-    /// ([`Cx::building_base`]): GNU R's build ran them before
-    /// `setup_Rmainloop` locked base, so they change base's bindings past
-    /// the binding locks (never adding one)
-    #[trace(skip = "a counter")]
-    building_base: Cell<u32>,
     /// The environments `makeLazy` gave base's promises before the boot
     /// boundary ([`EnvState::note_lazy_frame`]): roots until the boundary
     /// hands them to the heap as its pinned frames.
@@ -265,7 +259,6 @@ impl EnvState {
                 residues: promise::Residues::default(),
                 pool: recycle::FramePool::default(),
                 search_epoch: Cell::new(0),
-                building_base: Cell::new(0),
                 lazy_frames: UnsafeCell::new(Vec::new()),
                 reading_base_file: Cell::new(false),
                 dirty_image: Cell::new(false),
@@ -1767,9 +1760,7 @@ impl Cx {
         // nothing run since; `value` is rooted.
         unsafe {
             let bits = l.bits(iso);
-            // (INTERIM(L5): the wide base's definitions, run late, change
-            // base's bindings as GNU R's build did before the locks)
-            if bits & BINDING_LOCK != 0 && !(matches!(l.at(), At::Base(_)) && iso.envs().building_base.get() > 0) {
+            if bits & BINDING_LOCK != 0 {
                 let msg = format!("cannot change value of locked binding for '{}'", sym_name(l.symbol()));
                 return Err(env_error(self, &msg));
             }
@@ -1998,13 +1989,6 @@ impl Cx {
         // SAFETY: rooted, live.
         unsafe {
             if r.gp() & FRAME_LOCK != 0 && iso.envs().cell(s).value.is_null() {
-                if iso.envs().building_base.get() > 0 {
-                    let msg = format!(
-                        "robigo: base's lazy definitions add '{}' to the locked base environment, which GNU R's build bound before the lock (INTERIM(L5))",
-                        sym_name(s)
-                    );
-                    return Err(env_error(self, &msg));
-                }
                 let msg = format!("cannot add binding of '{}' to the base environment", sym_name(s));
                 return Err(env_error(self, &msg));
             }
@@ -2033,21 +2017,6 @@ impl Cx {
             }
             l.store(iso, v);
         }
-    }
-
-    /// INTERIM(L5): run `f` as the wide base loader's lazy definitions run
-    /// (robigo-rt's `base::base_fetch`): GNU R's build ran base's code
-    /// before `setup_Rmainloop` locked base, so while `f` runs a binding of
-    /// base changes past its lock. Adding a binding to the locked base
-    /// still fails, naming the loader. L5's boot from the databases deletes
-    /// this with the loader.
-    pub fn building_base<T>(&mut self, f: impl FnOnce(&mut Cx) -> T) -> T {
-        let depth = &self.iso().envs().building_base;
-        depth.set(depth.get() + 1);
-        let r = f(self);
-        let depth = &self.iso().envs().building_base;
-        depth.set(depth.get() - 1);
-        r
     }
 
     /// `Rf_ReplIteration`'s record of a top-level expression's value:

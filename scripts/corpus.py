@@ -310,8 +310,7 @@ def run_case(name, conf, case_id, src, runtime, robigo=None, tier=None):
         # has, which its etc/Renviron names when R_DEFAULT_PACKAGES is unset
         # (scripts/rt-home-db.sh: none today). The corpus's list, GNU R's
         # recording's, would warn once per package the tree lacks ("During
-        # startup - "); M1's loader ran no profile and attached none either.
-        # When the tree has a package, the corpus asks for it
+        # startup - "). When the tree has a package, the corpus asks for it
         env.pop("R_DEFAULT_PACKAGES", None)
     else:
         env["R_DEFAULT_PACKAGES"] = conf.get("default_packages", "NULL")
@@ -769,17 +768,6 @@ def net_fixture(name, fx, hosts_file="/etc/hosts"):
                 srv.server_close()
 
 
-def rt_sources():
-    """robigo-rt loads base from the pinned GNU R sources (scripts/r-src.sh).
-    Cases run with HOME set to their own directory, so the sources' path
-    goes through ROBIGO_RSRC, which robigo-rt reads before HOME."""
-    if not os.environ.get("ROBIGO_RSRC"):
-        p = subprocess.run([os.path.join(ROOT, "scripts", "r-src.sh")], capture_output=True, text=True)
-        if p.returncode:
-            sys.exit(f"robigo-rt needs GNU R's sources: scripts/r-src.sh failed:\n{p.stderr[-2000:]}")
-        os.environ["ROBIGO_RSRC"] = p.stdout.strip()
-
-
 def cmd_run(a):
     conf = corpus_conf(a.name, a.profile)
     runtime = getattr(a, "runtime", None) or "robigo"
@@ -803,7 +791,6 @@ def cmd_run(a):
         sys.exit(f"no {'robigo-rt' if rt else 'robigo'} binary at {robigo}; "
                  + ("build it with cargo build --release -p robigo-rtapi (the package of the robigo-rt binary)" if rt else "run scripts/build.sh"))
     if rt:
-        rt_sources()
         # robigo-rt ignores an inherited R_HOME (GNU R's) with GNU R's
         # warning on stdout, in every case's output: none for its runs
         os.environ.pop("R_HOME", None)
@@ -898,7 +885,6 @@ def cmd_show(a):
     if rt and a.tier:
         sys.exit("--tier selects the old runtime's execution tiers; robigo-rt has none")
     if rt:
-        rt_sources()
         # robigo-rt ignores an inherited R_HOME (GNU R's) with GNU R's
         # warning on stdout, in every case's output: none for its runs
         os.environ.pop("R_HOME", None)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What GNU R 4.6.2's own build of base, compiler and tools reaches (L4,
 # m2m3-plan): each R step src/library/Makefile.in's R target runs is run by
-# GNU R itself, traced by scripts/base-subset-trace.R, and the base
+# GNU R itself, traced by scripts/rt-build-reach-trace.R, and the base
 # functions it reaches are written as keys (closure:NAME, primitive:NAME,
 # internal:NAME), one file per step. scripts/rt-build-gaps.py then asks a
 # robigo-rt binary which of them it lacks.
@@ -17,7 +17,7 @@
 #   vns       tools:::.vinstall_package_namespaces_as_RDS
 # plus static.keys: the primitives and .Internals compiler's and tools' own
 # code calls, defaults included (the tracer records base's closures only).
-# Every step runs with the JIT off, as base-subset traces: compiling runs
+# Every step runs with the JIT off, as the tracer needs: compiling runs
 # the compiler's code, which the tracer would count in the step that
 # triggered it (the union is the same; the compiler step has that reach).
 # Base booted from source has no .C_* symbols (baseloader.R makes them for
@@ -66,7 +66,7 @@ local({
     for (i in 1:2)
         lapply(routines[[i]], function(sym) assign(paste0(".C_", sym$name), sym, envir = globalenv()))
 })
-sys.source(file.path(Sys.getenv("RT_BUILD_REACH_ROOT"), "scripts", "base-subset-trace.R"), envir = globalenv())
+sys.source(file.path(Sys.getenv("RT_BUILD_REACH_ROOT"), "scripts", "rt-build-reach-trace.R"), envir = globalenv())
 EOF
 mkdir -p "$out/work/pkg"
 cp "$out/in/DESCRIPTION" "$out/work/pkg/"
@@ -82,7 +82,7 @@ step() {
   shift 2
   (cd "$out/work" && env R_HOME="$H" R_SHARE_DIR="$share" R_INCLUDE_DIR="$include" R_DOC_DIR="$doc" \
     LD_LIBRARY_PATH="$H/lib" TZ=UTC LC_ALL=C R_DEFAULT_PACKAGES=NULL \
-    RT_BUILD_REACH_ROOT="$root" R_PROFILE_USER="$out/profile.R" ROBIGO_SUBSET_OUT="$out/$name.keys" "$@" \
+    RT_BUILD_REACH_ROOT="$root" R_PROFILE_USER="$out/profile.R" ROBIGO_REACH_OUT="$out/$name.keys" "$@" \
     "$H/bin/exec/R" --no-environ --no-site-file --no-save --no-restore --no-echo \
     < "$script" > "$out/$name.out" 2> "$out/$name.err") ||
     { echo "rt-build-reach: step $name failed:" >&2; tail -5 "$out/$name.err" >&2; exit 1; }

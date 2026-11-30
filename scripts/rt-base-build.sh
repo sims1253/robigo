@@ -112,7 +112,7 @@ cat > "$B/bin/R" << EOF
 #!/bin/bash
 # the build's R: robigo-rt, its R_HOME the build tree (install layout),
 # booted GNU R's way (R_ReplFile of the tree's library/base/R/base: the
-# source until base-mklazycomp installs baseloader.R), not M1's loader
+# source until base-mklazycomp installs baseloader.R)
 unset R_HOME R_SHARE_DIR R_INCLUDE_DIR R_DOC_DIR
 export ROBIGO_RT_BOOT=stage0
 if [ -n "$shim" ]; then

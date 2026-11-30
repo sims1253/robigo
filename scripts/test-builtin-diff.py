@@ -260,8 +260,7 @@ FAKE = textwrap.dedent("""\
         if os.environ.get("CHECK_HOME"):
             # the case's tree is still its own after a pause
             time.sleep(0.2)
-            link = os.path.join(os.environ["HOME"], ".cache", "robigo-research", "rsrc")
-            if not (os.path.lexists(link) and os.path.exists("made-%d" % i)):
+            if not (os.path.isdir(os.environ["HOME"]) and os.path.exists("made-%d" % i)):
                 sys.stderr.write("the case's directory went away\\n"); os._exit(101)
     """)
 
@@ -340,7 +339,7 @@ class Batches(unittest.TestCase):
                 seen["isolated"] = f.read()
             return {}
         real_isolated = bd.run_isolated
-        a = types.SimpleNamespace(data=d, seed=0, rsrc="x", boot=bd.DEFAULT_BOOT)
+        a = types.SimpleNamespace(data=d, seed=0, boot=bd.DEFAULT_BOOT)
         for iso in (False, True):
             row = types.SimpleNamespace(isolated=iso, key=lambda seed, j: "k")
             with unittest.mock.patch.object(bd, "oracle_dir", return_value=d), \
@@ -386,8 +385,8 @@ class Batches(unittest.TestCase):
     def test_two_runs_of_one_external_row_at_once_both_pass(self):
         # as two checkouts' `ci` runs on one machine: the row's case
         # directory is one path for both (case_root), and neither run may
-        # remove the other's tree mid-case (the driver checks its HOME's
-        # link to GNU R's sources and its own file after a pause)
+        # remove the other's tree mid-case (the driver checks its HOME and
+        # its own file after a pause)
         d = tempfile.mkdtemp()
         # a key of this invocation's own, shared by its two runs: another
         # copy of this suite running at once has its own row
@@ -405,7 +404,7 @@ class Batches(unittest.TestCase):
                 keep = {{"N": "4", "MAKE_FILES": "1", "CHECK_HOME": "1"}}
                 with unittest.mock.patch.object(bd, "ENV", {{**bd.ENV, **keep}}):
                     lost = bd.run_isolated([sys.executable, {drv!r}], {{**os.environ, **keep}}, "batch", sys.argv[1], 4,
-                                           {key!r}, rsrc={os.path.join(d, "rsrc", "R")!r})
+                                           {key!r})
                 print(json.dumps({{str(k): v for k, v in lost.items()}}))
                 """))
         outs = [os.path.join(d, f"out{k}") for k in (1, 2)]
@@ -647,12 +646,12 @@ class RtRuns(unittest.TestCase):
     def test_every_robigo_rt_run_starts_with_the_cache_off(self):
         # the compared runs and --timing's start: one environment, so the
         # start timed is a compared run's (no warm .rtc beside cache-off runs)
-        a = unittest.mock.Mock(rsrc="/src", boot="rdb")
+        a = unittest.mock.Mock(boot="rdb")
         with unittest.mock.patch.dict(os.environ, {"R_HOME": "/usr/lib/R", "ROBIGO_TRANSLATION_CACHE": "1"}):
             env = bd.rt_env(a, R_ENABLE_JIT="3")
         self.assertNotIn("R_HOME", env)
-        self.assertEqual((env["ROBIGO_TRANSLATION_CACHE"], env["R_ENABLE_JIT"], env["ROBIGO_RSRC"], env["ROBIGO_RT_BOOT"]),
-                         ("0", "3", "/src", "rdb"))
+        self.assertEqual((env["ROBIGO_TRANSLATION_CACHE"], env["R_ENABLE_JIT"], env["ROBIGO_RT_BOOT"]),
+                         ("0", "3", "rdb"))
         src = open(os.path.join(HERE, "builtin-diff.py")).read()
         self.assertEqual(src.count("= rt_env(a, "), 2)  # run_rt and --timing's start
 

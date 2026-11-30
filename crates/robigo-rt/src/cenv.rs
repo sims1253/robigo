@@ -160,9 +160,6 @@ pub struct Cenv<'g> {
     top_extra: Vec<Sexp>,
     /// The real environments, innermost first, with their frame types.
     chain: Vec<(Sexp, FType)>,
-    /// The code is base's installed byte code: compiled when base was
-    /// built, with base's shipped definitions ([`Cenv::fun_def`]).
-    installed: bool,
     _cx: std::marker::PhantomData<&'g Cx>,
 }
 
@@ -171,25 +168,17 @@ impl<'g> Cenv<'g> {
     /// `bctrans`): it decides nothing (the byte code's opcodes have), so it
     /// has no frames and no environments.
     pub fn for_translation() -> Cenv<'g> {
-        Cenv {
-            units: Vec::new(),
-            top_extra: Vec::new(),
-            chain: Vec::new(),
-            installed: false,
-            _cx: std::marker::PhantomData,
-        }
+        Cenv { units: Vec::new(), top_extra: Vec::new(), chain: Vec::new(), _cx: std::marker::PhantomData }
     }
 
     /// The compiler environment of code that runs in `env`
     /// (`makeCenv(env)`, `frameTypes`), or [`Need::Fail`] for cmp.R's
     /// errors ("namespace found within local environments", ...).
-    /// `installed`: the code is base's installed byte code (known by
-    /// provenance only, never from `env`).
     ///
     /// # Safety
     /// `env` is a live environment of `cx`'s isolate.
     // R: cmp.R:makeCenv, frameTypes
-    pub unsafe fn of_env(cx: &'g Cx, env: Sexp, installed: bool) -> Result<Cenv<'g>, Need> {
+    pub unsafe fn of_env(cx: &'g Cx, env: Sexp) -> Result<Cenv<'g>, Need> {
         let empty = cx.empty_env().sexp();
         let global = cx.global_env().sexp();
         let is_ns = |e: Sexp| {
@@ -236,7 +225,7 @@ impl<'g> Cenv<'g> {
                 e = robigo_heap::env::enclos(e);
             }
         }
-        Ok(Cenv { units: Vec::new(), top_extra: Vec::new(), chain, installed, _cx: std::marker::PhantomData })
+        Ok(Cenv { units: Vec::new(), top_extra: Vec::new(), chain, _cx: std::marker::PhantomData })
     }
 
     /// The compiler environment of a promise's code that compiled code
@@ -245,8 +234,7 @@ impl<'g> Cenv<'g> {
     /// formals and locals as cmp.R had them when it compiled the function
     /// (the frame's shape: a compiled closure's shape holds them,
     /// [`crate::compile`]), then the function's environment; any other
-    /// `rho` as it is. Its bindings are the ones in force now, and the
-    /// code is not taken as installed.
+    /// `rho` as it is. Its bindings are the ones in force now.
     ///
     /// # Safety
     /// `rho` is a live environment of `cx`'s isolate.
@@ -258,12 +246,12 @@ impl<'g> Cenv<'g> {
                 if shape.typ() == VECSXP {
                     let n = shape.std_len() as usize;
                     let syms: Vec<Sexp> = (0..n).map(|i| *(shape.std_data() as *const Sexp).add(i)).collect();
-                    let mut c = Cenv::of_env(cx, robigo_heap::env::enclos(rho), false)?;
+                    let mut c = Cenv::of_env(cx, robigo_heap::env::enclos(rho))?;
                     c.units.push(syms);
                     return Ok(c);
                 }
             }
-            Cenv::of_env(cx, rho, false)
+            Cenv::of_env(cx, rho)
         }
     }
 
@@ -310,10 +298,6 @@ impl<'g> Cenv<'g> {
     /// The innermost function frame's variables.
     pub fn unit(&self) -> &[Sexp] {
         self.units.last().map_or(&[], |u| &u[..])
-    }
-
-    pub fn installed(&self) -> bool {
-        self.installed
     }
 
     /// `findCenvVar(var, cenv)`: where the first frame that has `sym` is
@@ -447,35 +431,26 @@ impl<'g> Cenv<'g> {
 
     /// `findFunDef(fun, cntxt)` for a base function `inline_info` inlines:
     /// its definition (a closure, a primitive), or None when the binding
-    /// is no function. Installed code takes base's shipped definition (the
-    /// one GNU R compiled it with when base was built). A lazy binding not
-    /// yet forced is [`Need::Force`].
+    /// is no function. A lazy binding not yet forced is [`Need::Force`].
     ///
     /// # Safety
     /// As for [`Cenv::find`].
     // R: cmp.R:findFunDef
-    pub unsafe fn fun_def(&self, cx: &Cx, st: &RtState, sym: Sexp) -> Result<Option<Sexp>, Need> {
-        let raw = if self.installed
-            // SAFETY: the caller's contract.
-            && let Some(p) = unsafe { st.shipped(cx, sym) }
-        {
-            p
-        } else {
-            // SAFETY: the caller's contract.
-            let env = match unsafe { self.find(cx, sym) } {
-                Found::In(env, _) => env,
+    pub unsafe fn fun_def(&self, cx: &Cx, sym: Sexp) -> Result<Option<Sexp>, Need> {
+        // SAFETY: the caller's contract.
+        let env = match unsafe { self.find(cx, sym) } {
+            Found::In(env, _) => env,
+            _ => return Ok(None),
+        };
+        // SAFETY: a live environment of the chain and a symbol.
+        let (e, s) = unsafe { (Ref::from_sexp(env, cx), Ref::from_sexp(sym, cx)) };
+        let (Some(e), Some(s)) = (crate::dispatch::env_ref(e), s.as_sym()) else { return Ok(None) };
+        let raw = match cx.frame_binding(e, s) {
+            Lookup::Bound(b) => match b.get(cx) {
+                BindingValue::Value(v) => v.sexp(),
                 _ => return Ok(None),
-            };
-            // SAFETY: a live environment of the chain and a symbol.
-            let (e, s) = unsafe { (Ref::from_sexp(env, cx), Ref::from_sexp(sym, cx)) };
-            let (Some(e), Some(s)) = (crate::dispatch::env_ref(e), s.as_sym()) else { return Ok(None) };
-            match cx.frame_binding(e, s) {
-                Lookup::Bound(b) => match b.get(cx) {
-                    BindingValue::Value(v) => v.sexp(),
-                    _ => return Ok(None),
-                },
-                _ => return Ok(None),
-            }
+            },
+            _ => return Ok(None),
         };
         // SAFETY: a live binding value.
         unsafe {

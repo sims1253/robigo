@@ -1,8 +1,7 @@
 # R_LookupMethod searches the S3 methods table of the generic's defining
 # environment (base's .__S3MethodsTable__., bound lazily as GNU R binds
 # it). The method-lookup memo sees a method put there after calls that
-# missed it, and its removal. (Closures stay inside local(): the
-# base-subset tracer rewrites closures bound in the global environment.)
+# missed it, and its removal.
 local({
   tbl <- get(".__S3MethodsTable__.", envir = baseenv())
   print(typeof(tbl))

@@ -4,8 +4,7 @@
 # those of the compiled closure. R_compile_pkgs is off while the compiled
 # closure is written, so a closure in its environment is written as it is,
 # and TRUE after. A closure already compiled, and one the compiler gives
-# back uncompiled, are written as they are. Closures stay inside local():
-# the base-subset tracer rewrites closures bound in the global environment.
+# back uncompiled, are written as they are.
 hex <- function(x) paste(as.character(x), collapse = "")
 show <- function(name, v) {
   for (ver in c(2L, 3L)) {

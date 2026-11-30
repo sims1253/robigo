@@ -1,11 +1,10 @@
-# INTERIM(L5) (recorded, not ratcheted): an exiting handler that calls
-# conditionMessage after an evaluation-depth error caught at
-# expressions = 25, from a UseMethod generic GNU R compiled (serialized
-# byte code). GNU R returns the message. robigo-rt's source boot overflows
-# again in the handler, escaping: forcing base's conditionMessage the
-# first time runs base_fetch (base.rs), whose nested fetches spend eval
-# depth GNU R's lazy-load fetch does not. Under ROBIGO_RT_BOOT=rdb it
-# passes; it is ratcheted when the default boot is rdb. Controls:
+# An exiting handler that calls conditionMessage after an evaluation-depth
+# error caught at expressions = 25, from a UseMethod generic GNU R compiled
+# (serialized byte code). GNU R returns the message: forcing base's
+# conditionMessage the first time is one lazy-load fetch
+# (lazyLoadDBfetch). (M1's loader, deleted, evaluated base's source there
+# instead, whose nested evaluations overflowed again in the handler.)
+# Controls:
 # trycatch-depth-caught.R, trycatch-depth-cond.R.
 cl <- unserialize(charToRaw(paste0(
   c("A\n3\n263682\n197888\n5\nUTF-8\n531\n3\n1027\n253\n254\n21\n4\n13\n15\n12\n2", 

@@ -9,8 +9,9 @@
 # A row's SETUP is its `setup`, or with `setup_ref` the setup of that name
 # in the `[setups]` table at the end, which rows share (scripts/perf.py's
 # rows_with_setups resolves it for every reader).
-# That makes robigo-rt, which loads a base subset, comparable with today's
-# robigo and GNU R, which load all of base. No C floors (benchmarks/idioms.toml
+# That makes the implementations comparable whatever their start costs
+# (robigo-rt's rows were first measured with M1's base subset, GNU R's and
+# robigo's with all of base). No C floors (benchmarks/idioms.toml
 # has those). SETUP must not define `g`, the harness's loop function. These
 # rows are the bars' workloads and must not change once a bar cites them: add
 # a row rather than edit one.

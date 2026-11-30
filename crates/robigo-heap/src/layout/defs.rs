@@ -540,8 +540,8 @@ pub mod extra {
         /// R's debugger can see it.
         pub const DEBUG_BITS: u16 = DEBUG | TRACE | STEP | DEBUG_RESERVED;
         /// GNU R holds this closure's BODY as byte code (a BCODESXP:
-        /// installed with base, or compiled by GNU R's JIT), which robigo
-        /// does not make in M1 (docs/g3.md §6.1, §9.1). Set and read by
+        /// installed with base, or compiled by GNU R's JIT); robigo-rt's
+        /// JIT keeps the source body (docs/g3.md §6.1, §9.1). Set and read by
         /// robigo-rt's JIT port; `duplicate` copies it with the body.
         pub const BYTECODE: u16 = 1 << 5;
         /// robigo-rt's verdict on its attached byte code is that a compiled
@@ -570,12 +570,9 @@ pub mod extra {
         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, BYTECODE as u64, TAG_MASK as u64]));
     }
 
-    /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0-3, 6,
-    /// 8-12, 14.
+    /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0-3, 5,
+    /// 6, 8-12, 14.
     pub mod cell {
-        /// On a `function` call that base's loader binds: the closure it
-        /// makes is installed byte code (robigo-rt's `jit::installed_literal`).
-        pub const BYTECODE: u16 = 1 << 5;
         /// robigo-rt compiled code for GNU R's AST (its `Eval` profile)
         /// from an expression this cell is part of. GNU R walks such an
         /// expression live, so a write into the cell through a setter
@@ -591,7 +588,6 @@ pub mod extra {
         const _: () = assert!(super::super::disjoint(&[
             super::SEEN_BY_C as u64,
             super::MOVED as u64,
-            BYTECODE as u64,
             AST_SOURCE as u64,
             FORMALS_SOURCE as u64
         ]));

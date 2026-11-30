@@ -341,9 +341,8 @@ pub static R_PosInf: f64 = f64::INFINITY;
 pub static R_NegInf: f64 = f64::NEG_INFINITY;
 
 /// Make `cx`'s isolate one that runs package C code: `.Call` and
-/// `dyn.load` bound (run after [`robigo_rt::install`], before
-/// `robigo_rt::base::load`, which binds stubs only where nothing is
-/// defined), the base DLL in the table, and the export table touched so
+/// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
+/// whose stubs go only where nothing is defined), the base DLL in the table, and the export table touched so
 /// that every export is linked.
 pub fn install(cx: &mut Cx) {
     // api.c was compiled with a robigo_layout.h: a stale or mixed build (an

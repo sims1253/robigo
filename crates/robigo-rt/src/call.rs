@@ -215,9 +215,8 @@ pub fn apply_closure_generic(
 ///   call.
 /// - `Bc`: the compiled code GNU R would hold as the closure's body, with
 ///   cmp.R's decisions for the closure's environment, taken when it was
-///   compiled (by the JIT, by the code that made it); an installed closure
-///   is compiled at its first call. Never shared through the body: the
-///   decisions depend on the environment.
+///   compiled (by the JIT, by the code that made it). Never shared through
+///   the body: the decisions depend on the environment.
 #[inline(always)]
 pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     // the common case: a compiled closure (no forced profile, byte code
@@ -281,8 +280,8 @@ fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
             return Ok(code);
         }
         // (a JIT-compiled closure whose code was not kept, or a forced
-        // profile: an installed closure's code is made with it)
-        if let Some(code) = compile::compile_closure_bc(cx, op, false)? {
+        // profile)
+        if let Some(code) = compile::compile_closure_bc(cx, op)? {
             let f = op.bind(cx).sexp();
             // SAFETY: a rooted closure and its code: a traced word. A
             // BCODESXP body is byte code GNU R holds: marked so, the next
@@ -296,8 +295,7 @@ fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
             }
             return Ok(code);
         }
-        // cmp.R leaves it uncompiled (an installed closure never is: that
-        // would be a gap of the port): it runs as GNU R's AST would
+        // cmp.R leaves it uncompiled: it runs as GNU R's AST would
         let f = op.bind(cx).sexp();
         // SAFETY: a rooted closure.
         unsafe {

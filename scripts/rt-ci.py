@@ -520,8 +520,8 @@ def full_move_steps():
 
 
 # What the moving conformance plans pin, whatever the caller's shell says:
-# the default boot (not M1's loader, which an exported ROBIGO_RT_BOOT=m1
-# would select), no freeze check (refused under a mover: the start would
+# the default boot (not the source boot, which an exported
+# ROBIGO_RT_BOOT=stage0 would select), no freeze check (refused under a mover: the start would
 # abort) and no skips but their own.
 MOVING_PINNED = {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_GC_FREEZE_CHECK": "0", "ROBIGO_CONF_SKIP": ""}
 
@@ -671,8 +671,8 @@ def freeze_check_steps():
         ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
-        # (the default boot, pinned: an exported ROBIGO_RT_BOOT=m1 would
-        # check M1's smaller boot heap instead; and no mover, under which
+        # (the default boot, pinned: an exported ROBIGO_RT_BOOT=stage0 would
+        # check the source boot's heap instead; and no mover, under which
         # the heap refuses the check at its start)
         ("conformance under gctorture, the freeze checked at every collection (in full at every 16th)",
          {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_GC_MOVE": "0", "ROBIGO_GCTORTURE": "1", **FREEZE_ON, "ROBIGO_GC_FREEZE_CHECK": FREEZE_CHECK_NIGHTLY,

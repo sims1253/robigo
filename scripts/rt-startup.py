@@ -90,9 +90,10 @@ sys.path.insert(0, HERE)
 from scratch import scratch_dir  # noqa: E402
 
 # ROBIGO_RT_BOOT's values the rows and starts may name: rdb, the binary's
-# default since L's default-boot flip (M1's interim loader's start went with
-# its steps, 2026-11-29). Every start and every row names its boot, so no
-# measurement depends on a binary's default (BOOTS: rt-bars' --boot)
+# default since L's default-boot flip (M1's loader, whose start was the
+# interim one, went with its steps on 2026-11-29 and with its code on
+# 2026-11-30). Every start and every row names its boot, so no measurement
+# depends on a binary's default (BOOTS: rt-bars' --boot)
 BOOTS = {"rdb": "rdb"}
 # the start bar 5 is judged on, and the default boot's
 DEFAULT_START = "rdb-jit"
@@ -952,26 +953,10 @@ def run_gnur(runs=9, valgrind=None):
 FIXED_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"}
 
 
-_fixed = {}
-
-
 def clean_env():
-    """A measured run's environment: FIXED_ENV and BASE, nothing else but
-    ROBIGO_RSRC, the pinned GNU R sources (scripts/r-src.sh's tree), reached
-    through a symlink whose path has a fixed length (a scratch directory
-    under /tmp), so wherever the sources are, the environment is the same
-    size. INTERIM(L5): only M1's loader read it, and no start boots M1 any
-    more; it goes with M1's code, whose PR measures the starts again
-    (dropping it changes every measured run's environment, which moves the
-    counts this file's layout shifts spread)."""
-    if "rsrc" not in _fixed:
-        real = os.environ.get("ROBIGO_RSRC") or subprocess.run(
-            [os.path.join(ROOT, "scripts", "r-src.sh")], cwd=ROOT, capture_output=True, text=True,
-            check=True).stdout.strip()
-        link = os.path.join(scratch_dir("rs-", dir="/tmp"), "rsrc")
-        os.symlink(os.path.abspath(real), link)
-        _fixed["rsrc"] = link
-    return {**FIXED_ENV, **BASE, "ROBIGO_RSRC": _fixed["rsrc"]}
+    """A measured run's environment: FIXED_ENV and BASE, nothing else (a
+    start reads no GNU R sources: the trees it boots from are made)."""
+    return {**FIXED_ENV, **BASE}
 
 
 def heap_limit_bytes(main_bytes):
