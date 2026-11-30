@@ -8,7 +8,7 @@
 //! is pointed at it (`ROBIGO_RT_CHECKOUT`). A test spawns robigo-rt through
 //! [`rt_command`] (cargo's binary) or [`command_for`] (another), never
 //! `Command::new` of the binary; a test whose every spawn names
-//! `ROBIGO_RT_BOOT=m1` or `stage0` needs neither.
+//! `ROBIGO_RT_BOOT=stage0` needs neither.
 //!
 //! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
 //! binaries that use it do not need `common`'s C API session, which has it
@@ -103,13 +103,6 @@ pub fn command_in(bin: &Path, checkout: &Path) -> Command {
     cmd.env("ROBIGO_RT_CHECKOUT", checkout).env("HOME", home);
     for v in USER_VARS {
         cmd.env_remove(v);
-    }
-    // GNU R's sources (M1's loader reads them, base.rs's source_dir) stay
-    // where the caller's HOME has them, which the private HOME would hide
-    if std::env::var_os("ROBIGO_RSRC").is_none() && std::env::var_os("ROBIGO_RESEARCH_CACHE").is_none() {
-        if let Some(h) = std::env::var_os("HOME") {
-            cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));
-        }
     }
     cmd
 }

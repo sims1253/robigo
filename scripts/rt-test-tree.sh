@@ -8,7 +8,7 @@
 #   .robigo/rt-home-db (and -cache)  scripts/rt-home-db.sh's tree for BIN
 #   .robigo/rt-home                  a link to the checkout's source tree
 #                                    (scripts/rt-home.sh's), for
-#                                    ROBIGO_RT_BOOT=m1 and stage0
+#                                    ROBIGO_RT_BOOT=stage0
 # KEY is the binary's path, hashed: one directory per binary path (a
 # profile of a target directory), not per build; the stamp decides when the
 # tree is rebuilt. Prints the directory.
@@ -35,8 +35,8 @@ bin=$(realpath "$bin")
 key=$(printf '%s' "$bin" | sha256sum | cut -c1-16)
 dir=$PWD/.robigo/test-trees/$key
 mkdir -p "$dir/.robigo"
-# (the source tree first: rt-home-db.sh copies it, and m1 and stage0 boot
-# from it through the link)
+# (the source tree first: rt-home-db.sh copies it, and stage0 boots from
+# it through the link)
 src_tree=$(realpath "$(scripts/rt-home.sh)")
 ln -sfn "$src_tree" "$dir/.robigo/rt-home"
 # (which binary, for a reader of the directory)

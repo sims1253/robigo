@@ -35,10 +35,6 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
     ] {
         cmd.env_remove(v);
     }
-    // M1's loader (INTERIM(L5)): these cases test the front end's
-    // environment, which every boot sets the same, and M1's reads no tree
-    // (the default boot needs base's database tree)
-    cmd.env("ROBIGO_RT_BOOT", "m1");
     // the pin report to stderr (`1`); to a file it stays, as rt-ci's check
     // (cli.rs's `run`)
     if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
@@ -77,14 +73,25 @@ fn normalized(p: &Path) -> std::path::PathBuf {
     out
 }
 
+/// With no checkout named (empty is unset), where every other spawn names
+/// its test tree's (db_tree.rs), `R_HOME` is the build checkout's tree.
+/// Under `ROBIGO_RT_BOOT=stage0` that is its source tree, which a test tree
+/// links to, so [`front_end`]'s tree has made it (scripts/rt-test-tree.sh
+/// runs scripts/rt-home.sh): the case holds in a fresh checkout, and reads
+/// none of the database trees the checkout's scripts write for the release
+/// binary. (The boot decides only which of the checkout's trees is the
+/// default: `main.rs`'s `default_r_home`.)
 #[test]
 fn r_home_defaults_to_the_checkout_s_tree() {
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.robigo/rt-home");
-    // the default itself: no checkout named (empty is unset), where every
-    // other spawn names its test tree's (db_tree.rs); under M1's loader the
-    // default is the build checkout's source tree, and no database tree is
-    // read
-    let got = homes(&[("ROBIGO_RT_CHECKOUT", "")]);
+    let mut cmd = front_end(&[("ROBIGO_RT_CHECKOUT", ""), ("ROBIGO_RT_BOOT", "stage0")]);
+    // (base's whole source, evaluated: rt-ci's modes are not this case's
+    // subject, and torture would make that slow)
+    db_tree::without_modes(&mut cmd);
+    cmd.args(["-e", r#"cat(R.home(), Sys.getenv(c("R_SHARE_DIR", "R_INCLUDE_DIR", "R_DOC_DIR")), sep = "\n")"#]);
+    let out = cmd.output().expect("running robigo-rt");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert!(Path::new(&got[0]).is_absolute(), "{got:?}");
     // compared lexically: the tree need not exist (a clean checkout)
     assert_eq!(normalized(Path::new(&got[0])), normalized(&std::path::absolute(tree).unwrap()), "{got:?}");
@@ -112,22 +119,6 @@ fn an_inherited_r_home_is_ignored_with_gnu_rs_warning() {
 fn the_directories_are_the_tree_s() {
     let own = homes(&[]);
     assert_eq!(homes(&[("R_DOC_DIR", "/d"), ("R_SHARE_DIR", ""), ("R_INCLUDE_DIR", "/i")]), own);
-}
-
-/// `ROBIGO_RT_BOOT=m1` boots M1's loader (INTERIM(L5)), which reads no
-/// tree and loads no compiler at the start: GNU R's boot, the default,
-/// loads the compiler when the JIT is on (R_init_jit_enabled), so
-/// `loadedNamespaces()` tells the two apart.
-#[test]
-fn m1_boots_m1s_loader() {
-    let o = front_end(&[("ROBIGO_RT_BOOT", "m1"), ("R_ENABLE_JIT", "3")])
-        .args(["-e", "cat(loadedNamespaces(), '\\n')"])
-        .output()
-        .expect("running robigo-rt");
-    assert_eq!(
-        (String::from_utf8_lossy(&o.stdout).as_ref(), String::from_utf8_lossy(&o.stderr).as_ref(), o.status.code()),
-        ("base \n", "", Some(0))
-    );
 }
 
 /// Stage 0 reads base's source under robigo-rt's own tree: with none in
@@ -164,7 +155,7 @@ fn help_needs_no_tree() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-no-tree-help-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for boot in ["", "stage0", "m1"] {
+    for boot in ["", "stage0"] {
         let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str()), ("ROBIGO_RT_BOOT", boot.as_ref())])
             .arg("--help")
             .output()

@@ -349,25 +349,32 @@ fn a_user_s_default_packages_warn_as_in_gnu_r() {
     );
 }
 
-/// An unknown `ROBIGO_RT_BOOT` (a typo) is an error, not the default boot;
-/// empty is unset.
+/// An unknown `ROBIGO_RT_BOOT` (a typo, or `m1`, M1's deleted loader) is
+/// an error, not the default boot; empty is unset.
 #[test]
 fn an_unknown_boot_is_an_error() {
-    let o = db_tree::rt_command()
-        .args(["--vanilla", "-e", "1"])
-        .env("ROBIGO_RT_BOOT", "rbd")
-        .env_remove("R_HOME")
-        .output()
-        .unwrap();
-    assert_eq!(
-        (String::from_utf8_lossy(&o.stdout).as_ref(), String::from_utf8_lossy(&o.stderr).as_ref(), o.status.code()),
-        (
-            "",
-            "robigo-rt: ROBIGO_RT_BOOT is 'rbd': it is 'rdb' (the default, also when unset), 'stage0' or 'm1' (M1's \
-             loader)\n",
-            Some(2)
-        )
-    );
+    for boot in ["rbd", "m1"] {
+        let o = db_tree::rt_command()
+            .args(["--vanilla", "-e", "1"])
+            .env("ROBIGO_RT_BOOT", boot)
+            .env_remove("R_HOME")
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+                o.status.code()
+            ),
+            (
+                String::new(),
+                format!(
+                    "robigo-rt: ROBIGO_RT_BOOT is '{boot}': it is 'rdb' (the default, also when unset) or 'stage0'\n"
+                ),
+                Some(2)
+            )
+        );
+    }
 }
 
 #[test]
