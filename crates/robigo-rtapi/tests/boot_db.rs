@@ -909,8 +909,9 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     let r = boot_bin(&bin, script_args, &[("R_ENABLE_JIT", "0".as_ref())]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
     // (with Rprofile removed, GNU R 4.6.2 has no options(useFancyQuotes = TRUE)
-    // and prints ASCII `'compiler'`; robigo-rt still seeds Rprofile.unix's
-    // options in InitOptions for INTERIM(L5) M1's loader)
+    // and prints ASCII `'compiler'`; robigo-rt's InitOptions still seeds
+    // Rprofile.unix's options, which only M1's deleted loader needed: a
+    // follow-up removes them)
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!(
         (r.0.as_str(), r.1.as_str(), r.2),

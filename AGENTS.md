@@ -116,8 +116,7 @@ See `docs/verification.md` for everything; in short:
   robigo-rt`) boots base GNU R's way, from base's database tree, which its
   binary writes: `scripts/rt-home-db.sh --robigo-rt BIN` (into
   `.robigo/rt-home-db`; without it a start exits 2 naming this command).
-  `ROBIGO_RT_BOOT=m1` runs the interim M1 loader instead, until it is
-  deleted. A fresh checkout needs nothing more before `cargo test`: the
+  A fresh checkout needs nothing more before `cargo test`: the
   tests that spawn robigo-rt make the two trees for the binary they test
   (`crates/robigo-rtapi/tests/common/db_tree.rs`, about 25 s the first
   time and again whenever that binary changes, then a stamp check). They

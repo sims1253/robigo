@@ -4,8 +4,7 @@
 msg <- function(expr) tryCatch({ force(expr); "no error" }, error = function(e) conditionMessage(e))
 attach_ <- function(what, pos = 2L, name) .Internal(attach(what, pos, name))
 search_ <- function() .Internal(search())
-# (GNU R's system profile attaches Autoloads: robigo-rt's M1 boot runs no
-# profile yet, so the case starts without it)
+# (GNU R's system profile attaches Autoloads: the case starts without it)
 if ("Autoloads" %in% search_()) .Internal(detach(2L))
 print(search_())
 a <- attach_(list(alpha = 1, beta = "b"), name = "mylist")
@@ -38,6 +37,5 @@ print(search_())
 print(search_())
 print(msg(.Internal(detach(2L))))
 print(msg(.Internal(detach(5L))))
-# (mkUnbound of a symbol: GNU R has locked base's frame by now, which
-# robigo-rt's M1 boot does not do yet, L5's)
+# (mkUnbound of a symbol: base's frame is locked by now)
 print(msg(.Internal(mkUnbound("x"))))

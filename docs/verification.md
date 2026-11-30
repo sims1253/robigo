@@ -54,7 +54,7 @@ swept by process id.
 | text oracle | `cargo test -p robigo-text` | number and string formatting against GNU R 4.6.2's `format.info()`, `format()`, `encodeString()`, `print()` and `as.character()` in C.UTF-8 and C, and collation against its ICU root collator (`order()` of 10,000 generated strings and the signs of 20,000 pairs, recorded in the oracle image) (`crates/robigo-text/oracle/record.sh` records them) |
 | parse corpus | `scripts/parse-corpus.py check` | parse trees and parse errors of the fastr/gnur-tests/gnur-examples corpora and GNU R's own sources against GNU R's dumps (`tests/parse/passing/` ratchets) |
 | conformance | `cargo test --release -p robigo-cli --test conformance` | `tests/r/**/*.R`: stdout, stderr, exit status as bytes, under the interpreter, the VM and the VM with JIT |
-| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | `robigo-rt` on `tests/rt/**/*.R` and its ratcheted `tests/r` cases, against GNU R 4.6.2 (§ Oracles, "Ratchet columns"), under its default boot: base from the database tree (`.robigo/rt-home-db`, which the default boot needs: without it a start exits 2 naming the script). `ROBIGO_RT_BOOT=m1` runs M1's loader instead (INTERIM(L5): no rt-ci step runs it; its last callers, tests, move off it before its code goes). The cases that load tools' native code (`.requires` `r-home-tools`) run when `robigo-rt`'s `R_HOME` tree has it: `scripts/rt-home.sh` builds `library/tools/libs/tools.so` from GNU R's sources against robigo's headers for the natives (`crates/robigo-rtapi/internal`), and `scripts/rt-home-db.sh`'s tree copies it, as the rt job does before its conformance steps |
+| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | `robigo-rt` on `tests/rt/**/*.R` and its ratcheted `tests/r` cases, against GNU R 4.6.2 (§ Oracles, "Ratchet columns"), under its default boot: base from the database tree (`.robigo/rt-home-db`, which the default boot needs: without it a start exits 2 naming the script). The cases that load tools' native code (`.requires` `r-home-tools`) run when `robigo-rt`'s `R_HOME` tree has it: `scripts/rt-home.sh` builds `library/tools/libs/tools.so` from GNU R's sources against robigo's headers for the natives (`crates/robigo-rtapi/internal`), and `scripts/rt-home-db.sh`'s tree copies it, as the rt job does before its conformance steps |
 | rt boot from base's database | `scripts/rt-home-db.sh --robigo-rt "$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/release/robigo-rt" && ROBIGO_RT_HOME_DB=1 cargo test --release -p robigo-rtapi --test boot_db` | robigo-rt's default boot (`ROBIGO_RT_BOOT` unset, or `rdb`): `scripts/rt-home-db.sh` runs base's database rule (`makebasedb.R`, robigo-rt booted from base's source) into a copy of the `R_HOME` tree and installs `baseloader.R` as its base file; the test boots from it (byte-code closures, baseloader.R's symbols and S3 table, base's 1407 names) and pins the system profile's lines that still stop. The rt job runs both after the `R_HOME` tree |
 | rt translation cache with source references | `scripts/rt-srcref-tcache.sh --robigo-rt BIN` | a tree built with `R_KEEP_PKG_SOURCE=yes` (about 35 s with its cache): the compiler's functions keep their srcrefs through its database, and the closures `compiler:::make.codeBuf` makes (MAKECLOSURE) get the srcref that is their pool constant (`identical()`), with the translation cache on (hits), off and in verify mode (none differing). The cache reads only the tree's own databases, so no smaller database stands in. A release check, not yet in CI |
 | corpora | `scripts/corpus.py run NAME` | below |
@@ -248,7 +248,7 @@ Two GNU R versions are oracles (docs/g3.md L3, §14.3). The old runtime
 (`robigo-runtime`, frozen) is gated on 4.5.0 and `robigo-rt` on 4.6.2:
 `scripts/oracle-versions` (`gated=`, `rt=`, in the format its header states)
 is the one list of those pins, which the conformance runner, `scripts/corpus.py`,
-`scripts/regen-expected.sh`, `scripts/ci-image.sh` and `scripts/base-subset.sh`
+`scripts/regen-expected.sh` and `scripts/ci-image.sh`
 read (`scripts/test_corpus.py` checks the shell's reading and CI's references
 to them).
 `scripts/r-tarballs.sha256` pins each version's upstream tarball by sha256; a
@@ -356,10 +356,12 @@ variable: `ROBIGO_CONF_BIN` for `robigo` (CI's `test` job sets it for the
 whole workspace), `ROBIGO_RT_BIN` for `robigo-rt`. A gated case without a
 complete, current recording fails the run; so does a run against another
 version that compared nothing; so does an unfiltered gated run whose
-ratchet lists nothing. `robigo-rt` binds base's R code from the pinned
-GNU R 4.6.2 sources at start-up, so running it (and this test) needs
-`scripts/r-src.sh` to have extracted them, or `ROBIGO_RSRC` pointing at
-that tree.
+ratchet lists nothing. `robigo-rt` boots base from its own `R_HOME` tree,
+base's database (`scripts/rt-home-db.sh`), and reads no GNU R sources at
+start-up; making the tree does (`scripts/rt-home.sh` extracts them through
+`scripts/r-src.sh`), and so do the C API cases' support objects, compiled
+against the sources' headers (`ROBIGO_RSRC` points at another extracted
+tree).
 
 **What changed between versions.** `scripts/oracle-diff.py` lists the
 cases whose recorded output differs between two versions (default 4.5.0
@@ -386,7 +388,7 @@ session with base started GNU R's way (at least 1100 compared).
 
 What GNU R's own build of base, compiler and tools needs (L4):
 `scripts/rt-build-reach.sh` runs each R step of the build under GNU R
-4.6.2, traced as base-subset traces (`.robigo/build-reach/STEP.keys`),
+4.6.2, traced by `scripts/rt-build-reach-trace.R` (`.robigo/build-reach/STEP.keys`),
 and `scripts/rt-build-gaps.py --robigo-rt BIN` lists the primitives and
 `.Internal`s among them that a robigo-rt binary lacks, by step. Rerun the
 second after a merge that adds builtins.
@@ -967,7 +969,7 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    free, and runs with that many `--test-threads`, but never fewer than 4
    (rt-ci.py's `CRATE_TEST_MIN_THREADS`; it does not wait for more slots). Not pooled: builtin-diff's
    GNU R side (in its container), perf.py,
-   base-subset.sh, corpus.py, and cargo tests run by hand. Together
+   corpus.py, and cargo tests run by hand. Together
    they run every step: rt-ci.py checks that no other
    workspace member depends on them (the premise of `rt` mode; it fails at
    the flip, when the rule must go), then runs their `cargo test`
@@ -1041,17 +1043,14 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
 
    The modes of `docs/g3.md` §16 add steps here.
 
-   **M1's loader, INTERIM(L5).** rt-ci's steps that ran it, its start, the
-   base-subset job and the `interim` start row went on 2026-11-29, and the
-   in-process test sessions moved off it the same day: a Rust test that
-   needs base runs alone in a child process of its test binary, which starts
-   base GNU R's way from base's database tree of cargo's robigo-rt
-   (robigo-rtapi's `tests/common`, `booted` and `Session::new`; the
-   council's ruling 3: the start writes the process environment, which no
-   test may do beside others). Its remaining callers are robigo-rtapi's
-   front-end tests, which boot it (`ROBIGO_RT_BOOT=m1`). They move to GNU
-   R's boot before its code goes (the council's ruling;
-   `docs/ledger/g3/2026-11-23-l5-flip.md`, "Deleting M1's loader"). The nightly's `--freeze-check` runs the default boot: the
+   **M1's loader is gone** (2026-11-30,
+   `docs/ledger/g3/2026-11-30-l5-m1-deleted.md`): every step, test and
+   start boots GNU R's way, and `ROBIGO_RT_BOOT` is `rdb` (the default) or
+   `stage0`. A Rust test that needs base runs alone in a child process of
+   its test binary, which starts base GNU R's way from base's database tree
+   of cargo's robigo-rt (robigo-rtapi's `tests/common`, `booted` and
+   `Session::new`; the council's ruling 3: the start writes the process
+   environment, which no test may do beside others). The nightly's `--freeze-check` runs the default boot: the
    check's direct loop at every collection and its full check at every 16th
    (`ROBIGO_GC_FREEZE_CHECK=1,16`). The full check at every collection over
    rdb's 42k frozen objects ran over 100 minutes without finishing the

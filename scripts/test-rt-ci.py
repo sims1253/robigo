@@ -671,7 +671,7 @@ class RtCi(unittest.TestCase):
         def fake(cmd, env, **_kw):
             seen[cmd[1]] = env.get("ROBIGO_RT_BOOT")
             return mock.Mock(returncode=0, stderr=b"")
-        with mock.patch.dict(os.environ, {"ROBIGO_RT_BOOT": "m1"}), mock.patch.object(ov.subprocess, "run", side_effect=fake):
+        with mock.patch.dict(os.environ, {"ROBIGO_RT_BOOT": "stage0"}), mock.patch.object(ov.subprocess, "run", side_effect=fake):
             for name in names[:3]:
                 ov.run("/bin/robigo-rt", name, name, "eval", "/libs")
         self.assertEqual(seen, {name: "rdb" for name in names[:3]})

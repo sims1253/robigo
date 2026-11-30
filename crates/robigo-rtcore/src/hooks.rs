@@ -231,8 +231,8 @@ pub struct Hooks {
     pub eval: EvalFn,
     /// `eval` of an expression GNU R holds as byte code: the code of a
     /// promise that compiled code made (robigo keeps the expression and
-    /// marks the promise, `robigo_heap::extra::promise::BYTECODE`; M1 makes no
-    /// BCODESXP). Defaults to `eval`'s default.
+    /// marks the promise, `robigo_heap::extra::promise::BYTECODE`; robigo-rt's
+    /// compiler makes no BCODESXP). Defaults to `eval`'s default.
     pub eval_bytecode: EvalFn,
     /// `eval(call, rho)` of a call made at run time (`do.call`'s): eval's
     /// LANGSXP case, the function found and applied without the call

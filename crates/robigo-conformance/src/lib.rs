@@ -315,9 +315,9 @@ pub struct Column {
     /// relative), while branches migrate (`scripts/ratchet.py migrate`).
     pub legacy_list: Option<&'static str>,
     /// An environment variable under which the binary prints, on stderr
-    /// at startup, the forms of base it does not run: that record goes
-    /// with each failing case, which may fail for one of them
-    /// (INTERIM(L5): robigo-rt's wide base, `crates/robigo-rt/src/base.rs`).
+    /// at startup, what of base it does not run: that record goes with
+    /// each failing case, which may fail for it (robigo-rt: how many of
+    /// names.c's entries it binds as not implemented yet).
     pub boot_record: Option<&'static str>,
     /// Environment variables each case's child runs without: robigo-rt
     /// ignores an inherited `R_HOME` (GNU R's) with GNU R's warning on
