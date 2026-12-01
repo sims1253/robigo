@@ -23,6 +23,9 @@ tests/rt/jit/compile-fundef-under-evaluation.R
 tests/rt/jit/compile-jit-after-match.R
 tests/rt/jit/compile-jit-call-frame.R
 tests/rt/jit/compile-jit-off-exit.R
+tests/rt/jit/compile-jit-reentry-body.R
+tests/rt/jit/compile-jit-reentry.R
+tests/rt/jit/compile-loop-srcref-block.R
 tests/rt/jit/compile-loop-srcref.R
 tests/rt/jit/compile-options-browser.R
 tests/rt/jit/compile-options-callee-first.R

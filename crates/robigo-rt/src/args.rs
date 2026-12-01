@@ -1595,7 +1595,7 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             // (its own, or the rooted code's read after the check, which
             // may have moved it)
             let c = if a.op.bind(cx).sexp().extra() & robigo_heap::extra::closure::JIT_CHECK != 0 {
-                match crate::jit::check_in_call(cx, a.op)? {
+                match crate::jit::check_in_call(cx, a.op, code)? {
                     Some(c) => c,
                     None => code.bind(cx).sexp(),
                 }

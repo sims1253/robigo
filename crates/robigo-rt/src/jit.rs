@@ -565,9 +565,10 @@ pub unsafe fn score(cx: &Cx, e: Sexp, loop_score: i32) -> i32 {
 ///
 /// When the JIT's compiles are cmp.R's ([`Compiler::Always`]) the decision
 /// is not made here, before the call's arguments are matched, but where
-/// GNU R makes it, in the call's record with its frame made: the closure is
-/// marked ([`extra::closure::JIT_CHECK`]), runs as it is (`Eval`) unless
-/// [`check_in_call`] decides otherwise at that point.
+/// GNU R makes it, in each call's record with its frame made: the closure
+/// is marked ([`extra::closure::JIT_CHECK`], which stays), and its calls
+/// run it as it is (`Eval`) unless [`check_in_call`] decides otherwise
+/// there.
 // R: eval.c:R_execClosure
 pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
     // the JIT state is a closure's gp bits: never another object's (NULL's
@@ -607,45 +608,51 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
 }
 
 /// `R_execClosure`'s JIT decision for a call of closure `op` marked by
-/// [`closure_profile`] ([`Compiler::Always`]), made in the call's record
-/// with the arguments matched and the frame made, as GNU R makes it before
-/// the body runs: `R_CheckJIT`, and when it says compile, `R_cmpfun` with
+/// [`closure_profile`] ([`Compiler::Always`]), whose code is `code`, made
+/// in the call's record with the arguments matched and the frame made, as
+/// GNU R makes it before the body runs, from the closure's state then:
+/// `R_CheckJIT`, and when it says compile, `R_cmpfun` with
 /// `R_jit_enabled` 0, set back after it. There is no cleanup: an exit that
 /// leaves the compile (an error of R code it runs that cmp.R does not
 /// catch, a jump to an outer handler or restart) leaves the JIT off, as
-/// GNU R's longjmp skips the restore (eval.c:2340-2349). The result is the
-/// code the call runs in its frame instead of the code it had (None: that
-/// one, which the caller reads from its root again: the compile may have
-/// moved it), when the closure's BODY is byte code now (cmp.R's, or the
-/// cache's): its code ([`crate::call::closure_code`]: its translation, or
-/// bcEval's fallback to the source for a version it does not run), fresh,
-/// kept by the closure. The
-/// frame was made for `code`'s shape: compiled reads check a frame's shape
-/// and read another's slots by name, so one frame serves both, as GNU R's
-/// one `newrho` does.
+/// GNU R's longjmp skips the restore (eval.c:2340-2349). Then the body
+/// `R_execClosure` reads, BODY(op) now: when it is byte code (compiled by
+/// this call, by the cache, or by another call while this one matched its
+/// arguments: a warning's handler that calls the closure) and its code
+/// ([`crate::call::closure_code`]: its translation, or bcEval's fallback
+/// to the source for a version it does not run) is not `code`, that code,
+/// fresh and kept by the closure; else None, and the call runs `code`.
+///
+/// The mark is the closure's, not the call's, so it stays: each call of a
+/// marked closure decides here for itself, and none takes another's
+/// decision. The frame was made for `code`'s shape: compiled reads check a
+/// frame's shape and read another's slots by name, so one frame serves
+/// both, as GNU R's one `newrho` does.
 // R: eval.c:R_execClosure, R_CheckJIT, R_cmpfun
 #[cold]
 #[inline(never)]
-pub fn check_in_call(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
+pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>) -> RResult<Option<Sexp>> {
     let f = op.bind(cx).sexp();
-    // SAFETY: a rooted closure.
-    unsafe { f.set_extra(f.extra() & !extra::closure::JIT_CHECK) };
     let st = prims::state(cx);
+    if st.forced.is_some() {
+        return Ok(None);
+    }
     let cfg = st.jit.get();
     // SAFETY: a rooted closure.
-    if st.forced.is_some() || !unsafe { check(cx, &cfg, f) } {
+    if unsafe { check(cx, &cfg, f) } {
+        let jit = &st.jit;
+        let old_enabled = cfg.level;
+        jit.set(Config { level: 0, ..jit.get() });
+        crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
+        let jit = &prims::state(cx).jit;
+        jit.set(Config { level: old_enabled, ..jit.get() });
+    }
+    // SAFETY: a rooted closure.
+    if !(unsafe { compiled(op.bind(cx).sexp()) } || bytecode_body(op.bind(cx))) {
         return Ok(None);
     }
-    let jit = &st.jit;
-    let old_enabled = cfg.level;
-    jit.set(Config { level: 0, ..jit.get() });
-    crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
-    let jit = &prims::state(cx).jit;
-    jit.set(Config { level: old_enabled, ..jit.get() });
-    if !bytecode_body(op.bind(cx)) {
-        return Ok(None);
-    }
-    crate::call::closure_code(cx, op).map(Some)
+    let now = crate::call::closure_code(cx, op)?;
+    Ok((now != code.bind(cx).sexp()).then_some(now))
 }
 
 /// `R_compileAndExecute(call, rho)`'s compile when the JIT's compiles are
@@ -685,11 +692,114 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
     })
 }
 
+/// `R_getCurrentSrcref()` where a top-level loop `call` (as its code holds
+/// it) is handed to `tryCompile`: GNU R's `R_Srcref` then. robigo-rt does
+/// not keep `R_Srcref` as GNU R's evaluator does (its records would carry
+/// it into tracebacks, which take its srcrefs only partly), so the value
+/// is found here from what sets it in GNU R, where a top-level loop can
+/// run: `do_eval`'s loop sets it to each element's srcref of an expression
+/// vector (eval.c:3972), `do_begin` to each statement's of a block, and
+/// NULL after the block (eval.c:2978-2996). The innermost record of
+/// `eval` holds the expression; the loop is looked for in it by identity:
+/// the srcref of the innermost `{` statement on the way down, else the
+/// element's, as GNU R's would be while the loop runs. NULL when no
+/// record of `eval` with an expression vector holds the loop (a script's
+/// top level, whose parse keeps no srcrefs: Rscript's `keep.source` is
+/// FALSE). Nothing is stored, so an exit leaves nothing behind.
+// R: eval.c:R_getCurrentSrcref, do_eval, do_begin, getBlockSrcrefs, getSrcref
+fn loop_srcref(cx: &Cx, call: Sexp) -> Ref<'_> {
+    let st = prims::state(cx);
+    let nil = cx.nil();
+    let Some(i) = st.defs.iter().position(|d| d.internal() && d.name == "eval") else { return nil };
+    let eval_fn = st.objs[i].bind(cx).sexp();
+    let mut c = Some(cx.global_context());
+    while let Some(r) = c {
+        if r.callflag() & robigo_rtcore::ctxt::FUNCTION != 0 && r.callfun().sexp() == eval_fn {
+            let Some(expr) = r.promargs().and_then(|a| a.as_cons()).map(|a| a.car()) else { return nil };
+            if expr.sexptype() != EXPRSXP {
+                return nil;
+            }
+            let srcrefs = block_srcrefs(cx, expr);
+            let robigo_rtcore::View::Expr(v) = expr.view() else { return nil };
+            for k in 0..v.len() {
+                if let Some(sr) = find_loop(cx, v.get(k), call, srcref_at(cx, srcrefs, k), 0) {
+                    return sr;
+                }
+            }
+            return nil;
+        }
+        c = r.next();
+    }
+    nil
+}
+
+/// The srcref `R_Srcref` holds while `call` runs within `x`, whose
+/// evaluation began with `sr`: each `{` on the way sets its statement's.
+/// None when `call` is not in `x` (function literals' bodies are not
+/// looked in: they do not run where `x` does).
+fn find_loop<'g>(cx: &'g Cx, x: Ref<'g>, call: Sexp, sr: Ref<'g>, depth: u32) -> Option<Ref<'g>> {
+    if x.sexp() == call {
+        return Some(sr);
+    }
+    // (deeper than any parse a script makes: not followed)
+    if depth > 1000 || x.sexptype() != LANGSXP {
+        return None;
+    }
+    let syms = &prims::state(cx).syms;
+    let c = x.as_cons()?;
+    let head = c.car().sexp();
+    if head == syms.function {
+        return None;
+    }
+    let block = head == syms.brace;
+    let srcrefs = if block { block_srcrefs(cx, x) } else { cx.nil() };
+    let mut a = c.cdr();
+    let mut k = 1;
+    while let Some(arg) = a.as_cons() {
+        let s = if block { srcref_at(cx, srcrefs, k) } else { sr };
+        if let Some(r) = find_loop(cx, arg.car(), call, s, depth + 1) {
+            return Some(r);
+        }
+        a = arg.cdr();
+        k += 1;
+    }
+    None
+}
+
+/// `getBlockSrcrefs(x)`: `x`'s `srcref` attribute when it is a list, else
+/// R_NilValue.
+// R: eval.c:getBlockSrcrefs
+fn block_srcrefs<'g>(cx: &'g Cx, x: Ref<'g>) -> Ref<'g> {
+    let sym = prims::state(cx).syms.srcref;
+    let mut a = x.attrib();
+    while let Some(c) = a.and_then(|a| a.as_cons()) {
+        if c.tag().sexp() == sym {
+            return if c.car().sexptype() == VECSXP { c.car() } else { cx.nil() };
+        }
+        a = Some(c.cdr());
+    }
+    cx.nil()
+}
+
+/// `getSrcref(srcrefs, i)`: element `i` when it is an integer vector of
+/// at least 6, else R_NilValue.
+// R: eval.c:getSrcref
+fn srcref_at<'g>(cx: &'g Cx, srcrefs: Ref<'g>, i: usize) -> Ref<'g> {
+    if let robigo_rtcore::View::List(l) = srcrefs.view()
+        && i < l.len()
+    {
+        let r = l.get(i);
+        if r.sexptype() == INTSXP && r.len().is_some_and(|n| n >= 6) {
+            return r;
+        }
+    }
+    cx.nil()
+}
+
 /// `R_compileExpr(expr, rho)`: `compiler:::tryCompile(quote(expr), rho,
 /// NULL, R_getCurrentSrcref())` evaluated in base, into `out` (byte code,
-/// or the expression where cmp.R fails), `R_Visible` kept.
-/// `R_getCurrentSrcref()` is `R_Srcref` (robigo-rt never sets it to
-/// `R_InBCInterpreter`: its byte code is translated).
+/// or the expression where cmp.R fails), `R_Visible` kept; the srcref is
+/// [`loop_srcref`]'s.
 // R: eval.c:R_compileExpr, R_getCurrentSrcref
 fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();
@@ -698,7 +808,7 @@ fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRe
         let pk = cx.install_rooted(s, b"compiler")?;
         let fs = cx.install_rooted(s, b"tryCompile")?;
         let quote = cx.install_rooted(s, b"quote")?;
-        let srcref = s.root(cx, cx.srcref());
+        let srcref = s.root(cx, loop_srcref(cx, expr.bind(cx).sexp()));
         let call = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let f = cx.lang3(tc.bind(cx), pk.bind(cx), fs.bind(cx))?;
