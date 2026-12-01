@@ -117,7 +117,7 @@ enum Conv {
 /// `V`: a verbose load's reader (`loadFromConn2(verbose = TRUE)`), which
 /// prints what it reads; the plain reader (`V = false`) has none of that
 /// code in its loops.
-pub(super) struct Reader<'h, 'r, const V: bool> {
+pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     pub inp: InStream,
     refs: Root<'r>,
     nrefs: usize,
@@ -196,11 +196,28 @@ pub(super) fn unserialize_at<const V: bool>(
     init_depth: i32,
     out: Out<'_>,
 ) -> RResult<()> {
+    if inp.is_conn() {
+        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, out)
+    } else {
+        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, out)
+    }
+}
+
+/// [`unserialize_at`] by a reader of a connection (`C`), whose reads may
+/// hold what a gzip stream warns ([`Reader::sync`]), or of memory.
+fn unserialize_with<const V: bool, const C: bool>(
+    cx: &mut Cx,
+    inp: InStream,
+    hook: Option<Root<'_>>,
+    tkey: Option<crate::tcache::RecordKey>,
+    init_depth: i32,
+    out: Out<'_>,
+) -> RResult<()> {
     cx.scope(|cx, s| {
         let refs = s.out(cx);
         let refs_root = refs.root();
         cx.build(refs, |cx| Ok(cx.alloc_vector::<Ref<'_>>(INITIAL_REFREAD_TABLE_SIZE)?.finish().into()))?;
-        let mut rd: Reader<'_, '_, V> = Reader {
+        let mut rd: Reader<'_, '_, V, C> = Reader {
             inp,
             refs: refs_root,
             nrefs: 0,
@@ -222,19 +239,19 @@ pub(super) fn unserialize_at<const V: bool>(
             3 => {
                 let nelen = rd.int(cx)?;
                 if !(0..=R_CODESET_MAX).contains(&nelen) {
-                    return Err(cx.error("invalid length of encoding name"));
+                    return Err(rd.inp.error(cx, "invalid length of encoding name"));
                 }
                 rd.native = rd.string(cx, nelen as usize)?;
             }
             _ => {
                 let (vw, pw, sw) = decode_version(writer_version);
                 if min_reader_version < 0 {
-                    return Err(cx.error(&format!(
+                    return Err(rd.inp.error(cx, &format!(
                         "cannot read unreleased workspace version {version} written by experimental R {vw}.{pw}.{sw}"
                     )));
                 }
                 let (vm, pm, sm) = decode_version(min_reader_version);
-                return Err(cx.error(&format!(
+                return Err(rd.inp.error(cx, &format!(
                     "cannot read workspace version {version} written by R {vw}.{pw}.{sw}; need R {vm}.{pm}.{sm} or newer"
                 )));
             }
@@ -352,7 +369,14 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     Ok(())
 }
 
-impl<'r, const V: bool> Reader<'_, 'r, V> {
+impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
+    /// Give R what the connection's reads held ([`InStream::sync`]): a
+    /// reader of memory has nothing held, and no check.
+    #[inline(always)]
+    fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
+        if C { self.inp.sync(cx) } else { Ok(()) }
+    }
+
     /// `Rprintf("%*s", 2 * (R_ReadItemDepth - R_InitReadItemDepth), "")`.
     fn indent(&self, cx: &mut Cx) {
         let n = (2 * (self.depth - self.init_depth)).max(0) as usize;
@@ -365,7 +389,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     #[cold]
     #[inline(never)]
     fn trace_tag(&mut self, cx: &mut Cx, tag: Sexp) -> RResult<()> {
-        self.inp.sync(cx)?;
+        self.sync(cx)?;
         self.indent(cx);
         cx.scope(|cx, s| {
             // SAFETY: the tag of the cell the caller holds rooted.
@@ -379,7 +403,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     #[cold]
     #[inline(never)]
     fn trace_index(&mut self, cx: &mut Cx, i: usize) -> RResult<()> {
-        self.inp.sync(cx)?;
+        self.sync(cx)?;
         self.indent(cx);
         cx.rprintf(format!("[{}]\n", i + 1).as_bytes());
         Ok(())
@@ -402,7 +426,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
             Ok(v) => {
                 // what the reads held, before the string is made (nothing
                 // raw is live across a read here)
-                self.inp.sync(cx)?;
+                self.sync(cx)?;
                 Ok(v)
             }
             Err(m) => Err(self.inp.error(cx, &m)),
@@ -414,7 +438,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     pub(super) fn read_item(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         // what the reads held, given before anything an item does after
         // its reads (errors raise it themselves: InStream::error)
-        self.inp.sync(cx)?;
+        self.sync(cx)?;
         let flags = self.int(cx)?;
         self.read_item_recursive(cx, flags)
     }
@@ -526,7 +550,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     /// environment.
     // R: serialize.c:CallHook
     fn call_fn<'s>(&mut self, cx: &mut Cx, s: Scope<'s>, fun: Root<'_>, x: Root<'_>) -> RResult<Root<'s>> {
-        self.inp.sync(cx)?;
+        self.sync(cx)?;
         let c = s.out(cx);
         let call = c.root();
         cx.build(c, |cx| cx.lang2(fun.bind(cx), x.bind(cx)))?;
@@ -546,7 +570,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         args: &[Root<'_>],
         base: bool,
     ) -> RResult<Root<'s>> {
-        self.inp.sync(cx)?;
+        self.sync(cx)?;
         let f = cx.install_rooted(s, name)?;
         let c = s.out(cx);
         let call = c.root();
@@ -1187,7 +1211,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                     // SAFETY: fresh, now filled.
                     let x = s.root(cx, unsafe { r(cx, v) });
                     // (rooted first: what the reads held may run R code)
-                    self.inp.sync(cx)?;
+                    self.sync(cx)?;
                     x
                 }
                 STRSXP | VECSXP | EXPRSXP => {

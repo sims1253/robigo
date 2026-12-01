@@ -362,6 +362,11 @@ impl InStream {
         }
     }
 
+    /// Whether the stream reads a connection.
+    pub fn is_conn(&self) -> bool {
+        matches!(self.src, Source::Conn(..))
+    }
+
     /// Start a look-ahead: [`InStream::reset`] returns to here.
     pub fn mark(&mut self) -> usize {
         self.marks += 1;
