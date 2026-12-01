@@ -132,10 +132,10 @@ sec : [1] 0 0
 min : [1] 0 0
 hour : [1] 7 7
 mday : [1] 5 5
-mon : [1] 10 10
+mon : [1] NA NA
 year : [1] 101 101
-wday : [1] 1 1
-yday : [1] 308 308
+wday : [1] NA NA
+yday : [1] NA NA
 isdst : [1] 0 0
 zone : [1] "UTC" "UTC"
 gmtoff : [1] 0 0

@@ -1,10 +1,11 @@
 # datetime.c's do_strptime and Rstrptime.h's R_strptime, in UTC.
 # `today`: the elements a format without a date fills from today's date,
 # whose date fields are masked (NA) so the recording does not depend on
-# the day it is run; `year`: the format gives the year, which is kept
-show <- function(lt, today = integer(0), year = FALSE) {
+# the day it is run; `year`: the format gives the year, which is kept;
+# `mday`: it gives the day of the month, which is kept
+show <- function(lt, today = integer(0), year = FALSE, mday = FALSE) {
     y <- unclass(lt)
-    masked <- c("mday", "mon", if (!year) "year", "wday", "yday")
+    masked <- c(if (!mday) "mday", "mon", if (!year) "year", "wday", "yday")
     for (n in names(y)) {
         v <- y[[n]]
         if (n %in% masked) v[today] <- NA
@@ -30,7 +31,7 @@ show(strptime(c("68", "69"), "%y", tz = "UTC")$year)
 # the composite formats
 show(strptime(c("2001-02-03", "02/03/04", "10:11", "10:11:12"), c("%F", "%D", "%R", "%T"), tz = "UTC"), today = 3:4)
 show(strptime("Sat Feb  3 04:05:06 2001", "%c", tz = "UTC"))
-show(strptime(c(" 5  7 2001", "5\t7\n2001"), "%e %k %Y", tz = "UTC"))
+show(strptime(c(" 5  7 2001", "5\t7\n2001"), "%e %k %Y", tz = "UTC"), today = 1:2, year = TRUE, mday = TRUE)
 show(strptime("100% 2001", "100%% %Y", tz = "UTC"), today = 1, year = TRUE)
 # offsets
 show(strptime(c("2020-06-01 12:00 +0200", "2020-06-01 12:00 -0930", "2020-06-01 12:00 +0060"),
