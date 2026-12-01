@@ -359,6 +359,59 @@ fn a_missing_locale_warns_during_startup_and_uses_c() {
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), status), ("ANSI_X3.4-1968 \n", 0));
 }
 
+/// A missing locale under a profile's `options(warn = 2)`: the first
+/// deferred warning is an error on the top level, and `check_session_exit`
+/// halts a script before it runs, also when the profile unsets LC_ALL and
+/// LANG (the warnings were queued before it ran). With an `options(error)`
+/// handler R goes on: back after `.First.sys`'s `SETJMP`, it raises the
+/// warnings again from the first, which pass once the handler has lowered
+/// `warn`, after one retry or two, and the start ends as usual (GNU R
+/// 4.6.2's, on the oracle).
+#[test]
+fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
+    let dir = std::env::temp_dir().join(format!("robigo-rt-cli-deferred-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let converted = "Error: (converted from warning) Setting LC_CTYPE failed, using \"C\"\n";
+    let mut warned = String::from("During startup - Warning messages:\n");
+    for (i, c) in ["LC_CTYPE", "LC_COLLATE", "LC_TIME", "LC_MESSAGES", "LC_MONETARY", "LC_PAPER", "LC_MEASUREMENT"]
+        .iter()
+        .enumerate()
+    {
+        warned.push_str(&format!("{}: Setting {c} failed, using \"C\" \n", i + 1));
+    }
+    let args = ["--no-environ", "--no-site-file", "-e", "cat('script ran', if (exists('n')) n, '\\n')"];
+    let halted = (String::new(), format!("{converted}Execution halted\n"), 1);
+    for (profile, want) in [
+        ("options(warn = 2)\n", halted.clone()),
+        ("options(warn = 2); Sys.unsetenv(c(\"LC_ALL\", \"LANG\"))\n", halted.clone()),
+        (
+            "options(warn = 2, error = function() options(warn = 0))\n",
+            ("script ran \n".to_string(), format!("{converted}{warned}"), 0),
+        ),
+        // (two retries: the warnings pass on the third pass)
+        (
+            "n <- 0\noptions(warn = 2, error = function() { n <<- n + 1; if (n >= 2) options(warn = 0) })\n",
+            ("script ran 2 \n".to_string(), format!("{converted}{converted}{warned}"), 0),
+        ),
+    ] {
+        let prof = dir.join("profile.R");
+        std::fs::write(&prof, profile).unwrap();
+        let p = prof.to_str().unwrap();
+        let (out, err, status) = run_env(
+            &dir,
+            &args,
+            None,
+            &[("LC_ALL", "xx_YY.UTF-8"), ("R_PROFILE_USER", p), ("HOME", dir.to_str().unwrap())],
+        );
+        assert_eq!(
+            (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned(), status),
+            want,
+            "{profile:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Under `LC_ALL=C`, GNU R's lexer does not skip a no-break space (it
 /// raises "invalid multibyte character in parser"), with any `n`: a finite
 /// `n` must not let the port's Unicode lexer skip it into a value. The text

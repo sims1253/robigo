@@ -105,6 +105,16 @@ pub enum Started {
 /// before `robigo_rt::install`, which samples the hold for retry torture;
 /// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
 pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
+    // the deferred warnings, decided before base and the profiles run (a
+    // profile's Sys.unsetenv does not unqueue them): quiet when neither
+    // LANG nor LC_ALL is set and not empty
+    // R: main.c:setup_Rmainloop
+    let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+    let deferred: Vec<String> = if set("LANG") || set("LC_ALL") {
+        o.failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect()
+    } else {
+        Vec::new()
+    };
     match robigo_rt::base::stage0(cx, home)? {
         // an error in base's file or the system profile, and R halts
         // (check_session_exit: R_CleanUp(SA_NOSAVE, 1, 0), no .Last)
@@ -130,11 +140,12 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
             }
         }
     }
-    Ok(finish(cx, &o.failed_locales))
+    Ok(finish(cx, &deferred))
 }
 
 /// The start's end, after base: the deferred `setlocale` failures as
-/// warnings (quiet when neither LANG nor LC_ALL is set and not empty), then
+/// warnings (`start` queued them; an error under `options(warn = 2)`,
+/// [`robigo_rt::base::deferred_warnings`]), then
 /// "During startup - " and every warning the start collected;
 /// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
 /// boot boundary (with the freeze on, the first collection after it
@@ -142,12 +153,11 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
 /// arming of ROBIGO_FAIL_ALLOC_AT and ROBIGO_TORTURE_AFTER_START's torture.
 /// [`start`]'s end, its one caller.
 // R: main.c:setup_Rmainloop
-fn finish(cx: &mut Cx, failed_locales: &[&'static str]) -> Started {
-    let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
-    if (set("LANG") || set("LC_ALL")) && !failed_locales.is_empty() {
-        for c in failed_locales {
-            let _ = cx.warning(&format!("Setting {c} failed, using \"C\"\n"));
-        }
+fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
+    // (an error there, under options(warn = 2), that halts R)
+    if !robigo_rt::base::deferred_warnings(cx, deferred) {
+        cx.reprintf(b"Execution halted\n");
+        return Started::Halt;
     }
     // (every warning the start collected: .First.sys's for a default
     // package not found, the profiles', the deferred ones)
