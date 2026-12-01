@@ -904,18 +904,59 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("sys before\n", pmsg.as_str(), Some(1)));
 
     // 4. Missing system profile: skipped without error; with JIT off the
-    //    script runs cleanly, with JIT on compiler fails to load as in GNU R.
+    //    script runs cleanly, with JIT on compiler fails to load as in GNU R
+    //    (whose message has ASCII quotes: no Rprofile.unix, so no
+    //    options(useFancyQuotes = TRUE)).
     std::fs::remove_file(&prof_path).unwrap();
     let r = boot_bin(&bin, script_args, &[("R_ENABLE_JIT", "0".as_ref())]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
-    // (with Rprofile removed, GNU R 4.6.2 has no options(useFancyQuotes = TRUE)
-    // and prints ASCII `'compiler'`; robigo-rt's InitOptions still seeds
-    // Rprofile.unix's options, which only M1's deleted loader needed: #1083
-    // removes them and re-pins this line to GNU R's ASCII quotes)
+    //    `.Options` is then InitOptions' alone, as GNU R 4.6.2 lists it
+    //    (recorded on the oracle with its Rprofile removed): the three
+    //    variables it reads off, then on; echo and quiet from the mode.
+    let opts = "cat(sprintf(\"%s=%s\", names(.Options), vapply(.Options, \
+                function(v) paste(deparse(v), collapse = \"\"), \"\")), sep = \"\\n\")";
+    let init_options = |keep: &str, bounds: &str| {
+        format!(
+            "prompt=\"> \"\ncontinue=\"+ \"\nexpressions=5000L\nwidth=80L\ndeparse.cutoff=60L\ndigits=7L\n\
+             echo=FALSE\nquiet=TRUE\nverbose=FALSE\ncheck.bounds=FALSE\nkeep.source={keep}\n\
+             keep.source.pkgs={keep}\nkeep.parse.data=TRUE\nkeep.parse.data.pkgs={keep}\n\
+             warning.length=1000L\nnwarnings=50L\nOutDec=\".\"\nCBoundsCheck={bounds}\nmatprod=\"default\"\n\
+             PCRE_study=FALSE\nPCRE_use_JIT=TRUE\nPCRE_limit_recursion=NA\nmax.contour.segments=25000L\n\
+             warnPartialMatchDollar=FALSE\nwarnPartialMatchArgs=FALSE\nwarnPartialMatchAttr=FALSE\n\
+             showWarnCalls=FALSE\nshowErrorCalls=FALSE\nshowNCalls=50L\nbrowserNLdisabled=FALSE\n\
+             rl_word_breaks=\" \\t\\n\\\"\\\\'`><=;,|&{{()}}\"\n"
+        )
+    };
+    let opts_args: &[&std::ffi::OsStr] = &["--vanilla".as_ref(), "--no-echo".as_ref(), "-e".as_ref(), opts.as_ref()];
+    let off = ["R_KEEP_PKG_SOURCE", "R_KEEP_PKG_PARSE_DATA", "R_C_BOUNDS_CHECK"];
+    let r = boot_bin_reading(&bin, opts_args, &[("R_ENABLE_JIT", "0".as_ref())], &off, None);
+    assert_eq!((r.0.as_str(), r.1.as_str(), r.2), (init_options("FALSE", "FALSE").as_str(), "", Some(0)));
+    let yes: &std::ffi::OsStr = "yes".as_ref();
+    let on = [
+        ("R_ENABLE_JIT", "0".as_ref()),
+        ("R_KEEP_PKG_SOURCE", yes),
+        ("R_KEEP_PKG_PARSE_DATA", yes),
+        ("R_C_BOUNDS_CHECK", yes),
+    ];
+    let r = boot_bin(&bin, opts_args, &on);
+    assert_eq!((r.0.as_str(), r.1.as_str(), r.2), (init_options("TRUE", "TRUE").as_str(), "", Some(0)));
+    //    R's -f without --no-echo: R_Quiet and R_NoEcho stay FALSE (the
+    //    greeting, then the echoed expression and its output)
+    let mode = "cat(sprintf(\"quiet=%s echo=%s\\n\", getOption(\"quiet\"), getOption(\"echo\")))";
+    let mode_file = dir.join("mode.R");
+    std::fs::write(&mode_file, format!("{mode}\n")).unwrap();
+    let r = boot_bin(
+        &bin,
+        &["--vanilla".as_ref(), "-f".as_ref(), mode_file.as_os_str()],
+        &[("R_ENABLE_JIT", "0".as_ref())],
+    );
+    assert!(r.0.starts_with("\nR version "), "{:?}", r.0);
+    assert!(r.0.ends_with(&format!("> {mode}\nquiet=FALSE echo=TRUE\n> \n")), "{:?}", r.0);
+    assert_eq!((r.1.as_str(), r.2), ("", Some(0)));
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!(
         (r.0.as_str(), r.1.as_str(), r.2),
-        ("", "Error: package \u{2018}compiler\u{2019} does not have a namespace\nExecution halted\n", Some(1))
+        ("", "Error: package 'compiler' does not have a namespace\nExecution halted\n", Some(1))
     );
 
     // 5. ROBIGO_BOOT_VERBOSE=1 on a clean boot (Rprofile restored).

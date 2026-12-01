@@ -69,8 +69,6 @@ pub struct Opts {
     pub init_file: bool,
     /// `--restore` (`.RData` restored).
     pub restore: bool,
-    /// `--quiet` (`R_Quiet`): no greeting.
-    pub quiet: bool,
     /// The locale categories `setlocale` failed for (`Rf_initialize_R`'s),
     /// reported as warnings at the start's end.
     pub failed_locales: Vec<&'static str>,
@@ -97,14 +95,15 @@ pub enum Started {
 /// runtime could not run), not R's.
 ///
 /// The caller prepares what `Rf_initialize_R` and the front end settle
-/// first: the isolate's locale, `R_Interactive`, the temporary directory,
-/// the environment the start reads (`R_HOME` naming `home`, which base's R
-/// code reads through `R.home()`; the variables `etc/Renviron` sets), and
-/// the grant of environment writes the system profile's `Sys.setenv`
-/// needs. It also holds the heap's torture through the start, if it holds
-/// it (`Cx::hold_torture_until_armed`), before `robigo_rt::install`, which
-/// samples the hold for retry torture; this arms it at the start's end,
-/// where ROBIGO_FAIL_ALLOC_AT is armed.
+/// first: the isolate's locale, `R_NoEcho` and `R_Quiet` (before
+/// `robigo_rt::install`, whose `InitOptions` reads them), `R_Interactive`,
+/// the temporary directory, the environment the start reads (`R_HOME`
+/// naming `home`, which base's R code reads through `R.home()`; the
+/// variables `etc/Renviron` sets), and the grant of environment writes the
+/// system profile's `Sys.setenv` needs. It also holds the heap's torture
+/// through the start, if it holds it (`Cx::hold_torture_until_armed`),
+/// before `robigo_rt::install`, which samples the hold for retry torture;
+/// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
 pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
     match robigo_rt::base::stage0(cx, home)? {
         // an error in base's file or the system profile, and R halts
@@ -120,12 +119,8 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
             // the site and user profiles, .RData, .First, .First.sys; an
             // error there halts R (check_session_exit: R_CleanUp(SA_NOSAVE,
             // 1, 0), no .Last)
-            let a = robigo_rt::base::AfterProfile {
-                site_file: o.site_file,
-                init_file: o.init_file,
-                restore: o.restore,
-                quiet: o.quiet,
-            };
+            let a =
+                robigo_rt::base::AfterProfile { site_file: o.site_file, init_file: o.init_file, restore: o.restore };
             if !robigo_rt::base::after_profile(cx, home, a) {
                 cx.reprintf(b"Execution halted\n");
                 return Ok(Started::Halt);

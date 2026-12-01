@@ -549,18 +549,14 @@ impl Session {
         cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: loc.collate_c });
         cx.set_locale_names(loc.names);
         cx.set_no_echo(true);
+        cx.set_quiet(true);
         robigo_rtbuiltins::sysutils::seed_rand();
         robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).unwrap_or_else(|m| panic!("Fatal error: {m}"));
         robigo_rt::install_with(cx, p);
         robigo_rtbuiltins::sysutils::set_interactive(cx, false);
         robigo_rtapi::install(cx);
-        let o = robigo_rtapi::boot::Opts {
-            site_file: true,
-            init_file: true,
-            restore: false,
-            quiet: true,
-            failed_locales: loc.failed,
-        };
+        let o =
+            robigo_rtapi::boot::Opts { site_file: true, init_file: true, restore: false, failed_locales: loc.failed };
         let started = robigo_rtapi::boot::start(cx, &home, o);
         cx.flush_console();
         let (o, e) = (out.take(), err.take());

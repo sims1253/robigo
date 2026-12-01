@@ -141,6 +141,8 @@ pub struct Isolate {
     pub(crate) report_options: ReportOptions,
     /// `R_NoEcho` ([`Cx::no_echo`]).
     pub(crate) no_echo: Cell<bool>,
+    /// `R_Quiet` ([`Cx::quiet`]).
+    pub(crate) quiet: Cell<bool>,
     /// Where `Rprintf` and `REprintf` write (`console.rs`); holds no object.
     pub(crate) console: std::cell::RefCell<crate::console::Console>,
     /// Active `sink()` hooks installed by the runtime (`console.rs`); `None`
@@ -821,6 +823,20 @@ impl Cx {
         self.iso().no_echo.set(on);
     }
 
+    /// GNU R's `R_Quiet`: no greeting at the start, and `.RData` restored
+    /// quietly. The start-up options set it (`--quiet`, or `--no-echo`:
+    /// true for Rscript, this default, false for `R -f FILE`), `options()`'
+    /// initial `quiet` is it, and `options(quiet = )` sets it from then on.
+    #[inline(always)]
+    pub fn quiet(&self) -> bool {
+        self.iso().quiet.get()
+    }
+
+    /// Set `R_Quiet` ([`Cx::quiet`]).
+    pub fn set_quiet(&self, on: bool) {
+        self.iso().quiet.set(on);
+    }
+
     /// A new stamp for a code object an evaluator made from R objects:
     /// never 0, never repeated in the isolate, increasing.
     #[inline]
@@ -1014,8 +1030,9 @@ pub(crate) struct CodeStamps {
 /// (`warning.length`), `R_ShowErrorMessages` (`show.error.messages`;
 /// `R_tryEvalSilent` turns it off for its evaluation), `R_ShowErrorCalls`
 /// (`showErrorCalls`), `R_ShowWarnCalls` (`showWarnCalls`) and
-/// `R_NShowCalls` (`showNCalls`). The defaults are those of an Rscript
-/// session (`options()`' initial list).
+/// `R_NShowCalls` (`showNCalls`). The defaults are GNU R's (Defn.h),
+/// which `InitOptions` copies into `options()`' list: the system profile's
+/// `Common.R` then sets `showErrorCalls` when R is not interactive.
 #[derive(Debug)]
 pub struct ReportOptions {
     pub warn_length: Cell<usize>,
@@ -1030,7 +1047,7 @@ impl Default for ReportOptions {
         ReportOptions {
             warn_length: Cell::new(1000),
             show_error_messages: Cell::new(true),
-            show_error_calls: Cell::new(true),
+            show_error_calls: Cell::new(false),
             show_warn_calls: Cell::new(false),
             n_show_calls: Cell::new(50),
         }
@@ -1324,6 +1341,7 @@ impl OwnedIsolate {
             code: CodeStamps::default(),
             report_options: ReportOptions::default(),
             no_echo: Cell::new(true),
+            quiet: Cell::new(true),
             console: std::cell::RefCell::new(crate::console::Console::std()),
             out_sink: Cell::new(None),
             err_sink: Cell::new(None),

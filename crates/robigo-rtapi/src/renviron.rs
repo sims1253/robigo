@@ -360,6 +360,13 @@ mod tests {
         assert_eq!(putenv_value(b"'a b'"), b"a b");
         assert_eq!(putenv_value(br#""x\"y""#), br#"x"y"#);
         assert_eq!(putenv_value(br"a\\b\c"), br"a\bc");
+        // values GNU R 4.6.2 was probed with (the options its profile then
+        // reports: tests/rt/options/startup.R's ledger)
+        assert_eq!(putenv_value(b"'custom-browser'"), b"custom-browser");
+        assert_eq!(putenv_value(b"\"my browser\" --new"), b"my browser --new");
+        assert_eq!(putenv_value(b"tex\\ me"), b"tex me");
+        assert_eq!(putenv_value(b"it's"), b"its");
+        assert_eq!(putenv_value(b"'a\\'b'"), b"a'b");
         // an unset variable's default, nested; ':-' for an empty one
         assert_eq!(findterm(b"${ROBIGO_RENVIRON_UNSET_X-${ROBIGO_RENVIRON_UNSET_Y-'d'}}/z"), b"'d'/z");
         assert_eq!(findterm(b"${ROBIGO_RENVIRON_UNSET_X:-v}"), b"v");

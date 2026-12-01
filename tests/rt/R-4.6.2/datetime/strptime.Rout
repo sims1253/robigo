@@ -100,12 +100,13 @@ min : [1] 0 0
 hour : [1] 0 0
 mday : [1] NA NA
 mon : [1] NA NA
-year : [1] 124  69
+year : [1] 124  68
 wday : [1] NA NA
 yday : [1] NA NA
 isdst : [1] 0 0
 zone : [1] "UTC" "UTC"
 gmtoff : [1] 0 0
+[1] 168  69
 sec : [1]  0  0  0 12
 min : [1]  0  0 11 11
 hour : [1]  0  0 10 10
@@ -132,10 +133,10 @@ sec : [1] 0 0
 min : [1] 0 0
 hour : [1] 7 7
 mday : [1] 5 5
-mon : [1] 10 10
+mon : [1] NA NA
 year : [1] 101 101
-wday : [1] 1 1
-yday : [1] 308 308
+wday : [1] NA NA
+yday : [1] NA NA
 isdst : [1] 0 0
 zone : [1] "UTC" "UTC"
 gmtoff : [1] 0 0
@@ -144,7 +145,7 @@ min : [1] 0
 hour : [1] 0
 mday : [1] NA
 mon : [1] NA
-year : [1] 101
+year : [1] 104
 wday : [1] NA
 yday : [1] NA
 isdst : [1] 0
@@ -227,6 +228,7 @@ yday : integer(0)
 isdst : integer(0)
 zone : character(0)
 gmtoff : integer(0)
+[1] NA
 sec : [1] 2.5
 min : [1] 0
 hour : [1] 0
