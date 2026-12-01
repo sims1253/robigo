@@ -181,7 +181,12 @@ pub(super) fn unserialize_keyed(
     tkey: Option<crate::tcache::RecordKey>,
     out: Out<'_>,
 ) -> RResult<()> {
-    unserialize_at::<false>(cx, inp, hook, tkey, 0, out)
+    // (the lazy-load database's records are memory: no dispatch, no sync)
+    if inp.is_conn() {
+        unserialize_with::<false, true>(cx, inp, hook, tkey, 0, out)
+    } else {
+        unserialize_with::<false, false>(cx, inp, hook, tkey, 0, out)
+    }
 }
 
 /// The reader's entry: [`unserialize_keyed`] with `R_InitReadItemDepth =
