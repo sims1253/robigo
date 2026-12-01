@@ -4,7 +4,7 @@
 //! as GNU R's do.
 
 use super::{
-    Conn, FgetcErr, NA_INTEGER, R_EOF, close_conn, conn_fgetc, conn_number, drive_need, flags, open_with_mode,
+    Conn, FgetcErr, NA_INTEGER, R_EOF, close_quiet, conn_fgetc, conn_number, drive_need, flags, open_with_mode,
     our_fgetc, rconn_seek, with_conn,
 };
 use robigo_heap::types::STRSXP;
@@ -272,7 +272,8 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         Ok((lines, oenc, None))
     })();
     if !wasopen {
-        let err = with_conn(cx, ncon, close_conn)?;
+        // (quiet: a handler may have closed it; the read's error unwinds)
+        let err = close_quiet(cx, ncon);
         if body.is_err()
             && let Some(e) = err
         {
@@ -528,7 +529,8 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         Ok(res)
     })();
     if !wasopen {
-        let err = with_conn(cx, ncon, close_conn)?;
+        // (quiet: a handler may have closed it; the read's error unwinds)
+        let err = close_quiet(cx, ncon);
         if body.is_err()
             && let Some(e) = err
         {
@@ -670,9 +672,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                         let is_eblankline = dcf::eblankline(line);
                         if is_eblankline && field_fold {
                             n_eblanklines += 1;
-                            if ch == R_EOF {
-                                break;
-                            }
                             continue;
                         }
                         let rest: &[u8] = if is_eblankline {
@@ -734,9 +733,8 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     return Err(cx.error(&format!("Line starting '{} ...' is malformed!", dcf_head(line))));
                 }
             }
-            if ch == R_EOF {
-                break;
-            }
+            // (a last line without a newline: Rconn_getline2 is called
+            // again, and reads the end, as GNU R's loop does)
         }
         if blank_skip {
             recs.pop();
@@ -744,11 +742,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         Ok((what, recs))
     })();
     if !wasopen {
-        with_conn(cx, ncon, |c| {
-            if c.isopen() {
-                close_conn(c);
-            }
-        })?;
+        close_quiet(cx, ncon);
     }
     let (what, recs) = body?;
     // the transpose: a row per record, a column per field

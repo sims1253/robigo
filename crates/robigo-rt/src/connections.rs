@@ -348,6 +348,37 @@ struct GzconConn {
     level: u32,
     allow: bool,
     io: Option<GzconIo>,
+    /// What the open's read of the header held, after the reader went
+    /// ([`Held`]).
+    held: Vec<Held>,
+    /// The error GNU R raises in the open (`gzcon_check_header`'s "error
+    /// reading from the connection"), for the caller to raise after what
+    /// the read held ([`finish_open`]).
+    open_err: Option<String>,
+}
+
+impl GzconConn {
+    /// `f` on the reader, the wrapped connection lent to it for the call:
+    /// the pointer it reads through ([`ConnReader::con`]) is made from the
+    /// `Box` here and cleared before anything uses the `Box` again.
+    fn reading<T>(&mut self, f: impl FnOnce(&mut GzReader<ConnReader>) -> T) -> Option<T> {
+        let GzconConn { inner, io, .. } = self;
+        let Some(GzconIo::Read(r)) = io else { return None };
+        r.src.con = &mut **inner;
+        let v = f(r);
+        r.src.con = std::ptr::null_mut();
+        Some(v)
+    }
+
+    /// [`GzconConn::reading`] for the writer ([`ConnWriter`]).
+    fn writing<T>(&mut self, f: impl FnOnce(&mut GzWriter<ConnWriter>) -> T) -> Option<T> {
+        let GzconConn { inner, io, .. } = self;
+        let Some(GzconIo::Write(w)) = io else { return None };
+        w.dst.0 = &mut **inner;
+        let v = f(w);
+        w.dst.0 = std::ptr::null_mut();
+        Some(v)
+    }
 }
 
 enum GzconIo {
@@ -358,26 +389,39 @@ enum GzconIo {
 /// The wrapped connection, read as a byte source; what its reads warn or
 /// print is held for the gzcon's read to give ([`Held`]).
 struct ConnReader {
+    /// The wrapped connection, lent for a call of the reader
+    /// ([`GzconConn::reading`]); null between calls.
     con: *mut Conn,
     held: Vec<Held>,
 }
+/// The wrapped connection, written as a byte sink: lent as
+/// [`ConnReader::con`] is ([`GzconConn::writing`]).
 struct ConnWriter(*mut Conn);
 
 impl GzSrc for ConnReader {
     /// `icon->read(buf, 1, buf.len(), icon)`: one read, its C count (a
     /// damaged gzfile's [`GZ_NEG`] as it is).
     fn src_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // SAFETY: the wrapped connection is boxed inside the gzcon that owns
-        // this reader, which is only used while that gzcon is borrowed.
+        assert!(!self.con.is_null(), "robigo: a gzcon's reader used without its connection");
+        // SAFETY: `con` was made from the `&mut Box<Conn>` of the gzcon that
+        // owns this reader, for this call of the reader only, and nothing
+        // uses that `Box` (or another pointer to the connection) until the
+        // call returns and clears it ([`GzconConn::reading`]): the reference
+        // is the only access to the connection while it lives.
         #[allow(unsafe_code)]
         let c = unsafe { &mut *self.con };
         conn_read_held(c, buf, 1, &mut self.held)
+    }
+
+    fn held(&mut self) -> Option<&mut Vec<Held>> {
+        Some(&mut self.held)
     }
 }
 
 impl Write for ConnWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // SAFETY: as for `ConnReader`.
+        assert!(!self.0.is_null(), "robigo: a gzcon's writer used without its connection");
+        // SAFETY: as for `ConnReader::src_read` ([`GzconConn::writing`]).
         #[allow(unsafe_code)]
         let c = unsafe { &mut *self.0 };
         // gzcon_write's one `icon->write` per block: a short count is the
@@ -405,8 +449,17 @@ impl Conn {
     /// their depths counted from this connection.
     fn take_held(&mut self) -> Vec<Held> {
         let Imp::Gzcon(g) = &mut self.imp else { return Vec::new() };
-        let Some(GzconIo::Read(r)) = &mut g.io else { return Vec::new() };
-        std::mem::take(&mut r.src.held)
+        let mut held = std::mem::take(&mut g.held);
+        if let Some(GzconIo::Read(r)) = &mut g.io {
+            held.append(&mut r.src.held);
+        }
+        held
+    }
+
+    /// The error the open raises in GNU R ([`GzconConn::open_err`]).
+    fn take_open_err(&mut self) -> Option<String> {
+        let Imp::Gzcon(g) = &mut self.imp else { return None };
+        g.open_err.take()
     }
 
     /// The state of the gzip reader `depth` connections down (this one's
@@ -769,24 +822,30 @@ fn gzcon_open(c: &mut Conn) -> Result<(), (String, bool)> {
     c.c.isopen = 1;
     c.c.canwrite = g.inner.c.canwrite;
     c.c.canread = (c.c.canwrite == 0) as c_int;
-    let inner: *mut Conn = &mut *g.inner;
     if c.c.canread != 0 {
-        let mut r = GzReader::new(ConnReader { con: inner, held: Vec::new() }, GzKind::Con, g.allow);
-        // (a failed read of the wrapped connection: as a bad header)
-        match r.check_header().unwrap_or(Header::Bad) {
-            Header::Transparent if !g.allow => {
-                return Err(("file stream does not have gzip magic number".into(), true));
-            }
-            Header::Bad => return Err(("file stream does not have valid gzip header".into(), true)),
-            _ => {}
-        }
+        let r = GzReader::new(ConnReader { con: std::ptr::null_mut(), held: Vec::new() }, GzKind::Con, g.allow);
         g.io = Some(GzconIo::Read(r));
-    } else {
-        let mut w = ConnWriter(inner);
-        let head = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, OS_CODE];
-        let _ = w.write(&head);
-        g.io = Some(GzconIo::Write(GzWriter::without_header(w, g.level)));
+        let h = g.reading(|r| r.check_header()).expect("a reader");
+        // what the read of the header held stays when the reader goes
+        g.held = g.reading(|r| std::mem::take(&mut r.src.held)).expect("a reader");
+        let fail = match h {
+            // gzcon_check_header's error("error reading from the
+            // connection"), raised by the caller after what was held
+            Err(e) => {
+                g.open_err = Some(e.to_string());
+                return Err((String::new(), false));
+            }
+            Ok(Header::Transparent) if !g.allow => "file stream does not have gzip magic number",
+            Ok(Header::Bad) => "file stream does not have valid gzip header",
+            Ok(_) => return Ok(()),
+        };
+        g.io = None;
+        return Err((fail.into(), true));
     }
+    let w = GzWriter::without_header(ConnWriter(std::ptr::null_mut()), g.level);
+    g.io = Some(GzconIo::Write(w));
+    let head = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, OS_CODE];
+    g.writing(|w| w.dst.write(&head));
     Ok(())
 }
 
@@ -842,8 +901,11 @@ fn close_conn(c: &mut Conn) -> Option<String> {
             }
         }
         Imp::Gzcon(g) => {
-            if let Some(GzconIo::Write(w)) = g.io.take()
-                && w.finish().is_err()
+            if let Some(GzconIo::Write(mut w)) = g.io.take()
+                && {
+                    w.dst.0 = &mut *g.inner;
+                    w.finish().is_err()
+                }
             {
                 err = Some("Problem closing connection:  writing error whilst flushing 'gzcon' connection".into());
             }
@@ -890,12 +952,21 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<GzStep> {
             }
             Ok(GzStep::Done(res))
         }
+        // R: connections.c:gzfile_read (len is unsigned)
         Imp::Gz(g) => match &mut g.io {
+            Some(GzIo::Read(_)) if buf.len() as u64 > u32::MAX as u64 => {
+                Err(std::io::Error::other("too large a block specified"))
+            }
             Some(GzIo::Read(r)) => r.read(buf),
             _ => Ok(GzStep::Done(0)),
         },
-        Imp::Gzcon(g) => match &mut g.io {
-            Some(GzconIo::Read(r)) => r.read(buf),
+        // R: connections.c:gzcon_read (the wrapped connection only needs
+        // to handle INT_MAX)
+        Imp::Gzcon(g) => match &g.io {
+            Some(GzconIo::Read(_)) if buf.len() as u64 > i32::MAX as u64 => {
+                Err(std::io::Error::other("too large a block specified"))
+            }
+            Some(GzconIo::Read(_)) => g.reading(|r| r.read(buf)).expect("a reader"),
             _ => Ok(GzStep::Done(0)),
         },
     }
@@ -918,9 +989,14 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
 /// this connection is from the caller's.
 #[inline]
 fn conn_read_raw_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
-    match conn_read_raw(c, buf)? {
-        GzStep::Done(k) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
-        st => held_rest(c, st, depth, held),
+    match conn_read_raw(c, buf) {
+        Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
+        Ok(st) => held_rest(c, st, depth, held),
+        // (what the read held came before its error)
+        Err(e) => {
+            held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
+            Err(e)
+        }
     }
 }
 
@@ -992,12 +1068,16 @@ fn conn_read_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>)
 /// so). The bytes read, or [`GZ_NEG`].
 // R: gzio.h:R_gzread, connections.c:gzcon_read
 pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::Result<usize>> {
-    let r = with_conn(cx, n, |c| conn_read_raw(c, buf).map(|st| (st, c.take_held())))?;
-    let (mut st, held) = match r {
-        Ok(v) => v,
+    let (id, r, held) = with_conn(cx, n, |c| {
+        let r = conn_read_raw(c, buf);
+        (c.id, r, c.take_held())
+    })?;
+    // (what the read held came before its error, if it errs)
+    raise_held(cx, n, id, held)?;
+    let mut st = match r {
+        Ok(st) => st,
         Err(e) => return Ok(Err(e)),
     };
-    raise_held(cx, n, held)?;
     loop {
         let cont = match st {
             GzStep::Done(k) => return Ok(Ok(k)),
@@ -1010,10 +1090,33 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
                 k
             }
         };
-        let (next, held) = with_conn(cx, n, |c| (conn_resume(c, cont), c.take_held()))?;
-        raise_held(cx, n, held)?;
+        let (next, held) = with_conn_id(cx, n, id, |c| (conn_resume(c, cont), c.take_held()))?;
+        raise_held(cx, n, id, held)?;
         st = next;
     }
+}
+
+/// [`with_conn`] on the connection `id` names, still in slot `n`: a handler
+/// that ran in a read may have closed it, and another taken its slot (GNU
+/// R's read goes on with freed memory).
+fn with_conn_id<T>(cx: &mut Cx, n: i32, id: usize, f: impl FnOnce(&mut Conn) -> T) -> RResult<T> {
+    match with_conn_quiet(cx, n, |c| (c.id == id).then(|| f(c))) {
+        Some(Some(v)) => Ok(v),
+        _ => Err(cx.error("robigo: a connection closed while it was being read is not implemented yet")),
+    }
+}
+
+/// `f` on connection `n` if there is one, raising nothing (an error path's
+/// cleanup).
+pub(crate) fn with_conn_quiet<T>(cx: &Cx, n: i32, f: impl FnOnce(&mut Conn) -> T) -> Option<T> {
+    let mut t = table(cx).slots.borrow_mut();
+    usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()).map(f)
+}
+
+/// Close connection `n` if it is still there and open (the cleanup of a
+/// reader that opened it, on its error): `checkClose`'s warning, if any.
+pub(crate) fn close_quiet(cx: &Cx, n: i32) -> Option<String> {
+    with_conn_quiet(cx, n, |c| if c.isopen() { close_conn(c) } else { None }).flatten()
 }
 
 /// [`read_cx`] after the bytes the buffer holds ([`conn_read_held`]'s
@@ -1030,16 +1133,37 @@ fn conn_read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::Result<
 /// warning that leaves leaves the rest ungiven and its reader in the state
 /// GNU R's was in when it warned.
 // R: gzio.h:R_gzread, connections.c:gzcon_read
-fn raise_held(cx: &mut Cx, n: i32, held: Vec<Held>) -> RResult<()> {
+fn raise_held(cx: &mut Cx, n: i32, id: usize, held: Vec<Held>) -> RResult<()> {
     for h in held {
         match h {
             Held::Warn { msg, z, depth, fill } => {
+                // the reader in the state it warned in while the handlers
+                // run (one may read the connection), then as the read
+                // left it
+                let mine = |c: &mut Conn| c.id == id;
+                let now = with_conn_quiet(cx, n, |c| {
+                    mine(c).then(|| {
+                        let now = c.gz_z_err(depth);
+                        c.gz_restore(depth, z, false);
+                        now
+                    })
+                })
+                .flatten()
+                .flatten();
                 if let Err(e) = cx.warning(msg) {
-                    let mut t = table(cx).slots.borrow_mut();
-                    if let Some(c) = usize::try_from(n).ok().and_then(|i| t.get_mut(i)).and_then(|c| c.as_deref_mut()) {
-                        c.gz_restore(depth, z, fill);
-                    }
+                    with_conn_quiet(cx, n, |c| {
+                        if mine(c) {
+                            c.gz_restore(depth, z, fill);
+                        }
+                    });
                     return Err(e);
+                }
+                if let Some(now) = now {
+                    with_conn_quiet(cx, n, |c| {
+                        if mine(c) {
+                            c.gz_restore(depth, now, false);
+                        }
+                    });
                 }
             }
             Held::Print(text) => cx.reprintf(text.as_bytes()),
@@ -1066,10 +1190,7 @@ fn conn_write(c: &mut Conn, buf: &[u8]) -> std::io::Result<usize> {
             Some(GzIo::Write(w)) => w.write_data(buf),
             _ => Ok(0),
         },
-        Imp::Gzcon(g) => match &mut g.io {
-            Some(GzconIo::Write(w)) => w.write_data(buf),
-            _ => Ok(0),
-        },
+        Imp::Gzcon(g) => g.writing(|w| w.write_data(buf)).unwrap_or(Ok(0)),
     }
 }
 
@@ -1152,13 +1273,15 @@ fn buff_fill_held(c: &mut Conn, held: &mut Vec<Held>) -> std::io::Result<usize> 
 /// error.
 // R: connections.c:buff_fill
 fn buff_fill_cx(cx: &mut Cx, n: i32) -> RResult<Result<usize, String>> {
-    let free = with_conn(cx, n, buff_reset)?;
+    let (id, free) = with_conn(cx, n, |c| (c.id, buff_reset(c)))?;
     let mut tmp = vec![0u8; free];
     match read_cx(cx, n, &mut tmp)? {
         Ok(k) if (k as c_int) >= 0 => {
-            with_conn(cx, n, |c| buff_store(c, &tmp[..k.min(free)]))?;
+            with_conn_id(cx, n, id, |c| buff_store(c, &tmp[..k.min(free)]))?;
             Ok(Ok(k))
         }
+        // robigo-rt's own refusal, or one GNU R raises in the read
+        Err(e) if e.raw_os_error().is_none() => Ok(Err(e.to_string())),
         _ => Ok(Err("error reading from the connection".to_owned())),
     }
 }
@@ -1239,23 +1362,29 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
 /// is in [`Conn::ready`] or the buffer.
 // R: connections.c:buff_fgetc, gzfile_fgetc_internal, gzcon_fgetc
 pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
-    if with_conn(cx, n, |c| !c.c.buff.is_null())? {
-        return Ok(match buff_fill_cx(cx, n)? {
-            Ok(0) => {
-                with_conn(cx, n, |c| c.ready = Some(R_EOF))?;
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(m) => Err(m),
-        });
-    }
-    let mut b = [0u8; 1];
-    let v = match read_cx(cx, n, &mut b)? {
-        Ok(1) => b[0] as c_int,
-        Ok(_) => R_EOF,
-        Err(e) => return Ok(Err(e.to_string())),
+    // Rconn_fgetc's CR is on its stack in GNU R: a read in a handler does
+    // not see it, and an error or a jump out of the read loses it
+    let (id, buffered, cr) = with_conn(cx, n, |c| (c.id, !c.c.buff.is_null(), std::mem::take(&mut c.cr_pending)))?;
+    let ready = if buffered {
+        match buff_fill_cx(cx, n)? {
+            Ok(0) => Some(R_EOF),
+            Ok(_) => None,
+            Err(m) => return Ok(Err(m)),
+        }
+    } else {
+        let mut b = [0u8; 1];
+        match read_cx(cx, n, &mut b)? {
+            Ok(1) => Some(b[0] as c_int),
+            Ok(_) => Some(R_EOF),
+            Err(e) => return Ok(Err(e.to_string())),
+        }
     };
-    with_conn(cx, n, |c| c.ready = Some(v))?;
+    with_conn_id(cx, n, id, |c| {
+        if ready.is_some() {
+            c.ready = ready;
+        }
+        c.cr_pending = cr;
+    })?;
     Ok(Ok(()))
 }
 
@@ -1301,6 +1430,12 @@ impl From<String> for IoErr {
 /// borrowing it per character so that a gzip stream's fills can warn.
 pub(crate) trait Getc {
     fn getc(&mut self) -> Result<c_int, IoErr>;
+
+    /// A reader's own `warning(msg)` in the read: given at once where the
+    /// connection is not borrowed (true), else left to the caller to give
+    /// after the read (false: with the connection borrowed throughout, no
+    /// gzip warning can come between).
+    fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr>;
 }
 
 /// [`Getc`] of a borrowed connection whose reads cannot warn.
@@ -1320,6 +1455,10 @@ impl Getc for Direct<'_> {
             }
         }
     }
+
+    fn warning(&mut self, _msg: &'static str) -> Result<bool, IoErr> {
+        Ok(false)
+    }
 }
 
 /// [`Getc`] of connection `n`, borrowed per character; the gzip reads an
@@ -1333,6 +1472,11 @@ pub(crate) struct Shared<'a> {
 impl Getc for Shared<'_> {
     fn getc(&mut self) -> Result<c_int, IoErr> {
         fgetc_cx(self.cx, self.n, |c| conn_fgetc(c, self.ours))
+    }
+
+    fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr> {
+        self.cx.warning(msg).map_err(IoErr::R)?;
+        Ok(true)
     }
 }
 
@@ -1749,6 +1893,9 @@ enum Act {
     /// gzcon_read's return of a wrapped connection's negative count as
     /// `(uInt) avail_in`.
     Ret(usize),
+    /// An error GNU R raises in the read (`gzcon_byte`'s and
+    /// `gzcon_check_header`'s "error reading from the connection").
+    Err(std::io::Error),
 }
 
 /// Where the loop stops: the stream's state there (before anything is
@@ -1761,11 +1908,19 @@ struct Stop {
     z_err: Zerr,
     act: Option<Act>,
     then: Option<Zerr>,
+    /// What the source's reads held at the stop (a gzcon's reads of the
+    /// connection it wraps at a member's end): the read reaching the stop
+    /// gives it.
+    held: Vec<Held>,
 }
 
 impl Stop {
     fn at(z_err: Zerr) -> Stop {
-        Stop { z_err, act: None, then: None }
+        Stop { z_err, act: None, then: None, held: Vec::new() }
+    }
+
+    fn act(z_err: Zerr, act: Act, then: Option<Zerr>) -> Stop {
+        Stop { z_err, act: Some(act), then, held: Vec::new() }
     }
 }
 
@@ -1774,6 +1929,11 @@ impl Stop {
 /// `int` (a damaged gzfile's -1).
 trait GzSrc {
     fn src_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+
+    /// What the source's reads held ([`ConnReader`]'s).
+    fn held(&mut self) -> Option<&mut Vec<Held>> {
+        None
+    }
 }
 
 impl<T: Read> GzSrc for T {
@@ -2018,7 +2178,7 @@ impl<R: GzSrc> GzReader<R> {
             GzKind::File => {
                 // (getLong's EOF last sets Z_DATA_ERROR before the warning)
                 if self.get_long(&mut z)? != sum {
-                    return Ok(Stop { z_err: z, act: Some(Act::Warn(GZ_INVALID)), then: Some(Zerr::DataError) });
+                    return Ok(Stop::act(z, Act::Warn(GZ_INVALID), Some(Zerr::DataError)));
                 }
                 self.get_long(&mut z)?;
                 // The uncompressed length may differ from what came out for
@@ -2043,7 +2203,7 @@ impl<R: GzSrc> GzReader<R> {
                 if crc != sum {
                     // (z_err = Z_DATA_ERROR, then REprintf)
                     let text = format!("crc error {crc:x} {sum:x}\n");
-                    return Ok(Stop { z_err: Zerr::DataError, act: Some(Act::Print(text)), then: None });
+                    return Ok(Stop::act(Zerr::DataError, Act::Print(text), None));
                 }
                 // get (and ignore) length
                 for _ in 0..4 {
@@ -2057,7 +2217,7 @@ impl<R: GzSrc> GzReader<R> {
                 }
                 if self.transparent || z == Zerr::DataError {
                     let msg = "file stream has trailing content that appears not to be compressed by gzip";
-                    return Ok(Stop { z_err: z, act: Some(Act::Warn(msg)), then: Some(Zerr::DataError) });
+                    return Ok(Stop::act(z, Act::Warn(msg), Some(Zerr::DataError)));
                 }
             }
         }
@@ -2079,10 +2239,7 @@ impl<R: GzSrc> GzReader<R> {
                 Ok(n) if n <= self.buf.len() => n,
                 // `(int) avail_in < 0`: return avail_in (the input buffer
                 // is left empty: GNU R's then counts 2^32 - 1 bytes in it)
-                Ok(n) => {
-                    let ret = Act::Ret(n as u32 as usize);
-                    return Ok((0, Some(Stop { z_err: self.z_err, act: Some(ret), then: None })));
-                }
+                Ok(n) => return Ok((0, Some(Stop::act(self.z_err, Act::Ret(n as u32 as usize), None)))),
                 Err(e) if self.kind == GzKind::Con => return Err(e),
                 Err(_) => {
                     self.ferror = true;
@@ -2108,7 +2265,21 @@ impl<R: GzSrc> GzReader<R> {
         self.crc.update(&dst[..made]);
         let stop = match r {
             Err(_) => Stop::at(Zerr::DataError),
-            Ok(Status::StreamEnd) => self.member_end()?,
+            Ok(Status::StreamEnd) => {
+                // the member's end reads the source: what it held, and an
+                // error GNU R raises there (the state Z_STREAM_END), are
+                // the stop's, met by the read that reaches it
+                let from = self.src.held().map_or(0, |h| h.len());
+                let mut stop = match self.member_end() {
+                    Ok(stop) => stop,
+                    Err(e) if self.kind == GzKind::Con => Stop::act(Zerr::StreamEnd, Act::Err(e), None),
+                    Err(e) => return Err(e),
+                };
+                if let Some(h) = self.src.held() {
+                    stop.held = h.split_off(from);
+                }
+                stop
+            }
             Ok(Status::BufError) => Stop::at(Zerr::BufError),
             Ok(Status::Ok) => Stop::at(Zerr::Ok),
         };
@@ -2120,14 +2291,20 @@ impl<R: GzSrc> GzReader<R> {
 
     /// The loop stops here, with `n` bytes made: the state it leaves, then
     /// what GNU R's reader warns or prints, or the read's end.
-    fn reach(&mut self, stop: Stop, n: usize) -> GzStep {
+    fn reach(&mut self, stop: Stop, n: usize) -> std::io::Result<GzStep> {
         self.z_err = stop.z_err;
-        match stop.act {
+        if !stop.held.is_empty()
+            && let Some(h) = self.src.held()
+        {
+            h.extend(stop.held);
+        }
+        Ok(match stop.act {
             None => self.finish(n),
             Some(Act::Warn(m)) => GzStep::Warn(m, Cont::Then { z: stop.then, n }),
             Some(Act::Print(t)) => GzStep::Print(t, Cont::Then { z: stop.then, n }),
             Some(Act::Ret(v)) => GzStep::Done(v),
-        }
+            Some(Act::Err(e)) => return Err(e),
+        })
     }
 
     /// R_gzread's end: a call that made nothing from a stream in error
@@ -2177,6 +2354,9 @@ impl<R: GzSrc> GzReader<R> {
     /// or a `size_t` count past what was asked for).
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn transparent_read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // (the connection layer refuses a larger block: "too large a block
+        // specified")
+        debug_assert!(out.len() as u64 <= u32::MAX as u64);
         let len = out.len() as u32;
         let k = (self.end - self.pos).min(out.len());
         out[..k].copy_from_slice(&self.buf[self.pos..self.pos + k]);
@@ -2263,10 +2443,10 @@ impl<R: GzSrc> GzReader<R> {
                 (n, stop) = self.from_block(out, n);
             }
         }
-        Ok(match stop {
+        match stop {
             Some(stop) => self.reach(stop, n),
-            None => self.finish(n),
-        })
+            None => Ok(self.finish(n)),
+        }
     }
 
     /// The state (`z_err`), as a handler that left the read found it.
@@ -2413,7 +2593,8 @@ pub fn read_upto(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<usize> {
 
 /// Give R what reads of connection `n` held ([`read_raw`]'s, [`Held`]).
 pub(crate) fn raise_pending(cx: &mut Cx, n: i32, held: Vec<Held>) -> RResult<()> {
-    raise_held(cx, n, held)
+    let id = with_conn_quiet(cx, n, |c| c.id).unwrap_or(0);
+    raise_held(cx, n, id, held)
 }
 
 /// `InBytesConn`: exactly `buf.len()` bytes from connection `n`
@@ -2450,14 +2631,8 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         }
         return Ok(());
     }
-    // (a binary connection: con->read, in one step unless a gzip stream's
-    // reader warns or prints)
-    let r = match conn_read_raw(c, buf) {
-        Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
-        Ok(st) => held_rest(c, st, 0, held),
-        Err(e) => Err(e),
-    };
-    match r {
+    // (a binary connection: con->read)
+    match conn_read_raw_held(c, buf, 0, held) {
         Ok(k) if k == buf.len() => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
         _ => Err("error reading from connection".into()),
@@ -2550,15 +2725,20 @@ fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RRe
         cx.warning(&w)?;
     }
     let r = with_conn(cx, n, f)?;
-    raise_open_held(cx, n)?;
+    finish_open(cx, n)?;
     Ok(r)
 }
 
-/// Give R what an open's read held: `gzcon_open` reads the header through
-/// the connection it wraps, whose reads may warn ([`ConnReader`]).
-fn raise_open_held(cx: &mut Cx, n: i32) -> RResult<()> {
-    let held = with_conn(cx, n, |c| c.take_held())?;
-    raise_held(cx, n, held)
+/// Give R what an open's read held, then the error GNU R raises in it:
+/// `gzcon_open` reads the header through the connection it wraps, whose
+/// reads may warn ([`ConnReader`]) or fail ([`GzconConn::open_err`]).
+fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
+    let (id, held, err) = with_conn(cx, n, |c| (c.id, c.take_held(), c.take_open_err()))?;
+    raise_held(cx, n, id, held)?;
+    match err {
+        Some(m) => Err(cx.error(&m)),
+        None => Ok(()),
+    }
 }
 
 /// `con->open(con)` with `mode` in place for the call (serialize's
@@ -2641,7 +2821,7 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
     }
     let r = if warned.is_ok() { with_conn(cx, ncon as i32, open_conn)? } else { Ok(()) };
     if warned.is_ok() {
-        warned = raise_open_held(cx, ncon as i32);
+        warned = finish_open(cx, ncon as i32);
     }
     if warned.is_ok()
         && let Err(w) = &r
@@ -3277,7 +3457,14 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         "gzcon",
         &desc,
         nmode,
-        Imp::Gzcon(Box::new(GzconConn { inner, level: level as u32, allow: allow != 0, io: None })),
+        Imp::Gzcon(Box::new(GzconConn {
+            inner,
+            level: level as u32,
+            allow: allow != 0,
+            io: None,
+            held: Vec::new(),
+            open_err: None,
+        })),
     );
     con.set_text(text != 0);
     con.set_is_gzcon(true);
@@ -3289,7 +3476,7 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             cx.warning(&w)?;
         }
         let r = with_conn(cx, icon, gzcon_open)?;
-        raise_open_held(cx, icon)?;
+        finish_open(cx, icon)?;
         if let Err((w, true)) = r {
             cx.warning(&w)?;
         }
@@ -3938,5 +4125,147 @@ mod gz_reader_tests {
         let mut r = GzReader::new(ThenNeg(gz(b"abc")[..10].to_vec(), false), GzKind::Con, true);
         assert!(matches!(r.check_header().unwrap(), super::Header::Ok));
         assert_eq!(read(&mut r, 100), (u32::MAX as usize, vec![]));
+    }
+}
+
+#[cfg(test)]
+mod gz_conn_tests {
+    //! The connection layer over the gzip readers, without a `Cx`: what a
+    //! gzcon's reads of a damaged gzfile hold, the state they reach, and
+    //! fgetc's requests for a gzip read made outside the borrow.
+    use super::{
+        Conn, ConnReader, FgetcErr, GZ_INVALID, GzFile, GzIo, GzKind, GzReader, GzconConn, GzconIo, Held, Imp, R_EOF,
+        Zerr, buff_fill_held, buff_init, conn_fgetc, conn_read_raw_held,
+    };
+    use std::io::Write;
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn bad_crc(data: &[u8]) -> Vec<u8> {
+        let mut b = gz(data);
+        let k = b.len() - 7;
+        b[k] ^= 1;
+        b
+    }
+
+    /// An open gzfile connection reading `bytes`, in `mode`.
+    fn gzfile(bytes: &[u8], mode: &str) -> Conn {
+        let p = std::env::temp_dir().join(format!(
+            "robigo-gz-conn-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&p, bytes).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let r = GzReader::new(f, GzKind::File, true);
+        let mut c = Conn::new("gzfile", b"x", mode, Imp::Gz(GzFile { compress: 6, io: Some(GzIo::Read(r)) }));
+        c.set_isopen(true);
+        c.set_canread(true);
+        c.set_text(!mode.contains('b'));
+        if c.text() {
+            buff_init(&mut c);
+        }
+        c
+    }
+
+    /// A gzcon over `inner`, its header read.
+    fn gzcon(inner: Conn) -> Conn {
+        let r = GzReader::new(ConnReader { con: std::ptr::null_mut(), held: Vec::new() }, GzKind::Con, true);
+        let g = GzconConn {
+            inner: Box::new(inner),
+            level: 6,
+            allow: true,
+            io: Some(GzconIo::Read(r)),
+            held: Vec::new(),
+            open_err: None,
+        };
+        let mut c = Conn::new("gzcon", b"gzcon(x)", "rb", Imp::Gzcon(Box::new(g)));
+        c.set_isopen(true);
+        c.set_canread(true);
+        let Imp::Gzcon(g) = &mut c.imp else { unreachable!() };
+        g.reading(|r| r.check_header().unwrap()).unwrap();
+        c
+    }
+
+    fn read(c: &mut Conn, n: usize) -> (std::io::Result<Vec<u8>>, Vec<Held>) {
+        let mut b = vec![0; n];
+        let mut held = c.take_held();
+        let r = conn_read_raw_held(c, &mut b, 0, &mut held).map(|k| b[..k.min(n)].to_vec());
+        (r, held)
+    }
+
+    fn inner_warn(z: Zerr) -> Held {
+        Held::Warn { msg: GZ_INVALID, z, depth: 1, fill: false }
+    }
+
+    #[test]
+    fn a_gzcon_over_a_damaged_gzfile_errs_at_the_read_that_reaches_the_member_end() {
+        // the gzfile's trailer warns as the gzcon's open reads its header
+        let mut c = gzcon(gzfile(&bad_crc(&gz(b"inner data")), "rb"));
+        assert_eq!(c.take_held(), vec![inner_warn(Zerr::StreamEnd)]);
+        for want in [&b"inn"[..], b"er ", b"dat"] {
+            let (r, held) = read(&mut c, 3);
+            assert_eq!(r.unwrap(), want);
+            assert!(held.is_empty());
+        }
+        // the member's end reads the gzfile again: its -1 warns, and is
+        // gzcon_check_header's error, met here and not when the block was
+        // filled
+        let (r, held) = read(&mut c, 3);
+        assert_eq!(r.unwrap_err().to_string(), "error reading from the connection");
+        assert_eq!(held, vec![inner_warn(Zerr::DataError)]);
+        // the gzcon's stream at its end: later reads give nothing
+        assert_eq!(c.gz_z_err(0), Some(Zerr::StreamEnd));
+        let (r, held) = read(&mut c, 3);
+        assert_eq!(r.unwrap(), b"");
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_wrapped_readers_state_is_reached_and_restored_by_depth() {
+        let mut c = gzcon(gzfile(&bad_crc(&gz(b"inner data")), "rb"));
+        assert_eq!(c.gz_z_err(1), Some(Zerr::DataError));
+        c.gz_restore(1, Zerr::StreamEnd, false);
+        assert_eq!(c.gz_z_err(1), Some(Zerr::StreamEnd));
+        assert_eq!(c.gz_z_err(0), Some(Zerr::Ok));
+    }
+
+    #[test]
+    fn fgetc_asks_for_a_gzip_read_and_keeps_its_cr_across_it() {
+        let mut c = gzfile(&gz(b"a\rb"), "rb");
+        let next = |c: &mut Conn, v: u8| {
+            assert!(matches!(conn_fgetc(c, None), Err(FgetcErr::Need)));
+            c.ready = Some(v as i32);
+        };
+        next(&mut c, b'a');
+        assert_eq!(conn_fgetc(&mut c, None).unwrap(), b'a' as i32);
+        next(&mut c, b'\r');
+        // the CR's next character needs a read too: the CR is kept for it
+        assert!(matches!(conn_fgetc(&mut c, None), Err(FgetcErr::Need)));
+        assert!(c.cr_pending);
+        // (drive_need: the read made, the CR kept)
+        c.ready = Some(b'b' as i32);
+        assert_eq!(conn_fgetc(&mut c, None).unwrap(), b'\n' as i32);
+        assert_eq!(conn_fgetc(&mut c, None).unwrap(), b'b' as i32, "the character after the CR, saved");
+        assert!(matches!(conn_fgetc(&mut c, None), Err(FgetcErr::Need)));
+        c.ready = Some(R_EOF);
+        assert_eq!(conn_fgetc(&mut c, None).unwrap(), R_EOF);
+    }
+
+    #[test]
+    fn a_text_fill_holds_its_warning_as_a_fills() {
+        let mut c = gzfile(&bad_crc(b"a\nb\n"), "r");
+        let mut held = Vec::new();
+        assert_eq!(buff_fill_held(&mut c, &mut held).unwrap(), 4);
+        assert_eq!(held, vec![Held::Warn { msg: GZ_INVALID, z: Zerr::StreamEnd, depth: 0, fill: true }]);
+        assert_eq!(c.c.buff_stored_len, 4);
+        let mut held = Vec::new();
+        assert_eq!(buff_fill_held(&mut c, &mut held).unwrap_err().to_string(), "error reading from the connection");
+        assert_eq!(held, vec![Held::Warn { msg: GZ_INVALID, z: Zerr::DataError, depth: 0, fill: true }]);
     }
 }

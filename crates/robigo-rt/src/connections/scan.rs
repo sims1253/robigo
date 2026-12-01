@@ -7,11 +7,12 @@
 //! (`file = ""`) say they are not implemented yet.
 //!
 //! The reading runs with the connection borrowed (`Rconn_fgetc` per
-//! character), or for a gzip stream, whose fills may warn, borrowed per
-//! character ([`super::Shared`]); scan's own warnings are given after it,
-//! in the order they arose, then its error if it stopped at one.
+//! character), scan's own warnings given after it in the order they arose,
+//! then its error if it stopped at one; or, for a gzip stream, whose fills
+//! may warn, borrowed per character ([`super::Shared`]), scan's warnings
+//! given as they arise.
 
-use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, flags, our_fgetc, with_conn};
+use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, close_quiet, flags, our_fgetc, with_conn};
 use robigo_heap::types::{LGLSXP, NILSXP, STRSXP, VECSXP};
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
@@ -59,6 +60,15 @@ fn strlen(b: &[u8]) -> usize {
 }
 
 impl Local<'_> {
+    /// scan.c's `warning(msg)`: in the read where the connection is not
+    /// borrowed ([`Getc::warning`]), else after it, in order.
+    fn warn(&mut self, con: &mut impl Getc, msg: &'static str) -> Result<(), IoErr> {
+        if !con.warning(msg)? {
+            self.warnings.push(msg);
+        }
+        Ok(())
+    }
+
     // R: scan.c:scanchar_raw (not the console)
     fn raw(&mut self, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut c = con.getc()?;
@@ -194,7 +204,7 @@ impl Local<'_> {
                         buf.push(c as u8);
                     }
                     if c == R_EOF {
-                        self.warnings.push("EOF within quoted string");
+                        self.warn(con, "EOF within quoted string")?;
                     }
                     c = self.scanchar(false, con)?;
                     mm = buf.len();
@@ -247,7 +257,7 @@ impl Local<'_> {
                                 buf.push(c as u8);
                             }
                             if c == R_EOF {
-                                self.warnings.push("EOF within quoted string");
+                                self.warn(con, "EOF within quoted string")?;
                             }
                             c = self.scanchar(true, con)?;
                             if c == quote {
@@ -451,7 +461,7 @@ fn scan_frame(
     // done:
     if colsread != 0 {
         if !fill {
-            d.warnings.push("number of items read is not a multiple of the number of columns");
+            d.warn(con, "number of items read is not a multiple of the number of columns")?;
         }
         // (an empty item: NA only if na.strings has "")
         for k in colsread..nc {
@@ -739,11 +749,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     // closes a connection scan opened)
     let close_on_error = |cx: &mut Cx, e: robigo_rtcore::RError| -> robigo_rtcore::RError {
         if !wasopen {
-            let _ = with_conn(cx, ii, |c| {
-                if c.isopen() {
-                    close_conn(c);
-                }
-            });
+            close_quiet(cx, ii);
         }
         e
     };

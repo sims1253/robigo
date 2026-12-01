@@ -3,7 +3,9 @@
 //! `con->read` and `con->write` (past the text buffer and the pushback, as
 //! GNU R's do).
 
-use super::{NA_INTEGER, close_conn, conn_write, flags, open_with_mode, read_cx, translate_char0, with_conn};
+use super::{
+    NA_INTEGER, close_conn, close_quiet, conn_write, flags, open_with_mode, read_cx, translate_char0, with_conn,
+};
 use robigo_numerics::ldouble::LDouble;
 use robigo_rtbuiltins::builtin::as_vec_size;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
@@ -258,7 +260,8 @@ pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     if let Some(ncon) = ncon
         && !wasopen
     {
-        let err = with_conn(cx, ncon, close_conn)?;
+        // (quiet: a handler may have closed it; the read's error unwinds)
+        let err = close_quiet(cx, ncon);
         if body.is_err()
             && let Some(w) = err
         {
