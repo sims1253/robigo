@@ -100,10 +100,10 @@ pub enum Started {
 /// the temporary directory, the environment the start reads (`R_HOME`
 /// naming `home`, which base's R code reads through `R.home()`; the
 /// variables `etc/Renviron` sets), and the grant of environment writes the
-/// system profile's `Sys.setenv` needs. It also holds the heap's torture through the start, if it holds
-/// it (`Cx::hold_torture_until_armed`), before `robigo_rt::install`, which
-/// samples the hold for retry torture; this arms it at the start's end,
-/// where ROBIGO_FAIL_ALLOC_AT is armed.
+/// system profile's `Sys.setenv` needs. It also holds the heap's torture
+/// through the start, if it holds it (`Cx::hold_torture_until_armed`),
+/// before `robigo_rt::install`, which samples the hold for retry torture;
+/// this arms it at the start's end, where ROBIGO_FAIL_ALLOC_AT is armed.
 pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
     match robigo_rt::base::stage0(cx, home)? {
         // an error in base's file or the system profile, and R halts
