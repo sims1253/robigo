@@ -1412,6 +1412,10 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                                 View::Expr(v) => s.root(cx, v.get(i)),
                                 _ => unreachable!("robigo: an expression vector"),
                             };
+                            // R_Srcref = getSrcref(srcrefs, i) (the record
+                            // puts the caller's back at its end)
+                            let sr = block_srcref(cx, expr.bind(cx), i);
+                            cx.set_srcref(sr);
                             let r = s.capture(cx, |cx, o| eval(cx, e, env, o))?;
                             last.replace_from(cx, r);
                         }
@@ -1424,4 +1428,31 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
             })
         })
     })
+}
+
+/// `getSrcref(getBlockSrcrefs(x), i)`: element `i` of `x`'s `srcref`
+/// attribute when that is a list and the element an integer vector of at
+/// least 6, else R_NilValue.
+// R: eval.c:getBlockSrcrefs, getSrcref
+fn block_srcref<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Ref<'g> {
+    let sym = prims::state(cx).syms.srcref;
+    let nil = cx.nil();
+    let mut a = match x.attrib() {
+        Some(a) => a,
+        None => return nil,
+    };
+    loop {
+        let Some(c) = a.as_cons() else { return nil };
+        if c.tag().sexp() == sym {
+            let v = c.car();
+            return match v.view() {
+                robigo_rtcore::View::List(l) if i < l.len() => {
+                    let r = l.get(i);
+                    if r.sexptype() == INTSXP && r.len().is_some_and(|n| n >= 6) { r } else { nil }
+                }
+                _ => nil,
+            };
+        }
+        a = c.cdr();
+    }
 }
