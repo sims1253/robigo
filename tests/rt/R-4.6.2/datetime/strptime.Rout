@@ -106,6 +106,7 @@ yday : [1] NA NA
 isdst : [1] 0 0
 zone : [1] "UTC" "UTC"
 gmtoff : [1] 0 0
+[1] 168  69
 sec : [1]  0  0  0 12
 min : [1]  0  0 11 11
 hour : [1]  0  0 10 10
@@ -227,6 +228,7 @@ yday : integer(0)
 isdst : integer(0)
 zone : character(0)
 gmtoff : integer(0)
+[1] NA
 sec : [1] 2.5
 min : [1] 0
 hour : [1] 0

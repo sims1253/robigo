@@ -28,7 +28,9 @@ show(strptime(c("2024 10 3", "2024 00 0"), "%Y %U %u", tz = "UTC"))
 show(strptime("2024 10 1", "%Y %W %w", tz = "UTC"))
 # (leap years: a run on February 29 borrows that day; 68 is 2068 without %C)
 show(strptime(c("20 24", "19 68"), "%C %y", tz = "UTC"), today = 1:2, year = TRUE)
-show(strptime(c("68", "69"), "%y", tz = "UTC")$year)
+# %y's cutoff: 68 is 2068, 69 is 1969 (a whole date, so no day is
+# borrowed from today: 1969 has no February 29)
+print(strptime(c("68-01-01", "69-01-01"), "%y-%m-%d", tz = "UTC")$year)
 # the composite formats
 show(strptime(c("2001-02-03", "02/03/04", "10:11", "10:11:12"), c("%F", "%D", "%R", "%T"), tz = "UTC"), today = 3:4)
 show(strptime("Sat Feb  3 04:05:06 2001", "%c", tz = "UTC"))
@@ -47,7 +49,7 @@ show(strptime(c("2020-13-01", "x", NA, "2020-1-1junk"), "%Y-%m-%d", tz = "UTC"))
 show(strptime(character(0), "%Y", tz = "UTC"))
 # a missing day of the month with a month is invalid; a year alone takes
 # today's month and day
-show(strptime("2001 03", "%Y %m", tz = "UTC")$mday)
+print(strptime("2001 03", "%Y %m", tz = "UTC")$mday)
 # %OS reads with wcstod in the UTF-8 locale (its white space), a negative
 # week-derived day of the year (C reads before __mon_yday's leap row)
 show(strptime("2000-01-01/ 2.5!", "%F/%OS!", tz = "UTC"))
