@@ -24,7 +24,7 @@ smallvec = "1"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 # Native code for hot loops (src/jit.rs).
 cranelift-codegen = "0.137"
-cranelift-frontend = "0.137"
+cranelift-frontend = "0.138"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
 cranelift-native = "0.137"
