@@ -168,19 +168,24 @@ fn help_needs_no_tree() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The start-up options robigo-rt has nothing for are refused in the
-/// argument loop, before the tree is looked for: `--verbose` (GNU R's
-/// R_Verbose, which `options("verbose")` would report TRUE) and `--save`.
+/// The start-up options robigo-rt has nothing for are refused before the
+/// tree is looked for: `--save`, and `--verbose` before the script, which
+/// is R's R_Verbose (`options("verbose")` TRUE, the start's reports) under
+/// `-f` and Rscript's report of the R command it runs under `-e`. After an
+/// `-e`, `--verbose` is Rscript's argument for the expressions, so the start
+/// goes on to the missing tree.
 #[test]
 fn unimplemented_start_up_options_are_refused() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-no-tree-refused-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for (arg, what) in [("--verbose", "--verbose (R_Verbose)"), ("--save", "--save (the workspace saved at the end)")] {
-        let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
-            .args([arg, "-e", "1"])
-            .output()
-            .expect("running robigo-rt");
+    let cases: [(&[&str], &str); 3] = [
+        (&["--verbose", "-f", "x.R"], "--verbose (R_Verbose)"),
+        (&["--verbose", "-e", "1"], "--verbose (Rscript's report of the R command it runs)"),
+        (&["--save", "-e", "1"], "--save (the workspace saved at the end)"),
+    ];
+    for (args, what) in cases {
+        let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())]).args(args).output().expect("running robigo-rt");
         assert_eq!(
             (
                 String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -188,9 +193,16 @@ fn unimplemented_start_up_options_are_refused() {
                 out.status.code()
             ),
             (String::new(), format!("robigo-rt: {what} is not implemented yet\n"), Some(2)),
-            "{arg}"
+            "{args:?}"
         );
     }
+    let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
+        .args(["-e", "1", "--verbose"])
+        .output()
+        .expect("running robigo-rt");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("robigo-rt: R_HOME ("), "{err:?}");
+    assert_eq!(out.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

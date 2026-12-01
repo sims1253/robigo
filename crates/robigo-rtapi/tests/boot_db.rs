@@ -928,7 +928,8 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
         )
     };
     let opts_args: &[&std::ffi::OsStr] = &["--vanilla".as_ref(), "--no-echo".as_ref(), "-e".as_ref(), opts.as_ref()];
-    let r = boot_bin(&bin, opts_args, &[("R_ENABLE_JIT", "0".as_ref())]);
+    let off = ["R_KEEP_PKG_SOURCE", "R_KEEP_PKG_PARSE_DATA", "R_C_BOUNDS_CHECK"];
+    let r = boot_bin_reading(&bin, opts_args, &[("R_ENABLE_JIT", "0".as_ref())], &off, None);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), (init_options("FALSE", "FALSE").as_str(), "", Some(0)));
     let yes: &std::ffi::OsStr = "yes".as_ref();
     let on = [

@@ -290,6 +290,8 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // R_Quiet and R_NoEcho (R_common_command_line), and whether the save
     // action is given (SA_NOSAVE: --vanilla, --no-save, --no-echo)
     let (mut quiet, mut no_echo, mut save_given) = (false, false, false);
+    // --verbose before the script: R's R_Verbose, or Rscript's own
+    let mut verbose = false;
     // --interactive (force_interactive); --no-readline is robigo-rt's only
     // console (it has no readline)
     let mut force_interactive = false;
@@ -356,12 +358,12 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
             b"--no-init-file" => st.init_file = false,
             b"--no-restore" | b"--no-restore-data" => restore = Some(false),
             b"--restore" => restore = Some(true),
-            // R: CommandLineArgs.c:R_common_command_line (R_Verbose: the
-            // start's and the collector's reports, and options(verbose))
-            b"--verbose" => {
-                eprintln!("robigo-rt: --verbose (R_Verbose) is not implemented yet");
-                return 2;
-            }
+            // after -e, Rscript's: the expressions' argument (its e_mode,
+            // PR#18102), for commandArgs()
+            // R: unix/Rscript.c:main
+            b"--verbose" if !exprs.is_empty() => {}
+            // refused below, by mode
+            b"--verbose" => verbose = true,
             b"--interactive" => (force_interactive, after_interactive) = (true, true),
             b"--no-readline" => {}
             _ if b.starts_with(b"--default-packages=") => {}
@@ -411,6 +413,16 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
         }
         stdin = f.is_none();
         file = f;
+    }
+    // R's --verbose is R_Verbose (R_common_command_line): options(verbose)
+    // TRUE, and the start's, the console's and the collector's reports.
+    // Rscript's is its own (it prints the R command it runs, and R starts
+    // without it). robigo-rt has neither.
+    // R: CommandLineArgs.c:R_common_command_line; unix/Rscript.c:main
+    if verbose {
+        let what = if r_mode { "R_Verbose" } else { "Rscript's report of the R command it runs" };
+        eprintln!("robigo-rt: --verbose ({what}) is not implemented yet");
+        return 2;
     }
     // Rscript runs R with --no-restore before the user's options (a FILE or
     // -e); R restores unless told not to
