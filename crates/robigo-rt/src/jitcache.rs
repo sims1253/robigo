@@ -21,6 +21,13 @@
 //! under a moving collection, and GNU R's addresses are its own, so which
 //! bodies share a slot (and evict each other) can differ from GNU R's.
 //!
+//! An entry's code is either robigo-rt's Rust compiler's (V2's code object)
+//! or, when the JIT's compiles are cmp.R's (`ROBIGO_RT_COMPILER=always`,
+//! [`crate::jit::Compiler`]), GNU R's: the BCODESXP `tryCmpfun` made, which
+//! a hit installs as the closure's BODY (`SET_BODY(fun,
+//! jit_cache_code(entry))`), its translation shared through the BCODESXP.
+//! Either kind is found whatever the switch says.
+//!
 //! The cache's objects hang off one VECSXP the isolate roots (GNU R's
 //! `R_PreserveObject(JIT_cache)`).
 
@@ -288,12 +295,21 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
                 unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
                 return Ok(());
             }
+            Hit::Bytecode(code) => {
+                // SAFETY: a rooted closure and a cache entry's BCODESXP:
+                // BODY is its cdr, the store keeps counts and the barrier.
+                unsafe { op.bind(cx).sexp().set_cdr(code) };
+                return Ok(());
+            }
             Hit::EnvMismatch => {
                 set_nojit(cx, op);
                 return Ok(());
             }
             Hit::None => {}
         }
+    }
+    if prims::state(cx).compiler.cmp_r() {
+        return cmpfun1_installed(cx, op, hash);
     }
     let Some(code) = crate::compile::compile_closure_bc(cx, op)? else {
         set_nojit(cx, op);
@@ -305,6 +321,38 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
         enter(cx, op, h)?;
     }
     Ok(())
+}
+
+/// `R_cmpfun`'s compile after a cache miss when it is cmp.R's
+/// (`R_cmpfun1`: `compiler:::tryCmpfun`): a result whose BODY is not byte
+/// code (cmp.R failed or declined) marks `op` `NOJIT`; else the result is
+/// cached (`set_jit_cache_entry(hash, val)`) and its BODY becomes `op`'s.
+// R: eval.c:R_cmpfun
+fn cmpfun1_installed(cx: &mut Cx, op: Root<'_>, hash: Option<u64>) -> RResult<()> {
+    if let Some(s) = &prims::state(cx).jit_stats {
+        s.closures.set(s.closures.get() + 1);
+    }
+    cx.scope(|cx, s| {
+        let o = s.out(cx);
+        let val = o.root();
+        jit::cmpfun1(cx, op, o)?;
+        // SAFETY: a rooted value; a closure's BODY is its cdr.
+        let bc = unsafe {
+            let v = val.bind(cx).sexp();
+            v.typ() == CLOSXP && v.cdr().typ() == BCODESXP
+        };
+        if !bc {
+            set_nojit(cx, op);
+            return Ok(());
+        }
+        if let Some(h) = hash {
+            enter(cx, val, h)?;
+        }
+        // SAFETY: rooted closures: BODY is the cdr, the store keeps counts
+        // and the barrier.
+        unsafe { op.bind(cx).sexp().set_cdr(val.bind(cx).sexp().cdr()) };
+        Ok(())
+    })
 }
 
 fn set_nojit(cx: &Cx, op: Root<'_>) {
@@ -323,6 +371,8 @@ enum Hit {
     Reshape(Sexp),
     /// An entry of this hash whose environment does not match.
     EnvMismatch,
+    /// The entry's byte code (cmp.R's BCODESXP), the closure's BODY to be.
+    Bytecode(Sexp),
 }
 
 /// The cache's answer for closure `op` with hash `h`
@@ -374,7 +424,9 @@ fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
             }
         }
         let code = el(E_CODE);
-        if crate::code::is_closure_code(cx, code, crate::ir::Profile::Bc, f.car()) {
+        if code.typ() == BCODESXP {
+            Hit::Bytecode(code)
+        } else if crate::code::is_closure_code(cx, code, crate::ir::Profile::Bc, f.car()) {
             Hit::Code(code)
         } else {
             Hit::Reshape(code)
@@ -382,7 +434,8 @@ fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
     }
 }
 
-/// `set_jit_cache_entry(hash, fun)` for the compiled closure `op`.
+/// `set_jit_cache_entry(hash, fun)` for the compiled closure `op` (V2's
+/// code in its 4th word, or a BCODESXP BODY).
 // R: eval.c:set_jit_cache_entry
 fn enter(cx: &mut Cx, op: Root<'_>, h: u64) -> RResult<()> {
     if prims::state(cx).jit_cache.borrow().entries.is_none() {
@@ -430,8 +483,17 @@ unsafe fn make_entry(cx: &Cx, f: Sexp) -> Result<Sexp, NeedGc> {
             None => nil,
         };
         let e = cx.alloc_vector_raw(VECSXP, E_LEN)?;
-        e.set_elt(E_BODY, f.cdr());
-        e.set_elt(E_CODE, f.aux());
+        if f.cdr().typ() == BCODESXP {
+            // GNU R's entry: the byte code, whose expression
+            // (`jit_cache_expr`: bytecodeExpr, its first constant) a lookup
+            // compares, kept here as the body
+            let src = robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(f.cdr(), cx)).sexp();
+            e.set_elt(E_BODY, src);
+            e.set_elt(E_CODE, f.cdr());
+        } else {
+            e.set_elt(E_BODY, f.cdr());
+            e.set_elt(E_CODE, f.aux());
+        }
         e.set_elt(E_TOP, top);
         e.set_elt(E_LOCALS, locals);
         e.set_elt(E_SRCREF, srcref(cx, f).unwrap_or(nil));

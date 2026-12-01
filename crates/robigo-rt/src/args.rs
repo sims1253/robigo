@@ -1758,7 +1758,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // SAFETY: the call's `FillData` (`CallState::fill`), which only this
     // function reads or writes until it returns.
     let fill = unsafe { &mut *st.fill.as_ptr() };
-    let code = closure_code(cx, op)?;
+    let code = closure_code(cx, op, call, rho)?;
     // SAFETY: a code object of this isolate.
     let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
     // the profile of the code making the call: a constant argument of

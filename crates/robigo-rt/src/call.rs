@@ -206,8 +206,8 @@ pub fn apply_closure_generic(
     args::apply(cx, call, op, Source::Generic(generic), None, rho, None, Some(supplied), false, out)
 }
 
-/// The code object a call of closure `op` runs, after GNU R's JIT
-/// decision for the call ([`crate::jit::closure_profile`]): its 4th word,
+/// The code object a call of closure `op` (`call`, from `rho`) runs, after
+/// GNU R's JIT decision for the call ([`crate::jit::closure_profile`]): its 4th word,
 /// compiled on first use for its formals (whose shape the frame takes).
 ///
 /// - `Eval`: closures made by one `function` expression share its body and
@@ -218,7 +218,7 @@ pub fn apply_closure_generic(
 ///   compiled (by the JIT, by the code that made it). Never shared through
 ///   the body: the decisions depend on the environment.
 #[inline(always)]
-pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
+pub fn closure_code(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>) -> RResult<Sexp> {
     // the common case: a compiled closure (no forced profile, byte code
     // enabled) whose `Bc` code for its formals is attached, as
     // `closure_profile` and the check below would find it
@@ -234,13 +234,13 @@ pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
             return Ok(f.aux());
         }
     }
-    closure_code_slow(cx, op)
+    closure_code_slow(cx, op, call, rho)
 }
 
 /// [`closure_code`] past its common case.
 #[inline(never)]
-fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
-    let profile = crate::jit::closure_profile(cx, op)?;
+fn closure_code_slow(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>) -> RResult<Sexp> {
+    let profile = crate::jit::closure_profile(cx, op, call, rho)?;
     let f = op.bind(cx).sexp();
     // SAFETY: a rooted closure: its 4th word is R_NilValue or a code object
     // this module stored; its body's 4th word too, if it is a call.

@@ -925,6 +925,10 @@ unsafe fn function_context(
 /// fails (`tryCompile` returns the call; it runs uncompiled).
 // R: eval.c:R_compileExpr; cmp.R:compile
 pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
+    if prims::state(cx).compiler.cmp_r() {
+        // GNU R's own path (ROBIGO_RT_COMPILER=always)
+        return crate::jit::compile_top_loop(cx, call, rho);
+    }
     crate::conditions::try_cmpfun(cx, |cx| compile_loop(cx, call, rho))
 }
 
