@@ -156,15 +156,16 @@ unsafe fn package_env_name(cx: &Cx, s: Sexp) -> Sexp {
     name_attr(cx, s).expect("robigo: not a package environment")
 }
 
-/// The connection stream's read: exactly `buf.len()` bytes (`InBytesConn`).
-pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8]) -> Result<(), String> {
-    connections::read_raw(cx, n, buf)
+/// The connection stream's read: exactly `buf.len()` bytes (`InBytesConn`),
+/// what a gzip stream's reader warns or prints held in `held`.
+pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<connections::Held>) -> Result<(), String> {
+    connections::read_raw(cx, n, buf, held)
 }
 
-/// What the connection stream's reads gave R so far, given
+/// Give R what the connection stream's reads held
 /// ([`connections::raise_pending`]).
-pub(crate) fn conn_raise_pending(cx: &mut Cx, n: i32) -> RResult<()> {
-    connections::raise_pending(cx, n)
+pub(crate) fn conn_raise_pending(cx: &mut Cx, n: i32, held: Vec<connections::Held>) -> RResult<()> {
+    connections::raise_pending(cx, n, held)
 }
 
 // ---- argument helpers ---------------------------------------------------------

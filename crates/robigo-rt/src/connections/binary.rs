@@ -3,7 +3,7 @@
 //! `con->read` and `con->write` (past the text buffer and the pushback, as
 //! GNU R's do).
 
-use super::{NA_INTEGER, close_conn, conn_read_raw, conn_write, flags, open_with_mode, translate_char0, with_conn};
+use super::{NA_INTEGER, close_conn, conn_write, flags, open_with_mode, read_cx, translate_char0, with_conn};
 use robigo_numerics::ldouble::LDouble;
 use robigo_rtbuiltins::builtin::as_vec_size;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
@@ -18,14 +18,14 @@ const BLOCK: usize = 8096;
 /// `con->read(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
 /// read, or [`super::GZ_NEG`] (a damaged gzfile's -1 as C's `size_t`; a
 /// read the system fails reads none, as `fread` does; robigo-rt's own
-/// refusals are errors).
+/// refusals are errors). A gzip stream's warnings are given in the read
+/// ([`read_cx`]).
 fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
-    let r = with_conn(cx, ncon, |c| match conn_read_raw(c, buf) {
+    match read_cx(cx, ncon, buf)? {
         Ok(k) => Ok(k),
-        Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
+        Err(e) if e.raw_os_error().is_none() => Err(cx.error(&e.to_string())),
         Err(_) => Ok(0),
-    })?;
-    r.map_err(|m| cx.error(&m))
+    }
 }
 
 /// `con->write(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it

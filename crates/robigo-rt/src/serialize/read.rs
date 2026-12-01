@@ -251,10 +251,13 @@ pub(super) fn unserialize_at<const V: bool>(
 // R: serialize.c:R_SerializeInfo
 pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RResult<()> {
     in_format(cx, &mut inp)?;
-    let e = |cx: &mut Cx, inp: &InStream, m: String| inp.error(cx, &m);
-    let version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
-    let writer_version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
-    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
+    let e = |cx: &mut Cx, inp: &mut InStream, m: String| inp.error(cx, &m);
+    let version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
+    let writer_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
+    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
     let fmt = match inp.fmt {
         Format::Ascii | Format::AsciiHex => "ascii",
         Format::Binary => "binary",
@@ -262,11 +265,14 @@ pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RR
         Format::Any => return Err(cx.error("unknown input format")),
     };
     let native = if version == 3 {
-        let nelen = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
+        let nelen = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+        inp.sync(cx)?;
         if !(0..=R_CODESET_MAX).contains(&nelen) {
             return Err(cx.error("invalid length of encoding name"));
         }
-        Some(inp.string(cx, nelen as usize).map_err(|m| e(cx, &inp, m))?)
+        let v = inp.string(cx, nelen as usize).map_err(|m| e(cx, &mut inp, m))?;
+        inp.sync(cx)?;
+        Some(v)
     } else {
         None
     };
@@ -324,6 +330,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
         Ok(b) => [b[0], b[1]],
         Err(m) => return Err(inp.error(cx, &m)),
     };
+    inp.sync(cx)?;
     let ty = match b[0] {
         b'A' => Format::Ascii,
         b'B' => Format::Binary,
@@ -332,6 +339,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
             if let Err(m) = inp.in_bytes(cx, 1) {
                 return Err(inp.error(cx, &m));
             }
+            inp.sync(cx)?;
             Format::Ascii
         }
         _ => return Err(cx.error("unknown input format")),
@@ -381,14 +389,21 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     #[inline]
     fn int(&mut self, cx: &mut Cx) -> RResult<i32> {
         match self.inp.integer(cx) {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                // (what reads held: nothing raw is live across a read here)
+                self.inp.sync(cx)?;
+                Ok(v)
+            }
             Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
 
     fn string(&mut self, cx: &mut Cx, n: usize) -> RResult<Vec<u8>> {
         match self.inp.string(cx, n) {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                self.inp.sync(cx)?;
+                Ok(v)
+            }
             Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
@@ -1159,7 +1174,10 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                         return Err(self.inp.error(cx, &m));
                     }
                     // SAFETY: fresh, now filled.
-                    s.root(cx, unsafe { r(cx, v) })
+                    let x = s.root(cx, unsafe { r(cx, v) });
+                    // (rooted first: what the reads held may run R code)
+                    self.inp.sync(cx)?;
+                    x
                 }
                 STRSXP | VECSXP | EXPRSXP => {
                     let len = self.read_length(cx)?;
