@@ -157,7 +157,9 @@ unsafe fn package_env_name(cx: &Cx, s: Sexp) -> Sexp {
 }
 
 /// The connection stream's read: exactly `buf.len()` bytes (`InBytesConn`),
-/// what a gzip stream's reader warns or prints held in `held`.
+/// so `Ok(())` is a full fill of `buf` (a short read or a gzip stream's -1
+/// is an `Err`). What a gzip stream's reader warns or prints is collected
+/// into `held` ([`connections::Held`]) instead of being given to R here.
 pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<connections::Held>) -> Result<(), String> {
     connections::read_raw(cx, n, buf, held)
 }

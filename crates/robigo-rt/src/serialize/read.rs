@@ -1396,7 +1396,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         match t {
             BCREPREF => {
                 let i = self.int(cx)?;
-                let i = rep_index(cx, reps, i, "attempt access index {i}/{n} in VECTOR_ELT")?;
+                let i = rep_index(cx, &mut self.inp, reps, i, "attempt access index {i}/{n} in VECTOR_ELT")?;
                 // SAFETY: the rooted list (a standard VECSXP), `i` in range.
                 Ok(unsafe { *(reps.bind(cx).sexp().std_data() as *const Sexp).add(i) })
             }
@@ -1410,7 +1410,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 let mut pos = None;
                 if t == BCREPDEF {
                     let p = self.int(cx)?;
-                    pos = Some(rep_index(cx, reps, p, "attempt to set index {i}/{n} in SET_VECTOR_ELT")?);
+                    pos =
+                        Some(rep_index(cx, &mut self.inp, reps, p, "attempt to set index {i}/{n} in SET_VECTOR_ELT")?);
                     t = self.int(cx)?;
                 }
                 let (t, hasattr) = match t {
@@ -1556,12 +1557,14 @@ unsafe fn has_class(cx: &Cx, a: Sexp) -> bool {
 /// `reps`' index `i` as `VECTOR_ELT` and `SET_VECTOR_ELT` check it, with
 /// their message (`{i}` and `{n}` the index and the length).
 // R: memory.c:VECTOR_ELT, SET_VECTOR_ELT (the index check)
-fn rep_index(cx: &mut Cx, reps: Root<'_>, i: i32, msg: &str) -> RResult<usize> {
+/// (The error through `inp`, so that what the stream's reads held is given
+/// first, as GNU R gives it in the read.)
+fn rep_index(cx: &mut Cx, inp: &mut InStream, reps: Root<'_>, i: i32, msg: &str) -> RResult<usize> {
     // SAFETY: the rooted list.
     let n = unsafe { reps.bind(cx).sexp().std_len() } as i64;
     match usize::try_from(i) {
         Ok(k) if (k as i64) < n => Ok(k),
-        _ => Err(cx.error(&msg.replace("{i}", &i.to_string()).replace("{n}", &n.to_string()))),
+        _ => Err(inp.error(cx, &msg.replace("{i}", &i.to_string()).replace("{n}", &n.to_string()))),
     }
 }
 
