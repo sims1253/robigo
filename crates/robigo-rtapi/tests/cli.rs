@@ -365,7 +365,8 @@ fn a_missing_locale_warns_during_startup_and_uses_c() {
 /// LANG (the warnings were queued before it ran). With an `options(error)`
 /// handler R goes on: back after `.First.sys`'s `SETJMP`, it raises the
 /// warnings again from the first, which pass once the handler has lowered
-/// `warn`, and the start ends as usual (GNU R 4.6.2's, on the oracle).
+/// `warn`, after one retry or two, and the start ends as usual (GNU R
+/// 4.6.2's, on the oracle).
 #[test]
 fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-cli-deferred-{}", std::process::id()));
@@ -378,14 +379,19 @@ fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
     {
         warned.push_str(&format!("{}: Setting {c} failed, using \"C\" \n", i + 1));
     }
-    let args = ["--no-environ", "--no-site-file", "-e", "cat('script ran\\n')"];
+    let args = ["--no-environ", "--no-site-file", "-e", "cat('script ran', if (exists('n')) n, '\\n')"];
     let halted = (String::new(), format!("{converted}Execution halted\n"), 1);
     for (profile, want) in [
         ("options(warn = 2)\n", halted.clone()),
         ("options(warn = 2); Sys.unsetenv(c(\"LC_ALL\", \"LANG\"))\n", halted.clone()),
         (
             "options(warn = 2, error = function() options(warn = 0))\n",
-            ("script ran\n".to_string(), format!("{converted}{warned}"), 0),
+            ("script ran \n".to_string(), format!("{converted}{warned}"), 0),
+        ),
+        // (two retries: the warnings pass on the third pass)
+        (
+            "n <- 0\noptions(warn = 2, error = function() { n <<- n + 1; if (n >= 2) options(warn = 0) })\n",
+            ("script ran 2 \n".to_string(), format!("{converted}{converted}{warned}"), 0),
         ),
     ] {
         let prof = dir.join("profile.R");
