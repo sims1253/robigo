@@ -692,105 +692,17 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
     })
 }
 
-/// `R_getCurrentSrcref()` where a top-level loop `call` (as its code holds
-/// it) is handed to `tryCompile`: `R_Srcref` as `do_eval`'s loop sets it,
-/// each element's srcref of an expression vector (eval.c:3972). robigo-rt
-/// does not keep `R_Srcref` (its records would carry it into tracebacks,
-/// which take its srcrefs only partly), so the value is found here: the
-/// innermost record of `eval` holds the expression vector, and the element
-/// the loop is in, looked for by identity, gives its srcref. NULL when no
-/// such record holds the loop (a script's top level, whose parse keeps no
-/// srcrefs: Rscript's `keep.source` is FALSE). Nothing is stored, so an
-/// exit leaves nothing behind.
-///
-/// INTERIM(C1), the council's ruling pending: within an element, GNU R's
-/// `do_begin` sets each statement's srcref of a block (eval.c:2978-2996),
-/// so a loop inside braces gets its own; here it gets the element's.
-// R: eval.c:R_getCurrentSrcref, do_eval, getBlockSrcrefs, getSrcref
-fn loop_srcref(cx: &Cx, call: Sexp) -> Ref<'_> {
-    let st = prims::state(cx);
-    let nil = cx.nil();
-    let Some(i) = st.defs.iter().position(|d| d.internal() && d.name == "eval") else { return nil };
-    let eval_fn = st.objs[i].bind(cx).sexp();
-    let mut c = Some(cx.global_context());
-    while let Some(r) = c {
-        if r.callflag() & robigo_rtcore::ctxt::FUNCTION != 0 && r.callfun().sexp() == eval_fn {
-            let Some(expr) = r.promargs().and_then(|a| a.as_cons()).map(|a| a.car()) else { return nil };
-            if expr.sexptype() != EXPRSXP {
-                return nil;
-            }
-            let srcrefs = block_srcrefs(cx, expr);
-            let robigo_rtcore::View::Expr(v) = expr.view() else { return nil };
-            for k in 0..v.len() {
-                if holds(cx, v.get(k), call, 0) {
-                    return srcref_at(cx, srcrefs, k);
-                }
-            }
-            return nil;
-        }
-        c = r.next();
-    }
-    nil
-}
-
-/// Whether `call` is `x` or in it (function literals' bodies are not
-/// looked in: they do not run where `x` does).
-fn holds(cx: &Cx, x: Ref<'_>, call: Sexp, depth: u32) -> bool {
-    if x.sexp() == call {
-        return true;
-    }
-    // (deeper than any parse a script makes: not followed)
-    if depth > 1000 || x.sexptype() != LANGSXP {
-        return false;
-    }
-    let Some(c) = x.as_cons() else { return false };
-    if c.car().sexp() == prims::state(cx).syms.function {
-        return false;
-    }
-    let mut a = c.cdr();
-    while let Some(arg) = a.as_cons() {
-        if holds(cx, arg.car(), call, depth + 1) {
-            return true;
-        }
-        a = arg.cdr();
-    }
-    false
-}
-
-/// `getBlockSrcrefs(x)`: `x`'s `srcref` attribute when it is a list, else
-/// R_NilValue.
-// R: eval.c:getBlockSrcrefs
-fn block_srcrefs<'g>(cx: &'g Cx, x: Ref<'g>) -> Ref<'g> {
-    let sym = prims::state(cx).syms.srcref;
-    let mut a = x.attrib();
-    while let Some(c) = a.and_then(|a| a.as_cons()) {
-        if c.tag().sexp() == sym {
-            return if c.car().sexptype() == VECSXP { c.car() } else { cx.nil() };
-        }
-        a = Some(c.cdr());
-    }
-    cx.nil()
-}
-
-/// `getSrcref(srcrefs, i)`: element `i` when it is an integer vector of
-/// at least 6, else R_NilValue.
-// R: eval.c:getSrcref
-fn srcref_at<'g>(cx: &'g Cx, srcrefs: Ref<'g>, i: usize) -> Ref<'g> {
-    if let robigo_rtcore::View::List(l) = srcrefs.view()
-        && i < l.len()
-    {
-        let r = l.get(i);
-        if r.sexptype() == INTSXP && r.len().is_some_and(|n| n >= 6) {
-            return r;
-        }
-    }
-    cx.nil()
-}
-
 /// `R_compileExpr(expr, rho)`: `compiler:::tryCompile(quote(expr), rho,
 /// NULL, R_getCurrentSrcref())` evaluated in base, into `out` (byte code,
-/// or the expression where cmp.R fails), `R_Visible` kept; the srcref is
-/// [`loop_srcref`]'s.
+/// or the expression where cmp.R fails), `R_Visible` kept.
+///
+/// INTERIM(S3), step 6 of the council's ruling of 2026-12-01 (the
+/// 2026-12-02 tiebreak; docs/ledger/g3/2026-11-23-srcref-s1.md):
+/// `R_getCurrentSrcref()` is `R_Srcref`, which robigo-rt leaves NULL until
+/// S3 lands its writers (`do_eval`, `do_begin`, `eval`'s save and
+/// restore, `applyClosure`, bcEval's `srcrefsIndex`) with its readers
+/// (traceback, `sys.call`, error locations) together; GNU R passes the
+/// srcref of the statement running (`tests/rt/srcref/`).
 // R: eval.c:R_compileExpr, R_getCurrentSrcref
 fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();
@@ -799,7 +711,7 @@ fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRe
         let pk = cx.install_rooted(s, b"compiler")?;
         let fs = cx.install_rooted(s, b"tryCompile")?;
         let quote = cx.install_rooted(s, b"quote")?;
-        let srcref = s.root(cx, loop_srcref(cx, expr.bind(cx).sexp()));
+        let srcref = s.root(cx, cx.srcref());
         let call = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let f = cx.lang3(tc.bind(cx), pk.bind(cx), fs.bind(cx))?;

@@ -22,10 +22,13 @@ tests/rt/jit/compile-fundef-namespace.R
 tests/rt/jit/compile-fundef-under-evaluation.R
 tests/rt/jit/compile-jit-after-match.R
 tests/rt/jit/compile-jit-call-frame.R
+tests/rt/jit/compile-jit-nested-call.R
 tests/rt/jit/compile-jit-off-exit.R
 tests/rt/jit/compile-jit-reentry-body.R
+tests/rt/jit/compile-jit-reentry-compiles.R
 tests/rt/jit/compile-jit-reentry.R
-tests/rt/jit/compile-loop-srcref.R
+tests/rt/jit/compile-jit-reentry-reads.R
+tests/rt/jit/compile-loop-srcref-null.R
 tests/rt/jit/compile-options-browser.R
 tests/rt/jit/compile-options-callee-first.R
 tests/rt/jit/compile-options-cmpfun-notes.R
@@ -63,7 +66,5 @@ tests/rt/jit/compile-options-reads.R
 tests/rt/jit/compile-options-retry-warning-shadow.R
 tests/rt/jit/compile-options-suppressall.R
 tests/rt/jit/compile-scratch.R
+tests/rt/jit/compile-traceback-keep-source.R
 tests/rt/jit/compile-version-fallback.R
-tests/rt/jit/compile-jit-nested-call.R
-tests/rt/jit/compile-jit-reentry-compiles.R
-tests/rt/jit/compile-jit-reentry-reads.R

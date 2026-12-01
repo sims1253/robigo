@@ -1,0 +1,3 @@
+A loop, statement 3 of a block: tryCompile's srcref: line 3 
+B loop, element 2 of a vector:  tryCompile's srcref: line 2 
+C loop in a closure run as AST: D loop in a call's argument:    tryCompile's srcref: NULL 
