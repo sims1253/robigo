@@ -248,6 +248,7 @@ fn opts(column: &Column, bin: PathBuf) -> Options {
         timeout: std::time::Duration::from_secs(20),
         case_timeouts: Default::default(),
         skip: Default::default(),
+        require: Vec::new(),
         times: None,
         slots: None,
         env: Vec::new(),
@@ -798,6 +799,37 @@ fn a_skipped_case_is_not_run() {
     o.skip.insert("tests/rt/smoke/gone.R".into());
     let err = run(f.root(), &RT, &o).expect_err("a misspelt skip");
     assert!(err.contains("ROBIGO_CONF_SKIP names tests/rt/smoke/gone.R, which is no case's id"), "{err}");
+}
+
+/// ROBIGO_CONF_REQUIRE: an unmarked case it names fails the run when it
+/// fails, and passes it unmarked when it passes; a pattern that matches no
+/// case that ran is an error, and so is a run against another version.
+#[test]
+fn a_required_case_must_pass_marked_or_not() {
+    let f = rt_tree("require");
+    f.mark(&RT, "tests/r", "tests/r/basics/a.R");
+    let mut o = opts(&RT, cat());
+    o.require = vec!["tests/rt/smoke/".into()];
+    let r = run(f.root(), &RT, &o).unwrap();
+    assert_eq!(r.new_passes, ["tests/rt/smoke/one.R"], "passed, still unmarked");
+    assert!(!f.marker(&RT, "tests/rt", "smoke/one.R").exists());
+    let mut o = opts(&RT, stub());
+    o.require = vec!["tests/rt/smoke/".into()];
+    let err = run(f.root(), &RT, &o).expect_err("a required case that fails fails the run");
+    assert!(err.contains("2 ratcheted or required (ROBIGO_CONF_REQUIRE) script(s) regressed"), "{err}");
+    assert!(err.contains("tests/rt/smoke/one.R") && err.contains("tests/r/basics/a.R"), "{err}");
+    // without it the unmarked case's failure is only reported
+    let err = run(f.root(), &RT, &opts(&RT, stub())).unwrap_err();
+    assert!(err.contains("1 ratcheted script(s) regressed") && !err.contains("smoke/one.R"), "{err}");
+    let mut o = opts(&RT, cat());
+    o.require = vec!["tests/rt/smoke/gone".into()];
+    let err = run(f.root(), &RT, &o).expect_err("a misspelt requirement");
+    assert!(err.contains("ROBIGO_CONF_REQUIRE's \"tests/rt/smoke/gone\" matches no case that ran"), "{err}");
+    let mut o = opts(&RT, cat());
+    o.require = vec!["tests/rt/smoke/".into()];
+    o.version = "4.5.0".into();
+    let err = run(f.root(), &RT, &o).expect_err("another version checks no case");
+    assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
 }
 
 /// A filter must name a case of the column's suites; one that names only
