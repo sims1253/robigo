@@ -6,4 +6,4 @@
 | benchmarks/rt/mem/scalars.R | 59,040 (58,944-59,088) | - | - |
 | benchmarks/rt/mem/plist.R | 60,252 (60,224-60,336) | - | - |
 | benchmarks/rt/mem/henv.R | 52,872 (52,724-52,968) | - | - |
-robigo: /home/m0hawk/.cache/robigo-research/x3/bin/h24-n48/robigo-rt: sha256 02a4034fa63cb59c, build ID 133e83eaf00aa198, modified 2026-11-17T08:35:11Z; checkout nightly-2026-11-16-363-g4c05e858
+robigo: x3/bin/h24-n48/robigo-rt: sha256 02a4034fa63cb59c, build ID 133e83eaf00aa198, modified 2026-11-17T08:35:11Z; checkout nightly-2026-11-16-363-g4c05e858

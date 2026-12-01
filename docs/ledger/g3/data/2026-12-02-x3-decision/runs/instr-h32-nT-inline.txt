@@ -1,4 +1,4 @@
-robigo: /home/m0hawk/.cache/robigo-research/x3/bin/h32-nT/robigo-rt: sha256 7c3c11de8387b44a, build ID 541184d1f8147e29, modified 2026-11-17T07:28:14Z; checkout nightly-2026-11-16-363-g4c05e858
+robigo: x3/bin/h32-nT/robigo-rt: sha256 7c3c11de8387b44a, build ID 541184d1f8147e29, modified 2026-11-17T07:28:14Z; checkout nightly-2026-11-16-363-g4c05e858
 | row | group | robigo instr |
 |---|---|---:|
 | plain | calls | 1,918 |
