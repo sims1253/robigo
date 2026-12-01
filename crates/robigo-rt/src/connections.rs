@@ -1744,10 +1744,11 @@ pub fn c_fgetc_internal(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
 // R: connections.c:file_read (fread), gzfile_read
 pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RResult<usize> {
     let n = slot_c(cx, con)?;
-    if size == 0 {
-        return Ok(0);
-    }
-    match read_items(cx, n, buf, size)? {
+    // (an empty request still reaches the method: file_read moves to the
+    // read position first, which writes what is buffered; the division is
+    // kept off 0, and 0 items come back)
+    match read_items(cx, n, buf, size.max(1))? {
+        Ok(_) if size == 0 => Ok(0),
         Ok(k) => Ok(k),
         Err(e) => Err(cx.error(&e.to_string())),
     }
