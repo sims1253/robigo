@@ -280,3 +280,77 @@ raw(0)
 gzcon over a damaged gzfile
 warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
 [1] 4
+-- review 2: a gzcon over a gzfile whose content is gzip
+[1] 69 6e 6e
+[1] 65 72 20
+[1] 64 61 74
+warning invalid or incomplete compressed data | readBin(con, "raw", 3) 
+error error reading from the connection | readBin(con, "raw", 3) 
+raw(0)
+raw(0)
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from the connection | unserialize(con) 
+error error reading from connection | unserialize(con) 
+the open: a header cut short, a transparent stream refused
+warning invalid or incomplete compressed data | gzcon(gzfile(p, "rb")) 
+error error reading from the connection | gzcon(gzfile(p, "rb")) 
+warning invalid or incomplete compressed data | gzcon(gzfile(damaged(charToRaw("plain")), "rb"), allowNonCompressed = FALSE) 
+warning file stream does not have gzip magic number | gzcon(gzfile(damaged(charToRaw("plain")), "rb"), allowNonCompressed = FALSE) 
+[1] 1
+warning invalid or incomplete compressed data | gzcon(gzfile(p, "rb")) 
+[1] 1
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+raw(0)
+unserialize's header errors come after the warning
+warning invalid or incomplete compressed data | unserialize(con) 
+error cannot read workspace version 5 written by R 4.6.2; need R 2.3.0 or newer | unserialize(con) 
+warning invalid or incomplete compressed data | unserialize(con) 
+error invalid length of encoding name | unserialize(con) 
+a CR before a failing read
+[1] "invalid or incomplete compressed data"
+warning invalid or incomplete compressed data | readLines(con) 
+character(0)
+warning invalid or incomplete compressed data | readLines(con) 
+character(0)
+[1] "a"
+a read in a handler of unserialize's and load's warnings
+raw(0)
+[1] 1 2 3
+raw(0)
+[1] "x"
+options(warn = 2): the warning an error, the stream at its end
+warning invalid or incomplete compressed data | readLines(con) 
+warning invalid or incomplete compressed data | readLines(con) 
+error error reading from the connection | readLines(con) 
+warning invalid or incomplete compressed data | readLines(con) 
+error error reading from the connection | readLines(con) 
+several members, one damaged; trailing data after a member
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+ [1] 66 69 72 73 74 0a 73 65 63 6f 6e 64 0a
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+ [1] 66 69 72 73 74 0a 73 65 63 6f 6e 64 0a
+raw(0)
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+[1] 73 65 63 6f 6e 64 0a
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+[1] 73 65 63 6f 6e 64 0a
+raw(0)
+[1] 66 69 72 73 74 0a
+raw(0)
+warning file stream has trailing content that appears not to be compressed by gzip | readBin(con, "raw", 100) 
+[1] 66 69 72 73 74 0a
+[1] 01 02 03 04 05
+scan's own warnings among the stream's; read.dcf's last line
+warning invalid or incomplete compressed data | scan(gzfile(damaged(charToRaw("'abc")), "rb"), "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(gzfile(damaged(charToRaw("'abc")), "rb"), "", quiet = TRUE) 
+warning EOF within quoted string | scan(gzfile(damaged(charToRaw("'abc")), "rb"), "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(gzfile(damaged(charToRaw("'abc")), "rb"), "", quiet = TRUE) 
+[1] "abc"
+warning invalid or incomplete compressed data | read.dcf(gzfile(damaged(charToRaw("A: 1")), "rb")) 
+warning invalid or incomplete compressed data | read.dcf(gzfile(damaged(charToRaw("A: 1")), "rb")) 
+warning invalid or incomplete compressed data | read.dcf(gzfile(damaged(charToRaw("A: 1")), "rb")) 
+     A  
+[1,] "1"
