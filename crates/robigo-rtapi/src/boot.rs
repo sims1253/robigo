@@ -134,7 +134,8 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
 }
 
 /// The start's end, after base: the deferred `setlocale` failures as
-/// warnings (quiet when neither LANG nor LC_ALL is set and not empty), then
+/// warnings (quiet when neither LANG nor LC_ALL is set and not empty; an
+/// error under `options(warn = 2)`, which halts a script), then
 /// "During startup - " and every warning the start collected;
 /// `R_init_jit_enabled` (the compiler loaded when the JIT is on); then the
 /// boot boundary (with the freeze on, the first collection after it
@@ -145,8 +146,11 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
 fn finish(cx: &mut Cx, failed_locales: &[&'static str]) -> Started {
     let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
     if (set("LANG") || set("LC_ALL")) && !failed_locales.is_empty() {
-        for c in failed_locales {
-            let _ = cx.warning(&format!("Setting {c} failed, using \"C\"\n"));
+        let msgs: Vec<String> = failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect();
+        // (an error there, under options(warn = 2), and R halts)
+        if !robigo_rt::base::deferred_warnings(cx, &msgs) {
+            cx.reprintf(b"Execution halted\n");
+            return Started::Halt;
         }
     }
     // (every warning the start collected: .First.sys's for a default

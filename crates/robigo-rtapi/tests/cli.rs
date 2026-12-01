@@ -359,6 +359,46 @@ fn a_missing_locale_warns_during_startup_and_uses_c() {
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), status), ("ANSI_X3.4-1968 \n", 0));
 }
 
+/// A missing locale under a profile's `options(warn = 2)`: the first
+/// deferred warning is an error on the top level, and `check_session_exit`
+/// halts a script before it runs (GNU R 4.6.2's, on the oracle: status 1).
+/// With `options(catch.script.errors = TRUE)` GNU R goes back after the
+/// `SETJMP` and raises it again without end; robigo-rt refuses that and
+/// halts.
+#[test]
+fn a_deferred_warning_made_an_error_halts_the_start() {
+    let dir = std::env::temp_dir().join(format!("robigo-rt-cli-deferred-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let converted = "Error: (converted from warning) Setting LC_CTYPE failed, using \"C\"\n";
+    let args = ["--no-environ", "--no-site-file", "-e", "cat('script ran\\n')"];
+    for (profile, err) in [
+        ("options(warn = 2)\n", format!("{converted}Execution halted\n")),
+        (
+            "options(warn = 2, catch.script.errors = TRUE)\n",
+            format!(
+                "{converted}Error: robigo: going on after an error in a deferred start-up warning (GNU R raises it \
+                 again, without end) is not implemented yet\nExecution halted\n"
+            ),
+        ),
+    ] {
+        let prof = dir.join("profile.R");
+        std::fs::write(&prof, profile).unwrap();
+        let p = prof.to_str().unwrap();
+        let (out, got, status) = run_env(
+            &dir,
+            &args,
+            None,
+            &[("LC_ALL", "xx_YY.UTF-8"), ("R_PROFILE_USER", p), ("HOME", dir.to_str().unwrap())],
+        );
+        assert_eq!(
+            (String::from_utf8_lossy(&out).as_ref(), String::from_utf8_lossy(&got).as_ref(), status),
+            ("", err.as_str(), 1),
+            "{profile:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Under `LC_ALL=C`, GNU R's lexer does not skip a no-break space (it
 /// raises "invalid multibyte character in parser"), with any `n`: a finite
 /// `n` must not let the port's Unicode lexer skip it into a value. The text
