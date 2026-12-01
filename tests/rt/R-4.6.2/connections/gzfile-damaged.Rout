@@ -1,0 +1,475 @@
+-- the issue: a five-byte payload, one CRC byte flipped
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 100) 
+  warnings: 1 
+  value: raw 5 
+[1] 01 02 03 04 05
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 100) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 100) 
+[1] "invalid or incomplete compressed data"
+-- a bad trailer after 40000 bytes (more than one block)
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 1e+05) 
+  warnings: 1 
+  value: raw 40000 
+[1] TRUE
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 1e+05) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 1e+05) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 1e+05) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 1e+05) 
+  warnings: 0 
+  value: raw 15000 
+  warnings: 0 
+  value: raw 15000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 15000) 
+  warnings: 1 
+  value: raw 10000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 15000) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 15000) 
+integers: -1 is SIZE_MAX / 4 elements, so the read goes on
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 1e+05) 
+  warnings: 1 
+  value: integer 10000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 1e+05) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 1e+05) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 1e+05) 
+  warnings: 13 
+  value: integer 100000 
+  warnings: 0 
+  value: numeric 3000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "double", 3000) 
+  warnings: 1 
+  value: numeric 2000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "double", 3000) 
+  warnings: 1 
+  value: numeric 3000 
+  warning: invalid or incomplete compressed data | call: readBin(con, "double", 30000, size = 4) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "double", 30000, size = 4) 
+  warnings: 2 
+  error: error reading from the connection | call: readBin(con, "double", 30000, size = 4) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "double", 30000, size = 4) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "double", 30000, size = 4) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "complex", 3000) 
+  warnings: 1 
+  value: complex 2500 
+  warning: invalid or incomplete compressed data | call: readBin(con, "complex", 3000) 
+  warnings: 1 
+  value: complex 3000 
+-- text, a bad trailer
+  warnings: 0 
+  value: integer 1 
+characters: a byte per read, a failed read a NUL
+  warning: invalid or incomplete compressed data | call: readChar(con, 20) 
+  warning: invalid or incomplete compressed data | call: readChar(con, 20) 
+  warning: truncating string with embedded nuls | call: readChar(con, 20) 
+  warnings: 13 
+  value: character 1 
+  warning: invalid or incomplete compressed data | call: readChar(con, 3) 
+  warning: truncating string with embedded nuls | call: readChar(con, 3) 
+  warning: invalid or incomplete compressed data | call: readChar(con, 3) 
+  warnings: 4 
+  value: character 1 
+  warnings: 0 
+  value: character 1 
+  warnings: 0 
+  value: integer 1 
+  warning: invalid or incomplete compressed data | call: readChar(con, 50000, useBytes = TRUE) 
+  warnings: 1 
+  value: integer 1 
+  warning: invalid or incomplete compressed data | call: readChar(con, 3, useBytes = TRUE) 
+  warning: truncating string with embedded nuls | call: readChar(con, 3, useBytes = TRUE) 
+  warnings: 2 
+  value: character 1 
+  warning: invalid or incomplete compressed data | call: readChar(con, 0, useBytes = TRUE) 
+  warning: truncating string with embedded nuls | call: readChar(con, 0, useBytes = TRUE) 
+  warnings: 2 
+  value: character 1 
+  warning: invalid or incomplete compressed data | call: readChar(con, c(50000, 50000, 5), useBytes = TRUE) 
+  warning: invalid or incomplete compressed data | call: readChar(con, c(50000, 50000, 5), useBytes = TRUE) 
+  warning: truncating string with embedded nuls | call: readChar(con, c(50000, 50000, 5), useBytes = TRUE) 
+  warnings: 3 
+  value: integer 3 
+  warning: null terminator not found: breaking string at 10000 bytes | call: readBin(con, "character", 1) 
+  warnings: 1 
+  value: character 1 
+  warning: null terminator not found: breaking string at 10000 bytes | call: readBin(con, "character", 1) 
+  warnings: 1 
+  value: character 1 
+  warning: invalid or incomplete compressed data | call: readLines(g) 
+  warning: invalid or incomplete compressed data | call: readLines(g) 
+  warnings: 2 
+  error: error reading from the connection | call: readLines(g) 
+  warnings: 0 
+  value: character 1000 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warnings: 2 
+  error: error reading from the connection | call: readLines(con) 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warnings: 1 
+  error: error reading from the connection | call: readLines(con) 
+  warnings: 0 
+  value: character 1000 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warning: incomplete final line found on '<g>' | call: readLines(con) 
+  warnings: 3 
+  value: character 2000 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warnings: 1 
+  value: character 0 
+  warning: invalid or incomplete compressed data | call: scan(g, what = "", sep = "\n", quiet = TRUE) 
+  warning: invalid or incomplete compressed data | call: scan(g, what = "", sep = "\n", quiet = TRUE) 
+  warnings: 2 
+  error: error reading from the connection | call: scan(g, what = "", sep = "\n", quiet = TRUE) 
+-- a warning that leaves the read leaves the stream at its end
+[1] "invalid or incomplete compressed data"
+  warnings: 0 
+  value: character 0 
+[1] "invalid or incomplete compressed data"
+  warnings: 0 
+  value: raw 0 
+[1] "(converted from warning) invalid or incomplete compressed data"
+  warnings: 0 
+  value: raw 0 
+-- a corrupt deflate stream
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 17999 
+  warnings: 0 
+  value: integer 19499 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 30000) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 30000) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "integer", 30000) 
+  warnings: 4 
+  error: invalid value | call: readBin(con, "integer", 30000) 
+  warnings: 0 
+  value: character 1000 
+  warning: invalid or incomplete compressed data | call: readLines(con) 
+  warnings: 1 
+  error: error reading from the connection | call: readLines(con) 
+-- a truncated stream: no warning, then nothing
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 15999 
+  warnings: 0 
+  value: character 1000 
+  warnings: 0 
+  value: character 1924 
+cut in the length: all the data, then an error
+  warnings: 0 
+  value: raw 50000 
+  warnings: 0 
+  value: raw 27999 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 50000) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 50000) 
+cut in the CRC
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 1e+05) 
+  warnings: 1 
+  value: raw 77999 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 1e+05) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 1e+05) 
+-- a bad header
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 10) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 10) 
+  warning: invalid or incomplete compressed data | call: readBin(con, "raw", 10) 
+  warnings: 1 
+  error: error reading from the connection | call: readBin(con, "raw", 10) 
+-- readRDS, unserialize and load
+  warning: invalid or incomplete compressed data | call: readRDS(r) 
+  warnings: 1 
+  value: character 3000 
+  warning: invalid or incomplete compressed data | call: unserialize(con) 
+  warnings: 1 
+  value: character 3000 
+  warning: invalid or incomplete compressed data | call: unserialize(con) 
+  warnings: 1 
+  error: error reading from connection | call: unserialize(con) 
+  warning: invalid or incomplete compressed data | call: load(l, e) 
+  warnings: 1 
+  value: character 1 
+[1] 3000
+  warning: invalid or incomplete compressed data | call: readRDS(r) 
+  warnings: 1 
+  error: error reading from connection | call: readRDS(r) 
+  warnings: 0 
+  error: error reading from connection | call: load(l, e) 
+-- gzcon: a bad CRC goes to stderr, and the reads go on
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 17999 
+  warnings: 0 
+  value: raw 0 
+  warnings: 0 
+  value: integer 1 
+  warnings: 0 
+  value: integer 1 
+  warnings: 0 
+  error: error reading from connection | call: readRDS(con) 
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 30000 
+  warnings: 0 
+  value: raw 17999 
+  warnings: 0 
+  value: raw 0 
+trailing content
+  warnings: 0 
+  value: raw 50000 
+  warning: file stream has trailing content that appears not to be compressed by gzip | call: readBin(con, "raw", 50000) 
+  warnings: 1 
+  value: raw 27999 
+  warnings: 0 
+  value: raw 4 
+  warnings: 0 
+  value: raw 50000 
+  warnings: 0 
+  value: raw 27999 
+-- warnings in the read: a handler sees the stream as GNU R's reader has it then
+a read in a calling handler, before the error state is set
+raw(0)
+[1] 01 02 03 04 05
+and before a text fill's bytes are stored
+character(0)
+[1] "a"
+[1] "b"
+an exiting handler after a checksum cut short keeps the error
+[1] "invalid or incomplete compressed data"
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+unserialize: an environment's look-ahead reads once
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from connection | unserialize(con) 
+the warning before the format's error, and before a hook
+warning invalid or incomplete compressed data | unserialize(con) 
+error unknown input format | unserialize(con) 
+warning invalid or incomplete compressed data | unserialize(con, refhook = function(x) { 
+hook
+[1] 42
+buffered bytes, then the fill's error
+warning invalid or incomplete compressed data | readLines(con, 1) 
+[1] "a"
+warning invalid or incomplete compressed data | parse(con) 
+error error reading from the connection | parse(con) 
+warning invalid or incomplete compressed data | readLines(con, 1) 
+[1] "a"
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from the connection | unserialize(con) 
+an exiting handler closes the connection scan opened
+[1] "invalid or incomplete compressed data"
+[1] FALSE
+gzcon: a bad next header keeps its error
+[1] "file stream has trailing content that appears not to be compressed by gzip"
+raw(0)
+gzcon over a damaged gzfile
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+[1] 4
+-- review 2: a gzcon over a gzfile whose content is gzip
+[1] 69 6e 6e
+[1] 65 72 20
+[1] 64 61 74
+warning invalid or incomplete compressed data | readBin(con, "raw", 3) 
+error error reading from the connection | readBin(con, "raw", 3) 
+raw(0)
+raw(0)
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from the connection | unserialize(con) 
+error error reading from connection | unserialize(con) 
+the open: a header cut short, a transparent stream refused
+warning invalid or incomplete compressed data | gzcon(gzfile(p, "rb")) 
+error error reading from the connection | gzcon(gzfile(p, "rb")) 
+warning invalid or incomplete compressed data | gzcon(gzfile(damaged(charToRaw("plain")), "rb"), allowNonCompressed = FALSE) 
+warning file stream does not have gzip magic number | gzcon(gzfile(damaged(charToRaw("plain")), "rb"), allowNonCompressed = FALSE) 
+[1] 1
+warning invalid or incomplete compressed data | gzcon(gzfile(p, "rb")) 
+[1] 1
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+raw(0)
+unserialize's header errors come after the warning
+warning invalid or incomplete compressed data | unserialize(con) 
+error cannot read workspace version 5 written by R 4.6.2; need R 2.3.0 or newer | unserialize(con) 
+warning invalid or incomplete compressed data | unserialize(con) 
+error invalid length of encoding name | unserialize(con) 
+a CR before a failing read
+[1] "invalid or incomplete compressed data"
+warning invalid or incomplete compressed data | readLines(con) 
+character(0)
+warning invalid or incomplete compressed data | readLines(con) 
+character(0)
+[1] "a"
+a read in a handler of unserialize's and load's warnings
+raw(0)
+[1] 1 2 3
+raw(0)
+[1] "x"
+options(warn = 2): the warning an error, the stream at its end
+warning invalid or incomplete compressed data | readLines(con) 
+warning invalid or incomplete compressed data | readLines(con) 
+error error reading from the connection | readLines(con) 
+warning invalid or incomplete compressed data | readLines(con) 
+error error reading from the connection | readLines(con) 
+several members, one damaged; trailing data after a member
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+ [1] 66 69 72 73 74 0a 73 65 63 6f 6e 64 0a
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+ [1] 66 69 72 73 74 0a 73 65 63 6f 6e 64 0a
+raw(0)
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+[1] 73 65 63 6f 6e 64 0a
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+[1] 73 65 63 6f 6e 64 0a
+raw(0)
+[1] 66 69 72 73 74 0a
+raw(0)
+warning file stream has trailing content that appears not to be compressed by gzip | readBin(con, "raw", 100) 
+[1] 66 69 72 73 74 0a
+[1] 01 02 03 04 05
+scan's own warnings among the stream's; read.dcf's last line
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+warning EOF within quoted string | scan(con, "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+[1] "abc"
+warning invalid or incomplete compressed data | read.dcf(con) 
+warning invalid or incomplete compressed data | read.dcf(con) 
+warning invalid or incomplete compressed data | read.dcf(con) 
+     A  
+[1,] "1"
+-- review 3: a member's end that reads the wrapped connection, then goes on
+warning invalid or incomplete compressed data | readBin(con, "raw", 16361) 
+[1] 16361
+[1] 73 65 63 6f 6e 64
+[1] "invalid or incomplete compressed data"
+raw(0)
+warning invalid or incomplete compressed data | readBin(con, "raw", 1e+05) 
+warning invalid or incomplete compressed data | readBin(con, "raw", 1e+05) 
+error error reading from the connection | readBin(con, "raw", 1e+05) 
+an exit at a warning of the wrapped connection: GNU R's gzcon lost the read
+[1] "invalid or incomplete compressed data"
+[1] TRUE
+raw(0)
+raw(0)
+[1] "invalid or incomplete compressed data"
+raw(0)
+raw(0)
+[1] "invalid or incomplete compressed data"
+read before: 20000 
+[1] 0
+[1] 0
+[1] "invalid or incomplete compressed data"
+read before: 32751 
+[1] 0
+[1] 0
+an open whose header read errs leaves the gzcon reading nothing after its first read
+warning invalid or incomplete compressed data | gzcon(f0) 
+error error reading from the connection | gzcon(f0) 
+warning invalid or incomplete compressed data | readBin(f0, "raw", 3) 
+[1] 3
+raw(0)
+serializeInfoFromConn, load(verbose = TRUE)
+[1] 3
+[1] 3
+[1] 3
+Loading objects:
+  x
+warning invalid or incomplete compressed data | load(l, new.env(), verbose = TRUE) 
+[1] "x"
+an exit at the second warning
+[1] "left at the second"
+warning invalid or incomplete compressed data | readLines(con) 
+error error reading from the connection | readLines(con) 
+[1] "left at the second"
+warning invalid or incomplete compressed data | readLines(con) 
+character(0)
+reads in the handlers of readChar's and scan's warnings
+nested: raw(0)
+[1] "hello"
+nested: raw(0)
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+[1] "hello"
+nested: character(0)
+nested: warning invalid or incomplete compressed data | readLines(con, 1) 
+error error reading from the connection | readLines(con, 1) 
+error error reading from the connection | scan(con, "", quiet = TRUE) 
+nested: raw(0)
+nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
+error error reading from the connection | readBin(con, "raw", 4) 
+[1] "a" "b" "c" "d"
+-- review 4: an exit at the second warning of a gzcon's open
+[1] "EXIT"
+warning invalid or incomplete compressed data | readBin(f0, "raw", 5) 
+[1] 5
+[1] 0
+scan closes a connection it opened when its open is left
+[1] "invalid or incomplete compressed data"
+[1] FALSE
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+error error reading from the connection | scan(con, "", quiet = TRUE) 
+[1] FALSE
+sized integers after the connection's read gave -1 (gzcon's count is not divided)
+warning invalid or incomplete compressed data | readBin(con, "raw", 1) 
+error error reading from the connection | readBin(con, "raw", 1) 
+warning invalid or incomplete compressed data | readBin(con, "integer", 3, size = 2) 
+error error reading from the connection | readBin(con, "integer", 3, size = 2) 
+the mode after readLines' open is left
+[1] "invalid or incomplete compressed data"
+[1] "rt"
+[1] TRUE
+-- review 5: a transparent gzcon's count after the connection's -1 is divided
+integer 2 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+integer 8 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+double 4 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+integer 1 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+error error reading from the connection | readBin(con, a[[1]], 3, size = a[[2]]) 
+integer 4 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3

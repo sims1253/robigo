@@ -117,7 +117,7 @@ enum Conv {
 /// `V`: a verbose load's reader (`loadFromConn2(verbose = TRUE)`), which
 /// prints what it reads; the plain reader (`V = false`) has none of that
 /// code in its loops.
-pub(super) struct Reader<'h, 'r, const V: bool> {
+pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     pub inp: InStream,
     refs: Root<'r>,
     nrefs: usize,
@@ -181,7 +181,15 @@ pub(super) fn unserialize_keyed(
     tkey: Option<crate::tcache::RecordKey>,
     out: Out<'_>,
 ) -> RResult<()> {
-    unserialize_at::<false>(cx, inp, hook, tkey, 0, out)
+    // (the reader's kind by the stream's source: the lazy-load database's
+    // records are memory and take the reader with no sync points; inlined
+    // here rather than through `unserialize_at`, whose extra call the
+    // lazy-load path paid at every value)
+    if inp.is_conn() {
+        unserialize_with::<false, true>(cx, inp, hook, tkey, 0, out)
+    } else {
+        unserialize_with::<false, false>(cx, inp, hook, tkey, 0, out)
+    }
 }
 
 /// The reader's entry: [`unserialize_keyed`] with `R_InitReadItemDepth =
@@ -196,11 +204,28 @@ pub(super) fn unserialize_at<const V: bool>(
     init_depth: i32,
     out: Out<'_>,
 ) -> RResult<()> {
+    if inp.is_conn() {
+        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, out)
+    } else {
+        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, out)
+    }
+}
+
+/// [`unserialize_at`] by a reader of a connection (`C`), whose reads may
+/// hold what a gzip stream warns ([`Reader::sync`]), or of memory.
+fn unserialize_with<const V: bool, const C: bool>(
+    cx: &mut Cx,
+    inp: InStream,
+    hook: Option<Root<'_>>,
+    tkey: Option<crate::tcache::RecordKey>,
+    init_depth: i32,
+    out: Out<'_>,
+) -> RResult<()> {
     cx.scope(|cx, s| {
         let refs = s.out(cx);
         let refs_root = refs.root();
         cx.build(refs, |cx| Ok(cx.alloc_vector::<Ref<'_>>(INITIAL_REFREAD_TABLE_SIZE)?.finish().into()))?;
-        let mut rd: Reader<'_, '_, V> = Reader {
+        let mut rd: Reader<'_, '_, V, C> = Reader {
             inp,
             refs: refs_root,
             nrefs: 0,
@@ -222,19 +247,19 @@ pub(super) fn unserialize_at<const V: bool>(
             3 => {
                 let nelen = rd.int(cx)?;
                 if !(0..=R_CODESET_MAX).contains(&nelen) {
-                    return Err(cx.error("invalid length of encoding name"));
+                    return Err(rd.inp.error(cx, "invalid length of encoding name"));
                 }
                 rd.native = rd.string(cx, nelen as usize)?;
             }
             _ => {
                 let (vw, pw, sw) = decode_version(writer_version);
                 if min_reader_version < 0 {
-                    return Err(cx.error(&format!(
+                    return Err(rd.inp.error(cx, &format!(
                         "cannot read unreleased workspace version {version} written by experimental R {vw}.{pw}.{sw}"
                     )));
                 }
                 let (vm, pm, sm) = decode_version(min_reader_version);
-                return Err(cx.error(&format!(
+                return Err(rd.inp.error(cx, &format!(
                     "cannot read workspace version {version} written by R {vw}.{pw}.{sw}; need R {vm}.{pm}.{sm} or newer"
                 )));
             }
@@ -243,18 +268,21 @@ pub(super) fn unserialize_at<const V: bool>(
         // SAFETY: fresh or reachable from the reference table, and nothing
         // has collected since it was returned.
         out.set(cx, unsafe { r(cx, v) });
-        Ok(())
+        rd.inp.raise_pending(cx)
     })
 }
 
 /// `R_SerializeInfo(stream)`: the header as a named list.
 // R: serialize.c:R_SerializeInfo
 pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RResult<()> {
-    let e = |cx: &mut Cx, m: String| cx.error(&m);
     in_format(cx, &mut inp)?;
-    let version = inp.integer(cx).map_err(|m| e(cx, m))?;
-    let writer_version = inp.integer(cx).map_err(|m| e(cx, m))?;
-    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, m))?;
+    let e = |cx: &mut Cx, inp: &mut InStream, m: String| inp.error(cx, &m);
+    let version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
+    let writer_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
+    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    inp.sync(cx)?;
     let fmt = match inp.fmt {
         Format::Ascii | Format::AsciiHex => "ascii",
         Format::Binary => "binary",
@@ -262,11 +290,14 @@ pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RR
         Format::Any => return Err(cx.error("unknown input format")),
     };
     let native = if version == 3 {
-        let nelen = inp.integer(cx).map_err(|m| e(cx, m))?;
+        let nelen = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+        inp.sync(cx)?;
         if !(0..=R_CODESET_MAX).contains(&nelen) {
             return Err(cx.error("invalid length of encoding name"));
         }
-        Some(inp.string(cx, nelen as usize).map_err(|m| e(cx, m))?)
+        let v = inp.string(cx, nelen as usize).map_err(|m| e(cx, &mut inp, m))?;
+        inp.sync(cx)?;
+        Some(v)
     } else {
         None
     };
@@ -276,6 +307,7 @@ pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RR
         let (a, b, c) = decode_version(min_reader_version);
         format!("{a}.{b}.{c}")
     });
+    inp.raise_pending(cx)?;
     cx.build(out, |cx| {
         let n = if native.is_some() { 5 } else { 4 };
         let mut ans = cx.alloc_vector::<Ref<'_>>(n)?;
@@ -321,16 +353,18 @@ fn cx_string<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, robigo_heap::NeedGc> {
 fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     let b = match inp.in_bytes(cx, 2) {
         Ok(b) => [b[0], b[1]],
-        Err(m) => return Err(cx.error(&m)),
+        Err(m) => return Err(inp.error(cx, &m)),
     };
+    inp.sync(cx)?;
     let ty = match b[0] {
         b'A' => Format::Ascii,
         b'B' => Format::Binary,
         b'X' => Format::Xdr,
         b'\n' if b[1] == b'A' => {
             if let Err(m) = inp.in_bytes(cx, 1) {
-                return Err(cx.error(&m));
+                return Err(inp.error(cx, &m));
             }
+            inp.sync(cx)?;
             Format::Ascii
         }
         _ => return Err(cx.error("unknown input format")),
@@ -343,7 +377,14 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     Ok(())
 }
 
-impl<'r, const V: bool> Reader<'_, 'r, V> {
+impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
+    /// Give R what the connection's reads held ([`InStream::sync`]): a
+    /// reader of memory has nothing held, and no check.
+    #[inline(always)]
+    fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
+        if C { self.inp.sync(cx) } else { Ok(()) }
+    }
+
     /// `Rprintf("%*s", 2 * (R_ReadItemDepth - R_InitReadItemDepth), "")`.
     fn indent(&self, cx: &mut Cx) {
         let n = (2 * (self.depth - self.init_depth)).max(0) as usize;
@@ -355,7 +396,8 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     /// reaches it, and the reader's loops stay as they were.)
     #[cold]
     #[inline(never)]
-    fn trace_tag(&self, cx: &mut Cx, tag: Sexp) -> RResult<()> {
+    fn trace_tag(&mut self, cx: &mut Cx, tag: Sexp) -> RResult<()> {
+        self.sync(cx)?;
         self.indent(cx);
         cx.scope(|cx, s| {
             // SAFETY: the tag of the cell the caller holds rooted.
@@ -368,9 +410,11 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     /// `load(verbose = TRUE)`'s line for a list's element `i`: `[i + 1]`.
     #[cold]
     #[inline(never)]
-    fn trace_index(&self, cx: &mut Cx, i: usize) {
+    fn trace_index(&mut self, cx: &mut Cx, i: usize) -> RResult<()> {
+        self.sync(cx)?;
         self.indent(cx);
         cx.rprintf(format!("[{}]\n", i + 1).as_bytes());
+        Ok(())
     }
 
     fn in_format(&mut self, cx: &mut Cx) -> RResult<()> {
@@ -381,20 +425,28 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     fn int(&mut self, cx: &mut Cx) -> RResult<i32> {
         match self.inp.integer(cx) {
             Ok(v) => Ok(v),
-            Err(m) => Err(cx.error(&m)),
+            Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
 
     fn string(&mut self, cx: &mut Cx, n: usize) -> RResult<Vec<u8>> {
         match self.inp.string(cx, n) {
-            Ok(v) => Ok(v),
-            Err(m) => Err(cx.error(&m)),
+            Ok(v) => {
+                // what the reads held, before the string is made (nothing
+                // raw is live across a read here)
+                self.sync(cx)?;
+                Ok(v)
+            }
+            Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
 
     /// `ReadItem`: the next object, raw (rooted by nothing: the caller
     /// stores or roots it before anything else may collect).
     pub(super) fn read_item(&mut self, cx: &mut Cx) -> RResult<Sexp> {
+        // what the reads held, given before anything an item does after
+        // its reads (errors raise it themselves: InStream::error)
+        self.sync(cx)?;
         let flags = self.int(cx)?;
         self.read_item_recursive(cx, flags)
     }
@@ -413,7 +465,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         // SAFETY: the rooted table (a VECSXP).
         let len = unsafe { self.refs.bind(cx).sexp().std_len() } as i64;
         if i < 0 || i >= len {
-            return Err(cx.error("reference index out of range"));
+            return Err(self.inp.error(cx, "reference index out of range"));
         }
         // SAFETY: as above, `i` in range.
         Ok(unsafe { *(self.refs.bind(cx).sexp().std_data() as *const Sexp).add(i as usize) })
@@ -456,13 +508,13 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     fn read_length(&mut self, cx: &mut Cx) -> RResult<usize> {
         let len = self.int(cx)?;
         if len < -1 {
-            return Err(cx.error("negative serialized length for vector"));
+            return Err(self.inp.error(cx, "negative serialized length for vector"));
         }
         if len == -1 {
             let len1 = self.int(cx)? as u32;
             let len2 = self.int(cx)? as u32;
             if len1 > 65536 {
-                return Err(cx.error("invalid upper part of serialized vector length"));
+                return Err(self.inp.error(cx, "invalid upper part of serialized vector length"));
             }
             return Ok(((len1 as usize) << 32) + len2 as usize);
         }
@@ -473,10 +525,10 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     // R: serialize.c:InStringVec
     fn in_string_vec<'s>(&mut self, cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
         if self.int(cx)? != 0 {
-            return Err(cx.error("names in persistent strings are not supported yet"));
+            return Err(self.inp.error(cx, "names in persistent strings are not supported yet"));
         }
         let len = self.int(cx)?;
-        let len = usize::try_from(len).map_err(|_| cx.error("negative length vectors are not allowed"))?;
+        let len = usize::try_from(len).map_err(|_| self.inp.error(cx, "negative length vectors are not allowed"))?;
         let o = s.out(cx);
         let v = o.root();
         cx.build(o, |cx| Ok(cx.alloc_vector::<robigo_rtcore::Char<'_>>(len)?.finish().into()))?;
@@ -495,7 +547,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         unsafe {
             if c.typ() != CHARSXP {
                 let t = robigo_rtbuiltins::util::type2char(c.typ());
-                return Err(cx.error(&format!("Value of SET_STRING_ELT() must be a 'CHARSXP' not a '{t}'")));
+                return Err(self.inp.error(cx, &format!("Value of SET_STRING_ELT() must be a 'CHARSXP' not a '{t}'")));
             }
             x.bind(cx).sexp().set_elt(i, c);
         }
@@ -506,6 +558,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     /// environment.
     // R: serialize.c:CallHook
     fn call_fn<'s>(&mut self, cx: &mut Cx, s: Scope<'s>, fun: Root<'_>, x: Root<'_>) -> RResult<Root<'s>> {
+        self.sync(cx)?;
         let c = s.out(cx);
         let call = c.root();
         cx.build(c, |cx| cx.lang2(fun.bind(cx), x.bind(cx)))?;
@@ -525,6 +578,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         args: &[Root<'_>],
         base: bool,
     ) -> RResult<Root<'s>> {
+        self.sync(cx)?;
         let f = cx.install_rooted(s, name)?;
         let c = s.out(cx);
         let call = c.root();
@@ -561,7 +615,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                 return cx.scope(|cx, s| {
                     let v = self.in_string_vec(cx, s)?;
                     let Some(hook) = self.hook else {
-                        return Err(cx.error("no restore method available"));
+                        return Err(self.inp.error(cx, "no restore method available"));
                     };
                     let x = self.call_fn(cx, s, hook, v)?;
                     self.add_read_ref(cx, x)?;
@@ -593,9 +647,13 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
             Ok(t) if t <= OBJSXP => t,
             _ => {
                 return match t {
-                    CLASSREFSXP => Err(cx.error("this version of R cannot read class references")),
-                    GENERICREFSXP => Err(cx.error("this version of R cannot read generic function references")),
-                    _ => Err(cx.error(&format!("ReadItem: unknown type {t}, perhaps written by later version of R"))),
+                    CLASSREFSXP => Err(self.inp.error(cx, "this version of R cannot read class references")),
+                    GENERICREFSXP => {
+                        Err(self.inp.error(cx, "this version of R cannot read generic function references"))
+                    }
+                    _ => Err(self
+                        .inp
+                        .error(cx, &format!("ReadItem: unknown type {t}, perhaps written by later version of R"))),
                 };
             }
         };
@@ -620,7 +678,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         let c = pn.bind(cx);
         let Some(ch) = c.as_char() else {
             let t = robigo_rtbuiltins::util::type_to_char(c);
-            return Err(cx.error(&format!("'installTrChar' must be called on a CHARSXP, but got '{t}'")));
+            return Err(self.inp.error(cx, &format!("'installTrChar' must be called on a CHARSXP, but got '{t}'")));
         };
         // installTrChar's translation, warning and name checks (Sol S1)
         let (name, w) = match robigo_rtbuiltins::text::install_tr_name(robigo_rtbuiltins::coerce::text(ch), cx.locale())
@@ -759,7 +817,8 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
             }
             let enclos = if enclos.bind(cx).sexp() == cx.nil().sexp() { s.root(cx, cx.base_env()) } else { enclos };
             if enclos.bind(cx).sexptype() != ENVSXP {
-                return Err(cx.error(
+                return Err(self.inp.error(
+                    cx,
                     "robigo: an environment's serialized enclosure that is not an environment is not implemented yet",
                 ));
             }
@@ -990,7 +1049,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                 Some((c, p, t as u8))
             };
             let Some((cls, pkg, t)) = names(cx) else {
-                return Err(cx.error("cannot unserialize this ALTREP object"));
+                return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
             };
             let Some(class) = robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t) else {
                 let msg = format!(
@@ -998,7 +1057,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                     String::from_utf8_lossy(&cls),
                     String::from_utf8_lossy(&pkg)
                 );
-                return Err(cx.error(&msg));
+                return Err(self.inp.error(cx, &msg));
             };
             // COMPACT_INTSEQ_SERIALIZED_STATE_*: an INTSXP or REALSXP of three
             let seq = |cx: &Cx| -> Option<(f64, f64, f64)> {
@@ -1009,7 +1068,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                 }
             };
             let Some((n, n1, inc)) = seq(cx) else {
-                return Err(cx.error("robigo: a compact sequence's serialized state is not understood"));
+                return Err(self.inp.error(cx, "robigo: a compact sequence's serialized state is not understood"));
             };
             let o = s.out(cx);
             let v = o.root();
@@ -1067,7 +1126,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                             }
                             Err(e) => {
                                 cx.need_gc(e)?;
-                                return Err(cx.error("robigo: no room for a weak reference"));
+                                return Err(self.inp.error(cx, "robigo: no room for a weak reference"));
                             }
                         }
                     };
@@ -1079,7 +1138,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                 SPECIALSXP | BUILTINSXP => {
                     let length = self.int(cx)?;
                     if length < 0 {
-                        return Err(cx.error("invalid length"));
+                        return Err(self.inp.error(cx, "invalid length"));
                     }
                     let name = self.string(cx, length as usize)?;
                     let st = crate::prims::state(cx);
@@ -1094,14 +1153,14 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                                 "robigo: the primitive '{}' is not implemented yet",
                                 String::from_utf8_lossy(&name)
                             );
-                            return Err(cx.error(&msg));
+                            return Err(self.inp.error(cx, &msg));
                         }
                     }
                 }
                 CHARSXP => {
                     let length = self.int(cx)?;
                     if length < -1 {
-                        return Err(cx.error("invalid length"));
+                        return Err(self.inp.error(cx, "invalid length"));
                     }
                     let c = if length == -1 {
                         cx.na_string().as_ref().sexp()
@@ -1155,10 +1214,13 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                         }
                     };
                     if let Err(m) = res {
-                        return Err(cx.error(&m));
+                        return Err(self.inp.error(cx, &m));
                     }
                     // SAFETY: fresh, now filled.
-                    s.root(cx, unsafe { r(cx, v) })
+                    let x = s.root(cx, unsafe { r(cx, v) });
+                    // (rooted first: what the reads held may run R code)
+                    self.sync(cx)?;
+                    x
                 }
                 STRSXP | VECSXP | EXPRSXP => {
                     let len = self.read_length(cx)?;
@@ -1170,7 +1232,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                     let trace = V && t != STRSXP && self.depth <= 0;
                     for i in 0..len {
                         if trace {
-                            self.trace_index(cx, i);
+                            self.trace_index(cx, i)?;
                         }
                         let e = self.read_item(cx)?;
                         if t == STRSXP {
@@ -1195,7 +1257,9 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                     s.root(cx, unsafe { r(cx, o) })
                 }
                 _ => {
-                    return Err(cx.error(&format!("ReadItem: unknown type {t}, perhaps written by later version of R")));
+                    return Err(self
+                        .inp
+                        .error(cx, &format!("ReadItem: unknown type {t}, perhaps written by later version of R")));
                 }
             };
             // SAFETY: the rooted object.
@@ -1240,7 +1304,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     fn read_bc(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let n = self.int(cx)?;
         let Ok(n) = usize::try_from(n) else {
-            return Err(cx.error("negative length vectors are not allowed"));
+            return Err(self.inp.error(cx, "negative length vectors are not allowed"));
         };
         cx.scope(|cx, s| {
             let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(VECSXP, n))?;
@@ -1304,7 +1368,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     fn read_bc_consts(&mut self, cx: &mut Cx, reps: Root<'_>) -> RResult<Sexp> {
         let n = self.int(cx)?;
         let Ok(n) = usize::try_from(n) else {
-            return Err(cx.error("negative length vectors are not allowed"));
+            return Err(self.inp.error(cx, "negative length vectors are not allowed"));
         };
         cx.scope(|cx, s| {
             let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(VECSXP, n))?;
@@ -1335,7 +1399,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         match t {
             BCREPREF => {
                 let i = self.int(cx)?;
-                let i = rep_index(cx, reps, i, "attempt access index {i}/{n} in VECTOR_ELT")?;
+                let i = rep_index(cx, &mut self.inp, reps, i, "attempt access index {i}/{n} in VECTOR_ELT")?;
                 // SAFETY: the rooted list (a standard VECSXP), `i` in range.
                 Ok(unsafe { *(reps.bind(cx).sexp().std_data() as *const Sexp).add(i) })
             }
@@ -1349,7 +1413,8 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                 let mut pos = None;
                 if t == BCREPDEF {
                     let p = self.int(cx)?;
-                    pos = Some(rep_index(cx, reps, p, "attempt to set index {i}/{n} in SET_VECTOR_ELT")?);
+                    pos =
+                        Some(rep_index(cx, &mut self.inp, reps, p, "attempt to set index {i}/{n} in SET_VECTOR_ELT")?);
                     t = self.int(cx)?;
                 }
                 let (t, hasattr) = match t {
@@ -1357,7 +1422,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                     ATTRLISTSXP => (LISTSXP, true),
                     x if x == LANGSXP as i32 || x == LISTSXP as i32 => (x as u8, false),
                     _ => {
-                        return Err(cx.error(&format!(
+                        return Err(self.inp.error(cx, &format!(
                             "robigo: a shared cell of byte code of type {t} (not a language or pairlist cell) is not \
                              implemented yet"
                         )));
@@ -1423,9 +1488,10 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
         }
         let from_name = String::from_utf8_lossy(&self.native).into_owned();
         let Some(from) = codeset(&self.native) else {
-            return Err(cx.error(&format!(
-                "robigo: strings serialized in the native encoding '{from_name}' are not implemented yet"
-            )));
+            return Err(self.inp.error(
+                cx,
+                &format!("robigo: strings serialized in the native encoding '{from_name}' are not implemented yet"),
+            ));
         };
         let to = if cx.locale().utf8 { Codeset::Utf8 } else { Codeset::Ascii };
         if self.nat2nat == Conv::Unopened {
@@ -1494,12 +1560,14 @@ unsafe fn has_class(cx: &Cx, a: Sexp) -> bool {
 /// `reps`' index `i` as `VECTOR_ELT` and `SET_VECTOR_ELT` check it, with
 /// their message (`{i}` and `{n}` the index and the length).
 // R: memory.c:VECTOR_ELT, SET_VECTOR_ELT (the index check)
-fn rep_index(cx: &mut Cx, reps: Root<'_>, i: i32, msg: &str) -> RResult<usize> {
+/// (The error through `inp`, so that what the stream's reads held is given
+/// first, as GNU R gives it in the read.)
+fn rep_index(cx: &mut Cx, inp: &mut InStream, reps: Root<'_>, i: i32, msg: &str) -> RResult<usize> {
     // SAFETY: the rooted list.
     let n = unsafe { reps.bind(cx).sexp().std_len() } as i64;
     match usize::try_from(i) {
         Ok(k) if (k as i64) < n => Ok(k),
-        _ => Err(cx.error(&msg.replace("{i}", &i.to_string()).replace("{n}", &n.to_string()))),
+        _ => Err(inp.error(cx, &msg.replace("{i}", &i.to_string()).replace("{n}", &n.to_string()))),
     }
 }
 

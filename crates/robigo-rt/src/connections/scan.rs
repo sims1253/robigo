@@ -7,10 +7,12 @@
 //! (`file = ""`) say they are not implemented yet.
 //!
 //! The reading runs with the connection borrowed (`Rconn_fgetc` per
-//! character); its warnings are given after it, in the order they arose,
-//! then its error if it stopped at one.
+//! character), scan's own warnings given after it in the order they arose,
+//! then its error if it stopped at one; or, for a gzip stream, whose fills
+//! may warn, borrowed per character ([`super::Shared`]), scan's warnings
+//! given as they arise.
 
-use super::{Conn, NA_INTEGER, R_EOF, close_conn, conn_fgetc, flags, our_fgetc, with_conn};
+use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, close_quiet, flags, our_fgetc, with_conn};
 use robigo_heap::types::{LGLSXP, NILSXP, STRSXP, VECSXP};
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
@@ -37,7 +39,6 @@ struct Local<'a> {
     embed_warn: bool,
     skip_nul: bool,
     utf8locale: bool,
-    ours: Option<usize>,
     warnings: Vec<&'static str>,
 }
 
@@ -59,13 +60,22 @@ fn strlen(b: &[u8]) -> usize {
 }
 
 impl Local<'_> {
+    /// scan.c's `warning(msg)`: in the read where the connection is not
+    /// borrowed ([`Getc::warning`]), else after it, in order.
+    fn warn(&mut self, con: &mut impl Getc, msg: &'static str) -> Result<(), IoErr> {
+        if !con.warning(msg)? {
+            self.warnings.push(msg);
+        }
+        Ok(())
+    }
+
     // R: scan.c:scanchar_raw (not the console)
-    fn raw(&mut self, con: &mut Conn) -> Result<c_int, String> {
-        let mut c = conn_fgetc(con, self.ours)?;
+    fn raw(&mut self, con: &mut impl Getc) -> Result<c_int, IoErr> {
+        let mut c = con.getc()?;
         if c == 0 {
             if self.skip_nul {
                 while c == 0 {
-                    c = conn_fgetc(con, self.ours)?;
+                    c = con.getc()?;
                 }
             } else {
                 self.embed_warn = true;
@@ -75,7 +85,7 @@ impl Local<'_> {
     }
 
     // R: scan.c:scanchar
-    fn scanchar(&mut self, in_quote: bool, con: &mut Conn) -> Result<c_int, String> {
+    fn scanchar(&mut self, in_quote: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut next = if self.save != 0 {
             let s = self.save;
             self.save = 0;
@@ -154,7 +164,7 @@ impl Local<'_> {
     /// `fillBuffer(type, strip, &bch, d, buffer)`: the next item's bytes
     /// (up to the first NUL, as C reads them later) and `bch`.
     // R: scan.c:fillBuffer
-    fn fill_buffer(&mut self, ty: Ty, mut strip: bool, con: &mut Conn) -> Result<(Vec<u8>, c_int), String> {
+    fn fill_buffer(&mut self, ty: Ty, mut strip: bool, con: &mut impl Getc) -> Result<(Vec<u8>, c_int), IoErr> {
         let mut buf: Vec<u8> = Vec::new();
         let mut mm = 0;
         let mut filled: c_int = 1;
@@ -194,7 +204,7 @@ impl Local<'_> {
                         buf.push(c as u8);
                     }
                     if c == R_EOF {
-                        self.warnings.push("EOF within quoted string");
+                        self.warn(con, "EOF within quoted string")?;
                     }
                     c = self.scanchar(false, con)?;
                     mm = buf.len();
@@ -247,7 +257,7 @@ impl Local<'_> {
                                 buf.push(c as u8);
                             }
                             if c == R_EOF {
-                                self.warnings.push("EOF within quoted string");
+                                self.warn(con, "EOF within quoted string")?;
                             }
                             c = self.scanchar(true, con)?;
                             if c == quote {
@@ -316,13 +326,13 @@ enum Read {
 // R: scan.c:scanVector (STRSXP, not the console)
 fn scan_vector(
     d: &mut Local<'_>,
-    con: &mut Conn,
+    con: &mut impl Getc,
     maxitems: i64,
     maxlines: i64,
     flush: bool,
     strip: bool,
     blskip: bool,
-) -> Result<Vec<Option<Vec<u8>>>, String> {
+) -> Result<Vec<Option<Vec<u8>>>, IoErr> {
     let mut ans = Vec::new();
     let (mut nprev, mut linesread) = (0usize, 0i64);
     let mut bch: c_int = 1;
@@ -367,7 +377,7 @@ fn scan_vector(
 #[allow(clippy::too_many_arguments)]
 fn scan_frame(
     d: &mut Local<'_>,
-    con: &mut Conn,
+    con: &mut impl Getc,
     cols: &[Ty],
     maxitems: i64,
     maxlines: i64,
@@ -376,7 +386,7 @@ fn scan_frame(
     lstrip: &[i32],
     blskip: bool,
     multiline: bool,
-) -> Result<(Vec<Option<Vec<Option<Vec<u8>>>>>, i64), String> {
+) -> Result<(Vec<Option<Vec<Option<Vec<u8>>>>>, i64), IoErr> {
     let nc = cols.len();
     let mut ans: Vec<Option<Vec<Option<Vec<u8>>>>> = cols.iter().map(|&t| (t == Ty::Str).then(Vec::new)).collect();
     let (mut n, mut linesread, mut colsread, mut ii) = (0i64, 0i64, 0usize, 0usize);
@@ -407,7 +417,7 @@ fn scan_frame(
                     badline = linesread;
                 }
                 if badline != 0 && !multiline {
-                    return Err(format!("line {badline} did not have {nc} elements"));
+                    return Err(format!("line {badline} did not have {nc} elements").into());
                 }
             }
             if maxitems > 0 && n >= maxitems {
@@ -451,7 +461,7 @@ fn scan_frame(
     // done:
     if colsread != 0 {
         if !fill {
-            d.warnings.push("number of items read is not a multiple of the number of columns");
+            d.warn(con, "number of items read is not a multiple of the number of columns")?;
         }
         // (an empty item: NA only if na.strings has "")
         for k in colsread..nc {
@@ -460,6 +470,48 @@ fn scan_frame(
         n += 1;
     }
     Ok((ans, n))
+}
+
+/// `do_scan`'s arguments for the read.
+struct Params<'a> {
+    nskip: i64,
+    frame_cols: Option<&'a [Ty]>,
+    nmax: i64,
+    nlines: i64,
+    flush: bool,
+    fill: bool,
+    lstrip: &'a [i32],
+    blskip: bool,
+    multiline: bool,
+}
+
+/// The read: `nskip` lines skipped, then `scanVector` or `scanFrame`.
+// R: scan.c:do_scan
+fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Read, IoErr> {
+    for _ in 0..p.nskip {
+        loop {
+            let c = d.scanchar(false, con)?;
+            if c == b'\n' as c_int || c == R_EOF {
+                break;
+            }
+        }
+    }
+    d.save = 0;
+    Ok(match p.frame_cols {
+        None => Read::Vector(scan_vector(
+            d,
+            con,
+            p.nmax,
+            p.nlines,
+            p.flush,
+            p.lstrip.first().is_some_and(|&s| s != 0),
+            p.blskip,
+        )?),
+        Some(cols) => {
+            let (f, n) = scan_frame(d, con, cols, p.nmax, p.nlines, p.flush, p.fill, p.lstrip, p.blskip, p.multiline)?;
+            Read::Frame(f, n)
+        }
+    })
 }
 
 /// `asXLength(x)`: -999 for what is not a length.
@@ -645,12 +697,25 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let wasopen = flags(cx, ii)?.isopen;
     if !wasopen {
         // UTF8out: a request; the mode "r" (kept, as strcpy keeps it)
-        with_conn(cx, ii, |c| {
+        let id = with_conn(cx, ii, |c| {
             c.c.utf8out = 1;
             c.set_mode("r");
+            c.id
         })?;
-        if !super::open(cx, ii)? {
-            return Err(cx.error("cannot open the connection"));
+        // scan's context is set before the open: scan_cleanup closes the
+        // connection when the open is left or refused
+        // R: scan.c:do_scan
+        match super::open(cx, ii) {
+            Ok(true) => {}
+            Ok(false) => {
+                let e = cx.error("cannot open the connection");
+                close_quiet(cx, ii, id);
+                return Err(e);
+            }
+            Err(e) => {
+                close_quiet(cx, ii, id);
+                return Err(e);
+            }
         }
         if !flags(cx, ii)?.canread {
             with_conn(cx, ii, close_conn)?;
@@ -672,73 +737,53 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         embed_warn: false,
         skip_nul: skip_nul != 0,
         utf8locale,
-        ours,
         warnings: Vec::new(),
     };
-    let r = with_conn(cx, ii, |con| -> Result<(Read, bool), String> {
-        for _ in 0..nskip {
-            loop {
-                let c = d.scanchar(false, con)?;
-                if c == b'\n' as c_int || c == R_EOF {
-                    break;
-                }
-            }
-        }
-        d.save = 0;
-        let read = match &frame_cols {
-            None => Read::Vector(scan_vector(
-                &mut d,
-                con,
-                nmax,
-                nlines,
-                flush != 0,
-                lstrip.first().is_some_and(|&s| s != 0),
-                blskip != 0,
-            )?),
-            Some(cols) => {
-                let (f, n) = scan_frame(
-                    &mut d,
-                    con,
-                    cols,
-                    nmax,
-                    nlines,
-                    flush != 0,
-                    fill != 0,
-                    &lstrip,
-                    blskip != 0,
-                    multiline != 0,
-                )?;
-                Read::Frame(f, n)
-            }
-        };
-        Ok((read, con.c.utf8out != 0))
-    })?;
+    let p = Params {
+        nskip,
+        frame_cols: frame_cols.as_deref(),
+        nmax,
+        nlines,
+        flush: flush != 0,
+        fill: fill != 0,
+        lstrip: &lstrip,
+        blskip: blskip != 0,
+        multiline: multiline != 0,
+    };
+    let (gz, id) = with_conn(cx, ii, |c| (c.is_gz(), c.id))?;
+    let r = if gz {
+        scan_all(&mut d, &mut Shared { cx: &mut *cx, n: ii, ours }, &p)
+    } else {
+        with_conn(cx, ii, |c| scan_all(&mut d, &mut Direct { c, ours }, &p))?
+    };
     // the warnings as they arose, then the error; a connection scan opened
     // is closed (scan_cleanup)
     // (scan_cleanup: an error from here on, a warning made one included,
     // closes a connection scan opened)
     let close_on_error = |cx: &mut Cx, e: robigo_rtcore::RError| -> robigo_rtcore::RError {
         if !wasopen {
-            let _ = with_conn(cx, ii, |c| {
-                if c.isopen() {
-                    close_conn(c);
-                }
-            });
+            close_quiet(cx, ii, id);
         }
         e
     };
+    // (a gzip stream's warning a handler made a jump: it left the read)
+    if let Err(IoErr::R(e)) = r {
+        return Err(close_on_error(cx, e));
+    }
     for w in std::mem::take(&mut d.warnings) {
         if let Err(e) = cx.warning(w) {
             return Err(close_on_error(cx, e));
         }
     }
-    let (read, utf8out) = match r {
+    let read = match r {
         Ok(v) => v,
-        Err(m) => {
+        Err(IoErr::R(e)) => return Err(close_on_error(cx, e)),
+        Err(IoErr::Msg(m)) => {
             let e = cx.error(&m);
             return Err(close_on_error(cx, e));
         }
     };
+    let utf8out = with_conn(cx, ii, |c| c.c.utf8out != 0)?;
     if quiet == 0 {
         let msg = match &read {
             Read::Vector(v) => format!("Read {} item{}\n", v.len(), if v.len() == 1 { "" } else { "s" }),

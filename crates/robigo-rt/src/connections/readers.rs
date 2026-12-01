@@ -1,11 +1,11 @@
 //! connections.c's text readers (L4): `isOpen`, `isIncomplete`, the
 //! pushback (`pushBack`, `pushBackLength`, `clearPushBack`) and
-//! `readLines`. They read through [`conn_fgetc`] (`Rconn_fgetc`), as GNU
-//! R's do.
+//! `readLines`. They read through [`super::conn_fgetc`] (`Rconn_fgetc`),
+//! as GNU R's do.
 
 use super::{
-    Conn, NA_INTEGER, R_EOF, close_conn, conn_fgetc, conn_number, flags, open_with_mode, our_fgetc, rconn_seek,
-    with_conn,
+    Conn, FgetcErr, NA_INTEGER, R_EOF, close_quiet, conn_fgetc, conn_number, drive_need, flags, open_with_mode,
+    our_fgetc, rconn_seek, with_conn,
 };
 use robigo_heap::types::STRSXP;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
@@ -132,23 +132,42 @@ pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// One line of `readLines`' loop: the bytes up to a newline or the end
-/// (NULs dropped when `skip_nul`), and the character that ended it.
+/// One line of `readLines`' loop into `buf`: the bytes up to a newline or
+/// the end (NULs dropped when `skip_nul`), and the character that ended
+/// it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
+/// for the line to go on after the read ([`line_of`]).
 // R: connections.c:do_readLines (the inner loop)
-fn read_line(c: &mut Conn, skip_nul: bool, ours: Option<usize>) -> Result<(Vec<u8>, c_int), String> {
-    let mut buf = Vec::new();
+fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     loop {
         let ch = conn_fgetc(c, ours)?;
         if ch == R_EOF {
-            return Ok((buf, ch));
+            return Ok(ch);
         }
         if skip_nul && ch == 0 {
             continue;
         }
         if ch == b'\n' as c_int {
-            return Ok((buf, ch));
+            return Ok(ch);
         }
         buf.push(ch as u8);
+    }
+}
+
+/// [`read_line`] of connection `ncon`, GNU R's error raised: the
+/// connection borrowed for the line, and released for a gzip stream's
+/// fills, whose warnings are given in them ([`drive_need`]).
+fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResult<(Vec<u8>, c_int)> {
+    let mut buf = Vec::new();
+    loop {
+        match with_conn(cx, ncon, |c| read_line(c, &mut buf, skip_nul, ours))? {
+            Ok(ch) => return Ok((buf, ch)),
+            Err(FgetcErr::Msg(m)) => return Err(cx.error(&m)),
+            Err(FgetcErr::Need) => {
+                if let Err(m) = drive_need(cx, ncon)? {
+                    return Err(cx.error(&m));
+                }
+            }
+        }
     }
 }
 
@@ -199,6 +218,9 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let utf8locale = cx.locale().utf8;
     // the loop; an error in it closes a connection readLines opened (the
     // context's cend, checkClose)
+    // (the connection the cleanup closes: a handler may close it, and
+    // another take its slot)
+    let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<Vec<u8>>, Encoding, Option<Vec<u8>>)> {
         let f = flags(cx, ncon)?;
         if !f.canread {
@@ -233,8 +255,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         let mut lines = Vec::new();
         let mut nread: i64 = 0;
         while nread < nnn {
-            let r = with_conn(cx, ncon, |c| read_line(c, skip_nul, ours))?;
-            let (buf, ch) = r.map_err(|m| cx.error(&m))?;
+            let (buf, ch) = line_of(cx, ncon, skip_nul, ours)?;
             let len = strlen(&buf);
             // Remove UTF-8 BOM
             let from = if nread == 0 && utf8locale && len >= 3 && buf[..3] == *b"\xef\xbb\xbf" { 3 } else { 0 };
@@ -254,7 +275,8 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         Ok((lines, oenc, None))
     })();
     if !wasopen {
-        let err = with_conn(cx, ncon, close_conn)?;
+        // (quiet: a handler may have closed it; the read's error unwinds)
+        let err = close_quiet(cx, ncon, id);
         if body.is_err()
             && let Some(e) = err
         {
@@ -293,21 +315,22 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// One `con->read(p, 1, buf.len(), con)` of connection `ncon`: how many
-/// bytes it read (a read the system fails reads none, as the C's fread
-/// does). The connection's own read, past its text buffer and pushback.
-fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
-    let r = with_conn(cx, ncon, |c| match super::conn_read_raw(c, buf) {
-        Ok(k) => Ok(k),
-        Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
+/// One `(int) con->read(p, 1, buf.len(), con)` of connection `ncon`: how
+/// many bytes it read, -1 for a damaged gzfile's (a read the system fails
+/// reads none, as the C's fread does). The connection's own read, past its
+/// text buffer and pushback.
+fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<c_int> {
+    match super::read_cx(cx, ncon, buf)? {
+        Ok(k) => Ok(k as c_int),
+        Err(e) if e.raw_os_error().is_none() => Err(cx.error(&e.to_string())),
         Err(_) => Ok(0),
-    })?;
-    r.map_err(|m| cx.error(&m))
+    }
 }
 
 /// `readFixedString(con, len, useBytes)`: `len` characters (bytes when
 /// `!utf8`) from the connection, cut at the first NUL (the warning given
 /// as the NUL is read, once per call); `None` when nothing could be read.
+/// A read that fails (-1) reads a NUL: GNU R's buffer starts zeroed.
 // R: connections.c:readFixedString
 fn read_fixed_string(
     cx: &mut Cx,
@@ -326,13 +349,14 @@ fn read_fixed_string(
                 }
                 break;
             }
+            // (-1: the byte stays 0)
             let clen = utf8clen(b[0]);
             buf.push(b[0]);
             if clen > 1 {
                 let q = buf.len() - 1;
                 buf.resize(q + clen, 0);
                 let m = read_bytes(cx, ncon, &mut buf[q + 1..])?;
-                if m < clen - 1 {
+                if m < clen as c_int - 1 {
                     return Err(cx.error("invalid UTF-8 input in readChar()"));
                 }
                 // NB: this only checks validity of multi-byte characters
@@ -350,8 +374,11 @@ fn read_fixed_string(
         if len > 0 && m == 0 {
             return Ok(None);
         }
-        buf.truncate(m);
-        if buf.contains(&0) && *warn_on_nul {
+        // buf[m] = '\0': -1 reads nothing, and `strlen(buf) < m` (m as
+        // size_t) holds
+        let failed = m < 0;
+        buf.truncate(m.max(0) as usize);
+        if (failed || buf.contains(&0)) && *warn_on_nul {
             *warn_on_nul = false;
             cx.warning("truncating string with embedded nuls")?;
         }
@@ -462,6 +489,7 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     // (mbcslocale && !utf8locale: robigo-rt's locales are UTF-8 or ASCII)
     // the loop; an error in it closes a connection readChar opened (the
     // context's cend, con_cleanup's checkClose)
+    let id = if raw.is_none() { with_conn(cx, ncon, |c| c.id)? } else { 0 };
     let body = (|| -> RResult<Vec<Vec<u8>>> {
         if raw.is_none() {
             let (canread, warn) = with_conn(cx, ncon, |c| {
@@ -505,7 +533,8 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         Ok(res)
     })();
     if !wasopen {
-        let err = with_conn(cx, ncon, close_conn)?;
+        // (quiet: a handler may have closed it; the read's error unwinds)
+        let err = close_quiet(cx, ncon, id);
         if body.is_err()
             && let Some(e) = err
         {
@@ -582,6 +611,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     let ours = our_fgetc(cx);
     // the work; an error in it closes a connection readDCF opened (the
     // context's cend, con_cleanup)
+    let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<Vec<u8>>, Vec<Vec<Option<Vec<u8>>>>)> {
         if !flags(cx, ncon)?.canread {
             return Err(cx.error("cannot read from this connection"));
@@ -614,8 +644,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         let mut field_fold = true;
         let mut n_eblanklines = 0usize;
         loop {
-            let r = with_conn(cx, ncon, |c| read_line(c, false, ours))?;
-            let (buf, ch) = r.map_err(|m| cx.error(&m))?;
+            let (buf, ch) = line_of(cx, ncon, false, ours)?;
             // Rconn_getline2: no line at the end of input; a C string
             if ch == R_EOF && buf.is_empty() {
                 break;
@@ -648,9 +677,6 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                         let is_eblankline = dcf::eblankline(line);
                         if is_eblankline && field_fold {
                             n_eblanklines += 1;
-                            if ch == R_EOF {
-                                break;
-                            }
                             continue;
                         }
                         let rest: &[u8] = if is_eblankline {
@@ -712,9 +738,8 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     return Err(cx.error(&format!("Line starting '{} ...' is malformed!", dcf_head(line))));
                 }
             }
-            if ch == R_EOF {
-                break;
-            }
+            // (a last line without a newline: Rconn_getline2 is called
+            // again, and reads the end, as GNU R's loop does)
         }
         if blank_skip {
             recs.pop();
@@ -722,11 +747,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         Ok((what, recs))
     })();
     if !wasopen {
-        with_conn(cx, ncon, |c| {
-            if c.isopen() {
-                close_conn(c);
-            }
-        })?;
+        close_quiet(cx, ncon, id);
     }
     let (what, recs) = body?;
     // the transpose: a row per record, a column per field

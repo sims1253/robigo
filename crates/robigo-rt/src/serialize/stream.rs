@@ -8,7 +8,8 @@
 //! before it makes the environment (`read.rs`), and rewinds.
 
 use super::Format;
-use robigo_rtcore::Cx;
+use crate::connections::Held;
+use robigo_rtcore::{Cx, RError, RResult};
 
 /// A read failure: GNU R's message (`error(_(...))`).
 pub type InErr = String;
@@ -227,9 +228,33 @@ pub struct InStream {
     pos: usize,
     src: Source,
     marks: usize,
+    /// A connection's stream's state: `Some` exactly when `src` is
+    /// `Source::Conn` (`InStream::conn`, the only maker of a connection's
+    /// stream, sets both; `fill`, `sync_slow` and `raise` rely on it). None
+    /// for memory, which keeps the stream small: the lazy-load database
+    /// makes one per value.
+    conn: Option<Box<ConnState>>,
+}
+
+/// What an [`InStream`] of a connection keeps besides its bytes.
+#[derive(Default)]
+struct ConnState {
     /// What the connection's read failed with (a message of the
-    /// connection layer, given instead of the stream's own).
-    pub conn_error: Option<String>,
+    /// connection layer, given instead of the stream's own): every later
+    /// read fails with it, without reading again (a look-ahead's failed
+    /// read is the one the read after it would make).
+    error: Option<String>,
+    /// What the connection's reads warned or printed, held (no R code runs
+    /// in a read: the reader fills objects nothing has rooted yet), each
+    /// with where the read's bytes start in `data`: the reader gives it
+    /// once it reads past there ([`InStream::sync`]), as GNU R gives it in
+    /// the read that delivers those bytes. The offsets ascend: `fill`
+    /// appends at the end of `data`, and a drain lowers every offset by the
+    /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
+    pending: Vec<(usize, Held)>,
+    /// A read's held things before they go to `pending` (kept, so that a
+    /// read that holds nothing makes and drops no list).
+    scratch: Vec<Held>,
 }
 
 #[inline]
@@ -239,11 +264,18 @@ fn is_space(c: u8) -> bool {
 
 impl InStream {
     pub fn memory(data: Vec<u8>) -> InStream {
-        InStream { fmt: Format::Any, data, pos: 0, src: Source::Memory, marks: 0, conn_error: None }
+        InStream { fmt: Format::Any, data, pos: 0, src: Source::Memory, marks: 0, conn: None }
     }
 
     pub fn conn(n: i32, text: bool) -> InStream {
-        InStream { fmt: Format::Any, data: Vec::new(), pos: 0, src: Source::Conn(n, text), marks: 0, conn_error: None }
+        InStream {
+            fmt: Format::Any,
+            data: Vec::new(),
+            pos: 0,
+            src: Source::Conn(n, text),
+            marks: 0,
+            conn: Some(Box::default()),
+        }
     }
 
     /// Make `n` more bytes available from `pos` on.
@@ -254,24 +286,94 @@ impl InStream {
         match self.src {
             Source::Memory => Err("read error".into()),
             Source::Conn(c, _) => {
+                let st = self.conn.as_mut().expect("a connection's stream");
+                if let Some(m) = &st.error {
+                    return Err(m.clone());
+                }
                 if self.marks == 0 && self.pos > 0 {
                     self.data.drain(..self.pos);
+                    for (at, _) in &mut st.pending {
+                        *at = at.saturating_sub(self.pos);
+                    }
                     self.pos = 0;
                 }
                 let need = self.pos + n - self.data.len();
                 let start = self.data.len();
                 self.data.resize(start + need, 0);
-                let r = super::conn_read_raw(cx, c, &mut self.data[start..]);
+                let r = super::conn_read_raw(cx, c, &mut self.data[start..], &mut st.scratch);
+                if !st.scratch.is_empty() {
+                    let ConnState { pending, scratch, .. } = &mut **st;
+                    pending.extend(scratch.drain(..).map(|h| (start, h)));
+                }
                 match r {
                     Ok(()) => Ok(()),
                     Err(m) => {
                         self.data.truncate(start);
-                        self.conn_error = Some(m.clone());
+                        st.error = Some(m.clone());
                         Err(m)
                     }
                 }
             }
         }
+    }
+
+    /// Give R what the connection's reads held for the bytes read so far
+    /// (`pos` past where their reads' bytes start): the reader calls it
+    /// after each read, where it may run R code.
+    #[inline]
+    pub fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
+        match &self.conn {
+            Some(st) if !st.pending.is_empty() => self.sync_slow(cx),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`InStream::sync`] with something held.
+    #[cold]
+    #[inline(never)]
+    fn sync_slow(&mut self, cx: &mut Cx) -> RResult<()> {
+        if self.conn.as_ref().is_none_or(|st| st.pending[0].0 >= self.pos) {
+            return Ok(());
+        }
+        self.raise(cx, false)
+    }
+
+    /// Give R what the connection's reads held: all of it, or (`!all`)
+    /// what [`InStream::sync`] gives.
+    #[cold]
+    #[inline(never)]
+    fn raise(&mut self, cx: &mut Cx, all: bool) -> RResult<()> {
+        let Source::Conn(n, _) = self.src else { return Ok(()) };
+        let pos = self.pos;
+        let Some(st) = self.conn.as_mut() else { return Ok(()) };
+        let k = if all { st.pending.len() } else { st.pending.iter().take_while(|(at, _)| *at < pos).count() };
+        let due: Vec<Held> = st.pending.drain(..k).map(|(_, h)| h).collect();
+        super::conn_raise_pending(cx, n, due)
+    }
+
+    /// Give R all that the connection's reads held: at the end of the
+    /// read.
+    pub fn raise_pending(&mut self, cx: &mut Cx) -> RResult<()> {
+        if self.conn.as_ref().is_none_or(|st| st.pending.is_empty()) {
+            return Ok(());
+        }
+        self.raise(cx, true)
+    }
+
+    /// The stream's error `m` (`error(m)`), after what its reads held
+    /// ([`InStream::raise_pending`]).
+    #[cold]
+    #[inline(never)]
+    pub fn error(&mut self, cx: &mut Cx, m: &str) -> RError {
+        match self.raise_pending(cx) {
+            Ok(()) => cx.error(m),
+            Err(e) => e,
+        }
+    }
+
+    /// Whether the stream reads a connection.
+    pub fn is_conn(&self) -> bool {
+        matches!(self.src, Source::Conn(..))
     }
 
     /// Start a look-ahead: [`InStream::reset`] returns to here.
