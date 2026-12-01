@@ -587,7 +587,7 @@ SEXP rt_weakref(void)
 /* (R 4.6's headers declare DATAPTR only for some builds: memory.c's) */
 void *(DATAPTR)(SEXP x);
 
-static SEXP payload_kept;
+static __thread SEXP payload_kept;
 
 static __attribute__((noinline)) void payload_keep(SEXP x, int how, R_xlen_t i)
 {

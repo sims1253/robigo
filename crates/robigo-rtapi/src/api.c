@@ -346,7 +346,7 @@ void *(DATAPTR)(SEXP x)
             RB_EXTRA(x) |= RB_SEEN_BY_C;
         /* (not a weak reference: a root traced at every collection would
          * hold its key strongly) */
-        else if (RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN) && RB_TYPE(x) != WEAKREFSXP)
+        else if ((RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN)) && RB_TYPE(x) != WEAKREFSXP)
             robigo_rtapi_remember(x);
     }
     return (void *) seen_payload(x, dataptr(x));
