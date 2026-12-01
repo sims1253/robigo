@@ -220,7 +220,8 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     cx.install_hooks(h);
     // the condition system's and S3 dispatch's (S1)
     conditions::install_hooks(cx);
-    // `.Options` in base (options.c's InitOptions and the profile's)
+    // `.Options` in base (options.c's InitOptions; the system profile,
+    // which the start runs later, sets the rest)
     robigo_rtbuiltins::options::init_options(cx).expect("robigo: no room for the options");
     // `.Machine` (machine.c's Init_R_Machine, over machar) and `.Platform`
     // (platform.c's Init_R_Platform) in base

@@ -168,6 +168,32 @@ fn help_needs_no_tree() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The start-up options robigo-rt has nothing for are refused in the
+/// argument loop, before the tree is looked for: `--verbose` (GNU R's
+/// R_Verbose, which `options("verbose")` would report TRUE) and `--save`.
+#[test]
+fn unimplemented_start_up_options_are_refused() {
+    let dir = std::env::temp_dir().join(format!("robigo-rt-no-tree-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (arg, what) in [("--verbose", "--verbose (R_Verbose)"), ("--save", "--save (the workspace saved at the end)")] {
+        let out = front_end(&[("ROBIGO_RT_CHECKOUT", dir.as_os_str())])
+            .args([arg, "-e", "1"])
+            .output()
+            .expect("running robigo-rt");
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                out.status.code()
+            ),
+            (String::new(), format!("robigo-rt: {what} is not implemented yet\n"), Some(2)),
+            "{arg}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The default boot (ROBIGO_RT_BOOT unset or empty: base from its
 /// database) without a tree says so at start-up as stage 0 does, naming
 /// the database tree's script.

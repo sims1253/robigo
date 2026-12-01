@@ -54,8 +54,8 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("digits", Init::Int(7)),
         ("echo", Init::Lgl(!cx.no_echo() as i32)),
         ("quiet", Init::Lgl(cx.quiet() as i32)),
-        // R_Verbose: robigo-rt has none (options(verbose = ) is refused),
-        // so R_DefParams' FALSE
+        // R_Verbose: R_DefParams' FALSE (robigo-rt refuses --verbose and
+        // options(verbose = ), so it is never set)
         ("verbose", Init::Lgl(0)),
         // no checking
         ("check.bounds", Init::Lgl(0)),

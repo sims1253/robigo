@@ -356,7 +356,12 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
             b"--no-init-file" => st.init_file = false,
             b"--no-restore" | b"--no-restore-data" => restore = Some(false),
             b"--restore" => restore = Some(true),
-            b"--verbose" => {}
+            // R: CommandLineArgs.c:R_common_command_line (R_Verbose: the
+            // start's and the collector's reports, and options(verbose))
+            b"--verbose" => {
+                eprintln!("robigo-rt: --verbose (R_Verbose) is not implemented yet");
+                return 2;
+            }
             b"--interactive" => (force_interactive, after_interactive) = (true, true),
             b"--no-readline" => {}
             _ if b.starts_with(b"--default-packages=") => {}
