@@ -10,8 +10,11 @@
 //!
 //! After [`check`], the translation's reads of the constants (`k(i.a[n])`)
 //! are within the pool, and each constant is of the kind its operand
-//! names: a call is a proper list (a `LANGSXP` whose `CDR`s are
-//! `LISTSXP`s ending in `NULL`), so walking its arguments ends.
+//! names: a call is a proper list (a `LANGSXP` whose `CDR`s are pairlist
+//! cells ending in `NULL`), so walking its arguments ends. An argument's
+//! cell may be a `LANGSXP` as well as a `LISTSXP`: the native pipe's call
+//! holds its first argument in one (gram.y's `xxpipe`: `lcons(fun,
+//! lcons(lhs, args))`), and cmp.R keeps it in the code's constants.
 
 use super::BcIns;
 use super::opc::*;
@@ -95,7 +98,7 @@ const MAX_ARGS: usize = u16::MAX as usize;
 /// # Safety
 /// `x` is a live object.
 unsafe fn proper_call(x: Sexp) -> bool {
-    // SAFETY: the caller's contract; each cell read is a LISTSXP's.
+    // SAFETY: the caller's contract; each cell read is a pairlist cell.
     unsafe {
         if x.typ() != LANGSXP {
             return false;
@@ -104,7 +107,8 @@ unsafe fn proper_call(x: Sexp) -> bool {
         for _ in 0..=MAX_ARGS {
             match c.typ() {
                 NILSXP => return true,
-                LISTSXP => c = c.cdr(),
+                // (a piped call's first argument's cell is a LANGSXP)
+                LISTSXP | LANGSXP => c = c.cdr(),
                 _ => return false,
             }
         }

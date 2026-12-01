@@ -692,7 +692,8 @@ unsafe fn last_arg(call: Sexp) -> Sexp {
     // SAFETY: the caller's contract.
     unsafe {
         let mut c = call;
-        while c.cdr().typ() == LISTSXP {
+        // (a piped call's first argument's cell is a LANGSXP: check.rs)
+        while matches!(c.cdr().typ(), LISTSXP | LANGSXP) {
             c = c.cdr();
         }
         c.car()
