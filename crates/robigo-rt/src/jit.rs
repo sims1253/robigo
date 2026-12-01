@@ -693,20 +693,20 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
 }
 
 /// `R_getCurrentSrcref()` where a top-level loop `call` (as its code holds
-/// it) is handed to `tryCompile`: GNU R's `R_Srcref` then. robigo-rt does
-/// not keep `R_Srcref` as GNU R's evaluator does (its records would carry
-/// it into tracebacks, which take its srcrefs only partly), so the value
-/// is found here from what sets it in GNU R, where a top-level loop can
-/// run: `do_eval`'s loop sets it to each element's srcref of an expression
-/// vector (eval.c:3972), `do_begin` to each statement's of a block, and
-/// NULL after the block (eval.c:2978-2996). The innermost record of
-/// `eval` holds the expression; the loop is looked for in it by identity:
-/// the srcref of the innermost `{` statement on the way down, else the
-/// element's, as GNU R's would be while the loop runs. NULL when no
-/// record of `eval` with an expression vector holds the loop (a script's
-/// top level, whose parse keeps no srcrefs: Rscript's `keep.source` is
-/// FALSE). Nothing is stored, so an exit leaves nothing behind.
-// R: eval.c:R_getCurrentSrcref, do_eval, do_begin, getBlockSrcrefs, getSrcref
+/// it) is handed to `tryCompile`: `R_Srcref` as `do_eval`'s loop sets it,
+/// each element's srcref of an expression vector (eval.c:3972). robigo-rt
+/// does not keep `R_Srcref` (its records would carry it into tracebacks,
+/// which take its srcrefs only partly), so the value is found here: the
+/// innermost record of `eval` holds the expression vector, and the element
+/// the loop is in, looked for by identity, gives its srcref. NULL when no
+/// such record holds the loop (a script's top level, whose parse keeps no
+/// srcrefs: Rscript's `keep.source` is FALSE). Nothing is stored, so an
+/// exit leaves nothing behind.
+///
+/// INTERIM(C1), the council's ruling pending: within an element, GNU R's
+/// `do_begin` sets each statement's srcref of a block (eval.c:2978-2996),
+/// so a loop inside braces gets its own; here it gets the element's.
+// R: eval.c:R_getCurrentSrcref, do_eval, getBlockSrcrefs, getSrcref
 fn loop_srcref(cx: &Cx, call: Sexp) -> Ref<'_> {
     let st = prims::state(cx);
     let nil = cx.nil();
@@ -722,8 +722,8 @@ fn loop_srcref(cx: &Cx, call: Sexp) -> Ref<'_> {
             let srcrefs = block_srcrefs(cx, expr);
             let robigo_rtcore::View::Expr(v) = expr.view() else { return nil };
             for k in 0..v.len() {
-                if let Some(sr) = find_loop(cx, v.get(k), call, srcref_at(cx, srcrefs, k), 0) {
-                    return sr;
+                if holds(cx, v.get(k), call, 0) {
+                    return srcref_at(cx, srcrefs, k);
                 }
             }
             return nil;
@@ -733,37 +733,28 @@ fn loop_srcref(cx: &Cx, call: Sexp) -> Ref<'_> {
     nil
 }
 
-/// The srcref `R_Srcref` holds while `call` runs within `x`, whose
-/// evaluation began with `sr`: each `{` on the way sets its statement's.
-/// None when `call` is not in `x` (function literals' bodies are not
+/// Whether `call` is `x` or in it (function literals' bodies are not
 /// looked in: they do not run where `x` does).
-fn find_loop<'g>(cx: &'g Cx, x: Ref<'g>, call: Sexp, sr: Ref<'g>, depth: u32) -> Option<Ref<'g>> {
+fn holds(cx: &Cx, x: Ref<'_>, call: Sexp, depth: u32) -> bool {
     if x.sexp() == call {
-        return Some(sr);
+        return true;
     }
     // (deeper than any parse a script makes: not followed)
     if depth > 1000 || x.sexptype() != LANGSXP {
-        return None;
+        return false;
     }
-    let syms = &prims::state(cx).syms;
-    let c = x.as_cons()?;
-    let head = c.car().sexp();
-    if head == syms.function {
-        return None;
+    let Some(c) = x.as_cons() else { return false };
+    if c.car().sexp() == prims::state(cx).syms.function {
+        return false;
     }
-    let block = head == syms.brace;
-    let srcrefs = if block { block_srcrefs(cx, x) } else { cx.nil() };
     let mut a = c.cdr();
-    let mut k = 1;
     while let Some(arg) = a.as_cons() {
-        let s = if block { srcref_at(cx, srcrefs, k) } else { sr };
-        if let Some(r) = find_loop(cx, arg.car(), call, s, depth + 1) {
-            return Some(r);
+        if holds(cx, arg.car(), call, depth + 1) {
+            return true;
         }
         a = arg.cdr();
-        k += 1;
     }
-    None
+    false
 }
 
 /// `getBlockSrcrefs(x)`: `x`'s `srcref` attribute when it is a list, else

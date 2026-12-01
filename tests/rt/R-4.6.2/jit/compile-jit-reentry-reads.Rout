@@ -1,0 +1,3 @@
+reads, first call (AST): 1 
+reads in the outer activation: 2 
+reads, a later call (byte code): 2 
