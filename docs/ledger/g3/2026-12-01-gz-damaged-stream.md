@@ -86,3 +86,19 @@ boundary, as before. `R_gzread`'s `z_eof` break is a stop too.
 - `gz_reader_tests` (connections.rs): both readers, the partial count and
   its warning, -1 after it, an empty read after an error, the escape, the
   truncation, the cut trailer, a bad header.
+
+## Measured
+
+Callgrind instructions, quick-profile binaries of main `db8cb8e6b` and this
+branch, each booting from its own database tree, two runs each (equal to
+within 60 instructions):
+
+| | main | this |
+|---|---:|---:|
+| `--vanilla -e 1` | 111,672,641 | 111,751,979 (+0.07%) |
+| 5 × `readLines` of a 20000-line gzfile, 5 × `readRDS`, 20000 × `readBin(con, "raw", 4)` | 2,874,137,959 | 2,386,130,285 (−17.0%) |
+
+Without the fast path in `GzReader::read` (a read the block serves short
+of its boundary returns at once) the boot was +0.42%: readRDS of base.rdx
+makes 9,310 small reads. The workload's gain is the text gzfile's buffer.
+These are quick builds; the release perf gate is the foreman's.

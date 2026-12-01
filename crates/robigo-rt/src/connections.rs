@@ -1788,6 +1788,22 @@ impl<R: GzSrc> GzReader<R> {
     /// one GNU R raises in the read.
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // a read the block serves short of its boundary: R_gzread would
+        // inflate these bytes and return (the block holds bytes only while
+        // the stop found filling it is not reached, so the state is no
+        // error)
+        let left = self.oend - self.opos;
+        if out.len() < left {
+            out.copy_from_slice(&self.obuf[self.opos..self.opos + out.len()]);
+            self.opos += out.len();
+            return Ok(out.len());
+        }
+        self.read_slow(out)
+    }
+
+    /// [`GzReader::read`] past the block's fast path.
+    #[inline(never)]
+    fn read_slow(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if !self.started {
             // R_gzopen's check_header (gzcon_open checks it itself)
             match self.check_header()? {

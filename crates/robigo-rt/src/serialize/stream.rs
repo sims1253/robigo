@@ -287,6 +287,8 @@ impl InStream {
     }
 
     /// The stream's error `m` (`error(m)`), after [`InStream::raise_pending`].
+    #[cold]
+    #[inline(never)]
     pub fn error(&self, cx: &mut Cx, m: &str) -> RError {
         match self.raise_pending(cx) {
             Ok(()) => cx.error(m),
