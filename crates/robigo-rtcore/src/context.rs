@@ -1497,6 +1497,11 @@ impl Cx {
     /// Every object in `spec` is a live object of this isolate's heap,
     /// rooted by the caller until this returns.
     #[allow(clippy::too_many_arguments)]
+    // (`inline` for the quick profile: without it, as for `Cx::scope`, its
+    // instance was emitted in a codegen unit apart from its caller's, a
+    // 208-byte frame more per R call level; the release binary's .text is
+    // the same)
+    #[inline]
     pub unsafe fn function_context_raw<T>(
         &mut self,
         res: Reserved<'_, T>,

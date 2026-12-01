@@ -373,6 +373,27 @@ def case_timeouts(slow):
 # profile run in the release-crate-tests shard, on main's push runs.
 CRATE_TEST = ["cargo", "test", "--profile", "quick", "--locked"]
 
+# #1035: the quick profile's robigo-rt costs more C stack per R call level
+# than release's (1,392 bytes against 928; 1,904 before rtcore's
+# `#[inline]`s on Cx::scope and function_context_raw), and every other
+# conformance step runs release. This step runs the case that needs the most
+# depth, eval-depth-limit.R (GNU R's 5,000 expressions), on the quick
+# robigo-rt the crates' tests built, at GNU R's usual 8 MiB stack (the
+# soft limit, as a shell's `ulimit -s` sets it): if quick's frames grow back,
+# it reaches R_CStackLimit first and fails. The command is the crates' tests'
+# own, packages and all, so cargo builds nothing more (a narrower `-p` would
+# resolve other features and rebuild).
+QUICK_STACK_CASE = "tests/r/conditions/eval-depth-limit"
+QUICK_STACK_KIB = 8192
+
+
+def quick_stack_step(pkgs):
+    cmd = [*CRATE_TEST, *pkgs, "--test", "conformance", "--", "--exact", CONFORMANCE, "--nocapture"]
+    return (f"{QUICK_STACK_CASE}.R on the quick profile's robigo-rt at an 8 MiB C stack (#1035)",
+            {"ROBIGO_CONF_FILTER": QUICK_STACK_CASE},
+            ["bash", "-c", f'ulimit -Ss {QUICK_STACK_KIB} && exec "$@"', "rt-ci", *cmd])
+
+
 # Every run of the crates' tests comes after base's database tree is made in
 # its shard, and says it must be there: robigo-rtapi's boot_db tests then run
 # instead of skipping, and a tree that is missing fails them
@@ -722,6 +743,7 @@ def steps(crates):
         db_tree(rt_binary()),
         start_torture_step(),
         ("the crates' tests (quick profile)", TREE_RUNS, [*crate, *pkgs, *skip]),
+        *([quick_stack_step(pkgs)] if "robigo-rtapi" in crates else []),
         ("boot from base's database (ROBIGO_RT_BOOT=rdb)", {"ROBIGO_RT_HOME_DB": "1"},
          [*test, "-p", "robigo-rtapi", "--test", "boot_db", *skip]),
         # the default boot (L5: base from the tree's base.rdb, as GNU R
