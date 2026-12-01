@@ -6086,7 +6086,11 @@ argument list. R 4.6's package API is functions only (no field macros,
 `DATAPTR` undeclared, `VECTOR_PTR` removed, `NEWS` 593-708), so every
 object a package sees passes through one of those points.
 `DATAPTR_RO`/`STRING_PTR_RO` on a list pins its elements once and sets a
-flag on the container. Base natives compiled with `Defn.h` macros are
+flag on the container. (As built, #1073: robigo-rt exports `DATAPTR`,
+`DATAPTR_RO` and `DATAPTR_OR_NULL`, not `STRING_PTR_RO` or `VECTOR_PTR_RO`;
+in the moving modes each call marks every element of a character vector's,
+list's, expression vector's or weak reference's payload as seen by C, with
+no flag on the container: a flag would miss an element stored after it.) Base natives compiled with `Defn.h` macros are
 built with `-DTESTING_WRITE_BARRIER` (core.md §8 already does this), so
 their field reads go through the same functions.
 

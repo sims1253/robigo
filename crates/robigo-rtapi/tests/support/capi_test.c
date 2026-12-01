@@ -577,3 +577,53 @@ SEXP rt_weakref(void)
 {
     return R_MakeWeakRef(R_NilValue, R_NilValue, R_NilValue, FALSE);
 }
+
+/* #1073: an element C reads out of a payload (DATAPTR_RO(x)[i], not
+ * VECTOR_ELT) and keeps in a static across a collection is C's: under
+ * ROBIGO_GC_MOVE=1 it must not move. (A static: the collector scans the C
+ * stack conservatively, so a local would pin it anyway; the read is in a
+ * function of its own, so no frame of the caller holds it.) `how` picks
+ * the accessor: 0 DATAPTR_RO, 1 DATAPTR, 2 DATAPTR_OR_NULL. */
+/* (R 4.6's headers declare DATAPTR only for some builds: memory.c's) */
+void *(DATAPTR)(SEXP x);
+
+static __thread SEXP payload_kept;
+
+static __attribute__((noinline)) void payload_keep(SEXP x, int how, R_xlen_t i)
+{
+    const SEXP *p;
+    switch (how) {
+    case 1: p = (const SEXP *) DATAPTR(x); break;
+    case 2: p = (const SEXP *) DATAPTR_OR_NULL(x); break;
+    default: p = (const SEXP *) DATAPTR_RO(x); break;
+    }
+    /* (an own ALTREP's DATAPTR_OR_NULL before it is expanded) */
+    if (p == NULL)
+        error("payload_keep: accessor %d gave no payload", how);
+    payload_kept = p[i];
+}
+
+/* x's first element, kept: TRUE when the one read after a collection is it */
+SEXP rt_payload_element_stays(SEXP x, SEXP how)
+{
+    payload_keep(x, INTEGER(how)[0], 0);
+    R_gc();
+    SEXP now = TYPEOF(x) == STRSXP ? STRING_ELT(x, 0) : VECTOR_ELT(x, 0);
+    int same = now == payload_kept;
+    payload_kept = NULL;
+    return ScalarLogical(same);
+}
+
+/* a weak reference's value (its payload's second slot), kept: R_MakeWeakRef
+ * stores a copy of a bound `value`, which nothing else has seen */
+SEXP rt_weakref_value_stays(SEXP value, SEXP how)
+{
+    SEXP key = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, R_NilValue));
+    SEXP w = PROTECT(R_MakeWeakRef(key, value, R_NilValue, FALSE));
+    payload_keep(w, INTEGER(how)[0], 1);
+    R_gc();
+    int same = R_WeakRefValue(w) == payload_kept;
+    payload_kept = NULL;
+    UNPROTECT(2);
+    return ScalarLogical(same);
+}

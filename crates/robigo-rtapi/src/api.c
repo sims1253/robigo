@@ -301,6 +301,31 @@ static inline void chkvec(SEXP x)
     }
 }
 
+/* Under ROBIGO_GC_MOVE, the elements of a payload of objects `p` that C now
+ * holds (a character vector's, a list's, an expression vector's or a weak
+ * reference's: its key, value and finalizer; its fourth slot, GNU R's link
+ * to the next weak reference, robigo-rt leaves R_NilValue, keeping the
+ * queue apart): C may read one straight
+ * out of it (DATAPTR_RO(x)[i], not VECTOR_ELT) and keep it, so each is marked
+ * as an object handed to C (seen), which the debug collector leaves in
+ * place (#1073). The mark keeps an object where it is; it does not make a
+ * weak reference's edges strong. O(n) at every call, in the moving modes
+ * only: a mark made once would miss an element stored after it. */
+static inline const void *seen_payload(SEXP x, const void *p)
+{
+    if (__builtin_expect(robigo_cg->gc_move, 0)
+        && (RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP
+            || RB_TYPE(x) == WEAKREFSXP)) {
+        /* (an ALTREP's DATAPTR_OR_NULL may be NULL: no payload) */
+        if (p) {
+            R_xlen_t n = XLENGTH(x);
+            for (R_xlen_t i = 0; i < n; i++)
+                seen(((const SEXP *) p)[i]);
+        }
+    }
+    return p;
+}
+
 void *(DATAPTR)(SEXP x)
 {
     chkvec(x);
@@ -308,35 +333,39 @@ void *(DATAPTR)(SEXP x)
         return RB_DATA(x); /* (a CHARSXP's trailing zero byte) */
     /* a vector of objects whose payload C now holds: C may write its
      * elements without the barrier (robigo-heap's freeze.rs). An ordinary
-     * one is marked C's (sticky), so a later freeze leaves it out; a frozen
+     * one (a weak reference's slots too) is marked C's (sticky), so a
+     * later freeze leaves it out; a frozen
      * one not yet logged is a root from now on, traced at every
      * collection (Sol S1). Not for an empty one: C gets dataptr's
      * (void *) 1 and can write nothing (an ALTREP's length is its class's,
      * so it is marked whatever its header says) */
-    if ((RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP)
+    if ((RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP
+         || RB_TYPE(x) == WEAKREFSXP)
         && (RB_IS_ALTREP(x) || RB_LEN(x) != 0)) {
         if (!(RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL))
             RB_EXTRA(x) |= RB_SEEN_BY_C;
-        else if (RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN))
+        /* (not a weak reference: a root traced at every collection would
+         * hold its key strongly) */
+        else if ((RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN)) && RB_TYPE(x) != WEAKREFSXP)
             robigo_rtapi_remember(x);
     }
-    return dataptr(x);
+    return (void *) seen_payload(x, dataptr(x));
 }
 
 const void *(DATAPTR_RO)(SEXP x)
 {
     chkvec(x);
     if (RB_IS_ALTREP(x))
-        return robigo_rtapi_altvec_dataptr(x); /* ALTVEC_DATAPTR_RO */
-    return RB_DATA(x);
+        return seen_payload(x, robigo_rtapi_altvec_dataptr(x)); /* ALTVEC_DATAPTR_RO */
+    return seen_payload(x, RB_DATA(x));
 }
 
 const void *(DATAPTR_OR_NULL)(SEXP x)
 {
     chkvec(x);
     if (RB_IS_ALTREP(x))
-        return robigo_rtapi_altvec_dataptr_or_null(x);
-    return RB_DATA(x);
+        return seen_payload(x, robigo_rtapi_altvec_dataptr_or_null(x));
+    return seen_payload(x, RB_DATA(x));
 }
 
 /* CHECK_BOUNDS_ELT: GNU R's test is i > XLENGTH(x) */
