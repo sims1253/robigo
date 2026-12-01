@@ -180,8 +180,11 @@ class RtCi(unittest.TestCase):
                                  "--nocapture"])
         crate_run = next(c for t, _, c in plan if t == "the crates' tests (quick profile)")
         self.assertEqual(inner[:inner.index("--test")], crate_run[:crate_run.index("--")])
-        # the wrapper sets the soft limit and runs the command as given
-        out = subprocess.run([*cmd[:4], "sh", "-c", 'ulimit -Ss; echo "$1"', "sh", "a b"],
+        # the wrapper sets the soft limit and runs the command as given (from
+        # 4 MiB, so that the assertion sees the wrapper raise it: CI's image
+        # starts at 8 MiB already)
+        out = subprocess.run(["bash", "-c", 'ulimit -Ss 4096 && exec "$@"', "bash", *cmd[:4], "sh", "-c",
+                              'ulimit -Ss; echo "$1"', "sh", "a b"],
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(out, "8192\na b\n")
         # no robigo-rtapi among the crates: no binary, no step

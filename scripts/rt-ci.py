@@ -375,7 +375,7 @@ CRATE_TEST = ["cargo", "test", "--profile", "quick", "--locked"]
 
 # #1035: the quick profile's robigo-rt costs more C stack per R call level
 # than release's (1,392 bytes against 928; 1,904 before rtcore's
-# `#[inline]`s on Cx::scope and function_context_raw), and every
+# `#[inline]`s on Cx::scope and function_context_raw), and every other
 # conformance step runs release. This step runs the case that needs the most
 # depth, eval-depth-limit.R (GNU R's 5,000 expressions), on the quick
 # robigo-rt the crates' tests built, at GNU R's usual 8 MiB stack (the

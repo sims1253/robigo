@@ -43,9 +43,9 @@ impl Cx {
     /// returns, unwinds or errs, and cannot be named after that.
     #[cfg_attr(feature = "poison-dead", track_caller)]
     // (`inline` for the quick profile, which has 256 codegen units and no
-    // LTO: there a caller's instance of a generic `Cx` method is emitted in
-    // a codegen unit apart from its caller's, so each scope was a call with
-    // a 208-byte frame, two on the VM's path per R call level, and
+    // LTO: without it, a caller's instance of a generic `Cx` method was
+    // emitted in a codegen unit apart from its caller's, so each scope was a
+    // call with a 208-byte frame, two on the VM's path per R call level, and
     // tests/r/conditions/eval-depth-limit.R overflowed the 8 MiB C stack,
     // #1035. The release binary's .text is byte for byte the same with it.)
     #[inline]
