@@ -1,0 +1,2 @@
+benchmarks/rt/mem/plist.R: h32-n48 163.84 ms (153.78-188.83) 1.0000x, [9] collections  h24-n48 184.17 ms (153.83-242.98) 1.1241x, [9] collections  h32-nT 145.14 ms (123.34-162.45) 0.8858x, [9] collections  h24-nT 162.67 ms (146.07-193.16) 0.9928x, [9] collections
+benchmarks/rt/mem/henv.R: h32-n48 20.10 ms (16.32-23.37) 1.0000x, [3] collections  h24-n48 19.29 ms (17.40-23.39) 0.9598x, [3] collections  h32-nT 18.36 ms (14.06-22.29) 0.9136x, [3] collections  h24-nT 15.12 ms (13.11-17.42) 0.7524x, [3] collections

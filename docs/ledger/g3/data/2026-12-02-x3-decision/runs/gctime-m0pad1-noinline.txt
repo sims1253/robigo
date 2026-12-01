@@ -1,0 +1,2 @@
+progs/plist.R: h32-n48 117.80 ms (115.20-121.05) 1.0000x, [9] collections  h24-n48 124.47 ms (121.49-128.97) 1.0567x, [9] collections  h32-nT 105.80 ms (104.58-110.02) 0.8982x, [9] collections  h24-nT 113.41 ms (110.86-117.08) 0.9628x, [9] collections
+progs/henv.R: h32-n48 12.66 ms (12.29-12.78) 1.0000x, [3] collections  h24-n48 12.11 ms (11.59-12.58) 0.9563x, [3] collections  h32-nT 11.70 ms (11.32-12.76) 0.9239x, [3] collections  h24-nT 9.44 ms (9.32-9.87) 0.7458x, [3] collections
