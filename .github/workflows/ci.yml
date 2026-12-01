@@ -339,7 +339,7 @@ jobs:
           path: .robigo/oracle-lib
           key: ${{ needs.rdb-data.outputs.key }}
       # a pull request whose rdb-data missed main's cache made the data itself
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         if: steps.rdb.outputs.cache-hit != 'true'
         with:
           name: rdb-oracle-lib
@@ -585,7 +585,7 @@ jobs:
         with:
           path: .robigo/builtin-diff-data
           key: ${{ needs.builtin-diff-data.outputs.key }}
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         if: steps.bdiff.outputs.cache-hit != 'true'
         with:
           name: builtin-diff-data
@@ -1449,7 +1449,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: perf-rt-bins
           path: dist
@@ -1561,7 +1561,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: perf-rt-bins
           path: dist
