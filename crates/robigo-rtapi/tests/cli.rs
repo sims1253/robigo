@@ -361,38 +361,45 @@ fn a_missing_locale_warns_during_startup_and_uses_c() {
 
 /// A missing locale under a profile's `options(warn = 2)`: the first
 /// deferred warning is an error on the top level, and `check_session_exit`
-/// halts a script before it runs (GNU R 4.6.2's, on the oracle: status 1).
-/// With `options(catch.script.errors = TRUE)` GNU R goes back after the
-/// `SETJMP` and raises it again without end; robigo-rt refuses that and
-/// halts.
+/// halts a script before it runs, also when the profile unsets LC_ALL and
+/// LANG (the warnings were queued before it ran). With an `options(error)`
+/// handler R goes on: back after `.First.sys`'s `SETJMP`, it raises the
+/// warnings again from the first, which pass once the handler has lowered
+/// `warn`, and the start ends as usual (GNU R 4.6.2's, on the oracle).
 #[test]
-fn a_deferred_warning_made_an_error_halts_the_start() {
+fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-cli-deferred-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let converted = "Error: (converted from warning) Setting LC_CTYPE failed, using \"C\"\n";
+    let mut warned = String::from("During startup - Warning messages:\n");
+    for (i, c) in ["LC_CTYPE", "LC_COLLATE", "LC_TIME", "LC_MESSAGES", "LC_MONETARY", "LC_PAPER", "LC_MEASUREMENT"]
+        .iter()
+        .enumerate()
+    {
+        warned.push_str(&format!("{}: Setting {c} failed, using \"C\" \n", i + 1));
+    }
     let args = ["--no-environ", "--no-site-file", "-e", "cat('script ran\\n')"];
-    for (profile, err) in [
-        ("options(warn = 2)\n", format!("{converted}Execution halted\n")),
+    let halted = (String::new(), format!("{converted}Execution halted\n"), 1);
+    for (profile, want) in [
+        ("options(warn = 2)\n", halted.clone()),
+        ("options(warn = 2); Sys.unsetenv(c(\"LC_ALL\", \"LANG\"))\n", halted.clone()),
         (
-            "options(warn = 2, catch.script.errors = TRUE)\n",
-            format!(
-                "{converted}Error: robigo: going on after an error in a deferred start-up warning (GNU R raises it \
-                 again, without end) is not implemented yet\nExecution halted\n"
-            ),
+            "options(warn = 2, error = function() options(warn = 0))\n",
+            ("script ran\n".to_string(), format!("{converted}{warned}"), 0),
         ),
     ] {
         let prof = dir.join("profile.R");
         std::fs::write(&prof, profile).unwrap();
         let p = prof.to_str().unwrap();
-        let (out, got, status) = run_env(
+        let (out, err, status) = run_env(
             &dir,
             &args,
             None,
             &[("LC_ALL", "xx_YY.UTF-8"), ("R_PROFILE_USER", p), ("HOME", dir.to_str().unwrap())],
         );
         assert_eq!(
-            (String::from_utf8_lossy(&out).as_ref(), String::from_utf8_lossy(&got).as_ref(), status),
-            ("", err.as_str(), 1),
+            (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned(), status),
+            want,
             "{profile:?}"
         );
     }

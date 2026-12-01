@@ -474,30 +474,33 @@ pub enum JitStart {
 /// `setup_Rmainloop`'s deferred warnings, after `.First.sys`: `warning(m)`
 /// for each of `msgs` (`Rf_initialize_R`'s failed `setlocale`s), under
 /// `.First.sys`'s `SETJMP`. True when they were all raised. Under
-/// `options(warn = 2)` the first is an error that lands on the top level,
-/// where `check_session_exit` halts a script (false: the caller writes
-/// "Execution halted"). When it lets R go on (an interactive R,
-/// `options(error)`, `options(catch.script.errors)`), GNU R comes back
-/// after that `SETJMP` and raises the same warning again, without end
-/// (`doneit` guards only `.First.sys`); robigo-rt says so and halts.
+/// `options(warn = 2)` one is an error that lands on the top level, where
+/// `check_session_exit` decides: a script halts (false: the caller writes
+/// "Execution halted"); when R goes on (interactive, `options(error)`,
+/// `options(catch.script.errors)`), it comes back after that `SETJMP`,
+/// where `doneit` guards only `.First.sys`, and raises them all again from
+/// the first: until they pass (an error handler that lowers `warn`), or
+/// without end.
 // R: main.c:setup_Rmainloop
 pub fn deferred_warnings(cx: &mut Cx, msgs: &[String]) -> bool {
-    let ok = cx.scope(|cx, s| {
-        let g = s.root(cx, cx.global_env());
-        let base = s.root(cx, cx.base_env());
-        cx.repl_toplevel(g, base, |cx| msgs.iter().try_for_each(|m| cx.warning(m)))
-            .expect("robigo: an exit that passed the top level")
-    });
-    if ok {
+    // (none, as at almost every start: no top-level record to make)
+    if msgs.is_empty() {
         return true;
     }
-    if crate::repl::check_session_exit(cx) {
-        crate::repl::error_at_top(
-            cx,
-            "robigo: going on after an error in a deferred start-up warning (GNU R raises it again, without end) is not implemented yet",
-        );
+    loop {
+        let ok = cx.scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            cx.repl_toplevel(g, base, |cx| msgs.iter().try_for_each(|m| cx.warning(m)))
+                .expect("robigo: an exit that passed the top level")
+        });
+        if ok {
+            return true;
+        }
+        if !crate::repl::check_session_exit(cx) {
+            return false;
+        }
     }
-    false
 }
 
 /// The last step of `setup_Rmainloop`: `R_init_jit_enabled()` inside its
