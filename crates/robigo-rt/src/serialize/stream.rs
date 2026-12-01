@@ -239,6 +239,9 @@ pub struct InStream {
     /// once it reads past there ([`InStream::sync`]), as GNU R gives it in
     /// the read that delivers those bytes.
     pending: Vec<(usize, Held)>,
+    /// A read's held things before they go to `pending` (kept, so that a
+    /// read that holds nothing makes and drops no list).
+    scratch: Vec<Held>,
 }
 
 #[inline]
@@ -256,6 +259,7 @@ impl InStream {
             marks: 0,
             conn_error: None,
             pending: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -268,6 +272,7 @@ impl InStream {
             marks: 0,
             conn_error: None,
             pending: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -292,9 +297,10 @@ impl InStream {
                 let need = self.pos + n - self.data.len();
                 let start = self.data.len();
                 self.data.resize(start + need, 0);
-                let mut held = Vec::new();
-                let r = super::conn_read_raw(cx, c, &mut self.data[start..], &mut held);
-                self.pending.extend(held.into_iter().map(|h| (start, h)));
+                let r = super::conn_read_raw(cx, c, &mut self.data[start..], &mut self.scratch);
+                if !self.scratch.is_empty() {
+                    self.pending.extend(self.scratch.drain(..).map(|h| (start, h)));
+                }
                 match r {
                     Ok(()) => Ok(()),
                     Err(m) => {
@@ -312,7 +318,14 @@ impl InStream {
     /// after each read, where it may run R code.
     #[inline]
     pub fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
-        if self.pending.is_empty() || self.pending[0].0 >= self.pos {
+        if self.pending.is_empty() { Ok(()) } else { self.sync_slow(cx) }
+    }
+
+    /// [`InStream::sync`] with something held.
+    #[cold]
+    #[inline(never)]
+    fn sync_slow(&mut self, cx: &mut Cx) -> RResult<()> {
+        if self.pending[0].0 >= self.pos {
             return Ok(());
         }
         self.raise(cx, false)

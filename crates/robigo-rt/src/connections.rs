@@ -916,8 +916,17 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
 /// [`conn_read_raw`] run to its end, what it warns or prints held in
 /// `held` for a caller that cannot run R code here; `depth`: how far down
 /// this connection is from the caller's.
+#[inline]
 fn conn_read_raw_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
-    let mut st = conn_read_raw(c, buf)?;
+    match conn_read_raw(c, buf)? {
+        GzStep::Done(k) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
+        st => held_rest(c, st, depth, held),
+    }
+}
+
+/// [`conn_read_raw_held`] past its first step.
+#[inline(never)]
+fn held_rest(c: &mut Conn, mut st: GzStep, depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
     loop {
         held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
         let cont = match st {
@@ -966,6 +975,7 @@ fn after_buffer(k: usize, n: usize, rest: usize) -> usize {
 /// A read of the connection's stream: the bytes its buffer holds first
 /// (`buff_fgetc` filled it; GNU R's text readers all read through it), then
 /// `con->read` ([`conn_read_raw_held`]).
+#[inline]
 fn conn_read_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
     let k = from_buffer(c, buf);
     if k == buf.len() {
@@ -1228,7 +1238,7 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
 /// (`R_gzread(fp, &c, 1) == 1 ? c : R_EOF`). What it gives the next fgetc
 /// is in [`Conn::ready`] or the buffer.
 // R: connections.c:buff_fgetc, gzfile_fgetc_internal, gzcon_fgetc
-fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
+pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
     if with_conn(cx, n, |c| !c.c.buff.is_null())? {
         return Ok(match buff_fill_cx(cx, n)? {
             Ok(0) => {
@@ -2440,7 +2450,14 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         }
         return Ok(());
     }
-    match conn_read_held(c, buf, 0, held) {
+    // (a binary connection: con->read, in one step unless a gzip stream's
+    // reader warns or prints)
+    let r = match conn_read_raw(c, buf) {
+        Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
+        Ok(st) => held_rest(c, st, 0, held),
+        Err(e) => Err(e),
+    };
+    match r {
         Ok(k) if k == buf.len() => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
         _ => Err("error reading from connection".into()),
@@ -3350,10 +3367,34 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
             || c.cr_pending
             || matches!(c.imp, Imp::Text(_))
     };
-    while with_conn(cx, n, before)? {
-        match fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))? {
-            R_EOF => return Ok((all, Vec::new())),
-            ch => all.push(ch as u8),
+    // (with the connection borrowed throughout, unless a gzip stream's
+    // read may need it released)
+    let pre = with_conn(cx, n, |c| -> Option<Result<bool, FgetcErr>> {
+        if c.is_gz() {
+            return None;
+        }
+        Some((|| {
+            while before(c) {
+                match conn_fgetc(c, ours)? {
+                    R_EOF => return Ok(true),
+                    ch => all.push(ch as u8),
+                }
+            }
+            Ok(false)
+        })())
+    })?;
+    match pre {
+        Some(Ok(true)) => return Ok((all, Vec::new())),
+        Some(Ok(false)) => {}
+        Some(Err(FgetcErr::Msg(m))) => return Err(cx.error(&m)),
+        Some(Err(FgetcErr::Need)) => return Err(cx.error("robigo: a gzip read with the connection borrowed")),
+        None => {
+            while with_conn(cx, n, before)? {
+                match fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))? {
+                    R_EOF => return Ok((all, Vec::new())),
+                    ch => all.push(ch as u8),
+                }
+            }
         }
     }
     let mut raw = Vec::new();

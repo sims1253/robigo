@@ -4,8 +4,8 @@
 //! as GNU R's do.
 
 use super::{
-    Conn, Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, conn_number, flags, open_with_mode, our_fgetc,
-    rconn_seek, with_conn,
+    Conn, FgetcErr, NA_INTEGER, R_EOF, close_conn, conn_fgetc, conn_number, drive_need, flags, open_with_mode,
+    our_fgetc, rconn_seek, with_conn,
 };
 use robigo_heap::types::STRSXP;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
@@ -132,39 +132,42 @@ pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// One line of `readLines`' loop: the bytes up to a newline or the end
-/// (NULs dropped when `skip_nul`), and the character that ended it.
+/// One line of `readLines`' loop into `buf`: the bytes up to a newline or
+/// the end (NULs dropped when `skip_nul`), and the character that ended
+/// it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
+/// for the line to go on after the read ([`line_of`]).
 // R: connections.c:do_readLines (the inner loop)
-fn read_line(g: &mut impl Getc, skip_nul: bool) -> Result<(Vec<u8>, c_int), IoErr> {
-    let mut buf = Vec::new();
+fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     loop {
-        let ch = g.getc()?;
+        let ch = conn_fgetc(c, ours)?;
         if ch == R_EOF {
-            return Ok((buf, ch));
+            return Ok(ch);
         }
         if skip_nul && ch == 0 {
             continue;
         }
         if ch == b'\n' as c_int {
-            return Ok((buf, ch));
+            return Ok(ch);
         }
         buf.push(ch as u8);
     }
 }
 
-/// [`read_line`] of connection `ncon`, GNU R's error raised. A gzip
-/// stream's (`gz`) fills may warn: the connection is borrowed per
-/// character then ([`Shared`]).
-fn line_of(cx: &mut Cx, ncon: i32, gz: bool, skip_nul: bool, ours: Option<usize>) -> RResult<(Vec<u8>, c_int)> {
-    let r = if gz {
-        read_line(&mut Shared { cx: &mut *cx, n: ncon, ours }, skip_nul)
-    } else {
-        with_conn(cx, ncon, |c| read_line(&mut Direct { c, ours }, skip_nul))?
-    };
-    match r {
-        Ok(v) => Ok(v),
-        Err(IoErr::R(e)) => Err(e),
-        Err(IoErr::Msg(m)) => Err(cx.error(&m)),
+/// [`read_line`] of connection `ncon`, GNU R's error raised: the
+/// connection borrowed for the line, and released for a gzip stream's
+/// fills, whose warnings are given in them ([`drive_need`]).
+fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResult<(Vec<u8>, c_int)> {
+    let mut buf = Vec::new();
+    loop {
+        match with_conn(cx, ncon, |c| read_line(c, &mut buf, skip_nul, ours))? {
+            Ok(ch) => return Ok((buf, ch)),
+            Err(FgetcErr::Msg(m)) => return Err(cx.error(&m)),
+            Err(FgetcErr::Need) => {
+                if let Err(m) = drive_need(cx, ncon)? {
+                    return Err(cx.error(&m));
+                }
+            }
+        }
     }
 }
 
@@ -246,11 +249,10 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             Encoding::Native
         };
         let nnn = if n < 0 { i64::MAX } else { n };
-        let gz = with_conn(cx, ncon, |c| c.is_gz())?;
         let mut lines = Vec::new();
         let mut nread: i64 = 0;
         while nread < nnn {
-            let (buf, ch) = line_of(cx, ncon, gz, skip_nul, ours)?;
+            let (buf, ch) = line_of(cx, ncon, skip_nul, ours)?;
             let len = strlen(&buf);
             // Remove UTF-8 BOM
             let from = if nread == 0 && utf8locale && len >= 3 && buf[..3] == *b"\xef\xbb\xbf" { 3 } else { 0 };
@@ -634,9 +636,8 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         let mut field_skip = false;
         let mut field_fold = true;
         let mut n_eblanklines = 0usize;
-        let gz = with_conn(cx, ncon, |c| c.is_gz())?;
         loop {
-            let (buf, ch) = line_of(cx, ncon, gz, false, ours)?;
+            let (buf, ch) = line_of(cx, ncon, false, ours)?;
             // Rconn_getline2: no line at the end of input; a C string
             if ch == R_EOF && buf.is_empty() {
                 break;
