@@ -1110,19 +1110,25 @@ class RtCi(unittest.TestCase):
         t, e, c = steps[always[0]]
         self.assertEqual(e["ROBIGO_RT_COMPILER"], "always")
         self.assertEqual(e["ROBIGO_CONF_FILTER"], "tests/rt/jit/")
-        self.assertEqual(e["ROBIGO_CONF_REQUIRE"], "tests/rt/jit/compile-")
+        self.assertEqual(e["ROBIGO_CONF_REQUIRE"], str(HERE.parent / rt.ALWAYS_REQUIRED))
         self.assertEqual(c, rt.conformance_command())
         self.assertIn("ROBIGO_CONF_JOBS", e)
         self.assertEqual(rt.shard_of(t), "modes")
         self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "modes")])
         tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, always[0])
-        # the cases it requires exist (55 today: main's compile-error-* and
-        # PR A's compile-options-* and compile-fundef-*), and the step's
-        # filter selects them all
-        cases = sorted(p.name for p in (HERE.parent / "tests/rt/jit").glob("compile-*.R"))
-        self.assertGreaterEqual(len(cases), 55)
-        self.assertTrue(all(f"tests/rt/jit/{n}".startswith(e["ROBIGO_CONF_FILTER"]) for n in cases))
+        # it requires every compile case by id, and only those (a case added
+        # or removed changes the list; the runner fails on a listed id that
+        # did not run, filtered out or skipped), and the step's filter
+        # selects them all and skips none
+        cases = sorted(f"tests/rt/jit/{p.name}" for p in (HERE.parent / "tests/rt/jit").glob("compile-*.R"))
+        listed = [l.strip() for l in (HERE.parent / rt.ALWAYS_REQUIRED).read_text().splitlines()
+                  if l.strip() and not l.strip().startswith("#")]
+        self.assertEqual(sorted(listed), cases)
+        self.assertEqual(len(set(listed)), len(listed))
+        self.assertGreaterEqual(len(cases), 61)
+        self.assertTrue(all(c.startswith(e["ROBIGO_CONF_FILTER"]) for c in cases))
+        self.assertFalse(any(c in e.get("ROBIGO_CONF_SKIP", "").split(",") for c in cases))
         # the runner knows the variable
         src = (HERE.parent / "crates/robigo-conformance/src/lib.rs").read_text()
         self.assertIn('"ROBIGO_CONF_REQUIRE"', src)

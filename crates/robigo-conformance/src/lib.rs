@@ -26,13 +26,15 @@
 //!                               ROBIGO_CONF_TIMEOUTS names them): a step
 //!                               that runs the slice in a mode some cases do
 //!                               not finish in names them (scripts/rt-ci.py)
-//!   ROBIGO_CONF_REQUIRE=a,b     the cases whose ids contain one of these
-//!                               must pass in this run, as marked ones do:
-//!                               a step that runs the slice in a mode some
-//!                               unmarked cases pass only in names them
-//!                               (scripts/rt-ci.py, the JIT's compiles by
-//!                               cmp.R); each must match a case that runs,
-//!                               and only a gated run takes it
+//!   ROBIGO_CONF_REQUIRE=file    a file of case ids (repository-relative
+//!                               paths, one per line; blank lines and `#`
+//!                               comments skipped) that must pass in this
+//!                               run, as marked ones do: a step that runs
+//!                               the slice in a mode some unmarked cases
+//!                               pass only in names them (scripts/rt-ci.py,
+//!                               the JIT's compiles by cmp.R). Each must be
+//!                               a case that runs (not filtered out, not
+//!                               skipped), and only a gated run takes it
 //!   ROBIGO_CONF_DIFF=1          print diffs for failures
 //!   ROBIGO_CONF_UPDATE=1        add markers for passing cases (gated runs)
 //!   ROBIGO_CONF_SWEEP=1         also run the suites a column runs only for
@@ -465,8 +467,8 @@ pub struct Options {
     pub case_timeouts: BTreeMap<String, Duration>,
     /// Cases not run (`ROBIGO_CONF_SKIP`): repository-relative paths.
     pub skip: BTreeSet<String>,
-    /// Substrings of case ids: the cases that must pass in this run, marked
-    /// or not (`ROBIGO_CONF_REQUIRE`).
+    /// The ids of the cases that must pass in this run, marked or not
+    /// (`ROBIGO_CONF_REQUIRE`'s file).
     pub require: Vec<String>,
     /// Where to write each case's wall time (`ROBIGO_CONF_TIMES_REPORT`).
     pub times: Option<PathBuf>,
@@ -523,9 +525,11 @@ impl Options {
             Err(_) => BTreeSet::new(),
             Ok(s) => s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
         };
-        let require = match std::env::var("ROBIGO_CONF_REQUIRE") {
-            Err(_) => Vec::new(),
-            Ok(s) => s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
+        let require = match std::env::var_os("ROBIGO_CONF_REQUIRE").filter(|p| !p.is_empty()) {
+            None => Vec::new(),
+            Some(p) => parse_required(
+                &std::fs::read_to_string(&p).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", p.display()))?,
+            ),
         };
         let jobs = match std::env::var("ROBIGO_CONF_JOBS") {
             Err(_) => 2,
@@ -1295,10 +1299,11 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             unmatched[0]
         ));
     }
-    // Positive control: each ROBIGO_CONF_REQUIRE pattern names a case that
-    // ran (a misspelt one would require nothing, silently)
-    if let Some(p) = o.require.iter().find(|p| !ran.iter().any(|id| id.contains(p.as_str()))) {
-        return Err(format!("positive control: ROBIGO_CONF_REQUIRE's {p:?} matches no case that ran"));
+    // Positive control: each id ROBIGO_CONF_REQUIRE names is a case that
+    // ran (a misspelt, filtered or skipped one would require nothing,
+    // silently)
+    if let Some(p) = o.require.iter().find(|p| !ran.contains(p.as_str())) {
+        return Err(format!("positive control: ROBIGO_CONF_REQUIRE names {p}, which is no case that ran"));
     }
     // A ratchet that lists nothing requires nothing, which is a mistake
     // once a column has passed anything (every column has).
@@ -1435,7 +1440,13 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
 /// Whether case `id` must pass in this run whether marked or not
 /// (`ROBIGO_CONF_REQUIRE`).
 fn required(o: &Options, id: &str) -> bool {
-    o.require.iter().any(|p| id.contains(p.as_str()))
+    o.require.iter().any(|p| p == id)
+}
+
+/// `ROBIGO_CONF_REQUIRE`'s file: its case ids, one per line, blank lines
+/// and `#` comments skipped.
+pub fn parse_required(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
 }
 
 fn suite_dirs(column: &Column) -> String {

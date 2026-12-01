@@ -701,10 +701,12 @@ def rt_binary(target=None):
 # every JIT compile cmp.R's (R_cmpfun1's tryCmpfun for a closure,
 # R_compileAndExecute's tryCompile for a top-level loop), its byte code
 # translated. Every compile case must pass here, marked or not
-# (ROBIGO_CONF_REQUIRE): the unmarked ones fail at the default compiler,
-# robigo-rt's Rust one, until the ruling's step 3 routes them to cmp.R.
+# (ROBIGO_CONF_REQUIRE, the ids in ALWAYS_REQUIRED, each of which must
+# run): the unmarked ones fail at the default compiler, robigo-rt's Rust
+# one, until the ruling's step 3 routes them to cmp.R.
+ALWAYS_REQUIRED = "tests/rt/always-required.txt"
 ALWAYS_COMPILER = {"ROBIGO_RT_COMPILER": "always", "ROBIGO_CONF_FILTER": "tests/rt/jit/",
-                   "ROBIGO_CONF_REQUIRE": "tests/rt/jit/compile-"}
+                   "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED)}
 
 
 def always_compiler_step(conformance):
