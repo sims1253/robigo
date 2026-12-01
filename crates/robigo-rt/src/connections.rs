@@ -1064,7 +1064,7 @@ fn held_rest(
         // (what the step held came before what it says, or its error)
         held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
         r = match r? {
-            GzStep::Done(k) => return Ok(k),
+            GzStep::Done(k) | GzStep::Whole(k) => return Ok(k),
             GzStep::Warn(msg, k) => {
                 let z = c.gz_z_err(0).unwrap_or(Zerr::Ok);
                 held.push(Held::Warn { msg, z, depth, undo: Undo::None });
@@ -1126,6 +1126,15 @@ fn conn_read_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>)
 /// so). The bytes read, or [`GZ_NEG`].
 // R: gzio.h:R_gzread, connections.c:gzcon_read
 pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::Result<usize>> {
+    read_items(cx, n, buf, 1)
+}
+
+/// [`read_cx`] as `con->read(buf, size, buf.len() / size, con)`: the
+/// `size`-byte items read. Every reader divides its byte count, R_gzread's
+/// -1 ([`GZ_NEG`]) too, but for gzcon_read's two counts returned as they
+/// are ([`GzStep::Whole`]).
+// R: connections.c:file_read, gzfile_read, gzcon_read
+pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RResult<std::io::Result<usize>> {
     let (id, mut r, held) = with_conn(cx, n, |c| {
         let r = conn_read_raw(c, buf);
         (c.id, r, c.take_held())
@@ -1138,7 +1147,8 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
             Err(e) => return Ok(Err(e)),
         };
         let next = match st {
-            GzStep::Done(k) => return Ok(Ok(k)),
+            GzStep::Done(k) => return Ok(Ok(k / size)),
+            GzStep::Whole(k) => return Ok(Ok(k)),
             GzStep::Warn(msg, k) => {
                 cx.warning(msg)?;
                 with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
@@ -1161,16 +1171,6 @@ fn conn_read_on(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<GzStep> {
         Imp::Gzcon(g) => g.reading(|r| r.read_on(buf)).unwrap_or(Ok(GzStep::Done(0))),
         _ => Ok(GzStep::Done(0)),
     }
-}
-
-/// `con->read(p, size, n, con)`'s count of `size`-byte items from the
-/// bytes a read gave, `k`: gzfile_read divides R_gzread's count, its -1 too
-/// ([`GZ_NEG`]); gzcon_read returns a wrapped connection's negative count
-/// as `(uInt) avail_in`, undivided (no read asks for more than `INT_MAX`
-/// bytes of a gzcon, so a larger count is that).
-// R: connections.c:gzfile_read, gzcon_read
-pub(crate) fn items(k: usize, size: usize) -> usize {
-    if k != GZ_NEG && k > i32::MAX as usize { k } else { k / size }
 }
 
 /// [`with_conn`] on the connection `id` names, still in slot `n`: a handler
@@ -1744,9 +1744,11 @@ pub fn c_fgetc_internal(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
 // R: connections.c:file_read (fread), gzfile_read
 pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RResult<usize> {
     let n = slot_c(cx, con)?;
-    match read_cx(cx, n, buf)? {
-        Ok(_) if size == 0 => Ok(0),
-        Ok(k) => Ok(items(k, size)),
+    if size == 0 {
+        return Ok(0);
+    }
+    match read_items(cx, n, buf, size)? {
+        Ok(k) => Ok(k),
         Err(e) => Err(cx.error(&e.to_string())),
     }
 }
@@ -1953,7 +1955,13 @@ enum GzKind {
 /// `warning()` longjmps out of the read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GzStep {
+    /// The bytes read: `con->read(p, size, n, con)` returns them divided
+    /// by `size`.
     Done(usize),
+    /// gzcon_read's count returned as it is, not divided by the item size:
+    /// `avail_in` after the wrapped connection's negative count, and the
+    /// transparent branch's `avail_out` when `(int) avail_out < 0`.
+    Whole(usize),
     Warn(&'static str, Cont),
     Print(String, Cont),
     /// A gzcon's read of the connection it wraps held something (a
@@ -1979,8 +1987,8 @@ enum Act {
     Warn(&'static str),
     Print(String),
     /// gzcon_read's return of a wrapped connection's negative count as
-    /// `(uInt) avail_in`.
-    Ret(usize),
+    /// `(uInt) avail_in`, undivided ([`GzStep::Whole`]).
+    Whole(usize),
     /// An error GNU R raises in the read (`gzcon_byte`'s and
     /// `gzcon_check_header`'s "error reading from the connection").
     Err(std::io::Error),
@@ -2387,7 +2395,7 @@ impl<R: GzSrc> GzReader<R> {
             if n > self.buf.len() {
                 // `(int) avail_in < 0`: return avail_in
                 self.stale = true;
-                return Ok((0, Some(Stop::act(self.z_err, Act::Ret(n as u32 as usize), None))));
+                return Ok((0, Some(Stop::act(self.z_err, Act::Whole(n as u32 as usize), None))));
             }
             self.pos = 0;
             self.end = n;
@@ -2451,7 +2459,7 @@ impl<R: GzSrc> GzReader<R> {
             None => self.finish(n),
             Some(Act::Warn(m)) => GzStep::Warn(m, Cont::Then { z: stop.then, n }),
             Some(Act::Print(t)) => GzStep::Print(t, Cont::Then { z: stop.then, n }),
-            Some(Act::Ret(v)) => GzStep::Done(v),
+            Some(Act::Whole(v)) => GzStep::Whole(v),
             Some(Act::Err(e)) => return Err(e),
             Some(Act::Pause) => {
                 self.partial = Some(n);
@@ -2506,7 +2514,7 @@ impl<R: GzSrc> GzReader<R> {
     /// wrapped connection's -1 is `(uInt) -1` bytes: the count is one short,
     /// or a `size_t` count past what was asked for).
     // R: gzio.h:R_gzread, connections.c:gzcon_read
-    fn transparent_read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+    fn transparent_read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
         // (the connection layer refuses a larger block: "too large a block
         // specified")
         debug_assert!(out.len() as u64 <= u32::MAX as u64);
@@ -2524,14 +2532,17 @@ impl<R: GzSrc> GzReader<R> {
             };
             avail_out = avail_out.wrapping_sub(got);
             if (avail_out as i32) < 0 {
-                return Ok(avail_out as usize);
+                // return (size_t) priv->s.avail_out, undivided
+                return Ok(GzStep::Whole(avail_out as usize));
             }
         }
+        // (size_t) len/size: after the wrapped connection's -1 with nothing
+        // in the buffer, `(uInt) -1` divided
         let len = len.wrapping_sub(avail_out);
         if len == 0 {
             self.src_eof = true;
         }
-        Ok(len as usize)
+        Ok(GzStep::Done(len as usize))
     }
 
     /// `R_gzread(file, out, out.len())` or `gzcon_read(out, 1, out.len(),
@@ -2612,7 +2623,7 @@ impl<R: GzSrc> GzReader<R> {
                 break;
             }
             if self.transparent {
-                return Ok(GzStep::Done(self.transparent_read(out)?));
+                return self.transparent_read(out);
             }
             if out.len() - n >= Z_BUFSIZE {
                 // a large read: inflated in place, a stop met at once
@@ -2967,17 +2978,19 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 /// `strcpy(con->mode, "rb")`), then the mode back: false and the warning
 /// on failure.
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
-    let mut old = String::new();
+    let (mut old, mut id) = (String::new(), 0);
     let r = run_open(cx, n, |c| {
-        old = c.mode();
+        (old, id) = (c.mode(), c.id);
         c.set_mode(mode);
         open_conn(c)
     })?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
-        // refused leaves `mode` set
+        // refused leaves `mode` set; one whose handler closed the
+        // connection leaves it to whatever took the slot (GNU R writes
+        // freed memory)
         Ok(()) => {
-            with_conn(cx, n, |c| c.set_mode(&old))?;
+            with_conn_id(cx, n, id, |c| c.set_mode(&old))?;
             Ok(true)
         }
         Err(w) => {
@@ -4116,7 +4129,7 @@ mod gz_reader_tests {
         let mut said = Vec::new();
         loop {
             let k = match st {
-                GzStep::Done(k) => return (k, said),
+                GzStep::Done(k) | GzStep::Whole(k) => return (k, said),
                 GzStep::Warn(m, k) => {
                     said.push((format!("warning: {m}"), r.z_err()));
                     k
@@ -4142,7 +4155,7 @@ mod gz_reader_tests {
         match r.read(&mut b).unwrap() {
             GzStep::Warn(m, k) => (format!("warning: {m}"), k),
             GzStep::Print(t, k) => (format!("print: {t}"), k),
-            GzStep::Done(k) => panic!("the read ended with {k}"),
+            GzStep::Done(k) | GzStep::Whole(k) => panic!("the read ended with {k}"),
             GzStep::Again => panic!("the read stopped for its source"),
         }
     }
@@ -4353,10 +4366,13 @@ mod gz_reader_tests {
         let mut b = [0u8; 100];
         assert_eq!(r.read(&mut b).unwrap(), GzStep::Done(4));
         assert_eq!(&b[..4], b"plai");
-        // the main loop: (uInt) avail_in, returned as it is
+        // nothing left: len is (uInt) -1, which gzcon_read divides
+        // (`(size_t) len/size`)
+        assert_eq!(r.read(&mut b).unwrap(), GzStep::Done(u32::MAX as usize));
+        // the main loop: (uInt) avail_in, returned as it is (not divided)
         let mut r = GzReader::new(ThenNeg(gz(b"abc")[..10].to_vec(), false), GzKind::Con, true);
         assert!(matches!(r.check_header().unwrap(), super::Header::Ok));
-        assert_eq!(read(&mut r, 100), (u32::MAX as usize, vec![]));
+        assert_eq!(r.read(&mut b).unwrap(), GzStep::Whole(u32::MAX as usize));
     }
 }
 

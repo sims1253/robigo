@@ -4,7 +4,7 @@
 //! GNU R's do).
 
 use super::{
-    NA_INTEGER, close_conn, close_quiet, conn_write, flags, open_with_mode, read_cx, translate_char0, with_conn,
+    NA_INTEGER, close_conn, close_quiet, conn_write, flags, open_with_mode, read_items, translate_char0, with_conn,
 };
 use robigo_numerics::ldouble::LDouble;
 use robigo_rtbuiltins::builtin::as_vec_size;
@@ -21,9 +21,15 @@ const BLOCK: usize = 8096;
 /// read, or [`super::GZ_NEG`] (a damaged gzfile's -1 as C's `size_t`; a
 /// read the system fails reads none, as `fread` does; robigo-rt's own
 /// refusals are errors). A gzip stream's warnings are given in the read
-/// ([`read_cx`]).
+/// ([`super::read_cx`]).
 fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
-    match read_cx(cx, ncon, buf)? {
+    read_sized(cx, ncon, buf, 1)
+}
+
+/// [`read_bytes`] as `con->read(buf, size, buf.len() / size, con)`: the
+/// `size`-byte items read ([`read_items`]).
+fn read_sized(cx: &mut Cx, ncon: i32, buf: &mut [u8], size: usize) -> RResult<usize> {
+    match read_items(cx, ncon, buf, size)? {
         Ok(k) => Ok(k),
         Err(e) if e.raw_os_error().is_none() => Err(cx.error(&e.to_string())),
         Err(_) => Ok(0),
@@ -87,10 +93,9 @@ impl Source<'_> {
                     let n1 = n0.min(BLOCK);
                     let at = out.len();
                     out.resize(at + n1 * size, 0);
-                    let k = read_bytes(cx, ncon, &mut out[at..])?;
                     // fread's items: whole elements only (con->read's size_t
                     // as R_xlen_t)
-                    let m0 = super::items(k, size) as i64;
+                    let m0 = read_sized(cx, ncon, &mut out[at..], size)? as i64;
                     if m0 < 0 {
                         return Err(cx.error("error reading from the connection"));
                     }
@@ -114,7 +119,7 @@ impl Source<'_> {
         let Source::Conn(ncon) = *self else { return Ok(self.read(cx, size, 1, out)? == 1) };
         let at = out.len();
         out.resize(at + size, 0);
-        let s = super::items(read_bytes(cx, ncon, &mut out[at..])?, size) as c_int;
+        let s = read_sized(cx, ncon, &mut out[at..], size)? as c_int;
         if s < 0 {
             return Err(cx.error("error reading from the connection"));
         }
