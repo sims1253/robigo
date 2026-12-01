@@ -614,17 +614,19 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
 /// leaves the compile (an error of R code it runs that cmp.R does not
 /// catch, a jump to an outer handler or restart) leaves the JIT off, as
 /// GNU R's longjmp skips the restore (eval.c:2340-2349). The result is the
-/// code the call runs in its frame: `code`, the closure's code as it was,
-/// unless the closure's BODY is byte code now (cmp.R's, or the cache's),
-/// whose code ([`crate::call::closure_code`]: its translation, or bcEval's
-/// fallback to the source for a version it does not run) runs instead. The
+/// code the call runs in its frame instead of the code it had (None: that
+/// one, which the caller reads from its root again: the compile may have
+/// moved it), when the closure's BODY is byte code now (cmp.R's, or the
+/// cache's): its code ([`crate::call::closure_code`]: its translation, or
+/// bcEval's fallback to the source for a version it does not run), fresh,
+/// kept by the closure. The
 /// frame was made for `code`'s shape: compiled reads check a frame's shape
 /// and read another's slots by name, so one frame serves both, as GNU R's
 /// one `newrho` does.
 // R: eval.c:R_execClosure, R_CheckJIT, R_cmpfun
 #[cold]
 #[inline(never)]
-pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Sexp) -> RResult<Sexp> {
+pub fn check_in_call(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
     let f = op.bind(cx).sexp();
     // SAFETY: a rooted closure.
     unsafe { f.set_extra(f.extra() & !extra::closure::JIT_CHECK) };
@@ -632,7 +634,7 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Sexp) -> RResult<Sexp> {
     let cfg = st.jit.get();
     // SAFETY: a rooted closure.
     if st.forced.is_some() || !unsafe { check(cx, &cfg, f) } {
-        return Ok(code);
+        return Ok(None);
     }
     let jit = &st.jit;
     let old_enabled = cfg.level;
@@ -641,9 +643,9 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Sexp) -> RResult<Sexp> {
     let jit = &prims::state(cx).jit;
     jit.set(Config { level: old_enabled, ..jit.get() });
     if !bytecode_body(op.bind(cx)) {
-        return Ok(code);
+        return Ok(None);
     }
-    crate::call::closure_code(cx, op)
+    crate::call::closure_code(cx, op).map(Some)
 }
 
 /// `R_compileAndExecute(call, rho)`'s compile when the JIT's compiles are
