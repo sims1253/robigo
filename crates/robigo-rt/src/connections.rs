@@ -1037,6 +1037,12 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
 /// this connection is from the caller's.
 #[inline(always)]
 fn conn_read_raw_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
+    // a gzfile's read the block serves: no step to make or drop
+    if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
+        && let Some(k) = r.read_fast(buf)
+    {
+        return Ok(k);
+    }
     match conn_read_raw(c, buf) {
         Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
         r => held_rest(c, buf, r, depth, held),
@@ -2524,17 +2530,24 @@ impl<R: GzSrc> GzReader<R> {
     /// read.
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
-        // a read the block serves short of its boundary: R_gzread would
-        // inflate these bytes and return (the block holds bytes only while
-        // the stop found filling it is not reached, so the state is no
-        // error)
+        match self.read_fast(out) {
+            Some(k) => Ok(GzStep::Done(k)),
+            None => self.read_slow(out),
+        }
+    }
+
+    /// A read the block serves short of its boundary: R_gzread would
+    /// inflate these bytes and return (the block holds bytes only while
+    /// the stop found filling it is not reached, so the state is no error).
+    #[inline(always)]
+    fn read_fast(&mut self, out: &mut [u8]) -> Option<usize> {
         let left = self.oend - self.opos;
         if out.len() < left {
             out.copy_from_slice(&self.obuf[self.opos..self.opos + out.len()]);
             self.opos += out.len();
-            return Ok(GzStep::Done(out.len()));
+            return Some(out.len());
         }
-        self.read_slow(out)
+        None
     }
 
     /// [`GzReader::read`] past the block's fast path.
@@ -4536,7 +4549,7 @@ mod gz_cx_tests {
         drive_need, table, with_conn, with_conn_id,
     };
     use robigo_rtcore::{Cx, Hooks, OwnedIsolate, RResult, Root};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Write;
 
     /// What a handler does: go on, or leave the read.
@@ -4550,17 +4563,20 @@ mod gz_cx_tests {
     /// the reader's state, the bytes the buffer holds, the pending CR.
     type Seen = (String, Option<Zerr>, usize, bool);
 
-    thread_local! {
-        static THEN: RefCell<Then> = const { RefCell::new(Then::On) };
-        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+    /// The hook's orders and record, in the isolate (no thread-locals in
+    /// the runtime's crates, tests/isolate_state.rs).
+    struct Probe {
+        then: Cell<Then>,
+        seen: RefCell<Vec<Seen>>,
     }
 
     const N: i32 = 3;
 
     fn warning(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
         let seen = with_conn(cx, N, |c| (c.gz_z_err(0), c.c.buff_stored_len - c.c.buff_pos, c.cr_pending))?;
-        SEEN.with(|s| s.borrow_mut().push((String::from_utf8_lossy(msg).into_owned(), seen.0, seen.1, seen.2)));
-        match THEN.with(|t| *t.borrow()) {
+        let p = cx.ext::<Probe>().expect("the probe");
+        p.seen.borrow_mut().push((String::from_utf8_lossy(msg).into_owned(), seen.0, seen.1, seen.2));
+        match p.then.get() {
             Then::On => Ok(()),
             Then::Leave => Err(cx.error("left")),
         }
@@ -4582,11 +4598,10 @@ mod gz_cx_tests {
     /// An isolate with the connection table, the recording hook, and a
     /// gzfile reading `bytes` in slot 3 with id `id`.
     fn setup(bytes: &[u8], text: bool, id: usize, then: Then) -> OwnedIsolate {
-        THEN.with(|t| *t.borrow_mut() = then);
-        SEEN.with(|s| s.borrow_mut().clear());
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
         cx.set_ext(Connections::new());
+        cx.set_ext(Probe { then: Cell::new(then), seen: RefCell::new(Vec::new()) });
         cx.install_hooks(Hooks { warning, ..Hooks::default() });
         let p =
             std::env::temp_dir().join(format!("robigo-gz-cx-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -4607,8 +4622,8 @@ mod gz_cx_tests {
         iso
     }
 
-    fn seen() -> Vec<Seen> {
-        SEEN.with(|s| s.borrow_mut().drain(..).collect())
+    fn seen(cx: &Cx) -> Vec<Seen> {
+        cx.ext::<Probe>().expect("the probe").seen.borrow_mut().drain(..).collect()
     }
 
     #[test]
@@ -4628,11 +4643,11 @@ mod gz_cx_tests {
         assert_eq!(buff_fill_cx(cx, N).unwrap(), Ok(4));
         // the handlers ran with the buffer reset and the bytes not stored,
         // the stream at its end (Z_DATA_ERROR set after the warning)
-        assert_eq!(seen(), vec![(GZ_INVALID.to_owned(), Some(Zerr::StreamEnd), 0, false)]);
+        assert_eq!(seen(cx), vec![(GZ_INVALID.to_owned(), Some(Zerr::StreamEnd), 0, false)]);
         assert_eq!(with_conn(cx, N, |c| (c.c.buff_stored_len, c.gz_z_err(0))).unwrap(), (4, Some(Zerr::DataError)));
         with_conn(cx, N, |c| c.c.buff_pos = 4).unwrap();
         assert_eq!(buff_fill_cx(cx, N).unwrap(), Err("error reading from the connection".to_owned()));
-        assert_eq!(seen(), vec![(GZ_INVALID.to_owned(), Some(Zerr::DataError), 0, false)]);
+        assert_eq!(seen(cx), vec![(GZ_INVALID.to_owned(), Some(Zerr::DataError), 0, false)]);
     }
 
     #[test]
@@ -4640,7 +4655,7 @@ mod gz_cx_tests {
         let mut iso = setup(&bad_crc(b"a\nb\n"), true, 7, Then::Leave);
         let cx = iso.cx();
         assert!(buff_fill_cx(cx, N).is_err());
-        assert_eq!(seen().len(), 1);
+        assert_eq!(seen(cx).len(), 1);
         assert_eq!(with_conn(cx, N, |c| (c.c.buff_stored_len, c.gz_z_err(0))).unwrap(), (0, Some(Zerr::StreamEnd)));
     }
 
@@ -4651,7 +4666,7 @@ mod gz_cx_tests {
         let cx = iso.cx();
         with_conn(cx, N, |c| c.cr_pending = true).unwrap();
         assert_eq!(drive_need(cx, N).unwrap(), Ok(()));
-        assert_eq!(seen(), vec![(GZ_INVALID.to_owned(), Some(Zerr::StreamEnd), 0, false)]);
+        assert_eq!(seen(cx), vec![(GZ_INVALID.to_owned(), Some(Zerr::StreamEnd), 0, false)]);
         assert_eq!(with_conn(cx, N, |c| (c.ready, c.cr_pending)).unwrap(), (Some(b'\r' as i32), true));
         // the next read: -1, R_EOF, the CR kept for it
         with_conn(cx, N, |c| c.ready = None).unwrap();
