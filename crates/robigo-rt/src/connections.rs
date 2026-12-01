@@ -987,22 +987,25 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
 /// [`conn_read_raw`] run to its end, what it warns or prints held in
 /// `held` for a caller that cannot run R code here; `depth`: how far down
 /// this connection is from the caller's.
-#[inline]
+#[inline(always)]
 fn conn_read_raw_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
     match conn_read_raw(c, buf) {
         Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
-        Ok(st) => held_rest(c, st, depth, held),
-        // (what the read held came before its error)
-        Err(e) => {
-            held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
-            Err(e)
-        }
+        r => held_rest(c, r, depth, held),
     }
 }
 
-/// [`conn_read_raw_held`] past its first step.
+/// [`conn_read_raw_held`] past its first step, or its error (what the read
+/// held came before it).
 #[inline(never)]
-fn held_rest(c: &mut Conn, mut st: GzStep, depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
+fn held_rest(c: &mut Conn, r: std::io::Result<GzStep>, depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
+    let mut st = match r {
+        Ok(st) => st,
+        Err(e) => {
+            held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
+            return Err(e);
+        }
+    };
     loop {
         held.extend(c.take_held().into_iter().map(|h| deeper(h, depth)));
         let cont = match st {
