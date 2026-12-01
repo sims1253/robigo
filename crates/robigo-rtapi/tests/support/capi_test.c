@@ -597,6 +597,9 @@ static __attribute__((noinline)) void payload_keep(SEXP x, int how, R_xlen_t i)
     case 2: p = (const SEXP *) DATAPTR_OR_NULL(x); break;
     default: p = (const SEXP *) DATAPTR_RO(x); break;
     }
+    /* (an own ALTREP's DATAPTR_OR_NULL before it is expanded) */
+    if (p == NULL)
+        error("payload_keep: accessor %d gave no payload", how);
     payload_kept = p[i];
 }
 
