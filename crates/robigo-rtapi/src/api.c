@@ -301,16 +301,19 @@ static inline void chkvec(SEXP x)
     }
 }
 
-/* Under ROBIGO_GC_MOVE=1, the elements of a vector of objects whose payload
- * `p` C now holds: C may read one straight out of it (DATAPTR_RO(x)[i], not
- * VECTOR_ELT) and keep it, so each is marked as an object handed to C
- * (seen), which the debug collector leaves in place (#1073). O(n) at every
- * call, in that mode only; an element stored later goes through
- * SET_VECTOR_ELT and is marked when C reads it out of the payload again. */
+/* Under ROBIGO_GC_MOVE, the elements of a payload of objects `p` that C now
+ * holds (a character vector's, a list's, an expression vector's or a weak
+ * reference's: its key, value, finalizer and link): C may read one straight
+ * out of it (DATAPTR_RO(x)[i], not VECTOR_ELT) and keep it, so each is marked
+ * as an object handed to C (seen), which the debug collector leaves in
+ * place (#1073). The mark keeps an object where it is; it does not make a
+ * weak reference's edges strong. O(n) at every call, in the moving modes
+ * only: a mark made once would miss an element stored after it. */
 static inline const void *seen_payload(SEXP x, const void *p)
 {
     if (__builtin_expect(robigo_cg->gc_move, 0)
-        && (RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP)) {
+        && (RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP
+            || RB_TYPE(x) == WEAKREFSXP)) {
         /* (an ALTREP's DATAPTR_OR_NULL may be NULL: no payload) */
         if (p) {
             R_xlen_t n = XLENGTH(x);

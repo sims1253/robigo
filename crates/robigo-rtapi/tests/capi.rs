@@ -575,9 +575,9 @@ fn an_r_alloc_block_keeps_its_address_across_a_collection() {
 
 /// An element C reads straight out of a payload (`DATAPTR_RO(x)[0]`, from
 /// any of the three accessors) and keeps across a collection stays where
-/// it was under `ROBIGO_GC_MOVE=1`: api.c marks each element of a list's
-/// or a character vector's payload as C's when it hands the payload out
-/// (#1073). The elements are made at run time, so they are ordinary
+/// it was under `ROBIGO_GC_MOVE=1`: api.c marks each element of a list's,
+/// a character vector's, an expression vector's or a weak reference's
+/// payload as C's when it hands the payload out (#1073). The elements are made at run time, so they are ordinary
 /// movable objects. The session moves from its heap's creation, the boot
 /// heap's freeze off, as rt-ci's moving step runs (the mover cannot start
 /// after the freeze).
@@ -591,15 +591,25 @@ fn an_element_read_out_of_a_payload_does_not_move() {
             std::env::set_var("ROBIGO_GC_FREEZE", "0");
         }
         let mut s = Session::new(Profile::Eval);
-        s.val("l <- list(seq_len(3) + 0, 2); ch <- paste0(c(\"a\", \"b\"), seq_len(2))");
-        for x in ["l", "ch"] {
-            for how in 0..3 {
+        // (a fresh vector and fresh elements for each call: an earlier
+        // call's marks must not stand in for this accessor's)
+        for how in 0..3 {
+            for x in [
+                format!("list(seq_len(3) + {how}, 2)"),
+                format!("paste0(c(\"a{how}\", \"b\"), seq_len(2))"),
+                format!("expression(f({how}, x))"),
+            ] {
                 assert_eq!(
                     s.val(&format!(".Call(\"rt_payload_element_stays\", {x}, {how}L)")),
                     Val::Lgl(vec![1]),
                     "{x}, accessor {how}"
                 );
             }
+            assert_eq!(
+                s.val(&format!("v <- seq_len(3) + {how}; .Call(\"rt_weakref_value_stays\", v, {how}L)")),
+                Val::Lgl(vec![1]),
+                "a weak reference's value, accessor {how}"
+            );
         }
     });
 }
