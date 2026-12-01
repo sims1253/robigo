@@ -117,7 +117,7 @@ from scratch import scratch_dir  # noqa: E402
 # The gate's threshold: a benchmark with more than this many percent more
 # instructions than main's fails (`compare`, `recheck`, `rt-bars`).
 THRESHOLD = 0.5
-# Peak RSS is not exact (ru_maxrss moves by a few pages from run to run):
+# Peak RSS is not exact (rss.py's VmHWM moves by a few pages from run to run):
 # `rt-bars`' threshold for it, in percent.
 RSS_THRESHOLD = 2.0
 # a peak-RSS row this close under a cap (percent of the cap) is warned of,
@@ -257,8 +257,8 @@ def binary_identity(path, crate=None, root=ROOT):
     only; the robigo-rt binary comes from -p robigo-rtapi). A copy made with
     plain `cp` takes a new mtime and hides that: the sha256 and build ID in
     the report are what identify it."""
-    # in bounded chunks: reading the whole binary would raise this process's
-    # peak RSS, which the programs rss.py then starts inherit
+    # in bounded chunks: reading the whole binary at once would hold it all
+    # in memory
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 16), b""):

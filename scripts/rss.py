@@ -6,10 +6,19 @@
 Runs each FILE as `BIN --vanilla FILE` and as GNU R's `exec/R --vanilla
 --no-echo -f FILE`, K times each (default 5), with R_DEFAULT_PACKAGES=NULL
 and the oracle locale, and reports the median peak RSS in KiB with the
-range. The peak is the child's `ru_maxrss`, read from `wait4` on that one
-child: getrusage(RUSAGE_CHILDREN) per process, without other children
-mixing in. Both programs must exit 0 and print the same output; a
-difference is reported as `wrong`.
+range. Both programs must exit 0 and print the same output; a difference
+is reported as `wrong`.
+
+The peak is the program's `VmHWM`, read at its exit stop under ptrace, as
+scripts/rt-startup.py reads a start's (its memory(), without the system-call
+stops), with address randomization off for the program (setarch -R). It is
+not `ru_maxrss`: on Linux a child's `ru_maxrss` starts at its parent's RSS at
+the fork and keeps it across the exec, so every program that peaked below
+this script's own RSS (Python, corpus and perf imported: 16-26 MiB) read as
+that floor (2026-12-02, docs/ledger/g3/2026-12-02-h6-premise2-amendment.md).
+`VmHWM` is the exec'd program's own memory's high-water mark. To show that,
+`/bin/true` is measured the same way first, and a program whose peak is not
+well above it (FLOOR_RATIO) is refused: the reading would be the floor's.
 
 The G3 memory benchmarks (docs/ledger/g3.md, E2 and E4) are
 benchmarks/suite/binarytrees.R and benchmarks/rt/mem/*.R.
@@ -20,26 +29,35 @@ Environment as scripts/idiom-vs-r.py: ROBIGO (or --robigo), RSCRIPT_BIN
 import argparse
 import json
 import os
+import shutil
 import statistics
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from corpus import robigo_path  # noqa: E402
-from perf import BASE_ENV, binary_identity, crate_of, env_pair, report_identity  # noqa: E402
+from perf import BASE_ENV, binary_identity, crate_of, env_pair, report_identity, rt_startup  # noqa: E402
+
+
+# A program's peak must be at least this many times /bin/true's, measured
+# the same way, or the measurement is refused (floor_check()).
+FLOOR_RATIO = 4
+# the program measured for the floor: it allocates nothing of its own
+FLOOR_PROGRAM = ["/bin/true"]
+# a run longer than this is killed and the measurement refused
+TIMEOUT = 600
 
 
 def peak(cmd, env):
-    """(peak RSS in KiB, exit status, stdout) of one run."""
-    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    out = p.stdout.read()
-    p.stdout.close()
-    _, status, ru = os.wait4(p.pid, 0)
-    p.returncode = os.waitstatus_to_exitcode(status)
-    # ru_maxrss is KiB on Linux but bytes on macOS
-    kib = ru.ru_maxrss // 1024 if sys.platform == "darwin" else ru.ru_maxrss
-    return kib, p.returncode, out.decode("utf-8", "replace")
+    """(peak RSS in KiB, exit status, stdout) of one run: the program's
+    VmHWM at its exit stop (perf.rt_startup().memory(), no system-call
+    stops)."""
+    if not sys.platform.startswith("linux"):
+        raise SystemExit("rss.py: peak RSS is read from /proc under ptrace, on Linux only")
+    # execve does not search PATH, as Popen did
+    exe = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0]) or cmd[0]
+    _, kib, status, out, _ = rt_startup().memory([exe, *cmd[1:]], env, syscalls=False, timeout=TIMEOUT)
+    return kib, status, out.decode("utf-8", "replace")
 
 
 def measure(cmd, env, runs):
@@ -51,7 +69,24 @@ def measure(cmd, env, runs):
         kib.append(k)
         outs.add(out)
     return {"median_kib": round(statistics.median(kib)), "min_kib": min(kib), "max_kib": max(kib),
-            "out": outs.pop() if len(outs) == 1 else None}
+            "runs_kib": kib, "out": outs.pop() if len(outs) == 1 else None}
+
+
+def floor_kib(env):
+    """/bin/true's peak RSS in KiB, measured as every program is."""
+    k, status, _ = peak(FLOOR_PROGRAM, env)
+    if status:
+        raise SystemExit(f"rss.py: {FLOOR_PROGRAM[0]} exited {status}")
+    return k
+
+
+def floor_check(floor, label, m):
+    """Refuse a measurement `m` (measure()'s) whose smallest run is not at
+    least FLOOR_RATIO times the floor: it could be the floor's reading."""
+    if m["min_kib"] < FLOOR_RATIO * floor:
+        raise SystemExit(f"rss.py: {label} peaked at {m['min_kib']:,} KiB, not {FLOOR_RATIO}x above "
+                         f"{FLOOR_PROGRAM[0]}'s {floor:,} KiB measured the same way: the reading may be "
+                         f"the measurement's floor, not the program's")
 
 
 def positive_int(s):
@@ -83,12 +118,17 @@ def main():
     genv = dict(base, R_HOME=r_home, LD_LIBRARY_PATH=os.pathsep.join(
         [os.path.join(r_home, "lib"), os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep))
 
+    floor = floor_kib(base)
+    print(f"floor: {FLOOR_PROGRAM[0]} peaks at {floor:,} KiB measured this way", file=sys.stderr)
     results = {}
     print("| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |")
     print("|---|---:|---:|---:|")
     for f in a.files:
         r = None if a.no_robigo else measure([robigo, "--vanilla", f], renv, a.runs)
         g = None if a.no_r else measure([r_bin, "--vanilla", "--no-echo", "-f", f], genv, a.runs)
+        for label, m in (("robigo", r), ("GNU R", g)):
+            if m is not None:
+                floor_check(floor, f"{label} on {f}", m)
         wrong = r is not None and g is not None and (r["out"] is None or r["out"] != g["out"])
         results[f] = {"robigo": r, "gnur": g, "wrong": wrong}
 
@@ -97,16 +137,15 @@ def main():
         ratio = "-" if g is None or r is None else f"{r['median_kib'] / g['median_kib']:.2f}"
         print(f"| {os.path.relpath(f)} | {cell(r)} | {cell(g)} | {ratio}{' **wrong**' if wrong else ''} |",
               flush=True)
-    # which binary this measured, named after the measurements: a child's
-    # peak RSS starts from this process's at the fork, so nothing may grow
-    # it before (perf.binary_identity)
+    # which binary this measured
     ident = None
     if robigo and os.path.exists(robigo):
         ident = binary_identity(robigo, crate_of(robigo))
         report_identity("robigo", ident)
     if a.json:
         meta = {"robigo": robigo, "robigo_identity": ident, "robigo_env": a.robigo_env,
-                "gnur": None if a.no_r else r_bin, "runs": a.runs}
+                "gnur": None if a.no_r else r_bin, "runs": a.runs,
+                "method": "VmHWM at the exit stop, ASLR off", "floor_kib": floor}
         with open(a.json, "w") as fh:
             json.dump({"meta": meta, "results": results}, fh, indent=1, sort_keys=True)
     return 1 if any(v["wrong"] for v in results.values()) else 0
