@@ -303,7 +303,9 @@ static inline void chkvec(SEXP x)
 
 /* Under ROBIGO_GC_MOVE, the elements of a payload of objects `p` that C now
  * holds (a character vector's, a list's, an expression vector's or a weak
- * reference's: its key, value, finalizer and link): C may read one straight
+ * reference's: its key, value and finalizer; its fourth slot, GNU R's link
+ * to the next weak reference, robigo-rt leaves R_NilValue, keeping the
+ * queue apart): C may read one straight
  * out of it (DATAPTR_RO(x)[i], not VECTOR_ELT) and keep it, so each is marked
  * as an object handed to C (seen), which the debug collector leaves in
  * place (#1073). The mark keeps an object where it is; it does not make a
