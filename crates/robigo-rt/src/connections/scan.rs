@@ -737,7 +737,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         blskip: blskip != 0,
         multiline: multiline != 0,
     };
-    let gz = with_conn(cx, ii, |c| c.is_gz())?;
+    let (gz, id) = with_conn(cx, ii, |c| (c.is_gz(), c.id))?;
     let r = if gz {
         scan_all(&mut d, &mut Shared { cx: &mut *cx, n: ii, ours }, &p)
     } else {
@@ -749,7 +749,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     // closes a connection scan opened)
     let close_on_error = |cx: &mut Cx, e: robigo_rtcore::RError| -> robigo_rtcore::RError {
         if !wasopen {
-            close_quiet(cx, ii);
+            close_quiet(cx, ii, id);
         }
         e
     };

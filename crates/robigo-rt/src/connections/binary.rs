@@ -256,12 +256,16 @@ pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     }
     // the read; an error in it closes a connection readBin opened (the
     // context's cend, con_cleanup's checkClose)
+    let id = match ncon {
+        Some(ncon) => with_conn(cx, ncon, |c| c.id)?,
+        None => 0,
+    };
     let body = read_bin(cx, &mut src, &what, n, size, signd, swap);
     if let Some(ncon) = ncon
         && !wasopen
     {
         // (quiet: a handler may have closed it; the read's error unwinds)
-        let err = close_quiet(cx, ncon);
+        let err = close_quiet(cx, ncon, id);
         if body.is_err()
             && let Some(w) = err
         {

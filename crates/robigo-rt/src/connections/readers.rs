@@ -218,6 +218,9 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let utf8locale = cx.locale().utf8;
     // the loop; an error in it closes a connection readLines opened (the
     // context's cend, checkClose)
+    // (the connection the cleanup closes: a handler may close it, and
+    // another take its slot)
+    let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<Vec<u8>>, Encoding, Option<Vec<u8>>)> {
         let f = flags(cx, ncon)?;
         if !f.canread {
@@ -273,7 +276,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })();
     if !wasopen {
         // (quiet: a handler may have closed it; the read's error unwinds)
-        let err = close_quiet(cx, ncon);
+        let err = close_quiet(cx, ncon, id);
         if body.is_err()
             && let Some(e) = err
         {
@@ -486,6 +489,7 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     // (mbcslocale && !utf8locale: robigo-rt's locales are UTF-8 or ASCII)
     // the loop; an error in it closes a connection readChar opened (the
     // context's cend, con_cleanup's checkClose)
+    let id = if raw.is_none() { with_conn(cx, ncon, |c| c.id)? } else { 0 };
     let body = (|| -> RResult<Vec<Vec<u8>>> {
         if raw.is_none() {
             let (canread, warn) = with_conn(cx, ncon, |c| {
@@ -530,7 +534,7 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })();
     if !wasopen {
         // (quiet: a handler may have closed it; the read's error unwinds)
-        let err = close_quiet(cx, ncon);
+        let err = close_quiet(cx, ncon, id);
         if body.is_err()
             && let Some(e) = err
         {
@@ -607,6 +611,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     let ours = our_fgetc(cx);
     // the work; an error in it closes a connection readDCF opened (the
     // context's cend, con_cleanup)
+    let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<Vec<u8>>, Vec<Vec<Option<Vec<u8>>>>)> {
         if !flags(cx, ncon)?.canread {
             return Err(cx.error("cannot read from this connection"));
@@ -742,7 +747,7 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         Ok((what, recs))
     })();
     if !wasopen {
-        close_quiet(cx, ncon);
+        close_quiet(cx, ncon, id);
     }
     let (what, recs) = body?;
     // the transpose: a row per record, a column per field
