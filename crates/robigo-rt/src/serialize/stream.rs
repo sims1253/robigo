@@ -228,8 +228,11 @@ pub struct InStream {
     pos: usize,
     src: Source,
     marks: usize,
-    /// A connection's stream's state (none for memory, which keeps the
-    /// stream small: the lazy-load database makes one per value).
+    /// A connection's stream's state: `Some` exactly when `src` is
+    /// `Source::Conn` (`InStream::conn`, the only maker of a connection's
+    /// stream, sets both; `fill`, `sync_slow` and `raise` rely on it). None
+    /// for memory, which keeps the stream small: the lazy-load database
+    /// makes one per value.
     conn: Option<Box<ConnState>>,
 }
 
@@ -245,7 +248,9 @@ struct ConnState {
     /// in a read: the reader fills objects nothing has rooted yet), each
     /// with where the read's bytes start in `data`: the reader gives it
     /// once it reads past there ([`InStream::sync`]), as GNU R gives it in
-    /// the read that delivers those bytes.
+    /// the read that delivers those bytes. The offsets ascend: `fill`
+    /// appends at the end of `data`, and a drain lowers every offset by the
+    /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
     pending: Vec<(usize, Held)>,
     /// A read's held things before they go to `pending` (kept, so that a
     /// read that holds nothing makes and drops no list).

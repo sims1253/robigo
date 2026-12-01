@@ -181,7 +181,10 @@ pub(super) fn unserialize_keyed(
     tkey: Option<crate::tcache::RecordKey>,
     out: Out<'_>,
 ) -> RResult<()> {
-    // (the lazy-load database's records are memory: no dispatch, no sync)
+    // (the reader's kind by the stream's source: the lazy-load database's
+    // records are memory and take the reader with no sync points; inlined
+    // here rather than through `unserialize_at`, whose extra call the
+    // lazy-load path paid at every value)
     if inp.is_conn() {
         unserialize_with::<false, true>(cx, inp, hook, tkey, 0, out)
     } else {
