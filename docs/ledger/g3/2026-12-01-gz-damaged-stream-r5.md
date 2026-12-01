@@ -3,7 +3,8 @@
 Follows `2026-12-01-gz-damaged-stream-r4.md` and corrects two of its claims
 (the sweep's classes, the serialize figure). Review 4 (Claude Fable 5.2 for
 Sol, `~/.cache/robigo-research/g3-foreman/delegates/GZ1070-review-r4.md`,
-probes in `gz1070-r4-probes/`).
+probes in `gz1070-r4-probes/`), and review 5's C and `open_with_mode`
+(`GZ1070-review-r5.md`, `gz1070-r5-probes/`).
 
 ## Fixed
 
@@ -14,15 +15,29 @@ probes in `gz1070-r4-probes/`).
   refused. GNU R sets scan's context before the open (scan.c:do_scan).
   main leaves a refused open the same way, so this is older than the
   branch; the branch added the exit at a held warning.
-- **C.** A gzcon's negative count is not divided by the element size
-  (`connections::items`). gzcon_read returns `avail_in` undivided, for
-  readBin and for the C API's `con->read`.
+- **C.** Besides its `return 0` at `Z_STREAM_END`, gzcon_read has four
+  returns. Two are divided by the item size: the compressed branch's count
+  (`(size_t)(len - priv->s.avail_out)/size`) and the transparent branch's
+  (`(size_t) len/size`, `len` being `(uInt) -1` after the wrapped
+  connection's -1 with nothing buffered). Two are returned as they are:
+  `avail_in` after the wrapped connection's negative count in the
+  compressed branch, and the transparent branch's `avail_out` when `(int)
+  avail_out < 0`. The reader marks those two (`GzStep::Whole`), and
+  `read_items` (readBin's sized reads, the C API's `con->read`) divides
+  every other count. Review 4's fix told them apart by the value. It left
+  the transparent -1 undivided, a regression: readBin of size 2, 4 or 8
+  errored where GNU R warns three times and gives 3 (review 5's t2.R, now
+  in the case). It also left undivided any count above `INT_MAX` that the
+  C API's `con->read` made with `size > 1`.
 - **D.** An open that is left or refused leaves `mode` as the reader set
   it ("rt" for readLines), since GNU R's `strcpy(con->mode, mode)` comes
-  after the open (`open_with_mode`).
+  after the open (`open_with_mode`). The mode goes back on the connection
+  the open began on (`with_conn_id`): a handler in the open that closes it
+  and opens another in its slot leaves the other's mode alone (t3.R). GNU R
+  writes freed memory there and reads it; robigo-rt says "not implemented".
 - `read_from` takes the block (`from_block(out, n)`) with any count made.
-- `tests/rt/connections/gzfile-damaged.R` has q9's four cases, re-recorded
-  on GNU R 4.6.2. q9, q1, q2, q3 and q8 now match GNU R.
+- `tests/rt/connections/gzfile-damaged.R` has q9's four cases and t2.R's,
+  re-recorded on GNU R 4.6.2. q9, q1, q2, q3, q8 and t2 match GNU R.
 
 ## Corrections to the r4 entry
 
@@ -77,9 +92,9 @@ is +138,856 over main and `do_unserialize_from_conn` is −733,381
    "robigo: a gzcon read after its connection's read failed is not
    implemented yet". In 444 of the 705 rows, GNU R's read at that point
    gives nothing and warns nothing. So a "read until empty" loop that ends
-   in GNU R stops with that error in robigo-rt (q4.R). Fable counted 426
-   with its own definition; mine counts a GNU R result of nothing, 0 or
-   `0, NA` with no warning.
+   in GNU R stops with that error in robigo-rt (q4.R). The 444 are a GNU
+   R result with no warning of nothing (418), `0` (22) or `0, 0` (4,
+   read.dcf's dim). Fable counted 426 with its own definition.
 
 ## Measured
 
