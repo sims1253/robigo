@@ -26,13 +26,14 @@ show(strptime(c("12:00:00 AM", "12:30:00 PM", "01:05:00 am"), "%r", tz = "UTC"),
 show(strptime(c("2023 060", "2024 366", "2023 366"), "%Y %j", tz = "UTC"))
 show(strptime(c("2024 10 3", "2024 00 0"), "%Y %U %u", tz = "UTC"))
 show(strptime("2024 10 1", "%Y %W %w", tz = "UTC"))
-show(strptime(c("20 24", "19 69"), "%C %y", tz = "UTC"), today = 1:2, year = TRUE)
+# (leap years: a run on February 29 borrows that day; 68 is 2068 without %C)
+show(strptime(c("20 24", "19 68"), "%C %y", tz = "UTC"), today = 1:2, year = TRUE)
 show(strptime(c("68", "69"), "%y", tz = "UTC")$year)
 # the composite formats
 show(strptime(c("2001-02-03", "02/03/04", "10:11", "10:11:12"), c("%F", "%D", "%R", "%T"), tz = "UTC"), today = 3:4)
 show(strptime("Sat Feb  3 04:05:06 2001", "%c", tz = "UTC"))
 show(strptime(c(" 5  7 2001", "5\t7\n2001"), "%e %k %Y", tz = "UTC"), today = 1:2, year = TRUE, mday = TRUE)
-show(strptime("100% 2001", "100%% %Y", tz = "UTC"), today = 1, year = TRUE)
+show(strptime("100% 2004", "100%% %Y", tz = "UTC"), today = 1, year = TRUE)
 # offsets
 show(strptime(c("2020-06-01 12:00 +0200", "2020-06-01 12:00 -0930", "2020-06-01 12:00 +0060"),
               "%Y-%m-%d %H:%M %z", tz = "UTC"))
