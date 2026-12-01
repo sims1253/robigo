@@ -23,7 +23,7 @@ smallvec = "1"
 # rather than rely on feature unification.
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 # Native code for hot loops (src/jit.rs).
-cranelift-codegen = "0.137"
+cranelift-codegen = "0.138"
 cranelift-frontend = "0.137"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
