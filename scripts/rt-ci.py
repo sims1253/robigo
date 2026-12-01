@@ -696,6 +696,23 @@ def rt_binary(target=None):
     return os.path.join(target or metadata()["target_directory"], "release", "robigo-rt")
 
 
+# The jit slice under GNU R's compile path (the council's ruling of
+# 2026-12-01 on #1029, its step 2): robigo-rt's ROBIGO_RT_COMPILER=always,
+# every JIT compile cmp.R's (R_cmpfun1's tryCmpfun for a closure,
+# R_compileAndExecute's tryCompile for a top-level loop), its byte code
+# translated. Every compile case must pass here, marked or not
+# (ROBIGO_CONF_REQUIRE): the unmarked ones fail at the default compiler,
+# robigo-rt's Rust one, until the ruling's step 3 routes them to cmp.R.
+ALWAYS_COMPILER = {"ROBIGO_RT_COMPILER": "always", "ROBIGO_CONF_FILTER": "tests/rt/jit/",
+                   "ROBIGO_CONF_REQUIRE": "tests/rt/jit/compile-"}
+
+
+def always_compiler_step(conformance):
+    """The step that runs the jit slice with the JIT's compiles by cmp.R."""
+    return ("conformance of the jit slice with the JIT's compiles by cmp.R (ROBIGO_RT_COMPILER=always), "
+            "every compile case required", ALWAYS_COMPILER, conformance)
+
+
 def steps(crates):
     """(title, extra environment, command) for each step of the job."""
     pkgs = [x for c in crates for x in ("-p", c)]
@@ -762,6 +779,7 @@ def steps(crates):
         # the boot heap's freeze is on by default (the steps above run with
         # it, its check off); the heap without it
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
+        always_compiler_step(conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity
         # the mode gives up (robigo-conformance's KNOWN_FEATURES)
@@ -952,9 +970,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # slow-runner estimates (its two modes steps timed locally, C1,
     # 2026-11-23, scaled by 1.6: run 45072863916's conformance steps against
     # the same local run's, 1.34 against 0.84 min)
-    "modes": (14, 11.17, "2026-11-23, run 45106626186: 9.67 (7.32 and 7.45 in the other two), and #979's rdb "
+    "modes": (14, 11.22, "2026-11-23, run 45106626186: 9.67 (7.32 and 7.45 in the other two), and #979's rdb "
               "boot's conformance without the translation cache, 0.29 (0.18 locally), and the cache's "
-              "damaged-input step, 0.61 (0.38 locally); and #976's hostile byte code, 0.6 (0.37 locally)"),
+              "damaged-input step, 0.61 (0.38 locally); and #976's hostile byte code, 0.6 (0.37 locally); "
+              "and C1's jit slice with the JIT's compiles by cmp.R, 0.05 (1.8 s locally, 2026-12-01)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
     "feature-builds": (17, 13.90, "2026-11-23, run 45104024474: 13.30 (11.01 and 12.66 in the other two), and "
                        "#979's tree for the retry-torture build and its verification test, estimated 0.6 (0.3 "
