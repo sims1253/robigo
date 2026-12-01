@@ -299,5 +299,82 @@ for (p in c(twice(ok, bad), twice(bad, ok), twice(ok, as.raw(1:5)))) {
   close(con)
 }
 cat("scan's own warnings among the stream's; read.dcf's last line\n")
-report(scan(gzfile(damaged(charToRaw("'abc")), "rb"), "", quiet = TRUE))
-report(read.dcf(gzfile(damaged(charToRaw("A: 1")), "rb")))
+con <- gzfile(damaged(charToRaw("'abc")), "rb"); report(scan(con, "", quiet = TRUE)); close(con)
+con <- gzfile(damaged(charToRaw("A: 1")), "rb"); report(read.dcf(con)); close(con)
+
+cat("-- review 3: a member's end that reads the wrapped connection, then goes on\n")
+# (the CRC from a gzip of the same data: the trailer's first four bytes)
+crc_of <- function(data) { t <- gzb(data); t[length(t) - 7:4] }
+le32 <- function(v) writeBin(as.integer(v), raw(), size = 4, endian = "little")
+# a whole member of one stored block: 23 bytes besides the data
+member <- function(data) c(as.raw(c(0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1)), le16(length(data)),
+  le16(65535L - length(data)), data, crc_of(data), le32(length(data)))
+A <- member(as.raw(rep(1:251, length.out = 16361)))  # 16384 bytes: the gzcon's input ends with it
+p <- damaged(c(A, gzb(charToRaw("second member"))))
+con <- suppressWarnings(gzcon(gzfile(p, "rb")))
+report(length(readBin(con, "raw", 16361)))
+report(readBin(con, "raw", 6))
+close(con)
+con <- suppressWarnings(gzcon(gzfile(p, "rb")))
+print(tryCatch(length(readBin(con, "raw", 16361)), warning = conditionMessage))
+report(readBin(con, "raw", 6))
+close(con)
+con <- suppressWarnings(gzcon(gzfile(p, "rb")))
+report(length(readBin(con, "raw", 1e5)))
+close(con)
+cat("an exit at a warning of the wrapped connection: GNU R's gzcon lost the read\n")
+p <- damaged(gzb(charToRaw("inner data")))
+con <- gzcon(gzfile(p))
+print(tryCatch(readBin(con, "raw", 4), warning = conditionMessage))
+report(isOpen(con)); report(readBin(con, "raw", 4)); report(readBin(con, "raw", 4))
+close(con)
+f0 <- gzfile(p, "rb")
+print(tryCatch(gzcon(f0), warning = conditionMessage))
+report(readBin(f0, "raw", 4)); report(readBin(f0, "raw", 4))
+close(f0)
+p <- damaged(member(big))
+for (n in c(20000, 3)) {
+  con <- gzcon(gzfile(p, "rb"))
+  k <- 0
+  print(tryCatch(repeat { x <- readBin(con, "raw", n); if (!length(x)) break; k <- k + length(x) },
+    warning = conditionMessage))
+  cat("read before:", k, "\n")
+  for (i in 1:2) report(length(readBin(con, "raw", n)))
+  close(con)
+}
+cat("an open whose header read errs leaves the gzcon reading nothing after its first read\n")
+f0 <- gzfile(damaged(charToRaw("zz"), cut = 20L, flip = FALSE), "rb")
+report(gzcon(f0))
+# (the first read's bytes are memory GNU R never wrote: their count only)
+report(length(readBin(f0, "raw", 3))); report(readBin(f0, "raw", 3))
+close(f0)
+cat("serializeInfoFromConn, load(verbose = TRUE)\n")
+x <- serialize(1:3, NULL)
+for (k in c(0L, 10L, 30L)) {
+  con <- gzfile(damaged(x[seq_len(length(x) - k)]), "rb")
+  report(.Internal(serializeInfoFromConn(con))$version)
+  close(con)
+}
+x <- 1:3; l <- tempfile(); save(x, file = l); damage(l, -7)
+report(load(l, new.env(), verbose = TRUE))
+cat("an exit at the second warning\n")
+for (mode in c("r", "rb")) {
+  con <- gzfile(damaged(charToRaw("a\nb\nc")), mode)
+  k <- 0
+  print(tryCatch(withCallingHandlers(readLines(con), warning = function(w) {
+    k <<- k + 1
+    if (k == 2) stop("left at the second")
+    invokeRestart("muffleWarning")
+  }), error = conditionMessage))
+  report(readLines(con))
+  close(con)
+}
+cat("reads in the handlers of readChar's and scan's warnings\n")
+nested <- function(con, f, g = function(con) readBin(con, "raw", 4)) report(withCallingHandlers(f(con),
+  warning = function(w) { cat("nested: "); report(g(con)); invokeRestart("muffleWarning") }))
+con <- gzfile(damaged(charToRaw("hello")), "rb"); nested(con, function(con) readChar(con, 10, useBytes = TRUE)); close(con)
+con <- gzfile(damaged(charToRaw("hello")), "rb"); nested(con, function(con) readChar(con, 10)); close(con)
+con <- gzfile(damaged(charToRaw("a b\nc d\n")), "r")
+nested(con, function(con) scan(con, "", quiet = TRUE), function(con) readLines(con, 1))
+close(con)
+con <- gzfile(damaged(charToRaw("a b\nc d\n")), "rb"); nested(con, function(con) scan(con, "", quiet = TRUE)); close(con)
