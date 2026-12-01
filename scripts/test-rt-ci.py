@@ -153,6 +153,40 @@ class RtCi(unittest.TestCase):
         self.assertNotIn("release profile", plain)
         self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "release-crate-tests"})
 
+    def test_the_quick_binary_runs_eval_depth_limit_at_8_mib_without_a_build_of_its_own(self):
+        # #1035: the quick robigo-rt the crates' tests built runs the
+        # ratcheted case at an 8 MiB soft stack limit, in modes, after them,
+        # with their command's build part (so cargo builds nothing more)
+        import subprocess
+        crates = ["robigo-heap", "robigo-rt", "robigo-rtapi", "robigo-rtcore"]
+        pkgs = [x for c in crates for x in ("-p", c)]
+        plan = rt.builds_first(rt.steps(crates))
+        titles = [t for t, _, _ in plan]
+        mine = [i for i, t in enumerate(titles) if t.endswith("at an 8 MiB C stack (#1035)")]
+        self.assertEqual(len(mine), 1)
+        title, env, cmd = plan[mine[0]]
+        self.assertEqual(rt.shard_of(title), "modes")
+        self.assertIn(title, [t for t, _, _ in rt.shard_steps(crates, "modes")])
+        self.assertLess(titles.index("the crates' tests (quick profile)"), mine[0])
+        self.assertFalse(any(t.startswith(title) and t != title for t in titles), "a build step of its own")
+        # (and the jobs and allowances every conformance step gets)
+        self.assertEqual(env["ROBIGO_CONF_FILTER"], "tests/r/conditions/eval-depth-limit")
+        root = HERE.parent
+        self.assertTrue((root / "tests/r/conditions/eval-depth-limit.R").exists())
+        self.assertTrue((root / "tests/r/passing-rt/conditions/eval-depth-limit.R.pass").exists())
+        self.assertEqual(cmd[:2], ["bash", "-c"])
+        inner = cmd[4:]
+        self.assertEqual(inner, [*rt.CRATE_TEST, *pkgs, "--test", "conformance", "--", "--exact", rt.CONFORMANCE,
+                                 "--nocapture"])
+        crate_run = next(c for t, _, c in plan if t == "the crates' tests (quick profile)")
+        self.assertEqual(inner[:inner.index("--test")], crate_run[:crate_run.index("--")])
+        # the wrapper sets the soft limit and runs the command as given
+        out = subprocess.run([*cmd[:4], "sh", "-c", 'ulimit -Ss; echo "$1"', "sh", "a b"],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out, "8192\na b\n")
+        # no robigo-rtapi among the crates: no binary, no step
+        self.assertFalse(any("(#1035)" in t for t, _, _ in rt.steps(["robigo-rt", "robigo-rtcore"])))
+
     def test_the_database_tree_comes_before_every_run_of_the_crates_tests(self):
         # robigo-rtapi's boot_db tests read .robigo/rt-home-db: in every shard
         # that runs the crates' tests the tree is made (rebuilt when stale)
