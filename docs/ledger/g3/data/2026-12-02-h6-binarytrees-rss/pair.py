@@ -79,7 +79,11 @@ def ident(path):
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 16), b""):
             h.update(chunk)
-    p = subprocess.run(["file", "-L", path], capture_output=True, text=True)
+    # (CI's image has no `file`: then no build ID, and the sha256 names it)
+    try:
+        p = subprocess.run(["file", "-L", path], capture_output=True, text=True)
+    except FileNotFoundError:
+        return {"sha256": h.hexdigest(), "build_id": None}
     m = re.search(r"BuildID\[\w+\]=([0-9a-f]+)", p.stdout)
     return {"sha256": h.hexdigest(), "build_id": m.group(1) if m else None}
 
