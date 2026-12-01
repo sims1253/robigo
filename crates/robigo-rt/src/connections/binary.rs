@@ -90,7 +90,7 @@ impl Source<'_> {
                     let k = read_bytes(cx, ncon, &mut out[at..])?;
                     // fread's items: whole elements only (con->read's size_t
                     // as R_xlen_t)
-                    let m0 = (k / size) as i64;
+                    let m0 = super::items(k, size) as i64;
                     if m0 < 0 {
                         return Err(cx.error("error reading from the connection"));
                     }
@@ -114,7 +114,7 @@ impl Source<'_> {
         let Source::Conn(ncon) = *self else { return Ok(self.read(cx, size, 1, out)? == 1) };
         let at = out.len();
         out.resize(at + size, 0);
-        let s = (read_bytes(cx, ncon, &mut out[at..])? / size) as c_int;
+        let s = super::items(read_bytes(cx, ncon, &mut out[at..])?, size) as c_int;
         if s < 0 {
             return Err(cx.error("error reading from the connection"));
         }

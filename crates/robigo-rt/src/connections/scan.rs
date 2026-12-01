@@ -697,12 +697,25 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let wasopen = flags(cx, ii)?.isopen;
     if !wasopen {
         // UTF8out: a request; the mode "r" (kept, as strcpy keeps it)
-        with_conn(cx, ii, |c| {
+        let id = with_conn(cx, ii, |c| {
             c.c.utf8out = 1;
             c.set_mode("r");
+            c.id
         })?;
-        if !super::open(cx, ii)? {
-            return Err(cx.error("cannot open the connection"));
+        // scan's context is set before the open: scan_cleanup closes the
+        // connection when the open is left or refused
+        // R: scan.c:do_scan
+        match super::open(cx, ii) {
+            Ok(true) => {}
+            Ok(false) => {
+                let e = cx.error("cannot open the connection");
+                close_quiet(cx, ii, id);
+                return Err(e);
+            }
+            Err(e) => {
+                close_quiet(cx, ii, id);
+                return Err(e);
+            }
         }
         if !flags(cx, ii)?.canread {
             with_conn(cx, ii, close_conn)?;

@@ -1163,6 +1163,16 @@ fn conn_read_on(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<GzStep> {
     }
 }
 
+/// `con->read(p, size, n, con)`'s count of `size`-byte items from the
+/// bytes a read gave, `k`: gzfile_read divides R_gzread's count, its -1 too
+/// ([`GZ_NEG`]); gzcon_read returns a wrapped connection's negative count
+/// as `(uInt) avail_in`, undivided (no read asks for more than `INT_MAX`
+/// bytes of a gzcon, so a larger count is that).
+// R: connections.c:gzfile_read, gzcon_read
+pub(crate) fn items(k: usize, size: usize) -> usize {
+    if k != GZ_NEG && k > i32::MAX as usize { k } else { k / size }
+}
+
 /// [`with_conn`] on the connection `id` names, still in slot `n`: a handler
 /// that ran in a read may have closed it, and another taken its slot (GNU
 /// R's read goes on with freed memory).
@@ -1735,7 +1745,8 @@ pub fn c_fgetc_internal(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
 pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RResult<usize> {
     let n = slot_c(cx, con)?;
     match read_cx(cx, n, buf)? {
-        Ok(k) => Ok(k.checked_div(size).unwrap_or(0)),
+        Ok(_) if size == 0 => Ok(0),
+        Ok(k) => Ok(items(k, size)),
         Err(e) => Err(cx.error(&e.to_string())),
     }
 }
@@ -2583,7 +2594,7 @@ impl<R: GzSrc> GzReader<R> {
 
     /// The read's loop from `n` bytes made.
     fn read_from(&mut self, out: &mut [u8], n: usize) -> std::io::Result<GzStep> {
-        let (mut n, mut stop) = if n == 0 { self.from_block(out, 0) } else { (n, None) };
+        let (mut n, mut stop) = self.from_block(out, n);
         loop {
             // a member's end where the next member goes on: what it held
             // is the read's, and the loop goes on
@@ -2645,8 +2656,11 @@ impl<R: GzSrc> GzReader<R> {
                 self.opos = self.oend;
                 self.ahead = None;
             }
-            // left in gzcon_open's first read: no input, no inflateInit2
+            // left in gzcon_open's first read: no input, no inflateInit2,
+            // and avail_in never assigned (gzcon_byte's longjmp is inside
+            // icon->read)
             Undo::GzconOpen => {
+                self.stale = false;
                 (self.pos, self.end, self.src_eof) = (0, 0, false);
                 self.transparent = false;
                 self.inflate_init = false;
@@ -2953,15 +2967,19 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 /// `strcpy(con->mode, "rb")`), then the mode back: false and the warning
 /// on failure.
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
+    let mut old = String::new();
     let r = run_open(cx, n, |c| {
-        let old = c.mode();
+        old = c.mode();
         c.set_mode(mode);
-        let r = open_conn(c);
-        c.set_mode(&old);
-        r
+        open_conn(c)
     })?;
     match r {
-        Ok(()) => Ok(true),
+        // strcpy(con->mode, mode) after the open: an open that is left or
+        // refused leaves `mode` set
+        Ok(()) => {
+            with_conn(cx, n, |c| c.set_mode(&old))?;
+            Ok(true)
+        }
         Err(w) => {
             cx.warning(&w)?;
             Ok(false)
