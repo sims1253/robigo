@@ -577,3 +577,36 @@ SEXP rt_weakref(void)
 {
     return R_MakeWeakRef(R_NilValue, R_NilValue, R_NilValue, FALSE);
 }
+
+/* #1073: an element C reads out of a vector's payload (DATAPTR_RO(x)[i],
+ * not VECTOR_ELT) and keeps in a static across a collection is C's: under
+ * ROBIGO_GC_MOVE=1 it must not move. (A static: the collector scans the C
+ * stack conservatively, so a local would pin it anyway; the read is in a
+ * function of its own, so no frame of the caller holds it.) `how` picks
+ * the accessor: 0 DATAPTR_RO, 1 DATAPTR, 2 DATAPTR_OR_NULL. TRUE when the
+ * element read after the collection is the one kept. */
+/* (R 4.6's headers declare DATAPTR only for some builds: memory.c's) */
+void *(DATAPTR)(SEXP x);
+
+static SEXP payload_kept;
+
+static __attribute__((noinline)) void payload_keep_first(SEXP x, int how)
+{
+    const SEXP *p;
+    switch (how) {
+    case 1: p = (const SEXP *) DATAPTR(x); break;
+    case 2: p = (const SEXP *) DATAPTR_OR_NULL(x); break;
+    default: p = (const SEXP *) DATAPTR_RO(x); break;
+    }
+    payload_kept = p[0];
+}
+
+SEXP rt_payload_element_stays(SEXP x, SEXP how)
+{
+    payload_keep_first(x, INTEGER(how)[0]);
+    R_gc();
+    SEXP now = TYPEOF(x) == STRSXP ? STRING_ELT(x, 0) : VECTOR_ELT(x, 0);
+    int same = now == payload_kept;
+    payload_kept = NULL;
+    return ScalarLogical(same);
+}

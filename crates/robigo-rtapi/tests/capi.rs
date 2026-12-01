@@ -573,6 +573,37 @@ fn an_r_alloc_block_keeps_its_address_across_a_collection() {
     });
 }
 
+/// An element C reads straight out of a payload (`DATAPTR_RO(x)[0]`, from
+/// any of the three accessors) and keeps across a collection stays where
+/// it was under `ROBIGO_GC_MOVE=1`: api.c marks each element of a list's
+/// or a character vector's payload as C's when it hands the payload out
+/// (#1073). The elements are made at run time, so they are ordinary
+/// movable objects. The session moves from its heap's creation, the boot
+/// heap's freeze off, as rt-ci's moving step runs (the mover cannot start
+/// after the freeze).
+#[test]
+fn an_element_read_out_of_a_payload_does_not_move() {
+    booted(|| {
+        // SAFETY: the booted child runs this test alone, on its one test
+        // thread, before the isolate reads the variables
+        unsafe {
+            std::env::set_var("ROBIGO_GC_MOVE", "1");
+            std::env::set_var("ROBIGO_GC_FREEZE", "0");
+        }
+        let mut s = Session::new(Profile::Eval);
+        s.val("l <- list(seq_len(3) + 0, 2); ch <- paste0(c(\"a\", \"b\"), seq_len(2))");
+        for x in ["l", "ch"] {
+            for how in 0..3 {
+                assert_eq!(
+                    s.val(&format!(".Call(\"rt_payload_element_stays\", {x}, {how}L)")),
+                    Val::Lgl(vec![1]),
+                    "{x}, accessor {how}"
+                );
+            }
+        }
+    });
+}
+
 // ---- misuse --------------------------------------------------------------------------
 
 /// Run this test binary's test `name` alone in a child with `env` set; its

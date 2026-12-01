@@ -301,6 +301,26 @@ static inline void chkvec(SEXP x)
     }
 }
 
+/* Under ROBIGO_GC_MOVE=1, the elements of a vector of objects whose payload
+ * `p` C now holds: C may read one straight out of it (DATAPTR_RO(x)[i], not
+ * VECTOR_ELT) and keep it, so each is marked as an object handed to C
+ * (seen), which the debug collector leaves in place (#1073). O(n) at every
+ * call, in that mode only; an element stored later goes through
+ * SET_VECTOR_ELT and is marked when C reads it out of the payload again. */
+static inline const void *seen_payload(SEXP x, const void *p)
+{
+    if (__builtin_expect(robigo_cg->gc_move, 0)
+        && (RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP)) {
+        /* (an ALTREP's DATAPTR_OR_NULL may be NULL: no payload) */
+        if (p) {
+            R_xlen_t n = XLENGTH(x);
+            for (R_xlen_t i = 0; i < n; i++)
+                seen(((const SEXP *) p)[i]);
+        }
+    }
+    return p;
+}
+
 void *(DATAPTR)(SEXP x)
 {
     chkvec(x);
@@ -320,23 +340,23 @@ void *(DATAPTR)(SEXP x)
         else if (RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN))
             robigo_rtapi_remember(x);
     }
-    return dataptr(x);
+    return (void *) seen_payload(x, dataptr(x));
 }
 
 const void *(DATAPTR_RO)(SEXP x)
 {
     chkvec(x);
     if (RB_IS_ALTREP(x))
-        return robigo_rtapi_altvec_dataptr(x); /* ALTVEC_DATAPTR_RO */
-    return RB_DATA(x);
+        return seen_payload(x, robigo_rtapi_altvec_dataptr(x)); /* ALTVEC_DATAPTR_RO */
+    return seen_payload(x, RB_DATA(x));
 }
 
 const void *(DATAPTR_OR_NULL)(SEXP x)
 {
     chkvec(x);
     if (RB_IS_ALTREP(x))
-        return robigo_rtapi_altvec_dataptr_or_null(x);
-    return RB_DATA(x);
+        return seen_payload(x, robigo_rtapi_altvec_dataptr_or_null(x));
+    return seen_payload(x, RB_DATA(x));
 }
 
 /* CHECK_BOUNDS_ELT: GNU R's test is i > XLENGTH(x) */
