@@ -404,3 +404,12 @@ con <- gzcon(gzfile(p))
 print(tryCatch(readLines(con, 1), warning = conditionMessage))
 report(summary(con)$mode); report(isOpen(con))
 close(con)
+
+cat("-- review 5: a transparent gzcon's count after the connection's -1 is divided\n")
+for (a in list(list("integer", 2L), list("integer", 8L), list("double", 4L), list("integer", 1L), list("integer", 4L))) {
+  cat(a[[1]], a[[2]], "\n")
+  con <- gzcon(gzfile(damaged(charToRaw("abcdefgh")), "rb"))
+  report(length(suppressWarnings(readBin(con, "raw", 8))))
+  report(length(readBin(con, a[[1]], 3, size = a[[2]])))
+  close(con)
+}

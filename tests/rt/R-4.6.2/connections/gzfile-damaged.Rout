@@ -446,3 +446,30 @@ the mode after readLines' open is left
 [1] "invalid or incomplete compressed data"
 [1] "rt"
 [1] TRUE
+-- review 5: a transparent gzcon's count after the connection's -1 is divided
+integer 2 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+integer 8 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+double 4 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
+integer 1 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+error error reading from the connection | readBin(con, a[[1]], 3, size = a[[2]]) 
+integer 4 
+[1] 8
+warning invalid or incomplete compressed data | readBin(con, a[[1]], 3, size = a[[2]]) 
+[1] 3
