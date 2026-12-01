@@ -8,7 +8,7 @@
 //! before it makes the environment (`read.rs`), and rewinds.
 
 use super::Format;
-use robigo_rtcore::Cx;
+use robigo_rtcore::{Cx, RError, RResult};
 
 /// A read failure: GNU R's message (`error(_(...))`).
 pub type InErr = String;
@@ -271,6 +271,26 @@ impl InStream {
                     }
                 }
             }
+        }
+    }
+
+    /// Give R what the connection's reads gave it and could not give then
+    /// (a read takes `&Cx`): a damaged gzip stream's warnings, which GNU R
+    /// gives as it reads. The reader gives them before the stream's error
+    /// ([`InStream::error`]) and when it is done: a read that warns either
+    /// reads the stream's last bytes or fails.
+    pub fn raise_pending(&self, cx: &mut Cx) -> RResult<()> {
+        match self.src {
+            Source::Memory => Ok(()),
+            Source::Conn(n, _) => super::conn_raise_pending(cx, n),
+        }
+    }
+
+    /// The stream's error `m` (`error(m)`), after [`InStream::raise_pending`].
+    pub fn error(&self, cx: &mut Cx, m: &str) -> RError {
+        match self.raise_pending(cx) {
+            Ok(()) => cx.error(m),
+            Err(e) => e,
         }
     }
 

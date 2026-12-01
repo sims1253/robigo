@@ -293,12 +293,13 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// One `con->read(p, 1, buf.len(), con)` of connection `ncon`: how many
-/// bytes it read (a read the system fails reads none, as the C's fread
-/// does). The connection's own read, past its text buffer and pushback.
-fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
+/// One `(int) con->read(p, 1, buf.len(), con)` of connection `ncon`: how
+/// many bytes it read, -1 for a damaged gzfile's (a read the system fails
+/// reads none, as the C's fread does). The connection's own read, past its
+/// text buffer and pushback.
+fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<c_int> {
     let r = with_conn(cx, ncon, |c| match super::conn_read_raw(c, buf) {
-        Ok(k) => Ok(k),
+        Ok(k) => Ok(k as c_int),
         Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
         Err(_) => Ok(0),
     })?;
@@ -308,6 +309,7 @@ fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
 /// `readFixedString(con, len, useBytes)`: `len` characters (bytes when
 /// `!utf8`) from the connection, cut at the first NUL (the warning given
 /// as the NUL is read, once per call); `None` when nothing could be read.
+/// A read that fails (-1) reads a NUL: GNU R's buffer starts zeroed.
 // R: connections.c:readFixedString
 fn read_fixed_string(
     cx: &mut Cx,
@@ -326,13 +328,14 @@ fn read_fixed_string(
                 }
                 break;
             }
+            // (-1: the byte stays 0)
             let clen = utf8clen(b[0]);
             buf.push(b[0]);
             if clen > 1 {
                 let q = buf.len() - 1;
                 buf.resize(q + clen, 0);
                 let m = read_bytes(cx, ncon, &mut buf[q + 1..])?;
-                if m < clen - 1 {
+                if m < clen as c_int - 1 {
                     return Err(cx.error("invalid UTF-8 input in readChar()"));
                 }
                 // NB: this only checks validity of multi-byte characters
@@ -350,8 +353,11 @@ fn read_fixed_string(
         if len > 0 && m == 0 {
             return Ok(None);
         }
-        buf.truncate(m);
-        if buf.contains(&0) && *warn_on_nul {
+        // buf[m] = '\0': -1 reads nothing, and `strlen(buf) < m` (m as
+        // size_t) holds
+        let failed = m < 0;
+        buf.truncate(m.max(0) as usize);
+        if (failed || buf.contains(&0)) && *warn_on_nul {
             *warn_on_nul = false;
             cx.warning("truncating string with embedded nuls")?;
         }

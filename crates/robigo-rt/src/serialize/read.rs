@@ -243,18 +243,18 @@ pub(super) fn unserialize_at<const V: bool>(
         // SAFETY: fresh or reachable from the reference table, and nothing
         // has collected since it was returned.
         out.set(cx, unsafe { r(cx, v) });
-        Ok(())
+        rd.inp.raise_pending(cx)
     })
 }
 
 /// `R_SerializeInfo(stream)`: the header as a named list.
 // R: serialize.c:R_SerializeInfo
 pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RResult<()> {
-    let e = |cx: &mut Cx, m: String| cx.error(&m);
     in_format(cx, &mut inp)?;
-    let version = inp.integer(cx).map_err(|m| e(cx, m))?;
-    let writer_version = inp.integer(cx).map_err(|m| e(cx, m))?;
-    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, m))?;
+    let e = |cx: &mut Cx, inp: &InStream, m: String| inp.error(cx, &m);
+    let version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
+    let writer_version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
+    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
     let fmt = match inp.fmt {
         Format::Ascii | Format::AsciiHex => "ascii",
         Format::Binary => "binary",
@@ -262,11 +262,11 @@ pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RR
         Format::Any => return Err(cx.error("unknown input format")),
     };
     let native = if version == 3 {
-        let nelen = inp.integer(cx).map_err(|m| e(cx, m))?;
+        let nelen = inp.integer(cx).map_err(|m| e(cx, &inp, m))?;
         if !(0..=R_CODESET_MAX).contains(&nelen) {
             return Err(cx.error("invalid length of encoding name"));
         }
-        Some(inp.string(cx, nelen as usize).map_err(|m| e(cx, m))?)
+        Some(inp.string(cx, nelen as usize).map_err(|m| e(cx, &inp, m))?)
     } else {
         None
     };
@@ -276,6 +276,7 @@ pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RR
         let (a, b, c) = decode_version(min_reader_version);
         format!("{a}.{b}.{c}")
     });
+    inp.raise_pending(cx)?;
     cx.build(out, |cx| {
         let n = if native.is_some() { 5 } else { 4 };
         let mut ans = cx.alloc_vector::<Ref<'_>>(n)?;
@@ -321,7 +322,7 @@ fn cx_string<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, robigo_heap::NeedGc> {
 fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     let b = match inp.in_bytes(cx, 2) {
         Ok(b) => [b[0], b[1]],
-        Err(m) => return Err(cx.error(&m)),
+        Err(m) => return Err(inp.error(cx, &m)),
     };
     let ty = match b[0] {
         b'A' => Format::Ascii,
@@ -329,7 +330,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
         b'X' => Format::Xdr,
         b'\n' if b[1] == b'A' => {
             if let Err(m) = inp.in_bytes(cx, 1) {
-                return Err(cx.error(&m));
+                return Err(inp.error(cx, &m));
             }
             Format::Ascii
         }
@@ -381,14 +382,14 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
     fn int(&mut self, cx: &mut Cx) -> RResult<i32> {
         match self.inp.integer(cx) {
             Ok(v) => Ok(v),
-            Err(m) => Err(cx.error(&m)),
+            Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
 
     fn string(&mut self, cx: &mut Cx, n: usize) -> RResult<Vec<u8>> {
         match self.inp.string(cx, n) {
             Ok(v) => Ok(v),
-            Err(m) => Err(cx.error(&m)),
+            Err(m) => Err(self.inp.error(cx, &m)),
         }
     }
 
@@ -1155,7 +1156,7 @@ impl<'r, const V: bool> Reader<'_, 'r, V> {
                         }
                     };
                     if let Err(m) = res {
-                        return Err(cx.error(&m));
+                        return Err(self.inp.error(cx, &m));
                     }
                     // SAFETY: fresh, now filled.
                     s.root(cx, unsafe { r(cx, v) })

@@ -10,13 +10,15 @@ use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtbuiltins::util::{as_logical, is_vector_atomic, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
+use std::ffi::c_int;
 
 /// `BLOCK`: the elements one `con->read` of `readBin` asks for at most.
 const BLOCK: usize = 8096;
 
 /// `con->read(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
-/// read (a read the system fails reads none, as `fread` does; robigo-rt's
-/// own refusals are errors).
+/// read, or [`super::GZ_NEG`] (a damaged gzfile's -1 as C's `size_t`; a
+/// read the system fails reads none, as `fread` does; robigo-rt's own
+/// refusals are errors).
 fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
     let r = with_conn(cx, ncon, |c| match conn_read_raw(c, buf) {
         Ok(k) => Ok(k),
@@ -62,29 +64,37 @@ enum Source<'r> {
 impl Source<'_> {
     /// Up to `n` elements of `size` bytes, appended to `out`: `rawRead`, or
     /// `con->read(p, size, n, con)` in blocks of [`BLOCK`] elements, which
-    /// stops at the first block that comes back short. How many it read.
+    /// stops at the first block that comes back short. How many it read, as
+    /// GNU R counts them (`R_xlen_t m`): a damaged gzfile's -1 is a count
+    /// of `SIZE_MAX / size` elements, an error for one byte and for larger
+    /// elements as many as were asked for (`out` has zeros for them: GNU R
+    /// leaves the memory as it was), which the sum then wraps.
     // R: connections.c:rawRead, do_readbin
-    fn read(&mut self, cx: &mut Cx, size: usize, n: usize, out: &mut Vec<u8>) -> RResult<usize> {
+    fn read(&mut self, cx: &mut Cx, size: usize, n: usize, out: &mut Vec<u8>) -> RResult<i64> {
         match self {
             Source::Raw { bytes, np } => {
                 let bytes = raw_bytes(cx, *bytes);
                 let m = n.min((bytes.len() - *np) / size);
                 out.extend_from_slice(&bytes[*np..*np + m * size]);
                 *np += m * size;
-                Ok(m)
+                Ok(m as i64)
             }
             Source::Conn(ncon) => {
-                let (ncon, mut m, mut n0) = (*ncon, 0, n);
+                let (ncon, mut m, mut n0) = (*ncon, 0i64, n);
                 while n0 > 0 {
                     let n1 = n0.min(BLOCK);
                     let at = out.len();
                     out.resize(at + n1 * size, 0);
                     let k = read_bytes(cx, ncon, &mut out[at..])?;
-                    // fread's items: whole elements only
-                    let m0 = k / size;
-                    out.truncate(at + m0 * size);
-                    m += m0;
-                    if m0 < n1 {
+                    // fread's items: whole elements only (con->read's size_t
+                    // as R_xlen_t)
+                    let m0 = (k / size) as i64;
+                    if m0 < 0 {
+                        return Err(cx.error("error reading from the connection"));
+                    }
+                    m = m.wrapping_add(m0);
+                    if (m0 as u64) < n1 as u64 {
+                        out.truncate(at + m0 as usize * size);
                         break;
                     }
                     n0 -= n1;
@@ -92,6 +102,24 @@ impl Source<'_> {
                 Ok(m)
             }
         }
+    }
+
+    /// One element of `size` bytes, appended to `out`: `rawRead(&u, size,
+    /// 1, ...)` or `(int) con->read(&u, size, 1, con)`, whose damaged
+    /// gzfile's -1 is GNU R's error. Whether there was one.
+    // R: connections.c:do_readbin
+    fn read_one(&mut self, cx: &mut Cx, size: usize, out: &mut Vec<u8>) -> RResult<bool> {
+        let Source::Conn(ncon) = *self else { return Ok(self.read(cx, size, 1, out)? == 1) };
+        let at = out.len();
+        out.resize(at + size, 0);
+        let s = (read_bytes(cx, ncon, &mut out[at..])? / size) as c_int;
+        if s < 0 {
+            return Err(cx.error("error reading from the connection"));
+        }
+        if s == 0 {
+            out.truncate(at);
+        }
+        Ok(s != 0)
     }
 
     /// One string: `rawOneString` (to the next NUL or the end of the bytes,
@@ -121,7 +149,11 @@ impl Source<'_> {
                 let mut buf = Vec::new();
                 while buf.len() < 10000 {
                     let mut b = [0u8; 1];
-                    if read_bytes(cx, ncon, &mut b)? == 0 {
+                    let m = read_bytes(cx, ncon, &mut b)? as c_int;
+                    if m < 0 {
+                        return Err(cx.error("error reading from the connection"));
+                    }
+                    if m == 0 {
                         if !buf.is_empty() {
                             cx.warning("incomplete string at end of file has been discarded")?;
                         }
@@ -137,6 +169,22 @@ impl Source<'_> {
             }
         }
     }
+}
+
+/// `if (m < n) ans = xlengthgets(ans, m)`: the elements `readBin` returns
+/// of the `m` it counted ([`Source::read`]) and the `n` it allocated
+/// (`bytes` made that many elements of `size`), or `xlengthgets`'s error
+/// for a count the sum wrapped below 0. (GNU R swaps the bytes of `m`
+/// elements, past its vector for a count above `n`; robigo-rt swaps the
+/// elements it returns.)
+// R: connections.c:do_readbin, builtin.c:xlengthgets
+fn lengthgets(cx: &mut Cx, m: i64, n: usize, size: usize, bytes: &mut Vec<u8>) -> RResult<usize> {
+    if m < 0 {
+        return Err(cx.error("invalid value"));
+    }
+    let len = (m as u64).min(n as u64) as usize;
+    bytes.resize(len * size, 0);
+    Ok(len)
 }
 
 /// `CHECK_INT_SIZES`: an integer's size, NA for `def`; 1, 2, 4 or 8.
@@ -274,6 +322,7 @@ fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, sig
             return Err(cx.error("size changing is not supported for complex vectors"));
         }
         let m = src.read(cx, 16, n, &mut bytes)?;
+        let m = lengthgets(cx, m, n, 16, &mut bytes)?;
         if swap {
             swap_each(&mut bytes, 8);
         }
@@ -309,11 +358,12 @@ fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, sig
     }
     let size = size as usize;
     let m = if size == sizedef {
-        src.read(cx, size, n, &mut bytes)?
+        let m = src.read(cx, size, n, &mut bytes)?;
+        lengthgets(cx, m, n, size, &mut bytes)?
     } else {
         // element by element, as `con->read(&u, size, 1, con)`
         let mut m = 0;
-        while m < n && src.read(cx, size, 1, &mut bytes)? == 1 {
+        while m < n && src.read_one(cx, size, &mut bytes)? {
             m += 1;
         }
         m

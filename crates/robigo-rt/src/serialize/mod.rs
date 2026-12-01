@@ -161,6 +161,12 @@ pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8]) -> Result<(), Strin
     connections::read_raw(cx, n, buf)
 }
 
+/// What the connection stream's reads gave R so far, given
+/// ([`connections::raise_pending`]).
+pub(crate) fn conn_raise_pending(cx: &mut Cx, n: i32) -> RResult<()> {
+    connections::raise_pending(cx, n)
+}
+
 // ---- argument helpers ---------------------------------------------------------
 
 fn version_arg(cx: &mut Cx, v: Root<'_>) -> RResult<i32> {
