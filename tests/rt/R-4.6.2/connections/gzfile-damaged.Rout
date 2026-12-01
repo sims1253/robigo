@@ -425,3 +425,24 @@ nested: raw(0)
 nested: warning invalid or incomplete compressed data | readBin(con, "raw", 4) 
 error error reading from the connection | readBin(con, "raw", 4) 
 [1] "a" "b" "c" "d"
+-- review 4: an exit at the second warning of a gzcon's open
+[1] "EXIT"
+warning invalid or incomplete compressed data | readBin(f0, "raw", 5) 
+[1] 5
+[1] 0
+scan closes a connection it opened when its open is left
+[1] "invalid or incomplete compressed data"
+[1] FALSE
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+warning invalid or incomplete compressed data | scan(con, "", quiet = TRUE) 
+error error reading from the connection | scan(con, "", quiet = TRUE) 
+[1] FALSE
+sized integers after the connection's read gave -1 (gzcon's count is not divided)
+warning invalid or incomplete compressed data | readBin(con, "raw", 1) 
+error error reading from the connection | readBin(con, "raw", 1) 
+warning invalid or incomplete compressed data | readBin(con, "integer", 3, size = 2) 
+error error reading from the connection | readBin(con, "integer", 3, size = 2) 
+the mode after readLines' open is left
+[1] "invalid or incomplete compressed data"
+[1] "rt"
+[1] TRUE
