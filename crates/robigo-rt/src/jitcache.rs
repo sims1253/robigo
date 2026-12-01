@@ -296,9 +296,8 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
                 return Ok(());
             }
             Hit::Bytecode(code) => {
-                // SAFETY: a rooted closure and a cache entry's BCODESXP:
-                // BODY is its cdr, the store keeps counts and the barrier.
-                unsafe { op.bind(cx).sexp().set_cdr(code) };
+                // SAFETY: a rooted closure and a cache entry's BCODESXP.
+                unsafe { set_body(cx, op.bind(cx).sexp(), code) };
                 return Ok(());
             }
             Hit::EnvMismatch => {
@@ -348,11 +347,26 @@ fn cmpfun1_installed(cx: &mut Cx, op: Root<'_>, hash: Option<u64>) -> RResult<()
         if let Some(h) = hash {
             enter(cx, val, h)?;
         }
-        // SAFETY: rooted closures: BODY is the cdr, the store keeps counts
-        // and the barrier.
-        unsafe { op.bind(cx).sexp().set_cdr(val.bind(cx).sexp().cdr()) };
+        // SAFETY: rooted closures; the BODY of `val`, a BCODESXP.
+        unsafe { set_body(cx, op.bind(cx).sexp(), val.bind(cx).sexp().cdr()) };
         Ok(())
     })
+}
+
+/// `SET_BODY(f, code)` for the byte code `code`: closure `f`'s code
+/// object (its 4th word, made for the body it had) is dropped, so that its
+/// next code is made for the new BODY: its translation, or for a version
+/// bcEval does not run the source of its fallback (`bytecodeExpr`).
+///
+/// # Safety
+/// `f` is a live closure, `code` a live BCODESXP.
+unsafe fn set_body(cx: &Cx, f: Sexp, code: Sexp) {
+    // SAFETY: the caller's contract: BODY is the cdr, the store keeps
+    // counts and the barrier; the 4th word is traced.
+    unsafe {
+        f.set_cdr(code);
+        f.set_aux(cx.nil().sexp());
+    }
 }
 
 fn set_nojit(cx: &Cx, op: Root<'_>) {

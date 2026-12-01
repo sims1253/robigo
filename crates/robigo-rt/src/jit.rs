@@ -320,6 +320,12 @@ pub struct Stats {
     pub closures: std::cell::Cell<u64>,
     /// `R_compileExpr` calls from `R_compileAndExecute`.
     pub loops: std::cell::Cell<u64>,
+    /// robigo-rt's own lazy compiles of a promise's code for the `Bc`
+    /// profile ([`crate::compile::compile`]; the ruling's point 5c): GNU R
+    /// has none (cmp.R compiles a promise's code with its closure's,
+    /// `MAKEPROM`), so under [`Compiler::Always`] the count says whether
+    /// the path is dead.
+    pub promise_codes: std::cell::Cell<u64>,
 }
 
 impl Stats {
@@ -335,8 +341,11 @@ impl Stats {
 /// `ROBIGO_JIT_STATS`'s report, when it is set: one line.
 pub fn stats_report(cx: &Cx) -> Option<String> {
     let s = prims::state(cx).jit_stats.as_ref()?;
-    let (c, l) = (s.closures.get(), s.loops.get());
-    Some(format!("robigo: ROBIGO_JIT_STATS: cmp.R compiles {}: closures {c}, loops {l}\n", c + l))
+    let (c, l, p) = (s.closures.get(), s.loops.get(), s.promise_codes.get());
+    Some(format!(
+        "robigo: ROBIGO_JIT_STATS: cmp.R compiles {}: closures {c}, loops {l}; promise codes compiled {p}\n",
+        c + l
+    ))
 }
 
 /// `R_compile_pkgs` as `R_init_jit_enabled` sets it: `_R_COMPILE_PKGS_`
@@ -548,14 +557,19 @@ pub unsafe fn score(cx: &Cx, e: Sexp, loop_score: i32) -> i32 {
     }
 }
 
-/// The profile closure `op`'s body runs in at this call of it, `call` from
-/// `rho`, deciding GNU R's JIT state first (`R_execClosure`'s `R_CheckJIT`
-/// and `R_cmpfun`): `Bc` for a closure whose body GNU R holds as byte code
-/// (compiled now if the JIT says so), else `Eval`. A forced profile
-/// (`ROBIGO_RT_PROFILE`) is the profile of every code object, and GNU R's
-/// state is not tracked.
+/// The profile closure `op`'s body runs in at this call, deciding GNU R's
+/// JIT state first (`R_execClosure`'s `R_CheckJIT` and `R_cmpfun`): `Bc`
+/// for a closure whose body GNU R holds as byte code (compiled now if the
+/// JIT says so), else `Eval`. A forced profile (`ROBIGO_RT_PROFILE`) is the
+/// profile of every code object, and GNU R's state is not tracked.
+///
+/// When the JIT's compiles are cmp.R's ([`Compiler::Always`]) the decision
+/// is not made here, before the call's arguments are matched, but where
+/// GNU R makes it, in the call's record with its frame made: the closure is
+/// marked ([`extra::closure::JIT_CHECK`]), runs as it is (`Eval`) unless
+/// [`check_in_call`] decides otherwise at that point.
 // R: eval.c:R_execClosure
-pub fn closure_profile(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>) -> RResult<Profile> {
+pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
     // the JIT state is a closure's gp bits: never another object's (NULL's
     // would be every isolate's, H5)
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: the JIT profile of an object that is not a closure");
@@ -576,78 +590,60 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>)
             let bc = robigo_rtbuiltins::bytecode::version_ok(body_of(op.bind(cx)));
             return Ok(if cfg.disable_bytecode || !bc { Profile::Eval } else { Profile::Bc });
         }
+        if st.compiler.cmp_r() {
+            // R_CheckJIT where R_execClosure calls it: check_in_call
+            if f.gp() & NOJIT_MASK == 0 {
+                f.set_extra(f.extra() | extra::closure::JIT_CHECK);
+            }
+            return Ok(Profile::Eval);
+        }
         if !check(cx, &cfg, f) {
             return Ok(Profile::Eval);
         }
-    }
-    if st.compiler.cmp_r() {
-        return cmpfun_in_context(cx, op, call, rho, cfg.strategy);
     }
     crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
     // SAFETY: as above.
     Ok(if unsafe { compiled(op.bind(cx).sexp()) } { Profile::Bc } else { Profile::Eval })
 }
 
-/// [`closure_profile`]'s compile when the JIT's compiles are cmp.R's
-/// ([`Compiler::Always`]), as `R_execClosure` makes it: in the call's
-/// record (`begincontext(CTXT_RETURN, call, newrho, sysparent, arglist,
-/// op)`), `R_jit_enabled` 0 while `R_cmpfun` runs and set back after it.
-/// There is no cleanup: an exit that leaves the compile (an error of R code
-/// it runs that cmp.R does not catch, a jump to an outer handler or
-/// restart) leaves the JIT off, as GNU R's longjmp skips the restore. The
-/// profile is `Bc` when the closure's BODY is byte code now (cmp.R's, or
-/// the cache's), its translation then made for this call.
-///
-/// The record's frame is a new, empty one in the closure's environment:
-/// robigo-rt makes a call's frame after the call's code, which this compile
-/// decides, so the arguments are not bound in it as they are in GNU R's
-/// `newrho` (which only `sys.frames()` and `sys.frame()` show to R code the
-/// compile runs), and its `promargs` is empty.
-// R: eval.c:R_execClosure (eval.c:2340-2349)
+/// `R_execClosure`'s JIT decision for a call of closure `op` marked by
+/// [`closure_profile`] ([`Compiler::Always`]), made in the call's record
+/// with the arguments matched and the frame made, as GNU R makes it before
+/// the body runs: `R_CheckJIT`, and when it says compile, `R_cmpfun` with
+/// `R_jit_enabled` 0, set back after it. There is no cleanup: an exit that
+/// leaves the compile (an error of R code it runs that cmp.R does not
+/// catch, a jump to an outer handler or restart) leaves the JIT off, as
+/// GNU R's longjmp skips the restore (eval.c:2340-2349). The result is the
+/// code the call runs in its frame: `code`, the closure's code as it was,
+/// unless the closure's BODY is byte code now (cmp.R's, or the cache's),
+/// whose code ([`crate::call::closure_code`]: its translation, or bcEval's
+/// fallback to the source for a version it does not run) runs instead. The
+/// frame was made for `code`'s shape: compiled reads check a frame's shape
+/// and read another's slots by name, so one frame serves both, as GNU R's
+/// one `newrho` does.
+// R: eval.c:R_execClosure, R_CheckJIT, R_cmpfun
 #[cold]
 #[inline(never)]
-fn cmpfun_in_context(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>, strategy: i32) -> RResult<Profile> {
-    use robigo_rtcore::{FunctionContext, Promargs, ctxt};
-    cx.scope(|cx, s| {
-        // "If we have a generic function we need to use the sysparent of
-        // the generic as the sysparent of the method" (applyClosure_core)
-        let g = cx.global_context();
-        let sysparent = if g.callflag() == ctxt::GENERIC { s.root(cx, g.sysparent()) } else { rho };
-        let o = s.out(cx);
-        let newrho = o.root();
-        cx.build(o, |cx| {
-            // SAFETY: a rooted closure: CLOENV is its tag, a live environment.
-            let env = unsafe { Ref::from_sexp(op.bind(cx).sexp().tag(), cx) };
-            cx.new_env(env, false, 0)
-        })?;
-        let nil = s.root(cx, cx.nil());
-        let spec = FunctionContext {
-            callflag: ctxt::RETURN,
-            call,
-            cloenv: newrho,
-            sysparent,
-            callfun: op,
-            promargs: Promargs::Filled(nil),
-        };
-        let mut on_exit = |cx: &mut Cx, e: Root<'_>, env: Root<'_>| -> RResult<()> {
-            cx.scope(|cx, s| {
-                let o = s.out(cx);
-                crate::eval(cx, e, env, o)
-            })
-        };
-        let o = s.out(cx);
-        cx.function_context(&spec, o, &mut on_exit, |cx, _id, out| {
-            let jit = &prims::state(cx).jit;
-            let old_enabled = jit.get().level;
-            jit.set(Config { level: 0, ..jit.get() });
-            crate::jitcache::cmpfun(cx, op, strategy)?;
-            let jit = &prims::state(cx).jit;
-            jit.set(Config { level: old_enabled, ..jit.get() });
-            out.set(cx, cx.nil());
-            Ok(())
-        })
-    })?;
-    Ok(if bytecode_body(op.bind(cx)) { Profile::Bc } else { Profile::Eval })
+pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Sexp) -> RResult<Sexp> {
+    let f = op.bind(cx).sexp();
+    // SAFETY: a rooted closure.
+    unsafe { f.set_extra(f.extra() & !extra::closure::JIT_CHECK) };
+    let st = prims::state(cx);
+    let cfg = st.jit.get();
+    // SAFETY: a rooted closure.
+    if st.forced.is_some() || !unsafe { check(cx, &cfg, f) } {
+        return Ok(code);
+    }
+    let jit = &st.jit;
+    let old_enabled = cfg.level;
+    jit.set(Config { level: 0, ..jit.get() });
+    crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
+    let jit = &prims::state(cx).jit;
+    jit.set(Config { level: old_enabled, ..jit.get() });
+    if !bytecode_body(op.bind(cx)) {
+        return Ok(code);
+    }
+    crate::call::closure_code(cx, op)
 }
 
 /// `R_compileAndExecute(call, rho)`'s compile when the JIT's compiles are
@@ -655,7 +651,8 @@ fn cmpfun_in_context(cx: &mut Cx, op: Root<'_>, call: Root<'_>, rho: Root<'_>, s
 /// runs `compiler:::tryCompile`, set back before the byte code runs (not
 /// when an exit leaves the compile: GNU R's longjmp skips it); the code of
 /// its byte code ([`crate::compile::bytecode_code`]: its translation, made
-/// for `rho`), or None when cmp.R leaves the loop uncompiled (`tryCompile`
+/// for `rho`; for byte code of a version bcEval does not run, the code of
+/// its source expression, bcEval's fallback), or None when cmp.R leaves the loop uncompiled (`tryCompile`
 /// returns the call), which then runs as it is.
 // R: eval.c:R_compileAndExecute (eval.c:1928-1946)
 #[cold]
@@ -675,6 +672,12 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
         jit.set(Config { level: old_enabled, ..jit.get() });
         if code.bind(cx).sexptype() != BCODESXP {
             return Ok(None);
+        }
+        // bcEval(code, rho): its translation, or, for byte code it does not
+        // run (another version), its fallback, the source evaluated
+        if !robigo_rtbuiltins::bytecode::version_ok(code.bind(cx)) {
+            let src = s.root(cx, robigo_rtbuiltins::bytecode::expr(cx, code.bind(cx)));
+            return crate::compile::compile(cx, src, rho, Profile::Eval).map(Some);
         }
         crate::compile::bytecode_code(cx, code, rho).map(Some)
     })

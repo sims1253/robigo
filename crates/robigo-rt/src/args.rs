@@ -1589,9 +1589,16 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
     let r = unsafe {
         cx.function_context_raw(rec_slot, &spec, out, &mut on_exit, |cx, _id, out| {
             let slot = NonNull::new_unchecked(out.root().as_ptr() as *mut Slot);
+            let mut c = code.bind(cx).sexp();
+            // R_execClosure's R_CheckJIT, in the call's record with its
+            // frame made, when the JIT's compiles are cmp.R's (the mark is
+            // never set otherwise): the code to run then, in this frame
+            if a.op.bind(cx).sexp().extra() & robigo_heap::extra::closure::JIT_CHECK != 0 {
+                c = crate::jit::check_in_call(cx, a.op, c)?;
+            }
             // (a scalar may come back unboxed when compiled code made
             // the call: its register takes it so)
-            vm::exec(cx, code.bind(cx).sexp(), newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
+            vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
         })
     };
     // (the record that pointed at the fill data is popped)
@@ -1758,7 +1765,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // SAFETY: the call's `FillData` (`CallState::fill`), which only this
     // function reads or writes until it returns.
     let fill = unsafe { &mut *st.fill.as_ptr() };
-    let code = closure_code(cx, op, call, rho)?;
+    let code = closure_code(cx, op)?;
     // SAFETY: a code object of this isolate.
     let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
     // the profile of the code making the call: a constant argument of

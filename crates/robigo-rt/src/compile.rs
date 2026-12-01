@@ -217,6 +217,9 @@ fn attempt_rounds(
 /// attempt (a collection may have moved them).
 pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> RResult<Sexp> {
     if profile == Profile::Bc {
+        if let Some(s) = &prims::state(cx).jit_stats {
+            s.promise_codes.set(s.promise_codes.get() + 1);
+        }
         let r = attempt(cx, |cx| {
             let (e, env) = (expr.bind(cx).sexp(), rho.bind(cx).sexp());
             // SAFETY: rooted objects of `cx`'s isolate; nothing collects in
