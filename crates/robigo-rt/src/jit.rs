@@ -480,7 +480,10 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         let gp = f.gp();
-        if cfg.level > 0 && !compiled(f) && !cfg.disable_bytecode && gp & NOJIT_MASK == 0 {
+        // TYPEOF(body) != BCODESXP: a byte-code BODY (cmp.R's, the cache's,
+        // even of a version bcEval runs as its source) is never compiled
+        // again; robigo's mark stands for one robigo-rt keeps as source
+        if cfg.level > 0 && !compiled(f) && f.cdr().typ() != BCODESXP && !cfg.disable_bytecode && gp & NOJIT_MASK == 0 {
             if gp & MAYBEJIT_MASK != 0 {
                 // "function marked as MAYBEJIT the first time now seen
                 // twice, so go ahead and compile"

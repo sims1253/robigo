@@ -648,7 +648,10 @@ pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
 /// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
 /// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
 /// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
-/// so too).
+/// so too). A `.env` sidecar sets variables the process reads before any
+/// R code runs (`R_JIT_STRATEGY`): one `NAME=VALUE` per line, blank lines
+/// and `#` comments skipped ([`case_env`]; regen-expected.sh sets them
+/// too).
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
     command.arg(script);
@@ -674,7 +677,34 @@ pub fn command(bin: &Path, script: &Path) -> Command {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => panic!("read {}: {}", sidecar.display(), err),
     }
+    let sidecar = script.with_extension("env");
+    match std::fs::read_to_string(&sidecar) {
+        Ok(text) => {
+            for (k, v) in case_env(&text).unwrap_or_else(|e| panic!("{}: {e}", sidecar.display())) {
+                command.env(k, v);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("read {}: {}", sidecar.display(), err),
+    }
     command
+}
+
+/// A `.env` sidecar's variables: `NAME=VALUE` lines (`NAME` of capitals,
+/// digits and underscores, not starting with a digit), blank lines and `#`
+/// comments skipped.
+pub fn case_env(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (k, v) = l.split_once('=').ok_or_else(|| format!("{l:?} is not NAME=VALUE"))?;
+        let ok = k.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+            && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !ok {
+            return Err(format!("{k:?} is not a variable name"));
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
 }
 
 /// The ratchet of one suite: the repository-relative ids of the scripts

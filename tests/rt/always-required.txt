@@ -68,3 +68,5 @@ tests/rt/jit/compile-options-suppressall.R
 tests/rt/jit/compile-scratch.R
 tests/rt/jit/compile-traceback-keep-source.R
 tests/rt/jit/compile-version-fallback.R
+tests/rt/jit/compile-version-recheck.R
+tests/rt/jit/compile-version-recheck-strategy4.R

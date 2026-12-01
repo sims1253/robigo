@@ -847,6 +847,19 @@ fn a_required_case_must_pass_marked_or_not() {
     assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
 }
 
+/// A `.env` sidecar's format: NAME=VALUE lines, comments skipped; a line
+/// that is not one, or a bad name, is an error.
+#[test]
+fn an_env_sidecar_names_variables() {
+    assert_eq!(
+        robigo_conformance::case_env("# the JIT\nR_JIT_STRATEGY=4\n\n R_MIN_JIT_SCORE=10 \n").unwrap(),
+        [("R_JIT_STRATEGY".to_string(), "4".to_string()), ("R_MIN_JIT_SCORE".to_string(), "10".to_string())]
+    );
+    assert!(robigo_conformance::case_env("R_JIT_STRATEGY\n").is_err());
+    assert!(robigo_conformance::case_env("r_jit=1\n").is_err());
+    assert!(robigo_conformance::case_env("1X=1\n").is_err());
+}
+
 /// A filter must name a case of the column's suites; one that names only
 /// cases the column runs when marked selects nothing, which is fine (a
 /// `cargo test --workspace` with a `tests/r` filter runs both columns).

@@ -109,6 +109,15 @@ for f in "${files[@]}"; do
     IFS= read -r loc < "$base.locale"
     tz_env+=("LC_ALL=$loc")
   fi
+  # a .env sidecar: NAME=VALUE lines the process reads before any R code
+  # (R_JIT_STRATEGY); robigo-conformance's command sets them too
+  if [ -f "$base.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ''|'#'*) continue ;; esac
+      [[ "$line" =~ ^[A-Z_][A-Z0-9_]*= ]] || { echo "error: $base.env: $line is not NAME=VALUE" >&2; exit 1; }
+      tz_env+=("$line")
+    done < "$base.env"
+  fi
   "${tz_env[@]}" Rscript --vanilla "$f" > "$out.Rout" 2> "$out.Rerr"
   echo $? > "$out.Rstatus"
   if [ "$want" != "$gated" ]; then
