@@ -241,3 +241,42 @@ trailing content
   value: raw 50000 
   warnings: 0 
   value: raw 27999 
+-- warnings in the read: a handler sees the stream as GNU R's reader has it then
+a read in a calling handler, before the error state is set
+raw(0)
+[1] 01 02 03 04 05
+and before a text fill's bytes are stored
+character(0)
+[1] "a"
+[1] "b"
+an exiting handler after a checksum cut short keeps the error
+[1] "invalid or incomplete compressed data"
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+error error reading from the connection | readBin(con, "raw", 100) 
+unserialize: an environment's look-ahead reads once
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from connection | unserialize(con) 
+the warning before the format's error, and before a hook
+warning invalid or incomplete compressed data | unserialize(con) 
+error unknown input format | unserialize(con) 
+warning invalid or incomplete compressed data | unserialize(con, refhook = function(x) { 
+hook
+[1] 42
+buffered bytes, then the fill's error
+warning invalid or incomplete compressed data | readLines(con, 1) 
+[1] "a"
+warning invalid or incomplete compressed data | parse(con) 
+error error reading from the connection | parse(con) 
+warning invalid or incomplete compressed data | readLines(con, 1) 
+[1] "a"
+warning invalid or incomplete compressed data | unserialize(con) 
+error error reading from the connection | unserialize(con) 
+an exiting handler closes the connection scan opened
+[1] "invalid or incomplete compressed data"
+[1] FALSE
+gzcon: a bad next header keeps its error
+[1] "file stream has trailing content that appears not to be compressed by gzip"
+raw(0)
+gzcon over a damaged gzfile
+warning invalid or incomplete compressed data | readBin(con, "raw", 100) 
+[1] 4
