@@ -87,6 +87,9 @@ pub type ForceArgFn = for<'a, 'b> fn(&mut Cx, Root<'a>, usize, Out<'b>) -> RResu
 pub type EarlyForceFn = fn(&mut Cx, bool, u8) -> bool;
 /// [`Hooks::witness_closure`]: the closure a function record is for.
 pub type WitnessFn = fn(&mut Cx, Sexp);
+/// [`Hooks::witness_force`]: a promise's code and environment, as its
+/// force evaluates them.
+pub type WitnessForceFn = fn(&mut Cx, Sexp, Sexp);
 
 /// `DispatchOrEval(call, op, generic, args, rho, &ans, dropmissing = 0,
 /// argsevald = 0)`'s evaluation of a special's arguments (the call's) for
@@ -274,6 +277,11 @@ pub struct Hooks {
     /// function record of the closure `callfun` was pushed while the
     /// witness watches ([`Cx::set_witness`]). Defaults to nothing.
     pub witness_closure: WitnessFn,
+    /// The witness too: a promise (or an argument's delayed slot) is
+    /// forced while the witness watches, its code and environment about
+    /// to be evaluated ([`Cx::eval_promise_code`], which every force that
+    /// evaluates goes through). Defaults to nothing.
+    pub witness_force: WitnessForceFn,
 }
 
 impl Default for Hooks {
@@ -310,6 +318,7 @@ impl Default for Hooks {
             encode_string: |_, b, _| b.iter().flat_map(|&c| if c == 0 { b"\\0".to_vec() } else { vec![c] }).collect(),
             has_native_symbol: |_, _| false,
             witness_closure: |_, _| {},
+            witness_force: |_, _, _| {},
         }
     }
 }
@@ -431,6 +440,9 @@ impl Cx {
     // R: eval.c:forcePromise
     #[inline]
     pub fn eval_promise_code(&mut self, expr: Root<'_>, env: Root<'_>, bytecode: bool, out: Out<'_>) -> RResult<()> {
+        if self.ctxs().record_mode.get() & crate::context::record_mode::WITNESS != 0 {
+            self.witness_force(expr, env);
+        }
         let h = self.iso().hooks.get();
         if bytecode {
             (h.eval_bytecode)(self, expr, env, out)

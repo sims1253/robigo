@@ -398,6 +398,41 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
     Ok(code)
 }
 
+/// The instructions and constants of code object `code` as a [`Built`],
+/// its frame indices undone (each `GetVar`'s, `SetVar`'s and `GetFun`'s
+/// `f` 0, as the compile emits them before [`build`] writes them): the
+/// routing witness's view of the code V2 kept ([`crate::witness`]). Its
+/// `locals` are empty and `ppk` too.
+///
+/// # Safety
+/// `code` is a live code object ([`build`]); the constants are read raw.
+pub unsafe fn decode(code: Sexp) -> Built {
+    // SAFETY: the caller's contract: element 0 the blob, its header and
+    // instructions written by `build`, the pool after FIRST_CONST.
+    unsafe {
+        let v = View::of(code);
+        let pool = code.inline_data() as *const Sexp;
+        let hdr = &*((*pool).inline_data() as *const Header);
+        let mut ins: Vec<Ins> = (0..v.nins).map(|k| v.at(k)).collect();
+        for i in &mut ins {
+            if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::SetVar | crate::ir::Op::GetFun) {
+                i.f = 0;
+            }
+        }
+        let n = code.std_len() as usize;
+        Built {
+            ins,
+            consts: (FIRST_CONST..n).map(|k| *pool.add(k)).collect(),
+            nregs: hdr.nregs as u16,
+            max_depth: hdr.max_depth as u16,
+            profile: hdr.profile,
+            locals: Vec::new(),
+            nsites: hdr.nsites as u16,
+            ppk: Vec::new(),
+        }
+    }
+}
+
 /// Write each `GetVar` and `SetVar` instruction's slot index (plus one)
 /// into its `f`: the position of its symbol (`sym_of(e)`) in `shape`, or 0
 /// when the symbol has no slot there (or `shape` is R_NilValue). The VM

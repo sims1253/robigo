@@ -51,11 +51,6 @@ pub enum Need {
     /// From the byte-code translation: byte code it does not translate
     /// (yet), which raises "not implemented yet" when it runs.
     Fail,
-    /// cmp.R returns the code uncompiled, doing nothing observable on the
-    /// way: `mayCallBrowser` (cmpfun's `return(f)`, compile's `e`). GNU R
-    /// marks a closure `NOJIT`; a loop runs uncompiled. Elsewhere as
-    /// [`Need::Fail`].
-    Decline,
     /// The compile is routed ([`crate::purity`]) and meets a trigger: cmp.R
     /// would do something observable here, so it compiles it instead.
     /// Outside a routed compile only [`crate::purity::Reason::Run`] and
@@ -566,7 +561,7 @@ unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         // (a name read raw: a non-ALTREP character vector of length 1)
-        crate::ns::name_attr(cx, e).is_some_and(|n| {
+        attr_partial(cx, e, b"name").is_some_and(|n| {
             n.typ() == STRSXP && !n.is_altrep() && n.std_len() == 1 && {
                 let c = *(n.std_data() as *const Sexp);
                 c != cx.na_string().as_ref().sexp() && c.char_bytes().starts_with(b"imports:")
@@ -633,6 +628,49 @@ unsafe fn attr_value(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
         }
     }
     None
+}
+
+/// `attr(x, which)` (`exact = FALSE`) as cmp.R reads a frame's `name`
+/// (cmp.R:106, 136-140, 178): the attribute of that name, else the one
+/// attribute whose name starts with it (two such: none), with
+/// `do_attr`'s rule for a prefix of "names" (an environment's `names` is
+/// an ordinary attribute). The partial match's warning under
+/// `options(warnPartialMatchAttr = TRUE)` is not given: the routing hands
+/// such a compile off ([`crate::purity::entry`]).
+///
+/// # Safety
+/// `x` is a live object.
+// R: attrib.c:do_attr
+unsafe fn attr_partial(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
+    let nil = cx.nil().sexp();
+    // (None: no match; Some(None): two partial ones)
+    let mut partial: Option<Option<(Sexp, bool)>> = None;
+    // SAFETY: the caller's contract: its attribute list is live.
+    unsafe {
+        let mut a = x.attrib_raw();
+        while a != nil && a.typ() == LISTSXP {
+            if a.tag().typ() == SYMSXP {
+                let name = a.tag().sym_name_bytes();
+                if name == which {
+                    return Some(a.car());
+                }
+                if name.starts_with(which) {
+                    partial = match partial {
+                        None => Some(Some((a.car(), name == b"names"))),
+                        Some(_) => Some(None),
+                    };
+                }
+            }
+            a = a.cdr();
+        }
+        let (v, is_names) = partial??;
+        // a partial match on another attribute than `names` beside a
+        // `names` attribute (a prefix of "names" only): ambiguous
+        if b"names".starts_with(which) && !is_names && attr_value(cx, x, b"names").is_some() {
+            return None;
+        }
+        Some(v)
+    }
 }
 
 /// A string's bytes as `install` reads them (NA is the name "NA").
@@ -702,7 +740,7 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
             // an imports frame: `getNamespace(sub("imports:", "", name))`
             // (a NULL name is cmp.R's stop(); a name other than a character
             // vector is coerced, not ported)
-            let Some(n) = attr_value(cx, ns, b"name") else { return Err(Need::Fail) };
+            let Some(n) = attr_partial(cx, ns, b"name") else { return Err(Need::Fail) };
             if n.typ() != STRSXP || n.is_altrep() || n.std_len() == 0 {
                 return Err(Need::Fail);
             }
@@ -888,7 +926,7 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
 unsafe fn pack_frame_name(cx: &Cx, frame: Sexp) -> Package {
     // SAFETY: the caller's contract.
     unsafe {
-        match attr_value(cx, frame, b"name") {
+        match attr_partial(cx, frame, b"name") {
             Some(n) if n.typ() == STRSXP => {
                 if n.std_len() != 1 || n.is_altrep() {
                     return Package::Bad;

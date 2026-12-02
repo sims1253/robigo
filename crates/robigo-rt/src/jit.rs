@@ -161,6 +161,7 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
         let o = s.out(cx);
         crate::eval(cx, sym, base, o)
     })?;
+    crate::compile::crosscheck_deferred(cx)?;
     let get = |n: &str| std::env::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
     let val = get("R_ENABLE_JIT").unwrap_or(3);
     if val != 0 {
@@ -182,7 +183,7 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
         cfg.disable_bytecode = v > 0;
     }
     st.jit.set(cfg);
-    Ok(())
+    crate::compile::crosscheck_deferred(cx)
 }
 
 /// The routing's watch of the compiler's entry points ([`crate::purity::
@@ -379,13 +380,6 @@ pub(crate) fn count_pure(cx: &Cx, closure: bool) {
     }
 }
 
-/// Count a routed compile cmp.R declines without a trace (the browser).
-pub(crate) fn count_decline(cx: &Cx) {
-    if let Some(s) = &prims::state(cx).jit_stats {
-        s.declines.set(s.declines.get() + 1);
-    }
-}
-
 /// Count a routed compile handed to cmp.R for `why` ([`Stats`]), and write
 /// it to `ROBIGO_JIT_HANDOFF_REPORT`'s file when that is set: one line,
 /// the script (the process's first argument) and the reason, tab-separated,
@@ -455,9 +449,6 @@ pub struct Stats {
     pub pure_closures: std::cell::Cell<u64>,
     /// Routed top-level loop compiles V2 finished.
     pub pure_loops: std::cell::Cell<u64>,
-    /// Routed closure compiles cmp.R declines without a trace (the body may
-    /// call `browser()`).
-    pub declines: std::cell::Cell<u64>,
     /// Routed compiles handed to cmp.R, by [`crate::purity::Reason::index`].
     pub handoffs: [std::cell::Cell<u64>; crate::purity::Reason::ALL.len()],
     /// Translations of byte code a closure's BODY holds.
@@ -510,10 +501,9 @@ pub fn stats_report(cx: &Cx) -> Option<String> {
     }
     Some(format!(
         "robigo: ROBIGO_JIT_STATS: cmp.R compiles {}: closures {c}, loops {l}; V2 compiles {}: closures {pc}, \
-         loops {pl}; declined {}; hand-offs {h}:{by}; translations {}; promise codes compiled {p}; unrouted {}\n",
+         loops {pl}; hand-offs {h}:{by}; translations {}; promise codes compiled {p}; unrouted {}\n",
         c + l,
         pc + pl,
-        s.declines.get(),
         s.translations.get(),
         s.unrouted.get(),
     ))

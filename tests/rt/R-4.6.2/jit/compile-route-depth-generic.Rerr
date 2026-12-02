@@ -1,0 +1,4 @@
+Warning messages:
+1: In conditionMessage(e) : restarting interrupted promise evaluation
+2: In get(method, envir = home) :
+  restarting interrupted promise evaluation

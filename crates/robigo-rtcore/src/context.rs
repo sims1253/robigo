@@ -2165,7 +2165,8 @@ impl Cx {
     }
 
     /// Whether each function record pushed is shown to
-    /// [`crate::hooks::Hooks::witness_closure`] (robigo-rt's JIT witness).
+    /// [`crate::hooks::Hooks::witness_closure`], and each promise forced to
+    /// [`crate::hooks::Hooks::witness_force`] (robigo-rt's JIT witness).
     pub fn set_witness(&mut self, on: bool) {
         self.set_record_mode(record_mode::WITNESS, on);
     }
@@ -2180,6 +2181,15 @@ impl Cx {
     #[inline(never)]
     fn witness_record(&mut self, callfun: Sexp) {
         (self.iso().hooks.get().witness_closure)(self, callfun)
+    }
+
+    /// A promise forced while the witness watches: its code and
+    /// environment, before they are evaluated.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn witness_force(&mut self, expr: Root<'_>, env: Root<'_>) {
+        let (e, rho) = (expr.bind(self).sexp(), env.bind(self).sexp());
+        (self.iso().hooks.get().witness_force)(self, e, rho)
     }
 
     /// `R_Srcref`.

@@ -96,22 +96,35 @@ pub enum Reason {
     /// The evaluation depth left is below what cmp.R's recursion over the
     /// body may take ([`scan`]).
     Depth,
-    /// A function literal whose body may call `browser()`: cmp.R's
+    /// Code that may call `browser()` (`mayCallBrowser`): the closure's
+    /// body (cmpfun returns `f`, after which R_cmpfun1 collects, its
+    /// finalizers running, and marks it `NOJIT`: cmp.R:2979-2981,
+    /// eval.c:1832-1846), a top-level loop (compile returns `e`,
+    /// cmp.R:2965-2967), or a function literal among them (cmp.R's
     /// `function` handler declines it, and cmpCall compiles the call as a
-    /// call (cmp.R:1143-1155), `findFunDef`'s checks of the literal's body
-    /// among its arguments' code, which robigo-rt's compile does not make
-    /// (it leaves the literal to `do_function`).
+    /// call, cmp.R:1143-1155, `findFunDef`'s checks of the literal's body
+    /// among its arguments' code, which robigo-rt's compile does not make:
+    /// it leaves the literal to `do_function`).
     Browser,
-    /// `cmpfun`'s `getExprSrcref(f)` for a body that is not a `{` call:
-    /// `extractSrcref`'s `length()` (and `[[` of a list) on the closure's
-    /// `srcref` attribute dispatches to an S3 method of its class
-    /// (cmp.R:797-803, 2982-2983).
+    /// cmp.R's `attr(x, "srcref")` reads (`getExprSrcref`, the `{`
+    /// handler's: cmp.R:805-808, 1433, 2983) on the closure or a cell of
+    /// its code: `extractSrcref`'s `length()` (and `[[` of a list) on a
+    /// classed srcref can find an S3 method of its class (cmp.R:797-803),
+    /// or an attribute partially matches `srcref` (`attr()` would read it,
+    /// not none).
     Srcref,
+    /// An S3 dispatch cmp.R makes may find a method: `$` and `$<-` on its
+    /// own context and environment lists (classes `compiler_context` and
+    /// `compiler_environment`, cmp.R:307-312, 997-1014: 123 uses), or any
+    /// generic on a call or pairlist of the code that is an object
+    /// (`body(f)[1]`, `as.list(e)`, `e[[i]]`, `length(e)`: cmp.R:1072-1155,
+    /// 2982).
+    Dispatch,
 }
 
 impl Reason {
     /// Every reason, in [`Reason::index`] order.
-    pub const ALL: [Reason; 14] = [
+    pub const ALL: [Reason; 15] = [
         Reason::Fold,
         Reason::FoldCondition,
         Reason::Literal,
@@ -126,6 +139,7 @@ impl Reason {
         Reason::Depth,
         Reason::Browser,
         Reason::Srcref,
+        Reason::Dispatch,
     ];
 
     /// Its index in [`Reason::ALL`].
@@ -150,6 +164,7 @@ impl Reason {
             Reason::Depth => "depth",
             Reason::Browser => "browser",
             Reason::Srcref => "srcref",
+            Reason::Dispatch => "dispatch",
         }
     }
 }
@@ -363,8 +378,11 @@ pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore
 /// What every routed compile reads first, as cmp.R's `cmpfun` and
 /// `compile` do before anything else: the compiler's entry points are its
 /// own (no binding of base or of the compiler's namespace unlocked since
-/// the routing began watching them, [`crate::jit::init_jit_enabled`], and
-/// the compiler's namespace loaded), and `compilerOptions`, as
+/// the routing began watching them, [`crate::jit::init_jit_enabled`], the
+/// compiler's namespace loaded, and the one registered now the one
+/// watched, [`watched`]), its own S3 dispatch finds no method
+/// ([`own_methods`]), `attr()` gives no partial match's warning, and
+/// `compilerOptions`, as
 /// `make.toplevelContext`'s four `getCompilerOption` reads see it, is the
 /// default: the binding of `compilerOptions` an environment, its four
 /// bindings plain (a lazy binding's promise reported as [`Need::Force`],
@@ -381,12 +399,107 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     if cx.watched_unlocks() != st.unlock_baseline.get().unwrap_or(0) {
         return Err(Need::Handoff(Reason::EntryPoint));
     }
+    // (cmp.R's `attr()` reads would warn of a partial match: the `srcref`
+    // of code, a frame's `name`; FALSE by default)
+    if cx.warn_partial_match_attr() {
+        return Err(Need::Handoff(Reason::Warning));
+    }
     // SAFETY: the caller's contract.
     match unsafe { compiler_namespace(cx)? } {
         // SAFETY: as above.
-        Some(ns) => unsafe { default_options(cx, ns) },
-        None => Err(Need::Handoff(Reason::EntryPoint)),
+        Some(ns) if unsafe { watched(ns) } => unsafe {
+            default_options(cx, ns)?;
+            own_methods(cx, ns)
+        },
+        _ => Err(Need::Handoff(Reason::EntryPoint)),
     }
+}
+
+/// Whether the compiler's namespace registered now, `ns`, is the one whose
+/// unlocks the routing counts ([`crate::jit::init_jit_enabled`] marked it,
+/// [`robigo_rtcore::Cx::watch_unlocks`]). One loaded later (the compiler
+/// unloaded and loaded again, or loaded first after start-up) is not:
+/// what changed its bindings between its load and now is not known, so
+/// the watch is not armed on it, and every compile goes to cmp.R.
+///
+/// # Safety
+/// `ns` is a live environment.
+unsafe fn watched(ns: Sexp) -> bool {
+    // SAFETY: the caller's contract; `extra` is header state.
+    unsafe { ns.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 }
+}
+
+/// cmp.R's S3 dispatch on the lists it classes itself: `$` and `$<-` on
+/// its contexts (`compiler_context`, `make.toplevelContext`, cmp.R:997-1014)
+/// and its compile environments (`compiler_environment`, `makeCenv`,
+/// cmp.R:307-312), at 123 places (`cntxt$env`, `cenv$extra[[1]] <- ...`).
+/// These are all: GNU R 4.6.2 compiling base's 1154 closures with a method
+/// of 31 generics (the internal ones, the group generics, `print`,
+/// `format`, `as.list`, ...) for each of these classes and cmp.R's other
+/// two (`expressionsIndex`, `srcrefsIndex`, which only `putconst` takes)
+/// calls none but these four (`~/.cache/robigo-research/c1r3/own-dispatch.R`).
+/// A method found ([`method_found`]) hands off.
+///
+/// # Safety
+/// As for [`entry`]; `ns` is the compiler's live namespace.
+// R: objects.c:usemethod, R_LookupMethod
+unsafe fn own_methods(cx: &Cx, ns: Sexp) -> Result<(), Need> {
+    const GENERICS: [&[u8]; 2] = [b"$", b"$<-"];
+    const CLASSES: [&[u8]; 2] = [b"compiler_context", b"compiler_environment"];
+    for g in GENERICS {
+        for c in CLASSES.iter().copied().chain([b"default".as_slice()]) {
+            // SAFETY: the caller's contract.
+            if unsafe { method_found(cx, ns, g, c) } {
+                return Err(Need::Handoff(Reason::Dispatch));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `R_LookupMethod` may find a method `generic.class` for a
+/// dispatch cmp.R makes (its frames' topenv the compiler's namespace
+/// `ns`): a function bound to the name in `ns`, in base's S3 methods table
+/// (the internal generics' `defrho`), or from `ns`'s enclosure to the
+/// global env and then base's, skipping the search path between them. A
+/// binding read raw ([`crate::cenv::binding_value`]): a promise not yet
+/// forced or an active binding counts as found. A name no symbol has is
+/// bound nowhere: the check costs a lookup in the symbol table, and no
+/// more, until someone writes the name.
+///
+/// # Safety
+/// `ns` is a live environment; nothing collects while it runs.
+// R: objects.c:R_LookupMethod (lookup_baseenv_after_globalenv)
+unsafe fn method_found(cx: &Cx, ns: Sexp, generic: &[u8], class: &[u8]) -> bool {
+    let mut name = Vec::with_capacity(generic.len() + 1 + class.len());
+    name.extend_from_slice(generic);
+    name.push(b'.');
+    name.extend_from_slice(class);
+    if cx.find_symbol(&name).is_none() {
+        return false;
+    }
+    // SAFETY: the caller's contract; the environments read are live.
+    unsafe {
+        let found = |e: Sexp| match crate::cenv::binding_value(cx, e, &name) {
+            Ok(Some(v)) => matches!(v.typ(), CLOSXP | BUILTINSXP | SPECIALSXP),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        match crate::cenv::binding_value(cx, cx.base_namespace().sexp(), b".__S3MethodsTable__.") {
+            Ok(Some(t)) if t.typ() == ENVSXP && found(t) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+        let (empty, global, base) = (cx.empty_env().sexp(), cx.global_env().sexp(), cx.base_env().sexp());
+        let mut e = ns;
+        while e != empty && e.typ() == ENVSXP {
+            if found(e) {
+                return true;
+            }
+            e = if e == global { base } else { robigo_heap::env::enclos(e) };
+        }
+    }
+    false
 }
 
 /// [`entry`] for a compile from source that no JIT compile asked for (the
@@ -404,11 +517,18 @@ pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {
     if st.unlock_baseline.get().is_some_and(|b| cx.watched_unlocks() != b) {
         return Err(Need::Handoff(Reason::EntryPoint));
     }
+    if cx.warn_partial_match_attr() {
+        return Err(Need::Handoff(Reason::Warning));
+    }
     // SAFETY: the caller's contract.
     unsafe {
         match compiler_namespace(cx)? {
             Some(ns) if !matches!(crate::cenv::binding_value(cx, ns, b"compilerOptions"), Ok(None)) => {
-                default_options(cx, ns)
+                if st.unlock_baseline.get().is_some() && !watched(ns) {
+                    return Err(Need::Handoff(Reason::EntryPoint));
+                }
+                default_options(cx, ns)?;
+                own_methods(cx, ns)
             }
             _ => Ok(()),
         }
@@ -478,54 +598,73 @@ unsafe fn default_options(cx: &Cx, ns: Sexp) -> Result<(), Need> {
 
 /// `cmpfun`'s read of closure `f`'s srcref (`getExprSrcref(f)`, for a body
 /// that is not a `{` call, after `mayCallBrowser`: cmp.R:2979-2983), when
-/// it may run R code: `extractSrcref(sref, 1)` calls `length(sref)` on an
-/// integer vector or a list, and `sref[[1]]` on a list (cmp.R:797-803),
-/// and each dispatches when `sref` is an object (S4: hands off) and
-/// `R_LookupMethod` can find a method of its classes or the default: a
-/// function bound to the method's name in the compiler's namespace (where
-/// `extractSrcref` is defined; its own frame binds only `sref` and `idx`),
-/// in base's S3 methods table, or from the namespace's enclosure to the
-/// global env and then base's, skipping the search path between them. A
-/// binding read as cmp.R's
-/// lookup would read it ([`crate::cenv::binding_value`]): a promise not
-/// yet forced or an active binding hands off too. A `{` body's srcrefs are
-/// an attribute list read with `length()` and `[[` on the list itself,
-/// which is no object; a loop's compile is given its srcref (`compile`'s
-/// `loc`): neither dispatches.
+/// it may run R code or read another attribute ([`srcref_attr`]). A `{`
+/// body's srcrefs are the `{` call's own, read with its code ([`scan`]).
 ///
 /// # Safety
 /// `f` is a live closure; nothing collects while it runs.
-// R: cmp.R:cmpfun, getExprSrcref, extractSrcref; objects.c:R_LookupMethod
+// R: cmp.R:cmpfun, getExprSrcref
 pub unsafe fn srcref_dispatch(cx: &Cx, st: &RtState, f: Sexp) -> Result<(), Need> {
-    let handoff = Err(Need::Handoff(Reason::Srcref));
-    // SAFETY: the caller's contract: the closure, its body, attributes and
-    // the environments read are live.
+    // SAFETY: the caller's contract: the closure and its body are live.
     unsafe {
         let body = f.cdr();
         if body.typ() == LANGSXP && body.car() == st.syms.brace {
             return Ok(());
         }
+        srcref_attr(cx, f)
+    }
+}
+
+/// cmp.R's `attr(x, "srcref")` on `x` (the closure, a cell of its code: a
+/// `{` call's block srcrefs, `getExprSrcref` on each expression cmp.R
+/// compiles while it tracks srcrefs, cmp.R:805-808, 862, 1433) and
+/// `extractSrcref` on what it reads (cmp.R:797-803), when either may do
+/// more than V2's read: an attribute whose name starts with `srcref` but
+/// is not it (`attr()` matches it partially and reads it, or none when
+/// two do) hands off, and so does a `srcref` that is an object for which
+/// `R_LookupMethod` may find a method of `length` (a list's or an integer
+/// vector's: `is.list(sref) && length(sref) >= idx`, `is.integer(sref) &&
+/// length(sref) >= 6`) or of `[[` (a list's: `sref[[idx]]`), for one of
+/// its classes or the default ([`method_found`]; S4: hands off). GNU R's
+/// own srcrefs (class `srcref`) dispatch to no method unless someone
+/// binds `length.srcref`.
+///
+/// # Safety
+/// `x` is live; nothing collects while it runs.
+// R: attrib.c:do_attr; cmp.R:extractSrcref; objects.c:R_LookupMethod
+unsafe fn srcref_attr(cx: &Cx, x: Sexp) -> Result<(), Need> {
+    let handoff = Err(Need::Handoff(Reason::Srcref));
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract: its attributes are live.
+    unsafe {
         let mut sref = None;
-        let mut a = f.attrib_raw();
-        while a.typ() == LISTSXP {
-            if a.tag() == st.syms.srcref {
+        let mut a = x.attrib_raw();
+        while a != nil && a.typ() == LISTSXP {
+            if a.tag().typ() != SYMSXP {
+                a = a.cdr();
+                continue;
+            }
+            let name = a.tag().sym_name_bytes();
+            if name == b"srcref" {
                 sref = Some(a.car());
-                break;
+            } else if name.starts_with(b"srcref") {
+                return handoff;
             }
             a = a.cdr();
         }
         let Some(sref) = sref else { return Ok(()) };
-        let list = matches!(sref.typ(), VECSXP | LISTSXP);
-        if !(list || sref.typ() == INTSXP) {
+        let r = Ref::from_sexp(sref, cx);
+        if !r.is_object() {
             return Ok(());
         }
-        let x = Ref::from_sexp(sref, cx);
-        if !x.is_object() {
-            return Ok(());
-        }
-        if x.is_s4() {
+        if r.is_s4() {
             return handoff;
         }
+        let generics: &[&[u8]] = match sref.typ() {
+            VECSXP | LISTSXP | EXPRSXP => &[b"length", b"[["],
+            INTSXP => &[b"length"],
+            _ => return Ok(()),
+        };
         // R_data_class2 of an S3 object: its class attribute
         let Some(class) = attr_raw(cx, sref, b"class") else { return handoff };
         if class.typ() != STRSXP {
@@ -536,15 +675,6 @@ pub unsafe fn srcref_dispatch(cx: &Cx, st: &RtState, f: Sexp) -> Result<(), Need
             // (the compiler not loaded: the entry hands off)
             _ => return Ok(()),
         };
-        let table = match crate::cenv::binding_value(cx, cx.base_namespace().sexp(), b".__S3MethodsTable__.") {
-            Ok(Some(t)) if t.typ() == ENVSXP => Some(t),
-            Ok(_) => None,
-            Err(_) => return handoff,
-        };
-        let empty = cx.empty_env().sexp();
-        let global = cx.global_env().sexp();
-        let base = cx.base_env().sexp();
-        let generics: &[&[u8]] = if list { &[b"length", b"[["] } else { &[b"length"] };
         let n = class.std_len() as usize;
         for g in generics {
             for k in 0..=n {
@@ -557,26 +687,8 @@ pub unsafe fn srcref_dispatch(cx: &Cx, st: &RtState, f: Sexp) -> Result<(), Need
                 } else {
                     b"default"
                 };
-                let mut name = g.to_vec();
-                name.push(b'.');
-                name.extend_from_slice(suffix);
-                let mut found = |e: Sexp| match crate::cenv::binding_value(cx, e, &name) {
-                    Ok(Some(v)) => matches!(v.typ(), CLOSXP | BUILTINSXP | SPECIALSXP),
-                    Ok(None) => false,
-                    Err(_) => true,
-                };
-                if table.is_some_and(&mut found) {
+                if method_found(cx, ns, g, suffix) {
                     return handoff;
-                }
-                // (R_LookupMethod: the namespace, then from its enclosure
-                // to the global env and on to base's: the search path
-                // between them is skipped)
-                let mut e = ns;
-                while e != empty && e.typ() == ENVSXP {
-                    if found(e) {
-                        return handoff;
-                    }
-                    e = if e == global { base } else { robigo_heap::env::enclos(e) };
                 }
             }
         }
@@ -612,24 +724,38 @@ unsafe fn attr_raw(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
 ///   `length()` run R code. Every literal of the code is checked, so a
 ///   literal cmp.R would not compile (a `quote()`'s) hands off too: a
 ///   compile made by cmp.R needlessly, never one kept wrongly.
+/// - its calls and pairlists: one that is an object dispatches (cmp.R's
+///   `body(f)[1]`, `as.list(e)`, `e[[i]]`, `length(e)`) and hands off
+///   ([`Reason::Dispatch`]); an attribute list's `srcref`, read with
+///   `attr()` on a `{` call and on each expression while cmp.R tracks
+///   srcrefs, is checked by [`srcref_attr`] (and so is a literal's).
 /// - its nesting (calls within calls): cmp.R's recursion over the code
 ///   takes evaluation depth, so when `options(expressions)` minus the depth
 ///   now is below the bound for its nesting, cmp.R may stop with
 ///   "evaluation nested too deeply" (an error tryCmpfun takes: GNU R leaves
-///   the closure uncompiled), and the compile goes to cmp.R
-///   ([`Reason::Depth`]). The bound is twice what GNU R 4.6.2 measured,
-///   plus 100: cmp.R compiles a body nested n calls deep with about n + 12
-///   levels of `expressions` left at a top-level call
-///   (`~/.cache/robigo-research/c1r2/depth-probe.R`: n = 400 needs 412,
-///   200 needs 212, 40 needs 52).
+///   the closure uncompiled, after a collection that runs finalizers), and
+///   the compile goes to cmp.R ([`Reason::Depth`]). The bound for a
+///   nesting of n calls is 15 n + 30 levels. GNU R 4.6.2 measured, as the
+///   least `expressions` minus the depth at the JIT's entry that still
+///   compiles a body nested n deep (`~/.cache/robigo-research/c1r3/
+///   depth-measure.R`, n = 10 and 80): `local(...)` (compiled as
+///   `(function() e)()`) needs 14.3 n and 12.3 n, a function literal in a
+///   default 10.3 n and 8.6 n (two calls a level, `(function() e)()`:
+///   counted 2 n here), `tryCatch(e, error = function(e) NULL)` 9.8 n and
+///   7.7 n, a call of a closure (`id(id(...))`) 8.7 n and 7.2 n, the
+///   inlined forms (`+`, `if`, `{`, `[[`, `<-`, the loops, `switch`, `$`)
+///   4.2 n to 7.2 n. The bound is above the worst by 0.7 n + 30 or more
+///   (37 levels at n = 10 for `local`, 247 at n = 80). 45 nested generic
+///   calls, which GNU R needs about 341 levels for, are bounded at 705:
+///   with `expressions = 250` the compile hands off.
 ///
 /// # Safety
 /// The elements of `exprs` are live.
 // R: cmp.R:constantFold, checkConst; eval.c:R_CheckStack, INCREMENT_EVAL_DEPTH
 pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
     let left = i64::from(cx.expressions()) - i64::from(cx.eval_depth());
-    // the deepest nesting that leaves the bound
-    let most = (left - 100) / 2;
+    // the deepest nesting within the bound (15 n + 30 <= left)
+    let most = (left - 30) / 15;
     if most < 1 {
         return Err(Need::Handoff(Reason::Depth));
     }
@@ -642,8 +768,17 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
             if !matches!(t, LANGSXP | LISTSXP) {
                 if t != SYMSXP && e != nil {
                     literal(cx, e)?;
+                    if e.attrib_raw() != nil {
+                        srcref_attr(cx, e)?;
+                    }
                 }
                 continue;
+            }
+            if e.attrib_raw() != nil {
+                if Ref::from_sexp(e, cx).is_object() {
+                    return Err(Need::Handoff(Reason::Dispatch));
+                }
+                srcref_attr(cx, e)?;
             }
             let n = n + (t == LANGSXP) as i64;
             if n > most {
@@ -651,6 +786,11 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
             }
             let mut a = e;
             while a != nil && matches!(a.typ(), LISTSXP | LANGSXP | DOTSXP) {
+                // (an argument list's cell too: cmp.R walks the argument
+                // lists as objects, `as.list()` and `[[`)
+                if a != e && a.attrib_raw() != nil && Ref::from_sexp(a, cx).is_object() {
+                    return Err(Need::Handoff(Reason::Dispatch));
+                }
                 stack.push((a.car(), n));
                 a = a.cdr();
             }

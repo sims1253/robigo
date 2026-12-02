@@ -1,104 +1,126 @@
 # The JIT compiles the routing hands to cmp.R (ROBIGO_RT_COMPILER=auto, the
 # default; crates/robigo-rt/src/purity.rs): one line per tests/rt case and
-# reason (purity::Reason's name), tab-separated. rt-ci's witness step runs
-# the conformance with ROBIGO_JIT_HANDOFF_REPORT and fails on a hand-off this
-# list does not name and on one it names that did not happen, so a change
-# that moves a compile to or from cmp.R says so here. Regenerate from the
-# step's report: the tests/rt lines, paths relative to the checkout, sorted
-# and unique.
-tests/rt/args/plan-hit.R	check-call
-tests/rt/arith/mod-accuracy.R	fold-condition
-tests/rt/conditions/promise-setup-overflow.R	depth
-tests/rt/conditions/promise-setup-overflow-volume.R	depth
-tests/rt/eval/deep-nesting.R	depth
-tests/rt/jit/compile-cache-bytecode.R	options
-tests/rt/jit/compile-error-call.R	warning
-tests/rt/jit/compile-error-exiting-warning.R	warning
-tests/rt/jit/compile-error-frames.R	warning
-tests/rt/jit/compile-error-gctorture.R	warning
-tests/rt/jit/compile-error-handler-stop.R	warning
-tests/rt/jit/compile-error-jit-level.R	warning
-tests/rt/jit/compile-error-nojit.R	warning
-tests/rt/jit/compile-error-notify-replaced.R	entry-point
-tests/rt/jit/compile-error-notify.R	options
-tests/rt/jit/compile-error-options-read.R	options
-tests/rt/jit/compile-error-suppressall.R	options
-tests/rt/jit/compile-error-suppressall.R	warning
-tests/rt/jit/compile-error-toploop.R	warning
-tests/rt/jit/compile-fundef-active.R	active
-tests/rt/jit/compile-fundef-force.R	force
-tests/rt/jit/compile-fundef-literal-browser.R	browser
-tests/rt/jit/compile-fundef-multicolon.R	force
-tests/rt/jit/compile-fundef-namespace.R	force
-tests/rt/jit/compile-jit-after-match.R	options
-tests/rt/jit/compile-jit-call-frame.R	options
-tests/rt/jit/compile-jit-off-exit.R	options
-tests/rt/jit/compile-jit-reentry-body.R	entry-point
-tests/rt/jit/compile-loop-srcref-null.R	entry-point
-tests/rt/jit/compile-options-browser.R	options
-tests/rt/jit/compile-options-callee-first.R	options
-tests/rt/jit/compile-options-fold-closure.R	entry-point
-tests/rt/jit/compile-options-fold-force-error.R	options
-tests/rt/jit/compile-options-fold-force-order.R	literal
-tests/rt/jit/compile-options-fold-literal.R	options
-tests/rt/jit/compile-options-fold-once.R	options
-tests/rt/jit/compile-options-fold-plain-then-active.R	force
-tests/rt/jit/compile-options-fold-read-order.R	options
-tests/rt/jit/compile-options-fold-rebound-primitive.R	entry-point
-tests/rt/jit/compile-options-fold-retry-shadow.R	literal
-tests/rt/jit/compile-options-fold-shared-force.R	literal
-tests/rt/jit/compile-options-fold-shared-read.R	options
-tests/rt/jit/compile-options-fold-shared-visits.R	options
-tests/rt/jit/compile-options-fold-stale-binding.R	entry-point
-tests/rt/jit/compile-options-force-error-warnings.R	force
-tests/rt/jit/compile-options-jit-level.R	options
-tests/rt/jit/compile-options-level0-fundef.R	options
-tests/rt/jit/compile-options-level0-reads.R	options
-tests/rt/jit/compile-options-level-list.R	options
-tests/rt/jit/compile-options-level-ops.R	options
-tests/rt/jit/compile-options-level-tests.R	options
-tests/rt/jit/compile-options-list-rebound.R	entry-point
-tests/rt/jit/compile-options-literal-order.R	options
-tests/rt/jit/compile-options-literal-warning.R	options
-tests/rt/jit/compile-options-loop-browser.R	options
-tests/rt/jit/compile-options-missing.R	options
-tests/rt/jit/compile-options-namespace-source.R	options
-tests/rt/jit/compile-options-optimize3-kept.R	options
-tests/rt/jit/compile-options-optimize3.R	options
-tests/rt/jit/compile-options-optimize.R	options
-tests/rt/jit/compile-options-order.R	options
-tests/rt/jit/compile-options-reads.R	options
-tests/rt/jit/compile-options-retry-warning-shadow.R	options
-tests/rt/jit/compile-options-suppressall.R	options
-tests/rt/jit/compile-reenter-while-compiling.R	entry-point
-tests/rt/jit/compile-route-cache-mixed.R	options
-tests/rt/jit/compile-route-depth.R	depth
-tests/rt/jit/compile-route-fetch-namespace.R	force
-tests/rt/jit/compile-route-fold-method-frames.R	literal
-tests/rt/jit/compile-route-fold-pure.R	fold
-tests/rt/jit/compile-route-fold-pure.R	fold-condition
-tests/rt/jit/compile-route-literal-classed.R	literal
-tests/rt/jit/compile-route-partial-match.R	check-call
-tests/rt/jit/compile-route-srcref-method.R	srcref
-tests/rt/jit/compile-route-toploop-twins.R	options
-tests/rt/jit/compile-version-fallback.R	entry-point
-tests/rt/jit/compile-version-recheck.R	entry-point
-tests/rt/jit/early-bytecode-depth.R	depth
-tests/rt/jit/fold.R	fold-condition
-tests/rt/jit/namespace.R	run
-tests/rt/jit/namespace.R	stop
-tests/rt/jit/symbol-install-name.R	stop
-tests/rt/jit/translate-warning-asname.R	warning
-tests/rt/jit/translate-warning-bc.R	warning
-tests/rt/jit/translate-warning-frames.R	warning
-tests/rt/jit/translate-warning-length.R	warning
-tests/rt/jit/translate-warning-long.R	stop
-tests/rt/jit/translate-warning-warn2.R	warning
-tests/rt/jit/wrappers.R	check-call
-tests/rt/s3/method-plans.R	check-call
-tests/rt/srcref/compile-loop-srcref.R	entry-point
-tests/rt/srcref/inner.R	literal
-tests/rt/srcref/loop-srcref-after-block.R	entry-point
-tests/rt/srcref/loop-srcref-closure.R	entry-point
-tests/rt/srcref/loop-srcref-statements.R	entry-point
-tests/rt/srcref/loop-srcref-stripped-block.R	entry-point
+# reason (purity::Reason's name), with how many compiles of the case it
+# handed off for that reason, tab-separated. rt-ci's witness step runs the
+# conformance with ROBIGO_JIT_HANDOFF_REPORT and fails on a hand-off this
+# list does not name, on one it names that did not happen, and on a count
+# that differs, so a change that moves a compile to or from cmp.R says so
+# here. Regenerate from the step's report (a line per hand-off): the
+# tests/rt lines, paths relative to the checkout, sorted, counted.
+tests/rt/args/plan-hit.R	check-call	1
+tests/rt/arith/mod-accuracy.R	fold-condition	2
+tests/rt/capi/closure-mutation.R	browser	5
+tests/rt/capi/plan-call-mutation.R	browser	2
+tests/rt/capi/ppacct-loop-resume.R	browser	3
+tests/rt/capi/ppacct-resume.R	browser	1
+tests/rt/capi/suspended-body-write.R	browser	10
+tests/rt/conditions/partial-match-attr.R	warning	2
+tests/rt/conditions/promise-setup-overflow.R	depth	2
+tests/rt/conditions/promise-setup-overflow-volume.R	depth	2
+tests/rt/eval/deep-nesting.R	depth	2
+tests/rt/jit/cache.R	browser	1
+tests/rt/jit/compile-cache-bytecode.R	options	1
+tests/rt/jit/compile-error-call.R	warning	1
+tests/rt/jit/compile-error-exiting-warning.R	warning	1
+tests/rt/jit/compile-error-frames.R	warning	1
+tests/rt/jit/compile-error-gctorture.R	warning	1
+tests/rt/jit/compile-error-handler-stop.R	warning	1
+tests/rt/jit/compile-error-jit-level.R	warning	2
+tests/rt/jit/compile-error-nojit.R	warning	1
+tests/rt/jit/compile-error-notify-replaced.R	entry-point	1
+tests/rt/jit/compile-error-notify.R	options	1
+tests/rt/jit/compile-error-options-read.R	options	1
+tests/rt/jit/compile-error-suppressall.R	options	10
+tests/rt/jit/compile-error-suppressall.R	warning	1
+tests/rt/jit/compile-error-toploop.R	warning	2
+tests/rt/jit/compile-fundef-active.R	active	1
+tests/rt/jit/compile-fundef-force.R	force	1
+tests/rt/jit/compile-fundef-literal-browser.R	browser	1
+tests/rt/jit/compile-fundef-multicolon.R	force	1
+tests/rt/jit/compile-fundef-namespace.R	force	1
+tests/rt/jit/compile-jit-after-match.R	options	1
+tests/rt/jit/compile-jit-call-frame.R	options	1
+tests/rt/jit/compile-jit-off-exit.R	options	2
+tests/rt/jit/compile-jit-reentry-body.R	entry-point	1
+tests/rt/jit/compile-loop-srcref-null.R	entry-point	2
+tests/rt/jit/compile-options-browser.R	options	2
+tests/rt/jit/compile-options-callee-first.R	options	1
+tests/rt/jit/compile-options-fold-closure.R	entry-point	1
+tests/rt/jit/compile-options-fold-force-error.R	options	1
+tests/rt/jit/compile-options-fold-force-order.R	literal	1
+tests/rt/jit/compile-options-fold-literal.R	options	1
+tests/rt/jit/compile-options-fold-once.R	options	1
+tests/rt/jit/compile-options-fold-plain-then-active.R	force	1
+tests/rt/jit/compile-options-fold-read-order.R	options	1
+tests/rt/jit/compile-options-fold-rebound-primitive.R	entry-point	1
+tests/rt/jit/compile-options-fold-retry-shadow.R	literal	1
+tests/rt/jit/compile-options-fold-shared-force.R	literal	1
+tests/rt/jit/compile-options-fold-shared-read.R	options	1
+tests/rt/jit/compile-options-fold-shared-visits.R	options	1
+tests/rt/jit/compile-options-fold-stale-binding.R	entry-point	1
+tests/rt/jit/compile-options-force-error-warnings.R	force	1
+tests/rt/jit/compile-options-jit-level.R	options	1
+tests/rt/jit/compile-options-level0-fundef.R	options	1
+tests/rt/jit/compile-options-level0-reads.R	options	2
+tests/rt/jit/compile-options-level-list.R	options	1
+tests/rt/jit/compile-options-level-ops.R	options	1
+tests/rt/jit/compile-options-level-tests.R	options	9
+tests/rt/jit/compile-options-list-rebound.R	entry-point	2
+tests/rt/jit/compile-options-literal-order.R	options	1
+tests/rt/jit/compile-options-literal-warning.R	options	1
+tests/rt/jit/compile-options-loop-browser.R	options	1
+tests/rt/jit/compile-options-missing.R	options	1
+tests/rt/jit/compile-options-namespace-source.R	options	1
+tests/rt/jit/compile-options-optimize3-kept.R	options	1
+tests/rt/jit/compile-options-optimize3.R	options	1
+tests/rt/jit/compile-options-optimize.R	options	2
+tests/rt/jit/compile-options-order.R	options	1
+tests/rt/jit/compile-options-reads.R	options	2
+tests/rt/jit/compile-options-retry-warning-shadow.R	options	1
+tests/rt/jit/compile-options-suppressall.R	options	1
+tests/rt/jit/compile-reenter-while-compiling.R	entry-point	2
+tests/rt/jit/compile-route-browser-gc.R	browser	1
+tests/rt/jit/compile-route-browser-loop.R	browser	1
+tests/rt/jit/compile-route-cache-mixed.R	options	1
+tests/rt/jit/compile-route-classed-call.R	dispatch	1
+tests/rt/jit/compile-route-depth-generic.R	depth	1
+tests/rt/jit/compile-route-depth.R	depth	1
+tests/rt/jit/compile-route-fetch-altrep.R	force	1
+tests/rt/jit/compile-route-fetch-namespace.R	force	1
+tests/rt/jit/compile-route-fold-method-frames.R	literal	1
+tests/rt/jit/compile-route-fold-pure.R	fold	1
+tests/rt/jit/compile-route-fold-pure.R	fold-condition	1
+tests/rt/jit/compile-route-literal-classed.R	literal	1
+tests/rt/jit/compile-route-method-base-enclosure.R	dispatch	1
+tests/rt/jit/compile-route-method-context.R	dispatch	1
+tests/rt/jit/compile-route-partial-match.R	check-call	1
+tests/rt/jit/compile-route-primitive-check-call.R	check-call	1
+tests/rt/jit/compile-route-reloaded-compiler.R	entry-point	1
+tests/rt/jit/compile-route-srcref-classed-block.R	srcref	1
+tests/rt/jit/compile-route-srcref-method.R	srcref	3
+tests/rt/jit/compile-route-srcref-partial-loop.R	warning	1
+tests/rt/jit/compile-route-srcref-partial-quiet.R	srcref	1
+tests/rt/jit/compile-route-srcref-partial-warn.R	warning	1
+tests/rt/jit/compile-route-toploop-twins.R	options	1
+tests/rt/jit/compile-version-fallback.R	entry-point	2
+tests/rt/jit/compile-version-recheck.R	entry-point	1
+tests/rt/jit/early-bytecode-depth.R	depth	1
+tests/rt/jit/fold.R	fold-condition	2
+tests/rt/jit/namespace.R	run	1
+tests/rt/jit/namespace.R	stop	6
+tests/rt/jit/symbol-install-name.R	stop	2
+tests/rt/jit/threshold.R	browser	2
+tests/rt/jit/translate-warning-asname.R	warning	1
+tests/rt/jit/translate-warning-bc.R	warning	9
+tests/rt/jit/translate-warning-frames.R	warning	1
+tests/rt/jit/translate-warning-length.R	warning	2
+tests/rt/jit/translate-warning-long.R	stop	2
+tests/rt/jit/translate-warning-warn2.R	warning	2
+tests/rt/jit/wrappers.R	check-call	1
+tests/rt/s3/method-plans.R	check-call	1
+tests/rt/srcref/compile-loop-srcref.R	entry-point	2
+tests/rt/srcref/inner.R	literal	2
+tests/rt/srcref/loop-srcref-after-block.R	entry-point	5
+tests/rt/srcref/loop-srcref-closure.R	entry-point	5
+tests/rt/srcref/loop-srcref-statements.R	entry-point	4
+tests/rt/srcref/loop-srcref-stripped-block.R	entry-point	1

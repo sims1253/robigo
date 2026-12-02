@@ -318,13 +318,9 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
                 Routed::Code(code) if crate::witness::enabled(cx) => cx.scope(|cx, s| {
                     // SAFETY: the compile's fresh code object, rooted at once.
                     let c = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
-                    crate::witness::closure(cx, op, true)?;
+                    crate::witness::closure(cx, op, c)?;
                     Ok(Routed::Code(c.bind(cx).sexp()))
                 })?,
-                Routed::Declined if crate::witness::enabled(cx) => {
-                    crate::witness::closure(cx, op, false)?;
-                    Routed::Declined
-                }
                 r => r,
             };
             return match routed {
@@ -336,11 +332,6 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
                     if let Some(h) = hash {
                         enter(cx, op, h)?;
                     }
-                    Ok(())
-                }
-                Routed::Declined => {
-                    jit::count_decline(cx);
-                    set_nojit(cx, op);
                     Ok(())
                 }
                 Routed::Handoff(why) => {

@@ -1,0 +1,5 @@
+compile-warning: partial argument match of 'srcref' to 'srcref_suffix' 
+compile-warning: partial argument match of 'srcref' to 'srcref_suffix' 
+[1] 1
+[1] 2
+[1] 3

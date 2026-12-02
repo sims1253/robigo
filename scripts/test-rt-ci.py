@@ -1561,27 +1561,55 @@ class RtCi(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         listed = os.path.join(tmp.name, "list.txt")
         with open(listed, "w") as f:
-            f.write("# a comment\ntests/rt/jit/a.R\tforce\ntests/rt/jit/b.R\tactive\n")
+            f.write("# a comment\ntests/rt/jit/a.R\tforce\t2\ntests/rt/jit/b.R\tactive\t1\n")
         report = os.path.join(tmp.name, "report.txt")
         root = rt.ROOT
         with open(report, "w") as f:
-            # (the same case twice, one by its absolute path; a case outside
-            # tests/rt, which the list does not name)
+            # (the same case twice, once by its absolute path: two hand-offs;
+            # a case outside tests/rt, which the list does not name)
             f.write(f"{root}/tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n"
                     f"tests/rt/jit/b.R\tactive\n{root}/tests/r/x.R\tfold\n")
-        self.assertEqual(rt.handoff_report_check(report, listed), ([], 2))
+        self.assertEqual(rt.handoff_report_check(report, listed), ([], 3))
         with open(report, "a") as f:
             f.write("tests/rt/jit/c.R\tdepth\n")
         errors, _ = rt.handoff_report_check(report, listed)
         self.assertEqual(len(errors), 1)
-        self.assertIn("tests/rt/jit/c.R (depth)", errors[0])
+        self.assertIn("tests/rt/jit/c.R (depth) 1 time(s), which", errors[0])
         # a listed hand-off that did not happen fails too, as does no report
         with open(report, "w") as f:
-            f.write("tests/rt/jit/a.R\tforce\n")
+            f.write("tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n")
         errors, _ = rt.handoff_report_check(report, listed)
         self.assertEqual(len(errors), 1)
         self.assertIn("did not hand off", errors[0])
         self.assertEqual(len(rt.handoff_report_check(os.path.join(tmp.name, "none.txt"), listed)[0]), 2)
+
+    def test_the_handoff_census_counts_each_case_and_reason(self):
+        # (Sol's R1 on round 2: a second compile handed off for the same
+        # reason, which a set of pairs could not tell from one, is a
+        # routing change; so is one fewer)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n")
+        errors, n = rt.handoff_report_check(report, listed)
+        self.assertEqual(n, 2)
+        self.assertEqual(errors, [f"the routing handed off tests/rt/jit/a.R (force) 2 time(s), where {rt.JIT_HANDOFFS} says 1"])
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t3\n")
+        self.assertIn("where", rt.handoff_report_check(report, listed)[0][0])
+        # a list line with no count, a zero count, or a pair listed twice is
+        # a broken list, never a pass
+        for bad in ("tests/rt/jit/a.R\tforce\n", "tests/rt/jit/a.R\tforce\t0\n",
+                    "tests/rt/jit/a.R\tforce\tmany\n", "tests/rt/jit/a.R\tforce\t1\ntests/rt/jit/a.R\tforce\t1\n"):
+            with open(listed, "w") as f:
+                f.write(bad)
+            with self.assertRaises(ValueError):
+                rt.handoff_report_check(report, listed)
 
     def test_an_unrouted_compile_fails_the_handoff_report_in_any_case(self):
         # (jit.rs count_unrouted: a V2 compile no routing decided under auto
@@ -1592,7 +1620,7 @@ class RtCi(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         listed = os.path.join(tmp.name, "list.txt")
         with open(listed, "w") as f:
-            f.write("tests/rt/jit/a.R\tforce\n")
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
         report = os.path.join(tmp.name, "report.txt")
         with open(report, "w") as f:
             f.write(f"tests/rt/jit/a.R\tforce\n{rt.ROOT}/tests/r/x.R\tunrouted-closure\n"
@@ -1607,13 +1635,18 @@ class RtCi(unittest.TestCase):
     def test_the_checked_in_handoff_list_is_well_formed(self):
         text = (HERE.parent / rt.JIT_HANDOFFS).read_text()
         names = {"fold", "fold-condition", "literal", "force", "active", "check-call", "options",
-                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref"}
+                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref", "dispatch"}
         for line in text.splitlines():
             if not line.strip() or line.startswith("#"):
                 continue
-            case, _, reason = line.partition("\t")
+            case, reason, count = line.split("\t")
             self.assertTrue((HERE.parent / case).is_file(), case)
             self.assertIn(reason, names, line)
+            self.assertTrue(count.isdigit() and int(count) > 0, line)
+        # (sorted and unique, as the header says to regenerate it)
+        body = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(len({tuple(line.split("\t")[:2]) for line in body}), len(body))
+        rt.read_handoffs(HERE.parent / rt.JIT_HANDOFFS, counted=True)
 
     def test_the_witness_step_runs_the_conformance_with_both_reports(self):
         title, env, cmd = rt.witness_step(["conformance"])

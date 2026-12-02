@@ -145,6 +145,19 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// read would run R code for.
     scanning: bool,
     runs_code: bool,
+    /// The scan's reference table: each item `AddReadRef` would add, in
+    /// order, a symbol's name or None (an environment, a persistent name,
+    /// ...), so that a reference in an ALTREP object's class info
+    /// ([`Reader::scan_altrep`]) is resolved.
+    scan_refs: Vec<Option<Vec<u8>>>,
+}
+
+/// Whether [`Reader::altrep`] reads an ALTREP object's serialized state of
+/// type `t` and length `len` (robigo-rt's own classes are the compact
+/// sequences: their state is `c(n, n1, inc)`, an INTSXP or a REALSXP), the
+/// check [`Reader::scan_altrep`] shares.
+fn altrep_state_readable(t: u8, len: usize) -> bool {
+    matches!(t, INTSXP | REALSXP) && len >= 3
 }
 
 fn unpack(flags: i32) -> (i32, u16, bool, bool, bool) {
@@ -255,6 +268,7 @@ fn unserialize_with<const V: bool, const C: bool>(
             foreign: false,
             scanning: false,
             runs_code: false,
+            scan_refs: Vec::new(),
         };
         rd.in_format(cx)?;
         let version = rd.int(cx)?;
@@ -297,7 +311,10 @@ fn unserialize_with<const V: bool, const C: bool>(
 /// environment's `findPackageEnv` (`PACKAGESXP`), `..getNamespace` for a
 /// namespace not registered (`NAMESPACESXP`: it loads it; for a registered
 /// one it returns it from `.Internal(getRegisteredNamespace(name))`, base
-/// code no user code sees), or the value a promise. True as well for a
+/// code no user code sees), or the value a promise; and an ALTREP object
+/// the reader does not read as robigo-rt's own class ([`Reader::scan_altrep`]:
+/// GNU R would look its class up, maybe loading its package, and call the
+/// class's method). True as well for a
 /// stream the skip does not read through (whose read would signal an
 /// error). It reads the stream's grammar only ([`Reader::skip_item`]):
 /// nothing is built, no condition signalled.
@@ -323,6 +340,7 @@ pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
             foreign: false,
             scanning: true,
             runs_code: false,
+            scan_refs: Vec::new(),
         };
         Ok(rd.scan_record(cx).unwrap_or(true))
     })
@@ -1001,12 +1019,18 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                         }
                     });
                     self.runs_code |= !registered;
+                    self.scan_refs.push(None);
                     return Ok(());
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
                     self.runs_code |= self.scanning;
-                    return self.skip_string_vec(cx);
+                    self.skip_string_vec(cx)?;
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
+                    return Ok(());
                 }
+                ALTREP_SXP if self.scanning => return self.scan_altrep(cx),
                 ALTREP_SXP => {
                     for _ in 0..3 {
                         self.skip_item(cx)?;
@@ -1017,8 +1041,16 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             let Ok(t) = u8::try_from(t) else { return Err("unknown type".into()) };
             match t {
+                SYMSXP if self.scanning => {
+                    let name = self.scan_char(cx)?;
+                    self.scan_refs.push(name);
+                    return Ok(());
+                }
                 SYMSXP => return self.skip_item(cx),
                 ENVSXP => {
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
                     self.inp.integer(cx)?;
                     for _ in 0..4 {
                         self.skip_item(cx)?;
@@ -1037,10 +1069,18 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     continue;
                 }
                 EXTPTRSXP => {
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
                     self.skip_item(cx)?;
                     self.skip_item(cx)?;
                 }
-                WEAKREFSXP | OBJSXP => {}
+                WEAKREFSXP => {
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
+                }
+                OBJSXP => {}
                 SPECIALSXP | BUILTINSXP => {
                     let n = self.inp.integer(cx)?;
                     self.inp.string(cx, n.max(0) as usize)?;
@@ -1053,45 +1093,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 }
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP => {
                     let n = self.skip_length(cx)?;
-                    match (t, self.inp.fmt) {
-                        (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 4 * n)?;
-                        }
-                        (REALSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 8 * n)?;
-                        }
-                        (CPLXSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 16 * n)?;
-                        }
-                        (RAWSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, n)?;
-                        }
-                        (LGLSXP | INTSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.integer(cx)?;
-                            }
-                        }
-                        (REALSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.real(cx)?;
-                            }
-                        }
-                        (CPLXSXP, _) => {
-                            for _ in 0..2 * n {
-                                self.inp.real(cx)?;
-                            }
-                        }
-                        (RAWSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.hex_byte(cx)?;
-                            }
-                        }
-                        _ => {
-                            for _ in 0..n {
-                                self.skip_item(cx)?;
-                            }
-                        }
-                    }
+                    self.skip_vector_body(cx, t, n)?;
                 }
                 BCODESXP => {
                     self.inp.integer(cx)?;
@@ -1104,6 +1106,136 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             return Ok(());
         }
+    }
+
+    /// The elements of a vector of type `t` and length `n` (its flags and
+    /// length read), skipped.
+    fn skip_vector_body(&mut self, cx: &Cx, t: u8, n: usize) -> Result<(), String> {
+        match (t, self.inp.fmt) {
+            (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 4 * n)?;
+            }
+            (REALSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 8 * n)?;
+            }
+            (CPLXSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 16 * n)?;
+            }
+            (RAWSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, n)?;
+            }
+            (LGLSXP | INTSXP, _) => {
+                for _ in 0..n {
+                    self.inp.integer(cx)?;
+                }
+            }
+            (REALSXP, _) => {
+                for _ in 0..n {
+                    self.inp.real(cx)?;
+                }
+            }
+            (CPLXSXP, _) => {
+                for _ in 0..2 * n {
+                    self.inp.real(cx)?;
+                }
+            }
+            (RAWSXP, _) => {
+                for _ in 0..n {
+                    self.inp.hex_byte(cx)?;
+                }
+            }
+            _ => {
+                for _ in 0..n {
+                    self.skip_item(cx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`record_runs_code`]'s read of a symbol's name: the CHARSXP item
+    /// (None for NA or another item).
+    fn scan_char(&mut self, cx: &Cx) -> Result<Option<Vec<u8>>, String> {
+        let flags = self.inp.integer(cx)?;
+        if flags & 255 != CHARSXP as i32 {
+            self.skip_flags(cx, flags)?;
+            return Ok(None);
+        }
+        let len = self.inp.integer(cx)?;
+        if len < 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.inp.string(cx, len as usize)?))
+    }
+
+    /// [`record_runs_code`]'s `ALTREP_SXP`: what [`Reader::altrep`] reads,
+    /// checked as it checks it: the class info `list(class, package,
+    /// type)` (two symbols, or references to symbols read before, and an
+    /// integer) one of robigo-rt's own classes
+    /// ([`robigo_rtcore::altrep::own::OwnClass::from_names`], the reader's
+    /// table), and its state one [`altrep_state_readable`] admits; then the
+    /// attributes. Anything else is Err: GNU R would look the class up (and
+    /// maybe load its package) and call its method, robigo-rt's reader
+    /// raises an error; the fetch is cmp.R's to force.
+    // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
+    fn scan_altrep(&mut self, cx: &Cx) -> Result<(), String> {
+        let refuse = || Err("an ALTREP object the reader does not read".to_string());
+        let mut names: Vec<Vec<u8>> = Vec::with_capacity(2);
+        let mut ty = None;
+        for k in 0..3 {
+            let (t, _, _, hasattr, hastag) = unpack(self.inp.integer(cx)?);
+            if t != LISTSXP as i32 || hasattr || hastag {
+                return refuse();
+            }
+            let flags = self.inp.integer(cx)?;
+            let (t, ..) = unpack(flags);
+            if k < 2 {
+                let name = match t {
+                    x if x == SYMSXP as i32 => {
+                        let name = self.scan_char(cx)?;
+                        self.scan_refs.push(name.clone());
+                        name
+                    }
+                    REFSXP => {
+                        let i = if flags >> 8 == 0 { self.inp.integer(cx)? } else { flags >> 8 };
+                        usize::try_from(i - 1).ok().and_then(|i| self.scan_refs.get(i).cloned()).flatten()
+                    }
+                    _ => None,
+                };
+                let Some(name) = name else { return refuse() };
+                names.push(name);
+            } else {
+                if t != INTSXP as i32 || self.skip_length(cx)? != 1 {
+                    return refuse();
+                }
+                ty = Some(self.inp.integer(cx)?);
+                if unpack(flags).3 {
+                    self.skip_item(cx)?;
+                }
+            }
+        }
+        if self.inp.integer(cx)? & 255 != NILVALUE_SXP {
+            return refuse();
+        }
+        let ty = ty.and_then(|t| u8::try_from(t).ok());
+        if ty.is_none_or(|t| robigo_rtcore::altrep::own::OwnClass::from_names(&names[0], &names[1], t).is_none()) {
+            return refuse();
+        }
+        let flags = self.inp.integer(cx)?;
+        let (t, _, _, hasattr, _) = unpack(flags);
+        let Ok(t) = u8::try_from(t) else { return refuse() };
+        if !matches!(t, INTSXP | REALSXP) {
+            return refuse();
+        }
+        let n = self.skip_length(cx)?;
+        if !altrep_state_readable(t, n) {
+            return refuse();
+        }
+        self.skip_vector_body(cx, t, n)?;
+        if hasattr {
+            self.skip_item(cx)?;
+        }
+        self.skip_item(cx)
     }
 
     fn skip_length(&mut self, cx: &Cx) -> Result<usize, String> {
@@ -1205,7 +1337,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             };
             // COMPACT_INTSEQ_SERIALIZED_STATE_*: an INTSXP or REALSXP of three
             let seq = |cx: &Cx| -> Option<(f64, f64, f64)> {
-                match state.bind(cx).view() {
+                let st = state.bind(cx);
+                if !altrep_state_readable(st.sexptype(), st.len().unwrap_or(0)) {
+                    return None;
+                }
+                match st.view() {
                     View::Real(v) if v.len() >= 3 => Some((v.get(0), v.get(1), v.get(2))),
                     View::Int(v) if v.len() >= 3 => Some((v.get(0) as f64, v.get(1) as f64, v.get(2) as f64)),
                     _ => None,

@@ -616,6 +616,12 @@ pub struct RtState {
     pub unlock_baseline: std::cell::Cell<Option<u64>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     pub witness: Option<crate::witness::Witness>,
+    /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before
+    /// [`crate::jit::init_jit_enabled`], met a lazy-load fetch whose read
+    /// runs R code (base's `.ArgsEnv`, which that init forces): compared
+    /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
+    /// each with whether its crosscheck was routed when it was deferred.
+    pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

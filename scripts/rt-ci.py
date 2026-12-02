@@ -211,38 +211,63 @@ def case_id(script):
     return p
 
 
-def read_handoffs(path):
-    """The (case, reason) pairs of a hand-off list or report: one per line,
-    tab-separated; `#` starts a comment line."""
-    pairs = set()
+def read_handoffs(path, counted=False):
+    """The hand-offs of a hand-off list or report, as {(case, reason):
+    count}: one tab-separated line per hand-off in a report (a case and
+    reason that a run handed off n times has n lines), one per case and
+    reason in a list (`counted`), whose third field is that count; `#`
+    starts a comment line."""
+    pairs = {}
     with open(path) as f:
         for line in f:
             line = line.rstrip("\n")
             if not line.strip() or line.startswith("#"):
                 continue
-            case, _, reason = line.partition("\t")
-            pairs.add((case_id(case), reason))
+            case, reason, *rest = line.split("\t")
+            if counted:
+                if len(rest) != 1 or not rest[0].isdigit() or int(rest[0]) == 0:
+                    raise ValueError(f"{path}: a line with no count of hand-offs: {line}")
+                n = int(rest[0])
+            elif rest:
+                raise ValueError(f"{path}: a report line with more than a case and a reason: {line}")
+            else:
+                n = 1
+            key = (case_id(case), reason)
+            if counted and key in pairs:
+                raise ValueError(f"{path}: {key[0]} ({key[1]}) is listed twice")
+            pairs[key] = pairs.get(key, 0) + n
     return pairs
 
 
 def handoff_report_check(path, expected=None):
-    """The hand-off report against the checked-in list (JIT_HANDOFFS): a
-    case and reason the run handed off that the list does not name, or one
-    the list names that the run did not, is an error. Cases outside
-    tests/rt (the ratcheted tests/r) are not listed."""
-    expected = read_handoffs(expected or os.path.join(ROOT, JIT_HANDOFFS))
+    """The hand-off report against the checked-in list (JIT_HANDOFFS),
+    case by case and reason by reason, with how many hand-offs each made:
+    a case and reason the run handed off that the list does not name, one
+    the list names that the run did not, and one handed off another number
+    of times than the list says are errors (a second compile handed off for
+    the same reason, which a set of pairs could not tell, is a routing
+    change too). Cases outside tests/rt (the ratcheted tests/r) are not
+    listed. Returns the errors and how many hand-offs the run made in
+    tests/rt."""
+    expected = read_handoffs(expected or os.path.join(ROOT, JIT_HANDOFFS), counted=True)
     try:
         report = read_handoffs(path)
     except FileNotFoundError:
-        report = set()
+        report = {}
     # (a V2 compile no routing decided, jit.rs count_unrouted: an error in
     # any case, tests/r's too)
     unrouted = sorted((c, r) for c, r in report if r.startswith("unrouted-"))
-    seen = {(c, r) for c, r in report if c.startswith("tests/rt/") and not r.startswith("unrouted-")}
+    seen = {(c, r): n for (c, r), n in report.items() if c.startswith("tests/rt/") and not r.startswith("unrouted-")}
     errors = [f"{c} made a V2 compile no routing decided ({r}): an effectful fold could run (#1029)" for c, r in unrouted]
-    errors += [f"the routing handed off {c} ({r}), which {JIT_HANDOFFS} does not list" for c, r in sorted(seen - expected)]
-    errors += [f"{JIT_HANDOFFS} lists {c} ({r}), which the routing did not hand off" for c, r in sorted(expected - seen)]
-    return errors, len(seen)
+    for c, r in sorted(seen.keys() | expected.keys()):
+        got, want = seen.get((c, r), 0), expected.get((c, r), 0)
+        if want == 0:
+            errors.append(f"the routing handed off {c} ({r}) {got} time(s), which {JIT_HANDOFFS} does not list")
+        elif got == 0:
+            errors.append(f"{JIT_HANDOFFS} lists {c} ({r}), which the routing did not hand off")
+        elif got != want:
+            errors.append(f"the routing handed off {c} ({r}) {got} time(s), where {JIT_HANDOFFS} says {want}")
+    return errors, sum(seen.values())
 
 
 def bc_report_check(path, floor=1):
@@ -1595,7 +1620,7 @@ def run_steps(plan, done):
             if handoffs:
                 errs, n = handoff_report_check(handoffs)
                 errors += errs
-                print(f"rt: {title}: {n} hand-off(s) (case and reason) in tests/rt")
+                print(f"rt: {title}: {n} hand-off(s) in tests/rt")
             for line in errors:
                 print(f"::error::rt: {line}")
             if errors:

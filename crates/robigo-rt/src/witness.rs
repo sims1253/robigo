@@ -1,24 +1,33 @@
 //! `ROBIGO_JIT_WITNESS=<file>`: the routing's witness (the council's
 //! ruling of 2026-12-01 on #1029, point 6). At each JIT compile the routing
-//! ([`crate::purity`]) keeps for robigo-rt's compiler (V2) as pure, or as
-//! declined without a trace, cmp.R compiles the same closure or loop too,
-//! with the JIT off, before V2's outcome is installed, and four things are
+//! ([`crate::purity`]) keeps for robigo-rt's compiler (V2) as pure, cmp.R
+//! compiles the same closure or loop too, with the JIT off, before V2's outcome is installed, and four things are
 //! asserted of cmp.R's run:
 //!
-//! - no closure outside base and the compiler was applied (a function
-//!   record's closure whose environment is not base's, its namespace's or
-//!   the compiler's namespace, or a frame of theirs:
-//!   [`robigo_rtcore::Cx::set_witness`]);
+//! - no closure but base's and the compiler's was applied: judged by the
+//!   closure applied, not by where it was found. Its environment reaches
+//!   base's or the compiler's namespace before the global env, the empty
+//!   env or another namespace, and its code is theirs: its body is a cell
+//!   of the code their namespaces' functions hold ([`Provenance`]: every
+//!   function bound in base's namespace, in the compiler's or in an
+//!   environment they bind, its formals, body and byte code's constants,
+//!   whose function literals make the closures they create at run time). A
+//!   user's closure given base's environment (`environment(m) <-
+//!   baseenv()`) runs code of the user's: a violation;
 //! - no condition was signalled (a walk of the handler stack,
 //!   `crate::conditions`' `find_handler`);
-//! - no promise other than a lazy-load fetch was forced (code evaluated
-//!   through the isolate's `eval` hooks, which a promise's force takes, in
-//!   an environment outside base and the compiler: a lazy-load fetch's
-//!   environment is base's `lazyLoadDBexec` frame);
-//! - its outcome (compiled, or left as it is) is V2's, and for a closure
-//!   the translation of its byte code matches V2's code
-//!   ([`crate::compile::witness_crosscheck`]: the crosscheck's comparison,
-//!   an unexpected difference a violation).
+//! - no promise but cmp.R's own and a lazy-load fetch was forced, seen at
+//!   the force itself ([`robigo_rtcore::Hooks::witness_force`]: every
+//!   force that evaluates goes through `Cx::eval_promise_code`): its code
+//!   a lazy-load fetch's (`lazyLoadDBfetch(...)`), or a cell of base's or
+//!   the compiler's code (or a symbol) in an environment of theirs;
+//!   besides, code evaluated through the isolate's `eval` hooks in an
+//!   environment outside base and the compiler is a violation;
+//! - its outcome is V2's (compiled), and the translation of cmp.R's byte
+//!   code matches the code V2
+//!   kept (the closure's or the loop's, as installed:
+//!   [`crate::compile::witness_compare`], the crosscheck's comparison, an
+//!   unexpected difference a violation).
 //!
 //! cmp.R's result is dropped: the run goes on with V2's outcome, as it would
 //! without the witness. Each violation is a line of the file (`violation`,
@@ -33,6 +42,7 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Global, Out, RResult, Ref, Root};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 /// The witness's state (`ROBIGO_JIT_WITNESS` set).
 pub struct Witness {
@@ -48,6 +58,26 @@ pub struct Witness {
     saved: Cell<Option<robigo_rtcore::Hooks>>,
     /// The compiler's namespace during the watch under way.
     compiler: RefCell<Option<Global>>,
+    /// Base's and the compiler's code ([`Provenance`]).
+    code: RefCell<Provenance>,
+}
+
+/// The cells of base's and the compiler's code: of every function their
+/// namespaces bind (and the environments those bind: cmp.R's
+/// `inlineHandlers`), its formals, its body and, of byte code, its
+/// constants (the source, the byte code of the functions and promises it
+/// makes). A closure that code makes at run time has a body among them.
+/// Gathered at a watch's start and again when a cell is not found (a
+/// binding forced or compiled since); emptied at each watch's start, so
+/// that an address a moving collection reused between watches is not
+/// taken for one of theirs.
+#[derive(Default)]
+struct Provenance {
+    // address-key: emptied at each watch's start and regathered when a
+    // cell is missed (one a collection moved is found at its new address);
+    // the witness step runs with no moving collector, under which an
+    // address cannot be another object's while the gathered cell lives
+    cells: HashSet<usize>,
 }
 
 impl Clone for Witness {
@@ -66,6 +96,7 @@ impl Witness {
             watched: Cell::new(0),
             saved: Cell::new(None),
             compiler: RefCell::new(None),
+            code: RefCell::new(Provenance::default()),
         }
     }
 
@@ -129,9 +160,9 @@ pub fn at_exit(cx: &Cx) {
     }
 }
 
-/// Whether code of `env` is base's or the compiler's: its enclosures reach
-/// base's environment, base's namespace or the compiler's namespace before
-/// the global environment, the empty one or another namespace.
+/// Whether `env` is base's or the compiler's: its enclosures reach base's
+/// environment, base's namespace or the compiler's namespace before the
+/// global environment, the empty one or another namespace.
 fn ours(cx: &Cx, env: Sexp, compiler: Option<Sexp>) -> bool {
     let (base, base_ns) = (cx.base_env().sexp(), cx.base_namespace().sexp());
     let (global, empty) = (cx.global_env().sexp(), cx.empty_env().sexp());
@@ -153,6 +184,106 @@ fn ours(cx: &Cx, env: Sexp, compiler: Option<Sexp>) -> bool {
     }
 }
 
+/// Whether `x` is a cell of base's or the compiler's code ([`Provenance`]),
+/// gathered again once when it is not found.
+fn theirs(cx: &Cx, x: Sexp) -> bool {
+    let Some(w) = &prims::state(cx).witness else { return false };
+    let known = w.code.borrow().cells.contains(&x.addr());
+    if known {
+        return true;
+    }
+    gather(cx, w);
+    w.code.borrow().cells.contains(&x.addr())
+}
+
+/// Whether code `x` (a body, a promise's code) is theirs: the cell, or
+/// for byte code its source (constant 0: a function cmp.R compiled at run
+/// time, the JIT's, holds the source of theirs).
+fn code_theirs(cx: &Cx, x: Sexp) -> bool {
+    if theirs(cx, x) {
+        return true;
+    }
+    // SAFETY: a live object; byte code's constants are a live list.
+    unsafe {
+        if x.typ() == BCODESXP {
+            let consts = x.cdr();
+            return consts.typ() == VECSXP && consts.std_len() > 0 && theirs(cx, *(consts.std_data() as *const Sexp));
+        }
+    }
+    false
+}
+
+/// [`Provenance`]'s walk: base's environment and namespace, the
+/// compiler's namespace, and what they bind.
+fn gather(cx: &Cx, w: &Witness) {
+    let mut p = w.code.borrow_mut();
+    // (each walk sees the bindings as they are now: one forced since the
+    // last is a value now)
+    // address-key: one walk's, which allocates nothing (no collection)
+    let mut seen = HashSet::new();
+    let mut envs = vec![cx.base_env().sexp(), cx.base_namespace().sexp()];
+    envs.extend(compiler_ns(cx));
+    let (global, empty) = (cx.global_env().sexp(), cx.empty_env().sexp());
+    let mut code: Vec<Sexp> = Vec::new();
+    while let Some(e) = envs.pop() {
+        if e == global || e == empty || !seen.insert(e.addr()) {
+            continue;
+        }
+        // SAFETY: a live environment.
+        let Some(er) = crate::dispatch::env_ref(unsafe { Ref::from_sexp(e, cx) }) else { continue };
+        let Some(bindings) = cx.frame_bindings(er, true) else { continue };
+        for (_, b) in bindings {
+            let robigo_rtcore::BindingValue::Value(v) = b.get(cx) else { continue };
+            let mut v = v.sexp();
+            // SAFETY: a binding's live value; a promise's fields are live.
+            unsafe {
+                if v.typ() == PROMSXP {
+                    // (a lazy binding: its fetch's code, and its value once
+                    // forced)
+                    code.push(v.cdr());
+                    v = v.car();
+                    if v == cx.unbound().sexp() {
+                        continue;
+                    }
+                }
+                match v.typ() {
+                    CLOSXP => code.extend([v.car(), v.cdr()]),
+                    // (cmp.R's handler tables; not a namespace of another)
+                    ENVSXP if !crate::dispatch::is_namespace_env(cx, Ref::from_sexp(v, cx)) => envs.push(v),
+                    VECSXP => {
+                        for i in 0..v.std_len() as usize {
+                            let x = *(v.std_data() as *const Sexp).add(i);
+                            if x.typ() == CLOSXP {
+                                code.extend([x.car(), x.cdr()]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let nil = cx.nil().sexp();
+    while let Some(x) = code.pop() {
+        if x == nil || !p.cells.insert(x.addr()) {
+            continue;
+        }
+        // SAFETY: a cell of live code; its fields are live.
+        unsafe {
+            match x.typ() {
+                LANGSXP | LISTSXP => code.extend([x.car(), x.cdr()]),
+                BCODESXP => code.push(x.cdr()),
+                VECSXP | EXPRSXP => {
+                    for i in 0..x.std_len() as usize {
+                        code.push(*(x.std_data() as *const Sexp).add(i));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn compiler_ns(cx: &Cx) -> Option<Sexp> {
     let w = prims::state(cx).witness.as_ref()?;
     w.compiler.borrow().as_ref().map(|g| g.bind(cx).sexp())
@@ -163,12 +294,93 @@ fn witness_closure(cx: &mut Cx, callfun: Sexp) {
     let compiler = compiler_ns(cx);
     // SAFETY: the record's closure, live.
     let (closure, env) = unsafe { (callfun.typ() == CLOSXP, callfun.tag()) };
-    if closure && !ours(cx, env, compiler) {
+    // SAFETY: as above; its body.
+    if closure && !(ours(cx, env, compiler) && body_theirs(cx, unsafe { callfun.cdr() })) {
         let what = describe(cx, callfun, true);
         if let Some(w) = &prims::state(cx).witness {
             w.note(format!("a closure outside base and the compiler was applied: {what}"));
         }
     }
+}
+
+/// Whether a closure's body is theirs: their code ([`code_theirs`]), or
+/// no code (a constant or a symbol, judged by the environment alone).
+fn body_theirs(cx: &Cx, body: Sexp) -> bool {
+    // SAFETY: a live body.
+    !matches!(unsafe { body.typ() }, LANGSXP | BCODESXP) || code_theirs(cx, body)
+}
+
+/// [`robigo_rtcore::Hooks::witness_force`]: a promise's force, its code
+/// `expr` about to be evaluated in `env`. GNU R forces these too, and their
+/// evaluation runs nothing of the user's that the other checks miss:
+///
+/// - a value, a symbol or a promise (a constant evaluates to itself; a
+///   lookup that runs code forces a promise or applies an active
+///   binding's function, and a promise's own force, each seen on its own),
+///   and `quote(x)` (`R_compileExpr`'s argument);
+/// - a lazy-load fetch (`lazyLoadDBfetch(...)` in `lazyLoadDBexec`'s
+///   frame, an environment of base's);
+/// - in an environment of base's or the compiler's: their code
+///   ([`code_theirs`]: cmp.R's and base's calls' arguments), or a call
+///   whose function and arguments are names and constants (one C code
+///   builds: `lapply`'s `X[[i]]`; what it calls is seen as it is applied).
+///
+/// Any other is a violation.
+fn witness_force(cx: &mut Cx, expr: Sexp, env: Sexp) {
+    if !is_code(expr) || quoted(cx, expr) {
+        return;
+    }
+    let compiler = compiler_ns(cx);
+    let st = prims::state(cx);
+    // SAFETY: the promise's live code.
+    let fetch = unsafe { expr.typ() == LANGSXP && expr.car() == st.syms.lazy_load_db_fetch };
+    if ours(cx, env, compiler) && (fetch || flat_call(cx, expr) || code_theirs(cx, expr)) {
+        return;
+    }
+    let what = describe(cx, expr, false);
+    if let Some(w) = &prims::state(cx).witness {
+        w.note(format!("a promise was forced: {what}"));
+    }
+}
+
+/// Whether `x` is code: a call or byte code (anything else evaluates to
+/// itself, is a symbol's lookup or a promise's force).
+fn is_code(x: Sexp) -> bool {
+    // SAFETY: a live object.
+    matches!(unsafe { x.typ() }, LANGSXP | BCODESXP)
+}
+
+/// Whether `x` is `quote(<one argument>)`.
+fn quoted(cx: &Cx, x: Sexp) -> bool {
+    let nil = cx.nil().sexp();
+    // SAFETY: a live object; a call's cells are live.
+    unsafe {
+        x.typ() == LANGSXP
+            && x.car().typ() == SYMSXP
+            && crate::cenv::name(cx, x.car()) == b"quote"
+            && x.cdr() != nil
+            && x.cdr().cdr() == nil
+    }
+}
+
+/// Whether `x` is a call whose function and arguments are names or
+/// constants (no call within it).
+fn flat_call(cx: &Cx, x: Sexp) -> bool {
+    let nil = cx.nil().sexp();
+    // SAFETY: a live object; a call's cells are live.
+    unsafe {
+        if x.typ() != LANGSXP {
+            return false;
+        }
+        let mut a = x;
+        while a != nil && matches!(a.typ(), LANGSXP | LISTSXP) {
+            if is_code(a.car()) {
+                return false;
+            }
+            a = a.cdr();
+        }
+    }
+    true
 }
 
 fn witness_eval(cx: &mut Cx, expr: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -193,7 +405,7 @@ fn eval_seen(cx: &Cx, expr: Root<'_>, env: Root<'_>) {
     if code && !ours(cx, env.bind(cx).sexp(), compiler) && !inline_call(cx, expr.bind(cx).sexp()) {
         let what = describe(cx, expr.bind(cx).sexp(), false);
         if let Some(w) = &prims::state(cx).witness {
-            w.note(format!("code was evaluated outside base and the compiler (a promise forced?): {what}"));
+            w.note(format!("code was evaluated in an environment outside base and the compiler: {what}"));
         }
     }
 }
@@ -233,7 +445,8 @@ fn describe(cx: &Cx, x: Sexp, closure: bool) -> String {
             let s = String::from_utf8_lossy(&d).split_whitespace().collect::<Vec<_>>().join(" ");
             if s.chars().count() > 70 { format!("{}...", s.chars().take(70).collect::<String>()) } else { s }
         })
-        .unwrap_or_else(|_| "<unprintable>".to_owned())
+        // SAFETY: a live object.
+        .unwrap_or_else(|_| format!("<unprintable {}>", unsafe { x.typ() }))
 }
 
 /// `f` (cmp.R's run) under watch: the hooks wrapped, the records shown,
@@ -256,6 +469,7 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
         w.saved.set(Some(hooks));
         *w.compiler.borrow_mut() = ns;
         w.found.borrow_mut().clear();
+        *w.code.borrow_mut() = Provenance::default();
         w.watched.set(w.watched.get() + 1);
         w.active.set(true);
     }
@@ -263,6 +477,7 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
         eval: witness_eval,
         eval_bytecode: witness_eval_bytecode,
         witness_closure,
+        witness_force,
         ..hooks
     });
     cx.set_witness(true);
@@ -272,6 +487,7 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
     let w = prims::state(cx).witness.as_ref().unwrap();
     w.active.set(false);
     w.saved.set(None);
+    *w.code.borrow_mut() = Provenance::default();
     let ns = w.compiler.borrow_mut().take();
     let found = std::mem::take(&mut *w.found.borrow_mut());
     if let Some(g) = ns {
@@ -288,11 +504,12 @@ fn report(cx: &Cx, what: &str, found: &[String]) {
     }
 }
 
-/// The witness of a closure compile the routing kept for V2: `compiled`
-/// (V2's code, not installed yet) or declined. cmp.R compiles `op` (rooted)
-/// as `R_cmpfun1` would, under watch, its result dropped.
+/// The witness of a closure compile the routing kept for V2 (`kept`, its
+/// code, rooted, not installed yet): cmp.R compiles `op` (rooted) as
+/// `R_cmpfun1` would, under watch, its result dropped; its outcome and code
+/// are compared with V2's.
 // R: eval.c:R_cmpfun1
-pub fn closure(cx: &mut Cx, op: Root<'_>, compiled: bool) -> RResult<()> {
+pub fn closure(cx: &mut Cx, op: Root<'_>, kept: Root<'_>) -> RResult<()> {
     let what = describe(cx, op.bind(cx).sexp(), true);
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -301,29 +518,35 @@ pub fn closure(cx: &mut Cx, op: Root<'_>, compiled: bool) -> RResult<()> {
         // SAFETY: a rooted value; a closure's BODY is its cdr.
         let bc = unsafe {
             let v = val.bind(cx).sexp();
-            v.typ() == CLOSXP && v.cdr().typ() == BCODESXP
+            (v.typ() == CLOSXP && v.cdr().typ() == BCODESXP).then(|| s.root(cx, Ref::from_sexp(v.cdr(), cx)))
         };
-        if bc != compiled {
-            let (v2, cmp) = if compiled { ("compiled", "left it") } else { ("declined", "compiled") };
-            found.push(format!("the outcome differs: V2 {v2}, cmp.R {cmp}"));
-        } else if bc {
-            use crate::compile::Verdict;
-            let f = crate::compile::witness_crosscheck(cx, val)?;
-            if !matches!(f.verdict, Verdict::Same | Verdict::Expected) {
-                found.push(format!("the translated IR differs: {}", f.line));
-            }
+        match bc {
+            Some(bc) => compared(cx, bc, kept, &what, &mut found)?,
+            None => found.push("the outcome differs: V2 compiled, cmp.R left it".to_owned()),
         }
         report(cx, &what, &found);
         Ok(())
     })
 }
 
-/// The witness of a top-level loop compile the routing kept for V2: cmp.R
-/// compiles `call` for `rho` as `R_compileExpr` would, under watch, its
-/// result dropped; its outcome is compared, not its code (the crosscheck
-/// compares closures).
+/// cmp.R's byte code `bc` and V2's kept code compared
+/// ([`crate::compile::witness_compare`]): a difference the crosscheck does
+/// not expect is a violation, and so is byte code it cannot translate.
+fn compared(cx: &mut Cx, bc: Root<'_>, kept: Root<'_>, what: &str, found: &mut Vec<String>) -> RResult<()> {
+    use crate::compile::Verdict;
+    let f = crate::compile::witness_compare(cx, bc, kept, what)?;
+    if !matches!(f.verdict, Verdict::Same | Verdict::Expected) {
+        found.push(format!("the translated IR differs from the code V2 kept: {}", f.line));
+    }
+    Ok(())
+}
+
+/// The witness of a top-level loop compile the routing kept for V2
+/// (`kept`, its code, rooted): cmp.R compiles `call` for `rho` as
+/// `R_compileExpr` would, under watch, its result dropped; its outcome and
+/// code are compared with V2's.
 // R: eval.c:R_compileExpr
-pub fn top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
+pub fn top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, kept: Root<'_>) -> RResult<()> {
     let what = describe(cx, call.bind(cx).sexp(), false);
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -331,6 +554,8 @@ pub fn top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
         let ((), mut found) = watch(cx, |cx| crate::jit::compile_expr(cx, call, rho, o))?;
         if val.bind(cx).sexptype() != BCODESXP {
             found.push("the outcome differs: V2 compiled, cmp.R left it".to_owned());
+        } else {
+            compared(cx, val, kept, &what, &mut found)?;
         }
         report(cx, &what, &found);
         Ok(())
