@@ -15,8 +15,10 @@ mod db_tree;
 /// The start-up variables the fixture's process must not inherit: GNU R's
 /// JIT and byte-code settings (eval.c's R_init_jit_enabled and
 /// R_CheckJIT read them), and robigo's switches that change what runs or
-/// write reports to stderr. The torture and collector modes rt-ci's steps
-/// set for the crate tests stay: they change no output.
+/// write reports to stderr (`ROBIGO_GC_STATS`, whose `check`, rt-ci's
+/// gctorture step's, writes the collector's report at exit: no setting
+/// checks without it). The torture and collector modes rt-ci's steps set
+/// for the crate tests stay: they change no output.
 const CLEARED: &[&str] = &[
     "R_ENABLE_JIT",
     "R_JIT_STRATEGY",
@@ -31,6 +33,7 @@ const CLEARED: &[&str] = &[
     "ROBIGO_BC_CROSSCHECK_REPORT",
     "ROBIGO_TRANSLATION_CACHE_STATS",
     "ROBIGO_BOOT_VERBOSE",
+    "ROBIGO_GC_STATS",
 ];
 
 /// `cmd` with [`CLEARED`] removed, then the fixture's settings: the JIT's
@@ -90,6 +93,7 @@ fn the_fixture_ignores_the_callers_start_up_settings() {
         ("ROBIGO_BC_CROSSCHECK_REPORT", "/nonexistent/report"),
         ("ROBIGO_TRANSLATION_CACHE_STATS", "1"),
         ("ROBIGO_BOOT_VERBOSE", "1"),
+        ("ROBIGO_GC_STATS", "check"),
     ] {
         cmd.env(k, v);
     }
