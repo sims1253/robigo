@@ -200,6 +200,22 @@ class Prepare(unittest.TestCase):
         self.assertEqual(m["runs_kib"], [1000, 1000, 1000])  # the warm-up is not one of them
         self.assertEqual(m["prepared"], [exe])
 
+    def test_the_warm_up_waits_for_a_drop_that_empties_the_cache(self):
+        calls, counts = [], iter([25, 0])
+        saved = rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            return 1000, 0, ""
+        rss.peak, rss.DROP_PAUSE = peak, 0
+        rss.drop = lambda paths: calls.append("drop")
+        rss.cached_pages = lambda p: calls.append(("check", next(counts))) or calls[-1][1]
+        try:
+            rss.prepare(["/bin/true"], dict(os.environ), [])
+        finally:
+            rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE = saved
+        self.assertEqual(calls, ["list", "drop", ("check", 25), "drop", ("check", 0), "run"])
+
     def test_own_files_are_the_executable_and_those_under_its_roots(self):
         with tempfile.TemporaryDirectory() as root:
             inside = os.path.join(root, "rt-home-db-cache", "base.rtc")
@@ -247,15 +263,54 @@ class Prepare(unittest.TestCase):
             rss.drop([f.name])
             self.assertEqual(rss.cached_pages(f.name), 0)
 
-    def test_a_file_another_process_maps_is_refused(self):
-        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
-            prog = tool(tmp, "rss-test-mapped", "exit 0")
-            with open(prog, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
-                m[0]  # resident and mapped here: the drop cannot take it
-                with self.assertRaises(SystemExit) as e:
-                    rss.prepare([prog], dict(os.environ), [])
-            self.assertIn(f"{os.path.realpath(prog)} (1 pages)", str(e.exception))
-            self.assertIn("another process maps them", str(e.exception))
+    def test_a_file_another_process_maps_is_refused_naming_it(self):
+        saved = rss.DROP_PAUSE
+        rss.DROP_PAUSE = 0.01
+        try:
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+                prog = tool(tmp, "rss-test-mapped", "exit 0")
+                with open(prog, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+                    m[0]  # resident and mapped here: the drop cannot take it
+                    with self.assertRaises(SystemExit) as e:
+                        rss.prepare([prog], dict(os.environ), [])
+        finally:
+            rss.DROP_PAUSE = saved
+        with open("/proc/self/comm") as f:
+            me = f"pid {os.getpid()} ({f.read().strip()})"
+        self.assertIn(f"{os.path.realpath(prog)} (1 pages, mapped by {me})", str(e.exception))
+        self.assertIn(f"after {rss.DROP_TRIES} drops", str(e.exception))
+
+    def spy_settle(self, counts):
+        """settle() with drop() counted and cached_pages() reading `counts`
+        one per check (the last repeated): the number of drops, and the result."""
+        drops, seen = [], iter(counts)
+        saved = rss.drop, rss.cached_pages
+        rss.drop = lambda paths: drops.append(list(paths))
+        rss.cached_pages = lambda p: next(seen, counts[-1])
+        try:
+            left = rss.settle(["/x"], tries=4, pause=0)
+        finally:
+            rss.drop, rss.cached_pages = saved
+        return len(drops), left
+
+    def test_a_page_left_by_one_drop_is_dropped_again(self):
+        # CI's perf-rt, #1111: 25 pages of a binary no process mapped stayed
+        # after one drop
+        self.assertEqual(self.spy_settle([25, 0]), (2, {}))
+
+    def test_a_settled_file_is_not_dropped_again(self):
+        self.assertEqual(self.spy_settle([0]), (1, {}))
+
+    def test_the_drops_are_bounded(self):
+        self.assertEqual(self.spy_settle([25]), (4, {"/x": 25}))
+
+    def test_a_process_mapping_a_file_is_named(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"x")
+            f.flush()
+            self.assertEqual([m for m in rss.mappers(f.name) if m.startswith(f"pid {os.getpid()} ")], [])
+            with mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ):
+                self.assertIn(f"pid {os.getpid()} ", " ".join(rss.mappers(f.name)) + " ")
 
 
 class FloorCheck(unittest.TestCase):

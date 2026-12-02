@@ -25,8 +25,9 @@ with its pages evicted, 24,000 after `cat` and 24,400 after a sha256 in
 So each program's runs start from one state, whatever left the cache
 (prepare()): a first run lists the files the program maps; its own ones
 (the executable, and files under its own root: robigo's `.robigo`, GNU
-R's R_HOME) are dropped from the cache and checked with mincore(2) to hold
-no page, else the measurement is refused (another process maps them); a
+R's R_HOME) are dropped from the cache and checked with cachestat(2) to
+hold no page, the drop tried again a few times (settle()), else the
+measurement is refused, naming the processes that map them; a
 second run, discarded, faults them back in. Every measured run then
 starts after one run of itself from a dropped cache. Shared system
 libraries stay as the system caches them. A cold measurement is #1105.
@@ -44,10 +45,10 @@ Environment as scripts/idiom-vs-r.py: ROBIGO (or --robigo), RSCRIPT_BIN
 import argparse
 import ctypes
 import json
-import mmap
 import os
 import statistics
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -62,6 +63,10 @@ FLOOR_RATIO = 4
 FLOOR_PROGRAM = ["/bin/true"]
 # a run longer than this is killed and the measurement refused
 TIMEOUT = 600
+# prepare()'s drop of a program's own files: tried this many times, this
+# many seconds apart, before the measurement is refused (settle())
+DROP_TRIES = 10
+DROP_PAUSE = 0.1
 
 
 def resolve(name, env):
@@ -129,49 +134,90 @@ def drop(paths):
             os.close(fd)
 
 
+class _CachestatRange(ctypes.Structure):
+    _fields_ = [("off", ctypes.c_uint64), ("len", ctypes.c_uint64)]
+
+
+class _Cachestat(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("nr_cache", "nr_dirty", "nr_writeback", "nr_evicted",
+                                               "nr_recently_evicted")]
+
+
+# cachestat(2)'s number on x86-64 and aarch64 (Linux 6.5)
+SYS_CACHESTAT = 451
+
+
 def cached_pages(path):
-    """How many of `path`'s pages the page cache holds (mincore(2))."""
-    size = os.path.getsize(path)
-    if not size:
-        return 0
+    """How many of `path`'s pages the page cache holds, cachestat(2)'s
+    count: every page in it, also one whose read is still in flight.
+    mincore(2) counts only the pages already read, so a page that a read in
+    flight brings in after the drop passed its check unseen (a 2 MiB
+    POSIX_FADV_WILLNEED at 1 MB/s in perf-rt's image: mincore 0, cachestat
+    512 pages; 2026-12-02, docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md)."""
     libc = ctypes.CDLL(None, use_errno=True)
-    libc.mmap.restype = ctypes.c_void_p
-    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
-    page = mmap.PAGESIZE
     fd = os.open(path, os.O_RDONLY)
     try:
-        addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
-        if addr in (None, ctypes.c_void_p(-1).value):
-            raise OSError(ctypes.get_errno(), f"mmap {path}")
-        try:
-            vec = ctypes.create_string_buffer((size + page - 1) // page)
-            if libc.mincore(addr, size, vec):
-                raise OSError(ctypes.get_errno(), f"mincore {path}")
-            return sum(b & 1 for b in vec.raw)
-        finally:
-            libc.munmap(addr, size)
+        whole, got = _CachestatRange(0, 0), _Cachestat()  # length 0: to the end of the file
+        if libc.syscall(SYS_CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(got), 0):
+            err = ctypes.get_errno()
+            raise OSError(err, f"cachestat {path} (Linux 6.5 or later): {os.strerror(err)}")
+        return got.nr_cache
     finally:
         os.close(fd)
+
+
+def mappers(path):
+    """The processes that map `path`, as "pid N (name)", from /proc/*/maps
+    (a process whose maps cannot be read is left out)."""
+    real = os.path.realpath(path)
+    found = []
+    for d in sorted((d for d in os.listdir("/proc") if d.isdigit()), key=int):
+        try:
+            if real not in mapped_files(int(d)):
+                continue
+            with open(f"/proc/{d}/comm") as f:
+                found.append(f"pid {d} ({f.read().strip()})")
+        except OSError:
+            continue
+    return found
+
+
+def settle(paths, tries=None, pause=None):
+    """Drop `paths` (drop()) until the page cache holds none of their pages
+    (cached_pages()). POSIX_FADV_DONTNEED passes over a page that the kernel
+    holds at that moment (a read in flight, reclaim or migration isolating
+    it), and that page stays: in CI's perf-rt, 25 pages of a binary stayed
+    after its runs had ended (#1111). So a drop that leaves pages is tried
+    again, `pause` seconds apart, `tries` times in all. Returns the pages
+    each file still holds after the last: none, or the refusal's."""
+    tries = DROP_TRIES if tries is None else tries
+    pause = DROP_PAUSE if pause is None else pause
+    for i in range(tries):
+        if i:
+            time.sleep(pause)
+        drop(paths)
+        left = {p: n for p in paths if (n := cached_pages(p))}
+        if not left:
+            break
+    return left
 
 
 def prepare(cmd, env, roots):
     """Bring the program's own files to one cache state before its measured
     runs (the module's docstring): a run that lists what it maps, its own
-    files dropped and checked empty, and a discarded warm-up run. Returns
-    the files dropped."""
+    files dropped until they are empty (settle()), and a discarded warm-up
+    run. Returns the files dropped."""
     mapped = set()
     _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
     own = sorted(own_files(resolve(cmd[0], env), mapped, roots))
-    drop(own)
-    left = {p: n for p in own if (n := cached_pages(p))}
+    left = settle(own)
     if left:
-        raise SystemExit("rss.py: these files keep pages in the page cache after the drop (another process "
-                         "maps them?), so the runs cannot start from one state: "
-                         + ", ".join(f"{p} ({n} pages)" for p, n in sorted(left.items())))
+        raise SystemExit(f"rss.py: these files keep pages in the page cache after {DROP_TRIES} drops "
+                         f"{DROP_PAUSE} s apart, so the runs cannot start from one state: "
+                         + "; ".join(f"{p} ({n} pages, mapped by {', '.join(mappers(p)) or 'no process'})"
+                                     for p, n in sorted(left.items())))
     _, status, _ = peak(cmd, env)  # the warm-up, discarded
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
