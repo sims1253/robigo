@@ -22,7 +22,7 @@ use crate::exit::{ExitRecord, PendingExits};
 use crate::hooks::{Hooks, Warnings};
 use crate::root::Globals;
 use crate::vstack::{Slot, ValueStack};
-use robigo_heap::types::{DOTSXP, LANGSXP, LISTSXP};
+use robigo_heap::types::{DOTSXP, ENVSXP, LANGSXP, LISTSXP};
 use robigo_heap::{Core, HeapId, Sexp, Trace};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
@@ -129,6 +129,9 @@ pub struct Isolate {
     pub(crate) env_writes: std::cell::OnceCell<crate::clib::EnvWrites>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
+    /// The `unlockBinding`s of a binding in base or a watched environment
+    /// so far ([`Cx::watched_unlocks`]).
+    pub(crate) watched_unlocks: Cell<u64>,
     /// GNU R's `R_warn_partial_match_attr` (`options(warnPartialMatchAttr)`).
     pub(crate) warn_partial_match_attr: Cell<bool>,
     /// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every in-place write copies.
@@ -719,6 +722,27 @@ impl Cx {
     /// Set `R_warn_partial_match_args` (`options()` does).
     pub fn set_warn_partial_match_args(&mut self, on: bool) {
         self.iso().warn_partial_match_args.set(on);
+    }
+
+    /// How many `unlockBinding`s ([`Cx::unlock_binding`]) unlocked a
+    /// binding of base (its namespace and environment share their
+    /// bindings) or of an environment marked
+    /// `extra::env::WATCH_UNLOCK` ([`Cx::watch_unlocks`]) so far. A
+    /// locked binding is replaced only after one, so robigo-rt's JIT
+    /// routing reads a count that has not moved as "the compiler's entry
+    /// points are base's and the compiler's own".
+    pub fn watched_unlocks(&self) -> u64 {
+        self.iso().watched_unlocks.get()
+    }
+
+    /// Count the unlocks of `env`'s bindings from now on
+    /// ([`Cx::watched_unlocks`]); the mark stays with the environment.
+    pub fn watch_unlocks(&mut self, env: crate::Root<'_>) {
+        let e = env.bind(self);
+        if e.sexptype() == ENVSXP {
+            // SAFETY: a rooted environment; `extra` is header state.
+            unsafe { e.sexp().set_extra(e.sexp().extra() | robigo_heap::extra::env::WATCH_UNLOCK) };
+        }
     }
 
     /// GNU R's `R_warn_partial_match_attr`: `attr()` warns of a partial
@@ -1338,6 +1362,7 @@ impl OwnedIsolate {
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             warn_partial_match_args: Cell::new(false),
+            watched_unlocks: Cell::new(0),
             warn_partial_match_attr: Cell::new(false),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),

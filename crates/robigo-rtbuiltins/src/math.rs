@@ -558,6 +558,39 @@ pub fn do_math1<const CODE: i32>(
     math1(cx, call, args.root(0), f, nmath, out)
 }
 
+/// `.Internal(atan2(y, x))`, `lbeta(a, b)`, `beta(a, b)`, `lchoose(n, k)`
+/// and `choose(n, k)`: `do_math2`'s rows 0 and 2-5, [`math2`] of the two
+/// arguments. As `.Internal`s their errors are `error()`'s, against the
+/// context's call (`call = R_CurrentExpression`); the C library's `atan2`,
+/// nmath's others.
+// R: arithmetic.c:do_math2
+pub fn do_math2_internal<const CODE: i32>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let (row, f): (&crate::registry::Builtin, fn(f64, f64) -> f64) = match CODE {
+        0 => (crate::row!("atan2", true), f64::atan2),
+        2 => (crate::row!("lbeta", true), robigo_numerics::lbeta),
+        3 => (crate::row!("beta", true), robigo_numerics::beta_fn),
+        4 => (crate::row!("lchoose", true), robigo_numerics::lchoose),
+        _ => (crate::row!("choose", true), robigo_numerics::choose),
+    };
+    row.check_arity(cx, call, args)?;
+    let (a, b) = (args.get(cx, 0), args.get(cx, 1));
+    if a.sexptype() == CPLXSXP || (CODE == 0 && b.sexptype() == CPLXSXP) {
+        let what = format!("{}() of a complex vector (complex_math2)", row.name);
+        return Err(not_yet(cx, Some(call), &what));
+    }
+    // (math2's errorcall(lcall, ...) with lcall the context's call)
+    if !is_numeric(a) || !is_numeric(b) {
+        return Err(cx.error(NONNUM));
+    }
+    math2(cx, call, args.root(0), args.root(1), f, out)
+}
+
 const TRUNC: Generic = Generic::group("Math", "trunc");
 
 /// `trunc(x, ...)`: methods may take more arguments; the default reads

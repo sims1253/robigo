@@ -51,6 +51,17 @@ pub enum Need {
     /// From the byte-code translation: byte code it does not translate
     /// (yet), which raises "not implemented yet" when it runs.
     Fail,
+    /// cmp.R returns the code uncompiled, doing nothing observable on the
+    /// way: `mayCallBrowser` (cmpfun's `return(f)`, compile's `e`). GNU R
+    /// marks a closure `NOJIT`; a loop runs uncompiled. Elsewhere as
+    /// [`Need::Fail`].
+    Decline,
+    /// The compile is routed ([`crate::purity`]) and meets a trigger: cmp.R
+    /// would do something observable here, so it compiles it instead.
+    /// Outside a routed compile only [`crate::purity::Reason::Run`] and
+    /// [`crate::purity::Reason::Active`] arise (reads robigo-rt cannot make
+    /// without running code), which are [`Need::Fail`] there.
+    Handoff(crate::purity::Reason),
     /// The byte code is not what GNU R's compiler makes, and reading it as
     /// such would misread it (an operand out of its range, a constant of
     /// another kind, a stack the code's own jumps disagree about): the code
@@ -160,6 +171,9 @@ pub struct Cenv<'g> {
     top_extra: Vec<Sexp>,
     /// The real environments, innermost first, with their frame types.
     chain: Vec<(Sexp, FType)>,
+    /// The compile is routed ([`crate::purity`]): a read that would run
+    /// code is a hand-off ([`Cenv::routed`]).
+    routes: bool,
     _cx: std::marker::PhantomData<&'g Cx>,
 }
 
@@ -168,7 +182,13 @@ impl<'g> Cenv<'g> {
     /// `bctrans`): it decides nothing (the byte code's opcodes have), so it
     /// has no frames and no environments.
     pub fn for_translation() -> Cenv<'g> {
-        Cenv { units: Vec::new(), top_extra: Vec::new(), chain: Vec::new(), _cx: std::marker::PhantomData }
+        Cenv {
+            units: Vec::new(),
+            top_extra: Vec::new(),
+            chain: Vec::new(),
+            routes: false,
+            _cx: std::marker::PhantomData,
+        }
     }
 
     /// The compiler environment of code that runs in `env`
@@ -225,7 +245,20 @@ impl<'g> Cenv<'g> {
                 e = robigo_heap::env::enclos(e);
             }
         }
-        Ok(Cenv { units: Vec::new(), top_extra: Vec::new(), chain, _cx: std::marker::PhantomData })
+        Ok(Cenv { units: Vec::new(), top_extra: Vec::new(), chain, routes: false, _cx: std::marker::PhantomData })
+    }
+
+    /// This environment for a routed compile ([`crate::purity`]): a binding
+    /// read that would run code ([`Cenv::fun_def`] of an active binding)
+    /// is a hand-off, where robigo-rt's own compile passes it by.
+    pub fn routed(mut self) -> Cenv<'g> {
+        self.routes = true;
+        self
+    }
+
+    /// Whether the compile is routed ([`Cenv::routed`]).
+    pub fn routes(&self) -> bool {
+        self.routes
     }
 
     /// The compiler environment of a promise's code that compiled code
@@ -448,8 +481,12 @@ impl<'g> Cenv<'g> {
         let raw = match cx.frame_binding(e, s) {
             Lookup::Bound(b) => match b.get(cx) {
                 BindingValue::Value(v) => v.sexp(),
+                // (`get()` runs an active binding's function)
+                BindingValue::Active(_) if self.routes => return Err(Need::Handoff(crate::purity::Reason::Active)),
+                BindingValue::Deferred if self.routes => return Err(Need::Handoff(crate::purity::Reason::Run)),
                 _ => return Ok(None),
             },
+            Lookup::Special if self.routes => return Err(Need::Handoff(crate::purity::Reason::Run)),
             _ => return Ok(None),
         };
         // SAFETY: a live binding value.
@@ -541,16 +578,19 @@ unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> bool {
 /// What a binding holds for cmp.R's `get`, `$` and `exists`, read
 /// without running code: None for no binding; a promise's value once it
 /// is forced ([`Need::Force`] before). An active binding, or a frame
-/// robigo-rt reads through code, would run code: [`Need::Fail`].
+/// robigo-rt reads through code, would run code: [`Need::Handoff`]
+/// ([`crate::purity::Reason::Active`], [`crate::purity::Reason::Run`]),
+/// which is [`Need::Fail`] outside a routed compile.
 ///
 /// # Safety
 /// `rho` is a live environment.
-unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Option<Sexp>, Need> {
+pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Option<Sexp>, Need> {
     // (a name never made a symbol is bound nowhere)
     let Some(sym) = cx.find_symbol(name) else { return Ok(None) };
     // SAFETY: the caller's contract.
     let r = unsafe { Ref::from_sexp(rho, cx) };
-    let Some(e) = crate::dispatch::env_ref(r) else { return Err(Need::Fail) };
+    use crate::purity::Reason;
+    let Some(e) = crate::dispatch::env_ref(r) else { return Err(Need::Handoff(Reason::Run)) };
     match cx.frame_binding(e, sym) {
         Lookup::Unbound => Ok(None),
         Lookup::Bound(b) => match b.get(cx) {
@@ -561,7 +601,7 @@ unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Option<Sexp>,
                     if v.typ() != PROMSXP {
                         Ok(Some(v))
                     } else if v.promise_tag() != 0 {
-                        Err(Need::Fail)
+                        Err(Need::Handoff(Reason::Run))
                     } else if v.car() == cx.unbound().sexp() {
                         Err(Need::Force(v))
                     } else {
@@ -569,9 +609,10 @@ unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Option<Sexp>,
                     }
                 }
             }
-            _ => Err(Need::Fail),
+            BindingValue::Active(_) => Err(Need::Handoff(Reason::Active)),
+            BindingValue::Deferred => Err(Need::Handoff(Reason::Run)),
         },
-        Lookup::Special => Err(Need::Fail),
+        Lookup::Special => Err(Need::Handoff(Reason::Run)),
     }
 }
 
@@ -631,7 +672,8 @@ unsafe fn get_namespace(cx: &Cx, name: &[u8]) -> Result<Sexp, Need> {
     // SAFETY: the registry is a live environment.
     match unsafe { binding_value(cx, cx.namespace_registry().sexp(), name) }? {
         Some(ns) => Ok(ns),
-        None => Err(Need::Fail),
+        // (loadNamespace's R code would run)
+        None => Err(Need::Handoff(crate::purity::Reason::Run)),
     }
 }
 
@@ -1300,19 +1342,24 @@ pub unsafe fn check_const(cx: &Cx, e: Sexp) -> bool {
 }
 
 /// Base's value of `sym` (`get(var, .BaseNamespaceEnv)`), a lazy binding
-/// not yet forced reported ([`Need::Force`]); None for an unbound one.
+/// not yet forced reported ([`Need::Force`]); None for an unbound one. In
+/// a routed compile (`routes`) an active binding, whose function `get()`
+/// runs, is a hand-off; robigo-rt's own compile passes it by.
 ///
 /// # Safety
 /// `sym` is a symbol of `cx`'s isolate.
-pub unsafe fn base_value(cx: &Cx, sym: Sexp) -> Result<Option<Sexp>, Need> {
+pub unsafe fn base_value(cx: &Cx, sym: Sexp, routes: bool) -> Result<Option<Sexp>, Need> {
     // SAFETY: the caller's contract.
     let s = unsafe { Ref::from_sexp(sym, cx) }.as_sym().expect("robigo: a symbol");
     let e = crate::dispatch::env_ref(cx.base_namespace()).expect("robigo: base's namespace is an environment");
     let raw = match cx.frame_binding(e, s) {
         Lookup::Bound(b) => match b.get(cx) {
             BindingValue::Value(v) => v.sexp(),
+            BindingValue::Active(_) if routes => return Err(Need::Handoff(crate::purity::Reason::Active)),
+            BindingValue::Deferred if routes => return Err(Need::Handoff(crate::purity::Reason::Run)),
             _ => return Ok(None),
         },
+        Lookup::Special if routes => return Err(Need::Handoff(crate::purity::Reason::Run)),
         _ => return Ok(None),
     };
     // SAFETY: a live binding value.
@@ -1360,7 +1407,7 @@ pub const SAFE_BASE_INTERNALS: [&str; 20] = [
 ///
 /// # Safety
 /// `s` is a live symbol.
-unsafe fn name(cx: &Cx, s: Sexp) -> &[u8] {
+pub(crate) unsafe fn name(cx: &Cx, s: Sexp) -> &[u8] {
     // SAFETY: the caller's contract.
     unsafe { Ref::from_sexp(s, cx) }.as_sym().map_or(&[], |s| s.name_bytes())
 }

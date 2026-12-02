@@ -617,8 +617,14 @@ pub mod extra {
         ]));
     }
 
-    /// An environment. Free: 0-3, 5, 8-12.
+    /// An environment. Free: 0-3, 5, 9-12.
     pub mod env {
+        /// robigo-rt's JIT routing watches the environment's bindings: an
+        /// `unlockBinding` in it is counted (robigo-rtcore's
+        /// `Cx::watched_unlocks`), as a binding of the compiler's entry
+        /// points may be replaced after it (base's, the compiler's
+        /// namespace). Base's bindings are watched without it.
+        pub const WATCH_UNLOCK: u16 = 1 << 8;
         /// On a slot frame: the closure call that made the frame is still
         /// running, so its supplied arguments are also held by the call's
         /// argument list as GNU R's are (robigo-rtcore's `env::promise`).
@@ -628,7 +634,12 @@ pub mod extra {
         /// shows it, so the frame is never recycled (robigo-rtcore's
         /// `env::recycle`, D5). Sticky until the frame is reused.
         pub const ESCAPED: u16 = 1 << 14;
-        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, CALL_LIVE as u64, ESCAPED as u64]));
+        const _: () = assert!(super::super::disjoint(&[
+            super::TYPE_BLIND as u64,
+            WATCH_UNLOCK as u64,
+            CALL_LIVE as u64,
+            ESCAPED as u64
+        ]));
     }
 
     /// A vector. Free: 0, 5, 6, 8-12, 14.

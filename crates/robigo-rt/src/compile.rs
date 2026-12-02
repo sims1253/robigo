@@ -181,14 +181,16 @@ fn attempt_rounds(
         let reqs = crate::fold::Round::end(cx);
         match r {
             // a fold may drop the code that failed (`if (FALSE)`)
-            Ok(_) | Err(Need::Fail) if !reqs.is_empty() => {
-                round.resolve(cx, reqs)?;
+            Ok(_) | Err(Need::Fail | Need::Decline | Need::Handoff(_)) if !reqs.is_empty() => {
+                round.resolve(cx, reqs, false)?;
                 retried = None;
             }
             Ok(code) => return Ok(Some(code)),
             // (a translation handles its own malformed byte code: none
-            // gets here; a compile from source never is malformed)
-            Err(Need::Fail | Need::Malformed) => return Ok(None),
+            // gets here; a compile from source never is malformed; a
+            // compile that is not routed meets no trigger but a read that
+            // would run code, a decline as any other)
+            Err(Need::Fail | Need::Decline | Need::Handoff(_) | Need::Malformed) => return Ok(None),
             Err(Need::Force(p)) => {
                 let vis = cx.visible();
                 cx.scope(|cx, s| {
@@ -205,6 +207,100 @@ fn attempt_rounds(
                 cx.need_gc(e)?;
                 retried = Some(e);
             }
+        }
+    }
+}
+
+/// What a routed JIT compile ([`crate::purity`], `ROBIGO_RT_COMPILER=auto`)
+/// comes to.
+pub(crate) enum Routed {
+    /// robigo-rt's code, from a compile in which cmp.R would have done
+    /// nothing anyone can see.
+    Code(Sexp),
+    /// cmp.R declines without anything to see (the body may call
+    /// `browser()`): the closure stays uncompiled, `NOJIT`.
+    Declined,
+    /// cmp.R compiles: the first trigger the compile met, before anything
+    /// of it could be seen.
+    Handoff(crate::purity::Reason),
+}
+
+/// [`attempt`] for a routed compile: a try that meets a trigger
+/// ([`Need::Handoff`]; a decline other than the browser's, [`Need::Fail`],
+/// as [`crate::purity::Reason::Stop`]) ends the compile with it, the folds
+/// the try asked for before it evaluated first (one may drop the code that
+/// met it, `if (FALSE)`), each under its licence ([`crate::fold::Round::
+/// resolve`]: a fold not proven pure hands off). A promise a decision needs
+/// ([`Need::Force`]) or findFunDef forces ([`crate::fold::Folds::
+/// defer_force`]) is forced when it is a lazy-load fetch
+/// ([`crate::purity::lazy_load_fetch`]) whose read runs no R code
+/// ([`crate::purity::fetch_runs_code`]); any other hands off.
+fn attempt_routed(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
+    let mut round = crate::fold::Round::default();
+    let r = attempt_routed_rounds(cx, &mut round, &mut f);
+    round.release(cx);
+    r
+}
+
+fn attempt_routed_rounds(
+    cx: &mut Cx,
+    round: &mut crate::fold::Round,
+    f: &mut impl FnMut(&Cx) -> Result<Sexp, Need>,
+) -> RResult<Routed> {
+    use crate::purity::Reason;
+    let mut retried = None;
+    loop {
+        round.begin(cx);
+        let r = f(cx);
+        let reqs = crate::fold::Round::end(cx);
+        let mut forces = crate::fold::Round::end_forces(cx);
+        let ok = reqs.is_empty();
+        match r {
+            Err(Need::Gc(e)) if retried == Some(e) => return Err(cx.refused_again(e)),
+            Err(Need::Gc(e)) => {
+                cx.need_gc(e)?;
+                retried = Some(e);
+                continue;
+            }
+            Ok(code) if ok && forces.is_empty() => return Ok(Routed::Code(code)),
+            Err(Need::Decline) if ok => return Ok(Routed::Declined),
+            Err(Need::Handoff(why)) if ok => return Ok(Routed::Handoff(why)),
+            Err(Need::Fail | Need::Malformed) if ok => return Ok(Routed::Handoff(Reason::Stop)),
+            Err(Need::Force(p)) => {
+                // SAFETY: the try's promise, live: nothing allocated since.
+                if unsafe { crate::purity::lazy_load_fetch(cx, prims::state(cx), p) } {
+                    forces.push(p);
+                } else if ok {
+                    return Ok(Routed::Handoff(Reason::Force));
+                }
+            }
+            _ => {}
+        }
+        retried = None;
+        // SAFETY: the try's promises, live: nothing allocated since. Rooting
+        // them allocates nothing.
+        let forces: Vec<robigo_rtcore::Global> =
+            forces.iter().map(|&p| cx.global(unsafe { robigo_rtcore::Ref::from_sexp(p, cx) })).collect();
+        let why = if ok { Ok(None) } else { round.resolve(cx, reqs, true) };
+        let mut res = why.map(|w| w.map(Routed::Handoff));
+        for p in forces {
+            if matches!(res, Ok(None)) {
+                let vis = cx.visible();
+                res = cx.scope(|cx, s| {
+                    let p = s.root(cx, p.bind(cx));
+                    // (a fetch whose read runs R code is cmp.R's to force)
+                    if crate::purity::fetch_runs_code(cx, p)? {
+                        return Ok(Some(Routed::Handoff(Reason::Force)));
+                    }
+                    let o = s.out(cx);
+                    cx.force(p, o).map(|()| None)
+                });
+                cx.set_visible(vis);
+            }
+            cx.release_global(p);
+        }
+        if let Some(r) = res? {
+            return Ok(r);
         }
     }
 }
@@ -366,9 +462,6 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
             // this interval.
             unsafe {
                 if f.cdr().typ() == BCODESXP {
-                    if crosscheck::enabled() {
-                        check = Some(crosscheck_closure(cx, f)?);
-                    }
                     // V3: GNU R's byte code, translated
                     return translate_code(cx, f.cdr(), Some(f.car()), None);
                 }
@@ -408,10 +501,174 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
         unsafe {
             if f.cdr().typ() == BCODESXP {
                 crate::code::cache_on(f.cdr(), c);
+                crate::jit::count_translation(cx);
             }
         }
     }
     code
+}
+
+/// `R_cmpfun`'s compile of closure `op` (rooted; its body is not byte code)
+/// after a cache miss under `ROBIGO_RT_COMPILER=auto` (the council's ruling
+/// of 2026-12-01, step 3): robigo-rt's compile with cmp.R's decisions for
+/// its environment as it is now ([`compile_closure_bc`]'s), routed
+/// ([`crate::purity`]): its code when cmp.R would have done nothing anyone
+/// can see; else the first trigger, met before anything of it could be
+/// seen, and cmp.R compiles. A compile that is routed raises no warning
+/// (one hands off), so it needs no tryCmpfun: an error that leaves it is
+/// one cmp.R would not catch either (an exit of a lazy-load fetch).
+// R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
+pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
+    attempt_routed(cx, |cx| {
+        let f = op.bind(cx).sexp();
+        let st = prims::state(cx);
+        st.compile_warnings.clear();
+        // SAFETY: a rooted closure whose body is not byte code; nothing
+        // collects in this interval.
+        unsafe {
+            crate::purity::entry(cx, st)?;
+            let (formals, body) = (f.car(), source_body(cx, f));
+            let mut cenv = Cenv::of_env(cx, f.tag())?.routed();
+            let browser = !function_context(cx, st, &mut cenv, formals, body, None)?;
+            // (findLocals' warnings come first, then the decision)
+            if !st.compile_warnings.is_empty() {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+            if browser {
+                return Err(Need::Decline);
+            }
+            crate::purity::srcref_dispatch(cx, st, f)?;
+            let mut elist: Vec<Sexp> = cenv::elements(cx, formals, false).iter().map(|f| f.0).collect();
+            elist.push(body);
+            crate::purity::scan(cx, &elist)?;
+            let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            let mut b = c.root(body)?;
+            if !st.compile_warnings.is_empty() {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+            c.add_unit_locals(&mut b);
+            let code = c.build(b, body, Some(formals))?;
+            // (the call compiling it runs in a frame made for its `Eval`
+            // code: one shape object for both, when that shape holds this
+            // code's symbols, so that the code's reads and its arguments'
+            // take the frame's slots directly, crate::jit::check_in_call)
+            let prior = f.aux();
+            if crate::code::is_closure_code(cx, prior, Profile::Eval, formals) {
+                crate::code::adopt_shape(cx, code, crate::code::shape(prior));
+            }
+            index_codes(cx, code, &c.arg_codes, None);
+            Ok(code)
+        }
+    })
+}
+
+/// [`compile_top_loop`]'s compile under `ROBIGO_RT_COMPILER=auto`, routed
+/// as [`compile_closure_routed`] is (a loop that may call `browser()` is
+/// compiled as cmp.R compiles it: `compile` makes no such check).
+// R: eval.c:R_compileExpr; cmp.R:tryCompile, compile
+fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Routed> {
+    attempt_routed(cx, |cx| {
+        let (e, env) = (call.bind(cx).sexp(), rho.bind(cx).sexp());
+        let st = prims::state(cx);
+        st.compile_warnings.clear();
+        // SAFETY: rooted objects; nothing collects in this interval.
+        unsafe {
+            crate::purity::entry(cx, st)?;
+            let mut cenv = Cenv::of_env(cx, env)?.routed();
+            let locals = cenv.find_locals(cx, st, &[e])?;
+            if !st.compile_warnings.is_empty() {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+            cenv.add_top_vars(locals);
+            crate::purity::scan(cx, &[e])?;
+            let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            let b = c.root(e)?;
+            if !st.compile_warnings.is_empty() {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+            Ok(c.build(b, e, None)?)
+        }
+    })
+}
+
+/// The routing witness's comparison ([`crate::witness`]) of closure `f`
+/// (rooted; cmp.R's compile, its body byte code): [`crosscheck_run`]'s
+/// finding, routed as the compile it witnesses was.
+pub(crate) fn witness_crosscheck(cx: &mut Cx, f: Root<'_>) -> RResult<crosscheck::Finding> {
+    crosscheck_run(cx, f, true)
+}
+
+/// [`crosscheck_closure`] of closure `f` (rooted; its body byte code) in
+/// its own compile loop, which evaluates the folds its compile from source
+/// asks for and compares again with their values. A `routed` crosscheck
+/// (`ROBIGO_RT_COMPILER=auto`, the witness) compiles from source as the
+/// JIT's routing does ([`crate::purity`]) and evaluates only the folds the
+/// classifier proves pure: a closure whose compile meets a trigger is
+/// skipped, as is one whose compile would force a binding, so that the
+/// crosscheck runs no code anyone can see. cmp.R compiled such a closure
+/// under a state that robigo-rt does not follow (an option, a binding its
+/// folds changed), which the state now need not show. Not routed, its
+/// folds are evaluated as `v2`'s compile evaluates them (base's own, for
+/// base.rdb's test).
+fn crosscheck_run(cx: &mut Cx, f: Root<'_>, routed: bool) -> RResult<crosscheck::Finding> {
+    use crosscheck::{Finding, Verdict};
+    let mut round = crate::fold::Round::default();
+    let mut retried = None;
+    let r = loop {
+        round.begin(cx);
+        // SAFETY: a rooted closure whose body is byte code; nothing
+        // collects in this interval.
+        let r = unsafe { crosscheck_closure(cx, f.bind(cx).sexp(), routed) };
+        let reqs = crate::fold::Round::end(cx);
+        let forces = crate::fold::Round::end_forces(cx);
+        match r {
+            Err(Need::Gc(e)) if retried == Some(e) => break Err(cx.refused_again(e)),
+            Err(Need::Gc(e)) => {
+                if let Err(e) = cx.need_gc(e) {
+                    break Err(e);
+                }
+                retried = Some(e);
+                continue;
+            }
+            Err(_) => unreachable!("the crosscheck's comparison stops for an allocation only"),
+            Ok(found) if reqs.is_empty() && forces.is_empty() => break Ok(found),
+            Ok(_) => {
+                // the folds first, then the lazy-load fetches, as the
+                // routing's compile loop (attempt_routed)
+                // SAFETY: the try's promises, live: nothing allocated
+                // since. Rooting them allocates nothing.
+                let forces: Vec<robigo_rtcore::Global> =
+                    forces.iter().map(|&p| cx.global(unsafe { robigo_rtcore::Ref::from_sexp(p, cx) })).collect();
+                let mut res = if reqs.is_empty() { Ok(None) } else { round.resolve(cx, reqs, routed) };
+                for p in forces {
+                    if matches!(res, Ok(None)) {
+                        let vis = cx.visible();
+                        res = cx
+                            .scope(|cx, s| {
+                                let p = s.root(cx, p.bind(cx));
+                                let o = s.out(cx);
+                                cx.force(p, o)
+                            })
+                            .map(|()| None);
+                        cx.set_visible(vis);
+                    }
+                    cx.release_global(p);
+                }
+                match res {
+                    Err(e) => break Err(e),
+                    Ok(Some(why)) => {
+                        // SAFETY: a rooted closure whose body is byte code.
+                        let what = unsafe { crosscheck_what(cx, f.bind(cx).sexp()) };
+                        let line = format!("skipped: {what}: the from-source compile hands off ({})", why.name());
+                        break Ok(Finding::new(Verdict::Skipped, line));
+                    }
+                    Ok(None) => retried = None,
+                }
+            }
+        }
+    };
+    round.release(cx);
+    r
 }
 
 /// `ROBIGO_BC_CROSSCHECK`: closure `f`'s byte code translated and its
@@ -425,54 +682,100 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
 ///
 /// # Safety
 /// `f` is a live closure whose body is a BCODESXP; nothing collects.
-unsafe fn crosscheck_closure(cx: &Cx, f: Sexp) -> Result<crosscheck::Finding, Need> {
+unsafe fn crosscheck_closure(cx: &Cx, f: Sexp, routed: bool) -> Result<crosscheck::Finding, Need> {
     // (its compile from source is no compile of GNU R's: cmp.R's warnings
     // there are not given)
     let warnings = &prims::state(cx).compile_warnings;
     let mark = warnings.len();
     // SAFETY: the caller's contract.
-    let r = unsafe { crosscheck_closure_in(cx, f) };
+    let r = unsafe { crosscheck_closure_in(cx, f, routed) };
     warnings.truncate(mark);
     r
+}
+
+/// How the crosscheck's report names closure `f` (its body byte code): its
+/// body's source, on one line, cut at 70 characters.
+///
+/// # Safety
+/// `f` is a live closure whose body is a BCODESXP.
+unsafe fn crosscheck_what(cx: &Cx, f: Sexp) -> String {
+    // SAFETY: the caller's contract.
+    let body = unsafe { robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(f.cdr(), cx)) };
+    crate::deparse::deparse1line(cx, body, false, 0)
+        .map(|d| {
+            let s = String::from_utf8_lossy(&d).split_whitespace().collect::<Vec<_>>().join(" ");
+            if s.chars().count() > 70 { format!("{}...", s.chars().take(70).collect::<String>()) } else { s }
+        })
+        .unwrap_or_else(|_| "<a closure>".to_owned())
 }
 
 /// [`crosscheck_closure`]'s comparison.
 ///
 /// # Safety
 /// As for [`crosscheck_closure`].
-unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp) -> Result<crosscheck::Finding, Need> {
+unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, routed: bool) -> Result<crosscheck::Finding, Need> {
     use crosscheck::{Finding, Verdict};
     // SAFETY: the caller's contract.
     unsafe {
         let (formals, bc) = (f.car(), f.cdr());
         let body = robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(bc, cx)).sexp();
         let st = prims::state(cx);
-        let what = crate::deparse::deparse1line(cx, Ref::from_sexp(body, cx), false, 0)
-            .map(|d| {
-                let s = String::from_utf8_lossy(&d).split_whitespace().collect::<Vec<_>>().join(" ");
-                if s.chars().count() > 70 { format!("{}...", s.chars().take(70).collect::<String>()) } else { s }
-            })
-            .unwrap_or_else(|_| "<a closure>".to_owned());
+        let mark = st.compile_warnings.len();
+        let what = crosscheck_what(cx, f);
         let source = (|| -> Result<Option<Built>, Need> {
+            // (the state cmp.R compiled under, as far as it shows now; not
+            // the JIT's entry points: no JIT compile is made)
+            if routed {
+                crate::purity::source_state(cx, st)?;
+            }
             let mut cenv = Cenv::of_env(cx, f.tag())?;
+            if routed {
+                cenv = cenv.routed();
+            }
             if !function_context(cx, st, &mut cenv, formals, body, None)? {
                 return Ok(None);
             }
+            // (a routed compile hands off for cmp.R's warnings, as
+            // compile_closure_routed)
+            if routed && st.compile_warnings.len() > mark {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+            if routed {
+                let mut elist: Vec<Sexp> = cenv::elements(cx, formals, false).iter().map(|f| f.0).collect();
+                elist.push(body);
+                crate::purity::scan(cx, &elist)?;
+            }
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
             let mut b = c.root(body)?;
+            if routed && st.compile_warnings.len() > mark {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
             c.add_unit_locals(&mut b);
             Ok(Some(b))
         })();
         let source = match source {
             Ok(Some(b)) => b,
-            Ok(None) | Err(Need::Fail) => {
+            Err(Need::Handoff(why)) => {
+                let line = format!("skipped: {what}: the from-source compile hands off ({})", why.name());
+                return Ok(Finding::new(Verdict::Skipped, line));
+            }
+            Ok(None) | Err(Need::Fail | Need::Decline) => {
                 let line = format!("skipped: {what}: the from-source compiler leaves it uncompiled");
                 return Ok(Finding::new(Verdict::Skipped, line));
+            }
+            // (a lazy-load fetch, which the routing forces itself: forced
+            // before the next try, crosscheck_run)
+            Err(Need::Force(p)) if routed && crate::purity::lazy_load_fetch(cx, st, p) => {
+                st.folds.defer_force(p);
+                return Ok(Finding::new(Verdict::Skipped, format!("skipped: {what}: a lazy-load fetch to force")));
             }
             Err(Need::Force(p)) => {
                 // (the promise's code, for triage)
                 let code = crate::deparse::deparse1line(cx, Ref::from_sexp(p.cdr(), cx), false, 0)
-                    .map(|d| String::from_utf8_lossy(&d).chars().take(60).collect::<String>())
+                    .map(|d| {
+                        let s = String::from_utf8_lossy(&d).split_whitespace().collect::<Vec<_>>().join(" ");
+                        s.chars().take(60).collect::<String>()
+                    })
                     .unwrap_or_default();
                 let line = format!("skipped: {what}: the from-source compile would force a binding ({code})");
                 return Ok(Finding::new(Verdict::Skipped, line));
@@ -584,17 +887,9 @@ pub fn crosscheck_installed(cx: &mut Cx, f: Root<'_>) -> RResult<Option<crossche
     if !crosscheck::enabled() {
         return Ok(None);
     }
-    let mut check = None;
-    attempt(cx, |cx| {
-        // SAFETY: a rooted closure; nothing collects in this interval.
-        unsafe {
-            let f = f.bind(cx).sexp();
-            if f.cdr().typ() == BCODESXP {
-                check = Some(crosscheck_closure(cx, f)?);
-            }
-        }
-        Ok(cx.nil().sexp())
-    })?;
+    // SAFETY: a rooted closure.
+    let check =
+        if unsafe { f.bind(cx).sexp().cdr().typ() == BCODESXP } { Some(crosscheck_run(cx, f, false)?) } else { None };
     Ok(check.map(|c| {
         c.report();
         c.verdict
@@ -939,11 +1234,34 @@ unsafe fn function_context(
 /// fails (`tryCompile` returns the call; it runs uncompiled).
 // R: eval.c:R_compileExpr; cmp.R:compile
 pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
-    if prims::state(cx).compiler.cmp_r() {
+    match prims::state(cx).compiler.get() {
         // GNU R's own path (ROBIGO_RT_COMPILER=always)
-        return crate::jit::compile_top_loop(cx, call, rho);
+        crate::jit::Compiler::Always => crate::jit::compile_top_loop(cx, call, rho),
+        crate::jit::Compiler::Auto => match crate::jit::routed(cx, |cx| {
+            let r = compile_loop_routed(cx, call, rho)?;
+            match r {
+                Routed::Code(code) if crate::witness::enabled(cx) => cx.scope(|cx, s| {
+                    // SAFETY: the compile's fresh code object, rooted at once.
+                    let c = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                    crate::witness::top_loop(cx, call, rho)?;
+                    Ok(Routed::Code(c.bind(cx).sexp()))
+                }),
+                r => Ok(r),
+            }
+        })? {
+            Routed::Code(code) => {
+                crate::jit::count_pure(cx, false);
+                Ok(Some(code))
+            }
+            // (compile() makes no browser check: no decline gets here)
+            Routed::Declined => Ok(None),
+            Routed::Handoff(why) => {
+                crate::jit::count_handoff(cx, why);
+                crate::jit::compile_top_loop(cx, call, rho)
+            }
+        },
+        crate::jit::Compiler::V2 => crate::conditions::try_cmpfun(cx, |cx| compile_loop(cx, call, rho)),
     }
-    crate::conditions::try_cmpfun(cx, |cx| compile_loop(cx, call, rho))
 }
 
 /// [`compile_top_loop`] inside its `tryCompile`.
@@ -2012,14 +2330,19 @@ impl<'g> Comp<'g> {
                     if !cenv::is_const_name(cx, e) || !cenv.is_base_var(cx, st, e)? {
                         return Ok(No);
                     }
-                    Ok(cenv::base_value(cx, e)?.filter(|&v| cenv::check_const(cx, v)).map_or(No, Value))
+                    let Some(v) = cenv::base_value(cx, e, cenv.routes())? else { return Ok(No) };
+                    // (constantFoldSym's checkConst, cmp.R:441)
+                    if cenv.routes() {
+                        crate::purity::literal(cx, v)?;
+                    }
+                    Ok(if cenv::check_const(cx, v) { Value(v) } else { No })
                 }
                 LANGSXP => {
                     let fun = e.car();
                     if fun.typ() != SYMSXP || !cenv::is_fold_fun(cx, fun) || !cenv.is_base_var(cx, st, fun)? {
                         return Ok(No);
                     }
-                    let Some(ffun) = cenv::base_value(cx, fun)? else { return Ok(No) };
+                    let Some(ffun) = cenv::base_value(cx, fun, cenv.routes())? else { return Ok(No) };
                     if !matches!(ffun.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) {
                         return Ok(No);
                     }
@@ -2047,7 +2370,13 @@ impl<'g> Comp<'g> {
                     }
                 }
                 PROMSXP | BCODESXP => Err(Need::Fail),
-                _ => Ok(if cenv::check_const(cx, e) { Value(e) } else { No }),
+                _ => {
+                    // (constantFold's checkConst, cmp.R:498)
+                    if cenv.routes() {
+                        crate::purity::literal(cx, e)?;
+                    }
+                    Ok(if cenv::check_const(cx, e) { Value(e) } else { No })
+                }
             }
         }
     }
@@ -2174,12 +2503,12 @@ impl<'g> Comp<'g> {
         };
         let Some(info) = info else {
             // SAFETY: as above.
-            return unsafe { self.generic_call(e, dst, d, true) };
+            return unsafe { self.uninlined_call(e, dst, d) };
         };
         // SAFETY: as above.
         let Some(h) = (unsafe { self.handler(f, e)? }) else {
             // SAFETY: as above.
-            return unsafe { self.generic_call(e, dst, d, true) };
+            return unsafe { self.uninlined_call(e, dst, d) };
         };
         let guard = info.guard.then(|| {
             let mut g = Ins::new(Op::BaseGuard);
@@ -2241,6 +2570,70 @@ impl<'g> Comp<'g> {
             self.patch(j, end);
         }
         Ok(())
+    }
+
+    /// A call `bc_call` does not inline (`tryInline` false), compiled as a
+    /// call. In a routed compile ([`crate::purity`]) first cmpCall's check
+    /// of it (cmp.R:1143-1153): for a function named by a symbol that is no
+    /// local variable (`findLocVar`), `findFunDef`'s `get()` of its binding
+    /// (an active binding runs: a hand-off; a lazy binding is forced: the
+    /// promise is set aside for the routing to force between tries, or to
+    /// hand off for, [`crate::fold::Folds::defer_force`]); for a
+    /// definition, `checkCall` ([`Comp::check_call`]). robigo-rt's own
+    /// compile makes no such check (it reads nothing to compile a call).
+    ///
+    /// # Safety
+    /// As for [`Comp::expr`].
+    // R: cmp.R:cmpCall, findFunDef, checkCall
+    unsafe fn uninlined_call(&mut self, e: Sexp, dst: Reg, d: u16) -> Result<(), Need> {
+        let (cx, st) = (self.cx, self.st);
+        // SAFETY: the caller's contract: a live call; the compile
+        // environment's frames are live.
+        unsafe {
+            let f = e.car();
+            let cenv = self.bc.as_ref().unwrap();
+            if cenv.routes() && f.typ() == SYMSXP {
+                match cenv.fun_def(cx, f) {
+                    Ok(Some(def)) => self.check_call(def, e)?,
+                    // (notifyLocalFun, notifyUndefFun: suppressed)
+                    Ok(None) => {}
+                    Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => st.folds.defer_force(p),
+                    Err(Need::Force(_)) => return Err(Need::Handoff(crate::purity::Reason::Force)),
+                    Err(n) => return Err(n),
+                }
+            }
+            self.generic_call(e, dst, d, true)
+        }
+    }
+
+    /// `checkCall(def, call)` in a routed compile (cmp.R:1244-1262), for
+    /// what it can show: `match.call(def, call)` warns of each partial match
+    /// under `options(warnPartialMatchArgs = TRUE)`, and its error (a call
+    /// that does not match a closure's formals) is a condition, which
+    /// `tryCatch` takes after `conditionMessage()` dispatched on it: either
+    /// hands the compile off. A primitive's `args()` and a call with `...`
+    /// (no check) pass.
+    ///
+    /// # Safety
+    /// `def` and `call` are live.
+    // R: cmp.R:checkCall
+    unsafe fn check_call(&self, def: Sexp, call: Sexp) -> Result<(), Need> {
+        let (cx, st) = (self.cx, self.st);
+        // SAFETY: the caller's contract.
+        unsafe {
+            let args = cenv::elements(cx, call, true);
+            if args.iter().any(|&(a, _)| a == st.syms.dots) {
+                return Ok(());
+            }
+            let nil = cx.nil().sexp();
+            if cx.warn_partial_match_args() && args.iter().any(|&(_, t)| t != nil) {
+                return Err(Need::Handoff(crate::purity::Reason::CheckCall));
+            }
+            if def.typ() == CLOSXP && crate::args::match_static(cx, def.car(), call).is_none() {
+                return Err(Need::Handoff(crate::purity::Reason::CheckCall));
+            }
+            Ok(())
+        }
     }
 
     /// cmp.R's inline handler for the base function `f` of call `e`
@@ -2744,6 +3137,11 @@ impl<'g> Comp<'g> {
         let Some(def) = def else { return Err(Need::Fail) };
         // SAFETY: a live function.
         unsafe {
+            // (its checkCall's match.call: what it can show, in a routed
+            // compile)
+            if self.bc.as_ref().unwrap().routes() && def.typ() == CLOSXP {
+                self.check_call(def, e)?;
+            }
             if def.typ() != CLOSXP {
                 // (a primitive's `args()` matches or not; it is no simple
                 // internal either way)
@@ -3099,7 +3497,11 @@ impl<'g> Comp<'g> {
         // SAFETY: the caller's contract.
         if !unsafe { function_context(self.cx, self.st, &mut cenv, formals, body, None)? } {
             cenv.pop_unit();
+            let routes = cenv.routes();
             self.bc = Some(cenv);
+            if routes {
+                return Err(Need::Handoff(crate::purity::Reason::Browser));
+            }
             return Ok(None);
         }
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
@@ -4077,10 +4479,15 @@ impl<'g> Comp<'g> {
             return Ok(());
         }
         if inl == Inline::Paren {
-            // evalList's first argument, under eval's PROTECT(op)
+            // evalList's first argument, under eval's PROTECT(op). As
+            // `return()`'s operand cmp.R's handler compiles it in that
+            // non-tail context, with no VISIBLE: it is as visible as its
+            // operand leaves it (`return((p <- invisible(v)))` is invisible)
+            // R: cmp.R:setInlineHandler("(")
+            let inner = if tail.ret() { Tail::Ret } else { Tail::No };
             // SAFETY: as above.
-            unsafe { self.expr_at(a[0].0, dst, d + 1, self.pp + 1, Tail::No)? };
-            if tail.vis() {
+            unsafe { self.expr_at(a[0].0, dst, d + 1, self.pp + 1, inner)? };
+            if tail.vis() && !tail.ret() {
                 self.set_vis(true);
             }
             return Ok(());

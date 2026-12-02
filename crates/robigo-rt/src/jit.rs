@@ -47,13 +47,15 @@
 //! # The compiler
 //!
 //! Which compiler a JIT compile uses is robigo's switch `ROBIGO_RT_COMPILER`
-//! ([`Compiler`], the council's ruling of 2026-12-01 on #1029): robigo-rt's
-//! Rust compiler (`v2`, the default), or GNU R's own path, `compiler:::
-//! tryCmpfun` for a closure and `compiler:::tryCompile` for a top-level loop,
-//! whose byte code robigo-rt then translates (`always`). `auto` is the
-//! routing of the ruling's step 3 (V2 when the compile is pure, cmp.R
-//! otherwise); until that lands it is `v2`. `ROBIGO_JIT_STATS` counts the
-//! cmp.R compiles ([`Stats`]).
+//! ([`Compiler`], the council's ruling of 2026-12-01 on #1029): the routing
+//! (`auto`, the default: robigo-rt's Rust compiler, V2, for a compile it
+//! proves pure, GNU R's own path for any other, [`crate::purity`]),
+//! robigo-rt's Rust compiler for every compile (`v2`), or GNU R's own path
+//! for every compile (`always`): `compiler:::tryCmpfun` for a closure and
+//! `compiler:::tryCompile` for a top-level loop, whose byte code robigo-rt
+//! then translates. `ROBIGO_JIT_STATS` counts the compiles of each kind and
+//! the hand-offs by reason ([`Stats`]); `ROBIGO_JIT_HANDOFF_REPORT` writes
+//! each hand-off to a file.
 
 #![allow(unsafe_code)]
 
@@ -165,6 +167,7 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
         load_compiler_namespace(cx)?;
         check_compiler_options(cx, val)?;
     }
+    watch_entry_points(cx)?;
     let st = prims::state(cx);
     let mut cfg = st.jit.get();
     cfg.level = val;
@@ -179,6 +182,30 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
         cfg.disable_bytecode = v > 0;
     }
     st.jit.set(cfg);
+    Ok(())
+}
+
+/// The routing's watch of the compiler's entry points ([`crate::purity::
+/// entry`]): the compiler's namespace, when it is loaded, has its
+/// unlockBinding()s counted with base's from now on, the count now the
+/// baseline (base's own start-up unlocks before it: `.Last.value`'s, the
+/// compiler's `.onLoad`).
+fn watch_entry_points(cx: &mut Cx) -> RResult<()> {
+    cx.scope(|cx, s| {
+        // SAFETY: the registry, a live environment; a read allocates nothing.
+        let ns = unsafe { crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), b"compiler") };
+        if let Ok(Some(ns)) = ns
+            // SAFETY: a live value of the registry.
+            && unsafe { ns.typ() } == ENVSXP
+        {
+            // SAFETY: a namespace of the registry, an environment.
+            let ns = s.root(cx, unsafe { Ref::from_sexp(ns, cx) });
+            cx.watch_unlocks(ns);
+        }
+        Ok(())
+    })?;
+    let st = prims::state(cx);
+    st.unlock_baseline.set(Some(cx.watched_unlocks()));
     Ok(())
 }
 
@@ -277,13 +304,15 @@ impl Config {
 /// the compile); what compiles on a cache miss is the switch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Compiler {
-    /// robigo-rt's Rust compiler (V2) for every JIT compile.
-    #[default]
+    /// robigo-rt's Rust compiler (V2) for every JIT compile, decided where
+    /// robigo-rt decides it before step 2 (before the call's arguments are
+    /// matched).
     V2,
-    /// Reserved for the routing of the council's ruling (2026-12-01, step 3,
-    /// #1029): V2 for a compile it proves pure, cmp.R for any other. Until
-    /// step 3 lands it behaves exactly as [`Compiler::V2`]
-    /// ([`Compiler::cmp_r`] is false).
+    /// The routing of the council's ruling (2026-12-01, step 3, #1029): V2
+    /// for a compile it proves pure, cmp.R for any other
+    /// ([`crate::purity`]), decided where GNU R decides it
+    /// ([`check_in_call`]).
+    #[default]
     Auto,
     /// GNU R's: every JIT compile is cmp.R's (`R_cmpfun1`'s `tryCmpfun`,
     /// `R_compileExpr`'s `tryCompile`), its byte code translated.
@@ -291,31 +320,150 @@ pub enum Compiler {
 }
 
 impl Compiler {
-    /// `ROBIGO_RT_COMPILER`'s compiler: `v2` (also when unset or empty),
-    /// `auto` or `always`. Panics on any other value: a typo must not choose
+    /// `ROBIGO_RT_COMPILER`'s compiler: `auto` (also when unset or empty),
+    /// `v2` or `always`. Panics on any other value: a typo must not choose
     /// a compiler silently.
     pub fn from_env() -> Compiler {
-        match std::env::var("ROBIGO_RT_COMPILER").as_deref() {
-            Ok("v2") | Ok("") | Err(_) => Compiler::V2,
-            Ok("auto") => Compiler::Auto,
-            Ok("always") => Compiler::Always,
-            Ok(other) => panic!("robigo: ROBIGO_RT_COMPILER={other:?} is none of \"v2\", \"auto\" and \"always\""),
+        Compiler::parse(std::env::var_os("ROBIGO_RT_COMPILER").as_deref())
+    }
+
+    /// [`Compiler::from_env`]'s reading of the value, as bytes: one that is
+    /// not UTF-8 is unknown too.
+    fn parse(v: Option<&std::ffi::OsStr>) -> Compiler {
+        match v.map(std::ffi::OsStr::as_encoded_bytes) {
+            None | Some(b"auto" | b"") => Compiler::Auto,
+            Some(b"v2") => Compiler::V2,
+            Some(b"always") => Compiler::Always,
+            Some(other) => panic!(
+                "robigo: ROBIGO_RT_COMPILER={:?} is none of \"v2\", \"auto\" and \"always\"",
+                String::from_utf8_lossy(other)
+            ),
         }
     }
 
-    /// Whether a JIT compile that misses the cache is cmp.R's. (`Auto`:
-    /// not yet, step 3's routing.)
+    /// Whether a JIT compile that misses the cache is cmp.R's whatever it
+    /// is (`Auto` routes each).
     #[inline]
     pub fn cmp_r(self) -> bool {
         self == Compiler::Always
+    }
+
+    /// Whether the JIT decides a closure's compile where GNU R does, in the
+    /// call's record with its arguments matched ([`check_in_call`]): when
+    /// any compile may be cmp.R's.
+    #[inline]
+    pub fn checks_in_call(self) -> bool {
+        self != Compiler::V2
+    }
+}
+
+/// `f`, a routed compile of a top-level loop, with `R_jit_enabled` 0 as
+/// `R_compileAndExecute` has it around `R_compileExpr`, set back after it
+/// (not when an exit leaves the compile: GNU R's longjmp skips it).
+// R: eval.c:R_compileAndExecute
+pub(crate) fn routed<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<T> {
+    let jit = &prims::state(cx).jit;
+    let old_enabled = jit.get().level;
+    jit.set(Config { level: 0, ..jit.get() });
+    let r = f(cx)?;
+    let jit = &prims::state(cx).jit;
+    jit.set(Config { level: old_enabled, ..jit.get() });
+    Ok(r)
+}
+
+/// Count a routed compile V2 finished ([`Stats`]): a closure's or a loop's.
+pub(crate) fn count_pure(cx: &Cx, closure: bool) {
+    if let Some(s) = &prims::state(cx).jit_stats {
+        let c = if closure { &s.pure_closures } else { &s.pure_loops };
+        c.set(c.get() + 1);
+    }
+}
+
+/// Count a routed compile cmp.R declines without a trace (the browser).
+pub(crate) fn count_decline(cx: &Cx) {
+    if let Some(s) = &prims::state(cx).jit_stats {
+        s.declines.set(s.declines.get() + 1);
+    }
+}
+
+/// Count a routed compile handed to cmp.R for `why` ([`Stats`]), and write
+/// it to `ROBIGO_JIT_HANDOFF_REPORT`'s file when that is set: one line,
+/// the script (the process's first argument) and the reason, tab-separated,
+/// appended in one write.
+pub(crate) fn count_handoff(cx: &Cx, why: crate::purity::Reason) {
+    let Some(s) = &prims::state(cx).jit_stats else { return };
+    let c = &s.handoffs[why.index()];
+    c.set(c.get() + 1);
+    report_line(s, why.name());
+}
+
+/// A V2 compile for the `Bc` profile that no routing decided, made under
+/// `ROBIGO_RT_COMPILER=auto` without a forced profile ([`Stats`]): at
+/// `site`, `closure` (a closure whose kept code is gone, recompiled from
+/// its source: [`crate::compile::compile_closure_bc`]) or `promise` (a
+/// promise's code compiled lazily: [`crate::compile::compile`]). Such a
+/// compile may evaluate a fold the classifier did not prove pure (#1029's
+/// class), so none may happen: each is a line `unrouted-SITE` of
+/// `ROBIGO_JIT_HANDOFF_REPORT`'s file, which rt-ci's census fails on, and
+/// a `debug_assert!` failure.
+pub(crate) fn count_unrouted(cx: &Cx, site: &'static str) {
+    let st = prims::state(cx);
+    if !crate::purity::routes(st) || st.forced.is_some() {
+        return;
+    }
+    if let Some(s) = &st.jit_stats {
+        s.unrouted.set(s.unrouted.get() + 1);
+        report_line(s, &format!("unrouted-{site}"));
+    }
+    debug_assert!(false, "robigo: an unrouted V2 compile ({site}) under ROBIGO_RT_COMPILER=auto");
+}
+
+/// A line of `ROBIGO_JIT_HANDOFF_REPORT`'s file, when it is set: the script
+/// (the process's first argument) and `what`, tab-separated, appended in
+/// one write.
+fn report_line(s: &Stats, what: &str) {
+    if let Some(path) = &s.report {
+        use std::io::Write;
+        let script = std::env::args_os().nth(1).unwrap_or_default();
+        let mut line = script.as_encoded_bytes().to_vec();
+        line.push(b'\t');
+        line.extend_from_slice(what.as_bytes());
+        line.push(b'\n');
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        if let Err(e) = f.and_then(|mut f| f.write_all(&line)) {
+            panic!("robigo: ROBIGO_JIT_HANDOFF_REPORT {}: {e}", path.display());
+        }
+    }
+}
+
+/// Count a translation of installed byte code (a BCODESXP body: base's,
+/// a package's, or cmp.R's from a hand-off or `always`).
+pub(crate) fn count_translation(cx: &Cx) {
+    if let Some(s) = &prims::state(cx).jit_stats {
+        s.translations.set(s.translations.get() + 1);
     }
 }
 
 /// `ROBIGO_JIT_STATS`'s counts: the JIT's compiles by cmp.R (calls of
 /// `tryCmpfun` for a closure, of `tryCompile` for a top-level loop),
-/// whatever their outcome; written to stderr when R ends ([`stats_report`]).
+/// whatever their outcome; the routed compiles V2 finished, the ones cmp.R
+/// declines without a trace, the hand-offs by reason; the translations of
+/// byte code; written to stderr when R ends ([`stats_report`]).
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// Routed closure compiles V2 finished (cache misses).
+    pub pure_closures: std::cell::Cell<u64>,
+    /// Routed top-level loop compiles V2 finished.
+    pub pure_loops: std::cell::Cell<u64>,
+    /// Routed closure compiles cmp.R declines without a trace (the body may
+    /// call `browser()`).
+    pub declines: std::cell::Cell<u64>,
+    /// Routed compiles handed to cmp.R, by [`crate::purity::Reason::index`].
+    pub handoffs: [std::cell::Cell<u64>; crate::purity::Reason::ALL.len()],
+    /// Translations of byte code a closure's BODY holds.
+    pub translations: std::cell::Cell<u64>,
+    /// `ROBIGO_JIT_HANDOFF_REPORT`'s file.
+    pub report: Option<std::path::PathBuf>,
     /// `R_cmpfun1` calls from `R_cmpfun` (cache misses).
     pub closures: std::cell::Cell<u64>,
     /// `R_compileExpr` calls from `R_compileAndExecute`.
@@ -617,7 +765,7 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
             let bc = robigo_rtbuiltins::bytecode::version_ok(body_of(op.bind(cx)));
             return Ok(if cfg.disable_bytecode || !bc { Profile::Eval } else { Profile::Bc });
         }
-        if st.compiler.cmp_r() {
+        if st.compiler.get().checks_in_call() {
             // R_CheckJIT where R_execClosure calls it: check_in_call
             if f.gp() & NOJIT_MASK == 0 {
                 f.set_extra(f.extra() | extra::closure::JIT_CHECK);
@@ -754,7 +902,7 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
 /// (traceback, `sys.call`, error locations) together; GNU R passes the
 /// srcref of the statement running (`tests/rt/srcref/`).
 // R: eval.c:R_compileExpr, R_getCurrentSrcref
-fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+pub(crate) fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();
     let r = cx.scope(|cx, s| {
         let tc = cx.install_rooted(s, b":::")?;
@@ -889,5 +1037,33 @@ mod tests {
         assert!(Config::from_vars(None, None, None, Some(1)).disable_bytecode);
         assert!(!Config::from_vars(None, None, None, Some(0)).disable_bytecode);
         assert_eq!(Config::from_vars(Some(0), None, None, None).level, 0);
+    }
+}
+
+#[cfg(test)]
+mod compiler_switch_tests {
+    use super::Compiler;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn the_switch_reads_its_three_names_and_defaults_to_auto() {
+        assert_eq!(Compiler::parse(None), Compiler::Auto);
+        assert_eq!(Compiler::parse(Some(OsStr::new(""))), Compiler::Auto);
+        assert_eq!(Compiler::parse(Some(OsStr::new("auto"))), Compiler::Auto);
+        assert_eq!(Compiler::parse(Some(OsStr::new("v2"))), Compiler::V2);
+        assert_eq!(Compiler::parse(Some(OsStr::new("always"))), Compiler::Always);
+    }
+
+    #[test]
+    #[should_panic(expected = "ROBIGO_RT_COMPILER=\"V2\" is none of")]
+    fn an_unknown_name_panics() {
+        Compiler::parse(Some(OsStr::new("V2")));
+    }
+
+    #[test]
+    #[should_panic(expected = "ROBIGO_RT_COMPILER=\"v\u{fffd}2\" is none of")]
+    fn a_value_that_is_not_utf8_panics_too() {
+        Compiler::parse(Some(OsStr::from_bytes(b"v\xff2")));
     }
 }

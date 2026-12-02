@@ -13,6 +13,14 @@
 //! line per closure, `same:` for one that does not differ), else to
 //! stderr: `scripts/rt-ci.py` runs the conformance suite with both set and
 //! fails on an unexpected line, and base.rdb's test counts the verdicts.
+//!
+//! Under `ROBIGO_RT_COMPILER=auto` the compile from source is routed as the
+//! JIT's is ([`crate::purity`], `crosscheck_run` in [`crate::compile`]): a
+//! closure cmp.R compiled under a state robigo-rt does not follow (options
+//! not the default, a base or compiler binding unlocked since start-up, a
+//! fold not proven pure, any other trigger) is skipped, and the crosscheck
+//! runs no code anyone can see; the lazy-load fetches its compile needs
+//! are forced, as the routing forces them.
 
 #![allow(unsafe_code)]
 
@@ -520,7 +528,9 @@ fn expected(cx: &Cx, nt: &[Norm], ns: &[Norm], k: usize) -> Option<&'static str>
 /// Whether the translation's `t` calls the builtin `%%` (or `%/%`) where
 /// the port's `s` computes it (`Arith` with MODOP, IDIVOP): the same
 /// primitive (the port's fallback), the same call and flags, the same
-/// two operands, the same value defined.
+/// two operands, the same value defined. In a tail the port's Arith carries
+/// F_VIS where the translation's CallBuiltin does not: bcEval's CALLBUILTIN
+/// sets R_Visible from the builtin's PRIMPRINT, visible for both.
 fn modulus_call(cx: &Cx, t: &Norm, s: &Norm) -> bool {
     use robigo_rtbuiltins::kernel::arith::{IDIVOP, MODOP};
     let name = match s.imm.as_slice() {
@@ -534,7 +544,7 @@ fn modulus_call(cx: &Cx, t: &Norm, s: &Norm) -> bool {
     // SAFETY: the pool's live constant.
     let prim = unsafe { robigo_rtcore::Ref::from_sexp(*f, cx) };
     t.imm == [2, 0]
-        && t.fl == s.fl
+        && (t.fl == s.fl || t.fl | crate::ir::F_VIS == s.fl)
         && t.regs == s.regs
         && f == sf
         && crate::prims::prim_name(cx, prim) == Some(name)

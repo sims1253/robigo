@@ -80,6 +80,9 @@ pub struct Folds {
     helper: RefCell<Option<Global>>,
     /// Folds being evaluated (nested compiles).
     busy: Cell<u32>,
+    /// The lazy-load promises a routed try met in `findFunDef`'s `get()`s
+    /// ([`Folds::defer_force`]), to force before the next try.
+    forces: RefCell<Vec<Sexp>>,
 }
 
 impl Folds {
@@ -100,6 +103,17 @@ impl Folds {
     /// (GNU R evaluates that call as the AST).
     pub fn may_request(&self, forced: bool) -> bool {
         !forced || self.busy.get() == 0
+    }
+
+    /// Set aside the promise `p`, which `findFunDef` would force (a
+    /// routed compile has proven it a lazy-load fetch,
+    /// [`crate::purity::lazy_load_fetch`]): the routing forces it before
+    /// the next try, the try going on without its value meanwhile.
+    pub(crate) fn defer_force(&self, p: Sexp) {
+        let mut f = self.forces.borrow_mut();
+        if !f.contains(&p) {
+            f.push(p);
+        }
     }
 
     /// How many times the try under way has asked for a fold.
@@ -140,6 +154,7 @@ impl Round {
         *f.view.borrow_mut() =
             self.known.iter().map(|(c, v)| (c.bind(cx).sexp(), v.as_ref().map(|v| v.bind(cx).sexp()))).collect();
         f.pending.borrow_mut().clear();
+        f.forces.borrow_mut().clear();
         f.asked.set(0);
     }
 
@@ -152,11 +167,31 @@ impl Round {
         std::mem::take(&mut *f.pending.borrow_mut())
     }
 
+    /// The end of a routed try's deferred forces ([`Folds::defer_force`]),
+    /// live as [`Round::end`]'s requests are.
+    pub(crate) fn end_forces(cx: &Cx) -> Vec<Sexp> {
+        std::mem::take(&mut *prims::state(cx).folds.forces.borrow_mut())
+    }
+
     /// Evaluate `reqs`, made by the try that just ended (nothing allocated
     /// since): each call's value from now on, or that it does not fold.
     /// `R_Visible` is kept. An exit no handler of the fold takes (a
     /// restart, an interrupt) propagates.
-    pub(crate) fn resolve(&mut self, cx: &mut Cx, reqs: Vec<FoldReq>) -> RResult<()> {
+    ///
+    /// Each fold is evaluated under the licence the classifier gives it
+    /// ([`crate::purity::fold_licence`]), with its arguments as they come
+    /// to it, an earlier fold's value among them. In a `routed` compile a
+    /// fold the classifier does not prove pure, or a pure one whose
+    /// evaluation signalled a condition (which its exiting handler took,
+    /// as cmp.R's `tryCatch` does), ends the round: its reason, the
+    /// compile going to cmp.R; the folds before it were pure, and nothing
+    /// they did can be seen.
+    pub(crate) fn resolve(
+        &mut self,
+        cx: &mut Cx,
+        reqs: Vec<FoldReq>,
+        routed: bool,
+    ) -> RResult<Option<crate::purity::Reason>> {
         // SAFETY: the requests' objects are live: the try that found them
         // (in the source, a cached value) just ended and nothing has
         // allocated since. Rooting them allocates nothing.
@@ -178,7 +213,7 @@ impl Round {
         let vis = cx.visible();
         let busy = &prims::state(cx).folds.busy;
         busy.set(busy.get() + 1);
-        let mut res = Ok(());
+        let mut res = Ok(None);
         // each request's value in this round, in order: an argument naming
         // an earlier request takes its value (cmp.R folds bottom-up), and a
         // call one of whose arguments does not fold does not fold either
@@ -201,12 +236,33 @@ impl Round {
                     }
                 }
             }
-            let v = if folds { fold1(cx, &fun, &fold_args) } else { Ok(None) };
+            // the classifier, on the values as they come
+            let licence = if folds {
+                let st = prims::state(cx);
+                let a: Vec<Sexp> = fold_args.iter().map(|(v, _)| v.bind(cx).sexp()).collect();
+                let (sym, f) = (call.bind(cx).sexp(), fun.bind(cx).sexp());
+                // SAFETY: rooted objects; the call's function is a symbol
+                // (the compile asked for it as one).
+                Some(unsafe { crate::purity::fold_licence(cx, st, routed, sym.car(), f, &a) })
+            } else {
+                None
+            };
+            let v = match licence {
+                None => Ok(Fold::No),
+                Some(Ok(l)) => fold1(cx, l, &fun, &fold_args),
+                Some(Err(why)) => Err(Ok(why)),
+            };
             cx.release_global(fun);
             for (v, t) in fold_args {
                 cx.release_global(v);
                 cx.release_global(t);
             }
+            let v = match v {
+                Ok(Fold::Condition) if routed => Err(Ok(crate::purity::Reason::FoldCondition)),
+                Ok(Fold::Value(v)) => Ok(Some(v)),
+                Ok(Fold::No | Fold::Condition) => Ok(None),
+                Err(e) => Err(e),
+            };
             match v {
                 Ok(v) => {
                     values.push(v.as_ref().map(|w| cx.global(w.bind(cx))));
@@ -214,7 +270,10 @@ impl Round {
                 }
                 Err(e) => {
                     cx.release_global(call);
-                    res = Err(e);
+                    res = match e {
+                        Ok(why) => Ok(Some(why)),
+                        Err(e) => Err(e),
+                    };
                     break;
                 }
             }
@@ -250,10 +309,31 @@ impl Round {
     }
 }
 
-/// `tryCatch(checkConst(do.call(fun, args)), error =, warning =)`: the
-/// value, rooted, or None.
+/// What one fold's evaluation gave ([`fold1`]).
+enum Fold {
+    /// Its value, rooted.
+    Value(Global),
+    /// A value that is no constant (`checkConst`): it does not fold.
+    No,
+    /// The fold's exiting handler took a condition: it does not fold, and
+    /// cmp.R's would have signalled it.
+    Condition,
+}
+
+/// `tryCatch(checkConst(do.call(fun, args)), error =, warning =)`, under
+/// the classifier's licence `_licence` (consumed: one licence, one fold).
 // R: cmp.R:constantFoldCall, checkConst
-fn fold1(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Option<Global>> {
+fn fold1(
+    cx: &mut Cx,
+    _licence: crate::purity::Licence,
+    fun: &Global,
+    args: &[(Global, Global)],
+) -> Result<Fold, Result<crate::purity::Reason, robigo_rtcore::RError>> {
+    fold1_in(cx, fun, args).map_err(Err)
+}
+
+/// [`fold1`]'s evaluation.
+fn fold1_in(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Fold> {
     make_helper(cx)?;
     cx.scope(|cx, s| {
         let helper = {
@@ -318,14 +398,15 @@ fn fold1(cx: &mut Cx, fun: &Global, args: &[(Global, Global)]) -> RResult<Option
         let r = o.root();
         crate::eval(cx, call, env, o)?;
         let r = r.bind(cx);
-        let Some(v) = r.as_vector::<Ref<'_>>().filter(|v| v.len() == 1) else {
-            // an exiting handler's result (a condition), or a value too long
-            // to fold
-            return Ok(None);
-        };
-        let v = v.get(0);
+        let Some(l) = r.as_vector::<Ref<'_>>() else { return Ok(Fold::No) };
+        if l.len() != 1 {
+            // an exiting handler's result (`.addCondHands`' vector of four:
+            // a condition), or a value too long to fold (`list(NULL, NULL)`)
+            return Ok(if l.len() == 2 { Fold::No } else { Fold::Condition });
+        }
+        let v = l.get(0);
         // SAFETY: a live value.
-        Ok(unsafe { crate::cenv::check_const(cx, v.sexp()) }.then(|| cx.global(v)))
+        Ok(if unsafe { crate::cenv::check_const(cx, v.sexp()) } { Fold::Value(cx.global(v)) } else { Fold::No })
     })
 }
 

@@ -307,8 +307,49 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
             Hit::None => {}
         }
     }
-    if prims::state(cx).compiler.cmp_r() {
-        return cmpfun1_installed(cx, op, hash);
+    match prims::state(cx).compiler.get() {
+        jit::Compiler::Always => return cmpfun1_installed(cx, op, hash),
+        jit::Compiler::Auto => {
+            use crate::compile::Routed;
+            let routed = crate::compile::compile_closure_routed(cx, op)?;
+            // (the witness: cmp.R compiles it too, before V2's outcome is
+            // installed)
+            let routed = match routed {
+                Routed::Code(code) if crate::witness::enabled(cx) => cx.scope(|cx, s| {
+                    // SAFETY: the compile's fresh code object, rooted at once.
+                    let c = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                    crate::witness::closure(cx, op, true)?;
+                    Ok(Routed::Code(c.bind(cx).sexp()))
+                })?,
+                Routed::Declined if crate::witness::enabled(cx) => {
+                    crate::witness::closure(cx, op, false)?;
+                    Routed::Declined
+                }
+                r => r,
+            };
+            return match routed {
+                Routed::Code(code) => {
+                    jit::count_pure(cx, true);
+                    // SAFETY: a rooted closure; a fresh code object, kept by
+                    // the closure.
+                    unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
+                    if let Some(h) = hash {
+                        enter(cx, op, h)?;
+                    }
+                    Ok(())
+                }
+                Routed::Declined => {
+                    jit::count_decline(cx);
+                    set_nojit(cx, op);
+                    Ok(())
+                }
+                Routed::Handoff(why) => {
+                    jit::count_handoff(cx, why);
+                    cmpfun1_installed(cx, op, hash)
+                }
+            };
+        }
+        jit::Compiler::V2 => {}
     }
     let Some(code) = crate::compile::compile_closure_bc(cx, op)? else {
         set_nojit(cx, op);

@@ -490,6 +490,8 @@ pub struct Syms {
     pub vtmp: Sexp,
     /// `switch` (cmp.R's inline handler)
     pub switch: Sexp,
+    /// `lazyLoadDBfetch` (a lazy-load promise's code, `crate::purity`)
+    pub lazy_load_db_fetch: Sexp,
 }
 
 impl Syms {
@@ -528,6 +530,7 @@ impl Syms {
             bquote: sym(b"bquote"),
             vtmp: sym(b"*vtmp*"),
             switch: sym(b"switch"),
+            lazy_load_db_fetch: sym(b"lazyLoadDBfetch"),
         }
     }
 }
@@ -602,10 +605,17 @@ pub struct RtState {
     /// a verification under way (`crate::tcache`).
     pub tcache: crate::tcache::State,
     /// Which compiler a JIT compile uses (`ROBIGO_RT_COMPILER`,
-    /// [`crate::jit::Compiler`]).
-    pub compiler: crate::jit::Compiler,
+    /// [`crate::jit::Compiler`]; [`crate::set_compiler`]).
+    pub compiler: std::cell::Cell<crate::jit::Compiler>,
     /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
     pub jit_stats: Option<crate::jit::Stats>,
+    /// [`robigo_rtcore::Cx::watched_unlocks`] when the JIT's routing began
+    /// watching the compiler's entry points ([`crate::jit::init_jit_enabled`]):
+    /// a count past it routes every compile to cmp.R ([`crate::purity::entry`]).
+    /// None before then (base's start-up unlocks still to come).
+    pub unlock_baseline: std::cell::Cell<Option<u64>>,
+    /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
+    pub witness: Option<crate::witness::Witness>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

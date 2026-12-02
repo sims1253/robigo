@@ -141,6 +141,10 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// object the stream did not make, which a lazy-load fetch does not
     /// offer to the late freeze ([`unserialize_keyed`]).
     foreign: bool,
+    /// [`record_runs_code`]'s skip: it notes, in `runs_code`, an item a
+    /// read would run R code for.
+    scanning: bool,
+    runs_code: bool,
 }
 
 fn unpack(flags: i32) -> (i32, u16, bool, bool, bool) {
@@ -249,6 +253,8 @@ fn unserialize_with<const V: bool, const C: bool>(
             nat2utf8: Conv::Unopened,
             tkey,
             foreign: false,
+            scanning: false,
+            runs_code: false,
         };
         rd.in_format(cx)?;
         let version = rd.int(cx)?;
@@ -282,6 +288,43 @@ fn unserialize_with<const V: bool, const C: bool>(
         out.set(cx, unsafe { r(cx, v) });
         rd.inp.raise_pending(cx)?;
         Ok(rd.foreign)
+    })
+}
+
+/// Whether unserializing `data` (a lazy-load record, whose value
+/// `lazyLoadDBfetch` forces when it is a promise) would run R code: a
+/// persistent name's hook (`PERSISTSXP`, the fetch's `envhook`), a package
+/// environment's `findPackageEnv` (`PACKAGESXP`), `..getNamespace` for a
+/// namespace not registered (`NAMESPACESXP`: it loads it; for a registered
+/// one it returns it from `.Internal(getRegisteredNamespace(name))`, base
+/// code no user code sees), or the value a promise. True as well for a
+/// stream the skip does not read through (whose read would signal an
+/// error). It reads the stream's grammar only ([`Reader::skip_item`]):
+/// nothing is built, no condition signalled.
+// R: serialize.c:ReadItem (PERSISTSXP, PACKAGESXP, NAMESPACESXP),
+// R_FindNamespace1, envir.c:R_FindPackageEnv, namespace.R:..getNamespace
+pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
+    cx.scope(|cx, s| {
+        let refs = s.out(cx);
+        let refs_root = refs.root();
+        cx.build(refs, |cx| Ok(cx.alloc_vector::<Ref<'_>>(1)?.finish().into()))?;
+        let mut rd: Reader<'_, '_, false, false> = Reader {
+            inp: InStream::memory(data),
+            refs: refs_root,
+            nrefs: 0,
+            hook: None,
+            depth: 0,
+            init_depth: 0,
+            lastname: Vec::new(),
+            native: Vec::new(),
+            nat2nat: Conv::Unopened,
+            nat2utf8: Conv::Unopened,
+            tkey: None,
+            foreign: false,
+            scanning: true,
+            runs_code: false,
+        };
+        Ok(rd.scan_record(cx).unwrap_or(true))
     })
 }
 
@@ -860,6 +903,73 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         r.unwrap_or(false)
     }
 
+    /// [`record_runs_code`]'s walk: the header ([`in_format`], the
+    /// versions, a version 3 stream's encoding name) and the item, as the
+    /// reader takes them; Err for anything it would signal an error for.
+    fn scan_record(&mut self, cx: &Cx) -> Result<bool, String> {
+        let b = self.inp.in_bytes(cx, 2)?;
+        self.inp.fmt = match [b[0], b[1]] {
+            [b'A', _] => Format::Ascii,
+            [b'B', _] => Format::Binary,
+            [b'X', _] => Format::Xdr,
+            [b'\n', b'A'] => {
+                self.inp.in_bytes(cx, 1)?;
+                Format::Ascii
+            }
+            _ => return Err("unknown input format".into()),
+        };
+        let version = self.inp.integer(cx)?;
+        self.inp.integer(cx)?;
+        self.inp.integer(cx)?;
+        match version {
+            2 => {}
+            3 => {
+                let nelen = self.inp.integer(cx)?;
+                if !(0..=R_CODESET_MAX).contains(&nelen) {
+                    return Err("invalid length of encoding name".into());
+                }
+                self.inp.string(cx, nelen as usize)?;
+            }
+            _ => return Err("version".into()),
+        }
+        let flags = self.inp.integer(cx)?;
+        if flags & 255 == PROMSXP as i32 {
+            return Ok(true);
+        }
+        self.skip_flags(cx, flags)?;
+        Ok(self.runs_code)
+    }
+
+    /// [`Reader::skip_item`] of `InStringVec`'s strings, which it returns:
+    /// None for an element that is not a string a symbol can be made of
+    /// as it is (NA, or not ASCII: `installTrChar` would translate it).
+    // R: serialize.c:InStringVec
+    fn scan_string_vec(&mut self, cx: &Cx) -> Result<Option<Vec<Vec<u8>>>, String> {
+        if self.inp.integer(cx)? != 0 {
+            return Err("names in persistent strings are not supported yet".into());
+        }
+        let n = self.inp.integer(cx)?;
+        let mut v = Vec::new();
+        let mut plain = true;
+        for _ in 0..n.max(0) {
+            let flags = self.inp.integer(cx)?;
+            if flags & 255 != CHARSXP as i32 {
+                self.skip_flags(cx, flags)?;
+                plain = false;
+                continue;
+            }
+            let len = self.inp.integer(cx)?;
+            if len < 0 {
+                plain = false;
+                continue;
+            }
+            let b = self.inp.string(cx, len as usize)?;
+            plain &= b.is_ascii();
+            v.push(b);
+        }
+        Ok(plain.then_some(v))
+    }
+
     /// Skip an item: the stream's grammar, building nothing.
     pub(super) fn skip_item(&mut self, cx: &Cx) -> Result<(), String> {
         let flags = self.inp.integer(cx)?;
@@ -878,7 +988,25 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     return Ok(());
                 }
-                PERSISTSXP | PACKAGESXP | NAMESPACESXP => return self.skip_string_vec(cx),
+                NAMESPACESXP if self.scanning => {
+                    // (..getNamespace(info): a registered namespace, by
+                    // info[1], runs nothing a user sees)
+                    let names = self.scan_string_vec(cx)?;
+                    let registered = names.as_ref().and_then(|n| n.first()).is_some_and(|name| {
+                        // SAFETY: the registry is a live environment, its
+                        // binding's value a live object.
+                        unsafe {
+                            let ns = crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), name);
+                            matches!(ns, Ok(Some(e)) if e.typ() == ENVSXP)
+                        }
+                    });
+                    self.runs_code |= !registered;
+                    return Ok(());
+                }
+                PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
+                    self.runs_code |= self.scanning;
+                    return self.skip_string_vec(cx);
+                }
                 ALTREP_SXP => {
                     for _ in 0..3 {
                         self.skip_item(cx)?;

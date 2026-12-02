@@ -996,8 +996,16 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    representation). The jit slice (`tests/rt/jit`) runs once more with the
    JIT's compiles by cmp.R (`ROBIGO_RT_COMPILER=always`, `docs/g3.md`
    §9.1), every `compile-*` case required to pass whether marked or not
-   (the runner's `ROBIGO_CONF_REQUIRE`): the unmarked ones pass only there
-   until routing (#1029). A mode run compares with the production recordings and
+   (the runner's `ROBIGO_CONF_REQUIRE`). The conformance runs once more
+   with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
+   `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps
+   for robigo-rt's compiler, cmp.R compiles the same closure or loop under
+   watch, and the step fails on any closure outside base and the compiler
+   applied, condition signalled, promise forced that is not a lazy-load
+   fetch, or outcome or translated IR that differs, and on a run that
+   watched fewer than `WITNESS_FLOOR` compiles; its hand-offs
+   (`ROBIGO_JIT_HANDOFF_REPORT`, case and reason) must be exactly
+   `tests/rt/jit-handoffs.txt`'s. A mode run compares with the production recordings and
    leaves out the cases whose `.requires` names the identity the mode gives
    up (`inplace-identity`, `promise-identity`); it never adds markers. An
    observer compares the addresses of live objects only: under the moving

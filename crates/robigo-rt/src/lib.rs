@@ -75,6 +75,7 @@ pub mod platform;
 pub mod prims;
 pub mod print;
 pub mod printarray;
+pub mod purity;
 pub mod rconn;
 pub mod reader;
 pub mod repl;
@@ -85,6 +86,7 @@ mod specials;
 pub(crate) mod srcref;
 mod tailcall;
 mod tcache;
+pub mod witness;
 /// The translation cache's writer: its files, written at the end of the
 /// session that translated for it (`ROBIGO_TRANSLATION_CACHE_WRITE`).
 /// Where a translation-cache file's build ID begins (its header's
@@ -196,8 +198,10 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
-        compiler: jit::Compiler::from_env(),
+        compiler: std::cell::Cell::new(jit::Compiler::from_env()),
         jit_stats: jit::Stats::from_env(),
+        unlock_baseline: Default::default(),
+        witness: witness::Witness::from_env(),
     });
     // the connection table and the lazy-load databases' cache (L1)
     cx.set_ext(connections::Connections::new());
@@ -277,6 +281,13 @@ fn encode_string_hook(cx: &robigo_rtcore::Cx, b: &[u8], enc: robigo_rtcore::Enco
 /// modes in one process).
 pub fn set_materialize(cx: &mut Cx, on: bool) {
     prims::state(cx).materialize.set(on);
+}
+
+/// The compiler of later JIT compiles (`ROBIGO_RT_COMPILER`'s choice): for
+/// a session without base's R code and the compiler package, which only V2
+/// can compile in (tests).
+pub fn set_compiler(cx: &mut Cx, c: jit::Compiler) {
+    prims::state(cx).compiler.set(c);
 }
 
 /// Turn pure-closure inlining on or off for later calls (`ROBIGO_NO_INLINE`;
@@ -359,8 +370,10 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
-        compiler: st.compiler,
+        compiler: st.compiler.clone(),
         jit_stats: st.jit_stats.clone(),
+        unlock_baseline: st.unlock_baseline.clone(),
+        witness: st.witness.clone(),
     }
 }
 

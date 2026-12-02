@@ -1171,7 +1171,7 @@ class RtCi(unittest.TestCase):
         self.assertIn('"ROBIGO_CONF_REQUIRE"', src)
         # and robigo-rt the value
         jit = (HERE.parent / "crates/robigo-rt/src/jit.rs").read_text()
-        self.assertIn('Ok("always") => Compiler::Always', jit)
+        self.assertIn('Some(b"always") => Compiler::Always', jit)
 
     def test_a_step_with_a_failed_freeze_check_fails(self):
         # the cases passed or failed as the ratchet allows, but a process

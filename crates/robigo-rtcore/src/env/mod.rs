@@ -2713,6 +2713,13 @@ impl Cx {
         let l = self.binding_loc(sym, env)?;
         // SAFETY: as in `lock_binding`.
         unsafe { l.set_locked(self.iso(), false) };
+        // (robigo-rt's JIT routing: `Cx::watched_unlocks`)
+        let r = env.bind(self).sexp();
+        let iso = self.iso();
+        // SAFETY: a rooted environment (`binding_loc` checked it).
+        if unsafe { matches!(kind(iso, r), Kind::Base) || r.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 } {
+            iso.watched_unlocks.set(iso.watched_unlocks.get() + 1);
+        }
         Ok(())
     }
 
