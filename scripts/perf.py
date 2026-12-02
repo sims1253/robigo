@@ -716,7 +716,7 @@ def rt_with_gnur(spec, doc):
     measurement `doc`: its instructions per row, and its peak RSS where it
     measured a program."""
     return {**spec, "gnur": {**spec["gnur"], "instr": doc["instr"],
-                             "rss": {**spec["gnur"].get("rss", {}), **doc["rss"]}}}
+                             "rss": {**spec["gnur"].get("rss", {}), **doc.get("rss", {})}}}
 
 
 def rt_gnur_errors(doc, pin, sig):
@@ -933,7 +933,8 @@ def cmd_rt_bars(a):
             for e in errors:
                 print(f"rt-bars: {a.gnur}: {e}")
             return 1
-    errors = rt_rss_method_errors(spec, doc["rss"] if doc else ())
+    # (rt_gnur_errors lets a file without RSS pass: the caps then gate every program)
+    errors = rt_rss_method_errors(spec, doc.get("rss", {}) if doc else ())
     if errors:
         for e in errors:
             print(f"rt-bars: {os.path.relpath(a.bars, ROOT)}: {e}")

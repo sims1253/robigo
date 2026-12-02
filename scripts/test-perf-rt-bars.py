@@ -318,6 +318,18 @@ class Machine(unittest.TestCase):
         self.assertIn("read by other", perf.rt_gnur_errors({**doc, "rss_method": "other"}, "4.6.2", "abc")[0])
         self.assertEqual(perf.rt_gnur_errors({**old, "rss": {}}, "4.6.2", "abc"), [])  # no RSS, nothing to compare
 
+    def test_a_gnur_file_without_rss_leaves_the_caps_to_gate(self):
+        # a file rt_gnur_errors passes without an "rss" key: no KeyError, and
+        # every program held against GNU R falls back to the bars file's caps
+        doc = {"version": "4.6.2", "cpu_signature": "abc", "cpu": "x", "cache_model": perf.PINNED_CACHE,
+               "instr": {"plain": 1}}
+        self.assertEqual(perf.rt_gnur_errors(doc, "4.6.2", "abc"), [])
+        spec = {"gnur": {"rss": {"p.R": 42000}}, "rss": [{"program": "p.R", "against": ["gnur"]}]}
+        self.assertEqual(perf.rt_with_gnur(spec, doc)["gnur"]["rss"], {"p.R": 42000})
+        self.assertIn("wait4 ru_maxrss", perf.rt_rss_method_errors(spec, doc.get("rss", {}))[0])
+        self.assertEqual(perf.rt_rss_method_errors({**spec, "gnur": {**spec["gnur"], "rss_method": perf.RSS_METHOD}},
+                                                   doc.get("rss", {})), [])
+
     def test_rt_gnur_records_how_it_read_the_peak_rss(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "g.json")
