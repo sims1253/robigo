@@ -1,0 +1,6 @@
+8.25 10.23 7.33 11/1183 590858
+evicted: the exec's own faults: x: VmHWM [23936]; last run at exit: {'VmHWM': 23936, 'VmRSS': 23936, 'RssAnon': 15340, 'RssFile': 8596, 'RssShmem': 0}; {'anon': 15340, 'file:binary': 5632, 'file:trees': 0, 'file:libs': 2736, 'file:other': 228}
+read in 64 KiB chunks (sha256): x: VmHWM [24400]; last run at exit: {'VmHWM': 24400, 'VmRSS': 24400, 'RssAnon': 15340, 'RssFile': 9060, 'RssShmem': 0}; {'anon': 15340, 'file:binary': 6096, 'file:trees': 0, 'file:libs': 2736, 'file:other': 228}
+read with cat: x: VmHWM [24000]; last run at exit: {'VmHWM': 24000, 'VmRSS': 24000, 'RssAnon': 15340, 'RssFile': 8660, 'RssShmem': 0}; {'anon': 15340, 'file:binary': 5696, 'file:trees': 0, 'file:libs': 2736, 'file:other': 228}
+evicted again: x: VmHWM [23936]; last run at exit: {'VmHWM': 23936, 'VmRSS': 23936, 'RssAnon': 15340, 'RssFile': 8596, 'RssShmem': 0}; {'anon': 15340, 'file:binary': 5632, 'file:trees': 0, 'file:libs': 2736, 'file:other': 228}
+9.20 10.40 7.40 9/1180 591556

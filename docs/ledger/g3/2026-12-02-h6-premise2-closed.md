@@ -4,13 +4,15 @@ H6's premise 2 (`2026-11-21-h6-bar.md`), run under its amendment
 (`2026-12-02-h6-premise2-amendment.md`), closes with the numbers and no
 code. Since `060c20af`, `suite/binarytrees.R`'s peak RSS rose by 1.3–1.4 MiB
 with the same boot, and robigo-heap's peak did not rise. Main's default
-boot (`rdb`) adds 6.1 MiB more, which is boot memory. The records are in
+boot (`rdb`) adds 6.1 MiB more: 4.4 MiB of the boot's anonymous memory,
+the rest its trees' mapped files, the binary and libraries. The records are in
 `data/2026-12-02-h6-binarytrees-rss/`.
 
 ### What ran
 
-- **`scripts/rss.py`** as this PR fixes it: VmHWM at the exit stop, ASLR
-  off. `/bin/true` measured 1,716 KiB on the desktop and 1,340 KiB in the
+- **`scripts/rss.py`** as this PR first fixed it: VmHWM at the exit stop,
+  ASLR off. The eviction of the binary's cached pages came later, after
+  Sol's review ("The page cache moves the binary's pages"). `/bin/true` measured 1,716 KiB on the desktop and 1,340 KiB in the
   container, the floor every run was checked against.
 - **Binaries** (`binaries.txt`: sha256, GNU build ID, size). Release,
   `--locked`, one build at a time, `-j6`, each in a private target:
@@ -85,20 +87,149 @@ to 34.7 MB between the two commits (`binaries.txt`).
 
 Nothing is investigated. H6 changes no heap code for this item.
 
-### What main's default costs, and the bars
+### Where the pages are at the peak
 
-From `060c20af` to main's default boot the peak rises by 7,584 KiB
-(23,020 → 30,604, desktop):
-- +1,376 KiB: the larger binary's pages (pair M1);
-- +6,200 KiB: the rdb boot against M1's loader on the same binary. Of
-  that, 4,460 KiB is anonymous (the boot's heap and tables) and the rest is
-  file pages (the databases and the trees);
-- +8 KiB: `2ed9b23f4` to main.
+Sol's review (round 1) found that an earlier draft of this section took the
+anonymous peaks' difference from other runs than the peaks' difference.
+System-call stops change the total, so that attribution did not hold.
+`exitmaps.py` now splits each peak into mappings, reading
+`/proc/PID/smaps` at the same stop as the peak:
+- **without stops:** at the exit stop, where `rss.py` reads VmHWM;
+- **with stops:** at the system-call stop with the highest VmRSS.
 
-`benchmarks/rt/m1-bars.toml` holds binarytrees to `today`'s 32,156 KiB and
-GNU R's 42,428 KiB. Main reads 30,604 KiB, 4.8% under `today`'s cap. That
-is inside perf.py's 5% warning margin (`RSS_MARGIN_WARN`), so rt-bars will
-warn on it once it measures with the fixed `rss.py`.
+Each mapping's resident pages are split into anonymous pages and file
+pages. The file pages are grouped by owner: the binary, the R_HOME trees
+(`.robigo/`), the shared libraries, and other files. Three runs were made per
+configuration and mode (`desktop-exitmaps*`, `ci-container-exitmaps*`;
+the container's in perf-rt's image with the CI-built binaries). The method
+is `rss.py`'s as fixed below (the binary's cached pages are evicted first). Each binary booted from trees
+written by the same build.
+
+KiB at the peak. For the three newer configurations, VmRSS at the exit
+equals VmHWM, and the highest stop gives the same numbers. So these
+numbers are the peak of `rss.py`'s own runs, with no stops.
+
+| configuration | peak | anonymous | binary | trees | libraries | other |
+|---|---:|---:|---:|---:|---:|---:|
+| desktop: `2ed9b23f4`, M1's loader | 23,936 | 15,340 | 5,632 | 0 | 2,736 | 228 |
+| desktop: `2ed9b23f4`, rdb | 30,432 | 19,800 | 6,080 | 1,332 | 2,992 | 228 |
+| desktop: `853f8fa21`, rdb | 30,456 | 19,788 | 6,116 | 1,332 | 2,992 | 228 |
+| container: `2ed9b23f4`, M1's loader | 23,572 | 15,340 | 5,628 | 0 | 2,440 | 164 |
+| container: `2ed9b23f4`, rdb | 30,256 | 19,808 | 6,012 | 1,664 | 2,608 | 164 |
+| container: `853f8fa21`, rdb | 30,328 | 19,780 | 6,112 | 1,664 | 2,608 | 164 |
+
+`060c20af` unmaps its heap before it exits: its exit stop holds 6,156 KiB
+(desktop). So its split comes from the highest stop:
+- desktop: 23,120 = 17,936 anonymous + 2,768 binary + 2,408 libraries + 8;
+- container: 22,876 = 17,940 + 2,772 + 2,156 + 8.
+
+That sum is 244 KiB above `060c20af`'s own VmHWM on the desktop (22,876)
+and 180 KiB above it in the container (22,696). The newer binaries' VmHWM
+equals their page-table sum. We did not find why.
+
+**What main's default costs.** On the same binary (`2ed9b23f4`), the rdb
+boot adds 6,496 KiB to M1's loader on the desktop and 6,684 KiB in the
+container:
+
+| | desktop | container |
+|---|---:|---:|
+| anonymous (the boot's heap and tables) | +4,460 | +4,468 |
+| the trees' mapped files | +1,332 | +1,664 |
+| the binary's pages | +448 | +384 |
+| libraries | +256 | +168 |
+
+From `060c20af` to `2ed9b23f4`, both on M1's loader, the page-table peaks
+differ as follows:
+- anonymous memory: −2,596 KiB (desktop) and −2,600 KiB (container);
+- the binary's pages: +2,864 and +2,856;
+- libraries and other files: +548 and +440.
+
+The binary grew from 16.0 MB to 34.7 MB. This confirms the close above.
+
+### The page cache moves the binary's pages
+
+The binary's resident pages depend on how its file got into the page
+cache. Fault-around and large folios can map more pages than the one that
+faulted, and what the cache holds depends on how the file was read. Each
+run below evicted the binary's pages first (`posix_fadvise`
+`DONTNEED`), then filled the cache one way, then ran
+(`pagecache.py`, `desktop-pagecache.txt`):
+
+| `2ed9b23f4`, M1's loader, desktop | VmHWM | binary's pages |
+|---|---:|---:|
+| evicted: the exec's own faults | 23,936 | 5,632 |
+| read in 64 KiB chunks (a sha256, as `pair.py` does) | 24,400 | 6,096 |
+| read with `cat` | 24,000 | 5,696 |
+| evicted again | 23,936 | 5,632 |
+
+That is up to 464 KiB, 1.9% of the peak, from the cache alone. It is
+almost all of `rss.py`'s 2% threshold (`RSS_THRESHOLD`). The sessions above
+ran after `pair.py` had hashed each binary, so their medians agree with one
+another but include this effect. `rss.py` now evicts the binary's cached
+pages before every run, as `evict()`. The method is recorded as
+`RSS_METHOD = "vmhwm-exit-aslr-off-evicted"`. The shared libraries stay as
+the system caches them. With the eviction, the pairs read:
+
+| pair | desktop | container |
+|---|---|---|
+| M1's loader | 22,876 → 23,936 (+1,060) | 22,696 → 23,572 (+876) |
+| rdb | 30,432 → 30,456 (+24) | 30,256 → 30,328 (+72) |
+
+The close does not change: the heap did not rise.
+
+### The bars
+
+- **GNU R's caps.** `benchmarks/rt/m1-bars.toml` holds GNU R's caps in
+  `[gnur.rss]`. They are re-measured with the fixed `rss.py` in perf-rt's
+  image, with the stock build and five runs, and have no range:
+  42,276 / 54,316 / 123,680 KiB (`gnur-caps-container.*`).
+- **The method version.** The caps carry the method that read them
+  (`[gnur] rss_method`). `rt-bars` refuses any GNU R RSS read another way:
+  - an `rt-gnur` file without `rss_method` or with another value;
+  - the bars file's own caps, for any program that no `rt-gnur` file
+    measured.
+
+  CI's `rt-gnur` cache key hashes `rss.py` and `perf.py`, so CI measures
+  GNU R again.
+- **Today's cap.** `today`'s 32,156 KiB for binarytrees is now labeled a
+  policy cap. It is M1's E2 bar, which was read with `ru_maxrss`, and the
+  foreman keeps it. Main reads 30,456 KiB on the desktop and 30,328 KiB in
+  the container. That is 5.3% and 5.7% under the cap, just outside the 5%
+  warning margin (`RSS_MARGIN_WARN`).
+- **Sol's measurement.** Sol measured main with VmHWM in perf-rt's image,
+  before the eviction existed:
+  - main: binarytrees 28,944, listgrow 52,504, churn 86,680 KiB;
+  - GNU R: 42,340, 54,380, 123,744 KiB.
+
+  Every bar passed. listgrow warned (3.5% under GNU R).
+
+### Historical RSS records
+
+The following were read with `wait4`'s `ru_maxrss`:
+- D5's binarytrees readings (`2026-11-16-d5-recycle.md`);
+- M1's exit readings (`2026-11-16-m1-exit-evidence.md`);
+- the M1 baselines' RSS table (`docs/ledger/g3.md`), and E2's 32,156 from it;
+- m2m3-bars' peak-RSS table (`2026-11-17-m2m3-bars.md`, all eight
+  programs);
+- the replaced `[gnur.rss]` values;
+- the churn decision's MB figures in `m1-bars.toml`.
+
+They are now historical:
+- A reading under about 26 MiB may be the floor (the amendment).
+- A reading above that is the program's own peak, but it was read with ASLR
+  on and with the page cache as found.
+
+Compare them with new readings only after measuring both sides again.
+
+None of them is reused as a baseline. GNU R's caps are re-measured above.
+`today`'s 32,156 KiB stays as the foreman's policy cap. D8's, D13's and
+D12's rules measure their variants against each other in one session
+(X3 did; X8 was decided without an RSS bar). rt-bars measures main's
+binary on the same runner every time. Every robigo-rt peak since this PR
+is read with `RSS_METHOD`.
+
+`docs/ledger/g3.md`'s protocol and `docs/verification.md` now give the new
+method.
 
 ### A correction to the amendment's history
 

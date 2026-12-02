@@ -1,0 +1,349 @@
+{
+ "stops": true,
+ "runs": {
+  "m1-060c20af": [
+   {
+    "hwm_kib": 22684,
+    "status": {
+     "VmHWM": 22684,
+     "VmRSS": 6152,
+     "RssAnon": 864,
+     "RssFile": 5288,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 864,
+     "file:binary": 2768,
+     "file:trees": 0,
+     "file:libs": 2512,
+     "file:other": 8
+    },
+    "anon_peak_kib": 17936,
+    "at_top": {
+     "VmRSS": 23120,
+     "groups": {
+      "anon": 17936,
+      "file:binary": 2768,
+      "file:trees": 0,
+      "file:libs": 2408,
+      "file:other": 8
+     }
+    }
+   },
+   {
+    "hwm_kib": 22300,
+    "status": {
+     "VmHWM": 22300,
+     "VmRSS": 6152,
+     "RssAnon": 864,
+     "RssFile": 5288,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 864,
+     "file:binary": 2768,
+     "file:trees": 0,
+     "file:libs": 2512,
+     "file:other": 8
+    },
+    "anon_peak_kib": 17936,
+    "at_top": {
+     "VmRSS": 23120,
+     "groups": {
+      "anon": 17936,
+      "file:binary": 2768,
+      "file:trees": 0,
+      "file:libs": 2408,
+      "file:other": 8
+     }
+    }
+   },
+   {
+    "hwm_kib": 22876,
+    "status": {
+     "VmHWM": 22876,
+     "VmRSS": 6152,
+     "RssAnon": 864,
+     "RssFile": 5288,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 864,
+     "file:binary": 2768,
+     "file:trees": 0,
+     "file:libs": 2512,
+     "file:other": 8
+    },
+    "anon_peak_kib": 17936,
+    "at_top": {
+     "VmRSS": 23120,
+     "groups": {
+      "anon": 17936,
+      "file:binary": 2768,
+      "file:trees": 0,
+      "file:libs": 2408,
+      "file:other": 8
+     }
+    }
+   }
+  ],
+  "m1-2ed9b23f4": [
+   {
+    "hwm_kib": 23936,
+    "status": {
+     "VmHWM": 23936,
+     "VmRSS": 23936,
+     "RssAnon": 15340,
+     "RssFile": 8596,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 15340,
+     "file:binary": 5632,
+     "file:trees": 0,
+     "file:libs": 2736,
+     "file:other": 228
+    },
+    "anon_peak_kib": 15340,
+    "at_top": {
+     "VmRSS": 23936,
+     "groups": {
+      "anon": 15340,
+      "file:binary": 5632,
+      "file:trees": 0,
+      "file:libs": 2736,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 23936,
+    "status": {
+     "VmHWM": 23936,
+     "VmRSS": 23936,
+     "RssAnon": 15340,
+     "RssFile": 8596,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 15340,
+     "file:binary": 5632,
+     "file:trees": 0,
+     "file:libs": 2736,
+     "file:other": 228
+    },
+    "anon_peak_kib": 15340,
+    "at_top": {
+     "VmRSS": 23936,
+     "groups": {
+      "anon": 15340,
+      "file:binary": 5632,
+      "file:trees": 0,
+      "file:libs": 2736,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 23936,
+    "status": {
+     "VmHWM": 23936,
+     "VmRSS": 23936,
+     "RssAnon": 15340,
+     "RssFile": 8596,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 15340,
+     "file:binary": 5632,
+     "file:trees": 0,
+     "file:libs": 2736,
+     "file:other": 228
+    },
+    "anon_peak_kib": 15340,
+    "at_top": {
+     "VmRSS": 23936,
+     "groups": {
+      "anon": 15340,
+      "file:binary": 5632,
+      "file:trees": 0,
+      "file:libs": 2736,
+      "file:other": 228
+     }
+    }
+   }
+  ],
+  "rdb-2ed9b23f4": [
+   {
+    "hwm_kib": 30432,
+    "status": {
+     "VmHWM": 30432,
+     "VmRSS": 30432,
+     "RssAnon": 19800,
+     "RssFile": 10632,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19800,
+     "file:binary": 6080,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19800,
+    "at_top": {
+     "VmRSS": 30432,
+     "groups": {
+      "anon": 19800,
+      "file:binary": 6080,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 30432,
+    "status": {
+     "VmHWM": 30432,
+     "VmRSS": 30432,
+     "RssAnon": 19800,
+     "RssFile": 10632,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19800,
+     "file:binary": 6080,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19800,
+    "at_top": {
+     "VmRSS": 30432,
+     "groups": {
+      "anon": 19800,
+      "file:binary": 6080,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 30432,
+    "status": {
+     "VmHWM": 30432,
+     "VmRSS": 30432,
+     "RssAnon": 19800,
+     "RssFile": 10632,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19800,
+     "file:binary": 6080,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19800,
+    "at_top": {
+     "VmRSS": 30432,
+     "groups": {
+      "anon": 19800,
+      "file:binary": 6080,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   }
+  ],
+  "rdb-853f8fa21": [
+   {
+    "hwm_kib": 30456,
+    "status": {
+     "VmHWM": 30456,
+     "VmRSS": 30456,
+     "RssAnon": 19788,
+     "RssFile": 10668,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19788,
+     "file:binary": 6116,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19788,
+    "at_top": {
+     "VmRSS": 30456,
+     "groups": {
+      "anon": 19788,
+      "file:binary": 6116,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 30456,
+    "status": {
+     "VmHWM": 30456,
+     "VmRSS": 30456,
+     "RssAnon": 19788,
+     "RssFile": 10668,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19788,
+     "file:binary": 6116,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19788,
+    "at_top": {
+     "VmRSS": 30456,
+     "groups": {
+      "anon": 19788,
+      "file:binary": 6116,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   },
+   {
+    "hwm_kib": 30456,
+    "status": {
+     "VmHWM": 30456,
+     "VmRSS": 30456,
+     "RssAnon": 19788,
+     "RssFile": 10668,
+     "RssShmem": 0
+    },
+    "groups": {
+     "anon": 19788,
+     "file:binary": 6116,
+     "file:trees": 1332,
+     "file:libs": 2992,
+     "file:other": 228
+    },
+    "anon_peak_kib": 19788,
+    "at_top": {
+     "VmRSS": 30456,
+     "groups": {
+      "anon": 19788,
+      "file:binary": 6116,
+      "file:trees": 1332,
+      "file:libs": 2992,
+      "file:other": 228
+     }
+    }
+   }
+  ]
+ }
+}
