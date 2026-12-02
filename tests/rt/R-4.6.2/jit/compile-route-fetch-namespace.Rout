@@ -1,0 +1,120 @@
+NULL
+[1] 1001
+[1] 1002
+[1] "compiler"
+[[1]]
+print(h(i))
+
+[[2]]
+h(i)
+
+[[3]]
+compiler:::tryCmpfun(function (x) 
+{
+    for (j in 1) NULL
+    f2(x) * 2
+})
+
+[[4]]
+tryCatch(cmpfun(f), error = function(e) {
+    notifyCompilerError(paste(e$message, "at", deparse(e$call)))
+    f
+})
+
+[[5]]
+tryCatchList(expr, classes, parentenv, handlers)
+
+[[6]]
+tryCatchOne(expr, names, parentenv, handlers[[1L]])
+
+[[7]]
+doTryCatch(return(expr), name, parentenv, handler)
+
+[[8]]
+cmpfun(f)
+
+[[9]]
+genCode(body(f), ncntxt, loc = loc)
+
+[[10]]
+cmp(e, cb, cntxt, setloc = FALSE)
+
+[[11]]
+cmpCall(e, cb, cntxt)
+
+[[12]]
+tryInline(call, cb, cntxt)
+
+[[13]]
+h(e, cb, cntxt)
+
+[[14]]
+cmp(subexp, cb, cntxt, setloc = FALSE)
+
+[[15]]
+cmpCall(e, cb, cntxt)
+
+[[16]]
+tryInline(call, cb, cntxt)
+
+[[17]]
+h(e, cb, cntxt)
+
+[[18]]
+cmpPrim2(e, cb, MUL.OP, cntxt)
+
+[[19]]
+cmp(e[[2]], cb, ncntxt)
+
+[[20]]
+cmpCall(e, cb, cntxt)
+
+[[21]]
+findFunDef(fun, cntxt)
+
+[[22]]
+get(var, frame, inherits = FALSE)
+
+[[23]]
+..getNamespace(c("robigoNoSuchNs", "1.0"), "<unknown>")
+
+[[24]]
+.Internal(getRegisteredNamespace(name)) %||% tryCatch(loadNamespace(name), 
+    error = function(e) {
+        tr <- Sys.getenv("_R_NO_REPORT_MISSING_NAMESPACES_")
+        if (tr == "false" || (where != "<unknown>" && !nzchar(tr))) {
+            warning(gettextf("namespace %s is not available and has been replaced\nby .GlobalEnv when processing object %s", 
+                sQuote(name)[1L], sQuote(where)), domain = NA, 
+                call. = FALSE, immediate. = TRUE)
+            if (nzchar(Sys.getenv("_R_CALLS_MISSING_NAMESPACES_"))) 
+                print(sys.calls())
+        }
+        .GlobalEnv
+    })
+
+[[25]]
+tryCatch(loadNamespace(name), error = function(e) {
+    tr <- Sys.getenv("_R_NO_REPORT_MISSING_NAMESPACES_")
+    if (tr == "false" || (where != "<unknown>" && !nzchar(tr))) {
+        warning(gettextf("namespace %s is not available and has been replaced\nby .GlobalEnv when processing object %s", 
+            sQuote(name)[1L], sQuote(where)), domain = NA, call. = FALSE, 
+            immediate. = TRUE)
+        if (nzchar(Sys.getenv("_R_CALLS_MISSING_NAMESPACES_"))) 
+            print(sys.calls())
+    }
+    .GlobalEnv
+})
+
+[[26]]
+tryCatchList(expr, classes, parentenv, handlers)
+
+[[27]]
+tryCatchOne(expr, names, parentenv, handlers[[1L]])
+
+[[28]]
+value[[3L]](cond)
+
+[1] 202
+[1] 204
+[1] "R_GlobalEnv"
+done

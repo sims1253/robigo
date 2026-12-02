@@ -1,8 +1,3 @@
-# INTERIM(C1), until the routing of the council's ruling of 2026-12-01
-# (its step 3, #1029): recorded, not ratcheted. At the default
-# ROBIGO_RT_COMPILER=v2 the JIT's compile is robigo-rt's Rust compiler
-# (V2), whose output differs here; with the JIT's compiles cmp.R's
-# (ROBIGO_RT_COMPILER=always, rt-ci's step) robigo-rt gives GNU R's.
 # compilerOptions are read in every compile, as cmp.R reads them: at the
 # compile's entry (make.toplevelContext) and again for each function
 # context (make.functionContext: the closure's body, and each `function`

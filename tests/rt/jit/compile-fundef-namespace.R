@@ -1,8 +1,3 @@
-# INTERIM(C1), until the routing of the council's ruling of 2026-12-01
-# (its step 3, #1029): recorded, not ratcheted. At the default
-# ROBIGO_RT_COMPILER=v2 the JIT's compile is robigo-rt's Rust compiler
-# (V2), whose output differs here; with the JIT's compiles cmp.R's
-# (ROBIGO_RT_COMPILER=always, rt-ci's step) robigo-rt gives GNU R's.
 # A closure of source made at run time under a namespace is compiled by
 # the JIT as any other, and cmpCall's findFunDef check of a call it does
 # not inline forces a lazy binding of the name. (A loop: R_CheckJIT

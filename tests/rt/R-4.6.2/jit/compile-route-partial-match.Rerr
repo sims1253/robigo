@@ -1,0 +1,4 @@
+Warning in match.call(definition, call, expand.dots, envir) :
+  partial argument match of 'val' to 'value'
+Warning in g(val = 1) : partial argument match of 'val' to 'value'
+Warning in g(val = 1) : partial argument match of 'val' to 'value'

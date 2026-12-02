@@ -1,0 +1,32 @@
+frames: 28 
+callers:
+  print
+  f
+  compiler:::tryCmpfun
+  tryCatch
+  tryCatchList
+  tryCatchOne
+  doTryCatch
+  cmpfun
+  genCode
+  cmp
+  cmpCall
+  tryInline
+  h
+  cmp
+  constantFold
+  constantFoldCall
+  tryCatch
+  tryCatchList
+  tryCatchOne
+  doTryCatch
+  tryCatchList
+  tryCatchOne
+  doTryCatch
+  checkConst
+  %in%
+  mode
+  do.call
+  +.cls
+parent is the compiler's: TRUE 
+[1] 1
