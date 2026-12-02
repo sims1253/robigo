@@ -1,0 +1,17 @@
+robigo: x3/bin/h32-n48/robigo-rt: sha256 b1f0b0e38f7ecf22, build ID f30bfe79df10d146, modified 2026-11-17T07:11:23Z; checkout nightly-2026-11-16-363-g4c05e858
+| row | group | robigo instr |
+|---|---|---:|
+| plain | calls | 4,583 |
+| defaults | calls | 5,680 |
+| named | calls | 4,323 |
+| env-fn | calls | 3,996 |
+| superassign | calls | 8,297 |
+| s3 | calls | 18,776 |
+| fib | suite | 29,407,151 |
+| binarytrees | suite | 5,635,809 |
+| e7-paste | e7 | 96,096 |
+| e7-match | e7 | 96,034 |
+| e7-unique | e7 | 123,000 |
+| scalars | layout | 6,576 |
+| plist | layout | 74,563 |
+| henv | layout | 10,339 |

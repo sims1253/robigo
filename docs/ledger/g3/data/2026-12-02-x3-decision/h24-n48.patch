@@ -1,0 +1,1020 @@
+diff --git a/crates/robigo-heap/src/gc.rs b/crates/robigo-heap/src/gc.rs
+index ee24732f1..9c11be032 100644
+--- a/crates/robigo-heap/src/gc.rs
++++ b/crates/robigo-heap/src/gc.rs
+@@ -63,8 +63,12 @@ fn not_a_vector_type(t: u8) -> ! {
+ 
+ /// A vector's allocation: its bytes (header included, rounded to 16) and
+ /// GNU R's count of its data in VECRECs, or None past the address space.
+-fn vector_size(t: u8, n: usize) -> Option<(usize, usize)> {
+-    Some((crate::layout::vector_bytes(t, n)?, vec_cells(t, n)))
++/// With `TL`, room for a TRUELENGTH word at the end (D8's h24:
++/// `layout::vector`), which GNU R's count does not see.
++#[inline(always)]
++fn vector_size<const TL: bool>(t: u8, n: usize) -> Option<(usize, usize)> {
++    let bytes = if TL { crate::layout::vector_bytes_tl(t, n)? } else { crate::layout::vector_bytes(t, n)? };
++    Some((bytes, vec_cells(t, n)))
+ }
+ 
+ /// The VECRECs of a request too large to compute exactly: for GNU R's
+@@ -84,7 +88,7 @@ fn request_cells(req: NeedGc) -> Result<usize, AllocError> {
+     }
+     // (a CHARSXP's cells count its NUL: vec_cells adds it; a saturated
+     // length is past the address space)
+-    vector_size(t, n)
++    vector_size::<false>(t, n)
+         .filter(|_| n as u64 != NeedGc::LENGTH)
+         .map(|(_, cells)| cells)
+         .ok_or(AllocError::CannotAllocate { vecrecs: vecrecs_saturating(t, n) })
+@@ -875,7 +879,7 @@ impl Core {
+                 self.immortal_chars += 1;
+             }
+             let b = self.heap.block_of(x.0);
+-            if (*b).magic == 0x524f4249474f4241 {
++            if (*b).magic == crate::heap::BLOCK_MAGIC {
+                 (*b).immortals += 1;
+             }
+             // large objects: the sweeper keeps them by the flag
+@@ -1268,37 +1272,53 @@ impl Core {
+             // small atomic vectors: no overflow check, no fill
+             let x = self.alloc_object(t, n, granule_round(data_off(t) + n * esz), vec_cells(t, n))?;
+             // SAFETY: at least the vector header was requested, and a fresh
+-            // vector of a type with elements has its length fields there.
+-            unsafe {
+-                x.set_std_len(n as isize);
+-                x.set_truelen(0);
+-            }
++            // vector of a type with elements has its length word there (and
++            // no TRUELENGTH word: it reads 0).
++            unsafe { x.set_std_len(n as isize) };
+             return Ok(x);
+         }
+-        self.alloc_vector_slow(t, n)
++        self.alloc_vector_slow::<false>(t, n)
+     }
+ 
+-    fn alloc_vector_slow(&mut self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
++    /// [`Core::alloc_vector`] with a TRUELENGTH word, 0 (D8's h24,
++    /// `layout::vector`): for what GNU R gives a TRUELENGTH, a growable
++    /// vector or a hash table. Never collects.
++    ///
++    /// # Panics
++    /// If `t` is not a vector type, or is CHARSXP (whose word is in its
++    /// header: `mk_char`).
++    pub fn alloc_vector_tl(&mut self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
++        assert!(t != CHARSXP, "robigo: a CHARSXP has its TRUELENGTH word");
++        self.alloc_vector_slow::<true>(t, n)
++    }
++
++    fn alloc_vector_slow<const TL: bool>(&mut self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
+         if crate::elt_size(t) == 0 {
+             not_a_vector_type(t);
+         }
+-        let (bytes, cells) = vector_size(t, n).ok_or(NeedGc::new(t, n))?;
++        let (bytes, cells) = vector_size::<TL>(t, n).ok_or(NeedGc::new(t, n))?;
+         let x = self.alloc_sized(t, n, bytes, cells)?;
+-        // SAFETY: fresh, of `bytes` bytes for `n` elements of `t`.
+-        unsafe { self.init_vector(x, t, n) };
++        // SAFETY: fresh, of `bytes` bytes for `n` elements of `t`, with the
++        // word when `TL`.
++        unsafe { self.init_vector::<TL>(x, t, n) };
+         Ok(x)
+     }
+ 
+-    /// Set a fresh vector's lengths and fill what GNU R fills.
++    /// Set a fresh vector's length, its TRUELENGTH word when it has one, and
++    /// fill what GNU R fills.
+     ///
+     /// # Safety
+-    /// `x` must be fresh, of type `t`, with room for `n` elements.
+-    unsafe fn init_vector(&self, x: Sexp, t: u8, n: usize) {
++    /// `x` must be fresh, of type `t`, with room for `n` elements, and for
++    /// the word at its allocation's end when `TL`.
++    unsafe fn init_vector<const TL: bool>(&self, x: Sexp, t: u8, n: usize) {
+         // SAFETY: the caller's contract, and for the filled types the
+         // element size is a pointer's, so the `n` writes stay in the payload.
+         unsafe {
+             x.set_std_len(n as isize);
+-            x.set_truelen(0);
++            if TL {
++                x.set_extra_raw(crate::extra::vector::TL_WORD);
++                x.set_truelen(0);
++            }
+             let d = x.0.add(data_off(t)) as *mut Sexp;
+             match t {
+                 STRSXP => {
+@@ -1353,7 +1373,6 @@ impl Core {
+         unsafe {
+             x.set_flags(flags::EXTDATA);
+             x.set_std_len(n as isize);
+-            x.set_truelen(0);
+             *(x.0.add(extdata::OFF_PTR) as *mut *mut u8) = data;
+             *(x.0.add(extdata::OFF_OWNER) as *mut usize) = owner;
+             *(x.0.add(extdata::OFF_RELEASE) as *mut Option<ReleaseFn>) = release;
+@@ -1392,11 +1411,42 @@ impl Core {
+         t: u8,
+         n: usize,
+         roots: &mut R,
++    ) -> Result<Sexp, AllocError> {
++        // SAFETY: the caller's contract.
++        unsafe { self.alloc_rooted_as::<false, R>(t, n, roots) }
++    }
++
++    /// [`Core::alloc_rooted`] with a TRUELENGTH word, 0 ([`Core::alloc_vector_tl`]).
++    ///
++    /// # Safety
++    /// As for [`Core::alloc_rooted`].
++    ///
++    /// # Panics
++    /// If `t` is not a vector type, or is CHARSXP.
++    pub unsafe fn alloc_rooted_tl<R: Trace + ?Sized>(
++        &mut self,
++        t: u8,
++        n: usize,
++        roots: &mut R,
++    ) -> Result<Sexp, AllocError> {
++        assert!(t != CHARSXP, "robigo: a CHARSXP has its TRUELENGTH word");
++        // SAFETY: the caller's contract.
++        unsafe { self.alloc_rooted_as::<true, R>(t, n, roots) }
++    }
++
++    /// # Safety
++    /// As for [`Core::alloc_rooted`].
++    #[inline(always)]
++    unsafe fn alloc_rooted_as<const TL: bool, R: Trace + ?Sized>(
++        &mut self,
++        t: u8,
++        n: usize,
++        roots: &mut R,
+     ) -> Result<Sexp, AllocError> {
+         if crate::elt_size(t) == 0 {
+             not_a_vector_type(t);
+         }
+-        let Some((bytes, cells)) = vector_size(t, n) else {
++        let Some((bytes, cells)) = vector_size::<TL>(t, n) else {
+             return Err(AllocError::CannotAllocate { vecrecs: vecrecs_saturating(t, n) });
+         };
+         if self.stats_mode != StatsMode::Off {
+@@ -1423,10 +1473,10 @@ impl Core {
+             return Err(AllocError::CannotAllocate { vecrecs: cells });
+         };
+         // SAFETY: `p` is fresh, of `bytes` (at least 16) bytes for `n`
+-        // elements of `t`.
++        // elements of `t`, with the word when `TL`.
+         let x = unsafe {
+             let x = self.init_header(p, t);
+-            self.init_vector(x, t, n);
++            self.init_vector::<TL>(x, t, n);
+             x
+         };
+         self.count(bytes, cells);
+@@ -2018,7 +2068,7 @@ impl Core {
+             // marks live beside the objects (the block's mark bitmap, a
+             // large chunk's header word): marking never writes an object
+             let b = (p.0 as usize & !(BLOCK - 1)) as *mut Block;
+-            if (*b).magic == 0x524f4249474f4241 {
++            if (*b).magic == crate::heap::BLOCK_MAGIC {
+                 let g = (p.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
+                 let w = (*b).marks.as_mut_ptr().add(g >> 6);
+                 let bit = 1u64 << (g & 63);
+@@ -2048,7 +2098,7 @@ impl Core {
+                 return true;
+             }
+             let b = (p.0 as usize & !(BLOCK - 1)) as *mut Block;
+-            if (*b).magic == 0x524f4249474f4241 {
++            if (*b).magic == crate::heap::BLOCK_MAGIC {
+                 let g = (p.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
+                 (*b).marks[g >> 6] & (1u64 << (g & 63)) != 0
+             } else {
+diff --git a/crates/robigo-heap/src/gc/mover.rs b/crates/robigo-heap/src/gc/mover.rs
+index ef3cd02f7..b0b725832 100644
+--- a/crates/robigo-heap/src/gc/mover.rs
++++ b/crates/robigo-heap/src/gc/mover.rs
+@@ -178,7 +178,11 @@ impl Core {
+             let Some(i) = self.heap.chunks.iter().position(|c| c.base == base) else { continue };
+             let c = self.heap.chunks[i];
+             let p = (base + DATA_OFF) as *mut u8;
+-            let size = c.end - base - DATA_OFF;
++            // the bytes it was requested with (`heap::alloc_end`): a copy
++            // requested with as many ends where the original does
++            // SAFETY: `p` is a large object of this heap.
++            let size = unsafe { crate::heap::alloc_end(p) } as usize - p as usize;
++            debug_assert!(size <= c.end - base - DATA_OFF);
+             // (a refused copy stays where it is: a debug collector degrades)
+             let Some(q) = self.heap.try_alloc_large(size) else { continue };
+             // SAFETY: both are large objects' payloads of `size` bytes in
+diff --git a/crates/robigo-heap/src/heap.rs b/crates/robigo-heap/src/heap.rs
+index a752106ca..450603632 100644
+--- a/crates/robigo-heap/src/heap.rs
++++ b/crates/robigo-heap/src/heap.rs
+@@ -126,6 +126,41 @@ pub const REMEMBERED_OFF: usize = 48;
+ /// own): the slow path finds it through the block header.
+ pub struct Remembered(pub std::cell::UnsafeCell<Vec<crate::Sexp>>);
+ 
++/// Where a large chunk's header keeps its object's end, the start plus the
++/// bytes requested (the `freelist` word, which a large chunk does not use):
++/// [`alloc_end`] reads it.
++const LARGE_END_OFF: usize = 24;
++const _: () = assert!(std::mem::offset_of!(Block, freelist) == LARGE_END_OFF);
++
++/// The end of the allocation that holds object `p`: its slot's end in a
++/// small block (the size class's, whatever was requested), and for a large
++/// object the bytes it was requested with (not its chunk's end: the pages
++/// past them stay untouched, as they are without the word). D8's h24 keeps
++/// a vector's TRUELENGTH word just below it (`layout::vector`), so it moves
++/// with neither the length nor the collector: the debug mover copies a slot
++/// whole into one of the same class, and a large object's requested bytes
++/// into a chunk requested with as many.
++///
++/// # Safety
++/// `p` must be an object of a live heap.
++#[inline]
++pub unsafe fn alloc_end(p: *const u8) -> *mut u8 {
++    let b = (p as usize & !(BLOCK - 1)) as *const Block;
++    // SAFETY: the caller's contract: `p`'s block (or a large object's
++    // chunk, the same rounding) has a header; a small block has the magic
++    // word and its class, a large chunk neither and its end.
++    unsafe {
++        if (*b).magic == BLOCK_MAGIC {
++            p.add(SIZES[(*b).class as usize]) as *mut u8
++        } else {
++            *((b as usize + LARGE_END_OFF) as *const *mut u8)
++        }
++    }
++}
++
++/// The first word of every small block's header; a large chunk's is 0.
++pub const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
++
+ /// The remembered set of the heap that contains `p`.
+ ///
+ /// # Safety
+@@ -275,7 +310,7 @@ impl Heap {
+                     std::ptr::write(
+                         b,
+                         Block {
+-                            magic: 0x524f4249474f4241,
++                            magic: BLOCK_MAGIC,
+                             class: CLASS_NONE,
+                             owner: OWNER_NONE,
+                             sticky_listed: 0,
+@@ -442,6 +477,7 @@ impl Heap {
+         unsafe {
+             *(base as *mut u64) = 0;
+             *(base as *mut u64).add(1) = 0;
++            *((base + LARGE_END_OFF) as *mut usize) = base + DATA_OFF + size;
+             *((base + REMEMBERED_OFF) as *mut *mut Remembered) = self.remembered;
+         }
+         Some((base + DATA_OFF) as *mut u8)
+@@ -580,7 +616,7 @@ impl Heap {
+         let b = self.block_of(p);
+         // SAFETY: the caller's contract: `p` is in a small block.
+         unsafe {
+-            debug_assert_eq!((*b).magic, 0x524f4249474f4241, "immortal outside a small block");
++            debug_assert_eq!((*b).magic, BLOCK_MAGIC, "immortal outside a small block");
+             (*b).immortals += 1;
+         }
+     }
+diff --git a/crates/robigo-heap/src/layout/access.rs b/crates/robigo-heap/src/layout/access.rs
+index 6b3268661..66b620f50 100644
+--- a/crates/robigo-heap/src/layout/access.rs
++++ b/crates/robigo-heap/src/layout/access.rs
+@@ -220,10 +220,11 @@ impl Sexp {
+     /// `self` must be live, and `v` must keep two kinds of bit as they are:
+     /// [`extra::SEEN_BY_C`], which is sticky once set (a moving collection
+     /// must never move what C may hold: [`Sexp::mark_seen_by_c`] sets it);
+-    /// and a promise's `PROMISE_TAG`, which says whether the collector reads
++    /// a promise's `PROMISE_TAG`, which says whether the collector reads
+     /// PRVALUE as an object ([`Sexp::set_promise_unboxed`] and
+-    /// [`Sexp::set_promise_value`] change it with PRVALUE). Debug builds
+-    /// check both.
++    /// [`Sexp::set_promise_value`] change it with PRVALUE); and a vector's
++    /// [`extra::vector::TL_WORD`], which says whether its allocation ends
++    /// with a TRUELENGTH word. Debug builds check all three.
+     #[inline(always)]
+     pub unsafe fn set_extra(self, v: u16) {
+         // SAFETY: the `extra` word of a live, aligned object.
+@@ -237,6 +238,10 @@ impl Sexp {
+                 self.typ() != PROMSXP || (old ^ v) & extra::promise::TAG_MASK == 0,
+                 "robigo: set_extra changes a promise's tag (set_promise_unboxed, set_promise_value)"
+             );
++            debug_assert!(
++                !crate::is_vector_type(self.typ()) || (old ^ v) & extra::vector::TL_WORD == 0,
++                "robigo: set_extra changes a vector's TL_WORD (it describes the allocation)"
++            );
+             self.set_extra_raw(v)
+         }
+     }
+@@ -416,42 +421,86 @@ impl Sexp {
+         // SAFETY: the caller's contract puts a length at `vector::OFF_LEN`.
+         unsafe { *(self.word(vector::OFF_LEN) as *mut isize) = n }
+     }
+-    /// GNU R's TRUELENGTH.
++    /// GNU R's TRUELENGTH: a CHARSXP's header word, a vector's last word
++    /// when it was allocated with one ([`extra::vector::TL_WORD`]), else 0
++    /// (D8's h24, [`vector`]).
+     ///
+     /// # Safety
+-    /// As for [`Sexp::std_len`]: the true length's word is `data2` or a node field otherwise.
++    /// As for [`Sexp::std_len`]: an ALTREP object or a node has no true
++    /// length, and an EXTDATA vector is never allocated with the word.
+     #[inline(always)]
+     pub unsafe fn truelen(self) -> isize {
+-        // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
+-        unsafe { *(self.word(vector::OFF_TRUELEN) as *const isize) }
++        // SAFETY: the caller's contract: a standard vector, whose word is
++        // where its type and `extra` bit say.
++        unsafe {
++            if self.typ() == CHARSXP {
++                *(self.word(charsxp::OFF_TRUELEN) as *const isize)
++            } else if self.extra() & extra::vector::TL_WORD != 0 {
++                *self.tl_word()
++            } else {
++                0
++            }
++        }
+     }
+     /// GNU R's SET_TRUELENGTH.
+     ///
+     /// # Safety
+-    /// As for [`Sexp::std_len`].
++    /// As for [`Sexp::truelen`].
++    ///
++    /// # Panics
++    /// On a vector allocated without the word (`Core::alloc_vector_tl` makes
++    /// one with it), unless `n` is 0: its TRUELENGTH stays what it reads.
+     #[inline(always)]
+     pub unsafe fn set_truelen(self, n: isize) {
+-        // SAFETY: the caller's contract puts a true length at `vector::OFF_TRUELEN`.
+-        unsafe { *(self.word(vector::OFF_TRUELEN) as *mut isize) = n }
++        // SAFETY: as for `truelen`.
++        unsafe {
++            if self.typ() == CHARSXP {
++                *(self.word(charsxp::OFF_TRUELEN) as *mut isize) = n
++            } else if self.extra() & extra::vector::TL_WORD != 0 {
++                *self.tl_word() = n
++            } else {
++                assert!(
++                    n == 0,
++                    "robigo: SET_TRUELENGTH({n}) on a vector allocated without a TRUELENGTH word (Core::alloc_vector_tl)"
++                );
++            }
++        }
++    }
++    /// The trailing TRUELENGTH word of a vector with
++    /// [`extra::vector::TL_WORD`]: its allocation's last word.
++    ///
++    /// # Safety
++    /// `self` must be a live vector allocated with the word.
++    #[inline(always)]
++    pub(crate) unsafe fn tl_word(self) -> *mut isize {
++        // SAFETY: the caller's contract: the allocation has room for the
++        // word at its end (`vector_bytes_tl`).
++        unsafe { (crate::heap::alloc_end(self.0) as *mut isize).sub(1) }
+     }
+     /// The payload of a non-ALTREP vector (inline, or EXTDATA's pointer).
++    /// Not a CHARSXP's: its bytes are [`Sexp::char_bytes`], after a header
++    /// of its own (D8's h24: a vector's payload is at `vector::OFF_DATA`
++    /// whatever its type, so this reads no type).
+     ///
+     /// # Safety
+-    /// As for [`Sexp::std_len`]: an ALTREP object's payload word is its class, and a
+-    /// node has no payload. The pointer stays valid while the object is
++    /// As for [`Sexp::std_len`], and `self` is not a CHARSXP (debug-checked):
++    /// an ALTREP object's payload word is its class, and a node has no
++    /// payload. The pointer stays valid while the object is
+     /// live and until the next collection, which may move the object
+     /// ([`Sexp`]'s address rule) unless it is immortal or handed to C; an
+     /// EXTDATA pointer is as good as its owner's promise to
+     /// [`Core::alloc_extdata`].
+     #[inline(always)]
+     pub unsafe fn std_data(self) -> *mut u8 {
+-        // SAFETY: the caller's contract makes this a standard vector, whose
+-        // payload starts at `data_off` or, for EXTDATA, is stored there.
++        // SAFETY: the caller's contract makes this a standard vector but a
++        // CHARSXP, whose payload starts at `vector::OFF_DATA` or, for
++        // EXTDATA, is stored there.
+         unsafe {
++            debug_assert!(self.typ() != CHARSXP, "robigo: std_data of a CHARSXP (char_bytes)");
+             if self.has_flag(flags::EXTDATA) {
+                 *(self.word(extdata::OFF_PTR) as *const *mut u8)
+             } else {
+-                self.0.add(data_off(self.typ()))
++                self.0.add(vector::OFF_DATA)
+             }
+         }
+     }
+@@ -465,11 +514,12 @@ impl Sexp {
+     /// [`Core::alloc_extdata`].
+     #[inline(always)]
+     pub unsafe fn inline_data(self) -> *mut u8 {
+-        // SAFETY: the caller's contract: a standard vector with its payload
+-        // at `data_off`.
++        // SAFETY: the caller's contract: a standard vector but a CHARSXP,
++        // with its payload at `vector::OFF_DATA`.
+         unsafe {
+             debug_assert!(!self.has_flag(flags::EXTDATA), "robigo: inline_data of an EXTDATA vector");
+-            self.0.add(data_off(self.typ()))
++            debug_assert!(self.typ() != CHARSXP, "robigo: inline_data of a CHARSXP (char_bytes)");
++            self.0.add(vector::OFF_DATA)
+         }
+     }
+ 
+diff --git a/crates/robigo-heap/src/layout/defs.rs b/crates/robigo-heap/src/layout/defs.rs
+index 7a0c4e4e5..006fb64d1 100644
+--- a/crates/robigo-heap/src/layout/defs.rs
++++ b/crates/robigo-heap/src/layout/defs.rs
+@@ -60,14 +60,22 @@ pub mod header {
+ }
+ 
+ /// A standard (not ALTREP) vector of any type but CHARSXP: the header,
+-/// LENGTH, TRUELENGTH, then the payload (or EXTDATA's words, [`super::extdata`]).
++/// LENGTH, then the payload (or EXTDATA's words, [`super::extdata`]). D8's
++/// h24: a 24-byte vector header, with no TRUELENGTH word.
++///
++/// GNU R's TRUELENGTH (the growable capacity, a hash table's fill count;
++/// docs/g3.md §8: every variant keeps storage for it) is the last word of
++/// the allocation, on the vectors allocated with it
++/// ([`super::extra::vector::TL_WORD`], [`vector_bytes_tl`]): growable
++/// vectors and hash tables, which GNU R's C makes knowing they need one.
++/// The allocation's end is its size class's (`heap::alloc_end`), so a
++/// growable vector's word stays where it is while LENGTH moves below its
++/// capacity. Every other vector's TRUELENGTH is 0, which `SET_TRUELENGTH`
++/// may write and nothing else.
+ pub mod vector {
+     pub const OFF_LEN: usize = super::header::SIZE;
+-    /// GNU R's TRUELENGTH: the growable capacity, a hash table's fill
+-    /// count (docs/g3.md §8: every variant keeps storage for it).
+-    pub const OFF_TRUELEN: usize = OFF_LEN + super::WORD;
+     /// The payload: the vector header's size.
+-    pub const OFF_DATA: usize = OFF_TRUELEN + super::WORD;
++    pub const OFF_DATA: usize = OFF_LEN + super::WORD;
+ }
+ 
+ /// A CHARSXP: its hash where attributes go (it has none), LENGTH,
+@@ -276,6 +284,17 @@ pub fn vector_bytes(t: u8, n: usize) -> Option<usize> {
+     Some(n.checked_mul(elt_size(t))?.checked_add(data_off(t) + GRANULE - 1)? / GRANULE * GRANULE)
+ }
+ 
++/// [`vector_bytes`] with a TRUELENGTH word after the payload
++/// ([`vector`], [`extra::vector::TL_WORD`]): for a CHARSXP, which has one
++/// in its header, the same.
++#[inline]
++pub fn vector_bytes_tl(t: u8, n: usize) -> Option<usize> {
++    if t == CHARSXP {
++        return vector_bytes(t, n);
++    }
++    Some(n.checked_mul(elt_size(t))?.checked_add(data_off(t) + WORD + GRANULE - 1)? / GRANULE * GRANULE)
++}
++
+ /// The bytes a CHARSXP of `n` bytes is allocated with (with its NUL).
+ #[inline]
+ pub const fn charsxp_bytes(n: usize) -> usize {
+@@ -587,15 +606,19 @@ pub mod extra {
+         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, CALL_LIVE as u64, ESCAPED as u64]));
+     }
+ 
+-    /// A vector. Free: 0, 2, 3, 5, 6, 8-12, 14, 15.
++    /// A vector. Free: 2, 3, 5, 6, 8-12, 14, 15.
+     pub mod vector {
++        /// The allocation ends with a TRUELENGTH word ([`super::super::vector`]):
++        /// set when the vector is made, never changed (`Sexp::set_extra`
++        /// keeps it). Not on a CHARSXP, whose word is in its header.
++        pub const TL_WORD: u16 = 1 << 0;
+         /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on.
+         pub const TRACE: u16 = 1 << 1;
+-        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, TRACE as u64]));
++        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, TL_WORD as u64, TRACE as u64]));
+     }
+ 
+     /// A code object (robigo-rt's `code.rs`: a VECSXP), which has the
+-    /// vector bits too. Free: 0, 2, 3, 5, 6, 9-12, 14, 15.
++    /// vector bits too. Free: 2, 3, 5, 6, 9-12, 14, 15.
+     pub mod code {
+         /// The code object holds weak cache words (inline caches that
+         /// name an object without keeping it alive: docs/g3.md §6.1, the
+@@ -605,6 +628,7 @@ pub mod extra {
+         pub const WEAK_CACHE: u16 = 1 << 8;
+         const _: () = assert!(super::super::disjoint(&[
+             super::TYPE_BLIND as u64,
++            super::vector::TL_WORD as u64,
+             super::vector::TRACE as u64,
+             WEAK_CACHE as u64
+         ]));
+@@ -624,7 +648,6 @@ pub const TABLE: &[(&str, u64)] = &[
+     ("HDR_OFF_ATTRIB", header::OFF_ATTRIB as u64),
+     ("HDR_SIZE", header::SIZE as u64),
+     ("VEC_OFF_LEN", vector::OFF_LEN as u64),
+-    ("VEC_OFF_TRUELEN", vector::OFF_TRUELEN as u64),
+     ("VEC_OFF_DATA", vector::OFF_DATA as u64),
+     ("CHAR_OFF_HASH", charsxp::OFF_HASH as u64),
+     ("CHAR_OFF_LEN", charsxp::OFF_LEN as u64),
+@@ -681,7 +704,6 @@ pub struct HeaderView {
+ pub struct VectorView {
+     pub header: HeaderView,
+     pub length: isize,
+-    pub truelength: isize,
+ }
+ 
+ /// A node's words.
+@@ -704,7 +726,6 @@ const _: () = {
+     assert!(offset_of!(HeaderView, attrib) == header::OFF_ATTRIB);
+     assert!(size_of::<HeaderView>() == header::SIZE);
+     assert!(offset_of!(VectorView, length) == vector::OFF_LEN);
+-    assert!(offset_of!(VectorView, truelength) == vector::OFF_TRUELEN);
+     assert!(size_of::<VectorView>() == vector::OFF_DATA);
+     assert!(offset_of!(NodeView, car) == node::OFF_CAR);
+     assert!(offset_of!(NodeView, cdr) == node::OFF_CDR);
+diff --git a/crates/robigo-heap/src/layout/mod.rs b/crates/robigo-heap/src/layout/mod.rs
+index 225776ee0..44a01f7fa 100644
+--- a/crates/robigo-heap/src/layout/mod.rs
++++ b/crates/robigo-heap/src/layout/mod.rs
+@@ -25,15 +25,15 @@ mod tests {
+     use super::*;
+     use crate::types::*;
+ 
+-    /// Today's layout (X3's cell h32-n48): the numbers docs/g3.md §8 and
+-    /// the measured variants start from. A variant changes these with the
++    /// X3's cell h24-n48: D8's 24-byte vector header (a CHARSXP keeps its
++    /// 32), with today's nodes. A variant changes these with the
+     /// definitions.
+     #[test]
+-    fn the_layout_is_h32_n48() {
+-        assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));
+-        assert_eq!((charsxp::OFF_HASH, charsxp::OFF_DATA), (8, 32));
++    fn the_layout_is_h24_n48() {
++        assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_DATA), (16, 16, 24));
++        assert_eq!((charsxp::OFF_HASH, charsxp::OFF_TRUELEN, charsxp::OFF_DATA), (8, 24, 32));
+         assert_eq!((node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX, node::SIZE), (16, 24, 32, 40, 48));
+-        assert_eq!((extdata::OFF_PTR, extdata::OFF_OWNER, extdata::OFF_RELEASE, extdata::SIZE), (32, 40, 48, 56));
++        assert_eq!((extdata::OFF_PTR, extdata::OFF_OWNER, extdata::OFF_RELEASE, extdata::SIZE), (24, 32, 40, 48));
+         assert_eq!((slots::OFF_CALLER, slots::OFF_META, slots::OFF_SLOTS, slots::SLOT_SIZE), (48, 56, 64, 32));
+         assert_eq!(GRANULE, 16);
+         for t in [NILSXP, SYMSXP, LISTSXP, CLOSXP, ENVSXP, PROMSXP, LANGSXP, DOTSXP, EXTPTRSXP, BCODESXP, OBJSXP] {
+@@ -58,6 +58,12 @@ mod tests {
+         assert_eq!(data_off(CHARSXP), charsxp::OFF_DATA);
+         assert_eq!(data_off(REALSXP), vector::OFF_DATA);
+         assert_eq!(slots::frame_bytes(0), slots::OFF_SLOTS);
++        // a scalar is 32 bytes (h32: 48), 48 with a TRUELENGTH word; an
++        // empty vector's word fits in its granule
++        assert_eq!((vector_bytes(REALSXP, 1), vector_bytes_tl(REALSXP, 1)), (Some(32), Some(48)));
++        assert_eq!((vector_bytes(RAWSXP, 0), vector_bytes_tl(RAWSXP, 0)), (Some(32), Some(32)));
++        assert_eq!(vector_bytes_tl(CHARSXP, 5), vector_bytes(CHARSXP, 5));
++        assert_eq!(vector_bytes_tl(REALSXP, usize::MAX / 8), None);
+     }
+ 
+     /// The no-overlap check rejects a map whose bits overlap.
+@@ -101,9 +107,15 @@ mod tests {
+             x.set_tag_raw(crate::Sexp(std::ptr::without_provenance_mut(32)));
+             assert_eq!(((*v).car as usize, (*v).tag as usize), (16, 32));
+             let vv = p as *const VectorView;
++            *(p as *mut u64) = header::first_word(INTSXP);
+             x.set_std_len(7);
++            assert_eq!(((*vv).header.typ, (*vv).length), (INTSXP, 7));
++            // a vector without the word: its TRUELENGTH is 0, which it keeps
++            x.set_truelen(0);
++            assert_eq!(x.truelen(), 0);
++            *(p as *mut u64) = header::first_word(CHARSXP);
+             x.set_truelen(9);
+-            assert_eq!(((*vv).length, (*vv).truelength), (7, 9));
++            assert_eq!((x.truelen(), *(p.add(charsxp::OFF_TRUELEN) as *const isize)), (9, 9));
+         }
+     }
+ 
+diff --git a/crates/robigo-heap/tests/heap.rs b/crates/robigo-heap/tests/heap.rs
+index 1eca35a5f..cb9cd5f52 100644
+--- a/crates/robigo-heap/tests/heap.rs
++++ b/crates/robigo-heap/tests/heap.rs
+@@ -9,7 +9,7 @@ use robigo_heap::layout::{self, header, node, vector};
+ use robigo_heap::types::*;
+ use robigo_heap::{
+     AllocError, Core, GC_DUE, HeapReport, LARGE, NeedGc, POISON_TYPE, PinReportTo, Safepoint, ScanSegment, Sexp,
+-    StatsMode, Trace, Visitor, flags, gp,
++    StatsMode, Trace, Visitor, extra, flags, gp,
+ };
+ use std::alloc::{GlobalAlloc, Layout, System};
+ use std::cell::Cell;
+@@ -376,7 +376,9 @@ fn vectors_are_initialized_like_gnu_r() {
+         let ld = l.std_data() as *const Sexp;
+         assert!((0..2).all(|i| *ld.add(i) == c.nil()));
+         assert_eq!(r.std_len(), 1000);
+-        assert_eq!(r.std_data() as usize % 16, 0);
++        // D8's h24: the payload follows a 24-byte header, 8-aligned, as
++        // GNU R's (+56 from its allocation) is
++        assert_eq!(r.std_data() as usize % 8, 0);
+     }
+ }
+ 
+@@ -388,7 +390,7 @@ fn chars_are_interned_by_bytes_and_encoding() {
+     assert_eq!(a, b, "ASCII drops the encoding bits");
+     unsafe {
+         assert!(a.gp() & gp::charsxp::ASCII != 0);
+-        assert_eq!(*a.std_data().add(5), 0, "NUL-terminated");
++        assert_eq!(*a.char_bytes().as_ptr().add(5), 0, "NUL-terminated");
+     }
+     let u = c.mk_char("café".as_bytes(), gp::charsxp::UTF8).unwrap();
+     let l = c.mk_char("café".as_bytes(), gp::charsxp::LATIN1).unwrap();
+@@ -812,7 +814,7 @@ fn the_overshoot_runs_from_due_to_the_serving_collection() {
+         c.alloc_vector(INTSXP, 1).unwrap();
+     }
+     assert!(!c.gc_due());
+-    // the third makes one due: 48 bytes from here (header, length words,
++    // the third makes one due: 32 bytes from here (header, length word,
+     // one int, rounded to 16), then 100 nodes of 48 bytes
+     c.alloc_vector(INTSXP, 1).unwrap();
+     assert!(c.gc_due());
+@@ -822,8 +824,8 @@ fn the_overshoot_runs_from_due_to_the_serving_collection() {
+     }
+     c.set_torture(false);
+     safepoint(&mut c, &mut ());
+-    assert_eq!(c.stats.max_overshoot, 48 + 100 * 48);
+-    assert_eq!(c.stats.total_overshoot, 48 + 100 * 48);
++    assert_eq!(c.stats.max_overshoot, 32 + 100 * 48);
++    assert_eq!(c.stats.total_overshoot, 32 + 100 * 48);
+     assert_eq!(c.stats.overshoot_over_bound, 0);
+     assert_eq!(robigo_heap::overshoot_bound(0), 32 << 20);
+     assert_eq!(robigo_heap::overshoot_bound(1 << 30), (1 << 30) / 10);
+@@ -902,7 +904,7 @@ fn statistics_count_allocations_by_type_and_collections_by_kind() {
+         ),
+         "{r}"
+     );
+-    assert!(r.contains("INTSXP 11 objects, 528 bytes"), "{r}");
++    assert!(r.contains("INTSXP 11 objects, 512 bytes"), "{r}");
+     // the time line: two collections took some time, never more than all
+     let time = r.lines().find(|l| l.starts_with("robigo gc: collection time ")).expect(&r);
+     let n: Vec<u64> = time.split(' ').filter_map(|w| w.trim_end_matches(',').parse().ok()).collect();
+@@ -1559,7 +1561,6 @@ fn alloc_shortened_with_end_pointer(c: &mut Core, growable: bool) -> usize {
+         for i in 0..FILL {
+             *(x.std_data() as *mut f64).add(i) = 1.5;
+         }
+-        x.set_truelen(FILL as isize);
+         if growable {
+             x.set_gp(x.gp() | gp::vector::GROWABLE);
+         }
+@@ -1599,7 +1600,6 @@ fn alloc_large_ending_at_its_chunk(c: &mut Core) -> usize {
+     let x = c.alloc_vector(REALSXP, LARGE_FILL).unwrap();
+     unsafe {
+         *(x.std_data() as *mut f64).add(LARGE_FILL - 1) = 1.5;
+-        x.set_truelen(LARGE_FILL as isize);
+         x.set_std_len(2);
+         x.std_data() as usize + LARGE_FILL * 8
+     }
+@@ -2454,6 +2454,44 @@ fn moving_core() -> Box<Core> {
+     c
+ }
+ 
++/// D8's h24: a vector made with a TRUELENGTH word keeps it at its
++/// allocation's end, small, medium and large, through a collection that
++/// moves it; one made without reads 0 and refuses any other value.
++#[test]
++fn a_truelength_word_ends_its_allocation_and_moves_with_it() {
++    const LENGTHS: [usize; 6] = [0, 1, 5, 100, 5000, 20_000];
++    let mut c = moving_core();
++    let mut roots = vec![];
++    for n in LENGTHS {
++        let x = c.alloc_vector_tl(REALSXP, n).unwrap();
++        unsafe {
++            assert_ne!(x.extra() & extra::vector::TL_WORD, 0);
++            assert_eq!((x.std_len(), x.truelen()), (n as isize, 0));
++            x.set_truelen(n as isize + 7);
++            for i in 0..n {
++                *(x.std_data() as *mut f64).add(i) = i as f64;
++            }
++        }
++        roots.push(x);
++    }
++    let before = roots.clone();
++    gc(&mut c, &mut roots);
++    assert!(roots.iter().zip(&before).all(|(a, b)| a != b), "the collection moved each");
++    for (&x, n) in roots.iter().zip(LENGTHS) {
++        unsafe {
++            assert_eq!(x.truelen(), n as isize + 7, "length {n}");
++            assert!((0..n).all(|i| *(x.std_data() as *const f64).add(i) == i as f64), "length {n}");
++        }
++    }
++    let y = c.alloc_vector(REALSXP, 3).unwrap();
++    unsafe {
++        assert_eq!(y.extra() & extra::vector::TL_WORD, 0);
++        y.set_truelen(0);
++        assert_eq!(y.truelen(), 0);
++    }
++    assert!(std::panic::catch_unwind(|| unsafe { y.set_truelen(3) }).is_err(), "no word to keep 3 in");
++}
++
+ /// The element `i` of a VECSXP or STRSXP.
+ unsafe fn elt(x: Sexp, i: usize) -> Sexp {
+     unsafe { *(x.std_data() as *const Sexp).add(i) }
+diff --git a/crates/robigo-rtapi/src/api.c b/crates/robigo-rtapi/src/api.c
+index e6660a333..414589085 100644
+--- a/crates/robigo-rtapi/src/api.c
++++ b/crates/robigo-rtapi/src/api.c
+@@ -72,7 +72,9 @@ _Static_assert(sizeof robigo_rtapi_layout / sizeof robigo_rtapi_layout[0] == ROB
+  * where C's own types put the fields (robigo-heap asserts the same of its
+  * #[repr(C)] views). */
+ struct rb_header { unsigned char type, flags; unsigned short gp, refcnt, extra; SEXP attrib; };
+-struct rb_vector { struct rb_header h; R_xlen_t length, truelength; };
++/* D8's h24: no TRUELENGTH word in the header (robigo_heap::layout::vector);
++   C reaches TRUELENGTH only through GNU R's own C, not through this API */
++struct rb_vector { struct rb_header h; R_xlen_t length; };
+ struct rb_node { struct rb_header h; SEXP car, cdr, tag; };
+ _Static_assert(offsetof(struct rb_header, flags) == ROBIGO_HDR_OFF_FLAGS, "flags");
+ _Static_assert(offsetof(struct rb_header, gp) == ROBIGO_HDR_OFF_GP, "gp");
+@@ -81,8 +83,7 @@ _Static_assert(offsetof(struct rb_header, extra) == ROBIGO_HDR_OFF_EXTRA, "extra
+ _Static_assert(offsetof(struct rb_header, attrib) == ROBIGO_HDR_OFF_ATTRIB, "ATTRIB");
+ _Static_assert(sizeof(struct rb_header) == ROBIGO_HDR_SIZE, "the header");
+ _Static_assert(offsetof(struct rb_vector, length) == ROBIGO_VEC_OFF_LEN, "LENGTH");
+-_Static_assert(offsetof(struct rb_vector, truelength) == ROBIGO_VEC_OFF_TRUELEN, "TRUELENGTH");
+-_Static_assert(sizeof(struct rb_vector) <= ROBIGO_VEC_OFF_DATA, "the payload follows the lengths");
++_Static_assert(sizeof(struct rb_vector) <= ROBIGO_VEC_OFF_DATA, "the payload follows the length");
+ _Static_assert(offsetof(struct rb_node, car) == ROBIGO_NODE_OFF_CAR, "CAR");
+ _Static_assert(offsetof(struct rb_node, cdr) == ROBIGO_NODE_OFF_CDR, "CDR");
+ _Static_assert(offsetof(struct rb_node, tag) == ROBIGO_NODE_OFF_TAG, "TAG");
+diff --git a/crates/robigo-rtbuiltins/src/subassign.rs b/crates/robigo-rtbuiltins/src/subassign.rs
+index f86117452..14b2a6fa8 100644
+--- a/crates/robigo-rtbuiltins/src/subassign.rs
++++ b/crates/robigo-rtbuiltins/src/subassign.rs
+@@ -76,11 +76,14 @@ fn get_names<'g>(x: Ref<'g>) -> Option<Ref<'g>> {
+ /// to `cap`, growable at length `newlen` when `cap` exceeds it.
+ fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>) -> Result<Ref<'g>, NeedGc> {
+     let len = x.len().unwrap_or(0);
++    // a growable result keeps its capacity in a TRUELENGTH word
++    let growable = newlen < cap;
+     macro_rules! plain {
+         ($v:expr, $na:expr) => {{
+             let xs = $v.as_slice().unwrap();
+-            let mut r = cx.alloc_with(cap, |i| if i < len { xs[i] } else { $na })?;
+-            if newlen < cap {
++            let fill = |i| if i < len { xs[i] } else { $na };
++            let mut r = if growable { cx.alloc_with_tl(cap, fill)? } else { cx.alloc_with(cap, fill)? };
++            if growable {
+                 r.set_growable(newlen);
+             }
+             a.apply(cx, &mut r)?;
+@@ -95,12 +98,12 @@ fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>
+         View::Raw(v) => plain!(v, 0u8),
+         View::Str(v) => {
+             let xs = v.as_slice().unwrap();
+-            let mut r = cx.alloc_vector::<Char<'g>>(cap)?;
++            let mut r = if growable { cx.alloc_vector_tl::<Char<'g>>(cap)? } else { cx.alloc_vector::<Char<'g>>(cap)? };
+             let na = cx.na_string();
+             for i in 0..cap {
+                 r.set(i, if i < len { xs[i] } else { na });
+             }
+-            if newlen < cap {
++            if growable {
+                 r.set_growable(newlen);
+             }
+             a.apply(cx, &mut r)?;
+@@ -108,12 +111,16 @@ fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>
+         }
+         View::List(v) | View::Expr(v) => {
+             let xs = v.as_slice().unwrap();
+-            let mut r =
+-                if x.sexptype() == EXPRSXP { cx.alloc_expression(cap)? } else { cx.alloc_vector::<Ref<'g>>(cap)? };
++            let mut r = match (x.sexptype() == EXPRSXP, growable) {
++                (true, false) => cx.alloc_expression(cap)?,
++                (true, true) => cx.alloc_expression_tl(cap)?,
++                (false, false) => cx.alloc_vector::<Ref<'g>>(cap)?,
++                (false, true) => cx.alloc_vector_tl::<Ref<'g>>(cap)?,
++            };
+             for (i, &e) in xs.iter().enumerate() {
+                 r.set(i, e);
+             }
+-            if newlen < cap {
++            if growable {
+                 r.set_growable(newlen);
+             }
+             a.apply(cx, &mut r)?;
+diff --git a/crates/robigo-rtcore/src/edit.rs b/crates/robigo-rtcore/src/edit.rs
+index 75760dbc1..46f8c434d 100644
+--- a/crates/robigo-rtcore/src/edit.rs
++++ b/crates/robigo-rtcore/src/edit.rs
+@@ -62,15 +62,27 @@ impl Cx {
+     // R: duplicate.c:DUPLICATE_ATOMIC_VECTOR, and duplicate1's STRSXP and
+     // VECSXP/EXPRSXP arms (shallow: the elements themselves, counted)
+     fn duplicate_vector(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+-        let (t, n) = {
++        let (t, n, tl) = {
+             let r = x.bind(self);
+-            (r.sexptype(), r.len().expect("robigo: a standard vector has a length"))
++            let s = r.sexp();
++            // COPY_TRUELENGTH below: the copy needs a TRUELENGTH word (D8's
++            // h24) when the source has one and is not growable
++            // SAFETY: a live standard vector's header.
++            let tl =
++                unsafe { s.extra() & robigo_heap::extra::vector::TL_WORD != 0 && s.gp() & gp::vector::GROWABLE == 0 };
++            (r.sexptype(), r.len().expect("robigo: a standard vector has a length"), tl)
+         };
+         let copy = {
+             let iso = self.iso();
+             // SAFETY: as in `Cx::alloc_rooted`: a collection may run here, with
+             // the isolate's roots (`x` among them), under `&mut Cx`.
+-            unsafe { iso.core().alloc_rooted(t, n, iso.roots_mut()) }
++            unsafe {
++                if tl {
++                    iso.core().alloc_rooted_tl(t, n, iso.roots_mut())
++                } else {
++                    iso.core().alloc_rooted(t, n, iso.roots_mut())
++                }
++            }
+         };
+         let copy = match copy {
+             Ok(c) => c,
+diff --git a/crates/robigo-rtcore/src/env/mod.rs b/crates/robigo-rtcore/src/env/mod.rs
+index 098c45910..4342c1596 100644
+--- a/crates/robigo-rtcore/src/env/mod.rs
++++ b/crates/robigo-rtcore/src/env/mod.rs
+@@ -147,13 +147,13 @@ impl EnvState {
+             let empty = core.alloc_node(ENVSXP, nil, nil, nil).expect(INIT);
+             let base = core.alloc_node(ENVSXP, nil, empty, nil).expect(INIT);
+             let global = core.alloc_node(ENVSXP, nil, base, nil).expect(INIT);
+-            let t = core.alloc_vector(VECSXP, hashtab::new_size(0)).expect(INIT);
++            let t = core.alloc_vector_tl(VECSXP, hashtab::new_size(0)).expect(INIT);
+             env::set_hashtab(global, t);
+             global.set_gp(global.gp() | GLOBAL_FRAME);
+             let base_ns = core.alloc_node(ENVSXP, nil, global, nil).expect(INIT);
+             // the registry's enclosure is R_NilValue, as GNU R makes it
+             let ns_registry = core.alloc_node(ENVSXP, nil, nil, nil).expect(INIT);
+-            let t = core.alloc_vector(VECSXP, hashtab::new_size(0)).expect(INIT);
++            let t = core.alloc_vector_tl(VECSXP, hashtab::new_size(0)).expect(INIT);
+             env::set_hashtab(ns_registry, t);
+             // defineVar(R_BaseSymbol, R_BaseNamespace, R_NamespaceRegistry)
+             let i = hashtab::index(base_sym, t);
+@@ -1213,7 +1213,7 @@ impl Cx {
+         unsafe {
+             let e = if hash {
+                 let e = iso.core().alloc_node(ENVSXP, nil, enclos.sexp(), nil)?;
+-                let t = iso.core().alloc_vector(VECSXP, hashtab::new_size(size))?;
++                let t = iso.core().alloc_vector_tl(VECSXP, hashtab::new_size(size))?;
+                 env::set_hashtab(e, t);
+                 e
+             } else {
+@@ -1745,7 +1745,7 @@ impl Cx {
+             // SAFETY: a rooted hashed environment.
+             let n = unsafe { hashtab::grown_size(hashtab::size(env::hashtab(rho.bind(cx).sexp()))) };
+             // SAFETY: one call into the core.
+-            unsafe { cx.iso().core() }.alloc_vector(VECSXP, n)
++            unsafe { cx.iso().core() }.alloc_vector_tl(VECSXP, n)
+         })?;
+         let iso = self.iso();
+         let r = rho.bind(self).sexp();
+diff --git a/crates/robigo-rtcore/src/env/restore.rs b/crates/robigo-rtcore/src/env/restore.rs
+index 3d886e7b8..6a5b88736 100644
+--- a/crates/robigo-rtcore/src/env/restore.rs
++++ b/crates/robigo-rtcore/src/env/restore.rs
+@@ -106,7 +106,7 @@ impl Cx {
+     /// count recounted.
+     fn restore_hashed(&mut self, env: Root<'_>, frame: Root<'_>, table: Root<'_>) -> RResult<()> {
+         let iso = self.iso();
+-        let (e, f, t) = (env.bind(self).sexp(), frame.bind(self).sexp(), table.bind(self).sexp());
++        let (f, t) = (frame.bind(self).sexp(), table.bind(self).sexp());
+         let nil = iso.nil;
+         // SAFETY: `t` is rooted and live; its header is read.
+         let is_table = unsafe { t.typ() == VECSXP && !t.is_altrep() && t.std_len() > 0 };
+@@ -127,18 +127,22 @@ impl Cx {
+                 count += 1;
+             }
+         }
++        // SAFETY: `f` is rooted and live.
++        if f != nil && unsafe { binding_cells(f, nil) }.is_none() {
++            return Err(env_error(self, "robigo: an environment's serialized frame is not a frame"));
++        }
++        // the checked table, or a fresh copy of it, which nothing below
++        // collects before it is stored
++        let t = self.table_with_tl(table)?;
++        let (e, f) = (env.bind(self).sexp(), frame.bind(self).sexp());
+         // GNU R stores FRAME as read (R_NilValue for a hashed environment
+         // GNU R wrote)
+         if f != nil {
+-            // SAFETY: `f` is rooted and live.
+-            if unsafe { binding_cells(f, nil) }.is_none() {
+-                return Err(env_error(self, "robigo: an environment's serialized frame is not a frame"));
+-            }
+             // SAFETY: rooted, live objects; the store goes through the barrier.
+             unsafe { env::set_frame(e, f) };
+         }
+-        // SAFETY: as above; `t` is a checked table of binding chains, so the
+-        // lookups read it as one.
++        // SAFETY: `e` rooted, `t` a checked table of binding chains (or its
++        // copy), so the lookups read it as one; it has a TRUELENGTH word.
+         unsafe {
+             env::set_hashtab(e, t);
+             t.set_truelen(count);
+@@ -146,6 +150,42 @@ impl Cx {
+         Ok(())
+     }
+ 
++    /// `table` (a rooted VECSXP of chains, as the stream made it) with a
++    /// TRUELENGTH word for `HASHPRI` (D8's h24, robigo_heap::layout::vector):
++    /// itself if it has one, else a copy, its chains counted once more as
++    /// `SET_VECTOR_ELT` counts them. Nothing else reaches a table the
++    /// reader made, so the copy stands in for it.
++    fn table_with_tl(&mut self, table: Root<'_>) -> RResult<Sexp> {
++        let t = table.bind(self).sexp();
++        // SAFETY: a rooted VECSXP in standard storage: its header and length.
++        let (has, n) = unsafe { (t.extra() & robigo_heap::extra::vector::TL_WORD != 0, hashtab::size(t)) };
++        if has {
++            return Ok(t);
++        }
++        let copy = {
++            let iso = self.iso();
++            // SAFETY: as in `Cx::alloc_rooted`: a collection may run here,
++            // with the isolate's roots (`table` among them), under `&mut Cx`.
++            unsafe { iso.core().alloc_rooted_tl(VECSXP, n, iso.roots_mut()) }
++        };
++        let copy = match copy {
++            Ok(c) => c,
++            Err(e) => return Err(self.error_call(None, &e.message())),
++        };
++        let t = table.bind(self).sexp();
++        // SAFETY: `t` is rooted and live, with `n` elements, each a live
++        // chain; `copy` is fresh with room for `n` (young: no barrier).
++        unsafe {
++            let d = copy.std_data() as *mut Sexp;
++            for i in 0..n {
++                let c = hashtab::chain_at(t, i);
++                c.incref();
++                *d.add(i) = c;
++            }
++        }
++        Ok(copy)
++    }
++
+     /// [`Cx::restore_env`] of an unhashed shell: each cell of FRAME bound,
+     /// oldest first, as a cell-backed overflow slot.
+     fn restore_frame(&mut self, env: Root<'_>, frame: Root<'_>, no_table: bool) -> RResult<()> {
+diff --git a/crates/robigo-rtcore/src/fresh.rs b/crates/robigo-rtcore/src/fresh.rs
+index 0e29e0aca..618c67cde 100644
+--- a/crates/robigo-rtcore/src/fresh.rs
++++ b/crates/robigo-rtcore/src/fresh.rs
+@@ -100,6 +100,44 @@ impl Cx {
+         unsafe { self.iso().core() }.alloc_vector(t, n)
+     }
+ 
++    // -- with a TRUELENGTH word (D8's h24: robigo_heap::layout::vector),
++    // for what GNU R gives a TRUELENGTH: a growable vector
++    // ([`FreshVec::set_growable`]) or a hash table
++
++    /// [`Cx::alloc_vector`] with a TRUELENGTH word.
++    pub fn alloc_vector_tl<'g, T: Elt<'g>>(&'g self, n: usize) -> Result<FreshVec<'g, T>, NeedGc> {
++        let x = self.alloc_raw_tl(T::SEXPTYPE, n)?;
++        // SAFETY: fresh, of this heap, of `T`'s type and length `n`.
++        Ok(unsafe { FreshVec::from_fresh(x, n, self) })
++    }
++
++    /// [`Cx::alloc_with`] with a TRUELENGTH word.
++    pub fn alloc_with_tl<'g, T: Plain>(
++        &'g self,
++        n: usize,
++        mut f: impl FnMut(usize) -> T,
++    ) -> Result<FreshVec<'g, T>, NeedGc> {
++        let x = self.alloc_raw_tl(T::SEXPTYPE, n)?;
++        // SAFETY: a fresh vector with room for `n` elements of `T`.
++        let d = unsafe { x.std_data() } as *mut T;
++        for i in 0..n {
++            // SAFETY: `i < n`: inside the payload, written without reading.
++            unsafe { d.add(i).write(f(i)) };
++        }
++        Ok(FreshVec { x, n, cx: self, _t: PhantomData })
++    }
++
++    /// [`Cx::alloc_expression`] with a TRUELENGTH word.
++    pub fn alloc_expression_tl<'g>(&'g self, n: usize) -> Result<FreshVec<'g, Ref<'g>>, NeedGc> {
++        let x = self.alloc_raw_tl(EXPRSXP, n)?;
++        Ok(FreshVec { x, n, cx: self, _t: PhantomData })
++    }
++
++    fn alloc_raw_tl(&self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
++        // SAFETY: one call into the core, which calls nothing of ours.
++        unsafe { self.iso().core() }.alloc_vector_tl(t, n)
++    }
++
+     /// GNU R's `CONS`: a pairlist node.
+     pub fn cons<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
+         self.node(LISTSXP, car, cdr)
+@@ -378,7 +416,10 @@ impl<'g, T> FreshVec<'g, T> {
+     /// [`Cx::grow_in_place`] later exposes. A list's or character vector's
+     /// elements past `len` must be immortal (R_NilValue, `NA_STRING`): the
+     /// collector does not trace them. Panics if `len` exceeds the capacity,
+-    /// or (debug builds) on a mortal element past it.
++    /// if the vector has no TRUELENGTH word (make it with
++    /// [`Cx::alloc_vector_tl`], [`Cx::alloc_with_tl`] or
++    /// [`Cx::alloc_expression_tl`]), or (debug builds) on a mortal element
++    /// past it.
+     pub fn set_growable(&mut self, len: usize) {
+         assert!(len <= self.n, "robigo: a growable length {len} past the capacity {}", self.n);
+         // SAFETY: a fresh vector of `n` elements: a pointer vector's are
+diff --git a/crates/robigo-rtcore/tests/alloc.rs b/crates/robigo-rtcore/tests/alloc.rs
+index 7c25304cf..5bb3f3b09 100644
+--- a/crates/robigo-rtcore/tests/alloc.rs
++++ b/crates/robigo-rtcore/tests/alloc.rs
+@@ -145,7 +145,8 @@ fn alloc_rooted_refuses_with_gnu_rs_message() {
+ /// A list `[a, a]` with a `names` attribute (made through the raw layer:
+ /// the attribute API is B2's), OBJECT set and a true length.
+ fn named_list<'g>(cx: &'g Cx, a: Ref<'g>) -> Ref<'g> {
+-    let mut l = cx.alloc_vector::<Ref<'_>>(2).unwrap();
++    // with a TRUELENGTH word (D8's h24), which `duplicate` copies
++    let mut l = cx.alloc_vector_tl::<Ref<'_>>(2).unwrap();
+     l.set(0, a);
+     l.set(1, a);
+     let l = l.finish().as_ref();

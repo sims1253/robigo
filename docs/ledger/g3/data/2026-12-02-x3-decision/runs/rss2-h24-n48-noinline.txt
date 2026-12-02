@@ -1,0 +1,9 @@
+| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |
+|---|---:|---:|---:|
+| benchmarks/suite/binarytrees.R | 26,564 (26,564-26,564) | - | - |
+| benchmarks/rt/mem/listgrow.R | 45,796 (45,700-45,948) | - | - |
+| benchmarks/rt/mem/churn.R | 73,852 (73,796-73,968) | - | - |
+| benchmarks/rt/mem/scalars.R | 58,976 (58,768-59,176) | - | - |
+| benchmarks/rt/mem/plist.R | 60,228 (60,036-60,320) | - | - |
+| benchmarks/rt/mem/henv.R | 52,652 (52,580-52,964) | - | - |
+robigo: x3/bin/h24-n48/robigo-rt: sha256 02a4034fa63cb59c, build ID 133e83eaf00aa198, modified 2026-11-17T08:35:11Z; checkout nightly-2026-11-16-363-g4c05e858
