@@ -9,6 +9,8 @@ stop, ASLR off). Run it under `setarch -R`.
 
 The session is valid only if each binary's range is at most --max-range
 percent of its median and /proc/vmstat's pswpin and pswpout did not move.
+A binary whose smallest run is not rss.py's FLOOR_RATIO times /bin/true's
+peak, measured the same way, stops the session (rss.floor_check()).
 It records the load, MemAvailable, THP and each binary's ROBIGO_GC_STATS=1
 heap peak beside the runs, and exits 1 for an invalid session."""
 import argparse
@@ -128,6 +130,7 @@ def main():
         pair = {}
         for label, binary, extra in sides:
             ks = runs[label]
+            rss.floor_check(doc["floor_kib"], f"{name} {label} ({binary})", {"min_kib": min(ks)})
             med = statistics.median(ks)
             rng = max(ks) - min(ks)
             ok = rng <= med * a.max_range / 100
