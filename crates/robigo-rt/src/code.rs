@@ -485,6 +485,95 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
             (0..old_shape.std_len() as usize).map(|i| el(old_shape, i)).filter(|s| !ftags.contains(s)).collect();
         let shape = make_shape(cx, formals, &locals)?;
         cx.mark_code_source(robigo_rtcore::Ref::from_sexp(formals, cx), CodeSource::Formals);
+        copy_closure_code(cx, code, formals, shape, shape)
+    }
+}
+
+/// A copy of closure code object `code` whose slot indices are for frames
+/// of `shape`, a frame shape other than its own: the frame the call that
+/// compiled it made for the closure's code before (R_CheckJIT in the call,
+/// [`crate::jit::check_in_call`]), which the code then runs in. Its
+/// `GetVar`/`SetVar` read and store that frame's slots directly, as
+/// [`set_index_shape`] makes another code's, instead of every read taking
+/// the full lookup. The same instructions, constants, formals and frame
+/// shape, a new stamp, empty match plans; for that one call (the closure
+/// keeps `code`, whose frames are made of its own shape).
+///
+/// # Safety
+/// `code` is a live closure code object and `shape` a live shape (a VECSXP
+/// of symbols), both of `cx`'s isolate and reachable from roots.
+pub unsafe fn indexed_for(cx: &Cx, code: Sexp, shape: Sexp) -> Result<Sexp, NeedGc> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        copy_closure_code(cx, code, el(code, FORMALS), el(code, SHAPE), shape)
+    }
+}
+
+/// Whether closure code object `code` was made for frames of shape `shape`
+/// (its own frame shape).
+///
+/// # Safety
+/// `code` is a live closure code object.
+pub unsafe fn has_shape(code: Sexp, shape: Sexp) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { *(code.std_data() as *const Sexp).add(SHAPE) == shape }
+}
+
+/// Make `shape`, the frame shape of the closure's other code (whose frame
+/// a call may have made already), the frame shape of closure code object
+/// `code`, which has not run: when `shape` has `code`'s formals first and
+/// every symbol of `code`'s own shape (the `Eval` code's shape has
+/// `*tmp*` too, where the AST binds it), `code`'s slot indices are made
+/// `shape`'s ([`set_index_shape`]) and the frames of both codes are of one
+/// shape, which the VM's reads compare by identity. Before its argument
+/// codes are indexed for its shape (`index_codes`). False, and nothing
+/// changed, otherwise.
+///
+/// # Safety
+/// `code` is a live closure code object that has not run and `shape` a
+/// live shape (a VECSXP of symbols), both of `cx`'s isolate.
+pub unsafe fn adopt_shape(cx: &Cx, code: Sexp, shape: Sexp) -> bool {
+    // SAFETY: the caller's contract: two VECSXPs of symbols, a pairlist of
+    // formals; the elements stored into a VECSXP that counts no references.
+    unsafe {
+        let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let own = el(code, SHAPE);
+        if own == shape || el(code, IXSHAPE) != own {
+            return own == shape;
+        }
+        let (n, m) = (own.std_len() as usize, shape.std_len() as usize);
+        let mut nf = 0;
+        let mut f = el(code, FORMALS);
+        while f != cx.nil().sexp() {
+            nf += 1;
+            f = f.cdr();
+        }
+        let syms = |x: Sexp, k: usize| (0..k).map(move |i| el(x, i));
+        if m < n || (0..nf).any(|i| el(own, i) != el(shape, i)) || syms(own, n).any(|s| !syms(shape, m).any(|t| t == s))
+        {
+            return false;
+        }
+        if m != n || (0..n).any(|i| el(own, i) != el(shape, i)) {
+            set_index_shape(cx, code, shape);
+        }
+        code.set_elt(SHAPE, shape);
+        code.set_elt(IXSHAPE, shape);
+        true
+    }
+}
+
+/// [`reshape`]'s and [`indexed_for`]'s copy of closure code object `code`:
+/// its formals `formals`, frame shape `shape` and slot indices for frames of
+/// `ixshape`.
+///
+/// # Safety
+/// As for [`reshape`]; `shape` and `ixshape` live shapes.
+unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixshape: Sexp) -> Result<Sexp, NeedGc> {
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract.
+    unsafe {
+        let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
         let blob = el(code, 0);
         let bytes = blob.std_len() as usize;
         let nb = cx.alloc_vector_raw(RAWSXP, bytes)?;
@@ -496,7 +585,7 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
         (*(nb.std_data() as *mut Header)).inline = 0;
         // the slot indices are the old shape's: index them for the new one
         let nins = (*(nb.std_data() as *const Header)).nins as usize;
-        index_slots(cx, nb.std_data().add(INS_OFFSET) as *mut Ins, nins, shape, |e| el(code, e));
+        index_slots(cx, nb.std_data().add(INS_OFFSET) as *mut Ins, nins, ixshape, |e| el(code, e));
         let plans = el(code, PLANS);
         let np = if plans.typ() == RAWSXP {
             let n = plans.std_len() as usize;
@@ -514,7 +603,7 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
                 0 => nb,
                 FORMALS => formals,
                 SHAPE => shape,
-                IXSHAPE => shape,
+                IXSHAPE => ixshape,
                 PLANS => np,
                 OTHER => nil,
                 _ => el(code, i),

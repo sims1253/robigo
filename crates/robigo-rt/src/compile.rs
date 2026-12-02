@@ -3600,18 +3600,21 @@ impl<'g> Comp<'g> {
                             i.fl |= F_DEPTH;
                             i.d = d;
                             self.emit(i);
-                            // the frame binds `*tmp*` and, for `<-` and `=`,
-                            // the target (EnsureLocal)
-                            let tmp = self.st.syms.tmpval;
-                            if !self.locals.contains(&tmp) {
-                                self.locals.push(tmp);
-                            }
+                            // the frame binds, for `<-` and `=`, the target
+                            // (EnsureLocal) and `*tmp*`: in that order, so
+                            // that the `Bc` code's shape, which has no
+                            // `*tmp*`, can be this one's (code::adopt_shape)
+                            // with its slots where they are here
                             let mut t = lhs;
                             while t.typ() == LANGSXP && t.cdr() != nil {
                                 t = t.cdr().car();
                             }
                             if t.typ() == SYMSXP && s != Special::Assign2 && !self.locals.contains(&t) {
                                 self.locals.push(t);
+                            }
+                            let tmp = self.st.syms.tmpval;
+                            if !self.locals.contains(&tmp) {
+                                self.locals.push(tmp);
                             }
                             return Ok(());
                         }

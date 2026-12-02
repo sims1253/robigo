@@ -631,13 +631,17 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
 ///
 /// The mark is the closure's, not the call's, so it stays: each call of a
 /// marked closure decides here for itself, and none takes another's
-/// decision. The frame was made for `code`'s shape: compiled reads check a
-/// frame's shape and read another's slots by name, so one frame serves
-/// both, as GNU R's one `newrho` does.
+/// decision. The frame `rho` was made for `code`'s shape, as GNU R's one
+/// `newrho` serves both. So that a call that compiles its closure (a
+/// loop's only call) does not read every variable by name, the routed
+/// compile gives the new code that shape when it has the same symbols
+/// ([`crate::code::adopt_shape`]); code of another shape (a cache hit, a
+/// translation) runs as a copy whose slot indices are the frame's
+/// ([`crate::code::indexed_for`]).
 // R: eval.c:R_execClosure, R_CheckJIT, R_cmpfun
 #[cold]
 #[inline(never)]
-pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>) -> RResult<Option<Sexp>> {
+pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
     let f = op.bind(cx).sexp();
     let st = prims::state(cx);
     if st.forced.is_some() {
@@ -658,7 +662,27 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>) -> RResult<Optio
         return Ok(None);
     }
     let now = crate::call::closure_code(cx, op)?;
-    Ok((now != code.bind(cx).sexp()).then_some(now))
+    if now == code.bind(cx).sexp() {
+        return Ok(None);
+    }
+    // SAFETY: a rooted environment and the closure's live code object.
+    let other = unsafe { cx.frame_shape_raw(rho.bind(cx).sexp()).filter(|&s| !crate::code::has_shape(now, s)) };
+    if other.is_none() {
+        return Ok(Some(now));
+    }
+    cx.scope(|cx, s| {
+        // SAFETY: the closure's code object, live.
+        let now = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(now, cx) });
+        cx.retry_alloc(|cx| {
+            // SAFETY: rooted objects, read again after a collection; the
+            // frame's shape is a slot frame's (it does not change).
+            unsafe {
+                let shape = cx.frame_shape_raw(rho.bind(cx).sexp()).expect("robigo: a slot frame's shape");
+                crate::code::indexed_for(cx, now.bind(cx).sexp(), shape)
+            }
+        })
+        .map(Some)
+    })
 }
 
 /// `R_compileAndExecute(call, rho)`'s compile when the JIT's compiles are
