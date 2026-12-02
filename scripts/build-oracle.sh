@@ -70,11 +70,14 @@ if $image; then
   docker tag "$ref" "robigo-oracle:$version"
   bin=~/.cache/robigo-oracle/$version/bin
   mkdir -p "$bin"
+  # (forwarded: the variables a recording sets, and the start-up variables
+  # a case's .env sidecar may set, scripts/case-env.sh's ALLOWED, which
+  # scripts/test-rt-ci.py checks are all here)
   for exe in R Rscript; do
     cat > "$bin/$exe" <<EOF
 #!/bin/sh
 # GNU R $version in robigo-oracle:$version (scripts/build-oracle.sh --image)
-exec docker run --rm -i --security-opt seccomp=unconfined -u \$(id -u):\$(id -g) -v "\$HOME:\$HOME" -w "\$PWD" -e HOME="\$HOME" -e LANGUAGE -e LC_ALL -e TZ -e R_DEFAULT_PACKAGES -e TZDIR robigo-oracle:$version $exe "\$@"
+exec docker run --rm -i --security-opt seccomp=unconfined -u \$(id -u):\$(id -g) -v "\$HOME:\$HOME" -w "\$PWD" -e HOME="\$HOME" -e LANGUAGE -e LC_ALL -e TZ -e R_DEFAULT_PACKAGES -e TZDIR -e R_JIT_STRATEGY robigo-oracle:$version $exe "\$@"
 EOF
     chmod +x "$bin/$exe"
   done

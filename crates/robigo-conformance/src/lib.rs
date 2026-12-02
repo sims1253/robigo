@@ -648,10 +648,10 @@ pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
 /// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
 /// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
 /// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
-/// so too). A `.env` sidecar sets variables the process reads before any
-/// R code runs (`R_JIT_STRATEGY`): one `NAME=VALUE` per line, blank lines
-/// and `#` comments skipped ([`case_env`]; regen-expected.sh sets them
-/// too).
+/// so too). A `.env` sidecar sets start-up variables the case needs
+/// (`R_JIT_STRATEGY`), as [`case_env`] reads it (scripts/case-env.sh is the
+/// same reader for regen-expected.sh); an invalid one is a panic naming
+/// the file and line.
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
     command.arg(script);
@@ -678,9 +678,9 @@ pub fn command(bin: &Path, script: &Path) -> Command {
         Err(err) => panic!("read {}: {}", sidecar.display(), err),
     }
     let sidecar = script.with_extension("env");
-    match std::fs::read_to_string(&sidecar) {
+    match std::fs::read(&sidecar) {
         Ok(text) => {
-            for (k, v) in case_env(&text).unwrap_or_else(|e| panic!("{}: {e}", sidecar.display())) {
+            for (k, v) in case_env(&sidecar.display().to_string(), &text).unwrap_or_else(|e| panic!("{e}")) {
                 command.env(k, v);
             }
         }
@@ -690,21 +690,74 @@ pub fn command(bin: &Path, script: &Path) -> Command {
     command
 }
 
-/// A `.env` sidecar's variables: `NAME=VALUE` lines (`NAME` of capitals,
-/// digits and underscores, not starting with a digit), blank lines and `#`
-/// comments skipped.
-pub fn case_env(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (k, v) = l.split_once('=').ok_or_else(|| format!("{l:?} is not NAME=VALUE"))?;
-        let ok = k.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
-            && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if !ok {
-            return Err(format!("{k:?} is not a variable name"));
+/// The start-up variables a case's `.env` sidecar may set: those it needs
+/// for itself, nothing that changes what a step runs (the compiler, the
+/// crosscheck, the default packages, the locale). scripts/case-env.sh's
+/// `ALLOWED` is the same list (scripts/test-rt-ci.py checks it).
+pub const CASE_ENV_ALLOWED: &[&str] = &["R_JIT_STRATEGY"];
+
+/// A `.env` sidecar `file` holding `text`, checked: its variables, or an
+/// error `file:LINE: reason`. A line is empty, a comment (`#` in its first
+/// column), or `NAME=VALUE` with no space, tab or carriage return at either
+/// end, `NAME` of capitals, digits and underscores not starting with a
+/// digit and one of [`CASE_ENV_ALLOWED`], `VALUE` not empty, each `NAME`
+/// once. scripts/case-env.sh reads it the same way, with the same messages
+/// (regen-expected.sh records with it).
+pub fn case_env(file: &str, text: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    // (lines as the shell's `read` splits them: at \n, a last line without
+    // one kept)
+    for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+        let n = i + 1;
+        if line.is_empty() || line[0] == b'#' {
+            continue;
         }
-        out.push((k.to_string(), v.to_string()));
+        let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c);
+        if ws(line[0]) || ws(line[line.len() - 1]) {
+            return Err(format!("{file}:{n}: leading or trailing whitespace"));
+        }
+        let line = String::from_utf8_lossy(line);
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("{file}:{n}: not NAME=VALUE"));
+        };
+        let ok = name.bytes().next().is_some_and(|c| c.is_ascii_uppercase() || c == b'_')
+            && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+        if !ok {
+            return Err(format!("{file}:{n}: '{name}' is not a variable name"));
+        }
+        if value.is_empty() {
+            return Err(format!("{file}:{n}: {name} has an empty value"));
+        }
+        if !CASE_ENV_ALLOWED.contains(&name) {
+            return Err(format!(
+                "{file}:{n}: {name} is not a variable a case may set (allowed: {})",
+                CASE_ENV_ALLOWED.join(" ")
+            ));
+        }
+        if out.iter().any(|(k, _)| k == name) {
+            return Err(format!("{file}:{n}: {name} is set twice"));
+        }
+        out.push((name.to_string(), value.to_string()));
     }
     Ok(out)
+}
+
+/// The fingerprint a recording's `.Rsha` holds for `script`: the SHA-256
+/// of its bytes, or with a `.env` sidecar beside it, of its bytes, the
+/// line `#robigo .env` and the sidecar's bytes, so that a changed sidecar
+/// makes the recording stale (scripts/regen-expected.sh writes it so).
+pub fn recording_fingerprint(script: &Path) -> Result<String, String> {
+    let mut bytes = std::fs::read(script).map_err(|e| format!("read {}: {e}", script.display()))?;
+    let sidecar = script.with_extension("env");
+    match std::fs::read(&sidecar) {
+        Ok(env) => {
+            bytes.extend_from_slice(b"\n#robigo .env\n");
+            bytes.extend_from_slice(&env);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", sidecar.display())),
+    }
+    Ok(sha256_hex(&bytes))
 }
 
 /// The ratchet of one suite: the repository-relative ids of the scripts
@@ -800,9 +853,8 @@ fn read_recording(base: &Path, script: &Path, version: &str) -> Result<Recording
         return Err(format!("partly recorded (no .{})", missing.join(", .")));
     }
     let [Some(out), Some(err), Some(st), Some(sha)] = parts else { unreachable!() };
-    let script_bytes = std::fs::read(script).map_err(|e| format!("read {}: {e}", script.display()))?;
-    if String::from_utf8_lossy(&sha).trim() != sha256_hex(&script_bytes) {
-        return Err("recorded from an older version of the script".into());
+    if String::from_utf8_lossy(&sha).trim() != recording_fingerprint(script)? {
+        return Err("recorded from an older version of the script or its .env sidecar".into());
     }
     Ok(Recording { out, err, status: status(st)? })
 }

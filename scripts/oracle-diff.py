@@ -66,8 +66,15 @@ def diff_conformance(v_from, v_to):
                      for d, _, fs in os.walk(TESTS_R) for f in fs if f.endswith(".R"))
     res = new_result()
     for s in scripts:
+        # (with a .env sidecar, the fingerprint covers it too:
+        # robigo-conformance's recording_fingerprint)
         with open(os.path.join(TESTS_R, s), "rb") as f:
-            src_sha = hashlib.sha256(f.read()).hexdigest()
+            src = f.read()
+        env = os.path.join(TESTS_R, s[:-2] + ".env")
+        if os.path.exists(env):
+            with open(env, "rb") as f:
+                src += b"\n#robigo .env\n" + f.read()
+        src_sha = hashlib.sha256(src).hexdigest()
         a, b = read_conformance(s, v_from), read_conformance(s, v_to)
         for side, rec in (("from", a), ("to", b)):
             if rec is None:

@@ -1136,6 +1136,47 @@ class RtCi(unittest.TestCase):
         jit = (HERE.parent / "crates/robigo-rt/src/jit.rs").read_text()
         self.assertIn('Ok("always") => Compiler::Always', jit)
 
+    def test_a_case_env_sidecar_is_read_as_the_runner_reads_it(self):
+        # scripts/case-env.sh, regen-expected.sh's reader of a case's .env
+        # sidecar: robigo-conformance's case_env's grammar, allowlist and
+        # messages (crates/robigo-conformance/tests/runner.rs has the same
+        # texts), and the Rscript wrapper forwards every allowed name
+        import re, subprocess, tempfile
+        tool = HERE / "case-env.sh"
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, ignore_errors=True)
+        def run(text):
+            p = os.path.join(d, "x.env")
+            with open(p, "wb") as f:
+                f.write(text)
+            r = subprocess.run([str(tool), "x.env"], cwd=d, capture_output=True, text=True)
+            return r.returncode, r.stdout, r.stderr.strip()
+        self.assertEqual(run(b"# the JIT\n\nR_JIT_STRATEGY=4\n"), (0, "R_JIT_STRATEGY=4\n", ""))
+        self.assertEqual(run(b"R_JIT_STRATEGY=2"), (0, "R_JIT_STRATEGY=2\n", ""))
+        for text, msg in ((b" R_JIT_STRATEGY=4\n", "x.env:1: leading or trailing whitespace"),
+                          (b"R_JIT_STRATEGY=4 \n", "x.env:1: leading or trailing whitespace"),
+                          (b"R_JIT_STRATEGY=4\r\n", "x.env:1: leading or trailing whitespace"),
+                          (b"\n  # indented\n", "x.env:2: leading or trailing whitespace"),
+                          (b"R_JIT_STRATEGY\n", "x.env:1: not NAME=VALUE"),
+                          (b"r_jit=1\n", "x.env:1: 'r_jit' is not a variable name"),
+                          (b"R_JIT_STRATEGY=\n", "x.env:1: R_JIT_STRATEGY has an empty value"),
+                          (b"ROBIGO_RT_COMPILER=v2\n",
+                           "x.env:1: ROBIGO_RT_COMPILER is not a variable a case may set (allowed: R_JIT_STRATEGY)"),
+                          (b"R_JIT_STRATEGY=4\nR_JIT_STRATEGY=2\n", "x.env:2: R_JIT_STRATEGY is set twice")):
+            self.assertEqual(run(text), (1, "", msg), text)
+        # one allowlist, both readers; the wrapper forwards each name
+        sh = re.search(r"^ALLOWED=\(([^)]*)\)", tool.read_text(), re.M).group(1).split()
+        rs = (HERE.parent / "crates/robigo-conformance/src/lib.rs").read_text()
+        rust = re.findall(r'"([A-Z_0-9]+)"', re.search(r"CASE_ENV_ALLOWED: &\[&str\] = &\[([^\]]*)\]", rs).group(1))
+        self.assertEqual(sh, rust)
+        wrapper = (HERE / "build-oracle.sh").read_text()
+        for name in sh:
+            self.assertIn(f"-e {name} ", wrapper)
+        # every sidecar in the cases is valid
+        for env in (HERE.parent / "tests").rglob("*.env"):
+            r = subprocess.run([str(tool), str(env)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_a_step_with_a_failed_freeze_check_fails(self):
         # the cases passed or failed as the ratchet allows, but a process
         # wrote a check failure: the step fails (Sol r7 S14)

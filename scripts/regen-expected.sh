@@ -46,6 +46,18 @@ target() {
     printf '%s/R-%s/%s\n' "$suite" "$want" "${rel%.R}"
   fi
 }
+# A recording's fingerprint (.Rsha): the script's SHA-256, or with a .env
+# sidecar beside it, that of the script, the line `#robigo .env` and the
+# sidecar (robigo-conformance's recording_fingerprint), so that a changed
+# sidecar makes the recording stale.
+fingerprint() {
+  local env="${1%.R}.env"
+  if [ -f "$env" ]; then
+    { cat "$1"; printf '\n#robigo .env\n'; cat "$env"; } | sha256sum | cut -d' ' -f1
+  else
+    sha256sum < "$1" | cut -d' ' -f1
+  fi
+}
 files=()
 if [ "${1:-}" = "--all" ]; then
   mapfile -t files < <(find "${suites[@]}" -name '*.R' | sort)
@@ -56,7 +68,7 @@ else
   while IFS= read -r f; do
     out=$(target "$f")
     if [ ! -e "$out.Rout" ] || { [ -e "$out.Rsha" ] &&
-       [ "$(sha256sum < "$f" | cut -d' ' -f1)" != "$(cat "$out.Rsha")" ]; }; then
+       [ "$(fingerprint "$f")" != "$(cat "$out.Rsha")" ]; }; then
       files+=("$f")
     fi
   done < <(find "${suites[@]}" -name '*.R' | sort)
@@ -109,19 +121,27 @@ for f in "${files[@]}"; do
     IFS= read -r loc < "$base.locale"
     tz_env+=("LC_ALL=$loc")
   fi
-  # a .env sidecar: NAME=VALUE lines the process reads before any R code
-  # (R_JIT_STRATEGY); robigo-conformance's command sets them too
+  # a .env sidecar: the start-up variables the case sets for itself,
+  # checked by scripts/case-env.sh (robigo-conformance's case_env reads it
+  # the same way); each must reach GNU R (an Rscript wrapper that does not
+  # forward it would record without it): checked before recording
   if [ -f "$base.env" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in ''|'#'*) continue ;; esac
-      [[ "$line" =~ ^[A-Z_][A-Z0-9_]*= ]] || { echo "error: $base.env: $line is not NAME=VALUE" >&2; exit 1; }
+    vars=$("$(dirname "$0")/case-env.sh" "$base.env") || exit 1
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      name=${line%%=*}
+      got=$("${tz_env[@]}" "$line" Rscript --vanilla -e "cat(Sys.getenv('$name', unset = '<unset>'))")
+      if [ "$got" != "${line#*=}" ]; then
+        echo "error: $base.env: $name does not reach GNU R's process (it sees '$got'); record with scripts/oracle-run.sh, or regenerate the Rscript wrapper (scripts/build-oracle.sh --image)" >&2
+        exit 1
+      fi
       tz_env+=("$line")
-    done < "$base.env"
+    done <<< "$vars"
   fi
   "${tz_env[@]}" Rscript --vanilla "$f" > "$out.Rout" 2> "$out.Rerr"
   echo $? > "$out.Rstatus"
   if [ "$want" != "$gated" ]; then
-    sha256sum < "$f" | cut -d' ' -f1 > "$out.Rsha"
+    fingerprint "$f" > "$out.Rsha"
   fi
 done
 echo "recorded ${#files[@]} test(s) with $(R --version | head -1)"

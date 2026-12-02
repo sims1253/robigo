@@ -242,6 +242,22 @@ Named-zone tests use `tests/r/datetime/zoneinfo`, pinned to Debian tzdata
 Debian's GNU R 4.5.0, never the host's newer R. The fixture keeps timezone
 rule updates from changing expected output or masking runtime regressions.
 
+### Start-up variables
+
+A conformance script can have a `.env` sidecar with the start-up variables
+it needs for itself, for example `tests/rt/jit/compile-version-recheck-strategy4.env`
+(`R_JIT_STRATEGY=4`). The grammar is strict: empty lines, `#` comments in
+the first column, and `NAME=VALUE` lines with no whitespace at either end,
+a non-empty value, each name once. Only the names of an allowlist may be
+set (today `R_JIT_STRATEGY`): a sidecar must not change what a step runs.
+The runner (robigo-conformance's `case_env`) and `scripts/regen-expected.sh`
+(`scripts/case-env.sh`) read it the same way and refuse anything else
+with the same message; `scripts/test-rt-ci.py` checks the two agree. The
+recording's `.Rsha` covers the sidecar, so changing it makes the recording
+stale. The recorder checks that each variable reaches GNU R's process
+before it records (the image's `Rscript` wrapper forwards the allowlist
+since this change; an older wrapper is refused).
+
 ### Oracles
 
 Two GNU R versions are oracles (docs/g3.md L3, §14.3). The old runtime

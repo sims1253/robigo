@@ -847,17 +847,52 @@ fn a_required_case_must_pass_marked_or_not() {
     assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
 }
 
-/// A `.env` sidecar's format: NAME=VALUE lines, comments skipped; a line
-/// that is not one, or a bad name, is an error.
+/// A `.env` sidecar's grammar and allowlist (scripts/case-env.sh's too,
+/// with the same messages: scripts/test-rt-ci.py tests that side with the
+/// same texts).
 #[test]
-fn an_env_sidecar_names_variables() {
+fn an_env_sidecar_is_strict_and_allowlisted() {
+    use robigo_conformance::case_env;
     assert_eq!(
-        robigo_conformance::case_env("# the JIT\nR_JIT_STRATEGY=4\n\n R_MIN_JIT_SCORE=10 \n").unwrap(),
-        [("R_JIT_STRATEGY".to_string(), "4".to_string()), ("R_MIN_JIT_SCORE".to_string(), "10".to_string())]
+        case_env("x.env", b"# the JIT\n\nR_JIT_STRATEGY=4\n").unwrap(),
+        [("R_JIT_STRATEGY".to_string(), "4".to_string())]
     );
-    assert!(robigo_conformance::case_env("R_JIT_STRATEGY\n").is_err());
-    assert!(robigo_conformance::case_env("r_jit=1\n").is_err());
-    assert!(robigo_conformance::case_env("1X=1\n").is_err());
+    // (no final newline: the last line still counts)
+    assert_eq!(case_env("x.env", b"R_JIT_STRATEGY=2").unwrap().len(), 1);
+    let err = |t: &[u8]| case_env("x.env", t).unwrap_err();
+    assert_eq!(err(b" R_JIT_STRATEGY=4\n"), "x.env:1: leading or trailing whitespace");
+    assert_eq!(err(b"R_JIT_STRATEGY=4 \n"), "x.env:1: leading or trailing whitespace");
+    assert_eq!(err(b"R_JIT_STRATEGY=4\r\n"), "x.env:1: leading or trailing whitespace");
+    assert_eq!(err(b"\n  # indented\n"), "x.env:2: leading or trailing whitespace");
+    assert_eq!(err(b"R_JIT_STRATEGY\n"), "x.env:1: not NAME=VALUE");
+    assert_eq!(err(b"r_jit=1\n"), "x.env:1: 'r_jit' is not a variable name");
+    assert_eq!(err(b"R_JIT_STRATEGY=\n"), "x.env:1: R_JIT_STRATEGY has an empty value");
+    assert_eq!(
+        err(b"ROBIGO_RT_COMPILER=v2\n"),
+        "x.env:1: ROBIGO_RT_COMPILER is not a variable a case may set (allowed: R_JIT_STRATEGY)"
+    );
+    assert_eq!(err(b"R_JIT_STRATEGY=4\nR_JIT_STRATEGY=2\n"), "x.env:2: R_JIT_STRATEGY is set twice");
+}
+
+/// A recording's fingerprint covers a `.env` sidecar: changing only the
+/// sidecar makes the recording stale; without one it is the script's hash.
+#[test]
+fn a_sidecar_is_part_of_the_recording_fingerprint() {
+    let f = Fixture::new("envsha");
+    f.case("tests/rt/smoke/one.R", "1\n").record("tests/rt", "tests/rt/smoke/one.R", "4.6.2", "1\n");
+    let script = f.root().join("tests/rt/smoke/one.R");
+    let plain = robigo_conformance::recording_fingerprint(&script).unwrap();
+    assert_eq!(plain, robigo_conformance::sha256_hex(b"1\n"));
+    std::fs::write(script.with_extension("env"), "R_JIT_STRATEGY=4\n").unwrap();
+    let with = robigo_conformance::recording_fingerprint(&script).unwrap();
+    assert_eq!(with, robigo_conformance::sha256_hex(b"1\n\n#robigo .env\nR_JIT_STRATEGY=4\n"));
+    std::fs::write(script.with_extension("env"), "R_JIT_STRATEGY=2\n").unwrap();
+    assert_ne!(robigo_conformance::recording_fingerprint(&script).unwrap(), with);
+    // the runner: the recording made before the sidecar changed is stale
+    let mut o = opts(&RT, cat());
+    o.filter = Some("tests/rt/smoke".into());
+    let err = run(f.root(), &RT, &o).expect_err("a stale recording is no usable one");
+    assert!(err.contains("older version of the script or its .env sidecar"), "{err}");
 }
 
 /// A filter must name a case of the column's suites; one that names only
