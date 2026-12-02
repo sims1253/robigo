@@ -143,8 +143,12 @@ BC_REPORT_RDB = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-bc-crosscheck
 # count is fixed for a given tree. The floor catches lost coverage (a boot
 # that stops loading the compiler's namespace compares about half), not
 # noise. Counts recorded before the report's records were written whole
-# (95,302 on #961, CI's 93,591) were low by merged lines.
-BC_FLOORS = {BC_REPORT_RDB: 96000}
+# (95,302 on #961, CI's 93,591) were low by merged lines. Since the JIT's
+# routing (#1029, step 3) the crosscheck compiles as the routing does, and
+# compares 174,701 (with conformance's processes); the floor sits under it
+# by the margin that caught nothing when the routing's first cut skipped
+# 29 boot closures in every process (151,961).
+BC_FLOORS = {BC_REPORT_RDB: 170000}
 
 # the kinds of line the crosscheck writes (crates/robigo-rt/src/compile/crosscheck.rs),
 # each the line's first word, then ":" (or a class in parentheses, then ":")

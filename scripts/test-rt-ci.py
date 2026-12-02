@@ -875,7 +875,8 @@ class RtCi(unittest.TestCase):
         # the rdb report's floor is set
         self.assertEqual(list(rt.BC_FLOORS), [rt.BC_REPORT_RDB])
         self.assertGreater(rt.BC_FLOORS[rt.BC_REPORT_RDB], 46000)
-        self.assertLessEqual(rt.BC_FLOORS[rt.BC_REPORT_RDB], 97485)   # the count on b0c49e869
+        self.assertGreater(rt.BC_FLOORS[rt.BC_REPORT_RDB], 151961)    # the routing's first cut (#1029)
+        self.assertLessEqual(rt.BC_FLOORS[rt.BC_REPORT_RDB], 174701)   # the count since the routing
 
     def test_a_step_whose_report_fails_is_timed_as_failed(self):
         # the command passed, the crosscheck report did not (it compared
