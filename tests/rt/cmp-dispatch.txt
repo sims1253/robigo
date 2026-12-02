@@ -1,0 +1,92 @@
+# The S3 dispatches GNU R's compiler (cmp.R) makes, by generic and class:
+# the closed table robigo-rt's JIT routing keeps a compile for its own
+# compiler against (crates/robigo-rt/src/purity.rs, WATCHED_METHODS).
+#
+# How it was made (round 4 of #1029's routing, 2026-12-02):
+# - measured: robigo-rt's ROBIGO_DISPATCH_LOG logged every dispatch made
+#   while a closure of the compiler's namespace was on the stack
+#   (crates/robigo-rt/src/dispatch_log.rs: usemethod, the internal
+#   generics' DispatchOrEval, DispatchGroup, NextMethod, c/cbind/rbind),
+#   with ROBIGO_RT_COMPILER=always (every JIT compile cmp.R's), over all
+#   of tests/rt, the fastr, gnur-examples and gnur-tests corpora, and a
+#   compile of every closure of base and the compiler
+#   (scripts/rt-cmp-dispatch.R): 3,651,732 dispatches;
+# - read: cmp.R 4.6.2's functions a JIT compile reaches (tryCmpfun and the
+#   inline handlers, 401 of them) and the base closures they call, for
+#   generic calls the runs did not reach. The implicit classes follow
+#   from what each site dispatches on: `as.list(e[-1])` and the like on a
+#   call's arguments (attrib.c:lang2str of its first element: `call`,
+#   `if`, `while`, `for`, `(`, `{`, `=`, `<-`; NULL when there are none),
+#   `as.list(formals(def))` (`pairlist`, NULL), `lapply` on a call or
+#   NULL (base's lapply calls as.list on what is not a vector), `unique`
+#   and `union` on name vectors (`character`, NULL), `rev` on an index
+#   sequence (`integer`, then `numeric`). `default` is what usemethod
+#   tries after the classes.
+#
+# scripts/rt-cmp-dispatch.py checks the log of rt-ci's always step (the
+# jit slice) and of its own compile of every closure against this table:
+# each dispatch cmp.R makes itself must be a row (by class, or for an
+# explicit class not cmp.R's own, by category: <condition>, <restart>,
+# <object>). A unit test holds the `watch` rows equal to WATCHED_METHODS.
+#
+# Status:
+# - watch: the routing watches the method name `generic.class` (a
+#   definition anywhere hands every compile off: Reason::Dispatch). The
+#   classes of values cmp.R makes itself, and GNU R's own srcref class.
+# - object: an explicit class the code being compiled gives an object (a
+#   classed call, literal or srcref) or an option's value has: the routing
+#   hands off when it scans the code (Reason::Dispatch, Literal, Srcref) or
+#   reads the options (Options) before cmp.R could dispatch on it.
+# - signal: the condition system's objects as cmp.R signals a condition,
+#   or a function it calls does (checkCall's caught match.call error,
+#   tryCmpfun's `e$message`, getNamespace's packageNotFoundError, the
+#   restarts warning() and message() make): each follows a hand-off
+#   (Warning, Stop, CheckCall, Depth, Force).
+# - force: base's code that a promise cmp.R forces runs (findFunDef's
+#   get() of a lazy-load fetch whose record names a namespace not
+#   registered: ..getNamespace, namespace.R:40-41): the routing hands such
+#   a fetch off before it is read (Reason::Force).
+# - not-compile: a dispatch in a cmp.R function a user called, no compile.
+#
+# generic	class	status	sites
+$	compiler_context	watch	cmp.R's contexts (make.toplevelContext and make.*Context, cmp.R:997-1100): cntxt$env, cntxt$stop, ... in 25 functions
+$	compiler_environment	watch	cmp.R's compile environments (makeCenv, cmp.R:307-312): cenv$extra, cenv$env in addCenvFrame, addCenvVars, findCenvVar
+$	default	watch	usemethod's last try for both
+$<-	compiler_context	watch	cntxt$... <- in compile, make.*Context, funEnv
+$<-	compiler_environment	watch	cenv$extra[[1]] <- in addCenvFrame, addCenvVars
+$<-	default	watch	usemethod's last try for both
+as.list	(	watch	as.list(e[-1]) when the first argument is the symbol `(`
+as.list	<-	watch	findLocalsList1, mayCallBrowserList, checkSkipLoopCntxtList: e[-1] of `<-` and `=` assignments
+as.list	=	watch	as above, a first argument `=`
+as.list	NULL	watch	as.list(e[-1]) of a call with no arguments; lapply(NULL) in findLocalsList1; simpleFormals of a function with no formals
+as.list	call	watch	mayCallBrowserList, checkSkipLoopCntxtList, constantFoldCall, cmpSetterCall, simpleArgs, inlineSimpleInternalCall, findLocalsList1 (lapply), the .Call handler
+as.list	default	watch	usemethod's last try
+as.list	for	watch	findLocalsList1: e[-2] of a `for` loop
+as.list	if	watch	as.list(e[-1]) when the first argument is the symbol `if`
+as.list	pairlist	watch	simpleFormals: as.list(formals(def))
+as.list	while	watch	as.list(e[-1]) when the first argument is the symbol `while`
+as.list	{	watch	as.list(e[-1]) of a call whose first argument is a `{` block
+length	default	watch	extractSrcref's last try (length.srcref's default)
+length	srcref	watch	extractSrcref (cmp.R:797-803): length(sref) of a srcref of GNU R's class
+rev	default	watch	usemethod's last try
+rev	integer	watch	cmpComplexAssign (rev(flatPlaceIdxs), cmp.R:1740), findHomeNS (rev(seq_along(imports)), cmp.R:146)
+rev	numeric	watch	as above (an integer's implicit class is c("integer", "numeric"))
+unique	NULL	watch	addCenvVars (union(cenv$extra[[1]], vars), base's union calls unique), the switch handler (unique(nm[nm != ""]) of no names)
+unique	character	watch	findLocalsList (cmp.R:287), addCenvVars (union), the switch handler (cmp.R:2685)
+unique	default	watch	usemethod's last try
+[[	default	watch	extractSrcref's last try
+[[	srcref	watch	extractSrcref: sref[[idx]] of a list of GNU R's srcref class
+$	<condition>	signal	tryCmpfun and tryCompile's e$message (cmp.R:3002, 3008); the condition system's handlers
+$	<restart>	signal	base's withRestarts and computeRestarts, as a condition is signalled
+$<-	<restart>	signal	as above
+[[	<restart>	signal	as above
+conditionCall	<condition>	signal	the condition system (warning(), message(), a handler's) as cmp.R or a function it calls signals one
+conditionMessage	<condition>	signal	checkCall's match.call error (cmp.R:1251; Reason::CheckCall); as above
+$	<object>	object	cmp.R's own lists' `$` on an option or literal of a class (Options, Literal)
+Ops	<object>	object	checkConst on a classed literal (Literal), getInlineInfo's optimize level and notifyCompilerError's suppressAll of a class (Options)
+[	<object>	object	a classed call: e[-1] in cmpCall, constantFoldCall, findLocals1, mayCallBrowserList, dots.or.missing (Reason::Dispatch)
+[[	<object>	object	a classed call's e[[1]] (Dispatch); extractSrcref on a srcref of another class (Srcref)
+length	<object>	object	a classed call (Dispatch), checkConst on a classed literal (Literal), extractSrcref on a srcref of another class (Srcref)
+print	pairlist	force	..getNamespace's print(sys.calls()) under _R_CALLS_MISSING_NAMESPACES_, as findFunDef forces a fetch (Force)
+print	default	force	as above
+as.list	environment	not-compile	setCompilerOptions: as.list(compilerOptions) (cmp.R:3131), called by a user

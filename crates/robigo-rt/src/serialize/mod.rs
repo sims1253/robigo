@@ -676,13 +676,47 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         let shown = String::from_utf8_lossy(&c).into_owned();
         return Err(cx.error(&format!("lazy-load database '{shown}' is corrupt")));
     };
+    // (the routing witness's provenance: base's and the compiler's code as
+    // fetched from their databases, crate::witness::installed_fetch; and a
+    // handler table the routing watches from its fetch on,
+    // crate::purity::watch_fetched)
+    let watched = !crate::prims::state(cx).watched_fetches.borrow().is_empty();
+    let pkg: Option<Vec<u8>> = if watched || crate::witness::enabled(cx) {
+        match file.bind(cx).view() {
+            View::Str(f) if f.len() == 1 => crate::tcache::pkg_of_file(f.get(0).bytes()).map(<[u8]>::to_vec),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let theirs = crate::witness::enabled(cx) && matches!(pkg.as_deref(), Some(b"base" | b"compiler"));
+    let table = match (watched, pkg.as_deref(), record_offset(cx, key)) {
+        (true, Some(b"compiler"), Some(off)) => Some(off),
+        _ => None,
+    };
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
         let foreign = read::unserialize_keyed(cx, InStream::memory(data), hook, tkey, o)?;
         if v.bind(cx).sexptype() == PROMSXP {
             let g = s.root(cx, cx.global_env());
-            return cx.eval(v, g, out);
+            let o2 = s.out(cx);
+            let w = o2.root();
+            cx.eval(v, g, o2)?;
+            if theirs {
+                crate::witness::installed_fetch(cx, w.bind(cx));
+            }
+            if let Some(off) = table {
+                crate::purity::watch_fetched(cx, off, w);
+            }
+            out.set(cx, w.bind(cx));
+            return Ok(());
+        }
+        if theirs {
+            crate::witness::installed_fetch(cx, v.bind(cx));
+        }
+        if let Some(off) = table {
+            crate::purity::watch_fetched(cx, off, v);
         }
         // the late freeze's seed (robigo-heap's `Core::freeze_late`): a
         // value only the stream made, which the promise being forced will

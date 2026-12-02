@@ -672,7 +672,9 @@ pub fn lock_base(cx: &mut Cx) -> RResult<()> {
             cx.unlock_binding(sym, base)?;
         }
         Ok(())
-    })
+    })?;
+    // (robigo-rt's: the JIT routing's watch of base, before any user code)
+    crate::purity::watch_base(cx)
 }
 
 /// The PARSE_OK body `R_ReplFile` and `Rf_ReplIteration` share, for one

@@ -738,6 +738,8 @@ class RtCi(unittest.TestCase):
         "scripts/rt-fail-alloc.py": "rt-ci's step after the tree; by hand, the checkout's tree",
         "scripts/rt-tcache-mutate.py": "rt-ci's step after the tree; by hand, the checkout's tree",
         "scripts/rt-bc-mutate.py": "rt-ci's step after the tree; by hand, the checkout's tree (--checkout)",
+        "scripts/rt-cmp-dispatch.py": "rt_trees.ensure before its compile of every closure (rt-ci's step "
+                                       "after the tree)",
         "scripts/rt-srcref-tcache.sh": "writes its own tree with the binary it is given (R_KEEP_PKG_SOURCE=yes "
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
@@ -1680,6 +1682,125 @@ def rust_src_snippets(root):
             if location.match(line) and n < len(lines) and lines[n].lstrip().startswith("|"):
                 out.append(f"{path.relative_to(root)}:{n}: {line.strip()} (and the source under it)")
     return out
+
+
+class CmpDispatch(unittest.TestCase):
+    """scripts/rt-cmp-dispatch.py: the dispatch log's lines checked against
+    tests/rt/cmp-dispatch.txt, the closed table of cmp.R's dispatches, in
+    rt-ci's always step and a step of its own."""
+
+    cd = rt.rt_cmp_dispatch
+
+    def log(self, lines):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "log.txt")
+        with open(path, "w") as f:
+            f.write("".join(line + "\n" for line in lines))
+        return path
+
+    def test_a_line_s_keys_are_its_classes_then_default_or_a_category(self):
+        k = self.cd.keys
+        self.assertEqual(k("UseMethod", "as.list", ["call"], False), [("as.list", "call"), ("as.list", "default")])
+        self.assertEqual(k("internal", "rev", ["integer", "numeric"], False),
+                         [("rev", "integer"), ("rev", "numeric"), ("rev", "default")])
+        # an NA class entry is its method name's spelling, `NA`
+        self.assertEqual(k("internal", "length", ["NA"], True), [("length", "<object>")])
+        self.assertEqual(k("internal", "$", ["compiler_context"], True),
+                         [("$", "compiler_context"), ("$", "default")])
+        self.assertEqual(k("internal", "length", ["srcref"], True), [("length", "srcref"), ("length", "default")])
+        self.assertEqual(k("internal", "$", ["simpleError", "error", "condition"], True), [("$", "<condition>")])
+        self.assertEqual(k("internal", "[[", ["restart"], True), [("[[", "<restart>")])
+        self.assertEqual(k("internal", "length", ["mysrc"], True), [("length", "<object>")])
+        # a group dispatch is its group's, without default; NextMethod its generic's
+        self.assertEqual(k("group", "+|Ops", ["foo"], True), [("Ops", "<object>")])
+        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True), [("Ops", "compiler_context")])
+        self.assertEqual(k("NextMethod", "print|foo", ["call"], False), [("print", "call")])
+
+    def test_check_names_each_unlisted_pair_once_and_skips_user_lines(self):
+        table = {("as.list", "call"): "watch", ("as.list", "default"): "watch"}
+        path = self.log([
+            "UseMethod\tas.list\tcall\timplicit\tcmp\tmayCallBrowserList",
+            "UseMethod\tunique\tcharacter\timplicit\tcmp\tfindLocalsList",
+            "UseMethod\tunique\tcharacter\timplicit\tcmp\tfindLocalsList",
+            "UseMethod\tprint\tpairlist\timplicit\tuser\tf",
+        ])
+        errors, counts = self.cd.check([path], table)
+        self.assertEqual(counts, {"lines": 4, "cmp": 3, "user": 1})
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("unique on character" in e and "2 time(s)" in e for e in errors), errors)
+        self.assertTrue(any("unique on default" in e for e in errors), errors)
+        self.assertFalse(any("print" in e for e in errors), errors)
+        self.assertEqual(self.cd.check([path], {**table, ("unique", "character"): "watch",
+                                                ("unique", "default"): "watch"}), ([], counts))
+
+    def test_check_fails_a_malformed_line_and_a_log_under_its_floor(self):
+        errors, _ = self.cd.check([self.log(["UseMethod\tas.list\tcall"])], {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no kind", errors[0])
+        errors, counts = self.cd.check([os.path.join(self.log([]) + ".none")], {}, floor=1)
+        self.assertEqual(counts["lines"], 0)
+        self.assertIn("fewer than 1", errors[0])
+
+    def test_the_table_is_well_formed_and_reads_back(self):
+        table = self.cd.read_table()
+        self.assertIn(("as.list", "call"), table)
+        self.assertIn(("unique", "character"), table)
+        self.assertEqual(table[("length", "srcref")], "watch")
+        for (generic, klass), status in table.items():
+            self.assertIn(status, self.cd.STATUSES)
+            self.assertTrue(klass not in self.cd.OWN_CLASSES or status == "watch", (generic, klass))
+        # the generic's `default` is watched wherever a class of it is
+        for (generic, klass), status in table.items():
+            if status == "watch":
+                self.assertEqual(table.get((generic, "default")), "watch", generic)
+        bad = self.log(["as.list\tcall\twatch"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(bad)
+        twice = self.log(["as.list\tcall\twatch\tx", "as.list\tcall\tobject\ty"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(twice)
+        unknown = self.log(["as.list\tcall\tmaybe\tx"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(unknown)
+
+    def test_rt_ci_logs_the_always_step_and_runs_the_compile_of_every_closure(self):
+        crates = ["robigo-rt", "robigo-rtapi"]
+        steps = rt.steps(crates)
+        always = [s for s in steps if s[1].get("ROBIGO_RT_COMPILER") == "always"]
+        self.assertEqual(len(always), 1)
+        self.assertEqual(always[0][1]["ROBIGO_DISPATCH_LOG"], rt.DISPATCH_LOG)
+        mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-cmp-dispatch.py"]]
+        self.assertEqual(len(mine), 1)
+        title, env, cmd = mine[0]
+        self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
+        self.assertLess(tree, steps.index(mine[0]))
+        self.assertEqual(rt.CMP_DISPATCH, os.path.relpath(self.cd.TABLE, self.cd.ROOT))
+
+    def test_run_steps_checks_the_log_and_fails_a_pair_the_table_does_not_list(self):
+        import contextlib, io
+        from unittest import mock
+        path = self.log([])
+        line = "UseMethod\tas.list\tcall\timplicit\tcmp\tmayCallBrowserList\n"
+
+        def run(cmd, **kw):
+            with open(path, "w") as f:
+                f.write(line * n)
+            return mock.Mock(returncode=0)
+        for n, table, want in ((3, None, 0), (3, {}, 1), (0, None, 1)):
+            done = []
+            out = io.StringIO()
+            tab = self.cd.read_table() if table is None else table
+            with mock.patch.object(rt.subprocess, "run", run), mock.patch.object(rt, "DISPATCH_FLOOR", 1), \
+                    mock.patch.object(rt.rt_cmp_dispatch, "read_table", return_value=tab), \
+                    contextlib.redirect_stdout(out):
+                got = rt.run_steps([("always", {"ROBIGO_DISPATCH_LOG": path}, ["true"])], done)
+            self.assertEqual(got, want, (n, table, out.getvalue()))
+            self.assertEqual(done[-1][2], want == 0)
+            self.assertFalse(os.path.exists(path))
 
 
 class OvershootReportOnly(unittest.TestCase):

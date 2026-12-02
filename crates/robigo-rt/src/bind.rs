@@ -74,6 +74,9 @@ pub fn do_bind<const CBIND: bool>(
             }
             if obj.bind(cx).is_object() {
                 let classlist = s.capture(cx, |cx, o| crate::dispatch::data_class2(cx, obj, o))?;
+                if crate::dispatch_log::enabled() {
+                    crate::dispatch_log::note(cx, "bind", generic, classlist.bind(cx), true, env.bind(cx));
+                }
                 let n = classlist.bind(cx).len().unwrap_or(0);
                 for i in 0..n {
                     let class = class_name(cx, classlist, i)?;

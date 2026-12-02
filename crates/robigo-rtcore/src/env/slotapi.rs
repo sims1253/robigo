@@ -263,7 +263,7 @@ impl Cx {
                 }
                 frame::bind(r, sl, s, v, iso.nil);
                 if fn_like(iso, v) {
-                    super::bump(iso, r);
+                    super::bump(iso, r, s);
                 }
             }
         }
@@ -333,7 +333,7 @@ impl Cx {
                         r.set_gp(r.gp() & !NO_SPECIAL_SYMBOLS);
                     }
                     if k == VALUE && fn_like(iso, sl.val()) {
-                        super::bump(iso, r);
+                        super::bump(iso, r, s);
                     }
                     if k == UNBOUND {
                         // stamped as `frame::bind` stamps (`sl` is unbound:

@@ -5,15 +5,21 @@
 //! asserted of cmp.R's run:
 //!
 //! - no closure but base's and the compiler's was applied: judged by the
-//!   closure applied, not by where it was found. Its environment reaches
-//!   base's or the compiler's namespace before the global env, the empty
-//!   env or another namespace, and its code is theirs: its body is a cell
-//!   of the code their namespaces' functions hold ([`Provenance`]: every
-//!   function bound in base's namespace, in the compiler's or in an
-//!   environment they bind, its formals, body and byte code's constants,
-//!   whose function literals make the closures they create at run time). A
-//!   user's closure given base's environment (`environment(m) <-
-//!   baseenv()`) runs code of the user's: a violation;
+//!   closure applied, not by where it was found or what binds it. Its
+//!   environment reaches base's or the compiler's namespace before the
+//!   global env, the empty env or another namespace, and its code is
+//!   theirs by provenance: its body is a cell of their code as it was
+//!   installed, marked `extra::cell::THEIRS` then ([`installed_base`] as
+//!   base is locked, before any user code; [`installed_compiler`] when the
+//!   JIT's init loads the compiler; [`installed_fetch`], each value fetched
+//!   from base's or the compiler's lazy-load database: every function's
+//!   formals, body and byte code's constants, whose function literals make
+//!   the closures they create at run time, and those of the environments
+//!   and lists they bind, cmp.R's handler tables). A closure a user made
+//!   is not theirs wherever it is put: given base's environment
+//!   (`environment(m) <- baseenv()`), registered in base's S3 methods
+//!   table, or stored as an inline handler, it runs code of the user's: a
+//!   violation;
 //! - no condition was signalled (a walk of the handler stack,
 //!   `crate::conditions`' `find_handler`);
 //! - no promise but cmp.R's own and a lazy-load fetch was forced, seen at
@@ -58,26 +64,6 @@ pub struct Witness {
     saved: Cell<Option<robigo_rtcore::Hooks>>,
     /// The compiler's namespace during the watch under way.
     compiler: RefCell<Option<Global>>,
-    /// Base's and the compiler's code ([`Provenance`]).
-    code: RefCell<Provenance>,
-}
-
-/// The cells of base's and the compiler's code: of every function their
-/// namespaces bind (and the environments those bind: cmp.R's
-/// `inlineHandlers`), its formals, its body and, of byte code, its
-/// constants (the source, the byte code of the functions and promises it
-/// makes). A closure that code makes at run time has a body among them.
-/// Gathered at a watch's start and again when a cell is not found (a
-/// binding forced or compiled since); emptied at each watch's start, so
-/// that an address a moving collection reused between watches is not
-/// taken for one of theirs.
-#[derive(Default)]
-struct Provenance {
-    // address-key: emptied at each watch's start and regathered when a
-    // cell is missed (one a collection moved is found at its new address);
-    // the witness step runs with no moving collector, under which an
-    // address cannot be another object's while the gathered cell lives
-    cells: HashSet<usize>,
 }
 
 impl Clone for Witness {
@@ -96,7 +82,6 @@ impl Witness {
             watched: Cell::new(0),
             saved: Cell::new(None),
             compiler: RefCell::new(None),
-            code: RefCell::new(Provenance::default()),
         }
     }
 
@@ -184,58 +169,74 @@ fn ours(cx: &Cx, env: Sexp, compiler: Option<Sexp>) -> bool {
     }
 }
 
-/// Whether `x` is a cell of base's or the compiler's code ([`Provenance`]),
-/// gathered again once when it is not found.
-fn theirs(cx: &Cx, x: Sexp) -> bool {
-    let Some(w) = &prims::state(cx).witness else { return false };
-    let known = w.code.borrow().cells.contains(&x.addr());
-    if known {
-        return true;
-    }
-    gather(cx, w);
-    w.code.borrow().cells.contains(&x.addr())
+/// Whether `x` is a cell of base's or the compiler's code as installed
+/// (marked `extra::cell::THEIRS`: [`installed_base`]).
+fn theirs(x: Sexp) -> bool {
+    // SAFETY: a live object; `extra` is header state.
+    unsafe { matches!(x.typ(), LANGSXP | LISTSXP | BCODESXP) && x.extra() & robigo_heap::extra::cell::THEIRS != 0 }
 }
 
 /// Whether code `x` (a body, a promise's code) is theirs: the cell, or
 /// for byte code its source (constant 0: a function cmp.R compiled at run
 /// time, the JIT's, holds the source of theirs).
-fn code_theirs(cx: &Cx, x: Sexp) -> bool {
-    if theirs(cx, x) {
+fn code_theirs(x: Sexp) -> bool {
+    if theirs(x) {
         return true;
     }
     // SAFETY: a live object; byte code's constants are a live list.
     unsafe {
         if x.typ() == BCODESXP {
             let consts = x.cdr();
-            return consts.typ() == VECSXP && consts.std_len() > 0 && theirs(cx, *(consts.std_data() as *const Sexp));
+            return consts.typ() == VECSXP && consts.std_len() > 0 && theirs(*(consts.std_data() as *const Sexp));
         }
     }
     false
 }
 
-/// [`Provenance`]'s walk: base's environment and namespace, the
-/// compiler's namespace, and what they bind.
-fn gather(cx: &Cx, w: &Witness) {
-    let mut p = w.code.borrow_mut();
-    // (each walk sees the bindings as they are now: one forced since the
-    // last is a value now)
+/// Base's code as it is when base is locked (`lock_base`, before any
+/// user code runs): every function base's environment and namespace bind
+/// now, and those of the environments and lists they bind, marked theirs
+/// ([`mark_code`]). Its lazy bindings' values are marked as they are
+/// fetched ([`installed_fetch`]). Only under the witness.
+pub fn installed_base(cx: &Cx) {
+    if enabled(cx) {
+        mark_code(cx, vec![cx.base_env().sexp(), cx.base_namespace().sexp()], Vec::new());
+    }
+}
+
+/// The compiler's code as the JIT's init loaded it, `ns` its namespace
+/// ([`installed_base`]).
+pub fn installed_compiler(cx: &Cx, ns: Ref<'_>) {
+    if enabled(cx) {
+        mark_code(cx, vec![ns.sexp()], Vec::new());
+    }
+}
+
+/// A value fetched from base's or the compiler's lazy-load database
+/// (`lazyLoadDBfetch`, [`crate::serialize`]): its code marked theirs
+/// ([`installed_base`]).
+pub fn installed_fetch(cx: &Cx, v: Ref<'_>) {
+    if enabled(cx) {
+        mark_code(cx, Vec::new(), vec![v.sexp()]);
+    }
+}
+
+/// The walk of [`installed_base`]: the bindings of `envs` (and of the
+/// environments they bind, but other namespaces and the global and empty
+/// ones), with `values`, each function's formals and body (and, of a
+/// promise, its code and value), and of a list its functions; then every
+/// cell of that code, a byte code's constants included, marked
+/// `extra::cell::THEIRS`. It allocates nothing.
+fn mark_code(cx: &Cx, mut envs: Vec<Sexp>, values: Vec<Sexp>) {
     // address-key: one walk's, which allocates nothing (no collection)
     let mut seen = HashSet::new();
-    let mut envs = vec![cx.base_env().sexp(), cx.base_namespace().sexp()];
-    envs.extend(compiler_ns(cx));
     let (global, empty) = (cx.global_env().sexp(), cx.empty_env().sexp());
     let mut code: Vec<Sexp> = Vec::new();
-    while let Some(e) = envs.pop() {
-        if e == global || e == empty || !seen.insert(e.addr()) {
-            continue;
-        }
-        // SAFETY: a live environment.
-        let Some(er) = crate::dispatch::env_ref(unsafe { Ref::from_sexp(e, cx) }) else { continue };
-        let Some(bindings) = cx.frame_bindings(er, true) else { continue };
-        for (_, b) in bindings {
-            let robigo_rtcore::BindingValue::Value(v) = b.get(cx) else { continue };
-            let mut v = v.sexp();
-            // SAFETY: a binding's live value; a promise's fields are live.
+    let mut pending = values;
+    loop {
+        while let Some(mut v) = pending.pop() {
+            // SAFETY: a binding's or a list's live value; a promise's
+            // fields are live.
             unsafe {
                 if v.typ() == PROMSXP {
                     // (a lazy binding: its fetch's code, and its value once
@@ -252,28 +253,46 @@ fn gather(cx: &Cx, w: &Witness) {
                     ENVSXP if !crate::dispatch::is_namespace_env(cx, Ref::from_sexp(v, cx)) => envs.push(v),
                     VECSXP => {
                         for i in 0..v.std_len() as usize {
-                            let x = *(v.std_data() as *const Sexp).add(i);
-                            if x.typ() == CLOSXP {
-                                code.extend([x.car(), x.cdr()]);
-                            }
+                            pending.push(*(v.std_data() as *const Sexp).add(i));
                         }
                     }
                     _ => {}
                 }
             }
         }
-    }
-    let nil = cx.nil().sexp();
-    while let Some(x) = code.pop() {
-        if x == nil || !p.cells.insert(x.addr()) {
+        let Some(e) = envs.pop() else { break };
+        if e == global || e == empty || !seen.insert(e.addr()) {
             continue;
         }
-        // SAFETY: a cell of live code; its fields are live.
+        // SAFETY: a live environment.
+        let Some(er) = crate::dispatch::env_ref(unsafe { Ref::from_sexp(e, cx) }) else { continue };
+        let Some(bindings) = cx.frame_bindings(er, true) else { continue };
+        for (_, b) in bindings {
+            if let robigo_rtcore::BindingValue::Value(v) = b.get(cx) {
+                pending.push(v.sexp());
+            }
+        }
+    }
+    let nil = cx.nil().sexp();
+    let mark = robigo_heap::extra::cell::THEIRS;
+    while let Some(x) = code.pop() {
+        if x == nil {
+            continue;
+        }
+        // SAFETY: a cell of live code; its fields are live, and `extra` is
+        // header state.
         unsafe {
             match x.typ() {
-                LANGSXP | LISTSXP => code.extend([x.car(), x.cdr()]),
-                BCODESXP => code.push(x.cdr()),
-                VECSXP | EXPRSXP => {
+                LANGSXP | LISTSXP | BCODESXP if x.extra() & mark != 0 => {}
+                LANGSXP | LISTSXP => {
+                    x.set_extra(x.extra() | mark);
+                    code.extend([x.car(), x.cdr()]);
+                }
+                BCODESXP => {
+                    x.set_extra(x.extra() | mark);
+                    code.push(x.cdr());
+                }
+                VECSXP | EXPRSXP if seen.insert(x.addr()) => {
                     for i in 0..x.std_len() as usize {
                         code.push(*(x.std_data() as *const Sexp).add(i));
                     }
@@ -295,7 +314,7 @@ fn witness_closure(cx: &mut Cx, callfun: Sexp) {
     // SAFETY: the record's closure, live.
     let (closure, env) = unsafe { (callfun.typ() == CLOSXP, callfun.tag()) };
     // SAFETY: as above; its body.
-    if closure && !(ours(cx, env, compiler) && body_theirs(cx, unsafe { callfun.cdr() })) {
+    if closure && !(ours(cx, env, compiler) && body_theirs(unsafe { callfun.cdr() })) {
         let what = describe(cx, callfun, true);
         if let Some(w) = &prims::state(cx).witness {
             w.note(format!("a closure outside base and the compiler was applied: {what}"));
@@ -305,9 +324,9 @@ fn witness_closure(cx: &mut Cx, callfun: Sexp) {
 
 /// Whether a closure's body is theirs: their code ([`code_theirs`]), or
 /// no code (a constant or a symbol, judged by the environment alone).
-fn body_theirs(cx: &Cx, body: Sexp) -> bool {
+fn body_theirs(body: Sexp) -> bool {
     // SAFETY: a live body.
-    !matches!(unsafe { body.typ() }, LANGSXP | BCODESXP) || code_theirs(cx, body)
+    !matches!(unsafe { body.typ() }, LANGSXP | BCODESXP) || code_theirs(body)
 }
 
 /// [`robigo_rtcore::Hooks::witness_force`]: a promise's force, its code
@@ -334,7 +353,7 @@ fn witness_force(cx: &mut Cx, expr: Sexp, env: Sexp) {
     let st = prims::state(cx);
     // SAFETY: the promise's live code.
     let fetch = unsafe { expr.typ() == LANGSXP && expr.car() == st.syms.lazy_load_db_fetch };
-    if ours(cx, env, compiler) && (fetch || flat_call(cx, expr) || code_theirs(cx, expr)) {
+    if ours(cx, env, compiler) && (fetch || flat_call(cx, expr) || code_theirs(expr)) {
         return;
     }
     let what = describe(cx, expr, false);
@@ -469,7 +488,6 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
         w.saved.set(Some(hooks));
         *w.compiler.borrow_mut() = ns;
         w.found.borrow_mut().clear();
-        *w.code.borrow_mut() = Provenance::default();
         w.watched.set(w.watched.get() + 1);
         w.active.set(true);
     }
@@ -487,7 +505,6 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
     let w = prims::state(cx).witness.as_ref().unwrap();
     w.active.set(false);
     w.saved.set(None);
-    *w.code.borrow_mut() = Provenance::default();
     let ns = w.compiler.borrow_mut().take();
     let found = std::mem::take(&mut *w.found.borrow_mut());
     if let Some(g) = ns {

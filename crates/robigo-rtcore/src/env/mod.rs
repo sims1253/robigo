@@ -85,6 +85,7 @@ use frame::layout::{
     self, ACTIVE, ALIAS, CELL, DELAYED, FORCED, INT, LGL, META_ALIASED, META_LOCKED, META_ORIGIN_SELF, META_PENDING,
     REAL, SlotRef, UNBOUND, VALUE,
 };
+use robigo_heap::gp::cell::WATCHED;
 use robigo_heap::types::*;
 use robigo_heap::{Core, NeedGc, Sexp, Trace, env, gp};
 use std::cell::{Cell, UnsafeCell};
@@ -1164,16 +1165,23 @@ unsafe fn fn_like(iso: &Isolate, x: Sexp) -> bool {
 }
 
 /// Record a function-relevant change of `rho`'s bindings or enclosure:
-/// its version box, and the search epoch for a global frame or base.
+/// its version box, and the search epoch for a global frame or base; and,
+/// for a binding of `sym` that robigo-rt's JIT routing watches
+/// (`extra::sym::WATCH_DEF`, [`Cx::watch_defs`]), a method definition
+/// ([`Cx::method_defs`]). `sym` is null for a change of the enclosure.
 ///
 /// # Safety
-/// `rho` is a live environment of `iso`'s heap.
+/// `rho` is a live environment of `iso`'s heap; `sym` null or a live
+/// symbol.
 #[cold]
-unsafe fn bump(iso: &Isolate, rho: Sexp) {
+unsafe fn bump(iso: &Isolate, rho: Sexp, sym: Sexp) {
     let e = iso.envs();
     // SAFETY: the caller's contract; a version box is an INTSXP of one
     // element, written in place (a plain-data store needs no barrier).
     unsafe {
+        if !sym.is_null() && sym.extra() & robigo_heap::extra::sym::WATCH_DEF != 0 {
+            iso.method_defs.set(iso.method_defs.get() + 1);
+        }
         let one = |r: Sexp| {
             let b = r.aux();
             if b != iso.nil {
@@ -1192,6 +1200,40 @@ unsafe fn bump(iso: &Isolate, rho: Sexp) {
             }
         }
     }
+}
+
+/// Count a write into an environment robigo-rt's JIT routing watches
+/// ([`Cx::watched_changes`]).
+#[cold]
+fn count_watched(iso: &Isolate) {
+    iso.watched_changes.set(iso.watched_changes.get() + 1);
+}
+
+/// Whether `rho`'s writes are counted (`extra::env::WATCH_WRITE`).
+///
+/// # Safety
+/// `rho` is a live environment.
+#[inline(always)]
+unsafe fn write_watched(rho: Sexp) -> bool {
+    // SAFETY: the caller's contract; `extra` is header state.
+    unsafe { rho.extra() & robigo_heap::extra::env::WATCH_WRITE != 0 }
+}
+
+/// [`Cx::watch_writes`]: `rho`'s binding cells marked `gp::cell::WATCHED`
+/// and `rho` `extra::env::WATCH_WRITE`, when it is a hashed environment
+/// (not base, the empty environment, a slot frame or a user database).
+///
+/// # Safety
+/// `rho` is a live environment of `iso`'s heap.
+pub(crate) unsafe fn watch_writes(iso: &Isolate, rho: Sexp) -> bool {
+    // SAFETY: the caller's contract; the table's cells are live, and
+    // `gp`/`extra` are header state.
+    unsafe {
+        let Kind::Hashed(t) = kind(iso, rho) else { return false };
+        hashtab::for_each_cell(t, iso.nil, |c| c.set_gp(c.gp() | WATCHED));
+        rho.set_extra(rho.extra() | robigo_heap::extra::env::WATCH_WRITE);
+    }
+    true
 }
 
 /// `R_FlushGlobalCache(sym)`.
@@ -1740,7 +1782,7 @@ impl Cx {
         unsafe {
             let At::FrameSlot(s) = l.at() else { unreachable!() };
             debug_assert!(s.kind() == VALUE && !s.has(META_PENDING));
-            bump(iso, s.owner);
+            bump(iso, s.owner, s.sym());
             s.store_val(value.bind(self).sexp());
             if clear_missing {
                 s.set_missing(0);
@@ -1764,8 +1806,11 @@ impl Cx {
                 let msg = format!("cannot change value of locked binding for '{}'", sym_name(l.symbol()));
                 return Err(env_error(self, &msg));
             }
+            if bits & WATCHED != 0 {
+                count_watched(iso);
+            }
             if bits & ACTIVE_BINDING != 0 {
-                bump(iso, rho);
+                bump(iso, rho, l.symbol());
                 let fun = l.raw(iso);
                 let cell = match l.at() {
                     At::Cell(c) => Some(c),
@@ -1791,7 +1836,7 @@ impl Cx {
                 {
                     return self.store_unshared(l, value, rho, clear_missing);
                 }
-                bump(iso, rho);
+                bump(iso, rho, l.symbol());
             }
             l.store(iso, v);
             if clear_missing {
@@ -1875,7 +1920,7 @@ impl Cx {
             // SAFETY: rooted, live.
             unsafe {
                 if fn_like(iso, v) {
-                    bump(iso, r);
+                    bump(iso, r, s);
                 }
             }
         }
@@ -1909,6 +1954,10 @@ impl Cx {
         unsafe {
             let t = env::hashtab(r);
             hashtab::insert(t, hashtab::index(s, t), cell);
+            if write_watched(r) {
+                cell.set_gp(cell.gp() | WATCHED);
+                count_watched(self.iso());
+            }
         }
         Ok(())
     }
@@ -2013,7 +2062,7 @@ impl Cx {
             // base's version, as a function binding's change bumps it in
             // `set_binding_value` (the S3 method memo reads it)
             if l.holds_fn_like(iso) || fn_like(iso, v) {
-                bump(iso, iso.envs().base);
+                bump(iso, iso.envs().base, s);
             }
             l.store(iso, v);
         }
@@ -2440,7 +2489,10 @@ impl Cx {
                     flush_global_cache(iso, s);
                 }
                 if fun {
-                    bump(iso, r);
+                    bump(iso, r, s);
+                }
+                if write_watched(r) {
+                    count_watched(iso);
                 }
             }
             Ok(found)
@@ -2713,12 +2765,12 @@ impl Cx {
         let l = self.binding_loc(sym, env)?;
         // SAFETY: as in `lock_binding`.
         unsafe { l.set_locked(self.iso(), false) };
-        // (robigo-rt's JIT routing: `Cx::watched_unlocks`)
+        // (robigo-rt's JIT routing: `Cx::watched_changes`)
         let r = env.bind(self).sexp();
         let iso = self.iso();
         // SAFETY: a rooted environment (`binding_loc` checked it).
         if unsafe { matches!(kind(iso, r), Kind::Base) || r.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 } {
-            iso.watched_unlocks.set(iso.watched_unlocks.get() + 1);
+            count_watched(iso);
         }
         Ok(())
     }
@@ -2788,7 +2840,7 @@ impl Cx {
                     let l = Loc::base(s);
                     l.store(iso, fun.bind(self).sexp());
                     l.set_active_bit(iso);
-                    bump(iso, r);
+                    bump(iso, r, s);
                     return Ok(());
                 }
                 _ => match loc_in_frame(iso, r, s) {
@@ -2804,7 +2856,7 @@ impl Cx {
                     let (s, r) = (sym.bind(self).sexp(), env.bind(self).sexp());
                     if let Ok(Some(l)) = loc_in_frame(iso, r, s) {
                         l.set_active_bit(iso);
-                        bump(iso, r);
+                        bump(iso, r, s);
                     }
                     Ok(())
                 }
@@ -2816,8 +2868,11 @@ impl Cx {
                 }
                 Some(l) => {
                     // SETCAR(binding, fun)
+                    if l.bits(iso) & WATCHED != 0 {
+                        count_watched(iso);
+                    }
                     l.store(iso, fun.bind(self).sexp());
-                    bump(iso, r);
+                    bump(iso, r, s);
                     Ok(())
                 }
             }
@@ -2921,7 +2976,7 @@ impl Cx {
             Loc::base(s).store(iso, iso.unbound);
             flush_global_cache(iso, s);
             if fun {
-                bump(iso, e.base);
+                bump(iso, e.base, s);
             }
         }
         Ok(())
@@ -2942,7 +2997,11 @@ impl Cx {
         // SAFETY: rooted, live; the store goes through the barrier.
         unsafe {
             env::set_enclos(r, p);
-            bump(iso, r);
+            bump(iso, r, Sexp::NULL);
+            // (robigo-rt's JIT routing: `Cx::watched_changes`)
+            if r.extra() & (robigo_heap::extra::env::WATCH_UNLOCK | robigo_heap::extra::env::WATCH_WRITE) != 0 {
+                count_watched(iso);
+            }
         }
     }
 
@@ -3340,7 +3399,7 @@ impl Cx {
                 rho.set_gp(rho.gp() & !NO_SPECIAL_SYMBOLS);
             }
             if k == VALUE && fn_like(iso, sl.val()) {
-                bump(iso, rho);
+                bump(iso, rho, sym);
             }
             if k == UNBOUND {
                 let stamp = frame::next_stamp(rho, iso.nil);
@@ -3410,7 +3469,7 @@ impl Cx {
                 rho.set_gp(rho.gp() & !NO_SPECIAL_SYMBOLS);
             }
             if fn_like(iso, value) || (k == VALUE && fn_like(iso, sl.val())) {
-                bump(iso, rho);
+                bump(iso, rho, sym);
             }
             // (`frame::store_value`'s two cases here, written out: a second
             // caller would stop its inlining into `Loc::store`, `<<-`'s
@@ -3767,13 +3826,13 @@ impl Cx {
                 return false;
             }
             let bits = cell.gp();
-            if bits & (BINDING_LOCK | ACTIVE_BINDING) != 0 {
+            if bits & (BINDING_LOCK | ACTIVE_BINDING | WATCHED) != 0 {
                 return false;
             }
             let old = cell.car();
             if old != v {
                 if fn_like(iso, old) || fn_like(iso, v) {
-                    bump(iso, rho);
+                    bump(iso, rho, cell.tag());
                 }
                 chain::set_value(cell, v);
                 if cell.gp() & chain::MISSING_MASK != 0 {

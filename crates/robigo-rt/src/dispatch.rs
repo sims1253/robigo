@@ -1353,6 +1353,7 @@ impl Search<'_> {
 fn search_methods<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
+    kind: &str,
     generic: &[u8],
     obj: Root<'_>,
     callrho: Root<'_>,
@@ -1361,6 +1362,9 @@ fn search_methods<'s>(
     let klass = s.out(cx).root();
     let o = klass.reset(cx);
     data_class2(cx, obj, o)?;
+    if crate::dispatch_log::enabled() {
+        crate::dispatch_log::note(cx, kind, generic, klass.bind(cx), obj.bind(cx).is_object(), callrho.bind(cx));
+    }
     let key = dispatch_key(generic, klass.bind(cx));
     type Hit<'s> = Option<(usize, Root<'s>, Sexp)>;
     let memoized: Option<(Result<Hit<'_>, Vec<Option<Sexp>>>, Root<'_>)> = {
@@ -1413,7 +1417,7 @@ fn usemethod(
         let op = s.root(cx, cx.context(cptr).unwrap().callfun());
         let Search { klass, quick, methods, gstr } = match pre {
             Some(p) => p,
-            None => search_methods(cx, s, generic, obj, callrho, defrho)?,
+            None => search_methods(cx, s, "UseMethod", generic, obj, callrho, defrho)?,
         };
         let nclass = klass.bind(cx).len().unwrap_or(0);
         let found = match quick {
@@ -2575,6 +2579,10 @@ pub fn do_nextmethod(
             ccall.bind(cx).as_cons().unwrap().car().as_sym().unwrap().name_bytes().to_vec()
         };
         let nk = klass.bind(cx).len().unwrap_or(0);
+        if crate::dispatch_log::enabled() {
+            let g = [&sg[..], b"|", &basename[..]].concat();
+            crate::dispatch_log::note(cx, "NextMethod", &g, klass.bind(cx), true, env.bind(cx));
+        }
         let mut j = 0;
         let mut found = false;
         while j < nk {
@@ -2820,7 +2828,7 @@ fn dispatch_or_eval<'o>(
         // usemethod's search first: when it finds no method without running
         // code, DispatchOrEval's setup and teardown would be all it does,
         // and nothing can see them ([`Search::misses`])
-        let found = search_methods(cx, s, generic.as_bytes(), x, rho, b)?;
+        let found = search_methods(cx, s, "internal", generic.as_bytes(), x, rho, b)?;
         if found.misses() {
             return Ok(None);
         }
@@ -2898,6 +2906,16 @@ fn findmethod<'s>(
         return Ok(None);
     }
     let base = s.root(cx, cx.base_env());
+    if crate::dispatch_log::enabled() {
+        crate::dispatch_log::note(
+            cx,
+            "group",
+            format!("{generic}|{group}").as_bytes(),
+            klass.bind(cx),
+            true,
+            rho.bind(cx),
+        );
+    }
     for which in 0..n {
         let ss = class_elt(cx, klass, which)?;
         let meth = install_s3_signature(cx, s, generic.as_bytes(), &ss)?;
@@ -3236,7 +3254,7 @@ pub fn dispatch_special(
         // whole way
         let mut pre = None;
         if !has_dots(cx, rest.bind(cx)) {
-            let found = search_methods(cx, s, generic.as_bytes(), x, rho, b)?;
+            let found = search_methods(cx, s, "internal", generic.as_bytes(), x, rho, b)?;
             if found.misses() {
                 return Ok(None);
             }

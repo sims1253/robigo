@@ -1,12 +1,14 @@
 # The JIT's routing (ROBIGO_RT_COMPILER=auto) hands a closure's compile to
-# cmp.R when cmpfun's read of the closure's srcref would run R code
-# (tests/rt/jit-handoffs.txt: srcref). For a body that is not a `{` call,
-# cmpfun takes getExprSrcref(f) (cmp.R:2982-2983), and extractSrcref calls
-# length() on the srcref, and [[ on a list (cmp.R:797-803): an S3 method of
-# its class runs, once per compile. A `{` body's srcrefs are read from an
-# attribute list, no object, so they dispatch nothing; without a method the
-# compile stays robigo-rt's. A method registered in base's S3 methods
-# table is found too.
+# cmp.R when cmpfun's read of the closure's srcref would run R code. For a
+# body that is not a `{` call, cmpfun takes getExprSrcref(f)
+# (cmp.R:2982-2983), and extractSrcref calls length() on the srcref, and [[
+# on a list (cmp.R:797-803): an S3 method of its class runs, once per
+# compile. For GNU R's own class, `length.srcref` and `[[.srcref` are among
+# the method names the routing watches (tests/rt/cmp-dispatch.txt): once
+# one is defined, every later compile is cmp.R's (jit-handoffs.txt:
+# dispatch), and stays so after rm(), as the routing never forgets a
+# definition. A srcref of another class hands off when the routing reads
+# it (srcref); a method registered in base's S3 methods table is found too.
 options(keep.source = TRUE)
 g0 <- eval(parse(text = "function(x) x * 2"))
 for (i in 1:3) print(g0(i))

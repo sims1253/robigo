@@ -73,6 +73,10 @@ _spec.loader.exec_module(ci_select)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import conf_slots  # noqa: E402
 
+_spec = importlib.util.spec_from_file_location("rt_cmp_dispatch", os.path.join(ROOT, "scripts", "rt-cmp-dispatch.py"))
+rt_cmp_dispatch = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rt_cmp_dispatch)
+
 
 def rt_patterns(rules):
     for name, pats, _mode, _runtime in rules:
@@ -843,8 +847,18 @@ def rt_binary(target=None):
 # run): the unmarked ones fail at the default compiler, robigo-rt's Rust
 # one, until the ruling's step 3 routes them to cmp.R.
 ALWAYS_REQUIRED = "tests/rt/always-required.txt"
+# The S3 dispatches cmp.R makes in that step, logged (ROBIGO_DISPATCH_LOG,
+# crates/robigo-rt/src/dispatch_log.rs) and checked after it against
+# CMP_DISPATCH, the closed table of the method names the routing watches
+# (scripts/rt-cmp-dispatch.py, whose own step checks cmp.R's compile of
+# every closure of base and the compiler)
+DISPATCH_LOG = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-cmp-dispatch-{os.getpid()}.txt")
+CMP_DISPATCH = "tests/rt/cmp-dispatch.txt"
+# The fewest dispatches the jit slice's log must hold: 68,701 when the
+# table was made, so a floor of 10,000 catches a log that stopped writing
+DISPATCH_FLOOR = 10000
 ALWAYS_COMPILER = {"ROBIGO_RT_COMPILER": "always", "ROBIGO_CONF_FILTER": "tests/rt/jit/",
-                   "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED)}
+                   "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED), "ROBIGO_DISPATCH_LOG": DISPATCH_LOG}
 
 
 def witness_step(conformance):
@@ -859,6 +873,14 @@ def always_compiler_step(conformance):
     """The step that runs the jit slice with the JIT's compiles by cmp.R."""
     return ("conformance of the jit slice with the JIT's compiles by cmp.R (ROBIGO_RT_COMPILER=always), "
             "every compile case required", ALWAYS_COMPILER, conformance)
+
+
+def cmp_dispatch_step():
+    """The step that compiles every closure of base and the compiler with
+    cmp.R, its dispatches checked against CMP_DISPATCH."""
+    return ("cmp.R's S3 dispatches in a compile of every closure of base and the compiler, against "
+            + CMP_DISPATCH + " (scripts/rt-cmp-dispatch.py)", {},
+            ["python3", "scripts/rt-cmp-dispatch.py", "--robigo-rt", rt_binary()])
 
 
 def steps(crates):
@@ -929,6 +951,7 @@ def steps(crates):
         # it, its check off); the heap without it
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
         always_compiler_step(conformance),
+        cmp_dispatch_step(),
         witness_step(conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity
@@ -1553,7 +1576,8 @@ def run_steps(plan, done):
             os.remove(freeze)
         witness = env.get("ROBIGO_JIT_WITNESS")
         handoffs = env.get("ROBIGO_JIT_HANDOFF_REPORT")
-        for stale in (witness, handoffs):
+        dispatches = env.get("ROBIGO_DISPATCH_LOG")
+        for stale in (witness, handoffs, dispatches):
             if stale and os.path.exists(stale):
                 os.remove(stale)
         times = None
@@ -1629,6 +1653,17 @@ def run_steps(plan, done):
                 print(f"::error::rt: {line}")
             if errors:
                 print(f"::error::rt: {title}: {len(errors)} report problem(s)")
+                done[-1] = (title, done[-1][1], False)
+                return 1
+        if dispatches:
+            errors, counts = rt_cmp_dispatch.check([dispatches], rt_cmp_dispatch.read_table(), DISPATCH_FLOOR)
+            if os.path.exists(dispatches):
+                os.remove(dispatches)
+            print(f"rt: {title}: {counts['lines']} dispatch(es) logged, {counts['cmp']} cmp.R's")
+            for line in errors:
+                print(f"::error::rt: {line}")
+            if errors:
+                print(f"::error::rt: {title}: {len(errors)} dispatch(es) not in {CMP_DISPATCH}")
                 done[-1] = (title, done[-1][1], False)
                 return 1
         if bc:

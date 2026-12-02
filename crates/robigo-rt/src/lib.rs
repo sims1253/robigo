@@ -55,6 +55,7 @@ pub mod connections;
 mod declare;
 pub mod deparse;
 pub mod dispatch;
+pub mod dispatch_log;
 mod early;
 pub mod eval;
 pub mod fin;
@@ -200,7 +201,9 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         tcache: Default::default(),
         compiler: std::cell::Cell::new(jit::Compiler::from_env()),
         jit_stats: jit::Stats::from_env(),
-        unlock_baseline: Default::default(),
+        routing_baseline: Default::default(),
+        early_baseline: Default::default(),
+        watched_fetches: Default::default(),
         witness: witness::Witness::from_env(),
         crosscheck_deferred: Default::default(),
     });
@@ -373,7 +376,9 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         tcache: Default::default(),
         compiler: st.compiler.clone(),
         jit_stats: st.jit_stats.clone(),
-        unlock_baseline: st.unlock_baseline.clone(),
+        routing_baseline: st.routing_baseline.clone(),
+        early_baseline: st.early_baseline.clone(),
+        watched_fetches: st.watched_fetches.clone(),
         witness: st.witness.clone(),
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),

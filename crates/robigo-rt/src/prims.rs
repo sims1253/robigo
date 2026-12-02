@@ -609,11 +609,20 @@ pub struct RtState {
     pub compiler: std::cell::Cell<crate::jit::Compiler>,
     /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
     pub jit_stats: Option<crate::jit::Stats>,
-    /// [`robigo_rtcore::Cx::watched_unlocks`] when the JIT's routing began
-    /// watching the compiler's entry points ([`crate::jit::init_jit_enabled`]):
-    /// a count past it routes every compile to cmp.R ([`crate::purity::entry`]).
-    /// None before then (base's start-up unlocks still to come).
-    pub unlock_baseline: std::cell::Cell<Option<u64>>,
+    /// The counts the JIT's routing watches when it began watching
+    /// ([`crate::purity::watch`], at [`crate::jit::init_jit_enabled`]): a
+    /// count past them routes every compile to cmp.R
+    /// ([`crate::purity::entry`]). None before then (base's start-up still
+    /// to come).
+    pub routing_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
+    /// The counts as base was locked ([`crate::purity::watch_base`]),
+    /// which [`crate::purity::watch`] makes the baseline.
+    pub early_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
+    /// The records (offsets in the compiler's lazy-load database) of the
+    /// handler tables [`crate::purity::watch`] found not fetched yet: a
+    /// value fetched from one has its writes counted from then on
+    /// ([`crate::purity::watch_fetched`]), before any code can hold it.
+    pub watched_fetches: std::cell::RefCell<Vec<u64>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     pub witness: Option<crate::witness::Witness>,
     /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before

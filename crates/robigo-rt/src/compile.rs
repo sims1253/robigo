@@ -448,7 +448,7 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
         // closure of a top-level environment, crosscheck_run)
         // SAFETY: a rooted closure; its environment is live, and topenv
         // allocates nothing.
-        let defer = st.unlock_baseline.get().is_none()
+        let defer = st.routing_baseline.get().is_none()
             && unsafe {
                 let env = Ref::from_sexp(op.bind(cx).sexp().tag(), cx);
                 crate::dispatch::topenv(cx, None, env).sexp() == env.sexp()

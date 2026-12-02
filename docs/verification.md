@@ -996,12 +996,23 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    representation). The jit slice (`tests/rt/jit`) runs once more with the
    JIT's compiles by cmp.R (`ROBIGO_RT_COMPILER=always`, `docs/g3.md`
    §9.1), every `compile-*` case required to pass whether marked or not
-   (the runner's `ROBIGO_CONF_REQUIRE`). The conformance runs once more
+   (the runner's `ROBIGO_CONF_REQUIRE`), with every S3 dispatch cmp.R makes
+   logged (`ROBIGO_DISPATCH_LOG`, `crates/robigo-rt/src/dispatch_log.rs`)
+   and checked against `tests/rt/cmp-dispatch.txt`, the closed table of
+   (generic, class) pairs cmp.R dispatches on, whose `watch` rows are the
+   method names the routing watches (`purity::WATCHED_METHODS`, held equal
+   by a unit test): a pair the table does not list fails the step. A step
+   of its own (`scripts/rt-cmp-dispatch.py --robigo-rt BIN`) does the same
+   for cmp.R's compile of every closure of base and the compiler. The
+   conformance runs once more
    with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
    `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps
    for robigo-rt's compiler, cmp.R compiles the same closure or loop under
-   watch, and the step fails on any closure outside base and the compiler
-   applied, condition signalled, promise forced that is not a lazy-load
+   watch, and the step fails on any closure applied that is not an
+   original definition from base's or the compiler's lazy-load database
+   (by provenance: a mark set as they are installed, so a user's method
+   registered in base's table or given base as its environment counts as
+   the user's), condition signalled, promise forced that is not a lazy-load
    fetch, or outcome or translated IR that differs, and on a run that
    watched fewer than `WITNESS_FLOOR` compiles; its hand-offs
    (`ROBIGO_JIT_HANDOFF_REPORT`, case and reason) must be exactly

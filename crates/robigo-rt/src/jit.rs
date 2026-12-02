@@ -164,11 +164,16 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
     crate::compile::crosscheck_deferred(cx)?;
     let get = |n: &str| std::env::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
     let val = get("R_ENABLE_JIT").unwrap_or(3);
+    // (the routing arms its watch of the compiler only on a namespace this
+    // init loads: crate::purity::watch)
+    // SAFETY: the registry, a live environment; a read allocates nothing.
+    let loaded = unsafe { crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), b"compiler") };
+    let fresh = matches!(loaded, Ok(None));
     if val != 0 {
         load_compiler_namespace(cx)?;
         check_compiler_options(cx, val)?;
     }
-    watch_entry_points(cx)?;
+    crate::purity::watch(cx, fresh)?;
     let st = prims::state(cx);
     let mut cfg = st.jit.get();
     cfg.level = val;
@@ -184,30 +189,6 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
     }
     st.jit.set(cfg);
     crate::compile::crosscheck_deferred(cx)
-}
-
-/// The routing's watch of the compiler's entry points ([`crate::purity::
-/// entry`]): the compiler's namespace, when it is loaded, has its
-/// unlockBinding()s counted with base's from now on, the count now the
-/// baseline (base's own start-up unlocks before it: `.Last.value`'s, the
-/// compiler's `.onLoad`).
-fn watch_entry_points(cx: &mut Cx) -> RResult<()> {
-    cx.scope(|cx, s| {
-        // SAFETY: the registry, a live environment; a read allocates nothing.
-        let ns = unsafe { crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), b"compiler") };
-        if let Ok(Some(ns)) = ns
-            // SAFETY: a live value of the registry.
-            && unsafe { ns.typ() } == ENVSXP
-        {
-            // SAFETY: a namespace of the registry, an environment.
-            let ns = s.root(cx, unsafe { Ref::from_sexp(ns, cx) });
-            cx.watch_unlocks(ns);
-        }
-        Ok(())
-    })?;
-    let st = prims::state(cx);
-    st.unlock_baseline.set(Some(cx.watched_unlocks()));
-    Ok(())
 }
 
 /// `.Internal(enableJIT(level))`: the old level; a level of 0 or more is
