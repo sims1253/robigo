@@ -14,7 +14,9 @@
 #   These numbers were measured with `perf.py rt-gnur` on one developer
 #   machine, and a local rt-bars run without --gnur uses them. `version` must
 #   equal the rt pin: a new pin needs these numbers re-measured, and the gate
-#   refuses to run until they are.
+#   refuses to run until they are. `rss_method` names how [gnur.rss] was
+#   read (scripts/perf.py's RSS_METHOD); rt-bars refuses caps read another
+#   way than robigo-rt's peak is.
 # - [today]: today's robigo with the JIT off (G1, docs/ledger/g3.md, "M1
 #   baselines"): E2's and E7's bars. Fixed: they compare with a past build.
 # - [[bar]]: a row of benchmarks/rt/calls-rows.toml held to `max` times its
@@ -31,8 +33,8 @@
 #     definition;
 #   - `accepted` names a file that exists;
 #   - `ceiling` is strictly above `max`, so the acceptance has room.
-# - [[rss]]: a program's peak RSS (scripts/rss.py's median) held to at most
-#   each named reference.
+# - [[rss]]: a program's peak RSS (scripts/rss.py's median: VmHWM at the exit
+#   stop, ASLR off, since 2026-12-02) held to at most each named reference.
 # - [[guard]]: a row of benchmarks/rt/calls-rows.toml that no bar cites (the
 #   "guard" group's, or another group's), measured with the bars and held
 #   only to the 0.5% rule against main: a common VM path the bars' rows do
@@ -58,6 +60,7 @@
 [gnur]
 version = "4.6.2"
 source = "docs/ledger/g3/2026-11-17-a0b-stock-rival.md"
+rss_method = "vmhwm-exit-aslr-off-evicted"
 
 [gnur.instr]
 "plain" = 4275.2
@@ -73,12 +76,21 @@ source = "docs/ledger/g3/2026-11-17-a0b-stock-rival.md"
 "e7-unique" = 157942.3
 
 [gnur.rss]
-"benchmarks/suite/binarytrees.R" = 42428
-"benchmarks/rt/mem/listgrow.R" = 54220
+# Re-measured 2026-12-02 with the fixed scripts/rss.py (VmHWM at the exit
+# stop, ASLR off, the binary's cached pages evicted;
+# docs/ledger/g3/2026-12-02-h6-premise2-closed.md):
+# `--no-robigo --runs 5` in perf-rt's image, the stock build
+# (docs/ledger/g3/data/2026-12-02-h6-binarytrees-rss/gnur-caps-container.*).
+# The values they replace (wait4's ru_maxrss: 42,428, 54,220 and 123,268) are
+# historical; GNU R peaks well above that method's floor, and they moved
+# 0.4% at most. Sol measured 42,340, 54,380 and 123,744 in the same image
+# with VmHWM, before the eviction (H6 PR 2, round 1).
+"benchmarks/suite/binarytrees.R" = 42276
+"benchmarks/rt/mem/listgrow.R" = 54316
 # churn.R collects in its loop's first iteration since the foreman's churn
-# decision (2026-11-17, its [[rss]] note): re-measured with scripts/rss.py
-# --runs 5 in the oracle image (134,684 before, at one of the phase's levels)
-"benchmarks/rt/mem/churn.R" = 123268
+# decision (2026-11-17, its [[rss]] note; 134,684 KiB before it, historical,
+# read with ru_maxrss)
+"benchmarks/rt/mem/churn.R" = 123680
 
 [today]
 source = "docs/ledger/g3.md, M1 baselines"
@@ -91,6 +103,13 @@ source = "docs/ledger/g3.md, M1 baselines"
 "e7-unique" = 181394
 
 [today.rss]
+# A policy cap, not a measurement this gate can repeat: today's robigo is
+# never run. It is E2's bar as M1 set it (docs/ledger/g3.md, M1 baselines),
+# read then with wait4's ru_maxrss (historical method), and the foreman
+# keeps it as binarytrees' explicit cap (H6 PR 2, 2026-12-02). Main's
+# robigo-rt reads 30,456 KiB the new way on the desktop and 30,328 KiB in
+# perf-rt's image, 5.3% and 5.7% under it
+# (docs/ledger/g3/2026-12-02-h6-premise2-closed.md).
 "benchmarks/suite/binarytrees.R" = 32156
 
 [[bar]]
@@ -196,7 +215,8 @@ against = ["gnur"]
 # correction). Without it the loop starts wherever start-up and compilation
 # left the collector's cycle, and the peak follows: k MiB of garbage made
 # first (k = 0..14) moved it, net of the garbage, between discrete levels,
-# 65-80 MB in robigo-rt (5.7% over a 0-4 MiB shift) and 85-132 MB in GNU R,
+# 65-80 MB in robigo-rt (5.7% over a 0-4 MiB shift) and 85-132 MB in GNU R
+# (these MB figures read with ru_maxrss, historical),
 # so builds with the same allocations, collections and live bytes (L's AC1)
 # differed by 5.6%. A median over k in {0, 2, 4, 8} MiB of garbage still moved
 # 2.6% (robigo-rt) and 31% (GNU R). A gc() before the loop was not enough:

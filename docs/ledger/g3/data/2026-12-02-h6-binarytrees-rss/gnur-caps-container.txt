@@ -1,0 +1,8 @@
+19.03 11.90 7.55 7/1000 7
+floor: /bin/true peaks at 1,344 KiB measured this way
+| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |
+|---|---:|---:|---:|
+| benchmarks/suite/binarytrees.R | - | 42,276 (42,276-42,276) | - |
+| benchmarks/rt/mem/listgrow.R | - | 54,316 (54,316-54,316) | - |
+| benchmarks/rt/mem/churn.R | - | 123,680 (123,680-123,680) | - |
+18.07 11.82 7.55 7/947 70

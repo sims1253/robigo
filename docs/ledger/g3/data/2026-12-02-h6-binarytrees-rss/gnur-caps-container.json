@@ -1,0 +1,64 @@
+{
+ "meta": {
+  "floor_kib": 1344,
+  "gnur": "/cache/gnur-stock-local/lib/R/bin/exec/R",
+  "robigo": null,
+  "robigo_env": [],
+  "robigo_identity": null,
+  "rss_method": "vmhwm-exit-aslr-off-evicted",
+  "runs": 5
+ },
+ "results": {
+  "benchmarks/rt/mem/churn.R": {
+   "gnur": {
+    "max_kib": 123680,
+    "median_kib": 123680,
+    "min_kib": 123680,
+    "out": "30150 \n",
+    "runs_kib": [
+     123680,
+     123680,
+     123680,
+     123680,
+     123680
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  },
+  "benchmarks/rt/mem/listgrow.R": {
+   "gnur": {
+    "max_kib": 54316,
+    "median_kib": 54316,
+    "min_kib": 54316,
+    "out": "200000 400000 \n",
+    "runs_kib": [
+     54316,
+     54316,
+     54316,
+     54316,
+     54316
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  },
+  "benchmarks/suite/binarytrees.R": {
+   "gnur": {
+    "max_kib": 42276,
+    "median_kib": 42276,
+    "min_kib": 42276,
+    "out": "129712 \n",
+    "runs_kib": [
+     42276,
+     42276,
+     42276,
+     42276,
+     42276
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  }
+ }
+}
