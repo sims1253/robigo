@@ -3,9 +3,12 @@
 H6's premise 2 (`2026-11-21-h6-bar.md`), run under its amendment
 (`2026-12-02-h6-premise2-amendment.md`), closes with the numbers and no
 code. Since `060c20af`, `suite/binarytrees.R`'s peak RSS rose by 1.3–1.4 MiB
-with the same boot, and robigo-heap's peak did not rise. Main's default
-boot (`rdb`) adds 6.1 MiB more: 4.4 MiB of the boot's anonymous memory,
-the rest its trees' mapped files, the binary and libraries. The records are in
+with the same boot, and robigo-heap's peak did not rise. In the sessions,
+main's default boot (`rdb`) adds 6,200 KiB more on the desktop and
+6,416 KiB in the container. A separate probe that evicts the binary first
+(`exitmaps.py`) measures that boot's cost as 6,496 and 6,684 KiB, and splits
+those totals: 4.4 MiB of the boot's anonymous memory, the rest its trees'
+mapped files, the binary and libraries. The records are in
 `data/2026-12-02-h6-binarytrees-rss/`.
 
 ### What ran
@@ -108,9 +111,11 @@ binary's pages here are the exec's own faults, not the sessions' cache
 state ("The page cache", below), and the totals differ from the
 sessions'. Each binary booted from trees written by the same build.
 
-KiB at the peak. For the three newer configurations, VmRSS at the exit
-equals VmHWM, and the highest stop gives the same numbers. So these
-numbers are the peak of `rss.py`'s own runs, with no stops.
+KiB at the peak, in the eviction probe's runs, not the sessions': desktop
+main reads 30,456 KiB here and 30,604 KiB in the sessions, and the cache
+state is the difference. For the three newer configurations, VmRSS at the
+exit equals VmHWM, and the highest stop gives the same numbers, so each
+row is that probe's peak without stops.
 
 | configuration | peak | anonymous | binary | trees | libraries | other |
 |---|---:|---:|---:|---:|---:|---:|
@@ -140,9 +145,10 @@ It is above each run's own exit VmHWM, by run:
 We did not find why. The newer binaries' figures do not depend on this:
 their exit VmRSS, VmHWM and mapping sums agree in both modes.
 
-**What main's default costs.** On the same binary (`2ed9b23f4`), the rdb
-boot adds 6,496 KiB to M1's loader on the desktop and 6,684 KiB in the
-container:
+**What main's default costs, in the eviction probe.** On the same binary
+(`2ed9b23f4`), the rdb boot adds 6,496 KiB to M1's loader on the desktop
+and 6,684 KiB in the container in that probe (in the sessions: 6,200 and
+6,416 KiB, not split). The probe's totals split as follows:
 
 | | desktop | container |
 |---|---:|---:|
@@ -191,8 +197,40 @@ round 2 showed that this cannot set a known state:
 - in perf-rt's image, main's binarytrees moved from 28,972 to 29,124 KiB
   with that state, while the method still claimed eviction.
 
-So `rss.py` reads the cache as it finds it, and the method is
-`vmhwm-exit-aslr-off`. A verifiable cold state is the follow-up #1105.
+So round 2 measured with the cache as found (`vmhwm-exit-aslr-off`).
+Sol's round 3 then showed that the gate could fail identical builds.
+In perf-rt's image, the same executable and byte-identical trees read:
+- 29,620 KiB with the translation cache freshly copied;
+- 28,976 KiB with it dropped.
+
+That is +2.22% in three of three trials, with the 644 KiB in the mapped tree
+files. With the production unpacker, it failed at +2.15% when only main's
+executable and cache files were dropped (`r3-gate-cache.py` and
+`r3-gate-artifacts.py`, Sol's). One discarded warm-up run per side did not
+fix it: the reproducers still failed at +2.2% and +2.1%. A file written by
+a copy and a file read back after a drop stay in different cache states,
+even after one run of each.
+
+So `rss.py` now gives each program's own files one state before its
+measured runs (`prepare()`):
+1. A first run lists the files the program maps.
+2. Its own files are dropped (fsync, then `DONTNEED`): the executable, and
+   mapped files under its own root (robigo-rt's `.robigo`, GNU R's R_HOME).
+3. `mincore` must show none of their pages left; otherwise the
+   measurement is refused, because another process maps them.
+4. One discarded run faults them back in.
+
+The method is `RSS_METHOD = "vmhwm-exit-aslr-off-dropped-warmup"`. rt-bars
+and rt-gnur both go through it. Shared system libraries stay as the system
+caches them.
+
+With it, both reproducers passed in perf-rt's image, three trials each:
+- every one-sided and two-sided drop of the trees, the executable or both;
+- 21 verdicts, all passing;
+- the largest difference was −0.07% (`sol-r3-control.txt`).
+
+A cold measurement, the startup bars and the launcher boundary remain
+#1105.
 
 With the eviction, `exitmaps.py`'s runs give these pairs; they are not
 `rss.py`'s method:
@@ -207,11 +245,11 @@ The close does not change: the heap did not rise.
 ### The bars
 
 - **GNU R's caps.** `benchmarks/rt/m1-bars.toml` holds GNU R's caps in
-  `[gnur.rss]`. They are re-measured with the fixed `rss.py`
-  (`vmhwm-exit-aslr-off`, no eviction) in perf-rt's image, with the stock
-  build and five runs: medians 42,284 / 54,324 / 123,688 KiB, ranges at
-  most 192 KiB (`gnur-caps-container.*`). Round 1's caps, read with the
-  eviction, were 42,276 / 54,316 / 123,680; they are replaced.
+  `[gnur.rss]`. They are re-measured with `RSS_METHOD` in perf-rt's
+  image, with the stock build and five runs: medians 42,320 / 54,360 /
+  123,648 KiB, ranges 0 / 0 / 164 KiB (`gnur-caps-container.*`).
+  `prepare()` dropped `exec/R` and `libRblas.so`. Rounds 1 and 2's caps
+  (42,276 / 54,316 / 123,680 and 42,284 / 54,324 / 123,688) are replaced.
 - **The method version.** The caps carry the method that read them
   (`[gnur] rss_method`). `rt-bars` refuses any GNU R RSS read another way:
   - an `rt-gnur` file without `rss_method` or with another value;
@@ -222,12 +260,12 @@ The close does not change: the heap did not rise.
   GNU R again.
 - **Today's cap.** `today`'s 32,156 KiB for binarytrees is now labeled a
   policy cap. It is M1's E2 bar, which was read with `ru_maxrss`, and the
-  foreman keeps it. Main read 30,604 KiB on the desktop and 30,472 KiB in
-  the container in the sessions: 4.8% and 5.2% under the cap, at the 5%
-  warning margin (`RSS_MARGIN_WARN`). The page cache alone moves that by
-  up to 1.9%.
-- **Sol's measurement.** Sol measured main with `rss.py`'s method in
-  perf-rt's image (round 1):
+  foreman keeps it. With `RSS_METHOD`, main reads 28,980 KiB in perf-rt's
+  image, 9.9% under the cap (`main-853f8fa21-container.*`, same session as
+  the caps; listgrow 52,540, churn 86,724). The sessions' ambient cache read
+  30,604 KiB on the desktop and 30,472 KiB in the container.
+- **Sol's measurement.** Sol measured main in perf-rt's image with VmHWM
+  and the cache as found (round 1):
   - main: binarytrees 28,944, listgrow 52,504, churn 86,680 KiB;
   - GNU R: 42,340, 54,380, 123,744 KiB.
 
