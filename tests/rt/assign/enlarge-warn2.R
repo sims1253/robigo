@@ -1,5 +1,7 @@
-# X8's oracle case: the growth's warning turned into an error
-# (options(warn = 2)).
+# X8's oracle case: the replacement-length recycling warning that `[<-`
+# gives after growing the vector ("number of items to replace is not a
+# multiple of replacement length", not check.bounds' warning), turned into
+# an error by options(warn = 2).
 # GNU R's complex assignment keeps the old vector readable after
 # EnlargeVector until ENDASSIGN stores the result, so code that runs in
 # between sees it intact. In-place growth must keep this window
