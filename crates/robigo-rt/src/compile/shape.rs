@@ -243,6 +243,105 @@ impl Handler {
     }
 }
 
+/// Where cmp.R's handler compiles a call's arguments, for a loop's
+/// `gotoOK` (a `break` or `next` there is the loop's GOTO, or else
+/// cmpSpecial's call of `do_break`, [`super::Comp::arg_context`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Goto {
+    /// Each in the call's own context (make.nonTailCallContext,
+    /// make.noValueContext, make.loopContext): kept.
+    All,
+    /// The first kept, the others in an argument context (make.argContext).
+    First,
+    /// Each in an argument context, or in a promise (make.promiseContext),
+    /// or not compiled (cmpSpecial): cleared.
+    None,
+    /// The value kept, the place's getter and setter calls in an argument
+    /// context (cmpComplexAssign).
+    Value,
+    /// A function of its own (make.functionContext): no loop.
+    Own,
+}
+
+impl Goto {
+    /// Whether the argument at `pos` (0 the first) keeps `gotoOK`.
+    pub(super) fn kept(self, pos: usize) -> bool {
+        match self {
+            Goto::All => true,
+            Goto::First => pos == 0,
+            Goto::None | Goto::Own => false,
+            Goto::Value => pos == 1,
+        }
+    }
+}
+
+impl Handler {
+    /// Where the handler compiles the arguments of a call of `name` with
+    /// `n` arguments (`plain`: none is `...` or empty; `named`: one has a
+    /// tag), its punts included (a handler added to [`Handler`] states it
+    /// here).
+    // R: cmp.R, each handler's contexts
+    pub(super) fn goto(self, name: &[u8], n: usize, plain: bool, named: bool) -> Goto {
+        use Handler::*;
+        match self {
+            // make.functionContext (`local`: `(function() e[[2]])()`)
+            Function | Local => Goto::Own,
+            // the statements, the condition and the branches, the body, the
+            // sequence, `return`'s value, `switch`'s EXPR and alternatives
+            Brace | If | Repeat | While | For | Return | Switch => Goto::All,
+            Assign => Goto::Value,
+            // no argument compiled
+            Jump => Goto::None,
+            // both operands in make.argContext
+            AndOr => Goto::None,
+            // cmpPrim1, cmpMath1: `e[[2]]` kept; cmpPrim2: `e[[2]]` kept,
+            // `e[[3]]` in make.argContext; `+` and `-` either; a punt to
+            // cmpBuiltin (`...` or empty, another count): cmpBuiltinArgs
+            Prim => {
+                let ok = match name {
+                    b"+" | b"-" => n == 1 || n == 2,
+                    b"exp" | b"sqrt" | b"!" | b"seq_along" | b"seq_len" => n == 1,
+                    f if MATH1.contains(&f) => n == 1,
+                    _ => n == 2,
+                };
+                if plain && ok { Goto::First } else { Goto::None }
+            }
+            // `e[[2]]` kept, the base in make.argContext; else cmpSpecial
+            Log => {
+                if plain && !named && (1..=2).contains(&n) {
+                    Goto::First
+                } else {
+                    Goto::None
+                }
+            }
+            // `e[[2]]` in the call's context; else cmpBuiltin
+            Paren => {
+                if plain && n == 1 {
+                    Goto::All
+                } else {
+                    Goto::None
+                }
+            }
+            // `.Call`'s function kept, its arguments in make.argContext;
+            // else cmpBuiltin (DOTCALL_MAX: 16 arguments)
+            DotCall => {
+                if plain && !named && (1..=17).contains(&n) {
+                    Goto::First
+                } else {
+                    Goto::None
+                }
+            }
+            // `$`'s object, cmpIs's operand, the subset's object and
+            // indices: make.argContext; cmpBuiltinArgs (simple internals,
+            // `.Internal`'s inner call, cmpBuiltin); cmpCallSymFun's and
+            // cmpMultiColon's promises and constants; cmpSpecial
+            Dollar | Is | Subset | SimpleInternal | DotInternal | CallSymFun | MultiColon | Builtin | Default => {
+                Goto::None
+            }
+        }
+    }
+}
+
 /// What cmp.R's handler does with a call of its shape, short of stopping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Shape {

@@ -1013,8 +1013,13 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    each kind of value where a handler indexes or tests one, names at
    `as.name`'s limits, objects that are no call where a call or body is
    read, tags, assignment places, `for` variables and bodies, one level of
-   nesting; the cross product cut to the modes shard's budget by
-   rotations over the heads, the script says which) under `always` and
+   nesting, `break` and `next` in each argument shape of every head inside
+   a loop that runs them; the cross product cut to the modes shard's budget
+   by rotations over the heads, the script says which, so that every
+   handler of `shape.rs` (the script's `HANDLERS`, checked against it by
+   `scripts/test-rt-ci.py`) meets every kind at each of its positions and
+   every argument shape with each jump: a head alone in its handler meets
+   them all, and the script stops when the cut misses one) under `always` and
    under the routing, witnessed: each outcome and value must be GNU R's
    (`tests/rt/jit-sweep-gnu.txt`, recorded with `--record RSCRIPT`), the
    routing's the same, every call cmp.R stops on handed off, and a `stop`

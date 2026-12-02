@@ -82,6 +82,7 @@ tests/rt/jit/compile-options-suppressall.R	options	1
 tests/rt/jit/compile-reenter-while-compiling.R	entry-point	2
 tests/rt/jit/compile-route-base-write-promise.R	entry-point	1
 tests/rt/jit/compile-route-body-list.R	unported	1
+tests/rt/jit/compile-route-break-positions.R	fold-condition	1
 tests/rt/jit/compile-route-browser-gc.R	browser	1
 tests/rt/jit/compile-route-browser-loop.R	browser	1
 tests/rt/jit/compile-route-cache-mixed.R	options	1

@@ -1,0 +1,200 @@
+1 paren2 ERROR: no loop for break/next, jumping to top level 
+1 paren2next ERROR: no loop for break/next, jumping to top level 
+1 parendots ERROR: no loop for break/next, jumping to top level 
+1 paren0 ERROR: 0 arguments passed to '(' which requires 1 
+1 rparen2 ERROR: no loop for break/next, jumping to top level 
+1 wparen2 ERROR: no loop for break/next, jumping to top level 
+1 wcond ERROR: no loop for break/next, jumping to top level 
+1 plus2arg value 2 
+1 plus1arg value 2 
+1 neg value 2 
+1 not value 2 
+1 andand value 2 
+1 andand1 value 2 
+1 oror value 5 
+1 cbuiltin value 2 
+1 promise value 2 
+1 promise0 value 2 
+1 subset value 2 
+1 subsetobj value 2 
+1 subset2 value 5 
+1 dollar value 2 
+1 isnull value 2 
+1 sqrtm value 2 
+1 log1 value 2 
+1 log2 value 2 
+1 assignv value 2 
+1 cassignv value 2 
+1 cassigni value 2 
+1 ret value 2 
+1 sw value 2 
+1 swexpr value 2 
+1 ifcond value 2 
+1 brace value 2 
+1 paren1 value 2 
+1 head value 2 
+1 forseq value 2 
+1 whcond value 5 
+1 dotcall value 2 
+1 dotcall2 value 2 
+1 internal value 2 
+1 local1 ERROR: no loop for break/next, jumping to top level 
+1 evalq1 value 2 
+1 evalq2 value 2 
+1 fnbody ERROR: no loop for break/next, jumping to top level 
+1 fnbody1 ERROR: no loop for break/next, jumping to top level 
+1 nested ERROR: no loop for break/next, jumping to top level 
+1 nested2 value 4 
+1 nested3 value 6 
+1 brargs value 2 
+1 nxargs value 4 
+2 paren2 ERROR: no loop for break/next, jumping to top level 
+2 paren2next ERROR: no loop for break/next, jumping to top level 
+2 parendots ERROR: no loop for break/next, jumping to top level 
+2 paren0 ERROR: 0 arguments passed to '(' which requires 1 
+2 rparen2 ERROR: no loop for break/next, jumping to top level 
+2 wparen2 ERROR: no loop for break/next, jumping to top level 
+2 wcond ERROR: no loop for break/next, jumping to top level 
+2 plus2arg value 2 
+2 plus1arg value 2 
+2 neg value 2 
+2 not value 2 
+2 andand value 2 
+2 andand1 value 2 
+2 oror value 5 
+2 cbuiltin value 2 
+2 promise value 2 
+2 promise0 value 2 
+2 subset value 2 
+2 subsetobj value 2 
+2 subset2 value 5 
+2 dollar value 2 
+2 isnull value 2 
+2 sqrtm value 2 
+2 log1 value 2 
+2 log2 value 2 
+2 assignv value 2 
+2 cassignv value 2 
+2 cassigni value 2 
+2 ret value 2 
+2 sw value 2 
+2 swexpr value 2 
+2 ifcond value 2 
+2 brace value 2 
+2 paren1 value 2 
+2 head value 2 
+2 forseq value 2 
+2 whcond value 5 
+2 dotcall value 2 
+2 dotcall2 value 2 
+2 internal value 2 
+2 local1 ERROR: no loop for break/next, jumping to top level 
+2 evalq1 value 2 
+2 evalq2 value 2 
+2 fnbody ERROR: no loop for break/next, jumping to top level 
+2 fnbody1 ERROR: no loop for break/next, jumping to top level 
+2 nested ERROR: no loop for break/next, jumping to top level 
+2 nested2 value 4 
+2 nested3 value 6 
+2 brargs value 2 
+2 nxargs value 4 
+3 paren2 ERROR: no loop for break/next, jumping to top level 
+3 paren2next ERROR: no loop for break/next, jumping to top level 
+3 parendots ERROR: no loop for break/next, jumping to top level 
+3 paren0 ERROR: 0 arguments passed to '(' which requires 1 
+3 rparen2 ERROR: no loop for break/next, jumping to top level 
+3 wparen2 ERROR: no loop for break/next, jumping to top level 
+3 wcond ERROR: no loop for break/next, jumping to top level 
+3 plus2arg value 2 
+3 plus1arg value 2 
+3 neg value 2 
+3 not value 2 
+3 andand value 2 
+3 andand1 value 2 
+3 oror value 5 
+3 cbuiltin value 2 
+3 promise value 2 
+3 promise0 value 2 
+3 subset value 2 
+3 subsetobj value 2 
+3 subset2 value 5 
+3 dollar value 2 
+3 isnull value 2 
+3 sqrtm value 2 
+3 log1 value 2 
+3 log2 value 2 
+3 assignv value 2 
+3 cassignv value 2 
+3 cassigni value 2 
+3 ret value 2 
+3 sw value 2 
+3 swexpr value 2 
+3 ifcond value 2 
+3 brace value 2 
+3 paren1 value 2 
+3 head value 2 
+3 forseq value 2 
+3 whcond value 5 
+3 dotcall value 2 
+3 dotcall2 value 2 
+3 internal value 2 
+3 local1 ERROR: no loop for break/next, jumping to top level 
+3 evalq1 value 2 
+3 evalq2 value 2 
+3 fnbody ERROR: no loop for break/next, jumping to top level 
+3 fnbody1 ERROR: no loop for break/next, jumping to top level 
+3 nested ERROR: no loop for break/next, jumping to top level 
+3 nested2 value 4 
+3 nested3 value 6 
+3 brargs value 2 
+3 nxargs value 4 
+4 paren2 ERROR: no loop for break/next, jumping to top level 
+4 paren2next ERROR: no loop for break/next, jumping to top level 
+4 parendots ERROR: no loop for break/next, jumping to top level 
+4 paren0 ERROR: 0 arguments passed to '(' which requires 1 
+4 rparen2 ERROR: no loop for break/next, jumping to top level 
+4 wparen2 ERROR: no loop for break/next, jumping to top level 
+4 wcond ERROR: no loop for break/next, jumping to top level 
+4 plus2arg value 2 
+4 plus1arg value 2 
+4 neg value 2 
+4 not value 2 
+4 andand value 2 
+4 andand1 value 2 
+4 oror value 5 
+4 cbuiltin value 2 
+4 promise value 2 
+4 promise0 value 2 
+4 subset value 2 
+4 subsetobj value 2 
+4 subset2 value 5 
+4 dollar value 2 
+4 isnull value 2 
+4 sqrtm value 2 
+4 log1 value 2 
+4 log2 value 2 
+4 assignv value 2 
+4 cassignv value 2 
+4 cassigni value 2 
+4 ret value 2 
+4 sw value 2 
+4 swexpr value 2 
+4 ifcond value 2 
+4 brace value 2 
+4 paren1 value 2 
+4 head value 2 
+4 forseq value 2 
+4 whcond value 5 
+4 dotcall value 2 
+4 dotcall2 value 2 
+4 internal value 2 
+4 local1 ERROR: no loop for break/next, jumping to top level 
+4 evalq1 value 2 
+4 evalq2 value 2 
+4 fnbody ERROR: no loop for break/next, jumping to top level 
+4 fnbody1 ERROR: no loop for break/next, jumping to top level 
+4 nested ERROR: no loop for break/next, jumping to top level 
+4 nested2 value 4 
+4 nested3 value 6 
+4 brargs value 2 
+4 nxargs value 4 

@@ -112,6 +112,51 @@ pub unsafe fn same_but_codes(a: Sexp, b: Sexp, same: &dyn Fn(Sexp, Sexp) -> bool
     }
 }
 
+/// The translated plan `t`'s promise codes (its steps' [`S_CODES`]), each
+/// with the argument it is the code of in the port's plan `s` (the same
+/// step's call, the argument after the object it is the code of), and
+/// where (the step: getter or setter, its index; the argument's): for
+/// `ROBIGO_BC_CROSSCHECK`, which compares the two codes.
+///
+/// # Safety
+/// `t` and `s` are live plans ([`PLAN_LEN`] elements, steps of
+/// [`make_step`]) or other live constants (then none).
+pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract: VECSXPs of live elements, read as
+    // such only when they are.
+    unsafe {
+        let elt = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let list = |x: Sexp, n: usize| x.typ() == VECSXP && x.std_len() as usize == n;
+        if !list(t, PLAN_LEN) || !list(s, PLAN_LEN) {
+            return out;
+        }
+        for (p, side) in [(P_GETTERS, "getter"), (P_SETTERS, "setter")] {
+            let (x, y) = (elt(t, p), elt(s, p));
+            let n = x.std_len() as usize;
+            if !list(x, n) || !list(y, n) {
+                continue;
+            }
+            for j in 0..n {
+                let (ts, ss) = (elt(x, j), elt(y, j));
+                if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
+                    continue;
+                }
+                let codes = elt(ts, S_CODES);
+                if codes.typ() != VECSXP {
+                    continue;
+                }
+                let call = elt(ss, S_CALL);
+                let args = crate::cenv::elements(cx, call, true);
+                for (k, &(arg, _)) in args.iter().skip(1).enumerate().take(codes.std_len() as usize) {
+                    out.push((format!("the {side} step {j}'s argument {}", k + 2), elt(codes, k), arg));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// cmp.R's `checkAssign` for the target `place`: a symbol, or calls whose
 /// functions are symbols (or `pkg::f`) down to a symbol. Otherwise the
 /// compiler leaves the assignment to `<-` itself (`cmpSpecial`), the AST's.

@@ -68,6 +68,8 @@ tests/rt/jit/compile-options-suppressall.R
 tests/rt/jit/compile-reenter-while-compiling.R
 tests/rt/jit/compile-route-base-write-promise.R
 tests/rt/jit/compile-route-body-list.R
+tests/rt/jit/compile-route-break-call-args.R
+tests/rt/jit/compile-route-break-positions.R
 tests/rt/jit/compile-route-browser-gc.R
 tests/rt/jit/compile-route-browser-loop.R
 tests/rt/jit/compile-route-cache-mixed.R
@@ -87,6 +89,8 @@ tests/rt/jit/compile-route-frame-name-class-attached.R
 tests/rt/jit/compile-route-frame-name-class-base.R
 tests/rt/jit/compile-route-frame-name-class.R
 tests/rt/jit/compile-route-function-body-builtin.R
+tests/rt/jit/compile-route-guard-dropped.R
+tests/rt/jit/compile-route-guard-jump-operand.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
 tests/rt/jit/compile-route-inline-handler-retained.R
@@ -95,6 +99,8 @@ tests/rt/jit/compile-route-internal-extra.R
 tests/rt/jit/compile-route-literal-classed.R
 tests/rt/jit/compile-route-loop-context.R
 tests/rt/jit/compile-route-loop-sem.R
+tests/rt/jit/compile-route-loop-visible-body.R
+tests/rt/jit/compile-route-loop-visible.R
 tests/rt/jit/compile-route-method-base-enclosure.R
 tests/rt/jit/compile-route-method-context.R
 tests/rt/jit/compile-route-ns-env-class.R

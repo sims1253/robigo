@@ -1569,6 +1569,13 @@ struct LoopLabels {
     /// The first register the loop's body allocates: a `break` or `next`
     /// leaves every register from here on dead.
     regs: Reg,
+    /// cmp.R's `cntxt$loop$gotoOK`: from source, a `break` or `next` here
+    /// is a jump of this code (the GOTO). An argument or promise context
+    /// clears it ([`Comp::arg_context`]), and then the `break` is
+    /// cmpSpecial's call of `do_break`: its arity check, and the search
+    /// for a loop context ([`Op::BreakJump`]).
+    // R: cmp.R:make.loopContext, make.argContext, make.promiseContext
+    goto_ok: bool,
 }
 
 /// Where a value is compiled (cmp.R's context): in the tail (`tailcall`,
@@ -1594,7 +1601,8 @@ impl Tail {
     }
 
     /// A value op sets visibility (F_VIS): bcEval's loads and operators set
-    /// R_Visible, observed in the tail and at `return()`.
+    /// R_Visible, observed in the tail and at `return()` ([`Comp::vis`]
+    /// also in a `for` loop under `return()`).
     fn vis(self) -> bool {
         self != Tail::No
     }
@@ -1783,6 +1791,13 @@ struct Comp<'g> {
     max: Reg,
     max_depth: u16,
     loops: Vec<LoopLabels>,
+    /// In the body of a `for` loop that is `return()`'s operand: ENDFOR
+    /// leaves R_Visible as the loop's last load or operator set it, and
+    /// `return()` observes it, so every value op sets it (F_VIS), as
+    /// bcEval's do; a `break`'s may be the last (`if (i == 2) break`).
+    /// The translation's the same, between a STARTFOR and its ENDFOR.
+    // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
+    vis_all: bool,
     /// Symbols the code binds in its frame (`<-`, `=`, `for`).
     locals: Vec<Sexp>,
     /// Closure call sites so far ([`Op::Call`]'s `c`).
@@ -1938,6 +1953,7 @@ impl<'g> Comp<'g> {
             max: R_FIRST,
             max_depth: 0,
             loops: b.loops,
+            vis_all: false,
             locals: b.locals,
             sites: 0,
             bc,
@@ -2261,6 +2277,12 @@ impl<'g> Comp<'g> {
         self.ppk[at] = p;
     }
 
+    /// A value op in `tail` sets visibility (F_VIS): [`Tail::vis`], and in
+    /// a `for` loop under `return()` ([`Comp::vis_all`]).
+    fn vis(&self, tail: Tail) -> bool {
+        tail.vis() || self.vis_all
+    }
+
     fn set_vis(&mut self, on: bool) {
         let mut i = Ins::new(Op::SetVis);
         i.g = on as u16;
@@ -2422,7 +2444,7 @@ impl<'g> Comp<'g> {
         i.a = dst;
         i.e = k;
         let mut i = self.at_depth(i, d, true);
-        if tail.vis() {
+        if self.vis(tail) {
             i.fl |= F_VIS;
         }
         self.emit(i);
@@ -2681,7 +2703,7 @@ impl<'g> Comp<'g> {
                     self.emit(i);
                 }
                 Handler::SimpleInternal { inner, internal } => {
-                    self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail, true)?;
+                    self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, false, true)?;
                     // the expression bcEval is at: the wrapper's call
                     // (cmpSimpleInternal sets no location of its own)
                     let ke = self.k(e);
@@ -2689,7 +2711,15 @@ impl<'g> Comp<'g> {
                 }
                 Handler::Local(ee) => self.call(ee, dst, d, tail)?,
                 Handler::Builtin { prim, tags } => {
-                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail, tags)?
+                    // where cmp.R's handler compiles the first argument
+                    // (`.Call`'s, cmpPrim1's, cmpPrim2's: in the call's
+                    // context, where cmpBuiltinArgs puts each in an
+                    // argument context)
+                    let a = self.arglist(args);
+                    let name = cenv::name(self.cx, f);
+                    let named = a.iter().any(|&(_, t)| t != self.nil());
+                    let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
+                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?
                 }
             }
         }
@@ -3096,7 +3126,7 @@ impl<'g> Comp<'g> {
             }
         }
         at[dflt] = self.pc();
-        self.ld_nil(dst, tail.ret());
+        self.ld_nil(dst, tail.ret() || self.vis_all);
         if tail.is_tail() {
             self.set_vis(false);
         }
@@ -3145,9 +3175,9 @@ impl<'g> Comp<'g> {
         }
         let n = args.len();
         let base = self.alloc_n(if named { 2 * n } else { n });
-        // (cmp(oe, cb, ncntxt))
+        // (cmp(oe, cb, ncntxt), make.argContext as the indices)
         // SAFETY: the caller's contract.
-        unsafe { self.expr(args[0].0, base, d + 1, Tail::No)? };
+        self.arg_context(|c| unsafe { c.expr(args[0].0, base, d + 1, Tail::No) })?;
         let mut start = Ins::new(Op::StartSubset);
         start.a = dst;
         start.b = base;
@@ -3156,7 +3186,7 @@ impl<'g> Comp<'g> {
         let start = self.emit(start);
         for (j, &(a, _)) in args.iter().enumerate().skip(1) {
             // SAFETY: as above.
-            unsafe { self.missok_arg(a, base + j as Reg, d + 1)? };
+            self.arg_context(|c| unsafe { c.missok_arg(a, base + j as Reg, d + 1) })?;
         }
         if named {
             // (STARTSUBSET's SETCALLARG_TAG of the object, then
@@ -3236,8 +3266,14 @@ impl<'g> Comp<'g> {
         let n = args.len();
         let r = self.alloc_n(n);
         for (j, &(a, _)) in args.iter().enumerate() {
-            // SAFETY: the caller's contract.
-            unsafe { self.expr(a, r + j as Reg, d + 1, Tail::No)? };
+            // (the base in make.argContext, the argument not)
+            if j > 0 {
+                // SAFETY: the caller's contract.
+                self.arg_context(|c| unsafe { c.expr(a, r + j as Reg, d + 1, Tail::No) })?;
+            } else {
+                // SAFETY: the caller's contract.
+                unsafe { self.expr(a, r + j as Reg, d + 1, Tail::No)? };
+            }
         }
         let kind = if n == 1 { crate::ir::MATH_LOG } else { crate::ir::MATH_LOGBASE };
         self.math1_op(e, None, dst, r, n as u16, kind, d);
@@ -3317,8 +3353,9 @@ impl<'g> Comp<'g> {
             return Ok(false);
         }
         let r = self.alloc();
+        // (make.argContext)
         // SAFETY: the caller's contract.
-        unsafe { self.expr(args[0].0, r, d + 1, Tail::No)? };
+        self.arg_context(|c| unsafe { c.expr(args[0].0, r, d + 1, Tail::No) })?;
         let mut i = Ins::new(Op::Dollar);
         i.a = dst;
         i.b = r;
@@ -3918,7 +3955,7 @@ impl<'g> Comp<'g> {
                         resumes.push(self.resume(e, NO_REG, dst, d + 1));
                     }
                     if n == 0 {
-                        self.ld_nil(dst, tail.vis());
+                        self.ld_nil(dst, self.vis(tail));
                     }
                     // each statement under PROTECT(op), PROTECT(e),
                     // PROTECT(srcrefs), PROTECT(R_Srcref)
@@ -3993,7 +4030,7 @@ impl<'g> Comp<'g> {
                         } else if n == 3 {
                             self.expr(a[2].0, dst, d + 1, tail)?;
                         } else {
-                            self.ld_nil(dst, tail.ret());
+                            self.ld_nil(dst, tail.ret() || self.vis_all);
                             if tail.is_tail() {
                                 self.set_vis(false);
                             }
@@ -4017,7 +4054,7 @@ impl<'g> Comp<'g> {
                     if n == 3 {
                         self.expr_at(a[2].0, dst, d + 1, p, tail)?;
                     } else {
-                        self.ld_nil(dst, tail.ret());
+                        self.ld_nil(dst, tail.ret() || self.vis_all);
                         if tail.is_tail() {
                             // "case of no 'else' so return invisible NULL"
                             self.set_vis(false);
@@ -4044,9 +4081,15 @@ impl<'g> Comp<'g> {
                         self.locals.push(sym);
                     }
                     let state = self.alloc_n(FOR_STATE);
+                    // (as `return()`'s operand, the sequence and the body
+                    // compile in its context: ENDFOR leaves R_Visible as the
+                    // last load or call of the loop set it, which `return()`
+                    // observes; bcEval's LDCONST, GETVAR, ... set it)
+                    // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR)
+                    let inner = if tail.ret() { Tail::Ret } else { Tail::No };
                     // the sequence under PROTECT(op), PROTECT(e), then
                     // do_for's PROTECT(args), PROTECT(rho)
-                    self.expr_at(a[1].0, state, d + 1, self.pp + 4, Tail::No)?;
+                    self.expr_at(a[1].0, state, d + 1, self.pp + 4, inner)?;
                     let mut prep = Ins::new(Op::ForPrep);
                     prep.a = state;
                     prep.e = self.k(sym);
@@ -4067,7 +4110,11 @@ impl<'g> Comp<'g> {
                         self.ppk[at] += 5;
                     }
                     // and PROTECT(val), PROTECT(cell), PROTECT(v)
-                    self.loop_body(a[2].0, d, self.pp + 7)?;
+                    let outer = self.vis_all;
+                    self.vis_all |= tail.ret();
+                    let body = self.loop_body(a[2].0, d, self.pp + 7, inner);
+                    self.vis_all = outer;
+                    body?;
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     let mut done = Ins::new(Op::ForDone);
@@ -4101,7 +4148,7 @@ impl<'g> Comp<'g> {
                     let br = self.emit(br);
                     self.free_to(r);
                     self.loops.last_mut().unwrap().breaks.push(br);
-                    self.loop_body(a[1].0, d, self.pp + 2)?;
+                    self.loop_body(a[1].0, d, self.pp + 2, Tail::No)?;
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     self.top_loop_end(top);
@@ -4119,7 +4166,7 @@ impl<'g> Comp<'g> {
                     let top = self.top_loop(e, dst, d);
                     let lp = self.loop_begin(e, ctx);
                     let resume = self.loop_resume(a[0].0, None, d);
-                    self.loop_body(a[0].0, d, self.pp + 2)?;
+                    self.loop_body(a[0].0, d, self.pp + 2, Tail::No)?;
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     self.top_loop_end(top);
@@ -4128,19 +4175,22 @@ impl<'g> Comp<'g> {
                 Special::Break | Special::Next => {
                     // R: eval.c:do_break
                     let name = if s == Special::Break { "break" } else { "next" };
-                    // (in a loop it may jump from, cmp.R's handler puts
-                    // the GOTO and reads nothing of the call: its
-                    // arguments are ignored, `(break(<empty>))(1)` too)
+                    // (in a loop it may jump from, `gotoOK`, cmp.R's
+                    // handler puts the GOTO and reads nothing of the call:
+                    // its arguments are ignored, `(break(<empty>))(1)` too;
+                    // else cmpSpecial's call: do_break's arity check, then
+                    // its search for the loop's context)
                     // R: cmp.R:setInlineHandler("break"), ("next")
-                    if n != 0 && !(self.from_source() && !self.loops.is_empty()) {
+                    let src = self.from_source();
+                    let goto = self.loops.last().filter(|l| !src || l.goto_ok).map(|l| (l.regs, l.start));
+                    if n != 0 && !(src && goto.is_some()) {
                         let msg = arity_msg(n, name, 0);
                         return self.error_op(e, &msg, true);
                     }
-                    match self.loops.last() {
-                        Some(l) => {
+                    match goto {
+                        Some((regs, start)) => {
                             // the temporaries of the expressions the jump
                             // abandons are dead (D9)
-                            let (regs, start) = (l.regs, l.start);
                             if self.bc.is_none() {
                                 // do_break's longjmp to the loop's context
                                 // restores the protect stack's top
@@ -4232,7 +4282,7 @@ impl<'g> Comp<'g> {
                             i.c = self.k(code);
                         }
                     }
-                    if tail.vis() {
+                    if self.vis(tail) {
                         i.fl |= F_VIS;
                     }
                     self.emit(i);
@@ -4382,7 +4432,7 @@ impl<'g> Comp<'g> {
                     let mut i = Ins::new(Op::Quote);
                     i.a = dst;
                     i.e = self.k(a[0].0);
-                    if tail.vis() {
+                    if self.vis(tail) {
                         i.fl |= F_VIS;
                     }
                     self.emit(i);
@@ -4426,7 +4476,7 @@ impl<'g> Comp<'g> {
                     i.a = dst;
                     i.e = self.k(sym);
                     i.f = self.k(e);
-                    if tail.vis() {
+                    if self.vis(tail) {
                         i.fl |= F_VIS;
                     }
                     self.emit(i);
@@ -4441,11 +4491,13 @@ impl<'g> Comp<'g> {
                         return self.error_op(e, &msg, false);
                     }
                     // both operands under PROTECT(op), PROTECT(e)
-                    self.expr_at(a[0].0, dst, d + 1, self.pp + 2, Tail::No)?;
+                    // (cmp.R: both in make.argContext)
+                    let pp = self.pp + 2;
+                    self.arg_context(|c| c.expr_at(a[0].0, dst, d + 1, pp, Tail::No))?;
                     // in the tail, the value visible on both paths (bcEval's
                     // AND1ST and AND2ND set R_Visible), the second operand
                     // reached or not (`a && return(x)`)
-                    let vis = if tail.vis() { F_VIS } else { 0 };
+                    let vis = if self.vis(tail) { F_VIS } else { 0 };
                     let mut i1 = Ins::new(Op::AndOr1);
                     i1.a = dst;
                     i1.b = dst;
@@ -4454,7 +4506,7 @@ impl<'g> Comp<'g> {
                     i1.fl |= vis;
                     let i1 = self.emit(i1);
                     let r = self.alloc();
-                    self.expr_at(a[1].0, r, d + 1, self.pp + 2, Tail::No)?;
+                    self.arg_context(|c| c.expr_at(a[1].0, r, d + 1, pp, Tail::No))?;
                     let mut i2 = Ins::new(Op::AndOr2);
                     i2.a = dst;
                     i2.b = r;
@@ -4530,7 +4582,7 @@ impl<'g> Comp<'g> {
                         }
                         // the internal's arguments are evaluated as a
                         // builtin's (evalList), for the inner call
-                        self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail, true)?;
+                        self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, false, true)?;
                         let at = self.ins.len() - 1;
                         if self.ins[at].op == Op::Internal && self.ins[at].c == u16::MAX {
                             // evaluated at run time (`...` or an empty
@@ -4618,7 +4670,7 @@ impl<'g> Comp<'g> {
             let inner = cx.alloc_node_raw(LANGSXP, asvec, args, nil)?;
             let mark = self.next;
             let r = self.alloc();
-            self.builtin_args_call(Op::Internal, internal, inner, args, r, d, Tail::No, true)?;
+            self.builtin_args_call(Op::Internal, internal, inner, args, r, d, false, true)?;
             let k = self.k(site);
             self.set_internal_site(k);
             self.free_to(mark);
@@ -4637,7 +4689,7 @@ impl<'g> Comp<'g> {
         i.a = dst;
         i.e = self.k(e);
         let mut i = self.at_depth(i, d, false);
-        if tail.vis() {
+        if self.vis(tail) {
             i.fl |= F_VIS;
         }
         self.emit(i);
@@ -4760,7 +4812,7 @@ impl<'g> Comp<'g> {
         if !ctx {
             // a `break` and the loop's end jump past the loop, a `next` to
             // its start: plain jumps of this code
-            self.loops.push(LoopLabels { start: self.pc(), breaks: Vec::new(), regs: self.next });
+            self.loops.push(LoopLabels { start: self.pc(), breaks: Vec::new(), regs: self.next, goto_ok: true });
             return None;
         }
         let mut i = Ins::new(Op::Loop);
@@ -4769,16 +4821,39 @@ impl<'g> Comp<'g> {
         // `break` or `next` jump lands at the loop's context
         i.a = self.next;
         let lp = self.emit(i);
-        self.loops.push(LoopLabels { start: lp + 1, breaks: Vec::new(), regs: self.next });
+        self.loops.push(LoopLabels { start: lp + 1, breaks: Vec::new(), regs: self.next, goto_ok: true });
         Some(lp)
     }
 
+    /// `f` compiles in cmp.R's argument context (`make.argContext`): the
+    /// innermost loop's `gotoOK` is clear while it runs, so a `break` or
+    /// `next` in it is a call ([`LoopLabels::goto_ok`]). The places, each
+    /// cmp.R's: `&&` and `||`'s operands, cmpPrim2's second operand,
+    /// `log`'s base, cmpBuiltinArgs (a builtin's, a simple or builtin
+    /// internal's arguments), `$`'s object, the subset getters' object and
+    /// indices. A promise's code (make.promiseContext) and an assignment's
+    /// getter and setter calls are compiled by a compile of their own,
+    /// with no loop. What keeps it: make.nonTailCallContext and
+    /// make.noValueContext (cmpPrim1's and cmpMath1's operand, the first
+    /// of cmpPrim2 and `log`, `if`'s, `while`'s, `for`'s, `switch`'s,
+    /// `return`'s, an assignment's value, a called expression).
+    // R: cmp.R:make.argContext (its eleven callers)
+    fn arg_context<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.loops.last_mut().map(|l| std::mem::replace(&mut l.goto_ok, false));
+        let r = f(self);
+        if let (Some(g), Some(l)) = (saved, self.loops.last_mut()) {
+            l.goto_ok = g;
+        }
+        r
+    }
+
     /// A loop's body (its value discarded, its `eval` `p` protections
-    /// above the root's) and its back-edge.
-    unsafe fn loop_body(&mut self, body: Sexp, d: u16, p: i32) -> Result<(), Need> {
+    /// above the root's; in `tail` Ret, `return()`'s operand, the
+    /// visibility it leaves observed) and its back-edge.
+    unsafe fn loop_body(&mut self, body: Sexp, d: u16, p: i32, tail: Tail) -> Result<(), Need> {
         let r = self.alloc();
         // SAFETY: the caller's contract.
-        unsafe { self.expr_at(body, r, d + 1, p, Tail::No)? };
+        unsafe { self.expr_at(body, r, d + 1, p, tail)? };
         self.clear(r);
         self.free_to(r);
         let start = self.loops.last().unwrap().start;
@@ -4808,7 +4883,7 @@ impl<'g> Comp<'g> {
     /// cmp.R's `LDNULL`, which sets it (`return()`'s operand).
     // R: cmp.R:setInlineHandler("for"), setInlineHandler("while"); eval.c:bcEval (ENDFOR, LDNULL)
     fn loop_value(&mut self, dst: Reg, tail: Tail, endfor: bool) {
-        self.ld_nil(dst, tail.ret() && !endfor);
+        self.ld_nil(dst, !endfor && (tail.ret() || self.vis_all));
         if tail.is_tail() {
             self.set_vis(false);
         }
@@ -4863,15 +4938,26 @@ impl<'g> Comp<'g> {
             && shape::Handler::of(name).tags() == shape::Tags::Kept
             && a.iter().any(|&(_, t)| t != self.nil());
         if !(plain && n_ok) || tagged {
-            // evalList and the builtin itself (its arity errors)
+            // evalList and the builtin itself (its arity errors); cmp.R's
+            // handler punts to cmpBuiltin (or is cmpBuiltin: `%%`)
             // SAFETY: as above.
-            return unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail, true) };
+            return unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, false, true) };
         }
+        // where cmp.R's handler compiles each operand (cmpPrim1's, the
+        // first of cmpPrim2's: in the call's context; cmpPrim2's second
+        // and cmpBuiltin's in an argument context)
+        let named = a.iter().any(|&(_, t)| t != self.nil());
+        let goto = shape::Handler::of(name).goto(name, a.len(), plain, named);
         if let Inline::Math1(kind) = inl {
             // cmp.R's cmpMath1 / cmpPrim1: the operand, then the op
             let r = self.alloc();
-            // SAFETY: as above.
-            unsafe { self.expr(a[0].0, r, d + 1, Tail::No)? };
+            if goto.kept(0) {
+                // SAFETY: as above.
+                unsafe { self.expr(a[0].0, r, d + 1, Tail::No)? };
+            } else {
+                // SAFETY: as above.
+                self.arg_context(|c| unsafe { c.expr(a[0].0, r, d + 1, Tail::No) })?;
+            }
             self.math1_op(e, Some(prim), dst, r, 1, kind, d);
             self.free_to(r);
             return Ok(());
@@ -4896,8 +4982,13 @@ impl<'g> Comp<'g> {
             // evalList: under eval's PROTECT(op), and its head's after the
             // first value
             self.pp = p + 1 + (i > 0) as i32;
-            // SAFETY: as above.
-            let r = unsafe { self.operand(v, r + i as Reg, d + 1) };
+            let r = if goto.kept(i) {
+                // SAFETY: as above.
+                unsafe { self.operand(v, r + i as Reg, d + 1) }
+            } else {
+                // SAFETY: as above.
+                self.arg_context(|c| unsafe { c.operand(v, r + i as Reg, d + 1) })
+            };
             self.pp = p;
             r?;
         }
@@ -4916,7 +5007,7 @@ impl<'g> Comp<'g> {
         i.f = self.k(prim);
         i.fl |= F_DEPTH | F_CLR_B | if a.len() == 2 { F_CLR_C } else { 0 };
         i.d = d;
-        if tail.vis() {
+        if self.vis(tail) {
             i.fl |= F_VIS;
         }
         self.emit(i);
@@ -4942,8 +5033,10 @@ impl<'g> Comp<'g> {
             // (an EXTDATA one is loaded as an object; `inline::scalar`
             // reads `LdScalar`'s operand inline)
             let k = self.kv(c);
+            // (in a `for` loop under `return()`, LDCONST's R_Visible as
+            // well: an object load, `LdScalar` sets none)
             // SAFETY: a live constant of the pool.
-            if unsafe { plain_scalar_const(self.consts[usize::from(k) - FIRST_CONST]) }.is_none() {
+            if self.vis_all || unsafe { plain_scalar_const(self.consts[usize::from(k) - FIRST_CONST]) }.is_none() {
                 // SAFETY: as above.
                 unsafe { self.const_value(c, r, d, Tail::No) };
                 return Ok(());
@@ -4964,7 +5057,10 @@ impl<'g> Comp<'g> {
     /// A builtin (or a builtin `.Internal`, `op`) called with its arguments
     /// evaluated into registers, in order, as `evalList` does; with `...`
     /// among them the evaluation happens at run time (`CallBuiltin` with
-    /// no window: [`Op::Call`]'s builtin path).
+    /// no window: [`Op::Call`]'s builtin path). The arguments are in
+    /// cmp.R's argument context (cmpBuiltinArgs), but for the first when
+    /// `first_kept` (`.Call`'s handler compiles its function's in the
+    /// call's own context).
     #[allow(clippy::too_many_arguments)]
     unsafe fn builtin_args_call(
         &mut self,
@@ -4974,7 +5070,7 @@ impl<'g> Comp<'g> {
         args: Sexp,
         dst: Reg,
         d: u16,
-        tail: Tail,
+        first_kept: bool,
         tags: bool,
     ) -> Result<(), Need> {
         let nil = self.nil();
@@ -4989,7 +5085,6 @@ impl<'g> Comp<'g> {
         i.f = self.k(fun);
         i.fl |= F_DEPTH;
         i.d = d;
-        let _ = tail;
         // an .Internal of a count its checkArity refuses: the arguments
         // evaluated, then the error (the VM's register call does not check)
         let refused = (op == Op::Internal)
@@ -5021,8 +5116,15 @@ impl<'g> Comp<'g> {
         // after the first value
         let base = self.pp + if op == Op::Internal { 2 } else { 1 };
         for (j, &(v, _)) in a.iter().enumerate() {
-            // SAFETY: as above.
-            unsafe { self.expr_at(v, r + j as Reg, d + 1, base + (j > 0) as i32, Tail::No)? };
+            let p = base + (j > 0) as i32;
+            if j == 0 && first_kept {
+                // SAFETY: as above.
+                unsafe { self.expr_at(v, r, d + 1, p, Tail::No)? };
+            } else {
+                // (cmpBuiltinArgs: make.argContext)
+                // SAFETY: as above.
+                self.arg_context(|c| unsafe { c.expr_at(v, r + j as Reg, d + 1, p, Tail::No) })?;
+            }
         }
         if let Some(msg) = refused {
             // against the context, as for every .Internal

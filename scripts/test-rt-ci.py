@@ -2,6 +2,7 @@
 """Check scripts/rt-ci.py: which crates the `rt` job tests, and its premise check."""
 import importlib.util
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -1848,13 +1849,41 @@ class JitSweep(unittest.TestCase):
 
     def test_the_recording_is_whole(self):
         rec = self.js.read_recording()
-        self.assertGreaterEqual(rec["count"], 6000)
+        self.assertGreaterEqual(rec["count"], 7500)
         self.assertEqual(rec["value"], self.js.VALUE)
         # GNU R stops on a ninth of the forms, of each handler's kind
-        self.assertGreater(len(rec["stops"]), 600)
+        self.assertGreater(len(rec["stops"]), 1000)
+        # (`$`'s "bytes" name: a head alone in its handler meets every kind;
+        # `&&` with one argument, break in a running loop)
         for id_ in (".Internal/0", "if/1", "for/2/mis1", "return/1/mis1", "$/2/long2", "<<-/target:call0",
-                    "<-/placefun:bytes"):
-            self.assertEqual(id_ in rec["stops"], id_ != "return/1/mis1", id_)
+                    "<-/placefun:bytes", "$/2/bytes2", "loop:&&/break/a1/repeat", "loop:(/break/a2/inner"):
+            self.assertEqual(id_ in rec["stops"], id_ not in ("return/1/mis1", "loop:(/break/a2/inner"), id_)
+
+    def test_the_handler_table_is_shape_rs(self):
+        # the script's HANDLERS (its cut's classes) against robigo-rt's
+        # Handler::of and MATH1, head by head
+        with open(self.js.SCRIPT) as f:
+            text = f.read()
+        table = text[text.index("HANDLERS <- list(\n"):text.index("\n)\n", text.index("HANDLERS <- list(\n"))]
+        script = {}
+        for m in re.finditer(r"^    (\w+) = c\(([^)]*)\),?$", table, re.M):
+            for h in re.findall(r'"([^"]*)"', m.group(2)):
+                script[h] = m.group(1)
+        with open(HERE.parent / "crates/robigo-rt/src/compile/shape.rs") as f:
+            rs = f.read()
+        body = rs[rs.index("    pub(super) fn of(name: &[u8]) -> Handler {"):]
+        body = body[:body.index("\n    }\n")]
+        math1 = rs[rs.index("const MATH1: &[&[u8]] = &["):]
+        math1 = re.findall(r'b"([^"]*)"', math1[:math1.index("];")])
+        shape = {}
+        for m in re.finditer(r"((?:\|?\s*b\"[^\"]*\"\s*)+)=> (\w+),", body):
+            for h in re.findall(r'b"([^"]*)"', m.group(1)):
+                shape[h] = m.group(2)
+        self.assertIn("f if MATH1.contains(&f) => Prim,", body)
+        for h in math1:
+            shape[h] = "Prim"
+        self.assertGreater(len(shape), 80)
+        self.assertEqual(script, shape)
 
     def test_the_script_covers_every_handler_table(self):
         src = self.js.SCRIPT

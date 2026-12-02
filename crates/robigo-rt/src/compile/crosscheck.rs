@@ -161,6 +161,10 @@ struct Norm {
     /// source) and the port's compiled code (`c`, or None): compared by
     /// [`compare`] inside, not as constants.
     closure: Option<(Sexp, Option<Sexp>)>,
+    /// A call's constant and its promise codes (the translation's
+    /// `CallCodes` `f`, a VECSXP by argument): each compared by [`walk`]
+    /// with the code the port cached on that argument.
+    prom: Option<(Sexp, Option<Sexp>)>,
 }
 
 /// The instructions control can reach from the first, a jump `returns`
@@ -325,11 +329,14 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 fn normalize(b: &Built) -> (Vec<Norm>, usize) {
     let (ins, laid) = laid_out(&b.ins);
     let ins = &ins[..];
-    // where a chain of jumps from `k` lands
+    // where a chain of jumps from `k` lands, past the clears before a
+    // jump (a `break`'s dead temporaries: a switch arm that is a `break`
+    // lands where the break's jump does)
     let land = |mut k: usize| {
-        for _ in 0..ins.len() {
+        for _ in 0..2 * ins.len() {
             match ins.get(k) {
                 Some(i) if i.op == Op::Jmp => k = i.target(),
+                Some(i) if matches!(i.op, Op::Nop | Op::Clear | Op::ClearRange) => k += 1,
                 _ => break,
             }
         }
@@ -454,6 +461,7 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
                     consts: Vec::new(),
                     target: None,
                     closure: None,
+                    prom: None,
                 });
                 last = Some(k);
                 break 'one;
@@ -483,7 +491,12 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
                 consts: Vec::new(),
                 target: None,
                 closure: None,
+                prom: None,
             };
+            if matches!(i.op, Op::Call | Op::CallCodes) {
+                let k = |x: u16| b.consts.get((x as usize).wrapping_sub(crate::code::FIRST_CONST)).copied();
+                v.prom = k(i.e).map(|call| (call, if i.op == Op::CallCodes { k(i.f) } else { None }));
+            }
             if i.op == Op::MkClosure {
                 // (the body and the port's code: compared inside)
                 let k = |x: u16| b.consts.get((x as usize).wrapping_sub(crate::code::FIRST_CONST)).copied();
@@ -643,6 +656,17 @@ fn says(n: &Norm, needle: &str) -> bool {
     })
 }
 
+/// Whether `code` (a guard's guarded code, up to its way on) is the
+/// generic call of call `call`: GETFUN of its function first, the CALL of
+/// the call constant last.
+fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
+    // SAFETY: the guard's live call constant, read as a call only when it
+    // is one.
+    let head = unsafe { (call.typ() == robigo_heap::types::LANGSXP).then(|| call.car()) };
+    let (Some(first), Some(last), Some(head)) = (code.first(), code.last(), head) else { return false };
+    first.op == Op::GetFun && first.consts.contains(&head) && last.op == Op::Call && last.consts.first() == Some(&call)
+}
+
 /// The expected differences ([`Cover`]) the walk can be at, `t[i]` and
 /// `s[j]` not the same: known gaps of the from-source port (V2) the
 /// translation does not share, each naming the instructions it covers, so
@@ -664,20 +688,30 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
     }
     // tryInline guards a base function whose handler then declines
     // (`sum(...)`: cmpBuiltin with `...`) and calls it; the port calls it
-    // unguarded. The guard, and its failure path: in a tail its `eval` and
-    // way out, else the jump over it and its `eval`, whose value is the
-    // call's
+    // unguarded. The guarded code is the generic call of the guard's own
+    // call (its function by GETFUN, the CALL of that call constant); the
+    // guard, and its failure path: in a tail its `eval` and way out; else
+    // the jump over it and its `eval`, whose value is the call's; or, the
+    // value dropped (a statement), the jump on from the call and the
+    // failure path's own jump to the same place
+    // R: cmp.R:tryInline, cmpCall
     if let Some(g) = a
         && g.op == Op::BaseGuard
         && b.is_none_or(|b| b.op != Op::BaseGuard)
         && let Some(f) = g.target
-        && f >= 2
-        && t.get(f).is_some_and(|e| e.op == Op::EvalConst && e.writes.len() == 1)
+        && f >= 3
+        && f - 2 > i
+        && t.get(f).is_some_and(|e| e.op == Op::EvalConst && e.writes.len() == 1 && e.consts == g.consts)
+        && let Some(&gcall) = g.consts.first()
+        && generic_call_of(&t[i + 1..f - 1], gcall)
     {
         let call = &t[f - 2];
         let tail = t[f - 1].op == Op::Ret
             && t.get(f + 1).is_some_and(|r| r.op == Op::Ret && r.regs == t[f].writes && r.imm == t[f - 1].imm);
         let jump = t[f - 1].op == Op::Jmp && t[f - 1].target == Some(f + 1) && call.writes.len() == 1;
+        let dropped = t[f - 1].op == Op::Jmp
+            && t.get(f + 1).is_some_and(|j| j.op == Op::Jmp && j.target == t[f - 1].target)
+            && call.writes.len() == 1;
         if tail {
             return Some(Cover {
                 class: "guard of a declined inline handler (tryInline)",
@@ -689,6 +723,14 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             return Some(Cover {
                 class: "guard of a declined inline handler (tryInline)",
                 t: vec![i, f - 1, f],
+                same_as: vec![(f, f - 2)],
+                ..Cover::default()
+            });
+        }
+        if dropped {
+            return Some(Cover {
+                class: "guard of a declined inline handler (tryInline)",
+                t: vec![i, f, f + 1],
                 same_as: vec![(f, f - 2)],
                 ..Cover::default()
             });
@@ -928,6 +970,67 @@ fn walk(
         };
         if let Some(d) = walk(cx, &inner_t, &inner_s, classes, depth + 1)? {
             return Ok(Some(format!("in the nested function at {a}: {d}")));
+        }
+    }
+    // the promise codes: each argument's code a translated call carries
+    // (MAKEPROM's), against the code the port cached on that argument
+    // (`arg_code`), and a complex assignment's steps' likewise; an
+    // argument that is a symbol has cmpSym's code, which the port leaves
+    // to the AST (its check alone)
+    // R: cmp.R:cmpCallArgs, make.promiseContext
+    for &(a, b) in &sorted {
+        if depth >= NESTED_DEPTH {
+            break;
+        }
+        let mut pairs: Vec<(String, Sexp, Sexp)> = Vec::new();
+        // SAFETY: the pools' live constants: a call, a VECSXP of codes, a plan.
+        unsafe {
+            if let (Some((_, Some(codes))), Some((call, _))) = (nt[a].prom, ns[b].prom)
+                && codes.typ() == robigo_heap::types::VECSXP
+            {
+                let args = crate::cenv::elements(cx, call, true);
+                for (k, &(arg, _)) in args.iter().enumerate().take(codes.std_len() as usize) {
+                    pairs.push((format!("argument {}", k + 1), *(codes.std_data() as *const Sexp).add(k), arg));
+                }
+            }
+            if nt[a].op == Op::BcAssign
+                && ns[b].op == Op::BcAssign
+                && let (Some(&x), Some(&y)) = (nt[a].consts.first(), ns[b].consts.first())
+            {
+                pairs.extend(crate::bcassign::code_args(cx, x, y));
+            }
+        }
+        for (what, bc, arg) in pairs {
+            // SAFETY: as above.
+            let (inner_t, inner_s) = unsafe {
+                if bc.typ() != robigo_heap::types::BCODESXP || arg.typ() != robigo_heap::types::LANGSXP {
+                    continue;
+                }
+                let Some(code) = crate::code::cached(cx, arg.aux(), crate::ir::Profile::Bc) else {
+                    return Ok(Some(format!(
+                        "the promise code of {what} of the call at {a} is cmp.R's, and the port has none"
+                    )));
+                };
+                match super::translate_for_check(cx, bc)? {
+                    Ok(mut it) => {
+                        let mut is = crate::code::decode(code);
+                        // (slot indices: a promise's code is indexed for
+                        // the frame it is forced in, the translation's not)
+                        for i in it.ins.iter_mut().chain(is.ins.iter_mut()) {
+                            if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
+                                i.f = 0;
+                            }
+                        }
+                        (it, is)
+                    }
+                    Err((_, why)) => {
+                        return Ok(Some(format!("the promise code of {what} at {a} is not translated: {why}")));
+                    }
+                }
+            };
+            if let Some(d) = walk(cx, &inner_t, &inner_s, classes, depth + 1)? {
+                return Ok(Some(format!("in the promise code of {what} of the call at {a}: {d}")));
+            }
         }
     }
     Ok(None)

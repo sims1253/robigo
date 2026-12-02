@@ -220,11 +220,19 @@ impl PosIndex {
 /// Whether control at instruction `j` of `code` reaches a `RETURN` or
 /// `RETURNJMP` at once or through `GOTO`s and assignments (`SETVAR`,
 /// `SETVAR2`, a complex assignment from `STARTASSIGN` to its `ENDASSIGN`)
-/// only.
+/// and `for` loops run no time (a `STARTFOR` to its `ENDFOR`) only: no
+/// instruction that sets R_Visible between.
 fn returns_after(code: &[BcIns], mut j: usize) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
             Some(n) if matches!(n.op, RETURN | RETURNJMP) => return true,
+            // (bcEval's STARTFOR, STEPFOR, STARTLOOPCNTXT, ENDLOOPCNTXT and
+            // ENDFOR leave R_Visible: the sequence's load is the last to
+            // set it when the loop runs no time)
+            Some(n) if n.op == STARTFOR => match end_for(code, j) {
+                Some(e) => j = e + 1,
+                None => return false,
+            },
             // (an assignment of `return()`'s operand: bcEval's SETVAR keeps
             // the value on the stack and R_Visible as its load set it)
             Some(n) if matches!(n.op, SETVAR | SETVAR2) => j += 1,
@@ -257,6 +265,44 @@ fn returns_after(code: &[BcIns], mut j: usize) -> bool {
         }
     }
     false
+}
+
+/// The `ENDFOR` of the `STARTFOR` at `s` (cmp.R lays a loop out nested:
+/// its body's loops end before it).
+fn end_for(code: &[BcIns], s: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, n) in code.iter().enumerate().skip(s) {
+        match n.op {
+            STARTFOR => depth += 1,
+            ENDFOR => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The instructions of `code` in the body of a `for` loop whose `ENDFOR`
+/// reaches a `RETURN` ([`returns_after`]): ENDFOR leaves R_Visible as the
+/// loop's last load or operator set it, a `break`'s too, so each of them
+/// sets it there ([`Comp::vis_all`]).
+// R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
+fn vis_all_at(code: &[BcIns]) -> Vec<bool> {
+    let mut at = vec![false; code.len()];
+    for (s, n) in code.iter().enumerate() {
+        if n.op == STARTFOR
+            && !at[s]
+            && let Some(e) = end_for(code, s)
+            && returns_after(code, e + 1)
+        {
+            at[s + 1..e].fill(true);
+        }
+    }
+    at
 }
 
 /// Decode the portable code `code` (the version word first) into
@@ -522,8 +568,8 @@ struct Tr {
     /// `RETURN`s that jump to the code's end.
     returns: Vec<usize>,
     /// Base guards waiting for their label: (label, the guard's IR index,
-    /// the call, the guard's starts).
-    guards: Vec<(usize, usize, Sexp, Starts)>,
+    /// the call, the guard's starts, the state at the guard).
+    guards: Vec<(usize, usize, Sexp, Starts, Lab)>,
     stack: Vec<Item>,
     /// The instruction being translated (its index).
     cur: usize,
@@ -991,6 +1037,7 @@ impl<'g> Comp<'g> {
         // ([`reachable`] found them, as it walked the reached jumps: in
         // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
+        let vis_all = vis_all_at(&t.code);
         // the first target not yet passed (usize::MAX: none left), so an
         // instruction that is not one costs a compare
         let mut back_at = 0;
@@ -1012,6 +1059,26 @@ impl<'g> Comp<'g> {
             }
             let i = t.code[k];
             t.cur = k;
+            // a base guard's label that its inline code never falls into
+            // (it ends in a jump: `sqrt(break)`, whose GOTO cmp.R's
+            // cmpPrim1 emits in the loop's context, before SQRT): only the
+            // failed guard's path reaches it, the guard's stack with the
+            // value its `eval` pushes. bcEval runs such code; so does the
+            // translation.
+            // R: eval.c:bcEval (BASEGUARD), cmp.R:tryInline
+            if !fell
+                && t.at[k].label.is_none()
+                && let Some(g) = t.guards.iter().find(|g| g.0 == i.at)
+            {
+                let ((st, next, open), starts) = (g.4.clone(), g.3.clone());
+                t.stack = st;
+                self.next = next;
+                t.open = open;
+                t.pending = None;
+                let r = self.alloc();
+                t.stack.push(Item { what: What::Val(r), starts });
+                fell = true;
+            }
             // a label: the stack a jump left there, met by control falling in
             match (t.at[k].label.clone(), fell) {
                 // a path falling in with values the label's state lacks: a
@@ -1092,6 +1159,7 @@ impl<'g> Comp<'g> {
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
             let tail = returns_after(&t.code, k + 1);
+            self.vis_all = vis_all[k];
             // SAFETY: constants of the live byte code.
             unsafe { self.op(&mut t, i, tail)? };
             fell = falls_through(i.op);
@@ -1105,6 +1173,7 @@ impl<'g> Comp<'g> {
                 t.open[d] = k + 1;
             }
         }
+        self.vis_all = false;
         if !t.guards.is_empty() {
             return Err(mismatch());
         }
@@ -1131,7 +1200,7 @@ impl<'g> Comp<'g> {
                 k += 1;
                 continue;
             }
-            let (_, g, call, starts) = t.guards.remove(k);
+            let (_, g, call, starts, _) = t.guards.remove(k);
             let Some(Item { what: What::Val(r), starts: s }) = t.stack.last_mut() else { return Err(mismatch()) };
             union(s, &starts);
             let r = *r;
@@ -1437,7 +1506,7 @@ impl<'g> Comp<'g> {
             }
             LDNULL => {
                 let r = self.push(t);
-                self.ld_nil(r, tail);
+                self.ld_nil(r, tail || self.vis_all);
             }
             LDTRUE | LDFALSE => {
                 let r = self.push(t);
@@ -1456,7 +1525,7 @@ impl<'g> Comp<'g> {
                 });
                 g.a = r;
                 g.e = self.k(k(i.a[0]));
-                if tail {
+                if tail || self.vis_all {
                     g.fl |= F_VIS;
                 }
                 self.emit(g);
@@ -1679,7 +1748,7 @@ impl<'g> Comp<'g> {
                 if srcref != nil {
                     m.b = self.k(srcref);
                 }
-                if tail {
+                if tail || self.vis_all {
                     m.fl |= F_VIS;
                 }
                 self.emit(m);
@@ -2244,7 +2313,7 @@ impl<'g> Comp<'g> {
                 // the only one when its AND2ND is unreachable
                 // (`a && return(x)`)
                 let join = t.code.binary_search_by_key(&(i.a[1] as usize), |c| c.at);
-                if join.is_ok_and(|j| returns_after(&t.code, j)) {
+                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j)) {
                     a.fl |= F_VIS;
                 }
                 self.jump(t, a, i.a[1] as usize)?;
@@ -2263,7 +2332,7 @@ impl<'g> Comp<'g> {
                 a.fl |= F_CLR_B;
                 // (bcEval's AND2ND sets R_Visible; its AND1ST's jump the
                 // same, above)
-                if tail {
+                if tail || self.vis_all {
                     a.fl |= F_VIS;
                 }
                 self.emit(a);
@@ -2283,7 +2352,8 @@ impl<'g> Comp<'g> {
                 g.a = self.alloc();
                 self.free_to(g.a);
                 let at = self.emit(g);
-                t.guards.push((i.a[1] as usize, at, call, starts));
+                let state = (t.stack.clone(), self.next, t.open.clone());
+                t.guards.push((i.a[1] as usize, at, call, starts, state));
             }
             _ => return self.untranslated(i, "this byte-code opcode"),
         }
@@ -2329,7 +2399,7 @@ impl<'g> Comp<'g> {
         i.e = self.k(call);
         i.f = self.k(prim);
         i.fl |= F_DEPTH | F_CLR_B | if binary { F_CLR_C } else { 0 };
-        if tail {
+        if tail || self.vis_all {
             i.fl |= F_VIS;
         }
         self.emit(i);
