@@ -1,0 +1,76 @@
+{
+ "meta": {
+  "floor_kib": 1344,
+  "gnur": "/cache/gnur-stock-local/lib/R/bin/exec/R",
+  "robigo": null,
+  "robigo_env": [],
+  "robigo_identity": null,
+  "rss_method": "vmhwm-exit-aslr-off-dropped-warmup",
+  "runs": 5
+ },
+ "results": {
+  "benchmarks/rt/mem/churn.R": {
+   "gnur": {
+    "max_kib": 123724,
+    "median_kib": 123648,
+    "min_kib": 123560,
+    "out": "30150 \n",
+    "prepared": [
+     "/cache/gnur-stock-local/lib/R/bin/exec/R",
+     "/cache/gnur-stock-local/lib/R/lib/libRblas.so"
+    ],
+    "runs_kib": [
+     123648,
+     123724,
+     123724,
+     123560,
+     123588
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  },
+  "benchmarks/rt/mem/listgrow.R": {
+   "gnur": {
+    "max_kib": 54360,
+    "median_kib": 54360,
+    "min_kib": 54360,
+    "out": "200000 400000 \n",
+    "prepared": [
+     "/cache/gnur-stock-local/lib/R/bin/exec/R",
+     "/cache/gnur-stock-local/lib/R/lib/libRblas.so"
+    ],
+    "runs_kib": [
+     54360,
+     54360,
+     54360,
+     54360,
+     54360
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  },
+  "benchmarks/suite/binarytrees.R": {
+   "gnur": {
+    "max_kib": 42320,
+    "median_kib": 42320,
+    "min_kib": 42320,
+    "out": "129712 \n",
+    "prepared": [
+     "/cache/gnur-stock-local/lib/R/bin/exec/R",
+     "/cache/gnur-stock-local/lib/R/lib/libRblas.so"
+    ],
+    "runs_kib": [
+     42320,
+     42320,
+     42320,
+     42320,
+     42320
+    ]
+   },
+   "robigo": null,
+   "wrong": false
+  }
+ }
+}

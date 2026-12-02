@@ -1,0 +1,246 @@
+{
+ "program": "benchmarks/suite/binarytrees.R",
+ "rounds": 5,
+ "max_range_pct": 0.5,
+ "thp": {
+  "enabled": "always [madvise] never",
+  "defrag": "always defer defer+madvise [madvise] never"
+ },
+ "personality": "00040000",
+ "floor_kib": 1716,
+ "start": {
+  "time": "2026-12-02T00:38:20+0100",
+  "loadavg": [
+   "3.76",
+   "3.74",
+   "3.16"
+  ],
+  "mem_available_kib": 45210584,
+  "pswpin": 0,
+  "pswpout": 0
+ },
+ "pairs": {
+  "m1": {
+   "060c20af": {
+    "binary": "h6-wt/bins/robigo-rt-060c20af",
+    "env": {},
+    "sha256": "989e858cb227ff336b0415e3148c91aa4ad655fcf2cc8039f82143b0ab2cc922",
+    "build_id": "4fc88155e1536b162e504848ba92132b9f4df0f6",
+    "runs_kib": [
+     23020,
+     23020,
+     23020,
+     23020,
+     23020
+    ],
+    "median_kib": 23020,
+    "range_kib": 0,
+    "range_pct": 0.0,
+    "range_ok": true,
+    "heap": {
+     "status": 0,
+     "peak_line": null,
+     "stats": [
+      "robigo gc: collections 1 (entry 0, loop 0, return 1, poll_alloc 0, alloc_rooted 0, retry 0, export 0, explicit 0)",
+      "robigo gc: overshoot max 48 bytes (live 692976 bytes after it), total 48 bytes, over max(32 MiB, 10% live) 0",
+      "robigo gc: large &Cx requests while due 0 (largest 0 bytes)",
+      "robigo gc: allocated 399356 objects, 19256928 bytes",
+      "robigo gc:   SYMSXP 661 objects, 31728 bytes",
+      "robigo gc:   LISTSXP 5627 objects, 270096 bytes",
+      "robigo gc:   CLOSXP 21 objects, 1008 bytes",
+      "robigo gc:   ENVSXP 34 objects, 6000 bytes",
+      "robigo gc:   PROMSXP 132 objects, 6336 bytes",
+      "robigo gc:   LANGSXP 2762 objects, 132576 bytes",
+      "robigo gc:   SPECIALSXP 33 objects, 1584 bytes",
+      "robigo gc:   BUILTINSXP 200 objects, 9600 bytes",
+      "robigo gc:   CHARSXP 801 objects, 40272 bytes",
+      "robigo gc:   LGLSXP 129899 objects, 6235152 bytes",
+      "robigo gc:   INTSXP 248 objects, 17280 bytes",
+      "robigo gc:   REALSXP 128440 objects, 6165168 bytes",
+      "robigo gc:   STRSXP 294 objects, 14368 bytes",
+      "robigo gc:   DOTSXP 7 objects, 336 bytes",
+      "robigo gc:   VECSXP 129972 objects, 6265760 bytes",
+      "robigo gc:   EXPRSXP 1 objects, 48 bytes",
+      "robigo gc:   RAWSXP 224 objects, 59616 bytes"
+     ]
+    }
+   },
+   "2ed9b23f4": {
+    "binary": "h6-wt/bins/robigo-rt-2ed9b23f4",
+    "env": {
+     "ROBIGO_RT_BOOT": "m1"
+    },
+    "sha256": "f39b2dc5fa9ca418b6e47a9aa595708b750b32bd381b0e19c28be509262fcf0b",
+    "build_id": "a78ec5c23c0643d5af864c41195aa4081d9ae38e",
+    "runs_kib": [
+     24396,
+     24396,
+     24396,
+     24396,
+     24396
+    ],
+    "median_kib": 24396,
+    "range_kib": 0,
+    "range_pct": 0.0,
+    "range_ok": true,
+    "heap": {
+     "status": 0,
+     "peak_line": "robigo gc: peak bytes in use 14056064 (objects 13786992, block overhead 269072, large 0); peak chunk bytes mapped 16777216",
+     "stats": [
+      "robigo gc: collections 0 (entry 0, loop 0, return 0, poll_alloc 0, alloc_rooted 0, retry 0, export 0, explicit 0)",
+      "robigo gc: collection time 0 ns, max pause 0 ns, heap bytes allocated 13786992, 0 ns per MiB",
+      "robigo gc: overshoot max 0 bytes (live 0 bytes after it), total 0 bytes, over max(32 MiB, 10% live) 0",
+      "robigo gc: the boot heap's freeze (ROBIGO_GC_FREEZE): 0 objects frozen, 0 bytes, 0 frozen-reachability passes, the boundary drawn, no collection since",
+      "robigo gc: large &Cx requests while due 0 (largest 0 bytes)",
+      "robigo gc: peak bytes in use 14056064 (objects 13786992, block overhead 269072, large 0); peak chunk bytes mapped 16777216",
+      "robigo gc: allocated 280438 objects, 13786752 bytes",
+      "robigo gc:   SYMSXP 1853 objects, 88944 bytes",
+      "robigo gc:   LISTSXP 6619 objects, 317712 bytes",
+      "robigo gc:   CLOSXP 39 objects, 1872 bytes",
+      "robigo gc:   ENVSXP 1228 objects, 196928 bytes",
+      "robigo gc:   PROMSXP 1991 objects, 95568 bytes",
+      "robigo gc:   LANGSXP 2472 objects, 118656 bytes",
+      "robigo gc:   SPECIALSXP 51 objects, 2448 bytes",
+      "robigo gc:   BUILTINSXP 716 objects, 34368 bytes",
+      "robigo gc:   CHARSXP 1976 objects, 100288 bytes",
+      "robigo gc:   LGLSXP 2956 objects, 147488 bytes",
+      "robigo gc:   INTSXP 167 objects, 19008 bytes",
+      "robigo gc:   REALSXP 128433 objects, 6164944 bytes",
+      "robigo gc:   STRSXP 1325 objects, 97168 bytes",
+      "robigo gc:   DOTSXP 10 objects, 480 bytes",
+      "robigo gc:   VECSXP 130130 objects, 6300704 bytes",
+      "robigo gc:   EXPRSXP 1 objects, 48 bytes",
+      "robigo gc:   RAWSXP 471 objects, 100128 bytes"
+     ]
+    }
+   },
+   "diff_kib": 1376,
+   "diff_pct": 5.977,
+   "inside_spread": false
+  },
+  "rdb": {
+   "2ed9b23f4": {
+    "binary": "h6-wt/bins/robigo-rt-2ed9b23f4",
+    "env": {
+     "ROBIGO_RT_BOOT": "rdb",
+     "ROBIGO_RT_CHECKOUT": "h6-wt/bridge-2ed9b23f4"
+    },
+    "sha256": "f39b2dc5fa9ca418b6e47a9aa595708b750b32bd381b0e19c28be509262fcf0b",
+    "build_id": "a78ec5c23c0643d5af864c41195aa4081d9ae38e",
+    "runs_kib": [
+     30596,
+     30596,
+     30596,
+     30596,
+     30596
+    ],
+    "median_kib": 30596,
+    "range_kib": 0,
+    "range_pct": 0.0,
+    "range_ok": true,
+    "heap": {
+     "status": 0,
+     "peak_line": "robigo gc: peak bytes in use 17140992 (objects 16809744, block overhead 331248, large 0); peak chunk bytes mapped 20971520",
+     "stats": [
+      "robigo gc: collections 0 (entry 0, loop 0, return 0, poll_alloc 0, alloc_rooted 0, retry 0, export 0, explicit 0)",
+      "robigo gc: collection time 0 ns, max pause 0 ns, heap bytes allocated 16809744, 0 ns per MiB",
+      "robigo gc: overshoot max 0 bytes (live 0 bytes after it), total 0 bytes, over max(32 MiB, 10% live) 0",
+      "robigo gc: the boot heap's freeze (ROBIGO_GC_FREEZE): 0 objects frozen, 0 bytes, 0 frozen-reachability passes, the boundary drawn, no collection since",
+      "robigo gc: large &Cx requests while due 0 (largest 0 bytes)",
+      "robigo gc: peak bytes in use 17140992 (objects 16809744, block overhead 331248, large 0); peak chunk bytes mapped 20971520",
+      "robigo gc: allocated 325097 objects, 16809504 bytes",
+      "robigo gc:   SYMSXP 2574 objects, 123552 bytes",
+      "robigo gc:   LISTSXP 27357 objects, 1313136 bytes",
+      "robigo gc:   CLOSXP 382 objects, 18336 bytes",
+      "robigo gc:   ENVSXP 1472 objects, 238000 bytes",
+      "robigo gc:   PROMSXP 2591 objects, 124368 bytes",
+      "robigo gc:   LANGSXP 5955 objects, 285840 bytes",
+      "robigo gc:   SPECIALSXP 50 objects, 2400 bytes",
+      "robigo gc:   BUILTINSXP 716 objects, 34368 bytes",
+      "robigo gc:   CHARSXP 3074 objects, 161808 bytes",
+      "robigo gc:   LGLSXP 3952 objects, 196576 bytes",
+      "robigo gc:   INTSXP 6523 objects, 578352 bytes",
+      "robigo gc:   REALSXP 128539 objects, 6170080 bytes",
+      "robigo gc:   STRSXP 4126 objects, 247424 bytes",
+      "robigo gc:   DOTSXP 209 objects, 10032 bytes",
+      "robigo gc:   VECSXP 133794 objects, 6846784 bytes",
+      "robigo gc:   EXPRSXP 2 objects, 96 bytes",
+      "robigo gc:   BCODESXP 1461 objects, 70128 bytes",
+      "robigo gc:   EXTPTRSXP 28 objects, 1344 bytes",
+      "robigo gc:   WEAKREFSXP 31 objects, 1984 bytes",
+      "robigo gc:   RAWSXP 2261 objects, 384896 bytes"
+     ]
+    }
+   },
+   "853f8fa21": {
+    "binary": "h6-wt/bins/robigo-rt-853f8fa21",
+    "env": {
+     "ROBIGO_RT_BOOT": "rdb",
+     "ROBIGO_RT_CHECKOUT": "h6-wt/main-853f8fa21"
+    },
+    "sha256": "17fd0c43bf5a93ffc642d6a051063813035a05855a7348111bf07a1589fa54e3",
+    "build_id": "b99f93b7102db1a906fa71acef76f5339dc01267",
+    "runs_kib": [
+     30604,
+     30604,
+     30604,
+     30604,
+     30604
+    ],
+    "median_kib": 30604,
+    "range_kib": 0,
+    "range_pct": 0.0,
+    "range_ok": true,
+    "heap": {
+     "status": 0,
+     "peak_line": "robigo gc: peak bytes in use 17123632 (objects 16792384, block overhead 331248, large 0); peak chunk bytes mapped 20971520",
+     "stats": [
+      "robigo gc: collections 0 (entry 0, loop 0, return 0, poll_alloc 0, alloc_rooted 0, retry 0, export 0, explicit 0)",
+      "robigo gc: collection time 0 ns, max pause 0 ns, heap bytes allocated 16792384, 0 ns per MiB",
+      "robigo gc: overshoot max 0 bytes (live 0 bytes after it), total 0 bytes, over max(32 MiB, 10% live) 0",
+      "robigo gc: the boot heap's freeze (ROBIGO_GC_FREEZE): 0 objects frozen, 0 bytes, 0 frozen-reachability passes, the boundary drawn, no collection since",
+      "robigo gc: large &Cx requests while due 0 (largest 0 bytes)",
+      "robigo gc: peak bytes in use 17123632 (objects 16792384, block overhead 331248, large 0); peak chunk bytes mapped 20971520",
+      "robigo gc: allocated 324736 objects, 16792144 bytes",
+      "robigo gc:   SYMSXP 2574 objects, 123552 bytes",
+      "robigo gc:   LISTSXP 27014 objects, 1296672 bytes",
+      "robigo gc:   CLOSXP 382 objects, 18336 bytes",
+      "robigo gc:   ENVSXP 1472 objects, 238000 bytes",
+      "robigo gc:   PROMSXP 2591 objects, 124368 bytes",
+      "robigo gc:   LANGSXP 5955 objects, 285840 bytes",
+      "robigo gc:   SPECIALSXP 50 objects, 2400 bytes",
+      "robigo gc:   BUILTINSXP 716 objects, 34368 bytes",
+      "robigo gc:   CHARSXP 3073 objects, 161712 bytes",
+      "robigo gc:   LGLSXP 3948 objects, 196384 bytes",
+      "robigo gc:   INTSXP 6519 objects, 578160 bytes",
+      "robigo gc:   REALSXP 128539 objects, 6170080 bytes",
+      "robigo gc:   STRSXP 4117 objects, 247008 bytes",
+      "robigo gc:   DOTSXP 209 objects, 10032 bytes",
+      "robigo gc:   VECSXP 133794 objects, 6846784 bytes",
+      "robigo gc:   EXPRSXP 2 objects, 96 bytes",
+      "robigo gc:   BCODESXP 1461 objects, 70128 bytes",
+      "robigo gc:   EXTPTRSXP 28 objects, 1344 bytes",
+      "robigo gc:   WEAKREFSXP 31 objects, 1984 bytes",
+      "robigo gc:   RAWSXP 2261 objects, 384896 bytes"
+     ]
+    }
+   },
+   "diff_kib": 8,
+   "diff_pct": 0.026,
+   "inside_spread": false
+  }
+ },
+ "end": {
+  "time": "2026-12-02T00:38:22+0100",
+  "loadavg": [
+   "3.54",
+   "3.69",
+   "3.14"
+  ],
+  "mem_available_kib": 45240412,
+  "pswpin": 0,
+  "pswpout": 0
+ },
+ "swap_moved": false,
+ "valid": true
+}

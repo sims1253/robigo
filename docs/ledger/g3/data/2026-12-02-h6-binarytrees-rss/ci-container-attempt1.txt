@@ -1,0 +1,7 @@
+m1 060c20af: median 22,548 KiB, range 0 (0.0%), runs [22548, 22548, 22548, 22548, 22548]; heap: None
+m1 2ed9b23f4: median 24,032 KiB, range 0 (0.0%), runs [24032, 24032, 24032, 24032, 24032]; heap: robigo gc: peak bytes in use 14056064 (objects 13786992, block overhead 269072, large 0); peak chunk bytes mapped 16777216
+m1: 2ed9b23f4 - 060c20af = +1,484 KiB (+6.582%), inside spread: False
+rdb 2ed9b23f4: median 30,448 KiB, range 0 (0.0%), runs [30448, 30448, 30448, 30448, 30448]; heap: robigo gc: peak bytes in use 17140928 (objects 16809680, block overhead 331248, large 0); peak chunk bytes mapped 20971520
+rdb 853f8fa21: median 30,472 KiB, range 0 (0.0%), runs [30472, 30472, 30472, 30472, 30472]; heap: robigo gc: peak bytes in use 17123568 (objects 16792320, block overhead 331248, large 0); peak chunk bytes mapped 20971520
+rdb: 853f8fa21 - 2ed9b23f4 = +24 KiB (+0.079%), inside spread: False
+floor 1340 KiB; load ['3.91', '4.90', '4.44'] -> ['3.91', '4.90', '4.44']; MemAvailable 45,419,952 KiB; THP {'enabled': 'always [madvise] never', 'defrag': 'always defer defer+madvise [madvise] never'}; swap moved: False; valid: True

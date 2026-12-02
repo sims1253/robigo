@@ -239,7 +239,7 @@ def status_kib(pid):
     return out
 
 
-def memory(cmd, env, syscalls=True, timeout=TIMEOUT):
+def memory(cmd, env, syscalls=True, timeout=TIMEOUT, at_exit=None):
     """(peak anonymous KiB, peak RSS KiB, exit status, stdout, children) of
     one run of `cmd` under ptrace; the exit status is negative for a fatal
     signal, as subprocess's, and `children` the processes it started.
@@ -269,7 +269,9 @@ def memory(cmd, env, syscalls=True, timeout=TIMEOUT):
     Signals other than ptrace's own go on to the child; a stop signal then
     group-stops it, and the group-stop is resumed (the restart's signal is
     ignored there, ptrace(2)): a start has no job control. A run longer than `timeout`
-    seconds is killed, through a pidfd, and reported."""
+    seconds is killed, through a pidfd, and reported. `at_exit(pid)`, if
+    given, is called at the leader's exit stop, with its memory still mapped
+    (rss.py reads which files it maps)."""
     out = tempfile.TemporaryFile()
     pid = None
     pidfd = None
@@ -452,6 +454,8 @@ def memory(cmd, env, syscalls=True, timeout=TIMEOUT):
             elif sig == signal.SIGTRAP and event == PTRACE_EVENT_EXIT:
                 if t == pid:
                     hwm = status_kib(pid)["VmHWM"]
+                    if at_exit:
+                        at_exit(pid)
                     # the processes it started, which outlive it otherwise
                     kill_group(pid)
                 if syscalls:

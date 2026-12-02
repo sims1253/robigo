@@ -503,14 +503,14 @@ class Tools(unittest.TestCase):
                 {call}
             """
 
-    BARS = ('[gnur]\nversion = "%s"\nsource = "x"\n[gnur.instr]\nplain = 1000.0\n[gnur.rss]\n"p.R" = 50000\n'
+    BARS = ('[gnur]\nversion = "%s"\nsource = "x"\nrss_method = "%s"\n[gnur.instr]\nplain = 1000.0\n[gnur.rss]\n"p.R" = 50000\n'
             '[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
 
     def test_perf_rt_bars(self):
         # (the binary's trees as perf-rt-build packs them, an rdb tree in a
         # tarball: rt-bars unpacks it into a scratch home of its own)
         self.both(self.perf(
-            f'b = os.path.join(tmp, "bars.toml"); open(b, "w").write({self.BARS!r} % perf.pins()["rt"]); '
+            f'b = os.path.join(tmp, "bars.toml"); open(b, "w").write({self.BARS!r} % (perf.pins()["rt"], perf.RSS_METHOD)); '
             'import tarfile; src = os.path.join(tmp, "trees-src"); '
             'os.makedirs(os.path.join(src, ".robigo", "rt-home-db"), exist_ok=True); '
             't = os.path.join(tmp, "trees.tar"); f = tarfile.open(t, "w"); '
@@ -520,7 +520,7 @@ class Tools(unittest.TestCase):
 
     def test_perf_rt_gnur(self):
         self.both(self.perf(
-            f'b = os.path.join(tmp, "bars.toml"); open(b, "w").write({self.BARS!r} % perf.pins()["rt"]); '
+            f'b = os.path.join(tmp, "bars.toml"); open(b, "w").write({self.BARS!r} % (perf.pins()["rt"], perf.RSS_METHOD)); '
             'perf.cmd_rt_gnur(SimpleNamespace(bars=b, jobs=1, runs=1, out=os.path.join(tmp, "g.json")))'))
 
     def test_rast_parser(self):

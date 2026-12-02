@@ -1,0 +1,15 @@
+1.69 2.59 4.79 2/955 7
+floor: /bin/true peaks at 1,344 KiB measured this way
+| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |
+|---|---:|---:|---:|
+| benchmarks/suite/binarytrees.R | - | 42,320 (42,320-42,320) | - |
+| benchmarks/rt/mem/listgrow.R | - | 54,360 (54,360-54,360) | - |
+| benchmarks/rt/mem/churn.R | - | 123,648 (123,560-123,724) | - |
+floor: /bin/true peaks at 1,344 KiB measured this way
+| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |
+|---|---:|---:|---:|
+| benchmarks/suite/binarytrees.R | 28,980 (28,980-28,980) | - | - |
+| benchmarks/rt/mem/listgrow.R | 52,540 (52,540-52,540) | - | - |
+| benchmarks/rt/mem/churn.R | 86,724 (86,540-86,724) | - | - |
+robigo: /h6-wt/bins-ci/robigo-rt-853f8fa21: sha256 6dcf83ff6eb923ad, build ID 8568447b4b0cbed0, modified 2026-12-01T23:51:52Z; checkout None
+1.71 2.52 4.71 2/899 143

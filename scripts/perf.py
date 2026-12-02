@@ -117,9 +117,17 @@ from scratch import scratch_dir  # noqa: E402
 # The gate's threshold: a benchmark with more than this many percent more
 # instructions than main's fails (`compare`, `recheck`, `rt-bars`).
 THRESHOLD = 0.5
-# Peak RSS is not exact (ru_maxrss moves by a few pages from run to run):
+# Peak RSS is not exact (rss.py's VmHWM moves by a few pages from run to run):
 # `rt-bars`' threshold for it, in percent.
 RSS_THRESHOLD = 2.0
+# How scripts/rss.py reads a peak RSS: the program's VmHWM at its exit stop,
+# ASLR off, the program's own files dropped from the page cache and one
+# discarded run made first (rss.py's prepare()) (since 2026-12-02; before,
+# wait4's ru_maxrss, which started at
+# rss.py's own RSS at the fork). A GNU R peak recorded another way (an
+# rt-gnur file, the bars file's [gnur] caps) is refused by rt-bars, never
+# compared with one read this way (rt_rss_method_errors()).
+RSS_METHOD = "vmhwm-exit-aslr-off-dropped-warmup"
 # a peak-RSS row this close under a cap (percent of the cap) is warned of,
 # never failed: the next change that grows it would fail the bar
 RSS_MARGIN_WARN = 5.0
@@ -257,8 +265,8 @@ def binary_identity(path, crate=None, root=ROOT):
     only; the robigo-rt binary comes from -p robigo-rtapi). A copy made with
     plain `cp` takes a new mtime and hides that: the sha256 and build ID in
     the report are what identify it."""
-    # in bounded chunks: reading the whole binary would raise this process's
-    # peak RSS, which the programs rss.py then starts inherit
+    # in bounded chunks: reading the whole binary at once would hold it all
+    # in memory
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 16), b""):
@@ -696,7 +704,7 @@ def cmd_rt_gnur(a):
     model, sig = cpu_signature()
     doc = {"version": version, "cpu": model, "cpu_signature": sig, "cache_model": PINNED_CACHE,
            "valgrind": subprocess.run([valgrind_path(), "--version"], capture_output=True, text=True).stdout.strip(),
-           "instr": instr, "cycles": cycles, "rss": rss, "startup": startup}
+           "instr": instr, "cycles": cycles, "rss": rss, "rss_method": RSS_METHOD, "startup": startup}
     with open(a.out, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
     print(f"GNU R {version} on {model} (signature {sig}): {len(instr)} rows, {len(rss)} programs -> {a.out}")
@@ -708,7 +716,7 @@ def rt_with_gnur(spec, doc):
     measurement `doc`: its instructions per row, and its peak RSS where it
     measured a program."""
     return {**spec, "gnur": {**spec["gnur"], "instr": doc["instr"],
-                             "rss": {**spec["gnur"].get("rss", {}), **doc["rss"]}}}
+                             "rss": {**spec["gnur"].get("rss", {}), **doc.get("rss", {})}}}
 
 
 def rt_gnur_errors(doc, pin, sig):
@@ -723,7 +731,22 @@ def rt_gnur_errors(doc, pin, sig):
                       f"and this machine's is {sig}")
     if doc.get("cache_model") != PINNED_CACHE:
         errors.append(f"its cycles were counted under {doc.get('cache_model')}, not {PINNED_CACHE}")
+    if doc.get("rss") and doc.get("rss_method") != RSS_METHOD:
+        errors.append(f"its peak RSS was read by {doc.get('rss_method') or 'an older rss.py (wait4 ru_maxrss)'}, "
+                      f"not {RSS_METHOD}: measure GNU R again (rt-gnur)")
     return errors
+
+
+def rt_rss_method_errors(spec, measured=()):
+    """Why the bars file's own GNU R peak-RSS caps ([gnur.rss]) cannot gate:
+    read another way than rss.py reads robigo-rt's (RSS_METHOD). A cap is
+    used for each program held against GNU R that no rt-gnur file measured
+    (`measured`, its programs)."""
+    against = {r["program"] for r in spec.get("rss", []) if "gnur" in r["against"]} - set(measured)
+    if not against or spec["gnur"].get("rss_method") == RSS_METHOD:
+        return []
+    return [f"its [gnur.rss] caps were read by {spec['gnur'].get('rss_method') or 'wait4 ru_maxrss'}, not "
+            f"{RSS_METHOD}: re-record them with scripts/rss.py, or give an rt-gnur file (--gnur)"]
 
 
 def pct(new, base):
@@ -901,6 +924,7 @@ def cmd_rt_bars(a):
         return 1
     model, sig = cpu_signature()
     gnur_source = f"{spec['gnur']['source']} (measured on another machine)"
+    doc = None
     if a.gnur:
         with open(a.gnur) as f:
             doc = json.load(f)
@@ -909,6 +933,13 @@ def cmd_rt_bars(a):
             for e in errors:
                 print(f"rt-bars: {a.gnur}: {e}")
             return 1
+    # (rt_gnur_errors lets a file without RSS pass: the caps then gate every program)
+    errors = rt_rss_method_errors(spec, doc.get("rss", {}) if doc else ())
+    if errors:
+        for e in errors:
+            print(f"rt-bars: {os.path.relpath(a.bars, ROOT)}: {e}")
+        return 1
+    if doc:
         spec = rt_with_gnur(spec, doc)
         gnur_source = f"GNU R {doc['version']} measured on this CPU signature ({a.gnur})"
     rows = [b["row"] for b in spec["bar"]] + [g["row"] for g in spec.get("guard", [])]

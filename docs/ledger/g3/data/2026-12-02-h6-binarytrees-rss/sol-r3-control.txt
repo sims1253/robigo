@@ -1,0 +1,29 @@
+# Sol's r3-gate-cache.py and r3-gate-artifacts.py (~/.cache/robigo-research/sol-h6-2/), three trials each, in perf-rt's image, with rss.py's prepare()
+# before prepare(), the same reproducers: cache +2.22% x3 failing; artifacts: one-sided main drop +2.09% failing
+== trial 1 r3-gate-cache.py
+0 new 28956 main 28956 delta 0.0 failures []
+1 new 28956 main 28956 delta 0.0 failures []
+2 new 28956 main 28956 delta 0.0 failures []
+== trial 1 r3-gate-artifacts.py
+0 new 28956 main 28956 delta 0.0 failures []
+1 new 28956 main 28956 delta 0.0 failures []
+2 new 28956 main 28956 delta 0.0 failures []
+3 new 28956 main 28976 delta -0.06902263942573164 failures []
+== trial 2 r3-gate-cache.py
+0 new 28976 main 28976 delta 0.0 failures []
+1 new 28976 main 28976 delta 0.0 failures []
+2 new 28976 main 28976 delta 0.0 failures []
+== trial 2 r3-gate-artifacts.py
+0 new 28976 main 28976 delta 0.0 failures []
+1 new 28976 main 28976 delta 0.0 failures []
+2 new 28976 main 28976 delta 0.0 failures []
+3 new 28976 main 28976 delta 0.0 failures []
+== trial 3 r3-gate-cache.py
+0 new 28976 main 28976 delta 0.0 failures []
+1 new 28976 main 28976 delta 0.0 failures []
+2 new 28976 main 28976 delta 0.0 failures []
+== trial 3 r3-gate-artifacts.py
+0 new 28976 main 28976 delta 0.0 failures []
+1 new 28976 main 28976 delta 0.0 failures []
+2 new 28976 main 28976 delta 0.0 failures []
+3 new 28976 main 28976 delta 0.0 failures []

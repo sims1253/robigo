@@ -1,0 +1,58 @@
+{
+ "060c20af": [
+  {
+   "anon_kib": 17940,
+   "hwm_kib": 22548
+  },
+  {
+   "anon_kib": 17940,
+   "hwm_kib": 22548
+  },
+  {
+   "anon_kib": 17940,
+   "hwm_kib": 22548
+  }
+ ],
+ "2ed9b23f4-m1": [
+  {
+   "anon_kib": 15340,
+   "hwm_kib": 24032
+  },
+  {
+   "anon_kib": 15340,
+   "hwm_kib": 24032
+  },
+  {
+   "anon_kib": 15340,
+   "hwm_kib": 24032
+  }
+ ],
+ "2ed9b23f4-rdb": [
+  {
+   "anon_kib": 19772,
+   "hwm_kib": 30448
+  },
+  {
+   "anon_kib": 19772,
+   "hwm_kib": 30448
+  },
+  {
+   "anon_kib": 19772,
+   "hwm_kib": 30448
+  }
+ ],
+ "853f8fa21-rdb": [
+  {
+   "anon_kib": 19776,
+   "hwm_kib": 30472
+  },
+  {
+   "anon_kib": 19776,
+   "hwm_kib": 30408
+  },
+  {
+   "anon_kib": 19776,
+   "hwm_kib": 30440
+  }
+ ]
+}
