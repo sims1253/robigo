@@ -20,7 +20,16 @@ hand-offs reported), and checks:
   compiled; every form cmp.R stops on handed off, and a `stop` hand-off
   only for a form cmp.R stops on; the witness (ROBIGO_JIT_WITNESS: cmp.R
   run on each compile V2 kept, checked to signal nothing, run nothing of
-  the user's and make the code V2 made) saw no violation.
+  the user's and make the code V2 made) saw no violation;
+- auto against always, as each runs the form (f(1000L), but for the forms
+  that may loop, wait or read): the same value, visibility or error, and
+  the same output on stderr (each form's, by the script's "#form" lines).
+
+A form of KNOWN_STOPS that GNU R stops on and robigo-rt's cmp.R compiles,
+in both modes, is excused its "always: outcome" and "auto: stop kept": a
+runtime function cmp.R calls that does not stop as GNU R's does, not the
+routing's to fix. Each pattern must excuse some form, so a fix of the
+runtime removes it.
 
     scripts/rt-jit-sweep.py --robigo-rt BIN [--jobs N]
     scripts/rt-jit-sweep.py --record RSCRIPT    # GNU R 4.6.2's Rscript
@@ -28,6 +37,7 @@ hand-offs reported), and checks:
 import argparse
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +48,16 @@ SCRIPT = os.path.join(ROOT, "scripts", "rt-jit-sweep.R")
 RECORDING = os.path.join(ROOT, "tests", "rt", "jit-sweep-gnu.txt")
 # every form's value: f(1L) takes the branch without the form
 VALUE = "2"
+# (id pattern, the runtime gap): GNU R's stops robigo-rt's cmp.R does not
+# make, in either mode (C1's round 8 follow-ups)
+KNOWN_STOPS = [
+    (r"/(tagbad|symbad2)$", "deparse() of a call with a name not valid in UTF-8: GNU R's errors (\"invalid "
+     "multibyte string at '<ff>'\"), robigo-rt's prints it; cmp.R's checkCall deparses the call into its "
+     "message"),
+    (r"^(strfun:bytes/|<-/placefun:bytes$)", "switch() on a \"bytes\" string: GNU R's translateChar errors "
+     "(\"translating strings with \"bytes\" encoding is not allowed\"), robigo-rt's does not; cmp.R's "
+     "findLocals1 switches on the head's name"),
+]
 HEADER = """\
 # GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
 # (scripts/rt-jit-sweep.py --record RSCRIPT, R_DEFAULT_PACKAGES=NULL): the
@@ -54,15 +74,28 @@ def env_for(extra):
 
 
 def parse_rows(text):
-    """(count printed, [(id, type, value)]) of a run's output."""
+    """(count printed, [(id, type, value, run)]) of a run's output."""
     count, rows = None, []
     for line in text.splitlines():
         parts = line.split("\t")
         if parts[0] == "forms" and len(parts) == 2:
             count = int(parts[1])
-        elif len(parts) == 3:
+        elif len(parts) == 4:
             rows.append(tuple(parts))
     return count, rows
+
+
+def form_output(text):
+    """{id: [line, ...]} of a run's stderr: what each form printed, after
+    the script's "#form<TAB>id" line."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("#form\t"):
+            cur = line.split("\t", 1)[1]
+            out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return out
 
 
 def ids_digest(ids):
@@ -92,22 +125,22 @@ def read_recording(path=RECORDING):
 
 
 def record(rscript):
-    p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True,
+    p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True, errors="replace",
                        env=env_for({}), cwd=tempfile.gettempdir())
     count, rows = parse_rows(p.stdout)
     if p.returncode or count is None or len(rows) != count:
         sys.exit(f"rt-jit-sweep: {rscript} exited {p.returncode} with {len(rows)} of {count} forms:\n{p.stderr[-2000:]}")
-    values = {v for _, _, v in rows}
+    values = {v for _, _, v, _ in rows}
     if values != {VALUE}:
         sys.exit(f"rt-jit-sweep: GNU R's values are {sorted(values)}, not {VALUE!r} alone")
     with open(RECORDING, "w") as f:
         f.write(HEADER)
-        f.write(f"forms\t{count}\t{ids_digest([i for i, _, _ in rows])}\n")
+        f.write(f"forms\t{count}\t{ids_digest([i for i, _, _, _ in rows])}\n")
         f.write(f"value\t{VALUE}\n")
-        for i, t, _ in rows:
+        for i, t, _, _ in rows:
             if t == "language":
                 f.write(f"stop\t{i}\n")
-    stops = sum(t == "language" for _, t, _ in rows)
+    stops = sum(t == "language" for _, t, _, _ in rows)
     print(f"rt-jit-sweep: recorded {count} forms, {stops} stopped, into {os.path.relpath(RECORDING, ROOT)}")
     return 0
 
@@ -116,7 +149,7 @@ def handoffs(path):
     """{id: [reason, ...]} of a hand-off report the script marked."""
     out, cur = {}, None
     try:
-        f = open(path)
+        f = open(path, errors="replace")
     except FileNotFoundError:
         return out
     with f:
@@ -133,7 +166,7 @@ def witness(path):
     """(violation lines, compiles watched) of a witness report."""
     bad, watched = [], 0
     try:
-        f = open(path)
+        f = open(path, errors="replace")
     except FileNotFoundError:
         return bad, watched
     with f:
@@ -161,23 +194,26 @@ def run(binary, jobs, tmp):
             if mode == "auto":
                 extra.update(ROBIGO_JIT_WITNESS=os.path.join(tmp, f"w{i}.txt"),
                              ROBIGO_JIT_HANDOFF_REPORT=os.path.join(tmp, f"h{i}.txt"))
-            out = open(os.path.join(tmp, f"{mode}{i}.out"), "w+")
-            err = open(os.path.join(tmp, f"{mode}{i}.err"), "w+")
+            out = open(os.path.join(tmp, f"{mode}{i}.out"), "w+", errors="replace")
+            err = open(os.path.join(tmp, f"{mode}{i}.err"), "w+", errors="replace")
             p = subprocess.Popen([binary, "--vanilla", "-f", SCRIPT], cwd=tmp, env=env_for(extra), stdout=out,
                                  stderr=err, text=True)
             procs.append((mode, i, p, out, err))
     problems = []
     rows = {"always": {}, "auto": {}}
+    output = {"always": {}, "auto": {}}
     counts = set()
     for mode, i, p, out, err in procs:
         code = p.wait()
         out.seek(0)
         err.seek(0)
         count, got = parse_rows(out.read())
+        text = err.read()
         if code:
-            problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) exited {code}: {err.read()[-2000:]}")
+            problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) exited {code}: {text[-2000:]}")
         counts.add(count)
         rows[mode].update((r[0], r[1:]) for r in got)
+        output[mode].update(form_output(text))
         out.close()
         err.close()
     ho, bad, watched = {}, [], 0
@@ -186,7 +222,7 @@ def run(binary, jobs, tmp):
         b, w = witness(os.path.join(tmp, f"w{i}.txt"))
         bad += b
         watched += w
-    problems += judge(rec, counts, rows, interleave(tmp, shards), ho, bad, watched)
+    problems += judge(rec, counts, rows, interleave(tmp, shards), ho, bad, watched, output)
     reasons = {}
     for h in ho.values():
         for r in h:
@@ -196,11 +232,13 @@ def run(binary, jobs, tmp):
                       "reasons": reasons, "shards": shards}
 
 
-def judge(rec, counts, rows, ids, ho, bad, watched):
+def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None):
     """The problems of a sweep's results against the recording `rec`: the
-    form counts the runs printed, {"always": {id: (type, value)}, "auto":
-    ...}, the ids in the script's order, the hand-offs ({id: [reason]}),
-    the witness's violation lines and the compiles it watched."""
+    form counts the runs printed, {"always": {id: (type, value, run)},
+    "auto": ...}, the ids in the script's order, the hand-offs ({id:
+    [reason]}), the witness's violation lines, the compiles it watched,
+    and what each form printed on stderr ({"always": {id: [line]}, "auto":
+    ...}); `known`, KNOWN_STOPS by default."""
     problems = []
     if counts != {rec["count"]}:
         problems.append(f"the script printed {sorted(map(str, counts))} forms, the recording has {rec['count']}: "
@@ -212,15 +250,24 @@ def judge(rec, counts, rows, ids, ho, bad, watched):
         problems.append("the forms' ids differ from the recording's: re-record it (--record)")
     stops = rec["stops"]
     kept_stop, false_stop, kept = [], [], 0
+    known_stops = KNOWN_STOPS if known is None else known
+    excused = {pat: 0 for pat, _ in known_stops}
+
+    def excuse(id_):
+        pat = next((p for p, _ in known_stops if re.search(p, id_)), None)
+        if pat is not None:
+            excused[pat] += 1
+        return pat is not None
+
     for id_ in sorted(rows["always"]):
-        t, v = rows["always"][id_]
+        t, v, _ = rows["always"][id_]
         gnu = "language" if id_ in stops else "bytecode"
-        if t != gnu:
+        if t != gnu and not (gnu == "language" and excuse(id_)):
             problems.append(f"always: outcome: {id_}: {t}, GNU R's {gnu}")
         if v != rec["value"]:
             problems.append(f"always: value: {id_}: {v!r}, GNU R's {rec['value']!r}")
     for id_ in sorted(rows["auto"]):
-        t, v = rows["auto"][id_]
+        t, v, run = rows["auto"][id_]
         h = ho.get(id_, [])
         if not h:
             kept += 1
@@ -232,7 +279,12 @@ def judge(rec, counts, rows, ids, ho, bad, watched):
                             f"always's {want}")
         if v != rec["value"]:
             problems.append(f"auto: value: {id_}: {v!r}, GNU R's {rec['value']!r}")
-        if id_ in stops and not h:
+        if id_ in rows["always"] and run != rows["always"][id_][2]:
+            problems.append(f"auto: run: {id_}: {run!r}, always's {rows['always'][id_][2]!r}")
+        if output is not None and output["auto"].get(id_, []) != output["always"].get(id_, []):
+            problems.append(f"auto: output: {id_}: {output['auto'].get(id_, [])!r}, always's "
+                            f"{output['always'].get(id_, [])!r}")
+        if id_ in stops and not h and not (rows["always"].get(id_, ("",))[0] == "bytecode" and excuse(id_)):
             kept_stop.append(id_)
         if "stop" in h and id_ not in stops:
             false_stop.append(id_)
@@ -240,6 +292,9 @@ def judge(rec, counts, rows, ids, ho, bad, watched):
         problems.append(f"auto: stop kept: {id_}: cmp.R stops on it, and V2 kept the compile (no hand-off)")
     for id_ in false_stop:
         problems.append(f"auto: false stop: {id_}: handed off as stop, and cmp.R compiles it")
+    for pat, why in known_stops:
+        if rows["always"] and not excused[pat]:
+            problems.append(f"known stop: {pat}: excused no form: the runtime gap ({why}) is fixed, remove it")
     problems += [f"witness: violation: {b}" for b in bad]
     if kept and watched < kept:
         problems.append(f"witness: watched: {watched} compile(s), fewer than the {kept} forms V2 kept")
@@ -251,7 +306,7 @@ def interleave(tmp, shards):
     (shard i ran forms i, i + n, ...)."""
     lists = []
     for i in range(shards):
-        with open(os.path.join(tmp, f"always{i}.out")) as f:
+        with open(os.path.join(tmp, f"always{i}.out"), errors="replace") as f:
             lists.append([r[0] for r in parse_rows(f.read())[1]])
     ids = []
     for j in range(max((len(x) for x in lists), default=0)):

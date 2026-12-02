@@ -1010,13 +1010,21 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    (`scripts/rt-jit-sweep.py --robigo-rt BIN`) compiles malformed calls of
    every handler of cmp.R's inline, getter and setter tables
    (`scripts/rt-jit-sweep.R`: each count of arguments, each empty in turn,
-   each kind of value where a handler indexes or tests one, assignment
-   places, one level of nesting) under `always` and under the routing,
-   witnessed: each outcome and value must be GNU R's
+   each kind of value where a handler indexes or tests one, names at
+   `as.name`'s limits, objects that are no call where a call or body is
+   read, tags, assignment places, `for` variables and bodies, one level of
+   nesting; the cross product cut to the modes shard's budget by
+   rotations over the heads, the script says which) under `always` and
+   under the routing, witnessed: each outcome and value must be GNU R's
    (`tests/rt/jit-sweep-gnu.txt`, recorded with `--record RSCRIPT`), the
    routing's the same, every call cmp.R stops on handed off, and a `stop`
    hand-off only for one (`crates/robigo-rt/src/compile/shape.rs` states
-   each handler's shape). The
+   each handler's shape); each form is also run (`f(1000L)`, but for one
+   that may loop, wait or read, or gives a time), and the routing's value,
+   visibility or error and what it printed must be `always`'s. A form of
+   the script's `KNOWN_STOPS` (GNU R stops in a runtime function cmp.R
+   calls where robigo-rt's goes on, in both modes) is excused, each
+   pattern while it excuses one. The
    conformance runs once more
    with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
    `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps

@@ -1715,6 +1715,38 @@ unsafe fn addvar_sym(cx: &Cx, v: Sexp) -> Result<Sexp, Need> {
     }
 }
 
+/// The local findLocals1 makes of a `for` loop's variable `var`:
+/// `as.character(e[2])`, coercePairList's string of `e[2]`'s one element
+/// (a string of one element itself, anything else deparsed: a symbol its
+/// name, the empty one ""), which addVar assigns (`assign(v, 1, envir =
+/// vars)`): an empty name or one past MAXIDSIZE is install's error in
+/// cmp.R, so no compile ([`Need::Fail`]).
+///
+/// # Safety
+/// `var` is live.
+// R: cmp.R:findLocals1, addVar; coerce.c:coercePairList
+unsafe fn for_var_sym(cx: &Cx, var: Sexp) -> Result<Sexp, Need> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if var == cx.missing_arg().sexp() {
+            return Err(Need::Fail);
+        }
+        match var.typ() {
+            SYMSXP => Ok(var),
+            STRSXP if var.std_len() == 1 => string1_sym(cx, var)?.ok_or(Need::Fail),
+            _ => {
+                let r = Ref::from_sexp(var, cx);
+                let name = crate::deparse::deparse1line(cx, r, false, crate::deparse::SIMPLEDEPARSE)
+                    .map_err(|_| Need::Fail)?;
+                if robigo_rtbuiltins::text::check_install_name(&name).is_err() {
+                    return Err(Need::Fail);
+                }
+                Ok(cx.install(&name)?.as_ref().sexp())
+            }
+        }
+    }
+}
+
 /// `installTrChar(c)` for the compiler, which holds raw objects: the
 /// symbol named by CHARSXP `c`'s native translation (a new one's PRINTNAME
 /// `c` itself when no translation was needed: a UTF-8 name keeps its mark,
@@ -1758,6 +1790,8 @@ pub enum CompileWarning {
     /// `cmpAssign`'s `as.name(getAssignedVar(e, cntxt))`, for an
     /// assignment to a string.
     AsName,
+    /// The `$` handler's `as.name(e[[3]])`, for a member string.
+    Member,
 }
 
 /// The warnings of the compile under way (cmp.R's [`CompileWarning`]s, in
@@ -1899,6 +1933,15 @@ unsafe fn warning_call(cx: &Cx, at: CompileWarning) -> Result<Sexp, NeedGc> {
                 let l = cx.alloc_node_raw(LISTSXP, inner, nil, nil)?;
                 cx.alloc_node_raw(LANGSXP, sym(b"as.name")?, l, nil)
             }
+            CompileWarning::Member => {
+                let three = cx.alloc_vector_raw(REALSXP, 1)?;
+                *(three.std_data() as *mut f64) = 3.0;
+                let l = cx.alloc_node_raw(LISTSXP, three, nil, nil)?;
+                let l = cx.alloc_node_raw(LISTSXP, sym(b"e")?, l, nil)?;
+                let inner = cx.alloc_node_raw(LANGSXP, sym(b"[[")?, l, nil)?;
+                let l = cx.alloc_node_raw(LISTSXP, inner, nil, nil)?;
+                cx.alloc_node_raw(LANGSXP, sym(b"as.name")?, l, nil)
+            }
         }
     }
 }
@@ -1960,15 +2003,7 @@ unsafe fn find_locals1(
         } else if v == s.for_ {
             // as.character(e[2]): the loop variable's name
             if let Some(&(var, _)) = args.first() {
-                match var.typ() {
-                    SYMSXP => add(var),
-                    STRSXP => {
-                        if let Some(v) = string1_sym(cx, var)? {
-                            add(v)
-                        }
-                    }
-                    _ => {}
-                }
+                add(for_var_sym(cx, var)?);
             }
             next.extend(args.iter().skip(1).map(|a| a.0));
         } else if v == s.assign_fn || v == s.delayed_assign {
@@ -2029,7 +2064,13 @@ pub(crate) unsafe fn assigned_var(cx: &Cx, e: Sexp) -> Result<Sexp, Need> {
 }
 
 /// `mayCallBrowser(e, cntxt)`: `e` may call `browser()`, outside the
-/// functions it makes (a `function` that is base's).
+/// functions it makes (a `function` that is base's). The walk cmp.R makes
+/// of every function body it compiles before anything else of it, in
+/// order to the first `browser`: a call it meets whose function is the
+/// empty symbol stops it (`fun <- e[[1]]` binds the missing argument,
+/// which `typeof(fun)` reads: "argument "fun" is missing, with no
+/// default"), wherever it is (a call's argument, `quote()`'s, an
+/// assignment's place), so cmp.R's other walks of the body never meet one.
 ///
 /// # Safety
 /// `e` is live.
@@ -2042,6 +2083,9 @@ pub unsafe fn may_call_browser(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, e: Sexp) 
             return Ok(false);
         }
         let fun = e.car();
+        if fun == missing {
+            return Err(Need::Fail);
+        }
         let list = if fun.typ() == SYMSXP {
             if fun == st.syms.browser {
                 return Ok(true);
@@ -2059,6 +2103,51 @@ pub unsafe fn may_call_browser(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, e: Sexp) 
             }
         }
         Ok(false)
+    }
+}
+
+/// `checkSkipLoopCntxt(e, cntxt, breakOK)`: a loop whose body (or `while`
+/// condition) is `e` needs no context, as no `break` or `next` can leave
+/// it from elsewhere than its own code: none reached as a call's argument
+/// (`breakOK` false below a call that is not `(`, `{` or `if`), nor in
+/// code `eval`, `evalq` or `source` runs; a `function`, `for`, `while` or
+/// `repeat` that is base's ends the search (its `break` is its own).
+///
+/// # Safety
+/// `e` is live; `cenv`'s frames are live.
+// R: cmp.R:checkSkipLoopCntxt, checkSkipLoopCntxtList, isLoopStopFun, isLoopTopFun
+pub unsafe fn skip_loop_context(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, e: Sexp, break_ok: bool) -> Result<bool, Need> {
+    let missing = cx.missing_arg().sexp();
+    // SAFETY: the caller's contract.
+    unsafe {
+        if e.typ() != LANGSXP {
+            return Ok(true);
+        }
+        let fun = e.car();
+        let (list, break_ok) = if fun.typ() == SYMSXP {
+            let fname = name(cx, fun);
+            if !break_ok && matches!(fname, b"break" | b"next") {
+                return Ok(false);
+            }
+            if matches!(fname, b"function" | b"for" | b"while" | b"repeat") && cenv.is_base_var(cx, st, fun)? {
+                return Ok(true);
+            }
+            if matches!(fname, b"(" | b"{" | b"if") && cenv.is_base_var(cx, st, fun)? {
+                (elements(cx, e, true), break_ok)
+            } else if matches!(fname, b"eval" | b"evalq" | b"source") {
+                return Ok(false);
+            } else {
+                (elements(cx, e, true), false)
+            }
+        } else {
+            (elements(cx, e, false), false)
+        };
+        for (a, _) in list {
+            if a != missing && !skip_loop_context(cx, st, cenv, a, break_ok)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

@@ -1,0 +1,11 @@
+is.character : FALSE 
+is.complex : FALSE 
+is.double : TRUE 
+is.integer : FALSE 
+is.logical : FALSE 
+is.name : FALSE 
+is.null : FALSE 
+is.object : FALSE 
+is.symbol : FALSE 
+seq_len : 1:4 
+seq_along : 1L 

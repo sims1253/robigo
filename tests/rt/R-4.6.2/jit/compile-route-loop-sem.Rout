@@ -1,0 +1,28 @@
+break/plain : 2L 2L 2L 
+break/forcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/strforcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/forcall-repeat : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/forcall-quoted : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/assign : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/delayed : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/backtick : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/strassign : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/forvar : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/forstr : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/nested : 2L ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/nested-forcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+break/formal : 2L ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/plain : 4L 4L 4L 
+next/forcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/strforcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/forcall-repeat : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/forcall-quoted : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/assign : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/delayed : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/backtick : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/strassign : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/forvar : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/forstr : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/nested : 4L ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/nested-forcall : ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 
+next/formal : 4L ERROR: no loop for break/next, jumping to top level ERROR: no loop for break/next, jumping to top level 

@@ -1537,8 +1537,11 @@ fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
     let (a, kf, kb, kc, ks) = (i.a, i.e, i.f, i.c, i.b);
     // SAFETY: the rooted code object's constant.
     let body = unsafe { View::of(act.obj(R_CODE)).k(kb) };
+    // (do_function's mkCLOSXP check; MAKECLOSURE's body is the code
+    // object, which it accepts whatever the source body is)
+    // R: eval.c:do_function, bcEval MAKECLOSURE; memory.c:mkCLOSXP
     // SAFETY: as above.
-    if matches!(unsafe { body.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP | DOTSXP | ANYSXP) {
+    if kc == 0 && matches!(unsafe { body.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP | DOTSXP | ANYSXP) {
         return Err(cx.error("invalid body argument for 'function'"));
     }
     let x = cx.retry_alloc(|cx| {

@@ -1,0 +1,6 @@
+ERROR: invalid body argument for 'function' 
+function ()  .Primitive("sum") 
+function ()  .Primitive("sum") 
+function ()  .Primitive("sum") 
+function ()  .Primitive("sum") 
+function ()  .Primitive("sum") 

@@ -1,0 +1,32 @@
+is.null : ERROR: supplied argument name 'a' does not match 'x' || FALSE 
+is.symbol : ERROR: supplied argument name 'a' does not match 'x' || FALSE 
+seq_len : ERROR: supplied argument name 'a' does not match 'length.out' || 1:4 
+seq_along : 1L || 1L 
+sqrt : ERROR: supplied argument name 'a' does not match 'x' || 2 
+exp : ERROR: supplied argument name 'a' does not match 'x' || 54.5981500331442 
+floor : ERROR: supplied argument name 'a' does not match 'x' || 4 
+length : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+not : FALSE || FALSE 
+neg : -4 || -4 
+plus : 5 || 5 
+is.na : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+names : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+abs : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+is.list : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+log : ERROR: argument "x" is missing, with no default || ERROR: argument "x" is missing, with no default 
+log2 : ERROR: unused argument (a = 4) || ERROR: unused argument (a = 4) 
+dollar : 1 || 1 
+sub2 : 2 || 2 
+as.integer : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+is.numeric : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+is.function : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+typeof : ERROR: unused argument (a = x) || ERROR: unused argument (a = x) 
+paren : 4 || 4 
+invisible : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+max : 4 || 4 
+c : c(a = 4) || c(a = 4) 
+dim : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+environment : ERROR: supplied argument name 'a' does not match 'x' || ERROR: supplied argument name 'a' does not match 'x' 
+xor : ERROR: unused arguments (a = TRUE, b = FALSE) || ERROR: unused arguments (a = TRUE, b = FALSE) 
+and : FALSE || FALSE 
+colon : 1:2 || 1:2 

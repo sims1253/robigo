@@ -1848,11 +1848,12 @@ class JitSweep(unittest.TestCase):
 
     def test_the_recording_is_whole(self):
         rec = self.js.read_recording()
-        self.assertGreaterEqual(rec["count"], 18000)
+        self.assertGreaterEqual(rec["count"], 6000)
         self.assertEqual(rec["value"], self.js.VALUE)
-        # GNU R stops on a fifth of the forms, of each handler's kind
-        self.assertGreater(len(rec["stops"]), 3000)
-        for id_ in (".Internal/0", "if/1", "for/3/mis1", "return/1/mis1", "$/2/na2", "<<-/target:call0"):
+        # GNU R stops on a ninth of the forms, of each handler's kind
+        self.assertGreater(len(rec["stops"]), 600)
+        for id_ in (".Internal/0", "if/1", "for/2/mis1", "return/1/mis1", "$/2/long2", "<<-/target:call0",
+                    "<-/placefun:bytes"):
             self.assertEqual(id_ in rec["stops"], id_ != "return/1/mis1", id_)
 
     def test_the_script_covers_every_handler_table(self):
@@ -1863,13 +1864,42 @@ class JitSweep(unittest.TestCase):
             self.assertIn(f"cns${table}", text)
         self.assertIn("ROBIGO_SWEEP_SHARD", text)
 
-    def judge(self, always, auto, ho=None, bad=(), watched=None, stops=("a",)):
+    def judge(self, always, auto, ho=None, bad=(), watched=None, stops=("a",), runs=None, output=None, known=()):
         ids = list(always)
         rec = {"count": len(ids), "sha": self.js.ids_digest(ids), "value": "2", "stops": set(stops)}
-        rows = {"always": {k: (v, "2") for k, v in always.items()}, "auto": {k: (v, "2") for k, v in auto.items()}}
+        runs = runs or {}
+        rows = {"always": {k: (v, "2", "V:1") for k, v in always.items()},
+                "auto": {k: (v, "2", runs.get(k, "V:1")) for k, v in auto.items()}}
         ho = {} if ho is None else ho
         kept = sum(1 for k in auto if not ho.get(k))
-        return self.js.judge(rec, {len(ids)}, rows, ids, ho, list(bad), kept if watched is None else watched)
+        return self.js.judge(rec, {len(ids)}, rows, ids, ho, list(bad), kept if watched is None else watched,
+                             output, known)
+
+    def test_known_stops_excuse_the_runtime_gap_and_must_excuse_something(self):
+        import re
+        # `k/1` GNU R stops on, robigo-rt's cmp.R compiles (always), V2
+        # kept (auto): excused by its pattern, and by no other
+        always, auto = {"a": "language", "k/1": "bytecode"}, {"a": "language", "k/1": "language"}
+        stops = ("a", "k/1")
+        got = self.judge(always, auto, {"a": ["stop"]}, stops=stops)
+        self.assertTrue(any(p.startswith("always: outcome: k/1") for p in got), got)
+        self.assertTrue(any(p.startswith("auto: stop kept: k/1") for p in got), got)
+        known = [(r"^k/", "a gap")]
+        self.assertEqual(self.judge(always, auto, {"a": ["stop"]}, stops=stops, known=known), [])
+        # a pattern that excuses nothing: the gap is fixed
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         known=known)
+        self.assertTrue(any(p.startswith("known stop: ^k/: excused no form") for p in got), got)
+        # a known form GNU R compiles is not excused
+        got = self.judge({"a": "language", "k/1": "language"}, {"a": "language", "k/1": "language"},
+                         {"a": ["stop"], "k/1": ["stop"]}, known=known)
+        self.assertTrue(any(p.startswith("always: outcome: k/1") for p in got), got)
+        # the script's own patterns each name the gap, and its ids are the
+        # recording's: each excuses a form GNU R stops on
+        rec = self.js.read_recording()
+        for pat, why in self.js.KNOWN_STOPS:
+            self.assertTrue(why, pat)
+            self.assertTrue(any(re.search(pat, i) for i in rec["stops"]), pat)
 
     def test_judge_passes_the_routing_that_matches(self):
         # `a` stopped by cmp.R and handed off; `b` kept by V2
@@ -1899,11 +1929,24 @@ class JitSweep(unittest.TestCase):
         got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
                          watched=0)
         self.assertTrue(any(p.startswith("witness: watched") for p in got), got)
+        # the run of a form: its value, and what it printed, as always's
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         runs={"b": "I:NULL"})
+        self.assertTrue(any(p.startswith("auto: run: b") for p in got), got)
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         output={"always": {"b": ["Warning in f(1000L) :"]}, "auto": {"b": []}})
+        self.assertTrue(any(p.startswith("auto: output: b") for p in got), got)
         # forms that did not run, or other ids than the recording's
         rec = {"count": 3, "sha": "x", "value": "2", "stops": set()}
         got = self.js.judge(rec, {2}, {"always": {}, "auto": {}}, ["a", "b"], {}, [], 0)
         self.assertTrue(any("re-record" in p for p in got), got)
         self.assertTrue(any(p.startswith("always: forms run: 0 of 3") for p in got), got)
+
+    def test_rows_and_output_are_the_scripts(self):
+        count, rows = self.js.parse_rows("forms\t2\na\tbytecode\t2\tV:1\nb\tlanguage\t2\t-\nnoise\n")
+        self.assertEqual((count, rows), (2, [("a", "bytecode", "2", "V:1"), ("b", "language", "2", "-")]))
+        got = self.js.form_output("before\n#form\ta\n#form\tb\nWarning in g() :\n  w\n")
+        self.assertEqual(got, {"a": [], "b": ["Warning in g() :", "  w"]})
 
     def test_handoffs_are_the_forms_marked_before_them(self):
         import tempfile

@@ -610,40 +610,24 @@ fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Ro
 /// rooted: the code object installed, [`crate::code::decode`]), compared
 /// as the crosscheck compares ([`crosscheck::compare`]).
 pub(crate) fn witness_compare(cx: &mut Cx, bc: Root<'_>, kept: Root<'_>, what: &str) -> RResult<crosscheck::Finding> {
-    use crosscheck::{Finding, Verdict};
+    use crosscheck::Finding;
     let mut retried = None;
     loop {
         // SAFETY: rooted objects: byte code, and a code object; nothing
         // collects in this interval.
         let r = unsafe {
-            let st = prims::state(cx);
-            let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
-            let r = c.alloc();
-            match c.translate(bc.bind(cx).sexp(), r) {
-                Ok(()) => {
-                    let mut i = Ins::new(Op::Ret);
-                    i.b = r;
-                    c.emit(i);
-                    let mut t = c.finish();
+            match translate_for_check(cx, bc.bind(cx).sexp()) {
+                Ok(Ok(mut t)) => {
+                    // (the kept code decoded: its slot indices are 0)
                     for i in &mut t.ins {
                         if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                             i.f = 0;
                         }
                     }
                     let k = crate::code::decode(kept.bind(cx).sexp());
-                    Ok(crosscheck::compare(cx, what, &t, &k))
+                    crosscheck::compare(cx, what, &t, &k)
                 }
-                Err(Need::Fail) => {
-                    let why = c
-                        .bc_untranslated
-                        .take()
-                        .unwrap_or_else(|| "byte code the translation cannot follow".to_owned());
-                    Ok(Finding::new(Verdict::Untranslated, format!("untranslated: {what}: {why}")))
-                }
-                Err(Need::Malformed) => {
-                    let why = c.bc_untranslated.take().unwrap_or_else(|| MALFORMED_STACK.to_owned());
-                    Ok(Finding::new(Verdict::Malformed, format!("malformed byte code: {what}: {why}")))
-                }
+                Ok(Err((verdict, why))) => Ok(Finding::new(verdict, format!("{}: {what}: {why}", kind_word(verdict)))),
                 Err(e) => Err(e),
             }
         };
@@ -656,6 +640,48 @@ pub(crate) fn witness_compare(cx: &mut Cx, bc: Root<'_>, kept: Root<'_>, what: &
             }
             Err(_) => unreachable!("a translation stops for an allocation only"),
         }
+    }
+}
+
+/// The report's word for a translation's failure: `untranslated` or
+/// `malformed byte code`.
+fn kind_word(v: crosscheck::Verdict) -> &'static str {
+    if v == crosscheck::Verdict::Malformed { "malformed byte code" } else { "untranslated" }
+}
+
+/// For the crosscheck and the witness: byte code `bc` (a BCODESXP: a
+/// closure's body, a loop's code, a nested function's) translated into
+/// robigo-rt's IR, its value returned; or why it cannot be (the verdict
+/// `Untranslated` or `Malformed`, and the reason).
+///
+/// # Safety
+/// `bc` is a live BCODESXP; nothing collects (an allocation that needs a
+/// collection is `Need::Gc`).
+pub(crate) unsafe fn translate_for_check(
+    cx: &Cx,
+    bc: Sexp,
+) -> Result<Result<Built, (crosscheck::Verdict, String)>, Need> {
+    use crosscheck::Verdict;
+    let st = prims::state(cx);
+    let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
+    let r = c.alloc();
+    // SAFETY: the caller's contract.
+    match unsafe { c.translate(bc, r) } {
+        Ok(()) => {
+            let mut i = Ins::new(Op::Ret);
+            i.b = r;
+            c.emit(i);
+            Ok(Ok(c.finish()))
+        }
+        Err(Need::Fail) => {
+            let why = c.bc_untranslated.take().unwrap_or_else(|| "byte code the translation cannot follow".to_owned());
+            Ok(Err((Verdict::Untranslated, why)))
+        }
+        Err(Need::Malformed) => {
+            let why = c.bc_untranslated.take().unwrap_or_else(|| MALFORMED_STACK.to_owned());
+            Ok(Err((Verdict::Malformed, why)))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -893,26 +919,9 @@ unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, routed: bool) -> Result<crossc
             }
             Err(e) => return Err(e),
         };
-        let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
-        let r = c.alloc();
-        match c.translate(bc, r) {
-            Ok(()) => {
-                let mut i = Ins::new(Op::Ret);
-                i.b = r;
-                c.emit(i);
-                let t = c.finish();
-                Ok(crosscheck::compare(cx, &what, &t, &source))
-            }
-            Err(Need::Fail) => {
-                let why =
-                    c.bc_untranslated.take().unwrap_or_else(|| "byte code the translation cannot follow".to_owned());
-                Ok(Finding::new(Verdict::Untranslated, format!("untranslated: {what}: {why}")))
-            }
-            Err(Need::Malformed) => {
-                let why = c.bc_untranslated.take().unwrap_or_else(|| MALFORMED_STACK.to_owned());
-                Ok(Finding::new(Verdict::Malformed, format!("malformed byte code: {what}: {why}")))
-            }
-            Err(e) => Err(e),
+        match translate_for_check(cx, bc)? {
+            Ok(t) => crosscheck::compare(cx, &what, &t, &source),
+            Err((verdict, why)) => Ok(Finding::new(verdict, format!("{}: {what}: {why}", kind_word(verdict)))),
         }
     }
 }
@@ -1309,10 +1318,13 @@ pub fn translate_for_cache(cx: &mut Cx) -> RResult<()> {
 /// (a closure's own compile), findLocals runs through it
 /// ([`Prelude::found`]): when its warnings are still to be raised, the
 /// attempt stops ([`Need::Fail`]) before `mayCallBrowser`, which may force
-/// a promise.
+/// a promise. A body that is a list, an expression vector or a pairlist
+/// is handed off (`unported`): funEnv's `c(forms, body)` splices its
+/// elements, which findLocals then reads as the function's code.
 ///
 /// # Safety
 /// `formals` (a pairlist) and `body` are live.
+// R: cmp.R:make.functionContext, funEnv
 unsafe fn function_context(
     cx: &Cx,
     st: &RtState,
@@ -1323,6 +1335,9 @@ unsafe fn function_context(
 ) -> Result<bool, Need> {
     // SAFETY: the caller's contract.
     unsafe {
+        if matches!(body.typ(), VECSXP | EXPRSXP | LISTSXP) {
+            return Err(Need::Handoff(crate::purity::Reason::Unported));
+        }
         let forms = cenv::elements(cx, formals, false);
         cenv.push_unit(forms.iter().map(|f| f.1).collect());
         let mut elist: Vec<Sexp> = forms.iter().map(|f| f.0).collect();
@@ -1893,8 +1908,10 @@ enum Handler {
     /// `local(expr)` as `(function() expr)()` (the call built here).
     Local(Sexp),
     /// `cmpBuiltin`: the builtin `prim` called with its evaluated
-    /// arguments.
-    Builtin(Sexp),
+    /// arguments, `tags` theirs (else none: the code of a handler that drops
+    /// them, cmpIs's `ISNULL`, cmpPrim1's `SEQLEN`, whose builtin gets the
+    /// values untagged: [`shape::Tags::Dropped`]).
+    Builtin { prim: Sexp, tags: bool },
 }
 
 /// What a call's function is, for the compiler.
@@ -2330,7 +2347,18 @@ impl<'g> Comp<'g> {
             return Ok(());
         }
         match t {
+            SYMSXP if e == self.st.syms.dots => {
+                // `...` as a value: eval's error, and cmpSym's DOTSERR,
+                // whatever `...` is bound to (an assign() of it too)
+                // R: eval.c:eval (the SYMSXP case); cmp.R:cmpSym
+                let nil = self.nil();
+                self.error_op(nil, "'...' used in an incorrect context", false)?;
+                // (never reached: the result register stays as it is)
+                self.ld_nil(dst, false);
+            }
             SYMSXP => {
+                // SAFETY: a symbol.
+                unsafe { self.check_sym(e)? };
                 // SAFETY: the caller's contract.
                 unsafe { self.get_var(e, dst, d, tail) };
             }
@@ -2653,14 +2681,16 @@ impl<'g> Comp<'g> {
                     self.emit(i);
                 }
                 Handler::SimpleInternal { inner, internal } => {
-                    self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail)?;
+                    self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail, true)?;
                     // the expression bcEval is at: the wrapper's call
                     // (cmpSimpleInternal sets no location of its own)
                     let ke = self.k(e);
                     self.set_internal_site(ke);
                 }
                 Handler::Local(ee) => self.call(ee, dst, d, tail)?,
-                Handler::Builtin(prim) => self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail)?,
+                Handler::Builtin { prim, tags } => {
+                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail, tags)?
+                }
             }
         }
         if let Some(g) = guard {
@@ -2809,12 +2839,15 @@ impl<'g> Comp<'g> {
         // what the call's shape decides first: cmp.R's handler stops (an
         // error: Need::Fail), or declines it
         // SAFETY: the caller's contract.
-        unsafe {
-            let h = shape::Handler::of(cenv::name(self.cx, f));
-            if shape::verdict(self.cx, st, self.bc.as_ref().unwrap(), h, e)? == shape::Shape::Decline {
-                return Ok(None);
-            }
+        let h = unsafe { shape::Handler::of(cenv::name(self.cx, f)) };
+        // SAFETY: as above.
+        let shape = unsafe { shape::verdict(self.cx, st, self.bc.as_ref().unwrap(), h, e)? };
+        if shape == shape::Shape::Decline {
+            return Ok(None);
         }
+        // (the arguments' tags in the code: none where the handler's own
+        // code has none)
+        let tags = !(shape == shape::Shape::Go && h.tags() == shape::Tags::Dropped);
         let missing = self.cx.missing_arg().sexp();
         let dots = st.syms.dots;
         // `::` and `:::` (closures of GNU R's base, robigo-rt's specials):
@@ -2833,18 +2866,10 @@ impl<'g> Comp<'g> {
         if f == st.syms.dot_internal {
             // SAFETY: the caller's contract: a live call.
             let inner = unsafe { cenv::elements(self.cx, e, true) };
-            // (a builtin internal by names.c, whatever robigo-rt's object:
-            // `cbind`'s is a special there, eval 10)
-            if let [(ic, _)] = inner[..]
-                // SAFETY: a live part of the call; a symbol's internal is
-                // R_NilValue or a primitive of this isolate.
-                && unsafe {
-                    ic.typ() == LANGSXP
-                        && ic.car().typ() == SYMSXP
-                        && matches!(self.cx.internal_raw(ic.car()).typ(), BUILTINSXP | SPECIALSXP)
-                        && st.defs[crate::prims::offset(self.cx.internal_raw(ic.car()))].eval % 10 == 1
-                }
-                // SAFETY: as above.
+            // (`e[[2]]`, any more arguments ignored)
+            if let Some(&(ic, _)) = inner.first()
+                && self.builtin_internal_call(ic)
+                // SAFETY: a live part of the call.
                 && unsafe { cenv::elements(self.cx, ic, true) }.iter().any(|&(a, _)| a == dots || a == missing)
             {
                 return Ok(None);
@@ -2873,7 +2898,9 @@ impl<'g> Comp<'g> {
             // SAFETY: live objects of the source and fresh nodes; nothing
             // collects in this interval.
             let ee = unsafe {
-                let l = self.cx.alloc_node_raw(LISTSXP, args[0].0, nil, nil)?;
+                // (with cmp.R's fourth element, a NULL srcref)
+                let l = self.cx.alloc_node_raw(LISTSXP, nil, nil, nil)?;
+                let l = self.cx.alloc_node_raw(LISTSXP, args[0].0, l, nil)?;
                 let l = self.cx.alloc_node_raw(LISTSXP, nil, l, nil)?;
                 let fun = self.cx.alloc_node_raw(LANGSXP, st.syms.function, l, nil)?;
                 self.cx.alloc_node_raw(LANGSXP, fun, nil, nil)?
@@ -2915,10 +2942,25 @@ impl<'g> Comp<'g> {
                 if args.iter().any(|&(a, _)| a == dots || a == missing) {
                     return Ok(None);
                 }
-                return Ok(Some(Handler::Builtin(prim)));
+                return Ok(Some(Handler::Builtin { prim, tags }));
             }
         }
         Ok(None)
+    }
+
+    /// Whether `ee` (`.Internal`'s argument) is a call of a builtin internal
+    /// by names.c, whatever robigo-rt's object (`cbind`'s is a special
+    /// there, eval 10): cmp.R's `.Internal(is.builtin.internal(sym))`.
+    // R: cmp.R:cmpDotInternalCall, names.c:do_is_builtin_internal
+    fn builtin_internal_call(&self, ee: Sexp) -> bool {
+        // SAFETY: a live part of the source; a symbol's internal is
+        // R_NilValue or a primitive of this isolate.
+        unsafe {
+            ee.typ() == LANGSXP
+                && ee.car().typ() == SYMSXP
+                && matches!(self.cx.internal_raw(ee.car()).typ(), BUILTINSXP | SPECIALSXP)
+                && self.st.defs[crate::prims::offset(self.cx.internal_raw(ee.car()))].eval % 10 == 1
+        }
     }
 
     /// cmp.R's inline handler for `switch`: `EXPR` (the first argument,
@@ -3162,6 +3204,7 @@ impl<'g> Comp<'g> {
         // SAFETY: the caller's contract.
         unsafe {
             if a.typ() == SYMSXP && self.constant_fold(a)?.is_none() {
+                self.check_sym(a)?;
                 let mut i = Ins::new(Op::GetVarMissOk);
                 i.a = r;
                 i.e = self.k(a);
@@ -3244,7 +3287,28 @@ impl<'g> Comp<'g> {
                     // `e[[3]] != ""` is NA: `if (NA)`, a compiler error
                     return Err(Need::Fail);
                 }
-                if c.bytes().is_empty() { m } else { cx.install(c.bytes())?.as_ref().sexp() }
+                if c.bytes().is_empty() {
+                    m
+                } else {
+                    // `as.name(e[[3]])`: installTrChar, its warning kept for
+                    // the end of the compile, its error cmp.R's (no compile)
+                    // R: cmp.R:setInlineHandler("$"); sysutils.c:installTrChar
+                    // SAFETY: a live CHARSXP of the source.
+                    match unsafe { cenv::install_tr(cx, c.as_ref().sexp())? } {
+                        Ok((sym, w)) => {
+                            if let Some(w) = w {
+                                self.st.compile_warnings.push(cenv::CompileWarning::Member, w);
+                            }
+                            sym
+                        }
+                        Err((_, w)) => {
+                            if let Some(w) = w {
+                                self.st.compile_warnings.push(cenv::CompileWarning::Member, w);
+                            }
+                            return Err(Need::Fail);
+                        }
+                    }
+                }
             }
             _ => m,
         };
@@ -3441,6 +3505,12 @@ impl<'g> Comp<'g> {
                 kind = k;
                 what = w;
             }
+            // (a `pkg::f` head: cmp.R's `cmp(fun, cb, ncntxt)`, its code
+            // compiled now and kept on it, which the step's CHECKFUN runs)
+            // R: cmp.R:cmpGetterCall
+            if fun.typ() == LANGSXP {
+                self.arg_code(fun)?;
+            }
             self.precompile_args(place.cdr().cdr())?;
             ba::make_step(self.cx, kind, place, what, None, origplace, false, None)
         }
@@ -3476,13 +3546,21 @@ impl<'g> Comp<'g> {
                     let f = crate::assign::assign_fun_symbol_raw(cx, el[2].0)?;
                     let c3 = cx.alloc_node_raw(LISTSXP, f, nil, nil)?;
                     let c2 = cx.alloc_node_raw(LISTSXP, el[1].0, c3, nil)?;
-                    cx.alloc_node_raw(LANGSXP, el[0].0, c2, nil)?
+                    let afun = cx.alloc_node_raw(LANGSXP, el[0].0, c2, nil)?;
+                    // cmp.R's `cmp(afun, cb, ncntxt)`: its code compiled
+                    // now and kept on it, which the step's CHECKFUN runs
+                    // (else a lazy compile no routing decided)
+                    // R: cmp.R:cmpSetterCall, cmpGetterCall
+                    self.arg_code(afun)?;
+                    afun
                 }
                 _ => return Err(Need::Fail),
             };
             // acall: afun(`*tmp*`, args, value = vexpr); cexpr: the same on
             // the original object, the expression bcEval is at
             let mut args = cenv::elements(cx, place.cdr().cdr(), false);
+            // (cexpr's: origplace[-1]'s)
+            let orig_args = cenv::elements(cx, origplace.cdr().cdr(), false);
             // the setter handler of `@<-` (base's): a slot name that is a
             // symbol becomes a string in the setter's call, not in cexpr
             // R: cmp.R:setSetterInlineHandler("@<-")
@@ -3493,6 +3571,7 @@ impl<'g> Comp<'g> {
                 && place.cdr().car() != cx.missing_arg().sexp()
                 && args[0].0.typ() == SYMSXP
                 && args[0].0 != st.syms.dots
+                && args[0].0 != cx.missing_arg().sexp()
             {
                 // PRINTNAME(sym): the isolate's CHARSXP (a symbol's CAR is
                 // the arena's private copy, which no R value may hold)
@@ -3501,7 +3580,7 @@ impl<'g> Comp<'g> {
                 v.set_elt(0, name);
                 args[0].0 = v;
             }
-            let with_value = |first: Sexp, second_tag: Sexp| -> Result<Sexp, Need> {
+            let with_value = |first: Sexp, second_tag: Sexp, args: &[(Sexp, Sexp)]| -> Result<Sexp, Need> {
                 let mut l = cx.alloc_node_raw(LISTSXP, vexpr, nil, st.syms.value)?;
                 for &(a, t) in args.iter().rev() {
                     l = cx.alloc_node_raw(LISTSXP, a, l, t)?;
@@ -3510,8 +3589,9 @@ impl<'g> Comp<'g> {
                 Ok(cx.alloc_node_raw(LANGSXP, afun, l, nil)?)
             };
             let second_tag = place.cdr().tag();
-            let acall = with_value(st.syms.tmpval, second_tag)?;
-            let cexpr = with_value(origplace.cdr().car(), origplace.cdr().tag())?;
+            let acall = with_value(st.syms.tmpval, second_tag, &args)?;
+            // R: cmp.R:cmpSetterCall (cexpr from origplace[-1])
+            let cexpr = with_value(origplace.cdr().car(), origplace.cdr().tag(), &orig_args)?;
             // R_getBCInterpreterExpression's inflation of a setter call:
             // `f(x, args) <- vexpr`, what error() reports
             let (report, fin) =
@@ -3608,6 +3688,9 @@ impl<'g> Comp<'g> {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
                     LANGSXP => self.arg_code(a)?,
+                    // (a symbol: cmpSym's, as a promise's code or an
+                    // index's)
+                    SYMSXP if a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
                     _ => {}
                 }
             }
@@ -3639,6 +3722,25 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
+    /// cmpSym's `is.ddsym(sym)` for the symbol `e` (`...` aside): a
+    /// `grep` on the name, which warns twice for one that is not valid in
+    /// a multibyte locale. A compile from source hands off for cmp.R's
+    /// warnings.
+    ///
+    /// # Safety
+    /// `e` is a symbol.
+    // R: cmp.R:cmpSym, is.ddsym; grep.c:do_grep
+    unsafe fn check_sym(&self, e: Sexp) -> Result<(), Need> {
+        if self.from_source() && e != self.st.syms.dots && self.cx.locale().utf8 {
+            // SAFETY: the caller's contract.
+            let name = unsafe { robigo_rtcore::Ref::from_sexp(e, self.cx) }.as_sym().map(|s| s.name_bytes());
+            if name.is_some_and(|n| std::str::from_utf8(n).is_err()) {
+                return Err(Need::Handoff(crate::purity::Reason::Warning));
+            }
+        }
+        Ok(())
+    }
+
     /// cmp.R's `cmpCallArgs` for the generic call `e` under `Bc`: the code
     /// of each argument that becomes a promise (a call) is compiled now,
     /// with this code's compile environment (`genCode(a, pcntxt)` before
@@ -3660,6 +3762,9 @@ impl<'g> Comp<'g> {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
                     LANGSXP if !nse => self.arg_code(a)?,
+                    // (a symbol's promise code is cmpSym's, which V2 does
+                    // not build: its check alone)
+                    SYMSXP if !nse && a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
                     _ => {}
                 }
             }
@@ -3947,7 +4052,8 @@ impl<'g> Comp<'g> {
                     prep.e = self.k(sym);
                     prep.c = self.k(e);
                     self.emit(prep);
-                    let lp = self.loop_begin(e);
+                    let ctx = self.loop_context(&[a[2].0])?;
+                    let lp = self.loop_begin(e, ctx);
                     let mut step = Ins::new(Op::ForStep);
                     step.a = state;
                     step.e = self.k(sym);
@@ -3972,7 +4078,7 @@ impl<'g> Comp<'g> {
                     }
                     self.free_to(state);
                     self.top_loop_end(top);
-                    self.loop_value(dst, tail);
+                    self.loop_value(dst, tail, true);
                 }
                 Special::While => {
                     // R: eval.c:do_while
@@ -3982,8 +4088,9 @@ impl<'g> Comp<'g> {
                         let msg = arity_msg(n, "while", 2);
                         return self.error_op(e, &msg, true);
                     }
+                    let ctx = self.loop_context(&[a[0].0, a[1].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e);
+                    let lp = self.loop_begin(e, ctx);
                     let r = self.alloc();
                     let resume = self.loop_resume(a[1].0, Some((e, r)), d);
                     self.expr_at(a[0].0, r, d + 1, self.pp + 2, Tail::No)?;
@@ -3998,7 +4105,7 @@ impl<'g> Comp<'g> {
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     self.top_loop_end(top);
-                    self.loop_value(dst, tail);
+                    self.loop_value(dst, tail, false);
                 }
                 Special::Repeat => {
                     // R: eval.c:do_repeat
@@ -4008,19 +4115,24 @@ impl<'g> Comp<'g> {
                         let msg = arity_msg(n, "repeat", 1);
                         return self.error_op(e, &msg, true);
                     }
+                    let ctx = self.loop_context(&[a[0].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e);
+                    let lp = self.loop_begin(e, ctx);
                     let resume = self.loop_resume(a[0].0, None, d);
                     self.loop_body(a[0].0, d, self.pp + 2)?;
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     self.top_loop_end(top);
-                    self.loop_value(dst, tail);
+                    self.loop_value(dst, tail, false);
                 }
                 Special::Break | Special::Next => {
                     // R: eval.c:do_break
                     let name = if s == Special::Break { "break" } else { "next" };
-                    if n != 0 {
+                    // (in a loop it may jump from, cmp.R's handler puts
+                    // the GOTO and reads nothing of the call: its
+                    // arguments are ignored, `(break(<empty>))(1)` too)
+                    // R: cmp.R:setInlineHandler("break"), ("next")
+                    if n != 0 && !(self.from_source() && !self.loops.is_empty()) {
                         let msg = arity_msg(n, name, 0);
                         return self.error_op(e, &msg, true);
                     }
@@ -4356,7 +4468,10 @@ impl<'g> Comp<'g> {
                 }
                 Special::Internal => {
                     // R: names.c:do_internal
-                    if n != 1 {
+                    // (under `Bc`, a builtin internal's call is cmp.R's
+                    // cmpBuiltin of `e[[2]]`, any more arguments ignored)
+                    // R: cmp.R:cmpDotInternalCall
+                    if n != 1 && !(self.bc.is_some() && self.builtin_internal_call(a[0].0)) {
                         let msg = arity_msg(n, ".Internal", 1);
                         return self.error_op(e, &msg, true);
                     }
@@ -4415,7 +4530,7 @@ impl<'g> Comp<'g> {
                         }
                         // the internal's arguments are evaluated as a
                         // builtin's (evalList), for the inner call
-                        self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail)?;
+                        self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, tail, true)?;
                         let at = self.ins.len() - 1;
                         if self.ins[at].op == Op::Internal && self.ins[at].c == u16::MAX {
                             // evaluated at run time (`...` or an empty
@@ -4503,7 +4618,7 @@ impl<'g> Comp<'g> {
             let inner = cx.alloc_node_raw(LANGSXP, asvec, args, nil)?;
             let mark = self.next;
             let r = self.alloc();
-            self.builtin_args_call(Op::Internal, internal, inner, args, r, d, Tail::No)?;
+            self.builtin_args_call(Op::Internal, internal, inner, args, r, d, Tail::No, true)?;
             let k = self.k(site);
             self.set_internal_site(k);
             self.free_to(mark);
@@ -4618,8 +4733,36 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// The start of a loop: its context and region.
-    fn loop_begin(&mut self, e: Sexp) -> usize {
+    /// Whether a loop over `parts` (its body; a `while`'s condition and
+    /// body) has a context: always under `Eval` (`do_for`, `do_while` and
+    /// `do_repeat` make one), and under `Bc` unless cmp.R's
+    /// checkSkipLoopCntxt finds that no `break` or `next` can leave it from
+    /// elsewhere than its code, each part checked in turn.
+    ///
+    /// # Safety
+    /// `parts` are live parts of the source.
+    // R: cmp.R's `repeat`, `while` and `for` handlers
+    unsafe fn loop_context(&self, parts: &[Sexp]) -> Result<bool, Need> {
+        let Some(cenv) = self.bc.as_ref() else { return Ok(true) };
+        for &p in parts {
+            // SAFETY: the caller's contract; the compile environment's
+            // frames are live.
+            if !unsafe { cenv::skip_loop_context(self.cx, self.st, cenv, p, true)? } {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The start of a loop: its region, and its context (`ctx`,
+    /// [`Comp::loop_context`]): the `Loop` instruction, None without one.
+    fn loop_begin(&mut self, e: Sexp, ctx: bool) -> Option<usize> {
+        if !ctx {
+            // a `break` and the loop's end jump past the loop, a `next` to
+            // its start: plain jumps of this code
+            self.loops.push(LoopLabels { start: self.pc(), breaks: Vec::new(), regs: self.next });
+            return None;
+        }
         let mut i = Ins::new(Op::Loop);
         i.e = self.k(e);
         // registers from here on are the body's temporaries, dead when a
@@ -4627,7 +4770,7 @@ impl<'g> Comp<'g> {
         i.a = self.next;
         let lp = self.emit(i);
         self.loops.push(LoopLabels { start: lp + 1, breaks: Vec::new(), regs: self.next });
-        lp
+        Some(lp)
     }
 
     /// A loop's body (its value discarded, its `eval` `p` protections
@@ -4645,20 +4788,27 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    fn loop_end(&mut self, lp: usize) {
+    fn loop_end(&mut self, lp: Option<usize>) {
         let l = self.loops.pop().unwrap();
-        let end = self.emit(Ins::new(Op::LoopEnd));
+        let end = match lp {
+            Some(_) => self.emit(Ins::new(Op::LoopEnd)),
+            None => self.pc(),
+        };
         for b in l.breaks {
             self.patch(b, end);
         }
-        self.patch(lp, end);
+        if let Some(lp) = lp {
+            self.patch(lp, end);
+        }
     }
 
     /// A loop's value: invisible NULL (`for`, `while`, `repeat` are
-    /// `PRIMPRINT` 1).
-    fn loop_value(&mut self, dst: Reg, tail: Tail) {
-        // (`return()`'s operand: cmp.R's non-tail LDNULL sets R_Visible)
-        self.ld_nil(dst, tail.ret());
+    /// `PRIMPRINT` 1). Not in a tail, `for`'s is its `ENDFOR`'s, which
+    /// leaves R_Visible as the loop left it; `while`'s and `repeat`'s
+    /// cmp.R's `LDNULL`, which sets it (`return()`'s operand).
+    // R: cmp.R:setInlineHandler("for"), setInlineHandler("while"); eval.c:bcEval (ENDFOR, LDNULL)
+    fn loop_value(&mut self, dst: Reg, tail: Tail, endfor: bool) {
+        self.ld_nil(dst, tail.ret() && !endfor);
         if tail.is_tail() {
             self.set_vis(false);
         }
@@ -4703,10 +4853,19 @@ impl<'g> Comp<'g> {
             Inline::Math1(_) => (0, a.len() == 1 && self.bc.is_some()),
             Inline::None => unreachable!(),
         };
-        if !(plain && n_ok) {
+        // (under `Bc`, a handler that passes the arguments' tags on, cmp.R's
+        // cmpBuiltin of `%%` and `%/%`, calls the builtin with them: the
+        // VM's arithmetic has no tags)
+        // R: cmp.R:cmpBuiltin
+        // SAFETY: `prim` is a live primitive of this isolate.
+        let name = self.st.defs[unsafe { crate::prims::offset(prim) }].name.as_bytes();
+        let tagged = self.from_source()
+            && shape::Handler::of(name).tags() == shape::Tags::Kept
+            && a.iter().any(|&(_, t)| t != self.nil());
+        if !(plain && n_ok) || tagged {
             // evalList and the builtin itself (its arity errors)
             // SAFETY: as above.
-            return unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail) };
+            return unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, tail, true) };
         }
         if let Inline::Math1(kind) = inl {
             // cmp.R's cmpMath1 / cmpPrim1: the operand, then the op
@@ -4816,6 +4975,7 @@ impl<'g> Comp<'g> {
         dst: Reg,
         d: u16,
         tail: Tail,
+        tags: bool,
     ) -> Result<(), Need> {
         let nil = self.nil();
         // SAFETY: the caller's contract.
@@ -4854,7 +5014,7 @@ impl<'g> Comp<'g> {
             self.emit(i);
             return Ok(());
         }
-        let named = a.iter().any(|&(_, t)| t != nil);
+        let named = tags && a.iter().any(|&(_, t)| t != nil);
         let r = self.alloc_n(if named { 2 * n } else { n });
         // evalList under eval's PROTECT(op) (and, for `.Internal`'s inner
         // call, do_internal's under the special's PROTECT(e)), its head's
