@@ -401,6 +401,28 @@ class Syscalls(unittest.TestCase):
                 rss._libc = real
             self.assertEqual(e.exception.errno, err)
 
+    def test_pages_only_cachestat_counts_are_resident(self):
+        # a read in flight: cachestat counts its pages, mincore none; the
+        # larger count decides, so settle() reports the file
+        real, real_mincore = rss._libc, rss._mincore_pages
+
+        class InFlight:
+            def syscall(self, num, fd, rng, got, flags):
+                got._obj.nr_cache = 512
+                return 0
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+        rss._libc, rss._mincore_pages = InFlight(), lambda fd, path: 0
+        saved_drop = rss.drop
+        rss.drop = lambda paths: None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
+                self.assertEqual(rss.cached_pages(f.name), 512)
+                self.assertEqual(rss.settle([f.name], tries=2, pause=0), {f.name: 512})
+        finally:
+            rss._libc, rss._mincore_pages, rss.drop = real, real_mincore, saved_drop
+
     def test_the_drops_are_pause_apart(self):
         sleeps, counts = [], iter([25, 25, 0])
         saved = rss.drop, rss.cached_pages, time.sleep

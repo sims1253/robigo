@@ -167,13 +167,18 @@ def cached_pages(path):
     But on overlayfs cachestat reads the overlay's inode, whose cache is
     empty, while mincore sees the pages through a mapping (Sol, H6-4 round
     1): so neither count alone. A failed cachestat (ENOSYS before Linux
-    6.5, EPERM under a seccomp filter) raises: no count is a guess."""
+    6.5, EPERM under a seccomp filter or on a file this user neither owns
+    nor may write) raises: no count is a guess."""
     fd = os.open(path, os.O_RDONLY)
     try:
         whole, got = _CachestatRange(0, 0), _Cachestat()  # length 0: to the end of the file
         if _libc.syscall(SYS_CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(got), 0):
             err = ctypes.get_errno()
-            raise OSError(err, f"cachestat {path} (Linux 6.5 or later): {os.strerror(err)}")
+            # (EPERM also when this user neither owns nor may write the file:
+            # Linux's cachestat checks that, as for a root-owned system R)
+            raise OSError(err, f"cachestat {path}: {os.strerror(err)} (it needs Linux 6.5 or later, no seccomp "
+                               f"filter that blocks it, and a file this user owns or may write: measure a "
+                               f"user-owned GNU R build, scripts/gnur-stock.sh)")
         return max(got.nr_cache, _mincore_pages(fd, path))
     finally:
         os.close(fd)
