@@ -353,10 +353,14 @@ fn cmpfun1_installed(cx: &mut Cx, op: Root<'_>, hash: Option<u64>) -> RResult<()
     })
 }
 
-/// `SET_BODY(f, code)` for the byte code `code`: closure `f`'s code
-/// object (its 4th word, made for the body it had) is dropped, so that its
-/// next code is made for the new BODY: its translation, or for a version
-/// bcEval does not run the source of its fallback (`bytecodeExpr`).
+/// `SET_BODY(f, code)` for the byte code `code`: what robigo-rt keeps of
+/// `f`'s old body goes with it, its code object (the 4th word, made for
+/// that body) and robigo's mark that the body is compiled code it holds
+/// ([`jit::compiled`], set by a compile of the old body: one a call made
+/// while this compile ran, a compiler hook calling the closure), so that
+/// the next call reads the new BODY as GNU R's does: its translation, or
+/// for a version bcEval does not run the source of its fallback
+/// (`bytecodeExpr`, chosen by the version check the mark would skip).
 ///
 /// # Safety
 /// `f` is a live closure, `code` a live BCODESXP.
@@ -365,6 +369,7 @@ unsafe fn set_body(cx: &Cx, f: Sexp, code: Sexp) {
     // counts and the barrier; the 4th word is traced.
     unsafe {
         f.set_cdr(code);
+        f.set_extra(f.extra() & !robigo_heap::extra::closure::BYTECODE);
         f.set_aux(cx.nil().sexp());
     }
 }

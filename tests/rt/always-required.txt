@@ -65,6 +65,7 @@ tests/rt/jit/compile-options-order.R
 tests/rt/jit/compile-options-reads.R
 tests/rt/jit/compile-options-retry-warning-shadow.R
 tests/rt/jit/compile-options-suppressall.R
+tests/rt/jit/compile-reenter-while-compiling.R
 tests/rt/jit/compile-scratch.R
 tests/rt/jit/compile-traceback-keep-source.R
 tests/rt/jit/compile-version-fallback.R
