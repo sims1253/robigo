@@ -1,0 +1,4 @@
+A after a block in the condition: tryCompile's srcref: line 2 
+B after a block, then in a block: tryCompile's srcref: line 3 
+C a block's last statement:       tryCompile's srcref: line 4 
+D empty block first:              tryCompile's srcref: line 2 

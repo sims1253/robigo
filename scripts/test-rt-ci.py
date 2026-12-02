@@ -1113,7 +1113,7 @@ class RtCi(unittest.TestCase):
             if env:
                 self.assertTrue({"ROBIGO_GCTORTURE", "R_MAX_VSIZE", "ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE", "ROBIGO_FRAME_QUARANTINE",
                                  "ROBIGO_BC_CROSSCHECK", "ROBIGO_RETRY_TORTURE", "ROBIGO_POISON_DEAD", "ROBIGO_RT_BOOT",
-                                 "ROBIGO_GC_FREEZE"} & set(env), env)
+                                 "ROBIGO_GC_FREEZE", "ROBIGO_RT_COMPILER"} & set(env), env)
             # a crosscheck step writes its report, which `main` reads
             if "ROBIGO_BC_CROSSCHECK" in env:
                 self.assertIn("ROBIGO_BC_CROSSCHECK_REPORT", env)
@@ -1132,6 +1132,46 @@ class RtCi(unittest.TestCase):
         # would run nothing, and still pass.
         src = (HERE.parent / "crates/robigo-rtapi/tests/conformance.rs").read_text()
         self.assertIn(f"fn {rt.CONFORMANCE}()", src)
+
+    def test_the_jit_slice_runs_with_the_jits_compiles_by_cmp_r_every_compile_case_required(self):
+        # (the council's ruling of 2026-12-01, step 2): one conformance step,
+        # in modes, after the default boot's tree, runs tests/rt/jit with
+        # ROBIGO_RT_COMPILER=always and requires every compile case, marked
+        # or not; no other step sets the compiler (the default, v2, is the
+        # rest's)
+        crates = ["robigo-rt", "robigo-rtapi"]
+        steps = rt.steps(crates)
+        titles = [t for t, _, _ in steps]
+        always = [i for i, (_, e, _) in enumerate(steps) if "ROBIGO_RT_COMPILER" in e]
+        self.assertEqual(len(always), 1)
+        t, e, c = steps[always[0]]
+        self.assertEqual(e["ROBIGO_RT_COMPILER"], "always")
+        self.assertEqual(e["ROBIGO_CONF_FILTER"], "tests/rt/jit/")
+        self.assertEqual(e["ROBIGO_CONF_REQUIRE"], str(HERE.parent / rt.ALWAYS_REQUIRED))
+        self.assertEqual(c, rt.conformance_command())
+        self.assertIn("ROBIGO_CONF_JOBS", e)
+        self.assertEqual(rt.shard_of(t), "modes")
+        self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "modes")])
+        tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
+        self.assertLess(tree, always[0])
+        # it requires every compile case by id, and only those (a case added
+        # or removed changes the list; the runner fails on a listed id that
+        # did not run, filtered out or skipped), and the step's filter
+        # selects them all and skips none
+        cases = sorted(f"tests/rt/jit/{p.name}" for p in (HERE.parent / "tests/rt/jit").glob("compile-*.R"))
+        listed = [l.strip() for l in (HERE.parent / rt.ALWAYS_REQUIRED).read_text().splitlines()
+                  if l.strip() and not l.strip().startswith("#")]
+        self.assertEqual(sorted(listed), cases)
+        self.assertEqual(len(set(listed)), len(listed))
+        self.assertGreaterEqual(len(cases), 61)
+        self.assertTrue(all(c.startswith(e["ROBIGO_CONF_FILTER"]) for c in cases))
+        self.assertFalse(any(c in e.get("ROBIGO_CONF_SKIP", "").split(",") for c in cases))
+        # the runner knows the variable
+        src = (HERE.parent / "crates/robigo-conformance/src/lib.rs").read_text()
+        self.assertIn('"ROBIGO_CONF_REQUIRE"', src)
+        # and robigo-rt the value
+        jit = (HERE.parent / "crates/robigo-rt/src/jit.rs").read_text()
+        self.assertIn('Ok("always") => Compiler::Always', jit)
 
     def test_a_step_with_a_failed_freeze_check_fails(self):
         # the cases passed or failed as the ratchet allows, but a process

@@ -987,7 +987,11 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    under each observation mode (`docs/g3.md` §15.3 E5, §16):
    `ROBIGO_NO_INPLACE=1` (every in-place write copies) and
    `ROBIGO_MATERIALIZE=1` (every argument a PROMSXP at call entry, GNU R's
-   representation). A mode run compares with the production recordings and
+   representation). The jit slice (`tests/rt/jit`) runs once more with the
+   JIT's compiles by cmp.R (`ROBIGO_RT_COMPILER=always`, `docs/g3.md`
+   §9.1), every `compile-*` case required to pass whether marked or not
+   (the runner's `ROBIGO_CONF_REQUIRE`): the unmarked ones pass only there
+   until routing (#1029). A mode run compares with the production recordings and
    leaves out the cases whose `.requires` names the identity the mode gives
    up (`inplace-identity`, `promise-identity`); it never adds markers. An
    observer compares the addresses of live objects only: under the moving

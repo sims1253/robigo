@@ -601,6 +601,11 @@ pub struct RtState {
     /// The translation cache's per-isolate state: its writer's capture and
     /// a verification under way (`crate::tcache`).
     pub tcache: crate::tcache::State,
+    /// Which compiler a JIT compile uses (`ROBIGO_RT_COMPILER`,
+    /// [`crate::jit::Compiler`]).
+    pub compiler: crate::jit::Compiler,
+    /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
+    pub jit_stats: Option<crate::jit::Stats>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

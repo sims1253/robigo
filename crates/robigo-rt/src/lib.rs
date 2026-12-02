@@ -196,6 +196,8 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
+        compiler: jit::Compiler::from_env(),
+        jit_stats: jit::Stats::from_env(),
     });
     // the connection table and the lazy-load databases' cache (L1)
     cx.set_ext(connections::Connections::new());
@@ -357,6 +359,8 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         scratch: Default::default(),
         compile_warnings: Default::default(),
         tcache: Default::default(),
+        compiler: st.compiler,
+        jit_stats: st.jit_stats.clone(),
     }
 }
 

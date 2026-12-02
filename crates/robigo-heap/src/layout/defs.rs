@@ -526,7 +526,7 @@ pub mod extra {
     /// other types.
     pub const TYPE_BLIND: u16 = SEEN_BY_C | MOVED | cell::AST_SOURCE | cell::FORMALS_SOURCE;
 
-    /// A closure. Free: 6, 8-12.
+    /// A closure. Free: 8-12.
     pub mod closure {
         /// GNU R's RDEBUG (`sxpinfo.debug`).
         pub const DEBUG: u16 = 1 << 0;
@@ -544,6 +544,14 @@ pub mod extra {
         /// JIT keeps the source body (docs/g3.md §6.1, §9.1). Set and read by
         /// robigo-rt's JIT port; `duplicate` copies it with the body.
         pub const BYTECODE: u16 = 1 << 5;
+        /// robigo-rt's JIT decides at each call of this closure, in the
+        /// call's record, once the arguments are matched and the frame made
+        /// (`R_execClosure`'s `R_CheckJIT` and its read of BODY): set by
+        /// robigo-rt when the JIT's compiles are cmp.R's
+        /// (`ROBIGO_RT_COMPILER=always`), and kept, so that no call takes
+        /// another's decision. robigo's, not GNU R's: it only costs that
+        /// check.
+        pub const JIT_CHECK: u16 = 1 << 6;
         /// robigo-rt's verdict on its attached byte code is that a compiled
         /// caller cannot run it inline (`robigo-rt`'s `inline`). Set once,
         /// never cleared: a stale mark only costs an inline run, never a
@@ -553,6 +561,7 @@ pub mod extra {
             super::TYPE_BLIND as u64,
             DEBUG_BITS as u64,
             BYTECODE as u64,
+            JIT_CHECK as u64,
             NO_INLINE as u64
         ]));
     }

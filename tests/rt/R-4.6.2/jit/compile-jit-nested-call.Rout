@@ -1,0 +1,7 @@
+before: language 
+enter: body is language 
+enter: body is bytecode 
+leave: body is bytecode 
+leave: body is bytecode 
+[1] 3
+after: bytecode 

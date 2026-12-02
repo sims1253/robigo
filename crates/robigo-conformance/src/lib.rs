@@ -26,6 +26,15 @@
 //!                               ROBIGO_CONF_TIMEOUTS names them): a step
 //!                               that runs the slice in a mode some cases do
 //!                               not finish in names them (scripts/rt-ci.py)
+//!   ROBIGO_CONF_REQUIRE=file    a file of case ids (repository-relative
+//!                               paths, one per line; blank lines and `#`
+//!                               comments skipped) that must pass in this
+//!                               run, as marked ones do: a step that runs
+//!                               the slice in a mode some unmarked cases
+//!                               pass only in names them (scripts/rt-ci.py,
+//!                               the JIT's compiles by cmp.R). Each must be
+//!                               a case that runs (not filtered out, not
+//!                               skipped), and only a gated run takes it
 //!   ROBIGO_CONF_DIFF=1          print diffs for failures
 //!   ROBIGO_CONF_UPDATE=1        add markers for passing cases (gated runs)
 //!   ROBIGO_CONF_SWEEP=1         also run the suites a column runs only for
@@ -458,6 +467,9 @@ pub struct Options {
     pub case_timeouts: BTreeMap<String, Duration>,
     /// Cases not run (`ROBIGO_CONF_SKIP`): repository-relative paths.
     pub skip: BTreeSet<String>,
+    /// The ids of the cases that must pass in this run, marked or not
+    /// (`ROBIGO_CONF_REQUIRE`'s file).
+    pub require: BTreeSet<String>,
     /// Where to write each case's wall time (`ROBIGO_CONF_TIMES_REPORT`).
     pub times: Option<PathBuf>,
     /// The machine-wide pool of case slots (`ROBIGO_CONF_SLOTS_DIR`, sized
@@ -513,6 +525,12 @@ impl Options {
             Err(_) => BTreeSet::new(),
             Ok(s) => s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
         };
+        let require = match std::env::var_os("ROBIGO_CONF_REQUIRE").filter(|p| !p.is_empty()) {
+            None => BTreeSet::new(),
+            Some(p) => parse_required(
+                &std::fs::read_to_string(&p).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", p.display()))?,
+            ),
+        };
         let jobs = match std::env::var("ROBIGO_CONF_JOBS") {
             Err(_) => 2,
             Ok(s) => match s.parse::<usize>() {
@@ -533,6 +551,7 @@ impl Options {
             timeout,
             case_timeouts,
             skip,
+            require,
             times: std::env::var_os("ROBIGO_CONF_TIMES_REPORT").filter(|p| !p.is_empty()).map(PathBuf::from),
             slots: slots_from_env()?,
             env: column.case_env(),
@@ -1158,6 +1177,12 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             column.runtime, column.gated, o.version
         ));
     }
+    if !gated && !o.require.is_empty() {
+        return Err(format!(
+            "ROBIGO_CONF_REQUIRE: a run against GNU R {} checks no case; {}'s cases are gated on {}",
+            o.version, column.runtime, column.gated
+        ));
+    }
     let filtered = |p: &Path| o.filter.as_ref().is_none_or(|f| p.display().to_string().contains(f.as_str()));
 
     // (suite, script) to run. The ratchet selects a `Marked` suite's cases
@@ -1208,6 +1233,18 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         return Err(format!(
             "ROBIGO_CONF_SKIP names {name}, which is no case's id (a path from the repository root, \
              as tests/r/a/b.R, of an enabled case in {})",
+            suite_dirs(column)
+        ));
+    }
+    // Positive control: each id ROBIGO_CONF_REQUIRE names is a case this
+    // run runs (a misspelt, filtered or skipped one would require nothing,
+    // silently); known before any case runs, so a bad id costs no run
+    let running: BTreeSet<String> = jobs.iter().map(|(_, p)| case_id(root, p)).collect();
+    if let Some(p) = o.require.iter().find(|p| !running.contains(p.as_str())) {
+        return Err(format!(
+            "positive control: ROBIGO_CONF_REQUIRE names {p}, which is no case this run runs (a path from the \
+             repository root, as tests/r/a/b.R, of an enabled case in {} that the filter selects and the skips \
+             do not name)",
             suite_dirs(column)
         ));
     }
@@ -1304,7 +1341,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             if gated && !all_listed.contains(&r.id) {
                 report.new_passes.push(r.id.clone());
             }
-        } else if all_listed.contains(&r.id) {
+        } else if all_listed.contains(&r.id) || required(o, &r.id) {
             regressions.push(r);
         }
         let mark = if passed {
@@ -1390,7 +1427,13 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         }
     }
     if !regressions.is_empty() {
-        let mut msg = format!("{} ratcheted script(s) regressed:\n", regressions.len());
+        // (the cases ROBIGO_CONF_REQUIRE holds besides the ratchet named so)
+        let what = if regressions.iter().all(|r| all_listed.contains(&r.id)) {
+            "ratcheted"
+        } else {
+            "ratcheted or required (ROBIGO_CONF_REQUIRE)"
+        };
+        let mut msg = format!("{} {what} script(s) regressed:\n", regressions.len());
         for r in regressions {
             msg.push_str(&format!("  {}\n{}", r.id, r.diff));
         }
@@ -1398,6 +1441,18 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     }
     report.outcomes = outcomes;
     Ok(report)
+}
+
+/// Whether case `id` must pass in this run whether marked or not
+/// (`ROBIGO_CONF_REQUIRE`).
+fn required(o: &Options, id: &str) -> bool {
+    o.require.contains(id)
+}
+
+/// `ROBIGO_CONF_REQUIRE`'s file: its case ids, one per line, blank lines
+/// and `#` comments skipped (a repeated id is one requirement).
+pub fn parse_required(text: &str) -> BTreeSet<String> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
 }
 
 fn suite_dirs(column: &Column) -> String {
@@ -1487,7 +1542,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod boot_record_tests {
     use super::{Options, RT, boot_record, case_command, parse_case_timeouts};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -1549,6 +1604,7 @@ mod boot_record_tests {
             timeout: Duration::from_secs(10),
             case_timeouts: BTreeMap::new(),
             skip: Default::default(),
+            require: BTreeSet::new(),
             times: None,
             slots: None,
             // (as a crosscheck step's environment gives every case)
@@ -1586,6 +1642,7 @@ mod boot_record_tests {
             timeout: Duration::from_secs(1),
             case_timeouts: BTreeMap::new(),
             skip: Default::default(),
+            require: BTreeSet::new(),
             times: None,
             slots: None,
             env: Vec::new(),

@@ -1,0 +1,8 @@
+f( 2 ): language -> language 
+f( 1 ): bytecode -> bytecode 
+after: bytecode 
+f( 3 ): bytecode -> bytecode 
+g( 0 ): language -> language 
+g( 2 ): bytecode -> bytecode 
+g( 1 ): bytecode -> bytecode 
+after: bytecode 

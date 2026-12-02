@@ -922,6 +922,9 @@ fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
     // exit's flush of the C library's streams: the file connections left
     // open write what their buffers hold
     crate::connections::flush_at_exit(cx);
+    if let Some(r) = crate::jit::stats_report(cx) {
+        eprint!("{r}");
+    }
     // (the isolate is not dropped: robigo's ROBIGO_GC_STATS report, which
     // the heap prints when it is, printed here, last, as it would be)
     if let Some(r) = cx.gc_stats_report() {

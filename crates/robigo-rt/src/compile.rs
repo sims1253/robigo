@@ -217,6 +217,9 @@ fn attempt_rounds(
 /// attempt (a collection may have moved them).
 pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> RResult<Sexp> {
     if profile == Profile::Bc {
+        if let Some(s) = &prims::state(cx).jit_stats {
+            s.promise_codes.set(s.promise_codes.get() + 1);
+        }
         let r = attempt(cx, |cx| {
             let (e, env) = (expr.bind(cx).sexp(), rho.bind(cx).sexp());
             // SAFETY: rooted objects of `cx`'s isolate; nothing collects in
@@ -925,6 +928,10 @@ unsafe fn function_context(
 /// fails (`tryCompile` returns the call; it runs uncompiled).
 // R: eval.c:R_compileExpr; cmp.R:compile
 pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
+    if prims::state(cx).compiler.cmp_r() {
+        // GNU R's own path (ROBIGO_RT_COMPILER=always)
+        return crate::jit::compile_top_loop(cx, call, rho);
+    }
     crate::conditions::try_cmpfun(cx, |cx| compile_loop(cx, call, rho))
 }
 
