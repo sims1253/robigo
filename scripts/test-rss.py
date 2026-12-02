@@ -4,11 +4,9 @@ the measuring process's RSS at the fork (the floor that clamped binarytrees'
 readings until 2026-12-02), and the refusal of a reading that is not well
 above /bin/true's. Run by the perf-rt job before the bars."""
 import contextlib
-import ctypes
 import importlib.util
 import io
 import json
-import mmap
 import os
 import stat
 import sys
@@ -73,7 +71,33 @@ class Peak(unittest.TestCase):
         # on this process's PATH, but not on the measured process's
         with self.assertRaises(SystemExit) as e:
             rss.peak(["echo", "x"], dict(os.environ, PATH="/nonexistent"))
-        self.assertIn("echo is not on the measured process's PATH (/nonexistent)", str(e.exception))
+        self.assertIn("echo is not on the measured process's PATH ('/nonexistent')", str(e.exception))
+
+    def test_an_empty_path_means_the_current_directory_as_popen_reads_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = tool(tmp, "rss-test-in-cwd", "echo cwd")
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                self.assertEqual(rss.resolve("rss-test-in-cwd", {"PATH": ""}), fake)
+                self.assertEqual(rss.resolve("rss-test-in-cwd", {"PATH": "/nonexistent:"}), fake)
+                _, status, out = rss.peak(["rss-test-in-cwd"], dict(os.environ, PATH=""))
+            finally:
+                os.chdir(here)
+            self.assertEqual((status, out), (0, "cwd\n"))
+        # a file that is not executable, or a directory, is passed over, as
+        # Popen passes over it
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2, \
+                tempfile.TemporaryDirectory() as d3:
+            with open(os.path.join(d1, "rss-test-shadow"), "w") as f:
+                f.write("#!/bin/sh\necho wrong\n")
+            os.mkdir(os.path.join(d2, "rss-test-shadow"))
+            right = tool(d3, "rss-test-shadow", "echo right")
+            self.assertEqual(rss.resolve("rss-test-shadow", {"PATH": os.pathsep.join([d1, d2, d3])}), right)
+        # no PATH at all: os.defpath, as Popen
+        self.assertEqual(rss.resolve("true", {}), os.path.abspath(
+            next(os.path.join(d, "true") for d in os.defpath.split(os.pathsep) if d
+                 and os.access(os.path.join(d, "true"), os.X_OK))))
 
     def test_the_peak_is_read_without_system_call_stops(self):
         # (each stop reads /proc: a slower run, and the attribution of the
@@ -91,58 +115,6 @@ class Peak(unittest.TestCase):
         finally:
             rss.rt_startup = orig
         self.assertEqual([c.get("syscalls") for c in calls], [False])
-
-    def test_each_run_evicts_the_executable_it_runs_first(self):
-        # (its file pages then come from the exec's faults, not from how an
-        # earlier reader filled the page cache)
-        order = []
-        real = rss.rt_startup()
-
-        def memory(cmd, *args, **kw):
-            order.append(("run", cmd[0]))
-            return real.memory(cmd, *args, **kw)
-        saved = rss.rt_startup, rss.evict
-        rss.rt_startup = lambda: types.SimpleNamespace(memory=memory)
-        rss.evict = lambda path: (order.append(("evict", path)), saved[1](path))
-        try:
-            rss.peak(["true"], dict(os.environ, PATH="/bin"))
-        finally:
-            rss.rt_startup, rss.evict = saved
-        self.assertEqual(order, [("evict", "/bin/true"), ("run", "/bin/true")])
-
-    def test_evict_drops_a_files_cached_pages(self):
-        with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:  # a disk, not a tmpfs
-            f.write(b"x" * (1 << 20))
-            f.flush()
-            os.fsync(f.fileno())  # clean pages: only those can be dropped
-            self.assertEqual(cached_pages(f.name), 256)
-            rss.evict(f.name)
-            self.assertEqual(cached_pages(f.name), 0)
-
-
-
-def cached_pages(path):
-    """How many of `path`'s 4 KiB pages the page cache holds (mincore(2))."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.mmap.restype = ctypes.c_void_p
-    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
-    size = os.path.getsize(path)
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
-        if addr in (None, ctypes.c_void_p(-1).value):
-            raise OSError(ctypes.get_errno(), "mmap")
-        try:
-            vec = ctypes.create_string_buffer((size + 4095) // 4096)
-            if libc.mincore(addr, size, vec):
-                raise OSError(ctypes.get_errno(), "mincore")
-            return sum(b & 1 for b in vec.raw)
-        finally:
-            libc.munmap(addr, size)
-    finally:
-        os.close(fd)
 
 
 def tool(directory, name, body):

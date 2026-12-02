@@ -18,14 +18,11 @@ this script's own RSS (Python, corpus and perf imported: 16-26 MiB) read as
 that floor (2026-12-02, docs/ledger/g3/2026-12-02-h6-premise2-amendment.md).
 `VmHWM` is the exec'd program's own memory's high-water mark.
 
-Its file pages depend on the page cache: a fault can map more than the
-faulting page when the cache holds its neighbours (fault-around, large
-folios), and what the cache holds follows how the file was read in. The
-same binary read 23,936 KiB evicted, 24,000 after `cat` and 24,400
-after a sha256 in 64 KiB reads (binarytrees, 2026-12-02). So each run
-first evicts the measured executable's cached pages (evict()); the
-binary's pages then come from the exec's own faults. Shared libraries stay
-as the system caches them.
+Its file pages depend on the page cache, which this script does not
+control: the same binary read 23,936 KiB with its pages evicted, 24,000
+after `cat` and 24,400 after a sha256 in 64 KiB reads (binarytrees,
+2026-12-02, up to 1.9%; docs/ledger/g3/2026-12-02-h6-premise2-closed.md).
+A verifiable cold cache is a follow-up.
 
 To show that the reading is the program's,
 `/bin/true` is measured the same way first, and a program whose peak is not
@@ -40,7 +37,6 @@ Environment as scripts/idiom-vs-r.py: ROBIGO (or --robigo), RSCRIPT_BIN
 import argparse
 import json
 import os
-import shutil
 import statistics
 import sys
 
@@ -62,35 +58,26 @@ TIMEOUT = 600
 def resolve(name, env):
     """The executable `name` runs as in a process with environment `env`: a
     name with a slash as it is, a bare name looked up on `env`'s PATH (the
-    measured process's, as Popen and execvpe look it up), never this
-    process's. A name not found there is refused."""
+    measured process's), never this process's. The lookup is Popen's
+    (os.get_exec_path(env)): no PATH means os.defpath, and an empty entry,
+    or an empty PATH, means the current directory. A name not found there
+    is refused."""
     if os.sep in name:
         return name
-    found = shutil.which(name, path=env.get("PATH", os.defpath))
-    if not found:
-        raise SystemExit(f"rss.py: {name} is not on the measured process's PATH ({env.get('PATH', os.defpath)})")
-    return os.path.abspath(found)
-
-
-def evict(path):
-    """Drop `path`'s clean cached pages (POSIX_FADV_DONTNEED; pages another
-    process maps stay), so that a run's file pages do not depend on how an
-    earlier reader brought the file in."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    finally:
-        os.close(fd)
+    for d in os.get_exec_path(env):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return os.path.abspath(p)
+    raise SystemExit(f"rss.py: {name} is not on the measured process's PATH ({env.get('PATH', os.defpath)!r})")
 
 
 def peak(cmd, env):
     """(peak RSS in KiB, exit status, stdout) of one run: the program's
     VmHWM at its exit stop (perf.rt_startup().memory(), no system-call
-    stops), the executable's cached pages evicted first (evict())."""
+    stops)."""
     if not sys.platform.startswith("linux"):
         raise SystemExit("rss.py: peak RSS is read from /proc under ptrace, on Linux only")
     exe = resolve(cmd[0], env)
-    evict(exe)
     _, kib, status, out, _ = rt_startup().memory([exe, *cmd[1:]], env, syscalls=False, timeout=TIMEOUT)
     return kib, status, out.decode("utf-8", "replace")
 
