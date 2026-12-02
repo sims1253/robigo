@@ -192,8 +192,7 @@ round 2 showed that this cannot set a known state:
   with that state, while the method still claimed eviction.
 
 So `rss.py` reads the cache as it finds it, and the method is
-`vmhwm-exit-aslr-off`. A verifiable cold state is a follow-up issue (the
-foreman files it).
+`vmhwm-exit-aslr-off`. A verifiable cold state is the follow-up #1105.
 
 With the eviction, `exitmaps.py`'s runs give these pairs; they are not
 `rss.py`'s method:

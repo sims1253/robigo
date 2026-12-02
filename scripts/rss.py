@@ -22,7 +22,7 @@ Its file pages depend on the page cache, which this script does not
 control: the same binary read 23,936 KiB with its pages evicted, 24,000
 after `cat` and 24,400 after a sha256 in 64 KiB reads (binarytrees,
 2026-12-02, up to 1.9%; docs/ledger/g3/2026-12-02-h6-premise2-closed.md).
-A verifiable cold cache is a follow-up.
+A verifiable cold cache is a follow-up (#1105).
 
 To show that the reading is the program's,
 `/bin/true` is measured the same way first, and a program whose peak is not
