@@ -1006,7 +1006,17 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    table does not list, or an object at a function its rows do not name,
    fails the step. A step
    of its own (`scripts/rt-cmp-dispatch.py --robigo-rt BIN`) does the same
-   for cmp.R's compile of every closure of base and the compiler. The
+   for cmp.R's compile of every closure of base and the compiler. Another
+   (`scripts/rt-jit-sweep.py --robigo-rt BIN`) compiles malformed calls of
+   every handler of cmp.R's inline, getter and setter tables
+   (`scripts/rt-jit-sweep.R`: each count of arguments, each empty in turn,
+   each kind of value where a handler indexes or tests one, assignment
+   places, one level of nesting) under `always` and under the routing,
+   witnessed: each outcome and value must be GNU R's
+   (`tests/rt/jit-sweep-gnu.txt`, recorded with `--record RSCRIPT`), the
+   routing's the same, every call cmp.R stops on handed off, and a `stop`
+   hand-off only for one (`crates/robigo-rt/src/compile/shape.rs` states
+   each handler's shape). The
    conformance runs once more
    with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
    `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps

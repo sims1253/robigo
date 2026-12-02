@@ -1583,6 +1583,17 @@ impl<'g> Comp<'g> {
                 let call = k(i.a[0]);
                 let Some(Item { what: What::Frame(f), starts }) = t.stack.pop() else { return Err(Need::Fail) };
                 let Fun::Builtin { prim, internal } = f.fun else { return Err(Need::Fail) };
+                // SAFETY: a live constant.
+                if !unsafe { check::proper_call(call) } {
+                    // cmpBuiltin's `e` of `.Internal(list(f, ...))` is the
+                    // list (cmpDotInternalCall), and bcEval hands the
+                    // builtin that list as its call; robigo-rt's builtins
+                    // take a call. The instruction raises; the rest of the
+                    // code runs as GNU R's
+                    self.unimplemented(call, "CALLBUILTIN of a constant that is not a call")?;
+                    self.push_at(t, f.dst, starts);
+                    return Ok(());
+                }
                 // SAFETY: as above.
                 unsafe { self.call_builtin(&f, prim, internal, call)? };
                 // the expression bcEval is at, for error() and warning():
@@ -1652,6 +1663,15 @@ impl<'g> Comp<'g> {
                     (*p, *p.add(1), if fb.std_len() > 2 { *p.add(2) } else { nil })
                 };
                 let r = self.push(t);
+                // SAFETY: a live constant.
+                if !unsafe { check::proper_pairlist(formals) } {
+                    // GNU R's MAKECLOSURE makes a closure of any formals
+                    // (mkCLOSXP checks only the body: cmp.R compiles
+                    // `function`(x, body) so); robigo-rt's closures take a
+                    // pairlist. The instruction raises; the rest of the code
+                    // runs as GNU R's
+                    return self.unimplemented(fb, "MAKECLOSURE of formals that are not a pairlist");
+                }
                 let mut m = Ins::new(Op::MkClosure);
                 m.a = r;
                 m.e = self.k(formals);

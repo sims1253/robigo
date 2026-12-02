@@ -883,6 +883,16 @@ def cmp_dispatch_step():
             ["python3", "scripts/rt-cmp-dispatch.py", "--robigo-rt", rt_binary()])
 
 
+def jit_sweep_step():
+    """The step that compiles malformed calls of every handler of cmp.R's
+    tables, routed and by cmp.R, against GNU R's recorded outcomes: the
+    routing hands off (`stop`) each call cmp.R stops on, and keeps only
+    what cmp.R compiles, witnessed (scripts/rt-jit-sweep.py)."""
+    return ("the JIT's compile of malformed calls of cmp.R's inline handlers, routed and by cmp.R, against GNU R's "
+            "recorded outcomes (scripts/rt-jit-sweep.py)", {},
+            ["python3", "scripts/rt-jit-sweep.py", "--robigo-rt", rt_binary()])
+
+
 def steps(crates):
     """(title, extra environment, command) for each step of the job."""
     pkgs = [x for c in crates for x in ("-p", c)]
@@ -952,6 +962,7 @@ def steps(crates):
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
         always_compiler_step(conformance),
         cmp_dispatch_step(),
+        jit_sweep_step(),
         witness_step(conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity

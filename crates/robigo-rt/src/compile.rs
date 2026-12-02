@@ -152,6 +152,7 @@ pub(crate) type NameSet = HashSet<(Name, bool), BuildHasherDefault<NameHasher>>;
 
 mod bctrans;
 pub(crate) mod crosscheck;
+mod shape;
 #[doc(hidden)]
 pub use crosscheck::Verdict;
 
@@ -2309,6 +2310,15 @@ impl<'g> Comp<'g> {
             self.emit(i);
             return Ok(());
         }
+        if t == SYMSXP && e == self.cx.missing_arg().sexp() && self.from_source() {
+            // R: cmp.R:cmp of an empty argument: a handler's local bound to
+            // it ("argument "test" is missing, with no default"), or the
+            // argument itself (cmpSym's findVar of "": "invalid first
+            // argument"). A compiler error, wherever cmp.R compiles one
+            // ([`shape`]). (A translation's special compiles what eval
+            // does with it.)
+            return Err(Need::Fail);
+        }
         if self.bc.is_some()
             && matches!(t, SYMSXP | LANGSXP)
             // SAFETY: as above.
@@ -2321,16 +2331,8 @@ impl<'g> Comp<'g> {
         }
         match t {
             SYMSXP => {
-                // SAFETY: a live symbol.
-                let dd = unsafe { e.gp() } & robigo_rtcore::DDVAL != 0;
-                let mut i = Ins::new(if dd { Op::GetDdVar } else { Op::GetVar });
-                i.a = dst;
-                i.e = self.k(e);
-                let mut i = self.at_depth(i, d, false);
-                if tail.vis() {
-                    i.fl |= F_VIS;
-                }
-                self.emit(i);
+                // SAFETY: the caller's contract.
+                unsafe { self.get_var(e, dst, d, tail) };
             }
             LANGSXP => {
                 // SAFETY: as above.
@@ -2804,6 +2806,15 @@ impl<'g> Comp<'g> {
     /// As for [`Comp::expr`]; `f` is a symbol.
     unsafe fn handler(&mut self, f: Sexp, e: Sexp) -> Result<Option<Handler>, Need> {
         let st = self.st;
+        // what the call's shape decides first: cmp.R's handler stops (an
+        // error: Need::Fail), or declines it
+        // SAFETY: the caller's contract.
+        unsafe {
+            let h = shape::Handler::of(cenv::name(self.cx, f));
+            if shape::verdict(self.cx, st, self.bc.as_ref().unwrap(), h, e)? == shape::Shape::Decline {
+                return Ok(None);
+            }
+        }
         let missing = self.cx.missing_arg().sexp();
         let dots = st.syms.dots;
         // `::` and `:::` (closures of GNU R's base, robigo-rt's specials):
@@ -3547,11 +3558,23 @@ impl<'g> Comp<'g> {
                 if any_dots || el.len() != 2 {
                     return Ok(None);
                 }
+                // `sym <- call[[3]]`, then `if (is.character(sym)) sym <-
+                // as.name(sym)`: an empty member is read (an error), a string
+                // is installTrChar's of its first element (none: "invalid
+                // data of mode 'character' (too short)", "" or a name that
+                // does not install: install's error; untranslated: the
+                // warning, cmp.R's to give), and `is.name(sym)` takes what
+                // is a name
+                // R: cmp.R:setGetterInlineHandler("$"), setSetterInlineHandler("$<-"); coerce.c:coerceToSymbol
                 let m = el[1].0;
                 let m = match m.typ() {
-                    STRSXP if m.std_len() == 1 => {
-                        cx.install((*(m.std_data() as *const Sexp)).char_bytes())?.as_ref().sexp()
-                    }
+                    _ if m == missing => return Err(Need::Fail),
+                    STRSXP if m.std_len() == 0 => return Err(Need::Fail),
+                    STRSXP => match cenv::install_tr(cx, *(m.std_data() as *const Sexp))? {
+                        Ok((sym, None)) => sym,
+                        Ok((_, Some(_))) => return Err(Need::Handoff(crate::purity::Reason::Warning)),
+                        Err(_) => return Err(Need::Fail),
+                    },
                     SYMSXP => m,
                     _ => return Ok(None),
                 };
@@ -3835,6 +3858,10 @@ impl<'g> Comp<'g> {
                 }
                 Special::If => {
                     // R: eval.c:do_if
+                    // (cmp.R's `if` handler takes an else branch only from
+                    // a call of three arguments, `length(e) == 4`: of more,
+                    // the first two alone; [`shape`] stopped fewer)
+                    let n = if n > 3 && self.from_source() { 2 } else { n };
                     if !(n == 2 || n == 3) {
                         return self.unimplemented(e, "an 'if' call that does not have 2 or 3 arguments");
                     }
@@ -3896,6 +3923,9 @@ impl<'g> Comp<'g> {
                 }
                 Special::For => {
                     // R: eval.c:do_for
+                    // (cmp.R's `for` handler takes e[[2]] to e[[4]] and
+                    // ignores more; [`shape`] stopped fewer)
+                    let n = self.source_arity(n, 3);
                     if n != 3 {
                         let msg = arity_msg(n, "for", 3);
                         return self.error_op(e, &msg, true);
@@ -3946,6 +3976,8 @@ impl<'g> Comp<'g> {
                 }
                 Special::While => {
                     // R: eval.c:do_while
+                    // (cmp.R's handler: e[[2]] and e[[3]], more ignored)
+                    let n = self.source_arity(n, 2);
                     if n != 2 {
                         let msg = arity_msg(n, "while", 2);
                         return self.error_op(e, &msg, true);
@@ -3970,6 +4002,8 @@ impl<'g> Comp<'g> {
                 }
                 Special::Repeat => {
                     // R: eval.c:do_repeat
+                    // (cmp.R's handler: e[[2]], more ignored)
+                    let n = self.source_arity(n, 1);
                     if n != 1 {
                         let msg = arity_msg(n, "repeat", 1);
                         return self.error_op(e, &msg, true);
@@ -4039,7 +4073,17 @@ impl<'g> Comp<'g> {
                     // leaves it at RETURN
                     let r = self.alloc();
                     let ctx = if self.profile == Profile::Bc { Tail::Ret } else { Tail::Yes };
-                    if n == 1 {
+                    if n == 1 && a[0].0 == self.cx.missing_arg().sexp() {
+                        // R: cmp.R:setInlineHandler("return"): of
+                        // `dots.or.missing(e)`, cmpSpecial: the special
+                        // evaluates its empty operand at run time, as eval
+                        // does (not cmp(), which stops on it: [`Comp::expr`])
+                        let p = self.pp + 2;
+                        let save = std::mem::replace(&mut self.pp, p);
+                        // (R_MissingArg is a symbol)
+                        self.get_var(a[0].0, r, d + 1, ctx);
+                        self.pp = save;
+                    } else if n == 1 {
                         self.expr_at(a[0].0, r, d + 1, self.pp + 2, ctx)?;
                     } else {
                         self.ld_nil(r, true);
@@ -4135,7 +4179,7 @@ impl<'g> Comp<'g> {
                                 }
                             }
                         }
-                        LANGSXP if self.bc.is_some() && crate::bcassign::check_assign(self.cx, lhs) => {
+                        LANGSXP if self.bc.is_some() && crate::bcassign::check_assign(self.cx, lhs) == Ok(true) => {
                             // cmp.R's cmpComplexAssign: the right-hand side,
                             // then the getter and setter calls of its plan
                             let plan = self.bc_assign_plan(lhs, a[1].0)?;
@@ -4278,6 +4322,8 @@ impl<'g> Comp<'g> {
                 Special::AndAnd | Special::OrOr => {
                     // R: logic.c:do_logic2
                     let op = if s == Special::AndAnd { 1 } else { 2 };
+                    // (cmp.R's handler: e[[2]] and e[[3]], more ignored)
+                    let n = self.source_arity(n, 2);
                     if n != 2 {
                         let msg = format!("'{}' operator requires 2 arguments", if op == 1 { "&&" } else { "||" });
                         return self.error_op(e, &msg, false);
@@ -4463,6 +4509,38 @@ impl<'g> Comp<'g> {
             self.free_to(mark);
         }
         Ok(())
+    }
+
+    /// The value of the symbol `e` into `dst`, as `eval` finds it.
+    ///
+    /// # Safety
+    /// `e` is a live symbol.
+    unsafe fn get_var(&mut self, e: Sexp, dst: Reg, d: u16, tail: Tail) {
+        // SAFETY: the caller's contract.
+        let dd = unsafe { e.gp() } & robigo_rtcore::DDVAL != 0;
+        let mut i = Ins::new(if dd { Op::GetDdVar } else { Op::GetVar });
+        i.a = dst;
+        i.e = self.k(e);
+        let mut i = self.at_depth(i, d, false);
+        if tail.vis() {
+            i.fl |= F_VIS;
+        }
+        self.emit(i);
+    }
+
+    /// A byte-code compile from source, cmp.R's job, as opposed to a
+    /// translation of cmp.R's code (whose specials compile what eval
+    /// does) or an `Eval` compile.
+    fn from_source(&self) -> bool {
+        self.bc.as_ref().is_some_and(|c| !c.is_translation())
+    }
+
+    /// The arguments a special's cmp.R handler reads, from a call of `n`:
+    /// cmp.R's handlers index `e[[2]]` to `e[[k + 1]]` and ignore the rest
+    /// (fewer were stopped by [`shape::verdict`]); elsewhere `n` itself,
+    /// for the arity error eval gives.
+    fn source_arity(&self, n: usize, k: usize) -> usize {
+        if n > k && self.from_source() { k } else { n }
     }
 
     /// Under `Eval`, a loop evaluated in the global environment is
@@ -4866,7 +4944,7 @@ unsafe fn check1arg(tag: Sexp, nil: Sexp, formal: &str) -> Option<String> {
 
 /// `CheckFormals`: every tag a symbol.
 // R: eval.c:CheckFormals
-unsafe fn check_formals(mut ls: Sexp, nil: Sexp) -> bool {
+pub(super) unsafe fn check_formals(mut ls: Sexp, nil: Sexp) -> bool {
     // SAFETY: the caller's contract: a live object.
     unsafe {
         if !matches!(ls.typ(), NILSXP | LISTSXP) {

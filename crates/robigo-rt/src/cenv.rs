@@ -174,6 +174,8 @@ pub struct Cenv<'g> {
     /// The compile is routed ([`crate::purity`]): a read that would run
     /// code is a hand-off ([`Cenv::routed`]).
     routes: bool,
+    /// A byte-code translation's ([`Cenv::for_translation`]).
+    translation: bool,
     _cx: std::marker::PhantomData<&'g Cx>,
 }
 
@@ -188,8 +190,17 @@ impl<'g> Cenv<'g> {
             chain: Vec::new(),
             top: None,
             routes: false,
+            translation: true,
             _cx: std::marker::PhantomData,
         }
+    }
+
+    /// Whether this is a byte-code translation's environment: the code
+    /// compiled is what an instruction of cmp.R's code does (a
+    /// `CALLSPECIAL`'s special, as eval runs it), not cmp.R's compile of
+    /// source.
+    pub fn is_translation(&self) -> bool {
+        self.translation
     }
 
     /// The compiler environment of code that runs in `env`
@@ -261,6 +272,7 @@ impl<'g> Cenv<'g> {
             chain,
             top: Some(top),
             routes: false,
+            translation: false,
             _cx: std::marker::PhantomData,
         })
     }
@@ -399,8 +411,9 @@ impl<'g> Cenv<'g> {
             (Some(Package::Base), Package::Base) => Ok(Some(InlineInfo { guard: info.guard })),
             // stats' handlers (cmpSimpleInternal of `safeStatsInternals`)
             // are not ported: robigo-rt has no stats namespace, so only one
-            // made by hand can name itself "stats"; it is left uncompiled
-            (Some(Package::Stats), Package::Stats) => Err(Need::Fail),
+            // made by hand can name itself "stats"; cmp.R's to compile (a
+            // compile that is not routed leaves it uncompiled)
+            (Some(Package::Stats), Package::Stats) => Err(Need::Handoff(crate::purity::Reason::Unported)),
             _ => Ok(None),
         }
     }
@@ -663,22 +676,18 @@ pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Op
     }
 }
 
-/// `getOption("topLevelEnvironment")`, `topenv`'s default target in
-/// cmp.R's two calls (`frameTypes`, `getInlineInfo`): the option as
-/// `.Internal(getOption())` reads it from base's `.Options`, through the
-/// reader rule ([`read`]). An environment is the target, and no option
-/// (or one whose value is NULL, GetOption1's `CAR` of no item) is none.
-/// Any other value, which `.Internal(topenv())` would pass over, and an
-/// options list that is no pairlist ("corrupted options list") are cmp.R's
-/// to take: a hand-off ([`crate::purity::Reason::Options`]).
+/// The option `name` as `GetOption1` finds it in base's `.Options` (and
+/// `getOption`, `.Internal(getOption())`), read through the reader rule
+/// ([`read`]): None when the list has no such item. An options list that
+/// is no pairlist ("corrupted options list") is cmp.R's to take: a
+/// hand-off ([`crate::purity::Reason::Options`]).
 ///
 /// # Safety
 /// Base's frame is live (it is immortal).
-// R: namespace.R:topenv; options.R:getOption; options.c:GetOption1,
-// do_getOption; envir.c:do_topenv
-unsafe fn toplevel_target(cx: &Cx) -> Result<Option<Sexp>, Need> {
+// R: options.c:GetOption1, FindTaggedItem, do_getOption
+pub unsafe fn option_value(cx: &Cx, name: &[u8]) -> Result<Option<Sexp>, Need> {
     use crate::purity::Reason;
-    let Some(tag) = cx.find_symbol(b"topLevelEnvironment") else { return Ok(None) };
+    let Some(tag) = cx.find_symbol(name) else { return Ok(None) };
     let tag = tag.as_ref().sexp();
     // SAFETY: the caller's contract.
     unsafe {
@@ -689,16 +698,51 @@ unsafe fn toplevel_target(cx: &Cx) -> Result<Option<Sexp>, Need> {
         }
         while l.typ() == LISTSXP {
             if l.tag() == tag {
-                let v = read(cx, l.car())?;
-                return match v.typ() {
-                    ENVSXP => Ok(Some(v)),
-                    NILSXP => Ok(None),
-                    _ => Err(Need::Handoff(Reason::Options)),
-                };
+                return Ok(Some(read(cx, l.car())?));
             }
             l = l.cdr();
         }
         Ok(None)
+    }
+}
+
+/// `getOption("topLevelEnvironment")`, `topenv`'s default target in
+/// cmp.R's two calls (`frameTypes`, `getInlineInfo`) ([`option_value`]).
+/// An environment is the target, and no option (or one whose value is
+/// NULL, GetOption1's `CAR` of no item) is none. Any other value, which
+/// `.Internal(topenv())` would pass over, is cmp.R's to take: a hand-off
+/// ([`crate::purity::Reason::Options`]).
+///
+/// # Safety
+/// Base's frame is live (it is immortal).
+// R: namespace.R:topenv; options.R:getOption; envir.c:do_topenv
+unsafe fn toplevel_target(cx: &Cx) -> Result<Option<Sexp>, Need> {
+    // SAFETY: the caller's contract.
+    let Some(v) = (unsafe { option_value(cx, b"topLevelEnvironment")? }) else { return Ok(None) };
+    // SAFETY: a live value.
+    match unsafe { v.typ() } {
+        ENVSXP => Ok(Some(v)),
+        NILSXP => Ok(None),
+        _ => Err(Need::Handoff(crate::purity::Reason::Options)),
+    }
+}
+
+/// Whether an assignment that extends a vector warns, as subassign.c's
+/// EnlargeVector reads `options("check.bounds")` at each one
+/// (`LOGICAL(GetOption1(...))[0]`, [`option_value`]): anything but a
+/// logical whose first element is FALSE. (options() keeps it a logical of
+/// one element; GNU R's start sets it FALSE.)
+///
+/// # Safety
+/// Base's frame is live (it is immortal).
+// R: subassign.c:EnlargeVector; options.c:do_options ("check.bounds")
+pub unsafe fn check_bounds(cx: &Cx) -> Result<bool, Need> {
+    // SAFETY: the caller's contract; a live value.
+    unsafe {
+        Ok(match option_value(cx, b"check.bounds")? {
+            Some(v) if v.typ() == LGLSXP && v.std_len() >= 1 => *(v.std_data() as *const i32) != 0,
+            _ => true,
+        })
     }
 }
 
@@ -2084,11 +2128,33 @@ pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) ->
         if b.typ() != LANGSXP || b.car() != st.syms.dot_internal {
             return Ok(None);
         }
-        let Some(&(icall, _)) = elements(cx, b, true).first() else { return Ok(None) };
+        // `icall <- b[[2]]`: out of bounds for `.Internal()`, a compiler
+        // error (a routed compile's hand-off as `stop`)
+        let Some(&(icall, _)) = elements(cx, b, true).first() else { return Err(Need::Fail) };
         // (`icall[[1]]` before its type is looked at; `icall[-1]` after)
         generic_on(icall)?;
-        if icall.typ() != LANGSXP {
-            return Ok(None);
+        // `ifun <- icall[[1]]`, then `typeof(ifun) == "symbol"`
+        match icall.typ() {
+            LANGSXP => {}
+            NILSXP => return Ok(None),
+            LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP if icall.std_len() == 0 => {
+                // subscript out of bounds
+                return Err(Need::Fail);
+            }
+            LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => return Ok(None),
+            VECSXP | EXPRSXP | LISTSXP => {
+                let first = if icall.typ() == LISTSXP { icall.car() } else { *(icall.std_data() as *const Sexp) };
+                // a symbol first: `.Internal(is.builtin.internal(...))`,
+                // then simpleArgs' `as.list(icall[-1])` of a list, which
+                // robigo-rt's compiler does not port
+                if first.typ() == SYMSXP {
+                    return Err(Need::Handoff(crate::purity::Reason::Unported));
+                }
+                return Ok(None);
+            }
+            // a symbol (the empty one: `icall` is missing), an environment,
+            // a function, ...: `[[` refuses it
+            _ => return Err(Need::Fail),
         }
         let ifun = icall.car();
         // .Internal(is.builtin.internal(as.name(ifun)))

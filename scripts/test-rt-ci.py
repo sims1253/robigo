@@ -740,6 +740,7 @@ class RtCi(unittest.TestCase):
         "scripts/rt-bc-mutate.py": "rt-ci's step after the tree; by hand, the checkout's tree (--checkout)",
         "scripts/rt-cmp-dispatch.py": "rt_trees.ensure before its compile of every closure (rt-ci's step "
                                        "after the tree)",
+        "scripts/rt-jit-sweep.py": "rt_trees.ensure before its runs (rt-ci's step after the tree)",
         "scripts/rt-srcref-tcache.sh": "writes its own tree with the binary it is given (R_KEEP_PKG_SOURCE=yes "
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
@@ -1638,7 +1639,7 @@ class RtCi(unittest.TestCase):
     def test_the_checked_in_handoff_list_is_well_formed(self):
         text = (HERE.parent / rt.JIT_HANDOFFS).read_text()
         names = {"fold", "fold-condition", "literal", "force", "active", "check-call", "options",
-                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref", "dispatch"}
+                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref", "dispatch", "unported"}
         for line in text.splitlines():
             if not line.strip() or line.startswith("#"):
                 continue
@@ -1821,6 +1822,98 @@ class CmpDispatch(unittest.TestCase):
             self.assertEqual(got, want, (n, table, out.getvalue()))
             self.assertEqual(done[-1][2], want == 0)
             self.assertFalse(os.path.exists(path))
+
+
+class JitSweep(unittest.TestCase):
+    """scripts/rt-jit-sweep.py: the JIT's compile of malformed calls of
+    cmp.R's handlers, routed and by cmp.R, against GNU R's recording."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec_ = importlib.util.spec_from_file_location("rt_jit_sweep", HERE / "rt-jit-sweep.py")
+        cls.js = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(cls.js)
+
+    def test_rt_ci_runs_it_in_the_modes_shard_after_the_tree(self):
+        crates = ["robigo-rt", "robigo-rtapi"]
+        steps = rt.steps(crates)
+        mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-jit-sweep.py"]]
+        self.assertEqual(len(mine), 1)
+        title, env, cmd = mine[0]
+        self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
+        self.assertEqual(env, {})
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
+        self.assertLess(tree, steps.index(mine[0]))
+
+    def test_the_recording_is_whole(self):
+        rec = self.js.read_recording()
+        self.assertGreaterEqual(rec["count"], 18000)
+        self.assertEqual(rec["value"], self.js.VALUE)
+        # GNU R stops on a fifth of the forms, of each handler's kind
+        self.assertGreater(len(rec["stops"]), 3000)
+        for id_ in (".Internal/0", "if/1", "for/3/mis1", "return/1/mis1", "$/2/na2", "<<-/target:call0"):
+            self.assertEqual(id_ in rec["stops"], id_ != "return/1/mis1", id_)
+
+    def test_the_script_covers_every_handler_table(self):
+        src = self.js.SCRIPT
+        with open(src) as f:
+            text = f.read()
+        for table in ("inlineHandlers", "getterInlineHandlers", "setterInlineHandlers"):
+            self.assertIn(f"cns${table}", text)
+        self.assertIn("ROBIGO_SWEEP_SHARD", text)
+
+    def judge(self, always, auto, ho=None, bad=(), watched=None, stops=("a",)):
+        ids = list(always)
+        rec = {"count": len(ids), "sha": self.js.ids_digest(ids), "value": "2", "stops": set(stops)}
+        rows = {"always": {k: (v, "2") for k, v in always.items()}, "auto": {k: (v, "2") for k, v in auto.items()}}
+        ho = {} if ho is None else ho
+        kept = sum(1 for k in auto if not ho.get(k))
+        return self.js.judge(rec, {len(ids)}, rows, ids, ho, list(bad), kept if watched is None else watched)
+
+    def test_judge_passes_the_routing_that_matches(self):
+        # `a` stopped by cmp.R and handed off; `b` kept by V2
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]})
+        self.assertEqual(got, [])
+
+    def test_judge_fails_each_kind_of_difference(self):
+        cases = [
+            # always is not GNU R's
+            (({"a": "bytecode", "b": "bytecode"}, {"a": "bytecode", "b": "language"}, {"a": ["check-call"]}),
+             "always: outcome: a"),
+            # V2 kept a compile cmp.R stops on
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {}), "auto: stop kept: a"),
+            # a stop hand-off of a form cmp.R compiles
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "bytecode"}, {"a": ["stop"], "b": ["stop"]}),
+             "auto: false stop: b"),
+            # a hand-off whose compile did not keep byte code
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"},
+              {"a": ["stop"], "b": ["dispatch"]}), "auto: outcome: b"),
+        ]
+        for args, want in cases:
+            got = self.judge(*args)
+            self.assertTrue(any(p.startswith(want) for p in got), (want, got))
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         bad=["violation\t--vanilla\tf\ta condition was signalled"])
+        self.assertTrue(any(p.startswith("witness: violation") for p in got), got)
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         watched=0)
+        self.assertTrue(any(p.startswith("witness: watched") for p in got), got)
+        # forms that did not run, or other ids than the recording's
+        rec = {"count": 3, "sha": "x", "value": "2", "stops": set()}
+        got = self.js.judge(rec, {2}, {"always": {}, "auto": {}}, ["a", "b"], {}, [], 0)
+        self.assertTrue(any("re-record" in p for p in got), got)
+        self.assertTrue(any(p.startswith("always: forms run: 0 of 3") for p in got), got)
+
+    def test_handoffs_are_the_forms_marked_before_them(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "h.txt")
+        with open(path, "w") as f:
+            f.write("--vanilla\tbrowser\n#form\ta\n#form\tb\n--vanilla\tstop\n--vanilla\tcheck-call\n")
+        self.assertEqual(self.js.handoffs(path), {"b": ["stop", "check-call"]})
+        self.assertEqual(self.js.handoffs(os.path.join(d.name, "none")), {})
 
 
 class OvershootReportOnly(unittest.TestCase):

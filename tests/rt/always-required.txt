@@ -100,7 +100,11 @@ tests/rt/jit/compile-route-rebound-plus.R
 tests/rt/jit/compile-route-registered-method.R
 tests/rt/jit/compile-route-reloaded-compiler.R
 tests/rt/jit/compile-route-simple-internal-body-class.R
+tests/rt/jit/compile-route-simple-internal-env-arg.R
 tests/rt/jit/compile-route-simple-internal-formals-class.R
+tests/rt/jit/compile-route-simple-internal-short.R
+tests/rt/jit/compile-route-simple-internal-symarg.R
+tests/rt/jit/compile-route-simple-internal-zero-length.R
 tests/rt/jit/compile-route-srcref-classed-block.R
 tests/rt/jit/compile-route-srcref-method.R
 tests/rt/jit/compile-route-srcref-na-class.R

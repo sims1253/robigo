@@ -112,7 +112,11 @@ tests/rt/jit/compile-route-primitive-check-call.R	check-call	1
 tests/rt/jit/compile-route-registered-method.R	dispatch	1
 tests/rt/jit/compile-route-reloaded-compiler.R	entry-point	1
 tests/rt/jit/compile-route-simple-internal-body-class.R	dispatch	2
+tests/rt/jit/compile-route-simple-internal-env-arg.R	stop	1
 tests/rt/jit/compile-route-simple-internal-formals-class.R	dispatch	2
+tests/rt/jit/compile-route-simple-internal-short.R	stop	1
+tests/rt/jit/compile-route-simple-internal-symarg.R	stop	1
+tests/rt/jit/compile-route-simple-internal-zero-length.R	stop	1
 tests/rt/jit/compile-route-srcref-classed-block.R	srcref	1
 tests/rt/jit/compile-route-srcref-method.R	dispatch	8
 tests/rt/jit/compile-route-srcref-na-class.R	srcref	1
@@ -128,6 +132,7 @@ tests/rt/jit/early-bytecode-depth.R	depth	1
 tests/rt/jit/fold.R	fold-condition	2
 tests/rt/jit/namespace.R	run	1
 tests/rt/jit/namespace.R	stop	6
+tests/rt/jit/route-check-bounds.R	warning	1
 tests/rt/jit/symbol-install-name.R	stop	2
 tests/rt/jit/threshold.R	browser	2
 tests/rt/jit/translate-warning-asname.R	warning	1

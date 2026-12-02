@@ -115,18 +115,25 @@ pub unsafe fn same_but_codes(a: Sexp, b: Sexp, same: &dyn Fn(Sexp, Sexp) -> bool
 /// cmp.R's `checkAssign` for the target `place`: a symbol, or calls whose
 /// functions are symbols (or `pkg::f`) down to a symbol. Otherwise the
 /// compiler leaves the assignment to `<-` itself (`cmpSpecial`), the AST's.
+/// Err where checkAssign stops: an empty target (`typeof(place)` reads it),
+/// a call without an argument on the way down (`place[[2]]`: "subscript out
+/// of bounds"), or one whose first argument is empty.
 ///
 /// # Safety
 /// `place` is live.
 // R: cmp.R:checkAssign
-pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> bool {
+pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> Result<bool, ()> {
     let st = prims::state(cx);
     let nil = cx.nil().sexp();
+    let missing = cx.missing_arg().sexp();
     // SAFETY: the caller's contract.
     unsafe {
         let mut p = place;
+        if p == missing {
+            return Err(());
+        }
         if p.typ() == SYMSXP || (p.typ() == STRSXP && p.std_len() == 1) {
-            return true;
+            return Ok(true);
         }
         while p.typ() == LANGSXP {
             let fun = p.car();
@@ -137,12 +144,18 @@ pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> bool {
                     && (el[0].0 == st.syms.double_colon || el[0].0 == st.syms.triple_colon)
             };
             if fun.typ() != SYMSXP && !colon {
-                return false;
+                return Ok(false);
             }
             let rest = p.cdr();
-            p = if rest == nil { nil } else { rest.car() };
+            if rest == nil {
+                return Err(());
+            }
+            p = rest.car();
+            if p == missing {
+                return Err(());
+            }
         }
-        p.typ() == SYMSXP
+        Ok(p.typ() == SYMSXP)
     }
 }
 

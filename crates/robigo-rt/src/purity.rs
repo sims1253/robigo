@@ -55,6 +55,16 @@
 //! setting it on such a closure as a watched change
 //! ([`robigo_rtcore::Cx::watched_changes`]), as a write of a function into
 //! base is.
+//!
+//! Not read yet as GNU R reads it: `R_IsNamespaceEnv` takes a frame's
+//! `.__NAMESPACE__.` and its `spec` with `findVarInFrame3(..., TRUE)`,
+//! which runs an active binding; robigo-rt's
+//! [`crate::dispatch::is_namespace_env`] passes over one (no namespace).
+//! cmp.R's `frameTypes` and `topenv` ask it of every frame of a compile's
+//! environment. Whoever makes it read through an active binding must make
+//! [`crate::cenv::Cenv::of_env`] hand off ([`Reason::Active`]) for a frame
+//! that binds either actively, as [`crate::cenv`]'s reader rule does for
+//! the other bindings cmp.R reads.
 
 #![allow(unsafe_code)]
 
@@ -134,11 +144,20 @@ pub enum Reason {
     /// (`body(f)[1]`, `as.list(e)`, `e[[i]]`, `length(e)`: cmp.R:1072-1155,
     /// 2982).
     Dispatch,
+    /// cmp.R compiles code robigo-rt's compiler has no port of: a
+    /// `function` call whose formals are not a pairlist of names (cmp.R
+    /// makes them a MAKECLOSURE's, whose closure robigo-rt cannot make:
+    /// the translation raises there), a `.Internal` of a list whose first
+    /// element is a symbol (`cmpBuiltin` of the list as its call; and
+    /// `is.simpleInternal`'s of one in a definition), a handler of stats'
+    /// (`safeStatsInternals`, for a frame made by hand that names itself
+    /// stats: robigo-rt has none).
+    Unported,
 }
 
 impl Reason {
     /// Every reason, in [`Reason::index`] order.
-    pub const ALL: [Reason; 15] = [
+    pub const ALL: [Reason; 16] = [
         Reason::Fold,
         Reason::FoldCondition,
         Reason::Literal,
@@ -154,6 +173,7 @@ impl Reason {
         Reason::Browser,
         Reason::Srcref,
         Reason::Dispatch,
+        Reason::Unported,
     ];
 
     /// Its index in [`Reason::ALL`].
@@ -179,6 +199,7 @@ impl Reason {
             Reason::Browser => "browser",
             Reason::Srcref => "srcref",
             Reason::Dispatch => "dispatch",
+            Reason::Unported => "unported",
         }
     }
 }
@@ -407,7 +428,8 @@ pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore
 /// loaded, and the one registered now the one watched, [`watched`]), no
 /// write into the handler tables cmp.R reads ([`WATCHED_TABLES`]), no
 /// method cmp.R's S3 dispatches may find defined since then
-/// ([`WATCHED_METHODS`]), `attr()` gives no partial match's warning, and
+/// ([`WATCHED_METHODS`]), `attr()` gives no partial match's warning, an
+/// assignment that extends a vector none (`check.bounds`), and
 /// `compilerOptions`, as
 /// `make.toplevelContext`'s four `getCompilerOption` reads see it, is the
 /// default: the binding of `compilerOptions` an environment, its four
@@ -434,6 +456,13 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     // (cmp.R's `attr()` reads would warn of a partial match: the `srcref`
     // of code, a frame's `name`; FALSE by default)
     if cx.warn_partial_match_attr() {
+        return Err(Need::Handoff(Reason::Warning));
+    }
+    // (cmp.R's assignments that extend a vector, `labels[[name]] <-
+    // codeCount` and others, warn under `check.bounds`, which
+    // subassign.c's EnlargeVector reads at each one; FALSE by default)
+    // SAFETY: the caller's contract.
+    if unsafe { crate::cenv::check_bounds(cx)? } {
         return Err(Need::Handoff(Reason::Warning));
     }
     // SAFETY: the caller's contract.
@@ -714,6 +743,13 @@ pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {
         return Err(Need::Handoff(Reason::Dispatch));
     }
     if cx.warn_partial_match_attr() {
+        return Err(Need::Handoff(Reason::Warning));
+    }
+    // (cmp.R's assignments that extend a vector, `labels[[name]] <-
+    // codeCount` and others, warn under `check.bounds`, which
+    // subassign.c's EnlargeVector reads at each one; FALSE by default)
+    // SAFETY: the caller's contract.
+    if unsafe { crate::cenv::check_bounds(cx)? } {
         return Err(Need::Handoff(Reason::Warning));
     }
     // SAFETY: the caller's contract.
