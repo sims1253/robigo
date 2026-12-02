@@ -23,7 +23,9 @@ hand-offs reported), and checks:
   the user's and make the code V2 made) saw no violation;
 - auto against always, as each runs the form (f(1000L), but for the forms
   that may loop, wait or read): the same value, visibility or error, and
-  the same output on stderr (each form's, by the script's "#form" lines).
+  the same output on stderr (each form's, by the script's "#form" lines);
+- auto witnessed against a plain auto run (no witness, no report): the
+  same rows and output, so that the witness checks what a plain run runs.
 
 A form of KNOWN_STOPS that GNU R stops on and robigo-rt's cmp.R compiles,
 in both modes, is excused its "always: outcome" and "auto: stop kept": a
@@ -51,7 +53,7 @@ VALUE = "2"
 # (id pattern, the runtime gap): GNU R's stops robigo-rt's cmp.R does not
 # make, in either mode (C1's round 8 follow-ups)
 KNOWN_STOPS = [
-    (r"/(tagbad|symbad2)$", "deparse() of a call with a name not valid in UTF-8: GNU R's errors (\"invalid "
+    (r"/(tagbad|symbad[23])$", "deparse() of a call with a name not valid in UTF-8: GNU R's errors (\"invalid "
      "multibyte string at '<ff>'\"), robigo-rt's prints it; cmp.R's checkCall deparses the call into its "
      "message"),
     (r"^(strfun:bytes/|<-/placefun:bytes$)", "switch() on a \"bytes\" string: GNU R's translateChar errors "
@@ -146,7 +148,9 @@ def record(rscript):
 
 
 def handoffs(path):
-    """{id: [reason, ...]} of a hand-off report the script marked."""
+    """{id: [reason, ...]} of a hand-off report the script marked: those
+    after a form's mark, up to its run's (\"#form<TAB>id<TAB>run\", whose
+    compiles are not the form's)."""
     out, cur = {}, None
     try:
         f = open(path, errors="replace")
@@ -155,8 +159,8 @@ def handoffs(path):
     with f:
         for line in f:
             parts = line.rstrip("\n").split("\t")
-            if parts[0] == "#form" and len(parts) == 2:
-                cur = parts[1]
+            if parts[0] == "#form":
+                cur = parts[1] if len(parts) == 2 else None
             elif len(parts) >= 2 and cur is not None:
                 out.setdefault(cur, []).append(parts[-1])
     return out
@@ -189,8 +193,8 @@ def run(binary, jobs, tmp):
     shards = max(1, jobs // 2)
     procs = []
     for i in range(shards):
-        for mode in ("always", "auto"):
-            extra = {"ROBIGO_RT_COMPILER": mode, "ROBIGO_SWEEP_SHARD": f"{i}/{shards}"}
+        for mode in ("always", "auto", "plain"):
+            extra = {"ROBIGO_RT_COMPILER": "auto" if mode == "plain" else mode, "ROBIGO_SWEEP_SHARD": f"{i}/{shards}"}
             if mode == "auto":
                 extra.update(ROBIGO_JIT_WITNESS=os.path.join(tmp, f"w{i}.txt"),
                              ROBIGO_JIT_HANDOFF_REPORT=os.path.join(tmp, f"h{i}.txt"))
@@ -200,8 +204,8 @@ def run(binary, jobs, tmp):
                                  stderr=err, text=True)
             procs.append((mode, i, p, out, err))
     problems = []
-    rows = {"always": {}, "auto": {}}
-    output = {"always": {}, "auto": {}}
+    rows = {"always": {}, "auto": {}, "plain": {}}
+    output = {"always": {}, "auto": {}, "plain": {}}
     counts = set()
     for mode, i, p, out, err in procs:
         code = p.wait()
@@ -238,12 +242,13 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None):
     "auto": ...}, the ids in the script's order, the hand-offs ({id:
     [reason]}), the witness's violation lines, the compiles it watched,
     and what each form printed on stderr ({"always": {id: [line]}, "auto":
-    ...}); `known`, KNOWN_STOPS by default."""
+    ...}); `known`, KNOWN_STOPS by default. A "plain" entry of `rows` (and
+    `output`), the auto run without the witness, must be the witnessed's."""
     problems = []
     if counts != {rec["count"]}:
         problems.append(f"the script printed {sorted(map(str, counts))} forms, the recording has {rec['count']}: "
                         "re-record it (--record)")
-    for mode in ("always", "auto"):
+    for mode in rows:
         if len(rows[mode]) != rec["count"]:
             problems.append(f"{mode}: forms run: {len(rows[mode])} of {rec['count']}")
     if ids_digest(ids) != rec["sha"]:
@@ -288,6 +293,12 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None):
             kept_stop.append(id_)
         if "stop" in h and id_ not in stops:
             false_stop.append(id_)
+    for id_ in sorted(rows.get("plain", {})):
+        if id_ in rows["auto"] and rows["plain"][id_] != rows["auto"][id_]:
+            problems.append(f"plain: run: {id_}: {rows['plain'][id_]!r}, witnessed {rows['auto'][id_]!r}")
+        if output is not None and "plain" in output and output["plain"].get(id_, []) != output["auto"].get(id_, []):
+            problems.append(f"plain: output: {id_}: {output['plain'].get(id_, [])!r}, witnessed "
+                            f"{output['auto'].get(id_, [])!r}")
     for id_ in kept_stop:
         problems.append(f"auto: stop kept: {id_}: cmp.R stops on it, and V2 kept the compile (no hand-off)")
     for id_ in false_stop:
@@ -320,7 +331,8 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--robigo-rt", help="sweep with this binary")
     ap.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 8),
-                    help="processes at once (half always, half auto; default: the CPUs, at most 8)")
+                    help="shards times two (each shard runs always, auto witnessed and auto plain; default: the "
+                         "CPUs, at most 8)")
     ap.add_argument("--record", metavar="RSCRIPT", help="record GNU R's outcomes with this Rscript")
     a = ap.parse_args(argv)
     if bool(a.robigo_rt) == bool(a.record):
@@ -336,7 +348,7 @@ def main(argv):
         print(f"::error::rt-jit-sweep: ... and {len(problems) - 200} more")
     kinds = {}
     for p in problems:
-        k = ": ".join(p.split(": ")[:2]) if p.startswith(("always: ", "auto: ", "witness: ")) else "run"
+        k = ": ".join(p.split(": ")[:2]) if p.startswith(("always: ", "auto: ", "plain: ", "witness: ")) else "run"
         kinds[k] = kinds.get(k, 0) + 1
     for k, n in sorted(kinds.items()):
         print(f"rt-jit-sweep: {k}: {n} problem(s)")

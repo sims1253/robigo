@@ -90,6 +90,7 @@ tests/rt/jit/compile-route-frame-name-class-base.R
 tests/rt/jit/compile-route-frame-name-class.R
 tests/rt/jit/compile-route-function-body-builtin.R
 tests/rt/jit/compile-route-guard-dropped.R
+tests/rt/jit/compile-route-guard-jump-nested.R
 tests/rt/jit/compile-route-guard-jump-operand.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
@@ -103,6 +104,7 @@ tests/rt/jit/compile-route-loop-visible-body.R
 tests/rt/jit/compile-route-loop-visible.R
 tests/rt/jit/compile-route-method-base-enclosure.R
 tests/rt/jit/compile-route-method-context.R
+tests/rt/jit/compile-route-missok-vis.R
 tests/rt/jit/compile-route-ns-env-class.R
 tests/rt/jit/compile-route-ns-imports-base-method.R
 tests/rt/jit/compile-route-ns-imports-class.R
@@ -133,6 +135,7 @@ tests/rt/jit/compile-route-tag-valid.R
 tests/rt/jit/compile-route-tfpi.R
 tests/rt/jit/compile-route-toplevel-env-active.R
 tests/rt/jit/compile-route-toplevel-env-syssource.R
+tests/rt/jit/compile-route-toplevel-loop-return.R
 tests/rt/jit/compile-route-toploop-twins.R
 tests/rt/jit/compile-route-tz-cache.R
 tests/rt/jit/compile-scratch.R

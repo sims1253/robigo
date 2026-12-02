@@ -157,6 +157,47 @@ pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
     out
 }
 
+/// The expressions of the translated plan `t`'s steps (each step's
+/// function, `pkg::f`, and its call's arguments after the object), each
+/// with the same of the port's plan `s` and where: the expressions whose
+/// code cmp.R compiles inline in the assignment (the translation's slices)
+/// are among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of
+/// each (kept on the port's expression).
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract, as in `code_args`.
+    unsafe {
+        let elt = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let list = |x: Sexp, n: usize| x.typ() == VECSXP && x.std_len() as usize == n;
+        if !list(t, PLAN_LEN) || !list(s, PLAN_LEN) {
+            return out;
+        }
+        for (p, side) in [(P_GETTERS, "getter"), (P_SETTERS, "setter")] {
+            let (x, y) = (elt(t, p), elt(s, p));
+            let n = x.std_len() as usize;
+            if !list(x, n) || !list(y, n) {
+                continue;
+            }
+            for j in 0..n {
+                let (ts, ss) = (elt(x, j), elt(y, j));
+                if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
+                    continue;
+                }
+                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT)));
+                let a = crate::cenv::elements(cx, elt(ts, S_CALL), true);
+                let b = crate::cenv::elements(cx, elt(ss, S_CALL), true);
+                for (k, (&(u, _), &(v, _))) in a.iter().zip(&b).enumerate().skip(1) {
+                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// cmp.R's `checkAssign` for the target `place`: a symbol, or calls whose
 /// functions are symbols (or `pkg::f`) down to a symbol. Otherwise the
 /// compiler leaves the assignment to `<-` itself (`cmpSpecial`), the AST's.

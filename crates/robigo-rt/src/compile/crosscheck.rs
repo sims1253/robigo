@@ -105,8 +105,8 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::BrFalse => ([X, R, X, C, X, X], true),
         Op::Guard => ([C0, X, C, C, X, X], true),
         Op::GetFun => ([W, X, C, C, I, X], false),
-        // (a translated call's promise codes: the from-source compiler's
-        // promises have none)
+        // (a translated call's promise codes, `CallCodes`' f: compared with
+        // the codes the port cached on the call's arguments, [`walk`])
         Op::Call | Op::CallCodes => ([W, R, X, C, X, X], false),
         Op::CallBuiltin | Op::Internal => ([W, Win, I, C, C, C0], false),
         Op::Arith | Op::Relop | Op::Logic => ([W, R, R, C, C, I], false),
@@ -208,11 +208,14 @@ fn reachable(ins: &[Ins], returns: impl Fn(usize) -> bool) -> Vec<bool> {
 
 /// Where control at `k` leaves the code, if it does without doing more
 /// than jump, drop (the instructions the normal form drops) and set the
-/// visibility: the register the `Ret` (or `Return`) it reaches returns,
-/// read through the `Move`s on the way, and the visibility it leaves (the
+/// visibility: the register the `Ret` or `Return` it reaches returns,
+/// read through the `Move`s on the way, the visibility it leaves (the
 /// `Ret`'s, else the last `SetVis`'s: 1 visible, 2 invisible, 0 as it
-/// was), and the instructions on the way.
-fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>)> {
+/// was), the instructions on the way, and which of the two it is: a
+/// `Ret` ends this code (cmp.R's RETURN), a `Return` searches for a
+/// function's context (RETURNJMP), which differ in a loop's code compiled
+/// at top level and in a loop's region.
+fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
     // the Moves and Clears on the way, in order: (to, from) a Move, (lo, hi)
     // the registers lo..hi a Clear clears (`from` None)
     let (mut j, mut ops, mut vis, mut path) = (k, Vec::new(), 0u16, Vec::new());
@@ -232,7 +235,7 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>)> {
                     }
                 }
                 let g = if i.op == Op::Ret { i.g } else { 0 };
-                return Some((r, if g != 0 { g } else { vis }, path));
+                return Some((r, if g != 0 { g } else { vis }, path, i.op));
             }
             Op::Jmp => j = i.target(),
             Op::Nop => j += 1,
@@ -326,7 +329,7 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 /// [`exit`]) read as a `Ret` of the value it returns with the visibility
 /// it leaves, a `Return` as one that keeps the visibility, a jump to the
 /// next instruction dropped.
-fn normalize(b: &Built) -> (Vec<Norm>, usize) {
+fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize) {
     let (ins, laid) = laid_out(&b.ins);
     let ins = &ins[..];
     // where a chain of jumps from `k` lands, past the clears before a
@@ -343,7 +346,7 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
         k
     };
     // a jump that leaves the code
-    let ret = |k: usize| exit(ins, k).map(|(r, vis, _)| (r, vis));
+    let ret = |k: usize| exit(ins, k).map(|(r, vis, _, op)| (r, vis, op));
     let live = reachable(ins, |k| ret(k).is_some());
     let mut keep: Vec<bool> = ins.iter().zip(&live).map(|(i, &l)| l && !dropped(i)).collect();
     // the instructions a jump lands on (one that leaves the code lands
@@ -360,9 +363,9 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
     for (k, i) in ins.iter().enumerate() {
         if live[k]
             && i.op == Op::SetVis
-            && let Some((r, vis, path)) = exit(ins, k)
+            && let Some((r, vis, path, op)) = exit(ins, k)
         {
-            vis_exit[k] = Some((r, vis));
+            vis_exit[k] = Some((r, vis, op));
             for (n, &j) in path.iter().enumerate().skip(1) {
                 if j != k + n || targets.contains(&j) {
                     break;
@@ -429,13 +432,13 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
             }
             // a way out: the value returned, the visibility left
             let r = match i.op {
-                Op::Ret => Some((i.b, i.g)),
-                Op::Return => Some((i.b, 0)),
+                Op::Ret => Some((i.b, i.g, Op::Ret)),
+                Op::Return => Some((i.b, 0, Op::Return)),
                 Op::Jmp => ret(k),
                 Op::SetVis => vis_exit[k],
                 _ => None,
             };
-            if let Some((r, mut vis)) = r {
+            if let Some((r, mut vis, way)) = r {
                 // the instruction before, when only it falls through to the
                 // way out (no jump lands between) and runs no code after it
                 // sets the visibility (a load of a constant or a closure, not a
@@ -452,8 +455,15 @@ fn normalize(b: &Built) -> (Vec<Norm>, usize) {
                         vis = 1;
                     }
                 }
+                // a part's end (an inline argument's code, [`parts`]): its
+                // value is the operation's operand, whose visibility nothing
+                // reads (cmp.R compiles it in an argument context, the port
+                // as a code of its own)
+                if part && way == Op::Ret {
+                    vis = 0;
+                }
                 out.push(Norm {
-                    op: Op::Ret,
+                    op: way,
                     fl: 0,
                     regs: vec![read(&defs, r)],
                     writes: Vec::new(),
@@ -833,9 +843,14 @@ const NESTED_DEPTH: usize = 32;
 /// the code of each nested function, its byte code translated against the
 /// port's compiled code, the same way. The line lists the expected classes
 /// the walk passed, or says where the first unexpected difference is.
-pub fn compare(cx: &Cx, what: &str, t: &Built, s: &Built) -> Result<Finding, crate::cenv::Need> {
+pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Finding, crate::cenv::Need> {
     let mut classes: Vec<(&'static str, usize)> = Vec::new();
-    let r = walk(cx, t, s, &mut classes, 0)?;
+    let mut exprs = Vec::new();
+    let r = walk(cx, &t.built, s, &mut classes, 0, &mut exprs, false)?;
+    let r = match r {
+        None => parts(cx, &t.parts, &mut exprs, &mut classes, 0)?,
+        r => r,
+    };
     let listed =
         || classes.iter().map(|(c, n)| if *n > 1 { format!("{c} x{n}") } else { (*c).to_owned() }).collect::<Vec<_>>();
     Ok(match r {
@@ -857,8 +872,10 @@ fn walk(
     s: &Built,
     classes: &mut Vec<(&'static str, usize)>,
     depth: usize,
+    exprs: &mut Vec<(Sexp, Sexp)>,
+    part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
-    let ((nt, laid), (ns, _)) = (normalize(t), normalize(s));
+    let ((nt, laid), (ns, _)) = (normalize(t, part), normalize(s, part));
     for _ in 0..laid {
         count(classes, "a `for` loop's step laid after its body (cmpForBody)");
     }
@@ -958,7 +975,7 @@ fn walk(
             match super::translate_for_check(cx, bc)? {
                 Ok(mut it) => {
                     // (the port's code decoded: its slot indices are 0)
-                    for i in &mut it.ins {
+                    for i in &mut it.built.ins {
                         if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                             i.f = 0;
                         }
@@ -968,7 +985,11 @@ fn walk(
                 Err((_, why)) => return Ok(Some(format!("the nested function at {a} is not translated: {why}"))),
             }
         };
-        if let Some(d) = walk(cx, &inner_t, &inner_s, classes, depth + 1)? {
+        let mut inner = Vec::new();
+        if let Some(d) = walk(cx, &inner_t.built, &inner_s, classes, depth + 1, &mut inner, false)? {
+            return Ok(Some(format!("in the nested function at {a}: {d}")));
+        }
+        if let Some(d) = parts(cx, &inner_t.parts, &mut inner, classes, depth + 1)? {
             return Ok(Some(format!("in the nested function at {a}: {d}")));
         }
     }
@@ -998,6 +1019,8 @@ fn walk(
                 && let (Some(&x), Some(&y)) = (nt[a].consts.first(), ns[b].consts.first())
             {
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
+                // (the expressions of its inline codes, for [`parts`])
+                exprs.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
             }
         }
         for (what, bc, arg) in pairs {
@@ -1016,7 +1039,7 @@ fn walk(
                         let mut is = crate::code::decode(code);
                         // (slot indices: a promise's code is indexed for
                         // the frame it is forced in, the translation's not)
-                        for i in it.ins.iter_mut().chain(is.ins.iter_mut()) {
+                        for i in it.built.ins.iter_mut().chain(is.ins.iter_mut()) {
                             if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                                 i.f = 0;
                             }
@@ -1028,9 +1051,66 @@ fn walk(
                     }
                 }
             };
-            if let Some(d) = walk(cx, &inner_t, &inner_s, classes, depth + 1)? {
+            let mut inner = Vec::new();
+            if let Some(d) = walk(cx, &inner_t.built, &inner_s, classes, depth + 1, &mut inner, false)? {
                 return Ok(Some(format!("in the promise code of {what} of the call at {a}: {d}")));
             }
+            if let Some(d) = parts(cx, &inner_t.parts, &mut inner, classes, depth + 1)? {
+                return Ok(Some(format!("in the promise code of {what} of the call at {a}: {d}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The codes of the arguments cmp.R compiles inline (a subassignment's
+/// index, a getter's or setter's `pkg::f` head; the translation's slices of
+/// its code, [`super::Checked::parts`]), each against the code the port
+/// compiled for the same expression of its plan and keeps on it
+/// ([`Comp::arg_code`]), walked as a promise's code is. `exprs` pairs the
+/// translated plans' expressions with the port's (the walk's of the paired
+/// complex assignments, and of each part's code, which come before the
+/// parts inside it).
+// R: cmp.R:cmpSubassignDispatch, cmpIndices, cmpSetterDispatch, cmpGetterDispatch
+fn parts(
+    cx: &Cx,
+    parts: &[(Sexp, Sexp)],
+    exprs: &mut Vec<(Sexp, Sexp)>,
+    classes: &mut Vec<(&'static str, usize)>,
+    depth: usize,
+) -> Result<Option<String>, crate::cenv::Need> {
+    if depth >= NESTED_DEPTH {
+        return Ok(None);
+    }
+    for &(arg, code_t) in parts {
+        let Some(&(_, arg_s)) = exprs.iter().find(|p| p.0 == arg) else {
+            return Ok(Some(format!(
+                "the inline code of the argument {} is not in a complex assignment the walk paired",
+                deparsed(cx, arg)
+            )));
+        };
+        // SAFETY: the translation's live code object and the source's
+        // live call; the port's code, when there is one, a code object.
+        let (mut it, mut is) = unsafe {
+            let Some(code_s) = (arg_s.typ() == robigo_heap::types::LANGSXP)
+                .then(|| crate::code::cached(cx, arg_s.aux(), crate::ir::Profile::Bc))
+                .flatten()
+            else {
+                return Ok(Some(format!(
+                    "the inline code of the argument {} is cmp.R's, and the port has none",
+                    deparsed(cx, arg)
+                )));
+            };
+            (crate::code::decode(code_t), crate::code::decode(code_s))
+        };
+        // (slot indices: the port's are its frame's, the translation's not)
+        for i in it.ins.iter_mut().chain(is.ins.iter_mut()) {
+            if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
+                i.f = 0;
+            }
+        }
+        if let Some(d) = walk(cx, &it, &is, classes, depth + 1, exprs, true)? {
+            return Ok(Some(format!("in the inline code of the argument {}: {d}", deparsed(cx, arg))));
         }
     }
     Ok(None)
@@ -1270,7 +1350,7 @@ mod tests {
 
     /// The register and the visibility a way out from 0 returns.
     fn out(code: &[Ins]) -> Option<(u16, u16)> {
-        exit(code, 0).map(|(r, vis, _)| (r, vis))
+        exit(code, 0).map(|(r, vis, _, _)| (r, vis))
     }
 
     #[test]
@@ -1299,5 +1379,14 @@ mod tests {
         assert_eq!(out(&[ins(Op::SetVis, 0, 0, 1), ins(Op::Ret, 0, 1, 2)]), Some((1, 2)));
         // a Return keeps it
         assert_eq!(out(&[ins(Op::Return, 0, 4, 0)]), Some((4, 0)));
+    }
+
+    #[test]
+    fn a_way_out_is_a_ret_or_a_return() {
+        // cmp.R's RETURN ends the code, its RETURNJMP searches for a
+        // function's context: they differ in a loop compiled at top level
+        let way = |code: &[Ins]| exit(code, 0).map(|e| e.3);
+        assert_eq!(way(&[jmp(1), ins(Op::Ret, 0, 1, 0)]), Some(Op::Ret));
+        assert_eq!(way(&[jmp(1), ins(Op::Return, 0, 1, 0)]), Some(Op::Return));
     }
 }

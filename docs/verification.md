@@ -1014,19 +1014,26 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    `as.name`'s limits, objects that are no call where a call or body is
    read, tags, assignment places, `for` variables and bodies, one level of
    nesting, `break` and `next` in each argument shape of every head inside
-   a loop that runs them; the cross product cut to the modes shard's budget
+   a loop that runs them (a guarded call's operand among them), each such
+   loop also evaluated in the global environment, where GNU R compiles the
+   loop alone, `return` in each loop, and `return(for ...)`'s visibility;
+   the cross product cut to the modes shard's budget
    by rotations over the heads, the script says which, so that every
    handler of `shape.rs` (the script's `HANDLERS`, checked against it by
-   `scripts/test-rt-ci.py`) meets every kind at each of its positions and
-   every argument shape with each jump: a head alone in its handler meets
-   them all, and the script stops when the cut misses one) under `always` and
+   `scripts/test-rt-ci.py`, each of them a head of the sweep) meets every
+   kind at each position up to the most arguments a handler of cmp.R reads
+   (its `e[[k]]`) and every argument shape with each jump: a head alone in
+   its handler meets them all, and the script stops when the cut misses
+   one) under `always` and
    under the routing, witnessed: each outcome and value must be GNU R's
    (`tests/rt/jit-sweep-gnu.txt`, recorded with `--record RSCRIPT`), the
    routing's the same, every call cmp.R stops on handed off, and a `stop`
    hand-off only for one (`crates/robigo-rt/src/compile/shape.rs` states
    each handler's shape); each form is also run (`f(1000L)`, but for one
    that may loop, wait or read, or gives a time), and the routing's value,
-   visibility or error and what it printed must be `always`'s. A form of
+   visibility or error and what it printed must be `always`'s, and a plain
+   run of the routing's (no witness) must print what the witnessed run
+   printed, so that the witness checks what a plain run runs. A form of
    the script's `KNOWN_STOPS` (GNU R stops in a runtime function cmp.R
    calls where robigo-rt's goes on, in both modes) is excused, each
    pattern while it excuses one. The

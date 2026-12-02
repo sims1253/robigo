@@ -221,21 +221,31 @@ impl PosIndex {
 /// `RETURNJMP` at once or through `GOTO`s and assignments (`SETVAR`,
 /// `SETVAR2`, a complex assignment from `STARTASSIGN` to its `ENDASSIGN`)
 /// and `for` loops run no time (a `STARTFOR` to its `ENDFOR`) only: no
-/// instruction that sets R_Visible between.
-fn returns_after(code: &[BcIns], mut j: usize) -> bool {
+/// instruction that sets R_Visible between. `exit` is an argument's
+/// appended `RETURN` ([`Tr::exit`]; `usize::MAX` in a whole code): the
+/// argument's code's tail, as V2 compiles it, reached at once or through
+/// `GOTO`s only, as a closure's end is; the loops and assignments that
+/// leave R_Visible are `return()`'s (`past`: one is passed already).
+fn returns_after(code: &[BcIns], mut j: usize, exit: usize, mut past: bool) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
-            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return true,
+            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit || !past,
             // (bcEval's STARTFOR, STEPFOR, STARTLOOPCNTXT, ENDLOOPCNTXT and
             // ENDFOR leave R_Visible: the sequence's load is the last to
             // set it when the loop runs no time)
             Some(n) if n.op == STARTFOR => match end_for(code, j) {
-                Some(e) => j = e + 1,
+                Some(e) => {
+                    j = e + 1;
+                    past = true;
+                }
                 None => return false,
             },
             // (an assignment of `return()`'s operand: bcEval's SETVAR keeps
             // the value on the stack and R_Visible as its load set it)
-            Some(n) if matches!(n.op, SETVAR | SETVAR2) => j += 1,
+            Some(n) if matches!(n.op, SETVAR | SETVAR2) => {
+                j += 1;
+                past = true;
+            }
             // (a complex assignment of it: past its ENDASSIGN, which keeps
             // the value; a step that sets R_Visible after the value's load
             // sets it at run time)
@@ -256,6 +266,7 @@ fn returns_after(code: &[BcIns], mut j: usize) -> bool {
                     j += 1;
                 }
                 j += 1;
+                past = true;
             }
             Some(n) if n.op == GOTO => match code.binary_search_by_key(&(n.a[0] as usize), |c| c.at) {
                 Ok(p) => j = p,
@@ -291,13 +302,13 @@ fn end_for(code: &[BcIns], s: usize) -> Option<usize> {
 /// loop's last load or operator set it, a `break`'s too, so each of them
 /// sets it there ([`Comp::vis_all`]).
 // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
-fn vis_all_at(code: &[BcIns]) -> Vec<bool> {
+fn vis_all_at(code: &[BcIns], exit: usize) -> Vec<bool> {
     let mut at = vec![false; code.len()];
     for (s, n) in code.iter().enumerate() {
         if n.op == STARTFOR
             && !at[s]
             && let Some(e) = end_for(code, s)
-            && returns_after(code, e + 1)
+            && returns_after(code, e + 1, exit, true)
         {
             at[s + 1..e].fill(true);
         }
@@ -567,9 +578,15 @@ struct Tr {
     patches: Vec<(usize, usize)>,
     /// `RETURN`s that jump to the code's end.
     returns: Vec<usize>,
+    /// An argument's code ([`Comp::slice_code`]): its appended `RETURN`
+    /// (the last instruction), which leaves the argument's value where
+    /// cmp.R's code goes on: the code's tail, as V2 compiles it, but no
+    /// `return()` ([`returns_after`]; `usize::MAX` in a whole code).
+    exit: usize,
     /// Base guards waiting for their label: (label, the guard's IR index,
-    /// the call, the guard's starts, the state at the guard).
-    guards: Vec<(usize, usize, Sexp, Starts, Lab)>,
+    /// the call, the guard's starts, the state at the guard, the guard's
+    /// instruction index).
+    guards: Vec<(usize, usize, Sexp, Starts, Lab, usize)>,
     stack: Vec<Item>,
     /// The instruction being translated (its index).
     cur: usize,
@@ -676,17 +693,22 @@ fn merge(into: &mut [Item], from: &[Item]) -> Result<(), Need> {
 }
 
 /// A path reaching the label `to` with the stack `st` and `next`
-/// registers: the label's state, or met with it.
+/// registers: the label's state, or met with it. The stacks must be the
+/// same; the register counts may differ above them: a `break` or `next`
+/// GOTO leaves an expression whose consumers pass 2 has reserved value
+/// registers for below their operands (`!sqrt(break)`: NOT's, reserved at
+/// the guard), registers nothing on the stack holds, dead at the label,
+/// which counts the fewer.
+// R: eval.c:bcEval (GOTO: the stack as the jump leaves it)
 fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     // (a jump's target is one of its instruction's successors, which
     // `reachable` found to be an instruction's start)
     let k = t.ix.get(to).ok_or(Need::Fail)?;
     if let Some((have, n, open)) = t.at[k].label.as_mut() {
-        if *n != next {
-            return Err(mismatch());
-        }
+        merge(have, &st)?;
+        *n = (*n).min(next);
         join_open(open, &t.open);
-        merge(have, &st)
+        Ok(())
     } else {
         t.at[k].label = Some((st, next, t.open.clone()));
         Ok(())
@@ -949,6 +971,11 @@ impl<'g> Comp<'g> {
         dec.push(BcIns { at: t.code[to].at, op: RETURN, a: [0; 4] });
         let cenv = self.bc.take().expect("robigo: byte code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        // (a RETURN before the slice's own: the end of the code the slice
+        // is part of)
+        sub.part = true;
+        sub.top_loop = self.top_loop;
+        sub.check_parts = self.check_parts.as_ref().map(|_| Vec::new());
         let r = sub.alloc();
         // SAFETY: the caller's contract.
         let res = unsafe { sub.translate_ins(&dec, t.consts, r) };
@@ -978,6 +1005,15 @@ impl<'g> Comp<'g> {
         };
         // SAFETY: as above.
         unsafe {
+            if let Some(parts) = self.check_parts.as_mut() {
+                // (a check's: beside the expression, which keeps V2's)
+                let built = sub.build_verified(v, arg, None)?;
+                parts.push((arg, built));
+                parts.append(sub.check_parts.as_mut().expect("robigo: a check's part"));
+                self.arg_codes.push(built);
+                self.arg_codes.append(&mut sub.arg_codes);
+                return Ok(());
+            }
             // (the translation cache's writer keeps it with the translation)
             crate::tcache::writer_arg(self.cx, arg, v.built());
             let built = sub.build_verified(v, arg, None)?;
@@ -1017,6 +1053,7 @@ impl<'g> Comp<'g> {
             at: (0..=n).map(|_| At::default()).collect(),
             patches: Vec::new(),
             returns: Vec::new(),
+            exit: if self.part { dec.len().wrapping_sub(1) } else { usize::MAX },
             guards: Vec::new(),
             stack: Vec::new(),
             cur: 0,
@@ -1037,7 +1074,7 @@ impl<'g> Comp<'g> {
         // ([`reachable`] found them, as it walked the reached jumps: in
         // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
-        let vis_all = vis_all_at(&t.code);
+        let vis_all = vis_all_at(&t.code, t.exit);
         // the first target not yet passed (usize::MAX: none left), so an
         // instruction that is not one costs a compare
         let mut back_at = 0;
@@ -1104,10 +1141,9 @@ impl<'g> Comp<'g> {
                     t.pending = None;
                 }
                 (Some((st, next, open)), true) => {
-                    if next != self.next {
-                        return Err(mismatch());
-                    }
+                    // (as [`meet`]: the same stack, the fewer registers)
                     merge(&mut t.stack, &st)?;
+                    self.next = self.next.min(next);
                     join_open(&mut t.open, &open);
                 }
                 (Some((st, next, open)), false) => {
@@ -1158,7 +1194,7 @@ impl<'g> Comp<'g> {
             // the tail (make.nonTailCallContext), so a branch of
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
-            let tail = returns_after(&t.code, k + 1);
+            let tail = returns_after(&t.code, k + 1, t.exit, false);
             self.vis_all = vis_all[k];
             // SAFETY: constants of the live byte code.
             unsafe { self.op(&mut t, i, tail)? };
@@ -1200,8 +1236,15 @@ impl<'g> Comp<'g> {
                 k += 1;
                 continue;
             }
-            let (_, g, call, starts, _) = t.guards.remove(k);
+            let (_, g, call, starts, _, from) = t.guards.remove(k);
+            let to = t.cur;
             let Some(Item { what: What::Val(r), starts: s }) = t.stack.last_mut() else { return Err(mismatch()) };
+            // the value begins at the guard on both paths: the starts of the
+            // inline code's (a label's in it, `sqrt(if (c) break)`'s NULL)
+            // are on the guard's path, after it (cmp.R lays the inline
+            // code out between the guard and its label, entered only at
+            // the guard), so a consumer reserves its register once
+            s.retain(|&x| !(from < x && x < to));
             union(s, &starts);
             let r = *r;
             let j = self.emit(Ins::new(Op::Jmp));
@@ -1462,6 +1505,23 @@ impl<'g> Comp<'g> {
         let k = |x: i32| unsafe { *(consts.std_data() as *const Sexp).add(x as usize) };
         let planning = t.plan.is_none();
         match i.op {
+            // a RETURN of an argument's code that cmp.R compiles inline (a
+            // subassignment's index, [`Comp::part`]) ends the code it is
+            // part of: a function's body, which the search for its context
+            // ends too (bcEval's RETURN returns from the body's bcEval); a
+            // top-level loop's, which nothing of a part can end
+            // R: eval.c:bcEval (RETURN)
+            RETURN if self.part && t.cur + 1 < t.code.len() => {
+                if self.top_loop {
+                    self.bc_untranslated =
+                        Some("a 'return' in an inline argument of a loop compiled at top level".to_owned());
+                    return Err(Need::Fail);
+                }
+                let r = self.pop(t)?;
+                let mut ret = Ins::new(Op::Return);
+                ret.b = r;
+                self.emit(ret);
+            }
             RETURN => {
                 let r = self.top(t)?;
                 if r != R_FIRST {
@@ -2313,7 +2373,7 @@ impl<'g> Comp<'g> {
                 // the only one when its AND2ND is unreachable
                 // (`a && return(x)`)
                 let join = t.code.binary_search_by_key(&(i.a[1] as usize), |c| c.at);
-                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j)) {
+                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit, false)) {
                     a.fl |= F_VIS;
                 }
                 self.jump(t, a, i.a[1] as usize)?;
@@ -2353,7 +2413,7 @@ impl<'g> Comp<'g> {
                 self.free_to(g.a);
                 let at = self.emit(g);
                 let state = (t.stack.clone(), self.next, t.open.clone());
-                t.guards.push((i.a[1] as usize, at, call, starts, state));
+                t.guards.push((i.a[1] as usize, at, call, starts, state, t.cur));
             }
             _ => return self.untranslated(i, "this byte-code opcode"),
         }

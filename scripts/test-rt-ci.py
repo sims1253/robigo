@@ -1849,7 +1849,7 @@ class JitSweep(unittest.TestCase):
 
     def test_the_recording_is_whole(self):
         rec = self.js.read_recording()
-        self.assertGreaterEqual(rec["count"], 7500)
+        self.assertGreaterEqual(rec["count"], 10000)
         self.assertEqual(rec["value"], self.js.VALUE)
         # GNU R stops on a ninth of the forms, of each handler's kind
         self.assertGreater(len(rec["stops"]), 1000)
@@ -1965,6 +1965,23 @@ class JitSweep(unittest.TestCase):
         got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
                          output={"always": {"b": ["Warning in f(1000L) :"]}, "auto": {"b": []}})
         self.assertTrue(any(p.startswith("auto: output: b") for p in got), got)
+        # a plain auto run (no witness) that differs from the witnessed one:
+        # the witness ran other code than a plain run runs
+        always, auto = {"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}
+        ids = list(always)
+        rec = {"count": 2, "sha": self.js.ids_digest(ids), "value": "2", "stops": {"a"}}
+        rows = {"always": {k: (v, "2", "V:1") for k, v in always.items()},
+                "auto": {k: (v, "2", "V:1") for k, v in auto.items()},
+                "plain": {k: (v, "2", "V:2" if k == "b" else "V:1") for k, v in auto.items()}}
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, None, ())
+        self.assertEqual([p for p in got if p.startswith("plain: run: b")], got)
+        rows["plain"] = dict(rows["auto"])
+        out = {"always": {}, "auto": {}, "plain": {"b": ["Warning in f(1000L) :"]}}
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, out, ())
+        self.assertEqual([p for p in got if p.startswith("plain: output: b")], got)
+        del rows["plain"]["b"]
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, None, ())
+        self.assertTrue(any(p.startswith("plain: forms run: 1 of 2") for p in got), got)
         # forms that did not run, or other ids than the recording's
         rec = {"count": 3, "sha": "x", "value": "2", "stops": set()}
         got = self.js.judge(rec, {2}, {"always": {}, "auto": {}}, ["a", "b"], {}, [], 0)
@@ -1983,7 +2000,8 @@ class JitSweep(unittest.TestCase):
         self.addCleanup(d.cleanup)
         path = os.path.join(d.name, "h.txt")
         with open(path, "w") as f:
-            f.write("--vanilla\tbrowser\n#form\ta\n#form\tb\n--vanilla\tstop\n--vanilla\tcheck-call\n")
+            f.write("--vanilla\tbrowser\n#form\ta\n#form\tb\n--vanilla\tstop\n--vanilla\tcheck-call\n"
+                    "#form\tb\trun\n--vanilla\tstop\n")
         self.assertEqual(self.js.handoffs(path), {"b": ["stop", "check-call"]})
         self.assertEqual(self.js.handoffs(os.path.join(d.name, "none")), {})
 

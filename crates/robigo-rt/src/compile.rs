@@ -322,6 +322,8 @@ pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> 
                 let cenv = Cenv::of_promise(cx, env)?;
                 let st = prims::state(cx);
                 let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+                // R: cmp.R:make.promiseContext
+                c.ret_jmp = true;
                 let b = c.root(e)?;
                 let code = c.build(b, e, None)?;
                 // the code runs in `env`'s frames: their shape's slot
@@ -595,6 +597,7 @@ fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Ro
             }
             crate::purity::scan(cx, &[e])?;
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            c.top_loop = true;
             let b = c.root(e)?;
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
@@ -619,7 +622,7 @@ pub(crate) fn witness_compare(cx: &mut Cx, bc: Root<'_>, kept: Root<'_>, what: &
             match translate_for_check(cx, bc.bind(cx).sexp()) {
                 Ok(Ok(mut t)) => {
                     // (the kept code decoded: its slot indices are 0)
-                    for i in &mut t.ins {
+                    for i in &mut t.built.ins {
                         if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                             i.f = 0;
                         }
@@ -649,10 +652,21 @@ fn kind_word(v: crosscheck::Verdict) -> &'static str {
     if v == crosscheck::Verdict::Malformed { "malformed byte code" } else { "untranslated" }
 }
 
+/// A translation for the check ([`translate_for_check`]): its code, and
+/// the code of each argument cmp.R compiles inline with the argument's
+/// expression ([`Comp::check_parts`]).
+pub(crate) struct Checked {
+    pub built: Built,
+    pub parts: Vec<(Sexp, Sexp)>,
+}
+
 /// For the crosscheck and the witness: byte code `bc` (a BCODESXP: a
 /// closure's body, a loop's code, a nested function's) translated into
 /// robigo-rt's IR, its value returned; or why it cannot be (the verdict
-/// `Untranslated` or `Malformed`, and the reason).
+/// `Untranslated` or `Malformed`, and the reason). It writes nothing of
+/// the source's: the codes of the arguments it compiles inline are kept
+/// apart ([`Checked::parts`]), so a checked run runs the codes a plain one
+/// does.
 ///
 /// # Safety
 /// `bc` is a live BCODESXP; nothing collects (an allocation that needs a
@@ -660,10 +674,11 @@ fn kind_word(v: crosscheck::Verdict) -> &'static str {
 pub(crate) unsafe fn translate_for_check(
     cx: &Cx,
     bc: Sexp,
-) -> Result<Result<Built, (crosscheck::Verdict, String)>, Need> {
+) -> Result<Result<Checked, (crosscheck::Verdict, String)>, Need> {
     use crosscheck::Verdict;
     let st = prims::state(cx);
     let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
+    c.check_parts = Some(Vec::new());
     let r = c.alloc();
     // SAFETY: the caller's contract.
     match unsafe { c.translate(bc, r) } {
@@ -671,7 +686,8 @@ pub(crate) unsafe fn translate_for_check(
             let mut i = Ins::new(Op::Ret);
             i.b = r;
             c.emit(i);
-            Ok(Ok(c.finish()))
+            let parts = c.check_parts.take().unwrap_or_default();
+            Ok(Ok(Checked { built: c.finish(), parts }))
         }
         Err(Need::Fail) => {
             let why = c.bc_untranslated.take().unwrap_or_else(|| "byte code the translation cannot follow".to_owned());
@@ -1112,6 +1128,8 @@ unsafe fn translate_uncached_in(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index:
         let writing = crate::tcache::writer_begin(cx, bc);
         let st = prims::state(cx);
         let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
+        // (no formals: a loop's code compiled at top level, or a promise's)
+        c.top_loop = formals.is_none();
         let r = c.alloc();
         let res = c.translate(bc, r).and_then(|()| {
             let mut i = Ins::new(Op::Ret);
@@ -1407,6 +1425,7 @@ fn compile_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Se
                 };
                 cenv.add_top_vars(locals);
                 let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+                c.top_loop = true;
                 let b = c.root(e)?;
                 Ok(c.build(b, e, None)?)
             }
@@ -1576,6 +1595,8 @@ struct LoopLabels {
     /// for a loop context ([`Op::BreakJump`]).
     // R: cmp.R:make.loopContext, make.argContext, make.promiseContext
     goto_ok: bool,
+    /// [`Comp::ret_jmp`] outside the loop, set back at its end.
+    ret_jmp: bool,
 }
 
 /// Where a value is compiled (cmp.R's context): in the tail (`tailcall`,
@@ -1798,6 +1819,23 @@ struct Comp<'g> {
     /// The translation's the same, between a STARTFOR and its ENDFOR.
     // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
     vis_all: bool,
+    /// cmp.R's `cntxt$needRETURNJMP`: a `return` here is RETURNJMP, the
+    /// search for a function context (`findcontext`, [`Op::Return`]), not
+    /// RETURN, the end of the code ([`Op::Ret`]). make.promiseContext sets
+    /// it (a promise's code, [`Comp::arg_code`]) and so does a loop with a
+    /// context (its body, [`Comp::loop_begin`]). Where it is clear, RETURN
+    /// ends a function's body, and a loop's code that GNU R compiles at top
+    /// level (`R_compileAndExecute`: the loop ends, the script goes on).
+    // R: cmp.R:setInlineHandler("return"), make.promiseContext; eval.c:bcEval (RETURN, RETURNJMP)
+    ret_jmp: bool,
+    /// This code is part of another that cmp.R compiles as one (an
+    /// argument that cmp.R compiles inline: a subassignment's index, a
+    /// `pkg::f` head), so a RETURN in it ends that other code, which this
+    /// code's [`Op::Ret`] does not.
+    part: bool,
+    /// The code (or the code it is a part of) is a loop compiled at top
+    /// level ([`compile_top_loop`]).
+    top_loop: bool,
     /// Symbols the code binds in its frame (`<-`, `=`, `for`).
     locals: Vec<Sexp>,
     /// Closure call sites so far ([`Op::Call`]'s `c`).
@@ -1836,6 +1874,14 @@ struct Comp<'g> {
     /// [`Comp::root`] makes the code an error that says so (AGENTS rule 6;
     /// GNU R compiles such code) instead of a panic. #976.
     too_large: Option<&'static str>,
+    /// A translation for the crosscheck or the witness
+    /// ([`translate_for_check`]): the code of each argument that cmp.R
+    /// compiles inline (a subassignment's index, [`bctrans`]'s
+    /// `slice_code`), kept here with its expression, not on the
+    /// expression, where the code V2 compiled is and stays (a witnessed
+    /// run runs what a plain one does), for the check to compare with it.
+    /// None: a translation that runs, whose codes go on the expressions.
+    check_parts: Option<Vec<(Sexp, Sexp)>>,
 }
 
 /// The nesting depth past which the `Eval` profile compiles no deeper and
@@ -1954,6 +2000,9 @@ impl<'g> Comp<'g> {
             max_depth: 0,
             loops: b.loops,
             vis_all: false,
+            ret_jmp: false,
+            part: false,
+            top_loop: false,
             locals: b.locals,
             sites: 0,
             bc,
@@ -1965,6 +2014,7 @@ impl<'g> Comp<'g> {
             cut_assign: None,
             live_stmt: None,
             too_large: None,
+            check_parts: None,
         }
     }
 
@@ -3238,6 +3288,12 @@ impl<'g> Comp<'g> {
                 let mut i = Ins::new(Op::GetVarMissOk);
                 i.a = r;
                 i.e = self.k(a);
+                // (bcEval's GETVAR_MISSOK sets R_Visible as GETVAR does:
+                // in a `for` under `return()`, decision 98's every value op)
+                // R: eval.c:bcEval (GETVAR_MISSOK, DO_GETVAR)
+                if self.vis_all {
+                    i.fl |= F_VIS;
+                }
                 let i = self.at_depth(i, d, false);
                 self.emit(i);
                 return Ok(());
@@ -3546,9 +3602,11 @@ impl<'g> Comp<'g> {
             // compiled now and kept on it, which the step's CHECKFUN runs)
             // R: cmp.R:cmpGetterCall
             if fun.typ() == LANGSXP {
-                self.arg_code(fun)?;
+                self.arg_code(fun, false)?;
             }
-            self.precompile_args(place.cdr().cdr())?;
+            // (a call's arguments are promises, cmpCallArgs'; an inline
+            // getter's are its code's, cmpBuiltinArgs')
+            self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
             ba::make_step(self.cx, kind, place, what, None, origplace, false, None)
         }
     }
@@ -3588,7 +3646,7 @@ impl<'g> Comp<'g> {
                     // now and kept on it, which the step's CHECKFUN runs
                     // (else a lazy compile no routing decided)
                     // R: cmp.R:cmpSetterCall, cmpGetterCall
-                    self.arg_code(afun)?;
+                    self.arg_code(afun, false)?;
                     afun
                 }
                 _ => return Err(Need::Fail),
@@ -3642,7 +3700,7 @@ impl<'g> Comp<'g> {
                 kind = k;
                 what = w;
             }
-            self.precompile_args(place.cdr().cdr())?;
+            self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
             ba::make_step(cx, kind, acall, what, Some(vexpr), report, fin, None)
         }
     }
@@ -3713,18 +3771,19 @@ impl<'g> Comp<'g> {
 
     /// The code of each argument expression of the list `args` that is a
     /// call, compiled now with this code's compile environment and kept on
-    /// it (cmpCallArgs' and cmpBuiltinArgs' `cmp` of each); a promise or
-    /// byte-code literal is a compiler error.
+    /// it (cmpCallArgs' and cmpBuiltinArgs' `cmp` of each: `promise`, a
+    /// promise's code, or this code's part); a promise or byte-code literal
+    /// is a compiler error.
     ///
     /// # Safety
     /// `args` is a live pairlist of the source.
-    unsafe fn precompile_args(&mut self, args: Sexp) -> Result<(), Need> {
+    unsafe fn precompile_args(&mut self, args: Sexp, promise: bool) -> Result<(), Need> {
         // SAFETY: the caller's contract.
         unsafe {
             for (a, _) in cenv::elements(self.cx, args, false) {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
-                    LANGSXP => self.arg_code(a)?,
+                    LANGSXP => self.arg_code(a, promise)?,
                     // (a symbol: cmpSym's, as a promise's code or an
                     // index's)
                     SYMSXP if a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
@@ -3736,13 +3795,19 @@ impl<'g> Comp<'g> {
     }
 
     /// Compile the call `a` (an argument) with this code's compile
-    /// environment and keep the code on it.
+    /// environment and keep the code on it: a promise's code (`promise`,
+    /// make.promiseContext), or a part of this code that cmp.R compiles
+    /// inline (in this code's context: [`Comp::part`]).
     ///
     /// # Safety
     /// `a` is a live call of the source.
-    unsafe fn arg_code(&mut self, a: Sexp) -> Result<(), Need> {
+    unsafe fn arg_code(&mut self, a: Sexp, promise: bool) -> Result<(), Need> {
         let cenv = self.bc.take().expect("robigo: argument code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        // R: cmp.R:make.promiseContext ("cntxt$needRETURNJMP <- TRUE")
+        sub.ret_jmp = promise || self.ret_jmp;
+        sub.part = !promise || self.part;
+        sub.top_loop = self.top_loop;
         // SAFETY: the caller's contract.
         let r = unsafe { sub.root(a) };
         self.bc = sub.bc.take();
@@ -3798,7 +3863,7 @@ impl<'g> Comp<'g> {
             for (a, _) in cenv::elements(self.cx, e, true) {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
-                    LANGSXP if !nse => self.arg_code(a)?,
+                    LANGSXP if !nse => self.arg_code(a, true)?,
                     // (a symbol's promise code is cmpSym's, which V2 does
                     // not build: its check alone)
                     SYMSXP if !nse && a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
@@ -4250,7 +4315,24 @@ impl<'g> Comp<'g> {
                     } else {
                         self.ld_nil(r, true);
                     }
-                    let mut i = Ins::new(Op::Return);
+                    // RETURNJMP or RETURN (cmp.R): a function's return, or
+                    // the end of this code (eval.c:do_return's findcontext,
+                    // under `Eval`)
+                    let op = if self.profile == Profile::Eval || self.ret_jmp {
+                        Op::Return
+                    } else if !self.part {
+                        Op::Ret
+                    } else if self.top_loop {
+                        // RETURN in an inline argument's code ends the
+                        // top-level loop's code, which this code is a part
+                        // of: no instruction of a part does that
+                        return Err(Need::Handoff(crate::purity::Reason::Unported));
+                    } else {
+                        // a part of a function's body: RETURN ends the
+                        // function, as the search for its context does
+                        Op::Return
+                    };
+                    let mut i = Ins::new(op);
                     i.b = r;
                     self.emit(i);
                     self.free_to(r);
@@ -4812,7 +4894,13 @@ impl<'g> Comp<'g> {
         if !ctx {
             // a `break` and the loop's end jump past the loop, a `next` to
             // its start: plain jumps of this code
-            self.loops.push(LoopLabels { start: self.pc(), breaks: Vec::new(), regs: self.next, goto_ok: true });
+            self.loops.push(LoopLabels {
+                start: self.pc(),
+                breaks: Vec::new(),
+                regs: self.next,
+                goto_ok: true,
+                ret_jmp: self.ret_jmp,
+            });
             return None;
         }
         let mut i = Ins::new(Op::Loop);
@@ -4821,7 +4909,16 @@ impl<'g> Comp<'g> {
         // `break` or `next` jump lands at the loop's context
         i.a = self.next;
         let lp = self.emit(i);
-        self.loops.push(LoopLabels { start: lp + 1, breaks: Vec::new(), regs: self.next, goto_ok: true });
+        self.loops.push(LoopLabels {
+            start: lp + 1,
+            breaks: Vec::new(),
+            regs: self.next,
+            goto_ok: true,
+            ret_jmp: self.ret_jmp,
+        });
+        // "cntxt$needRETURNJMP <- TRUE ## **** do this a better way"
+        // R: cmp.R's `repeat`, `while` and `for` handlers
+        self.ret_jmp = true;
         Some(lp)
     }
 
@@ -4865,6 +4962,7 @@ impl<'g> Comp<'g> {
 
     fn loop_end(&mut self, lp: Option<usize>) {
         let l = self.loops.pop().unwrap();
+        self.ret_jmp = l.ret_jmp;
         let end = match lp {
             Some(_) => self.emit(Ins::new(Op::LoopEnd)),
             None => self.pc(),
@@ -5103,7 +5201,7 @@ impl<'g> Comp<'g> {
             // (`cmpCallArgs`)
             if self.bc.is_some() {
                 // SAFETY: the caller's contract.
-                unsafe { self.precompile_args(args)? };
+                unsafe { self.precompile_args(args, true)? };
             }
             i.c = u16::MAX;
             self.emit(i);

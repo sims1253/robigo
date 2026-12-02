@@ -11,11 +11,13 @@
 #
 # ROBIGO_SWEEP_SHARD=i/n runs every n-th form from the i-th (0-based);
 # ROBIGO_JIT_HANDOFF_REPORT, when set, gets a "#form<TAB>id" line before
-# each form's compile, so that the hand-offs after it are the form's.
+# each form's compile, so that the hand-offs after it are the form's, and
+# a "#form<TAB>id<TAB>run" line before f(1000L), whose compiles (a top:
+# form's loop, a nested function's) are not f's.
 options(keep.source = FALSE, warn = 1)
 report <- Sys.getenv("ROBIGO_JIT_HANDOFF_REPORT")
-mark <- if (nzchar(report)) function(id) cat("#form\t", id, "\n", sep = "", file = report, append = TRUE) else
-    function(id) NULL
+mark <- if (nzchar(report)) function(...) cat(paste(c("#form", ...), collapse = "\t"), "\n", sep = "", file = report, append = TRUE) else
+    function(...) NULL
 shard <- as.integer(strsplit(Sys.getenv("ROBIGO_SWEEP_SHARD", "0/1"), "/", fixed = TRUE)[[1L]])
 cns <- asNamespace("compiler")
 base_names <- function(tab) {
@@ -108,12 +110,26 @@ pos_in <- function(cls) {
 }
 hpos <- pos_in(hclass)
 names(hpos) <- all_heads
-# The kinds (K and K2, 25) at their positions (K: of one argument, the
-# first or second of two; K2: the last of one or two): 62 (kind, arity,
-# position) triples.
+# The handlers' arity: the most arguments one reads (`e[[k]]` in its
+# code, k - 1; 3 in R 4.6.2: for's, function's, if's), so that a handler
+# reading another argument adds its position.
+handler_reads <- function(x) {
+    if (is.function(x)) return(handler_reads(body(x)))
+    if (!is.call(x)) return(integer())
+    r <- if (identical(x[[1L]], as.name("[[")) && length(x) == 3L && identical(x[[2L]], as.name("e")) &&
+             is.numeric(x[[3L]])) as.integer(x[[3L]]) - 1L
+    c(r, unlist(lapply(as.list(x)[-1L], handler_reads)))
+}
+ARITY <- max(unlist(lapply(c("inlineHandlers", "getterInlineHandlers", "setterInlineHandlers"), function(tab) {
+    t <- cns[[tab]]
+    lapply(base_names(t), function(h) handler_reads(get(h, envir = t)$handler))
+})))
+# The kinds (K and K2, 25) at their positions (K: each of 1 to ARITY
+# arguments; K2: the last of 1 to ARITY): 111 (kind, arity, position)
+# triples at ARITY 3.
 KK <- c(K, K2)
 TRIPLES <- do.call(rbind, lapply(seq_along(KK), function(ki) {
-    at <- if (names(KK)[ki] %in% names(K)) rbind(c(1L, 1L), c(2L, 1L), c(2L, 2L)) else rbind(c(1L, 1L), c(2L, 2L))
+    at <- do.call(rbind, lapply(seq_len(ARITY), function(n) cbind(n, if (names(KK)[ki] %in% names(K)) seq_len(n) else n)))
     cbind(ki, at)
 }))
 # (handler, triple) pairs met, and (handler, shape, jump), (handler, loop)
@@ -126,8 +142,8 @@ meet <- function(...) assign(paste(..., sep = "\r"), TRUE, envir = met)
 # h), so that every triple meets every handler:
 # - every head with 0 to 4 arguments; each position empty in turn with
 #   one or two arguments, one position with three and four (rotating);
-# - a head alone in its handler meets the 62 triples; another the triples
-#   t = c (mod h) and two more, (2 hix + 0..1) mod 62 (rotating);
+# - a head alone in its handler meets every triple; another the triples
+#   t = c (mod h) and two more, (2 hix + 0..1) mod the count (rotating);
 # - tags: `a = x` and an invalid tag always, `x, b = 1` and `x, b =`
 #   alternating; the name as a string.
 hix <- 0L
@@ -146,7 +162,7 @@ heads <- function(prefix, h) {
     sel <- if (size == 1L) t else sort(union(t[t %% size == ci], (2L * hix + 0:1) %% nrow(TRIPLES)))
     for (j in sel + 1L) {
         k <- names(KK)[TRIPLES[j, 1L]]; ni <- TRIPLES[j, 2:3]
-        a <- P[c(1L, 3L)][seq_len(ni[1L])]; a[ni[2L]] <- list(KK[[k]])
+        a <- rep_len(P[c(1L, 3L, 5L)], ni[1L]); a[ni[2L]] <- list(KK[[k]])
         add(paste0(prefix, "/", ni[1L], "/", k, ni[2L]), mk(h, a))
         meet("kind", cl, j)
     }
@@ -250,10 +266,29 @@ for (m in names(M)) {
 # runs them (for, repeat, while, and a for inside another): cmp.R
 # compiles a GOTO where its context lets the jump leave the loop
 # (gotoOK), else a call of break (round 7's review's bsweep2). The
-# (shape, jump) pairs, 38, are cut as the kinds are: a head alone in its
+# (shape, jump) pairs, 42, are cut as the kinds are: a head alone in its
 # handler meets them all, another the pairs p = c (mod h), so that each
-# handler meets each pair once; the loop rotates.
+# handler meets each pair once; the loop rotates. Each loop form also
+# runs evaluated in the global environment ("top:"), where GNU R compiles
+# the loop alone (do_for's R_compileAndExecute) and a `return` cmp.R
+# compiles as RETURN ends the loop's code (round 8's review's csweep).
+# guard, guard2: a guarded call (sqrt's) with the jump as its operand, the
+# operand of the head's call (`!sqrt(break)`, `sqrt(break) + 1`).
 .xid <- function(v) v
+shapes <- function(B, BA) list(
+    a1 = list(B), a2 = list(B, 2), b2 = list(2, B), xb = list(quote(x), B), bx = list(B, quote(x)),
+    tag = list(a = B), b3 = list(2, 3, B), paren = list(call("(", B)), brace = list(call("{", 1, B)),
+    ifb = list(call("if", quote(x > 0L), B)), arg1 = list(BA), arg2 = list(2, BA), argb = list(BA, 2),
+    argparen = list(call("(", BA)), argif = list(call("if", quote(x > 0L), BA)),
+    neg = list(call("-", B)), sum2 = list(call("+", 1, B)), idx = list(call("[", quote(x), B)),
+    prom = list(call(".xid", B)), guard = list(call("sqrt", B)), guard2 = list(call("sqrt", B), 1))
+NSHAPES <- length(shapes(NULL, NULL))
+in_loop <- function(lp, F) switch(lp,
+    `for` = bquote({ n <- 0L; for (i in 1:4) { n <- n + 1L; if (i == 2L) .(F); n <- n + 10L }; n }),
+    `repeat` = bquote({ n <- 0L; repeat { n <- n + 1L; if (n > 40L) return("runaway"); if (n == 2L) .(F); n <- n + 10L }; n }),
+    `while` = bquote({ n <- 0L; while (n < 40L) { n <- n + 1L; if (n == 2L) .(F); n <- n + 10L }; n }),
+    inner = bquote({ n <- 0L; for (j in 1:2) { for (i in 1:4) { n <- n + 1L; if (i == 2L) .(F); n <- n + 10L }; n <- n + 100L }; n }))
+top <- character()
 lheads <- setdiff(c(all_heads, "identity", ".xid", "evalq", "suppressWarnings", "try", "force", "print"),
                   c("repeat", "while", "Recall", "browser", "source", "require", "gc", "q", "quit", "readline",
                     "Sys.sleep", "function"))
@@ -265,23 +300,15 @@ for (hi in seq_along(lheads)) {
     h <- lheads[[hi]]; cl <- lclass[[hi]]; size <- lsize[[cl]]; ci <- lpos[[hi]]
     for (b in c("break", "next")) {
         B <- as.call(list(as.name(b))); BA <- as.call(list(as.name(b), 1))
-        SHAPES <- list(a1 = list(B), a2 = list(B, 2), b2 = list(2, B), xb = list(quote(x), B), bx = list(B, quote(x)),
-                       tag = list(a = B), b3 = list(2, 3, B), paren = list(call("(", B)), brace = list(call("{", 1, B)),
-                       ifb = list(call("if", quote(x > 0L), B)), arg1 = list(BA), arg2 = list(2, BA), argb = list(BA, 2),
-                       argparen = list(call("(", BA)), argif = list(call("if", quote(x > 0L), BA)),
-                       neg = list(call("-", B)), sum2 = list(call("+", 1, B)), idx = list(call("[", quote(x), B)),
-                       prom = list(call(".xid", B)))
+        SHAPES <- shapes(B, BA)
         for (si in seq_along(SHAPES)) {
             p <- 2L * (si - 1L) + (b == "next")
             if (size != 1L && p %% size != ci) next
             lp <- LOOPS[[1L + (hi + p %/% 2L + (b == "next")) %% 4L]]
             F <- as.call(c(list(as.name(h)), SHAPES[[si]]))
-            e <- switch(lp,
-                `for` = bquote({ n <- 0L; for (i in 1:4) { n <- n + 1L; if (i == 2L) .(F); n <- n + 10L }; n }),
-                `repeat` = bquote({ n <- 0L; repeat { n <- n + 1L; if (n > 40L) return("runaway"); if (n == 2L) .(F); n <- n + 10L }; n }),
-                `while` = bquote({ n <- 0L; while (n < 40L) { n <- n + 1L; if (n == 2L) .(F); n <- n + 10L }; n }),
-                inner = bquote({ n <- 0L; for (j in 1:2) { for (i in 1:4) { n <- n + 1L; if (i == 2L) .(F); n <- n + 10L }; n <- n + 100L }; n }))
-            add(paste0("loop:", h, "/", b, "/", names(SHAPES)[si], "/", lp), e)
+            id <- paste0("loop:", h, "/", b, "/", names(SHAPES)[si], "/", lp)
+            add(id, in_loop(lp, F))
+            top <- c(top, id)
             meet("shape", cl, si, b)
             meet("loop", cl, lp, b)
         }
@@ -292,14 +319,37 @@ for (hi in seq_along(lheads)) {
 local({
     want <- c(unlist(lapply(names(hsize), function(cl) paste("kind", cl, seq_len(nrow(TRIPLES)), sep = "\r"))),
               unlist(lapply(names(lsize), function(cl) c(
-                  outer(paste("shape", cl, seq_len(19L), sep = "\r"), c("break", "next"), paste, sep = "\r"),
+                  outer(paste("shape", cl, seq_len(NSHAPES), sep = "\r"), c("break", "next"), paste, sep = "\r"),
                   outer(paste("loop", cl, LOOPS, sep = "\r"), c("break", "next"), paste, sep = "\r")))))
-    miss <- setdiff(want, ls(met, all.names = TRUE))
+    miss <- c(setdiff(want, ls(met, all.names = TRUE)), setdiff(unlist(HANDLERS), all_heads))
     if (length(miss)) stop("the sweep's cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
 })
 # one form of each head (heads()'s choice) also in a closure with no loop
 # (compiled at its second call, its code with no loop's)
 for (id in noloop) add(paste0("noloop:", id), forms[[id]])
+# `return` reached in each loop, the loop's value then changed: cmp.R's
+# RETURN (no context: ends a closure's body, or the loop's code at top
+# level) or RETURNJMP (in a promise, or a loop with a context), in a
+# closure and evaluated in the global environment, where the two differ
+# (round 8's review's finding 1)
+RP <- list(stmt = quote(return(n)), inv = quote(return(invisible(n))), none = quote(return()),
+           brace = quote({ return(n) }), paren = quote((return(n))), ifr = quote(if (x > 0L) return(n) else 1),
+           neg = quote(-return(n)), guard = quote(sqrt(return(n))), prom = quote(.xid(return(n))),
+           sw = quote(switch("a", a = return(n))), brk = quote(if (x > 0L) return(n) else .xid(break)))
+for (lp in LOOPS) for (r in names(RP)) {
+    id <- paste0("ret:", r, "/", lp)
+    add(id, bquote({ .(in_loop(lp, RP[[r]])); n + 1000L }))
+    top <- c(top, id)
+}
+# `return(for ...)`'s visibility, the last operation's in the body (the
+# fixture compile-route-loop-visible-body's)
+VF <- list(b1 = quote(return(for (i in 1:3) { invisible(7); if (i == 2) break })),
+           b2 = quote(return(for (i in 1:3) { invisible(7); x; break })),
+           a2 = quote(return(for (i in 1:2) z <- invisible(7))),
+           o2 = quote(return(for (i in 1:2) { invisible(7); i + 1 })))
+for (v in names(VF)) add(paste0("vis:", v), VF[[v]])
+# the loop forms evaluated in the global environment, x bound there
+for (id in top) add(paste0("top:", id), forms[[id]])
 ids <- names(forms)
 # the forms f(1000L) does not run: those that may loop, wait or read, or
 # whose value is a time, whether the form's head or a nested form's call
@@ -312,22 +362,30 @@ ascii <- function(r) {
     rawToChar(replace(r, r < as.raw(32L) | r > as.raw(126L), as.raw(63L))[seq_len(min(length(r), 300L))])
 }
 cat("forms\t", length(ids), "\n", sep = "")
-for (j in seq_along(ids)) {
+# (the driver's loop in a function's frame: a jump a top: form leaves
+# unhandled looks for a loop of the global environment's, as GNU R's
+# findcontext does, and must not end the sweep)
+local(for (j in seq_along(ids)) {
     if ((j - 1L) %% shard[2L] != shard[1L]) next
     id <- ids[[j]]
     # the form in a branch the first calls do not take: its compile is
     # what they sweep
-    f <- if (startsWith(id, "noloop:")) eval(bquote(function(x) if (x > 100L) .(forms[[id]]) else x + 1L)) else
-        eval(bquote(function(x) { for (i in 1L) NULL; if (x > 100L) .(forms[[id]]) else x + 1L }))
+    f <- eval(if (startsWith(id, "noloop:")) bquote(function(x) if (x > 100L) .(forms[[id]]) else x + 1L) else
+        if (startsWith(id, "top:")) bquote(function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) { assign("x", x, globalenv()); eval(quote(.(forms[[id]])), globalenv()) } else x + 1L
+        }) else
+        bquote(function(x) { for (i in 1L) NULL; if (x > 100L) .(forms[[id]]) else x + 1L }), globalenv())
     mark(id)
     cat("#form\t", id, "\n", sep = "", file = stderr())
     v <- ascii(tryCatch({ f(1L); f(1L) }, error = function(e) paste("ERROR:", conditionMessage(e))))
     r <- "-"
     if (!grepl(skip, id)) {
+        mark(id, "run")
         r <- ascii(tryCatch({
             w <- withVisible(f(1000L))
             paste0(if (w$visible) "V:" else "I:", paste(deparse(w$value, nlines = 2L), collapse = " "))
         }, error = function(e) paste("ERROR:", conditionMessage(e))))
     }
     cat(id, "\t", typeof(.Internal(bodyCode(f))), "\t", v, "\t", r, "\n", sep = "")
-}
+})
