@@ -2439,11 +2439,9 @@ impl<'g> Comp<'g> {
                     if !cenv::is_const_name(cx, e) || !cenv.is_base_var(cx, st, e)? {
                         return Ok(No);
                     }
+                    // (constantFoldSym's checkConst, cmp.R:441: a value it
+                    // would dispatch on, a hand-off in a routed compile)
                     let Some(v) = cenv::base_value(cx, e, cenv.routes())? else { return Ok(No) };
-                    // (constantFoldSym's checkConst, cmp.R:441)
-                    if cenv.routes() {
-                        crate::purity::literal(cx, v)?;
-                    }
                     Ok(if cenv::check_const(cx, v) { Value(v) } else { No })
                 }
                 LANGSXP => {

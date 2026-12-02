@@ -90,6 +90,9 @@ pub fn do_bind<const CBIND: bool>(
                     let sym = cx.install_rooted(s, &buf)?;
                     let m = s.capture(cx, |cx, o| crate::dispatch::lookup_method(cx, sym, env, env, base_ns, o))?;
                     if m.bind(cx) != cx.unbound() {
+                        if crate::witness::enabled(cx) {
+                            crate::witness::method_found(cx, sym.bind(cx), m.bind(cx));
+                        }
                         method = Some(m);
                         break;
                     }

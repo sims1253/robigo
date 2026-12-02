@@ -639,9 +639,9 @@ pub mod extra {
         /// robigo-rt's JIT routing watches the environment's bindings: an
         /// `unlockBinding` in it is counted (robigo-rtcore's
         /// `Cx::watched_changes`), as a binding of the compiler's entry
-        /// points may be replaced after it (base's, the compiler's
-        /// namespace), and so is a change of its enclosure. Base's
-        /// bindings are watched without it.
+        /// points may be replaced after it (the compiler's namespace), and
+        /// so is a change of its enclosure. Base's bindings are watched by
+        /// their writes instead ([`super::sym::WATCH_BASE`]).
         pub const WATCH_UNLOCK: u16 = 1 << 8;
         /// robigo-rt's JIT routing watches every write into the
         /// environment, a hashed one (an unlocked environment cmp.R reads,
@@ -669,7 +669,7 @@ pub mod extra {
         ]));
     }
 
-    /// A symbol. Free: 0-3, 5, 6, 8-12, 14.
+    /// A symbol. Free: 2, 3, 5, 6, 8-12, 14.
     pub mod sym {
         /// robigo-rt's JIT routing watches the definitions of the method
         /// name the symbol is (`as.list.call`, ...: one cmp.R's S3
@@ -677,7 +677,13 @@ pub mod extra {
         /// changed or removed in any environment is counted
         /// (robigo-rtcore's `Cx::method_defs`).
         pub const WATCH_DEF: u16 = 1 << 0;
-        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, WATCH_DEF as u64]));
+        /// robigo-rt's JIT routing watches base's binding of the symbol, a
+        /// value cmp.R or robigo-rt's compiler reads that is no function
+        /// (`pi`, `.ArgsEnv`, ...): a write of it in base is counted
+        /// (robigo-rtcore's `Cx::watched_changes`), as a write in base of
+        /// a function-like value is under any name.
+        pub const WATCH_BASE: u16 = 1 << 1;
+        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, WATCH_DEF as u64, WATCH_BASE as u64]));
     }
 
     /// A vector. Free: 0, 5, 6, 8-12, 14.

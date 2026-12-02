@@ -1878,6 +1878,9 @@ fn dispatch_method(
     defrho: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    if crate::witness::enabled(cx) {
+        crate::witness::method_found(cx, method.bind(cx), sxp.bind(cx));
+    }
     cx.scope(|cx, s| {
         let blank = s.root(cx, cx.blank_scalar_string());
         let m = s.out(cx).root();
@@ -2604,6 +2607,9 @@ pub fn do_nextmethod(
             lookup_method(cx, ns, env, callenv, defenv, o)?;
             sig = Some(ns);
             if is_function(nextfun.bind(cx)) {
+                if crate::witness::enabled(cx) {
+                    crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                }
                 break;
             }
             // if not Generic.foo, look for Group.foo (GNU R's test of
@@ -2614,6 +2620,9 @@ pub fn do_nextmethod(
             lookup_method(cx, ns, env, callenv, defenv, o)?;
             sig = Some(ns);
             if is_function(nextfun.bind(cx)) {
+                if crate::witness::enabled(cx) {
+                    crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                }
                 break;
             }
             i += 1;
@@ -2623,6 +2632,9 @@ pub fn do_nextmethod(
             let o = nextfun.reset(cx);
             lookup_method(cx, ns, env, callenv, defenv, o)?;
             sig = Some(ns);
+            if crate::witness::enabled(cx) && is_function(nextfun.bind(cx)) {
+                crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+            }
             // If there is no default method, try the generic itself,
             // provided it is primitive or a wrapper for a .Internal
             // function of the same name.
@@ -2923,6 +2935,9 @@ fn findmethod<'s>(
         let o = sxp.reset(cx);
         lookup_method(cx, meth, rho, rho, base, o)?;
         if is_function(sxp.bind(cx)) {
+            if crate::witness::enabled(cx) {
+                crate::witness::method_found(cx, meth.bind(cx), sxp.bind(cx));
+            }
             return Ok(Some((meth, sxp, false, which)));
         }
         let meth = install_s3_signature(cx, s, group.as_bytes(), &ss)?;
@@ -2930,6 +2945,9 @@ fn findmethod<'s>(
         let o = sxp.reset(cx);
         lookup_method(cx, meth, rho, rho, base, o)?;
         if is_function(sxp.bind(cx)) {
+            if crate::witness::enabled(cx) {
+                crate::witness::method_found(cx, meth.bind(cx), sxp.bind(cx));
+            }
             return Ok(Some((meth, sxp, true, which)));
         }
     }

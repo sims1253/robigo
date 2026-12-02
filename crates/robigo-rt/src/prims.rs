@@ -619,10 +619,11 @@ pub struct RtState {
     /// which [`crate::purity::watch`] makes the baseline.
     pub early_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
     /// The records (offsets in the compiler's lazy-load database) of the
-    /// handler tables [`crate::purity::watch`] found not fetched yet: a
-    /// value fetched from one has its writes counted from then on
-    /// ([`crate::purity::watch_fetched`]), before any code can hold it.
-    pub watched_fetches: std::cell::RefCell<Vec<u64>>,
+    /// handler tables [`crate::purity::watch`] found not fetched yet, with
+    /// the name each is bound to: a value fetched from one has its writes
+    /// counted from then on ([`crate::purity::watch_fetched`]), before any
+    /// code can hold it, and leaves the list (empty once all are armed).
+    pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     pub witness: Option<crate::witness::Witness>,
     /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before

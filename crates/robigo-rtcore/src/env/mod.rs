@@ -1209,6 +1209,43 @@ fn count_watched(iso: &Isolate) {
     iso.watched_changes.set(iso.watched_changes.get() + 1);
 }
 
+/// A write of `sym`'s binding in base (`rho` base's environment or
+/// namespace), `fun` when its value before or after is function-like:
+/// counted when it can change a compile ([`Cx::watched_changes`]): a
+/// function-like value, or a symbol marked `extra::sym::WATCH_BASE`.
+///
+/// # Safety
+/// `rho` is a live environment of `iso`'s heap; `sym` a live symbol.
+#[cold]
+unsafe fn base_write(iso: &Isolate, rho: Sexp, sym: Sexp, fun: bool) {
+    let e = iso.envs();
+    // SAFETY: the caller's contract; `extra` is header state.
+    if (rho == e.base || rho == e.base_ns) && (fun || unsafe { sym.extra() } & robigo_heap::extra::sym::WATCH_BASE != 0)
+    {
+        count_watched(iso);
+    }
+}
+
+/// A store of `v` into a binding marked `gp::cell::WATCHED`: a cell of an
+/// environment whose writes are counted ([`Cx::watch_writes`]), counted;
+/// a binding of base unlocked since base was locked
+/// ([`Cx::unlock_binding`] marks it), counted when the write can change a
+/// compile ([`base_write`]; an active binding's function is a function).
+///
+/// # Safety
+/// `l` is a live binding of `rho`, a live environment of `iso`'s heap;
+/// `v` is live.
+#[cold]
+unsafe fn watched_write(iso: &Isolate, l: Loc, rho: Sexp, v: Sexp) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match l.at() {
+            At::Base(s) => base_write(iso, rho, s, l.holds_fn_like(iso) || fn_like(iso, v)),
+            _ => count_watched(iso),
+        }
+    }
+}
+
 /// Whether `rho`'s writes are counted (`extra::env::WATCH_WRITE`).
 ///
 /// # Safety
@@ -1807,7 +1844,7 @@ impl Cx {
                 return Err(env_error(self, &msg));
             }
             if bits & WATCHED != 0 {
-                count_watched(iso);
+                watched_write(iso, l, rho, value.bind(self).sexp());
             }
             if bits & ACTIVE_BINDING != 0 {
                 bump(iso, rho, l.symbol());
@@ -2768,9 +2805,17 @@ impl Cx {
         // (robigo-rt's JIT routing: `Cx::watched_changes`)
         let r = env.bind(self).sexp();
         let iso = self.iso();
-        // SAFETY: a rooted environment (`binding_loc` checked it).
-        if unsafe { matches!(kind(iso, r), Kind::Base) || r.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 } {
-            count_watched(iso);
+        // SAFETY: a rooted environment (`binding_loc` checked it). In base
+        // (whose bindings are all locked as base is) the binding is marked
+        // instead, so that a write after the unlock is counted when it can
+        // change a compile (`watched_write`): base's own writes of values
+        // no compile reads, as `Sys.timezone()`'s cache, are not.
+        unsafe {
+            if let At::Base(s) = l.at() {
+                iso.envs().cell_mut(s, |c| c.bits |= WATCHED);
+            } else if r.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 {
+                count_watched(iso);
+            }
         }
         Ok(())
     }
@@ -2841,6 +2886,7 @@ impl Cx {
                     l.store(iso, fun.bind(self).sexp());
                     l.set_active_bit(iso);
                     bump(iso, r, s);
+                    base_write(iso, r, s, true);
                     return Ok(());
                 }
                 _ => match loc_in_frame(iso, r, s) {
@@ -2975,6 +3021,7 @@ impl Cx {
             let fun = fn_like(iso, c.value);
             Loc::base(s).store(iso, iso.unbound);
             flush_global_cache(iso, s);
+            base_write(iso, e.base, s, fun);
             if fun {
                 bump(iso, e.base, s);
             }

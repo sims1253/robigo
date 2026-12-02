@@ -77,6 +77,9 @@ tests/rt/jit/compile-route-fetch-altrep.R
 tests/rt/jit/compile-route-fetch-namespace.R
 tests/rt/jit/compile-route-fold-method-frames.R
 tests/rt/jit/compile-route-fold-pure.R
+tests/rt/jit/compile-route-frame-name-class-attached.R
+tests/rt/jit/compile-route-frame-name-class-base.R
+tests/rt/jit/compile-route-frame-name-class.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
 tests/rt/jit/compile-route-inline-handler-retained.R
@@ -84,6 +87,10 @@ tests/rt/jit/compile-route-inline-handler.R
 tests/rt/jit/compile-route-literal-classed.R
 tests/rt/jit/compile-route-method-base-enclosure.R
 tests/rt/jit/compile-route-method-context.R
+tests/rt/jit/compile-route-ns-env-class.R
+tests/rt/jit/compile-route-ns-imports-base-method.R
+tests/rt/jit/compile-route-ns-imports-class.R
+tests/rt/jit/compile-route-ns-info-class.R
 tests/rt/jit/compile-route-package-methods.R
 tests/rt/jit/compile-route-partial-match.R
 tests/rt/jit/compile-route-primitive-check-call.R
@@ -98,6 +105,7 @@ tests/rt/jit/compile-route-srcref-partial-quiet.R
 tests/rt/jit/compile-route-srcref-partial-warn.R
 tests/rt/jit/compile-route-tfpi.R
 tests/rt/jit/compile-route-toploop-twins.R
+tests/rt/jit/compile-route-tz-cache.R
 tests/rt/jit/compile-scratch.R
 tests/rt/jit/compile-traceback-keep-source.R
 tests/rt/jit/compile-version-fallback.R

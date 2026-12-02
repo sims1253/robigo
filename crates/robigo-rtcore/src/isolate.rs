@@ -728,17 +728,25 @@ impl Cx {
     }
 
     /// How many changes robigo-rt's JIT routing watches were made so far:
-    /// an `unlockBinding` ([`Cx::unlock_binding`]) of a binding of base
-    /// (its namespace and environment share their bindings) or of an
+    /// a write in base (its namespace and environment share their
+    /// bindings) that can change a compile: of a function-like binding
+    /// (created, changed or removed, its value before or after a closure, a
+    /// primitive, a promise or an active binding) or of a symbol marked
+    /// `extra::sym::WATCH_BASE` ([`Cx::watch_base_writes`]); an
+    /// `unlockBinding` ([`Cx::unlock_binding`]) of a binding of an
     /// environment marked `extra::env::WATCH_UNLOCK`
-    /// ([`Cx::watch_unlocks`]), a change of such an environment's
-    /// enclosure, and any write into an environment marked
+    /// ([`Cx::watch_unlocks`]), and a change of such an environment's
+    /// enclosure; and any write into an environment marked
     /// `extra::env::WATCH_WRITE` ([`Cx::watch_writes`]): a binding
     /// created, changed (its value, or an active binding's function) or
     /// removed, or its enclosure changed. A locked binding is replaced only
     /// after an unlock, so robigo-rt's JIT routing reads a count that has
     /// not moved as "the compiler's entry points, and the tables cmp.R
-    /// reads, are base's and the compiler's own". Never decremented.
+    /// reads, are base's and the compiler's own". Base's own writes after
+    /// an unlock of a value no compile reads (`Sys.timezone()`'s cache)
+    /// are not counted, and neither are C's `SET_SYMVALUE`s
+    /// ([`Cx::set_symvalue`]: `.Last.value`, `.Traceback`). Never
+    /// decremented.
     pub fn watched_changes(&self) -> u64 {
         self.iso().watched_changes.get()
     }
@@ -777,6 +785,17 @@ impl Cx {
     /// Never decremented: a removal counts too.
     pub fn method_defs(&self) -> u64 {
         self.iso().method_defs.get()
+    }
+
+    /// Count the writes of base's binding of `sym` from now on
+    /// ([`Cx::watched_changes`]), whatever the value; the mark stays with
+    /// the symbol (symbols are never collected).
+    pub fn watch_base_writes(&mut self, sym: crate::Root<'_>) {
+        let s = sym.bind(self);
+        if s.sexptype() == robigo_heap::types::SYMSXP {
+            // SAFETY: a rooted symbol; `extra` is header state.
+            unsafe { s.sexp().set_extra(s.sexp().extra() | robigo_heap::extra::sym::WATCH_BASE) };
+        }
     }
 
     /// Count the definitions of `sym` from now on ([`Cx::method_defs`]);

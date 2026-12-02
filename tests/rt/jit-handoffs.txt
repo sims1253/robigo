@@ -30,7 +30,8 @@ tests/rt/jit/compile-error-nojit.R	warning	1
 tests/rt/jit/compile-error-notify-replaced.R	entry-point	1
 tests/rt/jit/compile-error-notify.R	options	1
 tests/rt/jit/compile-error-options-read.R	options	1
-tests/rt/jit/compile-error-suppressall.R	options	10
+tests/rt/jit/compile-error-suppressall.R	dispatch	2
+tests/rt/jit/compile-error-suppressall.R	options	8
 tests/rt/jit/compile-error-suppressall.R	warning	1
 tests/rt/jit/compile-error-toploop.R	warning	2
 tests/rt/jit/compile-fundef-active.R	active	1
@@ -57,13 +58,13 @@ tests/rt/jit/compile-options-fold-retry-shadow.R	literal	1
 tests/rt/jit/compile-options-fold-shared-force.R	literal	1
 tests/rt/jit/compile-options-fold-shared-read.R	options	1
 tests/rt/jit/compile-options-fold-shared-visits.R	options	1
-tests/rt/jit/compile-options-fold-stale-binding.R	entry-point	1
+tests/rt/jit/compile-options-fold-stale-binding.R	options	1
 tests/rt/jit/compile-options-force-error-warnings.R	force	1
 tests/rt/jit/compile-options-jit-level.R	options	1
 tests/rt/jit/compile-options-level0-fundef.R	options	1
 tests/rt/jit/compile-options-level0-reads.R	options	2
 tests/rt/jit/compile-options-level-list.R	options	1
-tests/rt/jit/compile-options-level-ops.R	options	1
+tests/rt/jit/compile-options-level-ops.R	dispatch	1
 tests/rt/jit/compile-options-level-tests.R	options	9
 tests/rt/jit/compile-options-list-rebound.R	entry-point	2
 tests/rt/jit/compile-options-literal-order.R	options	1
@@ -90,6 +91,9 @@ tests/rt/jit/compile-route-fetch-namespace.R	force	1
 tests/rt/jit/compile-route-fold-method-frames.R	literal	1
 tests/rt/jit/compile-route-fold-pure.R	fold	1
 tests/rt/jit/compile-route-fold-pure.R	fold-condition	1
+tests/rt/jit/compile-route-frame-name-class-attached.R	dispatch	1
+tests/rt/jit/compile-route-frame-name-class-base.R	dispatch	1
+tests/rt/jit/compile-route-frame-name-class.R	dispatch	1
 tests/rt/jit/compile-route-implicit-as-list.R	dispatch	2
 tests/rt/jit/compile-route-implicit-unique.R	dispatch	1
 tests/rt/jit/compile-route-inline-handler-retained.R	entry-point	1
@@ -97,6 +101,10 @@ tests/rt/jit/compile-route-inline-handler.R	entry-point	1
 tests/rt/jit/compile-route-literal-classed.R	literal	1
 tests/rt/jit/compile-route-method-base-enclosure.R	dispatch	1
 tests/rt/jit/compile-route-method-context.R	dispatch	1
+tests/rt/jit/compile-route-ns-env-class.R	dispatch	1
+tests/rt/jit/compile-route-ns-imports-base-method.R	dispatch	1
+tests/rt/jit/compile-route-ns-imports-class.R	dispatch	1
+tests/rt/jit/compile-route-ns-info-class.R	dispatch	1
 tests/rt/jit/compile-route-partial-match.R	check-call	1
 tests/rt/jit/compile-route-primitive-check-call.R	check-call	1
 tests/rt/jit/compile-route-registered-method.R	dispatch	1

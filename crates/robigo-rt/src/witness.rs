@@ -20,6 +20,16 @@
 //!   (`environment(m) <- baseenv()`), registered in base's S3 methods
 //!   table, or stored as an inline handler, it runs code of the user's: a
 //!   violation;
+//! - each method a dispatch finds ([`method_found`]: usemethod's, a group
+//!   dispatch's, NextMethod's, `c`/`cbind`/`rbind`'s) is a closure of the
+//!   compiler's, or what base's environment or base's S3 methods table
+//!   bound under its name as base was locked ([`installed_base`]): the
+//!   closure applied may be base's own and still not the one cmp.R's
+//!   dispatch reaches in GNU R (`[[.implist <- base::print.default`);
+//! - cmp.R's inline handler tables bind what they bound as the routing
+//!   armed them ([`installed_table`]), and the compiler's namespace binds
+//!   those tables: a handler replaced, by base's closure or another
+//!   handler, is a violation;
 //! - no condition was signalled (a walk of the handler stack,
 //!   `crate::conditions`' `find_handler`);
 //! - no promise but cmp.R's own and a lazy-load fetch was forced, seen at
@@ -64,6 +74,21 @@ pub struct Witness {
     saved: Cell<Option<robigo_rtcore::Hooks>>,
     /// The compiler's namespace during the watch under way.
     compiler: RefCell<Option<Global>>,
+    /// What base's environment and its S3 methods table bound as base was
+    /// locked, each function or lazy binding by its name
+    /// ([`installed_base`]): the methods a dispatch may find there.
+    base_methods: RefCell<std::collections::HashMap<Vec<u8>, Vec<Global>>>,
+    /// The handler tables as the routing armed them: the name the
+    /// compiler's namespace binds each to, the table, and its bindings then
+    /// ([`installed_table`]).
+    tables: RefCell<Vec<Table>>,
+}
+
+/// A handler table as armed ([`Witness::tables`]).
+struct Table {
+    name: &'static [u8],
+    env: Global,
+    bindings: Vec<(Vec<u8>, Global)>,
 }
 
 impl Clone for Witness {
@@ -82,6 +107,8 @@ impl Witness {
             watched: Cell::new(0),
             saved: Cell::new(None),
             compiler: RefCell::new(None),
+            base_methods: RefCell::new(Default::default()),
+            tables: RefCell::new(Vec::new()),
         }
     }
 
@@ -199,8 +226,147 @@ fn code_theirs(x: Sexp) -> bool {
 /// ([`mark_code`]). Its lazy bindings' values are marked as they are
 /// fetched ([`installed_fetch`]). Only under the witness.
 pub fn installed_base(cx: &Cx) {
-    if enabled(cx) {
-        mark_code(cx, vec![cx.base_env().sexp(), cx.base_namespace().sexp()], Vec::new());
+    let Some(w) = &prims::state(cx).witness else { return };
+    mark_code(cx, vec![cx.base_env().sexp(), cx.base_namespace().sexp()], Vec::new());
+    // the methods base's tables give now: its environment's and its
+    // namespace's functions (their frame) and its S3 methods table's
+    let mut envs = vec![cx.base_env(), cx.base_namespace()];
+    // SAFETY: base's namespace, a live environment; a read allocates nothing.
+    if let Ok(Some(t)) = unsafe { crate::cenv::binding_value(cx, cx.base_namespace().sexp(), b".__S3MethodsTable__.") }
+    {
+        // SAFETY: a live value of base's namespace.
+        envs.push(unsafe { Ref::from_sexp(t, cx) });
+    }
+    let mut methods = w.base_methods.borrow_mut();
+    for e in envs {
+        let Some(er) = crate::dispatch::env_ref(e) else { continue };
+        let Some(bindings) = cx.frame_bindings(er, true) else { continue };
+        for (y, b) in bindings {
+            if let robigo_rtcore::BindingValue::Value(v) = b.get(cx)
+                && matches!(v.sexptype(), CLOSXP | BUILTINSXP | SPECIALSXP | PROMSXP)
+            {
+                methods.entry(y.name_bytes().to_vec()).or_default().push(cx.global(v));
+            }
+        }
+    }
+}
+
+/// A handler table `env` of the compiler's (bound to `name` in its
+/// namespace) as the routing arms it ([`crate::purity::watch`]): what it
+/// binds now, which each watched compile must find again
+/// ([`Witness::tables`]). Only under the witness.
+pub fn installed_table(cx: &Cx, name: &'static [u8], env: Ref<'_>) {
+    let Some(w) = &prims::state(cx).witness else { return };
+    let Some(er) = crate::dispatch::env_ref(env) else { return };
+    let bindings = cx
+        .frame_bindings(er, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(y, b)| match b.get(cx) {
+            robigo_rtcore::BindingValue::Value(v) => Some((y.name_bytes().to_vec(), cx.global(v))),
+            _ => None,
+        })
+        .collect();
+    w.tables.borrow_mut().push(Table { name, env: cx.global(env), bindings });
+}
+
+/// A method `f` that a dispatch found under the name `method` (a symbol):
+/// while cmp.R runs under watch, it must be a closure of the compiler's
+/// ([`of_compiler`]) or what base's tables bound under that name as base
+/// was locked ([`Witness::base_methods`]; a lazy binding's value once
+/// forced). Any other is a violation: a function of the user's, or one of
+/// base's reached under a name base did not give it.
+#[cold]
+pub fn method_found(cx: &Cx, method: Ref<'_>, f: Ref<'_>) {
+    let Some(w) = &prims::state(cx).witness else { return };
+    if !w.active.get() {
+        return;
+    }
+    let compiler = compiler_ns(cx);
+    if of_compiler(cx, f.sexp(), compiler) {
+        return;
+    }
+    let Some(name) = method.as_sym().map(|m| m.name_bytes().to_vec()) else { return };
+    let given = w.base_methods.borrow().get(&name).is_some_and(|gs| {
+        gs.iter().any(|g| {
+            let v = g.bind(cx);
+            // SAFETY: a live promise's value.
+            let v = if v.sexptype() == PROMSXP { unsafe { v.sexp().car() } } else { v.sexp() };
+            v == f.sexp()
+        })
+    });
+    if !given {
+        let what = describe(cx, f.sexp(), f.sexptype() == CLOSXP);
+        w.note(format!(
+            "a dispatch found {} as a function that is neither the compiler's nor what base bound under that name as it was locked: {what}",
+            String::from_utf8_lossy(&name)
+        ));
+    }
+}
+
+/// Whether `f` is a closure of the compiler's: its code theirs
+/// ([`body_theirs`]) and its environment's enclosures reaching the
+/// compiler's namespace before base's, the global environment, the empty
+/// one or another namespace.
+fn of_compiler(cx: &Cx, f: Sexp, compiler: Option<Sexp>) -> bool {
+    let Some(compiler) = compiler else { return false };
+    // SAFETY: a live object; a closure's body and environment are live.
+    let (env, body) = unsafe {
+        if f.typ() != CLOSXP {
+            return false;
+        }
+        (f.tag(), f.cdr())
+    };
+    if !body_theirs(body) {
+        return false;
+    }
+    let stop = [cx.base_env().sexp(), cx.base_namespace().sexp(), cx.global_env().sexp(), cx.empty_env().sexp()];
+    let mut e = env;
+    loop {
+        if e == compiler {
+            return true;
+        }
+        // SAFETY: a live environment of the chain.
+        if stop.contains(&e) || unsafe { e.typ() } != ENVSXP {
+            return false;
+        }
+        // SAFETY: as above.
+        if crate::dispatch::is_namespace_env(cx, unsafe { Ref::from_sexp(e, cx) }) {
+            return false;
+        }
+        // SAFETY: as above.
+        e = unsafe { robigo_heap::env::enclos(e) };
+    }
+}
+
+/// The handler tables at a watched compile's start: each armed table
+/// still bound to its name in the compiler's namespace `ns`, binding what
+/// it bound when armed ([`installed_table`]); a difference is a
+/// violation, noted.
+fn tables_seen(cx: &Cx, w: &Witness, ns: Sexp) {
+    for t in w.tables.borrow().iter() {
+        let env = t.env.bind(cx);
+        // SAFETY: the compiler's namespace, live; a read allocates nothing.
+        match unsafe { crate::cenv::binding_value(cx, ns, t.name) } {
+            Ok(Some(v)) if v == env.sexp() => {}
+            _ => {
+                w.note(format!("the compiler's namespace binds {} to another value", String::from_utf8_lossy(t.name)));
+                continue;
+            }
+        }
+        let Some(er) = crate::dispatch::env_ref(env) else { continue };
+        let now = cx.frame_bindings(er, true).unwrap_or_default();
+        let same = now.len() == t.bindings.len()
+            && now.iter().all(|(y, b)| {
+                let robigo_rtcore::BindingValue::Value(v) = b.get(cx) else { return false };
+                t.bindings.iter().any(|(n, g)| n.as_slice() == y.name_bytes() && g.bind(cx).sexp() == v.sexp())
+            });
+        if !same {
+            w.note(format!(
+                "the handler table {} binds other values than when the routing armed it",
+                String::from_utf8_lossy(t.name)
+            ));
+        }
     }
 }
 
@@ -456,8 +622,17 @@ fn inline_call(cx: &Cx, e: Sexp) -> bool {
 /// One line of deparsed `x` (a closure's body when `closure`), at most 70
 /// characters.
 fn describe(cx: &Cx, x: Sexp, closure: bool) -> String {
-    // SAFETY: a live object; a closure's body is its cdr.
-    let x = unsafe { if closure { x.cdr() } else { x } };
+    // SAFETY: a live object; a closure's body is its cdr, and byte code's
+    // constant 0 its source.
+    let x = unsafe {
+        let x = if closure { x.cdr() } else { x };
+        let consts = if x.typ() == BCODESXP { x.cdr() } else { x };
+        if x.typ() == BCODESXP && consts.typ() == VECSXP && consts.std_len() > 0 {
+            *(consts.std_data() as *const Sexp)
+        } else {
+            x
+        }
+    };
     // SAFETY: as above.
     crate::deparse::deparse1line(cx, unsafe { Ref::from_sexp(x, cx) }, false, 0)
         .map(|d| {
@@ -490,6 +665,9 @@ fn watch<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<(T, V
         w.found.borrow_mut().clear();
         w.watched.set(w.watched.get() + 1);
         w.active.set(true);
+        if let Some(ns) = w.compiler.borrow().as_ref() {
+            tables_seen(cx, w, ns.bind(cx).sexp());
+        }
     }
     cx.install_hooks(robigo_rtcore::Hooks {
         eval: witness_eval,

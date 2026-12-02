@@ -21,11 +21,14 @@ for an NA entry), `explicit` or `implicit`, `cmp` or `user`, the cmp.R
 function. A `user` line was made by code cmp.R ran (a method, a handler, a
 promise's code): the compile handed off before it could (`Reason::Dispatch`,
 `Force`, `Run`, ...), so it is not cmp.R's. A `cmp` line's key is its
-generic (a group dispatch's group, `Ops`) and each class (and `default`,
-after usemethod's classes), or for an explicit class not cmp.R's own a
-category: `<condition>` (a class vector ending in `condition`),
-`<restart>`, or `<object>` (a class the code or an option gave it). Each key
-must be a table row.
+generic (a group dispatch's operator, `==`, `>`, ...) and each class (and
+`default`, after usemethod's classes), or for an explicit class not cmp.R's
+own a category: `<condition>` (a class vector ending in `condition`),
+`<restart>`, or `<object>` (a class the code, an option or a value cmp.R
+reads from an environment gave it). Each key must be a table row, and an
+`<object>` key a row of its cmp.R function (the line's last field): the
+table names each site at which a hand-off covers an object, so an object
+at another (a value no reader of the routing hands off on) fails.
 """
 import argparse
 import os
@@ -51,8 +54,10 @@ FLOOR = 100000
 
 
 def read_table(path=TABLE):
-    """{(generic, class): status} from the table: `#` starts a comment
-    line, and each row is generic, class, status, sites (tab-separated)."""
+    """{(generic, class, function): status} from the table: `#` starts a
+    comment line, and each row is generic, class, cmp.R function (`*` for
+    any), status, sites (tab-separated). An `object` row names its
+    function; the others are any function's."""
     rows = {}
     with open(path) as f:
         for n, line in enumerate(f, 1):
@@ -60,22 +65,30 @@ def read_table(path=TABLE):
             if not line.strip() or line.startswith("#"):
                 continue
             parts = line.split("\t")
-            if len(parts) != 4 or not all(parts):
-                raise ValueError(f"{path}:{n}: not a row of four fields: {line}")
-            generic, klass, status, _ = parts
+            if len(parts) != 5 or not all(parts):
+                raise ValueError(f"{path}:{n}: not a row of five fields: {line}")
+            generic, klass, fun, status, _ = parts
             if status not in STATUSES:
                 raise ValueError(f"{path}:{n}: status {status!r} is none of {', '.join(STATUSES)}")
-            if (generic, klass) in rows:
-                raise ValueError(f"{path}:{n}: {generic}.{klass} is listed twice")
-            rows[(generic, klass)] = status
+            if (status == "object") != (fun != "*"):
+                raise ValueError(f"{path}:{n}: an object row names its cmp.R function, and only an object row does")
+            if (generic, klass, fun) in rows:
+                raise ValueError(f"{path}:{n}: {generic}.{klass} in {fun} is listed twice")
+            rows[(generic, klass, fun)] = status
     return rows
+
+
+def listed(table, key, who):
+    """Whether the table lists the key (generic, class) of a line made in
+    cmp.R's function `who`: a row of any function, or of `who`."""
+    return (*key, "*") in table or (*key, who) in table
 
 
 def keys(kind, generic, classes, explicit):
     """A `cmp` line's table keys: (generic, class) for each class it tries,
     or the one (generic, category) of an explicit class not cmp.R's own."""
     if kind == "group":
-        generic = generic.split("|")[1]
+        generic = generic.split("|")[0]
     elif kind == "NextMethod":
         generic = generic.split("|")[0]
     if explicit and not set(classes) <= OWN_CLASSES:
@@ -113,14 +126,18 @@ def check(paths, table, floor=0):
                 if caller == "user":
                     continue
                 for key in keys(kind, generic, classes.split(",") if classes else [], explicit == "explicit"):
-                    if key not in table:
-                        missing.setdefault(key, (kind, classes, who, 0))
-                        k, c, w, n = missing[key]
-                        missing[key] = (k, c, w, n + 1)
-    for (generic, klass), (kind, classes, who, n) in sorted(missing.items()):
+                    if not listed(table, key, who):
+                        at = (*key, who if key[1] == "<object>" else "*")
+                        missing.setdefault(at, (kind, classes, who, 0))
+                        k, c, w, n = missing[at]
+                        missing[at] = (k, c, w, n + 1)
+    for (generic, klass, _), (kind, classes, who, n) in sorted(missing.items()):
+        fix = ("an object at a site no hand-off covers: make the routing hand off where it reads the value "
+               "(crate::cenv's readers, purity's scan), then add the row for this function"
+               if klass == "<object>" else
+               "add the row (and, for a class cmp.R makes itself, the name to purity::WATCHED_METHODS)")
         errors.append(f"cmp.R dispatches {generic} on {klass} ({kind}, classes {classes or '(none)'}, in {who}; "
-                      f"{n} time(s)), which {os.path.relpath(TABLE, ROOT)} does not list: add the row (and, for a "
-                      "class cmp.R makes itself, the name to purity::WATCHED_METHODS)")
+                      f"{n} time(s)), which {os.path.relpath(TABLE, ROOT)} does not list: {fix}")
     if counts["lines"] < floor:
         errors.append(f"the dispatch log has {counts['lines']} line(s), fewer than {floor}: "
                       "ROBIGO_DISPATCH_LOG wrote nothing, or cmp.R did not run")

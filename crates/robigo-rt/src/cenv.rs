@@ -225,7 +225,7 @@ impl<'g> Cenv<'g> {
                     }
                     // a namespace's imports frame is a namespace frame too:
                     // its `name` attribute starts with "imports:"
-                    if !is_ns(e) && !is_imports_frame(cx, e) {
+                    if !is_ns(e) && !is_imports_frame(cx, e)? {
                         return Err(Need::Fail);
                     }
                     chain.push((e, FType::Namespace));
@@ -437,7 +437,7 @@ impl<'g> Cenv<'g> {
             }
             Found::In(frame, FType::Global) => {
                 // SAFETY: a live environment of the chain.
-                let package = unsafe { pack_frame_name(cx, frame) };
+                let package = unsafe { pack_frame_name(cx, frame) }?;
                 // SAFETY: a symbol.
                 if unsafe { is_language_fun(cx, sym) } {
                     Some(Info { frame, package, guard: false })
@@ -557,22 +557,47 @@ unsafe fn exists_in_frame(cx: &Cx, env: Sexp, sym: Sexp) -> bool {
 /// # Safety
 /// `e` is a live environment.
 // R: cmp.R:frameTypes
-unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> bool {
+unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> Result<bool, Need> {
     // SAFETY: the caller's contract.
     unsafe {
         // (a name read raw: a non-ALTREP character vector of length 1)
-        attr_partial(cx, e, b"name").is_some_and(|n| {
+        Ok(attr_partial(cx, e, b"name")?.is_some_and(|n| {
             n.typ() == STRSXP && !n.is_altrep() && n.std_len() == 1 && {
                 let c = *(n.std_data() as *const Sexp);
                 c != cx.na_string().as_ref().sexp() && c.char_bytes().starts_with(b"imports:")
             }
-        })
+        }))
     }
+}
+
+/// A value V2 read at compile time where cmp.R reads it (a binding, an
+/// attribute, an element of a namespace's records), as cmp.R would use
+/// it: one whose use could run a user's method
+/// ([`crate::purity::dispatches`]: an object, a package ALTREP vector)
+/// hands the compile off ([`crate::purity::Reason::Dispatch`]), which is
+/// [`Need::Fail`] outside a routed compile. Every reader here returns its
+/// value through it ([`binding_value`], [`attr_value`], [`attr_partial`]),
+/// so no site can miss it: cmp.R calls `$`, `[[`, `[`, `names`, `length`,
+/// `==` and `as.character` on these values (`findHomeNS`, `nsName`,
+/// `packFrameName` and `getInlineInfo`'s `==`). A function definition is
+/// not read through it ([`Cenv::fun_def`]): cmp.R takes its `typeof`,
+/// `args` and `match.call`, none of which dispatches.
+///
+/// # Safety
+/// `v` is live.
+// R: cmp.R:findHomeNS, nsName, packFrameName, getInlineInfo
+unsafe fn read(cx: &Cx, v: Sexp) -> Result<Sexp, Need> {
+    // SAFETY: the caller's contract.
+    if crate::purity::dispatches(unsafe { Ref::from_sexp(v, cx) }) {
+        return Err(Need::Handoff(crate::purity::Reason::Dispatch));
+    }
+    Ok(v)
 }
 
 /// What a binding holds for cmp.R's `get`, `$` and `exists`, read
 /// without running code: None for no binding; a promise's value once it
-/// is forced ([`Need::Force`] before). An active binding, or a frame
+/// is forced ([`Need::Force`] before); a value cmp.R's use would dispatch
+/// on, a hand-off ([`read`]). An active binding, or a frame
 /// robigo-rt reads through code, would run code: [`Need::Handoff`]
 /// ([`crate::purity::Reason::Active`], [`crate::purity::Reason::Run`]),
 /// which is [`Need::Fail`] outside a routed compile.
@@ -594,13 +619,13 @@ pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Op
                 // SAFETY: a live binding value.
                 unsafe {
                     if v.typ() != PROMSXP {
-                        Ok(Some(v))
+                        Ok(Some(read(cx, v)?))
                     } else if v.promise_tag() != 0 {
                         Err(Need::Handoff(Reason::Run))
                     } else if v.car() == cx.unbound().sexp() {
                         Err(Need::Force(v))
                     } else {
-                        Ok(Some(v.car()))
+                        Ok(Some(read(cx, v.car())?))
                     }
                 }
             }
@@ -611,23 +636,25 @@ pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Op
     }
 }
 
-/// `attr(x, which)`: the attribute as it is, if `x` has it.
+/// `attr(x, which)`: the attribute as it is, if `x` has it (one cmp.R's
+/// use would dispatch on, a hand-off: [`read`]).
 ///
 /// # Safety
 /// `x` is live.
-unsafe fn attr_value(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
-    let tag = cx.find_symbol(which)?.as_ref().sexp();
+unsafe fn attr_value(cx: &Cx, x: Sexp, which: &[u8]) -> Result<Option<Sexp>, Need> {
+    let Some(tag) = cx.find_symbol(which) else { return Ok(None) };
+    let tag = tag.as_ref().sexp();
     // SAFETY: the caller's contract: its attribute list is live.
     unsafe {
         let mut a = x.attrib_raw();
         while a != cx.nil().sexp() {
             if a.tag() == tag {
-                return Some(a.car());
+                return Ok(Some(read(cx, a.car())?));
             }
             a = a.cdr();
         }
     }
-    None
+    Ok(None)
 }
 
 /// `attr(x, which)` (`exact = FALSE`) as cmp.R reads a frame's `name`
@@ -636,12 +663,13 @@ unsafe fn attr_value(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
 /// `do_attr`'s rule for a prefix of "names" (an environment's `names` is
 /// an ordinary attribute). The partial match's warning under
 /// `options(warnPartialMatchAttr = TRUE)` is not given: the routing hands
-/// such a compile off ([`crate::purity::entry`]).
+/// such a compile off ([`crate::purity::entry`]). A value cmp.R's use
+/// would dispatch on is a hand-off ([`read`]).
 ///
 /// # Safety
 /// `x` is a live object.
 // R: attrib.c:do_attr
-unsafe fn attr_partial(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
+unsafe fn attr_partial(cx: &Cx, x: Sexp, which: &[u8]) -> Result<Option<Sexp>, Need> {
     let nil = cx.nil().sexp();
     // (None: no match; Some(None): two partial ones)
     let mut partial: Option<Option<(Sexp, bool)>> = None;
@@ -652,7 +680,7 @@ unsafe fn attr_partial(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
             if a.tag().typ() == SYMSXP {
                 let name = a.tag().sym_name_bytes();
                 if name == which {
-                    return Some(a.car());
+                    return Ok(Some(read(cx, a.car())?));
                 }
                 if name.starts_with(which) {
                     partial = match partial {
@@ -663,13 +691,13 @@ unsafe fn attr_partial(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
             }
             a = a.cdr();
         }
-        let (v, is_names) = partial??;
+        let Some(Some((v, is_names))) = partial else { return Ok(None) };
         // a partial match on another attribute than `names` beside a
         // `names` attribute (a prefix of "names" only): ambiguous
-        if b"names".starts_with(which) && !is_names && attr_value(cx, x, b"names").is_some() {
-            return None;
+        if b"names".starts_with(which) && !is_names && attr_value(cx, x, b"names")?.is_some() {
+            return Ok(None);
         }
-        Some(v)
+        Ok(Some(read(cx, v)?))
     }
 }
 
@@ -740,7 +768,7 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
             // an imports frame: `getNamespace(sub("imports:", "", name))`
             // (a NULL name is cmp.R's stop(); a name other than a character
             // vector is coerced, not ported)
-            let Some(n) = attr_partial(cx, ns, b"name") else { return Err(Need::Fail) };
+            let Some(n) = attr_partial(cx, ns, b"name")? else { return Err(Need::Fail) };
             if n.typ() != STRSXP || n.is_altrep() || n.std_len() == 0 {
                 return Err(Need::Fail);
             }
@@ -772,7 +800,7 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
             _ => return Err(Need::Fail),
         };
         // (names read raw: an ALTREP one is not ported)
-        let inames = attr_value(cx, imports, b"names").filter(|v| v.typ() == STRSXP && !v.is_altrep());
+        let inames = attr_value(cx, imports, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep());
         let sname = name(cx, sym).to_vec();
         for i in (0..n).rev() {
             // `getNamespace(names(imports)[i])`: no names is "bad
@@ -788,7 +816,8 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
                 }
                 continue;
             }
-            let entry = *(imports.std_data() as *const Sexp).add(i);
+            // (an entry cmp.R takes `names`, `[` and `==` of)
+            let entry = read(cx, *(imports.std_data() as *const Sexp).add(i))?;
             // identical(imports[[i]], TRUE)
             let whole = entry.typ() == LGLSXP
                 && !entry.is_altrep()
@@ -803,7 +832,7 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
             }
             // a named import: `match(sym, names(exports), 0)`, then
             // `sym == exports[pos]` (renamed: NULL)
-            let Some(enames) = attr_value(cx, entry, b"names").filter(|v| v.typ() == STRSXP && !v.is_altrep()) else {
+            let Some(enames) = attr_value(cx, entry, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep()) else {
                 if entry.typ() == ENVSXP && exists_in_frame(cx, entry, sym) {
                     // (names() of an environment is ls(), and `[` of one
                     // an error)
@@ -885,6 +914,9 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
     }
     // SAFETY: the caller's contract; the objects read are live.
     unsafe {
+        // (`ns$.__NAMESPACE__.`: a namespace of the code's chain, read
+        // as a value too)
+        let ns = read(cx, ns)?;
         let Some(info) = binding_value(cx, ns, b".__NAMESPACE__.")? else { return Ok(Package::Other) };
         let spec = match info.typ() {
             ENVSXP => binding_value(cx, info, b"spec")?,
@@ -895,7 +927,7 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
         match spec.typ() {
             STRSXP if !spec.is_altrep() => {
                 // spec["name"]: the first element named "name", else NA
-                let names = attr_value(cx, spec, b"names").filter(|v| v.typ() == STRSXP && !v.is_altrep());
+                let names = attr_value(cx, spec, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep());
                 let at = names.and_then(|nm| {
                     (0..nm.std_len() as usize)
                         .find(|&k| (*(nm.std_data() as *const Sexp).add(k)).char_bytes() == b"name")
@@ -923,23 +955,23 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
 /// # Safety
 /// `frame` is a live environment.
 // R: cmp.R:packFrameName
-unsafe fn pack_frame_name(cx: &Cx, frame: Sexp) -> Package {
+unsafe fn pack_frame_name(cx: &Cx, frame: Sexp) -> Result<Package, Need> {
     // SAFETY: the caller's contract.
     unsafe {
-        match attr_partial(cx, frame, b"name") {
+        Ok(match attr_partial(cx, frame, b"name")? {
             Some(n) if n.typ() == STRSXP => {
                 if n.std_len() != 1 || n.is_altrep() {
-                    return Package::Bad;
+                    return Ok(Package::Bad);
                 }
                 let c = *(n.std_data() as *const Sexp);
                 if c == cx.na_string().as_ref().sexp() {
-                    return Package::Bad;
+                    return Ok(Package::Bad);
                 }
                 Package::of(&sub_first(c.char_bytes(), b"package:"))
             }
             _ if frame == cx.base_env().sexp() => Package::Base,
             _ => Package::Other,
-        }
+        })
     }
 }
 
@@ -1382,7 +1414,9 @@ pub unsafe fn check_const(cx: &Cx, e: Sexp) -> bool {
 /// Base's value of `sym` (`get(var, .BaseNamespaceEnv)`), a lazy binding
 /// not yet forced reported ([`Need::Force`]); None for an unbound one. In
 /// a routed compile (`routes`) an active binding, whose function `get()`
-/// runs, is a hand-off; robigo-rt's own compile passes it by.
+/// runs, is a hand-off, and so is a value cmp.R's use would dispatch on
+/// ([`read`]: `checkConst`'s `length` of a constant, a fold function's
+/// call); robigo-rt's own compile passes them by.
 ///
 /// # Safety
 /// `sym` is a symbol of `cx`'s isolate.
@@ -1409,10 +1443,11 @@ pub unsafe fn base_value(cx: &Cx, sym: Sexp, routes: bool) -> Result<Option<Sexp
             if raw.car() == cx.unbound().sexp() {
                 return Err(Need::Force(raw));
             }
-            return Ok(Some(raw.car()));
+            let v = raw.car();
+            return Ok(Some(if routes { read(cx, v)? } else { v }));
         }
+        Ok(Some(if routes { read(cx, raw)? } else { raw }))
     }
-    Ok(Some(raw))
 }
 
 /// cmp.R's `safeBaseInternals`: the closures whose calls compiled code

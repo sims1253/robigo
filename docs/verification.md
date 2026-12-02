@@ -1001,7 +1001,10 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    and checked against `tests/rt/cmp-dispatch.txt`, the closed table of
    (generic, class) pairs cmp.R dispatches on, whose `watch` rows are the
    method names the routing watches (`purity::WATCHED_METHODS`, held equal
-   by a unit test): a pair the table does not list fails the step. A step
+   by a unit test), and whose `object` rows name the cmp.R function at
+   whose site a hand-off covers an object of an explicit class: a pair the
+   table does not list, or an object at a function its rows do not name,
+   fails the step. A step
    of its own (`scripts/rt-cmp-dispatch.py --robigo-rt BIN`) does the same
    for cmp.R's compile of every closure of base and the compiler. The
    conformance runs once more
@@ -1012,8 +1015,11 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    original definition from base's or the compiler's lazy-load database
    (by provenance: a mark set as they are installed, so a user's method
    registered in base's table or given base as its environment counts as
-   the user's), condition signalled, promise forced that is not a lazy-load
-   fetch, or outcome or translated IR that differs, and on a run that
+   the user's), method a dispatch finds that is neither the compiler's nor
+   what base's environment or S3 methods table bound under its name as
+   base was locked, handler table that binds other values than when the
+   routing armed it, condition signalled, promise forced that is not a
+   lazy-load fetch, or outcome or translated IR that differs, and on a run that
    watched fewer than `WITNESS_FLOOR` compiles; its hand-offs
    (`ROBIGO_JIT_HANDOFF_REPORT`, case and reason) must be exactly
    `tests/rt/jit-handoffs.txt`'s. A mode run compares with the production recordings and

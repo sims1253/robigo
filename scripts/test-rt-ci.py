@@ -1713,13 +1713,13 @@ class CmpDispatch(unittest.TestCase):
         self.assertEqual(k("internal", "$", ["simpleError", "error", "condition"], True), [("$", "<condition>")])
         self.assertEqual(k("internal", "[[", ["restart"], True), [("[[", "<restart>")])
         self.assertEqual(k("internal", "length", ["mysrc"], True), [("length", "<object>")])
-        # a group dispatch is its group's, without default; NextMethod its generic's
-        self.assertEqual(k("group", "+|Ops", ["foo"], True), [("Ops", "<object>")])
-        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True), [("Ops", "compiler_context")])
+        # a group dispatch is its operator's, without default; NextMethod its generic's
+        self.assertEqual(k("group", "+|Ops", ["foo"], True), [("+", "<object>")])
+        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True), [("+", "compiler_context")])
         self.assertEqual(k("NextMethod", "print|foo", ["call"], False), [("print", "call")])
 
     def test_check_names_each_unlisted_pair_once_and_skips_user_lines(self):
-        table = {("as.list", "call"): "watch", ("as.list", "default"): "watch"}
+        table = {("as.list", "call", "*"): "watch", ("as.list", "default", "*"): "watch"}
         path = self.log([
             "UseMethod\tas.list\tcall\timplicit\tcmp\tmayCallBrowserList",
             "UseMethod\tunique\tcharacter\timplicit\tcmp\tfindLocalsList",
@@ -1732,8 +1732,22 @@ class CmpDispatch(unittest.TestCase):
         self.assertTrue(any("unique on character" in e and "2 time(s)" in e for e in errors), errors)
         self.assertTrue(any("unique on default" in e for e in errors), errors)
         self.assertFalse(any("print" in e for e in errors), errors)
-        self.assertEqual(self.cd.check([path], {**table, ("unique", "character"): "watch",
-                                                ("unique", "default"): "watch"}), ([], counts))
+        self.assertEqual(self.cd.check([path], {**table, ("unique", "character", "*"): "watch",
+                                                ("unique", "default", "*"): "watch"}), ([], counts))
+
+    def test_an_object_is_listed_only_at_the_functions_its_rows_name(self):
+        table = {("length", "<object>", "checkConst"): "object", ("==", "<object>", "getInlineInfo"): "object"}
+        ok = ["internal\tlength\tcls\texplicit\tcmp\tcheckConst",
+              "group\t==|Ops\tframename\texplicit\tcmp\tgetInlineInfo"]
+        self.assertEqual(self.cd.check([self.log(ok)], table)[0], [])
+        # the same generic on an object at another site, or another
+        # operator of the group at the same one
+        for line in ("internal\tlength\timplist\texplicit\tcmp\tfindHomeNS",
+                     "group\t>|Ops\tcls\texplicit\tcmp\tgetInlineInfo",
+                     "group\t==|Ops\tframename\texplicit\tcmp\tgetInlineHandler"):
+            errors, _ = self.cd.check([self.log([line])], table)
+            self.assertEqual(len(errors), 1, (line, errors))
+            self.assertIn("no hand-off covers", errors[0])
 
     def test_check_fails_a_malformed_line_and_a_log_under_its_floor(self):
         errors, _ = self.cd.check([self.log(["UseMethod\tas.list\tcall"])], {})
@@ -1745,25 +1759,31 @@ class CmpDispatch(unittest.TestCase):
 
     def test_the_table_is_well_formed_and_reads_back(self):
         table = self.cd.read_table()
-        self.assertIn(("as.list", "call"), table)
-        self.assertIn(("unique", "character"), table)
-        self.assertEqual(table[("length", "srcref")], "watch")
-        for (generic, klass), status in table.items():
+        self.assertIn(("as.list", "call", "*"), table)
+        self.assertIn(("unique", "character", "*"), table)
+        self.assertEqual(table[("length", "srcref", "*")], "watch")
+        self.assertEqual(table[("$", "<object>", "findHomeNS")], "object")
+        for (generic, klass, fun), status in table.items():
             self.assertIn(status, self.cd.STATUSES)
             self.assertTrue(klass not in self.cd.OWN_CLASSES or status == "watch", (generic, klass))
+            self.assertEqual(status == "object", fun != "*", (generic, klass, fun))
         # the generic's `default` is watched wherever a class of it is
-        for (generic, klass), status in table.items():
+        for (generic, klass, _), status in table.items():
             if status == "watch":
-                self.assertEqual(table.get((generic, "default")), "watch", generic)
-        bad = self.log(["as.list\tcall\twatch"])
+                self.assertEqual(table.get((generic, "default", "*")), "watch", generic)
+        bad = self.log(["as.list\tcall\t*\twatch"])
         with self.assertRaises(ValueError):
             self.cd.read_table(bad)
-        twice = self.log(["as.list\tcall\twatch\tx", "as.list\tcall\tobject\ty"])
+        twice = self.log(["as.list\tcall\t*\twatch\tx", "as.list\tcall\t*\tsignal\ty"])
         with self.assertRaises(ValueError):
             self.cd.read_table(twice)
-        unknown = self.log(["as.list\tcall\tmaybe\tx"])
+        unknown = self.log(["as.list\tcall\t*\tmaybe\tx"])
         with self.assertRaises(ValueError):
             self.cd.read_table(unknown)
+        # an object row names its function, and only an object row does
+        for row in ("length\t<object>\t*\tobject\tx", "as.list\tcall\tcmpCall\twatch\tx"):
+            with self.assertRaises(ValueError):
+                self.cd.read_table(self.log([row]))
 
     def test_rt_ci_logs_the_always_step_and_runs_the_compile_of_every_closure(self):
         crates = ["robigo-rt", "robigo-rtapi"]
