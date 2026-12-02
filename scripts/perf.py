@@ -121,11 +121,13 @@ THRESHOLD = 0.5
 # `rt-bars`' threshold for it, in percent.
 RSS_THRESHOLD = 2.0
 # How scripts/rss.py reads a peak RSS: the program's VmHWM at its exit stop,
-# ASLR off (since 2026-12-02; before, wait4's ru_maxrss, which started at
+# ASLR off, the program's own files dropped from the page cache and one
+# discarded run made first (rss.py's prepare()) (since 2026-12-02; before,
+# wait4's ru_maxrss, which started at
 # rss.py's own RSS at the fork). A GNU R peak recorded another way (an
 # rt-gnur file, the bars file's [gnur] caps) is refused by rt-bars, never
 # compared with one read this way (rt_rss_method_errors()).
-RSS_METHOD = "vmhwm-exit-aslr-off"
+RSS_METHOD = "vmhwm-exit-aslr-off-dropped-warmup"
 # a peak-RSS row this close under a cap (percent of the cap) is warned of,
 # never failed: the next change that grows it would fail the bar
 RSS_MARGIN_WARN = 5.0

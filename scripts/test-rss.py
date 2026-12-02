@@ -7,7 +7,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import mmap
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -44,8 +46,8 @@ class Peak(unittest.TestCase):
         self.assertLess(floor, 16 * MIB, f"/bin/true read {floor} KiB beside a {BALLAST_MIB} MiB parent")
 
     def test_a_program_reads_what_it_touched(self):
-        base = rss.measure(touch(0), dict(os.environ), 1)["median_kib"]
-        big = rss.measure(touch(64), dict(os.environ), 1)["median_kib"]
+        base = rss.peak(touch(0), dict(os.environ))[0]
+        big = rss.peak(touch(64), dict(os.environ))[0]
         self.assertLess(base, BALLAST_MIB * MIB)
         # 64 MiB more, within a few MiB of interpreter noise
         self.assertGreater(big - base, 60 * MIB)
@@ -170,6 +172,92 @@ class Main(unittest.TestCase):
         self.assertIn("rss-test-nowhere is not on the measured process's PATH", str(err))
 
 
+class Prepare(unittest.TestCase):
+    """Every measured run starts from one cache state of the program's own
+    files: a run that lists what it maps, those files dropped and checked
+    empty, a discarded warm-up run (Sol's identical-build control, H6 PR 2
+    round 3: a fresh copy and a dropped copy of the same trees read 644 KiB
+    apart)."""
+
+    def test_the_warm_up_comes_after_the_drop_and_before_the_measured_runs(self):
+        calls = []
+        saved = rss.peak, rss.drop, rss.cached_pages
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            if at_exit:
+                at_exit(os.getpid())
+            return 1000, 0, ""
+        rss.peak = peak
+        rss.drop = lambda paths: calls.append(("drop", sorted(paths)))
+        rss.cached_pages = lambda p: calls.append(("check", p)) or 0
+        try:
+            m = rss.measure(["/bin/true"], dict(os.environ), 3)
+        finally:
+            rss.peak, rss.drop, rss.cached_pages = saved
+        exe = os.path.realpath("/bin/true")
+        self.assertEqual(calls, ["list", ("drop", [exe]), ("check", exe), "run", "run", "run", "run"])
+        self.assertEqual(m["runs_kib"], [1000, 1000, 1000])  # the warm-up is not one of them
+        self.assertEqual(m["prepared"], [exe])
+
+    def test_own_files_are_the_executable_and_those_under_its_roots(self):
+        with tempfile.TemporaryDirectory() as root:
+            inside = os.path.join(root, "rt-home-db-cache", "base.rtc")
+            mapped = {inside, "/usr/lib/libc.so.6", root + "-sibling/x"}
+            self.assertEqual(rss.own_files("/bin/true", mapped, [root]),
+                             {os.path.realpath("/bin/true"), inside})
+            self.assertEqual(rss.own_files("/bin/true", mapped, []), {os.path.realpath("/bin/true")})
+
+    def test_a_run_lists_the_files_it_maps(self):
+        self.assertIn(os.path.realpath(sys.executable), rss.mapped_files(os.getpid()))
+
+    def test_the_listing_run_reads_the_maps_at_its_exit_stop(self):
+        seen = []
+        rss.peak(["/bin/true"], dict(os.environ), at_exit=lambda pid: seen.append(rss.mapped_files(pid)))
+        self.assertEqual(len(seen), 1)
+        self.assertIn(os.path.realpath("/bin/true"), seen[0])
+
+    def test_main_gives_each_runtime_its_own_root(self):
+        roots = []
+        saved = rss.measure, rss.floor_kib
+        rss.measure = lambda cmd, env, runs, r=(): roots.append(list(r)) or {
+            "median_kib": 9, "min_kib": 9, "max_kib": 9, "runs_kib": [9], "out": "", "prepared": []}
+        rss.floor_kib = lambda env: 1
+        saved_env = {k: os.environ.get(k) for k in ("RSCRIPT_BIN", "R_HOME_DIR")}
+        try:
+            with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as r_home:
+                os.environ.update(RSCRIPT_BIN="/bin/true", R_HOME_DIR=r_home)
+                status, err = run_main(["--runs", "1", "--robigo", "/bin/true", "--robigo-env",
+                                        f"ROBIGO_RT_CHECKOUT={home}", __file__])
+                self.assertIsNone(err)
+                self.assertEqual(roots, [[os.path.join(home, ".robigo")], [r_home]])
+        finally:
+            rss.measure, rss.floor_kib = saved
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_drop_empties_a_files_cache_even_unsynced(self):
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:  # a disk, not a tmpfs
+            f.write(b"x" * (1 << 20))
+            f.flush()  # written, not fsynced: drop() writes it back first
+            self.assertEqual(rss.cached_pages(f.name), (1 << 20) // mmap.PAGESIZE)
+            rss.drop([f.name])
+            self.assertEqual(rss.cached_pages(f.name), 0)
+
+    def test_a_file_another_process_maps_is_refused(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            prog = tool(tmp, "rss-test-mapped", "exit 0")
+            with open(prog, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+                m[0]  # resident and mapped here: the drop cannot take it
+                with self.assertRaises(SystemExit) as e:
+                    rss.prepare([prog], dict(os.environ), [])
+            self.assertIn(f"{os.path.realpath(prog)} (1 pages)", str(e.exception))
+            self.assertIn("another process maps them", str(e.exception))
+
+
 class FloorCheck(unittest.TestCase):
     def m(self, lo):
         return {"min_kib": lo, "median_kib": lo, "max_kib": lo}
@@ -194,8 +282,12 @@ class FloorCheck(unittest.TestCase):
             rss.floor_check(1_000, "p", {"min_kib": 3_999, "median_kib": 50_000, "max_kib": 60_000})
 
     def test_main_refuses_a_program_at_the_floor(self):
-        # /bin/true as the "robigo" binary: it peaks at the floor itself
-        _, err = run_main(["--no-r", "--runs", "1", "--robigo", "/bin/true", __file__])
+        # /bin/true as the "robigo" binary: it peaks at the floor itself (a
+        # private copy, which no other process maps: prepare() drops it)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            true = os.path.join(tmp, "true")
+            shutil.copy("/bin/true", true)
+            _, err = run_main(["--no-r", "--runs", "1", "--robigo", true, __file__])
         self.assertIsNotNone(err)
         self.assertIn("floor", str(err))
 

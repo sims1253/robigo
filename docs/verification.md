@@ -662,9 +662,11 @@ scripts/perf.py compare before.json after.json          # the gate
   E7's string loops and D2s's microbench, without floors.
   `scripts/rss.py FILE.R ...` gives the median peak RSS of whole programs
   in robigo and GNU R: each run's `VmHWM` at its exit stop under ptrace,
-  address randomization off. Its file pages follow the page cache's state,
-  which it does not control (up to 1.9% on binarytrees,
-  `docs/ledger/g3/2026-12-02-h6-premise2-closed.md`). It refuses a reading that is not at least 4
+  address randomization off. Before the measured runs, the program's own
+  mapped files (its executable, its trees or R_HOME) are dropped from the
+  page cache, checked empty with `mincore`, and faulted back in by one
+  discarded run: their cache state otherwise moves the peak by 2% and more
+  (`docs/ledger/g3/2026-12-02-h6-premise2-closed.md`). It refuses a reading that is not at least 4
   times `/bin/true`'s, measured the same way (`scripts/test-rss.py`, in
   perf-rt). Before 2026-12-02 it read `wait4`'s `ru_maxrss`, which starts
   at the measuring process's own RSS: readings below about 26 MiB were that
