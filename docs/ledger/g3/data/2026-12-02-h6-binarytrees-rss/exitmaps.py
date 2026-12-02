@@ -2,7 +2,10 @@
 """Supporting measurement for H6's premise 2, after Sol's round 1 on its PR:
 where a configuration's resident pages are, read at the exit stop where
 scripts/rss.py reads VmHWM (rt-startup.py's memory(), no system-call stops,
-ASLR off and the binary's cached pages evicted first, as rss.py runs it).
+ASLR off as rss.py runs it), the binary's cached pages first evicted with
+POSIX_FADV_DONTNEED (--no-evict keeps them). rss.py itself does not evict
+(Sol's round 2: the hint leaves pages another process maps, and on overlayfs
+unsynced ones); here nothing else mapped the binaries.
 Each mapping of /proc/PID/smaps is split into
 its anonymous pages and its file pages, the file pages grouped as the
 binary's own, the R_HOME trees' (a path under `.robigo/` or the rsrc), shared
@@ -65,6 +68,14 @@ def groups(pid, exe):
     return out
 
 
+def evict(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
@@ -77,7 +88,6 @@ def main():
     a = ap.parse_args()
     sys.path.insert(0, os.path.join(a.repo, "scripts"))
     import perf  # noqa: E402
-    from rss import evict  # noqa: E402
     su = perf.rt_startup()
     status_kib = su.status_kib
     seen = []
