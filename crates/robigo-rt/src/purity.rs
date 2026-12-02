@@ -538,8 +538,13 @@ pub const WATCHED_TABLES: [&[u8]; 3] = [b"inlineHandlers", b"setterInlineHandler
 /// builtin.c:do_args; [`crate::compile`]'s `primitive_args`), and base's
 /// S3 methods table, where cmp.R's dispatches look. A write of one in base
 /// (after an `unlockBinding`) is counted, as a write of a function is.
-/// Other values base writes after an unlock are no compile's
-/// (`Sys.timezone()`'s `.sys.timezone`, `.Device`).
+/// Any other write in base is counted exactly when the binding's value
+/// before or after it is function-like: a function, an active binding, or
+/// a promise not forced yet (a lazy-load binding of base nothing has read,
+/// which may hold a function); a forced promise is judged by its value.
+/// So `Sys.timezone()`'s write of `.sys.timezone` (a string) is not
+/// counted, and neither is a write of `letters` once it has been read; a
+/// write of `letters` while its lazy-load promise is unforced is.
 // R: cmp.R:constNames; builtin.c:do_args; objects.c:R_LookupMethod
 pub const WATCHED_BASE_VALUES: [&[u8]; 8] =
     [b"pi", b"T", b"F", b".BaseNamespaceEnv", b".GlobalEnv", b".ArgsEnv", b".GenericArgsEnv", b".__S3MethodsTable__."];
@@ -666,9 +671,11 @@ pub fn watch(cx: &mut Cx, fresh: bool) -> robigo_rtcore::RResult<()> {
 /// [`watch`] left to be fetched, its writes are counted from now on, as
 /// [`watch`] counts a table fetched before it. A table that cannot be
 /// watched (not hashed) hands every compile off. Its record leaves the
-/// list: once the three are armed the list is empty, and a fetch no
-/// longer looks for its package (a copy of the binding's promise fetched
-/// again makes a table that cmp.R does not read).
+/// list (a copy of the binding's promise fetched again makes a table that
+/// cmp.R does not read). A fetch of any other record compares its offset
+/// with the ones left, and looks for its package only on a match: in a
+/// session where cmp.R never runs the three stay listed, and every fetch
+/// pays that compare.
 pub fn watch_fetched(cx: &mut Cx, off: u64, v: robigo_rtcore::Root<'_>) {
     let name = {
         let mut records = crate::prims::state(cx).watched_fetches.borrow_mut();
@@ -891,8 +898,9 @@ unsafe fn attr_raw(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
     None
 }
 
-/// The code a routed compile of `exprs` (a body and the formals' defaults,
-/// or a loop) walks, checked once before it starts:
+/// The code a routed compile of `exprs` (a closure's formals list, its
+/// defaults with it, and its body; or a loop) walks, checked once before it
+/// starts:
 ///
 /// - its literals ([`literal`]): cmp.R's `constantFold` runs `checkConst`
 ///   on each literal `cmp` compiles (cmp.R:487-499), and on a literal that

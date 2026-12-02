@@ -679,8 +679,11 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     // (the routing witness's provenance: base's and the compiler's code as
     // fetched from their databases, crate::witness::installed_fetch; and a
     // handler table the routing watches from its fetch on,
-    // crate::purity::watch_fetched)
-    let watched = !crate::prims::state(cx).watched_fetches.borrow().is_empty();
+    // crate::purity::watch_fetched). A fetch whose record is no watched
+    // table's (any but cmp.R's own first reads of the three) costs one
+    // compare per record left, and no look-up of its package.
+    let off = record_offset(cx, key);
+    let watched = off.is_some_and(|o| crate::prims::state(cx).watched_fetches.borrow().iter().any(|&(w, _)| w == o));
     let pkg: Option<Vec<u8>> = if watched || crate::witness::enabled(cx) {
         match file.bind(cx).view() {
             View::Str(f) if f.len() == 1 => crate::tcache::pkg_of_file(f.get(0).bytes()).map(<[u8]>::to_vec),
@@ -690,7 +693,7 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         None
     };
     let theirs = crate::witness::enabled(cx) && matches!(pkg.as_deref(), Some(b"base" | b"compiler"));
-    let table = match (watched, pkg.as_deref(), record_offset(cx, key)) {
+    let table = match (watched, pkg.as_deref(), off) {
         (true, Some(b"compiler"), Some(off)) => Some(off),
         _ => None,
     };

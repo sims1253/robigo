@@ -66,6 +66,7 @@ tests/rt/jit/compile-options-reads.R
 tests/rt/jit/compile-options-retry-warning-shadow.R
 tests/rt/jit/compile-options-suppressall.R
 tests/rt/jit/compile-reenter-while-compiling.R
+tests/rt/jit/compile-route-base-write-promise.R
 tests/rt/jit/compile-route-browser-gc.R
 tests/rt/jit/compile-route-browser-loop.R
 tests/rt/jit/compile-route-cache-mixed.R
@@ -77,6 +78,7 @@ tests/rt/jit/compile-route-fetch-altrep.R
 tests/rt/jit/compile-route-fetch-namespace.R
 tests/rt/jit/compile-route-fold-method-frames.R
 tests/rt/jit/compile-route-fold-pure.R
+tests/rt/jit/compile-route-formals-class.R
 tests/rt/jit/compile-route-frame-name-class-attached.R
 tests/rt/jit/compile-route-frame-name-class-base.R
 tests/rt/jit/compile-route-frame-name-class.R
@@ -97,6 +99,8 @@ tests/rt/jit/compile-route-primitive-check-call.R
 tests/rt/jit/compile-route-rebound-plus.R
 tests/rt/jit/compile-route-registered-method.R
 tests/rt/jit/compile-route-reloaded-compiler.R
+tests/rt/jit/compile-route-simple-internal-body-class.R
+tests/rt/jit/compile-route-simple-internal-formals-class.R
 tests/rt/jit/compile-route-srcref-classed-block.R
 tests/rt/jit/compile-route-srcref-method.R
 tests/rt/jit/compile-route-srcref-na-class.R
@@ -104,6 +108,8 @@ tests/rt/jit/compile-route-srcref-partial-loop.R
 tests/rt/jit/compile-route-srcref-partial-quiet.R
 tests/rt/jit/compile-route-srcref-partial-warn.R
 tests/rt/jit/compile-route-tfpi.R
+tests/rt/jit/compile-route-toplevel-env-active.R
+tests/rt/jit/compile-route-toplevel-env-syssource.R
 tests/rt/jit/compile-route-toploop-twins.R
 tests/rt/jit/compile-route-tz-cache.R
 tests/rt/jit/compile-scratch.R

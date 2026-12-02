@@ -116,15 +116,26 @@ $	<object>	nsName	object	ns$.__NAMESPACE__.$spec on a namespace or record of a c
 [[	<object>	extractSrcref	object	a srcref of another class than GNU R's (Srcref)
 [[	<object>	findHomeNS	object	imports[[i]] of a class (cmp.R:149, 160; Dispatch)
 [[	<object>	findLocals1	object	a classed call's e[[1]] (Dispatch)
+[[	<object>	h	object	a classed call's e[[i]] in an inline handler (Dispatch)
+[[	<object>	inlineSimpleInternalCall	object	b[[1]], b[[2]] of a simple internal's body or `{` call of a class (cmp.R:2569-2571; Dispatch), as is.simpleInternal's
+[[	<object>	is.simpleInternal	object	b[[1]], b[[2]], icall[[1]] of a simple internal's body, `{` call or .Internal call of a class (cmp.R:2548-2553; Dispatch)
 [[	<object>	mayCallBrowser	object	as above
 [[	<object>	tryInline	object	as above
 as.character	<object>	nsName	object	as.character(name) of a class (cmp.R:192; Dispatch), read
+as.list	<object>	simpleFormals	object	as.list(forms) of a simple internal's formals of a class (cmp.R:2519; Dispatch)
+as.vector	<object>	simpleFormals	object	as.list.default's as.vector on the same (Dispatch)
+c	<object>	findLocalsList1	object	funEnv's c(forms, body), a promise forced there, on the compiled closure's formals of a class (cmp.R:389; Dispatch)
 length	<object>	checkConst	object	a classed literal's length (cmp.R:428; Literal)
 length	<object>	cmpPrim2	object	a classed call's length (Dispatch)
 length	<object>	extractSrcref	object	a srcref of another class than GNU R's (Srcref)
 length	<object>	findHomeNS	object	seq_along(imports) of a class (cmp.R:146; Dispatch)
 length	<object>	h	object	a classed call's length in an inline handler (Dispatch)
+length	<object>	inlineSimpleInternalCall	object	length(b) of a simple internal's body of a class (cmp.R:2568; Dispatch), as is.simpleInternal's
+length	<object>	is.simpleInternal	object	length(b) of a simple internal's body of a class (cmp.R:2547; Dispatch)
+names	<object>	addCenvVars	object	funEnv's names(forms), a promise forced there, on the compiled closure's formals of a class (cmp.R:388; Dispatch)
 names	<object>	findHomeNS	object	names(imports), names(exports) of a class (cmp.R:147, 158; Dispatch)
+names	<object>	simpleArgs	object	is.simpleInternal's names(formals(def)), a promise forced there, of a class (cmp.R:2556; Dispatch)
+names	<object>	simpleFormals	object	"..." %in% names(forms) of a simple internal's formals of a class (cmp.R:2517; Dispatch)
 print	pairlist	*	force	..getNamespace's print(sys.calls()) under _R_CALLS_MISSING_NAMESPACES_, as findFunDef forces a fetch (Force)
 print	default	*	force	as above
 as.list	environment	*	not-compile	setCompilerOptions: as.list(compilerOptions) (cmp.R:3131), called by a user

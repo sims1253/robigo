@@ -546,9 +546,9 @@ pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Route
                 return Err(Need::Handoff(crate::purity::Reason::Browser));
             }
             crate::purity::srcref_dispatch(cx, st, f)?;
-            let mut elist: Vec<Sexp> = cenv::elements(cx, formals, false).iter().map(|f| f.0).collect();
-            elist.push(body);
-            crate::purity::scan(cx, &elist)?;
+            // (the formals list itself, with its defaults: funEnv's
+            // `names(forms)` and `c(forms, body)` dispatch on it, cmp.R:388)
+            crate::purity::scan(cx, &[formals, body])?;
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
             let mut b = c.root(body)?;
             if !st.compile_warnings.is_empty() {
@@ -852,9 +852,8 @@ unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, routed: bool) -> Result<crossc
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
             }
             if routed {
-                let mut elist: Vec<Sexp> = cenv::elements(cx, formals, false).iter().map(|f| f.0).collect();
-                elist.push(body);
-                crate::purity::scan(cx, &elist)?;
+                // (the formals list itself, as compile_closure_routed)
+                crate::purity::scan(cx, &[formals, body])?;
             }
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
             let mut b = c.root(body)?;
@@ -3314,7 +3313,8 @@ impl<'g> Comp<'g> {
             if args.iter().any(|&(a, _)| a == missing) {
                 return Ok(None);
             }
-            let Some(icall) = cenv::simple_internal(cx, st, def) else { return Ok(None) };
+            let routes = self.bc.as_ref().unwrap().routes();
+            let Some(icall) = cenv::simple_internal(cx, st, def, routes)? else { return Ok(None) };
             let forms = cenv::elements(cx, def.car(), false);
             let iargs = cenv::elements(cx, icall, true);
             let mut sub = Vec::with_capacity(iargs.len());

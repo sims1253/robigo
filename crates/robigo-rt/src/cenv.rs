@@ -166,6 +166,11 @@ pub struct Cenv<'g> {
     top_extra: Vec<Sexp>,
     /// The real environments, innermost first, with their frame types.
     chain: Vec<(Sexp, FType)>,
+    /// `topenv(env)` as cmp.R took it (`frameTypes`, and `getInlineInfo`'s
+    /// `topenv(cntxt$env$env)`, cmp.R:1353): with the
+    /// `topLevelEnvironment` option as its target ([`toplevel_target`]).
+    /// None for a translation's, which has no environments.
+    top: Option<Sexp>,
     /// The compile is routed ([`crate::purity`]): a read that would run
     /// code is a hand-off ([`Cenv::routed`]).
     routes: bool,
@@ -181,6 +186,7 @@ impl<'g> Cenv<'g> {
             units: Vec::new(),
             top_extra: Vec::new(),
             chain: Vec::new(),
+            top: None,
             routes: false,
             _cx: std::marker::PhantomData,
         }
@@ -188,11 +194,15 @@ impl<'g> Cenv<'g> {
 
     /// The compiler environment of code that runs in `env`
     /// (`makeCenv(env)`, `frameTypes`), or [`Need::Fail`] for cmp.R's
-    /// errors ("namespace found within local environments", ...).
+    /// errors ("namespace found within local environments", ...). Its top
+    /// environment is `topenv(env)`, whose default target is
+    /// `getOption("topLevelEnvironment")` ([`toplevel_target`]: base's
+    /// `sys.source` sets it to the environment it evaluates in, so a frame
+    /// that would be local is the top, and global, then).
     ///
     /// # Safety
     /// `env` is a live environment of `cx`'s isolate.
-    // R: cmp.R:makeCenv, frameTypes
+    // R: cmp.R:makeCenv, frameTypes; namespace.R:topenv; envir.c:do_topenv
     pub unsafe fn of_env(cx: &'g Cx, env: Sexp) -> Result<Cenv<'g>, Need> {
         let empty = cx.empty_env().sexp();
         let global = cx.global_env().sexp();
@@ -200,8 +210,13 @@ impl<'g> Cenv<'g> {
             // SAFETY: a live environment of the chain.
             crate::dispatch::is_namespace_env(cx, unsafe { Ref::from_sexp(e, cx) })
         };
+        // SAFETY: base's frame is live.
+        let target = unsafe { toplevel_target(cx) }?;
         // SAFETY: the caller's contract; the chain's environments are live.
-        let top = unsafe { crate::dispatch::topenv(cx, None, Ref::from_sexp(env, cx)).sexp() };
+        let top = unsafe {
+            let target = target.map(|t| Ref::from_sexp(t, cx));
+            crate::dispatch::topenv(cx, target, Ref::from_sexp(env, cx)).sexp()
+        };
         let mut chain = Vec::new();
         let mut e = env;
         // SAFETY: as above.
@@ -240,7 +255,14 @@ impl<'g> Cenv<'g> {
                 e = robigo_heap::env::enclos(e);
             }
         }
-        Ok(Cenv { units: Vec::new(), top_extra: Vec::new(), chain, routes: false, _cx: std::marker::PhantomData })
+        Ok(Cenv {
+            units: Vec::new(),
+            top_extra: Vec::new(),
+            chain,
+            top: Some(top),
+            routes: false,
+            _cx: std::marker::PhantomData,
+        })
     }
 
     /// This environment for a routed compile ([`crate::purity`]): a binding
@@ -419,10 +441,10 @@ impl<'g> Cenv<'g> {
                     // (findHomeNS of a namespace that binds the name: itself)
                     Some(frame)
                 } else {
-                    // the import frame of the code's top environment, the
-                    // first namespace frame
-                    let top = self.chain.iter().find(|&&(_, t)| t == FType::Namespace).map(|&(e, _)| e);
-                    match top {
+                    // the import frame of the code's top environment
+                    // (`topenv(cntxt$env$env)`: the option the same as at
+                    // `frameTypes`, no code having run since)
+                    match self.top {
                         // SAFETY: live environments of the chain.
                         Some(top) if is_ns(top) && unsafe { robigo_heap::env::enclos(top) } == frame => {
                             // SAFETY: as above.
@@ -579,9 +601,14 @@ unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> Result<bool, Need> {
 /// value through it ([`binding_value`], [`attr_value`], [`attr_partial`]),
 /// so no site can miss it: cmp.R calls `$`, `[[`, `[`, `names`, `length`,
 /// `==` and `as.character` on these values (`findHomeNS`, `nsName`,
-/// `packFrameName` and `getInlineInfo`'s `==`). A function definition is
-/// not read through it ([`Cenv::fun_def`]): cmp.R takes its `typeof`,
-/// `args` and `match.call`, none of which dispatches.
+/// `packFrameName` and `getInlineInfo`'s `==`), and the
+/// `topLevelEnvironment` option ([`toplevel_target`]). A function
+/// definition is not read through it ([`Cenv::fun_def`]): of most, cmp.R
+/// takes `typeof`, `args` and `match.call`, none of which dispatches. A
+/// simple internal's is the exception: cmp.R calls generics on its formals
+/// list, its body and its `.Internal` call, and [`simple_internal`] checks
+/// each where cmp.R reaches it. The formals list of the closure being
+/// compiled is the code's, checked with it ([`crate::purity::scan`]).
 ///
 /// # Safety
 /// `v` is live.
@@ -633,6 +660,45 @@ pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Op
             BindingValue::Deferred => Err(Need::Handoff(Reason::Run)),
         },
         Lookup::Special => Err(Need::Handoff(Reason::Run)),
+    }
+}
+
+/// `getOption("topLevelEnvironment")`, `topenv`'s default target in
+/// cmp.R's two calls (`frameTypes`, `getInlineInfo`): the option as
+/// `.Internal(getOption())` reads it from base's `.Options`, through the
+/// reader rule ([`read`]). An environment is the target, and no option
+/// (or one whose value is NULL, GetOption1's `CAR` of no item) is none.
+/// Any other value, which `.Internal(topenv())` would pass over, and an
+/// options list that is no pairlist ("corrupted options list") are cmp.R's
+/// to take: a hand-off ([`crate::purity::Reason::Options`]).
+///
+/// # Safety
+/// Base's frame is live (it is immortal).
+// R: namespace.R:topenv; options.R:getOption; options.c:GetOption1,
+// do_getOption; envir.c:do_topenv
+unsafe fn toplevel_target(cx: &Cx) -> Result<Option<Sexp>, Need> {
+    use crate::purity::Reason;
+    let Some(tag) = cx.find_symbol(b"topLevelEnvironment") else { return Ok(None) };
+    let tag = tag.as_ref().sexp();
+    // SAFETY: the caller's contract.
+    unsafe {
+        let Some(mut l) = binding_value(cx, cx.base_env().sexp(), b".Options")? else { return Ok(None) };
+        let nil = cx.nil().sexp();
+        if l.typ() != LISTSXP && l != nil {
+            return Err(Need::Handoff(Reason::Options));
+        }
+        while l.typ() == LISTSXP {
+            if l.tag() == tag {
+                let v = read(cx, l.car())?;
+                return match v.typ() {
+                    ENVSXP => Ok(Some(v)),
+                    NILSXP => Ok(None),
+                    _ => Err(Need::Handoff(Reason::Options)),
+                };
+            }
+            l = l.cdr();
+        }
+        Ok(None)
     }
 }
 
@@ -1958,61 +2024,91 @@ pub unsafe fn may_call_browser(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, e: Sexp) 
 /// as its arguments. The internal call when it is. The body is `body(def)`
 /// as cmp.R reads it, through R_ClosureExpr: byte code's source.
 ///
+/// cmp.R reads more of this definition than of any other (a function
+/// definition is otherwise read raw, [`read`]): `names` and `as.list` of
+/// `formals(def)`, `length` and `[[` of its body, `[[` of a `{` body's
+/// call, and `[[` and `[` of the `.Internal` call's argument (`icall`),
+/// whatever its type. In a routed compile (`routes`) each of these, when it
+/// is an object or a package ALTREP vector ([`crate::purity::dispatches`]),
+/// hands off ([`crate::purity::Reason::Dispatch`]) where cmp.R would first
+/// dispatch on it; the formals first, as `simpleFormals` reads them before
+/// the body.
+///
 /// # Safety
 /// `def` is live.
 // R: cmp.R:is.simpleInternal, simpleFormals, simpleArgs; eval.c:R_ClosureExpr
-pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp) -> Option<Sexp> {
+pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) -> Result<Option<Sexp>, Need> {
     let missing = cx.missing_arg().sexp();
     let not_simple = |t: u8| matches!(t, SYMSXP | LANGSXP | PROMSXP | BCODESXP);
+    // (a value cmp.R calls a generic on, in a routed compile)
+    let generic_on = |v: Sexp| -> Result<(), Need> {
+        // SAFETY: a live cell of the definition.
+        if routes && crate::purity::dispatches(unsafe { Ref::from_sexp(v, cx) }) {
+            return Err(Need::Handoff(crate::purity::Reason::Dispatch));
+        }
+        Ok(())
+    };
     // SAFETY: the caller's contract.
     unsafe {
         if def.typ() != CLOSXP {
-            return None;
+            return Ok(None);
         }
+        // simpleFormals: `names(forms)`, then `as.list(forms)`
+        generic_on(def.car())?;
         let forms = elements(cx, def.car(), false);
         let fnames: Vec<Sexp> = forms.iter().map(|f| f.1).collect();
         if fnames.contains(&st.syms.dots) {
-            return None;
+            return Ok(None);
         }
         if forms.iter().any(|&(d, _)| d != missing && not_simple(d.typ())) {
-            return None;
+            return Ok(None);
         }
         // cmp.R reads `body(def)`, R_ClosureExpr: a byte-code body (base's
         // closures as the lazy-load database installs them) is judged by
         // its source, its first constant (tests/simple_internal.rs)
         let mut b = robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(def.cdr(), cx)).sexp();
+        // (`typeof(b) == "language" && length(b) == 2 && identical(b[[1]], ...)`)
+        if b.typ() == LANGSXP {
+            generic_on(b)?;
+        }
         if b.typ() == LANGSXP && b.car() == st.syms.brace {
             let a = elements(cx, b, true);
             if a.len() == 1 {
                 b = a[0].0;
+                // (`b[[1]]` of the new `b` when it is a call)
+                if b.typ() == LANGSXP {
+                    generic_on(b)?;
+                }
             }
         }
         if b.typ() != LANGSXP || b.car() != st.syms.dot_internal {
-            return None;
+            return Ok(None);
         }
-        let icall = elements(cx, b, true).first()?.0;
+        let Some(&(icall, _)) = elements(cx, b, true).first() else { return Ok(None) };
+        // (`icall[[1]]` before its type is looked at; `icall[-1]` after)
+        generic_on(icall)?;
         if icall.typ() != LANGSXP {
-            return None;
+            return Ok(None);
         }
         let ifun = icall.car();
         // .Internal(is.builtin.internal(as.name(ifun)))
         if ifun.typ() != SYMSXP || cx.internal_raw(ifun).typ() != BUILTINSXP {
-            return None;
+            return Ok(None);
         }
         for (a, _) in elements(cx, icall, true) {
             if a == missing {
-                return None;
+                return Ok(None);
             }
             let t = a.typ();
             if t == SYMSXP {
                 if !fnames.contains(&a) {
-                    return None;
+                    return Ok(None);
                 }
             } else if matches!(t, LANGSXP | PROMSXP | BCODESXP) {
-                return None;
+                return Ok(None);
             }
         }
-        Some(icall)
+        Ok(Some(icall))
     }
 }
 

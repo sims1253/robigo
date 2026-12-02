@@ -1164,6 +1164,29 @@ unsafe fn fn_like(iso: &Isolate, x: Sexp) -> bool {
     !x.is_null() && (x == iso.missing_arg || matches!(unsafe { x.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP | PROMSXP))
 }
 
+/// [`fn_like`] for a write in base the JIT routing counts ([`base_write`]):
+/// a promise forced is judged by its value (`letters` read once is a
+/// character vector, a promise with an unboxed value a number); one not
+/// forced yet, a lazy-load binding of base nothing has read, may hold a
+/// function, and counts.
+///
+/// # Safety
+/// `x` is null or live.
+unsafe fn base_fn_like(iso: &Isolate, x: Sexp) -> bool {
+    // SAFETY: the caller's contract; a promise's PRVALUE is live, or raw
+    // bits under its tag.
+    unsafe {
+        if !x.is_null() && x.typ() == PROMSXP {
+            if x.promise_tag() != 0 {
+                return false;
+            }
+            let v = x.car();
+            return v == iso.unbound || fn_like(iso, v);
+        }
+        fn_like(iso, x)
+    }
+}
+
 /// Record a function-relevant change of `rho`'s bindings or enclosure:
 /// its version box, and the search epoch for a global frame or base; and,
 /// for a binding of `sym` that robigo-rt's JIT routing watches
@@ -1210,9 +1233,10 @@ fn count_watched(iso: &Isolate) {
 }
 
 /// A write of `sym`'s binding in base (`rho` base's environment or
-/// namespace), `fun` when its value before or after is function-like:
-/// counted when it can change a compile ([`Cx::watched_changes`]): a
-/// function-like value, or a symbol marked `extra::sym::WATCH_BASE`.
+/// namespace), `fun` when its value before or after is function-like
+/// ([`base_fn_like`]: a promise not forced yet is): counted when it can
+/// change a compile ([`Cx::watched_changes`]): a function-like value, or a
+/// symbol marked `extra::sym::WATCH_BASE`.
 ///
 /// # Safety
 /// `rho` is a live environment of `iso`'s heap; `sym` a live symbol.
@@ -1240,7 +1264,15 @@ unsafe fn watched_write(iso: &Isolate, l: Loc, rho: Sexp, v: Sexp) {
     // SAFETY: the caller's contract.
     unsafe {
         match l.at() {
-            At::Base(s) => base_write(iso, rho, s, l.holds_fn_like(iso) || fn_like(iso, v)),
+            At::Base(s) => {
+                let old = l.held(iso);
+                let fun = match old {
+                    Held::Obj(x) => base_fn_like(iso, x) || l.bits(iso) & ACTIVE_BINDING != 0,
+                    Held::Thunk => true,
+                    Held::Unboxed => false,
+                };
+                base_write(iso, rho, s, fun || base_fn_like(iso, v))
+            }
             _ => count_watched(iso),
         }
     }
@@ -3019,9 +3051,10 @@ impl Cx {
                 return Err(env_error(self, "cannot unbind an active binding"));
             }
             let fun = fn_like(iso, c.value);
+            let counted = base_fn_like(iso, c.value);
             Loc::base(s).store(iso, iso.unbound);
             flush_global_cache(iso, s);
-            base_write(iso, e.base, s, fun);
+            base_write(iso, e.base, s, counted);
             if fun {
                 bump(iso, e.base, s);
             }

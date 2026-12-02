@@ -731,7 +731,8 @@ impl Cx {
     /// a write in base (its namespace and environment share their
     /// bindings) that can change a compile: of a function-like binding
     /// (created, changed or removed, its value before or after a closure, a
-    /// primitive, a promise or an active binding) or of a symbol marked
+    /// primitive, an active binding, or a promise not forced yet; a forced
+    /// promise is judged by its value) or of a symbol marked
     /// `extra::sym::WATCH_BASE` ([`Cx::watch_base_writes`]); an
     /// `unlockBinding` ([`Cx::unlock_binding`]) of a binding of an
     /// environment marked `extra::env::WATCH_UNLOCK`

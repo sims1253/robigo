@@ -622,7 +622,8 @@ pub struct RtState {
     /// handler tables [`crate::purity::watch`] found not fetched yet, with
     /// the name each is bound to: a value fetched from one has its writes
     /// counted from then on ([`crate::purity::watch_fetched`]), before any
-    /// code can hold it, and leaves the list (empty once all are armed).
+    /// code can hold it, and leaves the list (empty once all are armed). A
+    /// fetch looks for its package only when its offset is listed.
     pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     pub witness: Option<crate::witness::Witness>,
