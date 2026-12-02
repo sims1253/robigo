@@ -827,6 +827,7 @@ fn a_required_case_must_pass_marked_or_not() {
     o.require = BTreeSet::from(["tests/rt/smoke/gone.R".into()]);
     let err = run(f.root(), &RT, &o).expect_err("a misspelt requirement");
     assert!(err.contains("ROBIGO_CONF_REQUIRE names tests/rt/smoke/gone.R, which is no case this run runs"), "{err}");
+    assert!(err.contains("a case with a marker or a run with ROBIGO_CONF_SWEEP"), "{err}");
     // a prefix is no id
     let mut o = opts(&RT, cat());
     o.require = BTreeSet::from(["tests/rt/smoke/".into()]);
@@ -852,6 +853,25 @@ fn a_required_case_must_pass_marked_or_not() {
     o.version = "4.5.0".into();
     let err = run(f.root(), &RT, &o).expect_err("another version checks no case");
     assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
+}
+
+/// ROBIGO_CONF_REQUIRE's file must name a case: one with only comments
+/// and blank lines (or none) requires nothing, silently, so it is an
+/// error, as is a file that cannot be read; one id is a list.
+#[test]
+fn a_required_list_that_names_no_case_is_an_error() {
+    let f = Fixture::new("require-empty");
+    let p = f.root().join("required.txt");
+    for text in ["", "\n\n", "# the list\n  \n# nothing yet\n"] {
+        std::fs::write(&p, text).unwrap();
+        let err = robigo_conformance::read_required(&p).expect_err("an empty list");
+        assert!(err.contains("names no case"), "{err}");
+        assert!(err.starts_with(&format!("ROBIGO_CONF_REQUIRE={}", p.display())), "{err}");
+    }
+    std::fs::write(&p, "# the list\ntests/rt/a.R\n").unwrap();
+    assert_eq!(robigo_conformance::read_required(&p).unwrap(), BTreeSet::from(["tests/rt/a.R".to_string()]));
+    let err = robigo_conformance::read_required(&f.root().join("missing.txt")).expect_err("no file");
+    assert!(err.contains("missing.txt"), "{err}");
 }
 
 /// A filter must name a case of the column's suites; one that names only

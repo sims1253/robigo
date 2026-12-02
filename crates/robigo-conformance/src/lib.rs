@@ -34,7 +34,10 @@
 //!                               pass only in names them (scripts/rt-ci.py,
 //!                               the JIT's compiles by cmp.R). Each must be
 //!                               a case that runs (not filtered out, not
-//!                               skipped), and only a gated run takes it
+//!                               skipped; in a suite run only for its
+//!                               marked cases, marked, or the run a
+//!                               ROBIGO_CONF_SWEEP one); the file must name
+//!                               at least one; only a gated run takes it
 //!   ROBIGO_CONF_DIFF=1          print diffs for failures
 //!   ROBIGO_CONF_UPDATE=1        add markers for passing cases (gated runs)
 //!   ROBIGO_CONF_SWEEP=1         also run the suites a column runs only for
@@ -527,9 +530,7 @@ impl Options {
         };
         let require = match std::env::var_os("ROBIGO_CONF_REQUIRE").filter(|p| !p.is_empty()) {
             None => BTreeSet::new(),
-            Some(p) => parse_required(
-                &std::fs::read_to_string(&p).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", p.display()))?,
-            ),
+            Some(p) => read_required(Path::new(&p))?,
         };
         let jobs = match std::env::var("ROBIGO_CONF_JOBS") {
             Err(_) => 2,
@@ -1244,7 +1245,8 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         return Err(format!(
             "positive control: ROBIGO_CONF_REQUIRE names {p}, which is no case this run runs (a path from the \
              repository root, as tests/r/a/b.R, of an enabled case in {} that the filter selects and the skips \
-             do not name)",
+             do not name; in a suite the column runs only for its marked cases, a case with a marker or a run \
+             with ROBIGO_CONF_SWEEP)",
             suite_dirs(column)
         ));
     }
@@ -1447,6 +1449,21 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
 /// (`ROBIGO_CONF_REQUIRE`).
 fn required(o: &Options, id: &str) -> bool {
     o.require.contains(id)
+}
+
+/// `ROBIGO_CONF_REQUIRE=path`'s ids ([`parse_required`]). A file that
+/// holds none is an error: the list is a checked-in one (scripts/rt-ci.py),
+/// so an empty one is a mistake that would require nothing, silently.
+pub fn read_required(path: &Path) -> Result<BTreeSet<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", path.display()))?;
+    let ids = parse_required(&text);
+    if ids.is_empty() {
+        return Err(format!(
+            "ROBIGO_CONF_REQUIRE={} names no case (only blank lines and comments): a required list is never empty",
+            path.display()
+        ));
+    }
+    Ok(ids)
 }
 
 /// `ROBIGO_CONF_REQUIRE`'s file: its case ids, one per line, blank lines
