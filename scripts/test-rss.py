@@ -4,6 +4,8 @@ the measuring process's RSS at the fork (the floor that clamped binarytrees'
 readings until 2026-12-02), and the refusal of a reading that is not well
 above /bin/true's. Run by the perf-rt job before the bars."""
 import contextlib
+import ctypes
+import errno
 import importlib.util
 import io
 import json
@@ -13,6 +15,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -20,6 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("rss", os.path.join(HERE, "rss.py"))
 rss = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rss)
+# the real check, which tests that stub it put back
+ON_OVERLAYFS = rss.on_overlayfs
 
 MIB = 1024
 # what this process holds while it measures: far above any program below
@@ -143,7 +148,9 @@ def run_main(argv):
 
 class Main(unittest.TestCase):
     def test_a_bare_robigo_runs_from_its_own_path_and_is_reported_by_that_path(self):
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as cwd:
+        # (beside the checkout: in a container, the temporary directory may
+        # be on overlayfs, which prepare() refuses)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp, tempfile.TemporaryDirectory() as cwd:
             # a stand-in that peaks well above the floor (32 MiB touched)
             fake = tool(tmp, "rss-test-robigo", f"exec {sys.executable} -c "
                         "'b = bytearray(32 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1'")
@@ -191,14 +198,34 @@ class Prepare(unittest.TestCase):
         rss.peak = peak
         rss.drop = lambda paths: calls.append(("drop", sorted(paths)))
         rss.cached_pages = lambda p: calls.append(("check", p)) or 0
+        rss.on_overlayfs = lambda p: False  # (/bin/true is on the layer in a container)
         try:
             m = rss.measure(["/bin/true"], dict(os.environ), 3)
         finally:
             rss.peak, rss.drop, rss.cached_pages = saved
+            rss.on_overlayfs = ON_OVERLAYFS
         exe = os.path.realpath("/bin/true")
         self.assertEqual(calls, ["list", ("drop", [exe]), ("check", exe), "run", "run", "run", "run"])
         self.assertEqual(m["runs_kib"], [1000, 1000, 1000])  # the warm-up is not one of them
         self.assertEqual(m["prepared"], [exe])
+
+    def test_the_warm_up_waits_for_a_drop_that_empties_the_cache(self):
+        calls, counts = [], iter([25, 0])
+        saved = rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            return 1000, 0, ""
+        rss.peak, rss.DROP_PAUSE = peak, 0
+        rss.drop = lambda paths: calls.append("drop")
+        rss.cached_pages = lambda p: calls.append(("check", next(counts))) or calls[-1][1]
+        rss.on_overlayfs = lambda p: False
+        try:
+            rss.prepare(["/bin/true"], dict(os.environ), [])
+        finally:
+            rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        self.assertEqual(calls, ["list", "drop", ("check", 25), "drop", ("check", 0), "run"])
 
     def test_own_files_are_the_executable_and_those_under_its_roots(self):
         with tempfile.TemporaryDirectory() as root:
@@ -247,15 +274,202 @@ class Prepare(unittest.TestCase):
             rss.drop([f.name])
             self.assertEqual(rss.cached_pages(f.name), 0)
 
-    def test_a_file_another_process_maps_is_refused(self):
-        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
-            prog = tool(tmp, "rss-test-mapped", "exit 0")
+    def test_a_file_another_process_maps_is_refused_naming_it(self):
+        saved = rss.DROP_PAUSE
+        rss.DROP_PAUSE = 0.01
+        try:
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+                prog = tool(tmp, "rss-test-mapped", "exit 0")
+                with open(prog, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+                    m[0]  # resident and mapped here: the drop cannot take it
+                    with self.assertRaises(SystemExit) as e:
+                        rss.prepare([prog], dict(os.environ), [])
+        finally:
+            rss.DROP_PAUSE = saved
+        with open("/proc/self/comm") as f:
+            me = f"pid {os.getpid()} ({f.read().strip()})"
+        self.assertIn(f"{os.path.realpath(prog)} (1 pages; mapped by {me})", str(e.exception))
+        self.assertIn(f"after {rss.DROP_TRIES} drops", str(e.exception))
+
+    def spy_settle(self, counts):
+        """settle() with drop() counted and cached_pages() reading `counts`
+        one per check (the last repeated): the number of drops, and the result."""
+        drops, seen = [], iter(counts)
+        saved = rss.drop, rss.cached_pages
+        rss.drop = lambda paths: drops.append(list(paths))
+        rss.cached_pages = lambda p: next(seen, counts[-1])
+        try:
+            left = rss.settle(["/x"], tries=4, pause=0)
+        finally:
+            rss.drop, rss.cached_pages = saved
+        return len(drops), left
+
+    def test_a_page_left_by_one_drop_is_dropped_again(self):
+        # CI's perf-rt, #1111: 25 pages of a binary no process mapped stayed
+        # after one drop
+        self.assertEqual(self.spy_settle([25, 0]), (2, {}))
+
+    def test_a_settled_file_is_not_dropped_again(self):
+        self.assertEqual(self.spy_settle([0]), (1, {}))
+
+    def test_the_drops_are_bounded(self):
+        self.assertEqual(self.spy_settle([25]), (4, {"/x": 25}))
+
+    def test_a_process_mapping_a_file_is_named(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"x")
+            f.flush()
+            self.assertEqual([m for m in rss.mappers(f.name) if m.startswith(f"pid {os.getpid()} ")], [])
+            with mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ):
+                self.assertIn(f"pid {os.getpid()} ", " ".join(rss.mappers(f.name)) + " ")
+
+
+def overlay_dir():
+    """A writable directory on an overlayfs (a container's layer: perf-rt's
+    image has one), or None."""
+    for d in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/root"):
+        try:
+            if os.access(d, os.W_OK) and rss.on_overlayfs(d):
+                return d
+        except OSError:
+            continue
+    return None
+
+
+class Overlay(unittest.TestCase):
+    """cachestat(2) counts no page of a file on overlayfs (it reads the
+    overlay's inode, the pages are the backing file's): Sol, H6-4 round 1,
+    held a page of base.rtc mapped under /tmp/rt-startup-trees-* in
+    perf-rt's image, and prepare() went on to the warm-up. CI's perf-rt sets
+    ROBIGO_TEST_OVERLAY=1, so these run there rather than skip."""
+
+    def setUp(self):
+        self.dir = overlay_dir()
+        if self.dir is None:
+            msg = "no writable overlayfs here (perf-rt's image has one: run there)"
+            if os.environ.get("ROBIGO_TEST_OVERLAY") == "1":
+                self.fail(msg + ", but ROBIGO_TEST_OVERLAY=1 requires it")
+            self.skipTest(msg)
+
+    def test_a_held_mapping_on_overlayfs_is_refused(self):
+        with tempfile.TemporaryDirectory(dir=self.dir) as tmp:
+            prog = tool(tmp, "rss-test-overlay", "exit 0")
             with open(prog, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
-                m[0]  # resident and mapped here: the drop cannot take it
+                m[0]
                 with self.assertRaises(SystemExit) as e:
                     rss.prepare([prog], dict(os.environ), [])
-            self.assertIn(f"{os.path.realpath(prog)} (1 pages)", str(e.exception))
-            self.assertIn("another process maps them", str(e.exception))
+        self.assertIn("overlayfs", str(e.exception))
+        self.assertIn(os.path.realpath(prog), str(e.exception))
+
+    def test_a_file_on_overlayfs_is_refused_unheld_too(self):
+        with tempfile.TemporaryDirectory(dir=self.dir) as tmp:
+            prog = tool(tmp, "rss-test-overlay", "exit 0")
+            with self.assertRaises(SystemExit) as e:
+                rss.prepare([prog], dict(os.environ), [])
+        self.assertIn("overlayfs", str(e.exception))
+
+    def test_a_held_page_on_overlayfs_is_counted(self):
+        # mincore sees it through the mapping where cachestat counts 0
+        with tempfile.TemporaryDirectory(dir=self.dir) as tmp:
+            path = os.path.join(tmp, "f")
+            with open(path, "wb") as f:
+                f.write(b"x" * mmap.PAGESIZE)
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
+                m[0]
+                rss.drop([path])
+                self.assertEqual(rss.cached_pages(path), 1)
+
+
+class Syscalls(unittest.TestCase):
+    def test_a_failed_cachestat_aborts(self):
+        for err in (errno.ENOSYS, errno.EPERM):
+            real = rss._libc
+
+            class Failing:
+                def syscall(self, *a):
+                    ctypes.set_errno(err)
+                    return -1
+
+                def __getattr__(self, name):
+                    return getattr(real, name)
+            rss._libc = Failing()
+            try:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
+                    with self.assertRaises(OSError) as e:
+                        rss.settle([f.name], tries=3, pause=0)
+            finally:
+                rss._libc = real
+            self.assertEqual(e.exception.errno, err)
+
+    def test_pages_only_cachestat_counts_are_resident(self):
+        # a read in flight: cachestat counts its pages, mincore none; the
+        # larger count decides, so settle() reports the file
+        real, real_mincore = rss._libc, rss._mincore_pages
+
+        class InFlight:
+            def syscall(self, num, fd, rng, got, flags):
+                got._obj.nr_cache = 512
+                return 0
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+        rss._libc, rss._mincore_pages = InFlight(), lambda fd, path: 0
+        saved_drop = rss.drop
+        rss.drop = lambda paths: None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
+                self.assertEqual(rss.cached_pages(f.name), 512)
+                self.assertEqual(rss.settle([f.name], tries=2, pause=0), {f.name: 512})
+        finally:
+            rss._libc, rss._mincore_pages, rss.drop = real, real_mincore, saved_drop
+
+    def test_the_drops_are_pause_apart(self):
+        sleeps, counts = [], iter([25, 25, 0])
+        saved = rss.drop, rss.cached_pages, time.sleep
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: next(counts)
+        time.sleep = sleeps.append
+        try:
+            left = rss.settle(["/x"], tries=5, pause=0.3)
+        finally:
+            rss.drop, rss.cached_pages, time.sleep = saved
+        self.assertEqual((left, sleeps), ({}, [0.3, 0.3]))
+
+
+class Mappers(unittest.TestCase):
+    def test_a_mapping_through_a_hard_link_is_named(self):
+        me = f"pid {os.getpid()} "
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            path, link = os.path.join(tmp, "f"), os.path.join(tmp, "link")
+            with open(path, "wb") as f:
+                f.write(b"x")
+            os.link(path, link)
+            self.assertFalse([m for m in rss.mappers(path) if m.startswith(me)])
+            with open(link, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ):
+                self.assertTrue([m for m in rss.mappers(path) if m.startswith(me)])
+
+    def test_a_path_that_is_not_utf8_is_read(self):
+        me = f"pid {os.getpid()} "
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            odd = os.path.join(os.fsencode(tmp), b"\xff-not-utf8")
+            with open(odd, "wb") as f:
+                f.write(b"x")
+            with open(odd, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ):
+                self.assertTrue([m for m in rss.mappers(odd) if m.startswith(me)])
+                self.assertIn(os.path.realpath(os.fsdecode(odd)), rss.mapped_files(os.getpid()))
+
+    def test_nothing_found_is_said_so(self):
+        saved = rss.settle, rss.mappers, rss.on_overlayfs, rss.peak
+        rss.settle = lambda own: {own[0]: 3}
+        rss.mappers = lambda p: []
+        rss.on_overlayfs = lambda p: False
+        rss.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
+        try:
+            with self.assertRaises(SystemExit) as e:
+                rss.prepare(["/bin/true"], dict(os.environ), [])
+        finally:
+            rss.settle, rss.mappers, rss.on_overlayfs, rss.peak = saved
+        self.assertIn("(3 pages; no visible mapping found)", str(e.exception))
 
 
 class FloorCheck(unittest.TestCase):
