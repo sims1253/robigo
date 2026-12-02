@@ -138,7 +138,7 @@ class Guards(unittest.TestCase):
         # measured with the bars on robigo-rt and on main, shown as a guard,
         # and 1% slower than main fails the command
         guard = "guard-subset-dbl"
-        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\n[gnur.instr]\nplain = 1000.0\n'
+        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n[gnur.instr]\nplain = 1000.0\n'
                 '[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
                 f'[[guard]]\nrow = "{guard}"\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
         measured = []
@@ -308,6 +308,57 @@ class Machine(unittest.TestCase):
         self.assertIn("rt pin is 4.6.3", perf.rt_gnur_errors(doc, "4.6.3", "abc")[0])
         self.assertIn("this machine's is def", perf.rt_gnur_errors(doc, "4.6.2", "def")[0])
         self.assertIn("counted under", perf.rt_gnur_errors({**doc, "cache_model": "--LL=1,1,64"}, "4.6.2", "abc")[0])
+
+    def test_a_gnur_file_whose_rss_was_read_another_way_cannot_gate(self):
+        doc = {"version": "4.6.2", "cpu_signature": "abc", "cpu": "x", "cache_model": perf.PINNED_CACHE,
+               "rss": {"p.R": 45000}, "rss_method": perf.RSS_METHOD}
+        self.assertEqual(perf.rt_gnur_errors(doc, "4.6.2", "abc"), [])
+        old = {k: v for k, v in doc.items() if k != "rss_method"}  # rt-gnur before 2026-12-02 wrote none
+        self.assertIn("wait4 ru_maxrss", perf.rt_gnur_errors(old, "4.6.2", "abc")[0])
+        self.assertIn("read by other", perf.rt_gnur_errors({**doc, "rss_method": "other"}, "4.6.2", "abc")[0])
+        self.assertEqual(perf.rt_gnur_errors({**old, "rss": {}}, "4.6.2", "abc"), [])  # no RSS, nothing to compare
+
+    def test_rt_gnur_records_how_it_read_the_peak_rss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "g.json")
+            bars = Path(tmp, "bars.toml")  # no starts: rt-gnur measures only rows and RSS
+            bars.write_text('[gnur]\nversion = "4.6.2"\nsource = "x"\n[gnur.instr]\n[today]\n[[bar]]\nrow = "plain"\n'
+                            'against = "gnur"\nmax = 1.0\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
+            with patch.object(perf, "rt_instr", return_value=({}, {})), \
+                    patch.object(perf, "rt_rss", return_value={"p.R": 45000}), \
+                    patch.object(perf, "gnur_version", return_value="4.6.2"), \
+                    patch.object(perf, "scratch_dir", return_value=tmp), \
+                    patch.object(perf, "valgrind_path", return_value="true"), redirect_stdout(io.StringIO()):
+                self.assertEqual(perf.cmd_rt_gnur(SimpleNamespace(bars=str(bars), jobs=1, runs=1, out=out)), 0)
+            with open(out) as f:
+                doc = json.load(f)
+            self.assertEqual(doc["rss_method"], perf.RSS_METHOD)
+            self.assertNotIn("rss", " ".join(perf.rt_gnur_errors(doc, "4.6.2", doc["cpu_signature"])))
+
+    def test_the_bars_files_own_gnur_rss_caps_need_the_method(self):
+        spec = {**SPEC, "gnur": {**SPEC["gnur"], "rss_method": perf.RSS_METHOD}}
+        self.assertEqual(perf.rt_rss_method_errors(spec), [])
+        self.assertIn("wait4 ru_maxrss", perf.rt_rss_method_errors(SPEC)[0])
+        self.assertIn("read by other",
+                      perf.rt_rss_method_errors({**SPEC, "gnur": {**SPEC["gnur"], "rss_method": "other"}})[0])
+        only_today = {**SPEC, "rss": [{"program": "p.R", "against": ["today"]}]}
+        self.assertEqual(perf.rt_rss_method_errors(only_today), [])  # caps not against GNU R: no method needed
+        self.assertEqual(perf.rt_rss_method_errors(SPEC, {"p.R": 45000}), [])  # an rt-gnur file measured it
+        self.assertIn("wait4 ru_maxrss", perf.rt_rss_method_errors(SPEC, {"q.R": 45000})[0])  # but not p.R
+
+    def test_rt_bars_refuses_its_own_gnur_rss_caps_read_another_way(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bars = Path(tmp, "bars.toml")
+            bars.write_text(f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "old"\n'
+                            '[gnur.instr]\n[gnur.rss]\n"p.R" = 50000\n[today]\n[[bar]]\nrow = "plain"\n'
+                            'against = "gnur"\nmax = 1.0\n[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
+            a = SimpleNamespace(bars=str(bars), robigo_rt="/nonexistent", main=None, jobs=1, runs=1,
+                                out=os.path.join(tmp, "out.json"), gnur=None, cycles=False, boot="rdb")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(perf.cmd_rt_bars(a), 1)
+            self.assertIn("its [gnur.rss] caps were read by old", buf.getvalue())
+            self.assertFalse(os.path.exists(a.out))
 
     def test_the_bars_use_gnur_as_measured_here(self):
         doc = {"instr": {"plain": 800.0, "s3": 1000.0}, "rss": {"p.R": 45000}}
@@ -831,7 +882,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
     ROBIGO_RT_BOOT: asserted on what is spawned, not on one function."""
 
     def test_rt_bars_spawns_every_robigo_rt_run_with_the_boot(self):
-        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\n[gnur.instr]\nplain = 1000.0\n'
+        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n[gnur.instr]\nplain = 1000.0\n'
                 '[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
                 '[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
         cmds = []
@@ -868,7 +919,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
                     self.assertEqual(owner, {"new-bin": "new", "main-bin": "main"}[c[c.index("--robigo") + 1]], c)
 
     def test_a_binary_without_its_boots_tree_is_refused_by_name_before_anything_runs(self):
-        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\n[gnur.instr]\nplain = 1000.0\n'
+        bars = (f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n[gnur.instr]\nplain = 1000.0\n'
                 '[gnur.rss]\n"p.R" = 50000\n[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
                 '[[rss]]\nprogram = "p.R"\nagainst = ["gnur"]\n')
         for boot, missing in (("rdb", "rt-home-db"),):

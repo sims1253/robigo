@@ -661,7 +661,13 @@ scripts/perf.py compare before.json after.json          # the gate
   base is compared fairly; the rows are calls.R's lines, fib, binarytrees,
   E7's string loops and D2s's microbench, without floors.
   `scripts/rss.py FILE.R ...` gives the median peak RSS of whole programs
-  in robigo and GNU R (`wait4`'s `ru_maxrss` of each run); the memory
+  in robigo and GNU R: each run's `VmHWM` at its exit stop under ptrace,
+  address randomization off, the binary's cached pages evicted first (its
+  file pages otherwise follow how the page cache was filled). It refuses a reading that is not at least 4
+  times `/bin/true`'s, measured the same way (`scripts/test-rss.py`, in
+  perf-rt). Before 2026-12-02 it read `wait4`'s `ru_maxrss`, which starts
+  at the measuring process's own RSS: readings below about 26 MiB were that
+  floor (`docs/ledger/g3/2026-12-02-h6-premise2-amendment.md`). The memory
   benchmarks are `benchmarks/suite/binarytrees.R` and `benchmarks/rt/mem/`.
 - `scripts/rivals.py` compares wall time with every other R: GNU R, Ř and
   FastR, run in containers with the clock inside (`rivals.py setup` builds

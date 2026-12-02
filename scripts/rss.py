@@ -16,7 +16,18 @@ not `ru_maxrss`: on Linux a child's `ru_maxrss` starts at its parent's RSS at
 the fork and keeps it across the exec, so every program that peaked below
 this script's own RSS (Python, corpus and perf imported: 16-26 MiB) read as
 that floor (2026-12-02, docs/ledger/g3/2026-12-02-h6-premise2-amendment.md).
-`VmHWM` is the exec'd program's own memory's high-water mark. To show that,
+`VmHWM` is the exec'd program's own memory's high-water mark.
+
+Its file pages depend on the page cache: a fault can map more than the
+faulting page when the cache holds its neighbours (fault-around, large
+folios), and what the cache holds follows how the file was read in. The
+same binary read 23,936 KiB evicted, 24,000 after `cat` and 24,400
+after a sha256 in 64 KiB reads (binarytrees, 2026-12-02). So each run
+first evicts the measured executable's cached pages (evict()); the
+binary's pages then come from the exec's own faults. Shared libraries stay
+as the system caches them.
+
+To show that the reading is the program's,
 `/bin/true` is measured the same way first, and a program whose peak is not
 well above it (FLOOR_RATIO) is refused: the reading would be the floor's.
 
@@ -36,7 +47,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from corpus import robigo_path  # noqa: E402
-from perf import BASE_ENV, binary_identity, crate_of, env_pair, report_identity, rt_startup  # noqa: E402
+from perf import RSS_METHOD, BASE_ENV, binary_identity, crate_of, env_pair, report_identity, rt_startup  # noqa: E402
 
 
 # A program's peak must be at least this many times /bin/true's, measured
@@ -48,14 +59,38 @@ FLOOR_PROGRAM = ["/bin/true"]
 TIMEOUT = 600
 
 
+def resolve(name, env):
+    """The executable `name` runs as in a process with environment `env`: a
+    name with a slash as it is, a bare name looked up on `env`'s PATH (the
+    measured process's, as Popen and execvpe look it up), never this
+    process's. A name not found there is refused."""
+    if os.sep in name:
+        return name
+    found = shutil.which(name, path=env.get("PATH", os.defpath))
+    if not found:
+        raise SystemExit(f"rss.py: {name} is not on the measured process's PATH ({env.get('PATH', os.defpath)})")
+    return os.path.abspath(found)
+
+
+def evict(path):
+    """Drop `path`'s clean cached pages (POSIX_FADV_DONTNEED; pages another
+    process maps stay), so that a run's file pages do not depend on how an
+    earlier reader brought the file in."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
 def peak(cmd, env):
     """(peak RSS in KiB, exit status, stdout) of one run: the program's
     VmHWM at its exit stop (perf.rt_startup().memory(), no system-call
-    stops)."""
+    stops), the executable's cached pages evicted first (evict())."""
     if not sys.platform.startswith("linux"):
         raise SystemExit("rss.py: peak RSS is read from /proc under ptrace, on Linux only")
-    # execve does not search PATH, as Popen did
-    exe = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0]) or cmd[0]
+    exe = resolve(cmd[0], env)
+    evict(exe)
     _, kib, status, out, _ = rt_startup().memory([exe, *cmd[1:]], env, syscalls=False, timeout=TIMEOUT)
     return kib, status, out.decode("utf-8", "replace")
 
@@ -110,13 +145,20 @@ def main():
     if a.no_r and a.no_robigo:
         ap.error("--no-r and --no-robigo leave nothing to measure")
 
-    robigo = None if a.no_robigo else robigo_path(a.robigo)
     r_bin = os.environ.get("RSCRIPT_BIN", "/usr/lib/R/bin/exec/R")
     r_home = os.environ.get("R_HOME_DIR", "/usr/lib/R")
     base = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES="NULL")
     renv = dict(base, **dict(kv.split("=", 1) for kv in a.robigo_env))
     genv = dict(base, R_HOME=r_home, LD_LIBRARY_PATH=os.pathsep.join(
         [os.path.join(r_home, "lib"), os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep))
+    # each binary resolved once, against the PATH of the runs that start it
+    # (a bare --robigo, ROBIGO or RSCRIPT_BIN is a command name, not a file
+    # under the current directory), and named by that path in the report
+    robigo = None
+    if not a.no_robigo:
+        robigo = resolve(a.robigo if a.robigo and os.sep not in a.robigo else robigo_path(a.robigo), renv)
+    if not a.no_r:
+        r_bin = resolve(r_bin, genv)
 
     floor = floor_kib(base)
     print(f"floor: {FLOOR_PROGRAM[0]} peaks at {floor:,} KiB measured this way", file=sys.stderr)
@@ -145,7 +187,7 @@ def main():
     if a.json:
         meta = {"robigo": robigo, "robigo_identity": ident, "robigo_env": a.robigo_env,
                 "gnur": None if a.no_r else r_bin, "runs": a.runs,
-                "method": "VmHWM at the exit stop, ASLR off", "floor_kib": floor}
+                "rss_method": RSS_METHOD, "floor_kib": floor}
         with open(a.json, "w") as fh:
             json.dump({"meta": meta, "results": results}, fh, indent=1, sort_keys=True)
     return 1 if any(v["wrong"] for v in results.values()) else 0
