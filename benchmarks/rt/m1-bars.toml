@@ -60,7 +60,7 @@
 [gnur]
 version = "4.6.2"
 source = "docs/ledger/g3/2026-11-17-a0b-stock-rival.md"
-rss_method = "vmhwm-exit-aslr-off-evicted"
+rss_method = "vmhwm-exit-aslr-off"
 
 [gnur.instr]
 "plain" = 4275.2
@@ -77,20 +77,19 @@ rss_method = "vmhwm-exit-aslr-off-evicted"
 
 [gnur.rss]
 # Re-measured 2026-12-02 with the fixed scripts/rss.py (VmHWM at the exit
-# stop, ASLR off, the binary's cached pages evicted;
-# docs/ledger/g3/2026-12-02-h6-premise2-closed.md):
+# stop, ASLR off; docs/ledger/g3/2026-12-02-h6-premise2-closed.md):
 # `--no-robigo --runs 5` in perf-rt's image, the stock build
 # (docs/ledger/g3/data/2026-12-02-h6-binarytrees-rss/gnur-caps-container.*).
 # The values they replace (wait4's ru_maxrss: 42,428, 54,220 and 123,268) are
 # historical; GNU R peaks well above that method's floor, and they moved
-# 0.4% at most. Sol measured 42,340, 54,380 and 123,744 in the same image
-# with VmHWM, before the eviction (H6 PR 2, round 1).
-"benchmarks/suite/binarytrees.R" = 42276
-"benchmarks/rt/mem/listgrow.R" = 54316
+# 0.4% at most. Sol measured 42,340, 54,380 and 123,744 the same way in the
+# same image (H6 PR 2, round 1).
+"benchmarks/suite/binarytrees.R" = 42284
+"benchmarks/rt/mem/listgrow.R" = 54324
 # churn.R collects in its loop's first iteration since the foreman's churn
 # decision (2026-11-17, its [[rss]] note; 134,684 KiB before it, historical,
 # read with ru_maxrss)
-"benchmarks/rt/mem/churn.R" = 123680
+"benchmarks/rt/mem/churn.R" = 123688
 
 [today]
 source = "docs/ledger/g3.md, M1 baselines"
@@ -107,8 +106,8 @@ source = "docs/ledger/g3.md, M1 baselines"
 # never run. It is E2's bar as M1 set it (docs/ledger/g3.md, M1 baselines),
 # read then with wait4's ru_maxrss (historical method), and the foreman
 # keeps it as binarytrees' explicit cap (H6 PR 2, 2026-12-02). Main's
-# robigo-rt reads 30,456 KiB the new way on the desktop and 30,328 KiB in
-# perf-rt's image, 5.3% and 5.7% under it
+# robigo-rt read 30,604 KiB the new way on the desktop and 30,472 KiB in
+# perf-rt's image, 4.8% and 5.2% under it
 # (docs/ledger/g3/2026-12-02-h6-premise2-closed.md).
 "benchmarks/suite/binarytrees.R" = 32156
 

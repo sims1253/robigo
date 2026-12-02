@@ -5,22 +5,22 @@
   "robigo": null,
   "robigo_env": [],
   "robigo_identity": null,
-  "rss_method": "vmhwm-exit-aslr-off-evicted",
+  "rss_method": "vmhwm-exit-aslr-off",
   "runs": 5
  },
  "results": {
   "benchmarks/rt/mem/churn.R": {
    "gnur": {
-    "max_kib": 123680,
-    "median_kib": 123680,
-    "min_kib": 123680,
+    "max_kib": 123688,
+    "median_kib": 123688,
+    "min_kib": 123496,
     "out": "30150 \n",
     "runs_kib": [
-     123680,
-     123680,
-     123680,
-     123680,
-     123680
+     123688,
+     123496,
+     123688,
+     123688,
+     123684
     ]
    },
    "robigo": null,
@@ -28,16 +28,16 @@
   },
   "benchmarks/rt/mem/listgrow.R": {
    "gnur": {
-    "max_kib": 54316,
-    "median_kib": 54316,
-    "min_kib": 54316,
+    "max_kib": 54324,
+    "median_kib": 54324,
+    "min_kib": 54176,
     "out": "200000 400000 \n",
     "runs_kib": [
-     54316,
-     54316,
-     54316,
-     54316,
-     54316
+     54324,
+     54324,
+     54312,
+     54176,
+     54324
     ]
    },
    "robigo": null,
@@ -45,16 +45,16 @@
   },
   "benchmarks/suite/binarytrees.R": {
    "gnur": {
-    "max_kib": 42276,
-    "median_kib": 42276,
-    "min_kib": 42276,
+    "max_kib": 42284,
+    "median_kib": 42284,
+    "min_kib": 42092,
     "out": "129712 \n",
     "runs_kib": [
-     42276,
-     42276,
-     42276,
-     42276,
-     42276
+     42284,
+     42284,
+     42284,
+     42284,
+     42092
     ]
    },
    "robigo": null,
