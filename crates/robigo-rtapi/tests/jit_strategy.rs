@@ -12,35 +12,42 @@ use std::process::Command;
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// The start-up variables the fixture's process must not inherit: GNU R's
-/// JIT and byte-code settings (eval.c's R_init_jit_enabled and
-/// R_CheckJIT read them), and robigo's switches that change what runs or
-/// write reports to stderr (`ROBIGO_GC_STATS`, whose `check`, rt-ci's
-/// gctorture step's, writes the collector's report at exit: no setting
-/// checks without it). The torture and collector modes rt-ci's steps set
-/// for the crate tests stay: they change no output.
-const CLEARED: &[&str] = &[
-    "R_ENABLE_JIT",
-    "R_JIT_STRATEGY",
-    "R_MIN_JIT_SCORE",
-    "R_DISABLE_BYTECODE",
-    "R_CHECK_CONSTANTS",
-    "_R_COMPILE_PKGS_",
-    "ROBIGO_RT_COMPILER",
-    "ROBIGO_RT_PROFILE",
-    "ROBIGO_JIT_STATS",
-    "ROBIGO_BC_CROSSCHECK",
-    "ROBIGO_BC_CROSSCHECK_REPORT",
-    "ROBIGO_TRANSLATION_CACHE_STATS",
-    "ROBIGO_BOOT_VERBOSE",
-    "ROBIGO_GC_STATS",
+/// The start-up variables the fixture's process must not inherit, each
+/// with a value that would change the result if it leaked in (the second
+/// test sets them all): GNU R's JIT, byte-code and dispatch settings
+/// (eval.c's R_init_jit_enabled and R_CheckJIT, objects.c's usemethod
+/// read them), and robigo's switches that change what runs (the boot, a
+/// planted clear) or write reports to stderr (`ROBIGO_GC_STATS`, whose
+/// `check`, rt-ci's gctorture step's, writes the collector's report at
+/// exit: no setting checks without it; the translation cache's `verify`,
+/// as scripts/rt-home-db.sh exports it). The torture and collector modes
+/// rt-ci's steps set for the crate tests stay: they change no output.
+const CLEARED: &[(&str, &str)] = &[
+    ("R_ENABLE_JIT", "0"),
+    ("R_JIT_STRATEGY", "2"),
+    ("R_MIN_JIT_SCORE", "1000"),
+    ("R_DISABLE_BYTECODE", "1"),
+    ("R_CHECK_CONSTANTS", "5"),
+    ("_R_COMPILE_PKGS_", "1"),
+    ("R_USEMETHOD_FORWARD_LOCALS", "error"),
+    ("ROBIGO_RT_COMPILER", "v2"),
+    ("ROBIGO_RT_PROFILE", "eval"),
+    ("ROBIGO_RT_BOOT", "stage0"),
+    ("ROBIGO_JIT_STATS", "1"),
+    ("ROBIGO_BC_CROSSCHECK", "1"),
+    ("ROBIGO_BC_CROSSCHECK_REPORT", "/nonexistent/report"),
+    ("ROBIGO_TRANSLATION_CACHE", "verify"),
+    ("ROBIGO_TRANSLATION_CACHE_STATS", "1"),
+    ("ROBIGO_POISON_PLANT", "1"),
+    ("ROBIGO_BOOT_VERBOSE", "1"),
+    ("ROBIGO_GC_STATS", "check"),
 ];
 
 /// `cmd` with [`CLEARED`] removed, then the fixture's settings: the JIT's
 /// compiles by cmp.R, strategy 4, and the conformance runner's locale,
 /// time zone and packages.
 fn controlled(cmd: &mut Command) -> &mut Command {
-    for v in CLEARED {
+    for (v, _) in CLEARED {
         cmd.env_remove(v);
     }
     cmd.env("ROBIGO_RT_COMPILER", "always")
@@ -73,28 +80,13 @@ fn a_byte_code_body_is_never_compiled_again_under_strategy_4() {
 }
 
 /// The same with each cleared variable set to what would change the
-/// result (byte code off, another strategy or compiler, a report on
-/// stderr), as a caller's environment would hand them down: the fixture's
-/// process sees none of them.
+/// result ([`CLEARED`]'s values: byte code off, another strategy,
+/// compiler or boot, a report on stderr), as a caller's environment would
+/// hand them down: the fixture's process sees none of them.
 #[test]
 fn the_fixture_ignores_the_callers_start_up_settings() {
     let mut cmd = db_tree::rt_command();
-    for (k, v) in [
-        ("R_ENABLE_JIT", "0"),
-        ("R_JIT_STRATEGY", "2"),
-        ("R_MIN_JIT_SCORE", "1000"),
-        ("R_DISABLE_BYTECODE", "1"),
-        ("R_CHECK_CONSTANTS", "5"),
-        ("_R_COMPILE_PKGS_", "1"),
-        ("ROBIGO_RT_COMPILER", "v2"),
-        ("ROBIGO_RT_PROFILE", "eval"),
-        ("ROBIGO_JIT_STATS", "1"),
-        ("ROBIGO_BC_CROSSCHECK", "1"),
-        ("ROBIGO_BC_CROSSCHECK_REPORT", "/nonexistent/report"),
-        ("ROBIGO_TRANSLATION_CACHE_STATS", "1"),
-        ("ROBIGO_BOOT_VERBOSE", "1"),
-        ("ROBIGO_GC_STATS", "check"),
-    ] {
+    for &(k, v) in CLEARED {
         cmd.env(k, v);
     }
     check(&mut cmd);

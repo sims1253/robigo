@@ -320,11 +320,14 @@ pub struct Stats {
     pub closures: std::cell::Cell<u64>,
     /// `R_compileExpr` calls from `R_compileAndExecute`.
     pub loops: std::cell::Cell<u64>,
-    /// robigo-rt's own lazy compiles of a promise's code for the `Bc`
-    /// profile ([`crate::compile::compile`]; the ruling's point 5c): GNU R
-    /// has none (cmp.R compiles a promise's code with its closure's,
-    /// `MAKEPROM`), so under [`Compiler::Always`] the count says whether
-    /// the path is dead.
+    /// robigo-rt's own lazy compiles for the `Bc` profile
+    /// ([`crate::compile::compile`]; the ruling's point 5c): of an
+    /// expression compiled code holds as byte code and robigo-rt keeps as
+    /// source, a promise's code or code bcEval runs in place (a subscript,
+    /// a builtin's argument in a complex assignment). GNU R has none
+    /// (cmp.R compiles that code with its closure's), so under
+    /// [`Compiler::Always`] the count says whether the path is dead. An
+    /// AST `eval` (cmp.R's own calls among them) is not counted.
     pub promise_codes: std::cell::Cell<u64>,
 }
 
@@ -709,7 +712,7 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
 // R: eval.c:R_compileExpr, R_getCurrentSrcref
 fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();
-    cx.scope(|cx, s| {
+    let r = cx.scope(|cx, s| {
         let tc = cx.install_rooted(s, b":::")?;
         let pk = cx.install_rooted(s, b"compiler")?;
         let fs = cx.install_rooted(s, b"tryCompile")?;
@@ -730,9 +733,10 @@ fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRe
         })?;
         let base = s.root(cx, cx.base_env());
         crate::eval(cx, call, base, out)
-    })?;
+    });
+    // (on both paths, as conditions.rs's eval_keep_vis)
     cx.set_visible(vis);
-    Ok(())
+    r
 }
 
 /// Whether a top-level loop `do_for`, `do_while` or `do_repeat` meets in
