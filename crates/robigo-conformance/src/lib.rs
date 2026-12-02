@@ -469,7 +469,7 @@ pub struct Options {
     pub skip: BTreeSet<String>,
     /// The ids of the cases that must pass in this run, marked or not
     /// (`ROBIGO_CONF_REQUIRE`'s file).
-    pub require: Vec<String>,
+    pub require: BTreeSet<String>,
     /// Where to write each case's wall time (`ROBIGO_CONF_TIMES_REPORT`).
     pub times: Option<PathBuf>,
     /// The machine-wide pool of case slots (`ROBIGO_CONF_SLOTS_DIR`, sized
@@ -526,7 +526,7 @@ impl Options {
             Ok(s) => s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
         };
         let require = match std::env::var_os("ROBIGO_CONF_REQUIRE").filter(|p| !p.is_empty()) {
-            None => Vec::new(),
+            None => BTreeSet::new(),
             Some(p) => parse_required(
                 &std::fs::read_to_string(&p).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", p.display()))?,
             ),
@@ -1236,6 +1236,18 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             suite_dirs(column)
         ));
     }
+    // Positive control: each id ROBIGO_CONF_REQUIRE names is a case this
+    // run runs (a misspelt, filtered or skipped one would require nothing,
+    // silently); known before any case runs, so a bad id costs no run
+    let running: BTreeSet<String> = jobs.iter().map(|(_, p)| case_id(root, p)).collect();
+    if let Some(p) = o.require.iter().find(|p| !running.contains(p.as_str())) {
+        return Err(format!(
+            "positive control: ROBIGO_CONF_REQUIRE names {p}, which is no case this run runs (a path from the \
+             repository root, as tests/r/a/b.R, of an enabled case in {} that the filter selects and the skips \
+             do not name)",
+            suite_dirs(column)
+        ));
+    }
     if !o.skip.is_empty() {
         eprintln!("not run (ROBIGO_CONF_SKIP): {} case(s)", o.skip.len());
     }
@@ -1298,12 +1310,6 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             expected.len(),
             unmatched[0]
         ));
-    }
-    // Positive control: each id ROBIGO_CONF_REQUIRE names is a case that
-    // ran (a misspelt, filtered or skipped one would require nothing,
-    // silently)
-    if let Some(p) = o.require.iter().find(|p| !ran.contains(p.as_str())) {
-        return Err(format!("positive control: ROBIGO_CONF_REQUIRE names {p}, which is no case that ran"));
     }
     // A ratchet that lists nothing requires nothing, which is a mistake
     // once a column has passed anything (every column has).
@@ -1440,12 +1446,12 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
 /// Whether case `id` must pass in this run whether marked or not
 /// (`ROBIGO_CONF_REQUIRE`).
 fn required(o: &Options, id: &str) -> bool {
-    o.require.iter().any(|p| p == id)
+    o.require.contains(id)
 }
 
 /// `ROBIGO_CONF_REQUIRE`'s file: its case ids, one per line, blank lines
-/// and `#` comments skipped.
-pub fn parse_required(text: &str) -> Vec<String> {
+/// and `#` comments skipped (a repeated id is one requirement).
+pub fn parse_required(text: &str) -> BTreeSet<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
 }
 
@@ -1536,7 +1542,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod boot_record_tests {
     use super::{Options, RT, boot_record, case_command, parse_case_timeouts};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -1598,7 +1604,7 @@ mod boot_record_tests {
             timeout: Duration::from_secs(10),
             case_timeouts: BTreeMap::new(),
             skip: Default::default(),
-            require: Vec::new(),
+            require: BTreeSet::new(),
             times: None,
             slots: None,
             // (as a crosscheck step's environment gives every case)
@@ -1636,7 +1642,7 @@ mod boot_record_tests {
             timeout: Duration::from_secs(1),
             case_timeouts: BTreeMap::new(),
             skip: Default::default(),
-            require: Vec::new(),
+            require: BTreeSet::new(),
             times: None,
             slots: None,
             env: Vec::new(),

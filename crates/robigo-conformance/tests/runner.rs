@@ -6,6 +6,7 @@
 use robigo_conformance::{
     Column, OLD, Options, RT, enabled, expected_base, load_ratchet, r_version, run, scripts, sha256_hex,
 };
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -248,7 +249,7 @@ fn opts(column: &Column, bin: PathBuf) -> Options {
         timeout: std::time::Duration::from_secs(20),
         case_timeouts: Default::default(),
         skip: Default::default(),
-        require: Vec::new(),
+        require: BTreeSet::new(),
         times: None,
         slots: None,
         env: Vec::new(),
@@ -810,12 +811,12 @@ fn a_required_case_must_pass_marked_or_not() {
     let f = rt_tree("require");
     f.mark(&RT, "tests/r", "tests/r/basics/a.R");
     let mut o = opts(&RT, cat());
-    o.require = vec!["tests/rt/smoke/one.R".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/one.R".into()]);
     let r = run(f.root(), &RT, &o).unwrap();
     assert_eq!(r.new_passes, ["tests/rt/smoke/one.R"], "passed, still unmarked");
     assert!(!f.marker(&RT, "tests/rt", "smoke/one.R").exists());
     let mut o = opts(&RT, stub());
-    o.require = vec!["tests/rt/smoke/one.R".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/one.R".into()]);
     let err = run(f.root(), &RT, &o).expect_err("a required case that fails fails the run");
     assert!(err.contains("2 ratcheted or required (ROBIGO_CONF_REQUIRE) script(s) regressed"), "{err}");
     assert!(err.contains("tests/rt/smoke/one.R") && err.contains("tests/r/basics/a.R"), "{err}");
@@ -823,25 +824,31 @@ fn a_required_case_must_pass_marked_or_not() {
     let err = run(f.root(), &RT, &opts(&RT, stub())).unwrap_err();
     assert!(err.contains("1 ratcheted script(s) regressed") && !err.contains("smoke/one.R"), "{err}");
     let mut o = opts(&RT, cat());
-    o.require = vec!["tests/rt/smoke/gone.R".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/gone.R".into()]);
     let err = run(f.root(), &RT, &o).expect_err("a misspelt requirement");
-    assert!(err.contains("ROBIGO_CONF_REQUIRE names tests/rt/smoke/gone.R, which is no case that ran"), "{err}");
+    assert!(err.contains("ROBIGO_CONF_REQUIRE names tests/rt/smoke/gone.R, which is no case this run runs"), "{err}");
     // a prefix is no id
     let mut o = opts(&RT, cat());
-    o.require = vec!["tests/rt/smoke/".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/".into()]);
     assert!(run(f.root(), &RT, &o).is_err());
     // filtered out: not run, so an error
     let mut o = opts(&RT, cat());
-    o.require = vec!["tests/rt/smoke/one.R".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/one.R".into()]);
     o.filter = Some("tests/r/basics".into());
     let err = run(f.root(), &RT, &o).expect_err("a required case filtered out");
-    assert!(err.contains("which is no case that ran"), "{err}");
+    assert!(err.contains("which is no case this run runs"), "{err}");
+    // checked before any case runs: a runtime that cannot start is never
+    // reached
+    let mut o = opts(&RT, PathBuf::from("/nonexistent/robigo-rt"));
+    o.require = BTreeSet::from(["tests/rt/smoke/gone.R".into()]);
+    let err = run(f.root(), &RT, &o).expect_err("a misspelt requirement, before any case runs");
+    assert!(err.starts_with("positive control: ROBIGO_CONF_REQUIRE names tests/rt/smoke/gone.R"), "{err}");
     assert_eq!(
-        robigo_conformance::parse_required("# the list\n\ntests/rt/a.R\n  tests/rt/b.R  \n"),
-        ["tests/rt/a.R", "tests/rt/b.R"]
+        robigo_conformance::parse_required("# the list\n\ntests/rt/a.R\n  tests/rt/b.R  \ntests/rt/a.R\n"),
+        BTreeSet::from(["tests/rt/a.R".to_string(), "tests/rt/b.R".to_string()])
     );
     let mut o = opts(&RT, cat());
-    o.require = vec!["tests/rt/smoke/one.R".into()];
+    o.require = BTreeSet::from(["tests/rt/smoke/one.R".into()]);
     o.version = "4.5.0".into();
     let err = run(f.root(), &RT, &o).expect_err("another version checks no case");
     assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.5.0 checks no case"), "{err}");
