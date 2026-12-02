@@ -1,0 +1,89 @@
+{
+ "meta": {
+  "floor_kib": 1344,
+  "gnur": null,
+  "robigo": "/h6-wt/bins-ci/robigo-rt-853f8fa21",
+  "robigo_env": [
+   "ROBIGO_RT_BOOT=rdb",
+   "ROBIGO_RT_CHECKOUT=/h6-wt/main-853f8fa21"
+  ],
+  "robigo_identity": {
+   "build_id": "8568447b4b0cbed0b5111c4f41efc91593ff1d8d",
+   "checkout": null,
+   "mtime": "2026-12-01T23:51:52Z",
+   "path": "/h6-wt/bins-ci/robigo-rt-853f8fa21",
+   "sha256": "6dcf83ff6eb923adc1e704e8357c4784bbe38bee32106aee85e2095c098260ac",
+   "stale": null
+  },
+  "rss_method": "vmhwm-exit-aslr-off-dropped-warmup",
+  "runs": 5
+ },
+ "results": {
+  "benchmarks/rt/mem/churn.R": {
+   "gnur": null,
+   "robigo": {
+    "max_kib": 86724,
+    "median_kib": 86724,
+    "min_kib": 86540,
+    "out": "WARNING: ignoring environment value of R_HOME\n30150 \n",
+    "prepared": [
+     "/h6-wt/bins-ci/robigo-rt-853f8fa21",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/base.rtc",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/compiler.rtc"
+    ],
+    "runs_kib": [
+     86540,
+     86724,
+     86724,
+     86724,
+     86724
+    ]
+   },
+   "wrong": false
+  },
+  "benchmarks/rt/mem/listgrow.R": {
+   "gnur": null,
+   "robigo": {
+    "max_kib": 52540,
+    "median_kib": 52540,
+    "min_kib": 52540,
+    "out": "WARNING: ignoring environment value of R_HOME\n200000 400000 \n",
+    "prepared": [
+     "/h6-wt/bins-ci/robigo-rt-853f8fa21",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/base.rtc",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/compiler.rtc"
+    ],
+    "runs_kib": [
+     52540,
+     52540,
+     52540,
+     52540,
+     52540
+    ]
+   },
+   "wrong": false
+  },
+  "benchmarks/suite/binarytrees.R": {
+   "gnur": null,
+   "robigo": {
+    "max_kib": 28980,
+    "median_kib": 28980,
+    "min_kib": 28980,
+    "out": "WARNING: ignoring environment value of R_HOME\n129712 \n",
+    "prepared": [
+     "/h6-wt/bins-ci/robigo-rt-853f8fa21",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/base.rtc",
+     "/h6-wt/main-853f8fa21/.robigo/rt-home-db-cache/compiler.rtc"
+    ],
+    "runs_kib": [
+     28980,
+     28980,
+     28980,
+     28980,
+     28980
+    ]
+   },
+   "wrong": false
+  }
+ }
+}
