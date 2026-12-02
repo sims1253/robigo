@@ -849,7 +849,7 @@ fn a_required_case_must_pass_marked_or_not() {
 
 /// A `.env` sidecar's grammar and allowlist (scripts/case-env.sh's too,
 /// with the same messages: scripts/test-rt-ci.py tests that side with the
-/// same texts).
+/// same inputs and texts).
 #[test]
 fn an_env_sidecar_is_strict_and_allowlisted() {
     use robigo_conformance::case_env;
@@ -860,24 +860,46 @@ fn an_env_sidecar_is_strict_and_allowlisted() {
     // (no final newline: the last line still counts)
     assert_eq!(case_env("x.env", b"R_JIT_STRATEGY=2").unwrap().len(), 1);
     let err = |t: &[u8]| case_env("x.env", t).unwrap_err();
-    assert_eq!(err(b" R_JIT_STRATEGY=4\n"), "x.env:1: leading or trailing whitespace");
-    assert_eq!(err(b"R_JIT_STRATEGY=4 \n"), "x.env:1: leading or trailing whitespace");
-    assert_eq!(err(b"R_JIT_STRATEGY=4\r\n"), "x.env:1: leading or trailing whitespace");
-    assert_eq!(err(b"\n  # indented\n"), "x.env:2: leading or trailing whitespace");
-    assert_eq!(err(b"R_JIT_STRATEGY\n"), "x.env:1: not NAME=VALUE");
-    assert_eq!(err(b"r_jit=1\n"), "x.env:1: 'r_jit' is not a variable name");
-    assert_eq!(err(b"R_JIT_STRATEGY=\n"), "x.env:1: R_JIT_STRATEGY has an empty value");
-    assert_eq!(
-        err(b"ROBIGO_RT_COMPILER=v2\n"),
-        "x.env:1: ROBIGO_RT_COMPILER is not a variable a case may set (allowed: R_JIT_STRATEGY)"
-    );
-    assert_eq!(err(b"R_JIT_STRATEGY=4\nR_JIT_STRATEGY=2\n"), "x.env:2: R_JIT_STRATEGY is set twice");
+    for (text, msg) in CASE_ENV_ERRORS {
+        assert_eq!(err(text), *msg, "{:?}", String::from_utf8_lossy(text));
+    }
 }
 
-/// A recording's fingerprint covers a `.env` sidecar: changing only the
-/// sidecar makes the recording stale; without one it is the script's hash.
+/// The sidecar inputs refused and their messages: scripts/test-rt-ci.py
+/// has the same table for scripts/case-env.sh.
+const CASE_ENV_ERRORS: &[(&[u8], &str)] = &[
+    (b" R_JIT_STRATEGY=4\n", "x.env:1: leading or trailing whitespace"),
+    (b"R_JIT_STRATEGY=4 \n", "x.env:1: leading or trailing whitespace"),
+    (b"R_JIT_STRATEGY=4\r\n", "x.env:1: a byte that is not printable ASCII"),
+    (b"R_JIT_STRATEGY=4\t\n", "x.env:1: a byte that is not printable ASCII"),
+    (b"R_JIT_STRATEGY=4\xff\n", "x.env:1: a byte that is not printable ASCII"),
+    (b"R_JIT_STRATEGY=4\x00\n", "x.env:1: a byte that is not printable ASCII"),
+    (b"# ok\nR_JIT_STRATEGY=4\xe2\x80\x83\n", "x.env:2: a byte that is not printable ASCII"),
+    (b"\n  # indented\n", "x.env:2: leading or trailing whitespace"),
+    (b"R_JIT_STRATEGY\n", "x.env:1: not NAME=VALUE"),
+    (b"r_jit=1\n", "x.env:1: 'r_jit' is not a variable name"),
+    (b"R_JIT_STRATEGY=\n", "x.env:1: R_JIT_STRATEGY has an empty value"),
+    (b"R_JIT_STRATEGY=4x\n", "x.env:1: R_JIT_STRATEGY's value is not digits"),
+    (b"R_JIT_STRATEGY=<unset>\n", "x.env:1: R_JIT_STRATEGY's value is not digits"),
+    (
+        b"ROBIGO_RT_COMPILER=v2\n",
+        "x.env:1: ROBIGO_RT_COMPILER is not a variable a case may set (allowed: R_JIT_STRATEGY)",
+    ),
+    (b"R_JIT_STRATEGY=4\nR_JIT_STRATEGY=2\n", "x.env:2: R_JIT_STRATEGY is set twice"),
+];
+
+/// A recording's fingerprint covers a `.env` sidecar in its own format:
+/// changing only the sidecar makes the recording stale, without one it is
+/// the script's hash, and a script that holds what the sidecar held after
+/// the old separator (Sol's append-and-delete probe) does not hash as the
+/// script with the sidecar. The literal is scripts/test-rt-ci.py's too
+/// (case-env.sh --fingerprint and oracle-diff.py must give it).
 #[test]
 fn a_sidecar_is_part_of_the_recording_fingerprint() {
+    assert_eq!(
+        robigo_conformance::sha256_hex(&robigo_conformance::fingerprint_bytes(b"1\n", b"R_JIT_STRATEGY=4\n")),
+        FINGERPRINT_1_STRATEGY_4
+    );
     let f = Fixture::new("envsha");
     f.case("tests/rt/smoke/one.R", "1\n").record("tests/rt", "tests/rt/smoke/one.R", "4.6.2", "1\n");
     let script = f.root().join("tests/rt/smoke/one.R");
@@ -885,7 +907,7 @@ fn a_sidecar_is_part_of_the_recording_fingerprint() {
     assert_eq!(plain, robigo_conformance::sha256_hex(b"1\n"));
     std::fs::write(script.with_extension("env"), "R_JIT_STRATEGY=4\n").unwrap();
     let with = robigo_conformance::recording_fingerprint(&script).unwrap();
-    assert_eq!(with, robigo_conformance::sha256_hex(b"1\n\n#robigo .env\nR_JIT_STRATEGY=4\n"));
+    assert_eq!(with, FINGERPRINT_1_STRATEGY_4);
     std::fs::write(script.with_extension("env"), "R_JIT_STRATEGY=2\n").unwrap();
     assert_ne!(robigo_conformance::recording_fingerprint(&script).unwrap(), with);
     // the runner: the recording made before the sidecar changed is stale
@@ -893,6 +915,26 @@ fn a_sidecar_is_part_of_the_recording_fingerprint() {
     o.filter = Some("tests/rt/smoke".into());
     let err = run(f.root(), &RT, &o).expect_err("a stale recording is no usable one");
     assert!(err.contains("older version of the script or its .env sidecar"), "{err}");
+    // append-and-delete: the old format's separator and the sidecar moved
+    // into the script, the sidecar removed
+    std::fs::write(&script, "1\n\n#robigo .env\nR_JIT_STRATEGY=4\n").unwrap();
+    std::fs::remove_file(script.with_extension("env")).unwrap();
+    assert_ne!(robigo_conformance::recording_fingerprint(&script).unwrap(), with);
+}
+
+/// sha256(fingerprint_bytes(b"1\n", b"R_JIT_STRATEGY=4\n")).
+const FINGERPRINT_1_STRATEGY_4: &str = "8fdfc0c9f15bfec0c1dc4eebfc6175deea03f5955d785045ea853d1aa166fe34";
+
+/// A sidecar beside a case outside tests/rt (GNU R 4.5.0's recordings, no
+/// fingerprint) is refused, in every column.
+#[test]
+fn a_sidecar_outside_tests_rt_is_refused() {
+    let f = rt_tree("envr");
+    std::fs::write(f.root().join("tests/r/basics/a.env"), "R_JIT_STRATEGY=4\n").unwrap();
+    for column in [&RT, &OLD] {
+        let err = run(f.root(), column, &opts(column, cat())).expect_err("a tests/r sidecar");
+        assert!(err.contains("tests/r/basics/a.R: a .env sidecar is for tests/rt cases only"), "{err}");
+    }
 }
 
 /// A filter must name a case of the column's suites; one that names only

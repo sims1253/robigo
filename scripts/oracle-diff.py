@@ -61,20 +61,29 @@ def read_conformance(script, version):
     return {"out": out, "err": opt(".Rerr", b""), "status": int(status or 0), "sha": sha}
 
 
+def recording_fingerprint(script):
+    """A recording's .Rsha for `script`: its SHA-256, or with a .env sidecar
+    beside it, robigo-rsha-v2's: the SHA-256 of `robigo-rsha-v2\\n`, the
+    script's byte length and `\\n`, the script, the sidecar's length and
+    `\\n`, and the sidecar (robigo-conformance's recording_fingerprint,
+    scripts/case-env.sh --fingerprint; scripts/test-rt-ci.py checks they
+    agree)."""
+    with open(script, "rb") as f:
+        src = f.read()
+    env = script[:-2] + ".env"
+    if not os.path.exists(env):
+        return hashlib.sha256(src).hexdigest()
+    with open(env, "rb") as f:
+        side = f.read()
+    return hashlib.sha256(b"robigo-rsha-v2\n%d\n" % len(src) + src + b"%d\n" % len(side) + side).hexdigest()
+
+
 def diff_conformance(v_from, v_to):
     scripts = sorted(os.path.relpath(os.path.join(d, f), TESTS_R)
                      for d, _, fs in os.walk(TESTS_R) for f in fs if f.endswith(".R"))
     res = new_result()
     for s in scripts:
-        # (with a .env sidecar, the fingerprint covers it too:
-        # robigo-conformance's recording_fingerprint)
-        with open(os.path.join(TESTS_R, s), "rb") as f:
-            src = f.read()
-        env = os.path.join(TESTS_R, s[:-2] + ".env")
-        if os.path.exists(env):
-            with open(env, "rb") as f:
-                src += b"\n#robigo .env\n" + f.read()
-        src_sha = hashlib.sha256(src).hexdigest()
+        src_sha = recording_fingerprint(os.path.join(TESTS_R, s))
         a, b = read_conformance(s, v_from), read_conformance(s, v_to)
         for side, rec in (("from", a), ("to", b)):
             if rec is None:

@@ -47,16 +47,11 @@ target() {
   fi
 }
 # A recording's fingerprint (.Rsha): the script's SHA-256, or with a .env
-# sidecar beside it, that of the script, the line `#robigo .env` and the
-# sidecar (robigo-conformance's recording_fingerprint), so that a changed
-# sidecar makes the recording stale.
+# sidecar beside it, robigo-rsha-v2's (scripts/case-env.sh --fingerprint,
+# robigo-conformance's recording_fingerprint), so that a changed sidecar
+# makes the recording stale.
 fingerprint() {
-  local env="${1%.R}.env"
-  if [ -f "$env" ]; then
-    { cat "$1"; printf '\n#robigo .env\n'; cat "$env"; } | sha256sum | cut -d' ' -f1
-  else
-    sha256sum < "$1" | cut -d' ' -f1
-  fi
+  "$(dirname "$0")/case-env.sh" --fingerprint "$1"
 }
 files=()
 if [ "${1:-}" = "--all" ]; then
@@ -78,6 +73,14 @@ files=("${files[@]#./}")
 # only its version records it. Another version's recordings mirror the
 # suite: refuse `.`/`..`, which would write outside R-V/.
 for f in "${files[@]}"; do
+  # a start-up sidecar only beside a tests/rt case: GNU R 4.5.0's
+  # recordings (tests/r) carry no fingerprint (the runner refuses it too)
+  if [ -f "${f%.R}.env" ]; then
+    case "/$f/" in
+      /tests/rt/*) ;;
+      *) echo "error: $f: a .env sidecar is for tests/rt cases only" >&2; exit 1 ;;
+    esac
+  fi
   case "/$f/" in
     /tests/rt/*)
       if [ "$want" != "$rt" ]; then
@@ -130,9 +133,13 @@ for f in "${files[@]}"; do
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       name=${line%%=*}
-      got=$("${tz_env[@]}" "$line" Rscript --vanilla -e "cat(Sys.getenv('$name', unset = '<unset>'))")
-      if [ "$got" != "${line#*=}" ]; then
-        echo "error: $base.env: $name does not reach GNU R's process (it sees '$got'); record with scripts/oracle-run.sh, or regenerate the Rscript wrapper (scripts/build-oracle.sh --image)" >&2
+      # whether it is set, then its value, on lines of their own (a value
+      # can be no marker), and the probe must succeed
+      want_probe=$(printf 'set:\n%s' "${line#*=}")
+      if ! got=$("${tz_env[@]}" "$line" Rscript --vanilla -e \
+          "v <- Sys.getenv('$name', unset = NA); cat(if (is.na(v)) 'unset' else paste0('set:\\n', v), '\\n', sep = '')") ||
+         [ "$got" != "$want_probe" ]; then
+        echo "error: $base.env: $name does not reach GNU R's process (it sees: $(printf '%s' "$got" | tr '\n' ' ')); record with scripts/oracle-run.sh, or regenerate the Rscript wrapper (scripts/build-oracle.sh --image)" >&2
         exit 1
       fi
       tz_env+=("$line")
