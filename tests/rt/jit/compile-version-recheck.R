@@ -8,8 +8,9 @@
 # a version bcEval does not run, which it evaluates as its source: a
 # replaced tryCmpfun that installs version-99 byte code (its source 42L)
 # is called once, and every later call runs the fallback.
-# (The default strategy: compile-version-recheck-strategy4.R is its twin
-# under R_JIT_STRATEGY=4, which compiles at every eligible call.)
+# (The default strategy. Its twin under R_JIT_STRATEGY=4, which compiles
+# at every eligible call, is robigo-rtapi's tests/jit_strategy.rs, with
+# tests/fixtures/jit-strategy4: the variable must be set before R starts.)
 invisible(compiler::enableJIT(0L))
 ns <- asNamespace("compiler")
 orig <- get("tryCmpfun", ns)

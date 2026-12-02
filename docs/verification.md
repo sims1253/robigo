@@ -242,29 +242,6 @@ Named-zone tests use `tests/r/datetime/zoneinfo`, pinned to Debian tzdata
 Debian's GNU R 4.5.0, never the host's newer R. The fixture keeps timezone
 rule updates from changing expected output or masking runtime regressions.
 
-### Start-up variables
-
-A `tests/rt` case can have a `.env` sidecar with the start-up variables it
-needs for itself, for example `tests/rt/jit/compile-version-recheck-strategy4.env`
-(`R_JIT_STRATEGY=4`). Only `tests/rt` cases (GNU R 4.6.2's recordings, which
-carry a fingerprint) may have one: the runner and the recorder refuse a
-sidecar beside any other case. The grammar is strict and checked on the
-raw bytes: printable ASCII and newlines only; empty lines, `#` comments in
-the first column, and `NAME=VALUE` lines with no space at either end, a
-value of digits, each name once. Only the names of an allowlist may be set
-(today `R_JIT_STRATEGY`): a sidecar must not change what a step runs. The
-runner (robigo-conformance's `case_env`) and `scripts/regen-expected.sh`
-(`scripts/case-env.sh`) read it the same way and refuse anything else with
-the same message; `scripts/test-rt-ci.py` tests both with one table. A
-sidecar case's `.Rsha` is `robigo-rsha-v2`'s: the SHA-256 of
-`robigo-rsha-v2\n`, the script's byte length and `\n`, the script, the
-sidecar's byte length and `\n`, and the sidecar (Rust, `case-env.sh
---fingerprint` and `oracle-diff.py` agree, tested), so changing the sidecar
-makes the recording stale; without a sidecar it is the script's hash. The
-recorder checks that each variable is set in GNU R's process and has its
-value before it records (the image's `Rscript` wrapper forwards the
-allowlist; an older wrapper is refused).
-
 ### Oracles
 
 Two GNU R versions are oracles (docs/g3.md L3, §14.3). The old runtime
