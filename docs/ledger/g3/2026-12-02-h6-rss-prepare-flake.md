@@ -50,21 +50,60 @@ So the exact holder of CI's 25 pages is not reproduced here.
   pages land between the drop and the check instead, the old check
   refuses, which is CI's failure.
 
+### Sol, round 1: cachestat is blind on overlayfs
+
+cachestat(2) reads the cache of the inode it is given. On overlayfs that
+is the overlay's inode, and its cache is empty: the pages belong to the
+backing file. Sol held one page of `base.rtc` mapped under
+`/tmp/rt-startup-trees-*` in perf-rt's image. The base revision refused
+with 16 pages. 005b66336 counted 0 and went on to the warm-up. In CI, the
+trees are unpacked under `/tmp`, which is on the container's layer.
+
+This change, run on CI's main binary and trees in perf-rt's image
+(005b66336 was not rerun on these rows; Sol's run above is its record):
+
+| trees home | base.rtc page held | prepare() now |
+|---|---|---|
+| `/tmp` (overlayfs) | yes | refused: on an overlayfs |
+| `/tmp` (overlayfs) | no | refused: on an overlayfs |
+| `/__w/_temp` (bind mount) | yes | refused: 16 pages, mapped by the holder |
+| `/__w/_temp` (bind mount) | no | accepted: 28,992 / 52,548 / 86,540 KiB |
+
 ### The change
 
-- **`cached_pages()` uses cachestat(2).** It counts every page of the file
-  in the cache, including one whose read is still in flight. This needs
-  Linux 6.5. perf-rt's container runs with `seccomp=unconfined`, and
-  docker 29's default profile also allows the call.
+- **`cached_pages()` takes the larger of cachestat(2) and mincore(2).**
+  cachestat counts a page whose read is still in flight, and mincore
+  misses it. mincore sees a page through a mapping where cachestat is
+  blind, as on overlayfs. A failed cachestat (ENOSYS, EPERM) raises.
+- **A file on overlayfs is refused before the drop** (`on_overlayfs()`,
+  statfs's `OVERLAYFS_SUPER_MAGIC`). I chose to refuse rather than count
+  with mincore alone, which cannot see a read in flight. With mincore
+  alone, an empty count does not show an empty cache, and the method
+  promises one. The refusal says where the files should go.
+- **CI's perf-rt puts the files it measures on bind mounts.** The rt-gnur
+  and M1 bars steps set `TMPDIR="$RUNNER_TEMP"` (`/__w/_temp`), so the
+  trees are unpacked there. The robigo-rt binaries are in `dist/` in the
+  workspace. GNU R's stock build is under `~/.cache` in `/github/home`.
+  All of these are bind mounts of the runner's disk. GNU R's stock build
+  on a bind mount measured 42,248 / 54,288 / 123,652 KiB, the same as
+  Sol's run. The image's own GNU R (`/usr/lib/R`) is on the layer, so
+  rss.py refuses it now. To measure GNU R in a container, use a build
+  outside the image (`scripts/gnur-stock.sh`), as CI does.
 - **`settle()` drops until the cache is empty.** It drops, checks, and if
-  pages remain, drops again 0.1 s later, at most 10 times
-  (`DROP_TRIES`, `DROP_PAUSE`).
-- **The check is not weakened.** prepare() still refuses if pages remain
-  after the last drop. The refusal now names the processes that map each
-  file (`mappers()`, from /proc/*/maps), or says "no process".
+  pages remain, drops again 0.1 s later, at most 10 times (`DROP_TRIES`,
+  `DROP_PAUSE`). prepare() still refuses if pages remain after the last
+  drop.
+- **The refusal names who maps the file.** `mappers()` matches the file's
+  device and inode in `/proc/*/maps`, so hard links count. It reads the
+  maps as bytes. When it finds nothing, the refusal says "no visible
+  mapping found".
+- **The overlayfs tests run in CI.** test-rss.py runs them where it finds
+  a writable overlayfs. CI's perf-rt sets `ROBIGO_TEST_OVERLAY=1`, so
+  there they fail rather than skip.
 
-In the same throttled trials, settle() made 6 drops, ended with no page,
-and the file still held no page 1.5 s later.
+In the throttled trials, settle() made 6 drops, ended with no page, and
+the file still held no page 1.5 s later.
 
-The method is the same: the runs still start after one warm-up run from
-an empty cache. So `RSS_METHOD` and the caps are unchanged.
+The method is the same: the runs start after one warm-up run from an
+empty cache, now checked on every file CI measures. So `RSS_METHOD` and
+the caps are unchanged.

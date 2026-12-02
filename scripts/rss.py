@@ -25,9 +25,11 @@ with its pages evicted, 24,000 after `cat` and 24,400 after a sha256 in
 So each program's runs start from one state, whatever left the cache
 (prepare()): a first run lists the files the program maps; its own ones
 (the executable, and files under its own root: robigo's `.robigo`, GNU
-R's R_HOME) are dropped from the cache and checked with cachestat(2) to
-hold no page, the drop tried again a few times (settle()), else the
-measurement is refused, naming the processes that map them; a
+R's R_HOME) are dropped from the cache and checked with cachestat(2) and
+mincore(2) to hold no page, the drop tried again a few times (settle()),
+else the measurement is refused, naming the processes that map them. A
+file on an overlayfs is refused before the drop: cachestat cannot see its
+pages there, so its empty cache cannot be shown. A
 second run, discarded, faults them back in. Every measured run then
 starts after one run of itself from a dropped cache. Shared system
 libraries stay as the system caches them. A cold measurement is #1105.
@@ -45,6 +47,7 @@ Environment as scripts/idiom-vs-r.py: ROBIGO (or --robigo), RSCRIPT_BIN
 import argparse
 import ctypes
 import json
+import mmap
 import os
 import statistics
 import sys
@@ -100,11 +103,11 @@ def peak(cmd, env, at_exit=None):
 def mapped_files(pid):
     """The regular files process `pid` maps (/proc/PID/maps), by real path."""
     out = set()
-    with open(f"/proc/{pid}/maps") as f:
+    with open(f"/proc/{pid}/maps", "rb") as f:
         for ln in f:
             parts = ln.split(maxsplit=5)
-            if len(parts) == 6 and parts[5].startswith("/") and not parts[5].rstrip().endswith("(deleted)"):
-                path = os.path.realpath(parts[5].rstrip("\n"))
+            if len(parts) == 6 and parts[5].startswith(b"/") and not parts[5].rstrip().endswith(b"(deleted)"):
+                path = os.path.realpath(os.fsdecode(parts[5].rstrip(b"\n")))
                 if os.path.isfile(path):
                     out.add(path)
     return out
@@ -145,41 +148,90 @@ class _Cachestat(ctypes.Structure):
 
 # cachestat(2)'s number on x86-64 and aarch64 (Linux 6.5)
 SYS_CACHESTAT = 451
+# statfs(2)'s f_type of an overlayfs (linux/magic.h)
+OVERLAYFS_SUPER_MAGIC = 0x794C7630
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+_libc.statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
 
 
 def cached_pages(path):
-    """How many of `path`'s pages the page cache holds, cachestat(2)'s
-    count: every page in it, also one whose read is still in flight.
-    mincore(2) counts only the pages already read, so a page that a read in
-    flight brings in after the drop passed its check unseen (a 2 MiB
-    POSIX_FADV_WILLNEED at 1 MB/s in perf-rt's image: mincore 0, cachestat
-    512 pages; 2026-12-02, docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md)."""
-    libc = ctypes.CDLL(None, use_errno=True)
+    """How many of `path`'s pages the page cache holds: the larger of
+    cachestat(2)'s count and mincore(2)'s. cachestat counts every page in
+    the cache, also one whose read is still in flight, which mincore misses
+    (a 2 MiB POSIX_FADV_WILLNEED at 1 MB/s in perf-rt's image: mincore 0,
+    cachestat 512 pages; docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md).
+    But on overlayfs cachestat reads the overlay's inode, whose cache is
+    empty, while mincore sees the pages through a mapping (Sol, H6-4 round
+    1): so neither count alone. A failed cachestat (ENOSYS before Linux
+    6.5, EPERM under a seccomp filter) raises: no count is a guess."""
     fd = os.open(path, os.O_RDONLY)
     try:
         whole, got = _CachestatRange(0, 0), _Cachestat()  # length 0: to the end of the file
-        if libc.syscall(SYS_CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(got), 0):
+        if _libc.syscall(SYS_CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(got), 0):
             err = ctypes.get_errno()
             raise OSError(err, f"cachestat {path} (Linux 6.5 or later): {os.strerror(err)}")
-        return got.nr_cache
+        return max(got.nr_cache, _mincore_pages(fd, path))
     finally:
         os.close(fd)
 
 
+def _mincore_pages(fd, path):
+    """mincore(2)'s count of `fd`'s pages in the page cache, through a
+    mapping of the whole file that faults none in."""
+    size = os.fstat(fd).st_size
+    if not size:
+        return 0
+    page = mmap.PAGESIZE
+    addr = _libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    if addr in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_errno(), f"mmap {path}")
+    try:
+        vec = ctypes.create_string_buffer((size + page - 1) // page)
+        if _libc.mincore(addr, size, vec):
+            raise OSError(ctypes.get_errno(), f"mincore {path}")
+        return sum(b & 1 for b in vec.raw)
+    finally:
+        _libc.munmap(addr, size)
+
+
+def on_overlayfs(path):
+    """Whether `path` is on an overlayfs (statfs(2)'s f_type: the first
+    field of struct statfs on x86-64 and aarch64)."""
+    buf = ctypes.create_string_buffer(256)  # struct statfs is 120 bytes
+    if _libc.statfs(os.fsencode(path), buf):
+        err = ctypes.get_errno()
+        raise OSError(err, f"statfs {path}: {os.strerror(err)}")
+    return ctypes.c_long.from_buffer(buf).value == OVERLAYFS_SUPER_MAGIC
+
+
 def mappers(path):
-    """The processes that map `path`, as "pid N (name)", from /proc/*/maps
-    (a process whose maps cannot be read is left out)."""
-    real = os.path.realpath(path)
+    """The processes that map `path`, as "pid N (name)": every mapping in
+    /proc/*/maps of its device and inode, so a hard link or another path to
+    it counts too. A process whose maps cannot be read is left out."""
+    st = os.stat(path)
+    key = (b"%02x:%02x" % (os.major(st.st_dev), os.minor(st.st_dev)), str(st.st_ino).encode())
     found = []
     for d in sorted((d for d in os.listdir("/proc") if d.isdigit()), key=int):
         try:
-            if real not in mapped_files(int(d)):
-                continue
-            with open(f"/proc/{d}/comm") as f:
-                found.append(f"pid {d} ({f.read().strip()})")
+            with open(f"/proc/{d}/maps", "rb") as f:
+                if not any(tuple(ln.split(maxsplit=5)[3:5]) == key for ln in f):
+                    continue
+            with open(f"/proc/{d}/comm", "rb") as f:
+                name = f.read().strip().decode("utf-8", "backslashreplace")
+            found.append(f"pid {d} ({name})")
         except OSError:
             continue
     return found
+
+
+def held(path):
+    """Who maps `path`, for a refusal: mappers(), or that none was found."""
+    found = mappers(path)
+    return "mapped by " + ", ".join(found) if found else "no visible mapping found"
 
 
 def settle(paths, tries=None, pause=None):
@@ -212,12 +264,21 @@ def prepare(cmd, env, roots):
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
     own = sorted(own_files(resolve(cmd[0], env), mapped, roots))
+    overlay = [p for p in own if on_overlayfs(p)]
+    if overlay:
+        # cachestat sees no page of a file on overlayfs, so a read still in
+        # flight there passes the check unseen: the empty cache cannot be
+        # shown, and the runs are not measured (CI unpacks the trees under
+        # the workspace's TMPDIR, ci.yml's perf-rt)
+        raise SystemExit("rss.py: these files are on an overlayfs, where cachestat(2) cannot show their pages "
+                         "gone from the page cache, so the runs cannot start from one known state (put them "
+                         "on another file system: TMPDIR for unpacked trees, a GNU R built outside the image "
+                         "(scripts/gnur-stock.sh) for its R_HOME): " + ", ".join(overlay))
     left = settle(own)
     if left:
         raise SystemExit(f"rss.py: these files keep pages in the page cache after {DROP_TRIES} drops "
                          f"{DROP_PAUSE} s apart, so the runs cannot start from one state: "
-                         + "; ".join(f"{p} ({n} pages, mapped by {', '.join(mappers(p)) or 'no process'})"
-                                     for p, n in sorted(left.items())))
+                         + "; ".join(f"{p} ({n} pages; {held(p)})" for p, n in sorted(left.items())))
     _, status, _ = peak(cmd, env)  # the warm-up, discarded
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")

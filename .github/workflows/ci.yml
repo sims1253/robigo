@@ -1499,6 +1499,10 @@ jobs:
       - name: GNU R's side, measured on this CPU signature
         if: steps.gnur.outputs.cache-hit != 'true'
         run: |
+          # scratch files on the workspace's bind mount, not the container's
+          # overlayfs: rss.py refuses files there (cachestat(2) cannot show
+          # their pages dropped; docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md)
+          export TMPDIR="$RUNNER_TEMP"
           stock=~/.cache/robigo-research/gnur-stock
           r_home=$(env -u R_HOME "$stock/bin/R" RHOME)
           tee -a "$GITHUB_STEP_SUMMARY" < "$stock/robigo-stock.txt"
@@ -1512,7 +1516,11 @@ jobs:
       - name: M1 bars
         run: |
           python3 scripts/test-perf-rt-bars.py
-          python3 scripts/test-rss.py
+          # (the overlayfs tests must run here, on the container's layer)
+          ROBIGO_TEST_OVERLAY=1 python3 scripts/test-rss.py
+          # the trees rt-bars unpacks, on the workspace's bind mount: rss.py
+          # refuses files on the container's overlayfs (as in rt-gnur above)
+          export TMPDIR="$RUNNER_TEMP"
           main_flag=()
           if [ -f dist/robigo-rt-main ]; then
             main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)

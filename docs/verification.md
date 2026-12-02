@@ -664,9 +664,12 @@ scripts/perf.py compare before.json after.json          # the gate
   in robigo and GNU R: each run's `VmHWM` at its exit stop under ptrace,
   address randomization off. Before the measured runs, the program's own
   mapped files (its executable, its trees or R_HOME) are dropped from the
-  page cache, checked empty with `cachestat` (the drop tried up to 10
-  times, since one can leave pages: `docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md`;
-  a file still cached is refused, naming the processes that map it), and
+  page cache, checked empty with `cachestat` and `mincore` (the drop tried
+  up to 10 times, since one can leave pages; a file still cached is
+  refused, naming the processes that map it, and a file on overlayfs, where
+  `cachestat` sees no page, is refused outright: in a container, unpack
+  trees under a bind-mounted `TMPDIR`;
+  `docs/ledger/g3/2026-12-02-h6-rss-prepare-flake.md`), and
   faulted back in by one discarded run: their cache state otherwise moves
   the peak by 2% and more
   (`docs/ledger/g3/2026-12-02-h6-premise2-closed.md`). It refuses a reading that is not at least 4
