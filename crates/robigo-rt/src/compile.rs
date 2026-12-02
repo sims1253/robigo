@@ -220,6 +220,7 @@ pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> 
         if let Some(s) = &prims::state(cx).jit_stats {
             s.promise_codes.set(s.promise_codes.get() + 1);
         }
+        crate::jit::count_unrouted(cx, "promise");
         let r = attempt(cx, |cx| {
             let (e, env) = (expr.bind(cx).sexp(), rho.bind(cx).sexp());
             // SAFETY: rooted objects of `cx`'s isolate; nothing collects in
@@ -341,9 +342,19 @@ pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Se
 /// [`compile_closure_bc`] past its kept translation: `op`'s body
 /// translated or compiled, then cmp.R's warnings.
 fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
-    // (the crosscheck's finding of the last attempt: an attempt a fold
-    // retries compared code without the fold's value)
-    let mut check = None;
+    // SAFETY: a rooted closure.
+    if unsafe { op.bind(cx).sexp().cdr().typ() != BCODESXP } {
+        crate::jit::count_unrouted(cx, "closure");
+    }
+    // (the crosscheck's finding, made before the translation: its compile
+    // from source has its own folds)
+    // SAFETY: a rooted closure.
+    let check = if crosscheck::enabled() && unsafe { op.bind(cx).sexp().cdr().typ() == BCODESXP } {
+        let routed = crate::purity::routes(prims::state(cx));
+        Some(crosscheck_run(cx, op, routed)?)
+    } else {
+        None
+    };
     // (findLocals' warnings raised, and the compile made again after them)
     let mut prelude = Prelude::default();
     let code = loop {

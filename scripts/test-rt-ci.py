@@ -1113,7 +1113,7 @@ class RtCi(unittest.TestCase):
             if env:
                 self.assertTrue({"ROBIGO_GCTORTURE", "R_MAX_VSIZE", "ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE", "ROBIGO_FRAME_QUARANTINE",
                                  "ROBIGO_BC_CROSSCHECK", "ROBIGO_RETRY_TORTURE", "ROBIGO_POISON_DEAD", "ROBIGO_RT_BOOT",
-                                 "ROBIGO_GC_FREEZE", "ROBIGO_RT_COMPILER"} & set(env), env)
+                                 "ROBIGO_GC_FREEZE", "ROBIGO_RT_COMPILER", "ROBIGO_JIT_WITNESS"} & set(env), env)
             # a crosscheck step writes its report, which `main` reads
             if "ROBIGO_BC_CROSSCHECK" in env:
                 self.assertIn("ROBIGO_BC_CROSSCHECK_REPORT", env)
@@ -1529,6 +1529,97 @@ class RtCi(unittest.TestCase):
         self.assertEqual(len(check("skipped: f(x): the from-source compile would force a binding\n")[0]), 1)
         self.assertEqual(len(check("")[0]), 1)
         self.assertEqual(len(rt.bc_report_check("/nonexistent/robigo-bc-report.txt")[0]), 1)
+
+    def test_the_witness_report_passes_only_clean_and_watching(self):
+        import tempfile
+
+        def check(text, floor=3):
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+                f.write(text)
+            try:
+                return rt.witness_report_check(f.name, floor)
+            finally:
+                os.unlink(f.name)
+
+        ok = "watched\t/r/tests/rt/a.R\t2\nwatched\t/r/tests/rt/b.R\t1\n"
+        self.assertEqual(check(ok), ([], 3))
+        bad = "violation\t/r/tests/rt/a.R\tf(x)\ta condition was signalled\n"
+        errors, watched = check(ok + bad)
+        self.assertEqual(watched, 3)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("a condition was signalled", errors[0])
+        # a line of no kind, too few compiles watched, or no report at all
+        self.assertEqual(len(check(ok + "garbage\n")[0]), 1)
+        self.assertEqual(len(check(ok + "watched\tx\tmany\n")[0]), 1)
+        self.assertEqual(len(check("watched\t/r/a.R\t2\n")[0]), 1)
+        self.assertEqual(len(rt.witness_report_check("/nonexistent/robigo-witness.txt", 1)[0]), 1)
+        self.assertEqual(rt.witness_report_check("/nonexistent/robigo-witness.txt", 0), ([], 0))
+
+    def test_the_handoff_report_matches_the_list_both_ways(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("# a comment\ntests/rt/jit/a.R\tforce\ntests/rt/jit/b.R\tactive\n")
+        report = os.path.join(tmp.name, "report.txt")
+        root = rt.ROOT
+        with open(report, "w") as f:
+            # (the same case twice, one by its absolute path; a case outside
+            # tests/rt, which the list does not name)
+            f.write(f"{root}/tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n"
+                    f"tests/rt/jit/b.R\tactive\n{root}/tests/r/x.R\tfold\n")
+        self.assertEqual(rt.handoff_report_check(report, listed), ([], 2))
+        with open(report, "a") as f:
+            f.write("tests/rt/jit/c.R\tdepth\n")
+        errors, _ = rt.handoff_report_check(report, listed)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("tests/rt/jit/c.R (depth)", errors[0])
+        # a listed hand-off that did not happen fails too, as does no report
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\n")
+        errors, _ = rt.handoff_report_check(report, listed)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("did not hand off", errors[0])
+        self.assertEqual(len(rt.handoff_report_check(os.path.join(tmp.name, "none.txt"), listed)[0]), 2)
+
+    def test_an_unrouted_compile_fails_the_handoff_report_in_any_case(self):
+        # (jit.rs count_unrouted: a V2 compile no routing decided under auto
+        # could run an effectful fold, #1029; tests/r's cases count too, and
+        # the line is no hand-off the list would name)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\n")
+        report = os.path.join(tmp.name, "report.txt")
+        with open(report, "w") as f:
+            f.write(f"tests/rt/jit/a.R\tforce\n{rt.ROOT}/tests/r/x.R\tunrouted-closure\n"
+                    "tests/rt/jit/a.R\tunrouted-promise\n")
+        errors, seen = rt.handoff_report_check(report, listed)
+        self.assertEqual(seen, 1)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("no routing decided" in e for e in errors))
+        self.assertIn("tests/r/x.R made a V2 compile no routing decided (unrouted-closure)", errors[0])
+        self.assertIn("(unrouted-promise)", errors[1])
+
+    def test_the_checked_in_handoff_list_is_well_formed(self):
+        text = (HERE.parent / rt.JIT_HANDOFFS).read_text()
+        names = {"fold", "fold-condition", "literal", "force", "active", "check-call", "options",
+                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref"}
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            case, _, reason = line.partition("\t")
+            self.assertTrue((HERE.parent / case).is_file(), case)
+            self.assertIn(reason, names, line)
+
+    def test_the_witness_step_runs_the_conformance_with_both_reports(self):
+        title, env, cmd = rt.witness_step(["conformance"])
+        self.assertEqual(env, {"ROBIGO_JIT_WITNESS": rt.WITNESS_REPORT, "ROBIGO_JIT_HANDOFF_REPORT": rt.HANDOFF_REPORT})
+        self.assertEqual(cmd, ["conformance"])
+        self.assertIn(rt.JIT_HANDOFFS, title)
 
     def test_this_workspace_holds_the_premise(self):
         m = rt.metadata()

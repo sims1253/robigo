@@ -157,6 +157,94 @@ BC_KINDS = ("same", "expected", "unexpected", "untranslated", "skipped")
 BC_SECOND_RECORD = re.compile(r"[^\s\"'`](?:same|unexpected|untranslated|skipped|expected \(.+?\)): ")
 
 
+# The routing's witness (the council's ruling of 2026-12-01 on #1029, point
+# 6; crates/robigo-rt/src/witness.rs): at each JIT compile the routing keeps
+# for robigo-rt's compiler, cmp.R compiles too, under watch. Its report holds
+# a `violation` line per thing seen (a closure outside base and the compiler
+# applied, a condition signalled, a promise forced that is no lazy-load
+# fetch, an outcome or translated IR that differs) and a `watched` line per
+# process that watched a compile; the hand-off report, a line per compile
+# the routing gave cmp.R (the script and the reason), is checked against
+# JIT_HANDOFFS, the cases expected to hand off with their triggers.
+WITNESS_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-jit-witness-{os.getpid()}.txt")
+HANDOFF_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-jit-handoffs-{os.getpid()}.txt")
+JIT_HANDOFFS = "tests/rt/jit-handoffs.txt"
+# The fewest compiles the witness step must watch: the conformance watched
+# 1,000 and more on the branch that added it, so a floor of 200 catches a
+# witness that stopped watching (an auto that is no longer the default, a
+# lost report), not noise.
+WITNESS_FLOOR = 200
+
+
+def witness_report_check(path, floor=WITNESS_FLOOR):
+    """The witness report's errors and how many compiles it watched: each
+    `violation` line is an error, as is a line of another kind and a report
+    that watched fewer than `floor` compiles (none at all: no report)."""
+    errors = []
+    watched = 0
+    try:
+        with open(path) as f:
+            lines = [line.rstrip("\n") for line in f]
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if parts[0] == "watched" and len(parts) == 3 and parts[2].isdigit():
+            watched += int(parts[2])
+        elif parts[0] == "violation" and len(parts) >= 4:
+            errors.append(f"the routing's witness: {parts[1]}: {parts[2]}: {' '.join(parts[3:])}")
+        else:
+            errors.append(f"the routing's witness: a line of no kind it writes: {line[:300]}")
+    if watched < floor:
+        errors.append(f"the routing's witness watched {watched} compile(s), fewer than {floor}: a broken setup")
+    return errors, watched
+
+
+def case_id(script):
+    """A script's path as the hand-off list names it: relative to the
+    checkout when it is in it."""
+    p = os.path.normpath(script)
+    if os.path.isabs(p) and p.startswith(ROOT + os.sep):
+        p = os.path.relpath(p, ROOT)
+    return p
+
+
+def read_handoffs(path):
+    """The (case, reason) pairs of a hand-off list or report: one per line,
+    tab-separated; `#` starts a comment line."""
+    pairs = set()
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            case, _, reason = line.partition("\t")
+            pairs.add((case_id(case), reason))
+    return pairs
+
+
+def handoff_report_check(path, expected=None):
+    """The hand-off report against the checked-in list (JIT_HANDOFFS): a
+    case and reason the run handed off that the list does not name, or one
+    the list names that the run did not, is an error. Cases outside
+    tests/rt (the ratcheted tests/r) are not listed."""
+    expected = read_handoffs(expected or os.path.join(ROOT, JIT_HANDOFFS))
+    try:
+        report = read_handoffs(path)
+    except FileNotFoundError:
+        report = set()
+    # (a V2 compile no routing decided, jit.rs count_unrouted: an error in
+    # any case, tests/r's too)
+    unrouted = sorted((c, r) for c, r in report if r.startswith("unrouted-"))
+    seen = {(c, r) for c, r in report if c.startswith("tests/rt/") and not r.startswith("unrouted-")}
+    errors = [f"{c} made a V2 compile no routing decided ({r}): an effectful fold could run (#1029)" for c, r in unrouted]
+    errors += [f"the routing handed off {c} ({r}), which {JIT_HANDOFFS} does not list" for c, r in sorted(seen - expected)]
+    errors += [f"{JIT_HANDOFFS} lists {c} ({r}), which the routing did not hand off" for c, r in sorted(expected - seen)]
+    return errors, len(seen)
+
+
 def bc_report_check(path, floor=1):
     """The crosscheck report's errors and its counts, each kind's (and each
     expected class's) and "compared". An error is an unexpected difference,
@@ -730,6 +818,14 @@ ALWAYS_COMPILER = {"ROBIGO_RT_COMPILER": "always", "ROBIGO_CONF_FILTER": "tests/
                    "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED)}
 
 
+def witness_step(conformance):
+    """The step that runs the conformance with the routing witnessed and
+    its hand-offs reported (both checked after it: run_steps)."""
+    return ("conformance with the JIT's routing witnessed (ROBIGO_JIT_WITNESS: cmp.R compiles each compile "
+            "robigo-rt keeps, with nothing to see) and its hand-offs checked against " + JIT_HANDOFFS,
+            {"ROBIGO_JIT_WITNESS": WITNESS_REPORT, "ROBIGO_JIT_HANDOFF_REPORT": HANDOFF_REPORT}, conformance)
+
+
 def always_compiler_step(conformance):
     """The step that runs the jit slice with the JIT's compiles by cmp.R."""
     return ("conformance of the jit slice with the JIT's compiles by cmp.R (ROBIGO_RT_COMPILER=always), "
@@ -804,6 +900,7 @@ def steps(crates):
         # it, its check off); the heap without it
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
         always_compiler_step(conformance),
+        witness_step(conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity
         # the mode gives up (robigo-conformance's KNOWN_FEATURES)
@@ -1425,6 +1522,11 @@ def run_steps(plan, done):
         freeze = env.get("ROBIGO_GC_FREEZE_CHECK_REPORT")
         if freeze and os.path.exists(freeze):
             os.remove(freeze)
+        witness = env.get("ROBIGO_JIT_WITNESS")
+        handoffs = env.get("ROBIGO_JIT_HANDOFF_REPORT")
+        for stale in (witness, handoffs):
+            if stale and os.path.exists(stale):
+                os.remove(stale)
         times = None
         if CONFORMANCE in cmd and "--exact" in cmd:
             times = times_file(index, title)
@@ -1482,6 +1584,22 @@ def run_steps(plan, done):
                 print(f"::error::rt: {line}")
             if hits:
                 print(f"::error::rt: {title}: {len(hits)} report(s)")
+                done[-1] = (title, done[-1][1], False)
+                return 1
+        if witness or handoffs:
+            errors = []
+            if witness:
+                errs, watched = witness_report_check(witness)
+                errors += errs
+                print(f"rt: {title}: the witness watched {watched} compile(s)")
+            if handoffs:
+                errs, n = handoff_report_check(handoffs)
+                errors += errs
+                print(f"rt: {title}: {n} hand-off(s) (case and reason) in tests/rt")
+            for line in errors:
+                print(f"::error::rt: {line}")
+            if errors:
+                print(f"::error::rt: {title}: {len(errors)} report problem(s)")
                 done[-1] = (title, done[-1][1], False)
                 return 1
         if bc:

@@ -329,25 +329,45 @@ pub struct Stats {
     /// [`Compiler::Always`] the count says whether the path is dead. An
     /// AST `eval` (cmp.R's own calls among them) is not counted.
     pub promise_codes: std::cell::Cell<u64>,
+    /// V2 compiles for the `Bc` profile no routing decided under `auto`
+    /// ([`count_unrouted`]): none may happen.
+    pub unrouted: std::cell::Cell<u64>,
 }
 
 impl Stats {
-    /// The counts, when `ROBIGO_JIT_STATS` is set and not empty or `0`.
+    /// The counts, when `ROBIGO_JIT_STATS` is set and not empty or `0`, or
+    /// `ROBIGO_JIT_HANDOFF_REPORT` names a file.
     pub fn from_env() -> Option<Stats> {
-        match std::env::var_os("ROBIGO_JIT_STATS") {
-            Some(v) if !v.is_empty() && v != "0" => Some(Stats::default()),
-            _ => None,
-        }
+        let report = std::env::var_os("ROBIGO_JIT_HANDOFF_REPORT").filter(|v| !v.is_empty()).map(Into::into);
+        let on = matches!(std::env::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0");
+        (on || report.is_some()).then(|| Stats { report, ..Stats::default() })
     }
 }
 
 /// `ROBIGO_JIT_STATS`'s report, when it is set: one line.
 pub fn stats_report(cx: &Cx) -> Option<String> {
+    if !matches!(std::env::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0") {
+        return None;
+    }
     let s = prims::state(cx).jit_stats.as_ref()?;
     let (c, l, p) = (s.closures.get(), s.loops.get(), s.promise_codes.get());
+    let (pc, pl) = (s.pure_closures.get(), s.pure_loops.get());
+    let h: u64 = s.handoffs.iter().map(|c| c.get()).sum();
+    let mut by = String::new();
+    for r in crate::purity::Reason::ALL {
+        let n = s.handoffs[r.index()].get();
+        if n > 0 {
+            by.push_str(&format!(" {} {n}", r.name()));
+        }
+    }
     Some(format!(
-        "robigo: ROBIGO_JIT_STATS: cmp.R compiles {}: closures {c}, loops {l}; promise codes compiled {p}\n",
-        c + l
+        "robigo: ROBIGO_JIT_STATS: cmp.R compiles {}: closures {c}, loops {l}; V2 compiles {}: closures {pc}, \
+         loops {pl}; declined {}; hand-offs {h}:{by}; translations {}; promise codes compiled {p}; unrouted {}\n",
+        c + l,
+        pc + pl,
+        s.declines.get(),
+        s.translations.get(),
+        s.unrouted.get(),
     ))
 }
 

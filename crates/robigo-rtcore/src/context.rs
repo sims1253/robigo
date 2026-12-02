@@ -76,6 +76,16 @@ pub mod ctxt {
 }
 
 /// robigo's record flags (`Defn.h`, `ROBIGO_CNTXT_*`).
+/// The bits of [`Contexts`]' record mode ([`Cx::set_eager_promargs`],
+/// [`Cx::set_witness`]).
+pub mod record_mode {
+    /// Fill `promargs` when a record is pushed (compiled C that reads the
+    /// field is loaded, docs/g3.md §6.5), not when it is first read.
+    pub const EAGER_PROMARGS: u8 = 1;
+    /// Show each record's closure to the witness hook.
+    pub const WITNESS: u8 = 2;
+}
+
 pub(crate) mod rflags {
     /// `cjmpbuf` is set by a running native entry.
     pub const LANDING: u32 = 1;
@@ -562,9 +572,10 @@ pub(crate) struct Contexts {
     /// R_interrupts_suspended, R_interrupts_pending
     pub(crate) intr_suspended: Cell<bool>,
     pub(crate) intr_pending: Cell<bool>,
-    /// Fill `promargs` when a record is pushed (compiled C that reads the
-    /// field is loaded, docs/g3.md §6.5), not when it is first read.
-    pub(crate) eager_promargs: Cell<bool>,
+    /// What a function record does when it is pushed, beyond the record
+    /// ([`record_mode`]): one byte, read once per record, so that the modes
+    /// cost a record nothing while they are off.
+    pub(crate) record_mode: Cell<u8>,
     /// `eval`'s and `bcEval`'s `evalcount` (eval.c:1085, eval.c:7538): the
     /// two polls of GNU R's unit, per isolate (docs/g3.md §3 item 7).
     pub(crate) evalcount: Cell<i32>,
@@ -628,7 +639,7 @@ impl Contexts {
             old_cstack_limit: Cell::new(0),
             intr_suspended: Cell::new(false),
             intr_pending: Cell::new(false),
-            eager_promargs: Cell::new(false),
+            record_mode: Cell::new(0),
             evalcount: Cell::new(0),
             bc_evalcount: Cell::new(0),
             early_frame: Cell::new(nil),
@@ -1543,7 +1554,11 @@ impl Cx {
         eval: &mut OnExitEval<'_>,
         body: impl FnOnce(&mut Cx, ContextId, Out<'_>) -> RResult<bool>,
     ) -> RResult<bool> {
-        let eager = self.ctxs().eager_promargs.get() && init.rflags & rflags::LAZY_ARGS != 0;
+        let mode = self.ctxs().record_mode.get();
+        if mode & record_mode::WITNESS != 0 {
+            self.witness_record(init.callfun);
+        }
+        let eager = mode & record_mode::EAGER_PROMARGS != 0 && init.rflags & rflags::LAZY_ARGS != 0;
         let run = |cx: &mut Cx, c: Rec| {
             // (an error making promargs leaves the record like the body's)
             let filled = if eager { cx.materialize_promargs(c.id()) } else { Ok(()) };
@@ -2146,7 +2161,25 @@ impl Cx {
     /// Whether records fill `promargs` when they are pushed (set when
     /// compiled C that reads the field as a field is loaded).
     pub fn set_eager_promargs(&mut self, on: bool) {
-        self.ctxs().eager_promargs.set(on);
+        self.set_record_mode(record_mode::EAGER_PROMARGS, on);
+    }
+
+    /// Whether each function record pushed is shown to
+    /// [`crate::hooks::Hooks::witness_closure`] (robigo-rt's JIT witness).
+    pub fn set_witness(&mut self, on: bool) {
+        self.set_record_mode(record_mode::WITNESS, on);
+    }
+
+    fn set_record_mode(&mut self, bit: u8, on: bool) {
+        let m = &self.ctxs().record_mode;
+        m.set(if on { m.get() | bit } else { m.get() & !bit });
+    }
+
+    /// A record of closure `callfun` pushed while the witness watches.
+    #[cold]
+    #[inline(never)]
+    fn witness_record(&mut self, callfun: Sexp) {
+        (self.iso().hooks.get().witness_closure)(self, callfun)
     }
 
     /// `R_Srcref`.
