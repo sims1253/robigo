@@ -96,6 +96,7 @@ tests/rt/jit/compile-route-guard-jump-operand.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
 tests/rt/jit/compile-route-index-andor-vis.R
+tests/rt/jit/compile-route-index-dead-subset.R
 tests/rt/jit/compile-route-index-dispatch-return.R
 tests/rt/jit/compile-route-inline-handler-retained.R
 tests/rt/jit/compile-route-inline-handler.R
@@ -134,6 +135,9 @@ tests/rt/jit/compile-route-srcref-na-class.R
 tests/rt/jit/compile-route-srcref-partial-loop.R
 tests/rt/jit/compile-route-srcref-partial-quiet.R
 tests/rt/jit/compile-route-srcref-partial-warn.R
+tests/rt/jit/compile-route-switch-index-handoff.R
+tests/rt/jit/compile-route-switch-index-toploop.R
+tests/rt/jit/compile-route-switch-index.R
 tests/rt/jit/compile-route-switch-last-arm-jump.R
 tests/rt/jit/compile-route-sym-invalid.R
 tests/rt/jit/compile-route-tag-is.R

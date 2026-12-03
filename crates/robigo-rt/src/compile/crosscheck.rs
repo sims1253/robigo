@@ -401,10 +401,13 @@ fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, Vec<Vec<u32>>) {
     // the instruction the last normalized one was made of
     let mut last: Option<usize> = None;
     // the values at an instruction forward jumps land on, from each jump,
-    // and whether control falls into the next instruction: where no path
-    // falls in and the jumps agree, the values are theirs, not those the
-    // code before left (a join only a jump reaches: `a && return(x)`'s);
-    // elsewhere they are numbered in the code's order
+    // and whether control falls into the next instruction, whose values
+    // are one more path's (the last, in the code's order as the jumps'):
+    // where the paths agree, the values are theirs, not those the code
+    // before left (a join only a jump reaches: `a && return(x)`'s); where
+    // they disagree, a join of them ([`join`]). An `if` arm that writes
+    // its value to another register than the arm falling in, or a short
+    // circuit's or a dispatch's path that does, so reads as different.
     let mut landing: HashMap<usize, Vec<HashMap<u16, u32>>> = HashMap::new();
     // (not where a back edge lands too: its values are the loop's)
     let back: std::collections::HashSet<usize> = (0..ins.len())
@@ -416,10 +419,12 @@ fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, Vec<Vec<u32>>) {
     let mut phis: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut fell = true;
     for (k, i) in ins.iter().enumerate() {
-        if let Some(paths) = landing.remove(&k)
-            && !fell
+        if let Some(mut paths) = landing.remove(&k)
             && !back.contains(&k)
         {
+            if fell {
+                paths.push(defs.clone());
+            }
             defs = join(paths, &mut phis);
         }
         'one: {
@@ -650,18 +655,25 @@ impl Values {
     }
 
     fn read(&self, x: u32, y: u32, depth: usize) -> bool {
-        if let Some(&m) = self.0.get(&x) {
-            return m == y;
-        }
         fn join(v: u32, of: &[Vec<u32>]) -> Option<&Vec<u32>> {
             if v != u32::MAX && v & JOIN != 0 { of.get((v & !JOIN) as usize) } else { None }
         }
         match (join(x, &self.1), join(y, &self.2)) {
-            // (joins reach only earlier ones: no loop's)
-            (Some(a), Some(b)) if depth < 64 => {
-                a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1))
-            }
-            _ => x == y,
+            // (joins reach only earlier ones: no loop's. Deeper than any
+            // code cmp.R makes for source, two joins are different: their
+            // numbers, each code's own, say nothing of what they join)
+            (Some(_), _) | (_, Some(_)) if depth >= 64 => false,
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1)),
+            // a join one code has where the other's paths agree (the
+            // translation's guard of a declined inline handler, whose
+            // failure path's value is the guarded call's, falling into
+            // the label the call jumps to): the same value when each of
+            // its incoming values is the other's
+            (Some(a), None) => a.iter().all(|&p| self.read(p, y, depth + 1)),
+            (None, Some(b)) => b.iter().all(|&q| self.read(x, q, depth + 1)),
+            // (a definition paired, read as the port's; else a value
+            // neither code defines, as itself)
+            (None, None) => self.0.get(&x).map_or(x == y, |&m| m == y),
         }
     }
 
@@ -1438,6 +1450,40 @@ mod tests {
         assert_eq!(out(&[ins(Op::SetVis, 0, 0, 1), ins(Op::Ret, 0, 1, 2)]), Some((1, 2)));
         // a Return keeps it
         assert_eq!(out(&[ins(Op::Return, 0, 4, 0)]), Some((4, 0)));
+    }
+
+    #[test]
+    fn joins_past_the_depth_cap_are_different() {
+        // join j joins join j - 1 and a plain value: two codes' chains of
+        // the same shape are the same below the cap, different past it
+        // (their numbers are each code's own)
+        let chain = |n: u32| -> Vec<Vec<u32>> {
+            (0..n).map(|j| if j == 0 { vec![1, 2] } else { vec![JOIN | (j - 1), 3] }).collect()
+        };
+        let both = |n: u32| Values(HashMap::new(), chain(n), chain(n));
+        assert!(both(10).read(JOIN | 9, JOIN | 9, 0));
+        assert!(!both(70).read(JOIN | 69, JOIN | 69, 0));
+        // below the cap, what they join decides
+        let mut other = chain(10);
+        other[0] = vec![1, 4];
+        assert!(!Values(HashMap::new(), chain(10), other).read(JOIN | 9, JOIN | 9, 0));
+    }
+
+    #[test]
+    fn a_join_one_code_has_is_the_others_value_when_every_path_is() {
+        // the translation's join 0 of its definitions 1 and 2, the port's
+        // plain 7
+        let mut v = Values(HashMap::from([(1, 7), (2, 7)]), vec![vec![1, 2]], Vec::new());
+        assert!(v.read(JOIN, 7, 0));
+        assert!(!v.read(JOIN, 8, 0));
+        // one path's value is another
+        v.0.insert(2, 8);
+        assert!(!v.read(JOIN, 7, 0));
+        // the port's join of the translation's plain value, alike
+        let v = Values(HashMap::from([(5, 7)]), Vec::new(), vec![vec![7, 7]]);
+        assert!(v.read(5, JOIN, 0));
+        let v = Values(HashMap::from([(5, 7)]), Vec::new(), vec![vec![7, 9]]);
+        assert!(!v.read(5, JOIN, 0));
     }
 
     #[test]

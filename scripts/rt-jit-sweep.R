@@ -360,7 +360,10 @@ for (v in names(VF)) add(paste0("vis:", v), VF[[v]])
 # `y[[w(return(i))]] <- 1` is follow-up f13, cmp.R's complex assignment
 # whose setter is dead code after the RETURN, which the translation does
 # not take yet (the JIT's compile by cmp.R stops on it, and the witness
-# says untranslated); it joins the cut when f13 is done.
+# says untranslated); it joins the cut when f13 is done, with the places'
+# pairs below that f13 holds out (a getter's end dead too:
+# `y[[return(i)]][[1L]] <- 9L`, which the translation refuses at
+# ENDASSIGN rather than plan the assignment without its getter and setter).
 JA <- alist(
     brk = break, nxt = next, ifb = if (i == 2L) break, ifn = if (i == 2L) next, ifbe = if (i == 2L) break else 4,
     ifne = if (i != 2L) 4 else next, brb = { if (i == 2L) break; 4 }, andb = i == 2L && break, orn = i != 2L || next,
@@ -403,12 +406,70 @@ for (ai in seq_along(JA)) for (wi in seq_along(JW)) {
     meet("jump", "wl", w1, lp)
 }
 add("jump:/ret/idx/idx/for", JL$`for`(quote(x[[x[[return(i)]]]])))
+# each jump in the index of a complex assignment's place (round 10's
+# review's ssweep): of the inner place of two (`y[[X]][[1L]] <- 9L`, its
+# getter's and its setter's index), of the outer (`y[[1L]][[X]]`), a
+# replacement function's place, and a matrix's first index, alone or in
+# the inner subset of another's (`mm[mm[X, 1L], 2L]`), so a switch is an
+# index another follows (`m[switch(…), j] <- v`). One form per (jump,
+# place), the loop rotating. But `return` itself in a getter's or a
+# setter's index makes its end instruction dead code: follow-up f13, which
+# the translation refuses (untranslated), so those pairs (JPF13) wait for
+# it; in an inner plain subset (mxx) the end is reached by its dispatch's
+# jump, and the form is in.
+JP <- list(
+    vv = function(X) bquote({ y[[.(X)]][[1L]] <- 9L; sum(unlist(y)) }),
+    vs = function(X) bquote({ y[.(X)][[1L]] <- 9L; sum(unlist(y)) }),
+    nm = function(X) bquote({ names(y[[.(X)]])[1L] <- "z"; length(unlist(lapply(y, names))) }),
+    at = function(X) bquote({ attr(y[[.(X)]], "u") <- 2; length(unlist(lapply(y, attributes))) }),
+    d2 = function(X) bquote({ y[[1L]][[.(X)]] <- 9L; sum(unlist(y)) }),
+    mx = function(X) bquote({ mm <- matrix(0, 2L, 2L); mm[.(X), 1L] <- 9; sum(mm) }),
+    mxx = function(X) bquote({ mm <- matrix(1:4, 2L); mm[mm[.(X), 1L], 2L] <- 9L; sum(mm) }))
+JPF13 <- c("vv", "vs", "nm", "at", "d2", "mx")
+# (f13's: the jump is `return` itself and an index of one of the place's
+# `[` or `[[` calls, the target's chain from the variable out)
+f13 <- function(A, P) {
+    for (e in as.list(P(A))[-1L]) if (is.call(e) && identical(e[[1L]], quote(`<-`))) {
+        p <- e[[2L]]
+        while (is.call(p)) {
+            if (as.character(p[[1L]]) %in% c("[", "[[") && any(vapply(as.list(p)[-(1:2)], identical, NA, quote(return(i)))))
+                return(TRUE)
+            p <- p[[2L]]
+        }
+    }
+    FALSE
+}
+held <- character()
+for (ai in seq_along(JA)) for (qi in seq_along(JP)) {
+    lp <- names(JL)[[1L + (ai + qi) %% length(JL)]]
+    a <- names(JA)[[ai]]; pl <- names(JP)[[qi]]
+    if (f13(JA[[ai]], JP[[qi]])) {
+        held <- c(held, paste(a, pl))
+        next
+    }
+    add(paste("place:", a, pl, lp, sep = "/"), JL[[lp]](JP[[qi]](JA[[ai]])))
+    meet("jump", "ap", a, pl); meet("jump", "pl", pl, lp)
+}
+# a switch with no jump as an index another follows: `[`, `[[`, three
+# indices, a character switch
+MS <- list(sw1 = quote(mm[switch(i, 2L, 1L, 1L, 2L), 1L] <- 9), sw2 = quote(mm[[switch(i, 2L, 1L, 1L, 2L), 1L]] <- 9),
+           sw3 = quote(ma[switch(i, 2L, 1L, 1L, 2L), 1L, 2L] <- 9),
+           swc = quote(mm[switch(c("a", "b", "c", "d")[i], a = 2L, b = 1L, 2L), 1L] <- 9))
+for (v in names(MS))
+    add(paste0("place:/", v, "/for"), JL$`for`(bquote({ mm <- matrix(0, 2L, 2L); ma <- array(0, c(2L, 2L, 2L)); .(MS[[v]])
+        n <- n + sum(mm) + sum(ma) })))
 local({
     pairs <- function(tag, u, v) paste("jump", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
     want <- c(pairs("aw", names(JA), names(JW)), pairs("ai", names(JA), JIN), pairs("wi", names(JW), JIN),
-              pairs("al", names(JA), names(JL)), pairs("wl", names(JW), names(JL)))
-    miss <- setdiff(setdiff(want, "jump\raw\rret\rsubi"), ls(met, all.names = TRUE))
+              pairs("al", names(JA), names(JL)), pairs("wl", names(JW), names(JL)),
+              pairs("ap", names(JA), names(JP)), pairs("pl", names(JP), names(JL)))
+    # (the pairs f13 holds out, each named, and no more)
+    out <- c("jump\raw\rret\rsubi", paste("jump\rap\rret", JPF13, sep = "\r"))
+    have <- ls(met, all.names = TRUE)
+    miss <- setdiff(setdiff(want, out), have)
     if (length(miss)) stop("the jump cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
+    if (!identical(held, paste("ret", JPF13)) || length(intersect(out, have)) || !all(out %in% want))
+        stop("the jump cut's f13 pairs are not what it holds out: ", paste(held, collapse = ", "))
 })
 # the loop forms evaluated in the global environment, x bound there
 for (id in top) add(paste0("top:", id), forms[[id]])

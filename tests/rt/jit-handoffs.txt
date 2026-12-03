@@ -106,6 +106,7 @@ tests/rt/jit/compile-route-frame-name-class.R	dispatch	1
 tests/rt/jit/compile-route-guard-jump-nested.R	check-call	2
 tests/rt/jit/compile-route-implicit-as-list.R	dispatch	2
 tests/rt/jit/compile-route-implicit-unique.R	dispatch	1
+tests/rt/jit/compile-route-index-dead-subset.R	check-call	1
 tests/rt/jit/compile-route-inline-handler-retained.R	entry-point	1
 tests/rt/jit/compile-route-inline-handler.R	entry-point	1
 tests/rt/jit/compile-route-literal-classed.R	literal	1
@@ -133,6 +134,7 @@ tests/rt/jit/compile-route-srcref-na-class.R	srcref	1
 tests/rt/jit/compile-route-srcref-partial-loop.R	warning	1
 tests/rt/jit/compile-route-srcref-partial-quiet.R	srcref	1
 tests/rt/jit/compile-route-srcref-partial-warn.R	warning	1
+tests/rt/jit/compile-route-switch-index-handoff.R	check-call	1
 tests/rt/jit/compile-route-sym-invalid.R	warning	1
 tests/rt/jit/compile-route-tag-valid.R	check-call	2
 tests/rt/jit/compile-route-toplevel-env-active.R	active	1

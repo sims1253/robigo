@@ -425,6 +425,9 @@ struct Sub {
     sub2: bool,
     /// A complex assignment's getter or setter (on its stack's values).
     assign: bool,
+    /// For a getter or setter, its assignment: `t.assigning`'s length
+    /// when it began.
+    asg: usize,
 }
 
 /// A pushed argument.
@@ -490,6 +493,9 @@ struct Assign {
     sym: Sexp,
     getters: Vec<Step>,
     setters: Vec<Step>,
+    /// A `_N` getter or setter of it never reached its end instruction
+    /// ([`end_subset`] dropped it): the plan cannot hold it.
+    lost: bool,
 }
 
 /// A getter or setter of a complex assignment: what its opcodes say.
@@ -711,6 +717,29 @@ fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     }
 }
 
+/// A jump carrying the value on top of `st` to the label `to`, as
+/// [`meet`]: the construct whose value it is ends at the label, so the
+/// code toward the slot above begins there. A dispatch's jump past its
+/// subset's or setter's end (`m[m[return(i), 1L], 2L] <- 9L`, whose inner
+/// end is dead code: the outer index's code is the whole inner subset)
+/// and the GOTO ending an arm of a switch or an if, right after the arm's
+/// value (`m[switch(k, a = 1L, b = 2L), j] <- v`, whose last arm jumps
+/// too, so no path falls into the label: the first index's code is the
+/// whole switch, its last GOTO included).
+// R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch, cmpSwitch, cmpIf
+fn meet_carrying(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
+    let k = t.ix.get(to).ok_or(Need::Fail)?;
+    let d = st.len();
+    let saved = t.open.clone();
+    if t.open.len() <= d {
+        t.open.resize(d + 1, 0);
+    }
+    t.open[d] = k;
+    let r = meet(t, to, st, next);
+    t.open = saved;
+    r
+}
+
 /// Two paths' `open` met: the code toward a slot begins after both paths'
 /// last writes of the slot below (the join, in cmp.R's structured code).
 fn join_open(into: &mut Vec<usize>, from: &[usize]) {
@@ -728,12 +757,19 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
 /// it there). Any begun inside it is over too: its own end was dead code
 /// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
 /// runs, and its label, where the outer one's is, is reached by the inner
-/// dispatch's jump only).
+/// dispatch's jump only). A complex assignment's getter or setter dropped
+/// so marks its assignment lost.
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
 fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
     let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
     let j = t.subsets.iter().rposition(|s| s.to == next).ok_or_else(mismatch)?;
-    t.subsets.truncate(j + 1);
+    for s in t.subsets.drain(j + 1..) {
+        if s.assign
+            && let Some((_, a)) = s.asg.checked_sub(1).and_then(|d| t.assigning.get_mut(d))
+        {
+            a.lost = true;
+        }
+    }
     t.subsets.pop().ok_or_else(mismatch)
 }
 
@@ -1557,7 +1593,13 @@ impl<'g> Comp<'g> {
                 // counts toward its poll either way)
                 let to = i.a[0] as usize;
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
-                self.jump(t, Ins::new(op), to)?
+                // a forward jump right after the instruction that wrote the
+                // top carries that value (an arm's) to the label
+                let carrying = to > i.at && t.open.get(t.stack.len()) == Some(&t.cur);
+                let at = self.emit(Ins::new(op));
+                t.patches.push((at, to));
+                let st = t.stack.clone();
+                if carrying { meet_carrying(t, to, st, self.next)? } else { meet(t, to, st, self.next)? }
             }
             BRIFNOT => {
                 let r = self.pop(t)?;
@@ -1975,9 +2017,10 @@ impl<'g> Comp<'g> {
                 let call = k(i.a[0]);
                 let sub2 = matches!(i.op, STARTSUBSET2_N | STARTSUBSET2);
                 let st = t.stack.clone();
-                meet(t, i.a[1] as usize, st, self.next)?;
+                meet_carrying(t, i.a[1] as usize, st, self.next)?;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
-                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
+                    let asg = t.assigning.len();
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true, asg });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
@@ -1999,10 +2042,10 @@ impl<'g> Comp<'g> {
                 t.patches.push((at, to));
                 let mut st = t.stack.clone();
                 *st.last_mut().unwrap() = Item { what: What::Val(dst), starts: starts.clone() };
-                meet(t, to, st, dst + 1)?;
+                meet_carrying(t, to, st, dst + 1)?;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
                     // the indices follow as values
-                    t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false });
+                    t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false, asg: 0 });
                 } else {
                     // the default method's arguments: the object (its tag
                     // the call's), then the pushes (DO_STARTDISPATCH)
@@ -2239,7 +2282,7 @@ impl<'g> Comp<'g> {
                 for _ in 0..3 {
                     self.push_slot(t);
                 }
-                let a = Assign { end: 0, sym: k(i.a[0]), getters: Vec::new(), setters: Vec::new() };
+                let a = Assign { end: 0, sym: k(i.a[0]), getters: Vec::new(), setters: Vec::new(), lost: false };
                 t.assigning.push((t.cur, a));
             }
             ENDASSIGN | ENDASSIGN2 => {
@@ -2248,7 +2291,17 @@ impl<'g> Comp<'g> {
                     return Err(mismatch());
                 }
                 t.stack.truncate(t.stack.len() - 2);
+                // a getter or setter whose end instruction is dead code (a
+                // `return` in its index: `O[[return(i)]][[1L]] <- 9L`, `y[[return(n)]]
+                // <- 1`): its step was never recorded, so the plan cannot hold
+                // the assignment; dropped (`lost`) or still open here. Follow-up
+                // f13 (the count check below caught only a lost setter)
+                let depth = t.assigning.len();
+                let open = t.subsets.iter().any(|s| s.assign && s.asg == depth);
                 let (start, mut a) = t.assigning.pop().ok_or(Need::Fail)?;
+                if a.lost || open {
+                    return self.untranslated(i, "a complex assignment with a getter or setter whose end is dead code");
+                }
                 if a.sym != k(i.a[0]) || a.setters.len() != a.getters.len() + 1 {
                     return self.untranslated(i, "a complex assignment of a shape cmp.R does not make");
                 }
@@ -2309,9 +2362,10 @@ impl<'g> Comp<'g> {
                 }
                 let mut st = t.stack.clone();
                 st.pop();
-                meet(t, i.a[1] as usize, st, self.next)?;
+                meet_carrying(t, i.a[1] as usize, st, self.next)?;
                 if matches!(i.op, STARTSUBASSIGN_N | STARTSUBASSIGN2_N) {
-                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
+                    let asg = t.assigning.len();
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true, asg });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
