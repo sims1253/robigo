@@ -4005,6 +4005,10 @@ fn not_adopted(id: u32) -> ! {
 /// cannot be compared to check that a later call gives the same rule: one
 /// function may have several addresses.)
 ///
+/// Its header flags may be `flags::NO_TRACKREFS` only: `install` panics on
+/// any other bit before it makes the symbol (a heap bit such as FROZEN on a
+/// process-shared symbol would let two isolates write its header).
+///
 /// The rule runs under the symbol arena's lock (`arena::install`): it must
 /// take no lock and must not reach a cold `once_excluding_fork` cell, whose
 /// `FORK` comes before the arena's lock in the process's order (`fork.rs`).

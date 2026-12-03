@@ -329,7 +329,9 @@ impl Sexp {
     /// with it, so this never writes one of them.
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
     #[inline(always)]
     pub unsafe fn mark_not_mutable(self) {
         // SAFETY: the caller's contract.
@@ -346,7 +348,9 @@ impl Sexp {
     /// writes their headers (docs/ledger/g3/2026-12-03-h-frozen-counts.md).
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
     #[inline(always)]
     pub unsafe fn incref(self) {
         // SAFETY: `self` is live, all these header accesses need.
@@ -361,7 +365,9 @@ impl Sexp {
     /// One reference fewer; a saturated count stays put.
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
     #[inline(always)]
     pub unsafe fn decref(self) {
         // SAFETY: `self` is live, all these header accesses need.

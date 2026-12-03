@@ -42,8 +42,10 @@ pub(crate) struct Shared {
 
 // SAFETY: the objects are written only by `make`, before `SHARED` publishes
 // them (`OnceLock` orders those writes before every read), and never again.
-// Every writer of a published object skips immortal ones (reference counts,
-// `SEEN_BY_C`, `MARK_NOT_MUTABLE`, marking, moving), refuses shared ones
+// `make` gives each the maximum reference count, which the counts and
+// `MARK_NOT_MUTABLE` never write (`Sexp::incref`; `set_refcnt` is the heap's
+// own). Every other writer of a published object skips immortal ones
+// (`SEEN_BY_C`, marking, moving), refuses shared ones
 // (the barrier's slow path; rtcore's `set_object_bit` and `set_s4_bit`,
 // which also leave an unchanged bit unwritten), or never reaches them
 // (`install` does not mark the shared "" as a PRINTNAME).

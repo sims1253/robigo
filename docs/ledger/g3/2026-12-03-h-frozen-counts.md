@@ -67,6 +67,15 @@ dropping amendment 3, on three conditions:
 - `set_flags` treats FROZEN as the heap's own bit, as it does IMMORTAL and
   BARRIER: debug builds assert that it does not change. `freeze()` asserts
   that it never freezes a shared object.
+- **Nothing outside the heap writes a count but the three count functions.**
+  `set_refcnt` is the heap's own now. rtcore's C logicals use
+  `mark_not_mutable`. The count functions' contracts name the owning
+  thread, and the process's shared objects, whose maximum they never write.
+- **A symbol rule cannot give a symbol a heap bit.** `install` refuses, before
+  it makes the symbol, any header bit from the rule (`set_symbol_bits`)
+  other than `NO_TRACKREFS`. A rule giving FROZEN would have let two
+  isolates write one shared symbol's header (`mark_seen_by_c`). The stock
+  rule gives only `NO_TRACKREFS`, to `.Last.value`.
 
 **The guarantee is robigo's own count, not GNU R's.** A frozen object's count
 equals its count with the freeze off. robigo's counts already differ from GNU
@@ -105,7 +114,8 @@ frozen objects' headers.
   §10 and in `flags::FROZEN`'s documentation.
 - A `fork` child shares the parent's pages copy-on-write, and count writes
   into frozen headers can now copy them. GNU R writes counts and mark bits
-  into headers too. Measured below.
+  into headers too. A proxy is measured below; the child's private dirty
+  memory is not.
 
 **Condition 3: the readers of the old saturation.**
 
@@ -120,7 +130,7 @@ frozen objects' headers.
 | `pin_frozen`, `make_immortal` | the count goes on |
 | rtcore `capi.rs` `logicals` (a heap's `R_TrueValue`, `R_FalseValue`, `R_LogicalNAValue`) | made at the maximum, as before; frozen, they stay there |
 | `maybe_shared`/`maybe_referenced`, `Cx::shared`/`referenced`, the in-place paths (edit.rs, rtbuiltins' setters, vm.rs `refcnt() <= 1`), rtapi `R_MakeWeakRef`'s copy test | read the count as with the freeze off |
-| `R_CleanupEnvir` (`cleanup_envir`, `cycle_refs`, `release_value`, `cleanupEnvDots`), `end_call`'s residue cleanup, `unpromise_args`, `set_last_value` | GNU R's rules on the count as with the freeze off; `clear_promise` writes through the barrier (a frozen promise's cleared fields note DIRTY); an immortal frame is left alone |
+| `R_CleanupEnvir` (`cleanup_envir`, `cycle_refs`, `release_value`, `cleanupEnvDots`), `end_call`'s residue cleanup, `unpromise_args`, `set_last_value` | GNU R's rules on the count as with the freeze off; `clear_promise` writes through the barrier (a frozen promise's cleared fields note DIRTY); an immortal frame is left alone. `unpromise_args` can now clear a frozen promise that only an argument list holds: tested (`unpromise_args_clears_a_frozen_promise_at_count_one`). `end_call`'s residues and `R_CleanupEnvir`'s bindings belong to a call's frame, made after the boot boundary (no call is active at it), so they are never frozen; the freeze freezes only objects made before the boundary |
 | frame recycling (`offer`) | refuses an immortal frame |
 | the C API (`api.c` `seen`, DATAPTR) | tests flags, not counts: unchanged. robigo-rtapi exports no NAMED, REFCNT or MAYBE_SHARED |
 | premise 7's copy counter | a one-off measurement, not in the code; replaced by the freeze on/off copy counts below |
@@ -131,6 +141,9 @@ frozen objects' headers.
   - a value forced after the boot, before and after a second collection (`nlevels`);
   - a doubly referenced value, which copies in GNU R too (`trimws`);
   - a modify through a binding, which leaves base's value alone.
+- robigo-heap `tests/symbol_rule.rs`: a rule giving FROZEN is refused, and
+  the arena's lock is released after the refusal.
+- rtcore `unpromise_args_clears_a_frozen_promise_at_count_one` (above).
 - The heap and rtcore tests named above, and the heap's
   `the_process_objects_are_never_counted`: the shared constants, a symbol
   and its name stay at the maximum through `incref`, `decref` and
@@ -148,31 +161,53 @@ version failed are now faster: `guard-dollar-assign` −3.17%,
 churn 87,132 against 87,108).
 
 *Copies.* A measurement build counts every `duplicate` and
-`shallow_duplicate` call. It ran every `tests/r` and `tests/rt` case
-(1,408), with the freeze on and off:
+`shallow_duplicate` call, by the type of the object copied, and prints the
+totals when the session ends. Main's build is 1d7cffab5 and this change's
+is 8442fbe41; the later commits change no copy (an assertion, and
+`set_refcnt` replaced by `mark_not_mutable` on a fresh object). It ran
+every `tests/r` and `tests/rt` case (1,408), one session each, with the
+freeze on and off:
 
-| | freeze on | freeze off | cases that differ |
+| | freeze on | freeze off | cases whose on/off counts differ |
 |---|---:|---:|---:|
-| main | 5,781,969 | 5,781,965 | 4 |
-| this change | 5,797,131 | 5,797,138 | 2 |
+| main | 5,781,964 | 5,781,963 | 1 (`freeze-counts.R`: 2,049 against 2,048) |
+| this change | 5,797,131 | 5,797,132 | 1 (`rng-taocp.R`: 2,240 against 2,241) |
 
-- On main, `tests/rt/memory/freeze-counts.R` copies once more with the
-  freeze on: the defect. With this change its counts are equal.
-- The other cases that differ (`rng-taocp.R`, `files.R` on both, and
-  `files-r.R` on main) differ on main too.
-- This change calls `duplicate` more often than main, by the same number
-  with the freeze on and off: +10 in every session, from the boot. By type,
-  every extra call is on NULL or on a symbol. For both types `duplicate`
-  returns the object itself, so nothing is allocated and no value changes.
-  NULL and the symbols are now at the maximum count and read as shared. In
-  GNU R, R_NilValue is marked not mutable (memory.c:2276), and symbols are
-  counted like any other object.
+The difference, this change less main, by type:
 
-*Pages a fork child would copy.* robigo-rt has no R-level `fork`. So a
-measurement build counted the 4 KiB pages that hold frozen objects, and
-those whose frozen headers a count wrote after the freeze. This is what a
-child would copy on top of what main copies. On main the count is 0,
-because the counts never wrote a frozen header.
+| type | freeze on | freeze off |
+|---|---:|---:|
+| NILSXP | +15,039 | +15,039 |
+| SYMSXP | +130 | +130 |
+| CLOSXP | −1 | 0 |
+| LANGSXP | −1 | 0 |
+| total | +15,167 | +15,169 |
+
+- The CLOSXP copy is the defect: with the freeze on, main's
+  `freeze-counts.R` copies `nchar` to write its comment, and this change
+  writes into it, as GNU R does.
+- `rng-taocp.R` gives a different count from run to run, on main as here (a
+  first run of the same builds gave 5,781,969/5,781,965 and
+  5,797,131/5,797,138, with `rng-taocp.R`, `files.R` and `files-r.R`
+  differing). The LANGSXP copy is that variation.
+- NULL: +10 in 1,359 of the sessions, the boot's, and more in 47 that use
+  NULL further (`registered.R` +561). Two cases make no copy at all in
+  either build. Symbols: +130 in all.
+- For NULL and symbols `duplicate` returns the object itself, so nothing is
+  allocated and no value changes. Both now hold the maximum count, so the
+  copy-on-modify tests read them as shared. GNU R does so too: R_NilValue
+  is marked not mutable (memory.c:2276), and a symbol is counted like any
+  other object, so it reads shared once two objects hold it.
+
+*Frozen pages the counts write (a proxy for fork).* robigo-rt has no
+R-level `fork`, so a child's private dirty memory, main against this
+change, is **not measured**: it is pending until robigo-rt can fork from R.
+As a proxy, a measurement build counted the 4 KiB pages that hold frozen
+objects, and those whose frozen headers a count wrote after the freeze. A
+written page is not always a new private page: the same page may be dirty
+already through another store, in either process. So the proxy bounds what
+this change can add from count writes, not the child's cost. On main no
+count writes a frozen header.
 - The freeze is lazy: it runs at the first collection, and 53 of the 1,408
   cases collect.
 - In those cases, 855–866 pages hold frozen objects. The counts wrote 6–256
@@ -180,5 +215,5 @@ because the counts never wrote a frozen header.
   `lazy-load-promise.R`, which loads the tools namespace.
 - In the memory benchmarks that collect, they wrote 9–25 pages; in
   `calls.R`, 33. That is 1%–4% of the frozen pages.
-- GNU R's collector writes a mark bit into the header of every object it
-  marks, so its child dirties far more.
+- GNU R is not measured here. Its collector writes a mark bit into the
+  header of every object it marks, and its counts write every header.

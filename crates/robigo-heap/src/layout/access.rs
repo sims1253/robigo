@@ -198,11 +198,18 @@ impl Sexp {
     }
     /// Overwrite the count.
     ///
+    /// The heap's own: outside it, [`Sexp::incref`], [`Sexp::decref`] and
+    /// [`Sexp::mark_not_mutable`] write counts, and never a count at the
+    /// maximum, which the process's shared objects hold.
+    ///
     /// # Safety
-    /// `self` must be live. Too low a count is a logic error with teeth: code
-    /// that trusts `MAYBE_SHARED` then modifies a shared object in place.
+    /// `self` must be live, an object of the calling thread's heap, and not
+    /// one of the process's shared objects (`shared.rs`, `arena.rs`), whose
+    /// headers no isolate writes once they are published. Too low a count is
+    /// a logic error with teeth: code that trusts `MAYBE_SHARED` then
+    /// modifies a shared object in place.
     #[inline(always)]
-    pub unsafe fn set_refcnt(self, v: u16) {
+    pub(crate) unsafe fn set_refcnt(self, v: u16) {
         // SAFETY: the count word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_REFCNT) as *mut u16) = v }
     }
