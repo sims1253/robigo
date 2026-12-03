@@ -1504,13 +1504,24 @@ impl Core {
     /// the poll and the count `alloc_object` makes for a node, with no
     /// memory of this heap (the symbol is the process's).
     fn count_symbol(&mut self) -> Result<(), NeedGc> {
-        let bytes = node::size(SYMSXP).max(GRANULE);
-        if self.sizes.over_trigger(0) {
-            self.poll_slow(SYMSXP, 1, bytes, 0)?;
-        }
-        self.count(bytes, 0);
-        self.arena_nodes += 1;
+        self.poll_symbol()?;
+        self.charge_symbol();
         Ok(())
+    }
+
+    /// [`Core::count_symbol`]'s poll, before the arena makes the symbol.
+    fn poll_symbol(&mut self) -> Result<(), NeedGc> {
+        if self.sizes.over_trigger(0) {
+            self.poll_slow(SYMSXP, 1, node::size(SYMSXP).max(GRANULE), 0)?;
+        }
+        Ok(())
+    }
+
+    /// [`Core::count_symbol`]'s count, once the arena has made the symbol
+    /// (its install can refuse a rule's bits: `arena::install`).
+    fn charge_symbol(&mut self) {
+        self.count(node::size(SYMSXP).max(GRANULE), 0);
+        self.arena_nodes += 1;
     }
 
     // ---- the poll word ------------------------------------------------
@@ -2338,8 +2349,10 @@ impl Core {
         // the arena if no heap has made it, with the bits its name gives
         // it: nothing writes a symbol after it is made)
         let c = if printname.is_null() { self.mk_char_hashed(name, name.is_ascii(), 0, h, || {})? } else { printname };
-        self.count_symbol()?;
+        self.poll_symbol()?;
         let s = crate::arena::install(name, h, || SYMBOL_BITS.get().map_or((0, 0), |bits| bits(name)));
+        // charged once it exists: a refused rule leaves no count behind
+        self.charge_symbol();
         // SAFETY: `c` is live (nothing collected since it was made or
         // passed), and a CHARSXP has no children. The immortal symbol is
         // not traced, so its name must be immortal too. HASHASH and

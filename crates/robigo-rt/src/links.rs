@@ -127,8 +127,10 @@ fn head(s: Slot) -> Option<u64> {
 /// the slots `st` (unboxed, empty and marked slots hold none).
 ///
 /// # Safety
-/// Each object slot holds a live object; for a decrement, an increment of
-/// the same objects raised their counts.
+/// The slots are the calling thread's isolate's, and each object slot holds
+/// a live object of that isolate or a process-shared one (the counts are
+/// written, frozen objects' too); for a decrement, an increment of the same
+/// objects raised their counts.
 #[inline(always)]
 unsafe fn links<const INC: bool>(st: &[Slot]) {
     for s in st {
@@ -170,7 +172,8 @@ unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0
 ///
 /// # Safety
 /// `from..to` is below the stack's depth, and its slots hold what they held
-/// when the range was linked (for a decrement).
+/// when the range was linked (for a decrement). (`cx` is the calling
+/// thread's, so are its stack and, as [`links`] requires, the objects.)
 // R: eval.c:INCLNK_stack_commit, eval.c:DECLNK_stack
 #[inline(never)]
 unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
@@ -311,9 +314,11 @@ impl Linked {
     /// A guard for slots from `base`, none linked yet.
     ///
     /// # Safety
-    /// The slots stay live value-stack slots until the guard is released or
-    /// dropped (a scope's, closed after the guard goes), and each slot
-    /// [`Linked::link_next`] counts holds an object then.
+    /// The slots stay live value-stack slots of the calling thread's
+    /// isolate until the guard is released or dropped (a scope's, closed
+    /// after the guard goes), on that thread, and each slot
+    /// [`Linked::link_next`] counts holds an object of that isolate or a
+    /// process-shared one then ([`increment_links`]).
     pub unsafe fn slots(base: std::ptr::NonNull<robigo_rtcore::Slot>) -> Linked {
         Linked { held: Held::Slots { base, n: 0 } }
     }
@@ -322,8 +327,10 @@ impl Linked {
     /// cars the caller links as it appends them.
     ///
     /// # Safety
-    /// As for [`Linked::slots`]: the slot stays live, and holds the list (or
-    /// nothing) until the guard goes.
+    /// As for [`Linked::slots`]: the slot, the calling thread's isolate's,
+    /// stays live, and holds the list (or nothing) until the guard goes on
+    /// that thread; the list's cells and cars are that isolate's or
+    /// process-shared.
     pub unsafe fn list(head: robigo_rtcore::Root<'_>) -> Linked {
         let p = std::ptr::NonNull::new(head.as_ptr() as *mut robigo_rtcore::Slot).unwrap();
         Linked { held: Held::List { head: p } }
@@ -332,7 +339,8 @@ impl Linked {
     /// `INCREMENT_LINKS` of the object in the next slot.
     ///
     /// # Safety
-    /// That slot holds a live object.
+    /// That slot holds a live object of the calling thread's isolate or a
+    /// process-shared one, as [`Linked::slots`] requires.
     pub unsafe fn link_next(&mut self) {
         if let Held::Slots { base, n } = &mut self.held {
             // SAFETY: the caller's contract.
