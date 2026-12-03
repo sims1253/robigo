@@ -1939,9 +1939,9 @@ class JitSweep(unittest.TestCase):
                "runs": {"m:x": "V:1", "top:m:y": "V:2"}}
         f13 = "ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code (x)"
 
-        def judge(runs, known):
-            rows = {m: {k: (always[k] if m == "always" else auto[k], "2", runs.get(k, "V:1")) for k in ids}
-                    for m in ("always", "auto")}
+        def judge(runs, known, values=None):
+            rows = {m: {k: (always[k] if m == "always" else auto[k], (values or {}).get(k, "2"), runs.get(k, "V:1"))
+                        for k in ids} for m in ("always", "auto")}
             stats = {}
             got = self.js.judge(rec, {3}, rows, ids, {"a": ["stop"]}, [], 2, None, (), known, stats)
             return got, stats
@@ -1951,7 +1951,7 @@ class JitSweep(unittest.TestCase):
         got, stats = judge({"top:m:y": "V:2"}, known)
         self.assertEqual([p for p in got if not p.startswith("known run")], [])
         self.assertTrue(any(p.startswith("known run: ^top:m:: excused no run") for p in got), got)
-        self.assertEqual(stats, {"runs": 2, "excused_runs": 0})
+        self.assertEqual(stats, {"runs": 2, "excused_runs": 0, "excused_values": 0})
         # a silent wrong value, in a closure: a problem, though auto is always's
         got, _ = judge({"m:x": "V:9", "top:m:y": f13}, known)
         self.assertEqual(got, ["always: run: m:x: 'V:9', GNU R's 'V:1'"])
@@ -1962,6 +1962,17 @@ class JitSweep(unittest.TestCase):
         # but not in a closure, nor another error at top level
         got, _ = judge({"m:x": f13, "top:m:y": "ERROR: subscript out of bounds"}, known)
         self.assertEqual(sorted(p.split(":")[2].strip() for p in got if p.startswith("always: run")), ["m", "top"])
+        # a closure's row: the refusal at each call, f(1L)'s value too, is
+        # excused in both modes; a value of another error, or a form the
+        # row does not name, is not
+        rows2 = known + [(r"^m:", r"^ERROR: robigo: translating a complex assignment", "f13")]
+        got, stats = judge({"m:x": f13, "top:m:y": "V:2"}, rows2, {"m:x": f13})
+        self.assertEqual([p for p in got if not p.startswith("known run: ^top:m:")], [])
+        self.assertEqual((stats["excused_runs"], stats["excused_values"]), (1, 2))
+        got, _ = judge({"m:x": f13, "top:m:y": "V:2"}, rows2, {"m:x": "ERROR: subscript out of bounds"})
+        self.assertEqual(sorted(p.split(":")[0] for p in got if ": value: " in p), ["always", "auto"])
+        got, _ = judge({"m:x": f13, "top:m:y": "V:2"}, known, {"m:x": f13})
+        self.assertTrue(any(p.startswith("always: value: m:x") for p in got), got)
         # the script's own: f13's two messages at top level, and the
         # recording has the runs of the forms RUN_CHECKED names
         rec = self.js.read_recording()

@@ -1038,13 +1038,16 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    `switch`, a guarded call, an inner subset or loop, with a `return`;
    32 places by 37 atoms, cut to one per pair, the wrapper rotating over
    a loop, a handed-off loop, a promise, a nested function, a `repeat`
-   and a loop at top level) also have GNU R's run recorded, and
+   and a loop at top level; and `return` itself as the index, in the
+   handed-off loop and at top level) also have GNU R's run recorded, and
    `always`'s run must be it: a silent wrong value is the same in both
    modes, and where the compile is handed off no witness watches it. A
    form of the script's `KNOWN_STOPS` (GNU R stops in a runtime function
    cmp.R calls where robigo-rt's goes on, in both modes), and a run of
-   its `KNOWN_RUNS` (follow-up f13's loud refusal at top level), is
-   excused, each pattern while it excuses one. The
+   its `KNOWN_RUNS` (follow-up f13's loud refusals, at top level and of a
+   getter's or setter's dead end, with the form's value where a closure
+   is refused at each call), is excused, each pattern while it excuses
+   a run. The
    conformance runs once more
    with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
    `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps

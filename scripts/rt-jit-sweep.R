@@ -372,6 +372,8 @@ for (v in names(VF)) add(paste0("vis:", v), VF[[v]])
 # pairs below that f13 holds out (a getter's end dead too:
 # `y[[return(i)]][[1L]] <- 9L`, which the translation refuses at
 # ENDASSIGN rather than plan the assignment without its getter and setter).
+# The msweep cut's `ret` forms below have those refusals where V2 hands the
+# compile off; here V2 keeps it.
 JA <- alist(
     brk = break, nxt = next, ifb = if (i == 2L) break, ifn = if (i == 2L) next, ifbe = if (i == 2L) break else 4,
     ifne = if (i != 2L) 4 else next, brb = { if (i == 2L) break; 4 }, andb = i == 2L && break, orn = i != 2L || next,
@@ -475,7 +477,8 @@ for (v in names(MS))
 # cmp.R's check-call note), a promise, a nested function, a repeat, and a
 # loop at top level (MW, 6 wrappers). The 7,104 forms are cut to one per
 # (place, atom), the wrapper rotating, so that every (place, atom) and
-# (atom, wrapper) pair is met (checked after). GNU R's value of each run
+# (atom, wrapper) pair is met (checked after, with the atom `return`
+# itself, below, and the pairs it holds out). GNU R's value of each run
 # is recorded (tests/rt/jit-sweep-gnu.txt's run lines): always's must be
 # GNU R's (auto's is always's), so a silent wrong value is a problem here
 # even where the compile is handed off and the witness watches nothing.
@@ -545,10 +548,32 @@ for (mi in seq_along(MP)) for (xi in seq_along(MX)) {
     add(paste0(if (w == "top") "top:", "m:", p, "/", x, "/", w), MW[[w]](MP[[mi]](MX[[xi]], y)))
     meet("msw", "px", p, x); meet("msw", "xw", x, w)
 }
+# `return` itself as the index (follow-up f13's pairs, which the jump cut
+# holds out): where it is a getter's or a setter's, their end instruction
+# is dead code, and the translation refuses the assignment at ENDASSIGN
+# rather than plan it without them (rt-jit-sweep.py's KNOWN_RUNS, loudly;
+# a plan made anyway is a wrong value, silently). Its forms are those whose
+# compile V2 hands off, in a closure (ho) and at top level, the wrapper
+# rotating: in the other four V2 keeps the compile, and the witness says
+# untranslated (MWF13 holds those pairs out, each named)
+MWF13 <- c("for", "prom", "fn", "rpt")
+for (mi in seq_along(MP)) {
+    w <- c("ho", "top")[[1L + mi %% 2L]]
+    p <- names(MP)[[mi]]
+    add(paste0(if (w == "top") "top:", "m:", p, "/ret/", w),
+        MW[[w]](MP[[mi]](quote(return(-i)), MX[[1L + mi %% length(MX)]])))
+    meet("msw", "px", p, "ret"); meet("msw", "xw", "ret", w)
+}
 local({
     pairs <- function(tag, u, v) paste("msw", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
-    miss <- setdiff(c(pairs("px", names(MP), names(MX)), pairs("xw", names(MX), names(MW))), ls(met, all.names = TRUE))
+    atoms <- c(names(MX), "ret")
+    out <- paste("msw\rxw\rret", MWF13, sep = "\r")
+    want <- c(pairs("px", names(MP), atoms), pairs("xw", atoms, names(MW)))
+    have <- ls(met, all.names = TRUE)
+    miss <- setdiff(setdiff(want, out), have)
     if (length(miss)) stop("the msweep cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
+    if (length(intersect(out, have)) || !all(out %in% want))
+        stop("the msweep cut's f13 pairs are not what it holds out: ", paste(MWF13, collapse = ", "))
 })
 local({
     pairs <- function(tag, u, v) paste("jump", tag, outer(u, v, paste, sep = "\r"), sep = "\r")

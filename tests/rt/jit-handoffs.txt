@@ -142,6 +142,8 @@ tests/rt/jit/compile-route-tag-valid.R	check-call	2
 tests/rt/jit/compile-route-toplevel-env-active.R	active	1
 tests/rt/jit/compile-route-toplevel-env-syssource.R	force	1
 tests/rt/jit/compile-route-toploop-twins.R	options	1
+tests/rt/jit/compile-route-value-jump-handoff.R	check-call	2
+tests/rt/jit/compile-route-value-jump-shapes.R	check-call	16
 tests/rt/jit/compile-version-fallback.R	entry-point	2
 tests/rt/jit/compile-version-recheck.R	entry-point	1
 tests/rt/jit/early-bytecode-depth.R	depth	1

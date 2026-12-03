@@ -35,8 +35,9 @@ A form of KNOWN_STOPS that GNU R stops on and robigo-rt's cmp.R compiles,
 in both modes, is excused its "always: outcome" and "auto: stop kept": a
 runtime function cmp.R calls that does not stop as GNU R's does, not the
 routing's to fix. A run of KNOWN_RUNS (its form and its value) is excused
-its "always: run". Each pattern must excuse some form, so a fix removes
-it.
+its "always: run", and the form's value (f(1L)) in either mode where it is
+the same refusal (a closure the translation refuses is refused at each
+call). Each pattern must excuse some run, so a fix removes it.
 
     scripts/rt-jit-sweep.py --robigo-rt BIN [--jobs N]
     scripts/rt-jit-sweep.py --record RSCRIPT    # GNU R 4.6.2's Rscript
@@ -69,11 +70,17 @@ KNOWN_STOPS = [
 RUN_CHECKED = r"^(top:)?m:"
 # (id pattern, run pattern, the gap): runs of RUN_CHECKED's forms that may
 # differ from GNU R's, loudly (C1's follow-up f13)
+F13_END = r"^ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code "
 KNOWN_RUNS = [
-    (r"^top:m:", r"^ERROR: robigo: translating (a 'return' in an inline argument of a loop compiled at top level|"
-     r"a complex assignment with a getter or setter whose end is dead code) ",
-     "follow-up f13: a `return` in a complex assignment's index whose getter's or setter's end it makes dead code, "
-     "in a loop compiled at top level: V2 hands it off and the translation of cmp.R's code refuses it"),
+    (r"^top:m:", r"^ERROR: robigo: translating a 'return' in an inline argument of a loop compiled at top level ",
+     "follow-up f13: a `return` in an inline argument of a loop compiled at top level: V2 hands it off and the "
+     "translation of cmp.R's code refuses it"),
+    (r"^top:m:[^/]+/ret/top$", F13_END,
+     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a loop compiled "
+     "at top level: V2 hands it off and the translation of cmp.R's code refuses it"),
+    (r"^m:[^/]+/ret/ho$", F13_END,
+     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a closure whose "
+     "compile V2 hands off: the translation of cmp.R's code refuses it"),
 ]
 HEADER = """\
 # GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
@@ -283,6 +290,23 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None, kno
     kept_stop, false_stop, kept = [], [], 0
     known_stops = KNOWN_STOPS if known is None else known
     excused = {pat: 0 for pat, _ in known_stops}
+    known_runs = KNOWN_RUNS if known_runs is None else known_runs
+    excused_values = 0
+
+    def known_run(id_, got):
+        """The KNOWN_RUNS row that excuses form `id_`'s run `got`, or None."""
+        return next((k for k, (ip, rp, _) in enumerate(known_runs) if re.search(ip, id_) and re.search(rp, got)), None)
+
+    def value_ok(id_, v):
+        # (a closure the translation refuses is refused at each call,
+        # f(1L)'s too: its known run's refusal)
+        nonlocal excused_values
+        if v == rec["value"]:
+            return True
+        if re.search(RUN_CHECKED, id_) and known_run(id_, v) is not None:
+            excused_values += 1
+            return True
+        return False
 
     def excuse(id_):
         pat = next((p for p, _ in known_stops if re.search(p, id_)), None)
@@ -295,7 +319,7 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None, kno
         gnu = "language" if id_ in stops else "bytecode"
         if t != gnu and not (gnu == "language" and excuse(id_)):
             problems.append(f"always: outcome: {id_}: {t}, GNU R's {gnu}")
-        if v != rec["value"]:
+        if not value_ok(id_, v):
             problems.append(f"always: value: {id_}: {v!r}, GNU R's {rec['value']!r}")
     for id_ in sorted(rows["auto"]):
         t, v, run = rows["auto"][id_]
@@ -308,7 +332,7 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None, kno
         if want is not None and got != want:
             problems.append(f"auto: outcome: {id_}: {'kept by V2' if not h else t + ' (handed off: ' + ','.join(h) + ')'}, "
                             f"always's {want}")
-        if v != rec["value"]:
+        if not value_ok(id_, v):
             problems.append(f"auto: value: {id_}: {v!r}, GNU R's {rec['value']!r}")
         if id_ in rows["always"] and run != rows["always"][id_][2]:
             problems.append(f"auto: run: {id_}: {run!r}, always's {rows['always'][id_][2]!r}")
@@ -332,19 +356,18 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None, kno
     for pat, why in known_stops:
         if rows["always"] and not excused[pat]:
             problems.append(f"known stop: {pat}: excused no form: the runtime gap ({why}) is fixed, remove it")
-    known_runs = KNOWN_RUNS if known_runs is None else known_runs
     excused_runs = [0] * len(known_runs)
     for id_, gnu in sorted(rec.get("runs", {}).items()):
         got = rows["always"].get(id_)
         if got is None or got[2] == gnu:
             continue
-        k = next((k for k, (ip, rp, _) in enumerate(known_runs) if re.search(ip, id_) and re.search(rp, got[2])), None)
+        k = known_run(id_, got[2])
         if k is None:
             problems.append(f"always: run: {id_}: {got[2]!r}, GNU R's {gnu!r}")
         else:
             excused_runs[k] += 1
     if stats is not None:
-        stats.update(runs=len(rec.get("runs", {})), excused_runs=sum(excused_runs))
+        stats.update(runs=len(rec.get("runs", {})), excused_runs=sum(excused_runs), excused_values=excused_values)
     for (ip, rp, why), n in zip(known_runs, excused_runs):
         if rec.get("runs") and rows["always"] and not n:
             problems.append(f"known run: {ip}: excused no run: the gap ({why}) is fixed, remove it")
@@ -397,7 +420,8 @@ def main(argv):
     reasons = ", ".join(f"{r} {n}" for r, n in sorted(c["reasons"].items())) or "none"
     print(f"rt-jit-sweep: {c['forms']} forms ({c['stops']} stopped by cmp.R in GNU R), {c['kept']} kept by V2 "
           f"({c['watched']} compile(s) witnessed), hand-offs: {reasons}; {c.get('runs', 0)} run(s) against GNU R's "
-          f"({c.get('excused_runs', 0)} excused: KNOWN_RUNS); {c['shards']} shard(s), "
+          f"({c.get('excused_runs', 0)} excused: KNOWN_RUNS, and {c.get('excused_values', 0)} value(s)); "
+          f"{c['shards']} shard(s), "
           f"{time.monotonic() - start:.0f} s; {len(problems)} problem(s)")
     return 1 if problems else 0
 

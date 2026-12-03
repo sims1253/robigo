@@ -613,7 +613,40 @@ struct Tr {
     skip_to: Option<usize>,
 }
 
+/// What a jump out of an `INCLNKSTK` region raises ([`Tr::leaves_link_region`]):
+/// the crosscheck's class for it reads the message.
+pub(crate) const LINK_REGION_JUMP: &str =
+    "a 'break' or 'next' taken in the value of a complex assignment, in a loop of an argument";
+
 impl Tr {
+    /// Whether a jump from the instruction being translated to code
+    /// position `to` leaves the `INCLNKSTK`…`DECLNKSTK` region it is in,
+    /// the region's entry still on the stack. cmp.R emits the two as
+    /// nested pairs in code order, so the region is the nearest unmatched
+    /// `INCLNKSTK` before and `DECLNKSTK` after; a jump to the `INCLNKSTK`
+    /// or before it, or past the `DECLNKSTK`, leaves.
+    fn leaves_link_region(&self, to: usize) -> bool {
+        if !self.stack.iter().any(|e| matches!(e.what, What::Mark)) {
+            return false;
+        }
+        // (the innermost region's ends: `open` pairs seen walking away)
+        let end = |code: &mut dyn Iterator<Item = &BcIns>, open: u8, close: u8| {
+            let mut d = 0usize;
+            for c in code {
+                match c.op {
+                    x if x == close && d == 0 => return Some(c.at),
+                    x if x == close => d -= 1,
+                    x if x == open => d += 1,
+                    _ => {}
+                }
+            }
+            None
+        };
+        let lo = end(&mut self.code[..self.cur].iter().rev(), DECLNKSTK, INCLNKSTK);
+        let hi = end(&mut self.code[self.cur + 1..].iter(), INCLNKSTK, DECLNKSTK);
+        matches!((lo, hi), (Some(lo), Some(hi)) if to <= lo || to > hi)
+    }
+
     /// The expression bcEval is at, at code position `at`: the constant
     /// the code's `expressionsIndex` names there (what
     /// `R_getBCInterpreterExpression` reports, and an opcode without a
@@ -879,9 +912,10 @@ enum Label {
 }
 
 /// bcEval's jumping instructions, each with its labels and what it leaves
-/// there: the closed list. [`successors`] and every jump the translation
-/// meets ([`meet_jump`]) read it, so a jumping opcode is in it or is not
-/// translated (`Need::Fail`).
+/// there: the closed list. [`successors`] reads it, and so does every jump
+/// the translation meets: through [`meet_jump`], except `BASEGUARD`'s,
+/// whose carry is made at its label (the last row). A jumping opcode is in
+/// it or is not translated (`Need::Fail`).
 ///
 /// | opcode | label | carries |
 /// |---|---|---|
@@ -896,8 +930,16 @@ enum Label {
 /// | `STARTSUBASSIGN`, `STARTSUBASSIGN2` and their `_N` | operand 1 | a method's value |
 /// | `BASEGUARD` | operand 1 | the call's value `eval` pushes, where its label is reached ([`Comp::guard_joins`]; the failed guard's path alone: [`carry_open`]) |
 ///
-/// `STARTC` (bcEval: "no longer used") jumps too; cmp.R never emits it, and
-/// it is not translated.
+/// Not in it, as they jump to no label:
+/// - `RETURNJMP` leaves through the function's context (`findcontext`);
+///   it is translated, and [`falls_through`] says it does not fall
+///   through;
+/// - `DOLOOPNEXT` and `DOLOOPBREAK` leave through the loop's context;
+///   cmp.R never emits them, they are not translated, and
+///   [`falls_through`] counts them as falling through.
+///
+/// `STARTC` (bcEval: "no longer used") jumps to a label; cmp.R never emits
+/// it, and it is not translated.
 // R: eval.c:bcEval (every `pc = codebase + label`), DO_STARTDISPATCH,
 // DO_START_ASSIGN_DISPATCH and their _N forms, DO_BASEGUARD
 fn jump_of(op: u8) -> Option<(Label, Carry)> {
@@ -1673,6 +1715,18 @@ impl<'g> Comp<'g> {
                 // jump plain, as the from-source code's (bcEval's GOTO
                 // counts toward its poll either way)
                 let to = i.a[0] as usize;
+                // a `break` or `next` in a complex assignment's value, in a
+                // loop that is an argument's code (cmp.R's INCLNKSTK before
+                // the value, its loop context `gotoOK`): bcEval's GOTO
+                // leaves the region's entry on its stack, and GNU R fails
+                // after it (an empty error, a C stack overflow, a
+                // segfault). That path raises "not implemented yet"
+                // (AGENTS rule 6); the rest of the code is translated
+                // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext; eval.c:bcEval (GOTO)
+                if t.leaves_link_region(to) {
+                    let nil = self.nil();
+                    return self.unimplemented(nil, LINK_REGION_JUMP);
+                }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
                 self.jump(t, GOTO, Ins::new(op), to)?;
             }

@@ -767,6 +767,28 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
+    // a `break` or `next` in a complex assignment's value, in a loop that
+    // is an argument's code: cmp.R's GOTO leaves INCLNKSTK's entry on
+    // bcEval's stack, and GNU R fails after it; the translation raises
+    // not-implemented on that path where the port jumps: the error and
+    // the jump, nothing else (the jump's target is not compared, as the
+    // translation has none). A jump to the error is one to the port's
+    // jump or past it to its target (a `switch` arm that is the `break`:
+    // the port's arm goes to the loop's end)
+    // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext
+    if let (Some(x), Some(y)) = (a, b)
+        && x.op == Op::ErrorCall
+        && says(x, super::bctrans::LINK_REGION_JUMP)
+        && matches!(y.op, Op::Jmp | Op::BackJmp)
+    {
+        return Some(Cover {
+            class: "a jump out of a complex assignment's value in an argument's loop, which the translation refuses",
+            t: vec![i],
+            s: vec![j],
+            alias: std::iter::once((i, j)).chain(y.target.map(|to| (i, to))).collect(),
+            ..Cover::default()
+        });
+    }
     // tryInline guards a base function whose handler then declines
     // (`sum(...)`: cmpBuiltin with `...`) and calls it; the port calls it
     // unguarded. The guarded code is the generic call of the guard's own
@@ -916,7 +938,7 @@ const NESTED_DEPTH: usize = 32;
 /// the walk passed, or says where the first unexpected difference is.
 pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Finding, crate::cenv::Need> {
     let mut classes: Vec<(&'static str, usize)> = Vec::new();
-    let mut exprs = Vec::new();
+    let mut exprs = Exprs::default();
     let r = walk(cx, &t.built, s, &mut classes, 0, &mut exprs, false)?;
     let r = match r {
         None => parts(cx, &t.parts, &mut exprs, &mut classes, 0)?,
@@ -943,10 +965,18 @@ fn walk(
     s: &Built,
     classes: &mut Vec<(&'static str, usize)>,
     depth: usize,
-    exprs: &mut Vec<(Sexp, Sexp)>,
+    exprs: &mut Exprs,
     part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
     let ((nt, laid, joins_t), (ns, _, joins_s)) = (normalize(t, part), normalize(s, part));
+    // (the translation's complex assignments kept: their inline codes are
+    // the parts [`parts`] must pair)
+    for n in nt.iter().filter(|n| n.op == Op::BcAssign) {
+        if let Some(&plan) = n.consts.first() {
+            // SAFETY: the pool's live plan.
+            exprs.kept.extend(unsafe { crate::bcassign::part_exprs(cx, plan) });
+        }
+    }
     for _ in 0..laid {
         count(classes, "a `for` loop's step laid after its body (cmpForBody)");
     }
@@ -1056,7 +1086,7 @@ fn walk(
                 Err((_, why)) => return Ok(Some(format!("the nested function at {a} is not translated: {why}"))),
             }
         };
-        let mut inner = Vec::new();
+        let mut inner = Exprs::default();
         if let Some(d) = walk(cx, &inner_t.built, &inner_s, classes, depth + 1, &mut inner, false)? {
             return Ok(Some(format!("in the nested function at {a}: {d}")));
         }
@@ -1091,7 +1121,7 @@ fn walk(
             {
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
                 // (the expressions of its inline codes, for [`parts`])
-                exprs.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
+                exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
             }
         }
         for (what, bc, arg) in pairs {
@@ -1122,7 +1152,7 @@ fn walk(
                     }
                 }
             };
-            let mut inner = Vec::new();
+            let mut inner = Exprs::default();
             if let Some(d) = walk(cx, &inner_t.built, &inner_s, classes, depth + 1, &mut inner, false)? {
                 return Ok(Some(format!("in the promise code of {what} of the call at {a}: {d}")));
             }
@@ -1138,15 +1168,14 @@ fn walk(
 /// index, a getter's or setter's `pkg::f` head; the translation's slices of
 /// its code, [`super::Checked::parts`]), each against the code the port
 /// compiled for the same expression of its plan and keeps on it
-/// ([`Comp::arg_code`]), walked as a promise's code is. `exprs` pairs the
-/// translated plans' expressions with the port's (the walk's of the paired
-/// complex assignments, and of each part's code, which come before the
-/// parts inside it).
+/// ([`Comp::arg_code`]), walked as a promise's code is. `exprs` holds the
+/// walks' complex assignments ([`Exprs`]), each part's code's among them,
+/// which come before the parts inside it.
 // R: cmp.R:cmpSubassignDispatch, cmpIndices, cmpSetterDispatch, cmpGetterDispatch
 fn parts(
     cx: &Cx,
     parts: &[(Sexp, Sexp)],
-    exprs: &mut Vec<(Sexp, Sexp)>,
+    exprs: &mut Exprs,
     classes: &mut Vec<(&'static str, usize)>,
     depth: usize,
 ) -> Result<Option<String>, crate::cenv::Need> {
@@ -1154,7 +1183,14 @@ fn parts(
         return Ok(None);
     }
     for &(arg, code_t) in parts {
-        let Some(&(_, arg_s)) = exprs.iter().find(|p| p.0 == arg) else {
+        let Some(&(_, arg_s)) = exprs.paired.iter().find(|p| p.0 == arg) else {
+            // (a part of a complex assignment in dead code, which the
+            // translation drops as the port does: both arms of its value
+            // leave, `O[[i]] <- if (c) break else return(v)` outside a
+            // loop. Its code runs nowhere)
+            if !exprs.kept.contains(&arg) {
+                continue;
+            }
             return Ok(Some(format!(
                 "the inline code of the argument {} is not in a complex assignment the walk paired",
                 deparsed(cx, arg)
@@ -1185,6 +1221,18 @@ fn parts(
         }
     }
     Ok(None)
+}
+
+/// The expressions of the complex assignments' inline codes the walks met
+/// ([`parts`] pairs each part by its expression).
+#[derive(Default)]
+struct Exprs {
+    /// The translated plans' expressions with the port's: the paired
+    /// complex assignments'.
+    paired: Vec<(Sexp, Sexp)>,
+    /// The translated plans' expressions: every complex assignment the
+    /// translation's code keeps, paired or not.
+    kept: Vec<Sexp>,
 }
 
 /// One more of expected class `c` in `classes`.

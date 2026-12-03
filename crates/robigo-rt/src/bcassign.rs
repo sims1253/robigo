@@ -157,6 +157,17 @@ pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
     out
 }
 
+/// The expressions of plan `p`'s steps, as [`part_args`] lists them for
+/// one plan: each step's function and its call's arguments after the
+/// object.
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
+    // SAFETY: the caller's contract.
+    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _)| u).collect() }
+}
+
 /// The expressions of the translated plan `t`'s steps (each step's
 /// function, `pkg::f`, and its call's arguments after the object), each
 /// with the same of the port's plan `s` and where: the expressions whose
