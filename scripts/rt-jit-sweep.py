@@ -27,7 +27,8 @@ hand-offs reported), and checks:
 - auto witnessed against a plain auto run (no witness, no report): the
   same rows and output, so that the witness checks what a plain run runs;
 - always's run of each form of RUN_CHECKED (the script's msweep cut: a
-  value reaching an index's end by a jump) against GNU R's, recorded: a
+  value reaching an index's end by a jump; its x1 cut: a `next` taken
+  out of a complex assignment's value) against GNU R's, recorded: a
   value the translation gets wrong silently is the same in both modes and,
   where the compile is handed off, watched by no witness.
 
@@ -67,7 +68,7 @@ KNOWN_STOPS = [
      "findLocals1 switches on the head's name"),
 ]
 # the forms whose run (f(1000L)) is checked against GNU R's
-RUN_CHECKED = r"^(top:)?m:"
+RUN_CHECKED = r"^(top:)?[mx]:"
 # (id pattern, run pattern, the gap): runs of RUN_CHECKED's forms that may
 # differ from GNU R's, loudly (C1's follow-up f13)
 F13_END = r"^ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code "

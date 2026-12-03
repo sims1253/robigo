@@ -261,6 +261,80 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
     None
 }
 
+/// `b`'s instructions without the translation's bookkeeping for bcEval's
+/// stale `INCLNKSTK` entry ([`crate::ir::F_LINK`]), each jump's target moved
+/// to the instruction it then reaches, and the number of pieces passed
+/// over; None when it has none (the port never has any). A `break` or
+/// `next` leaving a complex assignment's value is a jump in both codes,
+/// compared as any; the translation also sets its loop's flag before it
+/// (an `LdConst` of a logical), clears it where the loop's region starts,
+/// and checks it at the loop's step and end (a `BrFalse` over the
+/// `ErrorCall` that raises not-implemented, to the instruction after it),
+/// where bcEval reads the loop's state with the entry above it and GNU R
+/// fails, which the port does not. Nothing else is passed over: an
+/// `F_LINK` instruction of another shape is compared, and differs.
+// R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext; eval.c:bcEval (GOTO,
+// STEPFOR, ENDLOOPCNTXT)
+fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
+    use crate::ir::F_LINK;
+    let ins = &b.ins;
+    if !ins.iter().any(|i| i.fl & F_LINK != 0) {
+        return None;
+    }
+    let konst = |x: u16| b.consts.get((x as usize).wrapping_sub(crate::code::FIRST_CONST)).copied();
+    let (mut drop, mut n) = (vec![false; ins.len()], 0);
+    for k in 0..ins.len() {
+        let i = &ins[k];
+        if i.fl & F_LINK == 0 || drop[k] {
+            continue;
+        }
+        // SAFETY: the pool's live constants.
+        let logical =
+            || konst(i.e).is_some_and(|c| unsafe { c.typ() == robigo_heap::types::LGLSXP && c.std_len() == 1 });
+        let raise = ins.get(k + 1).is_some_and(|e| {
+            e.op == Op::ErrorCall
+                && e.fl & F_LINK != 0
+                && konst(e.f).is_some_and(|m| {
+                    // SAFETY: as above.
+                    unsafe {
+                        m.typ() == robigo_heap::types::CHARSXP
+                            && String::from_utf8_lossy(m.char_bytes()).contains(super::bctrans::LINK_REGION_JUMP)
+                    }
+                })
+        });
+        match i.op {
+            Op::LdConst if logical() => drop[k] = true,
+            Op::BrFalse if raise && i.target() == k + 2 => {
+                drop[k] = true;
+                drop[k + 1] = true;
+            }
+            _ => continue,
+        }
+        n += 1;
+    }
+    // (the new position of each: a dropped one's is the next kept one's)
+    let mut at = Vec::with_capacity(ins.len() + 2);
+    let mut m = 0;
+    for &d in &drop {
+        at.push(m);
+        m += !d as usize;
+    }
+    at.push(m);
+    at.push(m + 1);
+    let mut out = Vec::with_capacity(m);
+    for (k, i) in ins.iter().enumerate() {
+        if drop[k] {
+            continue;
+        }
+        let mut i = *i;
+        if kinds(i.op).1 || matches!(i.op, Op::TopLoop | Op::Resume | Op::LoopResume) {
+            i.set_target(at.get(i.target()).copied().unwrap_or(usize::MAX));
+        }
+        out.push(i);
+    }
+    Some((out, n))
+}
+
 /// `ins` with cmp.R's `for` loops laid out as the port lays them, and the
 /// number of loops so laid out ([`compare`]'s expected class "a `for`
 /// loop's step laid after its body"). cmpForBody puts the step after the
@@ -329,8 +403,10 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 /// [`exit`]) read as a `Ret` of the value it returns with the visibility
 /// it leaves, a `Return` as one that keeps the visibility, a jump to the
 /// next instruction dropped.
-fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, Vec<Vec<u32>>) {
-    let (ins, laid) = laid_out(&b.ins);
+fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
+    let unlinked = unlinked(b);
+    let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
+    let linked = unlinked.map_or(0, |(_, n)| n);
     let ins = &ins[..];
     // where a chain of jumps from `k` lands, past the clears before a
     // jump (a `break`'s dead temporaries: a switch arm that is a `break`
@@ -580,7 +656,7 @@ fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, Vec<Vec<u32>>) {
     for (vals, n) in phis {
         joins[(n & !JOIN) as usize] = vals;
     }
-    (out, laid, joins)
+    (out, laid, linked, joins)
 }
 
 /// The registers' values at a join that only forward jumps reach, from
@@ -767,28 +843,6 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
-    // a `break` or `next` in a complex assignment's value, in a loop that
-    // is an argument's code: cmp.R's GOTO leaves INCLNKSTK's entry on
-    // bcEval's stack, and GNU R fails after it; the translation raises
-    // not-implemented on that path where the port jumps: the error and
-    // the jump, nothing else (the jump's target is not compared, as the
-    // translation has none). A jump to the error is one to the port's
-    // jump or past it to its target (a `switch` arm that is the `break`:
-    // the port's arm goes to the loop's end)
-    // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext
-    if let (Some(x), Some(y)) = (a, b)
-        && x.op == Op::ErrorCall
-        && says(x, super::bctrans::LINK_REGION_JUMP)
-        && matches!(y.op, Op::Jmp | Op::BackJmp)
-    {
-        return Some(Cover {
-            class: "a jump out of a complex assignment's value in an argument's loop, which the translation refuses",
-            t: vec![i],
-            s: vec![j],
-            alias: std::iter::once((i, j)).chain(y.target.map(|to| (i, to))).collect(),
-            ..Cover::default()
-        });
-    }
     // tryInline guards a base function whose handler then declines
     // (`sum(...)`: cmpBuiltin with `...`) and calls it; the port calls it
     // unguarded. The guarded code is the generic call of the guard's own
@@ -968,7 +1022,7 @@ fn walk(
     exprs: &mut Exprs,
     part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
-    let ((nt, laid, joins_t), (ns, _, joins_s)) = (normalize(t, part), normalize(s, part));
+    let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part), normalize(s, part));
     // (the translation's complex assignments kept: their inline codes are
     // the parts [`parts`] must pair)
     for n in nt.iter().filter(|n| n.op == Op::BcAssign) {
@@ -979,6 +1033,12 @@ fn walk(
     }
     for _ in 0..laid {
         count(classes, "a `for` loop's step laid after its body (cmpForBody)");
+    }
+    for _ in 0..linked {
+        count(
+            classes,
+            "the translation's flag for bcEval's stale INCLNKSTK entry, set, cleared or checked at the loop's step or end",
+        );
     }
     let mut v = Values(HashMap::new(), joins_t, joins_s);
     let (mut skip_t, mut skip_s) = (vec![false; nt.len()], vec![false; ns.len()]);

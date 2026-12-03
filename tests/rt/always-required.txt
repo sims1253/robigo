@@ -150,8 +150,10 @@ tests/rt/jit/compile-route-toplevel-env-syssource.R
 tests/rt/jit/compile-route-toplevel-loop-return.R
 tests/rt/jit/compile-route-toploop-twins.R
 tests/rt/jit/compile-route-tz-cache.R
+tests/rt/jit/compile-route-value-break-last.R
 tests/rt/jit/compile-route-value-jump-handoff.R
 tests/rt/jit/compile-route-value-jump-shapes.R
+tests/rt/jit/compile-route-value-jump-taken.R
 tests/rt/jit/compile-route-value-leaves-parts.R
 tests/rt/jit/compile-scratch.R
 tests/rt/jit/compile-traceback-keep-source.R

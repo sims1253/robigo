@@ -575,6 +575,52 @@ local({
     if (length(intersect(out, have)) || !all(out %in% want))
         stop("the msweep cut's f13 pairs are not what it holds out: ", paste(MWF13, collapse = ", "))
 })
+# A `next` taken in a complex assignment's value, in a `while` or `repeat`
+# that is an argument (round 13's review's x1.R): cmp.R's GOTO leaves
+# INCLNKSTK's entry on bcEval's stack, which only the loop's own end
+# reads; the loop left by `return` or an error, GNU R has the value. Each
+# form forces the hand-off (`.xid(1, 2)`), so the translation runs it.
+# 8 carriers, 5 shapes of the jump, 4 loops, 2 ways out: each of the 320
+# met once, the value (2) and the loop's wrapper (6) rotating, so that
+# every (wrapper, way out) and (value, carrier) pair is met (checked
+# after). GNU R's value of each run is recorded, as msweep's.
+XC <- list(
+    ll  = list(quote(O <- list()), quote(O[[i]] <- X)), vec = list(quote(O <- integer(0)), quote(O[i] <- X)),
+    dol = list(quote(O <- list(a = 0L)), quote(O$a <- X)),
+    nam = list(quote(O <- c(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7)), quote(names(O)[i] <- X)),
+    mat = list(quote(O <- matrix(0L, 7L, 2L)), quote(O[i, 1L] <- X)), att = list(quote(O <- 1L), quote(attr(O, "k") <- X)),
+    nst = list(quote(O <- list(list(), 2L)), quote(O[[1L]][[i]] <- X)), sup = list(quote(O <- list()), quote(O[[i]] <<- X)))
+XJ <- alist(ifn = if (i %% 2L == 0L) next else V, ifn2 = if (i %% 2L == 1L) V else next,
+            swn = switch(2L - i %% 2L, V, next), brn = { if (i %% 2L == 0L) next; V },
+            and = if (i %% 2L == 0L && TRUE) next else V)
+XV <- alist(int = i * 10L, chr = paste0("v", i))
+XL <- alist(rep = repeat { i <- i + 1L; EXIT; ASG }, whl = while (TRUE) { i <- i + 1L; EXIT; ASG },
+            whc = while (i < 100L) { i <- i + 1L; EXIT; ASG }, rp2 = repeat { i <- i + 1L; ASG; EXIT })
+XE <- alist(ret = if (i > n) return(O), stp = if (i > n) stop("out"))
+XW <- alist(id = .xid(LOOP), tc = tryCatch(LOOP, error = function(e) NULL), sw = suppressWarnings(LOOP),
+            inv = invisible(LOOP), loc = local(LOOP, environment()),
+            wch = withCallingHandlers(LOOP, warning = function(w) NULL))
+local({
+    sub <- function(e, l) do.call(substitute, list(e, l))
+    k <- 0L
+    for (c in names(XC)) for (j in names(XJ)) for (l in names(XL)) for (e in names(XE)) {
+        v <- names(XV)[[1L + (k %/% 2L) %% length(XV)]]
+        w <- names(XW)[[1L + (k %/% 2L) %% length(XW)]]
+        k <- k + 1L
+        asg <- sub(XC[[c]][[2L]], list(X = sub(XJ[[j]], list(V = XV[[v]]))))
+        call <- sub(XW[[w]], list(LOOP = sub(XL[[l]], list(EXIT = XE[[e]], ASG = asg))))
+        add(paste0("x:", paste(c, j, v, l, e, w, sep = "/")), if (e == "stp")
+            bquote({ n <- 5L; if (n > 99L) .xid(1, 2); .(XC[[c]][[1L]]); i <- 0L; tryCatch(.(call), error = function(e) NULL); O })
+        else bquote({ n <- 5L; if (n > 99L) .xid(1, 2); .(XC[[c]][[1L]]); i <- 0L; .(call); "end" }))
+        meet("x1", "cjle", c, j, l, e); meet("x1", "we", w, e); meet("x1", "vc", v, c)
+    }
+    want <- c(paste("x1\rcjle", do.call(paste, c(expand.grid(names(XC), names(XJ), names(XL), names(XE),
+                                                            stringsAsFactors = FALSE), sep = "\r")), sep = "\r"),
+              paste("x1\rwe", outer(names(XW), names(XE), paste, sep = "\r"), sep = "\r"),
+              paste("x1\rvc", outer(names(XV), names(XC), paste, sep = "\r"), sep = "\r"))
+    miss <- setdiff(want, ls(met, all.names = TRUE))
+    if (length(miss)) stop("the x1 cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
+})
 local({
     pairs <- function(tag, u, v) paste("jump", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
     want <- c(pairs("aw", names(JA), names(JW)), pairs("ai", names(JA), JIN), pairs("wi", names(JW), JIN),

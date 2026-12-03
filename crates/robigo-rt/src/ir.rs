@@ -62,6 +62,12 @@ pub const F_VIS: u8 = 16;
 /// `CallBuiltin`: the argument window is followed by one name slot per
 /// argument.
 pub const F_NAMES: u8 = 32;
+/// The translation's own bookkeeping, which runs as the op says and which
+/// the crosscheck passes over: the flag of a loop a `break` or `next` left
+/// `INCLNKSTK`'s entry under (bcEval's stale stack entry), set
+/// (`LdConst`), and its check at the loop's step or end (`BrFalse` over
+/// the `ErrorCall`) (`compile::bctrans`).
+pub const F_LINK: u8 = 64;
 
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).

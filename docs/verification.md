@@ -1039,7 +1039,11 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    32 places by 37 atoms, cut to one per pair, the wrapper rotating over
    a loop, a handed-off loop, a promise, a nested function, a `repeat`
    and a loop at top level; and `return` itself as the index, in the
-   handed-off loop and at top level) also have GNU R's run recorded, and
+   handed-off loop and at top level), and the forms of a `next` taken out
+   of a complex assignment's value in a `while` or `repeat` that is an
+   argument, handed off (8 carriers, 5 shapes of the jump, 4 loops, 2 ways
+   out: each of the 320 once, the value and the wrapper rotating), also
+   have GNU R's run recorded, and
    `always`'s run must be it: a silent wrong value is the same in both
    modes, and where the compile is handed off no witness watches it. A
    form of the script's `KNOWN_STOPS` (GNU R stops in a runtime function

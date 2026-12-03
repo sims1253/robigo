@@ -472,9 +472,12 @@ enum What {
         sym: Sexp,
         call: Sexp,
     },
-    /// `STARTLOOPCNTXT`'s context: the `Loop` instruction's index.
+    /// `STARTLOOPCNTXT`'s context: the `Loop` instruction's index, and
+    /// the register of its flag when a `break` or `next` of the loop
+    /// leaves an `INCLNKSTK` region ([`link_flagged`]).
     LoopCtx {
         at: usize,
+        flag: Option<Reg>,
     },
     /// A complex assignment's value on GNU R's stack (the target's cell,
     /// a left-hand value, the right-hand side's copy): pass 1's only.
@@ -611,42 +614,66 @@ struct Tr {
     /// Pass 2: the last instruction of a complex assignment translated
     /// whole.
     skip_to: Option<usize>,
+    /// Whether the code has an `INCLNKSTK` (a loop's `break` or `next` can
+    /// leave its region: [`link_flagged`]).
+    link: bool,
 }
 
-/// What a jump out of an `INCLNKSTK` region raises ([`Tr::leaves_link_region`]):
-/// the crosscheck's class for it reads the message.
-pub(crate) const LINK_REGION_JUMP: &str =
-    "a 'break' or 'next' taken in the value of a complex assignment, in a loop of an argument";
+/// What a loop's step or end raises after a `break` or `next` of the loop
+/// left an `INCLNKSTK` region ([`link_regions_left`]), where bcEval reads
+/// its loop's state off a stack that still holds the region's entry: the
+/// crosscheck's tests read the message.
+pub(crate) const LINK_REGION_JUMP: &str = "a loop's step or end after a 'break' or 'next' left the value \
+     of a complex assignment, in a loop of an argument";
+
+/// How many `INCLNKSTK`…`DECLNKSTK` regions the `GOTO` at instruction `q`
+/// leaves (0: none), their entries left on bcEval's stack. cmp.R emits the
+/// two opcodes as nested pairs in code order (around a complex
+/// assignment's value, cmpComplexAssign), so the regions around `q` are
+/// the unmatched `INCLNKSTK`s before it, innermost first, paired with the
+/// unmatched `DECLNKSTK`s after it; a jump to an `INCLNKSTK` or before it,
+/// or past its `DECLNKSTK`, leaves that region and those inside it.
+// R: cmp.R:cmpComplexAssign; eval.c:bcEval (GOTO, INCLNKSTK, DECLNKSTK)
+fn link_regions_left(code: &[BcIns], q: usize) -> usize {
+    let Some(&BcIns { op: GOTO, a, .. }) = code.get(q) else { return 0 };
+    let to = a[0] as usize;
+    // (the unmatched `open`s seen walking away from `q`, nearest first)
+    let ends = |code: &mut dyn Iterator<Item = &BcIns>, open: u8, close: u8| {
+        let (mut d, mut out) = (0usize, Vec::new());
+        for c in code {
+            match c.op {
+                x if x == open && d == 0 => out.push(c.at),
+                x if x == open => d -= 1,
+                x if x == close => d += 1,
+                _ => {}
+            }
+        }
+        out
+    };
+    let lo = ends(&mut code[..q].iter().rev(), INCLNKSTK, DECLNKSTK);
+    let hi = ends(&mut code[q + 1..].iter(), DECLNKSTK, INCLNKSTK);
+    lo.iter().zip(&hi).take_while(|&(&lo, &hi)| to <= lo || to > hi).count()
+}
+
+/// The innermost `STARTLOOPCNTXT` whose region holds instruction `q`
+/// (its index): the loop a `break` or `next` there jumps in.
+fn loop_of(code: &[BcIns], q: usize) -> Option<usize> {
+    let at = code.get(q)?.at;
+    (0..q).rev().find(|&p| code[p].op == STARTLOOPCNTXT && code[p].a[1] as usize > at)
+}
+
+/// Whether a `break` or `next` of the loop whose `STARTLOOPCNTXT` is
+/// instruction `p` leaves an `INCLNKSTK` region (checkSkipLoopCntxt gives
+/// any such loop a context: a jump in an assignment's value is not one in
+/// a "loop top" call).
+fn link_flagged(code: &[BcIns], p: usize) -> bool {
+    let end = code[p].a[1] as usize;
+    (p + 1..code.len())
+        .take_while(|&q| code[q].at < end)
+        .any(|q| link_regions_left(code, q) > 0 && loop_of(code, q) == Some(p))
+}
 
 impl Tr {
-    /// Whether a jump from the instruction being translated to code
-    /// position `to` leaves the `INCLNKSTK`…`DECLNKSTK` region it is in,
-    /// the region's entry still on the stack. cmp.R emits the two as
-    /// nested pairs in code order, so the region is the nearest unmatched
-    /// `INCLNKSTK` before and `DECLNKSTK` after; a jump to the `INCLNKSTK`
-    /// or before it, or past the `DECLNKSTK`, leaves.
-    fn leaves_link_region(&self, to: usize) -> bool {
-        if !self.stack.iter().any(|e| matches!(e.what, What::Mark)) {
-            return false;
-        }
-        // (the innermost region's ends: `open` pairs seen walking away)
-        let end = |code: &mut dyn Iterator<Item = &BcIns>, open: u8, close: u8| {
-            let mut d = 0usize;
-            for c in code {
-                match c.op {
-                    x if x == close && d == 0 => return Some(c.at),
-                    x if x == close => d -= 1,
-                    x if x == open => d += 1,
-                    _ => {}
-                }
-            }
-            None
-        };
-        let lo = end(&mut self.code[..self.cur].iter().rev(), DECLNKSTK, INCLNKSTK);
-        let hi = end(&mut self.code[self.cur + 1..].iter(), INCLNKSTK, DECLNKSTK);
-        matches!((lo, hi), (Some(lo), Some(hi)) if to <= lo || to > hi)
-    }
-
     /// The expression bcEval is at, at code position `at`: the constant
     /// the code's `expressionsIndex` names there (what
     /// `R_getBCInterpreterExpression` reports, and an opcode without a
@@ -715,7 +742,7 @@ fn merge(into: &mut [Item], from: &[Item]) -> Result<(), Need> {
             (What::Frame(f), What::Frame(g)) => f.dst == g.dst && f.base == g.base && f.args.len() == g.args.len(),
             (What::Mark, What::Mark) => true,
             (What::For { state: a, .. }, What::For { state: b, .. }) => a == b,
-            (What::LoopCtx { at: a }, What::LoopCtx { at: b }) => a == b,
+            (What::LoopCtx { at: a, .. }, What::LoopCtx { at: b, .. }) => a == b,
             (What::Slot, What::Slot) => true,
             _ => false,
         };
@@ -1234,6 +1261,7 @@ impl<'g> Comp<'g> {
             open: vec![0],
             assigning: Vec::new(),
             skip_to: None,
+            link: dec.iter().any(|c| c.op == INCLNKSTK),
         };
         // the instructions a jump reaches backwards (a loop's head, a for
         // body): reached first by falling in, their stack is kept as their
@@ -1661,6 +1689,40 @@ impl<'g> Comp<'g> {
         meet_jump(t, op, to, st, self.next)
     }
 
+    /// A loop's flag `f` set to `on` (a `break` or `next` leaving an
+    /// `INCLNKSTK` region: bcEval's stale entry on the stack), or cleared
+    /// where the loop's region starts (`F_LINK`: the crosscheck's).
+    fn link_flag(&mut self, f: Reg, on: bool) {
+        let mut ld = Ins::new(Op::LdConst);
+        ld.a = f;
+        ld.e = self.k(self.cx.logical_value(on as i32).sexp());
+        ld.fl |= F_LINK;
+        self.emit(ld);
+    }
+
+    /// At a loop's STEPFOR or ENDLOOPCNTXT, which read the loop's state
+    /// off bcEval's stack from its top: with the loop's flag `f` set, a
+    /// region's entry is above it, and GNU R fails (an empty error, a C
+    /// stack overflow, a segfault); that path raises "not implemented
+    /// yet" (AGENTS rule 6). The `BrFalse` and the `ErrorCall` are
+    /// `F_LINK` (the crosscheck's).
+    // R: eval.c:bcEval (STEPFOR, ENDLOOPCNTXT: GET_FOR_LOOP_INFO,
+    // POP_LOOP_LOCALS, BCNPOP_AND_END_CNTXT)
+    fn link_check(&mut self, f: Reg) -> Result<(), Need> {
+        let nil = self.nil();
+        let mut br = Ins::new(Op::BrFalse);
+        br.b = f;
+        br.e = self.k(nil);
+        br.fl |= F_LINK;
+        let at = self.emit(br);
+        self.unimplemented(nil, LINK_REGION_JUMP)?;
+        let raise = self.pc() - 1;
+        self.ins[raise].fl |= F_LINK;
+        let on = self.pc();
+        self.patch(at, on);
+        Ok(())
+    }
+
     /// The primitive named by symbol `sym` (a builtin or special of the
     /// table), its `PRIMOFFSET`.
     fn prim_of(&self, sym: Sexp) -> Option<usize> {
@@ -1718,14 +1780,33 @@ impl<'g> Comp<'g> {
                 // a `break` or `next` in a complex assignment's value, in a
                 // loop that is an argument's code (cmp.R's INCLNKSTK before
                 // the value, its loop context `gotoOK`): bcEval's GOTO
-                // leaves the region's entry on its stack, and GNU R fails
-                // after it (an empty error, a C stack overflow, a
-                // segfault). That path raises "not implemented yet"
-                // (AGENTS rule 6); the rest of the code is translated
+                // jumps, the regions' entries left on its stack, which
+                // nothing reads but the loop's own step or end
+                // (STEPFOR, ENDLOOPCNTXT), where GNU R fails; left by
+                // `return` or an error, the loop has its value. So the
+                // jump is a jump, the stack at the label the one the
+                // regions began on, and it sets the loop's flag, which
+                // the step and the end check ([`Comp::link_check`])
                 // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext; eval.c:bcEval (GOTO)
-                if t.leaves_link_region(to) {
-                    let nil = self.nil();
-                    return self.unimplemented(nil, LINK_REGION_JUMP);
+                let left = if t.link { link_regions_left(&t.code, t.cur) } else { 0 };
+                if left > 0 {
+                    let cut = (t.stack.iter().enumerate().rev())
+                        .filter(|(_, e)| matches!(e.what, What::Mark))
+                        .nth(left - 1)
+                        .map(|(k, _)| k)
+                        .ok_or(Need::Fail)?;
+                    let st = t.stack[..cut].to_vec();
+                    let Some(Some(f)) = st.iter().rev().find_map(|e| match e.what {
+                        What::LoopCtx { flag, .. } => Some(flag),
+                        _ => None,
+                    }) else {
+                        return Err(Need::Fail);
+                    };
+                    self.link_flag(f, true);
+                    let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
+                    t.patches.push((at, to));
+                    // (no value carried: the loop's label)
+                    return meet(t, to, st, self.next);
                 }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
                 self.jump(t, GOTO, Ins::new(op), to)?;
@@ -2343,6 +2424,15 @@ impl<'g> Comp<'g> {
                         _ => None,
                     })
                     .ok_or(Need::Fail)?;
+                // (a `for` loop's own context, above its state: its flag)
+                let ctx = t.stack.iter().rposition(|e| matches!(e.what, What::LoopCtx { .. }));
+                let state_at = t.stack.iter().rposition(|e| matches!(e.what, What::For { .. }));
+                if let (Some(c), Some(s)) = (ctx, state_at)
+                    && c > s
+                    && let What::LoopCtx { flag: Some(f), .. } = t.stack[c].what
+                {
+                    self.link_check(f)?;
+                }
                 let mut s = Ins::new(Op::ForStep);
                 s.a = state;
                 s.e = self.k(sym);
@@ -2379,15 +2469,36 @@ impl<'g> Comp<'g> {
                 // (registers from here are the region's temporaries)
                 l.a = self.next;
                 let at = self.emit(l);
+                // a loop a `break` or `next` of which leaves an INCLNKSTK
+                // region: its flag, the first of the region's temporaries,
+                // cleared where the region starts (where a `next` from
+                // other code lands too: findcontext's landing restores
+                // bcEval's stack, the stale entries off it)
+                // R: eval.c:bcEval (STARTLOOPCNTXT, CTXT_NEXT)
+                let flag = (t.link && link_flagged(&t.code, t.cur)).then(|| {
+                    let f = self.alloc();
+                    self.link_flag(f, false);
+                    f
+                });
                 let starts = starts_new(t);
-                t.stack.push(Item { what: What::LoopCtx { at }, starts });
+                t.stack.push(Item { what: What::LoopCtx { at, flag }, starts });
                 let st = t.stack.clone();
                 meet_jump(t, STARTLOOPCNTXT, i.a[1] as usize, st, self.next)?;
             }
             ENDLOOPCNTXT => {
-                let Some(Item { what: What::LoopCtx { at }, .. }) = t.stack.pop() else { return Err(Need::Fail) };
+                let Some(Item { what: What::LoopCtx { at, flag }, .. }) = t.stack.pop() else {
+                    return Err(Need::Fail);
+                };
+                // (a `break` from other code lands past the end: its
+                // findcontext restored the stack)
+                if let Some(f) = flag {
+                    self.link_check(f)?;
+                }
                 let end = self.emit(Ins::new(Op::LoopEnd));
                 self.patch(at, end);
+                if let Some(f) = flag {
+                    self.free_to(f);
+                }
             }
             STARTASSIGN | STARTASSIGN2 if !planning => {
                 // pass 2: the assignment whole, `BcAssign` of the plan its

@@ -1,11 +1,13 @@
 # A `break` or `next` in a complex assignment's value, in a loop that is
 # an argument (a promise's code, a builtin's: `id(for …)`, `tryCatch(for
 # …)`): cmp.R puts INCLNKSTK before the value, and the jump is a GOTO that
-# leaves the region with its entry on bcEval's stack. GNU R fails when
-# such a jump is taken; here none is. The translation raises "not
-# implemented yet" on the jump's path only, so the rest runs: it refused
-# the whole code as malformed before, after a hand-off (C1 round 14,
-# Fable's d03). `[[<-`, `$<-`, `names<-` and a plain assignment; `for`,
+# leaves the region with its entry on bcEval's stack, which only the
+# loop's own step or end reads (GNU R fails there; a `next` in a `while`
+# or `repeat` left by `return` or an error has its value:
+# compile-route-value-jump-taken). Here no jump is taken. The translation
+# jumps as bcEval does and raises "not implemented yet" at that step or
+# end only; it refused the whole code as malformed before, after a
+# hand-off (C1 rounds 14 and 15, Fable's d03). `[[<-`, `$<-`, `names<-` and a plain assignment; `for`,
 # `while` and `repeat`; a `switch` as the value; the same shapes kept by
 # V2 (pk, vk, Ak: the switch's arm, which V2 sends to the loop's end, the
 # witness's to compare); and the loop in other places (B to E). The rest
