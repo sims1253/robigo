@@ -46,10 +46,14 @@
 //! frozen, and their own references to frozen objects need nothing: a
 //! frozen object is never freed.
 //!
-//! **Reference counts:** an immortal object's count is not maintained, so a
-//! frozen object's is set to the maximum: it reads as shared, and a modify
-//! of a value base holds copies it (premise 7 measured no perf row doing
-//! one). An unfrozen object keeps that count: shared, sticky.
+//! **Reference counts:** a frozen object keeps its count, and the counts go
+//! on as for an ordinary object ([`Sexp::incref`]: they skip only the
+//! maximum, which the process's shared objects hold). So its count is the
+//! one it would have with the freeze off, and a thaw keeps it. (Until 2026-12-03 the freeze set it to the maximum, the boot bar's
+//! amendment 3: a value base held then read as shared, and
+//! `.Internal("comment<-"(base::nchar, "B"))` wrote into a copy where GNU R
+//! writes into the value; docs/ledger/g3/2026-12-03-h-frozen-counts.md.)
+//! A frozen object pinned for good (`pin_frozen`) keeps counting too.
 //!
 //! **Under the moving collector** (`ROBIGO_GC_MOVE`, chosen before the
 //! boundary: a mover never starts after it) the frozen objects stay where
@@ -73,9 +77,6 @@
 
 use super::*;
 use std::collections::HashSet;
-
-/// What a frozen object's count reads: shared (`MAYBE_SHARED`).
-const FROZEN_REFCNT: u16 = u16::MAX;
 
 /// The edges of one object, collected.
 struct Edges<'a>(&'a mut Vec<Sexp>);
@@ -190,8 +191,9 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     }
 
     /// Freeze `x`: immortal, `FROZEN` and its first store logged (one flag
-    /// store: `make_immortal_raw`'s, with the block already read), the
-    /// shared count, on the frozen list (which is also the walk's queue).
+    /// store: `make_immortal_raw`'s, with the block already read), on the
+    /// frozen list (which is also the walk's queue). Its count is left as
+    /// it is: a frozen object is counted ([`Sexp::incref`]).
     ///
     /// # Safety
     /// `x` is a live object of this heap that is not immortal; `b` is its
@@ -200,13 +202,12 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     unsafe fn freeze(&mut self, x: Sexp, b: *mut Block) {
         // SAFETY: the caller's contract.
         unsafe {
+            // (the heap's own objects only: no other isolate reads a frozen
+            // header, which the counts write, flags::FROZEN)
+            debug_assert!(!crate::shared::is_shared(x), "robigo: a shared object frozen");
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER | flags::FROZEN, true);
-            if x.typ() == CHARSXP {
-                if x.gp() & gp::charsxp::CACHED != 0 {
-                    self.core.immortal_chars += 1;
-                }
-            } else {
-                x.set_refcnt(FROZEN_REFCNT);
+            if x.typ() == CHARSXP && x.gp() & gp::charsxp::CACHED != 0 {
+                self.core.immortal_chars += 1;
             }
             if !b.is_null() {
                 (*b).immortals += 1;
@@ -716,7 +717,7 @@ impl Core {
     /// - the queued objects become ordinary first, so the walk does not
     ///   follow them;
     /// - every frozen object the walk does not reach becomes ordinary (its
-    ///   count stays at the frozen maximum) and leaves the log;
+    ///   count, kept while it was frozen, stays) and leaves the log;
     /// - every frozen object it reaches that points to an ordinary one is
     ///   logged (a root), as at the freeze.
     ///
@@ -1024,7 +1025,7 @@ impl Core {
     }
 
     /// Undo [`Core::make_immortal`] for a frozen object: an ordinary object
-    /// again. Its reference count stays at the frozen maximum (shared).
+    /// again. Its reference count, kept while it was frozen, stays.
     /// The caller takes it out of the frozen set and the log.
     ///
     /// # Safety
@@ -1649,6 +1650,8 @@ mod tests {
             let keep = c.alloc_vector(REALSXP, 1).unwrap();
             let cell = c.alloc_node(LISTSXP, leaf, nil, nil).unwrap();
             let head = c.alloc_node(LISTSXP, keep, cell, nil).unwrap();
+            let before = [head.refcnt(), cell.refcnt(), leaf.refcnt()];
+            assert_eq!(before, [0, 1, 1], "a root, and two objects one cell each holds");
             let n = c.freeze(&mut One(head), |x| x == keep);
             assert_eq!(n, 3, "head, cell and leaf");
             assert!(c.is_frozen(head) && c.is_frozen(cell) && c.is_frozen(leaf));
@@ -1656,12 +1659,22 @@ mod tests {
             // head points to the excluded `keep`: logged at the freeze
             assert_eq!(head.flags() & flags::BARRIER, 0, "a frozen object with an ordinary child is logged");
             assert_ne!(cell.flags() & flags::BARRIER, 0, "one with frozen children only is not");
-            assert_eq!(head.refcnt(), FROZEN_REFCNT, "a frozen object reads as shared");
+            // the freeze keeps the counts, and they go on (GNU R's: no
+            // saturation, which made `comment<-` write into a copy)
+            assert_eq!([head.refcnt(), cell.refcnt(), leaf.refcnt()], before, "the freeze keeps the counts");
             c.check_frozen();
-            // a store of an ordinary object into a frozen one passes the barrier
+            // a store of an ordinary object into a frozen one passes the
+            // barrier, and counts both: the frozen leaf it replaces drops to
+            // 0 (as GNU R's would), the ordinary one gains one
             let young = c.alloc_vector(INTSXP, 1).unwrap();
             cell.store(cell.as_ptr().add(crate::layout::node::OFF_CAR) as *mut Sexp, young);
             assert_eq!(cell.flags() & flags::BARRIER, 0, "the store logged it");
+            assert_eq!((leaf.refcnt(), young.refcnt()), (0, 1), "the store counts the frozen value it drops");
+            // a second reference to a frozen object counts it: MAYBE_SHARED
+            let other = c.alloc_node(LISTSXP, cell, nil, nil).unwrap();
+            assert_eq!(cell.refcnt(), 2, "a frozen object gains a reference");
+            other.store(other.as_ptr().add(crate::layout::node::OFF_CAR) as *mut Sexp, nil);
+            assert_eq!(cell.refcnt(), 1, "and loses it");
             c.check_frozen();
             // a second freeze does nothing
             assert_eq!(c.freeze(&mut One(young), |_| false), 0);
@@ -2309,8 +2322,14 @@ mod tests {
             let head = c.alloc_node(LISTSXP, leaf, nil, nil).unwrap();
             let mut roots = WithFreeze { all: vec![head], freeze: head };
             c.freeze(&mut roots, |_| false);
+            assert_eq!(leaf.refcnt(), 1, "a frozen object keeps its count");
             c.make_immortal(leaf);
             assert!(!c.is_frozen(leaf) && leaf.flags() & flags::IMMORTAL != 0, "pinned");
+            // pinned, it keeps its count, and the counts go on
+            assert_eq!(leaf.refcnt(), 1, "a pinned object keeps its count");
+            leaf.incref();
+            assert_eq!(leaf.refcnt(), 2, "and is counted");
+            leaf.decref();
             // a pinned object without a frozen child leaves no frozen edge
             // behind: no note (step 2; one with one is dirty, below)
             assert_eq!(c.remembered.1.get() & Remembered::DIRTY, 0, "pinning a leaf is not dirty");
@@ -2318,6 +2337,36 @@ mod tests {
             c.frozen_pass(&mut roots);
             assert!(leaf.flags() & flags::IMMORTAL != 0, "a pinned object is never thawed");
             c.check_frozen_reach(&mut roots);
+        }
+    }
+
+    /// A thaw keeps the count the object had while frozen, which the counts
+    /// kept moving (docs/ledger/g3/2026-12-03-h-frozen-counts.md): no
+    /// saturation left behind.
+    #[test]
+    fn a_thawed_object_keeps_the_count_it_was_given_while_frozen() {
+        let mut c = freeze_core();
+        if !c.freeze_enabled() {
+            return;
+        }
+        let nil = c.nil();
+        // SAFETY: fresh objects of this heap; nothing collects.
+        unsafe {
+            let leaf = c.alloc_vector(INTSXP, 1).unwrap();
+            let head = c.alloc_node(LISTSXP, leaf, nil, nil).unwrap();
+            let mut roots = WithFreeze { all: vec![head], freeze: head };
+            c.freeze(&mut roots, |_| false);
+            assert!(c.is_frozen(leaf) && leaf.refcnt() == 1, "frozen, its count kept");
+            // a second holder while frozen, then the frozen edge cut: 2, then 1
+            let holder = c.alloc_node(LISTSXP, leaf, nil, nil).unwrap();
+            assert_eq!(leaf.refcnt(), 2);
+            cut_car(head, nil);
+            assert_eq!(leaf.refcnt(), 1, "the cut drops the frozen edge's count");
+            c.frozen_pass(&mut roots);
+            assert!(!c.is_frozen(leaf) && leaf.flags() & flags::IMMORTAL == 0, "thawed");
+            assert_eq!(leaf.refcnt(), 1, "the thaw keeps the count: the holder's");
+            holder.store(holder.as_ptr().add(crate::layout::node::OFF_CAR) as *mut Sexp, nil);
+            assert_eq!(leaf.refcnt(), 0, "an ordinary object again, counted as one");
         }
     }
 

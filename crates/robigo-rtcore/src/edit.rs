@@ -946,11 +946,7 @@ impl Cx {
     pub fn mark_not_mutable(&mut self, x: Root<'_>) {
         let v = x.bind(self).sexp();
         // SAFETY: a rooted object; the count is a header field.
-        unsafe {
-            if !v.has_flag(robigo_heap::flags::IMMORTAL) {
-                v.set_refcnt(u16::MAX);
-            }
-        }
+        unsafe { v.mark_not_mutable() }
     }
 
     /// GNU R's `MARK_ASSIGNMENT_CALL(call)`: a replacement call built by a

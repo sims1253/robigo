@@ -1279,6 +1279,9 @@ impl Core {
     /// symbols installed from frozen names ran a pass, step 2). Out of line:
     /// `make_immortal` stays the flag store it was (#984's start).
     ///
+    /// Its count goes on, as every immortal object's of a heap does
+    /// ([`Sexp::incref`]; docs/ledger/g3/2026-12-03-h-frozen-counts.md).
+    ///
     /// # Safety
     /// As for [`Core::make_immortal`]; `x` is frozen.
     #[cold]
@@ -1501,13 +1504,30 @@ impl Core {
     /// the poll and the count `alloc_object` makes for a node, with no
     /// memory of this heap (the symbol is the process's).
     fn count_symbol(&mut self) -> Result<(), NeedGc> {
-        let bytes = node::size(SYMSXP).max(GRANULE);
+        self.poll_symbol()?;
+        self.charge_symbol();
+        Ok(())
+    }
+
+    /// [`Core::count_symbol`]'s poll, before the arena makes the symbol.
+    fn poll_symbol(&mut self) -> Result<(), NeedGc> {
         if self.sizes.over_trigger(0) {
-            self.poll_slow(SYMSXP, 1, bytes, 0)?;
+            self.poll_slow_noting(SYMSXP, 1, node::size(SYMSXP).max(GRANULE), 0, false)?;
+        }
+        Ok(())
+    }
+
+    /// [`Core::count_symbol`]'s count and statistics, once the arena has
+    /// made the symbol (its install can refuse a rule's bits:
+    /// `arena::install`). (The statistics force the slow path, so
+    /// [`Core::poll_symbol`] ran it: `retrigger`.)
+    fn charge_symbol(&mut self) {
+        let bytes = node::size(SYMSXP).max(GRANULE);
+        if self.stats_mode != StatsMode::Off {
+            self.note_alloc(SYMSXP, bytes);
         }
         self.count(bytes, 0);
         self.arena_nodes += 1;
-        Ok(())
     }
 
     // ---- the poll word ------------------------------------------------
@@ -1632,9 +1652,17 @@ impl Core {
     // || VHEAP_FREE() < alloc_size) R_gc_internal(alloc_size)`, with
     // R_gc_internal's postponing branch (`!R_GCEnabled`) as the only one:
     // the collection waits for a safepoint
+    #[inline(always)]
+    fn poll_slow(&mut self, t: u8, n: usize, bytes: usize, cells: usize) -> Result<(), NeedGc> {
+        self.poll_slow_noting(t, n, bytes, cells, true)
+    }
+
+    /// [`Core::poll_slow`], noting the allocation for the statistics only
+    /// if `note` (a symbol is noted once the arena has made it:
+    /// [`Core::charge_symbol`]).
     #[cold]
     #[inline(never)]
-    fn poll_slow(&mut self, t: u8, n: usize, bytes: usize, cells: usize) -> Result<(), NeedGc> {
+    fn poll_slow_noting(&mut self, t: u8, n: usize, bytes: usize, cells: usize, note: bool) -> Result<(), NeedGc> {
         if self.fail_armed {
             self.fail_seen += 1;
             if self.fail_seen == self.fail_at {
@@ -1652,7 +1680,7 @@ impl Core {
         if !within || (self.gc_inhibit == 0 && self.sizes.short_after_collection(cells)) {
             return Err(self.refused_at_limit(t, n, cells));
         }
-        if self.stats_mode != StatsMode::Off {
+        if note && self.stats_mode != StatsMode::Off {
             self.note_alloc(t, bytes);
         }
         // (gctorture's countdown waits while a collection is due, as
@@ -2335,8 +2363,10 @@ impl Core {
         // the arena if no heap has made it, with the bits its name gives
         // it: nothing writes a symbol after it is made)
         let c = if printname.is_null() { self.mk_char_hashed(name, name.is_ascii(), 0, h, || {})? } else { printname };
-        self.count_symbol()?;
+        self.poll_symbol()?;
         let s = crate::arena::install(name, h, || SYMBOL_BITS.get().map_or((0, 0), |bits| bits(name)));
+        // charged once it exists: a refused rule leaves no count behind
+        self.charge_symbol();
         // SAFETY: `c` is live (nothing collected since it was made or
         // passed), and a CHARSXP has no children. The immortal symbol is
         // not traced, so its name must be immortal too. HASHASH and
@@ -4001,6 +4031,10 @@ fn not_adopted(id: u32) -> ! {
 /// registered stays; the runtime is the one caller. (Function pointers
 /// cannot be compared to check that a later call gives the same rule: one
 /// function may have several addresses.)
+///
+/// Its header flags may be `flags::NO_TRACKREFS` only: `install` panics on
+/// any other bit before it makes the symbol (a heap bit such as FROZEN on a
+/// process-shared symbol would let two isolates write its header).
 ///
 /// The rule runs under the symbol arena's lock (`arena::install`): it must
 /// take no lock and must not reach a cold `once_excluding_fork` cell, whose

@@ -10,7 +10,7 @@
 #![allow(unsafe_code)]
 
 use crate::sym::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
-use robigo_heap::{Sexp, flags};
+use robigo_heap::Sexp;
 
 /// GNU R's `MISSING_MASK` on a binding cell's gp.
 pub(crate) use robigo_heap::gp::cell::MISSING as MISSING_MASK;
@@ -62,12 +62,8 @@ pub(crate) unsafe fn find(mut chain: Sexp, sym: Sexp, nil: Sexp) -> Option<Sexp>
 /// `x` is live.
 #[inline]
 pub(crate) unsafe fn mark_not_mutable(x: Sexp) {
-    // SAFETY: the caller's contract. Immortal objects keep their count.
-    unsafe {
-        if !x.has_flag(flags::IMMORTAL) {
-            x.set_refcnt(u16::MAX);
-        }
-    }
+    // SAFETY: the caller's contract.
+    unsafe { x.mark_not_mutable() }
 }
 
 /// GNU R's `LOCK_BINDING` on a cell: the value is marked not mutable

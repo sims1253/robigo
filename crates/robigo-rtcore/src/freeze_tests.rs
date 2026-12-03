@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::OwnedIsolate;
+use crate::{OwnedIsolate, RResult};
 
 /// The freeze on for this isolate (the default, but `ROBIGO_GC_FREEZE=0`
 /// may have turned it off), unless a moving mode leaves it off.
@@ -702,6 +702,164 @@ fn phase_one_does_not_count_a_promise_the_frame_binds() {
         cx.collect();
         assert!(cx.finalizers_pending(), "the cycle died, and the child with it");
         cx.check_frozen();
+        Ok::<(), crate::RError>(())
+    })
+    .unwrap();
+}
+
+/// A frozen object keeps its reference count, and the counts go on as with
+/// the freeze off (docs/ledger/g3/2026-12-03-h-frozen-counts.md): the same
+/// counts, read on an isolate with the freeze and on one without, through
+/// the freeze, a second binding (the global environment's), its removal and GNU R's
+/// `MARK_NOT_MUTABLE`. (Until then the freeze set the count to the
+/// maximum, so a value base binds once read as shared, and `comment<-`
+/// wrote into a copy where GNU R writes into it: tests/rt/memory/
+/// freeze-counts.R.)
+#[test]
+#[cfg(not(miri))]
+fn a_frozen_object_is_counted_as_with_the_freeze_off() {
+    fn run(freeze: bool) -> Option<Vec<u16>> {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        if freeze && !freeze_on(cx) {
+            // (ROBIGO_GC_MOVE's modes leave the freeze off)
+            return None;
+        }
+        if !freeze {
+            cx.set_freeze_enabled(false);
+        }
+        let mut counts = Vec::new();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let global = s.root(cx, cx.global_env());
+            let sym = cx.install_rooted(s, b"freeze_counts_value")?;
+            let sym2 = cx.install_rooted(s, b"freeze_counts_alias")?;
+            let v = s.root(cx, cx.alloc_copy(&[1.0, 2.0]).unwrap().finish());
+            cx.define_var(sym, v, base)?;
+            counts.push(v.bind(cx).refcnt());
+            freeze_now(cx);
+            assert_eq!(cx.is_frozen(v.bind(cx)), freeze, "base's value is frozen with the freeze on");
+            counts.push(v.bind(cx).refcnt());
+            // a second binding, the session's
+            cx.define_var(sym2, v, global)?;
+            counts.push(v.bind(cx).refcnt());
+            cx.remove_variable(sym2, global)?;
+            counts.push(v.bind(cx).refcnt());
+            cx.collect();
+            counts.push(v.bind(cx).refcnt());
+            cx.mark_not_mutable(v);
+            counts.push(v.bind(cx).refcnt());
+            cx.check_frozen();
+            Ok::<(), crate::RError>(())
+        })
+        .unwrap();
+        Some(counts)
+    }
+    let Some(on) = run(true) else { return };
+    let off = run(false).unwrap();
+    assert_eq!(on, off, "the counts with the freeze on and off");
+    assert_eq!(on, [1, 1, 2, 1, 1, u16::MAX], "one binding, two, one, MARK_NOT_MUTABLE");
+}
+
+/// A frozen promise whose PRENV is a frozen frame, reachable from base only
+/// through an uncounted edge (a NO_TRACKREFS cell, as GNU R's
+/// `DISABLE_REFCNT`): its count after the freeze is 0, so the one counted
+/// holder a test gives it makes it 1. Its code is a symbol and its value
+/// R_UnboundValue (immortal), so clearing it removes one frozen edge, PRENV.
+/// Returns the promise and the frame, rooted.
+fn frozen_promise_held_uncounted<'s>(
+    cx: &mut crate::Cx,
+    s: crate::Scope<'s>,
+    name: &[u8],
+) -> RResult<(crate::Root<'s>, crate::Root<'s>)> {
+    let base = s.root(cx, cx.base_env());
+    let o = s.out(cx);
+    let frame = o.root();
+    cx.build(o, |cx| cx.new_env(cx.base_env(), true, 0))?;
+    let code = cx.install(b"freeze_test_promise_code").expect("room");
+    let p = s.root(cx, cx.mk_promise(code.as_ref(), frame.bind(cx)).expect("room"));
+    let holder = s.root(cx, cx.cons(cx.nil(), p.bind(cx)).expect("room"));
+    cx.disable_binding_refcnt(holder);
+    let sym = cx.install_rooted(s, name)?;
+    cx.define_var(sym, holder, base)?;
+    freeze_now(cx);
+    assert!(cx.is_frozen(p.bind(cx)) && cx.is_frozen(frame.bind(cx)));
+    assert_eq!(p.bind(cx).refcnt(), 0, "held by the uncounted cell only");
+    Ok((p, frame))
+}
+
+/// After the PRENV clear of a frozen promise, the next collection's pass
+/// thaws the frame (held by a Rust root, not by a freeze root), and the
+/// promise, still reached through its uncounted cell, stays frozen. Only
+/// the clear can have queued the pass.
+fn assert_prenv_clear_noted(cx: &mut crate::Cx, p: crate::Root<'_>, frame: crate::Root<'_>, before: u64) {
+    let nil = cx.nil().sexp();
+    // SAFETY: a rooted promise of this isolate.
+    unsafe { assert_eq!(p.bind(cx).sexp().tag(), nil, "PRENV cleared") };
+    assert!(cx.is_frozen(frame.bind(cx)), "still frozen until the pass");
+    cx.collect();
+    assert_eq!(cx.frozen_passes(), before + 1, "the clear of the frozen PRENV edge is noted");
+    assert!(!cx.is_frozen(frame.bind(cx)), "the pass thawed the frame");
+    assert!(cx.is_frozen(p.bind(cx)), "the promise is still reached");
+    cx.check_frozen();
+}
+
+/// Sol's PR (i) code review, finding 6 (r2 finding 3): with frozen objects
+/// counted, a frozen promise that only an argument list holds reads 1, so
+/// GNU R's `unpromiseArgs` now clears it (until 2026-12-03 its count was the
+/// maximum and nothing cleared it). The clear writes through the barrier:
+/// the frame its PRENV held is unreachable from the frozen set after it,
+/// and the next pass thaws it.
+#[test]
+#[cfg(not(miri))]
+fn unpromise_args_clears_a_frozen_promise_at_count_one() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    if !freeze_on(cx) {
+        return;
+    }
+    cx.scope(|cx, s| {
+        let (p, frame) = frozen_promise_held_uncounted(cx, s, b"freeze_test_unpromise_holder")?;
+        // the argument list, made after the freeze: ordinary, p's one count
+        let args = s.root(cx, cx.cons(p.bind(cx), cx.nil()).expect("room"));
+        assert_eq!(p.bind(cx).refcnt(), 1);
+        cx.collect();
+        let before = cx.frozen_passes();
+        cx.unpromise_args(args);
+        // SAFETY: a rooted list of this isolate.
+        unsafe { assert_eq!(args.bind(cx).sexp().car(), cx.nil().sexp(), "the list dropped the promise") };
+        assert_eq!(p.bind(cx).refcnt(), 0, "and its count");
+        assert_prenv_clear_noted(cx, p, frame, before);
+        Ok::<(), crate::RError>(())
+    })
+    .unwrap();
+}
+
+/// Sol's PR (i) code review r2, finding 2: a closure frame made after the
+/// boot can bind a frozen value. `R_CleanupEnvir` releases a promise only
+/// that frame holds (count 1), through the barrier, as `unpromiseArgs` does.
+#[test]
+#[cfg(not(miri))]
+fn cleanup_envir_clears_a_frozen_promise_at_count_one() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    if !freeze_on(cx) {
+        return;
+    }
+    cx.scope(|cx, s| {
+        let (p, frame) = frozen_promise_held_uncounted(cx, s, b"freeze_test_cleanup_holder")?;
+        let a = cx.install(b"freeze_test_cleanup_a").expect("room");
+        let shape = s.root(cx, cx.new_shape(&[a]).expect("room"));
+        let g = s.root(cx, cx.global_env());
+        let o = s.out(cx);
+        let call = o.root();
+        cx.new_closure_frame(shape, g, g, &[crate::SlotInit::Value(p)], o)?;
+        assert_eq!(p.bind(cx).refcnt(), 1, "the call's frame's binding");
+        cx.collect();
+        let before = cx.frozen_passes();
+        cx.cleanup_envir(call, None);
+        assert_eq!(p.bind(cx).refcnt(), 0, "the binding dropped it");
+        assert_prenv_clear_noted(cx, p, frame, before);
         Ok::<(), crate::RError>(())
     })
     .unwrap();

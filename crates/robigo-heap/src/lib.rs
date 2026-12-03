@@ -267,7 +267,9 @@ impl Sexp {
     /// (an attribute slot that is not a CHARSXP's hash, a node field that
     /// contains an object, a STRSXP/VECSXP/EXPRSXP/WEAKREFSXP element within
     /// its length). `v` must be null or live, and so must the field's old
-    /// value.
+    /// value. `self` is an object of the calling thread's heap, and `v` and
+    /// the old value are of that heap or the process's shared objects: the
+    /// store writes their counts ([`Sexp::incref`]).
     // R: memory.c:SETCAR (and SETCDR, SET_TAG, SET_ATTRIB, SET_VECTOR_ELT)
     #[inline(always)]
     pub unsafe fn store(self, slot: *mut Sexp, v: Sexp) {
@@ -322,19 +324,42 @@ impl Sexp {
     }
 
     // -- reference counts (copy-on-modify, GNU R's REFCNT protocol)
-    /// One more reference; a saturated count stays put (GNU R's REFCNTMAX).
+    /// GNU R's `MARK_NOT_MUTABLE`: the count at its maximum, so every
+    /// writer copies first. The count is the encoding: an object whose
+    /// count is the maximum is not counted any more ([`Sexp::incref`]), and
+    /// the process's shared objects (`shared.rs`, `arena.rs`) are made
+    /// with it, so this never writes one of them.
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
+    #[inline(always)]
+    pub unsafe fn mark_not_mutable(self) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            if self.refcnt() != u16::MAX {
+                self.set_refcnt(u16::MAX);
+            }
+        }
+    }
+    /// One more reference; a saturated count stays put (GNU R's REFCNTMAX).
+    /// Every object of a heap is counted, the immortal and frozen ones too.
+    /// The objects of the process (the shared constants, the symbols and
+    /// their names) hold the maximum from their creation, so no isolate
+    /// writes their headers (docs/ledger/g3/2026-12-03-h-frozen-counts.md).
+    ///
+    /// # Safety
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
     #[inline(always)]
     pub unsafe fn incref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if self.has_flag(flags::IMMORTAL) {
-                return;
-            }
             let c = self.refcnt();
             if c < u16::MAX {
+                debug_assert!(!crate::shared::is_shared(self), "robigo: a shared object counted");
                 self.set_refcnt(c + 1);
             }
         }
@@ -342,14 +367,13 @@ impl Sexp {
     /// One reference fewer; a saturated count stays put.
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap or
+    /// one of the process's shared objects (whose count, the maximum, this
+    /// never writes).
     #[inline(always)]
     pub unsafe fn decref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if self.has_flag(flags::IMMORTAL) {
-                return;
-            }
             let c = self.refcnt();
             if c > 0 && c < u16::MAX {
                 self.set_refcnt(c - 1);

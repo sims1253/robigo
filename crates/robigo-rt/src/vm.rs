@@ -851,9 +851,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 // value.
                 unsafe {
                     let x = v.k(i.e);
-                    if !x.has_flag(robigo_heap::flags::IMMORTAL) {
-                        x.set_refcnt(u16::MAX);
-                    }
+                    x.mark_not_mutable();
                     act.set(i.a, Slot::object(x));
                 }
                 if i.fl & F_VIS != 0 {
@@ -2144,9 +2142,7 @@ fn for_step_in<const FIRST: bool>(
             let e = unsafe { *(val.std_data() as *const Sexp).add(idx) };
             // SAFETY: as above: ENSURE_NAMEDMAX
             unsafe {
-                if !e.has_flag(robigo_heap::flags::IMMORTAL) {
-                    e.set_refcnt(u16::MAX);
-                }
+                e.mark_not_mutable();
             }
             define_loop_var(cx, act, sym, e)?;
         }
@@ -2155,9 +2151,7 @@ fn for_step_in<const FIRST: bool>(
             let (e, next) = unsafe { (val.car(), val.cdr()) };
             // SAFETY: as above.
             unsafe {
-                if !e.has_flag(robigo_heap::flags::IMMORTAL) {
-                    e.set_refcnt(u16::MAX);
-                }
+                e.mark_not_mutable();
             }
             define_loop_var(cx, act, sym, e)?;
             // `val = CDR(val)` (its link count stays on the head, as GNU R

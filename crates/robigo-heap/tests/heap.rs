@@ -416,6 +416,36 @@ fn symbols_are_unique_and_immortal() {
     unsafe { assert_eq!(c.printname(x).char_bytes(), b"x") };
 }
 
+/// The process's objects (the shared constants, the symbols and their
+/// names) hold the maximum count from their creation, so the counts never
+/// write them; a heap's immortal object is counted
+/// (docs/ledger/g3/2026-12-03-h-frozen-counts.md).
+#[test]
+fn the_process_objects_are_never_counted() {
+    let mut c = core();
+    let x = c.install(b"never_counted").unwrap();
+    unsafe {
+        // the arena's copy of its name (no R value holds it)
+        let name = x.sexp_at(node::OFF_CAR);
+        let shared = [c.nil(), c.na_string(), c.blank_string(), c.unbound(), c.missing_arg(), x, name];
+        for o in shared {
+            assert_eq!(o.refcnt(), u16::MAX, "made at the maximum");
+            o.incref();
+            o.decref();
+            o.mark_not_mutable();
+            assert_eq!(o.refcnt(), u16::MAX, "and never written");
+        }
+        let v = c.alloc_vector(INTSXP, 1).unwrap();
+        c.make_immortal(v);
+        assert_eq!(v.refcnt(), 0);
+        v.incref();
+        assert_eq!(v.refcnt(), 1, "a heap's immortal object is counted");
+        v.decref();
+        v.mark_not_mutable();
+        assert_eq!(v.refcnt(), u16::MAX);
+    }
+}
+
 /// A symbol is the process's (H5): every heap installs the same one, with
 /// one id, and each has its own PRINTNAME, the CHARSXP its own cache gives
 /// for the name, so GNU R's one CHARSXP per string holds in each.

@@ -429,13 +429,12 @@ pub fn expr_code(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile) -> R
 /// GNU R's `ENSURE_NAMEDMAX` / `MARK_NOT_MUTABLE`.
 ///
 /// # Safety
-/// `x` is live.
+/// `x` is live, and an object of the calling thread's isolate or a
+/// process-shared one ([`Sexp::mark_not_mutable`]).
 pub unsafe fn mark_not_mutable(x: Sexp) {
     // SAFETY: the caller's contract.
     unsafe {
-        if !x.has_flag(robigo_heap::flags::IMMORTAL) {
-            x.set_refcnt(u16::MAX);
-        }
+        x.mark_not_mutable();
     }
 }
 

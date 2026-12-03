@@ -641,7 +641,7 @@ pub(crate) fn symbols(rsyms: &[Sexp; RSym::ALL.len()]) -> [Sexp; SYMBOLS] {
 }
 
 /// `R_FalseValue`, `R_TrueValue` and `R_LogicalNAValue` of a new heap
-/// (names.c's `InitNames` makes them; `MARK_NOT_MUTABLE`: a saturated
+/// (memory.c's `InitMemory` makes them; `MARK_NOT_MUTABLE`: a saturated
 /// count).
 pub(crate) fn logicals(core: &mut robigo_heap::Core) -> [Sexp; 3] {
     const NAMES: [&str; 3] = ["R_FalseValue", "R_TrueValue", "R_LogicalNAValue"];
@@ -651,7 +651,7 @@ pub(crate) fn logicals(core: &mut robigo_heap::Core) -> [Sexp; 3] {
         // SAFETY: fresh, a logical vector of one element.
         unsafe {
             *(x.std_data() as *mut i32) = v;
-            x.set_refcnt(u16::MAX);
+            x.mark_not_mutable();
         }
         x
     })

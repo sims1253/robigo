@@ -123,18 +123,20 @@ fn head(s: Slot) -> Option<u64> {
     s.as_mark().filter(|w| w & HEAD != 0)
 }
 
-/// `INCREMENT_LINKS` (`inc`) or `DECREMENT_LINKS` of the object in each of
+/// `INCREMENT_LINKS` (`INC`) or `DECREMENT_LINKS` of the object in each of
 /// the slots `st` (unboxed, empty and marked slots hold none).
 ///
 /// # Safety
-/// Each object slot holds a live object; for a decrement, an increment of
-/// the same objects raised their counts.
+/// The slots are the calling thread's isolate's, and each object slot holds
+/// a live object of that isolate or a process-shared one (the counts are
+/// written, frozen objects' too); for a decrement, an increment of the same
+/// objects raised their counts.
 #[inline(always)]
-unsafe fn links(st: &[Slot], inc: bool) {
+unsafe fn links<const INC: bool>(st: &[Slot]) {
     for s in st {
         if let Some(x) = s.as_object() {
             // SAFETY: the caller's contract; the count is a header field.
-            unsafe { if inc { x.incref() } else { x.decref() } }
+            unsafe { if INC { x.incref() } else { x.decref() } }
         }
     }
 }
@@ -144,17 +146,17 @@ unsafe fn links(st: &[Slot], inc: bool) {
 /// # Safety
 /// As for [`links`].
 #[inline(always)]
-unsafe fn links_less(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, usize), inc: bool) {
+unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, usize)) {
     // SAFETY: the caller's contract.
     unsafe {
         if s1 <= s0 || s1 <= lo || s0 >= hi {
-            links(&st[lo..hi], inc);
+            links::<INC>(&st[lo..hi]);
         } else {
             if lo < s0 {
-                links(&st[lo..s0], inc);
+                links::<INC>(&st[lo..s0]);
             }
             if s1 < hi {
-                links(&st[s1..hi], inc);
+                links::<INC>(&st[s1..hi]);
             }
         }
     }
@@ -170,10 +172,11 @@ unsafe fn links_less(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, us
 ///
 /// # Safety
 /// `from..to` is below the stack's depth, and its slots hold what they held
-/// when the range was linked (for a decrement).
+/// when the range was linked (for a decrement). (`cx` is the calling
+/// thread's, so are its stack and, as [`links`] requires, the objects.)
 // R: eval.c:INCLNK_stack_commit, eval.c:DECLNK_stack
 #[inline(never)]
-unsafe fn walk(cx: &Cx, from: usize, to: usize, inc: bool) {
+unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
     // SAFETY: the slots below the depth are live, and nothing writes them
     // while the walk runs: it changes link counts (header fields) only.
     let st = unsafe { cx.stack_slots(0, cx.stack_depth()) };
@@ -189,23 +192,27 @@ unsafe fn walk(cx: &Cx, from: usize, to: usize, inc: bool) {
             let r = (regs.0.max(from), regs.1.min(to));
             if r.0 < r.1 {
                 // SAFETY: the caller's contract.
-                unsafe { links_less(st, r, skip, inc) };
+                unsafe { links_less::<INC>(st, r, skip) };
             }
             i = regs.1;
         }
     }
     // then each head in the range, its registers, and the roots between
+    // (`find`, its index from the slot's address: `position`'s counter is
+    // one more induction variable in the scan, which LLVM can also tie to
+    // the registers' bound, +0.6% on the assignment rows; the frozen-counts
+    // ledger, docs/ledger/g3/2026-12-03-h-frozen-counts.md)
     while i < to {
-        match st[i..to].iter().position(|&s| head(s).is_some()) {
+        match st[i..to].iter().find(|&&s| head(s).is_some()) {
             None => break,
-            Some(k) => {
-                let h = i + k;
-                let Some(w) = head(st[h]) else { unreachable!("robigo: a head scan found no head") };
+            Some(found) => {
+                let h = (found as *const Slot as usize - st.as_ptr() as usize) / size_of::<Slot>();
+                let Some(w) = head(*found) else { unreachable!("robigo: a head scan found no head") };
                 let (regs, skip) = frame_at(st, h, w);
                 let r = (regs.0, regs.1.min(to));
                 if r.0 < r.1 {
                     // SAFETY: the caller's contract.
-                    unsafe { links_less(st, r, skip, inc) };
+                    unsafe { links_less::<INC>(st, r, skip) };
                 }
                 i = regs.1.max(h + 1);
             }
@@ -217,7 +224,8 @@ unsafe fn walk(cx: &Cx, from: usize, to: usize, inc: bool) {
 /// counting).
 ///
 /// # Safety
-/// `x` is a live object.
+/// `x` is a live object of the calling thread's isolate, or a process-shared
+/// one ([`Sexp::incref`]).
 #[inline]
 pub unsafe fn increment_links(x: Sexp) {
     // SAFETY: the caller's contract.
@@ -227,7 +235,8 @@ pub unsafe fn increment_links(x: Sexp) {
 /// `DECREMENT_LINKS(x)`.
 ///
 /// # Safety
-/// `x` is a live object whose links an earlier [`increment_links`] raised.
+/// `x` is a live object whose links an earlier [`increment_links`] raised,
+/// as for [`increment_links`].
 #[inline]
 pub unsafe fn decrement_links(x: Sexp) {
     // SAFETY: the caller's contract.
@@ -249,7 +258,7 @@ pub fn commit(cx: &Cx) -> usize {
     if c < t {
         // SAFETY: `c..t` lies below the stack's depth (the marks never
         // exceed it while an operation that set them is running).
-        unsafe { walk(cx, c, t, true) };
+        unsafe { walk::<true>(cx, c, t) };
         m.committed.set(t);
     }
     old
@@ -269,7 +278,7 @@ pub fn release(cx: &Cx, old: usize) {
             // operation that holds them has not returned, so they have not
             // changed (the activations and frames below it are suspended,
             // each in the same instruction, its skipped registers too).
-            unsafe { walk(cx, old, c, false) };
+            unsafe { walk::<false>(cx, old, c) };
             m.committed.set(old);
         }
         m.top.set(old);
@@ -305,9 +314,11 @@ impl Linked {
     /// A guard for slots from `base`, none linked yet.
     ///
     /// # Safety
-    /// The slots stay live value-stack slots until the guard is released or
-    /// dropped (a scope's, closed after the guard goes), and each slot
-    /// [`Linked::link_next`] counts holds an object then.
+    /// The slots stay live value-stack slots of the calling thread's
+    /// isolate until the guard is released or dropped (a scope's, closed
+    /// after the guard goes), on that thread, and each slot
+    /// [`Linked::link_next`] counts holds an object of that isolate or a
+    /// process-shared one then ([`increment_links`]).
     pub unsafe fn slots(base: std::ptr::NonNull<robigo_rtcore::Slot>) -> Linked {
         Linked { held: Held::Slots { base, n: 0 } }
     }
@@ -316,8 +327,10 @@ impl Linked {
     /// cars the caller links as it appends them.
     ///
     /// # Safety
-    /// As for [`Linked::slots`]: the slot stays live, and holds the list (or
-    /// nothing) until the guard goes.
+    /// As for [`Linked::slots`]: the slot, the calling thread's isolate's,
+    /// stays live, and holds the list (or nothing) until the guard goes on
+    /// that thread; the list's cells and cars are that isolate's or
+    /// process-shared.
     pub unsafe fn list(head: robigo_rtcore::Root<'_>) -> Linked {
         let p = std::ptr::NonNull::new(head.as_ptr() as *mut robigo_rtcore::Slot).unwrap();
         Linked { held: Held::List { head: p } }
@@ -326,7 +339,8 @@ impl Linked {
     /// `INCREMENT_LINKS` of the object in the next slot.
     ///
     /// # Safety
-    /// That slot holds a live object.
+    /// That slot holds a live object of the calling thread's isolate or a
+    /// process-shared one, as [`Linked::slots`] requires.
     pub unsafe fn link_next(&mut self) {
         if let Held::Slots { base, n } = &mut self.held {
             // SAFETY: the caller's contract.

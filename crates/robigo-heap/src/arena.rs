@@ -198,6 +198,8 @@ impl Inner {
             *(p.add(sym::OFF_ID) as *mut u64) = (sym_hash(name.char_bytes()) as u64) << 32 | id as u64;
             s.set_flags_raw(s.flags() | flags::IMMORTAL | flags::BARRIER | bits.0);
             s.set_gp(s.gp() | bits.1);
+            // the process's: never counted (`Sexp::incref`)
+            s.set_refcnt(u16::MAX);
             s
         }
     }
@@ -223,10 +225,16 @@ impl Inner {
                 x.set_gp(gp::charsxp::ASCII);
             }
             x.set_flags_raw(x.flags() | flags::IMMORTAL | flags::BARRIER);
+            x.set_refcnt(u16::MAX);
             x
         }
     }
 }
+
+/// The header flags a symbol rule (`gc::set_symbol_bits`) may give a new
+/// symbol: GNU R's `DISABLE_REFCNT(R_LastvalueSymbol)`. Any other bit is
+/// refused before the symbol is made.
+pub(crate) const SYMBOL_RULE_FLAGS: u8 = flags::NO_TRACKREFS;
 
 /// The symbol named `name`, whose [`hash_bytes`] is `h`, made if no heap of
 /// the process has made it; `bits` gives a new one its name's bits. Never
@@ -240,8 +248,18 @@ pub(crate) fn install(name: &[u8], h: u32, bits: impl FnOnce() -> (u8, u16)) -> 
         if let Some(s) = a.names.as_ref().and_then(|t| t.find(h, name)) {
             return s;
         }
+        // the rule's bits before anything is made: a symbol is the
+        // process's, and its header is never written after it is published,
+        // so the heap's own bits (IMMORTAL, BARRIER, FROZEN, SLOTS ...) are
+        // refused, not stored (Sol's PR (i) code review, finding 1)
+        let b = bits();
+        assert!(
+            b.0 & !SYMBOL_RULE_FLAGS == 0,
+            "robigo: a symbol rule gives header bits {:#04x}; only NO_TRACKREFS is a symbol's",
+            b.0
+        );
         let n = a.new_name(name, h);
-        let s = a.new_symbol(n, bits());
+        let s = a.new_symbol(n, b);
         // SAFETY: published now, complete: its record is.
         unsafe { a.names.get_or_insert_with(|| SymTable::with_slots(crate::symtab::SLOTS)).insert(s) };
         s
