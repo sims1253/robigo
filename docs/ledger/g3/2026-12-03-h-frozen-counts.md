@@ -159,7 +159,7 @@ change, on the same machine).
 
 *The perf gate*, on b0cadeef5. Later commits change code too (a symbol's
 charge and statistics after the arena makes it, `gc.rs`): the run on the
-final head is part of the gate, and its result is added below when read.
+final head is part of the gate; its result follows this run's.
 
     scripts/perf.py rt-bars --robigo-rt <this change> --main <main> --jobs 6
 
@@ -178,6 +178,22 @@ No failure, over 28 rows (limits: 0.5% instructions, 2.0% peak RSS).
   the `links::walk` scan).
 - Peak RSS: binarytrees 29,492 against 29,492 KiB, listgrow 53,088 against
   52,960 (+0.24%, 2.3% under GNU R's cap), churn 87,272 against 87,136.
+
+*The perf gate on the final head*, 98443e012, the same command and the
+same main binary, run as the gate's second step (2026-12-03):
+
+- this change: release robigo-rt of 98443e012, sha256 b37819187e92…acaf8,
+  build ID 00efb5be….
+
+No failure, over 28 rows (limits: 0.5% instructions, 2.0% peak RSS).
+- The worst signed instruction change is `env-fn`, +0.0002% (1,932.395
+  against 1,932.390 per iteration), then `d0-attributes`, +0.0001%. No
+  other row is above main.
+- The faster rows are those of b0cadeef5, to the last digit shown:
+  `guard-dollar-assign` −3.17%, `guard-subassign-dbl` −2.56%, `d0-names`
+  −2.48%, `grow-dbl` −2.06%, `scalars` −1.88%, `guard-dots` −0.42%.
+- Peak RSS: binarytrees 29,488 against 29,496 KiB, listgrow 53,096 against
+  53,104 (2.3% under GNU R's cap), churn 87,272 against 87,280.
 
 *Copies.* A measurement build counts every `duplicate` and
 `shallow_duplicate` call, by the type of the object copied, and prints the
