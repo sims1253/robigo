@@ -1512,15 +1512,21 @@ impl Core {
     /// [`Core::count_symbol`]'s poll, before the arena makes the symbol.
     fn poll_symbol(&mut self) -> Result<(), NeedGc> {
         if self.sizes.over_trigger(0) {
-            self.poll_slow(SYMSXP, 1, node::size(SYMSXP).max(GRANULE), 0)?;
+            self.poll_slow_noting(SYMSXP, 1, node::size(SYMSXP).max(GRANULE), 0, false)?;
         }
         Ok(())
     }
 
-    /// [`Core::count_symbol`]'s count, once the arena has made the symbol
-    /// (its install can refuse a rule's bits: `arena::install`).
+    /// [`Core::count_symbol`]'s count and statistics, once the arena has
+    /// made the symbol (its install can refuse a rule's bits:
+    /// `arena::install`). (The statistics force the slow path, so
+    /// [`Core::poll_symbol`] ran it: `retrigger`.)
     fn charge_symbol(&mut self) {
-        self.count(node::size(SYMSXP).max(GRANULE), 0);
+        let bytes = node::size(SYMSXP).max(GRANULE);
+        if self.stats_mode != StatsMode::Off {
+            self.note_alloc(SYMSXP, bytes);
+        }
+        self.count(bytes, 0);
         self.arena_nodes += 1;
     }
 
@@ -1646,9 +1652,17 @@ impl Core {
     // || VHEAP_FREE() < alloc_size) R_gc_internal(alloc_size)`, with
     // R_gc_internal's postponing branch (`!R_GCEnabled`) as the only one:
     // the collection waits for a safepoint
+    #[inline(always)]
+    fn poll_slow(&mut self, t: u8, n: usize, bytes: usize, cells: usize) -> Result<(), NeedGc> {
+        self.poll_slow_noting(t, n, bytes, cells, true)
+    }
+
+    /// [`Core::poll_slow`], noting the allocation for the statistics only
+    /// if `note` (a symbol is noted once the arena has made it:
+    /// [`Core::charge_symbol`]).
     #[cold]
     #[inline(never)]
-    fn poll_slow(&mut self, t: u8, n: usize, bytes: usize, cells: usize) -> Result<(), NeedGc> {
+    fn poll_slow_noting(&mut self, t: u8, n: usize, bytes: usize, cells: usize, note: bool) -> Result<(), NeedGc> {
         if self.fail_armed {
             self.fail_seen += 1;
             if self.fail_seen == self.fail_at {
@@ -1666,7 +1680,7 @@ impl Core {
         if !within || (self.gc_inhibit == 0 && self.sizes.short_after_collection(cells)) {
             return Err(self.refused_at_limit(t, n, cells));
         }
-        if self.stats_mode != StatsMode::Off {
+        if note && self.stats_mode != StatsMode::Off {
             self.note_alloc(t, bytes);
         }
         // (gctorture's countdown waits while a collection is due, as

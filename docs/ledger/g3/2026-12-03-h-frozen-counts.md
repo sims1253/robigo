@@ -157,8 +157,9 @@ frozen objects' headers.
 **Measured** (2026-12-03, release builds of main 1d7cffab5 and of this
 change, on the same machine).
 
-*The perf gate*, on b0cadeef5 (the commits after it change this entry,
-tests, and safety comments only, which compile to the same code):
+*The perf gate*, on b0cadeef5. Later commits change code too (a symbol's
+charge and statistics after the arena makes it, `gc.rs`): the run on the
+final head is part of the gate, and its result is added below when read.
 
     scripts/perf.py rt-bars --robigo-rt <this change> --main <main> --jobs 6
 
