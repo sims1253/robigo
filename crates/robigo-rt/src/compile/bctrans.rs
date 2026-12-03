@@ -425,9 +425,6 @@ struct Sub {
     sub2: bool,
     /// A complex assignment's getter or setter (on its stack's values).
     assign: bool,
-    /// For a getter or setter, its assignment: `t.assigning`'s length
-    /// when it began.
-    asg: usize,
 }
 
 /// A pushed argument.
@@ -493,9 +490,12 @@ struct Assign {
     sym: Sexp,
     getters: Vec<Step>,
     setters: Vec<Step>,
-    /// A `_N` getter or setter of it never reached its end instruction
-    /// ([`end_subset`] dropped it): the plan cannot hold it.
-    lost: bool,
+    /// Its getters' and setters' dispatch starts (`STARTSUBSET`,
+    /// `STARTSUBASSIGN` and their `2` and `_N` forms): each records its
+    /// step at its end instruction (a `_N` start's subset instruction, the
+    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), unless that end is dead
+    /// code.
+    begun: usize,
 }
 
 /// A getter or setter of a complex assignment: what its opcodes say.
@@ -729,15 +729,36 @@ fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch, cmpSwitch, cmpIf
 fn meet_carrying(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     let k = t.ix.get(to).ok_or(Need::Fail)?;
-    let d = st.len();
     let saved = t.open.clone();
-    if t.open.len() <= d {
-        t.open.resize(d + 1, 0);
-    }
-    t.open[d] = k;
+    carry_open(&mut t.open, st.len(), k);
     let r = meet(t, to, st, next);
     t.open = saved;
     r
+}
+
+/// A value at depth `d - 1` that the instruction `k` (a label) receives:
+/// the code toward the slot above begins there.
+fn carry_open(open: &mut Vec<usize>, d: usize, k: usize) {
+    if open.len() <= d {
+        open.resize(d + 1, 0);
+    }
+    open[d] = k;
+}
+
+/// The jump of the instruction being translated (`op`) to the label `to`,
+/// with the stack `st`: [`meet_carrying`] or [`meet`], as [`jump_of`]'s
+/// closed list says what `op` leaves there. Every jump of [`Comp::op`]
+/// meets its label here (STARTFOR's fall into the body, the back-edge's
+/// target, is not a jump).
+fn meet_jump(t: &mut Tr, op: u8, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
+    let (_, carry) = jump_of(op).ok_or(Need::Fail)?;
+    let carrying = match carry {
+        Carry::Nothing => false,
+        Carry::Top => true,
+        // a forward jump right after the instruction that wrote the top
+        Carry::ArmValue => to > t.code[t.cur].at && t.open.get(st.len()) == Some(&t.cur),
+    };
+    if carrying { meet_carrying(t, to, st, next) } else { meet(t, to, st, next) }
 }
 
 /// Two paths' `open` met: the code toward a slot begins after both paths'
@@ -758,18 +779,13 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
 /// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
 /// runs, and its label, where the outer one's is, is reached by the inner
 /// dispatch's jump only). A complex assignment's getter or setter dropped
-/// so marks its assignment lost.
+/// so never records its step, which its assignment's end counts
+/// ([`Assign::begun`]).
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
 fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
     let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
     let j = t.subsets.iter().rposition(|s| s.to == next).ok_or_else(mismatch)?;
-    for s in t.subsets.drain(j + 1..) {
-        if s.assign
-            && let Some((_, a)) = s.asg.checked_sub(1).and_then(|d| t.assigning.get_mut(d))
-        {
-            a.lost = true;
-        }
-    }
+    t.subsets.truncate(j + 1);
     t.subsets.pop().ok_or_else(mismatch)
 }
 
@@ -787,6 +803,11 @@ fn record(t: &mut Tr, setter: bool, step: Step) -> Result<(), Need> {
     }
     Ok(())
 }
+
+/// The steps a dispatch start records ([`Assign::begun`]): its subset or
+/// subassignment, `_N` (`K_SUB`, `K_SUB2`) or by the default method
+/// (`K_SUB_PUNT`, `K_SUB2_PUNT`).
+const SUB_KINDS: [u8; 4] = [ba::K_SUB, ba::K_SUB2, ba::K_SUB_PUNT, ba::K_SUB2_PUNT];
 
 /// A frame's pushes as a step's arguments' code.
 fn step_args(args: &[PArg]) -> Vec<StepArg> {
@@ -832,6 +853,67 @@ fn falls_through(op: u8) -> bool {
     !matches!(op, RETURN | GOTO | RETURNJMP | SWITCH | STARTFOR)
 }
 
+/// What a jump leaves for the code at its label ([`jump_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Carry {
+    /// The stack as it was: a test popped (`BRIFNOT`, `SWITCH`), or a
+    /// loop's own state (`STARTFOR`, `STEPFOR`, `STARTLOOPCNTXT`).
+    Nothing,
+    /// The value on top is the value of the construct that ends at the
+    /// label, so the code toward the slot above begins there
+    /// ([`meet_carrying`]).
+    Top,
+    /// `GOTO`: the value on top when the instruction before it wrote it (an
+    /// arm of an `if` or a `switch`, ending at the label); else nothing (a
+    /// `break`, a `next`, a loop's back-edge).
+    ArmValue,
+}
+
+/// Where a jump's labels are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Label {
+    /// The instruction's operand of this index.
+    Operand(usize),
+    /// `SWITCH`'s two tables of offsets (constants: operands 2 and 3).
+    Tables,
+}
+
+/// bcEval's jumping instructions, each with its labels and what it leaves
+/// there: the closed list. [`successors`] and every jump the translation
+/// meets ([`meet_jump`]) read it, so a jumping opcode is in it or is not
+/// translated (`Need::Fail`).
+///
+/// | opcode | label | carries |
+/// |---|---|---|
+/// | `GOTO` | operand 0 | an arm's value ([`Carry::ArmValue`]) |
+/// | `BRIFNOT` | operand 1 | nothing (the test popped) |
+/// | `SWITCH` | its offset tables | nothing (the value popped) |
+/// | `STARTFOR` | operand 2 | nothing (the loop's state) |
+/// | `STEPFOR` | operand 0 | nothing (back to the body) |
+/// | `STARTLOOPCNTXT` | operand 1 | nothing (a `break`'s landing) |
+/// | `AND1ST`, `OR1ST` | operand 1 | the first operand's value, the result |
+/// | `STARTSUBSET`, `STARTSUBSET2` and their `_N` | operand 1 | a method's value |
+/// | `STARTSUBASSIGN`, `STARTSUBASSIGN2` and their `_N` | operand 1 | a method's value |
+/// | `BASEGUARD` | operand 1 | the call's value `eval` pushes, where its label is reached ([`Comp::guard_joins`]; the failed guard's path alone: [`carry_open`]) |
+///
+/// `STARTC` (bcEval: "no longer used") jumps too; cmp.R never emits it, and
+/// it is not translated.
+// R: eval.c:bcEval (every `pc = codebase + label`), DO_STARTDISPATCH,
+// DO_START_ASSIGN_DISPATCH and their _N forms, DO_BASEGUARD
+fn jump_of(op: u8) -> Option<(Label, Carry)> {
+    use Label::Operand;
+    Some(match op {
+        GOTO => (Operand(0), Carry::ArmValue),
+        STEPFOR => (Operand(0), Carry::Nothing),
+        STARTFOR => (Operand(2), Carry::Nothing),
+        BRIFNOT | STARTLOOPCNTXT => (Operand(1), Carry::Nothing),
+        SWITCH => (Label::Tables, Carry::Nothing),
+        AND1ST | OR1ST | BASEGUARD | STARTSUBSET | STARTSUBSET2 | STARTSUBSET_N | STARTSUBSET2_N | STARTSUBASSIGN
+        | STARTSUBASSIGN2 | STARTSUBASSIGN_N | STARTSUBASSIGN2_N => (Operand(1), Carry::Top),
+        _ => return None,
+    })
+}
+
 /// The code positions an INTSXP of offsets (`SWITCH`'s) names; R_NilValue
 /// names none.
 ///
@@ -859,22 +941,18 @@ unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec
     let mut s = Vec::new();
     // SAFETY: the caller's contract: a VECSXP's elements.
     let k = |x: i32| unsafe { *(consts.std_data() as *const Sexp).add(x as usize) };
-    match i.op {
+    match jump_of(i.op) {
         // SAFETY: as above.
-        SWITCH => unsafe {
+        Some((Label::Tables, _)) => unsafe {
             s.extend(offsets(k(i.a[2]))?);
             s.extend(offsets(k(i.a[3]))?);
         },
-        STARTFOR => {
-            s.push(i.a[2] as usize);
-            // (the body, which STEPFOR jumps back to)
-            s.extend(next);
-        }
-        STARTLOOPCNTXT | STEPFOR => s.push(i.a[if i.op == STEPFOR { 0 } else { 1 }] as usize),
-        GOTO => s.push(i.a[0] as usize),
-        BRIFNOT | BASEGUARD | AND1ST | OR1ST | STARTSUBSET | STARTSUBSET2 | STARTSUBSET_N | STARTSUBSET2_N
-        | STARTSUBASSIGN | STARTSUBASSIGN2 | STARTSUBASSIGN_N | STARTSUBASSIGN2_N => s.push(i.a[1] as usize),
-        _ => {}
+        Some((Label::Operand(l), _)) => s.push(i.a[l] as usize),
+        None => {}
+    }
+    // (STARTFOR's body, which STEPFOR jumps back to)
+    if i.op == STARTFOR {
+        s.extend(next);
     }
     if falls_through(i.op)
         && let Some(n) = next
@@ -1164,6 +1242,8 @@ impl<'g> Comp<'g> {
                 t.pending = None;
                 let r = self.alloc();
                 t.stack.push(Item { what: What::Val(r), starts });
+                // (BASEGUARD carries the value here: [`jump_of`])
+                carry_open(&mut t.open, t.stack.len(), k);
                 fell = true;
             }
             // a label: the stack a jump left there, met by control falling in
@@ -1529,13 +1609,14 @@ impl<'g> Comp<'g> {
         Ok((dst, x))
     }
 
-    /// A jump to code position `to`, patched at the end; the stack there
-    /// is this one.
-    fn jump(&mut self, t: &mut Tr, ins: Ins, to: usize) -> Result<(), Need> {
+    /// The IR jump `ins` of the instruction being translated (`op`) to code
+    /// position `to`, patched at the end; the stack there is this one
+    /// ([`meet_jump`]).
+    fn jump(&mut self, t: &mut Tr, op: u8, ins: Ins, to: usize) -> Result<(), Need> {
         let at = self.emit(ins);
         t.patches.push((at, to));
         let st = t.stack.clone();
-        meet(t, to, st, self.next)
+        meet_jump(t, op, to, st, self.next)
     }
 
     /// The primitive named by symbol `sym` (a builtin or special of the
@@ -1593,13 +1674,7 @@ impl<'g> Comp<'g> {
                 // counts toward its poll either way)
                 let to = i.a[0] as usize;
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
-                // a forward jump right after the instruction that wrote the
-                // top carries that value (an arm's) to the label
-                let carrying = to > i.at && t.open.get(t.stack.len()) == Some(&t.cur);
-                let at = self.emit(Ins::new(op));
-                t.patches.push((at, to));
-                let st = t.stack.clone();
-                if carrying { meet_carrying(t, to, st, self.next)? } else { meet(t, to, st, self.next)? }
+                self.jump(t, GOTO, Ins::new(op), to)?;
             }
             BRIFNOT => {
                 let r = self.pop(t)?;
@@ -1607,7 +1682,7 @@ impl<'g> Comp<'g> {
                 br.b = r;
                 br.fl |= F_CLR_B;
                 br.e = self.k(k(i.a[0]));
-                self.jump(t, br, i.a[1] as usize)?;
+                self.jump(t, BRIFNOT, br, i.a[1] as usize)?;
             }
             POP => {
                 let r = self.pop(t)?;
@@ -2017,10 +2092,10 @@ impl<'g> Comp<'g> {
                 let call = k(i.a[0]);
                 let sub2 = matches!(i.op, STARTSUBSET2_N | STARTSUBSET2);
                 let st = t.stack.clone();
-                meet_carrying(t, i.a[1] as usize, st, self.next)?;
+                meet_jump(t, i.op, i.a[1] as usize, st, self.next)?;
+                t.assigning.last_mut().ok_or(Need::Fail)?.1.begun += 1;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
-                    let asg = t.assigning.len();
-                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true, asg });
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
@@ -2042,10 +2117,10 @@ impl<'g> Comp<'g> {
                 t.patches.push((at, to));
                 let mut st = t.stack.clone();
                 *st.last_mut().unwrap() = Item { what: What::Val(dst), starts: starts.clone() };
-                meet_carrying(t, to, st, dst + 1)?;
+                meet_jump(t, i.op, to, st, dst + 1)?;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
                     // the indices follow as values
-                    t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false, asg: 0 });
+                    t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false });
                 } else {
                     // the default method's arguments: the object (its tag
                     // the call's), then the pushes (DO_STARTDISPATCH)
@@ -2171,7 +2246,7 @@ impl<'g> Comp<'g> {
                 sw.f = u16::try_from(io.len()).map_err(|_| Need::Fail)?;
                 self.emit(sw);
                 for &to in co.iter().chain(&io) {
-                    self.jump(t, Ins::new(Op::Jmp), to)?;
+                    self.jump(t, SWITCH, Ins::new(Op::Jmp), to)?;
                 }
             }
             STARTFOR => {
@@ -2195,8 +2270,10 @@ impl<'g> Comp<'g> {
                 // body after this is STEPFOR's jump's
                 let body = t.code.get(t.cur + 1).map(|n| n.at).ok_or(Need::Fail)?;
                 if to != body {
-                    self.jump(t, Ins::new(Op::Jmp), to)?;
+                    self.jump(t, STARTFOR, Ins::new(Op::Jmp), to)?;
                 }
+                // (the fall into the body, which STEPFOR's back-edge meets:
+                // not a jump, so not [`meet_jump`]'s)
                 let st = t.stack.clone();
                 meet(t, body, st, self.next)?;
             }
@@ -2219,7 +2296,7 @@ impl<'g> Comp<'g> {
                 let at = self.emit(s);
                 let after = t.code.get(t.cur + 1).map(|n| n.at).ok_or(Need::Fail)?;
                 t.patches.push((at, after));
-                self.jump(t, Ins::new(Op::BackJmp), i.a[0] as usize)?;
+                self.jump(t, STEPFOR, Ins::new(Op::BackJmp), i.a[0] as usize)?;
             }
             ENDFOR => {
                 // the loop's value, NULL, in the sequence's place
@@ -2251,7 +2328,7 @@ impl<'g> Comp<'g> {
                 let starts = starts_new(t);
                 t.stack.push(Item { what: What::LoopCtx { at }, starts });
                 let st = t.stack.clone();
-                meet(t, i.a[1] as usize, st, self.next)?;
+                meet_jump(t, STARTLOOPCNTXT, i.a[1] as usize, st, self.next)?;
             }
             ENDLOOPCNTXT => {
                 let Some(Item { what: What::LoopCtx { at }, .. }) = t.stack.pop() else { return Err(Need::Fail) };
@@ -2282,7 +2359,7 @@ impl<'g> Comp<'g> {
                 for _ in 0..3 {
                     self.push_slot(t);
                 }
-                let a = Assign { end: 0, sym: k(i.a[0]), getters: Vec::new(), setters: Vec::new(), lost: false };
+                let a = Assign { end: 0, sym: k(i.a[0]), getters: Vec::new(), setters: Vec::new(), begun: 0 };
                 t.assigning.push((t.cur, a));
             }
             ENDASSIGN | ENDASSIGN2 => {
@@ -2292,14 +2369,15 @@ impl<'g> Comp<'g> {
                 }
                 t.stack.truncate(t.stack.len() - 2);
                 // a getter or setter whose end instruction is dead code (a
-                // `return` in its index: `O[[return(i)]][[1L]] <- 9L`, `y[[return(n)]]
-                // <- 1`): its step was never recorded, so the plan cannot hold
-                // the assignment; dropped (`lost`) or still open here. Follow-up
-                // f13 (the count check below caught only a lost setter)
-                let depth = t.assigning.len();
-                let open = t.subsets.iter().any(|s| s.assign && s.asg == depth);
+                // `return` in its index: `O[[return(i)]][[1L]] <- 9L`,
+                // `mm[return(i), ][1L] <- 9L`, `y[[return(n)]] <- 1`): its
+                // step was never recorded, so the plan cannot hold the
+                // assignment. Each dispatch start records one step, `_N` or
+                // not. Follow-up f13 (the count check below caught only a
+                // lost setter)
                 let (start, mut a) = t.assigning.pop().ok_or(Need::Fail)?;
-                if a.lost || open {
+                let ended = a.getters.iter().chain(&a.setters).filter(|s| SUB_KINDS.contains(&s.kind)).count();
+                if ended != a.begun {
                     return self.untranslated(i, "a complex assignment with a getter or setter whose end is dead code");
                 }
                 if a.sym != k(i.a[0]) || a.setters.len() != a.getters.len() + 1 {
@@ -2362,10 +2440,10 @@ impl<'g> Comp<'g> {
                 }
                 let mut st = t.stack.clone();
                 st.pop();
-                meet_carrying(t, i.a[1] as usize, st, self.next)?;
+                meet_jump(t, i.op, i.a[1] as usize, st, self.next)?;
+                t.assigning.last_mut().ok_or(Need::Fail)?.1.begun += 1;
                 if matches!(i.op, STARTSUBASSIGN_N | STARTSUBASSIGN2_N) {
-                    let asg = t.assigning.len();
-                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true, asg });
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
@@ -2444,7 +2522,7 @@ impl<'g> Comp<'g> {
                 if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit)) {
                     a.fl |= F_VIS;
                 }
-                self.jump(t, a, i.a[1] as usize)?;
+                self.jump(t, i.op, a, i.a[1] as usize)?;
             }
             AND2ND | OR2ND => {
                 // the value replaces the first operand's (bcEval's
@@ -2480,7 +2558,22 @@ impl<'g> Comp<'g> {
                 g.a = self.alloc();
                 self.free_to(g.a);
                 let at = self.emit(g);
-                let state = (t.stack.clone(), self.next, t.open.clone());
+                // the failed guard's value, where only it reaches the label
+                // (`m[sqrt(return(i)), 1L]`), takes the register the guarded
+                // code's value would: the lowest of those reserved at the
+                // value's start for operations inside the guarded code (the
+                // guarded operation's; its own and any nested guard's are
+                // reserved there, after the enclosing ones: [`reserve_at`]),
+                // dead at the label
+                let mut next = self.next;
+                if let (Some(p), Some(l)) = (t.plan.as_ref(), t.ix.get(i.a[1] as usize)) {
+                    for &s in &starts {
+                        for &c in p.at[s].res_at.iter().filter(|&&c| t.cur < c && c < l) {
+                            next = next.min(t.at[c].res.ok_or_else(mismatch)?);
+                        }
+                    }
+                }
+                let state = (t.stack.clone(), next, t.open.clone());
                 t.guards.push((i.a[1] as usize, at, call, starts, state, t.cur));
             }
             _ => return self.untranslated(i, "this byte-code opcode"),

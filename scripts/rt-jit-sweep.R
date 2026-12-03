@@ -52,8 +52,16 @@ FO <- list(bi = sum, sp = quote, clo = function(a) a)
 # out of bounds, an empty one, one of a kind `.Internal` refuses, `$`'s NA
 M <- list(oob = quote(`if`(x)), empty = as.call(c(list(as.name("&&"), quote(x)), EL)),
           kind = quote(.Internal(x)), na = quote(`$`(x, NA_character_)))
-forms <- list()
-add <- function(id, e) forms[[id]] <<- e
+# the forms by id in an environment, in the order added (a list's `[[<-`
+# by name looks the name up: making the sweep's forms took seconds); a
+# NULL form or an id added twice is the sweep's mistake
+FE <- new.env(hash = TRUE, size = 16384L)
+FID <- character(16384L); nf <- 0L
+add <- function(id, e) {
+    if (is.null(e) || exists(id, envir = FE, inherits = FALSE)) stop("a NULL form, or an id added twice: ", id)
+    assign(id, e, envir = FE)
+    nf <<- nf + 1L; FID[[nf]] <<- id
+}
 mk <- function(h, args) as.call(c(list(if (is.character(h)) as.name(h) else h), args))
 # robigo-rt's handler of each head (crates/robigo-rt/src/compile/shape.rs,
 # Handler::of; scripts/test-rt-ci.py checks that the two agree), one per
@@ -326,7 +334,7 @@ local({
 })
 # one form of each head (heads()'s choice) also in a closure with no loop
 # (compiled at its second call, its code with no loop's)
-for (id in noloop) add(paste0("noloop:", id), forms[[id]])
+for (id in noloop) add(paste0("noloop:", id), FE[[id]])
 # `return` reached in each loop, the loop's value then changed: cmp.R's
 # RETURN (no context: ends a closure's body, or the loop's code at top
 # level) or RETURNJMP (in a promise, or a loop with a context), in a
@@ -458,6 +466,90 @@ MS <- list(sw1 = quote(mm[switch(i, 2L, 1L, 1L, 2L), 1L] <- 9), sw2 = quote(mm[[
 for (v in names(MS))
     add(paste0("place:/", v, "/for"), JL$`for`(bquote({ mm <- matrix(0, 2L, 2L); ma <- array(0, c(2L, 2L, 2L)); .(MS[[v]])
         n <- n + sum(mm) + sum(ma) })))
+# a value that reaches the end of an index by a jump (round 11's review's
+# msweep): `&&` and `||`, `if`, `switch`, a guarded inline call, an inner
+# subset, an inner loop, with a `return` making the path that falls in
+# dead (MX, 37 atoms), as a first, middle or last index of subsets and
+# subassignments, getters and setters, plain and classed objects (MP, 32
+# places), in a loop, a loop whose compile is handed off (`.xid(1, 2)`:
+# cmp.R's check-call note), a promise, a nested function, a repeat, and a
+# loop at top level (MW, 6 wrappers). The 7,104 forms are cut to one per
+# (place, atom), the wrapper rotating, so that every (place, atom) and
+# (atom, wrapper) pair is met (checked after). GNU R's value of each run
+# is recorded (tests/rt/jit-sweep-gnu.txt's run lines): always's must be
+# GNU R's (auto's is always's), so a silent wrong value is a problem here
+# even where the compile is handed off and the witness watches nothing.
+`[.msw` <- function(x, i, j, ...) { .mc <<- .mc + 1; unclass(x)[i, j] }
+`[<-.msw` <- function(x, i, j, ..., value) { .mc <<- .mc + 100; y <- unclass(x); y[i, j] <- value; structure(y, class = "msw") }
+.mc <- 0
+MX <- alist(
+    p = i %% 2L + 1L, andr = (i > 1L) && return(-i), orr = (i < 2L) || return(-i), andb = { (i > 1L) && return(-i) },
+    and3 = (i > 0L) && (i > 1L) && return(-i), andn = (i > 1L) && (i > 2L || return(-i)),
+    dbl = ((i > 1L) && return(-i)) || return(-7L), tern = (if (i > 1L) return(-i) else TRUE) && return(-8L),
+    sq = sqrt(return(-i)), sqif = sqrt(if (i > 1L) return(-i) else 1), cr = c(return(-i)), lenr = length(return(-i)),
+    maxr = max(1L, return(-i)), ifr1 = if (i > 1L) return(-i) else 1L, ifr2 = if (i < 2L) 1L else return(-i),
+    ifand = if (i > 2L) return(-9L) else ((i > 1L) && return(-i)), ifand2 = if (i < 2L) 1L else ((i > 2L) && return(-i)),
+    ifno = if (i > 1L) return(-i), ifsq = if (i > 1L) sqrt(return(-i)) else 1L,
+    swr = switch(i, 1L, return(-i), 2L), swand = switch(i, 2L, (i > 5L) || return(-i), 1L),
+    swsq = switch(i, 2L, sqrt(return(-i)), 1L), andsw = (i > 1L) && switch(i, 1L, return(-i)),
+    sub = mm[return(-i), 1L], sub2 = mm[(i > 1L) && return(-i), 1L], subl = O[[(i > 1L) && return(-i)]],
+    rep = { repeat break; 1L }, rep2 = repeat break, rep3 = { repeat { if (i > 1L) return(-i); break }; 1L },
+    forb = { for (j in 1:2) break; 1L }, whl = { while (TRUE) break; 2L }, andnx = (i > 1L) && next,
+    plus = 1L + ((i > 1L) && return(-i)), neg = !((i > 1L) && return(-i)), call = .xid(return(-i)),
+    andq = (i > 1L) && sqrt(return(-i)), orif = (i > 2L) || if (i > 1L) return(-i) else TRUE)
+MP <- list(
+    m1 = function(X, Y) bquote(mm[.(X), 1L] <- 9L), m2 = function(X, Y) bquote(mm[1L, .(X)] <- 9L),
+    m11 = function(X, Y) bquote(mm[.(X), .(Y)] <- 9L), a1 = function(X, Y) bquote(a3[.(X), 1L, 1L] <- 9L),
+    a2 = function(X, Y) bquote(a3[1L, .(X), 1L] <- 9L), a3 = function(X, Y) bquote(a3[1L, 1L, .(X)] <- 9L),
+    a12 = function(X, Y) bquote(a3[.(X), .(Y), 1L] <- 9L), mm1 = function(X, Y) bquote(mm[[.(X), 1L]] <- 9L),
+    mm2 = function(X, Y) bquote(mm[[1L, .(X)]] <- 9L), v = function(X, Y) bquote(O[[.(X)]] <- 9L),
+    v1 = function(X, Y) bquote(O[.(X)] <- 9L), g1 = function(X, Y) bquote(LM[[1L]][.(X), 1L] <- 9L),
+    g2 = function(X, Y) bquote(LM[[.(X)]][1L, 1L] <- 9L), g3 = function(X, Y) bquote(LM[[1L]][1L, .(X)] <- 9L),
+    gg = function(X, Y) bquote(mm[.(X), 1L][1L] <- 9L), gg2 = function(X, Y) bquote(mm[1L, .(X)][1L] <- 9L),
+    gg3 = function(X, Y) bquote(a3[.(X), 1L, 1L][1L] <- 9L), nm = function(X, Y) bquote(names(O)[.(X)] <- "z"),
+    e1 = function(X, Y) bquote(mm[.(X), ] <- 9L), e2 = function(X, Y) bquote(mm[, .(X)] <- 9L),
+    in1 = function(X, Y) bquote(mm[mm[.(X), 1L], 2L] <- 9L), in2 = function(X, Y) bquote(mm[1L, mm[.(X), 1L]] <- 9L),
+    in3 = function(X, Y) bquote(mm[mm[1L, .(X)], 2L] <- 9L), r1 = function(X, Y) bquote(r <- mm[.(X), 1L]),
+    r2 = function(X, Y) bquote(r <- mm[1L, .(X)]), r3 = function(X, Y) bquote(r <- a3[1L, .(X), 1L]),
+    c1 = function(X, Y) bquote(cm[.(X), 1L] <- 9L), c2 = function(X, Y) bquote(cm[1L, .(X)] <- 9L),
+    c3 = function(X, Y) bquote(r <- cm[.(X), 1L]), c4 = function(X, Y) bquote(cm[.(X), 1L][1L] <- 9L),
+    sup = function(X, Y) bquote(.msm[.(X), 1L] <<- 9L), val = function(X, Y) bquote(mm[1L, 1L] <- .(X)))
+# (a form's start and its value are calls to these, evaluated where the
+# form runs: inline, they were most of each form's compile, which no
+# (place, atom) pair needs; the globals, `<<-`'s target included, set at
+# the start: what a form left there is no later one's, in any shard)
+.mi <- function(e) {
+    .mc <<- 0; .msm <<- matrix(1:6, 2L)
+    list2env(list(n = 0L, r = NULL, O = list(a = c(1L, 2L, 3L), b = 2L, c = 3L), mm = matrix(1:6, 2L),
+                  a3 = array(1:8, c(2L, 2L, 2L)), LM = list(matrix(1:4, 2L), 2L),
+                  cm = structure(matrix(1:6, 2L), class = "msw")), e)
+    invisible()
+}
+.mr <- function(e) evalq(paste(c(n, .mc, length(r), r, unlist(O), names(O), mm, a3, unlist(LM), unclass(cm), .msm),
+                               collapse = " "), e)
+MI <- quote(.mi(environment()))
+MR <- quote(.mr(environment()))
+MW <- list(
+    `for` = function(P) bquote({ .(MI); for (i in 1:3) { n <- n + 1L; .(P); n <- n + 10L }; .(MR) }),
+    ho = function(P) bquote({ .(MI); if (n > 99L) .xid(1, 2); for (i in 1:3) { n <- n + 1L; .(P); n <- n + 10L }; .(MR) }),
+    prom = function(P) bquote({ .(MI); .xid(for (i in 1:3) { n <- n + 1L; .(P); n <- n + 10L }); .(MR) }),
+    fn = function(P) bquote({ .(MI); h <- function(i) { n <- n + 1L; .(P); .(MR) }; paste(h(1L), h(2L), h(3L)) }),
+    rpt = function(P) bquote({ .(MI); i <- 0L; repeat { i <- i + 1L; if (i > 3L) break; n <- n + 1L; .(P); n <- n + 10L }
+        .(MR) }),
+    top = function(P) bquote({ .(MI); for (i in 1:3) { n <- n + 1L; .(P); n <- n + 10L }; .(MR) }))
+for (mi in seq_along(MP)) for (xi in seq_along(MX)) {
+    w <- names(MW)[[1L + (mi + xi) %% length(MW)]]
+    p <- names(MP)[[mi]]; x <- names(MX)[[xi]]
+    # (the second index: another atom, as msweep's)
+    y <- MX[[1L + (xi + mi) %% length(MX)]]
+    add(paste0(if (w == "top") "top:", "m:", p, "/", x, "/", w), MW[[w]](MP[[mi]](MX[[xi]], y)))
+    meet("msw", "px", p, x); meet("msw", "xw", x, w)
+}
+local({
+    pairs <- function(tag, u, v) paste("msw", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
+    miss <- setdiff(c(pairs("px", names(MP), names(MX)), pairs("xw", names(MX), names(MW))), ls(met, all.names = TRUE))
+    if (length(miss)) stop("the msweep cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
+})
 local({
     pairs <- function(tag, u, v) paste("jump", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
     want <- c(pairs("aw", names(JA), names(JW)), pairs("ai", names(JA), JIN), pairs("wi", names(JW), JIN),
@@ -472,8 +564,8 @@ local({
         stop("the jump cut's f13 pairs are not what it holds out: ", paste(held, collapse = ", "))
 })
 # the loop forms evaluated in the global environment, x bound there
-for (id in top) add(paste0("top:", id), forms[[id]])
-ids <- names(forms)
+for (id in top) add(paste0("top:", id), FE[[id]])
+ids <- FID[seq_len(nf)]
 # the forms f(1000L) does not run: those that may loop, wait or read, or
 # whose value is a time, whether the form's head or a nested form's call
 # (nest:m/repeat/1 is repeat around a malformed call that need not stop it)
@@ -485,20 +577,27 @@ ascii <- function(r) {
     rawToChar(replace(r, r < as.raw(32L) | r > as.raw(126L), as.raw(63L))[seq_len(min(length(r), 300L))])
 }
 cat("forms\t", length(ids), "\n", sep = "")
+# (a process keeps its shard's forms alone, and drops each once made into
+# its closure: each compile that fails ends in a full collection, GNU R's
+# R_cmpfun1's R_gc, which traces what is live)
+rm(list = ids[(seq_along(ids) - 1L) %% shard[2L] != shard[1L]], envir = FE)
+rm(FID, met)
 # (the driver's loop in a function's frame: a jump a top: form leaves
 # unhandled looks for a loop of the global environment's, as GNU R's
 # findcontext does, and must not end the sweep)
 local(for (j in seq_along(ids)) {
     if ((j - 1L) %% shard[2L] != shard[1L]) next
     id <- ids[[j]]
+    form <- FE[[id]]
+    rm(list = id, envir = FE)
     # the form in a branch the first calls do not take: its compile is
     # what they sweep
-    f <- eval(if (startsWith(id, "noloop:")) bquote(function(x) if (x > 100L) .(forms[[id]]) else x + 1L) else
+    f <- eval(if (startsWith(id, "noloop:")) bquote(function(x) if (x > 100L) .(form) else x + 1L) else
         if (startsWith(id, "top:")) bquote(function(x) {
             for (i in 1L) NULL
-            if (x > 100L) { assign("x", x, globalenv()); eval(quote(.(forms[[id]])), globalenv()) } else x + 1L
+            if (x > 100L) { assign("x", x, globalenv()); eval(quote(.(form)), globalenv()) } else x + 1L
         }) else
-        bquote(function(x) { for (i in 1L) NULL; if (x > 100L) .(forms[[id]]) else x + 1L }), globalenv())
+        bquote(function(x) { for (i in 1L) NULL; if (x > 100L) .(form) else x + 1L }), globalenv())
     mark(id)
     cat("#form\t", id, "\n", sep = "", file = stderr())
     v <- ascii(tryCatch({ f(1L); f(1L) }, error = function(e) paste("ERROR:", conditionMessage(e))))

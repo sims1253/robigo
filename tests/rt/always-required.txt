@@ -90,11 +90,13 @@ tests/rt/jit/compile-route-frame-name-class-attached.R
 tests/rt/jit/compile-route-frame-name-class-base.R
 tests/rt/jit/compile-route-frame-name-class.R
 tests/rt/jit/compile-route-function-body-builtin.R
+tests/rt/jit/compile-route-guard-dead-label.R
 tests/rt/jit/compile-route-guard-dropped.R
 tests/rt/jit/compile-route-guard-jump-nested.R
 tests/rt/jit/compile-route-guard-jump-operand.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
+tests/rt/jit/compile-route-index-andor-return.R
 tests/rt/jit/compile-route-index-andor-vis.R
 tests/rt/jit/compile-route-index-dead-subset.R
 tests/rt/jit/compile-route-index-dispatch-return.R

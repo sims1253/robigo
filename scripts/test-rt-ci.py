@@ -1930,6 +1930,47 @@ class JitSweep(unittest.TestCase):
             self.assertTrue(why, pat)
             self.assertTrue(any(re.search(pat, i) for i in rec["stops"]), pat)
 
+    def test_runs_are_gnu_rs_but_for_known_runs_that_must_excuse_something(self):
+        # `a` stopped by cmp.R and handed off; the two checked forms kept
+        always = {"a": "language", "m:x": "bytecode", "top:m:y": "bytecode"}
+        auto = {k: "language" for k in always}
+        ids = list(always)
+        rec = {"count": 3, "sha": self.js.ids_digest(ids), "value": "2", "stops": {"a"},
+               "runs": {"m:x": "V:1", "top:m:y": "V:2"}}
+        f13 = "ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code (x)"
+
+        def judge(runs, known):
+            rows = {m: {k: (always[k] if m == "always" else auto[k], "2", runs.get(k, "V:1")) for k in ids}
+                    for m in ("always", "auto")}
+            stats = {}
+            got = self.js.judge(rec, {3}, rows, ids, {"a": ["stop"]}, [], 2, None, (), known, stats)
+            return got, stats
+
+        known = [(r"^top:m:", r"^ERROR: robigo: translating a complex assignment", "f13")]
+        # every run GNU R's
+        got, stats = judge({"top:m:y": "V:2"}, known)
+        self.assertEqual([p for p in got if not p.startswith("known run")], [])
+        self.assertTrue(any(p.startswith("known run: ^top:m:: excused no run") for p in got), got)
+        self.assertEqual(stats, {"runs": 2, "excused_runs": 0})
+        # a silent wrong value, in a closure: a problem, though auto is always's
+        got, _ = judge({"m:x": "V:9", "top:m:y": f13}, known)
+        self.assertEqual(got, ["always: run: m:x: 'V:9', GNU R's 'V:1'"])
+        # f13's loud refusal at top level: excused, and counted
+        got, stats = judge({"top:m:y": f13}, known)
+        self.assertEqual(got, [])
+        self.assertEqual(stats["excused_runs"], 1)
+        # but not in a closure, nor another error at top level
+        got, _ = judge({"m:x": f13, "top:m:y": "ERROR: subscript out of bounds"}, known)
+        self.assertEqual(sorted(p.split(":")[2].strip() for p in got if p.startswith("always: run")), ["m", "top"])
+        # the script's own: f13's two messages at top level, and the
+        # recording has the runs of the forms RUN_CHECKED names
+        rec = self.js.read_recording()
+        self.assertGreaterEqual(len(rec["runs"]), 1184)
+        self.assertTrue(all(re.search(self.js.RUN_CHECKED, i) for i in rec["runs"]))
+        for ip, rp, why in self.js.KNOWN_RUNS:
+            self.assertTrue(why, ip)
+            self.assertTrue(any(re.search(ip, i) for i in rec["runs"]), ip)
+
     def test_judge_passes_the_routing_that_matches(self):
         # `a` stopped by cmp.R and handed off; `b` kept by V2
         got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]})

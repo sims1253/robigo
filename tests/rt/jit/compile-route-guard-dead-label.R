@@ -1,0 +1,55 @@
+# A guarded inline call whose operand is an unconditional return(): the
+# guard's label is reached only by the guard's failure, so the stack slot
+# above the fallback's value begins there, and the guarded code's
+# reservations are not the label's (C1 round 13, Fable's a06 and g/r
+# experiments: wrong values or "byte code the translation cannot follow"
+# at always before). Then a guard inside a guard, and the same in a
+# function cmp.R hands off (id(1, 2): its check-call note).
+options(keep.source = FALSE)
+idf <- function(v) v
+t <- function(f) { for (k in 1:2) r <- tryCatch(paste(deparse(f(4)), collapse = ""), error = function(e) paste("ERROR", conditionMessage(e))); cat(paste(deparse(body(f)), collapse = " "), "=>", r, "\n") }
+t(function(i) 1 + sqrt(return(-i)))
+t(function(i) 1 + sqrt(return(i)))
+t(function(i) sqrt(return(i)) + 1)
+t(function(i) -sqrt(return(i)))
+t(function(i) 1 + c(return(i)))
+t(function(i) 1 + length(return(i)))
+t(function(i) 1 + is.null(return(i)))
+t(function(i) 1 + abs(return(i)))
+t(function(i) 1 + seq_len(return(i)))
+t(function(i) 1 + (return(i)))
+t(function(i) 1 + (2 * return(i)))
+t(function(i) c(1, sqrt(return(i))))
+t(function(i) (1:3)[sqrt(return(i))])
+t(function(i) { x <- 1:3; x[[1L]] <- sqrt(return(i)); x })
+t(function(i) { x <- 1:3; x[sqrt(return(i))] <- 9L; x })
+t(function(i) if (i > 1) sqrt(return(i)) else 2)
+t(function(i) { y <- if (i > 1) sqrt(return(i)) else 2; y })
+t(function(i) 1 + if (i > 1) sqrt(return(i)) else 2)
+t(function(i) (i > 1) && sqrt(return(i)))
+t(function(i) 1 + ((i > 1) && sqrt(return(i))))
+t(function(i) { for (j in 1:2) 1 + sqrt(return(i)); 0 })
+t(function(i) idf(1 + sqrt(return(i))))
+t(function(i) 1 + sqrt(if (i > 1) return(i) else 4))
+t(function(i) 1 + switch(i, 1, 2, 3, sqrt(return(i))))
+t(function(i) -sqrt(return(-i)))
+t(function(i) sqrt(return(-i)) + 1)
+t(function(i) 1 + sqrt(return(-i)) + 2)
+t(function(i) c(1, sqrt(return(i * 2))))
+t(function(i) 1 + exp(sqrt(return(-i))))
+t(function(i) { x <- 1:3; x[sqrt(return(-i))] <- 9L; x })
+t(function(i) { m <- matrix(1:4, 2); m[sqrt(return(-i)), 1L] <- 9L; m })
+t(function(i) { m <- matrix(1:4, 2); m[if (i > 1) sqrt(return(-i)) else 1L, 1L] <- 9L; m })
+t(function(i) 1 + if (i > 1) sqrt(return(-i)) else 2)
+id <- function(v) v
+t(function(i) { if (i > 99) id(1, 2); 1 + sqrt(exp(return(-i))) })
+t(function(i) { 1 + sqrt(exp(return(-i))) })
+t(function(i) { if (i > 99) id(1, 2); c(1, sqrt(abs(return(i * 2)))) })
+t(function(i) { if (i > 99) id(1, 2); 1 + sqrt(sqrt(return(-i))) })
+t(function(i) { if (i > 99) id(1, 2); 2 * (1 + sqrt(exp(return(-i)))) })
+t(function(i) { if (i > 99) id(1, 2); m <- matrix(0, 2L, 2L); for (j in 1:3) m[sqrt(exp(return(j))), 1L] <- 9; m })
+t(function(i) { if (i > 99) id(1, 2); m <- matrix(0, 2L, 2L); for (j in 1:3) m[1L + sqrt(exp(return(j))), 1L] <- 9; m })
+t(function(i) { if (i > 99) id(1, 2); exp(sqrt(return(-i))) + 1 })
+t(function(i) { if (i > 99) id(1, 2); x <- 3; x + abs(sqrt(return(-i))) * 2 })
+t(function(i) { if (i > 99) id(1, 2); max(1, sqrt(exp(return(-i)))) })
+t(function(i) { if (i > 99) id(1, 2); s <- 0; for (j in 1:3) s <- s + sqrt(exp(if (j > 1) return(-j) else 1)); s })

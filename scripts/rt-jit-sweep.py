@@ -25,13 +25,18 @@ hand-offs reported), and checks:
   that may loop, wait or read): the same value, visibility or error, and
   the same output on stderr (each form's, by the script's "#form" lines);
 - auto witnessed against a plain auto run (no witness, no report): the
-  same rows and output, so that the witness checks what a plain run runs.
+  same rows and output, so that the witness checks what a plain run runs;
+- always's run of each form of RUN_CHECKED (the script's msweep cut: a
+  value reaching an index's end by a jump) against GNU R's, recorded: a
+  value the translation gets wrong silently is the same in both modes and,
+  where the compile is handed off, watched by no witness.
 
 A form of KNOWN_STOPS that GNU R stops on and robigo-rt's cmp.R compiles,
 in both modes, is excused its "always: outcome" and "auto: stop kept": a
 runtime function cmp.R calls that does not stop as GNU R's does, not the
-routing's to fix. Each pattern must excuse some form, so a fix of the
-runtime removes it.
+routing's to fix. A run of KNOWN_RUNS (its form and its value) is excused
+its "always: run". Each pattern must excuse some form, so a fix removes
+it.
 
     scripts/rt-jit-sweep.py --robigo-rt BIN [--jobs N]
     scripts/rt-jit-sweep.py --record RSCRIPT    # GNU R 4.6.2's Rscript
@@ -60,12 +65,23 @@ KNOWN_STOPS = [
      "(\"translating strings with \"bytes\" encoding is not allowed\"), robigo-rt's does not; cmp.R's "
      "findLocals1 switches on the head's name"),
 ]
+# the forms whose run (f(1000L)) is checked against GNU R's
+RUN_CHECKED = r"^(top:)?m:"
+# (id pattern, run pattern, the gap): runs of RUN_CHECKED's forms that may
+# differ from GNU R's, loudly (C1's follow-up f13)
+KNOWN_RUNS = [
+    (r"^top:m:", r"^ERROR: robigo: translating (a 'return' in an inline argument of a loop compiled at top level|"
+     r"a complex assignment with a getter or setter whose end is dead code) ",
+     "follow-up f13: a `return` in a complex assignment's index whose getter's or setter's end it makes dead code, "
+     "in a loop compiled at top level: V2 hands it off and the translation of cmp.R's code refuses it"),
+]
 HEADER = """\
 # GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
 # (scripts/rt-jit-sweep.py --record RSCRIPT, R_DEFAULT_PACKAGES=NULL): the
 # form count and the sha256 of its ids (one per line), every form's value,
-# and the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
-# "language"), one per line. Regenerate after changing the script.
+# the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
+# "language"), one per line, and the run of each form whose run is checked
+# (rt-jit-sweep.py's RUN_CHECKED). Regenerate after changing the script.
 """
 
 
@@ -106,7 +122,7 @@ def ids_digest(ids):
 
 def read_recording(path=RECORDING):
     """{"count", "sha", "value", "stops"} of the recording."""
-    rec = {"stops": set()}
+    rec = {"stops": set(), "runs": {}}
     with open(path) as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip("\n")
@@ -119,6 +135,8 @@ def read_recording(path=RECORDING):
                 rec["value"] = parts[1]
             elif parts[0] == "stop" and len(parts) == 2:
                 rec["stops"].add(parts[1])
+            elif parts[0] == "run" and len(parts) == 3:
+                rec["runs"][parts[1]] = parts[2]
             else:
                 raise ValueError(f"{path}:{n}: not a line of the recording: {line}")
     if not {"count", "sha", "value"} <= set(rec):
@@ -142,8 +160,12 @@ def record(rscript):
         for i, t, _, _ in rows:
             if t == "language":
                 f.write(f"stop\t{i}\n")
+        for i, _, _, r in rows:
+            if re.search(RUN_CHECKED, i):
+                f.write(f"run\t{i}\t{r}\n")
     stops = sum(t == "language" for _, t, _, _ in rows)
-    print(f"rt-jit-sweep: recorded {count} forms, {stops} stopped, into {os.path.relpath(RECORDING, ROOT)}")
+    runs = sum(1 for i, _, _, _ in rows if re.search(RUN_CHECKED, i))
+    print(f"rt-jit-sweep: recorded {count} forms, {stops} stopped, {runs} runs, into {os.path.relpath(RECORDING, ROOT)}")
     return 0
 
 
@@ -226,24 +248,28 @@ def run(binary, jobs, tmp):
         b, w = witness(os.path.join(tmp, f"w{i}.txt"))
         bad += b
         watched += w
-    problems += judge(rec, counts, rows, interleave(tmp, shards), ho, bad, watched, output)
+    stats = {}
+    problems += judge(rec, counts, rows, interleave(tmp, shards), ho, bad, watched, output, stats=stats)
     reasons = {}
     for h in ho.values():
         for r in h:
             reasons[r] = reasons.get(r, 0) + 1
     kept = sum(1 for id_ in rows["auto"] if not ho.get(id_))
     return problems, {"forms": rec["count"], "stops": len(rec["stops"]), "kept": kept, "watched": watched,
-                      "reasons": reasons, "shards": shards}
+                      "reasons": reasons, "shards": shards, **stats}
 
 
-def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None):
+def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None, known_runs=None, stats=None):
     """The problems of a sweep's results against the recording `rec`: the
     form counts the runs printed, {"always": {id: (type, value, run)},
     "auto": ...}, the ids in the script's order, the hand-offs ({id:
     [reason]}), the witness's violation lines, the compiles it watched,
     and what each form printed on stderr ({"always": {id: [line]}, "auto":
-    ...}); `known`, KNOWN_STOPS by default. A "plain" entry of `rows` (and
-    `output`), the auto run without the witness, must be the witnessed's."""
+    ...}); `known`, KNOWN_STOPS by default; `known_runs`, KNOWN_RUNS. A
+    "plain" entry of `rows` (and `output`), the auto run without the
+    witness, must be the witnessed's; always's run of each form the
+    recording has a run of (`rec["runs"]`), GNU R's. `stats`, a dict,
+    gets the runs checked and those excused."""
     problems = []
     if counts != {rec["count"]}:
         problems.append(f"the script printed {sorted(map(str, counts))} forms, the recording has {rec['count']}: "
@@ -306,6 +332,22 @@ def judge(rec, counts, rows, ids, ho, bad, watched, output=None, known=None):
     for pat, why in known_stops:
         if rows["always"] and not excused[pat]:
             problems.append(f"known stop: {pat}: excused no form: the runtime gap ({why}) is fixed, remove it")
+    known_runs = KNOWN_RUNS if known_runs is None else known_runs
+    excused_runs = [0] * len(known_runs)
+    for id_, gnu in sorted(rec.get("runs", {}).items()):
+        got = rows["always"].get(id_)
+        if got is None or got[2] == gnu:
+            continue
+        k = next((k for k, (ip, rp, _) in enumerate(known_runs) if re.search(ip, id_) and re.search(rp, got[2])), None)
+        if k is None:
+            problems.append(f"always: run: {id_}: {got[2]!r}, GNU R's {gnu!r}")
+        else:
+            excused_runs[k] += 1
+    if stats is not None:
+        stats.update(runs=len(rec.get("runs", {})), excused_runs=sum(excused_runs))
+    for (ip, rp, why), n in zip(known_runs, excused_runs):
+        if rec.get("runs") and rows["always"] and not n:
+            problems.append(f"known run: {ip}: excused no run: the gap ({why}) is fixed, remove it")
     problems += [f"witness: violation: {b}" for b in bad]
     if kept and watched < kept:
         problems.append(f"witness: watched: {watched} compile(s), fewer than the {kept} forms V2 kept")
@@ -354,7 +396,8 @@ def main(argv):
         print(f"rt-jit-sweep: {k}: {n} problem(s)")
     reasons = ", ".join(f"{r} {n}" for r, n in sorted(c["reasons"].items())) or "none"
     print(f"rt-jit-sweep: {c['forms']} forms ({c['stops']} stopped by cmp.R in GNU R), {c['kept']} kept by V2 "
-          f"({c['watched']} compile(s) witnessed), hand-offs: {reasons}; {c['shards']} shard(s), "
+          f"({c['watched']} compile(s) witnessed), hand-offs: {reasons}; {c.get('runs', 0)} run(s) against GNU R's "
+          f"({c.get('excused_runs', 0)} excused: KNOWN_RUNS); {c['shards']} shard(s), "
           f"{time.monotonic() - start:.0f} s; {len(problems)} problem(s)")
     return 1 if problems else 0
 

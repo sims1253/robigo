@@ -103,9 +103,11 @@ tests/rt/jit/compile-route-formals-class.R	dispatch	1
 tests/rt/jit/compile-route-frame-name-class-attached.R	dispatch	1
 tests/rt/jit/compile-route-frame-name-class-base.R	dispatch	1
 tests/rt/jit/compile-route-frame-name-class.R	dispatch	1
+tests/rt/jit/compile-route-guard-dead-label.R	check-call	10
 tests/rt/jit/compile-route-guard-jump-nested.R	check-call	2
 tests/rt/jit/compile-route-implicit-as-list.R	dispatch	2
 tests/rt/jit/compile-route-implicit-unique.R	dispatch	1
+tests/rt/jit/compile-route-index-andor-return.R	check-call	3
 tests/rt/jit/compile-route-index-dead-subset.R	check-call	1
 tests/rt/jit/compile-route-inline-handler-retained.R	entry-point	1
 tests/rt/jit/compile-route-inline-handler.R	entry-point	1
