@@ -76,20 +76,21 @@ impl Sexp {
     /// # Safety
     /// `self` must be live, and the new flags must describe its body:
     /// ALTREP, EXTDATA and SLOTS change how it is read, by accessors and by
-    /// the collector. IMMORTAL and BARRIER are the heap's and must not
-    /// change: IMMORTAL goes through [`Core::make_immortal`], which also
-    /// counts it for the sweep, and BARRIER is the store barrier's state
+    /// the collector. IMMORTAL, BARRIER and FROZEN are the heap's and must
+    /// not change: IMMORTAL goes through [`Core::make_immortal`], which also
+    /// counts it for the sweep, BARRIER is the store barrier's state
     /// (clearing it on an immortal object skips the remembered set, and
-    /// what is stored into it next is not kept alive). Debug builds check
-    /// both.
+    /// what is stored into it next is not kept alive), and FROZEN is the
+    /// freeze's (`gc/freeze.rs`: only its walks set it, on this heap's own
+    /// objects). Debug builds check all three.
     #[inline(always)]
     pub unsafe fn set_flags(self, f: u8) {
         // SAFETY: the flags byte of a live object.
         unsafe {
             debug_assert_eq!(
-                (self.flags() ^ f) & (flags::IMMORTAL | flags::BARRIER),
+                (self.flags() ^ f) & (flags::IMMORTAL | flags::BARRIER | flags::FROZEN),
                 0,
-                "robigo: set_flags changes IMMORTAL or BARRIER (the heap's bits)"
+                "robigo: set_flags changes IMMORTAL, BARRIER or FROZEN (the heap's bits)"
             );
             self.set_flags_raw(f)
         }

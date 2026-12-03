@@ -1003,7 +1003,13 @@ serialization. So:
   isolate that attaches a segment, or takes any object from another
   isolate in a hand-over between workers, adopts every symbol in it first
   (`Cx::adopt_symbol`, fallible at that boundary). Reading the name of a
-  symbol that was not adopted is refused;
+  symbol that was not adopted is refused. The segment's objects are
+  `IMMORTAL` without the heap's `FROZEN` bit: reference counts skip them
+  and nothing writes their headers, whereas a heap's frozen objects are
+  counted (`docs/ledger/g3/2026-12-03-h-frozen-counts.md`). An object
+  that could be modified in place is copied there with its count at the
+  maximum (shared), so that no copy-on-modify test reads 0 or 1 for it
+  and writes into it;
 - per isolate, the council's rule stands: one owning thread, enforced in
   `collect()`;
 - packages with process-global C state (C statics holding `SEXP`s or

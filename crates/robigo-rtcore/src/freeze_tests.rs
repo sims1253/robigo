@@ -706,3 +706,57 @@ fn phase_one_does_not_count_a_promise_the_frame_binds() {
     })
     .unwrap();
 }
+
+/// A frozen object keeps its reference count, and the counts go on as with
+/// the freeze off (docs/ledger/g3/2026-12-03-h-frozen-counts.md): the same
+/// counts, read on an isolate with the freeze and on one without, through
+/// the freeze, a second binding (the global environment's), its removal and GNU R's
+/// `MARK_NOT_MUTABLE`. (Until then the freeze set the count to the
+/// maximum, so a value base binds once read as shared, and `comment<-`
+/// wrote into a copy where GNU R writes into it: tests/rt/memory/
+/// freeze-counts.R.)
+#[test]
+#[cfg(not(miri))]
+fn a_frozen_object_is_counted_as_with_the_freeze_off() {
+    fn run(freeze: bool) -> Option<Vec<u16>> {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        if freeze && !freeze_on(cx) {
+            // (ROBIGO_GC_MOVE's modes leave the freeze off)
+            return None;
+        }
+        if !freeze {
+            cx.set_freeze_enabled(false);
+        }
+        let mut counts = Vec::new();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let global = s.root(cx, cx.global_env());
+            let sym = cx.install_rooted(s, b"freeze_counts_value")?;
+            let sym2 = cx.install_rooted(s, b"freeze_counts_alias")?;
+            let v = s.root(cx, cx.alloc_copy(&[1.0, 2.0]).unwrap().finish());
+            cx.define_var(sym, v, base)?;
+            counts.push(v.bind(cx).refcnt());
+            freeze_now(cx);
+            assert_eq!(cx.is_frozen(v.bind(cx)), freeze, "base's value is frozen with the freeze on");
+            counts.push(v.bind(cx).refcnt());
+            // a second binding, the session's
+            cx.define_var(sym2, v, global)?;
+            counts.push(v.bind(cx).refcnt());
+            cx.remove_variable(sym2, global)?;
+            counts.push(v.bind(cx).refcnt());
+            cx.collect();
+            counts.push(v.bind(cx).refcnt());
+            cx.mark_not_mutable(v);
+            counts.push(v.bind(cx).refcnt());
+            cx.check_frozen();
+            Ok::<(), crate::RError>(())
+        })
+        .unwrap();
+        Some(counts)
+    }
+    let Some(on) = run(true) else { return };
+    let off = run(false).unwrap();
+    assert_eq!(on, off, "the counts with the freeze on and off");
+    assert_eq!(on, [1, 1, 2, 1, 1, u16::MAX], "one binding, two, one, MARK_NOT_MUTABLE");
+}

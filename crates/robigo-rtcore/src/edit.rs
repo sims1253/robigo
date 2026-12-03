@@ -947,7 +947,7 @@ impl Cx {
         let v = x.bind(self).sexp();
         // SAFETY: a rooted object; the count is a header field.
         unsafe {
-            if !v.has_flag(robigo_heap::flags::IMMORTAL) {
+            if v.counts() {
                 v.set_refcnt(u16::MAX);
             }
         }

@@ -135,7 +135,9 @@ impl FramePool {
     pub(crate) unsafe fn offer(&self, f: Sexp, v: Sexp, nil: Sexp, core: &mut robigo_heap::Core) {
         // SAFETY: the caller's contract.
         unsafe {
-            if f == v || !layout::is_slots(f) || f.refcnt() != 0 {
+            // (a frozen frame is counted, so it can read 0: it is never
+            // reused, docs/ledger/g3/2026-12-03-h-frozen-counts.md)
+            if f == v || !layout::is_slots(f) || f.refcnt() != 0 || f.has_flag(robigo_heap::flags::IMMORTAL) {
                 return;
             }
             if f.extra() & (ESCAPED | robigo_heap::extra::SEEN_BY_C) != 0 || f.attrib_raw() != nil {

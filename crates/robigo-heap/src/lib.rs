@@ -322,6 +322,20 @@ impl Sexp {
     }
 
     // -- reference counts (copy-on-modify, GNU R's REFCNT protocol)
+    /// Whether `self`'s reference count is kept: an ordinary object, or a
+    /// frozen one (`gc/freeze.rs`), which is counted as it would be with the
+    /// freeze off. Not the other immortal objects (the shared constants,
+    /// symbols, pinned objects), whose headers the counts never write.
+    /// `incref`, `decref` and every `MARK_NOT_MUTABLE` test this.
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn counts(self) -> bool {
+        // SAFETY: the caller's contract. (One load of the flags byte: FROZEN
+        // is set only with IMMORTAL.)
+        unsafe { self.flags() & (flags::IMMORTAL | flags::FROZEN) != flags::IMMORTAL }
+    }
     /// One more reference; a saturated count stays put (GNU R's REFCNTMAX).
     ///
     /// # Safety
@@ -330,7 +344,7 @@ impl Sexp {
     pub unsafe fn incref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if self.has_flag(flags::IMMORTAL) {
+            if !self.counts() {
                 return;
             }
             let c = self.refcnt();
@@ -347,7 +361,7 @@ impl Sexp {
     pub unsafe fn decref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if self.has_flag(flags::IMMORTAL) {
+            if !self.counts() {
                 return;
             }
             let c = self.refcnt();

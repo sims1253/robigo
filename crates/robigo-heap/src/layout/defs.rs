@@ -317,6 +317,8 @@ pub mod flags {
     ///   which makes it a root of its heap.
     /// - Reference counts, `SEEN_BY_C` and `MARK_NOT_MUTABLE` skip it: its
     ///   header is not written after it is made, beyond that one barrier bit.
+    ///   Not a frozen one ([`FROZEN`]): that is counted as an ordinary
+    ///   object is ([`crate::Sexp::counts`]).
     /// - A shared constant (H5, `shared.rs`) takes no store at all: the
     ///   barrier's slow path refuses it before writing anything.
     pub const IMMORTAL: u8 = 0x08;
@@ -338,6 +340,17 @@ pub mod flags {
     /// header mark color, retired when marks moved to the side bitmaps
     /// (docs/core.md §10); RGenGC's "write-barrier unprotected" role it was
     /// kept for is `extra::SEEN_BY_C`'s.
+    ///
+    /// A frozen object keeps its reference count: `incref`, `decref` and
+    /// `MARK_NOT_MUTABLE` treat it as an ordinary object
+    /// ([`crate::Sexp::counts`]), so its count is the one it would have
+    /// with the freeze off, and a thaw keeps it (docs/ledger/g3/
+    /// 2026-12-03-h-frozen-counts.md, which replaced the boot bar's
+    /// amendment 3). So the bit is the heap's alone, set by the freeze's
+    /// walks on its own objects only: a frozen object's header is written
+    /// by its isolate's thread, and no object another isolate can read may
+    /// carry it. A segment shared between isolates (docs/core.md §10's
+    /// "frozen segment") is `IMMORTAL` without `FROZEN`.
     pub const FROZEN: u8 = 0x20;
     /// An ENVSXP laid out as a slot frame or an overflow block
     /// ([`super::slots`]): its body is the slot map, not node fields.

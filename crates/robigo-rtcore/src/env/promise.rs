@@ -900,7 +900,12 @@ impl Cx {
         // SAFETY: a rooted environment; the walk reads slots and drops
         // counts, which neither allocates nor collects.
         unsafe {
-            if r.typ() != ENVSXP || !layout::is_slots(r) {
+            // (an immortal frame is left alone: a frozen one is counted
+            // since frozen objects keep their counts, and is left as it was
+            // when its count read shared. None is a returning call's frame:
+            // the boot boundary is drawn with no closure call active, rtapi
+            // boot.rs `finish`)
+            if r.typ() != ENVSXP || !layout::is_slots(r) || r.has_flag(robigo_heap::flags::IMMORTAL) {
                 return;
             }
             let mut refs = r.refcnt() as i32;

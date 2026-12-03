@@ -851,7 +851,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 // value.
                 unsafe {
                     let x = v.k(i.e);
-                    if !x.has_flag(robigo_heap::flags::IMMORTAL) {
+                    if x.counts() {
                         x.set_refcnt(u16::MAX);
                     }
                     act.set(i.a, Slot::object(x));
@@ -2144,7 +2144,7 @@ fn for_step_in<const FIRST: bool>(
             let e = unsafe { *(val.std_data() as *const Sexp).add(idx) };
             // SAFETY: as above: ENSURE_NAMEDMAX
             unsafe {
-                if !e.has_flag(robigo_heap::flags::IMMORTAL) {
+                if e.counts() {
                     e.set_refcnt(u16::MAX);
                 }
             }
@@ -2155,7 +2155,7 @@ fn for_step_in<const FIRST: bool>(
             let (e, next) = unsafe { (val.car(), val.cdr()) };
             // SAFETY: as above.
             unsafe {
-                if !e.has_flag(robigo_heap::flags::IMMORTAL) {
+                if e.counts() {
                     e.set_refcnt(u16::MAX);
                 }
             }

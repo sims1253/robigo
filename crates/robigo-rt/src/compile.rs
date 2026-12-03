@@ -4240,7 +4240,7 @@ fn robigo_rtcore_missing(cx: &Cx) -> Sexp {
 unsafe fn mark_not_mutable(x: Sexp) {
     // SAFETY: the caller's contract; REFCNT is a header field.
     unsafe {
-        if !x.has_flag(robigo_heap::flags::IMMORTAL) {
+        if x.counts() {
             x.set_refcnt(u16::MAX);
         }
     }
