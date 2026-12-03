@@ -348,6 +348,68 @@ VF <- list(b1 = quote(return(for (i in 1:3) { invisible(7); if (i == 2) break })
            a2 = quote(return(for (i in 1:2) z <- invisible(7))),
            o2 = quote(return(for (i in 1:2) { invisible(7); i + 1 })))
 for (v in names(VF)) add(paste0("vis:", v), VF[[v]])
+# jumps two operators deep (round 9's review's rsweep): each jump (break,
+# next, return; bare, conditional, in `&&` and `||`, in a switch's arm and
+# fall, in an inner loop) under an outer operation of the 39 and an inner
+# of the 15, in a loop, where the translation's stacks meet at the jump's
+# label. The 56,160 forms (jump x outer x inner x loop) are cut to one
+# per (jump, outer), the inner and the loop rotating, so that every
+# (jump, outer), (jump, inner), (outer, inner), (jump, loop) and (outer,
+# loop) pair is met (checked after); `x[[x[[return(i)]]]]` (the fixture
+# compile-route-index-dispatch-return's) is one more. But (ret, subi):
+# `y[[w(return(i))]] <- 1` is follow-up f13, cmp.R's complex assignment
+# whose setter is dead code after the RETURN, which the translation does
+# not take yet (the JIT's compile by cmp.R stops on it, and the witness
+# says untranslated); it joins the cut when f13 is done.
+JA <- alist(
+    brk = break, nxt = next, ifb = if (i == 2L) break, ifn = if (i == 2L) next, ifbe = if (i == 2L) break else 4,
+    ifne = if (i != 2L) 4 else next, brb = { if (i == 2L) break; 4 }, andb = i == 2L && break, orn = i != 2L || next,
+    andb2 = (i == 2L && break) && TRUE, swb = switch(i, 4, break, 9), swn = switch(i, 4, next, 9),
+    swfall = switch(c("a", "b", "c")[i], a = , b = break, 9), swdflt = switch("z", a = 4, if (i == 2L) next else 9),
+    swnone = switch(i + 5L, 4, break), ret = return(i), ifr = if (i == 2L) return(-i),
+    ifbn = if (i == 2L) break else if (i == 3L) next else 4, sqb = sqrt(if (i == 2L) break else 4),
+    sqsq = sqrt(sqrt(if (i == 3L) next else 16)), inner = { for (k in 1:2) if (k == 2L) break; 4 },
+    innern = { for (k in 1:3) { if (k == 2L) next; m <- m + k }; 4 },
+    whileb = { while (TRUE) break; if (i == 2L) break; 4 }, chain = i == 1L || (i == 2L && break) || i == 3L)
+JW <- list(
+    sqrt = function(X) bquote(sqrt(.(X))), not = function(X) bquote(!.(X)), neg = function(X) bquote(-.(X)),
+    exp = function(X) bquote(exp(.(X))), add1 = function(X) bquote(.(X) + 1), add2 = function(X) bquote(1 + .(X)),
+    addn = function(X) bquote(n + .(X)), colon = function(X) bquote(.(X):3), c1 = function(X) bquote(c(.(X))),
+    c2 = function(X) bquote(c(1, .(X))), c3 = function(X) bquote(c(n, .(X), 2)), isnull = function(X) bquote(is.null(.(X))),
+    and1 = function(X) bquote(.(X) && TRUE), and2 = function(X) bquote(TRUE && .(X)), or1 = function(X) bquote(.(X) || FALSE),
+    or2 = function(X) bquote(FALSE || .(X)), ifc = function(X) bquote(if (.(X)) 1 else 2),
+    ift = function(X) bquote(if (n > 0L) .(X) else 2), ife = function(X) bquote(if (n < 0L) 2 else .(X)),
+    paren = function(X) bquote((.(X))), brace = function(X) bquote({ 1; .(X) }), idx = function(X) bquote(x[[.(X)]]),
+    idx1 = function(X) bquote(x[.(X)]), log1 = function(X) bquote(log(.(X), 2)), log2 = function(X) bquote(log(2, .(X))),
+    max = function(X) bquote(max(.(X), 1)), sum3 = function(X) bquote(sum(1, .(X), 2)), sw = function(X) bquote(switch(.(X), 1, 2)),
+    swarm = function(X) bquote(switch(2L, 1, .(X))), swfall = function(X) bquote(switch("a", a = , b = .(X), 3)),
+    asg = function(X) bquote(z <- .(X)), lt = function(X) bquote(.(X) < 1), seqlen = function(X) bquote(seq_len(.(X))),
+    abs = function(X) bquote(abs(.(X))), subv = function(X) bquote(y[[1L]] <- .(X)), subi = function(X) bquote(y[[.(X)]] <- 1),
+    prom = function(X) bquote(.xid(.(X))), ret = function(X) bquote(return(.(X))), mul = function(X) bquote(.(X) * .(X)))
+JIN <- c("sqrt", "not", "neg", "add1", "add2", "c2", "and2", "or1", "ifc", "paren", "idx", "log2", "sum3", "swarm", "mul")
+JL <- list(
+    `for` = function(P) bquote({ n <- 0L; m <- 0L; x <- 1:3; y <- list(1, 2); for (i in 1:4) { n <- n + 1L; .(P); n <- n + 10L }; n }),
+    `repeat` = function(P) bquote({ n <- 0L; m <- 0L; x <- 1:3; i <- 0L; y <- list(1, 2)
+        repeat { i <- i + 1L; if (i > 4L) break; n <- n + 1L; .(P); n <- n + 10L }; n }),
+    nest = function(P) bquote({ n <- 0L; m <- 0L; x <- 1:3; y <- list(1, 2)
+        for (j in 1:2) { for (i in 1:4) { n <- n + 1L; .(P); n <- n + 10L }; n <- n + 100L }; n }),
+    arg = function(P) bquote({ n <- 0L; m <- 0L; x <- 1:3; y <- list(1, 2); for (i in 1:4) n <- n + sum(1L, .(P) > -99); n }))
+for (ai in seq_along(JA)) for (wi in seq_along(JW)) {
+    w2 <- JIN[[1L + (ai + wi) %% length(JIN)]]; lp <- names(JL)[[1L + (ai + wi) %% length(JL)]]
+    a <- names(JA)[[ai]]; w1 <- names(JW)[[wi]]
+    if (a == "ret" && w1 == "subi") next
+    add(paste("jump:", a, w1, w2, lp, sep = "/"), JL[[lp]](JW[[wi]](JW[[w2]](JA[[ai]]))))
+    meet("jump", "aw", a, w1); meet("jump", "ai", a, w2); meet("jump", "wi", w1, w2); meet("jump", "al", a, lp)
+    meet("jump", "wl", w1, lp)
+}
+add("jump:/ret/idx/idx/for", JL$`for`(quote(x[[x[[return(i)]]]])))
+local({
+    pairs <- function(tag, u, v) paste("jump", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
+    want <- c(pairs("aw", names(JA), names(JW)), pairs("ai", names(JA), JIN), pairs("wi", names(JW), JIN),
+              pairs("al", names(JA), names(JL)), pairs("wl", names(JW), names(JL)))
+    miss <- setdiff(setdiff(want, "jump\raw\rret\rsubi"), ls(met, all.names = TRUE))
+    if (length(miss)) stop("the jump cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))
+})
 # the loop forms evaluated in the global environment, x bound there
 for (id in top) add(paste0("top:", id), forms[[id]])
 ids <- names(forms)

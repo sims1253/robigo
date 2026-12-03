@@ -222,30 +222,24 @@ impl PosIndex {
 /// `SETVAR2`, a complex assignment from `STARTASSIGN` to its `ENDASSIGN`)
 /// and `for` loops run no time (a `STARTFOR` to its `ENDFOR`) only: no
 /// instruction that sets R_Visible between. `exit` is an argument's
-/// appended `RETURN` ([`Tr::exit`]; `usize::MAX` in a whole code): the
-/// argument's code's tail, as V2 compiles it, reached at once or through
-/// `GOTO`s only, as a closure's end is; the loops and assignments that
-/// leave R_Visible are `return()`'s (`past`: one is passed already).
-fn returns_after(code: &[BcIns], mut j: usize, exit: usize, mut past: bool) -> bool {
+/// appended `RETURN` ([`Tr::exit`]; `usize::MAX` in a whole code), which
+/// is none: cmp.R compiles the argument in an argument context
+/// (make.argContext: no tail), and so does V2 ([`Comp::arg_code`]).
+// R: cmp.R:make.argContext, cmpBuiltinArgs
+fn returns_after(code: &[BcIns], mut j: usize, exit: usize) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
-            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit || !past,
+            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit,
             // (bcEval's STARTFOR, STEPFOR, STARTLOOPCNTXT, ENDLOOPCNTXT and
             // ENDFOR leave R_Visible: the sequence's load is the last to
             // set it when the loop runs no time)
             Some(n) if n.op == STARTFOR => match end_for(code, j) {
-                Some(e) => {
-                    j = e + 1;
-                    past = true;
-                }
+                Some(e) => j = e + 1,
                 None => return false,
             },
             // (an assignment of `return()`'s operand: bcEval's SETVAR keeps
             // the value on the stack and R_Visible as its load set it)
-            Some(n) if matches!(n.op, SETVAR | SETVAR2) => {
-                j += 1;
-                past = true;
-            }
+            Some(n) if matches!(n.op, SETVAR | SETVAR2) => j += 1,
             // (a complex assignment of it: past its ENDASSIGN, which keeps
             // the value; a step that sets R_Visible after the value's load
             // sets it at run time)
@@ -266,7 +260,6 @@ fn returns_after(code: &[BcIns], mut j: usize, exit: usize, mut past: bool) -> b
                     j += 1;
                 }
                 j += 1;
-                past = true;
             }
             Some(n) if n.op == GOTO => match code.binary_search_by_key(&(n.a[0] as usize), |c| c.at) {
                 Ok(p) => j = p,
@@ -308,7 +301,7 @@ fn vis_all_at(code: &[BcIns], exit: usize) -> Vec<bool> {
         if n.op == STARTFOR
             && !at[s]
             && let Some(e) = end_for(code, s)
-            && returns_after(code, e + 1, exit, true)
+            && returns_after(code, e + 1, exit)
         {
             at[s + 1..e].fill(true);
         }
@@ -425,6 +418,8 @@ impl Fun {
 /// `SUBSET_N`: the value's register, the object's, `[[`'s or `[`'s.
 #[derive(Clone, Copy)]
 struct Sub {
+    /// Its label: the position after the subset instruction that ends it.
+    to: usize,
     dst: Reg,
     obj: Reg,
     sub2: bool,
@@ -580,8 +575,9 @@ struct Tr {
     returns: Vec<usize>,
     /// An argument's code ([`Comp::slice_code`]): its appended `RETURN`
     /// (the last instruction), which leaves the argument's value where
-    /// cmp.R's code goes on: the code's tail, as V2 compiles it, but no
-    /// `return()` ([`returns_after`]; `usize::MAX` in a whole code).
+    /// cmp.R's code goes on: no tail, and no `return()`, as cmp.R's
+    /// argument context and V2 have it ([`returns_after`]; `usize::MAX` in
+    /// a whole code).
     exit: usize,
     /// Base guards waiting for their label: (label, the guard's IR index,
     /// the call, the guard's starts, the state at the guard, the guard's
@@ -724,6 +720,21 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
     for (a, &b) in into.iter_mut().zip(from) {
         *a = (*a).max(b);
     }
+}
+
+/// The `_N` subset the instruction being translated (a `VECSUBSET`,
+/// `MATSUBSET`, `SUBSET_N` or their assignments') ends: the one whose label
+/// is the next instruction (cmpSubsetDispatch and cmpSubassignDispatch put
+/// it there). Any begun inside it is over too: its own end was dead code
+/// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
+/// runs, and its label, where the outer one's is, is reached by the inner
+/// dispatch's jump only).
+// R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
+fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
+    let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
+    let j = t.subsets.iter().rposition(|s| s.to == next).ok_or_else(mismatch)?;
+    t.subsets.truncate(j + 1);
+    t.subsets.pop().ok_or_else(mismatch)
 }
 
 /// Note a getter or setter of the innermost complex assignment (its
@@ -938,7 +949,10 @@ impl<'g> Comp<'g> {
         // SAFETY: the caller's contract.
         let reach = unsafe { reachable(dec, &ix, consts)? };
         debug_assert_eq!(dst, R_FIRST);
-        let mut p = Comp::new(self.cx, self.st, Profile::Bc, Some(Cenv::for_translation()));
+        // (a check's first pass is a check's too)
+        let cenv =
+            if self.bc.as_ref().is_some_and(|c| c.is_check()) { Cenv::for_check() } else { Cenv::for_translation() };
+        let mut p = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
         // (the constants pool grows as constants are used, not sized from
         // the code's constants: `mkCode` takes any, and a code may use few
         // of a long list's)
@@ -1194,7 +1208,7 @@ impl<'g> Comp<'g> {
             // the tail (make.nonTailCallContext), so a branch of
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
-            let tail = returns_after(&t.code, k + 1, t.exit, false);
+            let tail = returns_after(&t.code, k + 1, t.exit);
             self.vis_all = vis_all[k];
             // SAFETY: constants of the live byte code.
             unsafe { self.op(&mut t, i, tail)? };
@@ -1963,7 +1977,7 @@ impl<'g> Comp<'g> {
                 let st = t.stack.clone();
                 meet(t, i.a[1] as usize, st, self.next)?;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
-                    t.subsets.push(Sub { dst: 0, obj: 0, sub2, assign: true });
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
@@ -1988,7 +2002,7 @@ impl<'g> Comp<'g> {
                 meet(t, to, st, dst + 1)?;
                 if matches!(i.op, STARTSUBSET_N | STARTSUBSET2_N) {
                     // the indices follow as values
-                    t.subsets.push(Sub { dst, obj: x, sub2, assign: false });
+                    t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false });
                 } else {
                     // the default method's arguments: the object (its tag
                     // the call's), then the pushes (DO_STARTDISPATCH)
@@ -2013,7 +2027,7 @@ impl<'g> Comp<'g> {
                     MATSUBSET | MATSUBSET2 => 2,
                     _ => i.a[1] as usize,
                 };
-                let s = t.subsets.pop().ok_or(Need::Fail)?;
+                let s = end_subset(t)?;
                 if s.assign {
                     // a complex assignment's getter: its indices' code
                     if s.sub2 != sub2 {
@@ -2297,7 +2311,7 @@ impl<'g> Comp<'g> {
                 st.pop();
                 meet(t, i.a[1] as usize, st, self.next)?;
                 if matches!(i.op, STARTSUBASSIGN_N | STARTSUBASSIGN2_N) {
-                    t.subsets.push(Sub { dst: 0, obj: 0, sub2, assign: true });
+                    t.subsets.push(Sub { to: i.a[1] as usize, dst: 0, obj: 0, sub2, assign: true });
                 } else {
                     self.push_dispatch(t, sub2, call);
                 }
@@ -2312,7 +2326,7 @@ impl<'g> Comp<'g> {
                     MATSUBASSIGN | MATSUBASSIGN2 => 2,
                     _ => i.a[1] as usize,
                 };
-                let s = t.subsets.pop().ok_or(Need::Fail)?;
+                let s = end_subset(t)?;
                 if !s.assign || s.sub2 != sub2 {
                     return Err(mismatch());
                 }
@@ -2373,7 +2387,7 @@ impl<'g> Comp<'g> {
                 // the only one when its AND2ND is unreachable
                 // (`a && return(x)`)
                 let join = t.code.binary_search_by_key(&(i.a[1] as usize), |c| c.at);
-                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit, false)) {
+                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit)) {
                     a.fl |= F_VIS;
                 }
                 self.jump(t, a, i.a[1] as usize)?;

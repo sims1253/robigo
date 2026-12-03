@@ -176,6 +176,9 @@ pub struct Cenv<'g> {
     routes: bool,
     /// A byte-code translation's ([`Cenv::for_translation`]).
     translation: bool,
+    /// A translation for the crosscheck or the witness
+    /// ([`Cenv::for_check`]): it writes nothing onto the source.
+    check: bool,
     _cx: std::marker::PhantomData<&'g Cx>,
 }
 
@@ -191,8 +194,22 @@ impl<'g> Cenv<'g> {
             top: None,
             routes: false,
             translation: true,
+            check: false,
             _cx: std::marker::PhantomData,
         }
+    }
+
+    /// [`Cenv::for_translation`]'s, for a translation that only checks
+    /// (`compile::translate_for_check`): every compile that takes it (the
+    /// translation's own `Comp`, and the ones it makes for arguments and
+    /// nested functions) leaves the source's nodes as they are.
+    pub fn for_check() -> Cenv<'g> {
+        Cenv { check: true, ..Cenv::for_translation() }
+    }
+
+    /// Whether this is [`Cenv::for_check`]'s.
+    pub fn is_check(&self) -> bool {
+        self.check
     }
 
     /// Whether this is a byte-code translation's environment: the code
@@ -273,6 +290,7 @@ impl<'g> Cenv<'g> {
             top: Some(top),
             routes: false,
             translation: false,
+            check: false,
             _cx: std::marker::PhantomData,
         })
     }

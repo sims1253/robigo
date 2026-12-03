@@ -1154,13 +1154,18 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # slow-runner estimates (its two modes steps timed locally, C1,
     # 2026-11-23, scaled by 1.6: run 45072863916's conformance steps against
     # the same local run's, 1.34 against 0.84 min)
-    "modes": (15, 12.02, "2026-11-23, run 45106626186: 9.67 (7.32 and 7.45 in the other two), and #979's rdb "
-              "boot's conformance without the translation cache, 0.29 (0.18 locally), and the cache's "
-              "damaged-input step, 0.61 (0.38 locally); and #976's hostile byte code, 0.6 (0.37 locally); "
-              "and C1's jit slice with the JIT's compiles by cmp.R, 0.05 (1.8 s locally, 2026-12-01); and "
-              "C1's jit sweep, 0.80 (30 s locally at --jobs 4, a hosted runner's CPUs, 2026-12-02, its "
-              "round 10: 10,257 forms, each shard run always, witnessed and plain; 48 s on a cold "
-              "first run)"),
+    # modes re-based on main's run of 2026-12-02 (C1 round 11): its
+    # 143123762924, the slower of the two read (143290308625: 18.02),
+    # before C1's jit slice; C1's steps added at 1.6 times their local
+    # time, the factor above (that day's pair, CI 0.41 against 0.44 min
+    # locally for the plain conformance, is the smaller: 24 local CPUs
+    # against a hosted runner's 4)
+    "modes": (25, 20.76, "2026-12-02, run 143123762924: 18.10 (18.02 in 143290308625); and C1's jit slice "
+              "with the JIT's compiles by cmp.R, 0.07 (143290308625's); and C1's conformance with the "
+              "routing witnessed, 0.95 (35.7 s locally against 26.2 s plain, 2026-12-03); and C1's "
+              "cmp.R dispatch step, 0.78 (29.3 s locally, cold; 14.9 s warm); and C1's jit sweep, 0.86 "
+              "(32.3 s locally at --jobs 4, a hosted runner's CPUs: 11,193 forms, its round 11's jumps "
+              "two operators deep included, each shard run always, witnessed and plain)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
     "feature-builds": (17, 13.90, "2026-11-23, run 45104024474: 13.30 (11.01 and 12.66 in the other two), and "
                        "#979's tree for the retry-torture build and its verification test, estimated 0.6 (0.3 "

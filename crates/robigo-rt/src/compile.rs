@@ -677,11 +677,19 @@ pub(crate) unsafe fn translate_for_check(
 ) -> Result<Result<Checked, (crosscheck::Verdict, String)>, Need> {
     use crosscheck::Verdict;
     let st = prims::state(cx);
-    let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
+    // (every code cached on the source's calls, to show the check left them)
+    // SAFETY: the caller's contract.
+    #[cfg(debug_assertions)]
+    let before = unsafe { source_codes(cx, bc) };
+    let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_check()));
     c.check_parts = Some(Vec::new());
     let r = c.alloc();
     // SAFETY: the caller's contract.
-    match unsafe { c.translate(bc, r) } {
+    let res = unsafe { c.translate(bc, r) };
+    // SAFETY: as above.
+    #[cfg(debug_assertions)]
+    debug_assert!(unsafe { source_codes(cx, bc) } == before, "robigo: a check wrote onto the source's calls");
+    match res {
         Ok(()) => {
             let mut i = Ins::new(Op::Ret);
             i.b = r;
@@ -699,6 +707,34 @@ pub(crate) unsafe fn translate_for_check(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The code each call of `bc`'s source expression holds (its 4th word),
+/// by call: what [`translate_for_check`] must leave as it is.
+///
+/// # Safety
+/// `bc` is a live BCODESXP; nothing collects.
+#[cfg(debug_assertions)]
+unsafe fn source_codes(cx: &Cx, bc: Sexp) -> Vec<(Sexp, Sexp)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract: a live BCODESXP of `cx`'s heap.
+    let mut todo = vec![robigo_rtbuiltins::bytecode::expr(cx, unsafe { Ref::from_sexp(bc, cx) }).sexp()];
+    // SAFETY: the caller's contract: live cells of a live expression.
+    unsafe {
+        while let Some(x) = todo.pop() {
+            match x.typ() {
+                LANGSXP | LISTSXP => {
+                    if x.typ() == LANGSXP {
+                        out.push((x, x.aux()));
+                    }
+                    todo.push(x.car());
+                    todo.push(x.cdr());
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// [`crosscheck_closure`] of closure `f` (rooted; its body byte code) in
@@ -2090,9 +2126,17 @@ impl<'g> Comp<'g> {
 
     /// Compile the whole expression: its value is the code object's result.
     unsafe fn root(&mut self, expr: Sexp) -> Result<Built, Need> {
+        // SAFETY: the caller's contract.
+        unsafe { self.root_in(expr, Tail::Yes) }
+    }
+
+    /// [`Comp::root`] in the context `tail`: an inline argument's code is
+    /// cmp.R's argument context ([`Tail::No`]), whose value is its
+    /// operation's operand.
+    unsafe fn root_in(&mut self, expr: Sexp, tail: Tail) -> Result<Built, Need> {
         let r = self.alloc();
         // SAFETY: the caller's contract.
-        unsafe { self.expr(expr, r, 1, Tail::Yes)? };
+        unsafe { self.expr(expr, r, 1, tail)? };
         if let Some(what) = self.too_large.take() {
             if self.bc.is_some() {
                 // (cmp.R's code cannot hold it either: GNU R's is uncompiled)
@@ -3802,14 +3846,26 @@ impl<'g> Comp<'g> {
     /// # Safety
     /// `a` is a live call of the source.
     unsafe fn arg_code(&mut self, a: Sexp, promise: bool) -> Result<(), Need> {
+        // a check's compile of source (a CALLSPECIAL's special: V2 hands
+        // off every one whose call has arguments it compiles) would cache
+        // its code on the call, which holds V2's: it says what it cannot
+        // check instead
+        if self.bc.as_ref().is_some_and(|c| c.is_check()) {
+            self.bc_untranslated = Some("a special's argument code, which a check does not compile".to_owned());
+            return Err(Need::Fail);
+        }
         let cenv = self.bc.take().expect("robigo: argument code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
         // R: cmp.R:make.promiseContext ("cntxt$needRETURNJMP <- TRUE")
         sub.ret_jmp = promise || self.ret_jmp;
         sub.part = !promise || self.part;
         sub.top_loop = self.top_loop;
+        // (a promise's code is a code of its own, make.promiseContext's
+        // tail; an inline argument is make.argContext's, no tail)
+        // R: cmp.R:make.promiseContext, make.argContext
+        let tail = if promise { Tail::Yes } else { Tail::No };
         // SAFETY: the caller's contract.
-        let r = unsafe { sub.root(a) };
+        let r = unsafe { sub.root_in(a, tail) };
         self.bc = sub.bc.take();
         let b = r?;
         // SAFETY: as above.
@@ -4317,8 +4373,14 @@ impl<'g> Comp<'g> {
                     }
                     // RETURNJMP or RETURN (cmp.R): a function's return, or
                     // the end of this code (eval.c:do_return's findcontext,
-                    // under `Eval`)
-                    let op = if self.profile == Profile::Eval || self.ret_jmp {
+                    // under `Eval`). cmp.R's punt (`dots.or.missing(e)`:
+                    // CALLSPECIAL) is do_return's in any context, its
+                    // findcontext, in V2 and in a translation alike, which
+                    // knows no context of its own there (its operand's eval
+                    // stops first: the op never runs)
+                    // R: cmp.R:setInlineHandler("return"); eval.c:do_return
+                    let punt = n == 1 && (a[0].0 == self.cx.missing_arg().sexp() || a[0].0 == self.st.syms.dots);
+                    let op = if self.profile == Profile::Eval || self.ret_jmp || punt {
                         Op::Return
                     } else if !self.part {
                         Op::Ret
@@ -4376,6 +4438,17 @@ impl<'g> Comp<'g> {
                         Special::AssignEq => "=",
                         _ => "<<-",
                     };
+                    // an assignment cmp.R's checkAssign refuses is
+                    // cmpAssign's cmpSpecial: CALLSPECIAL, do_set's eval of
+                    // the value (a `return` there is do_return's search for
+                    // a function, `if` is do_if, ...). V2 has no port of that
+                    // (it compiles the value with its handlers), so the
+                    // compile is cmp.R's; its translation compiles the
+                    // special as robigo-rt runs one
+                    // R: cmp.R:cmpAssign, checkAssign
+                    if self.from_source() && (n != 2 || crate::bcassign::check_assign(self.cx, a[0].0) != Ok(true)) {
+                        return Err(Need::Handoff(crate::purity::Reason::Unported));
+                    }
                     if n != 2 {
                         let msg = format!("incorrect number of arguments to \"{name}\"");
                         return self.error_op(e, &msg, false);

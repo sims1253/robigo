@@ -329,7 +329,7 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 /// [`exit`]) read as a `Ret` of the value it returns with the visibility
 /// it leaves, a `Return` as one that keeps the visibility, a jump to the
 /// next instruction dropped.
-fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize) {
+fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, Vec<Vec<u32>>) {
     let (ins, laid) = laid_out(&b.ins);
     let ins = &ins[..];
     // where a chain of jumps from `k` lands, past the clears before a
@@ -411,14 +411,16 @@ fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize) {
         .filter(|&k| live[k] && kinds(ins[k].op).1 && ins[k].target() <= k)
         .map(|k| ins[k].target())
         .collect();
+    // the values of a join's registers the jumps disagree about, by the
+    // definitions that reach it ([`join`])
+    let mut phis: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut fell = true;
     for (k, i) in ins.iter().enumerate() {
         if let Some(paths) = landing.remove(&k)
             && !fell
             && !back.contains(&k)
-            && paths.iter().all(|p| *p == paths[0])
         {
-            defs = paths.into_iter().next().unwrap_or_default();
+            defs = join(paths, &mut phis);
         }
         'one: {
             if i.op == Op::Move && live[k] {
@@ -569,7 +571,43 @@ fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize) {
             landing.entry(i.target()).or_default().push(defs.clone());
         }
     }
-    (out, laid)
+    let mut joins = vec![Vec::new(); phis.len()];
+    for (vals, n) in phis {
+        joins[(n & !JOIN) as usize] = vals;
+    }
+    (out, laid, joins)
+}
+
+/// The registers' values at a join that only forward jumps reach, from
+/// each jump's: a value the jumps agree about is theirs; one they do not
+/// (a `switch`'s arms', `1 + switch(i, 10, 20, break)`: the last arm's
+/// path leaves the switch elsewhere) is the join of the definitions that
+/// reach it, numbered by them, which both codes number alike (in code
+/// order), not by the register.
+fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> HashMap<u16, u32> {
+    const NONE: u32 = u32::MAX;
+    let mut regs: Vec<u16> = paths.iter().flat_map(|p| p.keys().copied()).collect();
+    regs.sort_unstable();
+    regs.dedup();
+    let mut out = HashMap::new();
+    let mut open: Vec<(Vec<u32>, u16)> = Vec::new();
+    for r in regs {
+        let vals: Vec<u32> = paths.iter().map(|p| p.get(&r).copied().unwrap_or(NONE)).collect();
+        if vals.iter().all(|&v| v == vals[0]) && vals[0] != NONE {
+            out.insert(r, vals[0]);
+        } else {
+            open.push((vals, r));
+        }
+    }
+    // (numbered in the order of the definitions, not of the registers,
+    // which the two codes allocate differently)
+    open.sort();
+    for (vals, r) in open {
+        let n = phis.len() as u32;
+        let v = *phis.entry(vals).or_insert(JOIN | n);
+        out.insert(r, v);
+    }
+    out
 }
 
 /// Whether two constants are the same: `identical()` (a complex
@@ -594,16 +632,37 @@ fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
         })
 }
 
+/// A join's value ([`join`]): this bit and its number.
+const JOIN: u32 = 1 << 21;
+
 /// The walk's correspondence of the two codes' values: each definition of
-/// the translation's read as the port's it was paired with; a value
-/// neither code defines (a register never written) only as itself.
+/// the translation's read as the port's it was paired with; a join's
+/// value ([`join`]: the translation's, then the port's, by number) as one
+/// whose definitions are the other's; a value neither code defines (a
+/// register never written) only as itself.
 #[derive(Default)]
-struct Values(HashMap<u32, u32>);
+struct Values(HashMap<u32, u32>, Vec<Vec<u32>>, Vec<Vec<u32>>);
 
 impl Values {
     /// Whether the translation's reads `a` read what the port's `b` read.
     fn reads(&self, a: &[u32], b: &[u32]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.0.get(x).map_or(x == y, |m| m == y))
+        a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| self.read(x, y, 0))
+    }
+
+    fn read(&self, x: u32, y: u32, depth: usize) -> bool {
+        if let Some(&m) = self.0.get(&x) {
+            return m == y;
+        }
+        fn join(v: u32, of: &[Vec<u32>]) -> Option<&Vec<u32>> {
+            if v != u32::MAX && v & JOIN != 0 { of.get((v & !JOIN) as usize) } else { None }
+        }
+        match (join(x, &self.1), join(y, &self.2)) {
+            // (joins reach only earlier ones: no loop's)
+            (Some(a), Some(b)) if depth < 64 => {
+                a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1))
+            }
+            _ => x == y,
+        }
     }
 
     /// `a`'s definitions are `b`'s.
@@ -875,11 +934,11 @@ fn walk(
     exprs: &mut Vec<(Sexp, Sexp)>,
     part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
-    let ((nt, laid), (ns, _)) = (normalize(t, part), normalize(s, part));
+    let ((nt, laid, joins_t), (ns, _, joins_s)) = (normalize(t, part), normalize(s, part));
     for _ in 0..laid {
         count(classes, "a `for` loop's step laid after its body (cmpForBody)");
     }
-    let mut v = Values::default();
+    let mut v = Values(HashMap::new(), joins_t, joins_s);
     let (mut skip_t, mut skip_s) = (vec![false; nt.len()], vec![false; ns.len()]);
     let mut same_as: HashMap<usize, usize> = HashMap::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();

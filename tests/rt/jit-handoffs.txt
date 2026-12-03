@@ -80,6 +80,8 @@ tests/rt/jit/compile-options-reads.R	options	2
 tests/rt/jit/compile-options-retry-warning-shadow.R	options	1
 tests/rt/jit/compile-options-suppressall.R	options	1
 tests/rt/jit/compile-reenter-while-compiling.R	entry-point	2
+tests/rt/jit/compile-route-assign-refused.R	stop	6
+tests/rt/jit/compile-route-assign-refused.R	unported	18
 tests/rt/jit/compile-route-base-write-promise.R	entry-point	1
 tests/rt/jit/compile-route-body-list.R	unported	1
 tests/rt/jit/compile-route-break-positions.R	fold-condition	1
@@ -148,6 +150,7 @@ tests/rt/jit/threshold.R	browser	2
 tests/rt/jit/translate-warning-asname.R	warning	1
 tests/rt/jit/translate-warning-bc.R	warning	9
 tests/rt/jit/translate-warning-frames.R	warning	1
+tests/rt/jit/translate-warning-length.R	unported	1
 tests/rt/jit/translate-warning-length.R	warning	2
 tests/rt/jit/translate-warning-long.R	stop	2
 tests/rt/jit/translate-warning-warn2.R	warning	2

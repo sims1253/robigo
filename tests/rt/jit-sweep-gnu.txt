@@ -3,7 +3,7 @@
 # form count and the sha256 of its ids (one per line), every form's value,
 # and the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
 # "language"), one per line. Regenerate after changing the script.
-forms	10257	7ded7c7813c46e61d8077e5a3c03123022e7d0020894496fffd49bb3860a7899
+forms	11193	b72d3beaa757a9580e4c792b73c66f390668576ead565de4c73e0a2c8fa0564e
 value	2
 stop	$/2/mis2
 stop	$/2/na2

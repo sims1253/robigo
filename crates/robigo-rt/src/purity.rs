@@ -151,7 +151,10 @@ pub enum Reason {
     /// element is a symbol (`cmpBuiltin` of the list as its call; and
     /// `is.simpleInternal`'s of one in a definition), a handler of stats'
     /// (`safeStatsInternals`, for a frame made by hand that names itself
-    /// stats: robigo-rt has none).
+    /// stats: robigo-rt has none), an assignment `checkAssign` refuses
+    /// (`cmpAssign`'s `cmpSpecial`: CALLSPECIAL `<-`, whose value do_set
+    /// evaluates, so a `return` or `break` there is the interpreter's:
+    /// cmp.R:1613-1629, 1676-1701).
     Unported,
 }
 

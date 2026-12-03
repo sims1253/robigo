@@ -1,0 +1,27 @@
+prom 1 : argument is missing, with no default 
+prom 2 : argument is missing, with no default 
+prom 3 : argument is missing, with no default 
+dots 1 : '...' used in an incorrect context 
+dots 2 : '...' used in an incorrect context 
+dots 3 : '...' used in an incorrect context 
+ctx 1 : argument is missing, with no default 
+ctx 2 : argument is missing, with no default 
+ctx 3 : argument is missing, with no default 
+plain 1 : argument is missing, with no default 
+plain 2 : argument is missing, with no default 
+plain 3 : argument is missing, with no default 
+loop 1 : argument is missing, with no default 
+loop 2 : argument is missing, with no default 
+loop 3 : argument is missing, with no default 
+two 1 : multi-argument returns are not permitted 
+two 2 : multi-argument returns are not permitted 
+two 3 : multi-argument returns are not permitted 
+none 1 : TRUE NULL 
+none 2 : TRUE NULL 
+none 3 : TRUE NULL 
+nonectx 1 : TRUE NULL 
+nonectx 2 : TRUE NULL 
+nonectx 3 : TRUE NULL 
+arg 1 : TRUE 1 
+arg 2 : TRUE 1 
+arg 3 : TRUE 1 

@@ -66,6 +66,7 @@ tests/rt/jit/compile-options-reads.R
 tests/rt/jit/compile-options-retry-warning-shadow.R
 tests/rt/jit/compile-options-suppressall.R
 tests/rt/jit/compile-reenter-while-compiling.R
+tests/rt/jit/compile-route-assign-refused.R
 tests/rt/jit/compile-route-base-write-promise.R
 tests/rt/jit/compile-route-body-list.R
 tests/rt/jit/compile-route-break-call-args.R
@@ -94,11 +95,14 @@ tests/rt/jit/compile-route-guard-jump-nested.R
 tests/rt/jit/compile-route-guard-jump-operand.R
 tests/rt/jit/compile-route-implicit-as-list.R
 tests/rt/jit/compile-route-implicit-unique.R
+tests/rt/jit/compile-route-index-andor-vis.R
+tests/rt/jit/compile-route-index-dispatch-return.R
 tests/rt/jit/compile-route-inline-handler-retained.R
 tests/rt/jit/compile-route-inline-handler.R
 tests/rt/jit/compile-route-internal-extra.R
 tests/rt/jit/compile-route-literal-classed.R
 tests/rt/jit/compile-route-loop-context.R
+tests/rt/jit/compile-route-loop-never-falls.R
 tests/rt/jit/compile-route-loop-sem.R
 tests/rt/jit/compile-route-loop-visible-body.R
 tests/rt/jit/compile-route-loop-visible.R
@@ -116,6 +120,7 @@ tests/rt/jit/compile-route-primitive-check-call.R
 tests/rt/jit/compile-route-rebound-plus.R
 tests/rt/jit/compile-route-registered-method.R
 tests/rt/jit/compile-route-reloaded-compiler.R
+tests/rt/jit/compile-route-return-empty-context.R
 tests/rt/jit/compile-route-setter-long.R
 tests/rt/jit/compile-route-simple-internal-body-class.R
 tests/rt/jit/compile-route-simple-internal-env-arg.R
@@ -129,6 +134,7 @@ tests/rt/jit/compile-route-srcref-na-class.R
 tests/rt/jit/compile-route-srcref-partial-loop.R
 tests/rt/jit/compile-route-srcref-partial-quiet.R
 tests/rt/jit/compile-route-srcref-partial-warn.R
+tests/rt/jit/compile-route-switch-last-arm-jump.R
 tests/rt/jit/compile-route-sym-invalid.R
 tests/rt/jit/compile-route-tag-is.R
 tests/rt/jit/compile-route-tag-valid.R
