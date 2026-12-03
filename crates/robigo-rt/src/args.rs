@@ -1098,9 +1098,7 @@ pub unsafe fn mk_promise(cx: &Cx, expr: Sexp, rho: Sexp) -> Result<Sexp, NeedGc>
 unsafe fn mark_not_mutable(x: Sexp) {
     // SAFETY: the caller's contract.
     unsafe {
-        if x.counts() {
-            x.set_refcnt(u16::MAX);
-        }
+        x.mark_not_mutable();
     }
 }
 

@@ -47,15 +47,13 @@
 //! frozen object is never freed.
 //!
 //! **Reference counts:** a frozen object keeps its count, and the counts go
-//! on as for an ordinary object ([`Sexp::counts`]): `incref`, `decref` and
-//! `MARK_NOT_MUTABLE` skip the other immortal objects, not a frozen one. So
-//! its count is the one it would have with the freeze off, and a thaw keeps
-//! it. (Until 2026-12-03 the freeze set it to the maximum, the boot bar's
+//! on as for an ordinary object ([`Sexp::incref`]: they skip only the
+//! maximum, which the process's shared objects hold). So its count is the
+//! one it would have with the freeze off, and a thaw keeps it. (Until 2026-12-03 the freeze set it to the maximum, the boot bar's
 //! amendment 3: a value base held then read as shared, and
 //! `.Internal("comment<-"(base::nchar, "B"))` wrote into a copy where GNU R
 //! writes into the value; docs/ledger/g3/2026-12-03-h-frozen-counts.md.)
-//! A frozen object pinned for good (`pin_frozen`) stops counting, and reads
-//! as shared from then on.
+//! A frozen object pinned for good (`pin_frozen`) keeps counting too.
 //!
 //! **Under the moving collector** (`ROBIGO_GC_MOVE`, chosen before the
 //! boundary: a mover never starts after it) the frozen objects stay where
@@ -195,7 +193,7 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     /// Freeze `x`: immortal, `FROZEN` and its first store logged (one flag
     /// store: `make_immortal_raw`'s, with the block already read), on the
     /// frozen list (which is also the walk's queue). Its count is left as
-    /// it is: a frozen object is counted ([`Sexp::counts`]).
+    /// it is: a frozen object is counted ([`Sexp::incref`]).
     ///
     /// # Safety
     /// `x` is a live object of this heap that is not immortal; `b` is its
@@ -1664,7 +1662,6 @@ mod tests {
             // the freeze keeps the counts, and they go on (GNU R's: no
             // saturation, which made `comment<-` write into a copy)
             assert_eq!([head.refcnt(), cell.refcnt(), leaf.refcnt()], before, "the freeze keeps the counts");
-            assert!(head.counts() && cell.counts() && leaf.counts(), "a frozen object is counted");
             c.check_frozen();
             // a store of an ordinary object into a frozen one passes the
             // barrier, and counts both: the frozen leaf it replaces drops to
@@ -2328,9 +2325,11 @@ mod tests {
             assert_eq!(leaf.refcnt(), 1, "a frozen object keeps its count");
             c.make_immortal(leaf);
             assert!(!c.is_frozen(leaf) && leaf.flags() & flags::IMMORTAL != 0, "pinned");
-            // pinned, it is no longer counted: shared for good
-            assert!(!leaf.counts(), "a pinned object is not counted");
-            assert_eq!(leaf.refcnt(), u16::MAX, "a pinned object reads as shared");
+            // pinned, it keeps its count, and the counts go on
+            assert_eq!(leaf.refcnt(), 1, "a pinned object keeps its count");
+            leaf.incref();
+            assert_eq!(leaf.refcnt(), 2, "and is counted");
+            leaf.decref();
             // a pinned object without a frozen child leaves no frozen edge
             // behind: no note (step 2; one with one is dirty, below)
             assert_eq!(c.remembered.1.get() & Remembered::DIRTY, 0, "pinning a leaf is not dirty");

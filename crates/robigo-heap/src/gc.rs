@@ -1279,11 +1279,8 @@ impl Core {
     /// symbols installed from frozen names ran a pass, step 2). Out of line:
     /// `make_immortal` stays the flag store it was (#984's start).
     ///
-    /// Pinned, it is no longer counted ([`Sexp::counts`]), so its count
-    /// would stop where it is: it is set to the maximum, shared for good,
-    /// as every frozen object's was before frozen objects kept their counts
-    /// (docs/ledger/g3/2026-12-03-h-frozen-counts.md). Not a CHARSXP's,
-    /// which the freeze never set and nothing modifies in place.
+    /// Its count goes on, as every immortal object's of a heap does
+    /// ([`Sexp::incref`]; docs/ledger/g3/2026-12-03-h-frozen-counts.md).
     ///
     /// # Safety
     /// As for [`Core::make_immortal`]; `x` is frozen.
@@ -1293,9 +1290,6 @@ impl Core {
         // SAFETY: the caller's contract.
         unsafe {
             x.set_flag_raw(flags::FROZEN, false);
-            if x.typ() != CHARSXP {
-                x.set_refcnt(u16::MAX);
-            }
             // (it leaves the frozen list at the next collection: Sol step 2
             // r1 S4)
             self.stale_frozen += 1;

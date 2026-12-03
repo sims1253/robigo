@@ -145,8 +145,11 @@ fn make() -> Shared {
         let missing = obj(take(node::size(SYMSXP)), SYMSXP);
         symbol(missing, nil, blank, unbound, 1);
         debug_assert!(next <= base.add(SEGMENT));
+        // the maximum count: every isolate reads these, so none counts them
+        // (`Sexp::incref`); GNU R marks R_NilValue not mutable too
         for x in [nil, na, blank, unbound, missing] {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER, true);
+            x.set_refcnt(u16::MAX);
         }
         Shared { nil, na_string: na, blank_string: blank, unbound, missing_arg: missing }
     }

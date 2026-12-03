@@ -433,9 +433,7 @@ pub fn expr_code(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile) -> R
 pub unsafe fn mark_not_mutable(x: Sexp) {
     // SAFETY: the caller's contract.
     unsafe {
-        if x.counts() {
-            x.set_refcnt(u16::MAX);
-        }
+        x.mark_not_mutable();
     }
 }
 

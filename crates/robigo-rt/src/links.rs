@@ -123,18 +123,18 @@ fn head(s: Slot) -> Option<u64> {
     s.as_mark().filter(|w| w & HEAD != 0)
 }
 
-/// `INCREMENT_LINKS` (`inc`) or `DECREMENT_LINKS` of the object in each of
+/// `INCREMENT_LINKS` (`INC`) or `DECREMENT_LINKS` of the object in each of
 /// the slots `st` (unboxed, empty and marked slots hold none).
 ///
 /// # Safety
 /// Each object slot holds a live object; for a decrement, an increment of
 /// the same objects raised their counts.
 #[inline(always)]
-unsafe fn links(st: &[Slot], inc: bool) {
+unsafe fn links<const INC: bool>(st: &[Slot]) {
     for s in st {
         if let Some(x) = s.as_object() {
             // SAFETY: the caller's contract; the count is a header field.
-            unsafe { if inc { x.incref() } else { x.decref() } }
+            unsafe { if INC { x.incref() } else { x.decref() } }
         }
     }
 }
@@ -144,17 +144,17 @@ unsafe fn links(st: &[Slot], inc: bool) {
 /// # Safety
 /// As for [`links`].
 #[inline(always)]
-unsafe fn links_less(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, usize), inc: bool) {
+unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, usize)) {
     // SAFETY: the caller's contract.
     unsafe {
         if s1 <= s0 || s1 <= lo || s0 >= hi {
-            links(&st[lo..hi], inc);
+            links::<INC>(&st[lo..hi]);
         } else {
             if lo < s0 {
-                links(&st[lo..s0], inc);
+                links::<INC>(&st[lo..s0]);
             }
             if s1 < hi {
-                links(&st[s1..hi], inc);
+                links::<INC>(&st[s1..hi]);
             }
         }
     }
@@ -173,7 +173,7 @@ unsafe fn links_less(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, us
 /// when the range was linked (for a decrement).
 // R: eval.c:INCLNK_stack_commit, eval.c:DECLNK_stack
 #[inline(never)]
-unsafe fn walk(cx: &Cx, from: usize, to: usize, inc: bool) {
+unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
     // SAFETY: the slots below the depth are live, and nothing writes them
     // while the walk runs: it changes link counts (header fields) only.
     let st = unsafe { cx.stack_slots(0, cx.stack_depth()) };
@@ -189,23 +189,27 @@ unsafe fn walk(cx: &Cx, from: usize, to: usize, inc: bool) {
             let r = (regs.0.max(from), regs.1.min(to));
             if r.0 < r.1 {
                 // SAFETY: the caller's contract.
-                unsafe { links_less(st, r, skip, inc) };
+                unsafe { links_less::<INC>(st, r, skip) };
             }
             i = regs.1;
         }
     }
     // then each head in the range, its registers, and the roots between
+    // (`find`, its index from the slot's address: `position`'s counter is
+    // one more induction variable in the scan, which LLVM can also tie to
+    // the registers' bound, +0.6% on the assignment rows; the frozen-counts
+    // ledger, docs/ledger/g3/2026-12-03-h-frozen-counts.md)
     while i < to {
-        match st[i..to].iter().position(|&s| head(s).is_some()) {
+        match st[i..to].iter().find(|&&s| head(s).is_some()) {
             None => break,
-            Some(k) => {
-                let h = i + k;
-                let Some(w) = head(st[h]) else { unreachable!("robigo: a head scan found no head") };
+            Some(found) => {
+                let h = (found as *const Slot as usize - st.as_ptr() as usize) / size_of::<Slot>();
+                let Some(w) = head(*found) else { unreachable!("robigo: a head scan found no head") };
                 let (regs, skip) = frame_at(st, h, w);
                 let r = (regs.0, regs.1.min(to));
                 if r.0 < r.1 {
                     // SAFETY: the caller's contract.
-                    unsafe { links_less(st, r, skip, inc) };
+                    unsafe { links_less::<INC>(st, r, skip) };
                 }
                 i = regs.1.max(h + 1);
             }
@@ -249,7 +253,7 @@ pub fn commit(cx: &Cx) -> usize {
     if c < t {
         // SAFETY: `c..t` lies below the stack's depth (the marks never
         // exceed it while an operation that set them is running).
-        unsafe { walk(cx, c, t, true) };
+        unsafe { walk::<true>(cx, c, t) };
         m.committed.set(t);
     }
     old
@@ -269,7 +273,7 @@ pub fn release(cx: &Cx, old: usize) {
             // operation that holds them has not returned, so they have not
             // changed (the activations and frames below it are suspended,
             // each in the same instruction, its skipped registers too).
-            unsafe { walk(cx, old, c, false) };
+            unsafe { walk::<false>(cx, old, c) };
             m.committed.set(old);
         }
         m.top.set(old);

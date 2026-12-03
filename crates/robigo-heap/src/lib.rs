@@ -322,21 +322,28 @@ impl Sexp {
     }
 
     // -- reference counts (copy-on-modify, GNU R's REFCNT protocol)
-    /// Whether `self`'s reference count is kept: an ordinary object, or a
-    /// frozen one (`gc/freeze.rs`), which is counted as it would be with the
-    /// freeze off. Not the other immortal objects (the shared constants,
-    /// symbols, pinned objects), whose headers the counts never write.
-    /// `incref`, `decref` and every `MARK_NOT_MUTABLE` test this.
+    /// GNU R's `MARK_NOT_MUTABLE`: the count at its maximum, so every
+    /// writer copies first. The count is the encoding: an object whose
+    /// count is the maximum is not counted any more ([`Sexp::incref`]), and
+    /// the process's shared objects (`shared.rs`, `arena.rs`) are made
+    /// with it, so this never writes one of them.
     ///
     /// # Safety
     /// `self` must be live.
     #[inline(always)]
-    pub unsafe fn counts(self) -> bool {
-        // SAFETY: the caller's contract. (One load of the flags byte: FROZEN
-        // is set only with IMMORTAL.)
-        unsafe { self.flags() & (flags::IMMORTAL | flags::FROZEN) != flags::IMMORTAL }
+    pub unsafe fn mark_not_mutable(self) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            if self.refcnt() != u16::MAX {
+                self.set_refcnt(u16::MAX);
+            }
+        }
     }
     /// One more reference; a saturated count stays put (GNU R's REFCNTMAX).
+    /// Every object of a heap is counted, the immortal and frozen ones too.
+    /// The objects of the process (the shared constants, the symbols and
+    /// their names) hold the maximum from their creation, so no isolate
+    /// writes their headers (docs/ledger/g3/2026-12-03-h-frozen-counts.md).
     ///
     /// # Safety
     /// `self` must be live.
@@ -344,11 +351,9 @@ impl Sexp {
     pub unsafe fn incref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if !self.counts() {
-                return;
-            }
             let c = self.refcnt();
             if c < u16::MAX {
+                debug_assert!(!crate::shared::is_shared(self), "robigo: a shared object counted");
                 self.set_refcnt(c + 1);
             }
         }
@@ -361,9 +366,6 @@ impl Sexp {
     pub unsafe fn decref(self) {
         // SAFETY: `self` is live, all these header accesses need.
         unsafe {
-            if !self.counts() {
-                return;
-            }
             let c = self.refcnt();
             if c > 0 && c < u16::MAX {
                 self.set_refcnt(c - 1);

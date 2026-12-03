@@ -198,6 +198,8 @@ impl Inner {
             *(p.add(sym::OFF_ID) as *mut u64) = (sym_hash(name.char_bytes()) as u64) << 32 | id as u64;
             s.set_flags_raw(s.flags() | flags::IMMORTAL | flags::BARRIER | bits.0);
             s.set_gp(s.gp() | bits.1);
+            // the process's: never counted (`Sexp::incref`)
+            s.set_refcnt(u16::MAX);
             s
         }
     }
@@ -223,6 +225,7 @@ impl Inner {
                 x.set_gp(gp::charsxp::ASCII);
             }
             x.set_flags_raw(x.flags() | flags::IMMORTAL | flags::BARRIER);
+            x.set_refcnt(u16::MAX);
             x
         }
     }
