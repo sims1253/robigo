@@ -152,13 +152,26 @@ frozen objects' headers.
 **Measured** (2026-12-03, release builds of main 1d7cffab5 and of this
 change, on the same machine).
 
-*The perf gate* (`scripts/perf.py rt-bars`, callgrind instructions against
-main) passes with no failure. No row is slower than main. The rows the first
-version failed are now faster: `guard-dollar-assign` −3.17%,
-`guard-subassign-dbl` −2.56%, `d0-names` −2.44%, `grow-dbl` −2.06%,
-`scalars` −1.88%, `guard-dots` −0.42%. Peak RSS is within 0.2% of main's
-(binarytrees 29,488 against 29,464 KiB, listgrow 52,948 against 52,932,
-churn 87,132 against 87,108).
+*The perf gate*, on b0cadeef5, the code this entry describes (the commits
+after it change only this entry):
+
+    scripts/perf.py rt-bars --robigo-rt <this change> --main <main> --jobs 6
+
+- this change: release robigo-rt of b0cadeef5, sha256 6cc0088e…11ed, build
+  ID 367b24ce…;
+- main: release robigo-rt of 1d7cffab5, sha256 48e33070…c467, build ID
+  93cc04f8….
+
+No failure, over 28 rows (limits: 0.5% instructions, 2.0% peak RSS).
+- The worst signed instruction change is `d0-attributes`, +0.0001%
+  (2,222.555 against 2,222.553 per iteration). No other row is above main.
+- The rows the first version failed are faster: `guard-dollar-assign`
+  −3.17%, `guard-subassign-dbl` −2.56%, `d0-names` −2.48%, `grow-dbl`
+  −2.06%, `scalars` −1.88%, `guard-dots` −0.42%. The first version failed
+  11 rows (+0.52% to +1.12%); the count sentinel alone, 5 (+0.55% to +0.72%,
+  the `links::walk` scan).
+- Peak RSS: binarytrees 29,492 against 29,492 KiB, listgrow 53,088 against
+  52,960 (+0.24%, 2.3% under GNU R's cap), churn 87,272 against 87,136.
 
 *Copies.* A measurement build counts every `duplicate` and
 `shallow_duplicate` call, by the type of the object copied, and prints the
