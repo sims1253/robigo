@@ -190,7 +190,9 @@ impl Sexp {
     /// GNU R's REFCNT.
     ///
     /// # Safety
-    /// `self` must be live.
+    /// `self` must be live, and an object of the calling thread's heap (its
+    /// owning thread writes its count) or one of the process's shared
+    /// objects (whose count, the maximum, no one writes).
     #[inline(always)]
     pub unsafe fn refcnt(self) -> u16 {
         // SAFETY: the count word of a live, aligned object.
@@ -203,9 +205,10 @@ impl Sexp {
     /// maximum, which the process's shared objects hold.
     ///
     /// # Safety
-    /// `self` must be live, an object of the calling thread's heap, and not
-    /// one of the process's shared objects (`shared.rs`, `arena.rs`), whose
-    /// headers no isolate writes once they are published. Too low a count is
+    /// `self` must be live, and an object of the calling thread's heap, or
+    /// one of the process's shared objects (`shared.rs`, `arena.rs`) before
+    /// it is published: once published, no one writes its header. Too low a
+    /// count is
     /// a logic error with teeth: code that trusts `MAYBE_SHARED` then
     /// modifies a shared object in place.
     #[inline(always)]

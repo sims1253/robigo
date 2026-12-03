@@ -221,7 +221,8 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
 /// counting).
 ///
 /// # Safety
-/// `x` is a live object.
+/// `x` is a live object of the calling thread's isolate, or a process-shared
+/// one ([`Sexp::incref`]).
 #[inline]
 pub unsafe fn increment_links(x: Sexp) {
     // SAFETY: the caller's contract.
@@ -231,7 +232,8 @@ pub unsafe fn increment_links(x: Sexp) {
 /// `DECREMENT_LINKS(x)`.
 ///
 /// # Safety
-/// `x` is a live object whose links an earlier [`increment_links`] raised.
+/// `x` is a live object whose links an earlier [`increment_links`] raised,
+/// as for [`increment_links`].
 #[inline]
 pub unsafe fn decrement_links(x: Sexp) {
     // SAFETY: the caller's contract.

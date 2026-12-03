@@ -267,7 +267,9 @@ impl Sexp {
     /// (an attribute slot that is not a CHARSXP's hash, a node field that
     /// contains an object, a STRSXP/VECSXP/EXPRSXP/WEAKREFSXP element within
     /// its length). `v` must be null or live, and so must the field's old
-    /// value.
+    /// value. `self` is an object of the calling thread's heap, and `v` and
+    /// the old value are of that heap or the process's shared objects: the
+    /// store writes their counts ([`Sexp::incref`]).
     // R: memory.c:SETCAR (and SETCDR, SET_TAG, SET_ATTRIB, SET_VECTOR_ELT)
     #[inline(always)]
     pub unsafe fn store(self, slot: *mut Sexp, v: Sexp) {

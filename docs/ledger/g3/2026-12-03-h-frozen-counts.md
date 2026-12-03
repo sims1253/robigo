@@ -109,9 +109,14 @@ frozen objects' headers.
   precondition as any C API call. A package with process-global C state
   cannot run in two isolates at once (core.md §10).
 - core.md §10's planned shared "frozen segment" is not built. It must use
-  IMMORTAL without FROZEN, and an object that could be modified in place is
-  copied there at the maximum count. That rule is now written in core.md
-  §10 and in `flags::FROZEN`'s documentation.
+  IMMORTAL without FROZEN, and every object in it holds the maximum count,
+  whatever its type: the counts skip only that count. That rule is now
+  written in core.md §10 and in `flags::FROZEN`'s documentation.
+- The count functions' contracts (`refcnt`, `incref`, `decref`,
+  `mark_not_mutable`, `store`, robigo-rt's `increment_links`,
+  `decrement_links` and `mark_not_mutable`) name the owning thread: a
+  frozen object's count is now written, so reading or writing it from
+  another thread is a data race, where the saturated count was not.
 - A `fork` child shares the parent's pages copy-on-write, and count writes
   into frozen headers can now copy them. GNU R writes counts and mark bits
   into headers too. A proxy is measured below; the child's private dirty
@@ -130,7 +135,7 @@ frozen objects' headers.
 | `pin_frozen`, `make_immortal` | the count goes on |
 | rtcore `capi.rs` `logicals` (a heap's `R_TrueValue`, `R_FalseValue`, `R_LogicalNAValue`) | made at the maximum, as before; frozen, they stay there |
 | `maybe_shared`/`maybe_referenced`, `Cx::shared`/`referenced`, the in-place paths (edit.rs, rtbuiltins' setters, vm.rs `refcnt() <= 1`), rtapi `R_MakeWeakRef`'s copy test | read the count as with the freeze off |
-| `R_CleanupEnvir` (`cleanup_envir`, `cycle_refs`, `release_value`, `cleanupEnvDots`), `end_call`'s residue cleanup, `unpromise_args`, `set_last_value` | GNU R's rules on the count as with the freeze off; `clear_promise` writes through the barrier (a frozen promise's cleared fields note DIRTY); an immortal frame is left alone. `unpromise_args` can now clear a frozen promise that only an argument list holds: tested (`unpromise_args_clears_a_frozen_promise_at_count_one`). `end_call`'s residues and `R_CleanupEnvir`'s bindings belong to a call's frame, made after the boot boundary (no call is active at it), so they are never frozen; the freeze freezes only objects made before the boundary |
+| `R_CleanupEnvir` (`cleanup_envir`, `cycle_refs`, `release_value`, `cleanupEnvDots`), `end_call`'s residue cleanup, `unpromise_args`, `set_last_value` | GNU R's rules on the count as with the freeze off; `clear_promise` writes through the barrier (a frozen promise's cleared fields note DIRTY); an immortal frame is left alone. `unpromise_args` can now clear a frozen promise that only an argument list holds: tested (`unpromise_args_clears_a_frozen_promise_at_count_one`). `end_call`'s residues are promises the returning call made, after the boot boundary (no call is active at it), and the freeze freezes only objects made before the boundary, so they are never frozen. A call's frame is never frozen for the same reason, but its bindings can hold frozen values (a value bound in base before the freeze, passed on): `R_CleanupEnvir` then clears a frozen promise only that frame holds, through the barrier: tested (`cleanup_envir_clears_a_frozen_promise_at_count_one`). Both tests fail if `clear_promise` clears PRENV without the barrier (checked by mutation) |
 | frame recycling (`offer`) | refuses an immortal frame |
 | the C API (`api.c` `seen`, DATAPTR) | tests flags, not counts: unchanged. robigo-rtapi exports no NAMED, REFCNT or MAYBE_SHARED |
 | premise 7's copy counter | a one-off measurement, not in the code; replaced by the freeze on/off copy counts below |
@@ -152,8 +157,8 @@ frozen objects' headers.
 **Measured** (2026-12-03, release builds of main 1d7cffab5 and of this
 change, on the same machine).
 
-*The perf gate*, on b0cadeef5, the code this entry describes (the commits
-after it change only this entry):
+*The perf gate*, on b0cadeef5 (the commits after it change this entry,
+tests, and safety comments only, which compile to the same code):
 
     scripts/perf.py rt-bars --robigo-rt <this change> --main <main> --jobs 6
 
@@ -179,7 +184,12 @@ totals when the session ends. Main's build is 1d7cffab5 and this change's
 is 8442fbe41; the later commits change no copy (an assertion, and
 `set_refcnt` replaced by `mark_not_mutable` on a fresh object). It ran
 every `tests/r` and `tests/rt` case (1,408), one session each, with the
-freeze on and off:
+freeze on and off. Two cases (`alloc-too-large.R`, `compact-seq-lazy.R`)
+abort in all four runs (signal 6) before the counter prints, so each run
+has 1,406 counter records; the totals below are theirs. (robigo-rt aborts
+on their 8e15- and 1e15-byte requests, "memory allocation of … bytes
+failed", main's release build and this change's alike: a gap of robigo-rt's
+that this change does not touch, reported for filing.)
 
 | | freeze on | freeze off | cases whose on/off counts differ |
 |---|---:|---:|---:|
@@ -203,9 +213,9 @@ The difference, this change less main, by type:
   first run of the same builds gave 5,781,969/5,781,965 and
   5,797,131/5,797,138, with `rng-taocp.R`, `files.R` and `files-r.R`
   differing). The LANGSXP copy is that variation.
-- NULL: +10 in 1,359 of the sessions, the boot's, and more in 47 that use
-  NULL further (`registered.R` +561). Two cases make no copy at all in
-  either build. Symbols: +130 in all.
+- NULL: +10 in 1,359 of the 1,406 sessions, the boot's, and more in the
+  other 47, which use NULL further (`registered.R` +561). Symbols: +130 in
+  all.
 - For NULL and symbols `duplicate` returns the object itself, so nothing is
   allocated and no value changes. Both now hold the maximum count, so the
   copy-on-modify tests read them as shared. GNU R does so too: R_NilValue
@@ -218,9 +228,12 @@ change, is **not measured**: it is pending until robigo-rt can fork from R.
 As a proxy, a measurement build counted the 4 KiB pages that hold frozen
 objects, and those whose frozen headers a count wrote after the freeze. A
 written page is not always a new private page: the same page may be dirty
-already through another store, in either process. So the proxy bounds what
-this change can add from count writes, not the child's cost. On main no
-count writes a frozen header.
+already through another store, in either process. And the probe records a
+write only while the header is frozen: once an object is thawed or pinned,
+its count changes are not recorded, where main's saturated count did not
+change. So the pages below are the copies the observed writes into frozen
+headers could cause, not a bound on all count writes into boot pages, and
+not the child's cost. On main no count writes a frozen header.
 - The freeze is lazy: it runs at the first collection, and 53 of the 1,408
   cases collect.
 - In those cases, 855–866 pages hold frozen objects. The counts wrote 6–256
