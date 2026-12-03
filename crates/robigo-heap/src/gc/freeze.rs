@@ -316,6 +316,28 @@ impl Visitor for PassWalk<'_> {
     }
 }
 
+/// What made frozen objects ordinary, counted for `ROBIGO_GC_STATS`
+/// ([`Core::freeze_events`]): the unfreeze queue's entries by kind, and
+/// what the frozen-reachability passes thawed (H's L5 recount,
+/// docs/ledger/g3/2026-11-23-h-frozen-pass.md (h)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreezeEvents {
+    /// Frozen objects queued because a weak reference was keyed on them
+    /// (`reg.finalizer`, `R_MakeWeakRef`: [`Core::request_unfreeze`]).
+    pub weak_keys: u64,
+    /// Frozen vectors queued because C took a writable `DATAPTR`
+    /// ([`Core::exposed_to_c`]).
+    pub c_dataptr: u64,
+    /// Objects the passes made ordinary because they were queued.
+    pub thawed_queued: u64,
+    /// Objects the passes made ordinary because the frozen graph no longer
+    /// reached them (frozen garbage, and what only a queued object reached).
+    pub thawed_unreached: u64,
+    /// The bytes of the objects the passes made ordinary (their slots'
+    /// class sizes, a large one's chunk).
+    pub thawed_bytes: u64,
+}
+
 /// The boot boundary's state, between [`Core::freeze_boundary`] and the
 /// lazy freeze.
 pub(super) struct BootBoundary {
@@ -489,6 +511,28 @@ impl Core {
         self.frozen_passes
     }
 
+    /// What made frozen objects ordinary so far ([`FreezeEvents`]).
+    pub fn freeze_events(&self) -> FreezeEvents {
+        self.freeze_events
+    }
+
+    /// The bytes `x` takes: its slot's class size, or a large one's chunk.
+    ///
+    /// # Safety
+    /// `x` is a live object of this heap.
+    unsafe fn object_bytes(&self, x: Sexp) -> usize {
+        let b = self.heap.block_of(x.0);
+        // SAFETY: the caller's contract: `x`'s block (or large chunk) header
+        // is readable; a large chunk's first word is 0, not the magic.
+        unsafe {
+            if (*b).magic == 0x524f4249474f4241 {
+                SIZES[(*b).class as usize]
+            } else {
+                self.heap.chunks.iter().find(|c| c.large && c.base == b as usize).map_or(0, |c| c.end - c.base)
+            }
+        }
+    }
+
     /// How many objects the freeze made immortal and are still frozen.
     pub fn frozen_count(&self) -> usize {
         // (a pinned object waits on the list for the next collection)
@@ -649,6 +693,7 @@ impl Core {
                 // C has its payload: once ordinary it must not move (Sol r1 S2)
                 x.set_extra(x.extra() | crate::extra::SEEN_BY_C);
                 self.pending_unfreeze.push(x);
+                self.freeze_events.c_dataptr += 1;
             }
         }
     }
@@ -689,6 +734,7 @@ impl Core {
         // SAFETY: the caller's contract: `x` is live.
         if unsafe { self.is_frozen(x) } {
             self.pending_unfreeze.push(x);
+            self.freeze_events.weak_keys += 1;
         }
     }
 
@@ -788,6 +834,8 @@ impl Core {
             self.frozen_passes += 1;
             for x in std::mem::take(&mut self.pending_unfreeze) {
                 if self.is_frozen(x) {
+                    self.freeze_events.thawed_queued += 1;
+                    self.freeze_events.thawed_bytes += self.object_bytes(x) as u64;
                     self.make_mortal(x);
                 }
             }
@@ -820,6 +868,8 @@ impl Core {
             let kept = pw.kept;
             for f in std::mem::take(&mut self.frozen) {
                 if self.is_frozen(f) && !self.reached(f, &large) {
+                    self.freeze_events.thawed_unreached += 1;
+                    self.freeze_events.thawed_bytes += self.object_bytes(f) as u64;
                     self.make_mortal(f);
                 }
             }

@@ -35,6 +35,7 @@ mod diag;
 mod freeze;
 mod mover;
 pub use diag::PinReportTo;
+pub use freeze::FreezeEvents;
 pub use mover::POISON_TYPE;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -626,6 +627,8 @@ pub struct Core {
     path_snapshot: Option<Vec<usize>>,
     /// How many frozen-reachability passes ran (`ROBIGO_GC_STATS`).
     frozen_passes: u64,
+    /// What made frozen objects ordinary (`ROBIGO_GC_STATS`).
+    freeze_events: freeze::FreezeEvents,
     /// Pinned objects still on the frozen list (`pin_frozen`), dropped
     /// from it at the next collection.
     stale_frozen: usize,
@@ -1186,6 +1189,7 @@ impl Core {
             pending_unfreeze: Vec::new(),
             path_snapshot: None,
             frozen_passes: 0,
+            freeze_events: freeze::FreezeEvents::default(),
             stale_frozen: 0,
             boundary_done: false,
             freeze_check,
@@ -4166,6 +4170,12 @@ impl Core {
                 self.frozen_count(),
                 self.frozen_bytes(),
                 self.frozen_passes
+            );
+            let ev = self.freeze_events;
+            let _ = writeln!(
+                r,
+                "robigo gc: unfreezes: queued {} for a weak reference's key, {} for C's DATAPTR; the passes thawed {} queued and {} unreached objects, {} bytes",
+                ev.weak_keys, ev.c_dataptr, ev.thawed_queued, ev.thawed_unreached, ev.thawed_bytes
             );
             if self.freeze_check != 0 {
                 let spec = if self.freeze_grow != 0 {
