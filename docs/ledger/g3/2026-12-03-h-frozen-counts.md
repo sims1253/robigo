@@ -30,18 +30,36 @@ dropping amendment 3, on three conditions:
 - every reader of the old saturation is accounted for.
 
 **The change.** Remove the cause: a frozen object is counted.
-- `Sexp::counts()` is true when an object is not immortal, or is frozen.
-  - `incref`, `decref` and the eight `MARK_NOT_MUTABLE` sites test it. Those
-    sites are `env/chain.rs`, `edit.rs`, and robigo-rt's `eval.rs`,
+- **The encoding is the count.** `incref` and `decref` no longer test a
+  flag. They skip only a count at the maximum (GNU R's REFCNTMAX, where a
+  count already stopped), so every object of a heap is counted, immortal and
+  frozen ones included.
+  - The process's objects, which every isolate reads, are made at the
+    maximum: the five shared constants (heap `shared.rs`) and the symbols
+    and their names (heap `arena.rs`). So no count ever writes their
+    headers. Debug builds assert in `incref` that it never counts a shared
+    object. GNU R marks R_NilValue not mutable too (memory.c:2276).
+  - The eight `MARK_NOT_MUTABLE` sites call one heap function,
+    `Sexp::mark_not_mutable`, which writes only a count below the maximum.
+    The sites are `env/chain.rs`, `edit.rs`, and robigo-rt's `eval.rs`,
     `args.rs`, `compile.rs` and `vm.rs` ×3.
-  - The other immortal objects stay uncounted, as before: the process's
-    shared constants, the symbols, and pinned objects.
+  - A first version kept the flag test (`IMMORTAL` without `FROZEN`). It
+    failed the perf gate on 11 rows (+0.52% to +1.12% instructions). All
+    eight flag bits are in use, so the fallback is this count sentinel, not
+    a new bit.
 - Neither freeze sets the count any more. A frozen object's count is the one
   marking found, which is the count it had as an ordinary object, and the
   counts go on from there. A thaw keeps the count.
-- `pin_frozen` sets the count to the maximum on a non-CHARSXP. A pinned
-  object stops counting, so it reads as shared for good, as every frozen
-  object did before.
+- An object a heap makes immortal (`make_immortal`: the isolate's
+  PRINTNAMEs; `pin_frozen`) is counted too. On main its count stopped where
+  it was. Now it goes on as with the freeze off, where the same object is
+  made immortal without having been frozen.
+- `links::walk` (robigo-rt `links.rs`, GNU R's `INCLNK_stack`/`DECLNK_stack`):
+  with the shorter `incref` inlined, LLVM gave the head scan a second
+  induction variable, one more instruction per slot scanned (+0.55% to
+  +0.72% on five assignment rows). The scan now finds the head with `find`
+  and computes its index from the address, and the direction is a const
+  parameter. The scan has one instruction per slot fewer than main's.
 - **Frame recycling** (`env/recycle.rs`, `offer`) refuses an immortal frame,
   and `cleanup_envir` (`R_CleanupEnvir`) leaves one alone. Both used to test
   the count only, and a frozen frame never read 0. No call's frame is frozen
@@ -70,8 +88,10 @@ frozen objects' headers.
   is `!Send + !Sync`.
 - The freeze's walks run on the heap's own objects. They return at every
   immortal edge before writing anything. The shared constants (heap
-  `shared.rs`) and the symbols (heap `arena.rs`) are immortal from their
-  creation, so they are never frozen, and they stay uncounted.
+  `shared.rs`) and the symbols and their names (heap `arena.rs`) are
+  immortal from their creation, so they are never frozen (`freeze()`
+  asserts it), and they are made at the maximum count, which no count
+  writes.
 - The mapped files (the translation cache, `map_file_readonly`) and the
   lazy-load databases are bytes. Every object made from them is allocated in
   the reading isolate's heap.
@@ -92,10 +112,13 @@ frozen objects' headers.
 | reader | after |
 |---|---|
 | `FROZEN_REFCNT`, freeze.rs | removed |
-| the test "a frozen object reads as shared" | replaced: the counts survive the freeze and go on through stores (`a_frozen_graph_keeps_the_invariant_through_a_store`), the thaw keeps them (`a_thawed_object_keeps_the_count_it_was_given_while_frozen`), a pinned object is saturated (`a_frozen_object_made_immortal_is_pinned`) |
-| `incref`/`decref`, the eight `MARK_NOT_MUTABLE` sites | `Sexp::counts()` |
+| the test "a frozen object reads as shared" | replaced: the counts survive the freeze and go on through stores (`a_frozen_graph_keeps_the_invariant_through_a_store`), the thaw keeps them (`a_thawed_object_keeps_the_count_it_was_given_while_frozen`), a pinned object keeps its count and is counted (`a_frozen_object_made_immortal_is_pinned`) |
+| `incref`/`decref` | skip the maximum only (above) |
+| the eight `MARK_NOT_MUTABLE` sites | `Sexp::mark_not_mutable` |
+| the five shared constants, the symbols and their names | made at the maximum |
 | `make_mortal` (the thaw) | keeps the count |
-| `pin_frozen` | saturates (above) |
+| `pin_frozen`, `make_immortal` | the count goes on |
+| rtcore `capi.rs` `logicals` (a heap's `R_TrueValue`, `R_FalseValue`, `R_LogicalNAValue`) | made at the maximum, as before; frozen, they stay there |
 | `maybe_shared`/`maybe_referenced`, `Cx::shared`/`referenced`, the in-place paths (edit.rs, rtbuiltins' setters, vm.rs `refcnt() <= 1`), rtapi `R_MakeWeakRef`'s copy test | read the count as with the freeze off |
 | `R_CleanupEnvir` (`cleanup_envir`, `cycle_refs`, `release_value`, `cleanupEnvDots`), `end_call`'s residue cleanup, `unpromise_args`, `set_last_value` | GNU R's rules on the count as with the freeze off; `clear_promise` writes through the barrier (a frozen promise's cleared fields note DIRTY); an immortal frame is left alone |
 | frame recycling (`offer`) | refuses an immortal frame |
@@ -108,6 +131,54 @@ frozen objects' headers.
   - a value forced after the boot, before and after a second collection (`nlevels`);
   - a doubly referenced value, which copies in GNU R too (`trimws`);
   - a modify through a binding, which leaves base's value alone.
-- The heap and rtcore tests named above.
+- The heap and rtcore tests named above, and the heap's
+  `the_process_objects_are_never_counted`: the shared constants, a symbol
+  and its name stay at the maximum through `incref`, `decref` and
+  `mark_not_mutable`; a heap's immortal object is counted.
 
-**Measured.** (filled from the runs)
+**Measured** (2026-12-03, release builds of main 1d7cffab5 and of this
+change, on the same machine).
+
+*The perf gate* (`scripts/perf.py rt-bars`, callgrind instructions against
+main) passes with no failure. No row is slower than main. The rows the first
+version failed are now faster: `guard-dollar-assign` −3.17%,
+`guard-subassign-dbl` −2.56%, `d0-names` −2.44%, `grow-dbl` −2.06%,
+`scalars` −1.88%, `guard-dots` −0.42%. Peak RSS is within 0.2% of main's
+(binarytrees 29,488 against 29,464 KiB, listgrow 52,948 against 52,932,
+churn 87,132 against 87,108).
+
+*Copies.* A measurement build counts every `duplicate` and
+`shallow_duplicate` call. It ran every `tests/r` and `tests/rt` case
+(1,408), with the freeze on and off:
+
+| | freeze on | freeze off | cases that differ |
+|---|---:|---:|---:|
+| main | 5,781,969 | 5,781,965 | 4 |
+| this change | 5,797,131 | 5,797,138 | 2 |
+
+- On main, `tests/rt/memory/freeze-counts.R` copies once more with the
+  freeze on: the defect. With this change its counts are equal.
+- The other cases that differ (`rng-taocp.R`, `files.R` on both, and
+  `files-r.R` on main) differ on main too.
+- This change calls `duplicate` more often than main, by the same number
+  with the freeze on and off: +10 in every session, from the boot. By type,
+  every extra call is on NULL or on a symbol. For both types `duplicate`
+  returns the object itself, so nothing is allocated and no value changes.
+  NULL and the symbols are now at the maximum count and read as shared. In
+  GNU R, R_NilValue is marked not mutable (memory.c:2276), and symbols are
+  counted like any other object.
+
+*Pages a fork child would copy.* robigo-rt has no R-level `fork`. So a
+measurement build counted the 4 KiB pages that hold frozen objects, and
+those whose frozen headers a count wrote after the freeze. This is what a
+child would copy on top of what main copies. On main the count is 0,
+because the counts never wrote a frozen header.
+- The freeze is lazy: it runs at the first collection, and 53 of the 1,408
+  cases collect.
+- In those cases, 855–866 pages hold frozen objects. The counts wrote 6–256
+  of them: median 28, 90th percentile 58. The 256 are in
+  `lazy-load-promise.R`, which loads the tools namespace.
+- In the memory benchmarks that collect, they wrote 9–25 pages; in
+  `calls.R`, 33. That is 1%–4% of the frozen pages.
+- GNU R's collector writes a mark bit into the header of every object it
+  marks, so its child dirties far more.
