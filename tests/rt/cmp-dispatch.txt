@@ -6,7 +6,7 @@
 # - measured: robigo-rt's ROBIGO_DISPATCH_LOG logged every dispatch made
 #   while a closure of the compiler's namespace was on the stack
 #   (crates/robigo-rt/src/dispatch_log.rs: usemethod, the internal
-#   generics' DispatchOrEval, DispatchGroup, NextMethod, c/cbind/rbind),
+#   generics' DispatchOrEval, DispatchGroup, NextMethod, cbind/rbind),
 #   with ROBIGO_RT_COMPILER=always (every JIT compile cmp.R's), over all
 #   of tests/rt, the fastr, gnur-examples and gnur-tests corpora, and a
 #   compile of every closure of base and the compiler
@@ -21,13 +21,18 @@
 #   NULL (base's lapply calls as.list on what is not a vector), `unique`
 #   and `union` on name vectors (`character`, NULL), `rev` on an index
 #   sequence (`integer`, then `numeric`). `default` is what usemethod
-#   tries after the classes.
+#   (and NextMethod) tries after the classes.
 #
 # scripts/rt-cmp-dispatch.py checks the log of rt-ci's always step (the
 # jit slice) and of its own compile of every closure against this table:
-# each dispatch cmp.R makes itself must be a row (by class, or for an
-# explicit class not cmp.R's own, by category: <condition>, <restart>,
-# <object>; a group dispatch by its operator, `==`, `>`, ...). A row's
+# each method name a dispatch cmp.R makes itself looks up must be a row
+# (by class: a group dispatch's operator, `==`, `>`, ..., and its group,
+# `Ops`, ..., NextMethod's generic and its group; or for an explicit class
+# not cmp.R's own, by category, the operator's or generic's only:
+# <condition>, <restart>, <object>). No group dispatch or NextMethod of
+# cmp.R's is on a class of its own: cmp.R calls no NextMethod, and the
+# logs' group dispatches are each on an object's class (the `object`
+# rows), so neither adds a `watch` row. A row's
 # function is `*` (any cmp.R function) but for the `object` rows, which
 # name the cmp.R function (the dispatch log's innermost one) at whose
 # site a hand-off covers the object: an object at a site the table does

@@ -17,13 +17,17 @@ stack, and every line cmp.R made itself must be one the table lists.
                                                      # (rt-ci's always step's)
 
 A log line (dispatch_log.rs) is: kind, generic, the classes tried (`NA`
-for an NA entry), `explicit` or `implicit`, `cmp` or `user`, the cmp.R
-function. A `user` line was made by code cmp.R ran (a method, a handler, a
-promise's code): the compile handed off before it could (`Reason::Dispatch`,
-`Force`, `Run`, ...), so it is not cmp.R's. A `cmp` line's key is its
-generic (a group dispatch's operator, `==`, `>`, ...) and each class (and
-`default`, after usemethod's classes), or for an explicit class not cmp.R's
-own a category: `<condition>` (a class vector ending in `condition`),
+for an NA entry, each escaped: unescape(); a NextMethod's `skipped;tried`),
+`explicit` or `implicit`, `cmp` or `user`, the cmp.R function. A `user`
+line was made by code cmp.R ran (a method, a handler, a promise's code):
+the compile handed off before it could (`Reason::Dispatch`, `Force`,
+`Run`, ...), so it is not cmp.R's. A `cmp` line's keys are each method
+name its search looks up: for each class tried, its generic's (and for a
+group dispatch or NextMethod the group's or base generic's too, the second
+name of its `generic|group` field), then `default` after usemethod's and
+NextMethod's classes; or for an explicit class not cmp.R's own a category
+(by the line's operator or generic, the first name): `<condition>` (a class
+vector ending in `condition`),
 `<restart>`, or `<object>` (a class the code, an option or a value cmp.R
 reads from an environment gave it). Each key must be a table row, and an
 `<object>` key a row of its cmp.R function (the line's last field): the
@@ -32,6 +36,7 @@ at another (a value no reader of the routing hands off on) fails.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,9 +49,14 @@ STATUSES = ("watch", "signal", "object", "force", "not-compile")
 # which the table lists class by class (an explicit class of another is a
 # category's)
 OWN_CLASSES = {"compiler_context", "compiler_environment", "srcref"}
-# usemethod tries `default` after the classes (objects.c:usemethod); a
-# group dispatch and NextMethod's own search do not
-DEFAULT_KINDS = ("UseMethod", "internal")
+# the kinds a line can be, dispatch_log.rs's SearchKind (a unit test there
+# holds this line to it)
+KINDS = ("UseMethod", "internal", "group", "NextMethod", "bind")
+# the searches that try the generic's `default` after the classes:
+# usemethod's (objects.c:usemethod) and NextMethod's (do_nextmethod's
+# `generic.default` after its class loop); a group dispatch's
+# (eval.c:findmethod) and cbind/rbind's (bind.c) do not
+DEFAULT_KINDS = ("UseMethod", "internal", "NextMethod")
 # the fewest lines the compile of every closure writes: 828,203 when the
 # table was made, so a floor of 100,000 catches a log that stopped writing,
 # not noise
@@ -59,9 +69,13 @@ def read_table(path=TABLE):
     any), status, sites (tab-separated). An `object` row names its
     function; the others are any function's."""
     rows = {}
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip("\n")
+            # (a byte that is no UTF-8 would read as U+FFFD, which a log's
+            # own replaced byte would then match)
+            if "\ufffd" in line:
+                raise ValueError(f"{path}:{n}: not UTF-8: {line!r}")
             if not line.strip() or line.startswith("#"):
                 continue
             parts = line.split("\t")
@@ -84,32 +98,64 @@ def listed(table, key, who):
     return (*key, "*") in table or (*key, who) in table
 
 
-def keys(kind, generic, classes, explicit):
-    """A `cmp` line's table keys: (generic, class) for each class it tries,
-    or the one (generic, category) of an explicit class not cmp.R's own."""
+def unescape(c):
+    """A class name of the log, as dispatch_log.rs's `escape` wrote it:
+    `%XX` the byte XX, a bare `%` the empty name."""
+    if c == "%":
+        return ""
+    return re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), c)
+
+
+def names(kind, generic):
+    """The method names a line's search looks up class by class: a group
+    dispatch's operator and its group (`op|Group`: eval.c:findmethod tries
+    both, the group a name without `|`), NextMethod's generic and its
+    group or base generic (`generic|base`, the generic twice outside a
+    group: do_nextmethod tries both), any other kind's one generic (which
+    may contain `|`: `%|%`)."""
     if kind == "group":
-        generic = generic.split("|")[0]
-    elif kind == "NextMethod":
-        generic = generic.split("|")[0]
-    if explicit and not set(classes) <= OWN_CLASSES:
-        if classes and classes[-1] == "condition":
-            return [(generic, "<condition>")]
-        if classes == ["restart"]:
-            return [(generic, "<restart>")]
-        return [(generic, "<object>")]
-    tried = list(classes) + (["default"] if kind in DEFAULT_KINDS else [])
-    return [(generic, c) for c in tried]
+        op, _, group = generic.rpartition("|")
+        return [op, group]
+    if kind == "NextMethod":
+        half = len(generic) // 2
+        if len(generic) % 2 == 1 and generic[half] == "|" and generic[:half] == generic[half + 1:]:
+            return [generic[:half]]
+        op, _, base = generic.rpartition("|")
+        return [op, base]
+    return [generic]
+
+
+def keys(kind, generic, classes, explicit, skipped=()):
+    """A `cmp` line's table keys: (name, class) for each method name its
+    search looks up (names(), class by class, then the first name's
+    `default` for usemethod and NextMethod), or the one (first name,
+    category) of an explicit class not cmp.R's own. `skipped` are a
+    NextMethod's classes before the ones its search tries (`classes`): the
+    object's class vector is both, and decides its category."""
+    ns = names(kind, generic)
+    whole = list(skipped) + list(classes)
+    if explicit and not set(whole) <= OWN_CLASSES:
+        if whole and whole[-1] == "condition":
+            return [(ns[0], "<condition>")]
+        if whole == ["restart"]:
+            return [(ns[0], "<restart>")]
+        return [(ns[0], "<object>")]
+    tried = [(n, c) for c in classes for n in ns]
+    return tried + ([(ns[0], "default")] if kind in DEFAULT_KINDS else [])
 
 
 def check(paths, table, floor=0):
     """The errors of the logs `paths` against `table`, and their counts
-    ({"lines", "cmp", "user"}): a malformed line, a `cmp` line with a key
-    the table does not list, and logs with fewer than `floor` lines."""
+    ({"lines", "cmp", "user"}): a log that does not exist, a malformed
+    line, a `cmp` line with a key the table does not list, and logs with
+    fewer than `floor` lines. The logs are UTF-8 (dispatch_log.rs writes
+    each field through from_utf8_lossy), whatever the locale."""
     errors, counts, missing = [], {"lines": 0, "cmp": 0, "user": 0}, {}
     for path in paths:
         try:
-            f = open(path)
+            f = open(path, encoding="utf-8", errors="replace")
         except FileNotFoundError:
+            errors.append(f"{path}: no such dispatch log (a wrong path, or the run that was to write it failed)")
             continue
         with f:
             for line in f:
@@ -117,7 +163,8 @@ def check(paths, table, floor=0):
                 if not line:
                     continue
                 parts = line.split("\t")
-                if len(parts) != 6 or parts[3] not in ("explicit", "implicit") or parts[4] not in ("cmp", "user"):
+                if (len(parts) != 6 or parts[0] not in KINDS or parts[3] not in ("explicit", "implicit")
+                        or parts[4] not in ("cmp", "user")):
                     errors.append(f"{path}: a line of no kind the dispatch log writes: {line[:300]}")
                     continue
                 counts["lines"] += 1
@@ -125,7 +172,12 @@ def check(paths, table, floor=0):
                 counts[caller] += 1
                 if caller == "user":
                     continue
-                for key in keys(kind, generic, classes.split(",") if classes else [], explicit == "explicit"):
+                # (a NextMethod's `skipped;tried`)
+                skipped, sep, tried = classes.partition(";")
+                if kind != "NextMethod" or not sep:
+                    skipped, tried = "", classes
+                tried, skipped = ([unescape(c) for c in part.split(",")] if part else [] for part in (tried, skipped))
+                for key in keys(kind, generic, tried, explicit == "explicit", skipped):
                     if not listed(table, key, who):
                         at = (*key, who if key[1] == "<object>" else "*")
                         missing.setdefault(at, (kind, classes, who, 0))

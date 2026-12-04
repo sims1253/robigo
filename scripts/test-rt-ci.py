@@ -1741,10 +1741,87 @@ class CmpDispatch(unittest.TestCase):
         self.assertEqual(k("internal", "$", ["simpleError", "error", "condition"], True), [("$", "<condition>")])
         self.assertEqual(k("internal", "[[", ["restart"], True), [("[[", "<restart>")])
         self.assertEqual(k("internal", "length", ["mysrc"], True), [("length", "<object>")])
-        # a group dispatch is its operator's, without default; NextMethod its generic's
+        # an object's category is its operator's or generic's alone
         self.assertEqual(k("group", "+|Ops", ["foo"], True), [("+", "<object>")])
-        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True), [("+", "compiler_context")])
-        self.assertEqual(k("NextMethod", "print|foo", ["call"], False), [("print", "call")])
+        self.assertEqual(k("NextMethod", "[|Ops", ["foo", "bar"], True), [("[", "<object>")])
+
+    def test_a_group_dispatch_or_nextmethod_demands_both_names_and_nextmethod_its_default(self):
+        k = self.cd.keys
+        # findmethod tries the operator's method, then the group's, class
+        # by class, and no default (eval.c:findmethod)
+        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True),
+                         [("+", "compiler_context"), ("Ops", "compiler_context")])
+        self.assertEqual(k("group", "==|Ops", ["srcref", "compiler_context"], True),
+                         [("==", "srcref"), ("Ops", "srcref"), ("==", "compiler_context"),
+                          ("Ops", "compiler_context")])
+        # NextMethod tries the generic's and the group's per class, then the
+        # generic's default (do_nextmethod); outside a group its two names
+        # are the one generic
+        self.assertEqual(k("NextMethod", "print|print", ["call"], False), [("print", "call"), ("print", "default")])
+        self.assertEqual(k("NextMethod", "==|Ops", ["srcref"], True),
+                         [("==", "srcref"), ("Ops", "srcref"), ("==", "default")])
+        # (a NextMethod that tries no class: only the default)
+        self.assertEqual(k("NextMethod", "length|length", [], True), [("length", "default")])
+        # cbind/rbind's search: the classes only
+        self.assertEqual(k("bind", "cbind", ["srcref"], True), [("cbind", "srcref")])
+        # a name with `|` in it: only a group's and a NextMethod's field is
+        # two names, the group (or a NextMethod's repeated generic) a name
+        # without one
+        self.assertEqual(k("UseMethod", "%|%", ["call"], False), [("%|%", "call"), ("%|%", "default")])
+        self.assertEqual(k("internal", "a|a", ["srcref"], True), [("a|a", "srcref"), ("a|a", "default")])
+        self.assertEqual(k("group", "||Ops", ["srcref"], True), [("|", "srcref"), ("Ops", "srcref")])
+        self.assertEqual(k("NextMethod", "|||", ["srcref"], True), [("|", "srcref"), ("|", "default")])
+        self.assertEqual(k("NextMethod", "||Ops", ["srcref"], True),
+                         [("|", "srcref"), ("Ops", "srcref"), ("|", "default")])
+
+    def test_a_class_name_with_a_separator_or_none_is_one_class(self):
+        # dispatch_log.rs's `escape`: `%XX` and a bare `%` for the empty name
+        self.assertEqual(self.cd.unescape("srcref%3Bsrcref"), "srcref;srcref")
+        self.assertEqual(self.cd.unescape("a%2Cb%25c%09d"), "a,b%c\td")
+        self.assertEqual(self.cd.unescape("%"), "")
+        self.assertEqual(self.cd.unescape("srcref"), "srcref")
+        # each is one class not cmp.R's own: an object's, at a site no row names
+        table = {("length", "srcref", "*"): "watch", ("length", "default", "*"): "watch",
+                 ("[[", "srcref", "*"): "watch", ("[[", "default", "*"): "watch"}
+        for line in ("UseMethod\tlength\tsrcref%2Csrcref\texplicit\tcmp\tf",
+                     "NextMethod\t[[|[[\tsrcref%3Bsrcref\texplicit\tcmp\tf",
+                     "UseMethod\tlength\t%\texplicit\tcmp\tf"):
+            errors, _ = self.cd.check([self.log([line])], table)
+            self.assertEqual(len(errors), 1, (line, errors))
+            self.assertIn("<object>", errors[0])
+
+    def test_a_nextmethod_s_category_is_its_whole_class_vector_s(self):
+        k = self.cd.keys
+        # the classes before the current method's decide the category, the
+        # ones after it the rows: an object's class used up is still the
+        # object's (no `default` row demanded for it)
+        self.assertEqual(k("NextMethod", "[|[", [], True, ["factor"]), [("[", "<object>")])
+        self.assertEqual(k("NextMethod", "[|[", ["srcref"], True, ["foo"]), [("[", "<object>")])
+        self.assertEqual(k("NextMethod", "$|$", [], True, ["simpleError", "error", "condition"]),
+                         [("$", "<condition>")])
+        self.assertEqual(k("NextMethod", "[[|[[", [], True, ["srcref"]), [("[[", "default")])
+        # the log's `skipped;tried`, or all tried when the method's class
+        # was not found
+        table = {("[", "<object>", "cmpCall"): "object"}
+        for classes in ("factor;", "foo;bar", "foo,bar"):
+            line = f"NextMethod\t[|[\t{classes}\texplicit\tcmp\tcmpCall"
+            self.assertEqual(self.cd.check([self.log([line])], table)[0], [], line)
+        table = {("[[", "srcref", "*"): "watch", ("[[", "default", "*"): "watch"}
+        self.assertEqual(self.cd.check([self.log(["NextMethod\t[[|[[\tsrcref;\texplicit\tcmp\tf",
+                                                  "NextMethod\t[[|[[\tsrcref\texplicit\tcmp\tf"])], table)[0], [])
+        errors, _ = self.cd.check([self.log(["NextMethod\t[[|[[\tsrcref;\texplicit\tcmp\tf"])],
+                                  {("[[", "srcref", "*"): "watch"})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("[[ on default", errors[0])
+        # the check demands each: a table with the operator's rows alone
+        # fails the group's name, a table without the default NextMethod's
+        table = {("==", "srcref", "*"): "watch"}
+        errors, _ = self.cd.check([self.log(["group\t==|Ops\tsrcref\texplicit\tcmp\tf"])], table)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("Ops on srcref", errors[0])
+        errors, _ = self.cd.check([self.log(["NextMethod\t==|==\tsrcref\texplicit\tcmp\tf"])], table)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("== on default", errors[0])
 
     def test_check_names_each_unlisted_pair_once_and_skips_user_lines(self):
         table = {("as.list", "call", "*"): "watch", ("as.list", "default", "*"): "watch"}
@@ -1781,9 +1858,52 @@ class CmpDispatch(unittest.TestCase):
         errors, _ = self.cd.check([self.log(["UseMethod\tas.list\tcall"])], {})
         self.assertEqual(len(errors), 1)
         self.assertIn("no kind", errors[0])
-        errors, counts = self.cd.check([os.path.join(self.log([]) + ".none")], {}, floor=1)
+        # a kind dispatch_log.rs's SearchKind does not write
+        errors, _ = self.cd.check([self.log(["usemethod\tas.list\tcall\timplicit\tcmp\tf"])], {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no kind", errors[0])
+        errors, counts = self.cd.check([self.log([])], {}, floor=1)
         self.assertEqual(counts["lines"], 0)
         self.assertIn("fewer than 1", errors[0])
+
+    def test_check_fails_a_log_that_does_not_exist(self):
+        import io
+        from unittest import mock
+        missing = self.log([]) + ".none"
+        errors, counts = self.cd.check([missing], {})
+        self.assertEqual(counts["lines"], 0)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"{missing}: no such dispatch log", errors[0])
+        # as the command line's --check, with its floor of 0
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(self.cd.main(["--check", missing]), 1)
+        self.assertIn("no such dispatch log", out.getvalue())
+
+    def test_the_logs_and_the_table_read_as_utf_8_in_any_locale(self):
+        # a class and a function of non-ASCII names, and a byte that is no
+        # UTF-8 (replaced, as the writer's from_utf8_lossy would have)
+        import subprocess
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log, table = os.path.join(tmp.name, "log.txt"), os.path.join(tmp.name, "table.txt")
+        with open(log, "wb") as f:
+            f.write("UseMethod\tas.list\tcallé\timplicit\tcmp\tfé\n".encode())
+            f.write(b"UseMethod\tas.list\tcall\xff\timplicit\tcmp\tf\n")
+        with open(table, "wb") as f:
+            f.write("# a comment: é\nas.list\tcallé\t*\twatch\tsite é\nas.list\tdefault\t*\twatch\tx\n".encode())
+        prog = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('m', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "errors, counts = m.check([sys.argv[2]], m.read_table(sys.argv[3])); "
+                "print(counts['lines'], len(errors)); print(errors[0].encode('ascii', 'backslashreplace').decode())")
+        # an ASCII locale, without Python's coercion of it to UTF-8
+        env = {**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+        p = subprocess.run([sys.executable, "-c", prog, os.path.join(rt.ROOT, "scripts", "rt-cmp-dispatch.py"), log, table],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        first, second = p.stdout.splitlines()
+        self.assertEqual(first, "2 1")
+        self.assertIn("as.list on call\\ufffd", second)
 
     def test_the_table_is_well_formed_and_reads_back(self):
         table = self.cd.read_table()
@@ -1808,6 +1928,12 @@ class CmpDispatch(unittest.TestCase):
         unknown = self.log(["as.list\tcall\t*\tmaybe\tx"])
         with self.assertRaises(ValueError):
             self.cd.read_table(unknown)
+        # a byte that is no UTF-8 (a log's replaced byte would match it)
+        latin1 = self.log([])
+        with open(latin1, "wb") as f:
+            f.write(b"as.list\tcall\xe9\t*\twatch\tx\n")
+        with self.assertRaisesRegex(ValueError, "not UTF-8"):
+            self.cd.read_table(latin1)
         # an object row names its function, and only an object row does
         for row in ("length\t<object>\t*\tobject\tx", "as.list\tcall\tcmpCall\twatch\tx"):
             with self.assertRaises(ValueError):
