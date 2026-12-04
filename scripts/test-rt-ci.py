@@ -1616,6 +1616,32 @@ class RtCi(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rt.handoff_report_check(report, listed)
 
+    def test_a_malformed_handoff_report_is_the_checks_error(self):
+        # (#1127's review: a report line with one field or three is an
+        # error the step reports, its path in it, not a traceback that ends
+        # the run with the step counted as passed)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        for bad, why in (("tests/rt/jit/a.R\n", "no reason of hand-off"),
+                         ("tests/rt/jit/a.R\tforce\textra\n", "more than a case and a reason")):
+            with open(report, "w") as f:
+                f.write("tests/rt/jit/a.R\tforce\n" + bad)
+            errors, seen = rt.handoff_report_check(report, listed)
+            self.assertEqual(seen, 0)
+            self.assertEqual(len(errors), 1)
+            self.assertTrue(errors[0].startswith(f"the hand-off report is malformed: {report}: a "), errors[0])
+            self.assertIn(why, errors[0])
+        # (and read_handoffs itself names the file of a line with one field)
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\n")
+        with self.assertRaisesRegex(ValueError, f"^{re.escape(report)}: a line with no reason of hand-off"):
+            rt.read_handoffs(report)
+
     def test_an_unrouted_compile_fails_the_handoff_report_in_any_case(self):
         # (jit.rs count_unrouted: a V2 compile no routing decided under auto
         # could run an effectful fold, #1029; tests/r's cases count too, and

@@ -657,7 +657,8 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     // the translation cache's key: the record of one of the tree's own
     // databases, by its offset, with a checksum of its bytes as stored (they
     // determine what it decompresses to, and are a third the size)
-    let tkey = record_offset(cx, key).and_then(|off| match file.bind(cx).view() {
+    let off = record_offset(cx, key);
+    let tkey = off.and_then(|off| match file.bind(cx).view() {
         View::Str(f) if f.len() == 1 => crate::tcache::record_key(f.get(0).bytes(), off, &raw),
         _ => None,
     });
@@ -681,8 +682,8 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     // handler table the routing watches from its fetch on,
     // crate::purity::watch_fetched). A fetch whose record is no watched
     // table's (any but cmp.R's own first reads of the three) costs one
-    // compare per record left, and no look-up of its package.
-    let off = record_offset(cx, key);
+    // compare per record left, and no look-up of its package. (`off`, the
+    // record's offset, is the translation cache key's, read above.)
     let watched = off.is_some_and(|o| crate::prims::state(cx).watched_fetches.borrow().iter().any(|&(w, _)| w == o));
     let pkg: Option<Vec<u8>> = if watched || crate::witness::enabled(cx) {
         match file.bind(cx).view() {

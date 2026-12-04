@@ -226,7 +226,29 @@ impl PosIndex {
 /// is none: cmp.R compiles the argument in an argument context
 /// (make.argContext: no tail), and so does V2 ([`Comp::arg_code`]).
 // R: cmp.R:make.argContext, cmpBuiltinArgs
-fn returns_after(code: &[BcIns], mut j: usize, exit: usize) -> bool {
+#[inline]
+fn returns_after(code: &[BcIns], j: usize, exit: usize) -> bool {
+    // (the translation asks at every instruction, whose next one is
+    // seldom one the walk goes on through or ends at: one load then)
+    code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j, exit)
+}
+
+/// The instructions [`returns_after_walk`] ends at or goes on through: at
+/// any other, it is false at once.
+const WALKS_TO_RETURN: [bool; 256] = {
+    let mut t = [false; 256];
+    let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO];
+    let mut k = 0;
+    while k < ops.len() {
+        t[ops[k] as usize] = true;
+        k += 1;
+    }
+    t
+};
+
+/// [`returns_after`]'s walk, from an instruction in [`WALKS_TO_RETURN`].
+#[inline(never)]
+fn returns_after_walk(code: &[BcIns], mut j: usize, exit: usize) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
             Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit,
@@ -551,8 +573,9 @@ struct At {
     cons: Option<Starts>,
     /// Pass 2: the consumer's reserved value register.
     res: Option<Reg>,
-    /// Pass 1: the complex assignment this `STARTASSIGN` begins.
-    assigned: Option<Assign>,
+    /// Pass 1: the complex assignment this `STARTASSIGN` begins (boxed:
+    /// each pass makes a record per instruction, and few begin one).
+    assigned: Option<Box<Assign>>,
     /// The plan: the consumers whose value registers this instruction
     /// reserves, outermost (lowest register) first ([`reserve_at`]).
     res_at: Vec<usize>,
@@ -1039,6 +1062,11 @@ struct Reach {
     /// body), ascending, each once: none in code without a loop, which then
     /// allocates nothing.
     back: Vec<usize>,
+    /// Whether any instruction, reached or not, is a `STARTFOR`
+    /// ([`vis_all_at`] finds none to mark in code without one) or an
+    /// `INCLNKSTK` ([`Tr::link`]): read once for the two passes.
+    has_for: bool,
+    has_link: bool,
 }
 
 /// The instructions control reaches from the first, and the targets of
@@ -1071,7 +1099,12 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
     }
     back.sort_unstable();
     back.dedup();
-    Ok(Reach { live, back })
+    let (mut has_for, mut has_link) = (false, false);
+    for c in dec {
+        has_for |= c.op == STARTFOR;
+        has_link |= c.op == INCLNKSTK;
+    }
+    Ok(Reach { live, back, has_for, has_link })
 }
 
 impl<'g> Comp<'g> {
@@ -1235,6 +1268,7 @@ impl<'g> Comp<'g> {
         mut plan: Option<Plan>,
         dst: Reg,
     ) -> Result<Tr, Need> {
+        let pass2 = plan.is_some();
         // (pass 2's index is pass 1's, carried by the plan)
         let ix = match plan.as_mut() {
             Some(p) => std::mem::take(&mut p.ix),
@@ -1256,12 +1290,14 @@ impl<'g> Comp<'g> {
             cur: 0,
             pending: None,
             plan,
-            depth: vec![None; dec.len()],
+            // (pass 1's, which its plan carries: pass 2 checks against
+            // that and keeps none)
+            depth: if pass2 { Vec::new() } else { vec![None; dec.len()] },
             subsets: Vec::new(),
             open: vec![0],
             assigning: Vec::new(),
             skip_to: None,
-            link: dec.iter().any(|c| c.op == INCLNKSTK),
+            link: reach.has_link,
         };
         // the instructions a jump reaches backwards (a loop's head, a for
         // body): reached first by falling in, their stack is kept as their
@@ -1272,7 +1308,11 @@ impl<'g> Comp<'g> {
         // ([`reachable`] found them, as it walked the reached jumps: in
         // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
-        let vis_all = vis_all_at(&t.code, t.exit);
+        // (empty, allocating nothing, in code without a `for` loop)
+        let vis_all = if reach.has_for { vis_all_at(&t.code, t.exit) } else { Vec::new() };
+        // (set at each instruction in code with a loop; false throughout
+        // otherwise, whatever a pass that failed before left)
+        self.vis_all = false;
         // the first target not yet passed (usize::MAX: none left), so an
         // instruction that is not one costs a compare
         let mut back_at = 0;
@@ -1301,7 +1341,9 @@ impl<'g> Comp<'g> {
             // value its `eval` pushes. bcEval runs such code; so does the
             // translation.
             // R: eval.c:bcEval (BASEGUARD), cmp.R:tryInline
+            // (no guard waits in most code: one test)
             if !fell
+                && !t.guards.is_empty()
                 && t.at[k].label.is_none()
                 && let Some(g) = t.guards.iter().find(|g| g.0 == i.at)
             {
@@ -1395,7 +1437,9 @@ impl<'g> Comp<'g> {
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
             let tail = returns_after(&t.code, k + 1, t.exit);
-            self.vis_all = vis_all[k];
+            if reach.has_for {
+                self.vis_all = vis_all[k];
+            }
             // SAFETY: constants of the live byte code.
             unsafe { self.op(&mut t, i, tail)? };
             fell = falls_through(i.op);
@@ -2549,7 +2593,7 @@ impl<'g> Comp<'g> {
                     return self.untranslated(i, "a complex assignment of a shape cmp.R does not make");
                 }
                 a.end = t.cur;
-                t.at[start].assigned = Some(a);
+                t.at[start].assigned = Some(Box::new(a));
             }
             DUP2ND if !t.assigning.is_empty() && self.top_slot(t, 1) => self.push_slot(t),
             SWAP if !t.assigning.is_empty() && t.stack.len() >= 2 => {
@@ -3000,7 +3044,21 @@ impl<'g> Comp<'g> {
 #[cfg(test)]
 mod tests {
     use super::opc::*;
-    use super::{At, BcIns, PosIndex, decode, reachable, reserve_at};
+    use super::{At, BcIns, PosIndex, WALKS_TO_RETURN, decode, reachable, reserve_at, returns_after_walk};
+
+    /// `returns_after`'s one-load test hides no walk that is true: from an
+    /// instruction outside [`WALKS_TO_RETURN`] the walk is false at once,
+    /// whatever follows it (here, the `RETURN` it would reach next).
+    #[test]
+    fn the_return_walk_starts_only_where_its_table_says() {
+        for op in 0..=255u8 {
+            let code = [BcIns { at: 1, op, a: [0; 4] }, BcIns { at: 2, op: RETURN, a: [0; 4] }];
+            if !WALKS_TO_RETURN[op as usize] {
+                assert!(!returns_after_walk(&code, 0, usize::MAX), "opcode {op}");
+            }
+        }
+        assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0, usize::MAX));
+    }
 
     /// A jump to the code's end position (one past its last word) or into
     /// an operand is no instruction's start: `reachable` fails as the

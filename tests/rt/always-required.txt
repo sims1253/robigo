@@ -156,6 +156,7 @@ tests/rt/jit/compile-route-value-jump-shapes.R
 tests/rt/jit/compile-route-value-jump-taken.R
 tests/rt/jit/compile-route-value-leaves-parts.R
 tests/rt/jit/compile-scratch.R
+tests/rt/jit/compile-skip-loop-head.R
 tests/rt/jit/compile-traceback-keep-source.R
 tests/rt/jit/compile-version-fallback.R
 tests/rt/jit/compile-version-recheck.R

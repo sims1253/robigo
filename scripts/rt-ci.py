@@ -231,7 +231,10 @@ def read_handoffs(path, counted=False):
             line = line.rstrip("\n")
             if not line.strip() or line.startswith("#"):
                 continue
-            case, reason, *rest = line.split("\t")
+            parts = line.split("\t")
+            if len(parts) < 2:
+                raise ValueError(f"{path}: a line with no reason of hand-off: {line}")
+            case, reason, *rest = parts
             if counted:
                 if len(rest) != 1 or not rest[0].isdigit() or int(rest[0]) == 0:
                     raise ValueError(f"{path}: a line with no count of hand-offs: {line}")
@@ -262,6 +265,10 @@ def handoff_report_check(path, expected=None):
         report = read_handoffs(path)
     except FileNotFoundError:
         report = {}
+    except ValueError as e:
+        # (a malformed line is the check's error, reported as the others
+        # are, not a traceback that stops the run)
+        return [f"the hand-off report is malformed: {e}"], 0
     # (a V2 compile no routing decided, jit.rs count_unrouted: an error in
     # any case, tests/r's too)
     unrouted = sorted((c, r) for c, r in report if r.startswith("unrouted-"))
