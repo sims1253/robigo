@@ -638,6 +638,8 @@ static __thread SEXP slot_weak;
 
 SEXP rt_slot_store(SEXP v)
 {
+    if (slot_original != NULL)
+        error("rt_slot_store: the slot holds a store already (rt_slot_restore first)");
     slot_original = R_DeviceSymbol;
     R_DeviceSymbol = v;
     return R_NilValue;
@@ -646,6 +648,8 @@ SEXP rt_slot_store(SEXP v)
 /* the slot's original back */
 SEXP rt_slot_restore(void)
 {
+    if (slot_original == NULL)
+        error("rt_slot_restore: no rt_slot_store to undo");
     R_DeviceSymbol = slot_original;
     slot_original = NULL;
     return R_NilValue;
@@ -658,6 +662,8 @@ SEXP rt_slot_watch(void)
     SEXP b = R_ClosureBody(R_DeviceSymbol);
     if (TYPEOF(b) != BCODESXP)
         return ScalarLogical(FALSE);
+    if (slot_weak != NULL)
+        error("rt_slot_watch: a body is watched already (rt_slot_unwatch first)");
     slot_weak = R_MakeWeakRef(b, R_NilValue, R_NilValue, FALSE);
     R_PreserveObject(slot_weak);
     return ScalarLogical(TRUE);
@@ -667,12 +673,16 @@ SEXP rt_slot_watch(void)
  * reference stays watched) */
 SEXP rt_slot_watched_dead(void)
 {
+    if (slot_weak == NULL)
+        error("rt_slot_watched_dead: nothing watched (rt_slot_watch was not called, or found no compiled body)");
     return ScalarLogical(R_WeakRefKey(slot_weak) == R_NilValue);
 }
 
 /* the weak reference released */
 SEXP rt_slot_unwatch(void)
 {
+    if (slot_weak == NULL)
+        error("rt_slot_unwatch: nothing watched");
     R_ReleaseObject(slot_weak);
     slot_weak = NULL;
     return R_NilValue;
@@ -692,6 +702,8 @@ SEXP rt_dataptr_touch(SEXP x)
 static __thread SEXP fresh_weak;
 SEXP rt_dataptr_write_fresh(SEXP x, SEXP v)
 {
+    if (fresh_weak != NULL)
+        error("rt_dataptr_write_fresh: a written element is watched already (rt_dataptr_fresh_dead first)");
     SEXP d = PROTECT(ScalarReal(REAL(v)[0]));
     SEXP c = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, d));
     fresh_weak = R_MakeWeakRef(c, R_NilValue, R_NilValue, FALSE);
@@ -705,6 +717,8 @@ SEXP rt_dataptr_write_fresh(SEXP x, SEXP v)
  * reference's key is gone; the reference is released */
 SEXP rt_dataptr_fresh_dead(void)
 {
+    if (fresh_weak == NULL)
+        error("rt_dataptr_fresh_dead: nothing watched (rt_dataptr_write_fresh was not called, or its answer was read)");
     int dead = R_WeakRefKey(fresh_weak) == R_NilValue;
     R_ReleaseObject(fresh_weak);
     fresh_weak = NULL;

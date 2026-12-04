@@ -179,6 +179,10 @@ pub(super) fn unserialize(cx: &mut Cx, inp: InStream, hook: Option<Root<'_>>, ou
 /// cache's key context for it (`tkey`, `crate::tcache::record_key`). The
 /// context is this reader's alone: anything a hook unserializes is read
 /// with none.
+///
+/// Returns whether a reference callback returned an object that is not an
+/// environment ([`Reader::foreign`]): such a value is not only the
+/// stream's, and the caller does not offer it to the late freeze.
 pub(super) fn unserialize_keyed(
     cx: &mut Cx,
     inp: InStream,
