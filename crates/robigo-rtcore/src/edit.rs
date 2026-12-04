@@ -970,15 +970,28 @@ impl Cx {
     /// [`FreshVec::set_growable`]'s caller wrote: a list's or character
     /// vector's are written again, so that the collector, which traces a
     /// vector's elements up to its length, never reads an old word.
+    ///
+    /// A `newlen` past `isize::MAX` is no vector's length (`R_XLEN_T_MAX`
+    /// is 2^52): the result is false, and the caller's checked allocation
+    /// raises its "cannot allocate vector" error. (A subscript of 2^63 gives
+    /// such a stretch, `x[2^63] <- v`; compared as an `isize` it wrapped
+    /// negative and passed the capacity test, #1121. GNU R's own C
+    /// overflows there too: its result is no behaviour to port.)
     // R: subassign.c:EnlargeVector
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);
         let t = r.sexptype();
         assert!(robigo_heap::is_vector_type(t) && t != CHARSXP && !r.is_altrep(), "robigo: growing a non-vector");
+        let Ok(new) = isize::try_from(newlen) else {
+            return false;
+        };
         let v = r.sexp();
-        // SAFETY: a rooted standard vector: its header and length words.
+        // SAFETY: a rooted standard vector: its header and length words,
+        // and past the tests, its elements up to `new`: `0 <= new <=
+        // truelength`, and a growable vector's truelength is the capacity
+        // `FreshVec::set_growable` recorded.
         unsafe {
-            if self.shared(r) || v.gp() & gp::vector::GROWABLE == 0 || v.truelen() < newlen as isize {
+            if self.shared(r) || v.gp() & gp::vector::GROWABLE == 0 || v.truelen() < new {
                 return false;
             }
             let len = v.std_len() as usize;
@@ -992,7 +1005,7 @@ impl Cx {
                     d.add(i).write(fill);
                 }
             }
-            v.set_std_len(newlen as isize);
+            v.set_std_len(new);
         }
         true
     }

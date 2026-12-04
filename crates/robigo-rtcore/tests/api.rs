@@ -622,3 +622,53 @@ fn need_gc_collects_the_garbage_and_keeps_the_roots() {
         assert_eq!(x.bind(cx).as_vector::<f64>().unwrap().get(999), 999.0);
     });
 }
+
+/// A stretch past `isize::MAX` (`x[2^63] <- v` asks for 2^63 elements) is
+/// refused and leaves the vector as it was: compared as an `isize` it
+/// wrapped negative, passed the capacity test, and a list's fill wrote
+/// past the vector (#1121). A length that fits still grows in place.
+#[test]
+fn growth_past_isize_max_is_refused_and_leaves_the_vector_intact() {
+    let mut iso = small();
+    let cx = iso.cx();
+    let huge = [isize::MAX as usize + 1, usize::MAX];
+    cx.scope(|cx, s| {
+        let mut d = cx.alloc_copy_fill(&[1.5, 2.5, 3.5, 4.5], 8, robigo_heap::NA_REAL).unwrap();
+        d.set_growable(4);
+        let d = s.root(cx, d.finish());
+
+        let e: Vec<Ref<'_>> = (0..4).map(|i| cx.alloc_copy(&[i as f64]).unwrap().finish().into()).collect();
+        let mut l = cx.alloc_vector::<Ref<'_>>(8).unwrap();
+        for (i, &x) in e.iter().enumerate() {
+            l.set(i, x);
+        }
+        l.set_growable(4);
+        let l = s.root(cx, l.finish());
+        let elts: Vec<Sexp> = e.iter().map(|x| x.sexp()).collect();
+
+        for n in huge {
+            assert!(!cx.grow_in_place(d, n), "a double vector grew to {n}");
+            let r = d.bind(cx);
+            assert_eq!((r.len(), r.truelength(), r.is_growable()), (Some(4), 8, true));
+            assert_eq!(r.as_vector::<f64>().unwrap().as_slice(), Some(&[1.5, 2.5, 3.5, 4.5][..]));
+
+            assert!(!cx.grow_in_place(l, n), "a list grew to {n}");
+            let r = l.bind(cx);
+            assert_eq!((r.len(), r.truelength(), r.is_growable()), (Some(4), 8, true));
+            let xs = r.as_vector::<Ref<'_>>().unwrap().as_slice().unwrap();
+            assert_eq!(xs.iter().map(|x| x.sexp()).collect::<Vec<_>>(), elts);
+        }
+
+        assert!(cx.grow_in_place(d, 5));
+        let r = d.bind(cx).as_vector::<f64>().unwrap();
+        assert_eq!(r.len(), 5);
+        // the fill is GNU R's NA_real_, bit for bit (any other NaN would be a stray write)
+        assert_eq!(r.get(4).to_bits(), robigo_heap::NA_REAL.to_bits());
+        assert!(cx.grow_in_place(l, 8));
+        let r = l.bind(cx);
+        assert_eq!(r.len(), Some(8));
+        let xs = r.as_vector::<Ref<'_>>().unwrap().as_slice().unwrap();
+        assert_eq!(xs[..4].iter().map(|x| x.sexp()).collect::<Vec<_>>(), elts);
+        assert!(xs[4..].iter().all(|x| x.sexp() == cx.nil().sexp()));
+    });
+}
