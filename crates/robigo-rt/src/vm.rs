@@ -1967,8 +1967,9 @@ unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Se
 
 /// A RETURN in an argument's code ([`crate::compile::Comp::part`]: a
 /// complex assignment's index; [`Op::Return`]'s `g` 1): bcEval's RETURN,
-/// inline in the code the argument's is part of, ends that code. Code
-/// with no formals runs the plan in a record ([`Op::BcAssignTop`]), the
+/// inline in the code the argument's is part of, ends that code. A
+/// translation made with no formals (the one cached on the code that
+/// runs, whatever runs it) runs the plan in a record ([`Op::BcAssignTop`]), the
 /// innermost one with the code's environment (a plan another such code
 /// runs inside the index has ended by the time this RETURN runs; a
 /// function's frame is a new environment); a function's body ends by

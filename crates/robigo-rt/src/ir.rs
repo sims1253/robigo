@@ -175,8 +175,11 @@ pub enum Op {
     /// function context of `rho` (`findcontext`). With `g` 1, the RETURN of
     /// an argument's code (a complex assignment's index): end the code it
     /// is part of, at the record its [`Op::BcAssignTop`] runs the plan in
-    /// when that code has no formals (a loop's compiled at top level,
-    /// `eval` of byte code), else by that search.
+    /// when the translation that runs was made with no formals (a loop's
+    /// compiled at top level, `eval` of byte code), else by that search
+    /// (also when a closure's body code, translated with its formals,
+    /// runs bare: `do.call` of `.Internal(bodyCode(f))`, where GNU R's
+    /// RETURN ends that code: a known deviation).
     Return,
     /// The end of a code object: its value is `b`. `g`: the visibility of
     /// the value (0 keep, 1 visible, 2 invisible).
