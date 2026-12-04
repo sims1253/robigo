@@ -670,7 +670,7 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         // hold (a registration is dropped at the next collection; nothing
         // when the late freeze is off)
         if !foreign {
-            cx.note_fetched(v);
+            cx.note_fetched(v.bind(cx));
         }
         out.set(cx, v.bind(cx));
         Ok(())

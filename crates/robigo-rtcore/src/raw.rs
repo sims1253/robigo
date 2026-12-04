@@ -276,10 +276,13 @@ impl Cx {
     /// on and the boot boundary drawn, nor for a promise or an immortal
     /// object (a shared constant, a symbol).
     ///
+    /// Takes `&self` and a `Ref`: a registration allocates nothing and
+    /// cannot collect.
+    ///
     /// # Panics
     /// If `v` belongs to another isolate.
-    pub fn note_fetched(&mut self, v: crate::Root<'_>) {
-        let x = v.bind(self).sexp();
+    pub fn note_fetched<'g>(&'g self, v: impl Into<crate::Ref<'g>>) {
+        let x = v.into().sexp();
         let iso = self.iso();
         iso.check_owns(x);
         // SAFETY: a live object (a `Ref`): its header.

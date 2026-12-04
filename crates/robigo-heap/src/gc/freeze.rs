@@ -616,7 +616,8 @@ impl Core {
             if (*b).magic == 0x524f4249474f4241 {
                 SIZES[(*b).class as usize]
             } else {
-                self.heap.chunks.iter().find(|c| c.large && c.base == b as usize).map_or(0, |c| c.end - c.base)
+                // (a binary search: a pass may thaw many large objects)
+                self.heap.chunk_of(b as usize).map_or(0, |c| c.end - c.base)
             }
         }
     }
@@ -652,12 +653,18 @@ impl Core {
     /// weak keys' and external data's frozen referrers). Run once, after a
     /// full collection, so that only survivors are frozen.
     ///
+    /// With the late freeze on ([`Core::enable_late_freeze`]), an eager
+    /// freeze that froze anything notes DIRTY: `roots` need not be the
+    /// freeze roots of the collections that follow, so its frozen set is no
+    /// witness for a batch. The next collection whose roots show freeze
+    /// roots decides the frozen set from them (thawing what they do not
+    /// reach), and every late step defers until then (Sol code r2 finding
+    /// 1). The boundary walk needs no note: it walks the collection's own
+    /// freeze roots.
+    ///
     /// # Safety
     /// Every edge `roots` shows is null or a live object of this heap, as
-    /// for [`Core::collect`]; nothing else runs on the heap meanwhile. With
-    /// the late freeze on ([`Core::enable_late_freeze`]), every object it
-    /// freezes is reachable from `roots`' freeze roots or search path
-    /// through frozen objects: a later batch extends that witness.
+    /// for [`Core::collect`]; nothing else runs on the heap meanwhile.
     pub unsafe fn freeze<R: Trace + ?Sized>(&mut self, roots: &mut R, exclude: impl Fn(Sexp) -> bool) -> usize {
         assert!(!self.poisoned, "robigo: this heap was left halfway by a panic: it can only be dropped");
         // a panic out of the walk (a root set's trace) leaves headers
@@ -667,6 +674,9 @@ impl Core {
         // SAFETY: the caller's contract.
         let n = unsafe { self.freeze_from(roots, exclude, None) };
         self.poisoned = false;
+        if self.late_freeze_enabled() && !self.frozen.is_empty() {
+            self.remembered.note(Remembered::DIRTY);
+        }
         n
     }
 

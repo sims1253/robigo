@@ -685,13 +685,36 @@ SEXP rt_dataptr_touch(SEXP x)
     return R_NilValue;
 }
 
-/* a fresh double vector `v` written into list `x`'s first element through
- * DATAPTR, without the barrier: the new element's only strong edge */
+/* a fresh external pointer, protecting a copy of double `v`, written into
+ * list `x`'s first element through DATAPTR, without the barrier: the new
+ * element's only strong edge. A weak reference keyed on it (kept) watches
+ * it. */
+static __thread SEXP fresh_weak;
 SEXP rt_dataptr_write_fresh(SEXP x, SEXP v)
 {
-    SEXP c = ScalarReal(REAL(v)[0]);
+    SEXP d = PROTECT(ScalarReal(REAL(v)[0]));
+    SEXP c = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, d));
+    fresh_weak = R_MakeWeakRef(c, R_NilValue, R_NilValue, FALSE);
+    R_PreserveObject(fresh_weak);
     ((SEXP *) DATAPTR(x))[0] = c;
+    UNPROTECT(2);
     return R_NilValue;
+}
+
+/* whether the element `rt_dataptr_write_fresh` wrote died: its weak
+ * reference's key is gone; the reference is released */
+SEXP rt_dataptr_fresh_dead(void)
+{
+    int dead = R_WeakRefKey(fresh_weak) == R_NilValue;
+    R_ReleaseObject(fresh_weak);
+    fresh_weak = NULL;
+    return ScalarLogical(dead);
+}
+
+/* the value external pointer `p` protects */
+SEXP rt_extptr_prot(SEXP p)
+{
+    return R_ExternalPtrProtected(p);
 }
 
 /* SET_VECTOR_ELT(x, 0, v) */

@@ -37,7 +37,7 @@ fn lazy_binding<'s>(cx: &mut crate::Cx, s: crate::Scope<'s>, name: &[u8], late: 
 
 /// The promise forced with a fetched value: registered, then stored.
 fn force(cx: &mut crate::Cx, p: crate::Root<'_>, v: crate::Root<'_>) {
-    cx.note_fetched(v);
+    cx.note_fetched(v.bind(cx));
     cx.set_promise_value(p, v);
 }
 
@@ -86,11 +86,11 @@ fn immortal_objects_and_a_switched_off_heap_register_nothing() {
             assert_eq!(cx.late_freeze_enabled(), late);
             let nil = s.root(cx, cx.nil());
             let sym = cx.install_rooted(s, b"late_freeze_test_sym")?;
-            cx.note_fetched(nil);
-            cx.note_fetched(sym);
+            cx.note_fetched(nil.bind(cx));
+            cx.note_fetched(sym.bind(cx));
             assert_eq!(cx.late_freeze_stats().registrations, 0, "late {late}: immortal objects");
             let v = s.root(cx, cx.alloc_copy(&[1.0]).unwrap().finish());
-            cx.note_fetched(v);
+            cx.note_fetched(v.bind(cx));
             assert_eq!(cx.late_freeze_stats().registrations, late as u64, "late {late}: an ordinary value");
             Ok::<(), crate::RError>(())
         })
@@ -171,18 +171,26 @@ fn a_late_frozen_growable_list_grows_in_place_and_refuses_a_shrink() {
         let xs = r.as_vector::<crate::Ref<'_>>().unwrap().as_slice().unwrap();
         assert!(xs[4..].iter().all(|x| x.sexp() == cx.nil().sexp()), "immortal fill");
         assert!(cx.grow_in_place(l, 6), "no expansion");
-        // a later store takes the barrier: the new element, rooted only
-        // while it is stored, is then only the frozen list's, and survives
-        // the collection (read through the list: a mover may move it)
+        // a later store takes the barrier: the new element (an external
+        // pointer, a weak reference's key), rooted only while it is stored,
+        // is then only the frozen list's, and survives the collection: its
+        // reference stays unready (the collector's view of its liveness,
+        // Sol code r2 finding 4), and the list still shows it (read through
+        // the list: a mover may move it)
+        assert!(!cx.finalizers_pending());
         cx.scope(|cx, s2| {
-            let x = s2.root(cx, cx.alloc_copy(&[9.0]).unwrap().finish());
+            let x = s2.root(cx, cx.extptr(9, cx.nil(), cx.nil()).unwrap());
+            let nil = cx.nil().sexp();
+            // SAFETY: `x` is rooted; the reference is rooted by the collector.
+            unsafe { cx.new_weak_ref_raw(x.bind(cx).sexp(), nil, cx.base_env().sexp(), false) }.expect("room");
             cx.set_vector_elt_shared(l, 5, x)
         })?;
         cx.collect();
+        assert!(!cx.finalizers_pending(), "the frozen list alone keeps its new element");
         cx.check_frozen();
         let r = l.bind(cx);
         let xs = r.as_vector::<crate::Ref<'_>>().unwrap().as_slice().unwrap();
-        assert_eq!(xs[5].as_vector::<f64>().unwrap().get(0), 9.0);
+        assert!(matches!(xs[5].view(), crate::View::ExtPtr(e) if e.addr() as usize == 9));
         let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.grow_in_place(l, 3)))
             .expect_err("a shrink panics");
         let msg = msg.downcast_ref::<&str>().map(|m| m.to_string()).unwrap_or_default();

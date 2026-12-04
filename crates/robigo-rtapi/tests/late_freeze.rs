@@ -299,7 +299,9 @@ fn dataptr_before_the_promotion_keeps_a_fetched_value_ordinary() {
 
 /// C's writable `DATAPTR` of a late-frozen list queues its thaw (§6): a raw
 /// store then puts a new element in it, that element's only strong edge;
-/// the next collection thaws the list and traces the element, which lives.
+/// the next collection thaws the list and traces the element, which lives:
+/// a weak reference keyed on it stays set through R's `gc()` (the
+/// collector's view, Sol code r2 finding 4), and its value reads back.
 #[test]
 fn dataptr_after_the_promotion_thaws_the_list_and_its_raw_store_is_traced() {
     booted(|| {
@@ -315,8 +317,9 @@ fn dataptr_after_the_promotion_thaws_the_list_and_its_raw_store_is_traced() {
             assert_eq!(cx.frozen_passes(), passes + 1, "the queued thaw's pass");
             assert!(!cx.is_frozen(v.bind(cx)), "thawed");
             cx.check_frozen();
-            cx.collect();
-            assert_eq!(r(cx, "month.abb[[1]]"), Val::Real(vec![42.5]), "the new element lived");
+            r(cx, "invisible(gc())");
+            assert_eq!(r(cx, ".Call(\"rt_dataptr_fresh_dead\")"), Val::Lgl(vec![0]), "the new element lived");
+            assert_eq!(r(cx, ".Call(\"rt_extptr_prot\", month.abb[[1]])"), Val::Real(vec![42.5]));
         });
     });
 }

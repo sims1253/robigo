@@ -347,7 +347,10 @@ fn handles_and_objects_of_another_isolate_are_refused() {
             // check: docs/ledger/g3/2026-12-04-h-late-freeze.md)
             cb.enable_late_freeze();
             cb.freeze_boot_heap();
-            assert!(panic_message(|| cb.note_fetched(ra)).contains("another isolate"));
+            // (A's object as a `Ref`, bound with A's capability: the
+            // handle check passes, and the registration's own ownership
+            // check refuses it)
+            assert_eq!(panic_message(|| cb.note_fetched(xa)), "robigo: an object of another isolate");
             assert_eq!(cb.late_freeze_stats().registrations, 0);
         });
         assert_eq!(ra.bind(ca), xa.as_ref());

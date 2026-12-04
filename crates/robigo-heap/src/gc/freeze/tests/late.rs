@@ -39,7 +39,8 @@ impl Trace for PathOnly {
 
 /// A frozen list `root` of `n` unforced promises `ps` (value nil, an
 /// INTSXP code each), the late freeze turned on and then the list frozen
-/// eagerly from it as the freeze root (`Core::freeze`'s witness), the boot
+/// eagerly from it, the eager freeze's DIRTY note decided by a pass from
+/// `root` as the freeze root (the witness: `Core::freeze`), the boot
 /// boundary taken as done: a namespace's lazy bindings after the boot.
 struct Fx {
     c: Box<Core>,
@@ -67,6 +68,9 @@ unsafe fn fixture(n: usize) -> Option<Fx> {
         }
         c.enable_late_freeze();
         c.freeze(&mut WithFreeze { all: vec![root], freeze: root }, |_| false);
+        assert_eq!(c.remembered.1.get(), Remembered::DIRTY, "the eager freeze noted DIRTY");
+        c.frozen_pass(&mut WithFreeze { all: vec![root], freeze: root });
+        assert_eq!(c.remembered.1.get(), 0, "a pass from the freeze root decided");
         assert!(ps.iter().all(|&p| c.is_frozen(p)));
         c.boundary_done = true;
         Some(Fx { c, root, ps })
@@ -875,6 +879,9 @@ unsafe fn path_fixture() -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
         let env = c.alloc_node(ENVSXP, nil, nil, nil).unwrap();
         c.enable_late_freeze();
         c.freeze(&mut WithPath { all: vec![root, env], freeze: root, path: vec![env] }, |_| false);
+        // (the eager freeze's DIRTY note, decided from the freeze root)
+        c.frozen_pass(&mut WithPath { all: vec![root, env], freeze: root, path: vec![env] });
+        assert_eq!(c.remembered.1.get(), 0);
         assert!(c.path_snapshot.is_some() && c.is_frozen(env));
         c.boundary_done = true;
         Some((c, root, p, env))
@@ -1126,5 +1133,54 @@ fn turning_the_late_freeze_on_after_a_freeze_is_refused() {
             "robigo: the late freeze is turned on before anything is frozen (its witness starts at the next freeze)"
         );
         assert!(!c.late_freeze_enabled());
+    }
+}
+
+/// An eager freeze from roots that are not the collector's freeze roots is
+/// no witness (Sol code r2 finding 1): with the late freeze on it notes
+/// DIRTY, so a collection whose roots show no freeze roots defers, and the
+/// next one that shows them decides the frozen set from its own freeze
+/// roots before its late step: the promise the eager freeze reached only
+/// through a temporary root thaws, and the value stored into it stays
+/// ordinary. The cut between the eager freeze and the first collection
+/// (the temporary root gone) needs no report.
+#[test]
+#[cfg(not(miri))]
+fn an_eager_freeze_from_other_roots_is_decided_before_any_batch() {
+    let mut c = freeze_core();
+    if !c.freeze_enabled() {
+        return;
+    }
+    // SAFETY: fresh objects of this heap, rooted by the roots.
+    unsafe {
+        let nil = c.nil();
+        let code = c.alloc_vector(INTSXP, 1).unwrap();
+        let p = c.alloc_node(PROMSXP, nil, code, nil).unwrap();
+        let tmp = c.alloc_node(LISTSXP, p, nil, nil).unwrap();
+        let kept = c.alloc_node(LISTSXP, nil, nil, nil).unwrap();
+        c.enable_late_freeze();
+        c.freeze(&mut Freezes { all: vec![tmp, kept], freeze: vec![tmp, kept] }, |_| false);
+        c.boundary_done = true;
+        assert!(c.is_frozen(p) && c.is_frozen(kept));
+        assert_eq!(c.remembered.1.get(), Remembered::DIRTY, "the eager freeze noted DIRTY");
+        // the collector's freeze roots: `kept` only; `p` is an ordinary root
+        let v = c.alloc_vector(INTSXP, 1).unwrap();
+        force(&mut c, p, v);
+        c.collect(&mut Plain(vec![p, kept]));
+        assert!(!c.is_frozen(v), "no freeze roots shown: deferred");
+        assert_eq!((c.late_freeze_stats().deferred_exits, c.late_freeze_stats().batches), (1, 0));
+        let w = c.alloc_vector(INTSXP, 1).unwrap();
+        force(&mut c, p, w);
+        let passes = c.frozen_passes();
+        let mut after = Freezes { all: vec![p, kept], freeze: vec![kept] };
+        c.collect(&mut after);
+        assert_eq!(c.frozen_passes(), passes + 1, "the pass decided from the collector's freeze roots");
+        assert_eq!(c.remembered.1.get(), 0);
+        assert!(!c.is_frozen(p) && !c.is_frozen(code) && !c.is_frozen(tmp), "the temporary root's branch thawed");
+        assert!(live(&c, p) && !live(&c, tmp), "the promise lives on as an ordinary root, the list dies");
+        assert!(c.is_frozen(kept));
+        assert!(!c.is_frozen(w) && c.late_freeze_stats().batches == 0, "the value stays ordinary");
+        c.check_frozen();
+        assert!(c.check_frozen_reach(&mut after), "I2 holds");
     }
 }
