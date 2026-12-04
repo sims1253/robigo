@@ -573,10 +573,14 @@ fn a_reported_root_removal_defers_the_batch_and_the_next_pass_thaws_its_branch()
         c.enable_late_freeze();
         c.freeze(&mut Freezes { all: lists.clone(), freeze: lists.clone() }, |_| false);
         c.boundary_done = true;
+        // the eager freeze's note, decided from both freeze roots
+        c.collect(&mut Freezes { all: lists.clone(), freeze: lists.clone() });
+        assert_eq!(c.remembered.1.get(), 0, "decided: no note left");
         let branch = [lists[1], ps[1], ps[1].cdr()];
         assert!(branch.iter().all(|&x| c.is_frozen(x)));
-        // the provider's removal, reported
+        // the provider's removal, reported: the report alone notes it
         crate::gc::note_overwritten(lists[1]);
+        assert_eq!(c.remembered.1.get(), Remembered::DIRTY, "the report noted DIRTY");
         let mut after = Freezes { all: lists.clone(), freeze: vec![lists[0]] };
         let v = c.alloc_vector(INTSXP, 1).unwrap();
         force(&mut c, ps[0], v);
@@ -1096,10 +1100,18 @@ fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
             let big1 = *(v.std_data() as *const Sexp).add(1);
             force(&mut c, p, v);
             c.collect(&mut roots);
-            assert!(c.is_frozen(v) && value(p) == v, "young {young}: frozen in place");
+            // (addresses first, through the frozen promise and the live
+            // parent: a header is read only once its object is known live)
+            assert_eq!(value(p), v, "young {young}: the value stayed put");
+            assert!(c.is_frozen(v), "young {young}: frozen in place");
             let (raw2, big2) = (*(v.std_data() as *const Sexp), *(v.std_data() as *const Sexp).add(1));
-            assert!(c.is_frozen(big2) && big2 == big1, "young {young}: the large element froze in place");
-            assert!(!c.is_frozen(raw2) && raw2 != raw1, "young {young}: the raw child moved");
+            assert_eq!(big2, big1, "young {young}: the large element stayed put");
+            assert!(c.is_frozen(big2), "young {young}: and froze");
+            assert!(
+                raw2 != raw1 && live(&c, raw2),
+                "young {young}: the raw child moved, and the parent's slot names a live copy"
+            );
+            assert!(!c.is_frozen(raw2), "young {young}: the copy is ordinary");
             assert_eq!(raw2.typ(), RAWSXP, "young {young}: the parent's slot names the copy");
             assert!(logged(&c, v), "young {young}: through the log");
             c.check_frozen();
@@ -1172,12 +1184,15 @@ fn an_eager_freeze_from_other_roots_is_decided_before_any_batch() {
         let w = c.alloc_vector(INTSXP, 1).unwrap();
         force(&mut c, p, w);
         let passes = c.frozen_passes();
+        let unreached = c.freeze_events().thawed_unreached;
         let mut after = Freezes { all: vec![p, kept], freeze: vec![kept] };
         c.collect(&mut after);
         assert_eq!(c.frozen_passes(), passes + 1, "the pass decided from the collector's freeze roots");
         assert_eq!(c.remembered.1.get(), 0);
-        assert!(!c.is_frozen(p) && !c.is_frozen(code) && !c.is_frozen(tmp), "the temporary root's branch thawed");
-        assert!(live(&c, p) && !live(&c, tmp), "the promise lives on as an ordinary root, the list dies");
+        // (`tmp` is swept: only the live objects' headers are read)
+        assert_eq!(c.freeze_events().thawed_unreached, unreached + 3, "the temporary root's branch thawed");
+        assert!(!live(&c, tmp), "the list dies");
+        assert!(live(&c, p) && !c.is_frozen(p) && !c.is_frozen(code), "the promise lives on as an ordinary root");
         assert!(c.is_frozen(kept));
         // (the batch ran: its one candidate, thawed by the pass, froze nothing)
         assert!(!c.is_frozen(w), "the value stays ordinary");
