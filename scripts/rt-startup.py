@@ -106,6 +106,11 @@ STARTS = {
     # translator's own cost, like for like with main: a binary without the
     # cache ignores the variable, and the row is its rdb-jit start)
     "rdb-nocache": {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_TRANSLATION_CACHE": "0"},
+    # the late freeze switched off (docs/ledger/g3/2026-12-04-h-late-freeze.md):
+    # the row measures what the switch saves, the fetch registration and the
+    # store hook's queue; a binary without the switch ignores the variable,
+    # and the row is its rdb-jit start. It stays while the switch exists
+    "rdb-late-off": {"ROBIGO_RT_BOOT": "rdb", "ROBIGO_GC_LATE_FREEZE": "0"},
     # reserved for L5: default packages loaded (defined when it can run)
     "rdb-pkgs": None,
 }
