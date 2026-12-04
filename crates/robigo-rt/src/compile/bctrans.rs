@@ -1490,14 +1490,24 @@ impl<'g> Comp<'g> {
                     t.at[k].label = Some((t.stack.clone(), self.next, t.open.clone()));
                 }
             }
-            // (a walked loop's end that no `break`, loop context or `while`
-            // test labels, reached from its head alone ([`loop_ends`]): the
-            // `(None, false)` arm gives it the state the walk's last
-            // instruction before it left, a GOTO back to the head, the
-            // loop's closing GOTO or a `next`, whose state met the head's:
-            // the head's, the stack a `break` would leave there. Any other
-            // instruction before it falls through, or jumps ahead to one
-            // the walk reaches later.)
+            // a loop's head the walk goes through: its end, dead code a
+            // `break` would reach (reached from the head alone when no
+            // `break`, loop context or `while` test labels it:
+            // [`loop_ends`]), has the head's stack. What the walk's last
+            // instruction before the end left is not that stack when it is
+            // a `next` out of a complex assignment's value (`O[[1L]] <- for
+            // (i in next) 1`: the GOTO meets the head with the region cut,
+            // its own stack keeps the region's mark)
+            // R: eval.c:bcEval (GOTO, INCLNKSTK), cmp.R:cmpRepeatBody
+            if t.walk.is_some_and(|(from, _)| k > from) && !t.loop_ends.is_empty() {
+                let ends: Vec<usize> = t.loop_ends.iter().filter(|&&(h, _)| h == k).map(|&(_, e)| e).collect();
+                for e in ends {
+                    if !live[e] {
+                        let (st, at) = (t.stack.clone(), t.code[e].at);
+                        meet(&mut t, at, st, self.next)?;
+                    }
+                }
+            }
             match &t.plan {
                 None => t.depth[k] = Some(t.stack.len()),
                 Some(p) if p.depth[k] != Some(t.stack.len()) => return Err(mismatch()),
@@ -2728,8 +2738,10 @@ impl<'g> Comp<'g> {
                 let (start, mut a) = t.assigning.pop().ok_or(Need::Fail)?;
                 let ended = a.getters.iter().chain(&a.setters).filter(|s| SUB_KINDS.contains(&s.kind)).count();
                 if ended != a.begun {
-                    return self
-                        .untranslated(i, "a complex assignment with a getter or setter whose end it does not reach");
+                    return self.untranslated(
+                        i,
+                        "a complex assignment with a getter or setter whose end the translation's walk does not reach",
+                    );
                 }
                 if a.sym != k(i.a[0]) || a.setters.len() != a.getters.len() + 1 {
                     return self.untranslated(i, "a complex assignment of a shape cmp.R does not make");

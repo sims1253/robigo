@@ -512,3 +512,36 @@ fn a_goto_out_of_a_complex_assignment_from_dead_code_is_malformed() {
         assert!(e.contains("robigo: malformed byte code"), "{e}");
     }
 }
+
+/// cmp.R's byte code of `repeat { if (c) eval(1); y[[return(3)]] <- 9 }`
+/// compiled at top level (GNU R 4.6.2's `compiler::compile`, rebuilt as for
+/// [`LINK_JUMPS`]), with the index's RETURNJMP made RETURN: cmp.R gives the
+/// loop a context (`eval` in its body) and compiles the RETURN in it as
+/// RETURNJMP (needRETURNJMP), so a RETURN there is hand-made. GNU R's RETURN
+/// leaves bcEval with the loop's context still on its stack and returns 3;
+/// the translation refuses it loudly rather than end the loop's region with
+/// the code's value.
+const LOOP_CONTEXT_RETURN: &str = r#"
+bloop <- .Internal(mkCode(c(12L, 7L, 0L, 36L, 20L, 1L, 3L, 2L, 17L, 23L, 3L, 34L, 5L, 38L, 4L, 2L, 18L, 17L, 4L, 16L, 6L, 61L, 7L, 111L, 9L, 31L, 16L, 11L, 1L, 108L, 9L, 62L, 7L, 4L, 2L, 4L, 8L, 0L, 17L, 15L, 1L), list(quote(repeat {
+    if (c) 
+        eval(1)
+    y[[return(3)]] <- 9
+}), quote(c), quote(if (c) eval(1)), quote(eval), quote(eval(1)), 1, 9, quote(y), quote(y[[return(3)]] <- 9), quote(`[[<-`(`*tmp*`, return(3), value = 9)), quote(`[[<-`(y, return(3), value = 9)), 3, quote(return(3)), `class<-`(c(NA, 0L, 0L, 0L, 1L, 1L, 2L, 2L, 2L, 4L, 4L, 4L, 4L, 4L, 4L, 2L, 2L, 2L, 2L, 6L, 6L, 8L, 8L, 10L, 10L, 10L, 11L, 11L, 12L, 10L, 10L, 8L, 8L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex"))))
+"#;
+
+#[test]
+fn a_return_in_an_arguments_code_inside_a_loop_context_refuses() {
+    let mut s = Session::jit();
+    s.val(LOOP_CONTEXT_RETURN);
+    s.val("y <- list(1, 2); c <- FALSE");
+    for _ in 0..2 {
+        let e = s.err(".Internal(eval(bloop, globalenv(), NULL))");
+        assert!(
+            e.contains(
+                "robigo: translating a RETURN in an argument's code inside a loop's context (STARTASSIGN) is not \
+                 implemented yet"
+            ),
+            "{e}"
+        );
+    }
+}

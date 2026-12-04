@@ -57,8 +57,16 @@ b2 <- function() { y <- list(1, 2); i <- 0L; y[[repeat { i <- i + 1L; if (i > 3L
 b3 <- function() { y <- list(1, 2); y[[repeat repeat return(15)]] <- 9; y }
 b4 <- function(k = 1L) { y <- list(1, 2); y[[repeat { repeat { if (k > 0L) return(16) else break }; next }]] <- 9; y }
 b5 <- function(k = 1L) { y <- list(1, 2); y[[{ return(17); while (k < 3L) { if (k > 0L) next else next } }]] <- 9; y }
+# a dead loop whose last instruction before its end is a `next` out of
+# a complex assignment's value (a for's sequence: no loop context of its
+# own), inside a loop with a context; and complex assignments nested in
+# the dead code
+c1 <- function(c = FALSE) { y <- list(1, 2); O <- list(); repeat { if (c) eval(1); y[[{ return(18); repeat { O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9 }; 7 }
+c2 <- function() { y <- list(1, 2); y[[{ return(19); y[[repeat next]] <- 1; 1 }]] <- 9; y }
+c3 <- function() { y <- list(1, 2); mm <- matrix(0, 2, 2); y[[{ return(20); mm[{ repeat next }, { return(21); repeat next }] <- 1; 1L }]] <- 9; y }
 for (k in 1:2) {
   r(print(a1())); r(print(a2())); r(print(a3())); r(print(a4())); r(print(a5()))
   r(print(a6())); r(print(a7())); r(print(a8())); r(print(a9()))
   r(print(b1())); r(print(b2())); r(print(b3())); r(print(b4())); r(print(b5()))
+  r(print(c1())); r(print(c2())); r(print(c3()))
 }
