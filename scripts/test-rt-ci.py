@@ -2,6 +2,7 @@
 """Check scripts/rt-ci.py: which crates the `rt` job tests, and its premise check."""
 import importlib.util
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -738,6 +739,9 @@ class RtCi(unittest.TestCase):
         "scripts/rt-fail-alloc.py": "rt-ci's step after the tree; by hand, the checkout's tree",
         "scripts/rt-tcache-mutate.py": "rt-ci's step after the tree; by hand, the checkout's tree",
         "scripts/rt-bc-mutate.py": "rt-ci's step after the tree; by hand, the checkout's tree (--checkout)",
+        "scripts/rt-cmp-dispatch.py": "rt_trees.ensure before its compile of every closure (rt-ci's step "
+                                       "after the tree)",
+        "scripts/rt-jit-sweep.py": "rt_trees.ensure before its runs (rt-ci's step after the tree)",
         "scripts/rt-srcref-tcache.sh": "writes its own tree with the binary it is given (R_KEEP_PKG_SOURCE=yes "
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
@@ -875,7 +879,8 @@ class RtCi(unittest.TestCase):
         # the rdb report's floor is set
         self.assertEqual(list(rt.BC_FLOORS), [rt.BC_REPORT_RDB])
         self.assertGreater(rt.BC_FLOORS[rt.BC_REPORT_RDB], 46000)
-        self.assertLessEqual(rt.BC_FLOORS[rt.BC_REPORT_RDB], 97485)   # the count on b0c49e869
+        self.assertGreater(rt.BC_FLOORS[rt.BC_REPORT_RDB], 151961)    # the routing's first cut (#1029)
+        self.assertLessEqual(rt.BC_FLOORS[rt.BC_REPORT_RDB], 174701)   # the count since the routing
 
     def test_a_step_whose_report_fails_is_timed_as_failed(self):
         # the command passed, the crosscheck report did not (it compared
@@ -1113,7 +1118,7 @@ class RtCi(unittest.TestCase):
             if env:
                 self.assertTrue({"ROBIGO_GCTORTURE", "R_MAX_VSIZE", "ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE", "ROBIGO_FRAME_QUARANTINE",
                                  "ROBIGO_BC_CROSSCHECK", "ROBIGO_RETRY_TORTURE", "ROBIGO_POISON_DEAD", "ROBIGO_RT_BOOT",
-                                 "ROBIGO_GC_FREEZE", "ROBIGO_RT_COMPILER"} & set(env), env)
+                                 "ROBIGO_GC_FREEZE", "ROBIGO_RT_COMPILER", "ROBIGO_JIT_WITNESS"} & set(env), env)
             # a crosscheck step writes its report, which `main` reads
             if "ROBIGO_BC_CROSSCHECK" in env:
                 self.assertIn("ROBIGO_BC_CROSSCHECK_REPORT", env)
@@ -1171,7 +1176,7 @@ class RtCi(unittest.TestCase):
         self.assertIn('"ROBIGO_CONF_REQUIRE"', src)
         # and robigo-rt the value
         jit = (HERE.parent / "crates/robigo-rt/src/jit.rs").read_text()
-        self.assertIn('Ok("always") => Compiler::Always', jit)
+        self.assertIn('Some(b"always") => Compiler::Always', jit)
 
     def test_a_step_with_a_failed_freeze_check_fails(self):
         # the cases passed or failed as the ratchet allows, but a process
@@ -1530,6 +1535,156 @@ class RtCi(unittest.TestCase):
         self.assertEqual(len(check("")[0]), 1)
         self.assertEqual(len(rt.bc_report_check("/nonexistent/robigo-bc-report.txt")[0]), 1)
 
+    def test_the_witness_report_passes_only_clean_and_watching(self):
+        import tempfile
+
+        def check(text, floor=3):
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+                f.write(text)
+            try:
+                return rt.witness_report_check(f.name, floor)
+            finally:
+                os.unlink(f.name)
+
+        ok = "watched\t/r/tests/rt/a.R\t2\nwatched\t/r/tests/rt/b.R\t1\n"
+        self.assertEqual(check(ok), ([], 3))
+        bad = "violation\t/r/tests/rt/a.R\tf(x)\ta condition was signalled\n"
+        errors, watched = check(ok + bad)
+        self.assertEqual(watched, 3)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("a condition was signalled", errors[0])
+        # a line of no kind, too few compiles watched, or no report at all
+        self.assertEqual(len(check(ok + "garbage\n")[0]), 1)
+        self.assertEqual(len(check(ok + "watched\tx\tmany\n")[0]), 1)
+        self.assertEqual(len(check("watched\t/r/a.R\t2\n")[0]), 1)
+        self.assertEqual(len(rt.witness_report_check("/nonexistent/robigo-witness.txt", 1)[0]), 1)
+        self.assertEqual(rt.witness_report_check("/nonexistent/robigo-witness.txt", 0), ([], 0))
+
+    def test_the_handoff_report_matches_the_list_both_ways(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("# a comment\ntests/rt/jit/a.R\tforce\t2\ntests/rt/jit/b.R\tactive\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        root = rt.ROOT
+        with open(report, "w") as f:
+            # (the same case twice, once by its absolute path: two hand-offs;
+            # a case outside tests/rt, which the list does not name)
+            f.write(f"{root}/tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n"
+                    f"tests/rt/jit/b.R\tactive\n{root}/tests/r/x.R\tfold\n")
+        self.assertEqual(rt.handoff_report_check(report, listed), ([], 3))
+        with open(report, "a") as f:
+            f.write("tests/rt/jit/c.R\tdepth\n")
+        errors, _ = rt.handoff_report_check(report, listed)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("tests/rt/jit/c.R (depth) 1 time(s), which", errors[0])
+        # a listed hand-off that did not happen fails too, as does no report
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n")
+        errors, _ = rt.handoff_report_check(report, listed)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("did not hand off", errors[0])
+        self.assertEqual(len(rt.handoff_report_check(os.path.join(tmp.name, "none.txt"), listed)[0]), 2)
+
+    def test_the_handoff_census_counts_each_case_and_reason(self):
+        # (Sol's R1 on round 2: a second compile handed off for the same
+        # reason, which a set of pairs could not tell from one, is a
+        # routing change; so is one fewer)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\ntests/rt/jit/a.R\tforce\n")
+        errors, n = rt.handoff_report_check(report, listed)
+        self.assertEqual(n, 2)
+        self.assertEqual(errors, [f"the routing handed off tests/rt/jit/a.R (force) 2 time(s), where {rt.JIT_HANDOFFS} says 1"])
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t3\n")
+        self.assertIn("where", rt.handoff_report_check(report, listed)[0][0])
+        # a list line with no count, a zero count, or a pair listed twice is
+        # a broken list, never a pass
+        for bad in ("tests/rt/jit/a.R\tforce\n", "tests/rt/jit/a.R\tforce\t0\n",
+                    "tests/rt/jit/a.R\tforce\tmany\n", "tests/rt/jit/a.R\tforce\t1\ntests/rt/jit/a.R\tforce\t1\n"):
+            with open(listed, "w") as f:
+                f.write(bad)
+            with self.assertRaises(ValueError):
+                rt.handoff_report_check(report, listed)
+
+    def test_a_malformed_handoff_report_is_the_checks_error(self):
+        # (#1127's review: a report line with one field or three is an
+        # error the step reports, its path in it, not a traceback that ends
+        # the run with the step counted as passed)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        for bad, why in (("tests/rt/jit/a.R\n", "no reason of hand-off"),
+                         ("tests/rt/jit/a.R\tforce\textra\n", "more than a case and a reason")):
+            with open(report, "w") as f:
+                f.write("tests/rt/jit/a.R\tforce\n" + bad)
+            errors, seen = rt.handoff_report_check(report, listed)
+            self.assertEqual(seen, 0)
+            self.assertEqual(len(errors), 1)
+            self.assertTrue(errors[0].startswith(f"the hand-off report is malformed: {report}: a "), errors[0])
+            self.assertIn(why, errors[0])
+        # (and read_handoffs itself names the file of a line with one field)
+        with open(report, "w") as f:
+            f.write("tests/rt/jit/a.R\n")
+        with self.assertRaisesRegex(ValueError, f"^{re.escape(report)}: a line with no reason of hand-off"):
+            rt.read_handoffs(report)
+
+    def test_an_unrouted_compile_fails_the_handoff_report_in_any_case(self):
+        # (jit.rs count_unrouted: a V2 compile no routing decided under auto
+        # could run an effectful fold, #1029; tests/r's cases count too, and
+        # the line is no hand-off the list would name)
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "list.txt")
+        with open(listed, "w") as f:
+            f.write("tests/rt/jit/a.R\tforce\t1\n")
+        report = os.path.join(tmp.name, "report.txt")
+        with open(report, "w") as f:
+            f.write(f"tests/rt/jit/a.R\tforce\n{rt.ROOT}/tests/r/x.R\tunrouted-closure\n"
+                    "tests/rt/jit/a.R\tunrouted-promise\n")
+        errors, seen = rt.handoff_report_check(report, listed)
+        self.assertEqual(seen, 1)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("no routing decided" in e for e in errors))
+        self.assertIn("tests/r/x.R made a V2 compile no routing decided (unrouted-closure)", errors[0])
+        self.assertIn("(unrouted-promise)", errors[1])
+
+    def test_the_checked_in_handoff_list_is_well_formed(self):
+        text = (HERE.parent / rt.JIT_HANDOFFS).read_text()
+        names = {"fold", "fold-condition", "literal", "force", "active", "check-call", "options",
+                 "entry-point", "warning", "stop", "run", "depth", "browser", "srcref", "dispatch", "unported"}
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            case, reason, count = line.split("\t")
+            self.assertTrue((HERE.parent / case).is_file(), case)
+            self.assertIn(reason, names, line)
+            self.assertTrue(count.isdigit() and int(count) > 0, line)
+        # (sorted and unique, as the header says to regenerate it)
+        body = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(len({tuple(line.split("\t")[:2]) for line in body}), len(body))
+        rt.read_handoffs(HERE.parent / rt.JIT_HANDOFFS, counted=True)
+
+    def test_the_witness_step_runs_the_conformance_with_both_reports(self):
+        title, env, cmd = rt.witness_step(["conformance"])
+        self.assertEqual(env, {"ROBIGO_JIT_WITNESS": rt.WITNESS_REPORT, "ROBIGO_JIT_HANDOFF_REPORT": rt.HANDOFF_REPORT})
+        self.assertEqual(cmd, ["conformance"])
+        self.assertIn(rt.JIT_HANDOFFS, title)
+
     def test_this_workspace_holds_the_premise(self):
         m = rt.metadata()
         crates = rt.rt_crates(m, PATS)
@@ -1555,6 +1710,504 @@ def rust_src_snippets(root):
             if location.match(line) and n < len(lines) and lines[n].lstrip().startswith("|"):
                 out.append(f"{path.relative_to(root)}:{n}: {line.strip()} (and the source under it)")
     return out
+
+
+class CmpDispatch(unittest.TestCase):
+    """scripts/rt-cmp-dispatch.py: the dispatch log's lines checked against
+    tests/rt/cmp-dispatch.txt, the closed table of cmp.R's dispatches, in
+    rt-ci's always step and a step of its own."""
+
+    cd = rt.rt_cmp_dispatch
+
+    def log(self, lines):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "log.txt")
+        with open(path, "w") as f:
+            f.write("".join(line + "\n" for line in lines))
+        return path
+
+    def test_a_line_s_keys_are_its_classes_then_default_or_a_category(self):
+        k = self.cd.keys
+        self.assertEqual(k("UseMethod", "as.list", ["call"], False), [("as.list", "call"), ("as.list", "default")])
+        self.assertEqual(k("internal", "rev", ["integer", "numeric"], False),
+                         [("rev", "integer"), ("rev", "numeric"), ("rev", "default")])
+        # an NA class entry is its method name's spelling, `NA`
+        self.assertEqual(k("internal", "length", ["NA"], True), [("length", "<object>")])
+        self.assertEqual(k("internal", "$", ["compiler_context"], True),
+                         [("$", "compiler_context"), ("$", "default")])
+        self.assertEqual(k("internal", "length", ["srcref"], True), [("length", "srcref"), ("length", "default")])
+        self.assertEqual(k("internal", "$", ["simpleError", "error", "condition"], True), [("$", "<condition>")])
+        self.assertEqual(k("internal", "[[", ["restart"], True), [("[[", "<restart>")])
+        self.assertEqual(k("internal", "length", ["mysrc"], True), [("length", "<object>")])
+        # an object's category is its operator's or generic's alone
+        self.assertEqual(k("group", "+|Ops", ["foo"], True), [("+", "<object>")])
+        self.assertEqual(k("NextMethod", "[|Ops", ["foo", "bar"], True), [("[", "<object>")])
+
+    def test_a_group_dispatch_or_nextmethod_demands_both_names_and_nextmethod_its_default(self):
+        k = self.cd.keys
+        # findmethod tries the operator's method, then the group's, class
+        # by class, and no default (eval.c:findmethod)
+        self.assertEqual(k("group", "+|Ops", ["compiler_context"], True),
+                         [("+", "compiler_context"), ("Ops", "compiler_context")])
+        self.assertEqual(k("group", "==|Ops", ["srcref", "compiler_context"], True),
+                         [("==", "srcref"), ("Ops", "srcref"), ("==", "compiler_context"),
+                          ("Ops", "compiler_context")])
+        # NextMethod tries the generic's and the group's per class, then the
+        # generic's default (do_nextmethod); outside a group its two names
+        # are the one generic
+        self.assertEqual(k("NextMethod", "print|print", ["call"], False), [("print", "call"), ("print", "default")])
+        self.assertEqual(k("NextMethod", "==|Ops", ["srcref"], True),
+                         [("==", "srcref"), ("Ops", "srcref"), ("==", "default")])
+        # (a NextMethod that tries no class: only the default)
+        self.assertEqual(k("NextMethod", "length|length", [], True), [("length", "default")])
+        # cbind/rbind's search: the classes only
+        self.assertEqual(k("bind", "cbind", ["srcref"], True), [("cbind", "srcref")])
+        # a name with `|` in it: only a group's and a NextMethod's field is
+        # two names, the group (or a NextMethod's repeated generic) a name
+        # without one
+        self.assertEqual(k("UseMethod", "%|%", ["call"], False), [("%|%", "call"), ("%|%", "default")])
+        self.assertEqual(k("internal", "a|a", ["srcref"], True), [("a|a", "srcref"), ("a|a", "default")])
+        self.assertEqual(k("group", "||Ops", ["srcref"], True), [("|", "srcref"), ("Ops", "srcref")])
+        self.assertEqual(k("NextMethod", "|||", ["srcref"], True), [("|", "srcref"), ("|", "default")])
+        self.assertEqual(k("NextMethod", "||Ops", ["srcref"], True),
+                         [("|", "srcref"), ("Ops", "srcref"), ("|", "default")])
+
+    def test_a_class_name_with_a_separator_or_none_is_one_class(self):
+        # dispatch_log.rs's `escape`: `%XX` and a bare `%` for the empty name
+        self.assertEqual(self.cd.unescape("srcref%3Bsrcref"), "srcref;srcref")
+        self.assertEqual(self.cd.unescape("a%2Cb%25c%09d"), "a,b%c\td")
+        self.assertEqual(self.cd.unescape("%"), "")
+        self.assertEqual(self.cd.unescape("srcref"), "srcref")
+        # each is one class not cmp.R's own: an object's, at a site no row names
+        table = {("length", "srcref", "*"): "watch", ("length", "default", "*"): "watch",
+                 ("[[", "srcref", "*"): "watch", ("[[", "default", "*"): "watch"}
+        for line in ("UseMethod\tlength\tsrcref%2Csrcref\texplicit\tcmp\tf",
+                     "NextMethod\t[[|[[\tsrcref%3Bsrcref\texplicit\tcmp\tf",
+                     "UseMethod\tlength\t%\texplicit\tcmp\tf"):
+            errors, _ = self.cd.check([self.log([line])], table)
+            self.assertEqual(len(errors), 1, (line, errors))
+            self.assertIn("<object>", errors[0])
+
+    def test_a_nextmethod_s_category_is_its_whole_class_vector_s(self):
+        k = self.cd.keys
+        # the classes before the current method's decide the category, the
+        # ones after it the rows: an object's class used up is still the
+        # object's (no `default` row demanded for it)
+        self.assertEqual(k("NextMethod", "[|[", [], True, ["factor"]), [("[", "<object>")])
+        self.assertEqual(k("NextMethod", "[|[", ["srcref"], True, ["foo"]), [("[", "<object>")])
+        self.assertEqual(k("NextMethod", "$|$", [], True, ["simpleError", "error", "condition"]),
+                         [("$", "<condition>")])
+        self.assertEqual(k("NextMethod", "[[|[[", [], True, ["srcref"]), [("[[", "default")])
+        # the log's `skipped;tried`, or all tried when the method's class
+        # was not found
+        table = {("[", "<object>", "cmpCall"): "object"}
+        for classes in ("factor;", "foo;bar", "foo,bar"):
+            line = f"NextMethod\t[|[\t{classes}\texplicit\tcmp\tcmpCall"
+            self.assertEqual(self.cd.check([self.log([line])], table)[0], [], line)
+        table = {("[[", "srcref", "*"): "watch", ("[[", "default", "*"): "watch"}
+        self.assertEqual(self.cd.check([self.log(["NextMethod\t[[|[[\tsrcref;\texplicit\tcmp\tf",
+                                                  "NextMethod\t[[|[[\tsrcref\texplicit\tcmp\tf"])], table)[0], [])
+        errors, _ = self.cd.check([self.log(["NextMethod\t[[|[[\tsrcref;\texplicit\tcmp\tf"])],
+                                  {("[[", "srcref", "*"): "watch"})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("[[ on default", errors[0])
+        # the check demands each: a table with the operator's rows alone
+        # fails the group's name, a table without the default NextMethod's
+        table = {("==", "srcref", "*"): "watch"}
+        errors, _ = self.cd.check([self.log(["group\t==|Ops\tsrcref\texplicit\tcmp\tf"])], table)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("Ops on srcref", errors[0])
+        errors, _ = self.cd.check([self.log(["NextMethod\t==|==\tsrcref\texplicit\tcmp\tf"])], table)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("== on default", errors[0])
+
+    def test_check_names_each_unlisted_pair_once_and_skips_user_lines(self):
+        table = {("as.list", "call", "*"): "watch", ("as.list", "default", "*"): "watch"}
+        path = self.log([
+            "UseMethod\tas.list\tcall\timplicit\tcmp\tmayCallBrowserList",
+            "UseMethod\tunique\tcharacter\timplicit\tcmp\tfindLocalsList",
+            "UseMethod\tunique\tcharacter\timplicit\tcmp\tfindLocalsList",
+            "UseMethod\tprint\tpairlist\timplicit\tuser\tf",
+        ])
+        errors, counts = self.cd.check([path], table)
+        self.assertEqual(counts, {"lines": 4, "cmp": 3, "user": 1})
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("unique on character" in e and "2 time(s)" in e for e in errors), errors)
+        self.assertTrue(any("unique on default" in e for e in errors), errors)
+        self.assertFalse(any("print" in e for e in errors), errors)
+        self.assertEqual(self.cd.check([path], {**table, ("unique", "character", "*"): "watch",
+                                                ("unique", "default", "*"): "watch"}), ([], counts))
+
+    def test_an_object_is_listed_only_at_the_functions_its_rows_name(self):
+        table = {("length", "<object>", "checkConst"): "object", ("==", "<object>", "getInlineInfo"): "object"}
+        ok = ["internal\tlength\tcls\texplicit\tcmp\tcheckConst",
+              "group\t==|Ops\tframename\texplicit\tcmp\tgetInlineInfo"]
+        self.assertEqual(self.cd.check([self.log(ok)], table)[0], [])
+        # the same generic on an object at another site, or another
+        # operator of the group at the same one
+        for line in ("internal\tlength\timplist\texplicit\tcmp\tfindHomeNS",
+                     "group\t>|Ops\tcls\texplicit\tcmp\tgetInlineInfo",
+                     "group\t==|Ops\tframename\texplicit\tcmp\tgetInlineHandler"):
+            errors, _ = self.cd.check([self.log([line])], table)
+            self.assertEqual(len(errors), 1, (line, errors))
+            self.assertIn("no hand-off covers", errors[0])
+
+    def test_check_fails_a_malformed_line_and_a_log_under_its_floor(self):
+        errors, _ = self.cd.check([self.log(["UseMethod\tas.list\tcall"])], {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no kind", errors[0])
+        # a kind dispatch_log.rs's SearchKind does not write
+        errors, _ = self.cd.check([self.log(["usemethod\tas.list\tcall\timplicit\tcmp\tf"])], {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no kind", errors[0])
+        errors, counts = self.cd.check([self.log([])], {}, floor=1)
+        self.assertEqual(counts["lines"], 0)
+        self.assertIn("fewer than 1", errors[0])
+
+    def test_check_fails_a_log_that_does_not_exist(self):
+        import io
+        from unittest import mock
+        missing = self.log([]) + ".none"
+        errors, counts = self.cd.check([missing], {})
+        self.assertEqual(counts["lines"], 0)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"{missing}: no such dispatch log", errors[0])
+        # as the command line's --check, with its floor of 0
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(self.cd.main(["--check", missing]), 1)
+        self.assertIn("no such dispatch log", out.getvalue())
+
+    def test_the_logs_and_the_table_read_as_utf_8_in_any_locale(self):
+        # a class and a function of non-ASCII names, and a byte that is no
+        # UTF-8 (replaced, as the writer's from_utf8_lossy would have)
+        import subprocess
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log, table = os.path.join(tmp.name, "log.txt"), os.path.join(tmp.name, "table.txt")
+        with open(log, "wb") as f:
+            f.write("UseMethod\tas.list\tcallé\timplicit\tcmp\tfé\n".encode())
+            f.write(b"UseMethod\tas.list\tcall\xff\timplicit\tcmp\tf\n")
+        with open(table, "wb") as f:
+            f.write("# a comment: é\nas.list\tcallé\t*\twatch\tsite é\nas.list\tdefault\t*\twatch\tx\n".encode())
+        prog = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('m', sys.argv[1]); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "errors, counts = m.check([sys.argv[2]], m.read_table(sys.argv[3])); "
+                "print(counts['lines'], len(errors)); print(errors[0].encode('ascii', 'backslashreplace').decode())")
+        # an ASCII locale, without Python's coercion of it to UTF-8
+        env = {**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+        p = subprocess.run([sys.executable, "-c", prog, os.path.join(rt.ROOT, "scripts", "rt-cmp-dispatch.py"), log, table],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        first, second = p.stdout.splitlines()
+        self.assertEqual(first, "2 1")
+        self.assertIn("as.list on call\\ufffd", second)
+
+    def test_the_table_is_well_formed_and_reads_back(self):
+        table = self.cd.read_table()
+        self.assertIn(("as.list", "call", "*"), table)
+        self.assertIn(("unique", "character", "*"), table)
+        self.assertEqual(table[("length", "srcref", "*")], "watch")
+        self.assertEqual(table[("$", "<object>", "findHomeNS")], "object")
+        for (generic, klass, fun), status in table.items():
+            self.assertIn(status, self.cd.STATUSES)
+            self.assertTrue(klass not in self.cd.OWN_CLASSES or status == "watch", (generic, klass))
+            self.assertEqual(status == "object", fun != "*", (generic, klass, fun))
+        # the generic's `default` is watched wherever a class of it is
+        for (generic, klass, _), status in table.items():
+            if status == "watch":
+                self.assertEqual(table.get((generic, "default", "*")), "watch", generic)
+        bad = self.log(["as.list\tcall\t*\twatch"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(bad)
+        twice = self.log(["as.list\tcall\t*\twatch\tx", "as.list\tcall\t*\tsignal\ty"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(twice)
+        unknown = self.log(["as.list\tcall\t*\tmaybe\tx"])
+        with self.assertRaises(ValueError):
+            self.cd.read_table(unknown)
+        # a byte that is no UTF-8 (a log's replaced byte would match it)
+        latin1 = self.log([])
+        with open(latin1, "wb") as f:
+            f.write(b"as.list\tcall\xe9\t*\twatch\tx\n")
+        with self.assertRaisesRegex(ValueError, "not UTF-8"):
+            self.cd.read_table(latin1)
+        # an object row names its function, and only an object row does
+        for row in ("length\t<object>\t*\tobject\tx", "as.list\tcall\tcmpCall\twatch\tx"):
+            with self.assertRaises(ValueError):
+                self.cd.read_table(self.log([row]))
+
+    def test_rt_ci_logs_the_always_step_and_runs_the_compile_of_every_closure(self):
+        crates = ["robigo-rt", "robigo-rtapi"]
+        steps = rt.steps(crates)
+        always = [s for s in steps if s[1].get("ROBIGO_RT_COMPILER") == "always"]
+        self.assertEqual(len(always), 1)
+        self.assertEqual(always[0][1]["ROBIGO_DISPATCH_LOG"], rt.DISPATCH_LOG)
+        mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-cmp-dispatch.py"]]
+        self.assertEqual(len(mine), 1)
+        title, env, cmd = mine[0]
+        self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
+        self.assertLess(tree, steps.index(mine[0]))
+        self.assertEqual(rt.CMP_DISPATCH, os.path.relpath(self.cd.TABLE, self.cd.ROOT))
+
+    def test_run_steps_checks_the_log_and_fails_a_pair_the_table_does_not_list(self):
+        import contextlib, io
+        from unittest import mock
+        path = self.log([])
+        line = "UseMethod\tas.list\tcall\timplicit\tcmp\tmayCallBrowserList\n"
+
+        def run(cmd, **kw):
+            with open(path, "w") as f:
+                f.write(line * n)
+            return mock.Mock(returncode=0)
+        for n, table, want in ((3, None, 0), (3, {}, 1), (0, None, 1)):
+            done = []
+            out = io.StringIO()
+            tab = self.cd.read_table() if table is None else table
+            with mock.patch.object(rt.subprocess, "run", run), mock.patch.object(rt, "DISPATCH_FLOOR", 1), \
+                    mock.patch.object(rt.rt_cmp_dispatch, "read_table", return_value=tab), \
+                    contextlib.redirect_stdout(out):
+                got = rt.run_steps([("always", {"ROBIGO_DISPATCH_LOG": path}, ["true"])], done)
+            self.assertEqual(got, want, (n, table, out.getvalue()))
+            self.assertEqual(done[-1][2], want == 0)
+            self.assertFalse(os.path.exists(path))
+
+
+class JitSweep(unittest.TestCase):
+    """scripts/rt-jit-sweep.py: the JIT's compile of malformed calls of
+    cmp.R's handlers, routed and by cmp.R, against GNU R's recording."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec_ = importlib.util.spec_from_file_location("rt_jit_sweep", HERE / "rt-jit-sweep.py")
+        cls.js = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(cls.js)
+
+    def test_rt_ci_runs_it_in_the_modes_shard_after_the_tree(self):
+        crates = ["robigo-rt", "robigo-rtapi"]
+        steps = rt.steps(crates)
+        mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-jit-sweep.py"]]
+        self.assertEqual(len(mine), 1)
+        title, env, cmd = mine[0]
+        self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
+        self.assertEqual(env, {})
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
+        self.assertLess(tree, steps.index(mine[0]))
+
+    def test_the_recording_is_whole(self):
+        rec = self.js.read_recording()
+        self.assertGreaterEqual(rec["count"], 10000)
+        self.assertEqual(rec["value"], self.js.VALUE)
+        # GNU R stops on a ninth of the forms, of each handler's kind
+        self.assertGreater(len(rec["stops"]), 1000)
+        # (`$`'s "bytes" name: a head alone in its handler meets every kind;
+        # `&&` with one argument, break in a running loop)
+        for id_ in (".Internal/0", "if/1", "for/2/mis1", "return/1/mis1", "$/2/long2", "<<-/target:call0",
+                    "<-/placefun:bytes", "$/2/bytes2", "loop:&&/break/a1/repeat", "loop:(/break/a2/inner"):
+            self.assertEqual(id_ in rec["stops"], id_ not in ("return/1/mis1", "loop:(/break/a2/inner"), id_)
+
+    def test_the_handler_table_is_shape_rs(self):
+        # the script's HANDLERS (its cut's classes) against robigo-rt's
+        # Handler::of and MATH1, head by head
+        with open(self.js.SCRIPT) as f:
+            text = f.read()
+        table = text[text.index("HANDLERS <- list(\n"):text.index("\n)\n", text.index("HANDLERS <- list(\n"))]
+        script = {}
+        for m in re.finditer(r"^    (\w+) = c\(([^)]*)\),?$", table, re.M):
+            for h in re.findall(r'"([^"]*)"', m.group(2)):
+                script[h] = m.group(1)
+        with open(HERE.parent / "crates/robigo-rt/src/compile/shape.rs") as f:
+            rs = f.read()
+        body = rs[rs.index("    pub(super) fn of(name: &[u8]) -> Handler {"):]
+        body = body[:body.index("\n    }\n")]
+        math1 = rs[rs.index("const MATH1: &[&[u8]] = &["):]
+        math1 = re.findall(r'b"([^"]*)"', math1[:math1.index("];")])
+        shape = {}
+        for m in re.finditer(r"((?:\|?\s*b\"[^\"]*\"\s*)+)=> (\w+),", body):
+            for h in re.findall(r'b"([^"]*)"', m.group(1)):
+                shape[h] = m.group(2)
+        self.assertIn("f if MATH1.contains(&f) => Prim,", body)
+        for h in math1:
+            shape[h] = "Prim"
+        self.assertGreater(len(shape), 80)
+        self.assertEqual(script, shape)
+
+    def test_the_script_covers_every_handler_table(self):
+        src = self.js.SCRIPT
+        with open(src) as f:
+            text = f.read()
+        for table in ("inlineHandlers", "getterInlineHandlers", "setterInlineHandlers"):
+            self.assertIn(f"cns${table}", text)
+        self.assertIn("ROBIGO_SWEEP_SHARD", text)
+
+    def judge(self, always, auto, ho=None, bad=(), watched=None, stops=("a",), runs=None, output=None, known=()):
+        ids = list(always)
+        rec = {"count": len(ids), "sha": self.js.ids_digest(ids), "value": "2", "stops": set(stops)}
+        runs = runs or {}
+        rows = {"always": {k: (v, "2", "V:1") for k, v in always.items()},
+                "auto": {k: (v, "2", runs.get(k, "V:1")) for k, v in auto.items()}}
+        ho = {} if ho is None else ho
+        kept = sum(1 for k in auto if not ho.get(k))
+        return self.js.judge(rec, {len(ids)}, rows, ids, ho, list(bad), kept if watched is None else watched,
+                             output, known)
+
+    def test_known_stops_excuse_the_runtime_gap_and_must_excuse_something(self):
+        import re
+        # `k/1` GNU R stops on, robigo-rt's cmp.R compiles (always), V2
+        # kept (auto): excused by its pattern, and by no other
+        always, auto = {"a": "language", "k/1": "bytecode"}, {"a": "language", "k/1": "language"}
+        stops = ("a", "k/1")
+        got = self.judge(always, auto, {"a": ["stop"]}, stops=stops)
+        self.assertTrue(any(p.startswith("always: outcome: k/1") for p in got), got)
+        self.assertTrue(any(p.startswith("auto: stop kept: k/1") for p in got), got)
+        known = [(r"^k/", "a gap")]
+        self.assertEqual(self.judge(always, auto, {"a": ["stop"]}, stops=stops, known=known), [])
+        # a pattern that excuses nothing: the gap is fixed
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         known=known)
+        self.assertTrue(any(p.startswith("known stop: ^k/: excused no form") for p in got), got)
+        # a known form GNU R compiles is not excused
+        got = self.judge({"a": "language", "k/1": "language"}, {"a": "language", "k/1": "language"},
+                         {"a": ["stop"], "k/1": ["stop"]}, known=known)
+        self.assertTrue(any(p.startswith("always: outcome: k/1") for p in got), got)
+        # the script's own patterns each name the gap, and its ids are the
+        # recording's: each excuses a form GNU R stops on
+        rec = self.js.read_recording()
+        for pat, why in self.js.KNOWN_STOPS:
+            self.assertTrue(why, pat)
+            self.assertTrue(any(re.search(pat, i) for i in rec["stops"]), pat)
+
+    def test_runs_are_gnu_rs_but_for_known_runs_that_must_excuse_something(self):
+        # `a` stopped by cmp.R and handed off; the two checked forms kept
+        always = {"a": "language", "m:x": "bytecode", "top:m:y": "bytecode"}
+        auto = {k: "language" for k in always}
+        ids = list(always)
+        rec = {"count": 3, "sha": self.js.ids_digest(ids), "value": "2", "stops": {"a"},
+               "runs": {"m:x": "V:1", "top:m:y": "V:2"}}
+        f13 = "ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code (x)"
+
+        def judge(runs, known, values=None):
+            rows = {m: {k: (always[k] if m == "always" else auto[k], (values or {}).get(k, "2"), runs.get(k, "V:1"))
+                        for k in ids} for m in ("always", "auto")}
+            stats = {}
+            got = self.js.judge(rec, {3}, rows, ids, {"a": ["stop"]}, [], 2, None, (), known, stats)
+            return got, stats
+
+        known = [(r"^top:m:", r"^ERROR: robigo: translating a complex assignment", "f13")]
+        # every run GNU R's
+        got, stats = judge({"top:m:y": "V:2"}, known)
+        self.assertEqual([p for p in got if not p.startswith("known run")], [])
+        self.assertTrue(any(p.startswith("known run: ^top:m:: excused no run") for p in got), got)
+        self.assertEqual(stats, {"runs": 2, "excused_runs": 0, "excused_values": 0})
+        # a silent wrong value, in a closure: a problem, though auto is always's
+        got, _ = judge({"m:x": "V:9", "top:m:y": f13}, known)
+        self.assertEqual(got, ["always: run: m:x: 'V:9', GNU R's 'V:1'"])
+        # f13's loud refusal at top level: excused, and counted
+        got, stats = judge({"top:m:y": f13}, known)
+        self.assertEqual(got, [])
+        self.assertEqual(stats["excused_runs"], 1)
+        # but not in a closure, nor another error at top level
+        got, _ = judge({"m:x": f13, "top:m:y": "ERROR: subscript out of bounds"}, known)
+        self.assertEqual(sorted(p.split(":")[2].strip() for p in got if p.startswith("always: run")), ["m", "top"])
+        # a closure's row: the refusal at each call, f(1L)'s value too, is
+        # excused in both modes; a value of another error, or a form the
+        # row does not name, is not
+        rows2 = known + [(r"^m:", r"^ERROR: robigo: translating a complex assignment", "f13")]
+        got, stats = judge({"m:x": f13, "top:m:y": "V:2"}, rows2, {"m:x": f13})
+        self.assertEqual([p for p in got if not p.startswith("known run: ^top:m:")], [])
+        self.assertEqual((stats["excused_runs"], stats["excused_values"]), (1, 2))
+        got, _ = judge({"m:x": f13, "top:m:y": "V:2"}, rows2, {"m:x": "ERROR: subscript out of bounds"})
+        self.assertEqual(sorted(p.split(":")[0] for p in got if ": value: " in p), ["always", "auto"])
+        got, _ = judge({"m:x": f13, "top:m:y": "V:2"}, known, {"m:x": f13})
+        self.assertTrue(any(p.startswith("always: value: m:x") for p in got), got)
+        # the script's own: f13's two messages at top level, and the
+        # recording has the runs of the forms RUN_CHECKED names
+        rec = self.js.read_recording()
+        self.assertGreaterEqual(len(rec["runs"]), 1184)
+        self.assertTrue(all(re.search(self.js.RUN_CHECKED, i) for i in rec["runs"]))
+        for ip, rp, why in self.js.KNOWN_RUNS:
+            self.assertTrue(why, ip)
+            self.assertTrue(any(re.search(ip, i) for i in rec["runs"]), ip)
+
+    def test_judge_passes_the_routing_that_matches(self):
+        # `a` stopped by cmp.R and handed off; `b` kept by V2
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]})
+        self.assertEqual(got, [])
+
+    def test_judge_fails_each_kind_of_difference(self):
+        cases = [
+            # always is not GNU R's
+            (({"a": "bytecode", "b": "bytecode"}, {"a": "bytecode", "b": "language"}, {"a": ["check-call"]}),
+             "always: outcome: a"),
+            # V2 kept a compile cmp.R stops on
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {}), "auto: stop kept: a"),
+            # a stop hand-off of a form cmp.R compiles
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "bytecode"}, {"a": ["stop"], "b": ["stop"]}),
+             "auto: false stop: b"),
+            # a hand-off whose compile did not keep byte code
+            (({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"},
+              {"a": ["stop"], "b": ["dispatch"]}), "auto: outcome: b"),
+        ]
+        for args, want in cases:
+            got = self.judge(*args)
+            self.assertTrue(any(p.startswith(want) for p in got), (want, got))
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         bad=["violation\t--vanilla\tf\ta condition was signalled"])
+        self.assertTrue(any(p.startswith("witness: violation") for p in got), got)
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         watched=0)
+        self.assertTrue(any(p.startswith("witness: watched") for p in got), got)
+        # the run of a form: its value, and what it printed, as always's
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         runs={"b": "I:NULL"})
+        self.assertTrue(any(p.startswith("auto: run: b") for p in got), got)
+        got = self.judge({"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}, {"a": ["stop"]},
+                         output={"always": {"b": ["Warning in f(1000L) :"]}, "auto": {"b": []}})
+        self.assertTrue(any(p.startswith("auto: output: b") for p in got), got)
+        # a plain auto run (no witness) that differs from the witnessed one:
+        # the witness ran other code than a plain run runs
+        always, auto = {"a": "language", "b": "bytecode"}, {"a": "language", "b": "language"}
+        ids = list(always)
+        rec = {"count": 2, "sha": self.js.ids_digest(ids), "value": "2", "stops": {"a"}}
+        rows = {"always": {k: (v, "2", "V:1") for k, v in always.items()},
+                "auto": {k: (v, "2", "V:1") for k, v in auto.items()},
+                "plain": {k: (v, "2", "V:2" if k == "b" else "V:1") for k, v in auto.items()}}
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, None, ())
+        self.assertEqual([p for p in got if p.startswith("plain: run: b")], got)
+        rows["plain"] = dict(rows["auto"])
+        out = {"always": {}, "auto": {}, "plain": {"b": ["Warning in f(1000L) :"]}}
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, out, ())
+        self.assertEqual([p for p in got if p.startswith("plain: output: b")], got)
+        del rows["plain"]["b"]
+        got = self.js.judge(rec, {2}, rows, ids, {"a": ["stop"]}, [], 1, None, ())
+        self.assertTrue(any(p.startswith("plain: forms run: 1 of 2") for p in got), got)
+        # forms that did not run, or other ids than the recording's
+        rec = {"count": 3, "sha": "x", "value": "2", "stops": set()}
+        got = self.js.judge(rec, {2}, {"always": {}, "auto": {}}, ["a", "b"], {}, [], 0)
+        self.assertTrue(any("re-record" in p for p in got), got)
+        self.assertTrue(any(p.startswith("always: forms run: 0 of 3") for p in got), got)
+
+    def test_rows_and_output_are_the_scripts(self):
+        count, rows = self.js.parse_rows("forms\t2\na\tbytecode\t2\tV:1\nb\tlanguage\t2\t-\nnoise\n")
+        self.assertEqual((count, rows), (2, [("a", "bytecode", "2", "V:1"), ("b", "language", "2", "-")]))
+        got = self.js.form_output("before\n#form\ta\n#form\tb\nWarning in g() :\n  w\n")
+        self.assertEqual(got, {"a": [], "b": ["Warning in g() :", "  w"]})
+
+    def test_handoffs_are_the_forms_marked_before_them(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "h.txt")
+        with open(path, "w") as f:
+            f.write("--vanilla\tbrowser\n#form\ta\n#form\tb\n--vanilla\tstop\n--vanilla\tcheck-call\n"
+                    "#form\tb\trun\n--vanilla\tstop\n")
+        self.assertEqual(self.js.handoffs(path), {"b": ["stop", "check-call"]})
+        self.assertEqual(self.js.handoffs(os.path.join(d.name, "none")), {})
 
 
 class OvershootReportOnly(unittest.TestCase):

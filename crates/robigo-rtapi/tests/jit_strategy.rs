@@ -62,7 +62,10 @@ fn controlled(cmd: &mut Command) -> &mut Command {
 /// Runs the fixture with `cmd` and compares it with GNU R's recording.
 fn check(cmd: &mut Command) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jit-strategy4");
-    let read = |ext: &str| std::fs::read(dir.join(format!("version-recheck.{ext}"))).unwrap();
+    let read = |ext: &str| {
+        let p = dir.join(format!("version-recheck.{ext}"));
+        std::fs::read(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
+    };
     let out = controlled(cmd).arg("--vanilla").arg("version-recheck.R").current_dir(&dir).output().unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     assert_eq!(text(&out.stdout), text(&read("Rout")), "stdout; stderr: {}", text(&out.stderr));

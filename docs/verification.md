@@ -996,8 +996,78 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    representation). The jit slice (`tests/rt/jit`) runs once more with the
    JIT's compiles by cmp.R (`ROBIGO_RT_COMPILER=always`, `docs/g3.md`
    §9.1), every `compile-*` case required to pass whether marked or not
-   (the runner's `ROBIGO_CONF_REQUIRE`): the unmarked ones pass only there
-   until routing (#1029). A mode run compares with the production recordings and
+   (the runner's `ROBIGO_CONF_REQUIRE`), with every S3 dispatch cmp.R makes
+   logged (`ROBIGO_DISPATCH_LOG`, `crates/robigo-rt/src/dispatch_log.rs`)
+   and checked against `tests/rt/cmp-dispatch.txt`, the closed table of
+   (generic, class) pairs cmp.R dispatches on, whose `watch` rows are the
+   method names the routing watches (`purity::WATCHED_METHODS`, held equal
+   by a unit test), and whose `object` rows name the cmp.R function at
+   whose site a hand-off covers an object of an explicit class: a pair the
+   table does not list, or an object at a function its rows do not name,
+   fails the step. A step
+   of its own (`scripts/rt-cmp-dispatch.py --robigo-rt BIN`) does the same
+   for cmp.R's compile of every closure of base and the compiler. Another
+   (`scripts/rt-jit-sweep.py --robigo-rt BIN`) compiles malformed calls of
+   every handler of cmp.R's inline, getter and setter tables
+   (`scripts/rt-jit-sweep.R`: each count of arguments, each empty in turn,
+   each kind of value where a handler indexes or tests one, names at
+   `as.name`'s limits, objects that are no call where a call or body is
+   read, tags, assignment places, `for` variables and bodies, one level of
+   nesting, `break` and `next` in each argument shape of every head inside
+   a loop that runs them (a guarded call's operand among them), each such
+   loop also evaluated in the global environment, where GNU R compiles the
+   loop alone, `return` in each loop, and `return(for ...)`'s visibility;
+   the cross product cut to the modes shard's budget
+   by rotations over the heads, the script says which, so that every
+   handler of `shape.rs` (the script's `HANDLERS`, checked against it by
+   `scripts/test-rt-ci.py`, each of them a head of the sweep) meets every
+   kind at each position up to the most arguments a handler of cmp.R reads
+   (its `e[[k]]`) and every argument shape with each jump: a head alone in
+   its handler meets them all, and the script stops when the cut misses
+   one) under `always` and
+   under the routing, witnessed: each outcome and value must be GNU R's
+   (`tests/rt/jit-sweep-gnu.txt`, recorded with `--record RSCRIPT`), the
+   routing's the same, every call cmp.R stops on handed off, and a `stop`
+   hand-off only for one (`crates/robigo-rt/src/compile/shape.rs` states
+   each handler's shape); each form is also run (`f(1000L)`, but for one
+   that may loop, wait or read, or gives a time), and the routing's value,
+   visibility or error and what it printed must be `always`'s, and a plain
+   run of the routing's (no witness) must print what the witnessed run
+   printed, so that the witness checks what a plain run runs. The forms
+   of a value that reaches an index's end by a jump (`&&`, `||`, `if`,
+   `switch`, a guarded call, an inner subset or loop, with a `return`;
+   32 places by 37 atoms, cut to one per pair, the wrapper rotating over
+   a loop, a handed-off loop, a promise, a nested function, a `repeat`
+   and a loop at top level; and `return` itself as the index, in the
+   handed-off loop and at top level), and the forms of a `next` taken out
+   of a complex assignment's value in a `while` or `repeat` that is an
+   argument, handed off (8 carriers, 5 shapes of the jump, 4 loops, 2 ways
+   out: each of the 320 once, the value and the wrapper rotating), also
+   have GNU R's run recorded, and
+   `always`'s run must be it: a silent wrong value is the same in both
+   modes, and where the compile is handed off no witness watches it. A
+   form of the script's `KNOWN_STOPS` (GNU R stops in a runtime function
+   cmp.R calls where robigo-rt's goes on, in both modes), and a run of
+   its `KNOWN_RUNS` (follow-up f13's loud refusals, at top level and of a
+   getter's or setter's dead end, with the form's value where a closure
+   is refused at each call), is excused, each pattern while it excuses
+   a run. The
+   conformance runs once more
+   with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
+   `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps
+   for robigo-rt's compiler, cmp.R compiles the same closure or loop under
+   watch, and the step fails on any closure applied that is not an
+   original definition from base's or the compiler's lazy-load database
+   (by provenance: a mark set as they are installed, so a user's method
+   registered in base's table or given base as its environment counts as
+   the user's), method a dispatch finds that is neither the compiler's nor
+   what base's environment or S3 methods table bound under its name as
+   base was locked, handler table that binds other values than when the
+   routing armed it, condition signalled, promise forced that is not a
+   lazy-load fetch, or outcome or translated IR that differs, and on a run that
+   watched fewer than `WITNESS_FLOOR` compiles; its hand-offs
+   (`ROBIGO_JIT_HANDOFF_REPORT`, case and reason) must be exactly
+   `tests/rt/jit-handoffs.txt`'s. A mode run compares with the production recordings and
    leaves out the cases whose `.requires` names the identity the mode gives
    up (`inplace-identity`, `promise-identity`); it never adds markers. An
    observer compares the addresses of live objects only: under the moving

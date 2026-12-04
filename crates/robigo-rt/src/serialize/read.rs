@@ -32,7 +32,9 @@ const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
 const R_CODESET_MAX: i32 = 63;
 
 /// A codeset the reader can convert from and to (GNU R's `Riconv` on
-/// glibc converts between any; robigo has these).
+/// glibc converts between any; robigo has these). Each maps ASCII to
+/// itself, which [`record_runs_code`]'s scan relies on (an ASCII string
+/// from a known codeset reads as it is): a test pins it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Codeset {
     Utf8,
@@ -141,6 +143,80 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// object the stream did not make, which a lazy-load fetch does not
     /// offer to the late freeze ([`unserialize_keyed`]).
     foreign: bool,
+    /// [`record_runs_code`]'s skip: it notes, in `runs_code`, an item a
+    /// read would run R code for.
+    scanning: bool,
+    runs_code: bool,
+    /// The scan's reference table: each item `AddReadRef` would add, in
+    /// order, a symbol's name or None (an environment, a persistent name,
+    /// ...), so that a reference in an ALTREP object's class info
+    /// ([`Reader::scan_altrep`]) is resolved, and a reference's index is
+    /// checked against the table's length.
+    scan_refs: Vec<Option<Vec<u8>>>,
+    /// The C stack the read's frames would take for the items the scan is
+    /// inside ([`Reader::scan_nested`]): 0 at the record's own item.
+    scan_stack: usize,
+    /// The deepest `scan_stack` the C stack has been found to have room
+    /// for: a level no deeper is not probed again.
+    scan_probed: usize,
+    /// A code vector's integers ([`Reader::scan_bc_code`]), the buffer kept.
+    scan_code: Vec<i32>,
+    /// The elements of the compact sequences the read would materialize,
+    /// so far ([`SCAN_MATERIALIZE_MAX`]).
+    scan_materialized: f64,
+    /// The stream's strings are in an encoding not the session's (a
+    /// version 3 header's), which [`Reader::read_char`] translates: None if
+    /// not, else whether the read knows the encoding ([`codeset`]). An
+    /// unmarked string is code where the translation can warn or fail
+    /// ([`Reader::scan_char_body`]).
+    scan_foreign: Option<bool>,
+}
+
+/// The C stack [`record_runs_code`] requires there to be for the read it
+/// answers for: [`READ_STACK_BASE`] for the frames between a promise's
+/// force and the reader (the fetch's `lazyLoadDBfetch`, the stream), and
+/// [`READ_STACK_LEVEL`] for each level of nesting the reader goes down
+/// (its `read_item`, `read_item_recursive`, a scope and `read_other` take
+/// about 1 KB of frames a level in a release build), [`READ_BC_LANG_LEVEL`]
+/// for each cell of byte code's language constants (`read_bc_lang`, about
+/// 400 B): a record nested deeper than the stack left has room for is
+/// "runs code", for the read could signal GNU R's C stack error. Each is
+/// about twice what it covers, as the check is against the stack in use
+/// at the scan, from which the read would go down (the compile forces the
+/// promise where it scanned it). The frames are a release build's (the
+/// `release` and `quick` profiles); a `dev` build's, at opt-level 1, are
+/// larger, and there a record close to the stack's end can be called
+/// code-free and its read signal the C stack error.
+const READ_STACK_BASE: usize = 64 << 10;
+const READ_STACK_LEVEL: usize = 2 << 10;
+const READ_BC_LANG_LEVEL: usize = 1 << 10;
+
+/// The most elements of compact sequences [`record_runs_code`] says a
+/// read materializes without running code: the reader expands a compact
+/// sequence inside another object ([`Reader::altrep`]), which allocates
+/// its elements, and an allocation may fail with an error. Past this, the
+/// record's sequences together (128 MB of doubles), the scan answers "runs
+/// code" rather than promise the allocations; a sequence that is the
+/// record itself stays compact.
+const SCAN_MATERIALIZE_MAX: f64 = (1u64 << 24) as f64;
+
+/// Whether [`Reader::altrep`] reads an ALTREP object's serialized state of
+/// type `t` and length `len` (robigo-rt's own classes are the compact
+/// sequences: their state is `c(n, n1, inc)`, an INTSXP or a REALSXP), the
+/// check [`Reader::scan_altrep`] shares.
+fn altrep_state_readable(t: u8, len: usize) -> bool {
+    matches!(t, INTSXP | REALSXP) && len >= 3
+}
+
+/// `SET_STRING_ELT`'s error for an element that is no CHARSXP, which the
+/// reader signals for a string vector's element (and the scan's Err).
+const SET_STRING_ELT_CHARSXP: &str = "Value of SET_STRING_ELT() must be a 'CHARSXP'";
+
+/// Whether an item of `flags` is a cell `read_iterative` goes on through
+/// (its loop's test): any other tail is read one level down.
+// R: serialize.c:ReadItem_Iterative
+fn is_cell(flags: i32) -> bool {
+    matches!((flags & 255) as u8, LISTSXP | LANGSXP | CLOSXP | PROMSXP | DOTSXP) && flags & 255 <= 25
 }
 
 fn unpack(flags: i32) -> (i32, u16, bool, bool, bool) {
@@ -249,6 +325,14 @@ fn unserialize_with<const V: bool, const C: bool>(
             nat2utf8: Conv::Unopened,
             tkey,
             foreign: false,
+            scanning: false,
+            runs_code: false,
+            scan_refs: Vec::new(),
+            scan_stack: 0,
+            scan_probed: 0,
+            scan_code: Vec::new(),
+            scan_materialized: 0.0,
+            scan_foreign: None,
         };
         rd.in_format(cx)?;
         let version = rd.int(cx)?;
@@ -282,6 +366,59 @@ fn unserialize_with<const V: bool, const C: bool>(
         out.set(cx, unsafe { r(cx, v) });
         rd.inp.raise_pending(cx)?;
         Ok(rd.foreign)
+    })
+}
+
+/// Whether unserializing `data` (a lazy-load record, whose value
+/// `lazyLoadDBfetch` forces when it is a promise) would run R code: a
+/// persistent name's hook (`PERSISTSXP`, the fetch's `envhook`), a package
+/// environment's `findPackageEnv` (`PACKAGESXP`), `..getNamespace` for a
+/// namespace not registered (`NAMESPACESXP`: it loads it; for a registered
+/// one it returns it from `.Internal(getRegisteredNamespace(name))`, base
+/// code no user code sees), or the value a promise; and an ALTREP object
+/// the reader does not read as robigo-rt's own class ([`Reader::scan_altrep`]:
+/// GNU R would look its class up, maybe loading its package, and call the
+/// class's method). True as well for a
+/// stream the skip does not read through (whose read would signal an
+/// error), and, conservatively, for what the read takes but could run
+/// code, warn or fail over: byte code bcEval does not run (read as its
+/// first constant), an unmarked string of a foreign encoding the
+/// translation may fail or warn for ([`Reader::scan_char_body`]), compact
+/// sequences to materialize past
+/// [`SCAN_MATERIALIZE_MAX`], nesting past the C stack left
+/// ([`READ_STACK_LEVEL`]), and the scan's other conservative answers. It
+/// reads the stream's grammar only ([`Reader::skip_item`]): nothing is
+/// built, no condition signalled.
+// R: serialize.c:ReadItem (PERSISTSXP, PACKAGESXP, NAMESPACESXP),
+// R_FindNamespace1, envir.c:R_FindPackageEnv, namespace.R:..getNamespace
+pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
+    cx.scope(|cx, s| {
+        let refs = s.out(cx);
+        let refs_root = refs.root();
+        cx.build(refs, |cx| Ok(cx.alloc_vector::<Ref<'_>>(1)?.finish().into()))?;
+        let mut rd: Reader<'_, '_, false, false> = Reader {
+            inp: InStream::memory(data),
+            refs: refs_root,
+            nrefs: 0,
+            hook: None,
+            depth: 0,
+            init_depth: 0,
+            lastname: Vec::new(),
+            native: Vec::new(),
+            nat2nat: Conv::Unopened,
+            nat2utf8: Conv::Unopened,
+            tkey: None,
+            foreign: false,
+            scanning: true,
+            runs_code: false,
+            scan_refs: Vec::new(),
+            scan_stack: 0,
+            scan_probed: 0,
+            scan_code: Vec::new(),
+            scan_materialized: 0.0,
+            scan_foreign: None,
+        };
+        Ok(rd.scan_record(cx).unwrap_or(true))
     })
 }
 
@@ -361,6 +498,21 @@ fn cx_string<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, robigo_heap::NeedGc> {
     cx.mk_string(b, Encoding::Native)
 }
 
+/// The format a stream's first two bytes name, None for none: `InFormat`'s
+/// test, shared by [`in_format`] and [`Reader::scan_record`]. A `"\nA"`
+/// header (an ASCII stream written with a newline first) has a third byte,
+/// which the caller reads.
+// R: serialize.c:InFormat
+fn header_format(b: [u8; 2]) -> Option<Format> {
+    match b {
+        [b'A', _] => Some(Format::Ascii),
+        [b'B', _] => Some(Format::Binary),
+        [b'X', _] => Some(Format::Xdr),
+        [b'\n', b'A'] => Some(Format::Ascii),
+        _ => None,
+    }
+}
+
 /// `InFormat(stream)`.
 // R: serialize.c:InFormat
 fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
@@ -369,19 +521,13 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
         Err(m) => return Err(inp.error(cx, &m)),
     };
     inp.sync(cx)?;
-    let ty = match b[0] {
-        b'A' => Format::Ascii,
-        b'B' => Format::Binary,
-        b'X' => Format::Xdr,
-        b'\n' if b[1] == b'A' => {
-            if let Err(m) = inp.in_bytes(cx, 1) {
-                return Err(inp.error(cx, &m));
-            }
-            inp.sync(cx)?;
-            Format::Ascii
+    let Some(ty) = header_format(b) else { return Err(cx.error("unknown input format")) };
+    if b[0] == b'\n' {
+        if let Err(m) = inp.in_bytes(cx, 1) {
+            return Err(inp.error(cx, &m));
         }
-        _ => return Err(cx.error("unknown input format")),
-    };
+        inp.sync(cx)?;
+    }
     if inp.fmt == Format::Any {
         inp.fmt = ty;
     } else if !(ty == inp.fmt || (ty == Format::Ascii && inp.fmt == Format::AsciiHex)) {
@@ -785,7 +931,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.lastname = b"<unknown>".to_vec();
                 }
                 flags = self.int(cx)?;
-                if !matches!((flags & 255) as u8, LISTSXP | LANGSXP | CLOSXP | PROMSXP | DOTSXP) || flags & 255 > 25 {
+                if !is_cell(flags) {
                     break;
                 }
             }
@@ -860,10 +1006,103 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         r.unwrap_or(false)
     }
 
+    /// [`record_runs_code`]'s walk: the header ([`in_format`], the
+    /// versions, a version 3 stream's encoding name) and the item, as the
+    /// reader takes them; Err for anything it would signal an error for.
+    fn scan_record(&mut self, cx: &Cx) -> Result<bool, String> {
+        if !cx.c_stack_headroom(READ_STACK_BASE) {
+            return Err("C stack usage is too close to the limit".into());
+        }
+        let b = self.inp.in_bytes(cx, 2)?;
+        let b = [b[0], b[1]];
+        self.inp.fmt = header_format(b).ok_or("unknown input format")?;
+        if b[0] == b'\n' {
+            self.inp.in_bytes(cx, 1)?;
+        }
+        let version = self.inp.integer(cx)?;
+        self.inp.integer(cx)?;
+        self.inp.integer(cx)?;
+        match version {
+            2 => {}
+            3 => {
+                let nelen = self.inp.integer(cx)?;
+                if !(0..=R_CODESET_MAX).contains(&nelen) {
+                    return Err("invalid length of encoding name".into());
+                }
+                // (a recorded encoding not the session's makes the read
+                // translate the stream's unmarked strings, with an error or
+                // warnings for what does not translate: [`Reader::read_char`],
+                // checked at each string)
+                let native = self.inp.string(cx, nelen as usize)?;
+                if !native.is_empty() && native != native_encoding(cx).as_bytes() {
+                    self.scan_foreign = Some(codeset(&native).is_some());
+                }
+            }
+            _ => return Err("version".into()),
+        }
+        let flags = self.inp.integer(cx)?;
+        if flags & 255 == PROMSXP as i32 {
+            return Ok(true);
+        }
+        self.skip_flags(cx, flags)?;
+        Ok(self.runs_code)
+    }
+
+    /// [`Reader::skip_item`] of `InStringVec`'s strings, which it returns:
+    /// None for an element that is not a string a symbol can be made of
+    /// as it is (NA, or not ASCII: `installTrChar` would translate it).
+    // R: serialize.c:InStringVec
+    fn scan_string_vec(&mut self, cx: &Cx) -> Result<Option<Vec<Vec<u8>>>, String> {
+        if self.inp.integer(cx)? != 0 {
+            return Err("names in persistent strings are not supported yet".into());
+        }
+        let n = self.inp.integer(cx)?;
+        let mut v = Vec::new();
+        let mut plain = true;
+        for _ in 0..n.max(0) {
+            let flags = self.inp.integer(cx)?;
+            if flags & 255 != CHARSXP as i32 {
+                return Err(SET_STRING_ELT_CHARSXP.into());
+            }
+            let Some(b) = self.scan_char_body(cx, flags)? else {
+                plain = false;
+                continue;
+            };
+            plain &= b.is_ascii();
+            v.push(b);
+        }
+        Ok(plain.then_some(v))
+    }
+
     /// Skip an item: the stream's grammar, building nothing.
     pub(super) fn skip_item(&mut self, cx: &Cx) -> Result<(), String> {
         let flags = self.inp.integer(cx)?;
-        self.skip_flags(cx, flags)
+        self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_flags(cx, flags))
+    }
+
+    /// `f`, one level of nesting down, whose read takes `level` bytes of
+    /// C stack: for the scan, Err where the stack left has no room for the
+    /// read's levels to this depth ([`READ_STACK_LEVEL`]).
+    #[inline]
+    fn scan_nested<T>(
+        &mut self,
+        cx: &Cx,
+        level: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.scanning {
+            return f(self);
+        }
+        self.scan_stack += level;
+        if self.scan_stack > self.scan_probed {
+            if !cx.c_stack_headroom(READ_STACK_BASE + self.scan_stack) {
+                return Err("C stack usage is too close to the limit".into());
+            }
+            self.scan_probed = self.scan_stack;
+        }
+        let v = f(self)?;
+        self.scan_stack -= level;
+        Ok(v)
     }
 
     fn skip_flags(&mut self, cx: &Cx, mut flags: i32) -> Result<(), String> {
@@ -873,12 +1112,38 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 NILVALUE_SXP | EMPTYENV_SXP | BASEENV_SXP | GLOBALENV_SXP | UNBOUNDVALUE_SXP | MISSINGARG_SXP
                 | BASENAMESPACE_SXP => return Ok(()),
                 REFSXP => {
-                    if flags >> 8 == 0 {
-                        self.inp.integer(cx)?;
+                    let i = if flags >> 8 == 0 { self.inp.integer(cx)? } else { flags >> 8 };
+                    // (get_read_ref's "reference index out of range")
+                    if self.scanning && !(1..=self.scan_refs.len() as i64).contains(&(i as i64)) {
+                        return Err("reference index out of range".into());
                     }
                     return Ok(());
                 }
-                PERSISTSXP | PACKAGESXP | NAMESPACESXP => return self.skip_string_vec(cx),
+                NAMESPACESXP if self.scanning => {
+                    // (..getNamespace(info): a registered namespace, by
+                    // info[1], runs nothing a user sees)
+                    let names = self.scan_string_vec(cx)?;
+                    let registered = names.as_ref().and_then(|n| n.first()).is_some_and(|name| {
+                        // SAFETY: the registry is a live environment, its
+                        // binding's value a live object.
+                        unsafe {
+                            let ns = crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), name);
+                            matches!(ns, Ok(Some(e)) if e.typ() == ENVSXP)
+                        }
+                    });
+                    self.runs_code |= !registered;
+                    self.scan_refs.push(None);
+                    return Ok(());
+                }
+                PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
+                    self.runs_code |= self.scanning;
+                    self.skip_string_vec(cx)?;
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
+                    return Ok(());
+                }
+                ALTREP_SXP if self.scanning => return self.scan_altrep(cx),
                 ALTREP_SXP => {
                     for _ in 0..3 {
                         self.skip_item(cx)?;
@@ -889,7 +1154,26 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             let Ok(t) = u8::try_from(t) else { return Err("unknown type".into()) };
             match t {
+                SYMSXP if self.scanning => {
+                    let name = self.scan_char(cx)?;
+                    // (installTrChar errors for a name that is no string,
+                    // empty or longer than MAXIDSIZE; a name NA or not
+                    // ASCII it may translate, with a warning for what does
+                    // not translate: "runs code" for these too, more than
+                    // the read needs, as a name in base is ASCII)
+                    self.runs_code |= !name.as_ref().is_some_and(|n| {
+                        !n.is_empty() && n.len() <= robigo_rtbuiltins::text::MAXIDSIZE && n.is_ascii()
+                    });
+                    self.scan_refs.push(name);
+                    return Ok(());
+                }
                 SYMSXP => return self.skip_item(cx),
+                // (the reader's restore_env refuses frames and tables of
+                // shapes GNU R reads: an environment is the compile's to
+                // leave to cmp.R. makeLazyLoadDB writes every environment
+                // other than a namespace's or a package's as a persistent
+                // name, so a lazy-load record holds none.)
+                ENVSXP if self.scanning => return Err("an environment".into()),
                 ENVSXP => {
                     self.inp.integer(cx)?;
                     for _ in 0..4 {
@@ -906,16 +1190,40 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     self.skip_item(cx)?;
                     flags = self.inp.integer(cx)?;
+                    // (read_iterative reads a tail that is no cell one
+                    // level down: a compact sequence there is materialized)
+                    if self.scanning && !is_cell(flags) {
+                        return self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_flags(cx, flags));
+                    }
                     continue;
                 }
                 EXTPTRSXP => {
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
                     self.skip_item(cx)?;
                     self.skip_item(cx)?;
                 }
-                WEAKREFSXP | OBJSXP => {}
+                WEAKREFSXP => {
+                    if self.scanning {
+                        self.scan_refs.push(None);
+                    }
+                }
+                OBJSXP => {}
                 SPECIALSXP | BUILTINSXP => {
                     let n = self.inp.integer(cx)?;
-                    self.inp.string(cx, n.max(0) as usize)?;
+                    if self.scanning && n < 0 {
+                        return Err("invalid length".into());
+                    }
+                    let name = self.inp.string(cx, n.max(0) as usize)?;
+                    // (`read_other`'s error for a primitive robigo-rt has not)
+                    if self.scanning && !crate::prims::state(cx).defs.iter().any(|d| d.name.as_bytes() == &name[..]) {
+                        return Err("a primitive not implemented".into());
+                    }
+                }
+                CHARSXP if self.scanning => {
+                    self.scan_char_body(cx, flags)?;
+                    return Ok(());
                 }
                 CHARSXP => {
                     let n = self.inp.integer(cx)?;
@@ -925,49 +1233,28 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 }
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP => {
                     let n = self.skip_length(cx)?;
-                    match (t, self.inp.fmt) {
-                        (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 4 * n)?;
-                        }
-                        (REALSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 8 * n)?;
-                        }
-                        (CPLXSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, 16 * n)?;
-                        }
-                        (RAWSXP, Format::Xdr | Format::Binary) => {
-                            self.inp.in_bytes(cx, n)?;
-                        }
-                        (LGLSXP | INTSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.integer(cx)?;
-                            }
-                        }
-                        (REALSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.real(cx)?;
-                            }
-                        }
-                        (CPLXSXP, _) => {
-                            for _ in 0..2 * n {
-                                self.inp.real(cx)?;
-                            }
-                        }
-                        (RAWSXP, _) => {
-                            for _ in 0..n {
-                                self.inp.hex_byte(cx)?;
-                            }
-                        }
-                        _ => {
-                            for _ in 0..n {
-                                self.skip_item(cx)?;
-                            }
-                        }
-                    }
+                    self.skip_vector_body(cx, t, n)?;
                 }
                 BCODESXP => {
-                    self.inp.integer(cx)?;
-                    self.skip_bc1(cx)?;
+                    // (ReadBC's `allocVector(VECSXP, reps)`: a count no
+                    // record has the BCREPDEFs for is the scan's "runs
+                    // code", an allocation it does not promise)
+                    let reps = self.inp.integer(cx)?;
+                    let reps = match usize::try_from(reps) {
+                        Ok(n) if !self.scanning || n <= self.inp.remaining() => n,
+                        _ if self.scanning => return Err("a count of shared cells the record cannot hold".into()),
+                        _ => 0,
+                    };
+                    // (read_other reads byte code bcEval does not run as
+                    // its first constant, which the fetch evaluates if it
+                    // is a promise: "runs code" for any such item, more
+                    // than a constant there needs. ReadBC's frames, and
+                    // ReadBC1's and ReadBCConsts' with their scopes, are a
+                    // level of the read's stack more.)
+                    let runs = self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_bc1(cx, reps))?;
+                    if !runs && self.scanning {
+                        return Err("byte code this R does not run".into());
+                    }
                 }
                 _ => return Err("unknown type".into()),
             }
@@ -978,11 +1265,205 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
+    /// The elements of a vector of type `t` and length `n` (its flags and
+    /// length read), skipped.
+    fn skip_vector_body(&mut self, cx: &Cx, t: u8, n: usize) -> Result<(), String> {
+        match (t, self.inp.fmt) {
+            (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 4 * n)?;
+            }
+            (REALSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 8 * n)?;
+            }
+            (CPLXSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, 16 * n)?;
+            }
+            (RAWSXP, Format::Xdr | Format::Binary) => {
+                self.inp.in_bytes(cx, n)?;
+            }
+            (LGLSXP | INTSXP, _) => {
+                for _ in 0..n {
+                    self.inp.integer(cx)?;
+                }
+            }
+            (REALSXP, _) => {
+                for _ in 0..n {
+                    self.inp.real(cx)?;
+                }
+            }
+            (CPLXSXP, _) => {
+                for _ in 0..2 * n {
+                    self.inp.real(cx)?;
+                }
+            }
+            (RAWSXP, _) => {
+                for _ in 0..n {
+                    self.inp.hex_byte(cx)?;
+                }
+            }
+            // (`read_other`'s STRSXP: SET_STRING_ELT's error for an
+            // element that is no CHARSXP, mk_char's for a NUL)
+            (STRSXP, _) if self.scanning => {
+                for _ in 0..n {
+                    let flags = self.inp.integer(cx)?;
+                    if flags & 255 != CHARSXP as i32 {
+                        return Err(SET_STRING_ELT_CHARSXP.into());
+                    }
+                    self.scan_char_body(cx, flags)?;
+                }
+            }
+            _ => {
+                for _ in 0..n {
+                    self.skip_item(cx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`record_runs_code`]'s read of a symbol's name: the CHARSXP item
+    /// (None for NA); Err for another item (installTrChar's error, and
+    /// no nesting the scan does not count).
+    fn scan_char(&mut self, cx: &Cx) -> Result<Option<Vec<u8>>, String> {
+        let flags = self.inp.integer(cx)?;
+        if flags & 255 != CHARSXP as i32 {
+            return Err("a symbol's name that is no CHARSXP".into());
+        }
+        self.scan_char_body(cx, flags)
+    }
+
+    /// A CHARSXP's length, bytes and attributes (its `flags` read), as
+    /// `read_other` takes them: None for NA; Err for a length the reader
+    /// refuses, and for bytes with a NUL (mk_char's "embedded nul in
+    /// string"). An unmarked string of a stream in a foreign encoding sets
+    /// `runs_code` where read_char's translation can fail or warn: any, for
+    /// an encoding it does not know; one not ASCII, for one it knows (more
+    /// than the read needs: latin1 to UTF-8 always converts).
+    // R: serialize.c:ReadItem_Recursive (CHARSXP), envir.c:mkCharLenCE
+    fn scan_char_body(&mut self, cx: &Cx, flags: i32) -> Result<Option<Vec<u8>>, String> {
+        let len = self.inp.integer(cx)?;
+        if len < -1 {
+            return Err("invalid length".into());
+        }
+        let b = if len == -1 { None } else { Some(self.inp.string(cx, len as usize)?) };
+        if b.as_ref().is_some_and(|b| b.contains(&0)) {
+            return Err("embedded nul in string".into());
+        }
+        // (read_char translates an unmarked string from a foreign encoding:
+        // an encoding it does not know is its error, and a string not
+        // ASCII may not translate, with a warning; ASCII from a known one
+        // translates as it is)
+        if let Some(known) = self.scan_foreign
+            && super::marked_encoding(unpack(flags).1).is_none()
+            && b.as_ref().is_some_and(|b| !known || !b.is_ascii())
+        {
+            self.runs_code = true;
+        }
+        if unpack(flags).3 {
+            self.skip_item(cx)?;
+        }
+        Ok(b)
+    }
+
+    /// [`record_runs_code`]'s `ALTREP_SXP`: what [`Reader::altrep`] reads,
+    /// checked as it checks it: the class info `list(class, package,
+    /// type)` (two symbols, or references to symbols read before, and an
+    /// integer) one of robigo-rt's own classes
+    /// ([`robigo_rtcore::altrep::own::OwnClass::from_names`], the reader's
+    /// table), and its state one [`altrep_state_readable`] admits; then the
+    /// attributes. Anything else is Err: GNU R would look the class up (and
+    /// maybe load its package) and call its method, robigo-rt's reader
+    /// raises an error; the fetch is cmp.R's to force.
+    // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
+    fn scan_altrep(&mut self, cx: &Cx) -> Result<(), String> {
+        let refuse = || Err("an ALTREP object the reader does not read".to_string());
+        let mut names: Vec<Vec<u8>> = Vec::with_capacity(2);
+        let mut ty = None;
+        for k in 0..3 {
+            let (t, _, _, hasattr, hastag) = unpack(self.inp.integer(cx)?);
+            if t != LISTSXP as i32 || hasattr || hastag {
+                return refuse();
+            }
+            let flags = self.inp.integer(cx)?;
+            let (t, ..) = unpack(flags);
+            if k < 2 {
+                let name = match t {
+                    x if x == SYMSXP as i32 => {
+                        let name = self.scan_char(cx)?;
+                        self.scan_refs.push(name.clone());
+                        name
+                    }
+                    REFSXP => {
+                        let i = if flags >> 8 == 0 { self.inp.integer(cx)? } else { flags >> 8 };
+                        // (widened first, as get_read_ref: an index of
+                        // i32::MIN is out of range, not an overflow)
+                        usize::try_from(i as i64 - 1).ok().and_then(|i| self.scan_refs.get(i).cloned()).flatten()
+                    }
+                    _ => None,
+                };
+                let Some(name) = name else { return refuse() };
+                names.push(name);
+            } else {
+                if t != INTSXP as i32 || self.skip_length(cx)? != 1 {
+                    return refuse();
+                }
+                ty = Some(self.inp.integer(cx)?);
+                if unpack(flags).3 {
+                    self.skip_item(cx)?;
+                }
+            }
+        }
+        if self.inp.integer(cx)? & 255 != NILVALUE_SXP {
+            return refuse();
+        }
+        let ty = ty.and_then(|t| u8::try_from(t).ok());
+        if ty.is_none_or(|t| robigo_rtcore::altrep::own::OwnClass::from_names(&names[0], &names[1], t).is_none()) {
+            return refuse();
+        }
+        let flags = self.inp.integer(cx)?;
+        let (t, _, _, hasattr, _) = unpack(flags);
+        let Ok(t) = u8::try_from(t) else { return refuse() };
+        if !matches!(t, INTSXP | REALSXP) {
+            return refuse();
+        }
+        let n = self.skip_length(cx)?;
+        if !altrep_state_readable(t, n) {
+            return refuse();
+        }
+        // c(n, n1, inc), as the reader takes them: compact_unserialize's
+        // error for an increment other than 1 or -1; a sequence inside
+        // another object is materialized (SCAN_MATERIALIZE_MAX)
+        let mut st = [0.0; 3];
+        for x in &mut st {
+            *x = if t == INTSXP { self.inp.integer(cx)? as f64 } else { self.inp.real(cx)? };
+        }
+        if st[2] != 1.0 && st[2] != -1.0 {
+            return refuse();
+        }
+        if self.scan_stack > 0 {
+            // (a negative length the reader takes as 0; NaN, which it
+            // also does, is refused: a conservative answer)
+            self.scan_materialized += if st[0] < 0.0 { 0.0 } else { st[0] };
+            if !(self.scan_materialized <= SCAN_MATERIALIZE_MAX) {
+                return refuse();
+            }
+        }
+        self.skip_vector_body(cx, t, n - 3)?;
+        if hasattr {
+            self.skip_item(cx)?;
+        }
+        self.skip_item(cx)
+    }
+
     fn skip_length(&mut self, cx: &Cx) -> Result<usize, String> {
         let len = self.inp.integer(cx)?;
         if len == -1 {
             let a = self.inp.integer(cx)? as u32 as usize;
             let b = self.inp.integer(cx)? as u32 as usize;
+            // (read_length's error)
+            if a > 65536 {
+                return Err("invalid upper part of serialized vector length".into());
+            }
             return Ok((a << 32) + b);
         }
         usize::try_from(len).map_err(|_| "negative length".to_string())
@@ -997,41 +1478,114 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(())
     }
 
+    /// Byte code (`reps` its shared cells' count); for the scan, Err for
+    /// what the reader refuses: code `R_bcEncode` does not encode
+    /// ([`Reader::scan_bc_code`]), a negative count of constants, a shared
+    /// cell's index outside `reps` or of another type
+    /// ([`Reader::skip_bc_lang`]).
+    ///
+    /// The scan's answer whether bcEval runs the code
+    /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
-    fn skip_bc1(&mut self, cx: &Cx) -> Result<(), String> {
-        self.skip_item(cx)?;
+    fn skip_bc1(&mut self, cx: &Cx, reps: usize) -> Result<bool, String> {
+        let runs = if self.scanning {
+            self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.scan_bc_code(cx))?
+        } else {
+            self.skip_item(cx)?;
+            true
+        };
         let n = self.inp.integer(cx)?;
+        if self.scanning && n < 0 {
+            return Err("negative length vectors are not allowed".into());
+        }
         for _ in 0..n.max(0) {
             let t = self.inp.integer(cx)?;
             match t {
-                x if x == BCODESXP as i32 => self.skip_bc1(cx)?,
-                x if x == LANGSXP as i32 || x == LISTSXP as i32 => self.skip_bc_lang(cx, t)?,
-                BCREPDEF | BCREPREF | ATTRLANGSXP | ATTRLISTSXP => self.skip_bc_lang(cx, t)?,
+                x if x == BCODESXP as i32 => {
+                    self.scan_nested(cx, READ_STACK_LEVEL, |rd| rd.skip_bc1(cx, reps))?;
+                }
+                x if x == LANGSXP as i32 || x == LISTSXP as i32 => self.skip_bc_lang(cx, t, reps)?,
+                BCREPDEF | BCREPREF | ATTRLANGSXP | ATTRLISTSXP => self.skip_bc_lang(cx, t, reps)?,
                 _ => self.skip_item(cx)?,
             }
         }
-        Ok(())
+        Ok(runs)
     }
 
+    /// [`Reader::skip_bc1`]'s code vector, for the scan: an integer vector
+    /// `R_bcEncode` encodes, or R_NilValue (empty code). The reader also
+    /// takes a logical or double vector, which byte code GNU R writes never
+    /// is: Err, as for the rest. Whether bcEval runs the code.
+    // R: serialize.c:ReadBC1, eval.c:R_bcEncode
+    fn scan_bc_code(&mut self, cx: &Cx) -> Result<bool, String> {
+        let flags = self.inp.integer(cx)?;
+        let (t, _, _, hasattr, _) = unpack(flags);
+        if t == NILVALUE_SXP {
+            return Ok(false);
+        }
+        if t != INTSXP as i32 {
+            return Err("byte code not an integer vector".into());
+        }
+        let n = self.skip_length(cx)?;
+        if n > self.inp.remaining() {
+            return Err("byte code longer than its record".into());
+        }
+        let mut code = std::mem::take(&mut self.scan_code);
+        code.clear();
+        code.resize(n, 0);
+        self.inp.ints_into(cx, &mut code)?;
+        let ok = robigo_rtbuiltins::bytecode::encodes(&code);
+        let runs = robigo_rtbuiltins::bytecode::encoded_runs(&code);
+        self.scan_code = code;
+        if !ok {
+            return Err("unknown instruction code".into());
+        }
+        if hasattr {
+            self.skip_item(cx)?;
+        }
+        Ok(runs)
+    }
+
+    /// A language or pairlist cell of byte code's constants, its CAR and
+    /// CDR in the same representation, one level of nesting down
+    /// ([`Reader::scan_nested`]).
     // R: serialize.c:ReadBCLang (the grammar)
-    fn skip_bc_lang(&mut self, cx: &Cx, mut t: i32) -> Result<(), String> {
+    fn skip_bc_lang(&mut self, cx: &Cx, t: i32, reps: usize) -> Result<(), String> {
+        self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd| rd.skip_bc_lang_cell(cx, t, reps))
+    }
+
+    // R: serialize.c:ReadBCLang (the grammar), memory.c:VECTOR_ELT,
+    // SET_VECTOR_ELT (a shared cell's index)
+    fn skip_bc_lang_cell(&mut self, cx: &Cx, mut t: i32, reps: usize) -> Result<(), String> {
+        let rep_ok = |rd: &Self, i: i32| !rd.scanning || usize::try_from(i).is_ok_and(|i| i < reps);
         if t == BCREPREF {
-            self.inp.integer(cx)?;
+            let i = self.inp.integer(cx)?;
+            if !rep_ok(self, i) {
+                return Err("attempt access index in VECTOR_ELT".into());
+            }
             return Ok(());
         }
         if t == BCREPDEF || t == LANGSXP as i32 || t == LISTSXP as i32 || t == ATTRLANGSXP || t == ATTRLISTSXP {
             if t == BCREPDEF {
-                self.inp.integer(cx)?;
+                let i = self.inp.integer(cx)?;
+                if !rep_ok(self, i) {
+                    return Err("attempt to set index in SET_VECTOR_ELT".into());
+                }
                 t = self.inp.integer(cx)?;
+                // (read_bc_lang's error for a shared cell of another type)
+                let cell = t == LANGSXP as i32 || t == LISTSXP as i32 || t == ATTRLANGSXP || t == ATTRLISTSXP;
+                if self.scanning && !cell {
+                    return Err("a shared cell of byte code not a language or pairlist cell".into());
+                }
             }
             if t == ATTRLANGSXP || t == ATTRLISTSXP {
                 self.skip_item(cx)?;
             }
             self.skip_item(cx)?;
             let a = self.inp.integer(cx)?;
-            self.skip_bc_lang(cx, a)?;
+            self.skip_bc_lang(cx, a, reps)?;
             let d = self.inp.integer(cx)?;
-            return self.skip_bc_lang(cx, d);
+            return self.skip_bc_lang(cx, d, reps);
         }
         self.skip_item(cx)
     }
@@ -1077,7 +1631,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             };
             // COMPACT_INTSEQ_SERIALIZED_STATE_*: an INTSXP or REALSXP of three
             let seq = |cx: &Cx| -> Option<(f64, f64, f64)> {
-                match state.bind(cx).view() {
+                let st = state.bind(cx);
+                if !altrep_state_readable(st.sexptype(), st.len().unwrap_or(0)) {
+                    return None;
+                }
+                match st.view() {
                     View::Real(v) if v.len() >= 3 => Some((v.get(0), v.get(1), v.get(2))),
                     View::Int(v) if v.len() >= 3 => Some((v.get(0) as f64, v.get(1) as f64, v.get(2) as f64)),
                     _ => None,
@@ -1597,5 +2155,19 @@ mod tests {
         assert_eq!(convert(Codeset::Utf8, Codeset::Latin1, "café".as_bytes()).unwrap(), b"caf\xe9");
         assert!(convert(Codeset::Ascii, Codeset::Utf8, b"caf\xe9").is_none());
         assert_eq!(re_enc3(b"a\xffb", Codeset::Utf8, Codeset::Utf8), b"a<ff>b");
+    }
+
+    /// Every codeset converts ASCII to itself, both ways: the fetch scan
+    /// counts an ASCII string from a known codeset as read without a
+    /// condition, and its names as the bytes the read makes.
+    #[test]
+    fn ascii_converts_to_itself() {
+        let ascii: Vec<u8> = (1..128).collect();
+        let all = [Codeset::Utf8, Codeset::Latin1, Codeset::Ascii];
+        for f in all {
+            for t in all {
+                assert_eq!(convert(f, t, &ascii).as_deref(), Some(&ascii[..]), "{f:?} to {t:?}");
+            }
+        }
     }
 }

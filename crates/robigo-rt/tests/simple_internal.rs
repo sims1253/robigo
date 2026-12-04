@@ -38,7 +38,8 @@ fn judged(cx: &mut Cx, name: &str) -> Option<Sexp> {
     let f = global(cx, name);
     let st = robigo_rt::prims::state(cx);
     // SAFETY: a live closure, bound in the global environment.
-    unsafe { robigo_rt::cenv::simple_internal(cx, st, f) }
+    // (not routed: no hand-off)
+    unsafe { robigo_rt::cenv::simple_internal(cx, st, f, false) }.ok().flatten()
 }
 
 /// `name`'s twin `name_bc`: the same formals, and as its body byte code

@@ -1,0 +1,5 @@
+finalizer ran
+[1] 2
+[1] 3
+after call
+evaluation nested too deeply: infinite recursion / options(expressions=)? 

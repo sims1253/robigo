@@ -221,7 +221,7 @@ impl FromBytesOwned for std::ffi::OsStr {
 
 /// The package whose database `file` is: `<R_HOME>/library/<pkg>/R/<pkg>.rdb`
 /// exactly, for the running R_HOME.
-fn pkg_of_file(file: &[u8]) -> Option<&[u8]> {
+pub(crate) fn pkg_of_file(file: &[u8]) -> Option<&[u8]> {
     let home = r_home()?;
     let rest = file.strip_prefix(home)?.strip_prefix(b"/library/")?;
     let slash = rest.iter().position(|&c| c == b'/')?;

@@ -1,9 +1,10 @@
-# INTERIM(C1), until bar 1 of the council's ruling of 2026-12-01 (point 8):
-# recorded, not ratcheted. At the default ROBIGO_RT_COMPILER=v2 a closure
-# robigo-rt's Rust compiler (V2) compiles has no BCODESXP, so bodyCode()
-# gives "language" where GNU R's gives "bytecode"; with the JIT's
-# compiles cmp.R's (ROBIGO_RT_COMPILER=always, rt-ci's step) robigo-rt
-# gives GNU R's output.
+# INTERIM(bar 1), the council's ruling of 2026-12-01 (point 8; bar 1 stays
+# open past the routing):
+# recorded, not ratcheted. A closure the JIT's routing keeps for
+# robigo-rt's Rust compiler (V2; the default, ROBIGO_RT_COMPILER=auto) has
+# no BCODESXP, so bodyCode() gives "language" where GNU R's gives
+# "bytecode"; with the JIT's compiles cmp.R's (ROBIGO_RT_COMPILER=always,
+# rt-ci's step) robigo-rt gives GNU R's output.
 # B1 probe a: which activation of f(f(1)) runs compiled, under the default JIT.
 # f is top-level and small: R_CheckJIT marks it MAYBEJIT at its first check
 # and compiles it at its second (eval.c:1594-1614, TOP_SMALL_MAYBE).

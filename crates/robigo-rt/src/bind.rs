@@ -74,6 +74,17 @@ pub fn do_bind<const CBIND: bool>(
             }
             if obj.bind(cx).is_object() {
                 let classlist = s.capture(cx, |cx, o| crate::dispatch::data_class2(cx, obj, o))?;
+                if crate::dispatch_log::enabled() {
+                    crate::dispatch_log::note(
+                        cx,
+                        crate::dispatch_log::SearchKind::Bind,
+                        generic,
+                        classlist.bind(cx),
+                        0,
+                        true,
+                        env.bind(cx),
+                    );
+                }
                 let n = classlist.bind(cx).len().unwrap_or(0);
                 for i in 0..n {
                     let class = class_name(cx, classlist, i)?;
@@ -87,6 +98,9 @@ pub fn do_bind<const CBIND: bool>(
                     let sym = cx.install_rooted(s, &buf)?;
                     let m = s.capture(cx, |cx, o| crate::dispatch::lookup_method(cx, sym, env, env, base_ns, o))?;
                     if m.bind(cx) != cx.unbound() {
+                        if crate::witness::enabled(cx) {
+                            crate::witness::method_found(cx, sym.bind(cx), m.bind(cx));
+                        }
                         method = Some(m);
                         break;
                     }

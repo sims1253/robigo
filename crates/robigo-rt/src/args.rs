@@ -1588,12 +1588,19 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
         cx.function_context_raw(rec_slot, &spec, out, &mut on_exit, |cx, _id, out| {
             let slot = NonNull::new_unchecked(out.root().as_ptr() as *mut Slot);
             // R_execClosure's R_CheckJIT, in the call's record with its
-            // frame made, when the JIT's compiles are cmp.R's (the mark is
-            // never set otherwise): the code to run then, in this frame
+            // frame made, when the JIT's compiles may be cmp.R's (the mark
+            // is never set otherwise): the code to run then, in this frame
             // (its own, or the rooted code's read after the check, which
-            // may have moved it)
-            let c = if a.op.bind(cx).sexp().extra() & robigo_heap::extra::closure::JIT_CHECK != 0 {
-                match crate::jit::check_in_call(cx, a.op, code)? {
+            // may have moved it). A compiled closure whose call runs its
+            // code (the common case once the JIT compiled it) has nothing
+            // to decide: R_CheckJIT is false for byte code, and the code
+            // read after it would be this one.
+            let f = a.op.bind(cx).sexp();
+            let x = f.extra();
+            let c = if x & robigo_heap::extra::closure::JIT_CHECK != 0
+                && (x & robigo_heap::extra::closure::BYTECODE == 0 || f.aux() != code.bind(cx).sexp())
+            {
+                match crate::jit::check_in_call(cx, a.op, code, newrho)? {
                     Some(c) => c,
                     None => code.bind(cx).sexp(),
                 }

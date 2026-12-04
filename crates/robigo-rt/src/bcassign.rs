@@ -112,21 +112,125 @@ pub unsafe fn same_but_codes(a: Sexp, b: Sexp, same: &dyn Fn(Sexp, Sexp) -> bool
     }
 }
 
+/// The translated plan `t`'s promise codes (its steps' [`S_CODES`]), each
+/// with the argument it is the code of in the port's plan `s` (the same
+/// step's call, the argument after the object it is the code of), and
+/// where (the step: getter or setter, its index; the argument's): for
+/// `ROBIGO_BC_CROSSCHECK`, which compares the two codes.
+///
+/// # Safety
+/// `t` and `s` are live plans ([`PLAN_LEN`] elements, steps of
+/// [`make_step`]) or other live constants (then none).
+pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract: VECSXPs of live elements, read as
+    // such only when they are.
+    unsafe {
+        let elt = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let list = |x: Sexp, n: usize| x.typ() == VECSXP && x.std_len() as usize == n;
+        if !list(t, PLAN_LEN) || !list(s, PLAN_LEN) {
+            return out;
+        }
+        for (p, side) in [(P_GETTERS, "getter"), (P_SETTERS, "setter")] {
+            let (x, y) = (elt(t, p), elt(s, p));
+            let n = x.std_len() as usize;
+            if !list(x, n) || !list(y, n) {
+                continue;
+            }
+            for j in 0..n {
+                let (ts, ss) = (elt(x, j), elt(y, j));
+                if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
+                    continue;
+                }
+                let codes = elt(ts, S_CODES);
+                if codes.typ() != VECSXP {
+                    continue;
+                }
+                let call = elt(ss, S_CALL);
+                let args = crate::cenv::elements(cx, call, true);
+                for (k, &(arg, _)) in args.iter().skip(1).enumerate().take(codes.std_len() as usize) {
+                    out.push((format!("the {side} step {j}'s argument {}", k + 2), elt(codes, k), arg));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The expressions of plan `p`'s steps, as [`part_args`] lists them for
+/// one plan: each step's function and its call's arguments after the
+/// object.
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
+    // SAFETY: the caller's contract.
+    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _)| u).collect() }
+}
+
+/// The expressions of the translated plan `t`'s steps (each step's
+/// function, `pkg::f`, and its call's arguments after the object), each
+/// with the same of the port's plan `s` and where: the expressions whose
+/// code cmp.R compiles inline in the assignment (the translation's slices)
+/// are among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of
+/// each (kept on the port's expression).
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract, as in `code_args`.
+    unsafe {
+        let elt = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let list = |x: Sexp, n: usize| x.typ() == VECSXP && x.std_len() as usize == n;
+        if !list(t, PLAN_LEN) || !list(s, PLAN_LEN) {
+            return out;
+        }
+        for (p, side) in [(P_GETTERS, "getter"), (P_SETTERS, "setter")] {
+            let (x, y) = (elt(t, p), elt(s, p));
+            let n = x.std_len() as usize;
+            if !list(x, n) || !list(y, n) {
+                continue;
+            }
+            for j in 0..n {
+                let (ts, ss) = (elt(x, j), elt(y, j));
+                if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
+                    continue;
+                }
+                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT)));
+                let a = crate::cenv::elements(cx, elt(ts, S_CALL), true);
+                let b = crate::cenv::elements(cx, elt(ss, S_CALL), true);
+                for (k, (&(u, _), &(v, _))) in a.iter().zip(&b).enumerate().skip(1) {
+                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// cmp.R's `checkAssign` for the target `place`: a symbol, or calls whose
 /// functions are symbols (or `pkg::f`) down to a symbol. Otherwise the
 /// compiler leaves the assignment to `<-` itself (`cmpSpecial`), the AST's.
+/// Err where checkAssign stops: an empty target (`typeof(place)` reads it),
+/// a call without an argument on the way down (`place[[2]]`: "subscript out
+/// of bounds"), or one whose first argument is empty.
 ///
 /// # Safety
 /// `place` is live.
 // R: cmp.R:checkAssign
-pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> bool {
+pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> Result<bool, ()> {
     let st = prims::state(cx);
     let nil = cx.nil().sexp();
+    let missing = cx.missing_arg().sexp();
     // SAFETY: the caller's contract.
     unsafe {
         let mut p = place;
+        if p == missing {
+            return Err(());
+        }
         if p.typ() == SYMSXP || (p.typ() == STRSXP && p.std_len() == 1) {
-            return true;
+            return Ok(true);
         }
         while p.typ() == LANGSXP {
             let fun = p.car();
@@ -137,12 +241,18 @@ pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> bool {
                     && (el[0].0 == st.syms.double_colon || el[0].0 == st.syms.triple_colon)
             };
             if fun.typ() != SYMSXP && !colon {
-                return false;
+                return Ok(false);
             }
             let rest = p.cdr();
-            p = if rest == nil { nil } else { rest.car() };
+            if rest == nil {
+                return Err(());
+            }
+            p = rest.car();
+            if p == missing {
+                return Err(());
+            }
         }
-        p.typ() == SYMSXP
+        Ok(p.typ() == SYMSXP)
     }
 }
 

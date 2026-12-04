@@ -490,6 +490,8 @@ pub struct Syms {
     pub vtmp: Sexp,
     /// `switch` (cmp.R's inline handler)
     pub switch: Sexp,
+    /// `lazyLoadDBfetch` (a lazy-load promise's code, `crate::purity`)
+    pub lazy_load_db_fetch: Sexp,
 }
 
 impl Syms {
@@ -528,6 +530,7 @@ impl Syms {
             bquote: sym(b"bquote"),
             vtmp: sym(b"*vtmp*"),
             switch: sym(b"switch"),
+            lazy_load_db_fetch: sym(b"lazyLoadDBfetch"),
         }
     }
 }
@@ -602,10 +605,34 @@ pub struct RtState {
     /// a verification under way (`crate::tcache`).
     pub tcache: crate::tcache::State,
     /// Which compiler a JIT compile uses (`ROBIGO_RT_COMPILER`,
-    /// [`crate::jit::Compiler`]).
-    pub compiler: crate::jit::Compiler,
+    /// [`crate::jit::Compiler`]; [`crate::set_compiler`]).
+    pub compiler: std::cell::Cell<crate::jit::Compiler>,
     /// `ROBIGO_JIT_STATS`'s counts ([`crate::jit::Stats`]), when it is set.
     pub jit_stats: Option<crate::jit::Stats>,
+    /// The counts the JIT's routing watches when it began watching
+    /// ([`crate::purity::watch`], at [`crate::jit::init_jit_enabled`]): a
+    /// count past them routes every compile to cmp.R
+    /// ([`crate::purity::entry`]). None before then (base's start-up still
+    /// to come).
+    pub routing_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
+    /// The counts as base was locked ([`crate::purity::watch_base`]),
+    /// which [`crate::purity::watch`] makes the baseline.
+    pub early_baseline: std::cell::Cell<Option<crate::purity::Baseline>>,
+    /// The records (offsets in the compiler's lazy-load database) of the
+    /// handler tables [`crate::purity::watch`] found not fetched yet, with
+    /// the name each is bound to: a value fetched from one has its writes
+    /// counted from then on ([`crate::purity::watch_fetched`]), before any
+    /// code can hold it, and leaves the list (empty once all are armed). A
+    /// fetch looks for its package only when its offset is listed.
+    pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
+    /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
+    pub witness: Option<crate::witness::Witness>,
+    /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before
+    /// [`crate::jit::init_jit_enabled`], met a lazy-load fetch whose read
+    /// runs R code (base's `.ArgsEnv`, which that init forces): compared
+    /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
+    /// each with whether its crosscheck was routed when it was deferred.
+    pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

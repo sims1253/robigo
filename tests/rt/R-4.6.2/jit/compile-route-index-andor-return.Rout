@@ -1,0 +1,42 @@
+for (i in 1:3) m[(i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[(i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[(i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[(i > 5L) || return(i), 1L] <- 9 => 1L 
+for (i in 1:3) m[(i > 5L) || return(i), 1L] <- 9 => 1L 
+for (i in 1:3) m[(i > 5L) || return(i), 1L] <- 9 => 1L 
+for (i in 1:3) m[1L, (i > 1L) && return(i)] <- 9 => 2L 
+for (i in 1:3) m[1L, (i > 1L) && return(i)] <- 9 => 2L 
+for (i in 1:3) m[1L, (i > 1L) && return(i)] <- 9 => 2L 
+for (i in 1:3) m[if (i > 2L) return(1L) else ((i > 1L) && return(2L)),  => 2L 
+for (i in 1:3) m[if (i > 2L) return(1L) else ((i > 1L) && return(2L)),  => 2L 
+for (i in 1:3) m[if (i > 2L) return(1L) else ((i > 1L) && return(2L)),  => 2L 
+for (i in 1:3) m[[(i > 1L) && return(i), 1L]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) m[[(i > 1L) && return(i), 1L]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) m[[(i > 1L) && return(i), 1L]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) O[[(i > 1L) && return(i)]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) O[[(i > 1L) && return(i)]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) O[[(i > 1L) && return(i)]] <- 9 => ERROR attempt to select less than one element in integerOneIndex 
+for (i in 1:3) m[1L, (i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[1L, (i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[1L, (i > 1L) && return(i), 1L] <- 9 => 2L 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[1L, { => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[1L, { => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[1L, { => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[repeat break, 2L] <- 9 => structure(c(0, 0, 0, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[repeat break, 2L] <- 9 => structure(c(0, 0, 0, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[repeat break, 2L] <- 9 => structure(c(0, 0, 0, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+for (i in 1:3) m[{ => structure(c(0, 0, 9, 0), dim = c(2L, 2L)) 
+[1] 2
+[1] 2
+[1] 2
+[1] 1
+[1] 1
+[1] 1
+[1] 1
+[1] 1
+[1] 1

@@ -85,6 +85,7 @@ use frame::layout::{
     self, ACTIVE, ALIAS, CELL, DELAYED, FORCED, INT, LGL, META_ALIASED, META_LOCKED, META_ORIGIN_SELF, META_PENDING,
     REAL, SlotRef, UNBOUND, VALUE,
 };
+use robigo_heap::gp::cell::WATCHED;
 use robigo_heap::types::*;
 use robigo_heap::{Core, NeedGc, Sexp, Trace, env, gp};
 use std::cell::{Cell, UnsafeCell};
@@ -1163,17 +1164,47 @@ unsafe fn fn_like(iso: &Isolate, x: Sexp) -> bool {
     !x.is_null() && (x == iso.missing_arg || matches!(unsafe { x.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP | PROMSXP))
 }
 
-/// Record a function-relevant change of `rho`'s bindings or enclosure:
-/// its version box, and the search epoch for a global frame or base.
+/// [`fn_like`] for a write in base the JIT routing counts ([`base_write`]):
+/// a promise forced is judged by its value (`letters` read once is a
+/// character vector, a promise with an unboxed value a number); one not
+/// forced yet, a lazy-load binding of base nothing has read, may hold a
+/// function, and counts.
 ///
 /// # Safety
-/// `rho` is a live environment of `iso`'s heap.
+/// `x` is null or live.
+unsafe fn base_fn_like(iso: &Isolate, x: Sexp) -> bool {
+    // SAFETY: the caller's contract; a promise's PRVALUE is live, or raw
+    // bits under its tag.
+    unsafe {
+        if !x.is_null() && x.typ() == PROMSXP {
+            if x.promise_tag() != 0 {
+                return false;
+            }
+            let v = x.car();
+            return v == iso.unbound || fn_like(iso, v);
+        }
+        fn_like(iso, x)
+    }
+}
+
+/// Record a function-relevant change of `rho`'s bindings or enclosure:
+/// its version box, and the search epoch for a global frame or base; and,
+/// for a binding of `sym` that robigo-rt's JIT routing watches
+/// (`extra::sym::WATCH_DEF`, [`Cx::watch_defs`]), a method definition
+/// ([`Cx::method_defs`]). `sym` is null for a change of the enclosure.
+///
+/// # Safety
+/// `rho` is a live environment of `iso`'s heap; `sym` null or a live
+/// symbol.
 #[cold]
-unsafe fn bump(iso: &Isolate, rho: Sexp) {
+unsafe fn bump(iso: &Isolate, rho: Sexp, sym: Sexp) {
     let e = iso.envs();
     // SAFETY: the caller's contract; a version box is an INTSXP of one
     // element, written in place (a plain-data store needs no barrier).
     unsafe {
+        if !sym.is_null() && sym.extra() & robigo_heap::extra::sym::WATCH_DEF != 0 {
+            iso.method_defs.set(iso.method_defs.get() + 1);
+        }
         let one = |r: Sexp| {
             let b = r.aux();
             if b != iso.nil {
@@ -1192,6 +1223,86 @@ unsafe fn bump(iso: &Isolate, rho: Sexp) {
             }
         }
     }
+}
+
+/// Count a write into an environment robigo-rt's JIT routing watches
+/// ([`Cx::watched_changes`]).
+#[cold]
+fn count_watched(iso: &Isolate) {
+    iso.watched_changes.set(iso.watched_changes.get() + 1);
+}
+
+/// A write of `sym`'s binding in base (`rho` base's environment or
+/// namespace), `fun` when its value before or after is function-like
+/// ([`base_fn_like`]: a promise not forced yet is): counted when it can
+/// change a compile ([`Cx::watched_changes`]): a function-like value, or a
+/// symbol marked `extra::sym::WATCH_BASE`.
+///
+/// # Safety
+/// `rho` is a live environment of `iso`'s heap; `sym` a live symbol.
+#[cold]
+unsafe fn base_write(iso: &Isolate, rho: Sexp, sym: Sexp, fun: bool) {
+    let e = iso.envs();
+    // SAFETY: the caller's contract; `extra` is header state.
+    if (rho == e.base || rho == e.base_ns) && (fun || unsafe { sym.extra() } & robigo_heap::extra::sym::WATCH_BASE != 0)
+    {
+        count_watched(iso);
+    }
+}
+
+/// A store of `v` into a binding marked `gp::cell::WATCHED`: a cell of an
+/// environment whose writes are counted ([`Cx::watch_writes`]), counted;
+/// a binding of base unlocked since base was locked
+/// ([`Cx::unlock_binding`] marks it), counted when the write can change a
+/// compile ([`base_write`]; an active binding's function is a function).
+///
+/// # Safety
+/// `l` is a live binding of `rho`, a live environment of `iso`'s heap;
+/// `v` is live.
+#[cold]
+unsafe fn watched_write(iso: &Isolate, l: Loc, rho: Sexp, v: Sexp) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match l.at() {
+            At::Base(s) => {
+                let old = l.held(iso);
+                let fun = match old {
+                    Held::Obj(x) => base_fn_like(iso, x) || l.bits(iso) & ACTIVE_BINDING != 0,
+                    Held::Thunk => true,
+                    Held::Unboxed => false,
+                };
+                base_write(iso, rho, s, fun || base_fn_like(iso, v))
+            }
+            _ => count_watched(iso),
+        }
+    }
+}
+
+/// Whether `rho`'s writes are counted (`extra::env::WATCH_WRITE`).
+///
+/// # Safety
+/// `rho` is a live environment.
+#[inline(always)]
+unsafe fn write_watched(rho: Sexp) -> bool {
+    // SAFETY: the caller's contract; `extra` is header state.
+    unsafe { rho.extra() & robigo_heap::extra::env::WATCH_WRITE != 0 }
+}
+
+/// [`Cx::watch_writes`]: `rho`'s binding cells marked `gp::cell::WATCHED`
+/// and `rho` `extra::env::WATCH_WRITE`, when it is a hashed environment
+/// (not base, the empty environment, a slot frame or a user database).
+///
+/// # Safety
+/// `rho` is a live environment of `iso`'s heap.
+pub(crate) unsafe fn watch_writes(iso: &Isolate, rho: Sexp) -> bool {
+    // SAFETY: the caller's contract; the table's cells are live, and
+    // `gp`/`extra` are header state.
+    unsafe {
+        let Kind::Hashed(t) = kind(iso, rho) else { return false };
+        hashtab::for_each_cell(t, iso.nil, |c| c.set_gp(c.gp() | WATCHED));
+        rho.set_extra(rho.extra() | robigo_heap::extra::env::WATCH_WRITE);
+    }
+    true
 }
 
 /// `R_FlushGlobalCache(sym)`.
@@ -1740,7 +1851,7 @@ impl Cx {
         unsafe {
             let At::FrameSlot(s) = l.at() else { unreachable!() };
             debug_assert!(s.kind() == VALUE && !s.has(META_PENDING));
-            bump(iso, s.owner);
+            bump(iso, s.owner, s.sym());
             s.store_val(value.bind(self).sexp());
             if clear_missing {
                 s.set_missing(0);
@@ -1764,8 +1875,11 @@ impl Cx {
                 let msg = format!("cannot change value of locked binding for '{}'", sym_name(l.symbol()));
                 return Err(env_error(self, &msg));
             }
+            if bits & WATCHED != 0 {
+                watched_write(iso, l, rho, value.bind(self).sexp());
+            }
             if bits & ACTIVE_BINDING != 0 {
-                bump(iso, rho);
+                bump(iso, rho, l.symbol());
                 let fun = l.raw(iso);
                 let cell = match l.at() {
                     At::Cell(c) => Some(c),
@@ -1791,7 +1905,7 @@ impl Cx {
                 {
                     return self.store_unshared(l, value, rho, clear_missing);
                 }
-                bump(iso, rho);
+                bump(iso, rho, l.symbol());
             }
             l.store(iso, v);
             if clear_missing {
@@ -1875,7 +1989,7 @@ impl Cx {
             // SAFETY: rooted, live.
             unsafe {
                 if fn_like(iso, v) {
-                    bump(iso, r);
+                    bump(iso, r, s);
                 }
             }
         }
@@ -1909,6 +2023,10 @@ impl Cx {
         unsafe {
             let t = env::hashtab(r);
             hashtab::insert(t, hashtab::index(s, t), cell);
+            if write_watched(r) {
+                cell.set_gp(cell.gp() | WATCHED);
+                count_watched(self.iso());
+            }
         }
         Ok(())
     }
@@ -2013,7 +2131,7 @@ impl Cx {
             // base's version, as a function binding's change bumps it in
             // `set_binding_value` (the S3 method memo reads it)
             if l.holds_fn_like(iso) || fn_like(iso, v) {
-                bump(iso, iso.envs().base);
+                bump(iso, iso.envs().base, s);
             }
             l.store(iso, v);
         }
@@ -2440,7 +2558,10 @@ impl Cx {
                     flush_global_cache(iso, s);
                 }
                 if fun {
-                    bump(iso, r);
+                    bump(iso, r, s);
+                }
+                if write_watched(r) {
+                    count_watched(iso);
                 }
             }
             Ok(found)
@@ -2713,6 +2834,21 @@ impl Cx {
         let l = self.binding_loc(sym, env)?;
         // SAFETY: as in `lock_binding`.
         unsafe { l.set_locked(self.iso(), false) };
+        // (robigo-rt's JIT routing: `Cx::watched_changes`)
+        let r = env.bind(self).sexp();
+        let iso = self.iso();
+        // SAFETY: a rooted environment (`binding_loc` checked it). In base
+        // (whose bindings are all locked as base is) the binding is marked
+        // instead, so that a write after the unlock is counted when it can
+        // change a compile (`watched_write`): base's own writes of values
+        // no compile reads, as `Sys.timezone()`'s cache, are not.
+        unsafe {
+            if let At::Base(s) = l.at() {
+                iso.envs().cell_mut(s, |c| c.bits |= WATCHED);
+            } else if r.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 {
+                count_watched(iso);
+            }
+        }
         Ok(())
     }
 
@@ -2781,7 +2917,8 @@ impl Cx {
                     let l = Loc::base(s);
                     l.store(iso, fun.bind(self).sexp());
                     l.set_active_bit(iso);
-                    bump(iso, r);
+                    bump(iso, r, s);
+                    base_write(iso, r, s, true);
                     return Ok(());
                 }
                 _ => match loc_in_frame(iso, r, s) {
@@ -2797,7 +2934,7 @@ impl Cx {
                     let (s, r) = (sym.bind(self).sexp(), env.bind(self).sexp());
                     if let Ok(Some(l)) = loc_in_frame(iso, r, s) {
                         l.set_active_bit(iso);
-                        bump(iso, r);
+                        bump(iso, r, s);
                     }
                     Ok(())
                 }
@@ -2809,8 +2946,11 @@ impl Cx {
                 }
                 Some(l) => {
                     // SETCAR(binding, fun)
+                    if l.bits(iso) & WATCHED != 0 {
+                        count_watched(iso);
+                    }
                     l.store(iso, fun.bind(self).sexp());
-                    bump(iso, r);
+                    bump(iso, r, s);
                     Ok(())
                 }
             }
@@ -2911,10 +3051,12 @@ impl Cx {
                 return Err(env_error(self, "cannot unbind an active binding"));
             }
             let fun = fn_like(iso, c.value);
+            let counted = base_fn_like(iso, c.value);
             Loc::base(s).store(iso, iso.unbound);
             flush_global_cache(iso, s);
+            base_write(iso, e.base, s, counted);
             if fun {
-                bump(iso, e.base);
+                bump(iso, e.base, s);
             }
         }
         Ok(())
@@ -2935,7 +3077,11 @@ impl Cx {
         // SAFETY: rooted, live; the store goes through the barrier.
         unsafe {
             env::set_enclos(r, p);
-            bump(iso, r);
+            bump(iso, r, Sexp::NULL);
+            // (robigo-rt's JIT routing: `Cx::watched_changes`)
+            if r.extra() & (robigo_heap::extra::env::WATCH_UNLOCK | robigo_heap::extra::env::WATCH_WRITE) != 0 {
+                count_watched(iso);
+            }
         }
     }
 
@@ -3333,7 +3479,7 @@ impl Cx {
                 rho.set_gp(rho.gp() & !NO_SPECIAL_SYMBOLS);
             }
             if k == VALUE && fn_like(iso, sl.val()) {
-                bump(iso, rho);
+                bump(iso, rho, sym);
             }
             if k == UNBOUND {
                 let stamp = frame::next_stamp(rho, iso.nil);
@@ -3403,7 +3549,7 @@ impl Cx {
                 rho.set_gp(rho.gp() & !NO_SPECIAL_SYMBOLS);
             }
             if fn_like(iso, value) || (k == VALUE && fn_like(iso, sl.val())) {
-                bump(iso, rho);
+                bump(iso, rho, sym);
             }
             // (`frame::store_value`'s two cases here, written out: a second
             // caller would stop its inlining into `Loc::store`, `<<-`'s
@@ -3760,13 +3906,13 @@ impl Cx {
                 return false;
             }
             let bits = cell.gp();
-            if bits & (BINDING_LOCK | ACTIVE_BINDING) != 0 {
+            if bits & (BINDING_LOCK | ACTIVE_BINDING | WATCHED) != 0 {
                 return false;
             }
             let old = cell.car();
             if old != v {
                 if fn_like(iso, old) || fn_like(iso, v) {
-                    bump(iso, rho);
+                    bump(iso, rho, cell.tag());
                 }
                 chain::set_value(cell, v);
                 if cell.gp() & chain::MISSING_MASK != 0 {

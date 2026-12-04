@@ -218,14 +218,38 @@ fn encode(cx: &mut Cx, ipc: &[i32]) -> RResult<Option<Vec<i32>>> {
     if n == 2 && ipc[1] == BCMISMATCH_OP {
         pc[0] = 2;
     }
-    let mut i = 1;
-    while i < n {
-        let Some(k) = argc(pc[i]) else {
-            return Err(cx.error("unknown instruction code"));
-        };
-        i += k + 1;
+    if !opcodes_known(&pc) {
+        return Err(cx.error("unknown instruction code"));
     }
     Ok(Some(pc))
+}
+
+/// Whether `R_bcEncode` encodes the code `ipc` without an error: empty
+/// code, a version it does not run (a mismatch code), or each opcode
+/// known ([`encode`]'s check, which a lazy-load fetch's scan shares).
+// R: eval.c:R_bcEncode
+pub fn encodes(ipc: &[i32]) -> bool {
+    ipc.first().is_none_or(|v| !(MIN_VERSION..=VERSION).contains(v)) || opcodes_known(ipc)
+}
+
+/// Whether bcEval runs the code `R_bcEncode` makes of `ipc` ([`version_ok`]
+/// of it): code that is not empty, of a version in `MIN_VERSION..=VERSION`,
+/// and no mismatch code (which encodes as version 2). The reader reads
+/// byte code bcEval does not run as its expression.
+// R: eval.c:R_bcEncode, R_BCVersionOK
+pub fn encoded_runs(ipc: &[i32]) -> bool {
+    ipc.first().is_some_and(|v| (MIN_VERSION..=VERSION).contains(v)) && !(ipc.len() == 2 && ipc[1] == BCMISMATCH_OP)
+}
+
+/// Each instruction after the version a known opcode, as `R_bcEncode`
+/// walks them (an operand is never taken for an opcode).
+fn opcodes_known(pc: &[i32]) -> bool {
+    let mut i = 1;
+    while i < pc.len() {
+        let Some(k) = argc(pc[i]) else { return false };
+        i += k + 1;
+    }
+    true
 }
 
 /// `R_bcEncode(bytes)`: the code a BCODESXP holds for `bytes` (None for

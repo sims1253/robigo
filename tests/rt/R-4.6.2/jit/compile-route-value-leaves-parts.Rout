@@ -1,0 +1,12 @@
+a 1 -1L 
+a 2 ERROR: no loop for break/next, jumping to top level 
+a 3 ERROR: no loop for break/next, jumping to top level 
+b 1 -1L 
+b 2 ERROR: no loop for break/next, jumping to top level 
+b 3 ERROR: no loop for break/next, jumping to top level 
+c 1 10L 
+c 2 20L 
+c 3 30L 
+d 1 -1L 
+d 2 ERROR: no loop for break/next, jumping to top level 
+d 3 ERROR: no loop for break/next, jumping to top level 

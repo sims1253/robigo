@@ -1,0 +1,13 @@
+[1] 42
+$base
+[1] TRUE
+
+attr(,"class")
+[1] "implist"
+$base
+[1] TRUE
+
+attr(,"class")
+[1] "implist"
+[1] 42
+[1] 42

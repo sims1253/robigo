@@ -497,32 +497,37 @@ fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec
     if len < 0 {
         return Err(cx.error("negative length vectors are not allowed"));
     }
-    let (offset, len) = (offset as i64, len as usize);
-    let shown = String::from_utf8_lossy(&cfile).into_owned();
-    let path = std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&cfile));
+    read_raw(cx, &cfile, offset as i64, len as usize).map_err(|m| cx.error(&m))
+}
+
+/// [`read_raw_from_file`]'s read of file `cfile` (translated), the error's
+/// message for its caller to signal.
+fn read_raw(cx: &Cx, cfile: &[u8], offset: i64, len: usize) -> Result<Vec<u8>, String> {
+    let shown = String::from_utf8_lossy(cfile).into_owned();
+    let path = std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(cfile));
     let cached = {
         let c = rdb_cache(cx).files.borrow();
-        c.iter().flatten().find(|(n, _)| *n == cfile).map(|(_, d)| slice_at(d, offset, len))
+        c.iter().flatten().find(|(n, _)| n == cfile).map(|(_, d)| slice_at(d, offset, len))
     };
     if let Some(v) = cached {
-        return v.ok_or_else(|| cx.error(&format!("read failed on {shown}")));
+        return v.ok_or_else(|| format!("read failed on {shown}"));
     }
     let vacant = {
         let c = rdb_cache(cx).files.borrow();
         c.iter().position(|e| e.is_none()).or(if c.len() < NC { Some(c.len()) } else { None })
     };
-    let mut f = std::fs::File::open(&path)
-        .map_err(|e| cx.error(&format!("cannot open file '{shown}': {}", connections::strerror(&e))))?;
+    let mut f =
+        std::fs::File::open(&path).map_err(|e| format!("cannot open file '{shown}': {}", connections::strerror(&e)))?;
     use std::io::{Read, Seek, SeekFrom};
-    let filelen = f.seek(SeekFrom::End(0)).map_err(|_| cx.error(&format!("seek failed on {shown}")))?;
+    let filelen = f.seek(SeekFrom::End(0)).map_err(|_| format!("seek failed on {shown}"))?;
     if let Some(i) = vacant
         && filelen < LEN_LIMIT
     {
-        f.seek(SeekFrom::Start(0)).map_err(|_| cx.error(&format!("seek failed on {shown}")))?;
+        f.seek(SeekFrom::Start(0)).map_err(|_| format!("seek failed on {shown}"))?;
         let mut data = Vec::with_capacity(filelen as usize);
-        f.read_to_end(&mut data).map_err(|_| cx.error(&format!("read failed on {shown}")))?;
+        f.read_to_end(&mut data).map_err(|_| format!("read failed on {shown}"))?;
         if data.len() as u64 != filelen {
-            return Err(cx.error(&format!("read failed on {shown}")));
+            return Err(format!("read failed on {shown}"));
         }
         let v = slice_at(&data, offset, len);
         {
@@ -530,11 +535,11 @@ fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec
             if i == c.len() {
                 c.push(None);
             }
-            c[i] = Some((cfile.clone(), data));
+            c[i] = Some((cfile.to_vec(), data));
         }
-        return v.ok_or_else(|| cx.error(&format!("read failed on {shown}")));
+        return v.ok_or_else(|| format!("read failed on {shown}"));
     }
-    f.seek(SeekFrom::Start(offset.max(0) as u64)).map_err(|_| cx.error(&format!("seek failed on {shown}")))?;
+    f.seek(SeekFrom::Start(offset.max(0) as u64)).map_err(|_| format!("seek failed on {shown}"))?;
     let mut v = vec![0; len];
     let mut got = 0;
     while got < len {
@@ -545,7 +550,7 @@ fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec
         }
     }
     if got != len {
-        return Err(cx.error(&format!("read failed on {shown}")));
+        return Err(format!("read failed on {shown}"));
     }
     Ok(v)
 }
@@ -574,9 +579,26 @@ struct RdbInflater(std::cell::Cell<Option<inflate::Decompressor>>);
 /// stream's own length when it is shorter than the header says.
 // R: connections.c:R_decompress1 (HAVE_LIBDEFLATE)
 fn decompress1(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
+    match inflate1(cx, data) {
+        Ok(v) => Ok(Some(v)),
+        Err(Inflate::Warning(code)) => {
+            cx.warning(&format!("internal error {code} in R_decompress1 with libdeflate"))?;
+            Ok(None)
+        }
+        Err(Inflate::NoDecompressor) => Err(cx.error("allocation error in R_decompress1 with libdeflate")),
+    }
+}
+
+/// Why [`inflate1`] failed: the warning's code, or no decompressor.
+enum Inflate {
+    Warning(i32),
+    NoDecompressor,
+}
+
+/// [`decompress1`]'s work, its conditions left to the caller.
+fn inflate1(cx: &mut Cx, data: &[u8]) -> Result<Vec<u8>, Inflate> {
     if data.len() < 4 {
-        cx.warning("internal error 1 in R_decompress1 with libdeflate")?;
-        return Ok(None);
+        return Err(Inflate::Warning(1));
     }
     let outlen = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
     if cx.ext::<RdbInflater>().is_none() {
@@ -584,7 +606,7 @@ fn decompress1(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     }
     let d = cx.ext::<RdbInflater>().and_then(|c| c.0.take()).or_else(inflate::Decompressor::new);
     let Some(mut d) = d else {
-        return Err(cx.error("allocation error in R_decompress1 with libdeflate"));
+        return Err(Inflate::NoDecompressor);
     };
     // libdeflate_zlib_decompress(d, p + 4, inlen - 4, buf, outlen,
     // &actual_out): `actual_out` bytes, fewer than the header's when the
@@ -597,12 +619,9 @@ fn decompress1(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     match r {
         Ok(n) => {
             buf.truncate(n);
-            Ok(Some(buf))
+            Ok(buf)
         }
-        Err(code) => {
-            cx.warning(&format!("internal error {code} in R_decompress1 with libdeflate"))?;
-            Ok(None)
-        }
+        Err(code) => Err(Inflate::Warning(code)),
     }
 }
 
@@ -638,7 +657,8 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     // the translation cache's key: the record of one of the tree's own
     // databases, by its offset, with a checksum of its bytes as stored (they
     // determine what it decompresses to, and are a third the size)
-    let tkey = record_offset(cx, key).and_then(|off| match file.bind(cx).view() {
+    let off = record_offset(cx, key);
+    let tkey = off.and_then(|off| match file.bind(cx).view() {
         View::Str(f) if f.len() == 1 => crate::tcache::record_key(f.get(0).bytes(), off, &raw),
         _ => None,
     });
@@ -657,13 +677,50 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         let shown = String::from_utf8_lossy(&c).into_owned();
         return Err(cx.error(&format!("lazy-load database '{shown}' is corrupt")));
     };
+    // (the routing witness's provenance: base's and the compiler's code as
+    // fetched from their databases, crate::witness::installed_fetch; and a
+    // handler table the routing watches from its fetch on,
+    // crate::purity::watch_fetched). A fetch whose record is no watched
+    // table's (any but cmp.R's own first reads of the three) costs one
+    // compare per record left, and no look-up of its package. (`off`, the
+    // record's offset, is the translation cache key's, read above.)
+    let watched = off.is_some_and(|o| crate::prims::state(cx).watched_fetches.borrow().iter().any(|&(w, _)| w == o));
+    let pkg: Option<Vec<u8>> = if watched || crate::witness::enabled(cx) {
+        match file.bind(cx).view() {
+            View::Str(f) if f.len() == 1 => crate::tcache::pkg_of_file(f.get(0).bytes()).map(<[u8]>::to_vec),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let theirs = crate::witness::enabled(cx) && matches!(pkg.as_deref(), Some(b"base" | b"compiler"));
+    let table = match (watched, pkg.as_deref(), off) {
+        (true, Some(b"compiler"), Some(off)) => Some(off),
+        _ => None,
+    };
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
         let foreign = read::unserialize_keyed(cx, InStream::memory(data), hook, tkey, o)?;
         if v.bind(cx).sexptype() == PROMSXP {
             let g = s.root(cx, cx.global_env());
-            return cx.eval(v, g, out);
+            let o2 = s.out(cx);
+            let w = o2.root();
+            cx.eval(v, g, o2)?;
+            if theirs {
+                crate::witness::installed_fetch(cx, w.bind(cx));
+            }
+            if let Some(off) = table {
+                crate::purity::watch_fetched(cx, off, w);
+            }
+            out.set(cx, w.bind(cx));
+            return Ok(());
+        }
+        if theirs {
+            crate::witness::installed_fetch(cx, v.bind(cx));
+        }
+        if let Some(off) = table {
+            crate::purity::watch_fetched(cx, off, v);
         }
         // the late freeze's seed (robigo-heap's `Core::freeze_late`): a
         // value only the stream made, which the promise being forced will
@@ -675,6 +732,45 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         out.set(cx, v.bind(cx));
         Ok(())
     })
+}
+
+/// Whether `lazyLoadDBfetch(key, file, compressed, hook)` would run R code
+/// besides reading its record ([`read::record_runs_code`]), the routing's
+/// check before it forces a fetch itself (`crate::purity::fetch_runs_code`).
+/// True as well for arguments the fetch would coerce, warn of or signal an
+/// error for, or a record it could not read: the check signals nothing.
+/// The file is cached as the fetch caches it (its read is the fetch's).
+// R: serialize.c:do_lazyLoadDBfetch, readRawFromFile, connections.c:R_decompress1
+pub(crate) fn fetch_runs_code(cx: &mut Cx, key: Root<'_>, file: Root<'_>, compressed: Root<'_>) -> RResult<bool> {
+    let cfile = match file.bind(cx).view() {
+        View::Str(v) if !v.is_empty() => {
+            let c = v.get(0);
+            match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) {
+                Ok(b) => b.into_owned(),
+                Err(_) => return Ok(true),
+            }
+        }
+        _ => return Ok(true),
+    };
+    let (offset, len) = match key.bind(cx).view() {
+        View::Int(v) if v.len() == 2 && v.get(1) >= 0 => (v.get(0) as i64, v.get(1) as usize),
+        _ => return Ok(true),
+    };
+    let compressed = match compressed.bind(cx).view() {
+        View::Int(v) if v.len() == 1 && v.get(0) != i32::MIN => v.get(0),
+        View::Lgl(v) if v.len() == 1 && v.get(0) != robigo_rtcore::Lgl(i32::MIN) => v.get(0).0,
+        _ => return Ok(true),
+    };
+    let Ok(raw) = read_raw(cx, &cfile, offset, len) else { return Ok(true) };
+    let data = match compressed {
+        0 => raw,
+        2 | 3 => return Ok(true),
+        _ => match inflate1(cx, &raw) {
+            Ok(d) => d,
+            Err(_) => return Ok(true),
+        },
+    };
+    read::record_runs_code(cx, data)
 }
 
 /// A lazy-load key's offset (`c(offset, length)`, an integer vector, as

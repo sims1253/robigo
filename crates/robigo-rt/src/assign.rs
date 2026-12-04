@@ -67,13 +67,18 @@ fn assign_fcn_symbol(cx: &mut Cx, fun: Sexp) -> RResult<Sexp> {
 }
 
 /// cmp.R's `getAssignFun` of a function symbol: `as.name(paste0(fun,
-/// "<-"))`, under `&Cx` (the compiler's; no length check, as cmp.R makes
-/// none).
-// R: cmp.R:getAssignFun
-pub(crate) fn assign_fun_symbol_raw(cx: &Cx, fun: Sexp) -> Result<Sexp, robigo_heap::NeedGc> {
+/// "<-"))`, under `&Cx` (the compiler's). A name past `install`'s limit
+/// is as.name's error in cmp.R ("variable names are limited to 10000
+/// bytes"), so no compile ([`crate::cenv::Need::Fail`]): the symbol's
+/// name is native, so installTrChar translates nothing.
+// R: cmp.R:getAssignFun; names.c:install
+pub(crate) fn assign_fun_symbol_raw(cx: &Cx, fun: Sexp) -> Result<Sexp, crate::cenv::Need> {
     // SAFETY: an immortal symbol.
     let mut name = unsafe { Ref::from_sexp(fun, cx) }.as_sym().unwrap().name_bytes().to_vec();
     name.extend_from_slice(b"<-");
+    if robigo_rtbuiltins::text::check_install_name(&name).is_err() {
+        return Err(crate::cenv::Need::Fail);
+    }
     Ok(cx.install(&name)?.as_ref().sexp())
 }
 

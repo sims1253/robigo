@@ -1,0 +1,2708 @@
+# GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
+# (scripts/rt-jit-sweep.py --record RSCRIPT, R_DEFAULT_PACKAGES=NULL): the
+# form count and the sha256 of its ids (one per line), every form's value,
+# the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
+# "language"), one per line, and the run of each form whose run is checked
+# (rt-jit-sweep.py's RUN_CHECKED). Regenerate after changing the script.
+forms	12895	e41b98b34b03624269f919053e062c7c9f5c342f6935242992f40e3afa8b8af4
+value	2
+stop	$/2/mis2
+stop	$/2/na2
+stop	$/1/emptyhead1
+stop	$/2/emptyhead2
+stop	$/3/emptyhead3
+stop	$/1/emptyhead11
+stop	$/2/emptyhead12
+stop	$/3/emptyhead13
+stop	$/2/long2
+stop	$/2/bytes2
+stop	$/tag2mis
+stop	%%/1/emptyhead1
+stop	%%/3/emptyhead3
+stop	%%/2/emptyhead12
+stop	%/%/2/emptyhead2
+stop	%/%/1/emptyhead11
+stop	%/%/3/emptyhead13
+stop	&&/0
+stop	&&/1
+stop	&&/1/mis1
+stop	&&/2/mis1
+stop	&&/2/mis2
+stop	&&/3/mis1
+stop	&&/4/mis2
+stop	&&/1/null1
+stop	&&/1/lgl1
+stop	&&/1/na1
+stop	&&/1/zero1
+stop	&&/1/env1
+stop	&&/1/call01
+stop	&&/1/call11
+stop	&&/1/callfun1
+stop	&&/1/strfun1
+stop	&&/1/numfun1
+stop	&&/1/dots1
+stop	&&/1/fun1
+stop	&&/1/emptyhead1
+stop	&&/3/emptyhead3
+stop	&&/2/emptyhead12
+stop	&&/1/estr1
+stop	&&/1/long1
+stop	&&/1/bad1
+stop	&&/1/symbad1
+stop	&&/1/lst1
+stop	&&/1/expr1
+stop	&&/tag1
+stop	&&/tag2mis
+stop	&&/tagbad
+stop	(/1/mis1
+stop	(/1/emptyhead1
+stop	(/2/emptyhead2
+stop	(/3/emptyhead3
+stop	(/1/emptyhead11
+stop	(/2/emptyhead12
+stop	(/3/emptyhead13
+stop	.Call/1/emptyhead1
+stop	.Call/2/emptyhead2
+stop	.Call/3/emptyhead3
+stop	.Call/1/emptyhead11
+stop	.Call/2/emptyhead12
+stop	.Call/3/emptyhead13
+stop	.Internal/0
+stop	.Internal/1
+stop	.Internal/1/mis1
+stop	.Internal/2
+stop	.Internal/2/mis1
+stop	.Internal/2/mis2
+stop	.Internal/3
+stop	.Internal/3/mis1
+stop	.Internal/4
+stop	.Internal/4/mis1
+stop	.Internal/1/null1
+stop	.Internal/2/null1
+stop	.Internal/2/null2
+stop	.Internal/3/null1
+stop	.Internal/3/null2
+stop	.Internal/3/null3
+stop	.Internal/1/lgl1
+stop	.Internal/2/lgl1
+stop	.Internal/2/lgl2
+stop	.Internal/3/lgl1
+stop	.Internal/3/lgl2
+stop	.Internal/3/lgl3
+stop	.Internal/1/na1
+stop	.Internal/2/na1
+stop	.Internal/2/na2
+stop	.Internal/3/na1
+stop	.Internal/3/na2
+stop	.Internal/3/na3
+stop	.Internal/1/zero1
+stop	.Internal/2/zero1
+stop	.Internal/2/zero2
+stop	.Internal/3/zero1
+stop	.Internal/3/zero2
+stop	.Internal/3/zero3
+stop	.Internal/1/env1
+stop	.Internal/2/env1
+stop	.Internal/2/env2
+stop	.Internal/3/env1
+stop	.Internal/3/env2
+stop	.Internal/3/env3
+stop	.Internal/2/call02
+stop	.Internal/3/call02
+stop	.Internal/3/call03
+stop	.Internal/2/call12
+stop	.Internal/3/call12
+stop	.Internal/3/call13
+stop	.Internal/1/callfun1
+stop	.Internal/2/callfun1
+stop	.Internal/2/callfun2
+stop	.Internal/3/callfun1
+stop	.Internal/3/callfun2
+stop	.Internal/3/callfun3
+stop	.Internal/1/strfun1
+stop	.Internal/2/strfun1
+stop	.Internal/2/strfun2
+stop	.Internal/3/strfun1
+stop	.Internal/3/strfun2
+stop	.Internal/3/strfun3
+stop	.Internal/1/numfun1
+stop	.Internal/2/numfun1
+stop	.Internal/2/numfun2
+stop	.Internal/3/numfun1
+stop	.Internal/3/numfun2
+stop	.Internal/3/numfun3
+stop	.Internal/1/dots1
+stop	.Internal/2/dots1
+stop	.Internal/2/dots2
+stop	.Internal/3/dots1
+stop	.Internal/3/dots2
+stop	.Internal/3/dots3
+stop	.Internal/2/fun2
+stop	.Internal/3/fun2
+stop	.Internal/3/fun3
+stop	.Internal/1/emptyhead1
+stop	.Internal/2/emptyhead2
+stop	.Internal/3/emptyhead3
+stop	.Internal/1/emptyhead11
+stop	.Internal/2/emptyhead12
+stop	.Internal/3/emptyhead13
+stop	.Internal/1/estr1
+stop	.Internal/2/estr2
+stop	.Internal/3/estr3
+stop	.Internal/1/str21
+stop	.Internal/2/str22
+stop	.Internal/3/str23
+stop	.Internal/1/long1
+stop	.Internal/2/long2
+stop	.Internal/3/long3
+stop	.Internal/1/bytes1
+stop	.Internal/2/bytes2
+stop	.Internal/3/bytes3
+stop	.Internal/1/bad1
+stop	.Internal/2/bad2
+stop	.Internal/3/bad3
+stop	.Internal/1/symlong1
+stop	.Internal/2/symlong2
+stop	.Internal/3/symlong3
+stop	.Internal/1/symbad1
+stop	.Internal/2/symbad2
+stop	.Internal/3/symbad3
+stop	.Internal/2/calllong2
+stop	.Internal/3/calllong3
+stop	.Internal/2/lst2
+stop	.Internal/3/lst3
+stop	.Internal/2/plist2
+stop	.Internal/3/plist3
+stop	.Internal/1/expr1
+stop	.Internal/2/expr2
+stop	.Internal/3/expr3
+stop	.Internal/tag1
+stop	.Internal/tag2
+stop	.Internal/tagbad
+stop	::/1/emptyhead1
+stop	::/3/emptyhead3
+stop	::/2/emptyhead12
+stop	::/3/symbad3
+stop	::/tagbad
+stop	:::/1/emptyhead1
+stop	:::/2/emptyhead2
+stop	:::/1/emptyhead11
+stop	:::/3/emptyhead13
+stop	:::/tagbad
+stop	</3/emptyhead3
+stop	</1/emptyhead11
+stop	<-/0
+stop	<-/1/mis1
+stop	<-/2/mis1
+stop	<-/2/mis2
+stop	<-/1/null1
+stop	<-/3/null1
+stop	<-/1/lgl1
+stop	<-/3/lgl1
+stop	<-/1/zero1
+stop	<-/3/zero1
+stop	<-/1/env1
+stop	<-/3/env1
+stop	<-/1/call01
+stop	<-/3/call01
+stop	<-/1/call11
+stop	<-/3/call11
+stop	<-/1/callfun1
+stop	<-/3/callfun1
+stop	<-/1/numfun1
+stop	<-/3/numfun1
+stop	<-/1/fun1
+stop	<-/3/fun1
+stop	<-/1/emptyhead1
+stop	<-/1/emptyhead11
+stop	<-/2/emptyhead12
+stop	<-/3/emptyhead13
+stop	<-/1/estr1
+stop	<-/1/long1
+stop	<-/1/bytes1
+stop	<-/1/lst1
+stop	<-/1/plist1
+stop	<-/1/expr1
+stop	<<-/2/mis1
+stop	<<-/2/mis2
+stop	<<-/2/call01
+stop	<<-/2/emptyhead2
+stop	<<-/2/emptyhead12
+stop	<<-/tag2mis
+stop	=/0
+stop	=/1/mis1
+stop	=/2/mis1
+stop	=/2/mis2
+stop	=/3/emptyhead3
+stop	=/3/emptyhead13
+stop	=/tag2mis
+stop	[/1/emptyhead1
+stop	[/3/emptyhead3
+stop	[/2/emptyhead12
+stop	[[/2/emptyhead2
+stop	[[/1/emptyhead11
+stop	[[/3/emptyhead13
+stop	atan2/tagbad
+stop	besselY/tagbad
+stop	beta/tagbad
+stop	break/1/emptyhead1
+stop	break/3/emptyhead3
+stop	break/2/emptyhead12
+stop	browser/0
+stop	browser/1
+stop	browser/1/mis1
+stop	browser/2
+stop	browser/2/mis1
+stop	browser/2/mis2
+stop	browser/3
+stop	browser/3/mis2
+stop	browser/4
+stop	browser/4/mis1
+stop	browser/2/strfun1
+stop	browser/3/dots3
+stop	browser/1/fun1
+stop	browser/tag1
+stop	browser/tag2
+stop	browser/tagbad
+stop	ceiling/1/emptyhead1
+stop	choose/2/emptyhead2
+stop	choose/3/emptyhead3
+stop	choose/tagbad
+stop	class/1/emptyhead11
+stop	class/2/emptyhead12
+stop	class<-/3/emptyhead13
+stop	drop/tagbad
+stop	for/0
+stop	for/1
+stop	for/1/mis1
+stop	for/2
+stop	for/2/mis1
+stop	for/2/mis2
+stop	for/3/mis2
+stop	for/4/mis3
+stop	for/1/null1
+stop	for/2/null1
+stop	for/2/null2
+stop	for/1/lgl1
+stop	for/2/lgl1
+stop	for/2/lgl2
+stop	for/1/na1
+stop	for/2/na1
+stop	for/2/na2
+stop	for/1/zero1
+stop	for/2/zero1
+stop	for/2/zero2
+stop	for/1/env1
+stop	for/2/env1
+stop	for/2/env2
+stop	for/1/call01
+stop	for/2/call01
+stop	for/2/call02
+stop	for/1/call11
+stop	for/2/call11
+stop	for/2/call12
+stop	for/1/callfun1
+stop	for/2/callfun1
+stop	for/2/callfun2
+stop	for/1/strfun1
+stop	for/2/strfun1
+stop	for/2/strfun2
+stop	for/1/numfun1
+stop	for/2/numfun1
+stop	for/2/numfun2
+stop	for/1/dots1
+stop	for/2/dots1
+stop	for/2/dots2
+stop	for/1/fun1
+stop	for/2/fun1
+stop	for/2/fun2
+stop	for/1/emptyhead1
+stop	for/2/emptyhead2
+stop	for/3/emptyhead3
+stop	for/1/emptyhead11
+stop	for/2/emptyhead12
+stop	for/3/emptyhead13
+stop	for/1/estr1
+stop	for/2/estr2
+stop	for/1/str21
+stop	for/2/str22
+stop	for/1/long1
+stop	for/2/long2
+stop	for/1/bytes1
+stop	for/2/bytes2
+stop	for/1/bad1
+stop	for/2/bad2
+stop	for/1/symlong1
+stop	for/2/symlong2
+stop	for/1/symbad1
+stop	for/2/symbad2
+stop	for/1/calllong1
+stop	for/2/calllong2
+stop	for/1/lst1
+stop	for/2/lst2
+stop	for/1/plist1
+stop	for/2/plist2
+stop	for/1/expr1
+stop	for/2/expr2
+stop	for/tag1
+stop	for/tag2
+stop	for/tagbad
+stop	function/0
+stop	function/1
+stop	function/1/mis1
+stop	function/2/mis1
+stop	function/2/mis2
+stop	function/3/mis1
+stop	function/4/mis1
+stop	function/1/null1
+stop	function/1/lgl1
+stop	function/1/na1
+stop	function/1/zero1
+stop	function/1/env1
+stop	function/1/call01
+stop	function/1/call11
+stop	function/1/callfun1
+stop	function/1/strfun1
+stop	function/1/numfun1
+stop	function/1/dots1
+stop	function/1/fun1
+stop	function/1/emptyhead1
+stop	function/2/emptyhead2
+stop	function/1/emptyhead11
+stop	function/2/emptyhead12
+stop	function/1/estr1
+stop	function/1/str21
+stop	function/1/long1
+stop	function/1/bytes1
+stop	function/1/bad1
+stop	function/1/symlong1
+stop	function/1/symbad1
+stop	function/1/calllong1
+stop	function/1/lst1
+stop	function/1/plist1
+stop	function/1/expr1
+stop	function/tag1
+stop	function/tagbad
+stop	identical/tagbad
+stop	if/0
+stop	if/1
+stop	if/1/mis1
+stop	if/2/mis1
+stop	if/2/mis2
+stop	if/3/mis3
+stop	if/4/mis2
+stop	if/1/null1
+stop	if/1/lgl1
+stop	if/1/na1
+stop	if/1/zero1
+stop	if/1/env1
+stop	if/1/call01
+stop	if/1/call11
+stop	if/1/callfun1
+stop	if/1/strfun1
+stop	if/1/numfun1
+stop	if/1/dots1
+stop	if/1/fun1
+stop	if/1/emptyhead1
+stop	if/2/emptyhead2
+stop	if/3/emptyhead3
+stop	if/1/emptyhead11
+stop	if/2/emptyhead12
+stop	if/3/emptyhead13
+stop	if/1/estr1
+stop	if/1/str21
+stop	if/1/long1
+stop	if/1/bytes1
+stop	if/1/bad1
+stop	if/1/symlong1
+stop	if/1/symbad1
+stop	if/1/calllong1
+stop	if/1/lst1
+stop	if/1/plist1
+stop	if/1/expr1
+stop	if/tag1
+stop	if/tag2mis
+stop	if/tagbad
+stop	inherits/tagbad
+stop	interactive/1/emptyhead1
+stop	invisible/2/emptyhead2
+stop	is.array/3/emptyhead3
+stop	is.atomic/1/emptyhead11
+stop	is.call/2/emptyhead12
+stop	is.character/1/mis1
+stop	is.character/1/emptyhead1
+stop	is.complex/1/mis1
+stop	is.complex/2/emptyhead2
+stop	is.double/1/mis1
+stop	is.double/3/emptyhead3
+stop	is.environment/3/emptyhead13
+stop	is.integer/1/mis1
+stop	is.integer/1/emptyhead11
+stop	is.loaded/tagbad
+stop	is.logical/1/mis1
+stop	is.logical/2/emptyhead12
+stop	is.name/1/mis1
+stop	is.name/1/emptyhead1
+stop	is.name/2/emptyhead2
+stop	is.name/3/emptyhead13
+stop	is.nan/3/emptyhead3
+stop	is.nan/1/emptyhead11
+stop	is.null/1/mis1
+stop	is.null/2/emptyhead12
+stop	is.null/3/emptyhead13
+stop	is.object/1/mis1
+stop	is.symbol/1/mis1
+stop	is.vector/tagbad
+stop	lbeta/3/symbad3
+stop	lbeta/tagbad
+stop	lchoose/tagbad
+stop	lgamma/1/emptyhead1
+stop	local/1/mis1
+stop	local/1/emptyhead1
+stop	local/2/emptyhead2
+stop	local/3/emptyhead3
+stop	local/1/emptyhead11
+stop	local/2/emptyhead12
+stop	local/3/emptyhead13
+stop	local/3/symbad3
+stop	log/1/emptyhead1
+stop	log/2/emptyhead2
+stop	log/3/emptyhead3
+stop	log/1/emptyhead11
+stop	log/2/emptyhead12
+stop	log/3/emptyhead13
+stop	log1p/2/emptyhead2
+stop	match/tagbad
+stop	nchar/1/emptyhead1
+stop	nchar/tagbad
+stop	next/2/emptyhead2
+stop	next/1/emptyhead11
+stop	next/3/emptyhead13
+stop	polyroot/2/emptyhead2
+stop	polyroot/tagbad
+stop	rep.int/3/emptyhead3
+stop	rep.int/tagbad
+stop	rep_len/1/emptyhead11
+stop	rep_len/tagbad
+stop	repeat/0
+stop	repeat/1/mis1
+stop	repeat/2/mis1
+stop	repeat/1/emptyhead1
+stop	repeat/2/emptyhead2
+stop	repeat/3/emptyhead3
+stop	repeat/1/emptyhead11
+stop	repeat/2/emptyhead12
+stop	repeat/3/emptyhead13
+stop	require/1/emptyhead1
+stop	require/3/emptyhead3
+stop	require/2/emptyhead12
+stop	return/1/emptyhead1
+stop	return/2/emptyhead2
+stop	return/3/emptyhead3
+stop	return/1/emptyhead11
+stop	return/2/emptyhead12
+stop	return/3/emptyhead13
+stop	seq_along/3/emptyhead3
+stop	seq_len/1/emptyhead11
+stop	sign/1/emptyhead1
+stop	sign/2/emptyhead12
+stop	signif/2/emptyhead2
+stop	signif/3/emptyhead3
+stop	sin/1/emptyhead11
+stop	sin/2/emptyhead12
+stop	sin/3/emptyhead13
+stop	sinh/3/emptyhead13
+stop	standardGeneric/tagbad
+stop	switch/1/mis1
+stop	switch/2/mis1
+stop	switch/4/mis1
+stop	switch/1/emptyhead1
+stop	switch/2/emptyhead2
+stop	switch/3/emptyhead3
+stop	switch/1/emptyhead11
+stop	switch/2/emptyhead12
+stop	switch/3/emptyhead13
+stop	typeof/2/emptyhead12
+stop	typeof/tagbad
+stop	vector/3/emptyhead13
+stop	vector/tagbad
+stop	which.max/3/symbad3
+stop	which.max/tagbad
+stop	which.min/tagbad
+stop	while/0
+stop	while/1
+stop	while/1/mis1
+stop	while/2/mis1
+stop	while/2/mis2
+stop	while/1/null1
+stop	while/1/lgl1
+stop	while/1/na1
+stop	while/1/zero1
+stop	while/1/env1
+stop	while/1/call01
+stop	while/1/call11
+stop	while/1/callfun1
+stop	while/1/strfun1
+stop	while/1/numfun1
+stop	while/1/dots1
+stop	while/1/fun1
+stop	while/1/emptyhead1
+stop	while/2/emptyhead2
+stop	while/3/emptyhead3
+stop	while/1/emptyhead11
+stop	while/2/emptyhead12
+stop	while/3/emptyhead13
+stop	while/1/estr1
+stop	while/1/str21
+stop	while/1/long1
+stop	while/1/bytes1
+stop	while/1/bad1
+stop	while/1/symlong1
+stop	while/1/symbad1
+stop	while/1/calllong1
+stop	while/1/lst1
+stop	while/1/plist1
+stop	while/1/expr1
+stop	while/tag1
+stop	while/tag2mis
+stop	while/tagbad
+stop	with/2/emptyhead2
+stop	with/1/emptyhead11
+stop	with/3/emptyhead13
+stop	{/1/mis1
+stop	{/2/mis1
+stop	{/2/mis2
+stop	{/3/mis3
+stop	{/4/mis3
+stop	{/1/emptyhead1
+stop	{/2/emptyhead2
+stop	{/3/emptyhead3
+stop	{/1/emptyhead11
+stop	{/2/emptyhead12
+stop	{/3/emptyhead13
+stop	||/0
+stop	||/1
+stop	||/1/mis1
+stop	||/2/mis1
+stop	||/2/mis2
+stop	||/3/mis2
+stop	||/4/mis1
+stop	||/2/emptyhead2
+stop	||/1/emptyhead11
+stop	||/3/emptyhead13
+stop	||/1/str21
+stop	||/1/bytes1
+stop	||/1/symlong1
+stop	||/1/calllong1
+stop	||/1/plist1
+stop	||/tag1
+stop	||/tagbad
+stop	eval/tagbad
+stop	environment/tagbad
+stop	%in%/tagbad
+stop	xor/tagbad
+stop	isTRUE/tagbad
+stop	unlist/tagbad
+stop	t.default/tagbad
+stop	nlevels/tagbad
+stop	do.call/tagbad
+stop	match.arg/tagbad
+stop	Negate/tagbad
+stop	bitwAnd/tagbad
+stop	<-/target:null
+stop	<-/target:lgl
+stop	<-/target:zero
+stop	<-/target:env
+stop	<-/target:call0
+stop	<-/target:call1
+stop	<-/target:callfun
+stop	<-/target:numfun
+stop	<-/target:fun
+stop	<-/target:g(h())
+stop	<-/value:empty
+stop	<-/place:$/1/mis1
+stop	<-/inner:$/1/mis1
+stop	<-/place:$/novar
+stop	<-/place:[/novar
+stop	<-/place:[[/novar
+stop	<-/place:@/novar
+stop	<-/place:names/novar
+stop	<-/place:attr/novar
+stop	<-/place:g/novar
+stop	<-/place::::base:"names"
+stop	<-/place::::base:1
+stop	<-/place::::"base":names
+stop	<-/place::::"base":"names"
+stop	<-/place::::"base":1
+stop	<-/place::::1:names
+stop	<-/place::::1:"names"
+stop	<-/place::::1:1
+stop	<-/place:::::base:"names"
+stop	<-/place:::::base:1
+stop	<-/place:::::"base":names
+stop	<-/place:::::"base":"names"
+stop	<-/place:::::"base":1
+stop	<-/place:::::1:names
+stop	<-/place:::::1:"names"
+stop	<-/place:::::1:1
+stop	<<-/target:call0
+stop	<<-/target:g(h())
+stop	<<-/value:empty
+stop	<<-/place:$/1/mis1
+stop	<<-/inner:$/1/mis1
+stop	<<-/place:$/novar
+stop	<<-/place:[/novar
+stop	<<-/place:[[/novar
+stop	<<-/place:@/novar
+stop	<<-/place:names/novar
+stop	<<-/place:attr/novar
+stop	<<-/place:g/novar
+stop	<<-/place::::base:"names"
+stop	<<-/place::::base:1
+stop	<<-/place::::"base":names
+stop	<<-/place::::"base":"names"
+stop	<<-/place::::"base":1
+stop	<<-/place::::1:names
+stop	<<-/place::::1:"names"
+stop	<<-/place::::1:1
+stop	<<-/place:::::base:"names"
+stop	<<-/place:::::base:1
+stop	<<-/place:::::"base":names
+stop	<<-/place:::::"base":"names"
+stop	<<-/place:::::"base":1
+stop	<<-/place:::::1:names
+stop	<<-/place:::::1:"names"
+stop	<<-/place:::::1:1
+stop	=/target:null
+stop	=/target:lgl
+stop	=/target:zero
+stop	=/target:env
+stop	=/target:call0
+stop	=/target:call1
+stop	=/target:callfun
+stop	=/target:numfun
+stop	=/target:fun
+stop	=/target:g(h())
+stop	=/value:empty
+stop	=/place:$/1/mis1
+stop	=/place:$/1/zero
+stop	=/inner:$/1/mis1
+stop	=/place:$/novar
+stop	=/place:[/novar
+stop	=/place:[[/novar
+stop	=/place:@/novar
+stop	=/place:names/novar
+stop	=/place:attr/novar
+stop	=/place:g/novar
+stop	=/place::::base:"names"
+stop	=/place::::base:1
+stop	=/place::::"base":names
+stop	=/place::::"base":"names"
+stop	=/place::::"base":1
+stop	=/place::::1:names
+stop	=/place::::1:"names"
+stop	=/place::::1:1
+stop	=/place:::::base:"names"
+stop	=/place:::::base:1
+stop	=/place:::::"base":names
+stop	=/place:::::"base":"names"
+stop	=/place:::::"base":1
+stop	=/place:::::1:names
+stop	=/place:::::1:"names"
+stop	=/place:::::1:1
+stop	<-/target:emptyhead
+stop	<-/value:emptyhead
+stop	<-/place:$/idx:emptyhead
+stop	<-/place:@/idx:emptyhead
+stop	<-/place:[/idx:emptyhead
+stop	<-/place:names/idx:emptyhead
+stop	<-/placefun:emptyhead
+stop	<-/target:emptyhead1
+stop	<-/value:emptyhead1
+stop	<-/place:$/idx:emptyhead1
+stop	<-/place:@/idx:emptyhead1
+stop	<-/place:[/idx:emptyhead1
+stop	<-/place:names/idx:emptyhead1
+stop	<-/placefun:emptyhead1
+stop	<-/target:estr
+stop	<-/place:$/idx:estr
+stop	<-/placefun:str2
+stop	<-/target:long
+stop	<-/place:$/idx:long
+stop	<-/target:bytes
+stop	<-/place:$/idx:bytes
+stop	<-/placefun:bytes
+stop	<-/placefun:symlong
+stop	<-/target:calllong
+stop	<-/target:lst
+stop	<-/target:plist
+stop	<-/target:expr
+stop	function/body:emptyhead
+stop	local/body:emptyhead
+stop	for/var:emptyhead
+stop	for/strvar:emptyhead
+stop	function/body:emptyhead1
+stop	local/body:emptyhead1
+stop	for/var:emptyhead1
+stop	for/strvar:emptyhead1
+stop	for/var:estr
+stop	for/strvar:estr
+stop	for/var:long
+stop	for/strvar:long
+stop	for/var:bytes
+stop	for/strvar:bytes
+stop	for/var:calllong
+stop	for/strvar:calllong
+stop	for/strvar:empty
+stop	strfun:bytes/0
+stop	strfun:bytes/1
+stop	.Internal/of:null
+stop	.Internal/of:lgl
+stop	.Internal/of:na
+stop	.Internal/of:zero
+stop	.Internal/of:env
+stop	.Internal/of:callfun
+stop	.Internal/of:strfun
+stop	.Internal/of:numfun
+stop	.Internal/of:dots
+stop	.Internal/of:list()
+stop	nest:empty/!/1
+stop	nest:kind/!=/1
+stop	nest:empty/%%/2
+stop	nest:kind/%*%/2
+stop	nest:na/%/%/2
+stop	nest:oob/&/21
+stop	nest:empty/&&/21
+stop	nest:kind/(/21
+stop	nest:na/*/21
+stop	nest:oob/+/tag
+stop	nest:empty/-/tag
+stop	nest:kind/...elt/tag
+stop	nest:na/...length/tag
+stop	nest:oob/...names/1
+stop	nest:empty/.C/1
+stop	nest:kind/.Call/1
+stop	nest:na/.Call.graphics/1
+stop	nest:oob/.External/2
+stop	nest:empty/.External.graphics/2
+stop	nest:kind/.External2/2
+stop	nest:na/.Fortran/2
+stop	nest:empty/.Primitive/21
+stop	nest:kind/.cache_class/21
+stop	nest:na/.class2/21
+stop	nest:oob/.isMethodsDispatchOn/tag
+stop	nest:empty/.primTrace/tag
+stop	nest:kind/.primUntrace/tag
+stop	nest:na/.subset/tag
+stop	nest:oob/.subset2/1
+stop	nest:empty///1
+stop	nest:kind/:/1
+stop	nest:na/::/1
+stop	nest:oob/:::/2
+stop	nest:empty/</2
+stop	nest:kind/<-/2
+stop	nest:na/<<-/2
+stop	nest:oob/<=/21
+stop	nest:kind/==/21
+stop	nest:na/>/21
+stop	nest:oob/>=/tag
+stop	nest:na/Arg/tag
+stop	nest:oob/Conj/1
+stop	nest:kind/Im/1
+stop	nest:na/Mod/1
+stop	nest:oob/Re/2
+stop	nest:na/[/2
+stop	nest:empty/[[/21
+stop	nest:na/^/21
+stop	nest:oob/abs/tag
+stop	nest:empty/acos/tag
+stop	nest:kind/acosh/tag
+stop	nest:na/all/tag
+stop	nest:oob/any/1
+stop	nest:empty/anyNA/1
+stop	nest:kind/as.call/1
+stop	nest:na/as.character/1
+stop	nest:oob/as.complex/2
+stop	nest:empty/as.double/2
+stop	nest:kind/as.environment/2
+stop	nest:na/as.integer/2
+stop	nest:oob/as.logical/21
+stop	nest:empty/as.numeric/21
+stop	nest:kind/as.raw/21
+stop	nest:na/asin/21
+stop	nest:oob/asinh/tag
+stop	nest:empty/atan/tag
+stop	nest:kind/atan2/tag
+stop	nest:na/atanh/tag
+stop	nest:oob/attr/1
+stop	nest:empty/attr<-/1
+stop	nest:kind/attributes/1
+stop	nest:na/attributes<-/1
+stop	nest:oob/baseenv/2
+stop	nest:empty/besselY/2
+stop	nest:kind/beta/2
+stop	nest:oob/browser/21
+stop	nest:empty/c/21
+stop	nest:na/ceiling/21
+stop	nest:oob/choose/tag
+stop	nest:empty/class/tag
+stop	nest:kind/class<-/tag
+stop	nest:na/cos/tag
+stop	nest:oob/cosh/1
+stop	nest:empty/cospi/1
+stop	nest:kind/crossprod/1
+stop	nest:na/cummax/1
+stop	nest:oob/cummin/2
+stop	nest:empty/cumprod/2
+stop	nest:kind/cumsum/2
+stop	nest:oob/digamma/21
+stop	nest:empty/dim/21
+stop	nest:kind/dim<-/21
+stop	nest:na/dimnames/21
+stop	nest:oob/dimnames<-/tag
+stop	nest:empty/drop/tag
+stop	nest:kind/emptyenv/tag
+stop	nest:na/enc2native/tag
+stop	nest:oob/enc2utf8/1
+stop	nest:empty/environment<-/1
+stop	nest:kind/exp/1
+stop	nest:na/expm1/1
+stop	nest:empty/floor/2
+stop	nest:kind/for/2
+stop	nest:empty/gamma/21
+stop	nest:kind/gc.time/21
+stop	nest:na/globalenv/21
+stop	nest:oob/identical/tag
+stop	nest:empty/if/tag
+stop	nest:kind/inherits/tag
+stop	nest:na/interactive/tag
+stop	nest:oob/invisible/1
+stop	nest:empty/is.array/1
+stop	nest:kind/is.atomic/1
+stop	nest:na/is.call/1
+stop	nest:oob/is.character/2
+stop	nest:empty/is.complex/2
+stop	nest:kind/is.double/2
+stop	nest:na/is.environment/2
+stop	nest:oob/is.expression/21
+stop	nest:empty/is.finite/21
+stop	nest:kind/is.function/21
+stop	nest:na/is.infinite/21
+stop	nest:oob/is.integer/tag
+stop	nest:empty/is.language/tag
+stop	nest:kind/is.list/tag
+stop	nest:na/is.loaded/tag
+stop	nest:oob/is.logical/1
+stop	nest:empty/is.matrix/1
+stop	nest:kind/is.na/1
+stop	nest:na/is.name/1
+stop	nest:oob/is.nan/2
+stop	nest:empty/is.null/2
+stop	nest:kind/is.numeric/2
+stop	nest:na/is.object/2
+stop	nest:oob/is.pairlist/21
+stop	nest:empty/is.raw/21
+stop	nest:kind/is.recursive/21
+stop	nest:na/is.single/21
+stop	nest:oob/is.symbol/tag
+stop	nest:empty/is.vector/tag
+stop	nest:kind/isS4/tag
+stop	nest:na/lazyLoadDBfetch/tag
+stop	nest:oob/lbeta/1
+stop	nest:empty/lchoose/1
+stop	nest:kind/length/1
+stop	nest:na/length<-/1
+stop	nest:oob/levels<-/2
+stop	nest:empty/lgamma/2
+stop	nest:kind/list/2
+stop	nest:na/local/2
+stop	nest:oob/log/21
+stop	nest:empty/log10/21
+stop	nest:kind/log1p/21
+stop	nest:na/log2/21
+stop	nest:oob/match/tag
+stop	nest:empty/max/tag
+stop	nest:kind/min/tag
+stop	nest:oob/names/1
+stop	nest:empty/names<-/1
+stop	nest:kind/nargs/1
+stop	nest:na/nchar/1
+stop	nest:empty/nzchar/2
+stop	nest:kind/oldClass/2
+stop	nest:na/oldClass<-/2
+stop	nest:empty/polyroot/21
+stop	nest:kind/pos.to.env/21
+stop	nest:na/proc.time/21
+stop	nest:oob/prod/tag
+stop	nest:kind/range/tag
+stop	nest:oob/rep.int/1
+stop	nest:empty/rep_len/1
+stop	nest:kind/repeat/1
+stop	nest:na/require/1
+stop	nest:oob/retracemem/2
+stop	nest:na/seq.int/2
+stop	nest:oob/seq_along/21
+stop	nest:empty/seq_len/21
+stop	nest:kind/sign/21
+stop	nest:oob/sin/tag
+stop	nest:empty/sinh/tag
+stop	nest:kind/sinpi/tag
+stop	nest:na/sqrt/tag
+stop	nest:oob/standardGeneric/1
+stop	nest:empty/storage.mode<-/1
+stop	nest:na/sum/1
+stop	nest:oob/switch/2
+stop	nest:empty/tan/2
+stop	nest:kind/tanh/2
+stop	nest:na/tanpi/2
+stop	nest:oob/tcrossprod/21
+stop	nest:empty/tracemem/21
+stop	nest:kind/trigamma/21
+stop	nest:na/trunc/21
+stop	nest:oob/typeof/tag
+stop	nest:empty/unCfillPOSIXlt/tag
+stop	nest:kind/unclass/tag
+stop	nest:na/untracemem/tag
+stop	nest:oob/vector/1
+stop	nest:empty/which.max/1
+stop	nest:kind/which.min/1
+stop	nest:na/while/1
+stop	nest:oob/with/2
+stop	nest:empty/xtfrm/2
+stop	nest:kind/{/2
+stop	nest:na/|/2
+stop	nest:oob/||/21
+stop	nest:kind/g/21
+stop	nest:oob/<-/value
+stop	nest:oob/<-/index
+stop	nest:oob/<-/index2
+stop	nest:oob/<-/fun
+stop	nest:oob/<-/dollar
+stop	nest:oob/<<-/value
+stop	nest:oob/<<-/index
+stop	nest:oob/<<-/index2
+stop	nest:oob/<<-/fun
+stop	nest:oob/<<-/dollar
+stop	nest:empty/<-/value
+stop	nest:empty/<-/index
+stop	nest:empty/<-/index2
+stop	nest:empty/<-/fun
+stop	nest:empty/<-/dollar
+stop	nest:empty/<<-/value
+stop	nest:empty/<<-/index
+stop	nest:empty/<<-/index2
+stop	nest:empty/<<-/fun
+stop	nest:empty/<<-/dollar
+stop	nest:kind/<-/value
+stop	nest:kind/<-/index
+stop	nest:kind/<-/index2
+stop	nest:kind/<-/fun
+stop	nest:kind/<-/dollar
+stop	nest:kind/<<-/value
+stop	nest:kind/<<-/index
+stop	nest:kind/<<-/index2
+stop	nest:kind/<<-/fun
+stop	nest:kind/<<-/dollar
+stop	nest:na/<-/value
+stop	nest:na/<-/index
+stop	nest:na/<-/index2
+stop	nest:na/<-/fun
+stop	nest:na/<-/dollar
+stop	nest:na/<<-/value
+stop	nest:na/<<-/index
+stop	nest:na/<<-/index2
+stop	nest:na/<<-/fun
+stop	nest:na/<<-/dollar
+stop	loop:&&/break/a1/repeat
+stop	loop:&&/break/tag/while
+stop	loop:&&/break/paren/for
+stop	loop:&&/break/brace/repeat
+stop	loop:&&/break/ifb/while
+stop	loop:&&/break/arg1/inner
+stop	loop:&&/break/argparen/while
+stop	loop:&&/break/argif/inner
+stop	loop:&&/break/neg/for
+stop	loop:&&/break/sum2/repeat
+stop	loop:&&/break/idx/while
+stop	loop:&&/break/prom/inner
+stop	loop:&&/break/guard/for
+stop	loop:.Internal/break/b2/while
+stop	loop:.Internal/break/xb/inner
+stop	loop:.Internal/break/b3/while
+stop	loop:.Internal/break/arg2/inner
+stop	loop:.Internal/next/b2/inner
+stop	loop:.Internal/next/xb/for
+stop	loop:.Internal/next/b3/inner
+stop	loop:.Internal/next/arg2/for
+stop	loop:<-/break/a1/while
+stop	loop:<-/break/b3/for
+stop	loop:<-/break/argb/while
+stop	loop:<-/break/neg/repeat
+stop	loop:<-/break/prom/for
+stop	loop:<-/next/a2/for
+stop	loop:<-/next/bx/inner
+stop	loop:<-/next/paren/while
+stop	loop:<-/next/arg1/repeat
+stop	loop:<-/next/argparen/for
+stop	loop:<-/next/sum2/inner
+stop	loop:<-/next/guard/while
+stop	loop:<<-/break/guard2/inner
+stop	loop:=/break/a2/while
+stop	loop:=/break/bx/repeat
+stop	loop:=/break/paren/for
+stop	loop:=/break/arg1/inner
+stop	loop:=/break/argparen/while
+stop	loop:=/break/sum2/repeat
+stop	loop:=/break/guard/for
+stop	loop:=/next/b2/for
+stop	loop:=/next/tag/inner
+stop	loop:=/next/brace/while
+stop	loop:=/next/arg2/repeat
+stop	loop:=/next/guard2/while
+stop	loop:for/break/a1/repeat
+stop	loop:for/break/a2/while
+stop	loop:for/break/b2/inner
+stop	loop:for/break/xb/for
+stop	loop:for/break/bx/repeat
+stop	loop:for/break/tag/while
+stop	loop:for/break/paren/for
+stop	loop:for/break/brace/repeat
+stop	loop:for/break/ifb/while
+stop	loop:for/break/arg1/inner
+stop	loop:for/break/arg2/for
+stop	loop:for/break/argb/repeat
+stop	loop:for/break/argparen/while
+stop	loop:for/break/argif/inner
+stop	loop:for/break/neg/for
+stop	loop:for/break/sum2/repeat
+stop	loop:for/break/idx/while
+stop	loop:for/break/prom/inner
+stop	loop:for/break/guard/for
+stop	loop:for/break/guard2/repeat
+stop	loop:for/next/a1/while
+stop	loop:for/next/a2/inner
+stop	loop:for/next/b2/for
+stop	loop:for/next/xb/repeat
+stop	loop:for/next/bx/while
+stop	loop:for/next/tag/inner
+stop	loop:for/next/paren/repeat
+stop	loop:for/next/brace/while
+stop	loop:for/next/ifb/inner
+stop	loop:for/next/arg1/for
+stop	loop:for/next/arg2/repeat
+stop	loop:for/next/argb/while
+stop	loop:for/next/argparen/inner
+stop	loop:for/next/argif/for
+stop	loop:for/next/neg/repeat
+stop	loop:for/next/sum2/while
+stop	loop:for/next/idx/inner
+stop	loop:for/next/prom/for
+stop	loop:for/next/guard/repeat
+stop	loop:for/next/guard2/while
+stop	loop:if/break/a1/inner
+stop	loop:if/break/tag/for
+stop	loop:if/break/paren/while
+stop	loop:if/break/brace/inner
+stop	loop:if/break/ifb/for
+stop	loop:if/break/arg1/repeat
+stop	loop:if/break/argparen/for
+stop	loop:if/break/argif/repeat
+stop	loop:if/break/neg/while
+stop	loop:if/break/sum2/inner
+stop	loop:if/break/idx/for
+stop	loop:if/break/prom/repeat
+stop	loop:if/break/guard/while
+stop	loop:if/next/a1/for
+stop	loop:if/next/tag/repeat
+stop	loop:if/next/paren/inner
+stop	loop:if/next/brace/for
+stop	loop:if/next/ifb/repeat
+stop	loop:if/next/arg1/while
+stop	loop:if/next/argparen/repeat
+stop	loop:if/next/argif/while
+stop	loop:if/next/neg/inner
+stop	loop:if/next/sum2/for
+stop	loop:if/next/idx/repeat
+stop	loop:if/next/prom/while
+stop	loop:if/next/guard/inner
+stop	loop:||/next/a1/for
+stop	loop:||/next/tag/repeat
+stop	loop:||/next/paren/inner
+stop	loop:||/next/brace/for
+stop	loop:||/next/ifb/repeat
+stop	loop:||/next/arg1/while
+stop	loop:||/next/argparen/repeat
+stop	loop:||/next/argif/while
+stop	loop:||/next/neg/inner
+stop	loop:||/next/sum2/for
+stop	loop:||/next/idx/repeat
+stop	loop:||/next/prom/while
+stop	loop:||/next/guard/inner
+stop	noloop:&&/1
+stop	noloop:.Internal/0
+stop	noloop:browser/0
+stop	noloop:for/2
+stop	noloop:function/0
+stop	noloop:if/1
+stop	noloop:while/tag1
+stop	noloop:||/0
+stop	top:loop:<-/break/a1/while
+stop	top:loop:<-/break/b3/for
+stop	top:loop:<-/break/argb/while
+stop	top:loop:<-/break/neg/repeat
+stop	top:loop:<-/break/prom/for
+stop	top:loop:<-/next/a2/for
+stop	top:loop:<-/next/bx/inner
+stop	top:loop:<-/next/paren/while
+stop	top:loop:<-/next/arg1/repeat
+stop	top:loop:<-/next/argparen/for
+stop	top:loop:<-/next/sum2/inner
+stop	top:loop:<-/next/guard/while
+stop	top:loop:=/break/a2/while
+stop	top:loop:=/break/bx/repeat
+stop	top:loop:=/break/paren/for
+stop	top:loop:=/break/arg1/inner
+stop	top:loop:=/break/argparen/while
+stop	top:loop:=/break/sum2/repeat
+stop	top:loop:=/break/guard/for
+stop	top:loop:=/next/b2/for
+stop	top:loop:=/next/tag/inner
+stop	top:loop:=/next/brace/while
+stop	top:loop:=/next/arg2/repeat
+stop	top:loop:=/next/guard2/while
+run	m:m1/p/prom	V:"33 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/andr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m1/orr/rpt	V:-2L
+run	top:m:m1/andb/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/and3/for	V:-2L
+run	m:m1/andn/ho	V:-2L
+run	m:m1/dbl/prom	V:-7L
+run	m:m1/tern/fn	V:"-8 -2 -3"
+run	m:m1/sq/rpt	V:-1L
+run	top:m:m1/sqif/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/cr/for	V:-1L
+run	m:m1/lenr/ho	V:-1L
+run	m:m1/maxr/prom	V:-1L
+run	m:m1/ifr1/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m1/ifr2/rpt	V:-2L
+run	top:m:m1/ifand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/ifand2/for	V:-3L
+run	m:m1/ifno/ho	V:-2L
+run	m:m1/ifsq/prom	V:-2L
+run	m:m1/swr/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/swand/rpt	V:-2L
+run	top:m:m1/swsq/top	V:"12 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/andsw/for	V:-2L
+run	m:m1/sub/ho	V:-1L
+run	m:m1/sub2/prom	V:-2L
+run	m:m1/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:m1/rep/rpt	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:m1/rep2/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/rep3/for	V:-2L
+run	m:m1/forb/ho	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/whl/prom	V:"33 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/andnx/fn	ERROR: no loop for break/next, jumping to top level
+run	m:m1/plus/rpt	V:-2L
+run	top:m:m1/neg/top	V:"12 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/call/for	V:-1L
+run	m:m1/andq/ho	V:-2L
+run	m:m1/orif/prom	V:-2L
+run	m:m2/p/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/andr/rpt	V:-2L
+run	top:m:m2/orr/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/andb/for	V:-2L
+run	m:m2/and3/ho	V:-2L
+run	m:m2/andn/prom	V:-2L
+run	m:m2/dbl/fn	V:"-7 -2 -3"
+run	m:m2/tern/rpt	V:-8L
+run	top:m:m2/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/sqif/for	V:-2L
+run	m:m2/cr/ho	V:-1L
+run	m:m2/lenr/prom	V:-1L
+run	m:m2/maxr/fn	V:"-1 -2 -3"
+run	m:m2/ifr1/rpt	V:-2L
+run	top:m:m2/ifr2/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/ifand/for	V:-2L
+run	m:m2/ifand2/ho	V:-3L
+run	m:m2/ifno/prom	V:-2L
+run	m:m2/ifsq/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m2/swr/rpt	V:-2L
+run	top:m:m2/swand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/swsq/for	V:-2L
+run	m:m2/andsw/ho	V:-2L
+run	m:m2/sub/prom	V:-1L
+run	m:m2/sub2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m2/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:m2/rep/top	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/rep2/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/rep3/ho	V:-2L
+run	m:m2/forb/prom	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/whl/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/andnx/rpt	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:m2/plus/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/neg/for	V:-2L
+run	m:m2/call/ho	V:-1L
+run	m:m2/andq/prom	V:-2L
+run	m:m2/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/p/rpt	V:-2L
+run	top:m:m11/andr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/orr/for	V:-7L
+run	m:m11/andb/ho	V:-8L
+run	m:m11/and3/prom	V:-1L
+run	m:m11/andn/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m11/dbl/rpt	V:-7L
+run	top:m:m11/tern/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/sq/for	V:-1L
+run	m:m11/sqif/ho	V:-2L
+run	m:m11/cr/prom	V:-1L
+run	m:m11/lenr/fn	V:"-1 -2 -3"
+run	m:m11/maxr/rpt	V:-1L
+run	top:m:m11/ifr1/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/ifr2/for	V:-2L
+run	m:m11/ifand/ho	V:-2L
+run	m:m11/ifand2/prom	V:-2L
+run	m:m11/ifno/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m11/ifsq/rpt	V:-2L
+run	top:m:m11/swr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/swand/for	V:-2L
+run	m:m11/swsq/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:m11/andsw/prom	V:-2L
+run	m:m11/sub/fn	V:"-1 -2 -3"
+run	m:m11/sub2/rpt	V:-2L
+run	top:m:m11/subl/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:m11/rep/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/rep2/ho	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/rep3/prom	V:-2L
+run	m:m11/forb/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m11/whl/rpt	V:-1L
+run	top:m:m11/andnx/top	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/plus/for	V:-2L
+run	m:m11/neg/ho	V:-2L
+run	m:m11/call/prom	V:-1L
+run	m:m11/andq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:m11/orif/rpt	V:-2L
+run	top:m:a1/p/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/andr/for	V:-2L
+run	m:a1/orr/ho	V:-2L
+run	m:a1/andb/prom	V:-2L
+run	m:a1/and3/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a1/andn/rpt	V:-2L
+run	top:m:a1/dbl/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/tern/for	V:-8L
+run	m:a1/sq/ho	V:-1L
+run	m:a1/sqif/prom	V:-2L
+run	m:a1/cr/fn	V:"-1 -2 -3"
+run	m:a1/lenr/rpt	V:-1L
+run	top:m:a1/maxr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/ifr1/for	V:-2L
+run	m:a1/ifr2/ho	V:-2L
+run	m:a1/ifand/prom	V:-2L
+run	m:a1/ifand2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -3"
+run	m:a1/ifno/rpt	V:-2L
+run	top:m:a1/ifsq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/swr/for	V:-2L
+run	m:a1/swand/ho	V:-2L
+run	m:a1/swsq/prom	V:-2L
+run	m:a1/andsw/fn	ERROR: invalid 'y' type in 'x && y'
+run	m:a1/sub/rpt	V:-1L
+run	top:m:a1/sub2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/subl/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:a1/rep/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/rep2/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/rep3/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a1/forb/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:a1/whl/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/andnx/for	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/plus/ho	V:-2L
+run	m:a1/neg/prom	V:-2L
+run	m:a1/call/fn	V:"-1 -2 -3"
+run	m:a1/andq/rpt	V:-2L
+run	top:m:a1/orif/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/p/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/andr/ho	V:-2L
+run	m:a2/orr/prom	V:-2L
+run	m:a2/andb/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a2/and3/rpt	V:-2L
+run	top:m:a2/andn/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/dbl/for	V:-7L
+run	m:a2/tern/ho	V:-8L
+run	m:a2/sq/prom	V:-1L
+run	m:a2/sqif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a2/cr/rpt	V:-1L
+run	top:m:a2/lenr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/maxr/for	V:-1L
+run	m:a2/ifr1/ho	V:-2L
+run	m:a2/ifr2/prom	V:-2L
+run	m:a2/ifand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -9"
+run	m:a2/ifand2/rpt	V:-3L
+run	top:m:a2/ifno/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/ifsq/for	V:-2L
+run	m:a2/swr/ho	V:-2L
+run	m:a2/swand/prom	V:-2L
+run	m:a2/swsq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/andsw/rpt	V:-2L
+run	top:m:a2/sub/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/sub2/for	V:-2L
+run	m:a2/subl/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:a2/rep/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/rep2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/rep3/rpt	V:-2L
+run	top:m:a2/forb/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/whl/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/andnx/ho	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/plus/prom	V:-2L
+run	m:a2/neg/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a2/call/rpt	V:-1L
+run	top:m:a2/andq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/orif/for	V:-2L
+run	m:a3/p/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 9 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/andr/prom	V:-2L
+run	m:a3/orr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 9 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a3/andb/rpt	V:-2L
+run	top:m:a3/and3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/andn/for	V:-2L
+run	m:a3/dbl/ho	V:-7L
+run	m:a3/tern/prom	V:-8L
+run	m:a3/sq/fn	V:"-1 -2 -3"
+run	m:a3/sqif/rpt	V:-2L
+run	top:m:a3/cr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/lenr/for	V:-1L
+run	m:a3/maxr/ho	V:-1L
+run	m:a3/ifr1/prom	V:-2L
+run	m:a3/ifr2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a3/ifand/rpt	V:-2L
+run	top:m:a3/ifand2/top	V:"23 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/ifno/for	V:-2L
+run	m:a3/ifsq/ho	V:-2L
+run	m:a3/swr/prom	V:-2L
+run	m:a3/swand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 9 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/swsq/rpt	V:-2L
+run	top:m:a3/andsw/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/sub/for	V:-1L
+run	m:a3/sub2/ho	V:-2L
+run	m:a3/subl/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:a3/rep/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/rep2/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:a3/rep3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/forb/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/whl/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 9 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/andnx/prom	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/plus/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a3/neg/rpt	V:-2L
+run	top:m:a3/call/top	V:-1L
+run	m:a3/andq/for	V:-2L
+run	m:a3/orif/ho	V:-2L
+run	m:a12/p/prom	V:-1L
+run	m:a12/andr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a12/orr/rpt	V:-1L
+run	top:m:a12/andb/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/and3/for	V:-1L
+run	m:a12/andn/ho	V:-2L
+run	m:a12/dbl/prom	V:-7L
+run	m:a12/tern/fn	V:"-8 -2 -3"
+run	m:a12/sq/rpt	V:-1L
+run	top:m:a12/sqif/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/cr/for	V:-1L
+run	m:a12/lenr/ho	V:-1L
+run	m:a12/maxr/prom	V:-1L
+run	m:a12/ifr1/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:a12/ifr2/rpt	V:-2L
+run	top:m:a12/ifand/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/ifand2/for	V:-2L
+run	m:a12/ifno/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:a12/ifsq/prom	V:-2L
+run	m:a12/swr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/swand/rpt	V:-2L
+run	top:m:a12/swsq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/andsw/for	V:-2L
+run	m:a12/sub/ho	V:-1L
+run	m:a12/sub2/prom	V:-2L
+run	m:a12/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:a12/rep/rpt	V:-1L
+run	top:m:a12/rep2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/rep3/for	V:-2L
+run	m:a12/forb/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 9 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/whl/prom	V:-2L
+run	m:a12/andnx/fn	ERROR: no loop for break/next, jumping to top level
+run	m:a12/plus/rpt	V:-2L
+run	top:m:a12/neg/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/call/for	V:-1L
+run	m:a12/andq/ho	V:-7L
+run	m:a12/orif/prom	V:-8L
+run	m:mm1/p/fn	V:"1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/andr/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:mm1/orr/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/andb/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/and3/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/andn/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/dbl/fn	V:"-7 -2 -3"
+run	m:mm1/tern/rpt	V:-8L
+run	top:m:mm1/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/sqif/for	V:-2L
+run	m:mm1/cr/ho	V:-1L
+run	m:mm1/lenr/prom	V:-1L
+run	m:mm1/maxr/fn	V:"-1 -2 -3"
+run	m:mm1/ifr1/rpt	V:-2L
+run	top:m:mm1/ifr2/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/ifand/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/ifand2/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/ifno/prom	ERROR: attempt to select less than one element in get1index
+run	m:mm1/ifsq/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:mm1/swr/rpt	V:-2L
+run	top:m:mm1/swand/top	V:"12 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/swsq/for	V:-2L
+run	m:mm1/andsw/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/sub/prom	V:-1L
+run	m:mm1/sub2/fn	ERROR: attempt to select less than one element in get1index
+run	m:mm1/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:mm1/rep/top	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/rep2/for	ERROR: attempt to select less than one element in get1index
+run	m:mm1/rep3/ho	V:-2L
+run	m:mm1/forb/prom	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/whl/fn	V:"1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/andnx/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:mm1/plus/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/neg/for	V:-2L
+run	m:mm1/call/ho	V:-1L
+run	m:mm1/andq/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm1/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/p/rpt	V:"33 0 0 1 2 3 2 3 a b c 9 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:mm2/andr/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/orr/for	V:-2L
+run	m:mm2/andb/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/and3/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/andn/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/dbl/rpt	V:-7L
+run	top:m:mm2/tern/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/sq/for	V:-1L
+run	m:mm2/sqif/ho	V:-2L
+run	m:mm2/cr/prom	V:-1L
+run	m:mm2/lenr/fn	V:"-1 -2 -3"
+run	m:mm2/maxr/rpt	V:-1L
+run	top:m:mm2/ifr1/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/ifr2/for	V:-2L
+run	m:mm2/ifand/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/ifand2/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/ifno/fn	ERROR: attempt to select less than one element in get1index
+run	m:mm2/ifsq/rpt	V:-2L
+run	top:m:mm2/swr/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/swand/for	V:-2L
+run	m:mm2/swsq/ho	V:-2L
+run	m:mm2/andsw/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/sub/fn	V:"-1 -2 -3"
+run	m:mm2/sub2/rpt	ERROR: attempt to select less than one element in get1index
+run	top:m:mm2/subl/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/rep/for	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/rep2/ho	ERROR: attempt to select less than one element in get1index
+run	m:mm2/rep3/prom	V:-2L
+run	m:mm2/forb/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/whl/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:mm2/andnx/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/plus/for	V:-2L
+run	m:mm2/neg/ho	V:-2L
+run	m:mm2/call/prom	V:-1L
+run	m:mm2/andq/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:mm2/orif/rpt	V:-2L
+run	top:m:v/p/top	V:"33 0 0 9 9 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/andr/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/orr/ho	V:-2L
+run	m:v/andb/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/and3/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/andn/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:v/dbl/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/tern/for	V:-8L
+run	m:v/sq/ho	V:-1L
+run	m:v/sqif/prom	V:-2L
+run	m:v/cr/fn	V:"-1 -2 -3"
+run	m:v/lenr/rpt	V:-1L
+run	top:m:v/maxr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/ifr1/for	V:-2L
+run	m:v/ifr2/ho	V:-2L
+run	m:v/ifand/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/ifand2/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/ifno/rpt	ERROR: attempt to select less than one element in OneIndex
+run	top:m:v/ifsq/top	V:"12 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/swr/for	V:-2L
+run	m:v/swand/ho	V:-2L
+run	m:v/swsq/prom	V:-2L
+run	m:v/andsw/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/sub/rpt	V:-1L
+run	top:m:v/sub2/top	ERROR: attempt to select less than one element in OneIndex
+run	m:v/subl/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/rep/ho	V:"33 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/rep2/prom	ERROR: attempt to select less than one element in OneIndex
+run	m:v/rep3/fn	V:"1 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:v/forb/rpt	V:"33 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:v/whl/top	V:"33 0 0 1 2 3 9 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/andnx/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v/plus/ho	V:-2L
+run	m:v/neg/prom	V:-2L
+run	m:v/call/fn	V:"-1 -2 -3"
+run	m:v/andq/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:v/orif/top	V:"12 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/p/for	V:"33 0 0 9 9 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/andr/ho	V:-2L
+run	m:v1/orr/prom	V:-2L
+run	m:v1/andb/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:v1/and3/rpt	V:-2L
+run	top:m:v1/andn/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/dbl/for	V:-7L
+run	m:v1/tern/ho	V:-8L
+run	m:v1/sq/prom	V:-1L
+run	m:v1/sqif/fn	V:"1 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:v1/cr/rpt	V:-1L
+run	top:m:v1/lenr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/maxr/for	V:-1L
+run	m:v1/ifr1/ho	V:-2L
+run	m:v1/ifr2/prom	V:-2L
+run	m:v1/ifand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -9"
+run	m:v1/ifand2/rpt	V:-3L
+run	top:m:v1/ifno/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/ifsq/for	V:-2L
+run	m:v1/swr/ho	V:-2L
+run	m:v1/swand/prom	V:-2L
+run	m:v1/swsq/fn	V:"1 0 0 1 2 3 9 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/andsw/rpt	V:-2L
+run	top:m:v1/sub/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/sub2/for	V:-2L
+run	m:v1/subl/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:v1/rep/prom	V:"33 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/rep2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/rep3/rpt	V:-2L
+run	top:m:v1/forb/top	V:"33 0 0 9 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/whl/for	V:"33 0 0 1 2 3 9 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/andnx/ho	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/plus/prom	V:-2L
+run	m:v1/neg/fn	V:"1 0 0 9 9 9 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:v1/call/rpt	V:-1L
+run	top:m:v1/andq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/orif/for	V:-2L
+run	m:g1/p/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 9 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/andr/prom	V:-2L
+run	m:g1/orr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 9 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g1/andb/rpt	V:-2L
+run	top:m:g1/and3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/andn/for	V:-2L
+run	m:g1/dbl/ho	V:-7L
+run	m:g1/tern/prom	V:-8L
+run	m:g1/sq/fn	V:"-1 -2 -3"
+run	m:g1/sqif/rpt	V:-2L
+run	top:m:g1/cr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/lenr/for	V:-1L
+run	m:g1/maxr/ho	V:-1L
+run	m:g1/ifr1/prom	V:-2L
+run	m:g1/ifr2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g1/ifand/rpt	V:-2L
+run	top:m:g1/ifand2/top	V:"23 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/ifno/for	V:-2L
+run	m:g1/ifsq/ho	V:-2L
+run	m:g1/swr/prom	V:-2L
+run	m:g1/swand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 9 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/swsq/rpt	V:-2L
+run	top:m:g1/andsw/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/sub/for	V:-1L
+run	m:g1/sub2/ho	V:-2L
+run	m:g1/subl/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g1/rep/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/rep2/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:g1/rep3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/forb/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/whl/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 9 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/andnx/prom	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/plus/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g1/neg/rpt	V:-2L
+run	top:m:g1/call/top	V:-1L
+run	m:g1/andq/for	V:-2L
+run	m:g1/orif/ho	V:-2L
+run	m:g2/p/prom	ERROR: incorrect number of subscripts on matrix
+run	m:g2/andr/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/orr/rpt	V:-2L
+run	top:m:g2/andb/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/and3/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/andn/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/dbl/prom	V:-7L
+run	m:g2/tern/fn	V:"-8 -2 -3"
+run	m:g2/sq/rpt	V:-1L
+run	top:m:g2/sqif/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/cr/for	V:-1L
+run	m:g2/lenr/ho	V:-1L
+run	m:g2/maxr/prom	V:-1L
+run	m:g2/ifr1/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g2/ifr2/rpt	V:-2L
+run	top:m:g2/ifand/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/ifand2/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/ifno/ho	ERROR: attempt to select less than one element in get1index
+run	m:g2/ifsq/prom	V:-2L
+run	m:g2/swr/fn	ERROR: incorrect number of subscripts on matrix
+run	m:g2/swand/rpt	ERROR: incorrect number of subscripts on matrix
+run	top:m:g2/swsq/top	ERROR: incorrect number of subscripts on matrix
+run	m:g2/andsw/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/sub/ho	V:-1L
+run	m:g2/sub2/prom	ERROR: attempt to select less than one element in get1index
+run	m:g2/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/rep/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:g2/rep2/top	ERROR: attempt to select less than one element in get1index
+run	m:g2/rep3/for	V:-2L
+run	m:g2/forb/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/whl/prom	ERROR: incorrect number of subscripts on matrix
+run	m:g2/andnx/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/plus/rpt	V:-2L
+run	top:m:g2/neg/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/call/for	V:-1L
+run	m:g2/andq/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:g2/orif/prom	V:-2L
+run	m:g3/p/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/andr/rpt	V:-2L
+run	top:m:g3/orr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/andb/for	V:-2L
+run	m:g3/and3/ho	V:-2L
+run	m:g3/andn/prom	V:-2L
+run	m:g3/dbl/fn	V:"-7 -2 -3"
+run	m:g3/tern/rpt	V:-8L
+run	top:m:g3/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/sqif/for	V:-2L
+run	m:g3/cr/ho	V:-1L
+run	m:g3/lenr/prom	V:-1L
+run	m:g3/maxr/fn	V:"-1 -2 -3"
+run	m:g3/ifr1/rpt	V:-2L
+run	top:m:g3/ifr2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/ifand/for	V:-2L
+run	m:g3/ifand2/ho	V:-3L
+run	m:g3/ifno/prom	V:-2L
+run	m:g3/ifsq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g3/swr/rpt	V:-2L
+run	top:m:g3/swand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/swsq/for	V:-2L
+run	m:g3/andsw/ho	V:-2L
+run	m:g3/sub/prom	V:-1L
+run	m:g3/sub2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:g3/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:g3/rep/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/rep2/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/rep3/ho	V:-2L
+run	m:g3/forb/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/whl/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/andnx/rpt	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:g3/plus/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/neg/for	V:-2L
+run	m:g3/call/ho	V:-1L
+run	m:g3/andq/prom	V:-2L
+run	m:g3/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 2 9 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/p/rpt	V:"33 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:gg/andr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/orr/for	V:-2L
+run	m:gg/andb/ho	V:-2L
+run	m:gg/and3/prom	V:-2L
+run	m:gg/andn/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/dbl/rpt	V:-7L
+run	top:m:gg/tern/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/sq/for	V:-1L
+run	m:gg/sqif/ho	V:-2L
+run	m:gg/cr/prom	V:-1L
+run	m:gg/lenr/fn	V:"-1 -2 -3"
+run	m:gg/maxr/rpt	V:-1L
+run	top:m:gg/ifr1/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/ifr2/for	V:-2L
+run	m:gg/ifand/ho	V:-2L
+run	m:gg/ifand2/prom	V:-3L
+run	m:gg/ifno/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg/ifsq/rpt	V:-2L
+run	top:m:gg/swr/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/swand/for	V:-2L
+run	m:gg/swsq/ho	V:-2L
+run	m:gg/andsw/prom	V:-2L
+run	m:gg/sub/fn	V:"-1 -2 -3"
+run	m:gg/sub2/rpt	V:-2L
+run	top:m:gg/subl/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:gg/rep/for	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/rep2/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/rep3/prom	V:-2L
+run	m:gg/forb/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/whl/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:gg/andnx/top	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/plus/for	V:-2L
+run	m:gg/neg/ho	V:-2L
+run	m:gg/call/prom	V:-1L
+run	m:gg/andq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg/orif/rpt	V:-2L
+run	top:m:gg2/p/top	V:"33 0 0 1 2 3 2 3 a b c 9 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/andr/for	V:-2L
+run	m:gg2/orr/ho	V:-2L
+run	m:gg2/andb/prom	V:-2L
+run	m:gg2/and3/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg2/andn/rpt	V:-2L
+run	top:m:gg2/dbl/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/tern/for	V:-8L
+run	m:gg2/sq/ho	V:-1L
+run	m:gg2/sqif/prom	V:-2L
+run	m:gg2/cr/fn	V:"-1 -2 -3"
+run	m:gg2/lenr/rpt	V:-1L
+run	top:m:gg2/maxr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/ifr1/for	V:-2L
+run	m:gg2/ifr2/ho	V:-2L
+run	m:gg2/ifand/prom	V:-2L
+run	m:gg2/ifand2/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -3"
+run	m:gg2/ifno/rpt	V:-2L
+run	top:m:gg2/ifsq/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/swr/for	V:-2L
+run	m:gg2/swand/ho	V:-2L
+run	m:gg2/swsq/prom	V:-2L
+run	m:gg2/andsw/fn	ERROR: invalid 'y' type in 'x && y'
+run	m:gg2/sub/rpt	V:-1L
+run	top:m:gg2/sub2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/subl/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:gg2/rep/ho	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/rep2/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/rep3/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg2/forb/rpt	V:"33 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:gg2/whl/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/andnx/for	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/plus/ho	V:-2L
+run	m:gg2/neg/prom	V:-2L
+run	m:gg2/call/fn	V:"-1 -2 -3"
+run	m:gg2/andq/rpt	V:-2L
+run	top:m:gg2/orif/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/p/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/andr/ho	V:-2L
+run	m:gg3/orr/prom	V:-2L
+run	m:gg3/andb/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg3/and3/rpt	V:-2L
+run	top:m:gg3/andn/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/dbl/for	V:-7L
+run	m:gg3/tern/ho	V:-8L
+run	m:gg3/sq/prom	V:-1L
+run	m:gg3/sqif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg3/cr/rpt	V:-1L
+run	top:m:gg3/lenr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/maxr/for	V:-1L
+run	m:gg3/ifr1/ho	V:-2L
+run	m:gg3/ifr2/prom	V:-2L
+run	m:gg3/ifand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -9"
+run	m:gg3/ifand2/rpt	V:-3L
+run	top:m:gg3/ifno/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/ifsq/for	V:-2L
+run	m:gg3/swr/ho	V:-2L
+run	m:gg3/swand/prom	V:-2L
+run	m:gg3/swsq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/andsw/rpt	V:-2L
+run	top:m:gg3/sub/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/sub2/for	V:-2L
+run	m:gg3/subl/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:gg3/rep/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/rep2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/rep3/rpt	V:-2L
+run	top:m:gg3/forb/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/whl/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 9 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/andnx/ho	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/plus/prom	V:-2L
+run	m:gg3/neg/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 9 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:gg3/call/rpt	V:-1L
+run	top:m:gg3/andq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/orif/for	V:-2L
+run	m:nm/p/ho	V:"33 0 0 1 2 3 2 3 z z c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/andr/prom	V:-2L
+run	m:nm/orr/fn	V:"1 0 0 1 2 3 2 3 z z z 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:nm/andb/rpt	V:-2L
+run	top:m:nm/and3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/andn/for	V:-2L
+run	m:nm/dbl/ho	V:-7L
+run	m:nm/tern/prom	V:-8L
+run	m:nm/sq/fn	V:"-1 -2 -3"
+run	m:nm/sqif/rpt	V:-2L
+run	top:m:nm/cr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/lenr/for	V:-1L
+run	m:nm/maxr/ho	V:-1L
+run	m:nm/ifr1/prom	V:-2L
+run	m:nm/ifr2/fn	V:"1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:nm/ifand/rpt	V:-2L
+run	top:m:nm/ifand2/top	V:"23 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/ifno/for	V:-2L
+run	m:nm/ifsq/ho	V:-2L
+run	m:nm/swr/prom	V:-2L
+run	m:nm/swand/fn	V:"1 0 0 1 2 3 2 3 a z c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/swsq/rpt	V:-2L
+run	top:m:nm/andsw/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/sub/for	V:-1L
+run	m:nm/sub2/ho	V:-2L
+run	m:nm/subl/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:nm/rep/fn	V:"1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/rep2/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:nm/rep3/top	V:"12 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/forb/for	V:"33 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/whl/ho	V:"33 0 0 1 2 3 2 3 a z c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/andnx/prom	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/plus/fn	V:"1 0 0 1 2 3 2 3 z b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:nm/neg/rpt	V:-2L
+run	top:m:nm/call/top	V:-1L
+run	m:nm/andq/for	V:-2L
+run	m:nm/orif/ho	V:-2L
+run	m:e1/p/prom	V:"33 0 0 1 2 3 2 3 a b c 9 9 9 9 9 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/andr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:e1/orr/rpt	V:-2L
+run	top:m:e1/andb/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/and3/for	V:-2L
+run	m:e1/andn/ho	V:-2L
+run	m:e1/dbl/prom	V:-7L
+run	m:e1/tern/fn	V:"-8 -2 -3"
+run	m:e1/sq/rpt	V:-1L
+run	top:m:e1/sqif/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/cr/for	V:-1L
+run	m:e1/lenr/ho	V:-1L
+run	m:e1/maxr/prom	V:-1L
+run	m:e1/ifr1/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:e1/ifr2/rpt	V:-2L
+run	top:m:e1/ifand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/ifand2/for	V:-3L
+run	m:e1/ifno/ho	V:-2L
+run	m:e1/ifsq/prom	V:-2L
+run	m:e1/swr/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 9 3 9 5 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/swand/rpt	V:-2L
+run	top:m:e1/swsq/top	V:"12 0 0 1 2 3 2 3 a b c 1 9 3 9 5 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/andsw/for	V:-2L
+run	m:e1/sub/ho	V:-1L
+run	m:e1/sub2/prom	V:-2L
+run	m:e1/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:e1/rep/rpt	V:"33 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:e1/rep2/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/rep3/for	V:-2L
+run	m:e1/forb/ho	V:"33 0 0 1 2 3 2 3 a b c 9 2 9 4 9 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/whl/prom	V:"33 0 0 1 2 3 2 3 a b c 1 9 3 9 5 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/andnx/fn	ERROR: no loop for break/next, jumping to top level
+run	m:e1/plus/rpt	V:-2L
+run	top:m:e1/neg/top	V:"12 0 0 1 2 3 2 3 a b c 9 9 9 9 9 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/call/for	V:-1L
+run	m:e1/andq/ho	V:-2L
+run	m:e1/orif/prom	V:-2L
+run	m:e2/p/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/andr/rpt	V:-2L
+run	top:m:e2/orr/top	V:"12 0 0 1 2 3 2 3 a b c 9 9 9 9 9 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/andb/for	V:-2L
+run	m:e2/and3/ho	V:-2L
+run	m:e2/andn/prom	V:-2L
+run	m:e2/dbl/fn	V:"-7 -2 -3"
+run	m:e2/tern/rpt	V:-8L
+run	top:m:e2/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/sqif/for	V:-2L
+run	m:e2/cr/ho	V:-1L
+run	m:e2/lenr/prom	V:-1L
+run	m:e2/maxr/fn	V:"-1 -2 -3"
+run	m:e2/ifr1/rpt	V:-2L
+run	top:m:e2/ifr2/top	V:"12 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/ifand/for	V:-2L
+run	m:e2/ifand2/ho	V:-3L
+run	m:e2/ifno/prom	V:-2L
+run	m:e2/ifsq/fn	V:"1 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:e2/swr/rpt	V:-2L
+run	top:m:e2/swand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/swsq/for	V:-2L
+run	m:e2/andsw/ho	V:-2L
+run	m:e2/sub/prom	V:-1L
+run	m:e2/sub2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:e2/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:e2/rep/top	V:"33 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/rep2/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/rep3/ho	V:-2L
+run	m:e2/forb/prom	V:"33 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/whl/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/andnx/rpt	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:e2/plus/top	V:"12 0 0 1 2 3 2 3 a b c 9 9 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/neg/for	V:-2L
+run	m:e2/call/ho	V:-1L
+run	m:e2/andq/prom	V:-2L
+run	m:e2/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 9 9 9 9 9 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 9 9 9 9 9 9 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/p/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:in1/andr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/orr/for	V:-2L
+run	m:in1/andb/ho	V:-2L
+run	m:in1/and3/prom	V:-2L
+run	m:in1/andn/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 9 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/dbl/rpt	V:-7L
+run	top:m:in1/tern/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/sq/for	V:-1L
+run	m:in1/sqif/ho	V:-2L
+run	m:in1/cr/prom	V:-1L
+run	m:in1/lenr/fn	V:"-1 -2 -3"
+run	m:in1/maxr/rpt	V:-1L
+run	top:m:in1/ifr1/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/ifr2/for	V:-2L
+run	m:in1/ifand/ho	V:-2L
+run	m:in1/ifand2/prom	V:-3L
+run	m:in1/ifno/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in1/ifsq/rpt	V:-2L
+run	top:m:in1/swr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/swand/for	V:-2L
+run	m:in1/swsq/ho	V:-2L
+run	m:in1/andsw/prom	V:-2L
+run	m:in1/sub/fn	V:"-1 -2 -3"
+run	m:in1/sub2/rpt	V:-2L
+run	top:m:in1/subl/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:in1/rep/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/rep2/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/rep3/prom	V:-2L
+run	m:in1/forb/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/whl/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 9 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:in1/andnx/top	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/plus/for	V:-2L
+run	m:in1/neg/ho	V:-2L
+run	m:in1/call/prom	V:-1L
+run	m:in1/andq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in1/orif/rpt	V:-2L
+run	top:m:in2/p/top	V:"33 0 0 1 2 3 2 3 a b c 9 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/andr/for	V:-2L
+run	m:in2/orr/ho	V:-2L
+run	m:in2/andb/prom	V:-2L
+run	m:in2/and3/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in2/andn/rpt	V:-2L
+run	top:m:in2/dbl/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/tern/for	V:-8L
+run	m:in2/sq/ho	V:-1L
+run	m:in2/sqif/prom	V:-2L
+run	m:in2/cr/fn	V:"-1 -2 -3"
+run	m:in2/lenr/rpt	V:-1L
+run	top:m:in2/maxr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/ifr1/for	V:-2L
+run	m:in2/ifr2/ho	V:-2L
+run	m:in2/ifand/prom	V:-2L
+run	m:in2/ifand2/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -3"
+run	m:in2/ifno/rpt	V:-2L
+run	top:m:in2/ifsq/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/swr/for	V:-2L
+run	m:in2/swand/ho	V:-2L
+run	m:in2/swsq/prom	V:-2L
+run	m:in2/andsw/fn	ERROR: invalid 'y' type in 'x && y'
+run	m:in2/sub/rpt	V:-1L
+run	top:m:in2/sub2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/subl/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:in2/rep/ho	ERROR: subscript out of bounds
+run	m:in2/rep2/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/rep3/fn	V:"1 0 0 1 2 3 2 3 a b c 9 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in2/forb/rpt	ERROR: subscript out of bounds
+run	top:m:in2/whl/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/andnx/for	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/plus/ho	V:-2L
+run	m:in2/neg/prom	V:-2L
+run	m:in2/call/fn	V:"-1 -2 -3"
+run	m:in2/andq/rpt	V:-2L
+run	top:m:in2/orif/top	V:"12 0 0 1 2 3 2 3 a b c 9 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/p/for	ERROR: subscript out of bounds
+run	m:in3/andr/ho	V:-2L
+run	m:in3/orr/prom	ERROR: subscript out of bounds
+run	m:in3/andb/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in3/and3/rpt	V:-2L
+run	top:m:in3/andn/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/dbl/for	V:-7L
+run	m:in3/tern/ho	V:-8L
+run	m:in3/sq/prom	V:-1L
+run	m:in3/sqif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:in3/cr/rpt	V:-1L
+run	top:m:in3/lenr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/maxr/for	V:-1L
+run	m:in3/ifr1/ho	V:-2L
+run	m:in3/ifr2/prom	V:-2L
+run	m:in3/ifand/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -9"
+run	m:in3/ifand2/rpt	V:-3L
+run	top:m:in3/ifno/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/ifsq/for	V:-2L
+run	m:in3/swr/ho	V:-2L
+run	m:in3/swand/prom	ERROR: subscript out of bounds
+run	m:in3/swsq/fn	ERROR: subscript out of bounds
+run	m:in3/andsw/rpt	V:-2L
+run	top:m:in3/sub/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/sub2/for	V:-2L
+run	m:in3/subl/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:in3/rep/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/rep2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/rep3/rpt	V:-2L
+run	top:m:in3/forb/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 9 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/whl/for	ERROR: subscript out of bounds
+run	m:in3/andnx/ho	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/plus/prom	V:-2L
+run	m:in3/neg/fn	ERROR: subscript out of bounds
+run	m:in3/call/rpt	V:-1L
+run	top:m:in3/andq/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/orif/for	ERROR: subscript out of bounds
+run	m:r1/p/ho	V:"33 0 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/andr/prom	V:-2L
+run	m:r1/orr/fn	V:"1 0 2 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r1/andb/rpt	V:-2L
+run	top:m:r1/and3/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/andn/for	V:-2L
+run	m:r1/dbl/ho	V:-7L
+run	m:r1/tern/prom	V:-8L
+run	m:r1/sq/fn	V:"-1 -2 -3"
+run	m:r1/sqif/rpt	V:-2L
+run	top:m:r1/cr/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/lenr/for	V:-1L
+run	m:r1/maxr/ho	V:-1L
+run	m:r1/ifr1/prom	V:-2L
+run	m:r1/ifr2/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r1/ifand/rpt	V:-2L
+run	top:m:r1/ifand2/top	V:"23 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/ifno/for	V:-2L
+run	m:r1/ifsq/ho	V:-2L
+run	m:r1/swr/prom	V:-2L
+run	m:r1/swand/fn	V:"1 0 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/swsq/rpt	V:-2L
+run	top:m:r1/andsw/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/sub/for	V:-1L
+run	m:r1/sub2/ho	V:-2L
+run	m:r1/subl/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:r1/rep/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/rep2/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:r1/rep3/top	V:"12 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/forb/for	V:"33 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/whl/ho	V:"33 0 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/andnx/prom	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/plus/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r1/neg/rpt	V:-2L
+run	top:m:r1/call/top	V:-1L
+run	m:r1/andq/for	V:-2L
+run	m:r1/orif/ho	V:-2L
+run	m:r2/p/prom	V:"33 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/andr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r2/orr/rpt	V:-2L
+run	top:m:r2/andb/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/and3/for	V:-2L
+run	m:r2/andn/ho	V:-2L
+run	m:r2/dbl/prom	V:-7L
+run	m:r2/tern/fn	V:"-8 -2 -3"
+run	m:r2/sq/rpt	V:-1L
+run	top:m:r2/sqif/top	V:"12 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/cr/for	V:-1L
+run	m:r2/lenr/ho	V:-1L
+run	m:r2/maxr/prom	V:-1L
+run	m:r2/ifr1/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r2/ifr2/rpt	V:-2L
+run	top:m:r2/ifand/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/ifand2/for	V:-3L
+run	m:r2/ifno/ho	V:-2L
+run	m:r2/ifsq/prom	V:-2L
+run	m:r2/swr/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/swand/rpt	V:-2L
+run	top:m:r2/swsq/top	V:"12 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/andsw/for	V:-2L
+run	m:r2/sub/ho	V:-1L
+run	m:r2/sub2/prom	V:-2L
+run	m:r2/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:r2/rep/rpt	V:"33 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:r2/rep2/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/rep3/for	V:-2L
+run	m:r2/forb/ho	V:"33 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/whl/prom	V:"33 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/andnx/fn	ERROR: no loop for break/next, jumping to top level
+run	m:r2/plus/rpt	V:-2L
+run	top:m:r2/neg/top	V:"12 0 3 1 3 5 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/call/for	V:-1L
+run	m:r2/andq/ho	V:-2L
+run	m:r2/orif/prom	V:-2L
+run	m:r3/p/fn	V:"1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/andr/rpt	V:-2L
+run	top:m:r3/orr/top	V:"12 0 2 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/andb/for	V:-2L
+run	m:r3/and3/ho	V:-2L
+run	m:r3/andn/prom	V:-2L
+run	m:r3/dbl/fn	V:"-7 -2 -3"
+run	m:r3/tern/rpt	V:-8L
+run	top:m:r3/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/sqif/for	V:-2L
+run	m:r3/cr/ho	V:-1L
+run	m:r3/lenr/prom	V:-1L
+run	m:r3/maxr/fn	V:"-1 -2 -3"
+run	m:r3/ifr1/rpt	V:-2L
+run	top:m:r3/ifr2/top	V:"12 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/ifand/for	V:-2L
+run	m:r3/ifand2/ho	V:-3L
+run	m:r3/ifno/prom	V:-2L
+run	m:r3/ifsq/fn	V:"1 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r3/swr/rpt	V:-2L
+run	top:m:r3/swand/top	V:"12 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/swsq/for	V:-2L
+run	m:r3/andsw/ho	V:-2L
+run	m:r3/sub/prom	V:-1L
+run	m:r3/sub2/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:r3/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:r3/rep/top	V:"33 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/rep2/for	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/rep3/ho	V:-2L
+run	m:r3/forb/prom	V:"33 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/whl/fn	V:"1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/andnx/rpt	V:"13 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:r3/plus/top	V:"12 0 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/neg/for	V:-2L
+run	m:r3/call/ho	V:-1L
+run	m:r3/andq/prom	V:-2L
+run	m:r3/orif/fn	V:"1 0 2 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 2 1 3 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/p/rpt	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 9 3 4 5 6 1 2 3 4 5 6"
+run	top:m:c1/andr/top	V:-2L
+run	m:c1/orr/for	V:-2L
+run	m:c1/andb/ho	V:-2L
+run	m:c1/and3/prom	V:-2L
+run	m:c1/andn/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 9 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/dbl/rpt	V:-7L
+run	top:m:c1/tern/top	V:-8L
+run	m:c1/sq/for	V:-1L
+run	m:c1/sqif/ho	V:-2L
+run	m:c1/cr/prom	V:-1L
+run	m:c1/lenr/fn	V:"-1 -2 -3"
+run	m:c1/maxr/rpt	V:-1L
+run	top:m:c1/ifr1/top	V:-2L
+run	m:c1/ifr2/for	V:-2L
+run	m:c1/ifand/ho	V:-2L
+run	m:c1/ifand2/prom	V:-3L
+run	m:c1/ifno/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c1/ifsq/rpt	V:-2L
+run	top:m:c1/swr/top	V:-2L
+run	m:c1/swand/for	V:-2L
+run	m:c1/swsq/ho	V:-2L
+run	m:c1/andsw/prom	V:-2L
+run	m:c1/sub/fn	V:"-1 -2 -3"
+run	m:c1/sub2/rpt	V:-2L
+run	top:m:c1/subl/top	ERROR: attempt to select less than one element in integerOneIndex
+run	m:c1/rep/for	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/rep2/ho	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/rep3/prom	V:-2L
+run	m:c1/forb/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 1 200 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 1 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/whl/rpt	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 9 3 4 5 6 1 2 3 4 5 6"
+run	top:m:c1/andnx/top	V:"13 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/plus/for	V:-2L
+run	m:c1/neg/ho	V:-2L
+run	m:c1/call/prom	V:-1L
+run	m:c1/andq/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c1/orif/rpt	V:-2L
+run	top:m:c2/p/top	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 9 4 5 6 1 2 3 4 5 6"
+run	m:c2/andr/for	V:-2L
+run	m:c2/orr/ho	V:-2L
+run	m:c2/andb/prom	V:-2L
+run	m:c2/and3/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c2/andn/rpt	V:-2L
+run	top:m:c2/dbl/top	V:-7L
+run	m:c2/tern/for	V:-8L
+run	m:c2/sq/ho	V:-1L
+run	m:c2/sqif/prom	V:-2L
+run	m:c2/cr/fn	V:"-1 -2 -3"
+run	m:c2/lenr/rpt	V:-1L
+run	top:m:c2/maxr/top	V:-1L
+run	m:c2/ifr1/for	V:-2L
+run	m:c2/ifr2/ho	V:-2L
+run	m:c2/ifand/prom	V:-2L
+run	m:c2/ifand2/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 1 200 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -3"
+run	m:c2/ifno/rpt	V:-2L
+run	top:m:c2/ifsq/top	V:-2L
+run	m:c2/swr/for	V:-2L
+run	m:c2/swand/ho	V:-2L
+run	m:c2/swsq/prom	V:-2L
+run	m:c2/andsw/fn	ERROR: invalid 'y' type in 'x && y'
+run	m:c2/sub/rpt	V:-1L
+run	top:m:c2/sub2/top	V:-2L
+run	m:c2/subl/for	ERROR: attempt to select less than one element in integerOneIndex
+run	m:c2/rep/ho	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c2/rep2/prom	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c2/rep3/fn	V:"1 100 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c2/forb/rpt	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:c2/whl/top	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 9 4 5 6 1 2 3 4 5 6"
+run	m:c2/andnx/for	V:"13 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c2/plus/ho	V:-2L
+run	m:c2/neg/prom	V:-2L
+run	m:c2/call/fn	V:"-1 -2 -3"
+run	m:c2/andq/rpt	V:-2L
+run	top:m:c2/orif/top	V:-2L
+run	m:c3/p/for	V:"33 3 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/andr/ho	V:-2L
+run	m:c3/orr/prom	V:-2L
+run	m:c3/andb/fn	V:"1 1 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c3/and3/rpt	V:-2L
+run	top:m:c3/andn/top	V:-2L
+run	m:c3/dbl/for	V:-7L
+run	m:c3/tern/ho	V:-8L
+run	m:c3/sq/prom	V:-1L
+run	m:c3/sqif/fn	V:"1 1 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c3/cr/rpt	V:-1L
+run	top:m:c3/lenr/top	V:-1L
+run	m:c3/maxr/for	V:-1L
+run	m:c3/ifr1/ho	V:-2L
+run	m:c3/ifr2/prom	V:-2L
+run	m:c3/ifand/fn	V:"1 1 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -9"
+run	m:c3/ifand2/rpt	V:-3L
+run	top:m:c3/ifno/top	V:-2L
+run	m:c3/ifsq/for	V:-2L
+run	m:c3/swr/ho	V:-2L
+run	m:c3/swand/prom	V:-2L
+run	m:c3/swsq/fn	V:"1 1 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 3 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/andsw/rpt	V:-2L
+run	top:m:c3/sub/top	V:-1L
+run	m:c3/sub2/for	V:-2L
+run	m:c3/subl/ho	ERROR: attempt to select less than one element in integerOneIndex
+run	m:c3/rep/prom	V:"33 3 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/rep2/fn	V:"1 1 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 2 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 3 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/rep3/rpt	V:-2L
+run	top:m:c3/forb/top	V:"33 3 1 1 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/whl/for	V:"33 3 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/andnx/ho	V:"13 3 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/plus/prom	V:-2L
+run	m:c3/neg/fn	V:"1 1 2 1 2 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c3/call/rpt	V:-1L
+run	top:m:c3/andq/top	V:-2L
+run	m:c3/orif/for	V:-2L
+run	m:c4/p/ho	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 9 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/andr/prom	V:-2L
+run	m:c4/orr/fn	V:"1 101 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c4/andb/rpt	V:-2L
+run	top:m:c4/and3/top	V:-2L
+run	m:c4/andn/for	V:-2L
+run	m:c4/dbl/ho	V:-7L
+run	m:c4/tern/prom	V:-8L
+run	m:c4/sq/fn	V:"-1 -2 -3"
+run	m:c4/sqif/rpt	V:-2L
+run	top:m:c4/cr/top	V:-1L
+run	m:c4/lenr/for	V:-1L
+run	m:c4/maxr/ho	V:-1L
+run	m:c4/ifr1/prom	V:-2L
+run	m:c4/ifr2/fn	V:"1 101 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c4/ifand/rpt	V:-2L
+run	top:m:c4/ifand2/top	V:-3L
+run	m:c4/ifno/for	V:-2L
+run	m:c4/ifsq/ho	V:-2L
+run	m:c4/swr/prom	V:-2L
+run	m:c4/swand/fn	V:"1 101 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 9 3 4 5 6 1 2 3 4 5 6 -2 1 203 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/swsq/rpt	V:-2L
+run	top:m:c4/andsw/top	V:-2L
+run	m:c4/sub/for	V:-1L
+run	m:c4/sub2/ho	V:-2L
+run	m:c4/subl/prom	ERROR: attempt to select less than one element in integerOneIndex
+run	m:c4/rep/fn	V:"1 101 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 1 202 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 1 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/rep2/rpt	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:c4/rep3/top	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/forb/for	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/whl/ho	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 9 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/andnx/prom	V:"13 103 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/plus/fn	V:"1 101 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 9 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:c4/neg/rpt	V:-2L
+run	top:m:c4/call/top	V:-1L
+run	m:c4/andq/for	V:-2L
+run	m:c4/orif/ho	V:-2L
+run	m:sup/p/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 9 3 4 5 6"
+run	m:sup/andr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:sup/orr/rpt	V:-2L
+run	top:m:sup/andb/top	ERROR: object '.msm' not found
+run	m:sup/and3/for	V:-2L
+run	m:sup/andn/ho	V:-2L
+run	m:sup/dbl/prom	V:-7L
+run	m:sup/tern/fn	V:"-8 -2 -3"
+run	m:sup/sq/rpt	V:-1L
+run	top:m:sup/sqif/top	ERROR: object '.msm' not found
+run	m:sup/cr/for	V:-1L
+run	m:sup/lenr/ho	V:-1L
+run	m:sup/maxr/prom	V:-1L
+run	m:sup/ifr1/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 2 3 4 5 6 -2 -3"
+run	m:sup/ifr2/rpt	V:-2L
+run	top:m:sup/ifand/top	ERROR: object '.msm' not found
+run	m:sup/ifand2/for	V:-3L
+run	m:sup/ifno/ho	V:-2L
+run	m:sup/ifsq/prom	V:-2L
+run	m:sup/swr/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 9 3 4 5 6"
+run	m:sup/swand/rpt	V:-2L
+run	top:m:sup/swsq/top	ERROR: object '.msm' not found
+run	m:sup/andsw/for	V:-2L
+run	m:sup/sub/ho	V:-1L
+run	m:sup/sub2/prom	V:-2L
+run	m:sup/subl/fn	ERROR: attempt to select less than one element in integerOneIndex
+run	m:sup/rep/rpt	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 2 3 4 5 6"
+run	top:m:sup/rep2/top	ERROR: object '.msm' not found
+run	m:sup/rep3/for	V:-2L
+run	m:sup/forb/ho	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 9 2 3 4 5 6"
+run	m:sup/whl/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 9 3 4 5 6"
+run	m:sup/andnx/fn	ERROR: no loop for break/next, jumping to top level
+run	m:sup/plus/rpt	V:-2L
+run	top:m:sup/neg/top	ERROR: object '.msm' not found
+run	m:sup/call/for	V:-1L
+run	m:sup/andq/ho	V:-2L
+run	m:sup/orif/prom	V:-2L
+run	m:val/p/fn	V:"1 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/andr/rpt	V:-2L
+run	top:m:val/orr/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/andb/for	V:-2L
+run	m:val/and3/ho	V:-2L
+run	m:val/andn/prom	V:-2L
+run	m:val/dbl/fn	V:"-7 -2 -3"
+run	m:val/tern/rpt	V:-8L
+run	top:m:val/sq/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/sqif/for	V:-2L
+run	m:val/cr/ho	V:-1L
+run	m:val/lenr/prom	V:-1L
+run	m:val/maxr/fn	V:"-1 -2 -3"
+run	m:val/ifr1/rpt	V:-2L
+run	top:m:val/ifr2/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/ifand/for	V:-2L
+run	m:val/ifand2/ho	V:-3L
+run	m:val/ifno/prom	ERROR: number of items to replace is not a multiple of replacement length
+run	m:val/ifsq/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 -3"
+run	m:val/swr/rpt	V:-2L
+run	top:m:val/swand/top	V:"12 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/swsq/for	V:-2L
+run	m:val/andsw/ho	V:-2L
+run	m:val/sub/prom	V:-1L
+run	m:val/sub2/fn	ERROR: replacement has length zero
+run	m:val/subl/rpt	ERROR: attempt to select less than one element in integerOneIndex
+run	top:m:val/rep/top	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/rep2/for	ERROR: number of items to replace is not a multiple of replacement length
+run	m:val/rep3/ho	V:-2L
+run	m:val/forb/prom	V:"33 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/whl/fn	V:"1 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 1 0 0 1 2 3 2 3 a b c 2 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/andnx/rpt	V:"13 0 0 1 2 3 2 3 a b c 0 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:val/plus/top	V:"12 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/neg/for	V:-2L
+run	m:val/call/ho	V:-1L
+run	m:val/andq/prom	V:-2L
+run	m:val/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	top:m:m1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/ret/ho	V:-1L
+run	top:m:m11/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/ret/ho	V:-1L
+run	top:m:a2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/ret/ho	V:-1L
+run	top:m:a12/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/ret/ho	V:-1L
+run	top:m:mm2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/ret/ho	V:-1L
+run	top:m:v1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/ret/ho	V:-1L
+run	top:m:g2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/ret/ho	V:-1L
+run	top:m:gg/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/ret/ho	V:-1L
+run	top:m:gg3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/ret/ho	V:-1L
+run	top:m:e1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/ret/ho	V:-1L
+run	top:m:in1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/ret/ho	V:-1L
+run	top:m:in3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/ret/ho	V:-1L
+run	top:m:r2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/ret/ho	V:-1L
+run	top:m:c1/ret/top	V:-1L
+run	m:c2/ret/ho	V:-1L
+run	top:m:c3/ret/top	V:-1L
+run	m:c4/ret/ho	V:-1L
+run	top:m:sup/ret/top	ERROR: object '.msm' not found
+run	m:val/ret/ho	V:-1L
+run	x:ll/ifn/int/rep/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn/int/rep/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn/chr/whl/ret/tc	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/ifn/chr/whl/stp/tc	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/ifn/int/whc/ret/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn/int/whc/stp/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn/chr/rp2/ret/inv	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/ifn/chr/rp2/stp/inv	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/ifn2/int/rep/ret/loc	V:"end"
+run	x:ll/ifn2/int/rep/stp/loc	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn2/chr/whl/ret/wch	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/ifn2/chr/whl/stp/wch	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/ifn2/int/whc/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn2/int/whc/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/ifn2/chr/rp2/ret/tc	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/ifn2/chr/rp2/stp/tc	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/swn/int/rep/ret/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/swn/int/rep/stp/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/swn/chr/whl/ret/inv	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/swn/chr/whl/stp/inv	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/swn/int/whc/ret/loc	V:"end"
+run	x:ll/swn/int/whc/stp/loc	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/swn/chr/rp2/ret/wch	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/swn/chr/rp2/stp/wch	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/brn/int/rep/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/brn/int/rep/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/brn/chr/whl/ret/tc	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/brn/chr/whl/stp/tc	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/brn/int/whc/ret/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/brn/int/whc/stp/sw	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/brn/chr/rp2/ret/inv	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/brn/chr/rp2/stp/inv	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/and/int/rep/ret/loc	V:"end"
+run	x:ll/and/int/rep/stp/loc	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/and/chr/whl/ret/wch	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/and/chr/whl/stp/wch	V:list("v1", NULL, "v3", NULL, "v5")
+run	x:ll/and/int/whc/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/and/int/whc/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
+run	x:ll/and/chr/rp2/ret/tc	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:ll/and/chr/rp2/stp/tc	V:list("v1", NULL, "v3", NULL, "v5", NULL, "v7")
+run	x:vec/ifn/int/rep/ret/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn/int/rep/stp/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn/chr/whl/ret/inv	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/ifn/chr/whl/stp/inv	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/ifn/int/whc/ret/loc	V:"end"
+run	x:vec/ifn/int/whc/stp/loc	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn/chr/rp2/ret/wch	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/ifn/chr/rp2/stp/wch	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/ifn2/int/rep/ret/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn2/int/rep/stp/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn2/chr/whl/ret/tc	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/ifn2/chr/whl/stp/tc	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/ifn2/int/whc/ret/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn2/int/whc/stp/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/ifn2/chr/rp2/ret/inv	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/ifn2/chr/rp2/stp/inv	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/swn/int/rep/ret/loc	V:"end"
+run	x:vec/swn/int/rep/stp/loc	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/swn/chr/whl/ret/wch	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/swn/chr/whl/stp/wch	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/swn/int/whc/ret/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/swn/int/whc/stp/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/swn/chr/rp2/ret/tc	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/swn/chr/rp2/stp/tc	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/brn/int/rep/ret/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/brn/int/rep/stp/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/brn/chr/whl/ret/inv	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/brn/chr/whl/stp/inv	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/brn/int/whc/ret/loc	V:"end"
+run	x:vec/brn/int/whc/stp/loc	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/brn/chr/rp2/ret/wch	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/brn/chr/rp2/stp/wch	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/and/int/rep/ret/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/and/int/rep/stp/id	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/and/chr/whl/ret/tc	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/and/chr/whl/stp/tc	V:c("v1", NA, "v3", NA, "v5")
+run	x:vec/and/int/whc/ret/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/and/int/whc/stp/sw	V:c(10L, NA, 30L, NA, 50L)
+run	x:vec/and/chr/rp2/ret/inv	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:vec/and/chr/rp2/stp/inv	V:c("v1", NA, "v3", NA, "v5", NA, "v7")
+run	x:dol/ifn/int/rep/ret/loc	V:"end"
+run	x:dol/ifn/int/rep/stp/loc	V:list(a = 50L)
+run	x:dol/ifn/chr/whl/ret/wch	V:list(a = "v5")
+run	x:dol/ifn/chr/whl/stp/wch	V:list(a = "v5")
+run	x:dol/ifn/int/whc/ret/id	V:list(a = 50L)
+run	x:dol/ifn/int/whc/stp/id	V:list(a = 50L)
+run	x:dol/ifn/chr/rp2/ret/tc	V:list(a = "v7")
+run	x:dol/ifn/chr/rp2/stp/tc	V:list(a = "v7")
+run	x:dol/ifn2/int/rep/ret/sw	V:list(a = 50L)
+run	x:dol/ifn2/int/rep/stp/sw	V:list(a = 50L)
+run	x:dol/ifn2/chr/whl/ret/inv	V:list(a = "v5")
+run	x:dol/ifn2/chr/whl/stp/inv	V:list(a = "v5")
+run	x:dol/ifn2/int/whc/ret/loc	V:"end"
+run	x:dol/ifn2/int/whc/stp/loc	V:list(a = 50L)
+run	x:dol/ifn2/chr/rp2/ret/wch	V:list(a = "v7")
+run	x:dol/ifn2/chr/rp2/stp/wch	V:list(a = "v7")
+run	x:dol/swn/int/rep/ret/id	V:list(a = 50L)
+run	x:dol/swn/int/rep/stp/id	V:list(a = 50L)
+run	x:dol/swn/chr/whl/ret/tc	V:list(a = "v5")
+run	x:dol/swn/chr/whl/stp/tc	V:list(a = "v5")
+run	x:dol/swn/int/whc/ret/sw	V:list(a = 50L)
+run	x:dol/swn/int/whc/stp/sw	V:list(a = 50L)
+run	x:dol/swn/chr/rp2/ret/inv	V:list(a = "v7")
+run	x:dol/swn/chr/rp2/stp/inv	V:list(a = "v7")
+run	x:dol/brn/int/rep/ret/loc	V:"end"
+run	x:dol/brn/int/rep/stp/loc	V:list(a = 50L)
+run	x:dol/brn/chr/whl/ret/wch	V:list(a = "v5")
+run	x:dol/brn/chr/whl/stp/wch	V:list(a = "v5")
+run	x:dol/brn/int/whc/ret/id	V:list(a = 50L)
+run	x:dol/brn/int/whc/stp/id	V:list(a = 50L)
+run	x:dol/brn/chr/rp2/ret/tc	V:list(a = "v7")
+run	x:dol/brn/chr/rp2/stp/tc	V:list(a = "v7")
+run	x:dol/and/int/rep/ret/sw	V:list(a = 50L)
+run	x:dol/and/int/rep/stp/sw	V:list(a = 50L)
+run	x:dol/and/chr/whl/ret/inv	V:list(a = "v5")
+run	x:dol/and/chr/whl/stp/inv	V:list(a = "v5")
+run	x:dol/and/int/whc/ret/loc	V:"end"
+run	x:dol/and/int/whc/stp/loc	V:list(a = 50L)
+run	x:dol/and/chr/rp2/ret/wch	V:list(a = "v7")
+run	x:dol/and/chr/rp2/stp/wch	V:list(a = "v7")
+run	x:nam/ifn/int/rep/ret/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn/int/rep/stp/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn/chr/whl/ret/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/ifn/chr/whl/stp/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/ifn/int/whc/ret/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn/int/whc/stp/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn/chr/rp2/ret/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/ifn/chr/rp2/stp/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/ifn2/int/rep/ret/loc	V:"end"
+run	x:nam/ifn2/int/rep/stp/loc	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn2/chr/whl/ret/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/ifn2/chr/whl/stp/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/ifn2/int/whc/ret/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn2/int/whc/stp/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/ifn2/chr/rp2/ret/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/ifn2/chr/rp2/stp/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/swn/int/rep/ret/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/swn/int/rep/stp/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/swn/chr/whl/ret/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/swn/chr/whl/stp/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/swn/int/whc/ret/loc	V:"end"
+run	x:nam/swn/int/whc/stp/loc	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/swn/chr/rp2/ret/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/swn/chr/rp2/stp/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/brn/int/rep/ret/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/brn/int/rep/stp/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/brn/chr/whl/ret/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/brn/chr/whl/stp/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/brn/int/whc/ret/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/brn/int/whc/stp/sw	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/brn/chr/rp2/ret/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/brn/chr/rp2/stp/inv	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/and/int/rep/ret/loc	V:"end"
+run	x:nam/and/int/rep/stp/loc	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/and/chr/whl/ret/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/and/chr/whl/stp/wch	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, g = 7)
+run	x:nam/and/int/whc/ret/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/and/int/whc/stp/id	V:c("10" = 1, b = 2, "30" = 3, d = 4, "50" = 5, f = 6, g = 7)
+run	x:nam/and/chr/rp2/ret/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:nam/and/chr/rp2/stp/tc	V:c(v1 = 1, b = 2, v3 = 3, d = 4, v5 = 5, f = 6, v7 = 7)
+run	x:mat/ifn/int/rep/ret/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn/int/rep/stp/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn/chr/whl/ret/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn/chr/whl/stp/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn/int/whc/ret/loc	V:"end"
+run	x:mat/ifn/int/whc/stp/loc	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn/chr/rp2/ret/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn/chr/rp2/stp/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn2/int/rep/ret/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn2/int/rep/stp/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn2/chr/whl/ret/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn2/chr/whl/stp/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn2/int/whc/ret/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn2/int/whc/stp/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/ifn2/chr/rp2/ret/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/ifn2/chr/rp2/stp/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/swn/int/rep/ret/loc	V:"end"
+run	x:mat/swn/int/rep/stp/loc	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/swn/chr/whl/ret/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/swn/chr/whl/stp/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/swn/int/whc/ret/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/swn/int/whc/stp/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/swn/chr/rp2/ret/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/swn/chr/rp2/stp/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/brn/int/rep/ret/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/brn/int/rep/stp/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/brn/chr/whl/ret/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/brn/chr/whl/stp/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/brn/int/whc/ret/loc	V:"end"
+run	x:mat/brn/int/whc/stp/loc	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/brn/chr/rp2/ret/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/brn/chr/rp2/stp/wch	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/and/int/rep/ret/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/and/int/rep/stp/id	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/and/chr/whl/ret/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/and/chr/whl/stp/tc	V:structure(c("v1", "0", "v3", "0", "v5", "0", "0", "0", "0", "0",  "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/and/int/whc/ret/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/and/int/whc/stp/sw	V:structure(c(10L, 0L, 30L, 0L, 50L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,  0L, 0L), dim = c(7L, 2L))
+run	x:mat/and/chr/rp2/ret/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:mat/and/chr/rp2/stp/inv	V:structure(c("v1", "0", "v3", "0", "v5", "0", "v7", "0", "0",  "0", "0", "0", "0", "0"), dim = c(7L, 2L))
+run	x:att/ifn/int/rep/ret/loc	V:"end"
+run	x:att/ifn/int/rep/stp/loc	V:structure(1L, k = 50L)
+run	x:att/ifn/chr/whl/ret/wch	V:structure(1L, k = "v5")
+run	x:att/ifn/chr/whl/stp/wch	V:structure(1L, k = "v5")
+run	x:att/ifn/int/whc/ret/id	V:structure(1L, k = 50L)
+run	x:att/ifn/int/whc/stp/id	V:structure(1L, k = 50L)
+run	x:att/ifn/chr/rp2/ret/tc	V:structure(1L, k = "v7")
+run	x:att/ifn/chr/rp2/stp/tc	V:structure(1L, k = "v7")
+run	x:att/ifn2/int/rep/ret/sw	V:structure(1L, k = 50L)
+run	x:att/ifn2/int/rep/stp/sw	V:structure(1L, k = 50L)
+run	x:att/ifn2/chr/whl/ret/inv	V:structure(1L, k = "v5")
+run	x:att/ifn2/chr/whl/stp/inv	V:structure(1L, k = "v5")
+run	x:att/ifn2/int/whc/ret/loc	V:"end"
+run	x:att/ifn2/int/whc/stp/loc	V:structure(1L, k = 50L)
+run	x:att/ifn2/chr/rp2/ret/wch	V:structure(1L, k = "v7")
+run	x:att/ifn2/chr/rp2/stp/wch	V:structure(1L, k = "v7")
+run	x:att/swn/int/rep/ret/id	V:structure(1L, k = 50L)
+run	x:att/swn/int/rep/stp/id	V:structure(1L, k = 50L)
+run	x:att/swn/chr/whl/ret/tc	V:structure(1L, k = "v5")
+run	x:att/swn/chr/whl/stp/tc	V:structure(1L, k = "v5")
+run	x:att/swn/int/whc/ret/sw	V:structure(1L, k = 50L)
+run	x:att/swn/int/whc/stp/sw	V:structure(1L, k = 50L)
+run	x:att/swn/chr/rp2/ret/inv	V:structure(1L, k = "v7")
+run	x:att/swn/chr/rp2/stp/inv	V:structure(1L, k = "v7")
+run	x:att/brn/int/rep/ret/loc	V:"end"
+run	x:att/brn/int/rep/stp/loc	V:structure(1L, k = 50L)
+run	x:att/brn/chr/whl/ret/wch	V:structure(1L, k = "v5")
+run	x:att/brn/chr/whl/stp/wch	V:structure(1L, k = "v5")
+run	x:att/brn/int/whc/ret/id	V:structure(1L, k = 50L)
+run	x:att/brn/int/whc/stp/id	V:structure(1L, k = 50L)
+run	x:att/brn/chr/rp2/ret/tc	V:structure(1L, k = "v7")
+run	x:att/brn/chr/rp2/stp/tc	V:structure(1L, k = "v7")
+run	x:att/and/int/rep/ret/sw	V:structure(1L, k = 50L)
+run	x:att/and/int/rep/stp/sw	V:structure(1L, k = 50L)
+run	x:att/and/chr/whl/ret/inv	V:structure(1L, k = "v5")
+run	x:att/and/chr/whl/stp/inv	V:structure(1L, k = "v5")
+run	x:att/and/int/whc/ret/loc	V:"end"
+run	x:att/and/int/whc/stp/loc	V:structure(1L, k = 50L)
+run	x:att/and/chr/rp2/ret/wch	V:structure(1L, k = "v7")
+run	x:att/and/chr/rp2/stp/wch	V:structure(1L, k = "v7")
+run	x:nst/ifn/int/rep/ret/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn/int/rep/stp/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn/chr/whl/ret/tc	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/ifn/chr/whl/stp/tc	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/ifn/int/whc/ret/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn/int/whc/stp/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn/chr/rp2/ret/inv	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/ifn/chr/rp2/stp/inv	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/ifn2/int/rep/ret/loc	V:"end"
+run	x:nst/ifn2/int/rep/stp/loc	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn2/chr/whl/ret/wch	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/ifn2/chr/whl/stp/wch	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/ifn2/int/whc/ret/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn2/int/whc/stp/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/ifn2/chr/rp2/ret/tc	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/ifn2/chr/rp2/stp/tc	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/swn/int/rep/ret/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/swn/int/rep/stp/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/swn/chr/whl/ret/inv	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/swn/chr/whl/stp/inv	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/swn/int/whc/ret/loc	V:"end"
+run	x:nst/swn/int/whc/stp/loc	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/swn/chr/rp2/ret/wch	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/swn/chr/rp2/stp/wch	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/brn/int/rep/ret/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/brn/int/rep/stp/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/brn/chr/whl/ret/tc	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/brn/chr/whl/stp/tc	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/brn/int/whc/ret/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/brn/int/whc/stp/sw	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/brn/chr/rp2/ret/inv	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/brn/chr/rp2/stp/inv	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/and/int/rep/ret/loc	V:"end"
+run	x:nst/and/int/rep/stp/loc	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/and/chr/whl/ret/wch	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/and/chr/whl/stp/wch	V:list(list("v1", NULL, "v3", NULL, "v5"), 2L)
+run	x:nst/and/int/whc/ret/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/and/int/whc/stp/id	V:list(list(10L, NULL, 30L, NULL, 50L), 2L)
+run	x:nst/and/chr/rp2/ret/tc	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:nst/and/chr/rp2/stp/tc	V:list(list("v1", NULL, "v3", NULL, "v5", NULL, "v7"), 2L)
+run	x:sup/ifn/int/rep/ret/sw	V:list()
+run	x:sup/ifn/int/rep/stp/sw	V:list()
+run	x:sup/ifn/chr/whl/ret/inv	V:list()
+run	x:sup/ifn/chr/whl/stp/inv	V:list()
+run	x:sup/ifn/int/whc/ret/loc	V:"end"
+run	x:sup/ifn/int/whc/stp/loc	V:list()
+run	x:sup/ifn/chr/rp2/ret/wch	V:list()
+run	x:sup/ifn/chr/rp2/stp/wch	V:list()
+run	x:sup/ifn2/int/rep/ret/id	V:list()
+run	x:sup/ifn2/int/rep/stp/id	V:list()
+run	x:sup/ifn2/chr/whl/ret/tc	V:list()
+run	x:sup/ifn2/chr/whl/stp/tc	V:list()
+run	x:sup/ifn2/int/whc/ret/sw	V:list()
+run	x:sup/ifn2/int/whc/stp/sw	V:list()
+run	x:sup/ifn2/chr/rp2/ret/inv	V:list()
+run	x:sup/ifn2/chr/rp2/stp/inv	V:list()
+run	x:sup/swn/int/rep/ret/loc	V:"end"
+run	x:sup/swn/int/rep/stp/loc	V:list()
+run	x:sup/swn/chr/whl/ret/wch	V:list()
+run	x:sup/swn/chr/whl/stp/wch	V:list()
+run	x:sup/swn/int/whc/ret/id	V:list()
+run	x:sup/swn/int/whc/stp/id	V:list()
+run	x:sup/swn/chr/rp2/ret/tc	V:list()
+run	x:sup/swn/chr/rp2/stp/tc	V:list()
+run	x:sup/brn/int/rep/ret/sw	V:list()
+run	x:sup/brn/int/rep/stp/sw	V:list()
+run	x:sup/brn/chr/whl/ret/inv	V:list()
+run	x:sup/brn/chr/whl/stp/inv	V:list()
+run	x:sup/brn/int/whc/ret/loc	V:"end"
+run	x:sup/brn/int/whc/stp/loc	V:list()
+run	x:sup/brn/chr/rp2/ret/wch	V:list()
+run	x:sup/brn/chr/rp2/stp/wch	V:list()
+run	x:sup/and/int/rep/ret/id	V:list()
+run	x:sup/and/int/rep/stp/id	V:list()
+run	x:sup/and/chr/whl/ret/tc	V:list()
+run	x:sup/and/chr/whl/stp/tc	V:list()
+run	x:sup/and/int/whc/ret/sw	V:list()
+run	x:sup/and/int/whc/stp/sw	V:list()
+run	x:sup/and/chr/rp2/ret/inv	V:list()
+run	x:sup/and/chr/rp2/stp/inv	V:list()

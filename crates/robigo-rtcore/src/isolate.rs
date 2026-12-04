@@ -22,7 +22,7 @@ use crate::exit::{ExitRecord, PendingExits};
 use crate::hooks::{Hooks, Warnings};
 use crate::root::Globals;
 use crate::vstack::{Slot, ValueStack};
-use robigo_heap::types::{DOTSXP, LANGSXP, LISTSXP};
+use robigo_heap::types::{DOTSXP, ENVSXP, LANGSXP, LISTSXP};
 use robigo_heap::{Core, HeapId, Sexp, Trace};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
@@ -129,6 +129,12 @@ pub struct Isolate {
     pub(crate) env_writes: std::cell::OnceCell<crate::clib::EnvWrites>,
     /// GNU R's `R_warn_partial_match_args` (`options(warnPartialMatchArgs)`).
     pub(crate) warn_partial_match_args: Cell<bool>,
+    /// The changes robigo-rt's JIT routing watches so far
+    /// ([`Cx::watched_changes`]).
+    pub(crate) watched_changes: Cell<u64>,
+    /// The definitions of a watched method name so far
+    /// ([`Cx::method_defs`]).
+    pub(crate) method_defs: Cell<u64>,
     /// GNU R's `R_warn_partial_match_attr` (`options(warnPartialMatchAttr)`).
     pub(crate) warn_partial_match_attr: Cell<bool>,
     /// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every in-place write copies.
@@ -719,6 +725,88 @@ impl Cx {
     /// Set `R_warn_partial_match_args` (`options()` does).
     pub fn set_warn_partial_match_args(&mut self, on: bool) {
         self.iso().warn_partial_match_args.set(on);
+    }
+
+    /// How many changes robigo-rt's JIT routing watches were made so far:
+    /// a write in base (its namespace and environment share their
+    /// bindings) that can change a compile: of a function-like binding
+    /// (created, changed or removed, its value before or after a closure, a
+    /// primitive, an active binding, or a promise not forced yet; a forced
+    /// promise is judged by its value) or of a symbol marked
+    /// `extra::sym::WATCH_BASE` ([`Cx::watch_base_writes`]); an
+    /// `unlockBinding` ([`Cx::unlock_binding`]) of a binding of an
+    /// environment marked `extra::env::WATCH_UNLOCK`
+    /// ([`Cx::watch_unlocks`]), and a change of such an environment's
+    /// enclosure; and any write into an environment marked
+    /// `extra::env::WATCH_WRITE` ([`Cx::watch_writes`]): a binding
+    /// created, changed (its value, or an active binding's function) or
+    /// removed, or its enclosure changed. A locked binding is replaced only
+    /// after an unlock, so robigo-rt's JIT routing reads a count that has
+    /// not moved as "the compiler's entry points, and the tables cmp.R
+    /// reads, are base's and the compiler's own". Base's own writes after
+    /// an unlock of a value no compile reads (`Sys.timezone()`'s cache)
+    /// are not counted, and neither are C's `SET_SYMVALUE`s
+    /// ([`Cx::set_symvalue`]: `.Last.value`, `.Traceback`). Never
+    /// decremented.
+    pub fn watched_changes(&self) -> u64 {
+        self.iso().watched_changes.get()
+    }
+
+    /// Count the unlocks of `env`'s bindings, and changes of its
+    /// enclosure, from now on ([`Cx::watched_changes`]); the mark stays
+    /// with the environment.
+    pub fn watch_unlocks(&mut self, env: crate::Root<'_>) {
+        let e = env.bind(self);
+        if e.sexptype() == ENVSXP {
+            // SAFETY: a rooted environment; `extra` is header state.
+            unsafe { e.sexp().set_extra(e.sexp().extra() | robigo_heap::extra::env::WATCH_UNLOCK) };
+        }
+    }
+
+    /// Count every write into `env` from now on ([`Cx::watched_changes`]):
+    /// its binding cells are marked `gp::cell::WATCHED`, which sends a
+    /// store into one past `SET_BINDING_VALUE`'s fast path to the one that
+    /// counts, and a binding added later is marked as it is made. Only a
+    /// hashed environment can be watched so (its bindings are cells):
+    /// false, and nothing marked, for another.
+    pub fn watch_writes(&mut self, env: crate::Root<'_>) -> bool {
+        let e = env.bind(self);
+        if e.sexptype() != ENVSXP {
+            return false;
+        }
+        // SAFETY: a rooted environment.
+        unsafe { crate::env::watch_writes(self.iso(), e.sexp()) }
+    }
+
+    /// How many function-like bindings (a closure, a primitive, a promise,
+    /// an active binding, `R_MissingArg`) of a symbol marked
+    /// `extra::sym::WATCH_DEF` ([`Cx::watch_defs`]) were created, changed
+    /// or removed so far, in any environment: robigo-rt's JIT routing
+    /// watches the names of the S3 methods cmp.R's dispatches may find so.
+    /// Never decremented: a removal counts too.
+    pub fn method_defs(&self) -> u64 {
+        self.iso().method_defs.get()
+    }
+
+    /// Count the writes of base's binding of `sym` from now on
+    /// ([`Cx::watched_changes`]), whatever the value; the mark stays with
+    /// the symbol (symbols are never collected).
+    pub fn watch_base_writes(&mut self, sym: crate::Root<'_>) {
+        let s = sym.bind(self);
+        if s.sexptype() == robigo_heap::types::SYMSXP {
+            // SAFETY: a rooted symbol; `extra` is header state.
+            unsafe { s.sexp().set_extra(s.sexp().extra() | robigo_heap::extra::sym::WATCH_BASE) };
+        }
+    }
+
+    /// Count the definitions of `sym` from now on ([`Cx::method_defs`]);
+    /// the mark stays with the symbol (symbols are never collected).
+    pub fn watch_defs(&mut self, sym: crate::Root<'_>) {
+        let s = sym.bind(self);
+        if s.sexptype() == robigo_heap::types::SYMSXP {
+            // SAFETY: a rooted symbol; `extra` is header state.
+            unsafe { s.sexp().set_extra(s.sexp().extra() | robigo_heap::extra::sym::WATCH_DEF) };
+        }
     }
 
     /// GNU R's `R_warn_partial_match_attr`: `attr()` warns of a partial
@@ -1338,6 +1426,8 @@ impl OwnedIsolate {
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             warn_partial_match_args: Cell::new(false),
+            watched_changes: Cell::new(0),
+            method_defs: Cell::new(0),
             warn_partial_match_attr: Cell::new(false),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),

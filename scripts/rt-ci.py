@@ -73,6 +73,10 @@ _spec.loader.exec_module(ci_select)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import conf_slots  # noqa: E402
 
+_spec = importlib.util.spec_from_file_location("rt_cmp_dispatch", os.path.join(ROOT, "scripts", "rt-cmp-dispatch.py"))
+rt_cmp_dispatch = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rt_cmp_dispatch)
+
 
 def rt_patterns(rules):
     for name, pats, _mode, _runtime in rules:
@@ -143,8 +147,12 @@ BC_REPORT_RDB = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-bc-crosscheck
 # count is fixed for a given tree. The floor catches lost coverage (a boot
 # that stops loading the compiler's namespace compares about half), not
 # noise. Counts recorded before the report's records were written whole
-# (95,302 on #961, CI's 93,591) were low by merged lines.
-BC_FLOORS = {BC_REPORT_RDB: 96000}
+# (95,302 on #961, CI's 93,591) were low by merged lines. Since the JIT's
+# routing (#1029, step 3) the crosscheck compiles as the routing does, and
+# compares 174,701 (with conformance's processes); the floor sits under it
+# by the margin that caught nothing when the routing's first cut skipped
+# 29 boot closures in every process (151,961).
+BC_FLOORS = {BC_REPORT_RDB: 170000}
 
 # the kinds of line the crosscheck writes (crates/robigo-rt/src/compile/crosscheck.rs),
 # each the line's first word, then ":" (or a class in parentheses, then ":")
@@ -155,6 +163,126 @@ BC_KINDS = ("same", "expected", "unexpected", "untranslated", "skipped")
 # merge also leaves an empty line, which bc_report_check counts: that is the
 # complete check; this one only names the suspect lines once it fired
 BC_SECOND_RECORD = re.compile(r"[^\s\"'`](?:same|unexpected|untranslated|skipped|expected \(.+?\)): ")
+
+
+# The routing's witness (the council's ruling of 2026-12-01 on #1029, point
+# 6; crates/robigo-rt/src/witness.rs): at each JIT compile the routing keeps
+# for robigo-rt's compiler, cmp.R compiles too, under watch. Its report holds
+# a `violation` line per thing seen (a closure outside base and the compiler
+# applied, a condition signalled, a promise forced that is no lazy-load
+# fetch, an outcome or translated IR that differs) and a `watched` line per
+# process that watched a compile; the hand-off report, a line per compile
+# the routing gave cmp.R (the script and the reason), is checked against
+# JIT_HANDOFFS, the cases expected to hand off with their triggers.
+WITNESS_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-jit-witness-{os.getpid()}.txt")
+HANDOFF_REPORT = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-jit-handoffs-{os.getpid()}.txt")
+JIT_HANDOFFS = "tests/rt/jit-handoffs.txt"
+# The fewest compiles the witness step must watch: the conformance watched
+# 1,000 and more on the branch that added it, so a floor of 200 catches a
+# witness that stopped watching (an auto that is no longer the default, a
+# lost report), not noise.
+WITNESS_FLOOR = 200
+
+
+def witness_report_check(path, floor=WITNESS_FLOOR):
+    """The witness report's errors and how many compiles it watched: each
+    `violation` line is an error, as is a line of another kind and a report
+    that watched fewer than `floor` compiles (none at all: no report)."""
+    errors = []
+    watched = 0
+    try:
+        with open(path) as f:
+            lines = [line.rstrip("\n") for line in f]
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if parts[0] == "watched" and len(parts) == 3 and parts[2].isdigit():
+            watched += int(parts[2])
+        elif parts[0] == "violation" and len(parts) >= 4:
+            errors.append(f"the routing's witness: {parts[1]}: {parts[2]}: {' '.join(parts[3:])}")
+        else:
+            errors.append(f"the routing's witness: a line of no kind it writes: {line[:300]}")
+    if watched < floor:
+        errors.append(f"the routing's witness watched {watched} compile(s), fewer than {floor}: a broken setup")
+    return errors, watched
+
+
+def case_id(script):
+    """A script's path as the hand-off list names it: relative to the
+    checkout when it is in it."""
+    p = os.path.normpath(script)
+    if os.path.isabs(p) and p.startswith(ROOT + os.sep):
+        p = os.path.relpath(p, ROOT)
+    return p
+
+
+def read_handoffs(path, counted=False):
+    """The hand-offs of a hand-off list or report, as {(case, reason):
+    count}: one tab-separated line per hand-off in a report (a case and
+    reason that a run handed off n times has n lines), one per case and
+    reason in a list (`counted`), whose third field is that count; `#`
+    starts a comment line."""
+    pairs = {}
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                raise ValueError(f"{path}: a line with no reason of hand-off: {line}")
+            case, reason, *rest = parts
+            if counted:
+                if len(rest) != 1 or not rest[0].isdigit() or int(rest[0]) == 0:
+                    raise ValueError(f"{path}: a line with no count of hand-offs: {line}")
+                n = int(rest[0])
+            elif rest:
+                raise ValueError(f"{path}: a report line with more than a case and a reason: {line}")
+            else:
+                n = 1
+            key = (case_id(case), reason)
+            if counted and key in pairs:
+                raise ValueError(f"{path}: {key[0]} ({key[1]}) is listed twice")
+            pairs[key] = pairs.get(key, 0) + n
+    return pairs
+
+
+def handoff_report_check(path, expected=None):
+    """The hand-off report against the checked-in list (JIT_HANDOFFS),
+    case by case and reason by reason, with how many hand-offs each made:
+    a case and reason the run handed off that the list does not name, one
+    the list names that the run did not, and one handed off another number
+    of times than the list says are errors (a second compile handed off for
+    the same reason, which a set of pairs could not tell, is a routing
+    change too). Cases outside tests/rt (the ratcheted tests/r) are not
+    listed. Returns the errors and how many hand-offs the run made in
+    tests/rt."""
+    expected = read_handoffs(expected or os.path.join(ROOT, JIT_HANDOFFS), counted=True)
+    try:
+        report = read_handoffs(path)
+    except FileNotFoundError:
+        report = {}
+    except ValueError as e:
+        # (a malformed line is the check's error, reported as the others
+        # are, not a traceback that stops the run)
+        return [f"the hand-off report is malformed: {e}"], 0
+    # (a V2 compile no routing decided, jit.rs count_unrouted: an error in
+    # any case, tests/r's too)
+    unrouted = sorted((c, r) for c, r in report if r.startswith("unrouted-"))
+    seen = {(c, r): n for (c, r), n in report.items() if c.startswith("tests/rt/") and not r.startswith("unrouted-")}
+    errors = [f"{c} made a V2 compile no routing decided ({r}): an effectful fold could run (#1029)" for c, r in unrouted]
+    for c, r in sorted(seen.keys() | expected.keys()):
+        got, want = seen.get((c, r), 0), expected.get((c, r), 0)
+        if want == 0:
+            errors.append(f"the routing handed off {c} ({r}) {got} time(s), which {JIT_HANDOFFS} does not list")
+        elif got == 0:
+            errors.append(f"{JIT_HANDOFFS} lists {c} ({r}), which the routing did not hand off")
+        elif got != want:
+            errors.append(f"the routing handed off {c} ({r}) {got} time(s), where {JIT_HANDOFFS} says {want}")
+    return errors, sum(seen.values())
 
 
 def bc_report_check(path, floor=1):
@@ -726,14 +854,50 @@ def rt_binary(target=None):
 # run): the unmarked ones fail at the default compiler, robigo-rt's Rust
 # one, until the ruling's step 3 routes them to cmp.R.
 ALWAYS_REQUIRED = "tests/rt/always-required.txt"
+# The S3 dispatches cmp.R makes in that step, logged (ROBIGO_DISPATCH_LOG,
+# crates/robigo-rt/src/dispatch_log.rs) and checked after it against
+# CMP_DISPATCH, the closed table of the method names the routing watches
+# (scripts/rt-cmp-dispatch.py, whose own step checks cmp.R's compile of
+# every closure of base and the compiler)
+DISPATCH_LOG = os.path.join(tempfile.gettempdir(), f"robigo-rt-ci-cmp-dispatch-{os.getpid()}.txt")
+CMP_DISPATCH = "tests/rt/cmp-dispatch.txt"
+# The fewest dispatches the jit slice's log must hold: 68,701 when the
+# table was made, so a floor of 10,000 catches a log that stopped writing
+DISPATCH_FLOOR = 10000
 ALWAYS_COMPILER = {"ROBIGO_RT_COMPILER": "always", "ROBIGO_CONF_FILTER": "tests/rt/jit/",
-                   "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED)}
+                   "ROBIGO_CONF_REQUIRE": os.path.join(ROOT, ALWAYS_REQUIRED), "ROBIGO_DISPATCH_LOG": DISPATCH_LOG}
+
+
+def witness_step(conformance):
+    """The step that runs the conformance with the routing witnessed and
+    its hand-offs reported (both checked after it: run_steps)."""
+    return ("conformance with the JIT's routing witnessed (ROBIGO_JIT_WITNESS: cmp.R compiles each compile "
+            "robigo-rt keeps, with nothing to see) and its hand-offs checked against " + JIT_HANDOFFS,
+            {"ROBIGO_JIT_WITNESS": WITNESS_REPORT, "ROBIGO_JIT_HANDOFF_REPORT": HANDOFF_REPORT}, conformance)
 
 
 def always_compiler_step(conformance):
     """The step that runs the jit slice with the JIT's compiles by cmp.R."""
     return ("conformance of the jit slice with the JIT's compiles by cmp.R (ROBIGO_RT_COMPILER=always), "
             "every compile case required", ALWAYS_COMPILER, conformance)
+
+
+def cmp_dispatch_step():
+    """The step that compiles every closure of base and the compiler with
+    cmp.R, its dispatches checked against CMP_DISPATCH."""
+    return ("cmp.R's S3 dispatches in a compile of every closure of base and the compiler, against "
+            + CMP_DISPATCH + " (scripts/rt-cmp-dispatch.py)", {},
+            ["python3", "scripts/rt-cmp-dispatch.py", "--robigo-rt", rt_binary()])
+
+
+def jit_sweep_step():
+    """The step that compiles malformed calls of every handler of cmp.R's
+    tables, routed and by cmp.R, against GNU R's recorded outcomes: the
+    routing hands off (`stop`) each call cmp.R stops on, and keeps only
+    what cmp.R compiles, witnessed (scripts/rt-jit-sweep.py)."""
+    return ("the JIT's compile of malformed calls of cmp.R's inline handlers, routed and by cmp.R, against GNU R's "
+            "recorded outcomes (scripts/rt-jit-sweep.py)", {},
+            ["python3", "scripts/rt-jit-sweep.py", "--robigo-rt", rt_binary()])
 
 
 def steps(crates):
@@ -804,6 +968,9 @@ def steps(crates):
         # it, its check off); the heap without it
         ("conformance with the boot heap's freeze off (ROBIGO_GC_FREEZE=0)", FREEZE_OFF, conformance),
         always_compiler_step(conformance),
+        cmp_dispatch_step(),
+        jit_sweep_step(),
+        witness_step(conformance),
         # docs/g3.md §15.3 E5: the same cases and recordings under each
         # observation mode, but those whose `.requires` names the identity
         # the mode gives up (robigo-conformance's KNOWN_FEATURES)
@@ -994,10 +1161,19 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # slow-runner estimates (its two modes steps timed locally, C1,
     # 2026-11-23, scaled by 1.6: run 45072863916's conformance steps against
     # the same local run's, 1.34 against 0.84 min)
-    "modes": (14, 11.22, "2026-11-23, run 45106626186: 9.67 (7.32 and 7.45 in the other two), and #979's rdb "
-              "boot's conformance without the translation cache, 0.29 (0.18 locally), and the cache's "
-              "damaged-input step, 0.61 (0.38 locally); and #976's hostile byte code, 0.6 (0.37 locally); "
-              "and C1's jit slice with the JIT's compiles by cmp.R, 0.05 (1.8 s locally, 2026-12-01)"),
+    # modes re-based on main's run of 2026-12-02 (C1 round 11): its
+    # 143123762924, the slower of the two read (143290308625: 18.02),
+    # before C1's jit slice; C1's steps added at 1.6 times their local
+    # time, the factor above (that day's pair, CI 0.41 against 0.44 min
+    # locally for the plain conformance, is the smaller: 24 local CPUs
+    # against a hosted runner's 4)
+    "modes": (26, 20.89, "2026-12-02, run 143123762924: 18.10 (18.02 in 143290308625); and C1's jit slice "
+              "with the JIT's compiles by cmp.R, 0.07 (143290308625's); and C1's conformance with the "
+              "routing witnessed, 0.95 (35.7 s locally against 26.2 s plain, 2026-12-03); and C1's "
+              "cmp.R dispatch step, 0.78 (29.3 s locally, cold; 14.9 s warm); and C1's jit sweep, 0.99 "
+              "(37 s locally at --jobs 4, a hosted runner's CPUs, 2026-12-03: 12,895 forms, its round "
+              "13's msweep cut and round 15's x1 cut included, each shard run always, witnessed and "
+              "plain)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
     "feature-builds": (17, 13.90, "2026-11-23, run 45104024474: 13.30 (11.01 and 12.66 in the other two), and "
                        "#979's tree for the retry-torture build and its verification test, estimated 0.6 (0.3 "
@@ -1425,6 +1601,12 @@ def run_steps(plan, done):
         freeze = env.get("ROBIGO_GC_FREEZE_CHECK_REPORT")
         if freeze and os.path.exists(freeze):
             os.remove(freeze)
+        witness = env.get("ROBIGO_JIT_WITNESS")
+        handoffs = env.get("ROBIGO_JIT_HANDOFF_REPORT")
+        dispatches = env.get("ROBIGO_DISPATCH_LOG")
+        for stale in (witness, handoffs, dispatches):
+            if stale and os.path.exists(stale):
+                os.remove(stale)
         times = None
         if CONFORMANCE in cmd and "--exact" in cmd:
             times = times_file(index, title)
@@ -1482,6 +1664,33 @@ def run_steps(plan, done):
                 print(f"::error::rt: {line}")
             if hits:
                 print(f"::error::rt: {title}: {len(hits)} report(s)")
+                done[-1] = (title, done[-1][1], False)
+                return 1
+        if witness or handoffs:
+            errors = []
+            if witness:
+                errs, watched = witness_report_check(witness)
+                errors += errs
+                print(f"rt: {title}: the witness watched {watched} compile(s)")
+            if handoffs:
+                errs, n = handoff_report_check(handoffs)
+                errors += errs
+                print(f"rt: {title}: {n} hand-off(s) in tests/rt")
+            for line in errors:
+                print(f"::error::rt: {line}")
+            if errors:
+                print(f"::error::rt: {title}: {len(errors)} report problem(s)")
+                done[-1] = (title, done[-1][1], False)
+                return 1
+        if dispatches:
+            errors, counts = rt_cmp_dispatch.check([dispatches], rt_cmp_dispatch.read_table(), DISPATCH_FLOOR)
+            if os.path.exists(dispatches):
+                os.remove(dispatches)
+            print(f"rt: {title}: {counts['lines']} dispatch(es) logged, {counts['cmp']} cmp.R's")
+            for line in errors:
+                print(f"::error::rt: {line}")
+            if errors:
+                print(f"::error::rt: {title}: {len(errors)} dispatch(es) not in {CMP_DISPATCH}")
                 done[-1] = (title, done[-1][1], False)
                 return 1
         if bc:

@@ -1,0 +1,81 @@
+r1 V 2 
+r1 V 2 
+r1 V 2 
+r2 V "after" 
+r2 V "after" 
+r2 V "after" 
+r3 V 3L 
+r3 V 3L 
+r3 V 3L 
+r4 I NULL 
+r4 I NULL 
+r4 I NULL 
+r5 V "after" 
+r5 V "after" 
+r5 V "after" 
+r6 V 1L 
+r6 V 1L 
+r6 V 1L 
+r7 V 1L 
+r7 V 1L 
+r7 V 1L 
+r8 V 1L 
+r8 V 1L 
+r8 V 1L 
+r9 V "after" 
+r9 V "after" 
+r9 V "after" 
+r10 V "after" 
+r10 V "after" 
+r10 V "after" 
+r11 V "after" 
+r11 V "after" 
+r11 V "after" 
+r12 V 1L 
+r12 V 1L 
+r12 V 1L 
+r13 V "after" 
+r13 V "after" 
+r13 V "after" 
+r14 V "after" 
+r14 V "after" 
+r14 V "after" 
+r15 V "after" 
+r15 V "after" 
+r15 V "after" 
+r16 V "after" 
+r16 V "after" 
+r16 V "after" 
+r17 V "after" 
+r17 V "after" 
+r17 V "after" 
+r18 V "after" 
+r18 V "after" 
+r18 V "after" 
+r19 V "after" 
+r19 V "after" 
+r19 V "after" 
+r20 V "after" 
+r20 V "after" 
+r20 V "after" 
+r21 V "after" 
+r21 V "after" 
+r21 V "after" 
+r22 V "after" 
+r22 V "after" 
+r22 V "after" 
+r23 V 1L 
+r23 V 1L 
+r23 V 1L 
+r24 V "after" 
+r24 V "after" 
+r24 V "after" 
+[1] 2
+[1] 2
+[1] 2
+[1] "after"
+[1] "after"
+[1] "after"
+i = 1 
+i = 2 
+after

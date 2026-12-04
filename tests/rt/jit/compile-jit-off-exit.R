@@ -1,8 +1,3 @@
-# INTERIM(C1), until the routing of the council's ruling of 2026-12-01
-# (its step 3, #1029): recorded, not ratcheted. At the default
-# ROBIGO_RT_COMPILER=v2 the JIT's compile is robigo-rt's Rust compiler
-# (V2), whose output differs here; with the JIT's compiles cmp.R's
-# (ROBIGO_RT_COMPILER=always, rt-ci's step) robigo-rt gives GNU R's.
 # A non-local exit from R code a JIT compile runs leaves the JIT off:
 # R_execClosure sets R_jit_enabled to 0 around R_cmpfun and
 # R_compileAndExecute around R_compileExpr, and puts it back only when the

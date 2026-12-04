@@ -328,6 +328,8 @@ fn is_calling(e: Ref<'_>) -> bool {
 /// The handler stack's first entry whose class `pred` accepts, as the
 /// stack cell (`list`) holding it.
 fn find_handler<'g>(cx: &'g Cx, pred: impl Fn(&[u8]) -> bool) -> Option<Ref<'g>> {
+    // (a signal: the JIT witness notes it while cmp.R runs under watch)
+    crate::witness::signalled(cx);
     let mut l = cx.handler_stack();
     while let Some(c) = l.as_cons() {
         let class = entry_elt(c.car(), entry::CLASS);

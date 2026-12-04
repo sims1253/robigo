@@ -30,14 +30,19 @@ enum K {
     Sym,
     /// A call (a proper list).
     Call,
+    /// `CALLBUILTIN`'s call: any constant (cmpBuiltin's `e`, which is a
+    /// list for `.Internal(list(f, ...))`); one that is not a call is the
+    /// translation's to refuse when the instruction runs ([`proper_call`]).
+    BuiltinCall,
     /// An argument's tag: a symbol or a string (`CreateTag`'s).
     Tag,
     /// A `switch`'s names: a character vector or NULL.
     Names,
     /// A `switch`'s jump offsets: an integer vector or NULL.
     Offsets,
-    /// `MAKECLOSURE`'s list: the formals (a pairlist or NULL), the body,
-    /// and the srcref if a third.
+    /// `MAKECLOSURE`'s list: the formals, the body, and the srcref if a
+    /// third (formals that are not a pairlist are the translation's to
+    /// refuse when the instruction runs: [`proper_pairlist`]).
     Closure,
     /// A code position.
     Label,
@@ -62,10 +67,12 @@ const fn operands(op: u8) -> &'static [K] {
         GETVAR | DDVAL | SETVAR | GETFUN | GETGLOBFUN | GETSYMFUN | GETBUILTIN | GETINTLBUILTIN | STARTASSIGN
         | ENDASSIGN | GETVAR_MISSOK | DDVAL_MISSOK | SETVAR2 | STARTASSIGN2 | ENDASSIGN2 => &[Sym],
         SETTAG => &[Tag],
-        CALL | CALLBUILTIN | CALLSPECIAL | UMINUS | UPLUS | ADD | SUB | MUL | DIV | EXPT | SQRT | EXP | EQ | NE
-        | LT | LE | GE | GT | AND | OR | NOT | VECSUBSET | MATSUBSET | VECSUBASSIGN | MATSUBASSIGN | AND2ND | OR2ND
-        | GETTER_CALL | VECSUBSET2 | MATSUBSET2 | VECSUBASSIGN2 | MATSUBASSIGN2 | LOG | LOGBASE | COLON | SEQALONG
-        | SEQLEN => &[Call],
+        CALLBUILTIN => &[BuiltinCall],
+        CALL | CALLSPECIAL | UMINUS | UPLUS | ADD | SUB | MUL | DIV | EXPT | SQRT | EXP | EQ | NE | LT | LE | GE
+        | GT | AND | OR | NOT | VECSUBSET | MATSUBSET | VECSUBASSIGN | MATSUBASSIGN | AND2ND | OR2ND | GETTER_CALL
+        | VECSUBSET2 | MATSUBSET2 | VECSUBASSIGN2 | MATSUBASSIGN2 | LOG | LOGBASE | COLON | SEQALONG | SEQLEN => {
+            &[Call]
+        }
         MAKECLOSURE => &[Closure],
         DOLLAR | DOLLARGETS => &[Call, Sym],
         SETTER_CALL => &[Call, Any],
@@ -97,7 +104,7 @@ const MAX_ARGS: usize = u16::MAX as usize;
 ///
 /// # Safety
 /// `x` is a live object.
-unsafe fn proper_call(x: Sexp) -> bool {
+pub(super) unsafe fn proper_call(x: Sexp) -> bool {
     // SAFETY: the caller's contract; each cell read is a pairlist cell.
     unsafe {
         if x.typ() != LANGSXP {
@@ -120,7 +127,7 @@ unsafe fn proper_call(x: Sexp) -> bool {
 ///
 /// # Safety
 /// `x` is a live object.
-unsafe fn proper_pairlist(x: Sexp) -> bool {
+pub(super) unsafe fn proper_pairlist(x: Sexp) -> bool {
     // SAFETY: as [`proper_call`]'s.
     unsafe {
         let mut c = x;
@@ -143,18 +150,13 @@ unsafe fn misfit(x: Sexp, k: K) -> Option<&'static str> {
     // SAFETY: the caller's contract; vector reads within their lengths.
     unsafe {
         let ok = match k {
-            Any => true,
+            Any | BuiltinCall => true,
             Sym => x.typ() == SYMSXP,
             Call => proper_call(x),
             Tag => x.typ() == SYMSXP || (x.typ() == STRSXP && x.std_len() == 1),
             Names => matches!(x.typ(), STRSXP | NILSXP),
             Offsets => matches!(x.typ(), INTSXP | NILSXP),
-            Closure => {
-                x.typ() == VECSXP && x.std_len() >= 2 && {
-                    let p = x.std_data() as *const Sexp;
-                    proper_pairlist(*p)
-                }
-            }
+            Closure => x.typ() == VECSXP && x.std_len() >= 2,
             Label | Count | Int => true,
         };
         (!ok).then_some(match k {

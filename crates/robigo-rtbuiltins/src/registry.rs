@@ -430,6 +430,12 @@ pub static BUILTINS: &[Builtin] = &[
     op!("acosh", 33, math::do_math1, 1, 1, FUNCALL, Pure),
     op!("asinh", 34, math::do_math1, 1, 1, FUNCALL, Pure),
     op!("atanh", 35, math::do_math1, 1, 1, FUNCALL, Pure),
+    // arithmetic.c's do_math2 rows of two numeric arguments
+    op!("atan2", 0, math::do_math2_internal, 11, 2, FUNCALL, Pure),
+    op!("lbeta", 2, math::do_math2_internal, 11, 2, FUNCALL, Pure),
+    op!("beta", 3, math::do_math2_internal, 11, 2, FUNCALL, Pure),
+    op!("lchoose", 4, math::do_math2_internal, 11, 2, FUNCALL, Pure),
+    op!("choose", 5, math::do_math2_internal, 11, 2, FUNCALL, Pure),
     op!("lgamma", 40, math::do_math1, 1, 1, FUNCALL, Pure),
     op!("gamma", 41, math::do_math1, 1, 1, FUNCALL, Pure),
     op!("digamma", 42, math::do_math1, 1, 1, FUNCALL, Pure),

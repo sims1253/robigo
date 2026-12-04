@@ -450,10 +450,17 @@ pub mod gp {
         pub const BINDING_LOCK: u16 = 1 << 14;
         /// `ACTIVE_BINDING_MASK` (Defn.h:1308).
         pub const ACTIVE_BINDING: u16 = 1 << 15;
+        /// robigo's: a binding cell of an environment whose writes
+        /// robigo-rt's JIT routing counts ([`crate::extra::env::WATCH_WRITE`]).
+        /// The stores that skip the binding checks (`SET_BINDING_VALUE`'s
+        /// fast path) skip such a cell as they skip a locked one, so the
+        /// store that counts it takes it.
+        pub const WATCHED: u16 = 1 << 13;
         const _: () = assert!(super::super::disjoint(&[
             super::S4 as u64,
             MISSING as u64,
             ASSIGNMENT_PENDING as u64,
+            WATCHED as u64,
             BINDING_LOCK as u64,
             ACTIVE_BINDING as u64
         ]));
@@ -595,7 +602,7 @@ pub mod extra {
     }
 
     /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0-3, 5,
-    /// 6, 8-12, 14.
+    /// 6, 8, 9, 11, 12, 14.
     pub mod cell {
         /// robigo-rt compiled code for GNU R's AST (its `Eval` profile)
         /// from an expression this cell is part of. GNU R walks such an
@@ -609,16 +616,41 @@ pub mod extra {
         /// call, whatever runs its body, so a write into the cell makes
         /// every closure's code stale. `duplicate` does not copy it.
         pub const FORMALS_SOURCE: u16 = 1 << 13;
+        /// Under robigo-rt's routing witness (`ROBIGO_JIT_WITNESS`): the
+        /// cell is part of base's or the compiler's code as it was
+        /// installed (fetched from their lazy-load databases, or bound when
+        /// base was locked and when the JIT's init loaded the compiler),
+        /// on a pairlist or call cell and on a BCODESXP (node-shaped, its
+        /// map otherwise empty). A fresh allocation's header has it clear,
+        /// so a copy (`duplicate`, `body<-`) and code a user wrote are
+        /// not theirs.
+        pub const THEIRS: u16 = 1 << 10;
         const _: () = assert!(super::super::disjoint(&[
             super::SEEN_BY_C as u64,
             super::MOVED as u64,
             AST_SOURCE as u64,
-            FORMALS_SOURCE as u64
+            FORMALS_SOURCE as u64,
+            THEIRS as u64
         ]));
     }
 
-    /// An environment. Free: 0-3, 5, 8-12.
+    /// An environment. Free: 0-3, 5, 10-12.
     pub mod env {
+        /// robigo-rt's JIT routing watches the environment's bindings: an
+        /// `unlockBinding` in it is counted (robigo-rtcore's
+        /// `Cx::watched_changes`), as a binding of the compiler's entry
+        /// points may be replaced after it (the compiler's namespace), and
+        /// so is a change of its enclosure. Base's bindings are watched by
+        /// their writes instead ([`super::sym::WATCH_BASE`]).
+        pub const WATCH_UNLOCK: u16 = 1 << 8;
+        /// robigo-rt's JIT routing watches every write into the
+        /// environment, a hashed one (an unlocked environment cmp.R reads,
+        /// such as the compiler's `inlineHandlers`): a binding created,
+        /// changed or removed, and a change of its enclosure, is counted
+        /// (robigo-rtcore's `Cx::watched_changes`). Its binding cells carry
+        /// [`crate::gp::cell::WATCHED`], which sends a store into one
+        /// to the path that counts.
+        pub const WATCH_WRITE: u16 = 1 << 9;
         /// On a slot frame: the closure call that made the frame is still
         /// running, so its supplied arguments are also held by the call's
         /// argument list as GNU R's are (robigo-rtcore's `env::promise`).
@@ -628,7 +660,30 @@ pub mod extra {
         /// shows it, so the frame is never recycled (robigo-rtcore's
         /// `env::recycle`, D5). Sticky until the frame is reused.
         pub const ESCAPED: u16 = 1 << 14;
-        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, CALL_LIVE as u64, ESCAPED as u64]));
+        const _: () = assert!(super::super::disjoint(&[
+            super::TYPE_BLIND as u64,
+            WATCH_UNLOCK as u64,
+            WATCH_WRITE as u64,
+            CALL_LIVE as u64,
+            ESCAPED as u64
+        ]));
+    }
+
+    /// A symbol. Free: 2, 3, 5, 6, 8-12, 14.
+    pub mod sym {
+        /// robigo-rt's JIT routing watches the definitions of the method
+        /// name the symbol is (`as.list.call`, ...: one cmp.R's S3
+        /// dispatches may find): a function-like binding of it created,
+        /// changed or removed in any environment is counted
+        /// (robigo-rtcore's `Cx::method_defs`).
+        pub const WATCH_DEF: u16 = 1 << 0;
+        /// robigo-rt's JIT routing watches base's binding of the symbol, a
+        /// value cmp.R or robigo-rt's compiler reads that is no function
+        /// (`pi`, `.ArgsEnv`, ...): a write of it in base is counted
+        /// (robigo-rtcore's `Cx::watched_changes`), as a write in base of
+        /// a function-like value is under any name.
+        pub const WATCH_BASE: u16 = 1 << 1;
+        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, WATCH_DEF as u64, WATCH_BASE as u64]));
     }
 
     /// A vector. Free: 0, 5, 6, 8-12, 14.
