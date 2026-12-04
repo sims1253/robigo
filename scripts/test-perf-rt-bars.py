@@ -431,22 +431,27 @@ class Pin(unittest.TestCase):
         self.assertTrue(all(b.get("met") is False for b in specs[jit]["bar"]))
 
 
-    def test_committed_s3_is_unmet_and_still_held_to_main(self):
-        # F2 revised (docs/ledger/g3/2026-11-17-a0b-stock-rival.md): s3 is
-        # owed by P3, so 1.096x the stock rival does not fail the gate, but a
-        # slowdown against main still does, as for fib
+    def test_committed_s3_is_met(self):
+        # the lead accepted s3 on today's ratio (docs/ledger/g3/2026-12-04-s3-bar-met.md):
+        # under 1.0x GNU R it passes, above it the bar breaks, and a slowdown
+        # against main still fails on its own
         import tomllib
         with open(perf.RT_BARS, "rb") as f:
             spec = tomllib.load(f)
         s3 = next(b for b in spec["bar"] if b["row"] == "s3")
-        self.assertFalse(s3.get("met", True))
+        self.assertTrue(s3.get("met", True))
+        self.assertNotIn("accepted", s3)
         instr = {b["row"]: 0.9 * b["max"] * spec[b["against"]]["instr"][b["row"]] for b in spec["bar"]}
-        instr["s3"] = 1.096 * spec["gnur"]["instr"]["s3"]
+        instr["s3"] = 0.937 * spec["gnur"]["instr"]["s3"]
         instr.update({g["row"]: 1000.0 for g in spec.get("guard", [])})
         rss = {r["program"]: min(spec[a]["rss"][r["program"]] for a in r["against"]) - 1 for r in spec["rss"]}
         failures, _, table = perf.rt_verdict(spec, instr, rss)
         self.assertEqual(failures, [])
-        self.assertEqual(dict((r, st) for r, *_, st in table)["s3"], "not met yet")
+        self.assertEqual(dict((r, st) for r, *_, st in table)["s3"], "ok")
+        failures, _, table = perf.rt_verdict(spec, {**instr, "s3": 1.01 * spec["gnur"]["instr"]["s3"]}, rss)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("`s3`: 1.010x gnur breaks its bar of 1.0x", failures[0])
+        self.assertEqual(dict((r, st) for r, *_, st in table)["s3"], "BROKEN")
         main = {"instr": dict(instr), "rss": dict(rss)}
         failures, _, _ = perf.rt_verdict(spec, {**instr, "s3": instr["s3"] * 1.006}, rss, main)
         self.assertEqual(len(failures), 1)

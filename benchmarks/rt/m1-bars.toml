@@ -145,22 +145,19 @@ against = "gnur"
 max = 1.0
 
 [[bar]]
-# E1: S3. Met by S1's argument aliases against the oracle image's build
-# (0.976x, docs/ledger/g3/2026-11-16-s1-alias.md); unmet against the stock
-# rival (about 1.095x, F2 revised, docs/ledger/g3/2026-11-17-a0b-stock-rival.md)
-# and owed by P3, M3's bar-closing package. Until then the gate holds it to
-# the 0.5% rule against main, as fib.
-# rt-bars' NOTE that it meets 1.0x (0.928x under m1, 0.932x under rdb) stands
-# unacted on: the ratio holds GNU R's minor collection inside the row's
-# window and none of robigo-rt's. With neither side collecting it is 1.061x,
-# amortised over many collections 1.111x (X's three-ratio table on main
-# a0440322a; docs/ledger/g3/2026-11-23-row-collections.md). Whether a bar
-# may be met on today's ratio is the open decision on how the bars count
-# collections; the bar stays unmet until it is made.
+# E1: S3. Met: the lead accepted today's ratio on 2026-12-04
+# (docs/ledger/g3/2026-12-04-s3-bar-met.md): 0.937x GNU R on main
+# 3a0f96762 in CI's perf-rt. That ratio holds GNU R's minor collection
+# inside the row's window and none of robigo-rt's: with neither side
+# collecting it was 1.061x, amortised over many collections 1.111x (main
+# a0440322a; docs/ledger/g3/2026-11-23-row-collections.md has 1.060x and
+# 1.104x on 0007ddf33). Closing that gap is left to later work. The bar
+# fails the gate above 1.0x on the window as measured; if GNU R's
+# collection leaves the window (the row's n, a new GNU R pin), s3 reads
+# about 1.06x and this bar breaks.
 row = "s3"
 against = "gnur"
 max = 1.0
-met = false
 
 [[bar]]
 # E2, unmet in M1 and owed to the native tier for hot pure closures (G8):
