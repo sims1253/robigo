@@ -229,6 +229,10 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     /// As for [`Core::remember`].
     #[inline(always)]
     unsafe fn log_parent(&mut self) {
+        #[cfg(test)]
+        if self.late && self.core.late.probe.fault == LateFault::NoLog {
+            return;
+        }
         if !self.parent.is_null() {
             // SAFETY: the caller's contract.
             unsafe { self.core.remember(self.parent) }
@@ -384,18 +388,41 @@ pub(super) struct LateFreeze {
     /// one does (the cadence in `collect_needing`).
     pub(super) i2_pending: bool,
     #[cfg(test)]
-    probe: LateProbe,
+    pub(super) probe: LateProbe,
 }
 
 /// What the late step did, for the tests: the weak keys the enumerator
-/// yielded, and the batches' visitors, key scans and sorts.
+/// yielded, the batches' visitors, key scans and sorts, the candidates
+/// whose value edge was shown; and the defects the check's tests plant.
 #[cfg(test)]
 #[derive(Default)]
-struct LateProbe {
-    key_yields: std::cell::Cell<u64>,
-    visitors: u64,
-    key_scans: u64,
-    sorts: u64,
+pub(super) struct LateProbe {
+    pub(super) key_yields: std::cell::Cell<u64>,
+    pub(super) visitors: u64,
+    pub(super) key_scans: u64,
+    pub(super) sorts: u64,
+    pub(super) tries: u64,
+    /// `check_frozen_reach` calls (I3 runs in each).
+    pub(super) reach_checks: std::cell::Cell<u64>,
+    pub(super) fault: LateFault,
+    /// An object the main marker does not mark (`Core::mark_obj`).
+    pub(super) skip_mark: Option<Sexp>,
+}
+
+/// A defect a batch plants for the check's tests.
+#[cfg(test)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LateFault {
+    #[default]
+    None,
+    /// The walk logs no parent (I1).
+    NoLog,
+    /// The last object frozen is left off the frozen list (I3).
+    Unlisted,
+    /// The first object frozen is listed twice (I3).
+    ListedTwice,
+    /// The first seed's value edge is cut without a note (I2).
+    CutSeed,
 }
 
 /// The boot boundary's state, between [`Core::freeze_boundary`] and the
@@ -1149,6 +1176,14 @@ impl Core {
                 }
                 fz.parent = p;
                 fz.edge(&mut v);
+                #[cfg(test)]
+                {
+                    fz.core.late.probe.tries += 1;
+                    if fz.core.late.probe.fault == LateFault::CutSeed && fz.core.late.probe.tries == 1 {
+                        // (the store the defect skips: no barrier, no count)
+                        *(p.word(crate::layout::promise::OFF_VALUE) as *mut Sexp) = fz.core.nil;
+                    }
+                }
             }
             let mut i = 0;
             while i < fz.frozen.len() {
@@ -1162,6 +1197,18 @@ impl Core {
                 self.unreach(x);
             }
             let n = frozen.len();
+            #[cfg(test)]
+            let frozen = {
+                let mut frozen = frozen;
+                match self.late.probe.fault {
+                    LateFault::Unlisted => {
+                        frozen.pop();
+                    }
+                    LateFault::ListedTwice if !frozen.is_empty() => frozen.push(frozen[0]),
+                    _ => {}
+                }
+                frozen
+            };
             self.frozen.extend(frozen);
             n
         };
@@ -1207,6 +1254,8 @@ impl Core {
     /// At a collection's start, after the pass step: every edge `roots`
     /// shows is null or live.
     pub(super) unsafe fn check_frozen_reach<R: Trace + ?Sized>(&self, roots: &mut R) -> bool {
+        #[cfg(test)]
+        self.late.probe.reach_checks.set(self.late.probe.reach_checks.get() + 1);
         let mut work = Vec::new();
         // I2 holds only once the pass step has decided: a pass that deferred
         // (its roots could not decide) leaves its notes and queue for a
@@ -2930,4 +2979,7 @@ mod tests {
             assert_ne!(c.remembered.1.get() & Remembered::DIRTY, 0, "the notes wait");
         }
     }
+
+    /// The late freeze's tests (`Core::freeze_late`).
+    mod late;
 }

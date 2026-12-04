@@ -2898,6 +2898,10 @@ impl Core {
             if p.flags() & flags::IMMORTAL != 0 {
                 return;
             }
+            #[cfg(test)]
+            if Some(p) == self.late.probe.skip_mark {
+                return;
+            }
             // marks live beside the objects (the block's mark bitmap, a
             // large chunk's header word): marking never writes an object
             let b = (p.0 as usize & !(BLOCK - 1)) as *mut Block;
