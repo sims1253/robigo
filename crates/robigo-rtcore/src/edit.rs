@@ -972,8 +972,8 @@ impl Cx {
     /// vector's elements up to its length, never reads an old word.
     ///
     /// A `newlen` past `isize::MAX` is no vector's length (`R_XLEN_T_MAX`
-    /// is 2^52): the result is false, and the caller's allocation raises
-    /// GNU R's "cannot allocate vector" error. (A subscript of 2^63 gives
+    /// is 2^52): the result is false, and the caller's checked allocation
+    /// raises its "cannot allocate vector" error. (A subscript of 2^63 gives
     /// such a stretch, `x[2^63] <- v`; compared as an `isize` it wrapped
     /// negative and passed the capacity test, #1121. GNU R's own C
     /// overflows there too: its result is no behaviour to port.)
@@ -986,7 +986,10 @@ impl Cx {
             return false;
         };
         let v = r.sexp();
-        // SAFETY: a rooted standard vector: its header and length words.
+        // SAFETY: a rooted standard vector: its header and length words,
+        // and past the tests, its elements up to `new`: `0 <= new <=
+        // truelength`, and a growable vector's truelength is the capacity
+        // `FreshVec::set_growable` recorded.
         unsafe {
             if self.shared(r) || v.gp() & gp::vector::GROWABLE == 0 || v.truelen() < new {
                 return false;
