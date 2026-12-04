@@ -981,9 +981,12 @@ impl Cx {
     /// # Panics
     /// If `newlen` is less than the length: it only grows, as
     /// `EnlargeVector` does (equal is allowed: GNU R may call it with no
-    /// expansion). The length is written without the barrier, and tracing
-    /// stops at it, so a shrink would drop edges unnoted, a frozen
-    /// vector's too (a frozen vector at count 1 is not shared since #1120).
+    /// expansion). A shrink is a caller's bug: the elements past the new
+    /// length would keep the counts they add, and nothing would release
+    /// them. Since #1120 a frozen vector at count 1 is not shared, so it
+    /// can reach here; its shrink would still be noted (`Sexp::set_std_len`
+    /// notes DIRTY when a frozen vector shortens), but the assertion keeps
+    /// the function to its one contract.
     // R: subassign.c:EnlargeVector
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);

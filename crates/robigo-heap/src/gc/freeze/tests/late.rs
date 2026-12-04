@@ -398,19 +398,31 @@ fn the_late_walk_stops_where_the_boot_walk_does_and_at_environments() {
     }
 }
 
+/// A release callback that counts its calls in its owner, an `AtomicUsize`.
+///
+/// # Safety
+/// `owner` is the address of a live `AtomicUsize`.
+unsafe extern "C" fn count_release(owner: usize) {
+    // SAFETY: the caller's contract.
+    unsafe { &*(owner as *const std::sync::atomic::AtomicUsize) }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// §6: external data with a release callback in a late-frozen graph stays
-/// ordinary, and its callback is queued at its death, after the cut.
+/// ordinary, and its callback is queued at its death, after the cut, and
+/// called once for its owner when the queue is drained.
 #[test]
 #[cfg(not(miri))]
 fn external_data_under_a_late_frozen_value_dies_after_the_cut() {
     let mut buf = [0.0f64; 2];
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let owner = &calls as *const std::sync::atomic::AtomicUsize as usize;
     // SAFETY: fresh objects of this heap, rooted by `roots` and the promise
     // until the cut; `buf` outlives the heap.
     unsafe {
         let Some(Fx { mut c, root, ps }) = fixture(1) else { return };
         let mut roots = WithFreeze { all: vec![root], freeze: root };
         let nil = c.nil();
-        let ext = c.alloc_extdata(REALSXP, buf.as_mut_ptr() as *mut u8, 2, 0, Some(released)).unwrap();
+        let ext = c.alloc_extdata(REALSXP, buf.as_mut_ptr() as *mut u8, 2, owner, Some(count_release)).unwrap();
         let v = c.alloc_node(LISTSXP, ext, nil, nil).unwrap();
         force(&mut c, ps[0], v);
         c.collect(&mut roots);
@@ -419,7 +431,12 @@ fn external_data_under_a_late_frozen_value_dies_after_the_cut() {
         ps[0].set_promise_value(nil);
         assert_ne!(c.remembered.1.get() & Remembered::DIRTY, 0, "the cut is noted");
         c.collect(&mut roots);
-        assert_eq!(c.take_releases().len(), 1, "the external data died with its thawed parent");
+        let releases = c.take_releases();
+        assert_eq!(releases.len(), 1, "the external data died with its thawed parent");
+        for (f, o) in releases {
+            f(o);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "its callback ran once, for its owner");
     }
 }
 
