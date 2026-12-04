@@ -1305,7 +1305,7 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
       binary of the merge's base (peak RSS: 2%). The job builds that binary
       too, on the same cache, and measures both on the same runner, since
       instruction counts differ between CPUs.
-    - A bar not met yet (`met = false`: s3, fib and the accepted paste
+    - A bar not met yet (`met = false`: fib and the accepted paste
       regression) only blocks regressions, and the gate says when it is
       met.
     - A regression the lead accepted (`accepted`, the ledger record) also
