@@ -635,6 +635,15 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 unsafe { crate::bcassign::run(cx, act, i.a, i.b, plan, i.g == 1) }?;
                 reload!();
             }
+            Op::BcAssignTop => {
+                // SAFETY: a constant of the code.
+                let plan = unsafe { v.k(i.e) };
+                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                if unsafe { bc_assign_top(cx, act, i.a, i.b, plan, i.g == 1) }? {
+                    return Ok(Flow::Ret);
+                }
+                reload!();
+            }
             Op::BaseGuard => {
                 // SAFETY: a constant of the code.
                 let call = unsafe { v.k(i.e) };
@@ -888,7 +897,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     return Ok(Flow::Return);
                 }
                 if i.g != 0 {
-                    return Err(top_loop_return(cx, act, i.b));
+                    return Err(part_return(cx, act, i.b));
                 }
                 // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
                 return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
@@ -1912,45 +1921,68 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
         cx.set_eval_depth(depth - 1);
         let out = act.out(dst);
         let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
-        // the code runs in a record a RETURN of an argument's code
-        // compiled apart can end it at ([`top_loop_return`])
-        let outer = crate::prims::state(cx).top_loop.get();
-        let r = cx.with_hidden_target(act.root(R_ENV), None, |cx, id| {
-            crate::prims::state(cx).top_loop.set(Some(id));
-            // SAFETY: rooted code and environment; an empty slot of the
-            // activation.
-            unsafe { exec(cx, code.bind(cx).sexp(), act.rho(), slot, false, false) }
-        });
-        crate::prims::state(cx).top_loop.set(outer);
-        match r {
-            Ok(_) => {}
-            // ended by such a RETURN: R_compileAndExecute's bcEval is
-            // over, and do_for (do_while, do_repeat) returns R_NilValue
-            // R: eval.c:R_compileAndExecute, do_for
-            Err(robigo_rtcore::Left::Landed(_)) => {
-                let nil = cx.nil();
-                out.set(cx, nil);
-                cx.set_visible(false);
-            }
-            Err(robigo_rtcore::Left::Exit(e)) => return Err(e),
-        }
+        // SAFETY: rooted code and environment; an empty slot of the
+        // activation.
+        unsafe { exec(cx, code.bind(cx).sexp(), act.rho(), slot, false, false)? };
         Ok(true)
     })
 }
 
-/// A RETURN in an argument's code (compiled apart: a complex assignment's
-/// index, [`crate::compile::Comp::part`]) of a loop compiled at top level
-/// (the instruction's `g`): bcEval's RETURN, inline in the loop's code,
-/// ends that code, which [`top_loop`] runs in a record this jumps to. Code
-/// whose loop is not the one running (an argument's code kept on its
-/// expression, run by another compile's code) returns as a function's.
-// R: eval.c:bcEval (RETURN), R_compileAndExecute
+/// [`Op::BcAssignTop`]: the plan `plan` run as [`Op::BcAssign`] runs it,
+/// in a record its argument codes' RETURN ([`part_return`]) ends; true
+/// when one did, the code's value (the RETURN's operand) then in its out
+/// slot, as the code's end leaves it (bcEval's RETURN, inline in the
+/// code: `goto done`, R_Visible as the operand left it).
+///
+/// # Safety
+/// As [`crate::bcassign::run`]'s.
+// R: eval.c:bcEval (RETURN)
 #[cold]
 #[inline(never)]
-fn top_loop_return(cx: &mut Cx, act: &Act, b: Reg) -> robigo_rtcore::RError {
+unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<bool> {
+    cx.scope(|cx, s| {
+        // (the RETURN's operand: `dst` is the right-hand side's register
+        // until the plan is done)
+        let value = s.out(cx);
+        let landed = value.root();
+        let outer = crate::prims::state(cx).part_host.get();
+        let r = cx.with_hidden_target(act.root(R_ENV), Some(value), |cx, id| {
+            crate::prims::state(cx).part_host.set(Some(id));
+            // SAFETY: the caller's contract.
+            unsafe { crate::bcassign::run(cx, act, dst, rhs, plan, super_) }
+        });
+        crate::prims::state(cx).part_host.set(outer);
+        match r {
+            Ok(()) => Ok(false),
+            Err(robigo_rtcore::Left::Landed(_)) => {
+                // SAFETY: a live object (rooted in this scope) into the
+                // empty out slot, as `Ret` writes it.
+                unsafe { act.out.write(Slot::object(landed.bind(cx).sexp())) };
+                Ok(true)
+            }
+            Err(robigo_rtcore::Left::Exit(e)) => Err(e),
+        }
+    })
+}
+
+/// A RETURN in an argument's code ([`crate::compile::Comp::part`]: a
+/// complex assignment's index; [`Op::Return`]'s `g` 1): bcEval's RETURN,
+/// inline in the code the argument's is part of, ends that code. Code
+/// with no formals runs the plan in a record ([`Op::BcAssignTop`]), the
+/// innermost one with the code's environment (a plan another such code
+/// runs inside the index has ended by the time this RETURN runs; a
+/// function's frame is a new environment); a function's body ends by
+/// the search for its context, as `RETURNJMP` returns. The test is the
+/// running record's, not the argument code's own: an argument's code is
+/// kept on its expression, which another compile's code may share and
+/// run (a function whose body is the loop's assignment).
+// R: eval.c:bcEval (RETURN, RETURNJMP)
+#[cold]
+#[inline(never)]
+fn part_return(cx: &mut Cx, act: &Act, b: Reg) -> robigo_rtcore::RError {
     let rho = act.root(R_ENV);
     let host =
-        crate::prims::state(cx).top_loop.get().filter(|&id| cx.context(id).is_some_and(|c| c.cloenv_is(rho.bind(cx))));
+        crate::prims::state(cx).part_host.get().filter(|&id| cx.context(id).is_some_and(|c| c.cloenv_is(rho.bind(cx))));
     match host {
         Some(id) => cx.jump_to(id, ctxt::FUNCTION, Some(act.root(b))),
         None => cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, rho, Some(act.root(b))),

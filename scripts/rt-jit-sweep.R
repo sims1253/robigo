@@ -521,20 +521,28 @@ for (mi in seq_along(MP)) for (xi in seq_along(MX)) {
     add(paste0(if (w == "top") "top:", "m:", p, "/", x, "/", w), MW[[w]](MP[[mi]](MX[[xi]], y)))
     meet("msw", "px", p, x); meet("msw", "xw", x, w)
 }
-# `return` itself as the index: where it is a getter's or a setter's,
-# their end instruction is dead code, which the translation walks to
-# (#1113), the wrapper rotating over all six: at top level the RETURN ends
-# the loop's code; in a handed-off closure the translation runs it
-for (mi in seq_along(MP)) {
-    w <- names(MW)[[1L + mi %% length(MW)]]
-    p <- names(MP)[[mi]]
-    add(paste0(if (w == "top") "top:", "m:", p, "/ret/", w),
-        MW[[w]](MP[[mi]](quote(return(-i)), MX[[1L + mi %% length(MX)]])))
-    meet("msw", "px", p, "ret"); meet("msw", "xw", "ret", w)
+# `return` itself as the index (MR2): where it is a getter's or a
+# setter's, their end instruction is dead code, which the translation
+# walks to (#1113), with a loop, its `break`, `next` or `switch` in the
+# dead code after the RETURN, or a loop whose end only a `break` would
+# reach. Each (place, atom) runs at top level, where the RETURN ends the
+# loop's code, and handed off, where the translation runs it, and in one
+# more wrapper, rotating over the other four
+MR2 <- list(ret = quote(return(-i)), retlp = quote({ return(-i); repeat { if (i > 3L) break }; i }),
+            retnx = quote({ return(-i); for (j in 1:2) if (j == 2L) next; i }), retrep = quote(repeat return(-i)),
+            retsw = quote({ return(-i); repeat { switch(i, break, next, 3L) }; i }))
+MO <- setdiff(names(MW), c("ho", "top"))
+for (mi in seq_along(MP)) for (ri in seq_along(MR2)) {
+    p <- names(MP)[[mi]]; x <- names(MR2)[[ri]]
+    for (w in c("ho", "top", MO[[1L + (mi + ri) %% length(MO)]])) {
+        add(paste0(if (w == "top") "top:", "m:", p, "/", x, "/", w),
+            MW[[w]](MP[[mi]](MR2[[ri]], MX[[1L + mi %% length(MX)]])))
+        meet("msw", "px", p, x); meet("msw", "xw", x, w)
+    }
 }
 local({
     pairs <- function(tag, u, v) paste("msw", tag, outer(u, v, paste, sep = "\r"), sep = "\r")
-    atoms <- c(names(MX), "ret")
+    atoms <- c(names(MX), names(MR2))
     want <- c(pairs("px", names(MP), atoms), pairs("xw", atoms, names(MW)))
     miss <- setdiff(want, ls(met, all.names = TRUE))
     if (length(miss)) stop("the msweep cut misses ", length(miss), ": ", paste(gsub("\r", " ", miss[1:min(5L, length(miss))], fixed = TRUE), collapse = "; "))

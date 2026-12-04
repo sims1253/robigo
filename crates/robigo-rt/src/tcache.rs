@@ -796,7 +796,7 @@ unsafe fn typed_ok(b: &Built) -> bool {
         Op::ComplexAssign => call(i.e, 2),
         Op::StartSubset => call(i.e, 1),
         Op::Dollar => call(i.e, 2) && sym(i.c),
-        Op::BcAssign => plan(i.e),
+        Op::BcAssign | Op::BcAssignTop => plan(i.e),
         Op::Switch => is(i.c, &[STRSXP, NILSXP]),
         Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
         // the srcref operand: 0, or a constant of the pool (any type: GNU R

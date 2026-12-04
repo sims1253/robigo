@@ -232,7 +232,7 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::Move => reg(i.a) && reg(i.b),
             Op::ErrorCall => k(i.e) && k(i.f) && (i.c == 0 || k(i.c)),
             Op::SpecialFn => reg(i.a) && k(i.e) && k(i.c),
-            Op::ComplexAssign | Op::BcAssign => reg(i.a) && reg(i.b) && k(i.e),
+            Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => reg(i.a) && reg(i.b) && k(i.e),
             Op::BaseGuard | Op::TopLoop => reg(i.a) && k(i.e) && tgt(i.target()),
             Op::StartSubset => reg(i.a) && reg(i.b) && k(i.e) && tgt(i.target()),
             Op::DfltSubset => reg(i.a) && k(i.e) && window(i.b, i.c),

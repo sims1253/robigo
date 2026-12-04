@@ -130,7 +130,7 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::SpecialFn => ([W, X, C, C, X, X], false),
         Op::ComplexAssign => ([W, R, X, C, X, I], false),
         Op::BaseGuard => ([X, X, X, C, X, X], true),
-        Op::BcAssign => ([W, R, X, C, X, I], false),
+        Op::BcAssign | Op::BcAssignTop => ([W, R, X, C, X, I], false),
         Op::Switch => ([X, R, C, C, I, X], false),
         Op::StartSubset => ([W, R, I, C, X, X], true),
         Op::DfltSubset => ([W, Win, I, C, X, I], false),
@@ -708,7 +708,7 @@ fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
     };
     a.len() == b.len()
         && a.iter().zip(b).all(|(&x, &y)| {
-            if op == Op::BcAssign {
+            if matches!(op, Op::BcAssign | Op::BcAssignTop) {
                 // SAFETY: `BcAssign`'s constant is its plan, live.
                 unsafe { crate::bcassign::same_but_codes(x, y, &eq) }
             } else {
@@ -1041,7 +1041,7 @@ fn walk(
     let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part, true), normalize(s, part, false));
     // (the translation's complex assignments kept: their inline codes are
     // the parts [`parts`] must pair)
-    for n in nt.iter().filter(|n| n.op == Op::BcAssign) {
+    for n in nt.iter().filter(|n| matches!(n.op, Op::BcAssign | Op::BcAssignTop)) {
         if let Some(&plan) = n.consts.first() {
             // SAFETY: the pool's live plan.
             exprs.kept.extend(unsafe { crate::bcassign::part_exprs(cx, plan) });
@@ -1191,8 +1191,8 @@ fn walk(
                     pairs.push((format!("argument {}", k + 1), *(codes.std_data() as *const Sexp).add(k), arg));
                 }
             }
-            if nt[a].op == Op::BcAssign
-                && ns[b].op == Op::BcAssign
+            if matches!(nt[a].op, Op::BcAssign | Op::BcAssignTop)
+                && matches!(ns[b].op, Op::BcAssign | Op::BcAssignTop)
                 && let (Some(&x), Some(&y)) = (nt[a].consts.first(), ns[b].consts.first())
             {
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
@@ -1557,9 +1557,21 @@ mod tests {
         };
         let mut flag = ins(Op::LdConst, 3, 0, 0);
         assert_eq!(linked_from_source(&built(vec![flag, ins(Op::Ret, 0, 1, 0)])), None);
+        let plain = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
         flag.fl |= crate::ir::F_LINK;
-        let got = linked_from_source(&built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]));
+        let linked = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
+        let got = linked_from_source(&linked);
         assert!(got.is_some_and(|d| d.contains("F_LINK instruction at 1")));
+        // the comparison's walk reports it: the translation's flag is its
+        // bookkeeping, the code from source's a difference
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        let walked = |t: &Built, s: &Built| {
+            let mut exprs = Exprs { paired: Vec::new(), kept: Vec::new() };
+            walk(cx, t, s, &mut Vec::new(), 0, &mut exprs, false).ok().flatten()
+        };
+        assert_eq!(walked(&plain, &plain), None);
+        assert!(walked(&plain, &linked).is_some_and(|d| d.contains("F_LINK instruction at 1")));
     }
 
     /// The register and the visibility a way out from 0 returns.

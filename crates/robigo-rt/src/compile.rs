@@ -1872,6 +1872,11 @@ struct Comp<'g> {
     /// The code (or the code it is a part of) is a loop compiled at top
     /// level ([`compile_top_loop`]).
     top_loop: bool,
+    /// The translation's RETURNs of argument codes ([`Self::part`]) with
+    /// `g` 1 emitted so far, its parts' counted: a complex assignment of
+    /// code with no formals whose parts add some is an
+    /// [`Op::BcAssignTop`].
+    part_returns: u32,
     /// Symbols the code binds in its frame (`<-`, `=`, `for`).
     locals: Vec<Sexp>,
     /// Closure call sites so far ([`Op::Call`]'s `c`).
@@ -2039,6 +2044,7 @@ impl<'g> Comp<'g> {
             ret_jmp: false,
             part: false,
             top_loop: false,
+            part_returns: 0,
             locals: b.locals,
             sites: 0,
             bc,
@@ -4380,22 +4386,24 @@ impl<'g> Comp<'g> {
                     // stops first: the op never runs)
                     // R: cmp.R:setInlineHandler("return"); eval.c:do_return
                     let punt = n == 1 && (a[0].0 == self.cx.missing_arg().sexp() || a[0].0 == self.st.syms.dots);
-                    let op = if self.profile == Profile::Eval || self.ret_jmp || punt {
-                        Op::Return
+                    let (op, part) = if self.profile == Profile::Eval || self.ret_jmp || punt {
+                        (Op::Return, false)
                     } else if !self.part {
-                        Op::Ret
+                        (Op::Ret, false)
                     } else if self.top_loop {
                         // RETURN in an inline argument's code ends the
                         // top-level loop's code, which this code is a part
-                        // of: no instruction of a part does that
+                        // of: the translation's (`Op::BcAssignTop`)
                         return Err(Need::Handoff(crate::purity::Reason::Unported));
                     } else {
                         // a part of a function's body: RETURN ends the
                         // function, as the search for its context does
-                        Op::Return
+                        // (`g` 1: a part's, as the translation's)
+                        (Op::Return, true)
                     };
                     let mut i = Ins::new(op);
                     i.b = r;
+                    i.g = part as u16;
                     self.emit(i);
                     self.free_to(r);
                     self.ld_nil(dst, false);

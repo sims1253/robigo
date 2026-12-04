@@ -1,0 +1,30 @@
+$value
+[1] 5
+
+$visible
+[1] TRUE
+
+$value
+[1] 6
+
+$visible
+[1] FALSE
+
+k 1 v 5 
+k 2 v 5 
+k 3 v 5 
+k 1 v 11 
+k 2 v 2 
+k 3 v 13 
+k 1 v 5 
+k 2 v 5 
+[1] 105
+[1] 105
+[1] 105
+[1] 105
+[1] 5
+k 1 v 5 
+k 2 v 5 
+v 5 
+[1] 5
+end

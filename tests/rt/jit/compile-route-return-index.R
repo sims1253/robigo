@@ -37,3 +37,19 @@ for (k in 1:2) {
   r(print(g10())); r(print(g11())); r(print(g12()))
   r(print(h1(1L))); r(print(h2(1L))); r(print(h3(1L)))
 }
+# a loop, `break`, `next`, `switch` and calls in the dead code after the
+# `return` in the index (pass 1 walks only the code it reaches; a loop's
+# end that only a `break` reaches follows the loop's closing GOTO)
+a1 <- function(k = 1L) { x <- list(1, 2); x[[{ return(5); repeat { if (k > 3) break }; k }]] <- 1; 7 }
+a2 <- function(k = 1L) { x <- list(1, 2); x[[{ return(6); for (j in 1:3) if (j == 2L) next; k }]] <- 1; 7 }
+a3 <- function(k = 1L) { x <- list(1, 2); x[[{ return(7); while (k < 3) { k <- k + 1L; if (k == 2L) next }; k }]] <- 1; 7 }
+a4 <- function(k = 1L) { x <- list(1, 2); x[[{ return(8); repeat { switch(k, break, next, 3) }; k }]] <- 1; 7 }
+a5 <- function(k = 1L) { x <- list(1, 2); x[[{ return(9); repeat { sqrt(break) }; k }]] <- 1; 7 }
+a6 <- function(k = 1L) { x <- list(1, 2); x[[{ return(10); repeat { k <- if (k > 3) break else k + 1L }; k }]] <- 1; 7 }
+a7 <- function(k = 1L) { m <- matrix(0, 2, 2); m[1L, { return(11); repeat { if (k > 3) break }; k }] <- 1; 7 }
+a8 <- function(k = 1L) { x <- list(1, 2); x[[repeat return(12)]] <- 1; 7 }
+a9 <- function(k = 1L) { x <- list(1, 2); x[[{ if (k < 50L) return(13); repeat { if (k > 3) break }; k }]] <- 1; 7 }
+for (k in 1:2) {
+  r(print(a1())); r(print(a2())); r(print(a3())); r(print(a4())); r(print(a5()))
+  r(print(a6())); r(print(a7())); r(print(a8())); r(print(a9()))
+}

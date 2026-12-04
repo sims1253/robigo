@@ -4,7 +4,7 @@
 # the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
 # "language"), one per line, and the run of each form whose run is checked
 # (rt-jit-sweep.py's RUN_CHECKED). Regenerate after changing the script.
-forms	12902	fd41b77f3b29e66d41f75f9a5602a30342f445c131af4e9447a0bb70ecd44722
+forms	13350	b2732803e5d8f60cd140b8f3f8dccfbd8da79b0ca83eb3bf9febd721c1960bc2
 value	2
 stop	$/2/mis2
 stop	$/2/na2
@@ -2355,37 +2355,485 @@ run	m:val/call/ho	V:-1L
 run	m:val/andq/prom	V:-2L
 run	m:val/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:m1/ret/ho	V:-1L
-run	m:m2/ret/prom	V:-1L
-run	m:m11/ret/fn	V:"-1 -2 -3"
-run	m:a1/ret/rpt	V:-1L
+run	top:m:m1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/ret/fn	V:"-1 -2 -3"
+run	m:m1/retlp/ho	V:-1L
+run	top:m:m1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/retlp/rpt	V:-1L
+run	m:m1/retnx/ho	V:-1L
+run	top:m:m1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/retnx/for	V:-1L
+run	m:m1/retrep/ho	V:-1L
+run	top:m:m1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/retrep/prom	V:-1L
+run	m:m1/retsw/ho	V:-1L
+run	top:m:m1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m1/retsw/fn	V:"-1 -2 -3"
+run	m:m2/ret/ho	V:-1L
+run	top:m:m2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/ret/rpt	V:-1L
+run	m:m2/retlp/ho	V:-1L
+run	top:m:m2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/retlp/for	V:-1L
+run	m:m2/retnx/ho	V:-1L
+run	top:m:m2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/retnx/prom	V:-1L
+run	m:m2/retrep/ho	V:-1L
+run	top:m:m2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/retrep/fn	V:"-1 -2 -3"
+run	m:m2/retsw/ho	V:-1L
+run	top:m:m2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m2/retsw/rpt	V:-1L
+run	m:m11/ret/ho	V:-1L
+run	top:m:m11/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/ret/for	V:-1L
+run	m:m11/retlp/ho	V:-1L
+run	top:m:m11/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/retlp/prom	V:-1L
+run	m:m11/retnx/ho	V:-1L
+run	top:m:m11/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/retnx/fn	V:"-1 -2 -3"
+run	m:m11/retrep/ho	V:-1L
+run	top:m:m11/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/retrep/rpt	V:-1L
+run	m:m11/retsw/ho	V:-1L
+run	top:m:m11/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:m11/retsw/for	V:-1L
+run	m:a1/ret/ho	V:-1L
+run	top:m:a1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/ret/prom	V:-1L
+run	m:a1/retlp/ho	V:-1L
+run	top:m:a1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/retlp/fn	V:"-1 -2 -3"
+run	m:a1/retnx/ho	V:-1L
+run	top:m:a1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/retnx/rpt	V:-1L
+run	m:a1/retrep/ho	V:-1L
+run	top:m:a1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/retrep/for	V:-1L
+run	m:a1/retsw/ho	V:-1L
+run	top:m:a1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a1/retsw/prom	V:-1L
+run	m:a2/ret/ho	V:-1L
 run	top:m:a2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:a3/ret/for	V:-1L
+run	m:a2/ret/fn	V:"-1 -2 -3"
+run	m:a2/retlp/ho	V:-1L
+run	top:m:a2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/retlp/rpt	V:-1L
+run	m:a2/retnx/ho	V:-1L
+run	top:m:a2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/retnx/for	V:-1L
+run	m:a2/retrep/ho	V:-1L
+run	top:m:a2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/retrep/prom	V:-1L
+run	m:a2/retsw/ho	V:-1L
+run	top:m:a2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a2/retsw/fn	V:"-1 -2 -3"
+run	m:a3/ret/ho	V:-1L
+run	top:m:a3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/ret/rpt	V:-1L
+run	m:a3/retlp/ho	V:-1L
+run	top:m:a3/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/retlp/for	V:-1L
+run	m:a3/retnx/ho	V:-1L
+run	top:m:a3/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/retnx/prom	V:-1L
+run	m:a3/retrep/ho	V:-1L
+run	top:m:a3/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/retrep/fn	V:"-1 -2 -3"
+run	m:a3/retsw/ho	V:-1L
+run	top:m:a3/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a3/retsw/rpt	V:-1L
 run	m:a12/ret/ho	V:-1L
+run	top:m:a12/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/ret/for	V:-1L
+run	m:a12/retlp/ho	V:-1L
+run	top:m:a12/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/retlp/prom	V:-1L
+run	m:a12/retnx/ho	V:-1L
+run	top:m:a12/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/retnx/fn	V:"-1 -2 -3"
+run	m:a12/retrep/ho	V:-1L
+run	top:m:a12/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/retrep/rpt	V:-1L
+run	m:a12/retsw/ho	V:-1L
+run	top:m:a12/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:a12/retsw/for	V:-1L
+run	m:mm1/ret/ho	V:-1L
+run	top:m:mm1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:mm1/ret/prom	V:-1L
+run	m:mm1/retlp/ho	V:-1L
+run	top:m:mm1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/retlp/fn	V:"-1 -2 -3"
+run	m:mm1/retnx/ho	V:-1L
+run	top:m:mm1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/retnx/rpt	V:-1L
+run	m:mm1/retrep/ho	V:-1L
+run	top:m:mm1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/retrep/for	V:-1L
+run	m:mm1/retsw/ho	V:-1L
+run	top:m:mm1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm1/retsw/prom	V:-1L
+run	m:mm2/ret/ho	V:-1L
+run	top:m:mm2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:mm2/ret/fn	V:"-1 -2 -3"
+run	m:mm2/retlp/ho	V:-1L
+run	top:m:mm2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/retlp/rpt	V:-1L
+run	m:mm2/retnx/ho	V:-1L
+run	top:m:mm2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/retnx/for	V:-1L
+run	m:mm2/retrep/ho	V:-1L
+run	top:m:mm2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/retrep/prom	V:-1L
+run	m:mm2/retsw/ho	V:-1L
+run	top:m:mm2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:mm2/retsw/fn	V:"-1 -2 -3"
+run	m:v/ret/ho	V:-1L
+run	top:m:v/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:v/ret/rpt	V:-1L
+run	m:v/retlp/ho	V:-1L
+run	top:m:v/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/retlp/for	V:-1L
+run	m:v/retnx/ho	V:-1L
+run	top:m:v/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/retnx/prom	V:-1L
+run	m:v/retrep/ho	V:-1L
+run	top:m:v/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/retrep/fn	V:"-1 -2 -3"
+run	m:v/retsw/ho	V:-1L
+run	top:m:v/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v/retsw/rpt	V:-1L
+run	m:v1/ret/ho	V:-1L
 run	top:m:v1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:g1/ret/for	V:-1L
+run	m:v1/ret/for	V:-1L
+run	m:v1/retlp/ho	V:-1L
+run	top:m:v1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/retlp/prom	V:-1L
+run	m:v1/retnx/ho	V:-1L
+run	top:m:v1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/retnx/fn	V:"-1 -2 -3"
+run	m:v1/retrep/ho	V:-1L
+run	top:m:v1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/retrep/rpt	V:-1L
+run	m:v1/retsw/ho	V:-1L
+run	top:m:v1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:v1/retsw/for	V:-1L
+run	m:g1/ret/ho	V:-1L
+run	top:m:g1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/ret/prom	V:-1L
+run	m:g1/retlp/ho	V:-1L
+run	top:m:g1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/retlp/fn	V:"-1 -2 -3"
+run	m:g1/retnx/ho	V:-1L
+run	top:m:g1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/retnx/rpt	V:-1L
+run	m:g1/retrep/ho	V:-1L
+run	top:m:g1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/retrep/for	V:-1L
+run	m:g1/retsw/ho	V:-1L
+run	top:m:g1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g1/retsw/prom	V:-1L
 run	m:g2/ret/ho	V:-1L
-run	m:g3/ret/prom	V:-1L
-run	m:gg/ret/fn	V:"-1 -2 -3"
-run	m:gg2/ret/rpt	V:-1L
+run	top:m:g2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/ret/fn	V:"-1 -2 -3"
+run	m:g2/retlp/ho	V:-1L
+run	top:m:g2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/retlp/rpt	V:-1L
+run	m:g2/retnx/ho	V:-1L
+run	top:m:g2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/retnx/for	V:-1L
+run	m:g2/retrep/ho	V:-1L
+run	top:m:g2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/retrep/prom	V:-1L
+run	m:g2/retsw/ho	V:-1L
+run	top:m:g2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g2/retsw/fn	V:"-1 -2 -3"
+run	m:g3/ret/ho	V:-1L
+run	top:m:g3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/ret/rpt	V:-1L
+run	m:g3/retlp/ho	V:-1L
+run	top:m:g3/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/retlp/for	V:-1L
+run	m:g3/retnx/ho	V:-1L
+run	top:m:g3/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/retnx/prom	V:-1L
+run	m:g3/retrep/ho	V:-1L
+run	top:m:g3/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/retrep/fn	V:"-1 -2 -3"
+run	m:g3/retsw/ho	V:-1L
+run	top:m:g3/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:g3/retsw/rpt	V:-1L
+run	m:gg/ret/ho	V:-1L
+run	top:m:gg/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/ret/for	V:-1L
+run	m:gg/retlp/ho	V:-1L
+run	top:m:gg/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/retlp/prom	V:-1L
+run	m:gg/retnx/ho	V:-1L
+run	top:m:gg/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/retnx/fn	V:"-1 -2 -3"
+run	m:gg/retrep/ho	V:-1L
+run	top:m:gg/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/retrep/rpt	V:-1L
+run	m:gg/retsw/ho	V:-1L
+run	top:m:gg/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg/retsw/for	V:-1L
+run	m:gg2/ret/ho	V:-1L
+run	top:m:gg2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/ret/prom	V:-1L
+run	m:gg2/retlp/ho	V:-1L
+run	top:m:gg2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/retlp/fn	V:"-1 -2 -3"
+run	m:gg2/retnx/ho	V:-1L
+run	top:m:gg2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/retnx/rpt	V:-1L
+run	m:gg2/retrep/ho	V:-1L
+run	top:m:gg2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/retrep/for	V:-1L
+run	m:gg2/retsw/ho	V:-1L
+run	top:m:gg2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg2/retsw/prom	V:-1L
+run	m:gg3/ret/ho	V:-1L
 run	top:m:gg3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:nm/ret/for	V:-1L
+run	m:gg3/ret/fn	V:"-1 -2 -3"
+run	m:gg3/retlp/ho	V:-1L
+run	top:m:gg3/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/retlp/rpt	V:-1L
+run	m:gg3/retnx/ho	V:-1L
+run	top:m:gg3/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/retnx/for	V:-1L
+run	m:gg3/retrep/ho	V:-1L
+run	top:m:gg3/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/retrep/prom	V:-1L
+run	m:gg3/retsw/ho	V:-1L
+run	top:m:gg3/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:gg3/retsw/fn	V:"-1 -2 -3"
+run	m:nm/ret/ho	V:-1L
+run	top:m:nm/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/ret/rpt	V:-1L
+run	m:nm/retlp/ho	V:-1L
+run	top:m:nm/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/retlp/for	V:-1L
+run	m:nm/retnx/ho	V:-1L
+run	top:m:nm/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/retnx/prom	V:-1L
+run	m:nm/retrep/ho	V:-1L
+run	top:m:nm/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/retrep/fn	V:"-1 -2 -3"
+run	m:nm/retsw/ho	V:-1L
+run	top:m:nm/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:nm/retsw/rpt	V:-1L
 run	m:e1/ret/ho	V:-1L
+run	top:m:e1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/ret/for	V:-1L
+run	m:e1/retlp/ho	V:-1L
+run	top:m:e1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/retlp/prom	V:-1L
+run	m:e1/retnx/ho	V:-1L
+run	top:m:e1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/retnx/fn	V:"-1 -2 -3"
+run	m:e1/retrep/ho	V:-1L
+run	top:m:e1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/retrep/rpt	V:-1L
+run	m:e1/retsw/ho	V:-1L
+run	top:m:e1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e1/retsw/for	V:-1L
+run	m:e2/ret/ho	V:-1L
+run	top:m:e2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:e2/ret/prom	V:-1L
+run	m:e2/retlp/ho	V:-1L
+run	top:m:e2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/retlp/fn	V:"-1 -2 -3"
+run	m:e2/retnx/ho	V:-1L
+run	top:m:e2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/retnx/rpt	V:-1L
+run	m:e2/retrep/ho	V:-1L
+run	top:m:e2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/retrep/for	V:-1L
+run	m:e2/retsw/ho	V:-1L
+run	top:m:e2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:e2/retsw/prom	V:-1L
+run	m:in1/ret/ho	V:-1L
+run	top:m:in1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:in1/ret/fn	V:"-1 -2 -3"
+run	m:in1/retlp/ho	V:-1L
+run	top:m:in1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/retlp/rpt	V:-1L
+run	m:in1/retnx/ho	V:-1L
+run	top:m:in1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/retnx/for	V:-1L
+run	m:in1/retrep/ho	V:-1L
+run	top:m:in1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/retrep/prom	V:-1L
+run	m:in1/retsw/ho	V:-1L
+run	top:m:in1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in1/retsw/fn	V:"-1 -2 -3"
+run	m:in2/ret/ho	V:-1L
+run	top:m:in2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:in2/ret/rpt	V:-1L
+run	m:in2/retlp/ho	V:-1L
+run	top:m:in2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/retlp/for	V:-1L
+run	m:in2/retnx/ho	V:-1L
+run	top:m:in2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/retnx/prom	V:-1L
+run	m:in2/retrep/ho	V:-1L
+run	top:m:in2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/retrep/fn	V:"-1 -2 -3"
+run	m:in2/retsw/ho	V:-1L
+run	top:m:in2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in2/retsw/rpt	V:-1L
+run	m:in3/ret/ho	V:-1L
 run	top:m:in3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:r1/ret/for	V:-1L
+run	m:in3/ret/for	V:-1L
+run	m:in3/retlp/ho	V:-1L
+run	top:m:in3/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/retlp/prom	V:-1L
+run	m:in3/retnx/ho	V:-1L
+run	top:m:in3/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/retnx/fn	V:"-1 -2 -3"
+run	m:in3/retrep/ho	V:-1L
+run	top:m:in3/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/retrep/rpt	V:-1L
+run	m:in3/retsw/ho	V:-1L
+run	top:m:in3/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:in3/retsw/for	V:-1L
+run	m:r1/ret/ho	V:-1L
+run	top:m:r1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/ret/prom	V:-1L
+run	m:r1/retlp/ho	V:-1L
+run	top:m:r1/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/retlp/fn	V:"-1 -2 -3"
+run	m:r1/retnx/ho	V:-1L
+run	top:m:r1/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/retnx/rpt	V:-1L
+run	m:r1/retrep/ho	V:-1L
+run	top:m:r1/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/retrep/for	V:-1L
+run	m:r1/retsw/ho	V:-1L
+run	top:m:r1/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r1/retsw/prom	V:-1L
 run	m:r2/ret/ho	V:-1L
-run	m:r3/ret/prom	V:-1L
-run	m:c1/ret/fn	V:"-1 -2 -3"
-run	m:c2/ret/rpt	V:-1L
+run	top:m:r2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/ret/fn	V:"-1 -2 -3"
+run	m:r2/retlp/ho	V:-1L
+run	top:m:r2/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/retlp/rpt	V:-1L
+run	m:r2/retnx/ho	V:-1L
+run	top:m:r2/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/retnx/for	V:-1L
+run	m:r2/retrep/ho	V:-1L
+run	top:m:r2/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/retrep/prom	V:-1L
+run	m:r2/retsw/ho	V:-1L
+run	top:m:r2/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r2/retsw/fn	V:"-1 -2 -3"
+run	m:r3/ret/ho	V:-1L
+run	top:m:r3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/ret/rpt	V:-1L
+run	m:r3/retlp/ho	V:-1L
+run	top:m:r3/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/retlp/for	V:-1L
+run	m:r3/retnx/ho	V:-1L
+run	top:m:r3/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/retnx/prom	V:-1L
+run	m:r3/retrep/ho	V:-1L
+run	top:m:r3/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/retrep/fn	V:"-1 -2 -3"
+run	m:r3/retsw/ho	V:-1L
+run	top:m:r3/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:r3/retsw/rpt	V:-1L
+run	m:c1/ret/ho	V:-1L
+run	top:m:c1/ret/top	V:-1L
+run	m:c1/ret/for	V:-1L
+run	m:c1/retlp/ho	V:-1L
+run	top:m:c1/retlp/top	V:-1L
+run	m:c1/retlp/prom	V:-1L
+run	m:c1/retnx/ho	V:-1L
+run	top:m:c1/retnx/top	V:-1L
+run	m:c1/retnx/fn	V:"-1 -2 -3"
+run	m:c1/retrep/ho	V:-1L
+run	top:m:c1/retrep/top	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c1/retrep/rpt	V:-1L
+run	m:c1/retsw/ho	V:-1L
+run	top:m:c1/retsw/top	V:-1L
+run	m:c1/retsw/for	V:-1L
+run	m:c2/ret/ho	V:-1L
+run	top:m:c2/ret/top	V:-1L
+run	m:c2/ret/prom	V:-1L
+run	m:c2/retlp/ho	V:-1L
+run	top:m:c2/retlp/top	V:-1L
+run	m:c2/retlp/fn	V:"-1 -2 -3"
+run	m:c2/retnx/ho	V:-1L
+run	top:m:c2/retnx/top	V:-1L
+run	m:c2/retnx/rpt	V:-1L
+run	m:c2/retrep/ho	V:-1L
+run	top:m:c2/retrep/top	V:"33 300 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c2/retrep/for	V:-1L
+run	m:c2/retsw/ho	V:-1L
+run	top:m:c2/retsw/top	V:-1L
+run	m:c2/retsw/prom	V:-1L
+run	m:c3/ret/ho	V:-1L
 run	top:m:c3/ret/top	V:-1L
-run	m:c4/ret/for	V:-1L
+run	m:c3/ret/fn	V:"-1 -2 -3"
+run	m:c3/retlp/ho	V:-1L
+run	top:m:c3/retlp/top	V:-1L
+run	m:c3/retlp/rpt	V:-1L
+run	m:c3/retnx/ho	V:-1L
+run	top:m:c3/retnx/top	V:-1L
+run	m:c3/retnx/for	V:-1L
+run	m:c3/retrep/ho	V:-1L
+run	top:m:c3/retrep/top	V:"33 3 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c3/retrep/prom	V:-1L
+run	m:c3/retsw/ho	V:-1L
+run	top:m:c3/retsw/top	V:-1L
+run	m:c3/retsw/fn	V:"-1 -2 -3"
+run	m:c4/ret/ho	V:-1L
+run	top:m:c4/ret/top	V:-1L
+run	m:c4/ret/rpt	V:-1L
+run	m:c4/retlp/ho	V:-1L
+run	top:m:c4/retlp/top	V:-1L
+run	m:c4/retlp/for	V:-1L
+run	m:c4/retnx/ho	V:-1L
+run	top:m:c4/retnx/top	V:-1L
+run	m:c4/retnx/prom	V:-1L
+run	m:c4/retrep/ho	V:-1L
+run	top:m:c4/retrep/top	V:"33 303 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:c4/retrep/fn	V:"-1 -2 -3"
+run	m:c4/retsw/ho	V:-1L
+run	top:m:c4/retsw/top	V:-1L
+run	m:c4/retsw/rpt	V:-1L
 run	m:sup/ret/ho	V:-1L
+run	top:m:sup/ret/top	ERROR: object '.msm' not found
+run	m:sup/ret/for	V:-1L
+run	m:sup/retlp/ho	V:-1L
+run	top:m:sup/retlp/top	ERROR: object '.msm' not found
+run	m:sup/retlp/prom	V:-1L
+run	m:sup/retnx/ho	V:-1L
+run	top:m:sup/retnx/top	ERROR: object '.msm' not found
+run	m:sup/retnx/fn	V:"-1 -2 -3"
+run	m:sup/retrep/ho	V:-1L
+run	top:m:sup/retrep/top	ERROR: object '.msm' not found
+run	m:sup/retrep/rpt	V:-1L
+run	m:sup/retsw/ho	V:-1L
+run	top:m:sup/retsw/top	ERROR: object '.msm' not found
+run	m:sup/retsw/for	V:-1L
+run	m:val/ret/ho	V:-1L
+run	top:m:val/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
 run	m:val/ret/prom	V:-1L
+run	m:val/retlp/ho	V:-1L
+run	top:m:val/retlp/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/retlp/fn	V:"-1 -2 -3"
+run	m:val/retnx/ho	V:-1L
+run	top:m:val/retnx/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/retnx/rpt	V:-1L
+run	m:val/retrep/ho	V:-1L
+run	top:m:val/retrep/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/retrep/for	V:-1L
+run	m:val/retsw/ho	V:-1L
+run	top:m:val/retsw/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
+run	m:val/retsw/prom	V:-1L
 run	x:ll/ifn/int/rep/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
 run	x:ll/ifn/int/rep/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
 run	x:ll/ifn/chr/whl/ret/tc	V:list("v1", NULL, "v3", NULL, "v5")
