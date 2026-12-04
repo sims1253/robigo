@@ -599,44 +599,9 @@ impl Session {
         self.iso.cx()
     }
 
-    /// Evaluate every expression of `src` in the global environment, each
-    /// in a top-level context as the REPL does: the last value, or the
-    /// first error's message.
+    /// [`run_in`] this session's isolate.
     pub fn run(&mut self, src: &str) -> Result<Val, String> {
-        let cx = self.iso.cx();
-        cx.scope(|cx, s| {
-            let ex = s.out(cx);
-            let exr = ex.root();
-            if let Err(e) = robigo_rt::lower::parse(cx, src, ex) {
-                let m = peek_message(cx, &e);
-                cx.resolve_exit(e, None);
-                return Err(m);
-            }
-            let n = exr.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
-            let g = s.root(cx, cx.global_env());
-            let base = s.root(cx, cx.base_env());
-            let mut last = None;
-            for i in 0..n {
-                let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
-                let o = s.out(cx);
-                let or = o.root();
-                let mut msg = None;
-                let done = cx
-                    .toplevel(g, base, |cx| match robigo_rt::eval(cx, e, g, o) {
-                        Ok(()) => Ok(()),
-                        Err(e) => {
-                            msg = Some(peek_message(cx, &e));
-                            Err(e)
-                        }
-                    })
-                    .expect("an exit that passed the top level");
-                if !done {
-                    return Err(msg.unwrap_or_default());
-                }
-                last = Some(or);
-            }
-            Ok(last.map_or(Val::Null, |r| describe(r.bind(cx))))
-        })
+        run_in(self.iso.cx(), src)
     }
 
     pub fn val(&mut self, src: &str) -> Val {
@@ -672,4 +637,44 @@ impl Session {
         self.iso.cx().flush_console();
         String::from_utf8_lossy(&self.err.take()).into_owned()
     }
+}
+
+/// Evaluate every expression of `src` in `cx`'s global environment, each in
+/// a top-level context as the REPL does: the last value, or the first
+/// error's message. ([`Session::run`]; with a `Cx`, inside a test's own
+/// scope.)
+pub fn run_in(cx: &mut Cx, src: &str) -> Result<Val, String> {
+    cx.scope(|cx, s| {
+        let ex = s.out(cx);
+        let exr = ex.root();
+        if let Err(e) = robigo_rt::lower::parse(cx, src, ex) {
+            let m = peek_message(cx, &e);
+            cx.resolve_exit(e, None);
+            return Err(m);
+        }
+        let n = exr.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+        let g = s.root(cx, cx.global_env());
+        let base = s.root(cx, cx.base_env());
+        let mut last = None;
+        for i in 0..n {
+            let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+            let o = s.out(cx);
+            let or = o.root();
+            let mut msg = None;
+            let done = cx
+                .toplevel(g, base, |cx| match robigo_rt::eval(cx, e, g, o) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        msg = Some(peek_message(cx, &e));
+                        Err(e)
+                    }
+                })
+                .expect("an exit that passed the top level");
+            if !done {
+                return Err(msg.unwrap_or_default());
+            }
+            last = Some(or);
+        }
+        Ok(last.map_or(Val::Null, |r| describe(r.bind(cx))))
+    })
 }

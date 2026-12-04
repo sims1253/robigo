@@ -627,3 +627,70 @@ SEXP rt_weakref_value_stays(SEXP value, SEXP how)
     UNPROTECT(2);
     return ScalarLogical(same);
 }
+
+/* ---- the late freeze (tests/late_freeze.rs) ----------------------------- */
+
+/* R_DeviceSymbol, a symbol slot robigo-rt's own code never reads back (its
+ * Rust reads its own symbol table, not the C API's slots), as a native's
+ * store: `v` replaces the slot's original, which is kept */
+static __thread SEXP slot_original;
+static __thread SEXP slot_weak;
+
+SEXP rt_slot_store(SEXP v)
+{
+    slot_original = R_DeviceSymbol;
+    R_DeviceSymbol = v;
+    return R_NilValue;
+}
+
+/* the slot's original back */
+SEXP rt_slot_restore(void)
+{
+    R_DeviceSymbol = slot_original;
+    slot_original = NULL;
+    return R_NilValue;
+}
+
+/* a weak reference keyed on the compiled body (BCODESXP) of the closure in
+ * the slot, kept: FALSE (none made) if the body is not compiled */
+SEXP rt_slot_watch(void)
+{
+    SEXP b = R_ClosureBody(R_DeviceSymbol);
+    if (TYPEOF(b) != BCODESXP)
+        return ScalarLogical(FALSE);
+    slot_weak = R_MakeWeakRef(b, R_NilValue, R_NilValue, FALSE);
+    R_PreserveObject(slot_weak);
+    return ScalarLogical(TRUE);
+}
+
+/* whether the watched body died: its weak reference's key is gone */
+SEXP rt_slot_watched_dead(void)
+{
+    int dead = R_WeakRefKey(slot_weak) == R_NilValue;
+    R_ReleaseObject(slot_weak);
+    slot_weak = NULL;
+    return ScalarLogical(dead);
+}
+
+/* C's writable DATAPTR of `x`, nothing written */
+SEXP rt_dataptr_touch(SEXP x)
+{
+    (void) DATAPTR(x);
+    return R_NilValue;
+}
+
+/* a fresh double vector `v` written into list `x`'s first element through
+ * DATAPTR, without the barrier: the new element's only strong edge */
+SEXP rt_dataptr_write_fresh(SEXP x, SEXP v)
+{
+    SEXP c = ScalarReal(REAL(v)[0]);
+    ((SEXP *) DATAPTR(x))[0] = c;
+    return R_NilValue;
+}
+
+/* SET_VECTOR_ELT(x, 0, v) */
+SEXP rt_set_first(SEXP x, SEXP v)
+{
+    SET_VECTOR_ELT(x, 0, v);
+    return R_NilValue;
+}
