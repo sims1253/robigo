@@ -178,7 +178,14 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // turns it off) this is the boot boundary: the first collection after
     // it freezes what the boot left reachable, so no later collection traces
     // it (robigo-heap's freeze.rs,
-    // docs/ledger/g3/2026-11-21-h-boot-freeze-check.md)
+    // docs/ledger/g3/2026-11-21-h-boot-freeze-check.md). The late freeze,
+    // on unless ROBIGO_GC_LATE_FREEZE=0, then also freezes a value fetched
+    // from a lazy-load database after it where a frozen promise holds it
+    // (docs/ledger/g3/2026-12-04-h-late-freeze.md); turned on before the
+    // boundary, so that the first collection's walk offers its candidates
+    if std::env::var_os("ROBIGO_GC_LATE_FREEZE").is_none_or(|v| v != "0") {
+        cx.enable_late_freeze();
+    }
     cx.freeze_boot_heap();
     // E9's ROBIGO_FAIL_ALLOC_AT counts the script's allocations, not base's;
     // ROBIGO_TORTURE_AFTER_START=1's torture starts here too

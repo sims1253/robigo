@@ -136,6 +136,11 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// tree's own lazy-load databases (`crate::tcache`): each BCODESXP made
     /// is numbered, and marked when the cache has its translation.
     tkey: Option<crate::tcache::RecordKey>,
+    /// A reference callback (`PERSISTSXP`'s restore hook, `findPackageEnv`,
+    /// `..getNamespace`) returned something other than an environment: an
+    /// object the stream did not make, which a lazy-load fetch does not
+    /// offer to the late freeze ([`unserialize_keyed`]).
+    foreign: bool,
 }
 
 fn unpack(flags: i32) -> (i32, u16, bool, bool, bool) {
@@ -180,7 +185,7 @@ pub(super) fn unserialize_keyed(
     hook: Option<Root<'_>>,
     tkey: Option<crate::tcache::RecordKey>,
     out: Out<'_>,
-) -> RResult<()> {
+) -> RResult<bool> {
     // (the reader's kind by the stream's source: the lazy-load database's
     // records are memory and take the reader with no sync points; inlined
     // here rather than through `unserialize_at`, whose extra call the
@@ -205,14 +210,16 @@ pub(super) fn unserialize_at<const V: bool>(
     out: Out<'_>,
 ) -> RResult<()> {
     if inp.is_conn() {
-        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, out)
+        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, out).map(|_| ())
     } else {
-        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, out)
+        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, out).map(|_| ())
     }
 }
 
 /// [`unserialize_at`] by a reader of a connection (`C`), whose reads may
-/// hold what a gzip stream warns ([`Reader::sync`]), or of memory.
+/// hold what a gzip stream warns ([`Reader::sync`]), or of memory. Returns
+/// whether a reference callback returned an object that is not an
+/// environment ([`Reader::foreign`]).
 fn unserialize_with<const V: bool, const C: bool>(
     cx: &mut Cx,
     inp: InStream,
@@ -220,7 +227,7 @@ fn unserialize_with<const V: bool, const C: bool>(
     tkey: Option<crate::tcache::RecordKey>,
     init_depth: i32,
     out: Out<'_>,
-) -> RResult<()> {
+) -> RResult<bool> {
     cx.scope(|cx, s| {
         let refs = s.out(cx);
         let refs_root = refs.root();
@@ -237,6 +244,7 @@ fn unserialize_with<const V: bool, const C: bool>(
             nat2nat: Conv::Unopened,
             nat2utf8: Conv::Unopened,
             tkey,
+            foreign: false,
         };
         rd.in_format(cx)?;
         let version = rd.int(cx)?;
@@ -268,7 +276,8 @@ fn unserialize_with<const V: bool, const C: bool>(
         // SAFETY: fresh or reachable from the reference table, and nothing
         // has collected since it was returned.
         out.set(cx, unsafe { r(cx, v) });
-        rd.inp.raise_pending(cx)
+        rd.inp.raise_pending(cx)?;
+        Ok(rd.foreign)
     })
 }
 
@@ -618,6 +627,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                         return Err(self.inp.error(cx, "no restore method available"));
                     };
                     let x = self.call_fn(cx, s, hook, v)?;
+                    self.foreign |= x.bind(cx).sexptype() != ENVSXP;
                     self.add_read_ref(cx, x)?;
                     Ok(x.bind(cx).sexp())
                 });
@@ -637,6 +647,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                         cx.build(o, |cx| cx.mk_string(&name, Encoding::Native))?;
                         self.call_named(cx, s, b"..getNamespace", &[v, w], true)?
                     };
+                    // (`registerNamespace` accepts a non-environment)
+                    self.foreign |= x.bind(cx).sexptype() != ENVSXP;
                     self.add_read_ref(cx, x)?;
                     Ok(x.bind(cx).sexp())
                 });

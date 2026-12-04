@@ -660,10 +660,17 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
-        read::unserialize_keyed(cx, InStream::memory(data), hook, tkey, o)?;
+        let foreign = read::unserialize_keyed(cx, InStream::memory(data), hook, tkey, o)?;
         if v.bind(cx).sexptype() == PROMSXP {
             let g = s.root(cx, cx.global_env());
             return cx.eval(v, g, out);
+        }
+        // the late freeze's seed (robigo-heap's `Core::freeze_late`): a
+        // value only the stream made, which the promise being forced will
+        // hold (a registration is dropped at the next collection; nothing
+        // when the late freeze is off)
+        if !foreign {
+            cx.note_fetched(v);
         }
         out.set(cx, v.bind(cx));
         Ok(())

@@ -394,13 +394,13 @@ impl CApi {
 }
 
 impl CApi {
-    /// The C API's constants, symbols and logicals: the freeze roots of the
-    /// C API (robigo-rtcore's `trace_freeze_roots`), and the first part of
-    /// its `Trace`. One list for both, and the block's fields are named
-    /// exhaustively: a field added to `CGlobals` does not compile until it
-    /// is traced here or said not to be an object. Not the protect stack
-    /// or `R_VStack`, which are the session's (Sol S2): `Trace` adds those.
-    pub(crate) fn trace_freeze_constants<V: Visitor + ?Sized>(&mut self, v: &mut V) {
+    /// The C API's constants, symbols and logicals: the first part of its
+    /// `Trace`. The block's fields are named exhaustively: a field added to
+    /// `CGlobals` does not compile until it is traced here or said not to
+    /// be an object. Not the protect stack or `R_VStack`: `Trace` adds
+    /// those. Not freeze roots (`Roots::trace_freeze_roots`): C may write
+    /// the slots without a note.
+    pub(crate) fn trace_constants<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         // (the session's protect stack: `Trace for CApi`)
         let CApi { g, stack: _, logicals } = self;
         let CGlobals {
@@ -454,11 +454,11 @@ impl CApi {
     }
 }
 
-/// The block's objects (the freeze's constants list), the live
+/// The block's objects (the constants list), the live
 /// protect-stack slots and `R_VStack`.
 impl Trace for CApi {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
-        self.trace_freeze_constants(v);
+        self.trace_constants(v);
         let g = &mut self.g;
         let top = (g.pptop.get().max(0) as usize).min(self.stack.len());
         for c in &self.stack[..top] {

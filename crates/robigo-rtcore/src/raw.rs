@@ -198,9 +198,9 @@ impl Cx {
     /// the front end once, at the end of the boot. Only the boot's blocks
     /// are marked here; the first collection after it freezes every boot
     /// object reachable from the freeze roots (the base environment and
-    /// namespace, the symbols' cells, the namespace registry, the C API's
-    /// constants, the search path; not `Globals`), the global environment and its
-    /// frame left out. Nothing when the freeze is off (`ROBIGO_GC_FREEZE=0`) or
+    /// namespace, the symbols' cells, the namespace registry, the search
+    /// path; not `Globals` or the C API's constants), the global environment
+    /// and its frame left out. Nothing when the freeze is off (`ROBIGO_GC_FREEZE=0`) or
     /// under the moving collector's modes.
     pub fn freeze_boot_heap(&mut self) {
         let iso = self.iso();
@@ -222,6 +222,67 @@ impl Cx {
         if unsafe { iso.core().freeze_boundary(global.addr(), &pins) } {
             iso.envs().clear_lazy_frames();
         }
+    }
+
+    /// Turn the late freeze on (`ROBIGO_GC_LATE_FREEZE`, read by the front
+    /// end): a value a lazy-load database read returns after the boot
+    /// boundary ([`Cx::note_fetched`]) freezes at the next collection when
+    /// a frozen promise holds it (robigo-heap's `Core::freeze_late`,
+    /// docs/ledger/g3/2026-12-04-h-late-freeze.md). Nothing when the freeze
+    /// is off.
+    pub fn enable_late_freeze(&mut self) {
+        // SAFETY: the heap's condition is that every removal from the root
+        // set's logical freeze roots that can sever a frozen path is
+        // reported before the next collection. This isolate's freeze roots
+        // are `Roots::trace_freeze_roots`'s, and each writer reports:
+        // - a symbol's base value: the base-binding write notes the old
+        //   value (`env/mod.rs`, `note_overwritten`), as do the alias and
+        //   promise paths that replace a cell's value (`env/alias.rs`,
+        //   `env/promise.rs`);
+        // - a symbol's `.Internal`: `set_internal` notes it (`sym.rs`);
+        // - the fixed environments and the namespace registry: objects whose
+        //   own fields change through the store barrier, which notes a
+        //   frozen old value (the frozen-pass ledger's first row);
+        // - the search path: `set_enclos` notes PATH_WRITTEN.
+        // The C API's constants are not freeze roots (C writes them
+        // without a note), nor are the `Globals` or the session's state.
+        // (The frozen-pass ledger, docs/ledger/g3/2026-11-23-h-frozen-pass.md,
+        // lists every writer; the late-freeze ledger supersedes its
+        // constants row.)
+        unsafe { self.iso().core().enable_late_freeze() }
+    }
+
+    /// Whether the late freeze is on.
+    pub fn late_freeze_enabled(&self) -> bool {
+        // SAFETY: one read of the core.
+        unsafe { self.iso().core() }.late_freeze_enabled()
+    }
+
+    /// The late freeze's counts so far (robigo-heap's `LateFreezeStats`).
+    pub fn late_freeze_stats(&self) -> robigo_heap::LateFreezeStats {
+        // SAFETY: one read of the core.
+        unsafe { self.iso().core() }.late_freeze_stats()
+    }
+
+    /// Register `v`, the value a lazy-load database read returned
+    /// (`lazyLoadDBfetch`), so that the next collection may freeze it
+    /// where a frozen promise holds it. Nothing unless the late freeze is
+    /// on and the boot boundary drawn, nor for a promise or an immortal
+    /// object (a shared constant, a symbol).
+    ///
+    /// # Panics
+    /// If `v` belongs to another isolate.
+    pub fn note_fetched(&mut self, v: crate::Root<'_>) {
+        let x = v.bind(self).sexp();
+        let iso = self.iso();
+        iso.check_owns(x);
+        // SAFETY: a live object (a `Ref`): its header.
+        if unsafe { x.flags() } & robigo_heap::flags::IMMORTAL != 0 {
+            return;
+        }
+        // SAFETY: a live object of this heap (owned and not immortal, so
+        // not one of the process's shared objects); no collection runs.
+        unsafe { iso.core().note_fetched(x) }
     }
 
     /// Move every movable object at every collection from now on, or stop

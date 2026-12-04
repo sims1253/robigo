@@ -165,8 +165,9 @@ fn a_search_path_led_back_to_the_global_environment_does_not_freeze_it() {
         let e = o.root();
         cx.build(o, |cx| cx.new_env(cx.global_env(), true, 0))?;
         // the search-path walk itself (Sol r6 S12): the global environment
-        // is offered as often after the rewiring as before it (the C API's
-        // constants offer it, and the freeze's predicate refuses it there)
+        // is offered as often after the rewiring as before it (never: the
+        // C API's constants, which hold it, are not freeze roots; the
+        // freeze's predicate would refuse it anyway)
         let offered = |cx: &mut crate::Cx| {
             struct Count(robigo_heap::Sexp, usize);
             impl robigo_heap::Visitor for Count {

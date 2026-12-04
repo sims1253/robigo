@@ -270,6 +270,8 @@ mod edit;
 mod fork_tests;
 #[cfg(all(test, not(miri)))]
 mod freeze_tests;
+#[cfg(all(test, not(miri)))]
+mod late_freeze_tests;
 
 pub use capi::{
     CGlobals, CParseState, PARSE_CONTEXT_SIZE, PARSE_ERROR_SIZE, PP_REDZONE, PPSTACK_SIZE, R_MB_CUR_MAX, mbcslocale,

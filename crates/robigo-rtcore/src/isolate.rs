@@ -179,17 +179,20 @@ pub(crate) struct Roots {
 }
 
 impl Roots {
-    /// The freeze roots (`Cx::freeze_boot_heap`): the environments' state,
-    /// the C API's constants and the search path; not the `Globals` (roots
-    /// only: what only they hold is never frozen, so releasing one takes no
-    /// note, step 2), the value stack, the contexts, the pending exits or
-    /// the warnings, which are the session's.
+    /// The freeze roots (`Cx::freeze_boot_heap`): the environments' state
+    /// and the search path; not the `Globals` (roots only: what only they
+    /// hold is never frozen, so releasing one takes no note, step 2), the
+    /// value stack, the contexts, the pending exits or the warnings, which
+    /// are the session's, nor the C API's constants: C may write their
+    /// slots without a note (Rinternals.h makes them lvalues), and none of
+    /// the objects they start with can freeze (each is immortal or
+    /// SEEN_BY_C), so they are ordinary roots only (`Trace for CApi`;
+    /// docs/ledger/g3/2026-12-04-h-late-freeze.md).
     /// The search path's environments reach the visitor as copies: an
     /// edge it writes back is not stored (a debug assertion refuses one),
     /// so the visitor must only read, as the freeze's does.
     pub(crate) fn trace_freeze_roots<V: robigo_heap::Visitor + ?Sized>(&mut self, v: &mut V) {
         self.envs.trace_freeze_roots(v);
-        self.capi.trace_freeze_constants(v);
         self.trace_search_path(v);
     }
 

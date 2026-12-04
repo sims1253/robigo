@@ -977,24 +977,32 @@ impl Cx {
     /// such a stretch, `x[2^63] <- v`; compared as an `isize` it wrapped
     /// negative and passed the capacity test, #1121. GNU R's own C
     /// overflows there too: its result is no behaviour to port.)
+    ///
+    /// # Panics
+    /// If `newlen` is less than the length: it only grows, as
+    /// `EnlargeVector` does (equal is allowed: GNU R may call it with no
+    /// expansion). The length is written without the barrier, and tracing
+    /// stops at it, so a shrink would drop edges unnoted, a frozen
+    /// vector's too (a frozen vector at count 1 is not shared since #1120).
     // R: subassign.c:EnlargeVector
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);
         let t = r.sexptype();
         assert!(robigo_heap::is_vector_type(t) && t != CHARSXP && !r.is_altrep(), "robigo: growing a non-vector");
-        let Ok(new) = isize::try_from(newlen) else {
+        let Ok(newlen) = isize::try_from(newlen) else {
             return false;
         };
         let v = r.sexp();
         // SAFETY: a rooted standard vector: its header and length words,
-        // and past the tests, its elements up to `new`: `0 <= new <=
+        // and past the tests, its elements up to `newlen`: `len <= newlen <=
         // truelength`, and a growable vector's truelength is the capacity
         // `FreshVec::set_growable` recorded.
         unsafe {
-            if self.shared(r) || v.gp() & gp::vector::GROWABLE == 0 || v.truelen() < new {
+            let len = v.std_len();
+            assert!(newlen >= len, "robigo: grow_in_place shrinks a vector");
+            if self.shared(r) || v.gp() & gp::vector::GROWABLE == 0 || v.truelen() < newlen {
                 return false;
             }
-            let len = v.std_len() as usize;
             if matches!(t, STRSXP | VECSXP | EXPRSXP) && newlen > len {
                 let fill = if t == STRSXP { self.na_string().as_ref().sexp() } else { self.iso().nil };
                 debug_assert!(fill.has_flag(robigo_heap::flags::IMMORTAL));
@@ -1002,10 +1010,10 @@ impl Cx {
                 for i in len..newlen {
                     // an immortal value needs neither a count nor the
                     // barrier, and the old word is not an object
-                    d.add(i).write(fill);
+                    d.offset(i).write(fill);
                 }
             }
-            v.set_std_len(new);
+            v.set_std_len(newlen);
         }
         true
     }
