@@ -141,9 +141,13 @@ workloads ran 5 times each (11 where noted); times are medians.
   52,916, churn 87,128 against 87,092. The callgrind quick check was not
   run first; the full run passed.
 - **E9's retry-torture conformance** (the CHECK_FEATURES build,
-  `ROBIGO_TORTURE_AFTER_START=1`, `ROBIGO_CONF_TIMEOUT=600`): C1's head
-  (2b1aa63d1) 1,762 s; C1 with this change 1,244 s; the same with the switch
-  off 1,770 s. The slowest cases, in that order: simple-internals-compile-time
+  `ROBIGO_TORTURE_AFTER_START=1`, `ROBIGO_CONF_TIMEOUT=600`; the conformance
+  runner's default 2 jobs, not rt-ci's 6 slots; the three runs compare with
+  each other, not with CI's step time): C1's head (2b1aa63d1) 1,762 s; C1
+  with this change 1,244 s; the same with the switch off 1,770 s. Measured
+  by rt-ci at 6 slots on C1 rebased onto this change (2e0ba0206), the
+  feature-builds shard took 10.40 min (of its 17-minute budget) and its E9
+  step 7.87 min. The slowest cases, in that order: simple-internals-compile-time
   157.9 / 104.7 / 161.0 s, compile-route-value-jump-shapes 89.7 / 63.3 /
   91.4 s, cycle_reclamation 89.5 / 75.0 / 91.5 s, loop-closed-form 76.4 /
   53.5 / 79.6 s, compile-route-assign-refused 66.4 / 42.5 / 66.3 s.
