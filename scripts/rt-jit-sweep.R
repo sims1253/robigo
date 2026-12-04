@@ -525,12 +525,15 @@ for (mi in seq_along(MP)) for (xi in seq_along(MX)) {
 # setter's, their end instruction is dead code, which the translation
 # walks to (#1113), with a loop, its `break`, `next` or `switch` in the
 # dead code after the RETURN, or a loop whose end only a `break` would
-# reach. Each (place, atom) runs at top level, where the RETURN ends the
-# loop's code, and handed off, where the translation runs it, and in one
-# more wrapper, rotating over the other four
+# reach (`repeat next`, whose closing GOTO nothing reaches; nested loops
+# sharing a head). Each (place, atom) runs at top level, where the RETURN
+# ends the loop's code, and handed off, where the translation runs it,
+# and in one more wrapper, rotating over the other four
 MR2 <- list(ret = quote(return(-i)), retlp = quote({ return(-i); repeat { if (i > 3L) break }; i }),
             retnx = quote({ return(-i); for (j in 1:2) if (j == 2L) next; i }), retrep = quote(repeat return(-i)),
-            retsw = quote({ return(-i); repeat { switch(i, break, next, 3L) }; i }))
+            retsw = quote({ return(-i); repeat { switch(i, break, next, 3L) }; i }),
+            retnx2 = quote({ return(-i); repeat next }), retrn = quote(repeat { if (i > 0L) return(-i); next }),
+            retrr = quote(repeat repeat return(-i)))
 MO <- setdiff(names(MW), c("ho", "top"))
 for (mi in seq_along(MP)) for (ri in seq_along(MR2)) {
     p <- names(MP)[[mi]]; x <- names(MR2)[[ri]]

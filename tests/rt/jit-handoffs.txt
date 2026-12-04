@@ -124,7 +124,7 @@ tests/rt/jit/compile-route-primitive-check-call.R	check-call	1
 tests/rt/jit/compile-route-registered-method.R	dispatch	1
 tests/rt/jit/compile-route-reloaded-compiler.R	entry-point	1
 tests/rt/jit/compile-route-return-index.R	check-call	3
-tests/rt/jit/compile-route-return-index-toploop.R	unported	26
+tests/rt/jit/compile-route-return-index-toploop.R	unported	29
 tests/rt/jit/compile-route-setter-long.R	stop	1
 tests/rt/jit/compile-route-simple-internal-body-class.R	dispatch	2
 tests/rt/jit/compile-route-simple-internal-env-arg.R	stop	1

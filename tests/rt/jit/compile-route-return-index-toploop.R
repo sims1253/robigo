@@ -57,6 +57,9 @@ k <- 1L
 for (i in 1:2) { y[[{ return(5); repeat { if (k > 3) break }; k }]] <- 1; cat("dead\n") }
 for (i in 1:2) { y[[{ return(6); for (j in 1:3) if (j == 2L) next; k }]] <- 1; cat("dead\n") }
 for (i in 1:2) { y[[repeat return(7)]] <- 1; cat("dead\n") }
+for (i in 1:2) { y[[{ return(8); repeat next }]] <- 1; cat("dead\n") }
+for (i in 1:2) { y[[repeat repeat return(9)]] <- 1; cat("dead\n") }
+for (i in 1:2) { y[[repeat { if (i > 0L) return(10); next }]] <- 1; cat("dead\n") }
 cat("dead code\n")
 # a top-level loop whose index calls a function that evaluates another
 # top-level loop that returns (a function: `eval` in the loop would give

@@ -117,7 +117,7 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         // take the `function` call's fourth element; 0 when it is NULL)
         Op::MkClosure => ([W, C, C0, C, C, I], false),
         Op::Missing => ([W, X, X, C, C, X], false),
-        // (g: a top-level loop's RETURN, which ends the loop's code)
+        // (g: an argument's code's RETURN, which ends the code it is part of)
         Op::Return => ([X, R, X, C0, X, I], false),
         Op::PpCheck => ([X, R, X, C0, X, X], false),
         Op::Ret => ([X, R, X, X, X, I], false),

@@ -1869,8 +1869,9 @@ struct Comp<'g> {
     /// `pkg::f` head), so a RETURN in it ends that other code, which this
     /// code's [`Op::Ret`] does not.
     part: bool,
-    /// The code (or the code it is a part of) is a loop compiled at top
-    /// level ([`compile_top_loop`]).
+    /// The code (or the code it is a part of) has no formals: a loop
+    /// compiled at top level ([`compile_top_loop`]), or, in a translation,
+    /// byte code `eval` or a promise runs ([`translate_code`] with none).
     top_loop: bool,
     /// The translation's RETURNs of argument codes ([`Self::part`]) with
     /// `g` 1 emitted so far, its parts' counted: a complex assignment of

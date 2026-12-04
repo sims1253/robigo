@@ -49,7 +49,16 @@ a6 <- function(k = 1L) { x <- list(1, 2); x[[{ return(10); repeat { k <- if (k >
 a7 <- function(k = 1L) { m <- matrix(0, 2, 2); m[1L, { return(11); repeat { if (k > 3) break }; k }] <- 1; 7 }
 a8 <- function(k = 1L) { x <- list(1, 2); x[[repeat return(12)]] <- 1; 7 }
 a9 <- function(k = 1L) { x <- list(1, 2); x[[{ if (k < 50L) return(13); repeat { if (k > 3) break }; k }]] <- 1; 7 }
+# a loop whose closing GOTO nothing reaches (every path `next`s), and
+# nested loops sharing a head: the walk finds each loop's end from its
+# head (the closing GOTO's expression is the loop's call)
+b1 <- function() { y <- list(1, 2); y[[{ return(14); repeat { next }; 1 }]] <- 9; y }
+b2 <- function() { y <- list(1, 2); i <- 0L; y[[repeat { i <- i + 1L; if (i > 3L) return(i); next }]] <- 9; y }
+b3 <- function() { y <- list(1, 2); y[[repeat repeat return(15)]] <- 9; y }
+b4 <- function(k = 1L) { y <- list(1, 2); y[[repeat { repeat { if (k > 0L) return(16) else break }; next }]] <- 9; y }
+b5 <- function(k = 1L) { y <- list(1, 2); y[[{ return(17); while (k < 3L) { if (k > 0L) next else next } }]] <- 9; y }
 for (k in 1:2) {
   r(print(a1())); r(print(a2())); r(print(a3())); r(print(a4())); r(print(a5()))
   r(print(a6())); r(print(a7())); r(print(a8())); r(print(a9()))
+  r(print(b1())); r(print(b2())); r(print(b3())); r(print(b4())); r(print(b5()))
 }

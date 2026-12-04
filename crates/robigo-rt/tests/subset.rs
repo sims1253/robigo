@@ -473,3 +473,42 @@ fn a_loops_step_or_end_after_a_jump_out_of_an_assignments_value_raises() {
         check(&mut s, "rclear(5L)", Val::List(vec![int(1), Val::Null, int(3), int(4), int(5)]));
     }
 }
+
+/// cmp.R's byte code of `function(n) { y <- list(1, 2); y[[{ return(5); 1 }]]
+/// <- 1; 7 }` (GNU R 4.6.2's `compiler::cmpfun`, rebuilt as for
+/// [`LINK_JUMPS`]) with the `POP; LDCONST 1` after the index's RETURN made
+/// `GOTO 33; VISIBLE`: a jump from the dead code after the RETURN out of the
+/// complex assignment, to the function's last `LDCONST 7`. cmp.R never
+/// emits one (make.argContext sets `gotoOK` to FALSE, so an argument's
+/// jumps are context jumps). GNU R returns 5 (its RETURN runs first); the
+/// translation walks the dead code to find where the assignment ends, and
+/// refuses the exit as malformed byte code, loudly.
+const EXIT_GOTO: &str = r#"
+gexit <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 12L, 26L, 2L, 34L, 3L, 34L, 4L, 39L, 1L, 22L, 5L, 4L, 16L, 3L, 61L, 5L, 111L, 8L, 30L, 16L, 10L, 1L, 2L, 33L, 94L, 108L, 8L, 62L, 5L, 4L, 16L, 12L, 1L), list(quote({
+    y <- list(1, 2)
+    y[[{
+        return(5)
+        1
+    }]] <- 1
+    7
+}), quote(list(1, 2)), quote(list), 1, 2, quote(y), quote(y <- list(1, 2)), quote(y[[{
+    return(5)
+    1
+}]] <- 1), quote(`[[<-`(`*tmp*`, {
+    return(5)
+    1
+}, value = 1)), quote(`[[<-`(y, {
+    return(5)
+    1
+}, value = 1)), 5, quote(return(5)), 7, `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 6L, 6L, 6L, 3L, 3L, 7L, 7L, 9L, 9L, 9L, 10L, 10L, 11L, 11L, 3L, 3L, 9L, 9L, 7L, 7L, 7L, 12L, 12L, 12L), "expressionsIndex")))), globalenv()))
+"#;
+
+#[test]
+fn a_goto_out_of_a_complex_assignment_from_dead_code_is_malformed() {
+    let mut s = Session::jit();
+    s.val(EXIT_GOTO);
+    for _ in 0..2 {
+        let e = s.err("gexit(1L)");
+        assert!(e.contains("robigo: malformed byte code"), "{e}");
+    }
+}
