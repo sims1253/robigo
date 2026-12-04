@@ -1,8 +1,9 @@
 //! A subscript of 2^63 on a vector that can grow in place (#1121): R code
 //! gets an R error and keeps its vector. `Cx::grow_in_place` compared the
 //! stretch, 2^63, as an `isize`; it wrapped negative and passed the
-//! capacity test, so a list's fill wrote past the vector (a segfault) and
-//! a double vector's length became 2^63.
+//! capacity test, so a list's fill wrote past the vector (a segfault), and
+//! a double vector's element store landed on its own length word
+//! (`length(y)` read the assigned 4.0's bits, 4.61619e+18).
 //!
 //! This is not a conformance case (`tests/rt`), because a case carries GNU
 //! R's recorded output and GNU R has none to match: its own C overflows on
@@ -84,6 +85,9 @@ fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
         // callers of `[<-`/`[[<-`)
         for profile in [Some("eval"), Some("bc"), None] {
             let mut cmd = db_tree::rt_command();
+            // (rt-ci's observation modes are not this case's subject:
+            // db_tree's convention, as lazyload.rs and front_end.rs)
+            db_tree::without_modes(&mut cmd);
             cmd.args(["-e", src]).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("R_DEFAULT_PACKAGES", "NULL");
             match profile {
                 Some(p) => cmd.env("ROBIGO_RT_PROFILE", p),
