@@ -1383,6 +1383,8 @@ impl<'g> Comp<'g> {
         dst: Reg,
     ) -> Result<Tr, Need> {
         let pass2 = plan.is_some();
+        // (only pass 1 walks)
+        debug_assert!(!(WALK && pass2), "robigo: a walking pass 2");
         // (pass 2's index is pass 1's, carried by the plan)
         let ix = match plan.as_mut() {
             Some(p) => std::mem::take(&mut p.ix),
