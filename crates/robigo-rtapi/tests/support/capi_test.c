@@ -627,3 +627,113 @@ SEXP rt_weakref_value_stays(SEXP value, SEXP how)
     UNPROTECT(2);
     return ScalarLogical(same);
 }
+
+/* ---- the late freeze (tests/late_freeze.rs) ----------------------------- */
+
+/* R_DeviceSymbol, a symbol slot robigo-rt's own code never reads back (its
+ * Rust reads its own symbol table, not the C API's slots), as a native's
+ * store: `v` replaces the slot's original, which is kept */
+static __thread SEXP slot_original;
+static __thread SEXP slot_weak;
+
+SEXP rt_slot_store(SEXP v)
+{
+    if (slot_original != NULL)
+        error("rt_slot_store: the slot holds a store already (rt_slot_restore first)");
+    slot_original = R_DeviceSymbol;
+    R_DeviceSymbol = v;
+    return R_NilValue;
+}
+
+/* the slot's original back */
+SEXP rt_slot_restore(void)
+{
+    if (slot_original == NULL)
+        error("rt_slot_restore: no rt_slot_store to undo");
+    R_DeviceSymbol = slot_original;
+    slot_original = NULL;
+    return R_NilValue;
+}
+
+/* a weak reference keyed on the compiled body (BCODESXP) of the closure in
+ * the slot, kept: FALSE (none made) if the body is not compiled */
+SEXP rt_slot_watch(void)
+{
+    SEXP b = R_ClosureBody(R_DeviceSymbol);
+    if (TYPEOF(b) != BCODESXP)
+        return ScalarLogical(FALSE);
+    if (slot_weak != NULL)
+        error("rt_slot_watch: a body is watched already (rt_slot_unwatch first)");
+    slot_weak = R_MakeWeakRef(b, R_NilValue, R_NilValue, FALSE);
+    R_PreserveObject(slot_weak);
+    return ScalarLogical(TRUE);
+}
+
+/* whether the watched body died: its weak reference's key is gone (the
+ * reference stays watched) */
+SEXP rt_slot_watched_dead(void)
+{
+    if (slot_weak == NULL)
+        error("rt_slot_watched_dead: nothing watched (rt_slot_watch was not called, or found no compiled body)");
+    return ScalarLogical(R_WeakRefKey(slot_weak) == R_NilValue);
+}
+
+/* the weak reference released */
+SEXP rt_slot_unwatch(void)
+{
+    if (slot_weak == NULL)
+        error("rt_slot_unwatch: nothing watched");
+    R_ReleaseObject(slot_weak);
+    slot_weak = NULL;
+    return R_NilValue;
+}
+
+/* C's writable DATAPTR of `x`, nothing written */
+SEXP rt_dataptr_touch(SEXP x)
+{
+    (void) DATAPTR(x);
+    return R_NilValue;
+}
+
+/* a fresh external pointer, protecting a copy of double `v`, written into
+ * list `x`'s first element through DATAPTR, without the barrier: the new
+ * element's only strong edge. A weak reference keyed on it (kept) watches
+ * it. */
+static __thread SEXP fresh_weak;
+SEXP rt_dataptr_write_fresh(SEXP x, SEXP v)
+{
+    if (fresh_weak != NULL)
+        error("rt_dataptr_write_fresh: a written element is watched already (rt_dataptr_fresh_dead first)");
+    SEXP d = PROTECT(ScalarReal(REAL(v)[0]));
+    SEXP c = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, d));
+    fresh_weak = R_MakeWeakRef(c, R_NilValue, R_NilValue, FALSE);
+    R_PreserveObject(fresh_weak);
+    ((SEXP *) DATAPTR(x))[0] = c;
+    UNPROTECT(2);
+    return R_NilValue;
+}
+
+/* whether the element `rt_dataptr_write_fresh` wrote died: its weak
+ * reference's key is gone; the reference is released */
+SEXP rt_dataptr_fresh_dead(void)
+{
+    if (fresh_weak == NULL)
+        error("rt_dataptr_fresh_dead: nothing watched (rt_dataptr_write_fresh was not called, or its answer was read)");
+    int dead = R_WeakRefKey(fresh_weak) == R_NilValue;
+    R_ReleaseObject(fresh_weak);
+    fresh_weak = NULL;
+    return ScalarLogical(dead);
+}
+
+/* the value external pointer `p` protects */
+SEXP rt_extptr_prot(SEXP p)
+{
+    return R_ExternalPtrProtected(p);
+}
+
+/* SET_VECTOR_ELT(x, 0, v) */
+SEXP rt_set_first(SEXP x, SEXP v)
+{
+    SET_VECTOR_ELT(x, 0, v);
+    return R_NilValue;
+}

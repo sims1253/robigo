@@ -57,8 +57,9 @@ mod trace;
 pub mod unwind;
 
 pub use gc::{
-    AllocError, BuildFx, Core, GC_DUE, GcStats, HeapReport, LARGE, NeedGc, POISON_TYPE, Peaks, PinReportTo, ReleaseFn,
-    Safepoint, ScanSegment, ScanState, StatsMode, SymbolBits, note_overwritten, overshoot_bound, set_symbol_bits,
+    AllocError, BuildFx, Core, FreezeEvents, GC_DUE, GcStats, HeapReport, LARGE, LateFreezeStats, NeedGc, POISON_TYPE,
+    Peaks, PinReportTo, ReleaseFn, Safepoint, ScanSegment, ScanState, StatsMode, SymbolBits, note_overwritten,
+    overshoot_bound, set_symbol_bits,
 };
 pub use gc::{gctorture_from_env, torture_after_start_from_env};
 pub use robigo_heap_derive::Trace;

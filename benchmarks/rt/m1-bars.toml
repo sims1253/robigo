@@ -53,7 +53,9 @@
 #   shown beside it, report only: the distance to L5's condition, "at or
 #   below GNU R's startup" (docs/ledger/g3/2026-11-23-startup-rows.md).
 #   The rdb starts run as they ship, with the translation cache (#979);
-#   `rdb-nocache` guards the uncached path, the translator's cost.
+#   `rdb-nocache` guards the uncached path, the translator's cost;
+#   `rdb-late-off` the start with the late freeze off
+#   (ROBIGO_GC_LATE_FREEZE=0), kept while the switch exists.
 #   rt-startup.py reserves `rdb-pkgs` for L5's default packages.
 # Every row and program here is also compared with main's binary of the
 # merge's base, measured on the same runner: more than the threshold slower
@@ -288,4 +290,8 @@ gnur = "nojit"
 
 [[startup]]
 name = "rdb-nocache"
+gnur = "jit"
+
+[[startup]]
+name = "rdb-late-off"
 gnur = "jit"

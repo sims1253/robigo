@@ -172,12 +172,44 @@ pub unsafe fn large_cells(base: usize) -> *mut u64 {
 /// lazy-load frames (the embedder's, given at the boot boundary:
 /// `Core::freeze_boundary`), each with the number of frozen promises whose
 /// PRENV it is: a frozen promise's PRENV cleared over one of them needs no
-/// note until the last (`gc::store_slow`).
+/// note until the last (`gc::store_slow`). Its fourth, the late freeze's
+/// queue ([`LateQueue`]).
 pub struct Remembered(
     pub std::cell::UnsafeCell<Vec<crate::Sexp>>,
     pub std::cell::Cell<u8>,
     pub std::cell::UnsafeCell<Vec<(crate::Sexp, u32)>>,
+    pub LateQueue,
 );
+
+/// The late freeze's queue (`gc/freeze.rs`, `Core::freeze_late`): the
+/// frozen promises an object was stored into as their value since the last
+/// collection, the candidates whose value may freeze at the next one. The
+/// store barrier's slow path appends (`gc::store_slow`), so it lives with
+/// the log, reached through the block header. Untraced, and drained at
+/// every collection: a queued promise was frozen when queued, and a frozen
+/// object never moves; a thaw happens only in a collection's pass step,
+/// before the late step reads the queue and before marking, moving and
+/// sweeping. So every queued promise is live when the late step
+/// dereferences it to re-read its flags, tag and value. (The fetched list,
+/// `LateFreeze::fetched`, is only compared against: its values are never
+/// read.)
+#[derive(Default)]
+pub struct LateQueue {
+    /// The late freeze is on (`Core::enable_late_freeze`): stores push.
+    pub on: std::cell::Cell<bool>,
+    /// The promises, in the order stored, at most [`LateQueue::MAX`].
+    pub list: std::cell::UnsafeCell<Vec<crate::Sexp>>,
+    /// Pushes, and pushes dropped because the queue was full, since the
+    /// heap was made (`ROBIGO_GC_STATS`).
+    pub pushes: std::cell::Cell<u64>,
+    pub drops: std::cell::Cell<u64>,
+}
+
+impl LateQueue {
+    /// The queue's length past which a push is dropped (a dropped push
+    /// loses only a promotion, and is counted).
+    pub const MAX: usize = 4096;
+}
 
 impl Remembered {
     /// An edge into a frozen object left the frozen graph (a frozen value
