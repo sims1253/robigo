@@ -5,7 +5,7 @@
 # 12, Fable's x04: "subscript out of bounds" at always before). In a
 # closure, handed off (id(1, 2): cmp.R's check-call note), and in a loop
 # at top level. Where `return` is the index of a getter or setter of the
-# assignment itself, the translation refuses: follow-up f13.
+# assignment itself, its end is dead code too: compile-route-return-index.R.
 options(keep.source = FALSE)
 id <- function(v) v
 a <- function(x) { m <- matrix(1:6, 2L); for (i in 1:3) m[m[return(i), 1L], 2L] <- 9L; m }

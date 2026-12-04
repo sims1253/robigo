@@ -887,6 +887,9 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     act.kill(i.b, pc as u32 - 1);
                     return Ok(Flow::Return);
                 }
+                if i.g != 0 {
+                    return Err(top_loop_return(cx, act, i.b));
+                }
                 // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
                 return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
             }
@@ -1909,11 +1912,49 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
         cx.set_eval_depth(depth - 1);
         let out = act.out(dst);
         let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
-        // SAFETY: rooted code and environment; an empty slot of the
-        // activation.
-        unsafe { exec(cx, code.bind(cx).sexp(), act.rho(), slot, false, false)? };
+        // the code runs in a record a RETURN of an argument's code
+        // compiled apart can end it at ([`top_loop_return`])
+        let outer = crate::prims::state(cx).top_loop.get();
+        let r = cx.with_hidden_target(act.root(R_ENV), None, |cx, id| {
+            crate::prims::state(cx).top_loop.set(Some(id));
+            // SAFETY: rooted code and environment; an empty slot of the
+            // activation.
+            unsafe { exec(cx, code.bind(cx).sexp(), act.rho(), slot, false, false) }
+        });
+        crate::prims::state(cx).top_loop.set(outer);
+        match r {
+            Ok(_) => {}
+            // ended by such a RETURN: R_compileAndExecute's bcEval is
+            // over, and do_for (do_while, do_repeat) returns R_NilValue
+            // R: eval.c:R_compileAndExecute, do_for
+            Err(robigo_rtcore::Left::Landed(_)) => {
+                let nil = cx.nil();
+                out.set(cx, nil);
+                cx.set_visible(false);
+            }
+            Err(robigo_rtcore::Left::Exit(e)) => return Err(e),
+        }
         Ok(true)
     })
+}
+
+/// A RETURN in an argument's code (compiled apart: a complex assignment's
+/// index, [`crate::compile::Comp::part`]) of a loop compiled at top level
+/// (the instruction's `g`): bcEval's RETURN, inline in the loop's code,
+/// ends that code, which [`top_loop`] runs in a record this jumps to. Code
+/// whose loop is not the one running (an argument's code kept on its
+/// expression, run by another compile's code) returns as a function's.
+// R: eval.c:bcEval (RETURN), R_compileAndExecute
+#[cold]
+#[inline(never)]
+fn top_loop_return(cx: &mut Cx, act: &Act, b: Reg) -> robigo_rtcore::RError {
+    let rho = act.root(R_ENV);
+    let host =
+        crate::prims::state(cx).top_loop.get().filter(|&id| cx.context(id).is_some_and(|c| c.cloenv_is(rho.bind(cx))));
+    match host {
+        Some(id) => cx.jump_to(id, ctxt::FUNCTION, Some(act.root(b))),
+        None => cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, rho, Some(act.root(b))),
+    }
 }
 
 /// `do_for`'s set-up: the sequence is in register `a`; registers `a..a+5`

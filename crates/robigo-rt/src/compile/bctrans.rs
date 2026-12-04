@@ -518,8 +518,8 @@ struct Assign {
     /// Its getters' and setters' dispatch starts (`STARTSUBSET`,
     /// `STARTSUBASSIGN` and their `2` and `_N` forms): each records its
     /// step at its end instruction (a `_N` start's subset instruction, the
-    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), unless that end is dead
-    /// code.
+    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), which pass 1 walks to when
+    /// it is dead code ([`Tr::walk`]).
     begun: usize,
 }
 
@@ -640,6 +640,12 @@ struct Tr {
     /// Whether the code has an `INCLNKSTK` (a loop's `break` or `next` can
     /// leave its region: [`link_flagged`]).
     link: bool,
+    /// Pass 1: the dead code it walks ([`Comp::pass`]), from a complex
+    /// assignment's dispatch start to its end instruction (instruction
+    /// indices, both included), when every path through the getter's or
+    /// setter's indices leaves the code (a `return` in its index:
+    /// `y[[return(5)]] <- 1`).
+    walk: Option<(usize, usize)>,
 }
 
 /// What a loop's step or end raises after a `break` or `next` of the loop
@@ -861,9 +867,9 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
 /// it there). Any begun inside it is over too: its own end was dead code
 /// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
 /// runs, and its label, where the outer one's is, is reached by the inner
-/// dispatch's jump only). A complex assignment's getter or setter dropped
-/// so never records its step, which its assignment's end counts
-/// ([`Assign::begun`]).
+/// dispatch's jump only). A complex assignment's getter or setter is not
+/// dropped so: pass 1 walks to its end when it is dead code ([`Tr::walk`]),
+/// and its assignment's end counts the steps ([`Assign::begun`]).
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
 fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
     let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
@@ -1298,6 +1304,7 @@ impl<'g> Comp<'g> {
             assigning: Vec::new(),
             skip_to: None,
             link: reach.has_link,
+            walk: None,
         };
         // the instructions a jump reaches backwards (a loop's head, a for
         // body): reached first by falling in, their stack is kept as their
@@ -1321,7 +1328,11 @@ impl<'g> Comp<'g> {
         self.free_to(dst);
         let mut fell = true;
         for k in 0..t.code.len() {
-            if !live[k] {
+            if t.walk.is_some_and(|(_, end)| k > end) {
+                t.walk = None;
+            }
+            // (dead code pass 1 walks: [`Tr::walk`])
+            if !live[k] && !t.walk.is_some_and(|(from, _)| k > from) {
                 fell = false;
                 continue;
             }
@@ -1440,12 +1451,49 @@ impl<'g> Comp<'g> {
             if reach.has_for {
                 self.vis_all = vis_all[k];
             }
-            // SAFETY: constants of the live byte code.
-            unsafe { self.op(&mut t, i, tail)? };
-            fell = falls_through(i.op);
+            // a complex assignment's getter or setter whose end instruction
+            // is dead code, every path through its indices leaving the code
+            // (`y[[return(5)]] <- 1`, `mm[1L, sqrt(return(i))] <- 9L`):
+            // pass 1 walks on through the dead code to that end, as if each
+            // way out left the value cmp.R's code after it assumes (the
+            // RETURN's operand; a `break` or `next`'s GOTO none, so one is
+            // pushed), and the end records the step as it does when it is
+            // reached, each index's code where cmp.R compiled it, the one
+            // with the way out up to the end (its RETURN ends the function's
+            // code when the plan's evaluation of the index runs it). Pass 2
+            // translates the assignment whole ([`Op::BcAssign`]), skipping
+            // the code walked.
+            // R: cmp.R:cmpIndices, cmpReturn, cmpBreak; eval.c:bcEval (RETURN)
+            let walking = t.walk.filter(|&(from, end)| k > from && k <= end);
+            let exit = match (walking, i.op) {
+                (Some(_), RETURN | RETURNJMP) => true,
+                (Some((from, end)), GOTO) => t.ix.get(i.a[0] as usize).is_none_or(|j| j <= from || j > end + 1),
+                _ => false,
+            };
+            let begun = t.assigning.last().map(|a| (t.assigning.len(), a.1.begun));
+            if !(exit && i.op != GOTO) {
+                // SAFETY: constants of the live byte code.
+                unsafe { self.op(&mut t, i, tail)? };
+            }
+            fell = exit || falls_through(i.op);
+            if exit && i.op == GOTO {
+                self.push(&mut t);
+            }
+            // (a getter's or setter's dispatch start: its end dead code?)
+            if !pass2
+                && let Some((n, b)) = begun
+                && t.assigning.last().map(|a| (t.assigning.len(), a.1.begun)) == Some((n, b + 1))
+            {
+                let end = t.ix.get(i.a[1] as usize).ok_or_else(mismatch)?.checked_sub(1).ok_or_else(mismatch)?;
+                if !live[end] {
+                    t.walk = Some(t.walk.map_or((k, end), |(from, e)| (from.min(k), e.max(end))));
+                }
+            }
             // the code toward the next slot begins after an instruction that
-            // wrote the top one (not after a pop or a jump)
-            if !matches!(i.op, POP | BRIFNOT | SWITCH | RETURN | RETURNJMP | ENDLOOPCNTXT | GOTO | BASEGUARD) {
+            // wrote the top one (not after a pop or a jump; a way out walked
+            // past leaves its value, the RETURN's operand or the one pushed
+            // for a GOTO: the next index's code begins after it)
+            if exit || !matches!(i.op, POP | BRIFNOT | SWITCH | RETURN | RETURNJMP | ENDLOOPCNTXT | GOTO | BASEGUARD) {
                 let d = t.stack.len();
                 if t.open.len() <= d {
                     t.open.resize(d + 1, 0);
@@ -1788,17 +1836,14 @@ impl<'g> Comp<'g> {
             // subassignment's index, [`Comp::part`]) ends the code it is
             // part of: a function's body, which the search for its context
             // ends too (bcEval's RETURN returns from the body's bcEval); a
-            // top-level loop's, which nothing of a part can end
-            // R: eval.c:bcEval (RETURN)
+            // top-level loop's, whose record the VM's Return jumps to (`g`:
+            // R_compileAndExecute's bcEval over, the loop's value NULL)
+            // R: eval.c:bcEval (RETURN), R_compileAndExecute
             RETURN if self.part && t.cur + 1 < t.code.len() => {
-                if self.top_loop {
-                    self.bc_untranslated =
-                        Some("a 'return' in an inline argument of a loop compiled at top level".to_owned());
-                    return Err(Need::Fail);
-                }
                 let r = self.pop(t)?;
                 let mut ret = Ins::new(Op::Return);
                 ret.b = r;
+                ret.g = self.top_loop as u16;
                 self.emit(ret);
             }
             RETURN => {
@@ -2577,17 +2622,13 @@ impl<'g> Comp<'g> {
                     return Err(mismatch());
                 }
                 t.stack.truncate(t.stack.len() - 2);
-                // a getter or setter whose end instruction is dead code (a
-                // `return` in its index: `O[[return(i)]][[1L]] <- 9L`,
-                // `mm[return(i), ][1L] <- 9L`, `y[[return(n)]] <- 1`): its
-                // step was never recorded, so the plan cannot hold the
-                // assignment. Each dispatch start records one step, `_N` or
-                // not. Follow-up f13 (the count check below caught only a
-                // lost setter)
+                // each dispatch start records one step, `_N` or not, its end
+                // reached or walked to ([`Tr::walk`]): a step lost is byte
+                // code cmp.R does not make
                 let (start, mut a) = t.assigning.pop().ok_or(Need::Fail)?;
                 let ended = a.getters.iter().chain(&a.setters).filter(|s| SUB_KINDS.contains(&s.kind)).count();
                 if ended != a.begun {
-                    return self.untranslated(i, "a complex assignment with a getter or setter whose end is dead code");
+                    return Err(mismatch());
                 }
                 if a.sym != k(i.a[0]) || a.setters.len() != a.getters.len() + 1 {
                     return self.untranslated(i, "a complex assignment of a shape cmp.R does not make");

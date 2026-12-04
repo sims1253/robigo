@@ -4,7 +4,7 @@
 # the forms whose compile cmp.R stops on (typeof(bodyCode(f)) is
 # "language"), one per line, and the run of each form whose run is checked
 # (rt-jit-sweep.py's RUN_CHECKED). Regenerate after changing the script.
-forms	12895	e41b98b34b03624269f919053e062c7c9f5c342f6935242992f40e3afa8b8af4
+forms	12902	fd41b77f3b29e66d41f75f9a5602a30342f445c131af4e9447a0bb70ecd44722
 value	2
 stop	$/2/mis2
 stop	$/2/na2
@@ -2354,38 +2354,38 @@ run	m:val/neg/for	V:-2L
 run	m:val/call/ho	V:-1L
 run	m:val/andq/prom	V:-2L
 run	m:val/orif/fn	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6 -2 1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	top:m:m1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:m2/ret/ho	V:-1L
-run	top:m:m11/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:a1/ret/ho	V:-1L
+run	m:m1/ret/ho	V:-1L
+run	m:m2/ret/prom	V:-1L
+run	m:m11/ret/fn	V:"-1 -2 -3"
+run	m:a1/ret/rpt	V:-1L
 run	top:m:a2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:a3/ret/ho	V:-1L
-run	top:m:a12/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:mm1/ret/ho	V:-1L
-run	top:m:mm2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:v/ret/ho	V:-1L
+run	m:a3/ret/for	V:-1L
+run	m:a12/ret/ho	V:-1L
+run	m:mm1/ret/prom	V:-1L
+run	m:mm2/ret/fn	V:"-1 -2 -3"
+run	m:v/ret/rpt	V:-1L
 run	top:m:v1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:g1/ret/ho	V:-1L
-run	top:m:g2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:g3/ret/ho	V:-1L
-run	top:m:gg/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:gg2/ret/ho	V:-1L
+run	m:g1/ret/for	V:-1L
+run	m:g2/ret/ho	V:-1L
+run	m:g3/ret/prom	V:-1L
+run	m:gg/ret/fn	V:"-1 -2 -3"
+run	m:gg2/ret/rpt	V:-1L
 run	top:m:gg3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:nm/ret/ho	V:-1L
-run	top:m:e1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:e2/ret/ho	V:-1L
-run	top:m:in1/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:in2/ret/ho	V:-1L
+run	m:nm/ret/for	V:-1L
+run	m:e1/ret/ho	V:-1L
+run	m:e2/ret/prom	V:-1L
+run	m:in1/ret/fn	V:"-1 -2 -3"
+run	m:in2/ret/rpt	V:-1L
 run	top:m:in3/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:r1/ret/ho	V:-1L
-run	top:m:r2/ret/top	V:"1 0 0 1 2 3 2 3 a b c 1 2 3 4 5 6 1 2 3 4 5 6 7 8 1 2 3 4 2 1 2 3 4 5 6 1 2 3 4 5 6"
-run	m:r3/ret/ho	V:-1L
-run	top:m:c1/ret/top	V:-1L
-run	m:c2/ret/ho	V:-1L
+run	m:r1/ret/for	V:-1L
+run	m:r2/ret/ho	V:-1L
+run	m:r3/ret/prom	V:-1L
+run	m:c1/ret/fn	V:"-1 -2 -3"
+run	m:c2/ret/rpt	V:-1L
 run	top:m:c3/ret/top	V:-1L
-run	m:c4/ret/ho	V:-1L
-run	top:m:sup/ret/top	ERROR: object '.msm' not found
-run	m:val/ret/ho	V:-1L
+run	m:c4/ret/for	V:-1L
+run	m:sup/ret/ho	V:-1L
+run	m:val/ret/prom	V:-1L
 run	x:ll/ifn/int/rep/ret/id	V:list(10L, NULL, 30L, NULL, 50L)
 run	x:ll/ifn/int/rep/stp/id	V:list(10L, NULL, 30L, NULL, 50L)
 run	x:ll/ifn/chr/whl/ret/tc	V:list("v1", NULL, "v3", NULL, "v5")

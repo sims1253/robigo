@@ -117,7 +117,9 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         // take the `function` call's fourth element; 0 when it is NULL)
         Op::MkClosure => ([W, C, C0, C, C, I], false),
         Op::Missing => ([W, X, X, C, C, X], false),
-        Op::Return | Op::PpCheck => ([X, R, X, C0, X, X], false),
+        // (g: a top-level loop's RETURN, which ends the loop's code)
+        Op::Return => ([X, R, X, C0, X, I], false),
+        Op::PpCheck => ([X, R, X, C0, X, X], false),
         Op::Ret => ([X, R, X, X, X, I], false),
         Op::Loop => ([X, X, X, X, X, X], true),
         Op::ForPrep => ([R, X, C, C, X, X], false),
@@ -264,7 +266,8 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
 /// `b`'s instructions without the translation's bookkeeping for bcEval's
 /// stale `INCLNKSTK` entry ([`crate::ir::F_LINK`]), each jump's target moved
 /// to the instruction it then reaches, and the number of pieces passed
-/// over; None when it has none (the port never has any). A `break` or
+/// over; None when it has none (the port never has any: [`walk`] reports
+/// one there, and reads only the translation's through this). A `break` or
 /// `next` leaving a complex assignment's value is a jump in both codes,
 /// compared as any; the translation also sets its loop's flag before it
 /// (an `LdConst` of a logical), clears it where the loop's region starts,
@@ -402,9 +405,10 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 /// the code (a `Ret`, a jump or a `SetVis` that leads to one,
 /// [`exit`]) read as a `Ret` of the value it returns with the visibility
 /// it leaves, a `Return` as one that keeps the visibility, a jump to the
-/// next instruction dropped.
-fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
-    let unlinked = unlinked(b);
+/// next instruction dropped; the translation's (`translated`) without its
+/// `F_LINK` bookkeeping ([`unlinked`]).
+fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
+    let unlinked = if translated { unlinked(b) } else { None };
     let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
     let linked = unlinked.map_or(0, |(_, n)| n);
     let ins = &ins[..];
@@ -1010,6 +1014,15 @@ pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Fin
     })
 }
 
+/// An `F_LINK` instruction in the code from source `s`, described: the
+/// flag marks the translation's bookkeeping only ([`unlinked`], which reads
+/// the translation's code alone), so in the port's code it is a difference,
+/// whatever its shape.
+fn linked_from_source(s: &Built) -> Option<String> {
+    let k = s.ins.iter().position(|i| i.fl & crate::ir::F_LINK != 0)?;
+    Some(format!("the code from source has an F_LINK instruction at {k} (the translation's bookkeeping)"))
+}
+
 /// [`compare`]'s walk of one code (`depth` its nesting): the first
 /// unexpected difference, described, or None; the expected classes passed
 /// counted into `classes`.
@@ -1022,7 +1035,10 @@ fn walk(
     exprs: &mut Exprs,
     part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
-    let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part), normalize(s, part));
+    if let Some(d) = linked_from_source(s) {
+        return Ok(Some(d));
+    }
+    let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part, true), normalize(s, part, false));
     // (the translation's complex assignments kept: their inline codes are
     // the parts [`parts`] must pair)
     for n in nt.iter().filter(|n| n.op == Op::BcAssign) {
@@ -1525,6 +1541,25 @@ mod tests {
         let mut i = Ins::new(Op::Jmp);
         i.set_target(to);
         i
+    }
+
+    #[test]
+    fn an_f_link_instruction_from_source_is_a_difference() {
+        let built = |ins: Vec<Ins>| Built {
+            ins,
+            consts: Vec::new(),
+            nregs: 4,
+            max_depth: 0,
+            profile: crate::ir::Profile::Bc,
+            locals: Vec::new(),
+            nsites: 0,
+            ppk: Vec::new(),
+        };
+        let mut flag = ins(Op::LdConst, 3, 0, 0);
+        assert_eq!(linked_from_source(&built(vec![flag, ins(Op::Ret, 0, 1, 0)])), None);
+        flag.fl |= crate::ir::F_LINK;
+        let got = linked_from_source(&built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]));
+        assert!(got.is_some_and(|d| d.contains("F_LINK instruction at 1")));
     }
 
     /// The register and the visibility a way out from 0 returns.

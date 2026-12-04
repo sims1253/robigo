@@ -70,19 +70,8 @@ KNOWN_STOPS = [
 # the forms whose run (f(1000L)) is checked against GNU R's
 RUN_CHECKED = r"^(top:)?[mx]:"
 # (id pattern, run pattern, the gap): runs of RUN_CHECKED's forms that may
-# differ from GNU R's, loudly (C1's follow-up f13)
-F13_END = r"^ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code "
-KNOWN_RUNS = [
-    (r"^top:m:", r"^ERROR: robigo: translating a 'return' in an inline argument of a loop compiled at top level ",
-     "follow-up f13: a `return` in an inline argument of a loop compiled at top level: V2 hands it off and the "
-     "translation of cmp.R's code refuses it"),
-    (r"^top:m:[^/]+/ret/top$", F13_END,
-     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a loop compiled "
-     "at top level: V2 hands it off and the translation of cmp.R's code refuses it"),
-    (r"^m:[^/]+/ret/ho$", F13_END,
-     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a closure whose "
-     "compile V2 hands off: the translation of cmp.R's code refuses it"),
-]
+# differ from GNU R's, loudly: none (C1's follow-up f13, #1113, was the last)
+KNOWN_RUNS = []
 HEADER = """\
 # GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
 # (scripts/rt-jit-sweep.py --record RSCRIPT, R_DEFAULT_PACKAGES=NULL): the

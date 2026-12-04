@@ -362,3 +362,114 @@ fn links_are_dropped_on_an_early_exit() {
         check(&mut s, "refcnt(y) - q0", int(0));
     }
 }
+
+/// cmp.R's byte code (GNU R 4.6.2's `compiler::cmpfun`, rebuilt with
+/// `mkCode` and `bcClose` from `.Internal(disassemble(...))`, as cmp.R's
+/// assembler makes it) of a loop that is an argument, a `next` or `break`
+/// taken out of a complex assignment's value:
+///
+/// ```r
+/// fnext <- function(n) { O <- list(); id(for (i in 1:n) O[[i]] <- if (i == 2L) next else i); O }
+/// fbreak <- function(n) { O <- list(); id(for (i in 1:n) O[[i]] <- if (i == 2L) break else i); O }
+/// wcond <- function(n) { O <- list(); i <- 0L; id(while (i < n) { i <- i + 1L; O[[i]] <- if (i == 2L) next else i }); O }
+/// rclear <- function(n) { O <- list(); i <- 0L; id(repeat { i <- i + 1L; if (i > n) break; O[[i]] <- if (i == 2L) next else i; if (i == 3L) id(next) }); O }
+/// ```
+const LINK_JUMPS: &str = r#"
+fnext <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 8L, 26L, 2L, 39L, 1L, 22L, 3L, 4L, 23L, 5L, 29L, 7L, 38L, 6L, 4L, 20L, 3L, 1L), list(quote({
+    O <- list()
+    id(for (i in 1:n) O[[i]] <- if (i == 2L) 
+        next
+    else i)
+    O
+}), quote(list()), quote(list), quote(O), quote(O <- list()), quote(id), quote(id(for (i in 1:n) O[[i]] <- if (i == 2L) next else i)), .Internal(mkCode(c(12L, 16L, 1L, 20L, 2L, 120L, 3L, 11L, 0L, 4L, 11L, 7L, 1L, 47L, 2L, 45L, 127L, 20L, 4L, 16L, 6L, 51L, 7L, 3L, 8L, 30L, 2L, 45L, 2L, 32L, 20L, 4L, 61L, 10L, 111L, 11L, 41L, 92L, 4L, 108L, 11L, 62L, 10L, 128L, 4L, 12L, 16L, 8L, 1L, 13L, 15L, 1L), list(quote(for (i in 1:n) O[[i]] <- if (i == 2L) next else i), 1, quote(n), quote(1:n), quote(i), quote(O[[i]] <- if (i == 2L) next else i), 2L, quote(i == 2L), quote(if (i == 2L) next else i), quote(next), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) next else i)), quote(`[[<-`(O, i, value = if (i == 2L) next else i)), `class<-`(c(NA, 1L, 1L, 2L, 2L, 3L, 3L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 5L, 4L, 4L, 6L, 6L, 7L, 7L, 8L, 8L, 8L, 9L, 9L, 8L, 8L, 4L, 4L, 5L, 5L, 12L, 12L, 12L, 4L, 4L, 12L, 12L, 5L, 5L, 5L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 6L, 6L, 6L, 6L, 6L, 6L, 6L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
+fbreak <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 8L, 26L, 2L, 39L, 1L, 22L, 3L, 4L, 23L, 5L, 29L, 7L, 38L, 6L, 4L, 20L, 3L, 1L), list(quote({
+    O <- list()
+    id(for (i in 1:n) O[[i]] <- if (i == 2L) 
+        break
+    else i)
+    O
+}), quote(list()), quote(list), quote(O), quote(O <- list()), quote(id), quote(id(for (i in 1:n) O[[i]] <- if (i == 2L) break else i)), .Internal(mkCode(c(12L, 16L, 1L, 20L, 2L, 120L, 3L, 11L, 0L, 4L, 11L, 7L, 1L, 47L, 2L, 45L, 127L, 20L, 4L, 16L, 6L, 51L, 7L, 3L, 8L, 30L, 2L, 47L, 2L, 32L, 20L, 4L, 61L, 10L, 111L, 11L, 41L, 92L, 4L, 108L, 11L, 62L, 10L, 128L, 4L, 12L, 16L, 8L, 1L, 13L, 15L, 1L), list(quote(for (i in 1:n) O[[i]] <- if (i == 2L) break else i), 1, quote(n), quote(1:n), quote(i), quote(O[[i]] <- if (i == 2L) break else i), 2L, quote(i == 2L), quote(if (i == 2L) break else i), quote(break), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) break else i)), quote(`[[<-`(O, i, value = if (i == 2L) break else i)), `class<-`(c(NA, 1L, 1L, 2L, 2L, 3L, 3L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 5L, 4L, 4L, 6L, 6L, 7L, 7L, 8L, 8L, 8L, 9L, 9L, 8L, 8L, 4L, 4L, 5L, 5L, 12L, 12L, 12L, 4L, 4L, 12L, 12L, 5L, 5L, 5L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 6L, 6L, 6L, 6L, 6L, 6L, 6L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
+wcond <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 8L, 26L, 2L, 39L, 1L, 22L, 3L, 4L, 16L, 5L, 22L, 6L, 4L, 23L, 8L, 29L, 10L, 38L, 9L, 4L, 20L, 3L, 1L), list(quote({
+    O <- list()
+    i <- 0L
+    id(while (i < n) {
+        i <- i + 1L
+        O[[i]] <- if (i == 2L) 
+            next
+        else i
+    })
+    O
+}), quote(list()), quote(list), quote(O), quote(O <- list()), 0L, quote(i), quote(i <- 0L), quote(id), quote(id(while (i < n) {
+    i <- i + 1L
+    O[[i]] <- if (i == 2L) 
+        next
+    else i
+})), .Internal(mkCode(c(12L, 7L, 0L, 53L, 20L, 1L, 20L, 2L, 53L, 3L, 3L, 0L, 53L, 20L, 1L, 16L, 4L, 44L, 5L, 22L, 1L, 4L, 127L, 20L, 1L, 16L, 8L, 51L, 9L, 3L, 10L, 36L, 2L, 4L, 2L, 38L, 20L, 1L, 61L, 12L, 111L, 13L, 47L, 92L, 1L, 108L, 13L, 62L, 12L, 128L, 4L, 2L, 4L, 8L, 0L, 17L, 15L, 1L), list(quote(while (i < n) {
+    i <- i + 1L
+    O[[i]] <- if (i == 2L) 
+        next
+    else i
+}), quote(i), quote(n), quote(i < n), 1L, quote(i + 1L), quote(i <- i + 1L), quote(O[[i]] <- if (i == 2L) next else i), 2L, quote(i == 2L), quote(if (i == 2L) next else i), quote(next), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) next else i)), quote(`[[<-`(O, i, value = if (i == 2L) next else i)), `class<-`(c(NA, 0L, 0L, 0L, 1L, 1L, 2L, 2L, 3L, 3L, 0L, 0L, 0L, 1L, 1L, 4L, 4L, 5L, 5L, 6L, 6L, 6L, 7L, 1L, 1L, 8L, 8L, 9L, 9L, 10L, 10L, 10L, 11L, 11L, 10L, 10L, 1L, 1L, 7L, 7L, 14L, 14L, 14L, 1L, 1L, 14L, 14L, 7L, 7L, 7L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 5L, 5L, 7L, 7L, 7L, 9L, 9L, 9L, 9L, 9L, 9L, 9L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
+rclear <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCode(c(12L, 123L, 1L, 8L, 26L, 2L, 39L, 1L, 22L, 3L, 4L, 16L, 5L, 22L, 6L, 4L, 23L, 8L, 29L, 10L, 38L, 9L, 4L, 20L, 3L, 1L), list(quote({
+    O <- list()
+    i <- 0L
+    id(repeat {
+        i <- i + 1L
+        if (i > n) 
+            break
+        O[[i]] <- if (i == 2L) 
+            next
+        else i
+        if (i == 3L) 
+            id(next)
+    })
+    O
+}), quote(list()), quote(list), quote(O), quote(O <- list()), 0L, quote(i), quote(i <- 0L), quote(id), quote(id(repeat {
+    i <- i + 1L
+    if (i > n) 
+        break
+    O[[i]] <- if (i == 2L) 
+        next
+    else i
+    if (i == 3L) 
+        id(next)
+})), .Internal(mkCode(c(12L, 7L, 0L, 78L, 20L, 1L, 16L, 2L, 44L, 3L, 22L, 1L, 4L, 20L, 1L, 20L, 5L, 56L, 6L, 3L, 7L, 26L, 2L, 78L, 2L, 27L, 17L, 4L, 127L, 20L, 1L, 16L, 10L, 51L, 11L, 3L, 12L, 42L, 2L, 4L, 2L, 44L, 20L, 1L, 61L, 14L, 111L, 15L, 53L, 92L, 1L, 108L, 15L, 62L, 14L, 128L, 4L, 20L, 1L, 16L, 17L, 51L, 18L, 3L, 19L, 74L, 23L, 20L, 29L, 22L, 38L, 21L, 2L, 75L, 17L, 4L, 2L, 4L, 8L, 0L, 17L, 15L, 1L), list(quote(repeat {
+    i <- i + 1L
+    if (i > n) 
+        break
+    O[[i]] <- if (i == 2L) 
+        next
+    else i
+    if (i == 3L) 
+        id(next)
+}), quote(i), 1L, quote(i + 1L), quote(i <- i + 1L), quote(n), quote(i > n), quote(if (i > n) break), quote(break), quote(O[[i]] <- if (i == 2L) next else i), 2L, quote(i == 2L), quote(if (i == 2L) next else i), quote(next), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) next else i)), quote(`[[<-`(O, i, value = if (i == 2L) next else i)), 3L, quote(i == 3L), quote(if (i == 3L) id(next)), quote(id), quote(id(next)), .Internal(mkCode(c(12L, 40L, 0L, 1L), list(quote(next), `class<-`(c(NA, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 0L, 0L, 0L, 1L, 1L, 2L, 2L, 3L, 3L, 4L, 4L, 4L, 1L, 1L, 5L, 5L, 6L, 6L, 7L, 7L, 7L, 8L, 8L, 7L, 7L, 7L, 7L, 9L, 1L, 1L, 10L, 10L, 11L, 11L, 12L, 12L, 12L, 13L, 13L, 12L, 12L, 1L, 1L, 9L, 9L, 16L, 16L, 16L, 1L, 1L, 16L, 16L, 9L, 9L, 9L, 9L, 1L, 1L, 17L, 17L, 18L, 18L, 19L, 19L, 19L, 21L, 21L, 21L, 21L, 21L, 21L, 19L, 19L, 19L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 5L, 5L, 7L, 7L, 7L, 9L, 9L, 9L, 9L, 9L, 9L, 9L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
+"#;
+
+/// The translation's flag for bcEval's stale `INCLNKSTK` entry (#1115): a
+/// `next` or `break` taken out of a complex assignment's value, in a loop
+/// that is an argument, leaves the entry on bcEval's stack, and the loop's
+/// own step or end reads its state with the entry above it, where GNU R
+/// 4.6.2 fails (an error such as "invalid sequence argument in for loop",
+/// a C stack overflow or a segfault, as the stack's contents fall): the
+/// translation sets
+/// its flag before the jump and raises at the step (`fnext`) or the end
+/// (`fbreak`; `wcond`, left by its condition). A context `next` (from a
+/// promise: findcontext drops the stack's entries) clears the flag, so a
+/// plain `break` after it ends the loop with GNU R's value (`rclear`).
+#[test]
+fn a_loops_step_or_end_after_a_jump_out_of_an_assignments_value_raises() {
+    let mut s = Session::jit();
+    s.val("id <- function(v) v");
+    s.val(LINK_JUMPS);
+    let refusal = "robigo: a loop's step or end after a 'break' or 'next' left the value of a complex assignment, in a \
+                   loop of an argument is not implemented yet";
+    for f in ["fnext", "fbreak", "wcond"] {
+        for _ in 0..2 {
+            let e = s.err(&format!("{f}(5L)"));
+            assert!(e.contains(refusal), "{f}: {e}");
+        }
+    }
+    for _ in 0..2 {
+        check(&mut s, "rclear(5L)", Val::List(vec![int(1), Val::Null, int(3), int(4), int(5)]));
+    }
+}

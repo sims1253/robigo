@@ -1048,10 +1048,9 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    modes, and where the compile is handed off no witness watches it. A
    form of the script's `KNOWN_STOPS` (GNU R stops in a runtime function
    cmp.R calls where robigo-rt's goes on, in both modes), and a run of
-   its `KNOWN_RUNS` (follow-up f13's loud refusals, at top level and of a
-   getter's or setter's dead end, with the form's value where a closure
-   is refused at each call), is excused, each pattern while it excuses
-   a run. The
+   its `KNOWN_RUNS` (a loud refusal, with the form's value where a
+   closure is refused at each call; none now), is excused, each pattern
+   while it excuses a run. The
    conformance runs once more
    with the JIT's routing witnessed (`ROBIGO_JIT_WITNESS`,
    `crates/robigo-rt/src/witness.rs`): at each compile the routing keeps

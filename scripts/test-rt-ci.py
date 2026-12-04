@@ -2125,7 +2125,7 @@ class JitSweep(unittest.TestCase):
         self.assertEqual(sorted(p.split(":")[0] for p in got if ": value: " in p), ["always", "auto"])
         got, _ = judge({"m:x": f13, "top:m:y": "V:2"}, known, {"m:x": f13})
         self.assertTrue(any(p.startswith("always: value: m:x") for p in got), got)
-        # the script's own: f13's two messages at top level, and the
+        # the script's own rows (each excusing some run), and the
         # recording has the runs of the forms RUN_CHECKED names
         rec = self.js.read_recording()
         self.assertGreaterEqual(len(rec["runs"]), 1184)

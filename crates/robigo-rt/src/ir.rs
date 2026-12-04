@@ -172,7 +172,9 @@ pub enum Op {
     /// reports.
     Internal,
     /// `return(b)`: leave the closure whose body this is, or jump to the
-    /// function context of `rho` (`findcontext`).
+    /// function context of `rho` (`findcontext`). With `g` 1, an argument's
+    /// code of a loop compiled at top level: end the loop's code (the
+    /// record the VM's top-level loop runs it in).
     Return,
     /// The end of a code object: its value is `b`. `g`: the visibility of
     /// the value (0 keep, 1 visible, 2 invisible).

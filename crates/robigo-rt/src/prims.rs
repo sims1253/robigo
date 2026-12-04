@@ -633,6 +633,10 @@ pub struct RtState {
     /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
     /// each with whether its crosscheck was routed when it was deferred.
     pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
+    /// The record the innermost running top-level loop's code runs in
+    /// ([`crate::vm`]'s `top_loop`), whose code a RETURN in an argument's
+    /// code, compiled apart, ends.
+    pub(crate) top_loop: std::cell::Cell<Option<robigo_rtcore::ContextId>>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.
