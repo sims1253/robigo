@@ -35,7 +35,7 @@ mod diag;
 mod freeze;
 mod mover;
 pub use diag::PinReportTo;
-pub use freeze::FreezeEvents;
+pub use freeze::{FreezeEvents, LateFreezeStats};
 pub use mover::POISON_TYPE;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -629,6 +629,12 @@ pub struct Core {
     frozen_passes: u64,
     /// What made frozen objects ordinary (`ROBIGO_GC_STATS`).
     freeze_events: freeze::FreezeEvents,
+    /// The late freeze's lists and counts (`freeze.rs`, `Core::freeze_late`);
+    /// its on/off flag and queue are the log's ([`crate::heap::LateQueue`]).
+    late: freeze::LateFreeze,
+    /// Collections that started after the boot boundary was drawn
+    /// (`ROBIGO_GC_STATS`'s freeze line).
+    collections_after_boundary: u64,
     /// Pinned objects still on the frozen list (`pin_frozen`), dropped
     /// from it at the next collection.
     stale_frozen: usize,
@@ -717,6 +723,7 @@ pub(crate) unsafe fn store_slow(x: Sexp, slot: *mut Sexp, v: Sexp) {
     unsafe {
         if x.flags() & flags::FROZEN != 0 {
             note_overwritten_in(x, slot, v);
+            queue_late(x, slot, v);
         }
         if x.flags() & flags::BARRIER != 0 {
             barrier_slow(x);
@@ -724,6 +731,45 @@ pub(crate) unsafe fn store_slow(x: Sexp, slot: *mut Sexp, v: Sexp) {
             shared_store();
         }
         x.store_counted(slot, v);
+    }
+}
+
+/// The late freeze's candidate source (a) (`gc/freeze.rs`,
+/// `Core::freeze_late`): a store of an object `v` into frozen `x` that is
+/// a promise's value queues the promise, so that the next collection may
+/// freeze the value with it if it was fetched (`Core::note_fetched`). Only
+/// while the late freeze is on; not twice in a row; at most
+/// [`LateQueue::MAX`] entries, the rest dropped and counted. The
+/// collection re-reads every condition, so a value replaced or unboxed
+/// since (`set_promise_unboxed` stores no object) fails there.
+///
+/// # Safety
+/// As for [`store_slow`]; `x` is frozen.
+#[inline]
+unsafe fn queue_late(x: Sexp, slot: *mut Sexp, v: Sexp) {
+    // SAFETY: the caller's contract: `x` is a live frozen object of a live
+    // heap, whose header names its remembered set, which no one else
+    // borrows outside a collection; `v` is null or live.
+    unsafe {
+        let q = &(*remembered_of(x.0)).3;
+        if !q.on.get()
+            || x.typ() != PROMSXP
+            || !std::ptr::eq(slot.cast::<usize>(), x.word(crate::layout::promise::OFF_VALUE))
+            || v.is_null()
+            || v.flags() & flags::IMMORTAL != 0
+        {
+            return;
+        }
+        let list = &mut *q.list.get();
+        if list.last() == Some(&x) {
+            return;
+        }
+        if list.len() >= crate::heap::LateQueue::MAX {
+            q.drops.set(q.drops.get() + 1);
+            return;
+        }
+        list.push(x);
+        q.pushes.set(q.pushes.get() + 1);
     }
 }
 
@@ -1190,6 +1236,8 @@ impl Core {
             path_snapshot: None,
             frozen_passes: 0,
             freeze_events: freeze::FreezeEvents::default(),
+            late: freeze::LateFreeze::default(),
+            collections_after_boundary: 0,
             stale_frozen: 0,
             boundary_done: false,
             freeze_check,
@@ -1205,7 +1253,12 @@ impl Core {
             weak_refs: Vec::new(),
             finalizers_pending: false,
             releases: Vec::new(),
-            remembered: Box::new(Remembered(Default::default(), Default::default(), Default::default())),
+            remembered: Box::new(Remembered(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
         });
         // every block and large chunk header points at the log, before the
         // first allocation makes one
@@ -3275,12 +3328,18 @@ impl Core {
             // (poisoned first: a panic inside the freeze leaves headers
             // flagged and a partial frozen list, Sol step 2 r1 S1)
             self.poisoned = true;
+            if self.boundary_drawn() {
+                self.collections_after_boundary += 1;
+            }
             if self.boot_boundary.is_some() {
                 self.freeze_at_boundary(roots);
             }
             // the frozen-reachability pass (`freeze.rs`) before anything is
             // marked: what the frozen graph no longer reaches thaws
             self.frozen_pass(roots);
+            // the late freeze (`freeze.rs`): values fetched since the last
+            // collection that a frozen promise holds freeze with it
+            let batch = self.freeze_late();
             // (this collection's snapshot only: r4 S10)
             self.freeze_reach.clear();
             self.freeze_checking = false;
@@ -3300,7 +3359,12 @@ impl Core {
                 // it is a full check: a marking defect is caught where it
                 // first runs, before unchecked collections free what it
                 // missed and the process fails some other way
-                if self.freeze_check_count >= period || (!self.frozen.is_empty() && self.freeze_checks_frozen == 0) {
+                // and so is a collection whose late step froze anything: a
+                // defect of the batch is caught at the batch
+                if self.freeze_check_count >= period
+                    || (!self.frozen.is_empty() && self.freeze_checks_frozen == 0)
+                    || batch
+                {
                     self.freeze_check_count = 0;
                     due = true;
                 }
@@ -3318,13 +3382,21 @@ impl Core {
                     // with a frozen set, then every `freeze_full`-th
                     // checked one (its doc): I2 and I3 (the pass's bar,
                     // (d)), after the pass step, and the independent trace
-                    // (the bar's (c)) for the comparison after marking
-                    if self.freeze_checks_frozen.is_multiple_of(self.freeze_full as u64) {
+                    // (the bar's (c)) for the comparison after marking;
+                    // a late batch's collection is a full check too
+                    if batch || self.freeze_checks_frozen.is_multiple_of(self.freeze_full as u64) {
                         // (counted, and its tally written, once its last
                         // part, the comparison after marking, has run)
                         self.freeze_full_now = true;
-                        self.check_frozen_reach(roots);
+                        if self.check_frozen_reach(roots) {
+                            self.late.i2_pending = false;
+                        }
                         self.freeze_reach = self.independent_reach(roots);
+                    } else if self.late.i2_pending && self.check_frozen_reach(roots) {
+                        // a batch whose check could not run I2 (no freeze
+                        // roots shown, or a pass that did not decide): I2
+                        // and I3 at every due check until one runs I2
+                        self.late.i2_pending = false;
                     }
                     self.freeze_checks_frozen += 1;
                 }
@@ -4166,11 +4238,28 @@ impl Core {
             let state = if self.boot_boundary.is_some() { ", the boundary drawn, no collection since" } else { "" };
             let _ = writeln!(
                 r,
-                "robigo gc: the boot heap's freeze (ROBIGO_GC_FREEZE): {} objects frozen, {} bytes, {} frozen-reachability passes{state}",
+                "robigo gc: the boot heap's freeze (ROBIGO_GC_FREEZE): {} objects frozen, {} bytes, {} frozen-reachability passes, {} collections after the boot boundary{state}",
                 self.frozen_count(),
                 self.frozen_bytes(),
-                self.frozen_passes
+                self.frozen_passes,
+                self.collections_after_boundary
             );
+            if self.late_freeze_enabled() {
+                let l = self.late_freeze_stats();
+                let _ = writeln!(
+                    r,
+                    "robigo gc: the late freeze (ROBIGO_GC_LATE_FREEZE): {} fetches registered, {} promise stores queued ({} dropped), {} batches froze {} objects, {} empty and {} deferred exits, longest queue {}, longest fetched list {}",
+                    l.registrations,
+                    l.queued,
+                    l.dropped,
+                    l.batches,
+                    l.frozen,
+                    l.empty_exits,
+                    l.deferred_exits,
+                    l.max_queue,
+                    l.max_fetched
+                );
+            }
             let ev = self.freeze_events;
             let _ = writeln!(
                 r,

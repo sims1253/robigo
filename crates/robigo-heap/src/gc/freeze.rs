@@ -148,6 +148,9 @@ struct FreezeMark<'a, E: Fn(Sexp) -> bool> {
     stopped_large: HashSet<usize, BuildFx>,
     /// The object whose fields are shown, or null for a root.
     parent: Sexp,
+    /// The late freeze's walk ([`Core::freeze_late`]): environments are
+    /// stopped too, and every edge has a parent (no pin is counted).
+    late: bool,
 }
 
 impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
@@ -171,7 +174,9 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
 }
 
 impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
-    /// The kinds that are never frozen, and `exclude`.
+    /// The kinds that are never frozen, `exclude`, and in the late walk
+    /// every environment (bindings are R code's hot stores, and an
+    /// environment is the only link a fetched graph has to the session).
     ///
     /// # Safety
     /// `x` is a live object.
@@ -186,6 +191,7 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
                 // stub): left ordinary, so its replacement overwrites no
                 // frozen value (the bit means this on a RAWSXP only)
                 || (x.typ() == RAWSXP && x.extra() & crate::extra::vector::NO_FREEZE != 0)
+                || (self.late && x.typ() == ENVSXP)
                 || (self.exclude)(x)
         }
     }
@@ -251,15 +257,16 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
                     self.log_parent();
                     return;
                 }
-                let late = self.boot.is_some() && ((*b).boot == 0 || g >= (*b).boot_bump as usize);
-                if late || self.never(x) {
+                let after = self.boot.is_some() && ((*b).boot == 0 || g >= (*b).boot_bump as usize);
+                if after || self.never(x) {
                     (*b).marks[w] |= bit;
                     self.stopped.push(x);
                     self.log_parent();
                     return;
                 }
                 self.freeze(x, b);
-                // a promise the freeze roots show directly
+                // a promise the freeze roots show directly (the late walk
+                // shows none: each of its edges has a parent)
                 if self.parent.is_null() {
                     self.core.count_pin_promise(x);
                 }
@@ -338,6 +345,59 @@ pub struct FreezeEvents {
     pub thawed_bytes: u64,
 }
 
+/// The late freeze's counts ([`Core::late_freeze_stats`],
+/// `ROBIGO_GC_STATS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LateFreezeStats {
+    /// Fetched values registered ([`Core::note_fetched`]).
+    pub registrations: u64,
+    /// Frozen promises queued by a store of their value, and the stores
+    /// dropped because the queue was full ([`crate::heap::LateQueue`]).
+    pub queued: u64,
+    pub dropped: u64,
+    /// Collections that ran a batch, and the objects the batches froze.
+    pub batches: u64,
+    pub frozen: u64,
+    /// Collections whose late step had no candidate with a fetched value
+    /// to try (the early exit), and those whose pass step left the frozen
+    /// graph undecided (the lists dropped).
+    pub empty_exits: u64,
+    pub deferred_exits: u64,
+    /// The longest late queue and `fetched` list a collection took.
+    pub max_queue: u64,
+    pub max_fetched: u64,
+}
+
+/// The late freeze's state in the core ([`Core::freeze_late`]): its flag
+/// and its queue are the log's ([`crate::heap::LateQueue`]).
+#[derive(Default)]
+pub(super) struct LateFreeze {
+    /// The values fetched since the last collection
+    /// ([`Core::note_fetched`]), by address: compared, never read.
+    fetched: Vec<Sexp>,
+    /// The boundary walk's candidates (source (b)): frozen promises whose
+    /// value the walk stopped.
+    boundary: Vec<Sexp>,
+    stats: LateFreezeStats,
+    /// A batch froze objects and no check since ran I2 on a decided pass
+    /// with the freeze roots shown: every due check runs I2 and I3 until
+    /// one does (the cadence in `collect_needing`).
+    pub(super) i2_pending: bool,
+    #[cfg(test)]
+    probe: LateProbe,
+}
+
+/// What the late step did, for the tests: the weak keys the enumerator
+/// yielded, and the batches' visitors, key scans and sorts.
+#[cfg(test)]
+#[derive(Default)]
+struct LateProbe {
+    key_yields: std::cell::Cell<u64>,
+    visitors: u64,
+    key_scans: u64,
+    sorts: u64,
+}
+
 /// The boot boundary's state, between [`Core::freeze_boundary`] and the
 /// lazy freeze.
 pub(super) struct BootBoundary {
@@ -392,6 +452,9 @@ impl Core {
             (self.freeze_check, self.freeze_full, self.freeze_grow) = c;
         }
         self.freeze_on = on;
+        if !on {
+            self.remembered.3.on.set(false);
+        }
     }
 
     /// The boot boundary (the lazy freeze): the end of the boot, where
@@ -424,9 +487,7 @@ impl Core {
         if !self.freeze_enabled() || self.boundary_drawn() || !self.frozen.is_empty() || self.collecting {
             return false;
         }
-        // SAFETY: registered weak references: element 0 is the key.
-        let keys: HashSet<usize, BuildFx> =
-            self.weak_refs.iter().map(|&w| unsafe { Self::weak_field(w, 0) }.addr()).collect();
+        let keys: HashSet<usize, BuildFx> = self.weak_keys().map(|k| k.addr()).collect();
         let mut kept: Vec<(Sexp, u32)> = Vec::new();
         for &p in pins {
             if !p.is_null() && !keys.contains(&p.addr()) && !kept.iter().any(|k| k.0 == p) {
@@ -594,6 +655,9 @@ impl Core {
         if !self.freeze_enabled() || !self.frozen.is_empty() {
             return 0;
         }
+        let keys: Vec<Sexp> = self.weak_keys().collect();
+        // the late freeze's candidates of source (b): only at the boundary
+        let candidates = boot.is_some() && self.late_freeze_enabled();
         // Phase 1 of the freezing collection (step 2, the fold: the
         // ordinary marking is phase 2, unchanged). Each object is decided
         // when an edge first shows it: frozen at once (immortal, so phase 2
@@ -615,14 +679,12 @@ impl Core {
                 stopped: Vec::new(),
                 stopped_large: HashSet::default(),
                 parent: Sexp::NULL,
+                late: false,
             };
             // the keys of weak references are stopped first: their death is
             // observable
-            for i in 0..fz.core.weak_refs.len() {
-                let k = Self::weak_field(fz.core.weak_refs[i], 0);
-                if !k.is_null() && k.flags() & flags::IMMORTAL == 0 {
-                    fz.stop(k);
-                }
+            for k in keys {
+                fz.stop(k);
             }
             roots.trace(&mut fz);
             // the frozen list is the walk's queue: each frozen object's
@@ -632,6 +694,15 @@ impl Core {
                 let x = fz.frozen[i];
                 fz.parent = x;
                 x.trace_fields(&mut fz);
+                // (b): a promise whose value the walk stopped (made after
+                // the boundary, or a kind never frozen), small or large,
+                // whatever stopped it first
+                if candidates && x.typ() == PROMSXP && x.promise_tag() == 0 {
+                    let v = x.sexp_at(crate::layout::promise::OFF_VALUE);
+                    if !v.is_null() && v.flags() & flags::IMMORTAL == 0 {
+                        fz.core.late.boundary.push(x);
+                    }
+                }
                 i += 1;
             }
             let FreezeMark { frozen, stopped, .. } = fz;
@@ -894,6 +965,221 @@ impl Core {
         }
     }
 
+    /// The keys a freeze stops at: each registered weak reference's key.
+    /// A finalizer pass's null entries ([`Core::pop_finalizable_before`])
+    /// are skipped before slot 0 is read: a finalizer may force a lazy
+    /// binding and call `gc()` while its own entry is null. A null or
+    /// immortal key is left out (nothing to stop). The one reader of the
+    /// keys for the boundary's key set, the boot walk and the late walk.
+    fn weak_keys(&self) -> impl Iterator<Item = Sexp> + '_ {
+        self.weak_refs.iter().filter(|w| !w.is_null()).filter_map(|&w| {
+            // SAFETY: a registered reference is live (every collection marks
+            // the list's objects); element 0 is its key, null or live.
+            let k = unsafe { Self::weak_field(w, 0) };
+            // SAFETY: as above.
+            if k.is_null() || unsafe { k.flags() } & flags::IMMORTAL != 0 {
+                return None;
+            }
+            #[cfg(test)]
+            self.late.probe.key_yields.set(self.late.probe.key_yields.get() + 1);
+            Some(k)
+        })
+    }
+
+    /// Turn the late freeze on (`ROBIGO_GC_LATE_FREEZE`, off by default in
+    /// the heap): a value fetched after the boot boundary
+    /// ([`Core::note_fetched`]) that a frozen promise holds freezes at the
+    /// next collection ([`Core::freeze_late`]). Nothing when the freeze is
+    /// off.
+    ///
+    /// # Safety
+    /// The root sets given to every later collection keep the late walk's
+    /// witness: every removal of an object from their logical freeze roots
+    /// ([`Trace::trace_freeze`]) between two collections that can sever a
+    /// frozen path (an overwritten or removed freeze-root edge whose old
+    /// target is frozen) is reported to the heap before the next
+    /// collection, as [`super::note_overwritten`] of the old target, and
+    /// every change of the search path's members
+    /// ([`Trace::trace_search_path`]) as [`Remembered::PATH_WRITTEN`]
+    /// (`set_enclos`). A batch may then run in a collection whose roots show
+    /// no freeze roots: it extends a frozen path the last deciding pass
+    /// found, which such a removal would have cut unseen.
+    pub unsafe fn enable_late_freeze(&mut self) {
+        if self.freeze_enabled() {
+            self.remembered.3.on.set(true);
+        }
+    }
+
+    /// Whether the late freeze is on ([`Core::enable_late_freeze`]).
+    pub fn late_freeze_enabled(&self) -> bool {
+        self.remembered.3.on.get()
+    }
+
+    /// The late freeze's counts so far.
+    pub fn late_freeze_stats(&self) -> LateFreezeStats {
+        let q = &self.remembered.3;
+        LateFreezeStats { queued: q.pushes.get(), dropped: q.drops.get(), ..self.late.stats }
+    }
+
+    /// Register `v`, a value a lazy-load database read returned
+    /// (`lazyLoadDBfetch`), as one the next collection may freeze where a
+    /// frozen promise holds it ([`Core::freeze_late`]). Nothing unless the
+    /// late freeze is on and the boot boundary drawn, nor for a promise or
+    /// an immortal object. The list keeps the address only: it is compared,
+    /// never read, and the next collection drops it.
+    ///
+    /// # Safety
+    /// `v` is a live object of this heap (as for [`Sexp::incref`]).
+    pub unsafe fn note_fetched(&mut self, v: Sexp) {
+        if !self.late_freeze_enabled() || !self.boundary_drawn() {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        if unsafe { v.typ() == PROMSXP || v.flags() & flags::IMMORTAL != 0 } {
+            return;
+        }
+        self.late.fetched.push(v);
+        self.late.stats.registrations += 1;
+    }
+
+    /// The late freeze, at each collection's start after the pass step and
+    /// before the check and marking (`collect_needing`): a value fetched
+    /// since the last collection ([`Core::note_fetched`]) that a frozen
+    /// promise holds, and what it reaches, are frozen, as the boot walk
+    /// freezes, with every environment stopped. The candidates are the
+    /// promises the store barrier queued ([`crate::heap::LateQueue`]) and
+    /// the boundary walk's (b). The queue, the boundary's candidates and the
+    /// fetched list are empty when it returns, whatever it decides:
+    /// - **off** (the freeze or the late freeze off, or nothing frozen):
+    ///   dropped;
+    /// - **deferred**: the pass step left the frozen graph undecided (a
+    ///   dirty or path note, or the unfreeze queue): dropped, and the notes
+    ///   and the queue left to a collection that decides;
+    /// - **empty**: nothing fetched, or no candidate: dropped, and no
+    ///   visitor, key scan or sort made;
+    /// - **a batch**: the weak keys stopped, each candidate tried once
+    ///   (frozen, tag 0, a value fetched and not immortal), the frozen
+    ///   queue drained, the stopped marks cleared, the new objects appended
+    ///   to the frozen list. A parent with a stopped child is logged (I1).
+    ///
+    /// Returns whether it froze anything: that collection's check is due
+    /// and full, and I2 is pending until a check runs it.
+    ///
+    /// A clean pass decides without the freeze roots, so a batch may run
+    /// under a root set that shows none: it extends the witness the last
+    /// deciding pass left, which [`Core::enable_late_freeze`]'s contract
+    /// keeps.
+    ///
+    /// # Safety
+    /// At a collection's start after the pass step, before marking: every
+    /// object is live, and the bitmaps are clear.
+    pub(super) unsafe fn freeze_late(&mut self) -> bool {
+        // SAFETY: inside a collection before marking, nothing else borrows
+        // the queue (the barrier runs only outside one).
+        let queue = unsafe { &mut *self.remembered.3.list.get() };
+        let st = &mut self.late.stats;
+        st.max_queue = st.max_queue.max(queue.len() as u64);
+        st.max_fetched = st.max_fetched.max(self.late.fetched.len() as u64);
+        let drop_all = |q: &mut Vec<Sexp>, l: &mut LateFreeze| {
+            q.clear();
+            l.boundary.clear();
+            l.fetched.clear();
+        };
+        if !self.late_freeze_enabled() || !self.freeze_enabled() || self.frozen.is_empty() {
+            drop_all(queue, &mut self.late);
+            return false;
+        }
+        // the pass step's state (`check_frozen_reach`'s `decided`)
+        if self.remembered.1.get() & (Remembered::DIRTY | Remembered::PATH_WRITTEN) != 0
+            || !self.pending_unfreeze.is_empty()
+        {
+            drop_all(queue, &mut self.late);
+            self.late.stats.deferred_exits += 1;
+            return false;
+        }
+        if self.late.fetched.is_empty() || (queue.is_empty() && self.late.boundary.is_empty()) {
+            drop_all(queue, &mut self.late);
+            self.late.stats.empty_exits += 1;
+            return false;
+        }
+        let candidates = std::mem::take(queue);
+        let boundary = std::mem::take(&mut self.late.boundary);
+        let mut fetched = std::mem::take(&mut self.late.fetched);
+        #[cfg(test)]
+        {
+            self.late.probe.visitors += 1;
+            self.late.probe.key_scans += 1;
+            self.late.probe.sorts += 1;
+        }
+        let keys: Vec<Sexp> = self.weak_keys().collect();
+        fetched.sort_unstable_by_key(|v| v.addr());
+        let mut tried: HashSet<usize, BuildFx> = HashSet::default();
+        // SAFETY: the caller's contract: the candidates are frozen promises
+        // queued since the last collection (never freed or moved since),
+        // so live, and every field of a live object is null or live.
+        let n = unsafe {
+            let mut fz = FreezeMark {
+                core: self,
+                exclude: &|_: Sexp| false,
+                boot: None,
+                frozen: Vec::new(),
+                stopped: Vec::new(),
+                stopped_large: HashSet::default(),
+                parent: Sexp::NULL,
+                late: true,
+            };
+            for k in keys {
+                fz.stop(k);
+            }
+            for &p in candidates.iter().chain(&boundary) {
+                // tried once: a value that stopped logged its promise
+                if !tried.insert(p.addr())
+                    || p.flags() & flags::FROZEN == 0
+                    || p.typ() != PROMSXP
+                    || p.promise_tag() != 0
+                {
+                    continue;
+                }
+                let mut v = p.sexp_at(crate::layout::promise::OFF_VALUE);
+                if v.is_null()
+                    || v.flags() & flags::IMMORTAL != 0
+                    || fetched.binary_search_by_key(&v.addr(), |f| f.addr()).is_err()
+                {
+                    continue;
+                }
+                fz.parent = p;
+                fz.edge(&mut v);
+            }
+            let mut i = 0;
+            while i < fz.frozen.len() {
+                let x = fz.frozen[i];
+                fz.parent = x;
+                x.trace_fields(&mut fz);
+                i += 1;
+            }
+            let FreezeMark { frozen, stopped, .. } = fz;
+            for x in stopped {
+                self.unreach(x);
+            }
+            let n = frozen.len();
+            self.frozen.extend(frozen);
+            n
+        };
+        // (the lists keep their room for the next collection)
+        let mut candidates = candidates;
+        candidates.clear();
+        // SAFETY: as above.
+        unsafe { *self.remembered.3.list.get() = candidates };
+        fetched.clear();
+        self.late.fetched = fetched;
+        self.late.stats.batches += 1;
+        self.late.stats.frozen += n as u64;
+        if n != 0 {
+            self.late.i2_pending = true;
+        }
+        n != 0
+    }
+
     /// `ROBIGO_GC_FREEZE_CHECK`'s I2 and I3 (the pass's bar, (d)), at a
     /// checked collection after the pass step:
     /// - **I2:** every frozen object is reachable from the roots' freeze
@@ -914,11 +1200,13 @@ impl Core {
     /// follows sees them (`a_check_between_two_passes_changes_neither`).
     ///
     /// A failure is reported as the check's others are (`check_failed`).
+    /// Returns whether I2 ran (the roots showed freeze roots and the pass
+    /// step had decided).
     ///
     /// # Safety
     /// At a collection's start, after the pass step: every edge `roots`
     /// shows is null or live.
-    pub(super) unsafe fn check_frozen_reach<R: Trace + ?Sized>(&self, roots: &mut R) {
+    pub(super) unsafe fn check_frozen_reach<R: Trace + ?Sized>(&self, roots: &mut R) -> bool {
         let mut work = Vec::new();
         // I2 holds only once the pass step has decided: a pass that deferred
         // (its roots could not decide) leaves its notes and queue for a
@@ -1015,6 +1303,7 @@ impl Core {
                 check_failed(msg);
             }
         }
+        with_roots
     }
 
     /// Mark `x` reached by the pass's walk (or stopped by the freeze's phase
