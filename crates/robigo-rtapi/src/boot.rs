@@ -183,7 +183,17 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // from a lazy-load database after it where a frozen promise holds it
     // (docs/ledger/g3/2026-12-04-h-late-freeze.md); turned on before the
     // boundary, so that the first collection's walk offers its candidates
-    if std::env::var_os("ROBIGO_GC_LATE_FREEZE").is_none_or(|v| v != "0") {
+    // (read as ROBIGO_GC_FREEZE is, robigo-heap gc.rs's freeze_from_env:
+    // anything but unset, empty, 1 or 0 is refused, so a typo never leaves
+    // the late freeze on unseen)
+    let late = match std::env::var("ROBIGO_GC_LATE_FREEZE") {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(v) if v.is_empty() || v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Ok(v) => panic!("robigo: ROBIGO_GC_LATE_FREEZE is 1 (the late freeze on) or 0, not {v:?}"),
+        Err(e) => panic!("robigo: ROBIGO_GC_LATE_FREEZE: {e}"),
+    };
+    if late {
         cx.enable_late_freeze();
     }
     cx.freeze_boot_heap();
