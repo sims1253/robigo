@@ -1179,7 +1179,9 @@ fn an_eager_freeze_from_other_roots_is_decided_before_any_batch() {
         assert!(!c.is_frozen(p) && !c.is_frozen(code) && !c.is_frozen(tmp), "the temporary root's branch thawed");
         assert!(live(&c, p) && !live(&c, tmp), "the promise lives on as an ordinary root, the list dies");
         assert!(c.is_frozen(kept));
-        assert!(!c.is_frozen(w) && c.late_freeze_stats().batches == 0, "the value stays ordinary");
+        // (the batch ran: its one candidate, thawed by the pass, froze nothing)
+        assert!(!c.is_frozen(w), "the value stays ordinary");
+        assert_eq!((c.late_freeze_stats().batches, c.late_freeze_stats().frozen), (1, 0));
         c.check_frozen();
         assert!(c.check_frozen_reach(&mut after), "I2 holds");
     }
