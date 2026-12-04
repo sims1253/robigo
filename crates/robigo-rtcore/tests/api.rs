@@ -662,7 +662,8 @@ fn growth_past_isize_max_is_refused_and_leaves_the_vector_intact() {
         assert!(cx.grow_in_place(d, 5));
         let r = d.bind(cx).as_vector::<f64>().unwrap();
         assert_eq!(r.len(), 5);
-        assert!(r.get(4).is_nan());
+        // the fill is GNU R's NA_real_, bit for bit (any other NaN would be a stray write)
+        assert_eq!(r.get(4).to_bits(), robigo_heap::NA_REAL.to_bits());
         assert!(cx.grow_in_place(l, 8));
         let r = l.bind(cx);
         assert_eq!(r.len(), Some(8));
