@@ -113,7 +113,10 @@ bindings forced before the boundary (the note's "Why").
 - The robigo-rtapi tests clear torture and the movers, and collect once
   after the start (the boot freeze runs at the first collection).
 - `tests/rt/memory/freeze-counts.R` (#1120) had no ratchet marker; it has
-  one now.
+  one now. It and its late variant require `inplace-identity`: they read
+  back what a replacement internal wrote in place, and under
+  `ROBIGO_NO_INPLACE=1` that write goes to a copy (`NULL` read back; the
+  case passes under `ROBIGO_MATERIALIZE=1`).
 - The native-slot test uses `R_DeviceSymbol` (index 8), the slot no
   robigo-rt code reads back.
 - `enable_late_freeze` panics once anything is frozen. With the late freeze
