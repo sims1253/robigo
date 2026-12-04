@@ -1042,6 +1042,9 @@ unsafe fn offsets(x: Sexp) -> Result<Vec<usize>, Need> {
 ///
 /// # Safety
 /// `consts` are the code's live constants.
+// (inlined into [`reachable`]'s loop, which every translation runs:
+// scripts/perf.py rt-starts' rdb-nocache start counts it)
+#[inline(always)]
 unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec<usize>, Need> {
     let mut s = Vec::new();
     // SAFETY: the caller's contract: a VECSXP's elements.
@@ -1080,6 +1083,9 @@ struct Reach {
     /// `INCLNKSTK` ([`Tr::link`]): read once for the two passes.
     has_for: bool,
     has_link: bool,
+    /// Whether any instruction is dead code: only then can pass 1 walk
+    /// ([`Tr::walk`]; [`Comp::pass`]'s `WALK`).
+    has_dead: bool,
 }
 
 /// The instructions control reaches from instruction `start`, and the
@@ -1092,6 +1098,8 @@ struct Reach {
 ///
 /// # Safety
 /// `consts` are the code's live constants.
+// (as [`successors`]: [`reachable`]'s copy has no `ends`)
+#[inline(always)]
 unsafe fn reached_from(
     dec: &[BcIns],
     index: &PosIndex,
@@ -1173,10 +1181,35 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
         has_for |= c.op == STARTFOR;
         has_link |= c.op == INCLNKSTK;
     }
-    Ok(Reach { live, back, has_for, has_link })
+    let has_dead = live.contains(&false);
+    Ok(Reach { live, back, has_for, has_link, has_dead })
 }
 
 impl<'g> Comp<'g> {
+    /// Pass 1: a complex assignment's getter or setter whose dispatch start
+    /// is instruction `k` has its end instruction `end` in dead code: walk
+    /// to it ([`Tr::walk`]), through what [`reached_from`] reaches from the
+    /// start (the code's loops found the first time: [`loop_ends`]).
+    ///
+    /// # Safety
+    /// `t`'s constants are live.
+    #[cold]
+    #[inline(never)]
+    unsafe fn start_walk(&self, t: &mut Tr, k: usize, end: usize) -> Result<(), Need> {
+        t.walk = Some(t.walk.map_or((k, end), |(from, e)| (from.min(k), e.max(end))));
+        if t.walked.is_empty() {
+            // SAFETY: the caller's contract.
+            t.loop_ends = unsafe { loop_ends(t, self.cx, [self.st.syms.repeat, self.st.syms.while_]) };
+            t.walked = vec![false; t.code.len()];
+        }
+        // SAFETY: as above.
+        let (reached, _) = unsafe { reached_from(&t.code, &t.ix, t.consts, k, Some(&t.loop_ends))? };
+        for (w, r) in t.walked.iter_mut().zip(reached) {
+            *w |= r;
+        }
+        Ok(())
+    }
+
     /// Translate the byte code `bc` (a live BCODESXP) into this code, its
     /// value into `dst` (the code object's result). A malformed code
     /// vector is a compiler error (GNU R's `bcEval` would misread it).
@@ -1243,7 +1276,13 @@ impl<'g> Comp<'g> {
         // of a long list's)
         let r = p.alloc();
         // SAFETY: the caller's contract.
-        let plan = match unsafe { p.pass(dec, &reach, consts, ix, None, r) } {
+        let plan = match unsafe {
+            if reach.has_dead {
+                p.pass::<true>(dec, &reach, consts, ix, None, r)
+            } else {
+                p.pass::<false>(dec, &reach, consts, ix, None, r)
+            }
+        } {
             Ok(t) => t.plan(),
             Err(e) => {
                 self.bc_untranslated = p.bc_untranslated.take();
@@ -1251,7 +1290,7 @@ impl<'g> Comp<'g> {
             }
         };
         // SAFETY: as above.
-        unsafe { self.pass(dec, &reach, consts, PosIndex::default(), Some(plan), dst) }.map(drop)
+        unsafe { self.pass::<false>(dec, &reach, consts, PosIndex::default(), Some(plan), dst) }.map(drop)
     }
 
     /// The code of instructions `from..to` of `t`'s code (an argument's,
@@ -1325,11 +1364,16 @@ impl<'g> Comp<'g> {
     }
 
     /// One pass over the reachable instructions, in order: pass 1 (no
-    /// `plan`) learns where operands begin, pass 2 emits the code.
+    /// `plan`) learns where operands begin, pass 2 emits the code. `WALK`:
+    /// pass 1 of code with dead instructions, which may walk them
+    /// ([`Tr::walk`]); the rest skip that bookkeeping.
     ///
     /// # Safety
     /// `consts` are the live byte code's constants.
-    unsafe fn pass(
+    // (its own function, as the hot loop of every translation: inlined
+    // into [`Comp::translate_ins`] it costs the rdb-nocache start ~1%)
+    #[inline(never)]
+    unsafe fn pass<const WALK: bool>(
         &mut self,
         dec: &[BcIns],
         reach: &Reach,
@@ -1394,11 +1438,17 @@ impl<'g> Comp<'g> {
         self.free_to(dst);
         let mut fell = true;
         for k in 0..t.code.len() {
-            if t.walk.is_some_and(|(_, end)| k > end) {
-                t.walk = None;
-            }
             // (dead code pass 1 walks: [`Tr::walk`], what it reaches)
-            if !live[k] && !(t.walk.is_some_and(|(from, _)| k > from) && t.walked[k]) {
+            let walking = WALK
+                && match t.walk {
+                    Some((from, end)) if k <= end => k > from,
+                    Some(_) => {
+                        t.walk = None;
+                        false
+                    }
+                    None => false,
+                };
+            if !live[k] && !(walking && t.walked[k]) {
                 fell = false;
                 continue;
             }
@@ -1499,7 +1549,7 @@ impl<'g> Comp<'g> {
             // (i in next) 1`: the GOTO meets the head with the region cut,
             // its own stack keeps the region's mark)
             // R: eval.c:bcEval (GOTO, INCLNKSTK), cmp.R:cmpRepeatBody
-            if t.walk.is_some_and(|(from, _)| k > from) && !t.loop_ends.is_empty() {
+            if walking && !t.loop_ends.is_empty() {
                 let ends: Vec<usize> = t.loop_ends.iter().filter(|&&(h, _)| h == k).map(|&(_, e)| e).collect();
                 for e in ends {
                     if !live[e] {
@@ -1553,38 +1603,49 @@ impl<'g> Comp<'g> {
             // `gotoOK` FALSE), a loop's in it jumps within it.
             // R: cmp.R:cmpIndices, cmpReturn, cmpBreak, make.argContext;
             // eval.c:bcEval (RETURN)
-            let walking = t.walk.filter(|&(from, end)| k > from && k <= end);
-            let exit = match (walking, i.op) {
-                (Some(_), RETURN | RETURNJMP) => true,
-                (Some((from, end)), GOTO) if t.ix.get(i.a[0] as usize).is_none_or(|j| j <= from || j > end + 1) => {
-                    return Err(mismatch());
-                }
-                _ => false,
+            let exit = walking
+                && match i.op {
+                    RETURN | RETURNJMP => true,
+                    GOTO => {
+                        let (from, end) = t.walk.ok_or_else(mismatch)?;
+                        if t.ix.get(i.a[0] as usize).is_none_or(|j| j <= from || j > end + 1) {
+                            return Err(mismatch());
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+            // (a getter's or setter's dispatch start, pass 1: its end dead
+            // code?)
+            let begun = if WALK
+                && !pass2
+                && matches!(
+                    i.op,
+                    STARTSUBSET_N
+                        | STARTSUBSET2_N
+                        | STARTSUBSET
+                        | STARTSUBSET2
+                        | STARTSUBASSIGN_N
+                        | STARTSUBASSIGN2_N
+                        | STARTSUBASSIGN
+                        | STARTSUBASSIGN2
+                ) {
+                t.assigning.last().map(|a| (t.assigning.len(), a.1.begun))
+            } else {
+                None
             };
-            let begun = t.assigning.last().map(|a| (t.assigning.len(), a.1.begun));
             if !exit {
                 // SAFETY: constants of the live byte code.
                 unsafe { self.op(&mut t, i, tail)? };
             }
             fell = exit || falls_through(i.op);
-            // (a getter's or setter's dispatch start: its end dead code?)
-            if !pass2
-                && let Some((n, b)) = begun
+            if let Some((n, b)) = begun
                 && t.assigning.last().map(|a| (t.assigning.len(), a.1.begun)) == Some((n, b + 1))
             {
                 let end = t.ix.get(i.a[1] as usize).ok_or_else(mismatch)?.checked_sub(1).ok_or_else(mismatch)?;
                 if !live[end] {
-                    t.walk = Some(t.walk.map_or((k, end), |(from, e)| (from.min(k), e.max(end))));
-                    if t.walked.is_empty() {
-                        // SAFETY: as above.
-                        t.loop_ends = unsafe { loop_ends(&t, self.cx, [self.st.syms.repeat, self.st.syms.while_]) };
-                        t.walked = vec![false; t.code.len()];
-                    }
-                    // SAFETY: as above.
-                    let (reached, _) = unsafe { reached_from(&t.code, &t.ix, t.consts, k, Some(&t.loop_ends))? };
-                    for (w, r) in t.walked.iter_mut().zip(reached) {
-                        *w |= r;
-                    }
+                    // SAFETY: constants of the live byte code.
+                    unsafe { self.start_walk(&mut t, k, end)? };
                 }
             }
             // the code toward the next slot begins after an instruction that
@@ -1619,6 +1680,8 @@ impl<'g> Comp<'g> {
     /// it: the inline code's value is the stack's top, and a failed guard
     /// evaluates the call as `eval` does into the same register (bcEval's
     /// `DO_BASEGUARD`).
+    // (inlined into [`Comp::pass`]'s loop: rdb-nocache, as above)
+    #[inline(always)]
     fn guard_joins(&mut self, t: &mut Tr, at: usize) -> Result<(), Need> {
         let mut k = 0;
         while k < t.guards.len() {
