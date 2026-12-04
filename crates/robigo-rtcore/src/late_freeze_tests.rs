@@ -210,7 +210,7 @@ fn end_call_clears_a_late_frozen_argument_promise_at_count_one() {
     cx.scope(|cx, s| {
         let p = lazy_binding(cx, s, b"late_freeze_test_residue", true)?;
         let a = cx.install_rooted(s, b"late_freeze_test_arg")?;
-        let shape = s.root(cx, cx.new_shape(&[a.bind(cx)]).expect("room"));
+        let shape = s.root(cx, cx.new_shape(&[cx.install(b"late_freeze_test_arg").expect("room")]).expect("room"));
         let g = s.root(cx, cx.global_env());
         let code = s.root(cx, cx.alloc_copy(&[7.0]).unwrap().finish());
         let o = s.out(cx);

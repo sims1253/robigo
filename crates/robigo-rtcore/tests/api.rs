@@ -342,6 +342,13 @@ fn handles_and_objects_of_another_isolate_are_refused() {
             assert!(panic_message(|| ob.set(ca, ca.nil())).contains("another isolate"));
             // and the right capability still works
             assert_eq!(sb.root(cb, cb.nil()).bind(cb), cb.nil());
+            // registering A's object as B's fetched value, with B's late
+            // freeze on and its boundary drawn (the late freeze's ownership
+            // check: docs/ledger/g3/2026-12-04-h-late-freeze.md)
+            cb.enable_late_freeze();
+            cb.freeze_boot_heap();
+            assert!(panic_message(|| cb.note_fetched(ra)).contains("another isolate"));
+            assert_eq!(cb.late_freeze_stats().registrations, 0);
         });
         assert_eq!(ra.bind(ca), xa.as_ref());
         ca.release_global(ga);
