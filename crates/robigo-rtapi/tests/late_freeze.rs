@@ -227,9 +227,11 @@ fn with_the_freeze_off_a_fetched_value_moves_and_nothing_registers() {
 /// overwriting the slot's original notes nothing; the stored closure
 /// late-freezes through its base binding; rebinding that binding cuts the
 /// frozen path, and the next pass thaws the closure, which lives on through
-/// the slot. Once the counters show the thaw, a weak reference keyed on its
-/// compiled body (only the closure reaches it) watches it; with the slot's
-/// original back, it dies.
+/// the slot. Once the counters show the thaw and nothing on the Rust side
+/// holds it, a weak reference keyed on its compiled body (only the closure
+/// reaches it) watches it: a collection with the slot still set keeps it
+/// (the slot alone holds the thawed closure); with the slot's original
+/// back, it dies.
 #[test]
 fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_restore() {
     booted(|| {
@@ -257,12 +259,16 @@ fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_
             cx.check_frozen();
         });
         assert_eq!(r(cx, ".Call(\"rt_slot_watch\")"), Val::Lgl(vec![1]), "base's bitwAnd is compiled");
+        // (`gc()`: the collection readies a dead key's reference, and the
+        // pending finalizers' run after it clears the key, as GNU R's do_gc)
+        r(cx, "invisible(gc())");
+        assert_eq!(r(cx, ".Call(\"rt_slot_watched_dead\")"), Val::Lgl(vec![0]), "the slot keeps the closure");
+        cx.check_frozen();
         r(cx, ".Call(\"rt_slot_restore\")");
         assert_eq!(cx.capi_symbol(DEVICE_SLOT).sexp(), orig);
-        // (`gc()`: the collection readies the reference, and the pending
-        // finalizers' run after it clears its key, as GNU R's do_gc)
         r(cx, "invisible(gc())");
         assert_eq!(r(cx, ".Call(\"rt_slot_watched_dead\")"), Val::Lgl(vec![1]), "the closure died");
+        r(cx, ".Call(\"rt_slot_unwatch\")");
         cx.check_frozen();
     });
 }

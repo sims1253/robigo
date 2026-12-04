@@ -230,6 +230,10 @@ impl Cx {
     /// a frozen promise holds it (robigo-heap's `Core::freeze_late`,
     /// docs/ledger/g3/2026-12-04-h-late-freeze.md). Nothing when the freeze
     /// is off.
+    ///
+    /// # Panics
+    /// Once anything is frozen: it is turned on before the boot boundary's
+    /// freeze (robigo-rtapi does, before [`Cx::freeze_boot_heap`]).
     pub fn enable_late_freeze(&mut self) {
         // SAFETY: the heap's condition is that every removal from the root
         // set's logical freeze roots that can sever a frozen path is
@@ -248,7 +252,9 @@ impl Cx {
         // without a note), nor are the `Globals` or the session's state.
         // (The frozen-pass ledger, docs/ledger/g3/2026-11-23-h-frozen-pass.md,
         // lists every writer; the late-freeze ledger supersedes its
-        // constants row.)
+        // constants row.) The witness starts at the boundary's walk from
+        // these roots, after this call (the heap refuses it once anything
+        // is frozen); this crate freezes nothing eagerly (`Core::freeze`).
         unsafe { self.iso().core().enable_late_freeze() }
     }
 

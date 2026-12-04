@@ -185,9 +185,14 @@ pub struct Remembered(
 /// frozen promises an object was stored into as their value since the last
 /// collection, the candidates whose value may freeze at the next one. The
 /// store barrier's slow path appends (`gc::store_slow`), so it lives with
-/// the log, reached through the block header. Untraced: a queued promise is
-/// frozen (never moved or freed before the collection that consumes the
-/// queue), and the queue is only compared against.
+/// the log, reached through the block header. Untraced, and drained at
+/// every collection: a queued promise was frozen when queued, and a frozen
+/// object never moves; a thaw happens only in a collection's pass step,
+/// before the late step reads the queue and before marking, moving and
+/// sweeping. So every queued promise is live when the late step
+/// dereferences it to re-read its flags, tag and value. (The fetched list,
+/// `LateFreeze::fetched`, is only compared against: its values are never
+/// read.)
 #[derive(Default)]
 pub struct LateQueue {
     /// The late freeze is on (`Core::enable_late_freeze`): stores push.

@@ -171,16 +171,17 @@ fn a_late_frozen_growable_list_grows_in_place_and_refuses_a_shrink() {
         let xs = r.as_vector::<crate::Ref<'_>>().unwrap().as_slice().unwrap();
         assert!(xs[4..].iter().all(|x| x.sexp() == cx.nil().sexp()), "immortal fill");
         assert!(cx.grow_in_place(l, 6), "no expansion");
-        // a later store takes the barrier: the new element is only the
-        // frozen list's, and survives the collection
-        let x = s.root(cx, cx.alloc_copy(&[9.0]).unwrap().finish());
-        cx.set_vector_elt_shared(l, 5, x)?;
-        let x = x.bind(cx).sexp();
+        // a later store takes the barrier: the new element, rooted only
+        // while it is stored, is then only the frozen list's, and survives
+        // the collection (read through the list: a mover may move it)
+        cx.scope(|cx, s2| {
+            let x = s2.root(cx, cx.alloc_copy(&[9.0]).unwrap().finish());
+            cx.set_vector_elt_shared(l, 5, x)
+        })?;
         cx.collect();
         cx.check_frozen();
         let r = l.bind(cx);
         let xs = r.as_vector::<crate::Ref<'_>>().unwrap().as_slice().unwrap();
-        assert_eq!(xs[5].sexp(), x);
         assert_eq!(xs[5].as_vector::<f64>().unwrap().get(0), 9.0);
         let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.grow_in_place(l, 3)))
             .expect_err("a shrink panics");

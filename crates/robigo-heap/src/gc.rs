@@ -3376,8 +3376,12 @@ impl Core {
             if due {
                 self.freeze_checks += 1;
                 if self.frozen.is_empty() {
-                    // before the freeze: I3 alone (no FROZEN bit anywhere)
-                    self.check_frozen_reach(roots);
+                    // before the freeze, or after the whole frozen set
+                    // thawed: I3 alone (no FROZEN bit anywhere), and an I2
+                    // that ran clears a pending one
+                    if self.check_frozen_reach(roots) {
+                        self.late.i2_pending = false;
+                    }
                 } else {
                     // the direct loop after marking, at every checked
                     // collection (its defect is transient)

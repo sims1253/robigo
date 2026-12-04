@@ -663,13 +663,19 @@ SEXP rt_slot_watch(void)
     return ScalarLogical(TRUE);
 }
 
-/* whether the watched body died: its weak reference's key is gone */
+/* whether the watched body died: its weak reference's key is gone (the
+ * reference stays watched) */
 SEXP rt_slot_watched_dead(void)
 {
-    int dead = R_WeakRefKey(slot_weak) == R_NilValue;
+    return ScalarLogical(R_WeakRefKey(slot_weak) == R_NilValue);
+}
+
+/* the weak reference released */
+SEXP rt_slot_unwatch(void)
+{
     R_ReleaseObject(slot_weak);
     slot_weak = NULL;
-    return ScalarLogical(dead);
+    return R_NilValue;
 }
 
 /* C's writable DATAPTR of `x`, nothing written */

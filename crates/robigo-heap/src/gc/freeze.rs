@@ -654,7 +654,10 @@ impl Core {
     ///
     /// # Safety
     /// Every edge `roots` shows is null or a live object of this heap, as
-    /// for [`Core::collect`]; nothing else runs on the heap meanwhile.
+    /// for [`Core::collect`]; nothing else runs on the heap meanwhile. With
+    /// the late freeze on ([`Core::enable_late_freeze`]), every object it
+    /// freezes is reachable from `roots`' freeze roots or search path
+    /// through frozen objects: a later batch extends that witness.
     pub unsafe fn freeze<R: Trace + ?Sized>(&mut self, roots: &mut R, exclude: impl Fn(Sexp) -> bool) -> usize {
         assert!(!self.poisoned, "robigo: this heap was left halfway by a panic: it can only be dropped");
         // a panic out of the walk (a root set's trace) leaves headers
@@ -1031,7 +1034,16 @@ impl Core {
     /// (`set_enclos`). A batch may then run in a collection whose roots show
     /// no freeze roots: it extends a frozen path the last deciding pass
     /// found, which such a removal would have cut unseen.
+    ///
+    /// # Panics
+    /// Once anything is frozen: the witness starts at the freeze that
+    /// follows (the boundary walk, which freezes what the freeze roots
+    /// reach), not at one made before the contract held.
     pub unsafe fn enable_late_freeze(&mut self) {
+        assert!(
+            self.frozen.is_empty(),
+            "robigo: the late freeze is turned on before anything is frozen (its witness starts at the next freeze)"
+        );
         if self.freeze_enabled() {
             self.remembered.3.on.set(true);
         }

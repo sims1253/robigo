@@ -38,8 +38,9 @@ impl Trace for PathOnly {
 }
 
 /// A frozen list `root` of `n` unforced promises `ps` (value nil, an
-/// INTSXP code each), frozen eagerly, the boot boundary taken as done and
-/// the late freeze on: a namespace's lazy bindings after the boot.
+/// INTSXP code each), the late freeze turned on and then the list frozen
+/// eagerly from it as the freeze root (`Core::freeze`'s witness), the boot
+/// boundary taken as done: a namespace's lazy bindings after the boot.
 struct Fx {
     c: Box<Core>,
     root: Sexp,
@@ -64,10 +65,10 @@ unsafe fn fixture(n: usize) -> Option<Fx> {
             root = c.alloc_node(LISTSXP, p, root, nil).unwrap();
             ps.push(p);
         }
+        c.enable_late_freeze();
         c.freeze(&mut WithFreeze { all: vec![root], freeze: root }, |_| false);
         assert!(ps.iter().all(|&p| c.is_frozen(p)));
         c.boundary_done = true;
-        c.enable_late_freeze();
         Some(Fx { c, root, ps })
     }
 }
@@ -110,6 +111,14 @@ fn lists_empty(c: &Core) -> bool {
 fn logged(c: &Core, x: Sexp) -> bool {
     // SAFETY: outside a collection, nothing else borrows the log.
     unsafe { (*c.remembered.0.get()).contains(&x) }
+}
+
+/// Whether `x` is an allocated object of `c` (the sweep's view): after a
+/// collection, a freed object is not.
+fn live(c: &Core, x: Sexp) -> bool {
+    let mut found = false;
+    c.for_each_live_object(|p| found |= p as usize == x.addr());
+    found
 }
 
 /// A weak reference keyed on `key`, registered.
@@ -459,60 +468,128 @@ fn a_cut_late_frozen_graph_thaws_and_dies() {
         c.collect(&mut roots);
         assert!(c.is_frozen(v));
         let n = c.frozen_count();
+        assert!(live(&c, v) && live(&c, leaf));
         ps[0].set_promise_value(nil);
         c.collect(&mut roots);
         assert_eq!(c.frozen_count(), n - 2, "the value and its leaf thawed");
         assert_eq!(c.freeze_events().thawed_unreached, 2);
+        assert!(!live(&c, v) && !live(&c, leaf), "and the same collection freed them");
 
         // the seed cut off as its new value is stored: skipped at the late
         // step, and both die
         let w = c.alloc_vector(INTSXP, 1).unwrap();
         force(&mut c, ps[0], w);
+        let (seed, code) = (ps[0], ps[0].cdr());
         root.store(root.as_ptr().add(node::OFF_CAR) as *mut Sexp, nil);
         let tries = c.late.probe.tries;
         c.collect(&mut roots);
         assert_eq!(c.freeze_events().thawed_unreached, 4, "the seed and its code thawed");
         assert_eq!(c.late.probe.tries, tries, "the seed was skipped");
         assert_eq!(c.late_freeze_stats().frozen, 2, "nothing more froze");
+        assert!(!live(&c, seed) && !live(&c, code) && !live(&c, w), "the seed, its code and its new value were freed");
     }
 }
 
-/// Test 11, a deferral: a reported removal (DIRTY) and a collection whose
-/// roots show no freeze roots defer the pass; the late step drops its
-/// lists and freezes nothing. A later collection that decides, after a new
-/// fetch, freezes the value. Also with only a root edge's removal reported
-/// (`note_overwritten`, the contract of `enable_late_freeze`).
+/// Test 11, a deferral: a frozen edge cut in a frozen object (DIRTY) and a
+/// collection whose roots show no freeze roots defer the pass; the late
+/// step drops its lists and freezes nothing. A later collection that
+/// decides, after a new fetch, freezes the value.
 #[test]
 fn a_deferred_pass_drops_the_lists_and_a_later_fetch_freezes() {
     // SAFETY: fresh objects of this heap, rooted by the roots or a promise.
     unsafe {
-        for root_edge in [false, true] {
-            let Some(Fx { mut c, root, ps }) = fixture(2) else { return };
-            let nil = c.nil();
-            let mut full = WithFreeze { all: vec![root], freeze: root };
-            if root_edge {
-                // the root provider reports a removed freeze-root edge
-                // whose old target is frozen
-                crate::gc::note_overwritten(ps[1]);
-            } else {
-                // a frozen edge cut in a frozen object
-                let code = ps[1].cdr();
-                ps[1].store(ps[1].as_ptr().add(promise::OFF_CODE) as *mut Sexp, nil);
-                assert!(c.is_frozen(code));
-            }
-            let v = c.alloc_vector(INTSXP, 1).unwrap();
-            force(&mut c, ps[0], v);
-            assert!(!late_step(&mut c, &mut Plain(vec![root])), "{root_edge}: deferred");
-            assert!(!c.is_frozen(v) && lists_empty(&c), "{root_edge}: nothing froze, the lists dropped");
-            assert_ne!(c.remembered.1.get() & Remembered::DIRTY, 0, "{root_edge}: the note waits");
-            assert_eq!(c.late_freeze_stats().deferred_exits, 1);
-            // a deciding collection, a new fetch, a deciding late step
-            c.frozen_pass(&mut full);
-            assert_eq!(c.remembered.1.get(), 0);
-            force(&mut c, ps[0], v);
-            assert!(late_step(&mut c, &mut full), "{root_edge}: a later fetch freezes");
-            assert!(c.is_frozen(v));
+        let Some(Fx { mut c, root, ps }) = fixture(2) else { return };
+        let nil = c.nil();
+        let mut full = WithFreeze { all: vec![root], freeze: root };
+        let code = ps[1].cdr();
+        ps[1].store(ps[1].as_ptr().add(promise::OFF_CODE) as *mut Sexp, nil);
+        assert!(c.is_frozen(code));
+        let v = c.alloc_vector(INTSXP, 1).unwrap();
+        force(&mut c, ps[0], v);
+        assert!(!late_step(&mut c, &mut Plain(vec![root])), "deferred");
+        assert!(!c.is_frozen(v) && lists_empty(&c), "nothing froze, the lists dropped");
+        assert_ne!(c.remembered.1.get() & Remembered::DIRTY, 0, "the note waits");
+        assert_eq!(c.late_freeze_stats().deferred_exits, 1);
+        // a deciding collection, a new fetch, a deciding late step
+        c.frozen_pass(&mut full);
+        assert_eq!(c.remembered.1.get(), 0);
+        force(&mut c, ps[0], v);
+        assert!(late_step(&mut c, &mut full), "a later fetch freezes");
+        assert!(c.is_frozen(v));
+    }
+}
+
+/// Ordinary roots and several freeze roots.
+struct Freezes {
+    all: Vec<Sexp>,
+    freeze: Vec<Sexp>,
+}
+impl Trace for Freezes {
+    fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
+        for x in &mut self.all {
+            v.edge(x);
         }
+    }
+    fn trace_freeze<V: Visitor + ?Sized>(&mut self, v: &mut V) -> bool {
+        for x in &mut self.freeze {
+            v.edge(x);
+        }
+        true
+    }
+}
+
+/// Test 11, a reported root removal (`enable_late_freeze`'s contract, §3):
+/// two freeze roots, each a frozen list holding a promise; the root
+/// provider drops the second from its freeze roots, keeps it among its
+/// ordinary roots, and reports it (`note_overwritten` of the frozen old
+/// target). A fetch stored into the first root's promise, then a
+/// collection whose roots show no freeze roots: the pass defers, the late
+/// step drops its lists and freezes nothing. The next full collection's
+/// pass thaws the disconnected branch (its list, its promise and the
+/// promise's code), which lives on as ordinary objects, and leaves the
+/// first root's frozen.
+#[test]
+#[cfg(not(miri))]
+fn a_reported_root_removal_defers_the_batch_and_the_next_pass_thaws_its_branch() {
+    let mut c = freeze_core();
+    if !c.freeze_enabled() {
+        return;
+    }
+    // SAFETY: fresh objects of this heap, rooted by the roots.
+    unsafe {
+        let nil = c.nil();
+        let mut lists = Vec::new();
+        let mut ps = Vec::new();
+        for _ in 0..2 {
+            let code = c.alloc_vector(INTSXP, 1).unwrap();
+            let p = c.alloc_node(PROMSXP, nil, code, nil).unwrap();
+            lists.push(c.alloc_node(LISTSXP, p, nil, nil).unwrap());
+            ps.push(p);
+        }
+        c.enable_late_freeze();
+        c.freeze(&mut Freezes { all: lists.clone(), freeze: lists.clone() }, |_| false);
+        c.boundary_done = true;
+        let branch = [lists[1], ps[1], ps[1].cdr()];
+        assert!(branch.iter().all(|&x| c.is_frozen(x)));
+        // the provider's removal, reported
+        crate::gc::note_overwritten(lists[1]);
+        let mut after = Freezes { all: lists.clone(), freeze: vec![lists[0]] };
+        let v = c.alloc_vector(INTSXP, 1).unwrap();
+        force(&mut c, ps[0], v);
+        c.collect(&mut Plain(lists.clone()));
+        assert!(!c.is_frozen(v), "deferred: nothing froze");
+        assert_eq!(c.late_freeze_stats().deferred_exits, 1);
+        assert_eq!((c.late_freeze_stats().batches, c.late.probe.tries), (0, 0));
+        assert!(lists_empty(&c), "the lists dropped");
+        assert_ne!(c.remembered.1.get() & Remembered::DIRTY, 0, "the note waits");
+        assert!(branch.iter().all(|&x| c.is_frozen(x)), "nothing thawed yet");
+        c.collect(&mut after);
+        assert_eq!(c.remembered.1.get(), 0, "the pass decided");
+        assert!(branch.iter().all(|&x| !c.is_frozen(x)), "the disconnected branch thawed");
+        assert!(branch.iter().all(|&x| live(&c, x)), "and lives as ordinary objects");
+        assert!(c.is_frozen(lists[0]) && c.is_frozen(ps[0]), "the other root's stays frozen");
+        assert!(!c.is_frozen(v), "the dropped batch froze nothing later");
+        c.check_frozen();
     }
 }
 
@@ -796,10 +873,10 @@ unsafe fn path_fixture() -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
         let p = c.alloc_node(PROMSXP, nil, code, nil).unwrap();
         let root = c.alloc_node(LISTSXP, p, nil, nil).unwrap();
         let env = c.alloc_node(ENVSXP, nil, nil, nil).unwrap();
+        c.enable_late_freeze();
         c.freeze(&mut WithPath { all: vec![root, env], freeze: root, path: vec![env] }, |_| false);
         assert!(c.path_snapshot.is_some() && c.is_frozen(env));
         c.boundary_done = true;
-        c.enable_late_freeze();
         Some((c, root, p, env))
     }
 }
@@ -1020,5 +1097,34 @@ fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
             assert!(logged(&c, v), "young {young}: through the log");
             c.check_frozen();
         }
+    }
+}
+
+/// The late freeze's activation without a witness is refused (Sol code r1
+/// finding 1): once anything is frozen, `enable_late_freeze` panics, since
+/// that freeze may not have walked from the freeze roots. Nothing is
+/// changed: the late freeze stays off.
+#[test]
+fn turning_the_late_freeze_on_after_a_freeze_is_refused() {
+    let mut c = freeze_core();
+    if !c.freeze_enabled() {
+        return;
+    }
+    let nil = c.nil();
+    // SAFETY: fresh objects of this heap, rooted by `roots`; the eager
+    // freeze runs with the late freeze off, whose contract it then has not.
+    unsafe {
+        let x = c.alloc_vector(INTSXP, 1).unwrap();
+        let root = c.alloc_node(LISTSXP, x, nil, nil).unwrap();
+        c.freeze(&mut Plain(vec![root]), |_| false);
+        assert!(c.is_frozen(x));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.enable_late_freeze()));
+        let msg = r.expect_err("refused");
+        let msg = msg.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert_eq!(
+            msg,
+            "robigo: the late freeze is turned on before anything is frozen (its witness starts at the next freeze)"
+        );
+        assert!(!c.late_freeze_enabled());
     }
 }
