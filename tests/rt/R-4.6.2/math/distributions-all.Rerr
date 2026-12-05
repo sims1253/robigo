@@ -1,0 +1,2 @@
+Warning message:
+In print(.Internal(dnorm(0, 0, -1, FALSE))) : NaNs produced

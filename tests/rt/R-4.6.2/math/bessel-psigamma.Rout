@@ -1,0 +1,27 @@
+[1]  1.0000000  0.4400506 -0.1775968         NA        NaN
+[1] -0.4445187 -0.7812128 -0.3085176
+[1]  1.0000000  0.5651591 27.2398718
+[1] 1.0000000 0.2079104 0.1835408
+[1] 0.924419071 0.601907230 0.003691098
+[1] 1.5241094 1.6361535 0.5478076
+[1] -0.5772157  0.4227843  1.5061177         NA        NaN
+[1] 1.6449341 0.6449341 0.2213230
+[1] -2.40411381 -0.40411381 -0.04878973
+        a         b 
+0.7651977 0.2238908 
+$tag
+[1] "z"
+
+[1] NaN
+[1] NaN
+[1] NaN
+[1] NaN
+[1] 0
+[1] NaN
+[1] NaN
+[1] NaN
+[1] NaN
+[1] "non-numeric argument to mathematical function"
+[1] "unimplemented complex function"
+[1] "unimplemented complex function"
+[1] "non-numeric argument to mathematical function"
