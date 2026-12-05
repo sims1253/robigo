@@ -1112,13 +1112,38 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let pid = child.id() as i32;
         let start = std::time::Instant::now();
         let limit = std::time::Duration::from_secs(timeout as u64);
-        let mut reader = child.stdout.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                buf
-            })
-        });
+        use std::os::fd::AsFd;
+        let mut pipe = child.stdout.take();
+        if let Some(ref p) = pipe {
+            let _ = clib::set_nonblocking(p.as_fd(), true);
+        }
+        let drain_pipe = |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
+            let Some(p) = pipe.as_mut() else { return };
+            let mut tmp = [0u8; 8192];
+            loop {
+                match p.read(&mut tmp) {
+                    Ok(0) => {
+                        *pipe = None;
+                        break;
+                    }
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        *pipe = None;
+                        break;
+                    }
+                }
+            }
+        };
+        let wait_step = |pipe: &Option<std::process::ChildStdout>, dur: std::time::Duration| {
+            if let Some(p) = pipe {
+                let ms = dur.as_millis().clamp(1, i32::MAX as u128) as i32;
+                clib::poll_readable(p.as_fd(), ms);
+            } else {
+                std::thread::sleep(dur);
+            }
+        };
         let mut status = None;
         let mut timed_out = false;
         let mut buf = Vec::new();
@@ -1126,13 +1151,11 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             if cx.take_user_interrupt() {
                 clib::signal_pg(pid, clib::SIGINT);
             }
-            // Keep `child` unreaped while `reader` is alive so its PID/PGID
+            // Keep `child` unreaped while `pipe` is open so its PID/PGID
             // cannot be reused before timeout signals are delivered, and keep
             // enforcing `limit` even after stdout reaches EOF.
-            if let Some(r) = reader.take_if(|r| r.is_finished()) {
-                buf = r.join().unwrap_or_default();
-            }
-            if reader.is_none()
+            drain_pipe(&mut pipe, &mut buf);
+            if pipe.is_none()
                 && let Some(s) = child.try_wait().ok().flatten()
             {
                 status = Some(s);
@@ -1147,13 +1170,14 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 for (sig, grace_ms) in
                     [(clib::SIGINT, EMERGENCY_TIMEOUT_MS), (clib::SIGTERM, EMERGENCY_TIMEOUT_MS), (clib::SIGKILL, 0u64)]
                 {
-                    if status.is_some() && reader.is_none() {
+                    if status.is_some() && pipe.is_none() {
                         break;
                     }
                     clib::signal_pg(pid, sig);
                     if grace_ms == 0 {
-                        if let Some(r) = reader.take() {
-                            buf = r.join().unwrap_or_default();
+                        if let Some(mut p) = pipe.take() {
+                            let _ = clib::set_nonblocking(p.as_fd(), false);
+                            let _ = p.read_to_end(&mut buf);
                         }
                         if status.is_none() {
                             status = child.wait().ok();
@@ -1166,10 +1190,8 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                         if cx.take_user_interrupt() {
                             clib::signal_pg(pid, clib::SIGINT);
                         }
-                        if let Some(r) = reader.take_if(|r| r.is_finished()) {
-                            buf = r.join().unwrap_or_default();
-                        }
-                        if reader.is_none() {
+                        drain_pipe(&mut pipe, &mut buf);
+                        if pipe.is_none() {
                             if status.is_none() {
                                 status = child.try_wait().ok().flatten();
                             }
@@ -1177,12 +1199,12 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                                 break;
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        wait_step(&pipe, std::time::Duration::from_millis(5));
                     }
                 }
                 break;
             }
-            std::thread::sleep((limit - now).min(std::time::Duration::from_millis(10)));
+            wait_step(&pipe, (limit - now).min(std::time::Duration::from_millis(10)));
         }
         let code = status.map_or(0, |s| raw_status(s, intern != 0));
         (code, buf, timed_out)

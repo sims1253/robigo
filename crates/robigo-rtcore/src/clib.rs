@@ -648,6 +648,31 @@ pub fn signal_pg(pid: i32, sig: i32) {
     }
 }
 
+/// Set or clear `O_NONBLOCK` on an open file descriptor.
+pub fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>, nonblocking: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    // SAFETY: `fd` is a live borrowed descriptor; `F_GETFL`/`F_SETFL` have no memory-safety preconditions.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let next = if nonblocking { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+    // SAFETY: `fd` is a live borrowed descriptor; `next` is derived from its `F_GETFL` flags.
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, next) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wait up to `timeout_ms` milliseconds for `fd` to become readable (or reach EOF/hangup).
+pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to one valid `pollfd` struct for the duration of the call.
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+}
+
 /// `getrusage(RUSAGE_SELF)` and `getrusage(RUSAGE_CHILDREN)` in seconds
 /// rounded to milliseconds, as `R_getProcTime` computes them.
 // R: unix/sys-unix.c:R_getProcTime
