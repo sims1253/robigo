@@ -1262,3 +1262,638 @@ pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         .collect();
     cx.build(out, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))
 }
+
+/// Replace the substring `buf[sa..=so]` (1-based character or byte indices)
+/// by `str`, matching `character.c:substrset`.
+// R: character.c:substrset
+fn substrset(
+    cx: &mut Cx,
+    buf: &[u8],
+    rep: &[u8],
+    ienc: Encoding,
+    sa: i32,
+    so: i32,
+    xidx: usize,
+    vidx: usize,
+) -> RResult<Vec<u8>> {
+    let rloc = cx.locale();
+    let utf8_mode = ienc == Encoding::Utf8 || (ienc == Encoding::Native && rloc.utf8);
+    if utf8_mode {
+        if !crate::raw::utf8_valid(buf) {
+            return Err(cx.error(&format!("invalid multibyte string, element {}", xidx + 1)));
+        }
+        if !crate::raw::utf8_valid(rep) {
+            return Err(cx.error(&format!("invalid multibyte string, value element {}", vidx + 1)));
+        }
+        let s = std::str::from_utf8(buf).unwrap();
+        let v = std::str::from_utf8(rep).unwrap();
+        let mut s_pos = 0usize;
+        let mut s_chars = s.chars();
+        for _ in 1..sa {
+            if let Some(ch) = s_chars.next() {
+                s_pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut out_bytes = 0usize;
+        let mut in_bytes = 0usize;
+        let mut v_chars = v.chars();
+        for _ in sa..=so {
+            match (s_chars.next(), v_chars.next()) {
+                (Some(sc), Some(vc)) => {
+                    out_bytes += sc.len_utf8();
+                    in_bytes += vc.len_utf8();
+                }
+                _ => break,
+            }
+        }
+        let mut res = Vec::with_capacity(buf.len() - out_bytes + in_bytes);
+        res.extend_from_slice(&buf[..s_pos]);
+        res.extend_from_slice(&rep[..in_bytes]);
+        res.extend_from_slice(&buf[s_pos + out_bytes..]);
+        Ok(res)
+    } else {
+        let mut res = buf.to_vec();
+        let start = (sa - 1) as usize;
+        if start < res.len() {
+            let out_len = ((so - sa + 1) as usize).min(res.len() - start);
+            let copy_len = rep.len().min(out_len);
+            res[start..start + copy_len].copy_from_slice(&rep[..copy_len]);
+        }
+        Ok(res)
+    }
+}
+
+/// `.Internal("substr<-"(x, start, stop, value))`.
+// R: character.c:do_substrgets
+pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("substr<-", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if x.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("replacing substrings in a non-character object"));
+    }
+    let len = x.bind(cx).as_vector::<Char<'_>>().unwrap().len();
+    if len == 0 {
+        return cx.build(out, |cx| {
+            let mut s = cx.alloc_vector::<Char<'_>>(0)?;
+            let mut a = Attrs::new();
+            a.copy_all(x.bind(cx));
+            a.apply(cx, &mut s)?;
+            Ok(s.finish().into())
+        });
+    }
+
+    let sa = args.root(1);
+    let so = args.root(2);
+    let (starts, k) = match sa.bind(cx).view() {
+        robigo_rtcore::View::Int(v) if !attrib::inherits(sa.bind(cx), b"factor") && !v.is_empty() => {
+            ((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>(), v.len())
+        }
+        _ => return Err(cx.error("invalid substring arguments")),
+    };
+    let (stops, l) = if so.bind(cx).sexptype() == NILSXP {
+        (vec![i32::MAX], 1usize)
+    } else {
+        match so.bind(cx).view() {
+            robigo_rtcore::View::Int(v) if !attrib::inherits(so.bind(cx), b"factor") && !v.is_empty() => {
+                ((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>(), v.len())
+            }
+            _ => return Err(cx.error("invalid substring arguments")),
+        }
+    };
+    let value = args.root(3);
+    let vlen = match value.bind(cx).view() {
+        robigo_rtcore::View::Str(v) if !v.is_empty() => v.len(),
+        _ => return Err(cx.error("invalid value")),
+    };
+
+    enum Res {
+        Na,
+        Keep(usize),
+        Made(Vec<u8>, Encoding),
+    }
+
+    let mut items = Vec::with_capacity(len);
+    for i in 0..len {
+        let mut start = starts[i % k];
+        let mut stop = stops[i % l];
+        let vidx = i % vlen;
+        let (el_na, v_na, el_bytes, el_enc, v_bytes, v_enc, v_ascii) = {
+            let na = cx.na_string();
+            let el = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+            let vel = value.bind(cx).as_vector::<Char<'_>>().unwrap().get(vidx);
+            (
+                el == na,
+                vel == na,
+                el.bytes().to_vec(),
+                el.enc(),
+                vel.bytes().to_vec(),
+                vel.enc(),
+                vel.bytes().is_ascii(),
+            )
+        };
+        if el_na || v_na || start == i32::MIN || stop == i32::MIN {
+            items.push(Res::Na);
+            continue;
+        }
+        let slen = el_bytes.len() as i32;
+        if start < 1 {
+            start = 1;
+        }
+        if stop > slen {
+            stop = slen;
+        }
+        if start > stop {
+            items.push(Res::Keep(i));
+        } else {
+            let (ss, v_ss, ienc2) = if v_enc != el_enc && !v_ascii {
+                let s1 = native_bytes(cx, x, i)?;
+                let s2 = native_bytes(cx, value, vidx)?;
+                (s1, s2, Encoding::Native)
+            } else {
+                (el_bytes, v_bytes, el_enc)
+            };
+            let replaced = substrset(cx, &ss, &v_ss, ienc2, start, stop, i, vidx)?;
+            items.push(Res::Made(replaced, ienc2));
+        }
+    }
+
+    cx.build(out, |cx| {
+        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let mut s = cx.alloc_vector::<Char<'_>>(len)?;
+        for (i, item) in items.iter().enumerate() {
+            let ch = match item {
+                Res::Na => cx.na_string(),
+                Res::Keep(idx) => xv.get(*idx),
+                Res::Made(b, enc) => cx.mk_char(b, *enc)?,
+            };
+            s.set(i, ch);
+        }
+        let mut a = Attrs::new();
+        a.copy_all(x.bind(cx));
+        a.apply(cx, &mut s)?;
+        Ok(s.finish().into())
+    })
+}
+
+// Lower-case vowels in English plus accented versions (character.c:vowels).
+const ABBREV_VOWELS: &[u32] = &[
+    0x61, 0x65, 0x69, 0x6f, 0x75, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+    0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0x101, 0x103, 0x105, 0x113, 0x115, 0x117, 0x119,
+    0x11b, 0x129, 0x12b, 0x12d, 0x12f, 0x131, 0x14d, 0x14f, 0x151, 0x169, 0x16b, 0x16d, 0x16f, 0x171, 0x173,
+];
+
+fn is_ascii_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `character.c:stripchars`: ASCII abbreviation.
+// R: character.c:stripchars
+fn stripchars(inchar: &[u8], minlen: i32, usecl: bool) -> Vec<u8> {
+    let mut s = inchar.to_vec();
+    let minlen_u = minlen as usize;
+    let mut nspace = 0usize;
+
+    let done = |s: &mut Vec<u8>| {
+        let upper = s.len() as i32;
+        if upper > minlen {
+            let mut i = s.len().saturating_sub(1);
+            while i > 0 {
+                if is_ascii_space(s[i]) {
+                    s.remove(i);
+                }
+                i -= 1;
+            }
+        }
+    };
+
+    if s.len() < minlen_u {
+        done(&mut s);
+        return s;
+    }
+
+    let mut trailing = true;
+    let mut i = s.len().saturating_sub(1);
+    while i > 0 {
+        if is_ascii_space(s[i]) {
+            if trailing {
+                s.truncate(i);
+            } else {
+                nspace += 1;
+            }
+        } else {
+            trailing = false;
+        }
+        if s.len().wrapping_sub(nspace) <= minlen_u {
+            done(&mut s);
+            return s;
+        }
+        i -= 1;
+    }
+
+    let first_char = |s: &[u8], idx: usize| is_ascii_space(s[idx - 1]);
+    let last_char =
+        |s: &[u8], idx: usize| !is_ascii_space(s[idx - 1]) && (idx + 1 >= s.len() || is_ascii_space(s[idx + 1]));
+    let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u');
+
+    if usecl {
+        let mut i = s.len().saturating_sub(1);
+        while i > 0 {
+            if is_vowel(s[i]) && last_char(&s, i) {
+                s.remove(i);
+            }
+            if s.len().wrapping_sub(nspace) <= minlen_u {
+                done(&mut s);
+                return s;
+            }
+            i -= 1;
+        }
+        let mut i = s.len().saturating_sub(1);
+        while i > 0 {
+            if is_vowel(s[i]) && !first_char(&s, i) {
+                s.remove(i);
+            }
+            if s.len().wrapping_sub(nspace) <= minlen_u {
+                done(&mut s);
+                return s;
+            }
+            i -= 1;
+        }
+        let mut i = s.len().saturating_sub(1);
+        while i > 0 {
+            if s[i].is_ascii_lowercase() && last_char(&s, i) {
+                s.remove(i);
+            }
+            if s.len().wrapping_sub(nspace) <= minlen_u {
+                done(&mut s);
+                return s;
+            }
+            i -= 1;
+        }
+        let mut i = s.len().saturating_sub(1);
+        while i > 0 {
+            if s[i].is_ascii_lowercase() && !first_char(&s, i) {
+                s.remove(i);
+            }
+            if s.len().wrapping_sub(nspace) <= minlen_u {
+                done(&mut s);
+                return s;
+            }
+            i -= 1;
+        }
+    }
+
+    let mut i = s.len().saturating_sub(1);
+    while i > 0 {
+        if !first_char(&s, i) && !is_ascii_space(s[i]) {
+            s.remove(i);
+        }
+        if s.len().wrapping_sub(nspace) <= minlen_u {
+            done(&mut s);
+            return s;
+        }
+        i -= 1;
+    }
+
+    done(&mut s);
+    s
+}
+
+/// `character.c:wstripchars`: Unicode abbreviation over raw UCS-4 code points
+/// (preserving values > U+10FFFF that `utf8towcs` decodes from 4–6 byte UTF-8).
+// R: character.c:wstripchars
+fn wstripchars(inchar: &[u32], minlen: i32, usecl: bool) -> Vec<u8> {
+    let mut wc = inchar.to_vec();
+    let minlen_u = minlen as usize;
+    let mut nspace = 0usize;
+    let is_wspace = |c: u32| char::from_u32(c).is_some_and(char::is_whitespace);
+    let is_wlower = |c: u32| char::from_u32(c).is_some_and(char::is_lowercase);
+
+    let done = |wc: &mut Vec<u32>| -> Vec<u8> {
+        let upper = wc.len() as i32;
+        if upper > minlen {
+            let mut i = wc.len().saturating_sub(1);
+            while i > 0 {
+                if is_wspace(wc[i]) {
+                    wc.remove(i);
+                }
+                i -= 1;
+            }
+        }
+        let mut out = Vec::with_capacity(wc.len());
+        for &c in wc.iter() {
+            crate::raw::inttomb(c as i32, &mut out);
+        }
+        out
+    };
+
+    if wc.len() < minlen_u {
+        return done(&mut wc);
+    }
+
+    let mut trailing = true;
+    let mut i = wc.len().saturating_sub(1);
+    while i > 0 {
+        if is_wspace(wc[i]) {
+            if trailing {
+                wc.truncate(i);
+            } else {
+                nspace += 1;
+            }
+        } else {
+            trailing = false;
+        }
+        if wc.len().wrapping_sub(nspace) <= minlen_u {
+            return done(&mut wc);
+        }
+        i -= 1;
+    }
+
+    let first_char = |wc: &[u32], idx: usize| is_wspace(wc[idx - 1]);
+    let last_char = |wc: &[u32], idx: usize| !is_wspace(wc[idx - 1]) && (idx + 1 >= wc.len() || is_wspace(wc[idx + 1]));
+    let is_wvowel = |c: u32| ABBREV_VOWELS.contains(&c);
+
+    if usecl {
+        let mut i = wc.len().saturating_sub(1);
+        while i > 0 {
+            if is_wvowel(wc[i]) && last_char(&wc, i) {
+                wc.remove(i);
+            }
+            if wc.len().wrapping_sub(nspace) <= minlen_u {
+                return done(&mut wc);
+            }
+            i -= 1;
+        }
+        let mut i = wc.len().saturating_sub(1);
+        while i > 0 {
+            if is_wvowel(wc[i]) && !first_char(&wc, i) {
+                wc.remove(i);
+            }
+            if wc.len().wrapping_sub(nspace) <= minlen_u {
+                return done(&mut wc);
+            }
+            i -= 1;
+        }
+        let mut i = wc.len().saturating_sub(1);
+        while i > 0 {
+            if is_wlower(wc[i]) && last_char(&wc, i) {
+                wc.remove(i);
+            }
+            if wc.len().wrapping_sub(nspace) <= minlen_u {
+                return done(&mut wc);
+            }
+            i -= 1;
+        }
+        let mut i = wc.len().saturating_sub(1);
+        while i > 0 {
+            if is_wlower(wc[i]) && !first_char(&wc, i) {
+                wc.remove(i);
+            }
+            if wc.len().wrapping_sub(nspace) <= minlen_u {
+                return done(&mut wc);
+            }
+            i -= 1;
+        }
+    }
+
+    let mut i = wc.len().saturating_sub(1);
+    while i > 0 {
+        if !first_char(&wc, i) && !is_wspace(wc[i]) {
+            wc.remove(i);
+        }
+        if wc.len().wrapping_sub(nspace) <= minlen_u {
+            return done(&mut wc);
+        }
+        i -= 1;
+    }
+
+    done(&mut wc)
+}
+
+/// `.Internal(abbreviate(names.arg, minlength, use.classes))`.
+// R: character.c:do_abbrev
+pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("abbreviate", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if x.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("the first argument must be a character vector"));
+    }
+    let (minlen, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if minlen == i32::MIN {
+        return Err(cx.error("invalid 'minlength' argument"));
+    }
+    let usecl_i = crate::util::as_logical(cx, args.get(cx, 2));
+    if usecl_i == i32::MIN {
+        return Err(cx.error("invalid 'use.classes' argument"));
+    }
+    let usecl = usecl_i != 0;
+    let len = x.bind(cx).as_vector::<Char<'_>>().unwrap().len();
+    let loc = cx.locale();
+
+    enum Item {
+        Na,
+        Keep(usize),
+        Made(Vec<u8>, Encoding),
+    }
+
+    let mut items = Vec::with_capacity(len);
+    let mut warn = false;
+    for i in 0..len {
+        let (is_na, is_ascii, bytes, text_res) = {
+            let el = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+            if el == cx.na_string() {
+                (true, true, Vec::new(), Ok(Vec::new()))
+            } else {
+                let b = el.bytes();
+                if b.is_ascii() {
+                    (false, true, b.to_vec(), Ok(Vec::new()))
+                } else {
+                    let t = crate::text::to_utf8(crate::coerce::text(el), loc).map(|c| c.into_owned());
+                    (false, false, Vec::new(), t)
+                }
+            }
+        };
+        if is_na {
+            items.push(Item::Na);
+        } else if is_ascii {
+            if bytes.len() > (minlen as usize) {
+                items.push(Item::Made(stripchars(&bytes, minlen, usecl), Encoding::Native));
+            } else {
+                items.push(Item::Keep(i));
+            }
+        } else {
+            let Ok(utf8) = text_res else {
+                return Err(cx.error("translating strings with \"bytes\" encoding is not allowed"));
+            };
+            let nc = utf8towcs(cx, &utf8)?.len() as i32;
+            if nc > minlen {
+                warn = true;
+                // wtransChar uses mbstowcs (mbrtowc_utf8) for wide chars.
+                let mut wc = Vec::with_capacity(nc as usize);
+                let mut p = 0;
+                while p < utf8.len() {
+                    let (nb, c) = robigo_text::mbrtowc_utf8(&utf8, p);
+                    if nb == 0 {
+                        break;
+                    }
+                    if nb < 0 {
+                        for eb in format!("<{:02x}>", utf8[p]).bytes() {
+                            wc.push(eb as u32);
+                        }
+                        p += 1;
+                    } else {
+                        wc.push(c as u32);
+                        p += nb as usize;
+                    }
+                }
+                items.push(Item::Made(wstripchars(&wc, minlen, usecl), Encoding::Utf8));
+            } else {
+                items.push(Item::Keep(i));
+            }
+        }
+    }
+
+    if usecl && warn {
+        cx.warning("abbreviate used with non-ASCII chars")?;
+    }
+
+    cx.build(out, |cx| {
+        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let mut ans = cx.alloc_vector::<Char<'_>>(len)?;
+        for (i, item) in items.iter().enumerate() {
+            let ch = match item {
+                Item::Na => cx.na_string(),
+                Item::Keep(idx) => xv.get(*idx),
+                Item::Made(b, enc) => cx.mk_char(b, *enc)?,
+            };
+            ans.set(i, ch);
+        }
+        let mut a = Attrs::new();
+        a.copy_all(x.bind(cx));
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(strtrim(x, width))`.
+// R: character.c:do_strtrim
+pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("strtrim", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if x.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("strtrim() requires a character vector"));
+    }
+    let len = x.bind(cx).as_vector::<Char<'_>>().unwrap().len();
+    if len == 0 {
+        return cx.build(out, |cx| {
+            let mut s = cx.alloc_vector::<Char<'_>>(0)?;
+            let mut a = Attrs::new();
+            a.copy_all(x.bind(cx));
+            a.apply(cx, &mut s)?;
+            Ok(s.finish().into())
+        });
+    }
+
+    let widths: Vec<i32> = cx.scope(|cx, s| {
+        let w = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(1), INTSXP, o))?;
+        let wv = w.bind(cx).as_vector::<i32>().unwrap();
+        let nw = wv.len();
+        if nw == 0 || (nw < len && !len.is_multiple_of(nw)) {
+            return Err(cx.error("invalid 'width' argument"));
+        }
+        let mut out_w = Vec::with_capacity(nw);
+        for i in 0..nw {
+            let val = wv.get(i);
+            if val == i32::MIN || val < 0 {
+                return Err(cx.error("invalid 'width' argument"));
+            }
+            out_w.push(val);
+        }
+        Ok(out_w)
+    })?;
+
+    let nw = widths.len();
+    let rloc = cx.locale();
+    let mut items: Vec<Option<(Vec<u8>, Encoding)>> = Vec::with_capacity(len);
+    for i in 0..len {
+        let (is_na, el_enc) = {
+            let el = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+            (el == cx.na_string(), el.enc())
+        };
+        if is_na {
+            items.push(None);
+            continue;
+        }
+        let w = widths[i % nw];
+        let native = native_bytes(cx, x, i)?;
+        let mut buf = Vec::with_capacity(native.len());
+        let mut wsum = 0i32;
+        if rloc.utf8 {
+            let mut p = 0usize;
+            while p < native.len() {
+                let (nb, c) = r_mbrtowc(cx, &native, p, native.len() - p)?;
+                if nb == 0 {
+                    break;
+                }
+                let wc = c as u32;
+                let w0 = robigo_text::ri18n_wcwidth(wc);
+                if w0 < 0 {
+                    p += nb;
+                    continue;
+                }
+                wsum += w0;
+                if wsum <= w {
+                    buf.extend_from_slice(&native[p..p + nb]);
+                    p += nb;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            for (p, &b) in native.iter().enumerate() {
+                if b >= 0x80 {
+                    // C locale Mbrtowc(s + p, R_MB_CUR_MAX = 1) formats the rest.
+                    r_mbrtowc(cx, &native, p, 1)?;
+                }
+                let w0 = robigo_text::ri18n_wcwidth(b as u32);
+                if w0 < 0 {
+                    continue;
+                }
+                wsum += w0;
+                if wsum <= w {
+                    buf.push(b);
+                } else {
+                    break;
+                }
+            }
+        }
+        // markKnown(buf, el): any known encoding (UTF-8 or Latin-1) is marked
+        // with the native locale's encoding (UTF-8 in a UTF-8 locale, Latin-1
+        // in a Latin-1 locale).
+        let enc = if buf.is_ascii() {
+            Encoding::Native
+        } else if matches!(el_enc, Encoding::Utf8 | Encoding::Latin1) {
+            if rloc.utf8 { Encoding::Utf8 } else { Encoding::Latin1 }
+        } else {
+            Encoding::Native
+        };
+        items.push(Some((buf, enc)));
+    }
+
+    cx.build(out, |cx| {
+        let mut s = cx.alloc_vector::<Char<'_>>(len)?;
+        for (i, item) in items.iter().enumerate() {
+            let ch = match item {
+                None => cx.na_string(),
+                Some((b, enc)) => cx.mk_char(b, *enc)?,
+            };
+            s.set(i, ch);
+        }
+        let mut a = Attrs::new();
+        a.copy_all(x.bind(cx));
+        a.apply(cx, &mut s)?;
+        Ok(s.finish().into())
+    })
+}

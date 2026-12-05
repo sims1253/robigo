@@ -272,3 +272,375 @@ pub fn do_int_to_utf8(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         Ok(v.finish().into())
     })
 }
+
+/// `.Internal(rawShift(x, n))`: shift each byte of a raw vector left (`n > 0`)
+/// or right (`n < 0`), preserving attributes via `duplicate(x)`.
+// R: raw.c:do_rawShift
+pub fn do_raw_shift(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("rawShift", true).check_arity(cx, call, args)?;
+    let (shift, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 1));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if args.get(cx, 0).sexptype() != RAWSXP {
+        return Err(cx.error("argument 'x' must be a raw vector"));
+    }
+    if shift == i32::MIN || !(-8..=8).contains(&shift) {
+        return Err(cx.error("argument 'n' must be a small integer"));
+    }
+    let ans = out.root();
+    cx.duplicate(args.root(0), out)?;
+    let mut u = cx.unique_mut::<u8>(ans)?;
+    let dst = u.as_mut_slice();
+    if shift > 0 {
+        let sh = shift as u32;
+        for b in dst.iter_mut() {
+            *b = ((*b as u32) << sh) as u8;
+        }
+    } else {
+        let sh = (-shift) as u32;
+        for b in dst.iter_mut() {
+            *b = ((*b as u32) >> sh) as u8;
+        }
+    }
+    Ok(())
+}
+
+/// `.Internal(rawToBits(x))`: unpack each byte of `x` into 8 LSB-first raw bits.
+// R: raw.c:do_rawToBits
+pub fn do_raw_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("rawToBits", true).check_arity(cx, call, args)?;
+    let n = match args.get(cx, 0).view() {
+        View::Raw(v) => v.len(),
+        _ => return Err(cx.error("argument 'x' must be a raw vector")),
+    };
+    let out_len = n.checked_mul(8).ok_or_else(|| cx.error("vector is too large"))?;
+    let mut dst = cx.alloc_rooted::<u8>(out_len)?;
+    let c = dst.cx();
+    let src = args.get(c, 0).as_vector::<u8>().unwrap();
+    let buf = dst.as_mut_slice();
+    let mut j = 0;
+    for i in 0..n {
+        let mut tmp = src.get(i);
+        for _ in 0..8 {
+            buf[j] = tmp & 1;
+            j += 1;
+            tmp >>= 1;
+        }
+    }
+    let c = dst.cx();
+    out.set(c, dst.finish());
+    Ok(())
+}
+
+/// `.Internal(intToBits(x))`: unpack each 32-bit integer into 32 LSB-first raw bits.
+// R: raw.c:do_intToBits
+pub fn do_int_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("intToBits", true).check_arity(cx, call, args)?;
+    cx.scope(|cx, s| {
+        let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(0), INTSXP, o))?;
+        if x.bind(cx).sexptype() != INTSXP {
+            return Err(cx.error("argument 'x' must be an integer vector"));
+        }
+        let n = x.bind(cx).as_vector::<i32>().unwrap().len();
+        let out_len = n.checked_mul(32).ok_or_else(|| cx.error("vector is too large"))?;
+        let mut dst = cx.alloc_rooted::<u8>(out_len)?;
+        let c = dst.cx();
+        let src = x.bind(c).as_vector::<i32>().unwrap();
+        let buf = dst.as_mut_slice();
+        let mut j = 0;
+        for i in 0..n {
+            let mut tmp = src.get(i) as u32;
+            for _ in 0..32 {
+                buf[j] = (tmp & 1) as u8;
+                j += 1;
+                tmp >>= 1;
+            }
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+        Ok(())
+    })
+}
+
+/// `.Internal(numToInts(x))`: split each IEEE-754 double into two 32-bit ints (low, high).
+// R: raw.c:do_numToInts
+pub fn do_num_to_ints(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("numToInts", true).check_arity(cx, call, args)?;
+    cx.scope(|cx, s| {
+        let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(0), REALSXP, o))?;
+        let n = x.bind(cx).as_vector::<f64>().unwrap().len();
+        let out_len = n.checked_mul(2).ok_or_else(|| cx.error("vector is too large"))?;
+        let mut dst = cx.alloc_rooted::<i32>(out_len)?;
+        let c = dst.cx();
+        let src = x.bind(c).as_vector::<f64>().unwrap();
+        let buf = dst.as_mut_slice();
+        let mut j = 0;
+        for i in 0..n {
+            let bits = src.get(i).to_bits();
+            buf[j] = (bits as u32) as i32;
+            buf[j + 1] = ((bits >> 32) as u32) as i32;
+            j += 2;
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+        Ok(())
+    })
+}
+
+/// `.Internal(numToBits(x))`: unpack each IEEE-754 double into 64 LSB-first raw bits.
+// R: raw.c:do_numToBits
+pub fn do_num_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("numToBits", true).check_arity(cx, call, args)?;
+    cx.scope(|cx, s| {
+        let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(0), REALSXP, o))?;
+        let n = x.bind(cx).as_vector::<f64>().unwrap().len();
+        let out_len = n.checked_mul(64).ok_or_else(|| cx.error("vector is too large"))?;
+        let mut dst = cx.alloc_rooted::<u8>(out_len)?;
+        let c = dst.cx();
+        let src = x.bind(c).as_vector::<f64>().unwrap();
+        let buf = dst.as_mut_slice();
+        let mut j = 0;
+        for i in 0..n {
+            let mut tmp = src.get(i).to_bits();
+            for _ in 0..64 {
+                buf[j] = (tmp & 1) as u8;
+                j += 1;
+                tmp >>= 1;
+            }
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+        Ok(())
+    })
+}
+
+/// `.Internal(packBits(x, type))`: pack raw/logical/integer LSB-first bits into
+/// `"raw"` (8), `"integer"` (32), or `"double"` (64) elements.
+// R: raw.c:do_packBits
+pub fn do_pack_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("packBits", true).check_arity(cx, call, args)?;
+    let x_type = args.get(cx, 0).sexptype();
+    if !matches!(x_type, RAWSXP | LGLSXP | INTSXP) {
+        return Err(cx.error("argument 'x' must be raw, integer or logical"));
+    }
+    let stype_ref = args.get(cx, 1);
+    let stype = match stype_ref.view() {
+        View::Str(v) if v.len() == 1 => v.get(0).bytes().to_vec(),
+        _ => return Err(cx.error("argument 'type' must be a character string")),
+    };
+    let not_i = stype.as_slice() != b"integer";
+    let not_r = stype.as_slice() != b"raw";
+    let use_raw = not_i && !not_r;
+    let use_int = !not_i && not_r;
+    let fac: usize = if use_raw {
+        8
+    } else if use_int {
+        32
+    } else {
+        64
+    };
+    let len = crate::coerce::xlength(args.get(cx, 0));
+    if !len.is_multiple_of(fac) {
+        return Err(cx.error(&format!("argument 'x' must be a multiple of {fac} long")));
+    }
+    let slen = len / fac;
+
+    // Validate no NAs before allocating/writing (matching GNU R's error on NA).
+    if x_type != RAWSXP {
+        let xr = args.get(cx, 0);
+        let has_na = match xr.view() {
+            View::Lgl(v) => (0..v.len()).any(|i| v.get(i).0 == i32::MIN),
+            View::Int(v) => (0..v.len()).any(|i| v.get(i) == i32::MIN),
+            _ => false,
+        };
+        if has_na {
+            return Err(cx.error("argument 'x' must not contain NAs"));
+        }
+    }
+
+    let get_bit = |xr: robigo_rtcore::Ref<'_>, idx: usize| -> u32 {
+        match xr.view() {
+            View::Raw(v) => (v.get(idx) & 1) as u32,
+            View::Lgl(v) => (v.get(idx).0 & 1) as u32,
+            View::Int(v) => (v.get(idx) & 1) as u32,
+            _ => 0,
+        }
+    };
+
+    if use_raw {
+        let mut dst = cx.alloc_rooted::<u8>(slen)?;
+        let c = dst.cx();
+        let xr = args.get(c, 0);
+        let buf = dst.as_mut_slice();
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let mut btmp = 0u8;
+            for k in (0..8).rev() {
+                btmp = (btmp << 1) | (get_bit(xr, 8 * i + k) as u8);
+            }
+            *slot = btmp;
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+    } else if use_int {
+        let mut dst = cx.alloc_rooted::<i32>(slen)?;
+        let c = dst.cx();
+        let xr = args.get(c, 0);
+        let buf = dst.as_mut_slice();
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let mut itmp = 0u32;
+            for k in (0..32).rev() {
+                itmp = (itmp << 1) | get_bit(xr, 32 * i + k);
+            }
+            *slot = itmp as i32;
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+    } else {
+        let mut dst = cx.alloc_rooted::<f64>(slen)?;
+        let c = dst.cx();
+        let xr = args.get(c, 0);
+        let buf = dst.as_mut_slice();
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            for b in 0..32 {
+                lo |= get_bit(xr, 64 * i + b) << b;
+            }
+            for b in 0..32 {
+                hi |= get_bit(xr, 64 * i + 32 + b) << b;
+            }
+            let bits = (lo as u64) | ((hi as u64) << 32);
+            *slot = f64::from_bits(bits);
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+    }
+    Ok(())
+}
+
+/// `.Internal(bitwiseAnd/Not/Or/Xor/ShiftL/ShiftR(...))` (`relop.c:do_bitwise`).
+/// `OP`: 1=And, 2=Not, 3=Or, 4=Xor, 5=ShiftL, 6=ShiftR.
+// R: relop.c:do_bitwise
+pub fn do_bitwise<const OP: u8>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let (row, unimpl_name) = match OP {
+        1 => (crate::row!("bitwiseAnd", true), "bitwAnd"),
+        2 => (crate::row!("bitwiseNot", true), "bitwNot"),
+        3 => (crate::row!("bitwiseOr", true), "bitwOr"),
+        4 => (crate::row!("bitwiseXor", true), "bitwXor"),
+        5 => (crate::row!("bitwiseShiftL", true), "bitShiftL"),
+        6 => (crate::row!("bitwiseShiftR", true), "bitShiftR"),
+        _ => unreachable!(),
+    };
+    row.check_arity(cx, call, args)?;
+
+    cx.scope(|cx, s| {
+        let mut a = args.root(0);
+        if a.bind(cx).sexptype() == REALSXP {
+            a = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, a, INTSXP, o))?;
+        }
+        if OP == 2 {
+            // bitwiseNot
+            if a.bind(cx).sexptype() != INTSXP {
+                let t = crate::util::type2char(a.bind(cx).sexptype());
+                return Err(cx.error(&format!("unimplemented type '{t}' in '{unimpl_name}'\n")));
+            }
+            let m = a.bind(cx).as_vector::<i32>().unwrap().len();
+            let mut dst = cx.alloc_rooted::<i32>(m)?;
+            let c = dst.cx();
+            let pa = a.bind(c).as_vector::<i32>().unwrap();
+            let buf = dst.as_mut_slice();
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let aa = pa.get(i);
+                *slot = if aa == i32::MIN { i32::MIN } else { !aa };
+            }
+            let c = dst.cx();
+            out.set(c, dst.finish());
+            return Ok(());
+        }
+
+        let mut b = args.root(1);
+        if OP == 5 || OP == 6 {
+            if b.bind(cx).sexptype() != INTSXP {
+                b = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, b, INTSXP, o))?;
+            }
+        } else if b.bind(cx).sexptype() == REALSXP {
+            b = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, b, INTSXP, o))?;
+        }
+
+        if a.bind(cx).sexptype() != b.bind(cx).sexptype() {
+            return Err(cx.error("'a' and 'b' must have the same type"));
+        }
+        if a.bind(cx).sexptype() != INTSXP {
+            let t = crate::util::type2char(a.bind(cx).sexptype());
+            return Err(cx.error(&format!("unimplemented type '{t}' in '{unimpl_name}'\n")));
+        }
+
+        let m = a.bind(cx).as_vector::<i32>().unwrap().len();
+        let n = b.bind(cx).as_vector::<i32>().unwrap().len();
+        let mn = if m > 0 && n > 0 { m.max(n) } else { 0 };
+        let mut dst = cx.alloc_rooted::<i32>(mn)?;
+        let c = dst.cx();
+        let pa = a.bind(c).as_vector::<i32>().unwrap();
+        let pb = b.bind(c).as_vector::<i32>().unwrap();
+        let buf = dst.as_mut_slice();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        for slot in buf.iter_mut() {
+            let aa = pa.get(ia);
+            let bb = pb.get(ib);
+            *slot = match OP {
+                1 => {
+                    if aa == i32::MIN || bb == i32::MIN {
+                        i32::MIN
+                    } else {
+                        aa & bb
+                    }
+                }
+                3 => {
+                    if aa == i32::MIN || bb == i32::MIN {
+                        i32::MIN
+                    } else {
+                        aa | bb
+                    }
+                }
+                4 => {
+                    if aa == i32::MIN || bb == i32::MIN {
+                        i32::MIN
+                    } else {
+                        aa ^ bb
+                    }
+                }
+                5 => {
+                    if aa == i32::MIN || bb == i32::MIN || !(0..=31).contains(&bb) {
+                        i32::MIN
+                    } else {
+                        ((aa as u32) << (bb as u32)) as i32
+                    }
+                }
+                6 => {
+                    if aa == i32::MIN || bb == i32::MIN || !(0..=31).contains(&bb) {
+                        i32::MIN
+                    } else {
+                        ((aa as u32) >> (bb as u32)) as i32
+                    }
+                }
+                _ => unreachable!(),
+            };
+            ia += 1;
+            if ia == m {
+                ia = 0;
+            }
+            ib += 1;
+            if ib == n {
+                ib = 0;
+            }
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+        Ok(())
+    })
+}

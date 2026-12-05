@@ -773,6 +773,52 @@ pub static BUILTINS: &[Builtin] = &[
     row("La_svd_cmplx", lapack::do_la_svd_cmplx, 401, 11, 5, FUNCALL, Env),
     row("La_version", lapack::do_la_version, 1000, 11, 0, FUNCALL, Pure),
     row("La_library", lapack::do_la_library, 1001, 11, 0, FUNCALL, Pure),
+    // raw.c / relop.c (bitwise and bit-packing)
+    row("bitwiseAnd", raw::do_bitwise::<1>, 1, 11, 2, FUNCALL, Pure),
+    row("bitwiseNot", raw::do_bitwise::<2>, 2, 11, 1, FUNCALL, Pure),
+    row("bitwiseOr", raw::do_bitwise::<3>, 3, 11, 2, FUNCALL, Pure),
+    row("bitwiseXor", raw::do_bitwise::<4>, 4, 11, 2, FUNCALL, Pure),
+    row("bitwiseShiftL", raw::do_bitwise::<5>, 5, 11, 2, FUNCALL, Pure),
+    row("bitwiseShiftR", raw::do_bitwise::<6>, 6, 11, 2, FUNCALL, Pure),
+    row("intToBits", raw::do_int_to_bits, 1, 11, 1, FUNCALL, Pure),
+    row("numToBits", raw::do_num_to_bits, 1, 11, 1, FUNCALL, Pure),
+    row("numToInts", raw::do_num_to_ints, 1, 11, 1, FUNCALL, Pure),
+    row("packBits", raw::do_pack_bits, 1, 11, 2, FUNCALL, Pure),
+    row("rawShift", raw::do_raw_shift, 1, 11, 2, FUNCALL, Pure),
+    row("rawToBits", raw::do_raw_to_bits, 1, 11, 1, FUNCALL, Pure),
+    // complex.c / platform.c
+    row("Re", complex::do_cmathfuns::<1>, 1, 1, 1, FUNCALL, Pure),
+    row("Im", complex::do_cmathfuns::<2>, 2, 1, 1, FUNCALL, Pure),
+    row("Mod", complex::do_cmathfuns::<3>, 3, 1, 1, FUNCALL, Pure),
+    row("Arg", complex::do_cmathfuns::<4>, 4, 1, 1, FUNCALL, Pure),
+    row("Conj", complex::do_cmathfuns::<5>, 5, 1, 1, FUNCALL, Pure),
+    row("polyroot", complex::do_polyroot, 0, 11, 1, FUNCALL, Pure),
+    row("Cstack_info", sysinfo::do_cstack_info, 0, 11, 0, FUNCALL, External),
+    // character.c
+    row("abbreviate", character::do_abbrev, 1, 11, 3, FUNCALL, Pure),
+    row("strtrim", character::do_strtrim, 0, 11, 2, FUNCALL, Pure),
+    row("substr<-", character::do_substrgets, 1, 11, 4, FUNCALL, Pure),
+    // unique.c / util.c
+    row("bincode", unique::do_bincode, 0, 11, 4, FUNCALL, Pure),
+    row("charmatch", unique::do_charmatch, 0, 11, 3, FUNCALL, Pure),
+    row("findInterval", unique::do_findinterval, 0, 11, 6, FUNCALL, Pure),
+    row("merge", unique::do_merge, 0, 11, 4, FUNCALL, Pure),
+    row("rowsum_matrix", unique::do_rowsum::<false>, 0, 11, 5, FUNCALL, Pure),
+    row("rowsum_df", unique::do_rowsum::<true>, 1, 11, 5, FUNCALL, Pure),
+    // agrep.c / grep.c
+    row("adist", grep::do_adist, 1, 11, 8, FUNCALL, Pure),
+    row("agrep", grep::do_agrep::<false>, 0, 11, 8, FUNCALL, Pure),
+    row("agrepl", grep::do_agrep::<true>, 1, 11, 8, FUNCALL, Pure),
+    row("aregexec", grep::do_aregexec, 1, 11, 7, FUNCALL, Pure),
+    row("grepRaw", grep::do_grepraw, 0, 11, 8, FUNCALL, Pure),
+    row("pcre_config", grep::do_pcre_config, 1, 11, 0, FUNCALL, Pure),
+    // util.c / apply.c / seq.c
+    row("crc64", util::do_crc64, 0, 11, 1, FUNCALL, Pure),
+    row("icuGetCollate", util::do_icuget, 0, 11, 1, FUNCALL, Env),
+    row("icuSetCollate", util::do_icuset, 0, 111, -1, FUNCALL, Env),
+    row("pretty", util::do_pretty, 0, 11, 8, FUNCALL, Pure),
+    row("rapply", apply::do_rapply, 0, 11, 5, FUNCALL, Calls),
+    row("sequence", seq::do_sequence, 0, 11, 4, FUNCALL, Pure),
 ];
 
 /// The row named `name`: among the `.Internal`s (`internal` `Some(true)`)

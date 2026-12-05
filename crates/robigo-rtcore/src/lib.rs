@@ -299,7 +299,7 @@ pub use hooks::{
     InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
 };
 pub use isolate::{
-    Capability, CodeSource, Cx, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions, enter_raw,
+    Capability, CodeSource, Cx, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions, enter_raw,
     live_isolate_count,
 };
 pub use limits::{

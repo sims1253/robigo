@@ -759,16 +759,17 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
 
 [uncovered]
 "External, the session's or random by design: its records differ per run (tests/rt covers it)" = [
-  "tempdir", "tempfile"
+  "Cstack_info", "tempdir", "tempfile"
 ]
 "special: a VM op or a special (tests/rt covers it)" = [
   "rep"
 ]
 "Env, Calls or External: no row yet" = [
-  "...elt", "...length", "...names", "La_svd", "La_svd_cmplx", "copyDFattr", "delayedAssign", "env.profile",
-  "getBindingType", "getOption", "ls", "match.call", "mget", "nargs", "options", "parent.frame",
-  "putconst", "qr_qy_cmplx", "sys.call", "sys.calls", "sys.frame", "sys.frames", "sys.function", "sys.nframe",
-  "sys.on.exit", "sys.parent", "sys.parents"
+  "...elt", "...length", "...names", "La_svd", "La_svd_cmplx", "copyDFattr", "delayedAssign",
+  "env.profile", "getBindingType", "getOption", "icuGetCollate", "icuSetCollate", "ls",
+  "match.call", "mget", "nargs", "options", "parent.frame", "putconst", "qr_qy_cmplx", "rapply",
+  "sys.call", "sys.calls", "sys.frame", "sys.frames", "sys.function", "sys.nframe", "sys.on.exit",
+  "sys.parent", "sys.parents"
 ]
 "Rng: no row yet" = [
   "max.col", "rbeta", "rbinom", "rcauchy", "rchisq", "rexp", "rf", "rgamma", "rgeom", "rhyper", "rlnorm",
@@ -776,41 +777,44 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
   "rweibull", "rwilcox", "sample", "sample2"
 ]
 "Pure: no row yet" = [
-  "!", "!=", "%%", "%/%", "&", "*", "+", "-", ".subset", ".subset2", "/", ":", "<", "<=", "==",
-  ">", ">=", "Encoding", "La_chol", "La_chol2inv", "La_dgecon", "La_dlange", "La_dtrcon",
-  "La_dtrcon3", "La_library", "La_qr", "La_qr_cmplx", "La_rg", "La_rg_cmplx", "La_rs",
-  "La_rs_cmplx", "La_solve", "La_solve_cmplx", "La_version",
-  "La_zgecon", "La_zlange", "La_ztrcon", "La_ztrcon3", "Version", "^", "acos", "acosh", "all",
-  "any", "anyDuplicated", "anyNA",
-  "array", "as.call", "as.character", "as.complex", "as.double", "as.function.default",
-  "as.integer", "as.logical", "as.numeric", "as.raw", "as.vector", "asCharacterFactor", "asin",
-  "asinh", "atan", "atan2", "atanh", "attr", "attr<-", "attributes", "attributes<-", "backsolve", "baseenv", "bcClose",
-  "bcVersion", "besselI", "besselJ", "besselK", "besselY", "beta", "body", "bodyCode", "c", "ceiling",
-  "choose", "class", "class<-", "colMeans", "colSums",
-  "comment", "comment<-", "compareNumericVersion", "complex", "cos", "cosh", "cospi", "cummax",
-  "cummin", "cumprod", "cumsum", "dbeta", "dbinom", "dcauchy", "dchisq", "det_ge_real", "dexp", "df", "dgamma",
-  "dgeom", "dhyper", "diag", "digamma", "dim", "dim<-", "dimnames", "dimnames<-",
+  "!", "!=", "%%", "%/%", "&", "*", "+", "-", ".subset", ".subset2", "/", ":", "<", "<=", "==", ">",
+  ">=", "Arg", "Conj", "Encoding", "Im", "La_chol", "La_chol2inv", "La_dgecon", "La_dlange",
+  "La_dtrcon", "La_dtrcon3", "La_library", "La_qr", "La_qr_cmplx", "La_rg", "La_rg_cmplx", "La_rs",
+  "La_rs_cmplx", "La_solve", "La_solve_cmplx", "La_version", "La_zgecon", "La_zlange", "La_ztrcon",
+  "La_ztrcon3", "Mod", "Re", "Version", "^", "abbreviate", "acos", "acosh", "adist", "agrep",
+  "agrepl", "all", "any", "anyDuplicated", "anyNA", "aregexec", "array", "as.call", "as.character",
+  "as.complex", "as.double", "as.function.default", "as.integer", "as.logical", "as.numeric",
+  "as.raw", "as.vector", "asCharacterFactor", "asin", "asinh", "atan", "atan2", "atanh", "attr",
+  "attr<-", "attributes", "attributes<-", "backsolve", "baseenv", "bcClose", "bcVersion", "besselI",
+  "besselJ", "besselK", "besselY", "beta", "bincode", "bitwiseAnd", "bitwiseNot", "bitwiseOr",
+  "bitwiseShiftL", "bitwiseShiftR", "bitwiseXor", "body", "bodyCode", "c", "ceiling", "charmatch",
+  "choose", "class", "class<-", "colMeans", "colSums", "comment", "comment<-",
+  "compareNumericVersion", "complex", "cos", "cosh", "cospi", "crc64", "cummax", "cummin",
+  "cumprod", "cumsum", "dbeta", "dbinom", "dcauchy", "dchisq", "det_ge_real", "dexp", "df",
+  "dgamma", "dgeom", "dhyper", "diag", "digamma", "dim", "dim<-", "dimnames", "dimnames<-",
   "disassemble", "dlnorm", "dlogis", "dnbeta", "dnbinom", "dnbinom_mu", "dnchisq", "dnf", "dnorm",
   "dnt", "dpois", "drop", "dsignrank", "dt", "dtukey", "dunif", "duplicated", "dweibull", "dwilcox",
-  "emptyenv", "encodeString", "endsWith", "exp", "expm1",
-  "file.path", "floor", "formals", "gamma", "getconst", "gettext", "globalenv", "gregexpr", "grep",
-  "grepl", "growconst", "gsub", "identical", "inherits", "interactive", "is.array", "is.atomic",
+  "emptyenv", "encodeString", "endsWith", "exp", "expm1", "file.path", "findInterval", "floor",
+  "formals", "gamma", "getconst", "gettext", "globalenv", "gregexpr", "grep", "grepRaw", "grepl",
+  "growconst", "gsub", "identical", "inherits", "intToBits", "interactive", "is.array", "is.atomic",
   "is.builtin.internal", "is.call", "is.character", "is.complex", "is.double", "is.environment",
   "is.expression", "is.finite", "is.function", "is.infinite", "is.integer", "is.language",
   "is.list", "is.logical", "is.matrix", "is.na", "is.name", "is.nan", "is.null", "is.numeric",
   "is.object", "is.pairlist", "is.raw", "is.recursive", "is.single", "is.symbol", "is.unsorted",
-  "is.vector", "isS4", "islistfactor", "l10n_info", "lbeta", "lchoose", "length", "length<-", "lengths", "levels<-",
-  "lgamma", "log10", "log1p", "log2", "match", "matrix", "max", "min", "mkCode", "names<-",
-  "ngettext", "oldClass", "oldClass<-", "order", "parent.env", "paste", "paste0", "pbeta", "pbinom",
-  "pcauchy", "pchisq", "pexp", "pf", "pgamma", "pgeom", "phyper", "plnorm", "plogis", "pmatch",
-  "pmax", "pmin", "pnbeta", "pnbinom", "pnbinom_mu", "pnchisq", "pnf", "pnorm", "pnt", "ppois",
-  "prod", "psigamma", "psignrank", "psort", "pt", "ptukey", "punif", "pweibull", "pwilcox", "qbeta",
-  "qbinom", "qcauchy", "qchisq", "qexp", "qf", "qgamma", "qgeom", "qhyper", "qlnorm", "qlogis",
-  "qnbeta", "qnbinom", "qnbinom_mu", "qnchisq", "qnf", "qnorm", "qnt", "qpois", "qr_coef_cmplx",
-  "qr_coef_real", "qr_qy_real", "qsignrank", "qsort",
-  "qt", "qtukey", "qunif", "qweibull", "qwilcox", "radixsort", "rank", "regexec", "regexpr", "rep.int",
-  "rowMeans", "rowSums", "seq_along", "setEncoding", "shortRowNames", "sign", "sin", "sinh",
-  "sinpi", "sort", "sorted_fpass", "sprintf", "sqrt", "startsWith", "storage.mode<-", "strrep",
-  "strsplit", "sub", "substr", "sum", "tan", "tanh", "tanpi", "trigamma", "trunc", "typeof",
-  "unclass", "unique", "unlist", "vector", "which", "which.max", "which.min", "wrap_meta", "|"
+  "is.vector", "isS4", "islistfactor", "l10n_info", "lbeta", "lchoose", "length", "length<-",
+  "lengths", "levels<-", "lgamma", "log10", "log1p", "log2", "match", "matrix", "max", "merge",
+  "min", "mkCode", "names<-", "ngettext", "numToBits", "numToInts", "oldClass", "oldClass<-",
+  "order", "packBits", "parent.env", "paste", "paste0", "pbeta", "pbinom", "pcauchy", "pchisq",
+  "pcre_config", "pexp", "pf", "pgamma", "pgeom", "phyper", "plnorm", "plogis", "pmatch", "pmax",
+  "pmin", "pnbeta", "pnbinom", "pnbinom_mu", "pnchisq", "pnf", "pnorm", "pnt", "polyroot", "ppois",
+  "pretty", "prod", "psigamma", "psignrank", "psort", "pt", "ptukey", "punif", "pweibull",
+  "pwilcox", "qbeta", "qbinom", "qcauchy", "qchisq", "qexp", "qf", "qgamma", "qgeom", "qhyper",
+  "qlnorm", "qlogis", "qnbeta", "qnbinom", "qnbinom_mu", "qnchisq", "qnf", "qnorm", "qnt", "qpois",
+  "qr_coef_cmplx", "qr_coef_real", "qr_qy_real", "qsignrank", "qsort", "qt", "qtukey", "qunif",
+  "qweibull", "qwilcox", "radixsort", "rank", "rawShift", "rawToBits", "regexec", "regexpr",
+  "rep.int", "rowMeans", "rowSums", "rowsum_df", "rowsum_matrix", "seq_along", "sequence",
+  "setEncoding", "shortRowNames", "sign", "sin", "sinh", "sinpi", "sort", "sorted_fpass", "sprintf",
+  "sqrt", "startsWith", "storage.mode<-", "strrep", "strsplit", "strtrim", "sub", "substr",
+  "substr<-", "sum", "tan", "tanh", "tanpi", "trigamma", "trunc", "typeof", "unclass", "unique",
+  "unlist", "vector", "which", "which.max", "which.min", "wrap_meta", "|"
 ]

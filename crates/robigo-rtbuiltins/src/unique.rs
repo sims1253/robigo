@@ -1550,3 +1550,689 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         Ok(ans.finish().into())
     })
 }
+
+/// `.Internal(charmatch(x, table, nomatch))`.
+// R: unique.c:do_charmatch
+pub fn do_charmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("charmatch", true).check_arity(cx, call, args)?;
+    let input = args.root(0);
+    let target = args.root(1);
+    if input.bind(cx).sexptype() != STRSXP || target.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("argument is not of mode character"));
+    }
+    let (no_match, w) = as_integer(cx, args.get(cx, 2));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+
+    let n_input = input.bind(cx).as_vector::<Char<'_>>().unwrap().len();
+    let n_target = target.bind(cx).as_vector::<Char<'_>>().unwrap().len();
+    let mut use_bytes = false;
+    let mut use_utf8 = false;
+    {
+        let iv = input.bind(cx).as_vector::<Char<'_>>().unwrap();
+        for i in 0..n_input {
+            let e = iv.get(i).enc();
+            if e == Encoding::Bytes {
+                use_bytes = true;
+                use_utf8 = false;
+                break;
+            } else if matches!(e, Encoding::Utf8 | Encoding::Latin1) {
+                use_utf8 = true;
+            }
+        }
+    }
+    if !use_bytes {
+        let tv = target.bind(cx).as_vector::<Char<'_>>().unwrap();
+        for i in 0..n_target {
+            let e = tv.get(i).enc();
+            if e == Encoding::Bytes {
+                use_bytes = true;
+                use_utf8 = false;
+                break;
+            } else if matches!(e, Encoding::Utf8 | Encoding::Latin1) {
+                use_utf8 = true;
+            }
+        }
+    }
+
+    let loc = cx.locale();
+    let mut conv = |v_root: Root<'_>, n: usize| -> RResult<Vec<Vec<u8>>> {
+        let mut res = Vec::with_capacity(n);
+        for i in 0..n {
+            let opt = {
+                let c = v_root.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+                if use_bytes {
+                    Some(c.bytes().to_vec())
+                } else if use_utf8 {
+                    crate::text::to_utf8(crate::coerce::text(c), loc).ok().map(Cow::into_owned)
+                } else {
+                    crate::text::to_native(crate::coerce::text(c), loc).ok().map(Cow::into_owned)
+                }
+            };
+            let Some(b) = opt else {
+                return Err(cx.error("translating strings with \"bytes\" encoding is not allowed"));
+            };
+            res.push(b);
+        }
+        Ok(res)
+    };
+    let in_strs = conv(input, n_input)?;
+    let tgt_strs = conv(target, n_target)?;
+
+    let mut dst = cx.alloc_rooted::<i32>(n_input)?;
+    let buf = dst.as_mut_slice();
+    for (i, ss) in in_strs.iter().enumerate() {
+        let mut imatch = i32::MIN;
+        let mut perfect = false;
+        for (j, st) in tgt_strs.iter().enumerate() {
+            if st.starts_with(ss.as_slice()) {
+                if st.len() == ss.len() {
+                    if perfect {
+                        imatch = 0;
+                    } else {
+                        perfect = true;
+                        imatch = (j + 1) as i32;
+                    }
+                } else if !perfect {
+                    if imatch == i32::MIN {
+                        imatch = (j + 1) as i32;
+                    } else {
+                        imatch = 0;
+                    }
+                }
+            }
+        }
+        buf[i] = if imatch == i32::MIN { no_match } else { imatch };
+    }
+    let c = dst.cx();
+    out.set(c, dst.finish());
+    Ok(())
+}
+
+/// Shellsort of `x` carrying parallel `indx`, matching GNU R's `isort_with_index`.
+// R: sort.c:isort_with_index
+fn isort_with_index(x: &mut [i32], indx: &mut [i32]) {
+    let n = x.len();
+    let mut h = 1usize;
+    while h <= n / 9 {
+        h = 3 * h + 1;
+    }
+    while h > 0 {
+        for i in h..n {
+            let v = x[i];
+            let iv = indx[i];
+            let mut j = i;
+            while j >= h && x[j - h] > v {
+                x[j] = x[j - h];
+                indx[j] = indx[j - h];
+                j -= h;
+            }
+            x[j] = v;
+            indx[j] = iv;
+        }
+        h /= 3;
+    }
+}
+
+/// `.Internal(merge(xinds, yinds, all.x, all.y))`.
+// R: util.c:do_merge
+pub fn do_merge(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("merge", true).check_arity(cx, call, args)?;
+    let is_int = |r: Ref<'_>| r.sexptype() == INTSXP && !attrib::inherits(r, b"factor");
+    let xr = args.get(cx, 0);
+    if !is_int(xr) || xr.as_vector::<i32>().unwrap().is_empty() {
+        return Err(cx.error("invalid 'xinds' argument"));
+    }
+    let yr = args.get(cx, 1);
+    if !is_int(yr) || yr.as_vector::<i32>().unwrap().is_empty() {
+        return Err(cx.error("invalid 'yinds' argument"));
+    }
+    let all_x = {
+        let a = args.get(cx, 2);
+        let l = if crate::coerce::xlength(a) == 0 { i32::MIN } else { crate::util::as_logical(cx, a) };
+        if l == i32::MIN {
+            return Err(cx.error("'all.x' must be TRUE or FALSE"));
+        }
+        l != 0
+    };
+    let all_y = {
+        let a = args.get(cx, 3);
+        let l = if crate::coerce::xlength(a) == 0 { i32::MIN } else { crate::util::as_logical(cx, a) };
+        if l == i32::MIN {
+            return Err(cx.error("'all.y' must be TRUE or FALSE"));
+        }
+        l != 0
+    };
+
+    let xv = args.get(cx, 0).as_vector::<i32>().unwrap();
+    let yv = args.get(cx, 1).as_vector::<i32>().unwrap();
+    let nx = xv.len();
+    let ny = yv.len();
+    let mut xi: Vec<i32> = (0..nx).map(|i| xv.get(i)).collect();
+    let mut yi: Vec<i32> = (0..ny).map(|i| yv.get(i)).collect();
+    let mut ix: Vec<i32> = (1..=nx as i32).collect();
+    let mut iy: Vec<i32> = (1..=ny as i32).collect();
+    isort_with_index(&mut xi, &mut ix);
+    isort_with_index(&mut yi, &mut iy);
+
+    let nx_lone = xi.iter().position(|&v| v > 0).unwrap_or(nx);
+    let ny_lone = yi.iter().position(|&v| v > 0).unwrap_or(ny);
+
+    let mut groups = Vec::new();
+    let (mut i, mut j) = (nx_lone, ny_lone);
+    let mut dnans = 0.0f64;
+    while i < nx {
+        let tmp = xi[i];
+        let mut nnx = i;
+        while nnx < nx && xi[nnx] == tmp {
+            nnx += 1;
+        }
+        while j < ny && yi[j] < tmp {
+            j += 1;
+        }
+        let mut nny = j;
+        while nny < ny && yi[nny] == tmp {
+            nny += 1;
+        }
+        dnans += ((nnx - i) as f64) * ((nny - j) as f64);
+        groups.push((i, nnx, j, nny));
+        i = nnx;
+        j = nny;
+    }
+    if dnans > i32::MAX as f64 {
+        return Err(cx.error("number of rows in the result exceeds maximum vector length"));
+    }
+    let nans = dnans as usize;
+
+    cx.scope(|cx, s| {
+        let mut ansx = cx.alloc_rooted::<i32>(nans)?;
+        {
+            let bx = ansx.as_mut_slice();
+            let mut k = 0usize;
+            for &(i, nnx, j, nny) in &groups {
+                for i0 in i..nnx {
+                    for _j0 in j..nny {
+                        bx[k] = ix[i0];
+                        k += 1;
+                    }
+                }
+            }
+        }
+        let rx = s.root(ansx.cx(), ansx.finish());
+        let mut ansy = cx.alloc_rooted::<i32>(nans)?;
+        {
+            let by = ansy.as_mut_slice();
+            let mut k = 0usize;
+            for &(i, nnx, j, nny) in &groups {
+                for _i0 in i..nnx {
+                    for j0 in j..nny {
+                        by[k] = iy[j0];
+                        k += 1;
+                    }
+                }
+            }
+        }
+        let ry = s.root(ansy.cx(), ansy.finish());
+        let r_xlone = if all_x {
+            let mut v = cx.alloc_rooted::<i32>(nx_lone)?;
+            v.as_mut_slice().copy_from_slice(&ix[..nx_lone]);
+            let c = v.cx();
+            Some(s.root(c, v.finish()))
+        } else {
+            None
+        };
+        let r_ylone = if all_y {
+            let mut v = cx.alloc_rooted::<i32>(ny_lone)?;
+            v.as_mut_slice().copy_from_slice(&iy[..ny_lone]);
+            let c = v.cx();
+            Some(s.root(c, v.finish()))
+        } else {
+            None
+        };
+        cx.build(out, |cx| {
+            let mut ans = cx.alloc_vector::<Ref<'_>>(4)?;
+            ans.set(0, rx.bind(cx));
+            ans.set(1, ry.bind(cx));
+            ans.set(2, r_xlone.map_or_else(|| cx.nil(), |r| r.bind(cx)));
+            ans.set(3, r_ylone.map_or_else(|| cx.nil(), |r| r.bind(cx)));
+            let mut nms = cx.alloc_vector::<Char<'_>>(4)?;
+            for (idx, nm) in [b"xi".as_slice(), b"yi", b"x.alone", b"y.alone"].iter().enumerate() {
+                nms.set(idx, cx.mk_char(nm, Encoding::Native)?);
+            }
+            let mut a = crate::attrib::Attrs::new();
+            a.install(crate::attrib::Attr { tag: cx.sym(RSym::Names), value: nms.finish().into() });
+            a.apply(cx, &mut ans)?;
+            Ok(ans.finish().into())
+        })
+    })
+}
+
+/// `.Internal(bincode(x, breaks, right, include.lowest))`.
+// R: util.c:do_bincode
+pub fn do_bincode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("bincode", true).check_arity(cx, call, args)?;
+    if crate::coerce::xlength(args.get(cx, 1)) > i32::MAX as usize {
+        return Err(cx.error("long vector 'breaks' is not supported"));
+    }
+    cx.scope(|cx, s| {
+        let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(0), REALSXP, o))?;
+        let breaks = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(1), REALSXP, o))?;
+        let n = x.bind(cx).as_vector::<f64>().unwrap().len();
+        let nb = breaks.bind(cx).as_vector::<f64>().unwrap().len();
+        let sr = crate::util::as_logical(cx, args.get(cx, 2));
+        let sl = crate::util::as_logical(cx, args.get(cx, 3));
+        if nb < 2 || nb > i32::MAX as usize {
+            return Err(cx.error("invalid 'breaks' argument"));
+        }
+        if sr == i32::MIN {
+            return Err(cx.error("invalid 'right' argument"));
+        }
+        if sl == i32::MIN {
+            return Err(cx.error("invalid 'include.lowest' argument"));
+        }
+        let bvals: Vec<f64> = {
+            let bv = breaks.bind(cx).as_vector::<f64>().unwrap();
+            (0..nb).map(|i| bv.get(i)).collect()
+        };
+        for i in 1..nb {
+            if bvals[i - 1] > bvals[i] {
+                return Err(cx.error("'breaks' is not sorted"));
+            }
+        }
+        let lft = sr == 0;
+        let include_border = sl != 0;
+        let nb1 = nb - 1;
+        let mut dst = cx.alloc_rooted::<i32>(n)?;
+        let c = dst.cx();
+        let xv = x.bind(c).as_vector::<f64>().unwrap();
+        let code = dst.as_mut_slice();
+        for (i, slot) in code.iter_mut().enumerate() {
+            let xi = xv.get(i);
+            if xi.is_nan() {
+                *slot = i32::MIN;
+                continue;
+            }
+            let mut lo = 0usize;
+            let mut hi = nb1;
+            if xi < bvals[lo] || bvals[hi] < xi || (xi == bvals[if lft { hi } else { lo }] && !include_border) {
+                *slot = i32::MIN;
+            } else {
+                while hi - lo >= 2 {
+                    let mid = (hi + lo) / 2;
+                    if xi > bvals[mid] || (lft && xi == bvals[mid]) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                *slot = (lo + 1) as i32;
+            }
+        }
+        let c = dst.cx();
+        out.set(c, dst.finish());
+        Ok(())
+    })
+}
+
+/// `appl/interv.c:findInterval2` (1-based result).
+// R: appl/interv.c:findInterval2
+fn find_interval2(xt: &[f64], x: f64, rightmost_closed: bool, all_inside: bool, left_open: bool, mut ilo: i32) -> i32 {
+    let n = xt.len() as i32;
+    if n == 0 {
+        return 0;
+    }
+    let xt1 = |k: i32| xt[(k - 1) as usize];
+    let x_grtr = |v: f64| x > v || (!left_open && x >= v);
+    let x_smlr = |v: f64| x < v || (left_open && x <= v);
+    let left_boundary = || if all_inside || (rightmost_closed && x == xt1(1)) { 1 } else { 0 };
+    let right_boundary = || if all_inside || (rightmost_closed && x == xt1(n)) { n - 1 } else { n };
+
+    if ilo <= 0 {
+        if x_smlr(xt1(1)) {
+            return left_boundary();
+        }
+        ilo = 1;
+    }
+    let mut ihi = ilo + 1;
+    if ihi >= n {
+        if x_grtr(xt1(n)) {
+            return right_boundary();
+        }
+        if n <= 1 {
+            return left_boundary();
+        }
+        ilo = n - 1;
+        ihi = n;
+    }
+
+    let mut narrow = false;
+    if x_smlr(xt1(ihi)) {
+        if x_grtr(xt1(ilo)) {
+            return ilo;
+        }
+        let mut istep = 1i32;
+        loop {
+            ihi = ilo;
+            ilo = ihi - istep;
+            if ilo <= 1 {
+                break;
+            }
+            if (!left_open && x >= xt1(ilo)) || (left_open && x > xt1(ilo)) {
+                narrow = true;
+                break;
+            }
+            istep = istep.saturating_mul(2);
+        }
+        if !narrow {
+            ilo = 1;
+            if x_smlr(xt1(1)) {
+                return left_boundary();
+            }
+        }
+    } else {
+        let mut istep = 1i32;
+        loop {
+            ilo = ihi;
+            ihi = ilo.saturating_add(istep);
+            if ihi >= n {
+                break;
+            }
+            if (!left_open && x < xt1(ihi)) || (left_open && x <= xt1(ihi)) {
+                narrow = true;
+                break;
+            }
+            istep = istep.saturating_mul(2);
+        }
+        if !narrow {
+            if x_grtr(xt1(n)) {
+                return right_boundary();
+            }
+            ihi = n;
+        }
+    }
+
+    if !left_open {
+        loop {
+            let middle = (ilo + ihi) / 2;
+            if middle == ilo {
+                return ilo;
+            }
+            if x >= xt1(middle) {
+                ilo = middle;
+            } else {
+                ihi = middle;
+            }
+        }
+    } else {
+        loop {
+            let middle = (ilo + ihi) / 2;
+            if middle == ilo {
+                return ilo;
+            }
+            if x > xt1(middle) {
+                ilo = middle;
+            } else {
+                ihi = middle;
+            }
+        }
+    }
+}
+
+/// `.Internal(findInterval(vec, x, rightmost.closed, all.inside, left.open, checkNA))`.
+// R: util.c:do_findinterval
+pub fn do_findinterval(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("findInterval", true).check_arity(cx, call, args)?;
+    let xt_r = args.get(cx, 0);
+    let x_r = args.get(cx, 1);
+    if xt_r.sexptype() != REALSXP || x_r.sexptype() != REALSXP {
+        return Err(cx.error("invalid input"));
+    }
+    let n = xt_r.as_vector::<f64>().unwrap().len();
+    if n > i32::MAX as usize {
+        return Err(cx.error("long vector 'vec' is not supported"));
+    }
+    let nx = x_r.as_vector::<f64>().unwrap().len();
+    let sr = crate::util::as_bool2(cx, call, args.root(2))?;
+    let si = crate::util::as_bool2(cx, call, args.root(3))?;
+    let lo = crate::util::as_bool2(cx, call, args.root(4))?;
+
+    let xt: Vec<f64> = {
+        let v = args.get(cx, 0).as_vector::<f64>().unwrap();
+        (0..n).map(|i| v.get(i)).collect()
+    };
+    let mut dst = cx.alloc_rooted::<i32>(nx)?;
+    let c = dst.cx();
+    let xv = args.get(c, 1).as_vector::<f64>().unwrap();
+    let buf = dst.as_mut_slice();
+    let mut ii = 1i32;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let xi = xv.get(i);
+        if xi.is_nan() {
+            ii = i32::MIN;
+        } else {
+            ii = find_interval2(&xt, xi, sr, si, lo, ii);
+        }
+        *slot = ii;
+    }
+    let c = dst.cx();
+    out.set(c, dst.finish());
+    Ok(())
+}
+
+/// `.Internal(rowsum_matrix(x, group, ugroup, na.rm, cn))` (`IS_DF = false`)
+/// and `.Internal(rowsum_df(x, group, ugroup, na.rm, cn))` (`IS_DF = true`).
+// R: unique.c:do_rowsum
+pub fn do_rowsum<const IS_DF: bool>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let row = if IS_DF { crate::row!("rowsum_df", true) } else { crate::row!("rowsum_matrix", true) };
+    row.check_arity(cx, call, args)?;
+    let x = args.root(0);
+    let g = args.root(1);
+    let uniqueg = args.root(2);
+    let rn = args.root(4);
+    let narm_i = crate::util::as_logical(cx, args.get(cx, 3));
+    if narm_i == i32::MIN {
+        return Err(cx.error("'na.rm' must be TRUE or FALSE"));
+    }
+    let narm = narm_i != 0;
+    let n = crate::coerce::xlength(g.bind(cx));
+    let ng = crate::coerce::xlength(uniqueg.bind(cx));
+
+    cx.scope(|cx, s| {
+        let ty = uniqueg.bind(cx).sexptype();
+        let matches = s.capture(cx, |cx, o| {
+            if g.bind(cx).sexptype() == ty {
+                match5_lookup(cx, uniqueg, g, ty, n, 0, None, o)
+            } else {
+                match5(cx, uniqueg, g, 0, None, o)
+            }
+        })?;
+        let pmatches: Vec<i32> = {
+            let mv = matches.bind(cx).as_vector::<i32>().unwrap();
+            (0..mv.len()).map(|i| mv.get(i)).collect()
+        };
+
+        if !IS_DF {
+            // rowsum_matrix
+            let p: usize = match attrib::get_attrib(cx, x.bind(cx), b"dim") {
+                Ok(Some(d)) if d.sexptype() == INTSXP && d.as_vector::<i32>().is_some_and(|v| v.len() == 2) => {
+                    d.as_vector::<i32>().unwrap().get(1).max(0) as usize
+                }
+                _ => 1,
+            };
+            let total = ng.checked_mul(p).ok_or_else(|| cx.error("vector is too large"))?;
+            let ans = out.root();
+            match x.bind(cx).sexptype() {
+                REALSXP => {
+                    let mut dst = cx.alloc_rooted::<f64>(total)?;
+                    let c = dst.cx();
+                    let xv = x.bind(c).as_vector::<f64>().unwrap();
+                    let pa = dst.as_mut_slice();
+                    pa.fill(0.0);
+                    for i in 0..p {
+                        let offset = i * n;
+                        let offsetg = i * ng;
+                        for j in 0..n {
+                            let m = pmatches[j];
+                            if m >= 1 && (m as usize) <= ng && j + offset < xv.len() {
+                                let xj = xv.get(j + offset);
+                                if !narm || !xj.is_nan() {
+                                    pa[(m - 1) as usize + offsetg] += xj;
+                                }
+                            }
+                        }
+                    }
+                    let c = dst.cx();
+                    out.set(c, dst.finish());
+                }
+                INTSXP => {
+                    let mut dst = cx.alloc_rooted::<i32>(total)?;
+                    let c = dst.cx();
+                    let xv = x.bind(c).as_vector::<i32>().unwrap();
+                    let pa = dst.as_mut_slice();
+                    pa.fill(0);
+                    for i in 0..p {
+                        let offset = i * n;
+                        let offsetg = i * ng;
+                        for j in 0..n {
+                            let m = pmatches[j];
+                            if m >= 1 && (m as usize) <= ng && j + offset < xv.len() {
+                                let xj = xv.get(j + offset);
+                                let idx = (m - 1) as usize + offsetg;
+                                if xj == i32::MIN {
+                                    if !narm {
+                                        pa[idx] = i32::MIN;
+                                    }
+                                } else if pa[idx] != i32::MIN {
+                                    let dtmp = pa[idx] as f64 + xj as f64;
+                                    if dtmp < i32::MIN as f64 || dtmp > i32::MAX as f64 {
+                                        pa[idx] = i32::MIN;
+                                    } else {
+                                        pa[idx] += xj;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let c = dst.cx();
+                    out.set(c, dst.finish());
+                }
+                _ => return Err(cx.error("non-numeric matrix in rowsum(): this should not happen")),
+            }
+            if rn.bind(cx).sexptype() != STRSXP {
+                return Err(cx.error("row names are not character"));
+            }
+            let attrs = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let dim: Ref<'_> = cx.alloc_copy(&[ng as i32, p as i32])?.finish().into();
+                    let mut dn = cx.alloc_vector::<Ref<'_>>(2)?;
+                    dn.set(0, rn.bind(cx));
+                    let col_dn = attrib::get_attrib(cx, x.bind(cx), b"dimnames")?
+                        .and_then(|d| d.as_vector::<Ref<'_>>())
+                        .filter(|v| v.len() >= 2)
+                        .map(|v| v.get(1))
+                        .unwrap_or_else(|| cx.nil());
+                    dn.set(1, col_dn);
+                    let tail = cx.cons_tagged(dn.finish().into(), cx.nil(), cx.sym(RSym::DimNames))?;
+                    cx.cons_tagged(dim, tail, cx.sym(RSym::Dim))
+                })
+            })?;
+            cx.set_attrib_list(ans, attrs);
+            Ok(())
+        } else {
+            // rowsum_df
+            let p = match x.bind(cx).view() {
+                View::List(v) => v.len(),
+                _ => return Err(cx.error("non-numeric data frame in rowsum")),
+            };
+            let mut cols = Vec::with_capacity(p);
+            for i in 0..p {
+                let xcol_r = {
+                    let v = x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i);
+                    s.root(cx, v)
+                };
+                if !crate::util::is_numeric(xcol_r.bind(cx)) {
+                    return Err(cx.error("non-numeric data frame in rowsum"));
+                }
+                match xcol_r.bind(cx).sexptype() {
+                    REALSXP => {
+                        let mut dst = cx.alloc_rooted::<f64>(ng)?;
+                        let c = dst.cx();
+                        let xv = xcol_r.bind(c).as_vector::<f64>().unwrap();
+                        let pa = dst.as_mut_slice();
+                        pa.fill(0.0);
+                        for j in 0..n {
+                            let m = pmatches[j];
+                            if m >= 1 && (m as usize) <= ng && j < xv.len() {
+                                let xj = xv.get(j);
+                                if !narm || !xj.is_nan() {
+                                    pa[(m - 1) as usize] += xj;
+                                }
+                            }
+                        }
+                        let c = dst.cx();
+                        cols.push(s.root(c, dst.finish()));
+                    }
+                    INTSXP => {
+                        let mut dst = cx.alloc_rooted::<i32>(ng)?;
+                        let c = dst.cx();
+                        let xv = xcol_r.bind(c).as_vector::<i32>().unwrap();
+                        let pa = dst.as_mut_slice();
+                        pa.fill(0);
+                        for j in 0..n {
+                            let m = pmatches[j];
+                            if m >= 1 && (m as usize) <= ng && j < xv.len() {
+                                let xj = xv.get(j);
+                                let idx = (m - 1) as usize;
+                                if xj == i32::MIN {
+                                    if !narm {
+                                        pa[idx] = i32::MIN;
+                                    }
+                                } else if pa[idx] != i32::MIN {
+                                    let dtmp = pa[idx] as f64 + xj as f64;
+                                    if dtmp < i32::MIN as f64 || dtmp > i32::MAX as f64 {
+                                        pa[idx] = i32::MIN;
+                                    } else {
+                                        pa[idx] += xj;
+                                    }
+                                }
+                            }
+                        }
+                        let c = dst.cx();
+                        cols.push(s.root(c, dst.finish()));
+                    }
+                    _ => return Err(cx.error("this cannot happen")),
+                }
+            }
+            let ans = out.root();
+            cx.build(out, |cx| {
+                let mut v = cx.alloc_vector::<Ref<'_>>(p)?;
+                for (i, c) in cols.iter().enumerate() {
+                    v.set(i, c.bind(cx));
+                }
+                Ok(v.finish().into())
+            })?;
+            let xnames = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| Ok(attrib::get_attrib(cx, x.bind(cx), b"names")?.unwrap_or_else(|| cx.nil())))
+            })?;
+            attrib::set::set_attrib(cx, ans, b"names", xnames)?;
+            if rn.bind(cx).sexptype() != STRSXP {
+                return Err(cx.error("row names are not character"));
+            }
+            attrib::set::set_attrib(cx, ans, b"row.names", rn)?;
+            let cls = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                    v.set(0, cx.mk_char(b"data.frame", Encoding::Native)?);
+                    Ok(v.finish().into())
+                })
+            })?;
+            attrib::set::set_attrib(cx, ans, b"class", cls)?;
+            Ok(())
+        }
+    })
+}

@@ -1,0 +1,26 @@
+       a        b        c 
+"aXYdef" "1XY456"       NA 
+[1] "cüöé!" "éüöve"
+[1] "heZZo" "woQld"
+[1] "replacing substrings in a non-character object"
+   Alabama     Alaska    Arizona   Arkansas California 
+    "Albm"     "Alsk"     "Arzn"     "Arkn"     "Clfr" 
+one two three    alpha beta 
+       "ontt"        "alpb" 
+    abc    <NA> defghij 
+  "abc"      NA   "dfg" 
+$msg
+[1] "abbreviate used with non-ASCII chars"
+
+$val
+[1] "cfal"
+
+    a     b     c 
+"abc" "123"    NA 
+     a      b      c 
+  "ab" "1234"     NA 
+[1] "中文" "caf" 
+[1] "invalid 'width' argument"
+[1] "café"
+[1] "UTF-8"
+[1] "translating strings with \"bytes\" encoding is not allowed"

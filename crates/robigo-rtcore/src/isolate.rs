@@ -52,11 +52,26 @@ pub struct Locale {
     /// `known_to_be_utf8`. False is `C`/`POSIX` (single-byte ASCII); other
     /// locales are not modelled.
     pub utf8: bool,
-    /// `setlocale(LC_COLLATE)` is `C`: `Scollate` compares the strings'
-    /// bytes. Otherwise it collates with ICU's root collator, `C.UTF-8`'s
+    /// `Scollate` compares the strings' bytes (either because
+    /// `setlocale(LC_COLLATE)` is `C`, or because `icuSetCollate` chose
+    /// `"ASCII"`/`"none"` without altering `setlocale(LC_COLLATE)`).
+    /// Otherwise it collates with ICU's root collator, `C.UTF-8`'s
     /// (unless the environment GNU R reads at the first `Scollate` says
     /// otherwise: robigo-rtbuiltins' `text::scollate`).
     pub collate_c: bool,
+}
+
+/// Per-isolate ICU collation mode, matching GNU R's `util.c:do_ICUset` states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcuCollate {
+    /// ICU collation has not been activated yet.
+    NotInUse,
+    /// ICU root (default) collator.
+    Default,
+    /// ICU ASCII collator (`icuSetCollate(locale = "ASCII")`).
+    Ascii,
+    /// Collation turned off (`icuSetCollate(locale = "none")`).
+    None,
 }
 
 impl Default for Locale {
@@ -159,6 +174,15 @@ pub struct Isolate {
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
     roots: UnsafeCell<Roots>,
+    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`).
+    pub(crate) icu_collate: Cell<IcuCollate>,
+    /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
+    /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
+    pub(crate) icu_override: Cell<bool>,
+    /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
+    pub(crate) seq_recycle_warned: Cell<bool>,
+    /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
+    pub(crate) cpoly_relstp: Cell<f64>,
 }
 
 /// The isolate's precise roots: the live object slots of the value stack,
@@ -683,6 +707,54 @@ impl Cx {
     /// Set the locale's names (startup's, `Sys.setlocale`'s).
     pub fn set_locale_names(&mut self, n: crate::clib::LocaleNames) {
         *self.iso().locale_names.borrow_mut() = n;
+    }
+
+    /// Per-isolate ICU collation mode.
+    pub fn icu_collate(&self) -> IcuCollate {
+        self.iso().icu_collate.get()
+    }
+
+    /// Set the per-isolate ICU collation mode.
+    pub fn set_icu_collate(&mut self, mode: IcuCollate) {
+        self.iso().icu_collate.set(mode);
+    }
+
+    /// Whether `icuSetCollate(locale = ...)` explicitly overrode startup collation.
+    pub fn icu_override(&self) -> bool {
+        self.iso().icu_override.get()
+    }
+
+    /// Set whether `icuSetCollate(locale = ...)` overrides startup collation.
+    pub fn set_icu_override(&mut self, v: bool) {
+        self.iso().icu_override.set(v);
+    }
+
+    /// Lazily transition ICU collation from `NotInUse` to `Default` when
+    /// `Scollate` selects the ICU root collator.
+    pub fn mark_icu_default(&self) {
+        if self.iso().icu_collate.get() == IcuCollate::NotInUse {
+            self.iso().icu_collate.set(IcuCollate::Default);
+        }
+    }
+
+    /// Whether `sequence()` has already issued its once-per-session recycle warning.
+    pub fn seq_recycle_warned(&self) -> bool {
+        self.iso().seq_recycle_warned.get()
+    }
+
+    /// Record that `sequence()` has issued its once-per-session recycle warning.
+    pub fn mark_seq_recycle_warned(&self) {
+        self.iso().seq_recycle_warned.set(true);
+    }
+
+    /// Last `vrshft` relative step size (`complex.c:vrshft` static `relstp`).
+    pub fn cpoly_relstp(&self) -> f64 {
+        self.iso().cpoly_relstp.get()
+    }
+
+    /// Update the per-isolate `vrshft` relative step size.
+    pub fn set_cpoly_relstp(&mut self, v: f64) {
+        self.iso().cpoly_relstp.set(v);
     }
 
     /// GNU R's `R_TempDir`: the session's temporary directory, if made.
@@ -1423,6 +1495,10 @@ impl OwnedIsolate {
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
+            icu_collate: Cell::new(IcuCollate::NotInUse),
+            icu_override: Cell::new(false),
+            seq_recycle_warned: Cell::new(false),
+            cpoly_relstp: Cell::new(0.0),
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             warn_partial_match_args: Cell::new(false),
