@@ -559,16 +559,53 @@ fn dispatch_or_eval_sp<'s>(
             Ok(Disp::Default(ev))
         }
         Some(_) => {
-            // `...` first: DispatchOrEval finds the object among its
-            // elements; with no object it evaluates the whole list
-            let cap = count_args(cx, ev_call, 0, rho)?;
-            let mut ev = Evaluated::new(cx, s, cap);
-            // DispatchOrEval's evalArgs, under R_DispatchOrEvalSP's
-            // PROTECT(args) and its own PROTECT(x)
-            eval_list_keep_missing(cx, s, ev_call, 0, rho, &mut ev, 2)?;
-            if ev.n > 0 && ev.root(0).bind(cx).is_object() {
-                let msg = format!("robigo: S3 dispatch of '{generic}' through '...' is not implemented yet");
-                return Err(cx.error(&msg));
+            // `...` first: DispatchOrEval expands `...` via promiseArgs (preserving
+            // tags), forces the first argument, dispatches if it is an object, and
+            // otherwise evaluates the remaining arguments keeping missing ones.
+            let raw_args = s.root(cx, ev_call.bind(cx).as_cons().unwrap().cdr());
+            let pargs = s.capture(cx, |cx, o| crate::dispatch::promise_args(cx, raw_args, rho, o))?;
+            let Some(head) = pargs.bind(cx).as_cons() else {
+                return Ok(Disp::Default(Evaluated::new(cx, s, 0)));
+            };
+            let first = s.root(cx, head.car());
+            let first_tag_sexp = head.tag().sexp();
+            let first_tag = (head.tag().sexptype() != NILSXP).then(|| s.root(cx, head.tag()));
+            let rest = s.root(cx, head.cdr());
+            let x = if first.bind(cx).sexptype() == PROMSXP {
+                s.capture(cx, |cx, o| crate::eval::force(cx, first, o))?
+            } else {
+                first
+            };
+            if x.bind(cx).is_object() {
+                let prom = if first.bind(cx).sexptype() == PROMSXP { first } else { ev_promise(cx, s, first, x)? };
+                if crate::dispatch::dispatch_special_tagged(
+                    cx, generic, call, prom, first_tag, rest, true, rho, out, None,
+                )? {
+                    return Ok(Disp::Done);
+                }
+            }
+            // No method (or not an object): evaluate remaining promised args keeping missing.
+            let mut n_rest = 0usize;
+            let mut cur_r = rest.bind(cx);
+            while let Some(c) = cur_r.as_cons() {
+                n_rest += 1;
+                cur_r = c.cdr();
+            }
+            let mut ev = Evaluated::new(cx, s, 1 + n_rest);
+            ev.next(first_tag_sexp).set(cx, x.bind(cx));
+            let missing = cx.missing_arg().sexp();
+            let cur = s.root(cx, rest.bind(cx));
+            while let Some(cell) = cur.bind(cx).as_cons() {
+                let (car, tag, next) = (s.root(cx, cell.car()), cell.tag().sexp(), s.root(cx, cell.cdr()));
+                let o = ev.next(tag);
+                if car.bind(cx).sexp() == missing {
+                    o.set(cx, cx.missing_arg());
+                } else if car.bind(cx).sexptype() == PROMSXP {
+                    crate::eval::force(cx, car, o)?;
+                } else {
+                    o.set(cx, car.bind(cx));
+                }
+                cur.replace_from(cx, next);
             }
             Ok(Disp::Default(ev))
         }

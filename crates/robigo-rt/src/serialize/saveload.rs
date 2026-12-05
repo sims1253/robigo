@@ -459,9 +459,15 @@ pub fn do_loadfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             return Err(cx.error("bad file name"));
         }
         let path = rc_name(cx, file)?;
-        let Some(Ok(mut data)) = path.map(std::fs::read) else {
+        // R: saveload.c:do_loadfile opens with R_fopen(fn, "rb"), which
+        // succeeds on a directory on Unix; the subsequent fread returns 0,
+        // so R_ReadMagic sees 0 bytes ("restore file may be empty").
+        let Some(Ok(mut fp)) = path.map(std::fs::File::open) else {
             return Err(cx.error("unable to open 'file'"));
         };
+        let mut data = Vec::new();
+        use std::io::Read;
+        let _ = fp.read_to_end(&mut data);
         if data.len() < 5 {
             return Err(cx.error(if data.is_empty() {
                 "restore file may be empty -- no data loaded"
@@ -492,7 +498,7 @@ pub fn do_loadfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             }
         };
         data.drain(..5);
-        let mut st = super::stream::InStream::memory(data);
+        let mut st = super::stream::InStream::file(data);
         st.fmt = fmt;
         read::unserialize(cx, st, None, out)
     })

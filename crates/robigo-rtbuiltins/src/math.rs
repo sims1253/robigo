@@ -654,8 +654,12 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
                 Ok(r.finish().into())
             }
             View::Cplx(v) => {
-                let v = v.as_slice().unwrap();
-                let mut r = cx.alloc_with(v.len(), |i| v[i].r.hypot(v[i].i))?;
+                let na = crate::kernel::arith::NA_REAL;
+                let na_bits = na.to_bits();
+                let mut r = cx.alloc_with(v.len(), |i| {
+                    let z = v.get(i);
+                    if z.r.to_bits() == na_bits || z.i.to_bits() == na_bits { na } else { z.r.hypot(z.i) }
+                })?;
                 a.apply(cx, &mut r)?;
                 Ok(r.finish().into())
             }

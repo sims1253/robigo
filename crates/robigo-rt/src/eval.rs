@@ -288,7 +288,10 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
     let r = cx.with_pp_excess(-1, |cx| match t {
         // (a symbol is immortal)
         // SAFETY: `e` is a rooted symbol.
-        SYMSXP => unsafe { symbol_value(cx, e.bind(cx).sexp(), rho, out) },
+        SYMSXP => unsafe {
+            let sub = if profile == Profile::Bc { "getvarError" } else { "evalError" };
+            symbol_value_as(cx, e.bind(cx).sexp(), rho, out, sub)
+        },
         PROMSXP => force(cx, e, out),
         // bcEval(e, rho): the translated byte code (V3), its code kept on
         // the BCODESXP; byte code disabled, or of a version bcEval does not

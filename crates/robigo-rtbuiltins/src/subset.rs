@@ -38,8 +38,11 @@ impl SubArgs {
     pub fn of(cx: &Cx, args: Args<'_>, drop: bool, exact: bool) -> SubArgs {
         let mut pos: Vec<usize> = (0..args.len()).collect();
         let mut take = |name: &[u8]| {
-            let i = pos.iter().position(|&i| args.name(cx, i).is_some_and(|s| s.name_bytes() == name))?;
-            Some(pos.remove(i))
+            let idx = pos.iter().position(|&i| args.name(cx, i).is_some_and(|s| s.name_bytes() == name))?;
+            // R: subset.c:ExtractArg — when found at head of args (idx == 0),
+            // `args = CDR(args)` only updates the local parameter; the caller's
+            // list still starts with that argument.
+            if idx == 0 { Some(pos[0]) } else { Some(pos.remove(idx)) }
         };
         let drop = if drop { take(b"drop") } else { None };
         let exact = if exact { take(b"exact") } else { None };

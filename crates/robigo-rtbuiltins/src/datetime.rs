@@ -1358,9 +1358,17 @@ fn make_lt<'g>(cx: &'g Cx, rows: &[LtRow], zones: &Zones, tzone: &[Vec<u8>]) -> 
 }
 
 /// `valid_POSIXlt(x, nm)`'s checks, and the components coerced as it
-/// coerces them (`sec` to double, the next ones to integer).
+/// coerces them (`sec` to double, the next ones to integer). When `mutate`
+/// is true (for `balancePOSIXlt`/`unCfillPOSIXlt`), writes the coerced
+/// components back into `x` via `SET_VECTOR_ELT` as GNU R does.
 // R: datetime.c:valid_POSIXlt
-fn valid_posixlt<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>, nm: usize) -> RResult<Vec<Root<'s>>> {
+fn valid_posixlt<'s>(
+    cx: &mut Cx,
+    s: robigo_rtcore::Scope<'s>,
+    x: Root<'_>,
+    nm: usize,
+    mutate: bool,
+) -> RResult<Vec<Root<'s>>> {
     // LENGTH(x): of anything but a vector, the bytes where a vector keeps
     // its length (a pointer, here) read as one too long (R_BadLongVector)
     if !matches!(
@@ -1417,9 +1425,13 @@ fn valid_posixlt<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>, nm: 
         let c = if i == 9 {
             c
         } else {
-            s.capture(cx, |cx, o| {
+            let coerced = s.capture(cx, |cx, o| {
                 crate::coerce::vector::coerce_vector(cx, c, if i == 0 { REALSXP } else { INTSXP }, o)
-            })?
+            })?;
+            if mutate {
+                cx.set_vector_elt_shared(x, i, coerced)?;
+            }
+            coerced
         };
         comps.push(c);
     }
@@ -1463,7 +1475,7 @@ fn comp_xlength(cx: &mut Cx, call: Option<Root<'_>>, c: Root<'_>, what: &str) ->
 pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.POSIXct", true).check_arity(cx, call, args)?;
     cx.scope(|cx, s| {
-        let comps = valid_posixlt(cx, s, args.root(0), 9)?;
+        let comps = valid_posixlt(cx, s, args.root(0), 9, false)?;
         let (tz, is_utc) = get_tz(cx, args.root(1))?;
         set_tz_check(cx, is_utc)?;
         let mut nlen = [0usize; 9];
@@ -1706,7 +1718,7 @@ pub fn do_d2posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("POSIXlt2Date", true).check_arity(cx, call, args)?;
     cx.scope(|cx, s| {
-        let comps = valid_posixlt(cx, s, args.root(0), 6)?;
+        let comps = valid_posixlt(cx, s, args.root(0), 6, false)?;
         let mut nlen = [0usize; 9];
         let mut n = 0;
         for i in 0..6 {
@@ -1830,7 +1842,7 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     crate::row!("format.POSIXlt", true).check_arity(cx, call, args)?;
     cx.scope(|cx, s| {
         let x = args.root(0);
-        let comps = valid_posixlt(cx, s, x, 11)?;
+        let comps = valid_posixlt(cx, s, x, 11, false)?;
         let sformat = args.root(1);
         if sformat.bind(cx).sexptype() == STRSXP {
             // XLENGTH(sformat)
@@ -2074,6 +2086,309 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             })?;
             crate::attrib::set::set_attrib(cx, ans, b"names", nm3)?;
         }
+        out.set(cx, ans.bind(cx));
+        Ok(())
+    })
+}
+
+/// `.Internal(balancePOSIXlt(x, fill.only, classed))` (`OP = 0`) and
+/// `.Primitive("unCfillPOSIXlt")(x)` (`OP = 1`).
+// R: datetime.c:do_balancePOSIXlt, balancePOSIXlt
+pub fn do_balance_posixlt<const OP: u8>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    if OP == 1 {
+        crate::row!("unCfillPOSIXlt").check_arity(cx, call, args)?;
+    } else {
+        crate::row!("balancePOSIXlt", true).check_arity(cx, call, args)?;
+    }
+    let (fill_only, do_class) = if OP == 1 {
+        (true, false)
+    } else {
+        let f = crate::util::as_logical(cx, args.get(cx, 1));
+        if f == NA_INTEGER {
+            return Err(cx.error("invalid 'fill.only' argument"));
+        }
+        let c = crate::util::as_logical(cx, args.get(cx, 2));
+        if c == NA_INTEGER {
+            return Err(cx.error("invalid 'classed' argument"));
+        }
+        (f != 0, c != 0)
+    };
+    cx.scope(|cx, s| {
+        let x = args.root(0);
+        let bal_val = crate::attrib::get_value(x.bind(cx), b"balanced").and_then(|v| {
+            if v.sexptype() == LGLSXP && v.len() == Some(1) {
+                Some(v.as_vector::<robigo_rtcore::Lgl>().unwrap().get(0).0)
+            } else {
+                None
+            }
+        });
+        if bal_val == Some(1) || (fill_only && bal_val == Some(NA_INTEGER)) {
+            if !do_class {
+                let dup = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
+                let nil = s.root(cx, cx.nil());
+                crate::attrib::set::set_attrib(cx, dup, b"class", nil)?;
+                out.set(cx, dup.bind(cx));
+            } else {
+                out.set(cx, x.bind(cx));
+            }
+            return Ok(());
+        }
+
+        let comps = valid_posixlt(cx, s, x, 11, true)?;
+        let n_comp = x.bind(cx).len().unwrap_or(0);
+        let mut nlen = Vec::with_capacity(n_comp);
+        let mut n = 0usize;
+        for i in 0..n_comp {
+            let elem = if i < comps.len() {
+                comps[i]
+            } else {
+                let e = x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i);
+                s.root(cx, e)
+            };
+            let len_i = comp_xlength(cx, Some(call), elem, "balancePOSIXlt()")?;
+            n = n.max(len_i);
+            nlen.push(len_i);
+        }
+        let need_fill = nlen.iter().any(|&l| l != n);
+
+        if fill_only && !need_fill {
+            let dup = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
+            let filled = s.root(cx, cx.logical_value(NA_INTEGER));
+            crate::attrib::set::set_attrib(cx, dup, b"balanced", filled)?;
+            if !do_class {
+                let nil = s.root(cx, cx.nil());
+                crate::attrib::set::set_attrib(cx, dup, b"class", nil)?;
+            }
+            out.set(cx, dup.bind(cx));
+            return Ok(());
+        }
+
+        if !crate::attrib::inherits(x.bind(cx), b"POSIXlt") {
+            return Err(cx.error("'x' is not a \"POSIXlt\""));
+        }
+        if n > 0 {
+            for (i, &li) in nlen.iter().enumerate() {
+                if li == 0 {
+                    return Err(
+                        cx.error(&format!("zero-length component [[{}]] in non-empty \"POSIXlt\" structure", i + 1))
+                    );
+                }
+            }
+        }
+
+        let nm = names_of(cx, s, comps[5]);
+        let set_nm = (nlen[5] < n || !fill_only) && nm.is_some();
+
+        if fill_only {
+            let dup = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
+            if nlen[0] != n {
+                let ni = nlen[0];
+                let v = s.capture(cx, |cx, o| cx.build(o, |cx| crate::seq::xlengthgets(cx, comps[0].bind(cx), n)))?;
+                {
+                    let mut u = cx.owned_mut::<f64>(v)?;
+                    let dst = u.as_mut_slice();
+                    for ii in ni..n {
+                        dst[ii] = dst[ii % ni];
+                    }
+                }
+                cx.set_vector_elt_shared(dup, 0, v)?;
+            }
+            for i in 1..9 {
+                let ni = nlen[i];
+                if ni != n {
+                    let v =
+                        s.capture(cx, |cx, o| cx.build(o, |cx| crate::seq::xlengthgets(cx, comps[i].bind(cx), n)))?;
+                    {
+                        let mut u = cx.owned_mut::<i32>(v)?;
+                        let dst = u.as_mut_slice();
+                        for ii in ni..n {
+                            dst[ii] = dst[ii % ni];
+                        }
+                    }
+                    cx.set_vector_elt_shared(dup, i, v)?;
+                }
+                if i == 5 && set_nm {
+                    let yr = s.root(cx, dup.bind(cx).as_vector::<Ref<'_>>().unwrap().get(5));
+                    let nm_root = nm.unwrap();
+                    let nm_rec = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let sv = nm_root.bind(cx).as_vector::<Char<'_>>().unwrap();
+                            let n_nm = sv.len();
+                            let mut out_nm = cx.alloc_vector::<Char<'_>>(n)?;
+                            for ii in 0..n {
+                                out_nm.set(ii, if n_nm > 0 { sv.get(ii % n_nm) } else { cx.na_string() });
+                            }
+                            Ok(out_nm.finish().into())
+                        })
+                    })?;
+                    crate::attrib::set::set_attrib(cx, yr, b"names", nm_rec)?;
+                }
+            }
+            if n_comp >= 10 && nlen[9] != n {
+                let ni = nlen[9];
+                let v = s.capture(cx, |cx, o| cx.build(o, |cx| crate::seq::xlengthgets(cx, comps[9].bind(cx), n)))?;
+                for ii in ni..n {
+                    let src = s.root(cx, comps[9].bind(cx).as_vector::<Char<'_>>().unwrap().get(ii % ni).as_ref());
+                    cx.owned_list(v)?.set(ii, src);
+                }
+                cx.set_vector_elt_shared(dup, 9, v)?;
+            }
+            if n_comp >= 11 && nlen[10] != n {
+                let ni = nlen[10];
+                let v = s.capture(cx, |cx, o| cx.build(o, |cx| crate::seq::xlengthgets(cx, comps[10].bind(cx), n)))?;
+                {
+                    let mut u = cx.owned_mut::<i32>(v)?;
+                    let dst = u.as_mut_slice();
+                    for ii in ni..n {
+                        dst[ii] = dst[ii % ni];
+                    }
+                }
+                cx.set_vector_elt_shared(dup, 10, v)?;
+            }
+            if !do_class {
+                let nil = s.root(cx, cx.nil());
+                crate::attrib::set::set_attrib(cx, dup, b"class", nil)?;
+            }
+            let filled = s.root(cx, cx.logical_value(NA_INTEGER));
+            crate::attrib::set::set_attrib(cx, dup, b"balanced", filled)?;
+            out.set(cx, dup.bind(cx));
+            return Ok(());
+        }
+
+        let have_10 = n_comp >= 10;
+        let have_11 = n_comp >= 11;
+        let mut sec_out = Vec::with_capacity(n);
+        let mut int_out: [Vec<i32>; 8] = std::array::from_fn(|_| Vec::with_capacity(n));
+        let mut zone_out: Vec<Vec<u8>> = if have_10 { Vec::with_capacity(n) } else { Vec::new() };
+        let mut gmtoff_out: Vec<i32> = if have_11 { Vec::with_capacity(n) } else { Vec::new() };
+
+        {
+            let sec_in = comps[0].bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
+            let int_in: [&[i32]; 8] = std::array::from_fn(|k| comps[k + 1].bind(cx).as_ints().unwrap());
+            let zone_in = if have_10 { Some(comps[9].bind(cx).as_vector::<Char<'_>>().unwrap()) } else { None };
+            let gmtoff_in = if have_11 { Some(comps[10].bind(cx).as_ints().unwrap()) } else { None };
+
+            for i in 0..n {
+                let secs = sec_in[i % nlen[0]];
+                let fsecs = secs.floor();
+                let mut tm = Tm {
+                    sec: if secs.is_finite() { c_int(fsecs) } else { NA_INTEGER },
+                    min: int_in[0][i % nlen[1]],
+                    hour: int_in[1][i % nlen[2]],
+                    mday: int_in[2][i % nlen[3]],
+                    mon: int_in[3][i % nlen[4]],
+                    year: int_in[4][i % nlen[5]],
+                    wday: int_in[5][i % nlen[6]],
+                    yday: int_in[6][i % nlen[7]],
+                    isdst: int_in[7][i % nlen[8]],
+                    gmtoff: gmtoff_in.map_or(NA_INTEGER, |g| g[i % nlen[10]]) as i64,
+                };
+                let zslice = zone_in.map(|z| {
+                    let b = z.get(i % nlen[9]).bytes();
+                    b[..b.len().min(19)].to_vec()
+                });
+                let valid = secs.is_finite()
+                    && tm.min != NA_INTEGER
+                    && tm.hour != NA_INTEGER
+                    && tm.mday != NA_INTEGER
+                    && tm.mon != NA_INTEGER
+                    && tm.year != NA_INTEGER;
+                if valid {
+                    validate_tm(&mut tm);
+                    mkdate00(&mut tm);
+                    sec_out.push(tm.sec as f64 + (secs - fsecs));
+                    int_out[0].push(tm.min);
+                    int_out[1].push(tm.hour);
+                    int_out[2].push(tm.mday);
+                    int_out[3].push(tm.mon);
+                    int_out[4].push(tm.year);
+                    int_out[5].push(tm.wday);
+                    int_out[6].push(tm.yday);
+                    int_out[7].push(tm.isdst);
+                } else {
+                    sec_out.push(if secs.is_finite() { NA_REAL } else { secs });
+                    for slot in int_out.iter_mut().take(7) {
+                        slot.push(NA_INTEGER);
+                    }
+                    int_out[7].push(-1);
+                }
+                if have_10 {
+                    let zbytes = if valid && tm.isdst >= 0 { zslice.unwrap_or_default() } else { Vec::new() };
+                    zone_out.push(zbytes);
+                }
+                if have_11 {
+                    gmtoff_out.push(if valid { tm.gmtoff as i32 } else { NA_INTEGER });
+                }
+            }
+        }
+
+        let tz = crate::attrib::get_value(x.bind(cx), b"tzone").map(|v| s.root(cx, v));
+        if let Some(tzr) = tz
+            && tzr.bind(cx).sexptype() != STRSXP
+        {
+            return Err(cx.error("invalid 'attr(x, \"tzone\")'"));
+        }
+
+        let ans = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut ans = cx.alloc_vector::<Ref<'_>>(n_comp)?;
+                let mut s_vec = cx.alloc_vector::<f64>(n)?;
+                s_vec.as_mut_slice().copy_from_slice(&sec_out);
+                ans.set(0, s_vec.finish().into());
+                for (k, data) in int_out.iter().enumerate() {
+                    let mut iv = cx.alloc_vector::<i32>(n)?;
+                    iv.as_mut_slice().copy_from_slice(data);
+                    if k == 4 && set_nm {
+                        let nm_v = nm.unwrap().bind(cx).as_vector::<Char<'_>>().unwrap();
+                        let ni = nm_v.len();
+                        let mut nm_out = cx.alloc_vector::<Char<'_>>(n)?;
+                        for ii in 0..n {
+                            nm_out.set(ii, if ni > 0 { nm_v.get(ii % ni) } else { cx.na_string() });
+                        }
+                        let mut ya = Attrs::new();
+                        ya.install(Attr { tag: cx.sym(RSym::Names), value: nm_out.finish().into() });
+                        ya.apply(cx, &mut iv)?;
+                    }
+                    ans.set(k + 1, iv.finish().into());
+                }
+                if have_10 {
+                    let mut zv = cx.alloc_vector::<Char<'_>>(n)?;
+                    for (i, zb) in zone_out.iter().enumerate() {
+                        zv.set(i, cx.mk_char(zb, Encoding::Native)?);
+                    }
+                    ans.set(9, zv.finish().into());
+                }
+                if have_11 {
+                    let mut gv = cx.alloc_vector::<i32>(n)?;
+                    gv.as_mut_slice().copy_from_slice(&gmtoff_out);
+                    ans.set(10, gv.finish().into());
+                }
+                let mut ansnames = cx.alloc_vector::<Char<'_>>(n_comp)?;
+                for (i, nm_b) in LTNAMES.iter().enumerate().take(n_comp) {
+                    ansnames.set(i, cx.mk_char(nm_b, Encoding::Native)?);
+                }
+                let mut a = Attrs::new();
+                a.install(Attr { tag: cx.sym(RSym::Names), value: ansnames.finish().into() });
+                if do_class {
+                    let mut cl = cx.alloc_vector::<Char<'_>>(2)?;
+                    cl.set(0, cx.mk_char(b"POSIXlt", Encoding::Native)?);
+                    cl.set(1, cx.mk_char(b"POSIXt", Encoding::Native)?);
+                    a.install(Attr { tag: cx.sym(RSym::Class), value: cl.finish().into() });
+                }
+                if let Some(tzr) = tz {
+                    a.install(Attr { tag: cx.install(b"tzone")?, value: tzr.bind(cx) });
+                }
+                a.install(Attr { tag: cx.install(b"balanced")?, value: cx.logical_value(1) });
+                a.apply(cx, &mut ans)?;
+                Ok(ans.finish().into())
+            })
+        })?;
         out.set(cx, ans.bind(cx));
         Ok(())
     })

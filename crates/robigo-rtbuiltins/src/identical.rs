@@ -223,11 +223,24 @@ pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<
                 return Ok(false);
             }
             // the source expressions, unless byte code is compared (robigo
-            // keeps no srcrefs: R_body_no_src is BODY_EXPR)
+            // keeps no srcrefs: R_body_no_src is BODY_EXPR). A closure
+            // JIT-compiled by robigo-rt keeps its AST body with
+            // `extra::closure::BYTECODE` set (where GNU R has a BCODESXP):
+            // if only one is compiled, they differ; if both are compiled and
+            // either uses the JIT mark, compare their source expressions.
             let (ba, bb) = if flags & IDENT_USE_BYTECODE == 0 {
                 (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()))
             } else {
-                (a.body(), b.body())
+                let a_bc = a.body().sexptype() == BCODESXP || a.is_bytecode();
+                let b_bc = b.body().sexptype() == BCODESXP || b.is_bytecode();
+                if a_bc != b_bc {
+                    return Ok(false);
+                }
+                if a_bc && (a.body().sexptype() != BCODESXP || b.body().sexptype() != BCODESXP) {
+                    (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()))
+                } else {
+                    (a.body(), b.body())
+                }
             };
             if !compute_identical(cx, ba, bb, flags)? {
                 return Ok(false);

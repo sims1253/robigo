@@ -411,6 +411,8 @@ pub static BUILTINS: &[Builtin] = &[
     row("Date2POSIXlt", datetime::do_d2posixlt, 0, 11, 2, FUNCALL, Pure),
     row("POSIXlt2Date", datetime::do_posixlt2d, 0, 11, 1, FUNCALL, Pure),
     row("format.POSIXlt", datetime::do_format_posixlt, 0, 11, 4, FUNCALL, External),
+    op!("balancePOSIXlt", 0, datetime::do_balance_posixlt, 11, 3, FUNCALL, External),
+    op!("unCfillPOSIXlt", 1, datetime::do_balance_posixlt, 1, 1, FUNCALL, External),
     // times.c, sysutils.c (proc.time, time limits)
     row("Sys.time", times::do_systime, 0, 11, 0, FUNCALL, External),
     row("proc.time", times::do_proctime, 0, 1, 0, FUNCALL, External),

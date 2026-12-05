@@ -698,9 +698,90 @@ fn check_option<'s>(
             cx.set_out_dec(&bytes);
             s.capture(cx, |cx, o| cx.duplicate(argi, o))?
         }
-        b"prompt"
-        | b"continue"
-        | b"max.contour.segments"
+        // R: options.c:647-662
+        b"prompt" | b"continue" => {
+            let dec = cx.out_dec();
+            let bytes = {
+                let x = argi.bind(cx);
+                let mut buf = Vec::new();
+                let ok = match x.sexptype() {
+                    STRSXP => x
+                        .as_vector::<Char<'_>>()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.get(0))
+                        .filter(|&ch| ch != cx.na_string() && !ch.bytes().is_empty())
+                        .map(|ch| {
+                            crate::text::to_native(crate::coerce::text(ch), cx.locale())
+                                .map(|b| buf.extend_from_slice(&b))
+                        }),
+                    CHARSXP => {
+                        let ch = x.as_char().unwrap();
+                        if ch != cx.na_string() && !ch.bytes().is_empty() {
+                            Some(
+                                crate::text::to_native(crate::coerce::text(ch), cx.locale())
+                                    .map(|b| buf.extend_from_slice(&b)),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    SYMSXP => {
+                        let ch = x.as_sym().unwrap().name(cx);
+                        if ch != cx.na_string() && !ch.bytes().is_empty() {
+                            Some(
+                                crate::text::to_native(crate::coerce::text(ch), cx.locale())
+                                    .map(|b| buf.extend_from_slice(&b)),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    LGLSXP => x
+                        .as_vector::<Lgl>()
+                        .filter(|v| !v.is_empty())
+                        .and_then(|v| crate::coerce::lgl_string(v.get(0).0))
+                        .map(|b| {
+                            buf.extend_from_slice(b);
+                            Ok(())
+                        }),
+                    INTSXP => x
+                        .as_vector::<i32>()
+                        .filter(|v| !v.is_empty())
+                        .filter(|v| crate::coerce::int_string(&mut buf, v.get(0)))
+                        .map(|_| Ok(())),
+                    REALSXP => x.as_vector::<f64>().filter(|v| !v.is_empty()).map(|v| {
+                        // R: coerce.c:asChar (REALSXP -> StringFromReal, NA renders as "NA")
+                        if !crate::coerce::real_string(&mut buf, v.get(0), &dec) {
+                            buf.extend_from_slice(b"NA");
+                        }
+                        Ok(())
+                    }),
+                    CPLXSXP => x.as_vector::<robigo_rtcore::Rcomplex>().filter(|v| !v.is_empty()).map(|v| {
+                        // R: coerce.c:asChar (CPLXSXP -> StringFromComplex, NA renders as "NA")
+                        if !crate::coerce::complex_string(&mut buf, v.get(0), &dec) {
+                            buf.extend_from_slice(b"NA");
+                        }
+                        Ok(())
+                    }),
+                    _ => None,
+                };
+                match ok {
+                    Some(Ok(())) => buf,
+                    Some(Err(_)) => return Err(cx.error("translating strings with \"bytes\" encoding is not allowed")),
+                    None => return Err(invalid(cx)),
+                }
+            };
+            let o = s.out(cx);
+            let r = o.root();
+            cx.build(o, |cx| {
+                let ch = cx.mk_char(&bytes, Encoding::Native)?;
+                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                v.set(0, ch);
+                Ok(v.finish().into())
+            })?;
+            r
+        }
+        b"max.contour.segments"
         | b"rl_word_breaks"
         | b"matprod"
         | b"PCRE_study"

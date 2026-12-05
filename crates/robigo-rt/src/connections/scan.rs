@@ -64,7 +64,7 @@ impl ColData {
                 Ok(())
             }
             ColData::Real(v) => {
-                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
                     v.push(robigo_text::NA_REAL);
                     return Ok(());
                 }
@@ -124,6 +124,7 @@ struct Local<'a> {
     na_strings: &'a [Vec<u8>],
     sepchar: c_int,
     dec: u8,
+    ttyflag: bool,
     quoteset: Vec<u8>,
     /// `NO_COMCHAR` is `None`.
     comchar: Option<c_int>,
@@ -447,12 +448,31 @@ fn scan_vector(
         let (buf, b) = d.fill_buffer(ty, strip, con)?;
         bch = b;
         if nprev == ans.len() && buf.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
-            if bch == R_EOF {
+            if d.ttyflag || bch == R_EOF {
                 break;
             }
         } else {
-            ans.push(d, &buf)?;
+            if let Err(e) = ans.push(d, &buf) {
+                // R: scan.c:expected
+                if d.ttyflag {
+                    loop {
+                        let c = d.scanchar(false, con)?;
+                        if c == nl || c == R_EOF {
+                            break;
+                        }
+                    }
+                }
+                return Err(e);
+            }
             if ans.len() as i64 == maxitems {
+                if d.ttyflag && bch != nl && bch != R_EOF {
+                    loop {
+                        let c = d.scanchar(false, con)?;
+                        if c == nl || c == R_EOF {
+                            break;
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -525,11 +545,21 @@ fn scan_frame(
         let (buf, b) = d.fill_buffer(cols[ii], strip, con)?;
         bch = b;
         if colsread == 0 && buf.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
-            if bch == R_EOF {
+            if d.ttyflag || bch == R_EOF {
                 break;
             }
         } else {
-            ans[ii].push(d, &buf)?;
+            if let Err(e) = ans[ii].push(d, &buf) {
+                if d.ttyflag {
+                    loop {
+                        let c = d.scanchar(false, con)?;
+                        if c == nl || c == R_EOF {
+                            break;
+                        }
+                    }
+                }
+                return Err(e);
+            }
             ii += 1;
             colsread += 1;
             // a row filled: the next
@@ -789,9 +819,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
 
     let ii = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(0))?;
     with_conn(cx, ii, |_| ())?;
-    if ii == 0 {
-        return Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), "scan() of the console"));
-    }
     let wasopen = flags(cx, ii)?.isopen;
     if !wasopen {
         // UTF8out: a request; the mode "r" (kept, as strcpy keeps it)
@@ -828,6 +855,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         na_strings: &na_strings,
         sepchar,
         dec: decchar,
+        ttyflag: ii == 0,
         quoteset,
         comchar,
         escapes: escapes != 0,
@@ -850,8 +878,8 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         blskip: blskip != 0,
         multiline: multiline != 0,
     };
-    let (gz, id) = with_conn(cx, ii, |c| (c.is_gz(), c.id))?;
-    let r = if gz {
+    let (shared_read, id) = with_conn(cx, ii, |c| (c.needs_cx_read(), c.id))?;
+    let r = if shared_read {
         scan_all(&mut d, &mut Shared { cx: &mut *cx, n: ii, ours }, &p)
     } else {
         with_conn(cx, ii, |c| scan_all(&mut d, &mut Direct { c, ours }, &p))?
@@ -894,7 +922,8 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         cx.reprintf(msg.as_bytes());
     }
     // an unscanchar-ed character goes back on a connection left open
-    if d.save != 0 && wasopen {
+    // (not on the console stdin(), where GNU R's ttyflag has con == NULL)
+    if d.save != 0 && wasopen && ii != 0 {
         let line = [d.save as u8];
         let r = with_conn(cx, ii, |c| c.push_back_line(&line, false))?;
         r.map_err(|m| cx.error(&m))?;
