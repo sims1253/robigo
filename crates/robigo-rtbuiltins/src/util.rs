@@ -882,19 +882,19 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             let mut loc = cx.locale();
             match val.as_slice() {
                 b"ASCII" => {
-                    cx.set_icu_collate(2);
+                    cx.set_icu_collate(robigo_rtcore::IcuCollate::Ascii);
                     loc.collate_c = true;
                     loc.icu_override = true;
                     cx.set_locale(loc);
                 }
                 b"none" => {
-                    cx.set_icu_collate(3);
+                    cx.set_icu_collate(robigo_rtcore::IcuCollate::None);
                     loc.collate_c = true;
                     loc.icu_override = true;
                     cx.set_locale(loc);
                 }
                 b"C" | b"POSIX" | b"default" | b"root" | b"C.UTF-8" | b"C.utf8" => {
-                    cx.set_icu_collate(1);
+                    cx.set_icu_collate(robigo_rtcore::IcuCollate::Root);
                     loc.collate_c = false;
                     loc.icu_override = true;
                     cx.set_locale(loc);
@@ -917,8 +917,8 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("icuGetCollate", true).check_arity(cx, call, args)?;
     let ans: &[u8] = match cx.icu_collate() {
-        2 => b"ASCII",
-        1 => {
+        robigo_rtcore::IcuCollate::Ascii => b"ASCII",
+        robigo_rtcore::IcuCollate::Root => {
             let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
             crate::coerce::vector::coercion_warning(cx, w)?;
             if !(1..=2).contains(&ty) {
@@ -926,7 +926,7 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             }
             b"root"
         }
-        _ => b"ICU not in use",
+        robigo_rtcore::IcuCollate::NotInUse | robigo_rtcore::IcuCollate::None => b"ICU not in use",
     };
     cx.build(out, |cx| {
         let mut v = cx.alloc_vector::<Char<'_>>(1)?;

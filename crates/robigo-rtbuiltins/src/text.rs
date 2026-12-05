@@ -3,7 +3,7 @@
 //! `robigo_text::collate`), `translateChar` and `translateCharUTF8`, over
 //! `robigo-text`'s strings.
 
-use robigo_rtcore::{Cx, Diag, Locale, RError, Root};
+use robigo_rtcore::{Cx, Diag, IcuCollate, Locale, RError, Root};
 use robigo_text::{Enc, Str, TranslateError, translate_char};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -331,6 +331,15 @@ fn collation(loc: Locale) -> Collation {
         None if loc.collate_c => Collation::C,
         None if *root => Collation::Root,
         None => Collation::OtherEnv,
+    }
+}
+
+/// Record that `Scollate` ran: lazily activates ICU root collation when
+/// `collation(cx.locale())` actually selects `Collation::Root`, matching
+/// GNU R's `util.c:Scollate`.
+pub(crate) fn mark_icu_used(cx: &Cx) {
+    if cx.icu_collate() == IcuCollate::NotInUse && collation(cx.locale()) == Collation::Root {
+        cx.mark_icu_root();
     }
 }
 

@@ -1206,7 +1206,7 @@ pub fn do_sequence(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             cx.warning(&format!(
                 "length(nvec) {lengths_len} < {max_len} = max(length(from), length(by)) -- future R`s default 'recycle = TRUE' will recycle 'nvec'"
             ))?;
-            cx.set_seq_recycle_warned(true);
+            cx.mark_seq_recycle_warned();
         }
         max_len = lengths_len;
     }

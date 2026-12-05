@@ -294,7 +294,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             Ok(false)
         } else {
             if xv.sexptype() == STRSXP && xv.len().unwrap_or(0) > 1 {
-                cx.mark_icu_used();
+                crate::text::mark_icu_used(cx);
             }
             is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale())
         };
@@ -454,7 +454,7 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
     let t = x.sexptype();
     if x.sexptype() == STRSXP && x.len().unwrap_or(0) > 1 {
-        cx.mark_icu_used();
+        crate::text::mark_icu_used(cx);
     }
     let vals = match sort_vector(x, decreasing != 0, cx.na_string(), cx.locale()) {
         Ok(v) => v,

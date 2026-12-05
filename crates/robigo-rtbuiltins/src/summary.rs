@@ -446,7 +446,7 @@ fn minmax(
     // GNU R does between its comparisons is observable)
     let mut collate_err = None;
     let mut cmp = |a: robigo_text::Str<'_>, b: robigo_text::Str<'_>| -> std::cmp::Ordering {
-        cx.mark_icu_used();
+        crate::text::mark_icu_used(cx);
         match crate::text::scollate(a, b, loc) {
             Ok(o) => o,
             Err(e) => {
@@ -813,7 +813,7 @@ pub fn do_pmin<const CODE: i32>(
                     for (i, slot) in ra.iter_mut().enumerate() {
                         let (tmp, t2) = (r.get(i % r.len()), *slot);
                         let better = t2 != na && tmp != na && tmp != t2 && {
-                            cx.mark_icu_used();
+                            crate::text::mark_icu_used(cx);
                             match crate::text::scollate(crate::coerce::text(tmp), crate::coerce::text(t2), loc) {
                                 Ok(o) => {
                                     o == if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }

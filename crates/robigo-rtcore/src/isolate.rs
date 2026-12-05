@@ -52,14 +52,29 @@ pub struct Locale {
     /// `known_to_be_utf8`. False is `C`/`POSIX` (single-byte ASCII); other
     /// locales are not modelled.
     pub utf8: bool,
-    /// `setlocale(LC_COLLATE)` is `C`: `Scollate` compares the strings'
-    /// bytes. Otherwise it collates with ICU's root collator, `C.UTF-8`'s
+    /// `Scollate` compares the strings' bytes (either because
+    /// `setlocale(LC_COLLATE)` is `C`, or because `icuSetCollate` chose
+    /// `"ASCII"`/`"none"` without altering `setlocale(LC_COLLATE)`).
+    /// Otherwise it collates with ICU's root collator, `C.UTF-8`'s
     /// (unless the environment GNU R reads at the first `Scollate` says
     /// otherwise: robigo-rtbuiltins' `text::scollate`).
     pub collate_c: bool,
     /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
     /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
     pub icu_override: bool,
+}
+
+/// Per-isolate ICU collation mode, matching GNU R's `util.c:do_ICUset` states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcuCollate {
+    /// ICU collation has not been activated yet.
+    NotInUse,
+    /// ICU root (default) collator.
+    Root,
+    /// ICU ASCII collator (`icuSetCollate(locale = "ASCII")`).
+    Ascii,
+    /// Collation turned off (`icuSetCollate(locale = "none")`).
+    None,
 }
 
 impl Default for Locale {
@@ -122,8 +137,8 @@ pub struct Isolate {
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
-    /// Per-isolate ICU collation state (`0`: not in use, `1`: root/default, `2`: ASCII).
-    pub(crate) icu_collate: Cell<u8>,
+    /// Per-isolate ICU collation state (`NotInUse`, `Root`, `Ascii`, `None`).
+    pub(crate) icu_collate: Cell<IcuCollate>,
     /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
     pub(crate) seq_recycle_warned: Cell<bool>,
     /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
@@ -694,21 +709,21 @@ impl Cx {
         *self.iso().locale_names.borrow_mut() = n;
     }
 
-    /// Per-isolate ICU collation mode (`0`: unset, `1`: root/default, `2`: ASCII, `3`: none).
-    pub fn icu_collate(&self) -> u8 {
+    /// Per-isolate ICU collation mode.
+    pub fn icu_collate(&self) -> IcuCollate {
         self.iso().icu_collate.get()
     }
 
     /// Set the per-isolate ICU collation mode.
-    pub fn set_icu_collate(&mut self, mode: u8) {
+    pub fn set_icu_collate(&mut self, mode: IcuCollate) {
         self.iso().icu_collate.set(mode);
     }
 
-    /// Record that `Scollate` ran: lazily activates ICU root collation (`0 -> 1`)
-    /// when `LC_COLLATE` is not C, matching GNU R's `util.c:Scollate`.
-    pub fn mark_icu_used(&self) {
-        if self.iso().icu_collate.get() == 0 && !self.iso().locale.get().collate_c {
-            self.iso().icu_collate.set(1);
+    /// Lazily transition ICU collation from `NotInUse` to `Root` when
+    /// `Scollate` selects the ICU root collator.
+    pub fn mark_icu_root(&self) {
+        if self.iso().icu_collate.get() == IcuCollate::NotInUse {
+            self.iso().icu_collate.set(IcuCollate::Root);
         }
     }
 
@@ -718,8 +733,8 @@ impl Cx {
     }
 
     /// Record that `sequence()` has issued its once-per-session recycle warning.
-    pub fn set_seq_recycle_warned(&mut self, warned: bool) {
-        self.iso().seq_recycle_warned.set(warned);
+    pub fn mark_seq_recycle_warned(&self) {
+        self.iso().seq_recycle_warned.set(true);
     }
 
     /// Last `vrshft` relative step size (`complex.c:vrshft` static `relstp`).
@@ -1470,7 +1485,7 @@ impl OwnedIsolate {
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
-            icu_collate: Cell::new(0),
+            icu_collate: Cell::new(IcuCollate::NotInUse),
             seq_recycle_warned: Cell::new(false),
             cpoly_relstp: Cell::new(0.0),
             temp_dir: Default::default(),

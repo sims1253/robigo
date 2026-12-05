@@ -721,7 +721,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         loc.icu_override = false;
         loc.collate_c = matches!(new.get(lc::LC_COLLATE).as_slice(), b"C" | b"POSIX");
         cx.set_locale(loc);
-        cx.set_icu_collate(0);
+        cx.set_icu_collate(robigo_rtcore::IcuCollate::NotInUse);
     }
     let Some(p) = p else {
         cx.build(out, |cx| cx.mk_string(b"", Encoding::Native))?;

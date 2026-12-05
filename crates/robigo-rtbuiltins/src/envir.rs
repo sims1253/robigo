@@ -532,7 +532,7 @@ fn sort_vector_str(cx: &mut Cx, call: Root<'_>, x: &mut [(Vec<u8>, Encoding)]) -
     }
     let loc = cx.locale();
     if n > 1 {
-        cx.mark_icu_used();
+        crate::text::mark_icu_used(cx);
     }
     let mut err = None;
     let mut cmp = |a: &(Vec<u8>, Encoding), b: &(Vec<u8>, Encoding)| {
@@ -645,7 +645,7 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             // ties in the listing's order
             let loc = cx.locale();
             if names.len() > 1 {
-                cx.mark_icu_used();
+                crate::text::mark_icu_used(cx);
             }
             let mut err = None;
             order.sort_by(|&i, &j| {
@@ -1485,7 +1485,7 @@ pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         let mut order: Vec<usize> = (0..names.len()).collect();
         let loc = cx.locale();
         if names.len() > 1 {
-            cx.mark_icu_used();
+            crate::text::mark_icu_used(cx);
         }
         let mut err = None;
         order.sort_by(|&i, &j| {
