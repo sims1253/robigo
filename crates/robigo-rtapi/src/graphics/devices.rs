@@ -199,7 +199,12 @@ pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
                     let ns_reg = s.root(cx, cx.namespace_registry());
                     let ns = s.capture(cx, |cx, o| cx.find_var_in_frame3(ns_reg, gr_sym, false, o))?;
                     if ns.bind(cx).sexptype() == ENVSXP {
-                        let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, call, ns, o))?;
+                        let ns_found = s.capture(cx, |cx, o| cx.find_var(dev_sym, ns, o))?;
+                        if ns_found.bind(cx).sexp() != cx.unbound().sexp() {
+                            let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, call, ns, o))?;
+                        } else {
+                            return Err(cx.error("no active or default device"));
+                        }
                     } else {
                         return Err(cx.error("no active or default device"));
                     }
@@ -214,7 +219,7 @@ pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
             Ok(())
         })?;
         if graphics_state(cx).current_device.get() == 0 {
-            return Err(cx.error("unable to start device"));
+            return Err(cx.error("no active device and default getOption(\"device\") is invalid"));
         }
     }
     let idx = graphics_state(cx).current_device.get() as usize;
