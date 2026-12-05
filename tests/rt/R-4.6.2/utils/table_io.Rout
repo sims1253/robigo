@@ -1,0 +1,18 @@
+   i     d     l   s
+1  1  1.50  TRUE   a
+2  2 -2.25 FALSE b,c
+3 NA  3.00    NA d"e
+identical: TRUE 
+count.fields: 4,4,4,4 
+[1] "\"x\";\"y\"" "1,5;\"p\""   "2,5;\"q\""  
+    x y
+1 1.5 p
+2 2.5 q
+[1]  1  2 NA
+[1] 1.5 2.5
+[1]  TRUE FALSE
+[1] b a b
+Levels: a b
+[1]  1 NA
+[1] "1" " "
+warn.loss: accuracy loss in conversion from "1234567890123456789" to numeric 

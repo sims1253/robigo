@@ -29,6 +29,14 @@ pub fn r_strtod(s: &[u8]) -> (f64, usize) {
 /// the warning is the caller's, not given here).
 // R: util.c:R_strtod5
 pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
+    let (v, n, _) = r_strtod5_checked(s, dec, na, exact);
+    (v, n)
+}
+
+/// Like [`r_strtod5`], also returning whether accuracy loss occurred when
+/// `exact == NA_LOGICAL` (`i32::MIN`), so callers can emit GNU R's warning.
+// R: util.c:R_strtod5
+pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize, bool) {
     use robigo_numerics::ldouble::LDouble as LD;
     let at = |p: usize| s.get(p).copied().unwrap_or(0);
     let starts_ci = |p: usize, w: &[u8]| s.len() >= p + w.len() && s[p..p + w.len()].eq_ignore_ascii_case(w);
@@ -37,7 +45,7 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
         p += 1;
     }
     if na && s[p..].starts_with(b"NA") {
-        return (NA_REAL, p + 2);
+        return (NA_REAL, p + 2, false);
     }
     let mut sign = 1.0;
     match at(p) {
@@ -49,17 +57,17 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
         _ => {}
     }
     match at(p) {
-        b'n' | b'N' if starts_ci(p, b"NaN") => return (sign * f64::NAN, p + 3),
+        b'n' | b'N' if starts_ci(p, b"NaN") => return (sign * f64::NAN, p + 3, false),
         b'i' | b'I' => {
             if starts_ci(p, b"infinity") {
-                return (sign * f64::INFINITY, p + 8);
+                return (sign * f64::INFINITY, p + 8, false);
             } else if starts_ci(p, b"Inf") {
-                return (sign * f64::INFINITY, p + 3);
+                return (sign * f64::INFINITY, p + 3, false);
             }
         }
         _ => {}
     }
-    let back_out = (NA_REAL, 0usize);
+    let back_out = (NA_REAL, 0usize, false);
     let mut ans = LD::ZERO;
     let mut expn: i64 = 0;
     let max_exp_prefix: i64 = 9999;
@@ -146,8 +154,7 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
                 ans *= pow(expn, 2.0);
             }
         }
-        let _ = warn_loss;
-        return (sign * ans.to_f64(), p);
+        return (sign * ans.to_f64(), p, warn_loss);
     }
     let mut ndigits: i64 = 0;
     // `ans = 10 * ans + digit` in long double is exact while ans < 2^63:
@@ -199,7 +206,6 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
         Some(false) => warn_loss = true,
         None => {}
     }
-    let _ = warn_loss;
     if at(p) == b'e' || at(p) == b'E' {
         p += 1;
         let mut expsign = 1;
@@ -241,7 +247,7 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
             // exponents in this range need no underflow rescaling.
             let value =
                 if expn < 0 { LD::div_i64_to_f64(acc as i64, power) } else { LD::mul_i64_to_f64(acc as i64, power) };
-            return (sign * value, p);
+            return (sign * value, p, warn_loss);
         }
         ans = LD::from_i64(acc as i64);
     }
@@ -292,7 +298,7 @@ pub fn r_strtod5(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize) {
         }
     }
     if ans > LD::from_f64(f64::MAX) {
-        return (sign * f64::INFINITY, p);
+        return (sign * f64::INFINITY, p, warn_loss);
     }
-    (sign * ans.to_f64(), p)
+    (sign * ans.to_f64(), p, warn_loss)
 }

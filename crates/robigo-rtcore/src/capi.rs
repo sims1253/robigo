@@ -109,6 +109,10 @@ pub static mbcslocale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI
 /// See [`mbcslocale`].
 #[unsafe(no_mangle)]
 pub static R_MB_CUR_MAX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(INITIAL_MB_CUR_MAX);
+/// See [`mbcslocale`]: `utils`'s `utils.c` declares `extern Rboolean utf8locale;`.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static utf8locale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// `mbcslocale` and `R_MB_CUR_MAX` before `R_check_locale`, both
 /// `INI_as(FALSE)` in Defn.h: the first values of the statics and of each
@@ -136,6 +140,7 @@ impl CGlobals {
         self.mb_cur_max.set(max);
         mbcslocale.store(mbcs, std::sync::atomic::Ordering::Relaxed);
         R_MB_CUR_MAX.store(max, std::sync::atomic::Ordering::Relaxed);
+        utf8locale.store(l.utf8 as c_int, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

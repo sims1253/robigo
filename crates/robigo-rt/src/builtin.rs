@@ -581,7 +581,7 @@ fn cat(cx: &mut Cx, args: Args<'_>, data: &PrintData, pwidth: usize, fill_int: i
     };
     match failure {
         Some(m) => Err(cx.error(&m)),
-        None => Ok(()),
+        None => crate::connections::flush_dirty_outtext(cx),
     }
 }
 

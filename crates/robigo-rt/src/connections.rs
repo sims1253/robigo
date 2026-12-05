@@ -356,7 +356,7 @@ pub(crate) struct TextConn {
 /// (`None` = `NA_character_`, preserving encoding marks), current partial
 /// line, and optional target `(env, sym)`.
 pub(crate) struct OutTextConn {
-    pub(crate) lines: Vec<Option<(Vec<u8>, Encoding)>>,
+    pub(crate) lines: Vec<Option<(Vec<u8>, Option<Encoding>)>>,
     pub(crate) names: Option<Vec<Option<(Vec<u8>, Encoding)>>>,
     pub(crate) lastline: Vec<u8>,
     pub(crate) env: Option<Global>,
@@ -759,22 +759,48 @@ fn open_file(name: &[u8], mode: &str) -> std::io::Result<File> {
 
 // R: connections.c:file_open
 fn file_open(c: &mut Conn) -> OpenResult {
-    if c.description.is_empty() {
-        return Err("robigo: 'file(\"\")' (an anonymous file) is not implemented yet".into());
-    }
-    let name = expand_file_name(&c.description).0;
-    if name == b"stdin" {
-        return Err("robigo: 'file(\"stdin\")' is not implemented yet".into());
-    }
-    let shown = String::from_utf8_lossy(&name).into_owned();
-    let mut fp = match fopen(&name, &c.mode()) {
-        Ok(f) => f,
-        Err(e) => return Err(format!("cannot open file '{shown}': {}", strerror(&e))),
+    let mut fp = if c.description.is_empty() {
+        // R: connections.c:file_open anonymous temp file (unlinked on open)
+        if c.mode().is_empty() {
+            c.set_mode("w+");
+        }
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut opened = None;
+        for attempt in 0u64..1024 {
+            let p = dir.join(format!("robigo-anon-{pid}-{:p}-{attempt}", c as *const Conn));
+            match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p) {
+                Ok(f) => {
+                    let _ = std::fs::remove_file(&p);
+                    opened = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot open anonymous file: {}", strerror(&e))),
+            }
+        }
+        let Some(f) = opened else {
+            return Err("cannot open anonymous file".into());
+        };
+        c.c.canseek = 1;
+        c.c.save = crate::rconn::NO_SAVE;
+        stdio::Stream::open(f, "w+b").map_err(|e| format!("cannot open anonymous file: {}", strerror(&e)))?
+    } else {
+        let name = expand_file_name(&c.description).0;
+        if name == b"stdin" {
+            return Err("robigo: 'file(\"stdin\")' is not implemented yet".into());
+        }
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let mut fp = match fopen(&name, &c.mode()) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("cannot open file '{shown}': {}", strerror(&e))),
+        };
+        // isDir: fstat's S_ISDIR
+        if stdio::SysFile::stat(fp.fd()).is_ok_and(|m| m.is_dir) {
+            return Err(format!("cannot open file '{shown}': it is a directory"));
+        }
+        fp
     };
-    // isDir: fstat's S_ISDIR
-    if stdio::SysFile::stat(fp.fd()).is_ok_and(|m| m.is_dir) {
-        return Err(format!("cannot open file '{shown}': it is a directory"));
-    }
     let mode = c.mode();
     let m = mode.as_bytes();
     let mlen = m.len();
@@ -812,6 +838,10 @@ fn set_iconv(c: &mut Conn) {
     c.reencode = false;
     if !c.text() || enc.is_empty() || enc == "native.enc" {
         c.c.utf8out = 0;
+        return;
+    }
+    if enc.eq_ignore_ascii_case("UTF-8") || enc.eq_ignore_ascii_case("UTF8") {
+        // UTF-8 pass-through: keep utf8out as requested by caller (e.g. parse/readLines).
         return;
     }
     c.reencode = c.canread() || c.canwrite();
@@ -2109,6 +2139,22 @@ pub fn c_truncate(cx: &mut Cx, con: *mut RconnC) -> RResult<()> {
     conn_truncate_cx(cx, n)
 }
 
+/// `con->vfprintf(con, fmt, ...)` (pre-formatted bytes from `api.c`).
+// R: connections.c:Rconn_printf
+pub fn c_vfprintf(cx: &mut Cx, con: *mut RconnC, buf: &[u8]) -> RResult<c_int> {
+    let n = slot_c(cx, con)?;
+    printf_write(cx, n, buf)?;
+    Ok(buf.len().min(c_int::MAX as usize) as c_int)
+}
+
+/// `Rf_con_pushback(con, newLine, line)`.
+// R: connections.c:con_pushback
+pub fn c_push_back(cx: &mut Cx, con: *mut RconnC, new_line: bool, line: &[u8]) -> RResult<()> {
+    let n = slot_c(cx, con)?;
+    let r = with_conn(cx, n, |c| c.push_back_line(line, new_line))?;
+    r.map_err(|m| cx.error(&m))
+}
+
 /// `Rconn_seek(con, where, origin, rw)`: handles buffered text connections
 /// via `buff_seek`, then delegates to `conn_seek_inner`.
 // R: connections.c:Rconn_seek, buff_seek
@@ -2118,7 +2164,9 @@ fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) 
     if !buffered || rw == 2 {
         return conn_seek_inner(cx, n, where_pos, origin, rw);
     }
-    if where_pos.is_nan() {
+    // R: connections.c:buff_seek tests `ISNA(where)` (NA_REAL only, not NaN):
+    // `seek(con, NaN)` drops the read buffer and falls through to `con->seek`.
+    if robigo_text::is_na(where_pos) {
         return Ok(conn_seek_inner(cx, n, where_pos, origin, rw)? - unread_len);
     }
     if origin == 2 {
@@ -3526,7 +3574,7 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), W
             for part in parts {
                 for &b in *part {
                     if b == b'\n' {
-                        ot.lines.push(Some((std::mem::take(&mut ot.lastline), Encoding::Native)));
+                        ot.lines.push(Some((std::mem::take(&mut ot.lastline), None)));
                         ot.dirty = true;
                     } else {
                         ot.lastline.push(b);
@@ -4115,7 +4163,7 @@ fn encoding_arg(cx: &mut Cx, x: Root<'_>) -> RResult<String> {
 }
 
 fn check_encoding(cx: &mut Cx, enc: &str) -> RResult<()> {
-    if enc.is_empty() || enc == "native.enc" {
+    if enc.is_empty() || enc == "native.enc" || enc.eq_ignore_ascii_case("UTF-8") || enc.eq_ignore_ascii_case("UTF8") {
         Ok(())
     } else {
         Err(cx.error(&format!("robigo: connections with encoding '{enc}' are not implemented yet")))
@@ -4480,7 +4528,7 @@ fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
         };
         let had_last = !ot.lastline.is_empty();
         if had_last {
-            ot.lines.push(Some((std::mem::take(&mut ot.lastline), Encoding::Native)));
+            ot.lines.push(Some((std::mem::take(&mut ot.lastline), None)));
         }
         let u = if let (Some(env_g), Some(sym_g)) = (&ot.env, &ot.sym) {
             Some((
@@ -4823,15 +4871,21 @@ pub fn do_textconvalue(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 
 fn build_outtext_vec(
     cx: &mut Cx,
-    lines: &[Option<(Vec<u8>, Encoding)>],
+    lines: &[Option<(Vec<u8>, Option<Encoding>)>],
     names: Option<&[Option<(Vec<u8>, Encoding)>]>,
     out: Out<'_>,
 ) -> RResult<()> {
+    let utf8 = cx.locale().utf8;
     cx.build(out, |cx| {
         let mut v = cx.alloc_vector::<Char<'_>>(lines.len())?;
         for (idx, line) in lines.iter().enumerate() {
             let ch = match line {
-                Some((bytes, enc)) => cx.mk_char(bytes, *enc)?,
+                Some((bytes, Some(enc))) => cx.mk_char(bytes, *enc)?,
+                Some((bytes, None)) => {
+                    // R: connections.c:mkCharLocal (UTF-8 locale marks non-ASCII lines CE_UTF8)
+                    let enc = if utf8 && !bytes.is_ascii() { Encoding::Utf8 } else { Encoding::Native };
+                    cx.mk_char(bytes, enc)?
+                }
                 None => cx.na_string(),
             };
             v.set(idx, ch);

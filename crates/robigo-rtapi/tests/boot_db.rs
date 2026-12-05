@@ -308,12 +308,13 @@ fn a_user_profile_s_errors_end_it_as_in_gnu_r() {
 }
 
 /// The tree declares the default packages it has (scripts/rt-home-db.sh's
-/// line in etc/Renviron, R_DEFAULT_PACKAGES): none today, so a start with
-/// no R_DEFAULT_PACKAGES of its own attaches none and says nothing, and
-/// `library()` of one still fails as GNU R's does in a tree without it
-/// (find.package's short cut for the standard packages gives
-/// `.Library/stats`, which holds no installed package: recorded on 4.6.2
-/// with stats removed from the tree, in a throwaway container).
+/// line in etc/Renviron, R_DEFAULT_PACKAGES): datasets and utils today, so
+/// a start with no R_DEFAULT_PACKAGES of its own attaches them and says
+/// nothing, and `library()` of an uninstalled one (`stats`) still fails as
+/// GNU R's does in a tree without it (find.package's short cut for the
+/// standard packages gives `.Library/stats`, which holds no installed
+/// package: recorded on 4.6.2 with stats removed from the tree, in a
+/// throwaway container).
 #[test]
 fn the_default_start_attaches_the_packages_the_tree_has() {
     let expr = "cat(length(getOption('defaultPackages')), search(), '\\n'); \
@@ -323,7 +324,7 @@ fn the_default_start_attaches_the_packages_the_tree_has() {
     assert_eq!(
         (out.as_str(), err.as_str(), status),
         (
-            "0 .GlobalEnv Autoloads package:base \n\u{2018}stats\u{2019} is not a valid installed package \n",
+            "2 .GlobalEnv package:utils package:datasets Autoloads package:base \n\u{2018}stats\u{2019} is not a valid installed package \n",
             "",
             Some(0)
         )

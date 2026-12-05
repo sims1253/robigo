@@ -8,7 +8,11 @@ use crate::entry;
 use crate::errors::not_yet;
 use robigo_rt::rconn::{CMethods, RconnC};
 use robigo_rtcore::{Cx, Sexp};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+unsafe extern "C" {
+    pub(crate) fn robigo_rtapi_conn_vfprintf(con: *mut RconnC, format: *const c_char, ap: *mut c_void) -> c_int;
+}
 
 /// The methods every connection's `struct Rconn` points at, installed in
 /// `cx`'s isolate.
@@ -72,10 +76,23 @@ entry! {
         Err(not_yet(cx, "a connection's destroy method called from C"))
     }
 
-    /// `con->vfprintf(con, format, ap)`.
-    [3] fn robigo_rtapi_conn_vfprintf(con: *mut RconnC, format: *const c_char, ap: *mut c_void) -> c_int => |cx, _s| {
-        let _ = (con, format, ap);
-        Err(not_yet(cx, "a connection's vfprintf method called from C"))
+    /// `con->vfprintf` backend called from `api.c` after `vsnprintf`.
+    [3] fn robigo_rtapi_conn_write_formatted(con: *mut RconnC, ptr: *const c_char, len: usize) -> c_int => |cx, _s| {
+        let buf: &[u8] = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `api.c` passes a valid formatted buffer of `len` bytes.
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }
+        };
+        robigo_rt::connections::c_vfprintf(cx, con, buf)
+    }
+
+    /// `Rf_con_pushback(con, newLine, line)`.
+    // R: connections.c:con_pushback
+    [3] fn Rf_con_pushback(con: *mut RconnC, new_line: c_int, line: *const c_char) -> () => |cx, _s| {
+        // SAFETY: GNU R's `con_pushback` takes a NUL-terminated C string.
+        let bytes = if line.is_null() { &[][..] } else { unsafe { CStr::from_ptr(line) }.to_bytes() };
+        robigo_rt::connections::c_push_back(cx, con, new_line != 0, bytes)
     }
 
     /// `con->fgetc(con)` (`dummy_fgetc`).

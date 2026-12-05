@@ -1734,3 +1734,174 @@ void R_ReleaseFromMSet(SEXP x, SEXP mset)
     }
     /* not preserved */
 }
+
+/* ---- utils.so C API / internal helpers -------------------------------- */
+
+/* R: memory.c:IS_ASCII, IS_UTF8, ENC_KNOWN */
+int IS_ASCII(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_ASCII) != 0; }
+int IS_UTF8(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_UTF8) != 0; }
+int ENC_KNOWN(SEXP x) { return (RB_GP(x) & (ROBIGO_GP_CHAR_LATIN1 | ROBIGO_GP_CHAR_UTF8)) != 0; }
+
+/* R: memory.c:SET_TYPEOF */
+void SET_TYPEOF(SEXP x, int v)
+{
+    ((unsigned char *) (x))[ROBIGO_HDR_OFF_TYPE] = (unsigned char) v;
+}
+
+/* R: util.c:isBlankString */
+int Ri18n_iswctype(unsigned int wc, unsigned long desc);
+unsigned long Ri18n_wctype(const char *name);
+
+Rboolean Rf_isBlankString(const char *s)
+{
+    if (!s)
+        return 1;
+    const unsigned char *p = (const unsigned char *) s;
+    if (robigo_cg && robigo_cg->mbcslocale) {
+        unsigned long sp = Ri18n_wctype("space");
+        while (*p) {
+            unsigned int wc;
+            if (*p < 0x80) {
+                wc = *p++;
+            } else if ((*p & 0xe0) == 0xc0 && (p[1] & 0xc0) == 0x80) {
+                wc = ((unsigned int) (p[0] & 0x1f) << 6) | (p[1] & 0x3f);
+                p += 2;
+            } else if ((*p & 0xf0) == 0xe0 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80) {
+                wc = ((unsigned int) (p[0] & 0x0f) << 12) | ((unsigned int) (p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+                p += 3;
+            } else if ((*p & 0xf8) == 0xf0 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 && (p[3] & 0xc0) == 0x80) {
+                wc = ((unsigned int) (p[0] & 0x07) << 18) | ((unsigned int) (p[1] & 0x3f) << 12)
+                   | ((unsigned int) (p[2] & 0x3f) << 6) | (p[3] & 0x3f);
+                p += 4;
+            } else {
+                return 0;
+            }
+            if (!Ri18n_iswctype(wc, sp))
+                return 0;
+        }
+        return 1;
+    }
+    while (*p) {
+        unsigned char c = *p++;
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f')
+            return 0;
+    }
+    return 1;
+}
+
+/* R: util.c:acopy_string */
+char *Rf_acopy_string(const char *in)
+{
+    if (in && *in) {
+        char *out = R_alloc(strlen(in) + 1, sizeof(char));
+        strcpy(out, in);
+        return out;
+    }
+    return "";
+}
+
+/* R: RBufferUtils.h, memory.c:R_AllocStringBuffer, R_FreeStringBuffer */
+typedef struct {
+    char *data;
+    size_t bufsize;
+    size_t defaultSize;
+} robigo_string_buffer;
+
+void *R_AllocStringBuffer(size_t blen, robigo_string_buffer *buf)
+{
+    size_t blen1, bsize = buf->defaultSize;
+    if (blen == (size_t) -1)
+        robigo_rtapi_error("R_AllocStringBuffer( (size_t)-1 ) is no longer allowed");
+    if (blen * sizeof(char) < buf->bufsize)
+        return buf->data;
+    blen1 = blen = (blen + 1) * sizeof(char);
+    if (bsize > 0) {
+        blen = (blen / bsize) * bsize;
+        if (blen < blen1)
+            blen += bsize;
+    }
+    if (buf->data == NULL) {
+        buf->data = (char *) malloc(blen);
+        if (buf->data)
+            buf->data[0] = '\0';
+    } else {
+        buf->data = (char *) realloc(buf->data, blen);
+    }
+    buf->bufsize = blen;
+    if (!buf->data) {
+        buf->bufsize = 0;
+        Rf_error("could not allocate memory (%u %s) in C function 'R_AllocStringBuffer'",
+                 (unsigned int) (blen / 1024 / 1024), "Mb");
+    }
+    return buf->data;
+}
+
+void R_FreeStringBuffer(robigo_string_buffer *buf)
+{
+    if (buf->data != NULL) {
+        free(buf->data);
+        buf->bufsize = 0;
+        buf->data = NULL;
+    }
+}
+
+/* R: connections.c:Rconn_printf and con->vfprintf */
+int robigo_rtapi_conn_write_formatted(void *con, const char *ptr, size_t len);
+
+int robigo_rtapi_conn_vfprintf(void *con, const char *format, va_list ap)
+{
+    char stack_buf[4096];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(stack_buf, sizeof stack_buf, format, ap);
+    if (n < 0) {
+        va_end(ap2);
+        return -1;
+    }
+    if ((size_t) n < sizeof stack_buf) {
+        va_end(ap2);
+        return robigo_rtapi_conn_write_formatted(con, stack_buf, (size_t) n);
+    }
+    char *heap_buf = (char *) malloc((size_t) n + 1);
+    if (!heap_buf) {
+        va_end(ap2);
+        return -1;
+    }
+    int n2 = vsnprintf(heap_buf, (size_t) n + 1, format, ap2);
+    va_end(ap2);
+    if (n2 < 0) {
+        free(heap_buf);
+        return -1;
+    }
+    int res = robigo_rtapi_conn_write_formatted(con, heap_buf, (size_t) n2);
+    free(heap_buf);
+    return res;
+}
+
+int Rconn_printf(void *con, const char *format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+    /* Call con->vfprintf via robigo_rtapi_conn_vfprintf (all robigo connections
+     * install robigo_rtapi_conn_vfprintf as their vfprintf method). */
+    int res = robigo_rtapi_conn_vfprintf(con, format, ap);
+    va_end(ap);
+    return res;
+}
+
+/* R: Rinterface.h function pointers referenced by utils/src/stubs.c */
+static void robigo_no_history(SEXP call, SEXP op, SEXP args, SEXP rho)
+{
+    (void) call;
+    (void) op;
+    (void) args;
+    (void) rho;
+    robigo_rtapi_error("no history mechanism available");
+}
+
+SEXP (*ptr_do_dataentry)(SEXP, SEXP, SEXP, SEXP) = NULL;
+SEXP (*ptr_do_dataviewer)(SEXP, SEXP, SEXP, SEXP) = NULL;
+SEXP (*ptr_do_selectlist)(SEXP, SEXP, SEXP, SEXP) = NULL;
+void (*ptr_R_addhistory)(SEXP, SEXP, SEXP, SEXP) = NULL;
+void (*ptr_R_loadhistory)(SEXP, SEXP, SEXP, SEXP) = robigo_no_history;
+void (*ptr_R_savehistory)(SEXP, SEXP, SEXP, SEXP) = robigo_no_history;

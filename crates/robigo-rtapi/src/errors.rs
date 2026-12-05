@@ -200,6 +200,15 @@ entry! {
         cx.set_interrupt_pending();
         cx.check_user_interrupt()
     }
+
+    /// `UNIMPLEMENTED_TYPE(s, x)`: `util.c`'s type error.
+    // R: util.c:UNIMPLEMENTED_TYPE
+    [2] fn UNIMPLEMENTED_TYPE(s: *const c_char, x: Sexp) -> () => |cx, _s| {
+        // SAFETY: C's contract: NUL-terminated function name string.
+        let func = if s.is_null() { "" } else { &unsafe { CStr::from_ptr(s) }.to_string_lossy() };
+        let ty = robigo_rtbuiltins::util::type_to_char(x.bind(cx));
+        Err(cx.error(&format!("unimplemented type '{ty}' in '{func}'\n")))
+    }
 }
 
 /// `R_WarnLength` (`options(warning.length)`, the isolate's), which bounds

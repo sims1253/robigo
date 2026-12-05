@@ -54,11 +54,15 @@ def fresh(binary, root=ROOT):
     except OSError:
         return False
     need = [os.path.join(db, "library", "base", "R", f) for f in ("base", "base.rdb", "base.rdx")] + \
-        [os.path.join(db, "library", "compiler", "R", f) for f in ("compiler.rdb", "compiler.rdx")] + [
+        [os.path.join(db, "library", "compiler", "R", f) for f in ("compiler.rdb", "compiler.rdx")] + \
+        [os.path.join(db, "library", "utils", "R", f) for f in ("utils.rdb", "utils.rdx")] + \
+        [os.path.join(db, "library", "datasets", "data", f) for f in ("Rdata.rdb", "Rdata.rdx")] + \
+        [os.path.join(db, "library", "datasets", "Meta", "data.rds")] + [
             # (rt-home-db.sh's own freshness check requires the same files,
             # under its lock: a miss here only sends the scripts to decide)
             os.path.join(root, ".robigo", "rt-home-db-cache", "base.rtc"),
-            os.path.join(root, ".robigo", "rt-home-db-cache", "compiler.rtc")]
+            os.path.join(root, ".robigo", "rt-home-db-cache", "compiler.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "utils.rtc")]
     return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need)
 
 

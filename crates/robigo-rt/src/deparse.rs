@@ -1748,6 +1748,12 @@ fn usable_nice_names<'g>(cx: &'g Cx, nm: &Names<'g>, is_atomic: bool) -> bool {
 /// the print settings `pp`.
 // R: printutils.c:EncodeElement0
 pub fn encode_element(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, pp: &PrintParams, out: &mut Vec<u8>) {
+    encode_element0(cx, x, i, quote, b".", pp, out);
+}
+
+/// `EncodeElement0(x, indx, quote, dec)` with explicit decimal separator `dec`.
+// R: printutils.c:EncodeElement0
+pub fn encode_element0(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, dec: &[u8], pp: &PrintParams, out: &mut Vec<u8>) {
     match x.view() {
         robigo_rtcore::View::Lgl(v) => {
             let e = [v.get(i).0];
@@ -1762,7 +1768,7 @@ pub fn encode_element(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, pp: &PrintParams
         robigo_rtcore::View::Real(v) => {
             let e = [v.get(i)];
             let f = format_real(&e, 0, pp);
-            encode_real0(out, e[0], f, b".", pp);
+            encode_real0(out, e[0], f, dec, pp);
         }
         robigo_rtcore::View::Str(v) => {
             let c = v.get(i);
@@ -1773,7 +1779,7 @@ pub fn encode_element(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, pp: &PrintParams
         robigo_rtcore::View::Cplx(v) => {
             let z = v.get(i);
             let (fr, fi) = format_complex(&[(z.r, z.i)], 0, pp);
-            encode_complex(out, (z.r, z.i), fr, fi, b".", pp);
+            encode_complex(out, (z.r, z.i), fr, fi, dec, pp);
         }
         robigo_rtcore::View::Raw(v) => encode_raw(out, v.get(i), b""),
         _ => panic!("robigo: EncodeElement of a non-atomic vector"),

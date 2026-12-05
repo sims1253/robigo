@@ -648,10 +648,30 @@ fn check_option<'s>(
             };
             int(cx, s, k)?
         }
+        // R: options.c:641-646
+        b"editor" => {
+            if argi.bind(cx).sexptype() == STRSXP {
+                let first = argi.bind(cx).as_vector::<Char<'_>>().filter(|v| !v.is_empty()).map(|v| v.get(0));
+                let ok = first.is_some_and(|ch| ch != cx.na_string() && !ch.bytes().is_empty());
+                if !ok {
+                    return Err(cx.error("invalid value for 'editor'"));
+                }
+                let o = s.out(cx);
+                let r = o.root();
+                cx.build(o, |cx| {
+                    let ch = argi.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
+                    let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                    v.set(0, ch);
+                    Ok(v.finish().into())
+                })?;
+                r
+            } else {
+                s.root(cx, argi.bind(cx))
+            }
+        }
         b"OutDec"
         | b"prompt"
         | b"continue"
-        | b"editor"
         | b"contrasts"
         | b"max.contour.segments"
         | b"rl_word_breaks"

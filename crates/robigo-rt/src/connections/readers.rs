@@ -887,7 +887,7 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
                  s|
                  -> RResult<(
                     robigo_rtcore::Global,
-                    Vec<Option<(Vec<u8>, Encoding)>>,
+                    Vec<Option<(Vec<u8>, Option<Encoding>)>>,
                     Option<Vec<Option<(Vec<u8>, Encoding)>>>,
                 )> {
                     let sym = cx.install_rooted(s, &name_bytes)?;
@@ -912,7 +912,7 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
                                     if ch == cx.na_string() {
                                         lines.push(None);
                                     } else {
-                                        lines.push(Some((ch.bytes().to_vec(), ch.enc())));
+                                        lines.push(Some((ch.bytes().to_vec(), Some(ch.enc()))));
                                     }
                                 }
                             }

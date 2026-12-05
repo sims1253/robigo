@@ -1,0 +1,12 @@
+is.hashtab: TRUE FALSE 
+typhash: identical 
+numhash: 3 
+gethash: 1 nested 
+nomatch: NONE 
+after overwrite: 10 3 
+remhash hit/miss: TRUE FALSE 2 
+maphash count: 2 sorted keys: "alpha" | list(1L, "x") 
+after 50 inserts: 52 2 100 
+after clrhash: 0 TRUE 
+typhash address: address 
+address hit/miss: env1 TRUE 
