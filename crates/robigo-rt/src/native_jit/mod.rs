@@ -122,6 +122,8 @@ pub(crate) struct Helpers {
     pub r_pow: FuncId,
     pub myfmod: FuncId,
     pub myfloor: FuncId,
+    pub math1: FuncId,
+    pub logbase: FuncId,
 }
 
 /// Per-isolate Cranelift Tier 1 JIT engine, lazily installed via `Cx::ext`.
@@ -183,6 +185,8 @@ impl Engine {
         jb.symbol("robigo_jit_r_pow", abi::jit_r_pow as *const u8);
         jb.symbol("robigo_jit_myfmod", abi::jit_myfmod as *const u8);
         jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
+        jb.symbol("robigo_jit_math1", abi::jit_math1 as *const u8);
+        jb.symbol("robigo_jit_logbase", abi::jit_logbase as *const u8);
         let mut module = JITModule::new(jb);
 
         let ptr_ty = module.target_config().pointer_type();
@@ -201,6 +205,16 @@ impl Engine {
             module.declare_function("robigo_jit_r_pow", Linkage::Import, &sig_ctx_f64_2).expect("declare r_pow");
         let myfmod =
             module.declare_function("robigo_jit_myfmod", Linkage::Import, &sig_ctx_f64_2).expect("declare myfmod");
+        let logbase =
+            module.declare_function("robigo_jit_logbase", Linkage::Import, &sig_ctx_f64_2).expect("declare logbase");
+
+        let mut sig_ctx_u32_f64 = Signature::new(module.target_config().default_call_conv);
+        sig_ctx_u32_f64.params.push(AbiParam::new(ptr_ty));
+        sig_ctx_u32_f64.params.push(AbiParam::new(types::I32));
+        sig_ctx_u32_f64.params.push(AbiParam::new(types::F64));
+        sig_ctx_u32_f64.returns.push(AbiParam::new(types::F64));
+        let math1 =
+            module.declare_function("robigo_jit_math1", Linkage::Import, &sig_ctx_u32_f64).expect("declare math1");
 
         let mut sig_f64_2 = Signature::new(module.target_config().default_call_conv);
         sig_f64_2.params.push(AbiParam::new(types::F64));
@@ -215,7 +229,7 @@ impl Engine {
                 module: Some(module),
                 builder_ctx: FunctionBuilderContext::new(),
                 cl_ctx,
-                helpers: Helpers { poll_check, r_pow, myfmod, myfloor },
+                helpers: Helpers { poll_check, r_pow, myfmod, myfloor, math1, logbase },
                 next_fn: 0,
                 loops: HashMap::new(),
                 closures: HashMap::new(),
@@ -250,7 +264,7 @@ pub(crate) const fn loop_mask(cfg: Config) -> i32 {
     } else if cfg.eager {
         0
     } else {
-        127
+        31
     }
 }
 

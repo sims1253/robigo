@@ -540,7 +540,7 @@ fn bc_tick_backjmp_slow(
         poll(cx)?;
         cx.bc_evalcount().set(0);
     }
-    Ok(crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc))
+    crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)
 }
 
 /// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every
@@ -549,7 +549,9 @@ fn bc_tick_backjmp_slow(
 pub fn bc_tick_loop(cx: &mut Cx, i: usize) -> RResult<()> {
     if i & 1023 == 0 {
         poll(cx)?;
-        cx.bc_evalcount().set(0);
+        if i != 0 || cx.native_loop_mask() == 1023 {
+            cx.bc_evalcount().set(0);
+        }
     }
     Ok(())
 }

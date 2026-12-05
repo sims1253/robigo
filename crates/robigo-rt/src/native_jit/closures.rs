@@ -24,7 +24,7 @@ use super::abi::{
     JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEPTH_BUDGET, OFF_CTX_POLL_PTR, OFF_CTX_STATUS,
     OFF_CTX_VISIBLE, STATUS_BAIL, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE,
 };
-use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_relop, emit_to_lgl};
+use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_math1, emit_relop, emit_to_lgl, math1_supported};
 use super::{CLOSURE_THRESHOLD, ensure_engine};
 use crate::code::View;
 use crate::ir::{F_CLR_B, F_CLR_C, F_VIS, Op, Profile, Reg};
@@ -43,10 +43,10 @@ use robigo_rtcore::{Cx, RResult, Slot, Tag};
 use std::collections::HashMap;
 
 /// Maximum formals supported by Tier 1 native closures.
-const MAX_ARGS: usize = 4;
+pub(crate) const MAX_ARGS: usize = 4;
 /// Maximum recursion depth allowed inside a single native closure invocation
 /// (keeps C stack usage strictly bounded well below `R_CStackLimit`).
-const MAX_NATIVE_DEPTH: i32 = 2000;
+pub(crate) const MAX_NATIVE_DEPTH: i32 = 2000;
 
 /// Cache key: code stamp (never bare pointer, §9.3) + specialized argument types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,15 +61,72 @@ pub(crate) struct ClosureKey {
 type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
 pub(crate) struct CompiledClosure {
+    pub(crate) func_id: FuncId,
     code_ptr: ClosureFn,
-    ret_ty: JType,
+    pub(crate) ret_ty: JType,
     /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
-    self_sym: Option<Sexp>,
+    pub(crate) self_sym: Option<Sexp>,
     /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
     /// that must still resolve to base's bindings in `fun`'s enclosure.
-    guard_syms: Vec<Sexp>,
+    pub(crate) guard_syms: Vec<Sexp>,
     /// `Cx::watched_changes()` at compile time.
     watched: u64,
+}
+
+/// Metadata for a pure scalar closure compiled to be called directly from a
+/// native loop (`loops.rs`).
+pub(crate) struct PureCallee {
+    pub(crate) func_id: FuncId,
+    pub(crate) self_sym: Option<Sexp>,
+    pub(crate) guard_syms: Vec<Sexp>,
+}
+
+/// Analyze a closure as a pure scalar callee for a compiled loop (does NOT
+/// require the closure to contain a loop or self-recursion).
+///
+/// # Safety
+/// `fun` and `code` are live objects of this isolate.
+pub(crate) unsafe fn probe_pure_callee(
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<(JType, Option<Sexp>, Vec<Sexp>)> {
+    // SAFETY: caller guarantees `fun` and `code` are live.
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false) }?;
+    Some((plan.ret_ty, plan.self_sym, plan.guard_syms))
+}
+
+/// Compile (or reuse from `inner.closures`) a pure scalar closure so a native
+/// loop can call its Cranelift `FuncId` directly without crossing FFI.
+///
+/// # Safety
+/// `fun` and `code` are live objects of this isolate.
+pub(crate) unsafe fn compile_pure_callee(
+    inner: &mut super::EngineInner,
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    stamp: u64,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+    cfg: super::Config,
+) -> Option<PureCallee> {
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types };
+    if let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key)
+        && cc.watched == cx.watched_changes()
+    {
+        return Some(PureCallee { func_id: cc.func_id, self_sym: cc.self_sym, guard_syms: cc.guard_syms.clone() });
+    }
+    // SAFETY: caller guarantees `fun` and `code` are live.
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false) }?;
+    // SAFETY: `code` is live.
+    let cc = unsafe { compile_closure(inner, cx, code, &plan, cfg) }?;
+    let out = PureCallee { func_id: cc.func_id, self_sym: cc.self_sym, guard_syms: cc.guard_syms.clone() };
+    inner.stats.closures_compiled += 1;
+    inner.closures.insert(key, ClosureEntry::Compiled(cc));
+    Some(out)
 }
 
 pub(crate) enum ClosureEntry {
@@ -258,7 +315,7 @@ unsafe fn try_call_hot(
         // Analyze BEFORE calling `ensure_engine(cx)` so rejected closures
         // NEVER allocate a Cranelift `JITModule` (keeps `binarytrees.R` RSS flat!).
         // SAFETY: `code` and `fun` are live objects.
-        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types) };
+        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true) };
         let Some(plan) = plan else {
             if let Some(eng) = cx.ext::<super::Engine>() {
                 let mut inner = eng.inner.borrow_mut();
@@ -437,6 +494,7 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::GetFun
             | Op::Arith
             | Op::Arith1
+            | Op::Math1
             | Op::Relop
             | Op::Not
             | Op::Logic
@@ -560,11 +618,31 @@ unsafe fn analyze_closure(
     code: Sexp,
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
+    require_loop_or_rec: bool,
 ) -> Option<ClosurePlan> {
     // SAFETY: `code` and `fun` are live objects.
     let v = unsafe { View::of(code) };
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
         return None;
+    }
+    // Verify exact positional arity (`== nargs`, no `...` formal) for both
+    // standalone and direct loop calls.
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    // SAFETY: `fun.car()` is `fun`'s live formals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        let mut nf = 0usize;
+        while f != nil {
+            if nf == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                return None;
+            }
+            nf += 1;
+            f = f.cdr();
+        }
+        if nf == 0 || nf != nargs {
+            return None;
+        }
     }
     let shape = v.shape;
     // SAFETY: `shape` is a live VECSXP of symbols.
@@ -682,6 +760,11 @@ unsafe fn analyze_closure(
                     return None;
                 }
             }
+            Op::Math1 => {
+                if !math1_supported(ins.g, ins.c) {
+                    return None;
+                }
+            }
             Op::Relop => {
                 if !matches!(ins.g as u8, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP) {
                     return None;
@@ -698,7 +781,7 @@ unsafe fn analyze_closure(
         }
     }
 
-    if self_sym.is_none() && !has_loop {
+    if require_loop_or_rec && self_sym.is_none() && !has_loop {
         return None;
     }
 
@@ -827,6 +910,17 @@ unsafe fn analyze_closure(
                     let tb = state[ins.b as usize]?;
                     state[ins.a as usize] = Some(if tb == JType::Real { JType::Real } else { JType::Int });
                     clear_bc(&mut state);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Math1 => {
+                    let _ = state[ins.b as usize]?;
+                    if ins.c == 2 {
+                        let _ = state[(ins.b + 1) as usize]?;
+                    }
+                    for r in ins.b..ins.b + ins.c {
+                        state[r as usize] = None;
+                    }
+                    state[ins.a as usize] = Some(JType::Real);
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::Relop | Op::Logic => {
@@ -1039,6 +1133,9 @@ unsafe fn compile_closure(
     let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
     let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
     let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+    let math1_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.math1, &mut inner.cl_ctx.func);
+    let logbase_ref =
+        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.logbase, &mut inner.cl_ctx.func);
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
@@ -1286,6 +1383,21 @@ unsafe fn compile_closure(
                     }
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
+                Op::Math1 => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let arg2 = if ins.c == 2 {
+                        let tc = rtypes[(ins.b + 1) as usize].unwrap();
+                        Some((read_reg(&mut fb, ins.b + 1, tc), tc))
+                    } else {
+                        None
+                    };
+                    let res = emit_math1(&mut fb, ctx_ptr, ins.g, vb, tb, arg2, bail_blk, math1_ref, logbase_ref);
+                    write_reg(&mut fb, ins.a, JType::Real, res);
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(vis_var, vt);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
                 Op::Relop => {
                     let tb = rtypes[ins.b as usize].unwrap();
                     let tc = rtypes[ins.c as usize].unwrap();
@@ -1470,6 +1582,7 @@ unsafe fn compile_closure(
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };
 
     Some(CompiledClosure {
+        func_id,
         code_ptr,
         ret_ty: plan.ret_ty,
         self_sym: plan.self_sym,

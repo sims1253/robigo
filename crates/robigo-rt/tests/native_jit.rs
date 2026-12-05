@@ -381,3 +381,288 @@ fn real_modulus_precision_loss_warning_deopts() {
     "#;
     assert_eq!(jit.err(code), vm.err(code));
 }
+
+#[test]
+fn toplevel_global_env_loops_and_locked_binding() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Top-level scalar and vector-subassign loops in `R_GlobalEnv` (non-slot env).
+    let code = r#"
+        s <- 0
+        for (i in 1:100) s <- s + i * 2
+        x <- .Internal(vector("double", 50L))
+        for (i in 1:50) x[i] <- i * 0.5
+        s + x[1L] + x[50L]
+    "#;
+    let res = jit.val(code);
+    assert_eq!(res, real(10100.0 + 0.5 + 25.0));
+    assert_eq!(res, vm.val(code));
+    assert!(native_jit::stats(jit.cx()).loops_compiled >= 2);
+    if std::env::var("ROBIGO_NO_INPLACE").as_deref() != Ok("1") {
+        assert_eq!(native_jit::stats(jit.cx()).loop_deopts, 0);
+    }
+
+    // Locked binding in `R_GlobalEnv` must raise R's error rather than silently mutating.
+    let locked = r#"
+        z <- 0L
+        .Internal(lockBinding(quote(z), globalenv()))
+        for (i in 1:5) if (i > 1L) z <- z + 1L
+    "#;
+    let err = jit.err(locked);
+    assert!(err.contains("locked binding"), "unexpected error: {err}");
+    assert_eq!(err, vm.err(locked));
+}
+
+#[test]
+fn math1_and_abs_trunc_and_nan_warning_deopt() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let code = r#"
+        f <- function(n) {
+            s <- 0
+            for (i in 1:n) {
+                x <- i * 1.25
+                s <- s + sqrt(x) + floor(x) + ceiling(x) + abs(-x) + trunc(x) + exp(0.01 * i) + log(x) + log(x, 2) + sin(x) + cos(x)
+            }
+            s
+        }
+        f(20L)
+    "#;
+    assert_eq!(jit.val(code), vm.val(code));
+    assert!(native_jit::stats(jit.cx()).loops_compiled >= 1);
+    assert_eq!(native_jit::stats(jit.cx()).loop_deopts, 0);
+
+    // `sqrt(-1)` inside a native loop must deopt so `options(warn = 2)` turns "NaNs produced" into an error.
+    let warn_code = r#"
+        .Internal(options(list(warn = 2L)))
+        g <- function() {
+            s <- 0
+            for (i in 1:5) {
+                v <- if (i == 4L) -1 else 4
+                s <- s + sqrt(v)
+            }
+            s
+        }
+        g()
+    "#;
+    assert_eq!(jit.err(warn_code), vm.err(warn_code));
+}
+
+#[test]
+fn nested_for_loops_and_mid_inner_deopt() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Nested `for` loops with both dynamic `(i + 1):n` and constant-folded `1:4`,
+    // plus expression index `x[i + 1L] <- ...` and logical vector `l[j]`.
+    let code = r#"
+        f <- function(n) {
+            x <- .Internal(vector("double", n + 1L))
+            l <- .Internal(vector("logical", n))
+            s <- 0
+            for (step in 1:5) {
+                for (i in 1:4) {
+                    for (j in (i + 1L):n) {
+                        l[j] <- (j %% 2L == 0L)
+                        if (l[j]) s <- s + sqrt(i * j)
+                    }
+                    x[i + 1L] <- s
+                }
+            }
+            x[5L] + i + j
+        }
+        f(8L)
+    "#;
+    assert_eq!(jit.val(code), vm.val(code));
+    assert!(native_jit::stats(jit.cx()).loops_compiled >= 1);
+
+    // Deopt mid-inner-loop (integer overflow) must materialize the inner `for` state
+    // cleanly so the VM resumes at the exact inner iteration and produces the exact result.
+    let deopt_inner = r#"
+        g <- function() {
+            acc <- 2147483645L
+            cnt <- 0L
+            for (i in 1:3) {
+                for (j in 1:4) {
+                    acc <- acc + 1L
+                    cnt <- cnt + 1L
+                }
+            }
+            c(cnt, i, j)
+        }
+        g()
+    "#;
+    assert_eq!(jit.val(deopt_inner), vm.val(deopt_inner));
+    assert!(native_jit::stats(jit.cx()).loop_deopts >= 1);
+}
+
+#[test]
+fn pure_closure_call_inside_loop_and_rebind_invalidation() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let code = r#"
+        a <- function(i, j) 1 / ((i + j) * (i + j + 1) / 2 + i + 1)
+        run <- function(n) {
+            out <- .Internal(vector("double", n))
+            for (i in 0:(n - 1L)) {
+                s <- 0
+                for (j in 0:(n - 1L)) s <- s + a(i, j)
+                out[i + 1L] <- s
+            }
+            out[1L] + out[n]
+        }
+        # Warm `a` so it is bytecode-compiled before `run`'s loops compile.
+        a(0L, 0L); a(1L, 1L)
+        run(20L)
+    "#;
+    assert_eq!(jit.val(code), vm.val(code));
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).loops_compiled >= 1);
+        assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+    }
+
+    // Rebinding `a` must immediately invalidate the compiled loop's direct call.
+    let rebind = r#"
+        a <- function(i, j) i + j
+        run(10L)
+    "#;
+    assert_eq!(jit.val(rebind), vm.val(rebind));
+}
+
+#[test]
+fn sol_review_soundness_regressions() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S1: deferred VM stack reference (`x + { for (...) x[i] <- ...; x }`) must not mutate left operand in place.
+    let s1 = r#"
+        f1 <- function() {
+            x <- .Internal(vector("double", 70L))
+            for (k in 1:70) x[k] <- 0
+            sum(x + { for (i in 1:70) if (i > 50L) x[i] <- 10; x })
+        }
+        f1()
+    "#;
+    let r1 = jit.val(s1);
+    assert_eq!(r1, real(200.0));
+    assert_eq!(r1, vm.val(s1));
+
+    // S2: deopt in the body of the FINAL inner iteration (`idx == len`) and singleton `i:i` inner loop.
+    let s2 = r#"
+        f2 <- function() {
+            acc <- 2147483646L
+            cnt <- 0L
+            for (i in 1:2) {
+                for (j in 1:2) {
+                    acc <- acc + 1L
+                    cnt <- cnt + 1L
+                }
+            }
+            c(cnt, i, j)
+        }
+        f2()
+    "#;
+    assert_eq!(jit.val(s2), vm.val(s2));
+
+    let s2b = r#"
+        f2b <- function() {
+            acc <- 2147483646L
+            cnt <- 0L
+            for (i in 1:3) {
+                for (j in i:i) {
+                    acc <- acc + 1L
+                    cnt <- cnt + 1L
+                }
+            }
+            c(cnt, i, j)
+        }
+        f2b()
+    "#;
+    assert_eq!(jit.val(s2b), vm.val(s2b));
+
+    // S3: nested loops sharing an induction variable must not corrupt the outer value.
+    let s3 = r#"
+        f3 <- function() {
+            s <- 0L
+            for (i in 1:3) {
+                if (i < 3L) for (i in 1:2) s <- s + i
+            }
+            c(s, i)
+        }
+        f3()
+    "#;
+    assert_eq!(jit.val(s3), vm.val(s3));
+
+    // S4: vector operand in compound BcAssign index expression must reject cleanly (no panic).
+    let s4 = r#"
+        f4 <- function() {
+            x <- .Internal(vector("double", 10L))
+            v <- c(1L, 2L)
+            for (i in 1:5) x[i + v] <- 1
+            x[3L]
+        }
+        f4()
+    "#;
+    assert_eq!(jit.val(s4), vm.val(s4));
+
+    // S5: `1:i` evaluated in a hot loop without an inner `ForPrep` must not panic.
+    let s5 = r#"
+        f5 <- function() {
+            s <- 0L
+            for (i in 1:20) { 1:i; s <- s + i }
+            s
+        }
+        f5()
+    "#;
+    let r5 = jit.val(s5);
+    assert_eq!(r5, int(210));
+    assert_eq!(r5, vm.val(s5));
+
+    // S6: direct loop call to a closure with `...` formals must not bypass positional matching.
+    let s6 = r#"
+        dots_fn <- function(..., x) x + 1L
+        dots_fn(x = 1L); dots_fn(x = 2L)
+        f6 <- function() {
+            s <- 0L
+            for (i in 1:5) s <- s + dots_fn(i, 2L)
+            s
+        }
+        f6()
+    "#;
+    assert_eq!(jit.err(s6), vm.err(s6));
+
+    // S7: direct loop call whose call-site symbol or recursive `self_sym` is overwritten by an inner `for`.
+    let s7 = r#"
+        f7 <- function() {
+            a <- function(x) x + 1L
+            a(1L); a(2L)
+            s <- 0L
+            for (i in 1:3) {
+                s <- s + a(i)
+                for (a in 1:2) s <- s + a
+            }
+            s
+        }
+        f7()
+    "#;
+    assert_eq!(jit.err(s7), vm.err(s7));
+
+    let s7b = r#"
+        f7b <- function() {
+            rec <- function(x) if (x <= 0L) 0L else x + rec(x - 1L)
+            alias <- rec
+            rec(2L); rec(2L)
+            s <- 0L
+            for (i in 1:3) {
+                s <- s + alias(2L)
+                for (rec in 1:2) s <- s + rec
+            }
+            s
+        }
+        f7b()
+    "#;
+    assert_eq!(jit.err(s7b), vm.err(s7b));
+}
