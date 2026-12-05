@@ -50,6 +50,7 @@ mod gram;
 mod internet;
 mod memory;
 mod rdynload;
+mod s4;
 mod sysutils;
 mod trycatch;
 mod unwind;
@@ -117,6 +118,7 @@ use gram::*;
 use internet::*;
 use memory::*;
 use rdynload::*;
+use s4::*;
 use sysutils::*;
 use trycatch::*;
 use unwind::*;
@@ -427,7 +429,16 @@ exports! {
     // registration.c: base's routines (rdynload.rs)
     (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
     (entry 1), true => robigo_rtapi_base_R_removeTaskCallback;
-    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames;
+    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames
+        base_fortran_dqrcf base_fortran_dqrdc2 base_fortran_dqrqty base_fortran_dqrqy
+        base_fortran_dqrrsd base_fortran_dqrxb base_fortran_dtrco;
+    // objects.c, attrib.c: S4 C API (s4.rs)
+    (leaf), false => isMethodsDispatchOn R_set_quick_method_check R_primitive_methods
+        R_primitive_generic R_deferred_default_method;
+    (entry 1), true => R_getClassDef_R R_getClassDef R_do_MAKE_CLASS R_do_new_object;
+    (entry 2), true => R_set_standardGeneric_ptr R_has_slot R_do_slot R_isVirtualClass R_S4_extends R_getS4DataSlot;
+    (entry 3), true => Rf_asS4 R_do_slot_assign R_extends;
+    (entry 5), true => R_set_prim_method;
 }
 
 /// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,

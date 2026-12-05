@@ -1,0 +1,67 @@
+[1] TRUE
+[1] TRUE
+[1] FALSE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] FALSE
+$x
+[1] 10 20 30
+
+$n
+[1] 3
+
+$out
+[1] 60
+
+[1] 10 20 30
+[1] 3 5 7
+attr(,"tag")
+[1] "keep"
+[1] "keep"
+[1] 1.5 2.5 3.5
+attr(,"tag")
+[1] "keep"
+[1] FALSE  TRUE    NA
+[1] 02 0b 00
+[1] 1-2i 3+4i
+[1] "HELLO" "WORLD" ""     
+[1] "hello" "world" ""     
+[1] 3 5
+attr(,"Csingle")
+[1] TRUE
+[1] 5
+[1] "NAs in foreign function call (arg 1)"
+[1] "wrong type for argument 1 in call to c_add_int"
+[1] "Incorrect number of arguments (2), expecting 3 for 'c_add_int'"
+[1] 6
+[1] 10
+[1] "ABC"
+[1] "no active or default device"
+[1] "no active or default device"
+[1] "no active or default device"
+[1] "no active device and default getOption(\"device\") is invalid"
+[[1]]
+[1] FALSE
+
+[[2]]
+[1] TRUE
+
+[[3]]
+[1] 99
+
+[[4]]
+[1] TRUE
+
+[[1]]
+[1] FALSE
+
+[[2]]
+[1] TRUE
+
+[[3]]
+NULL
+
+[[4]]
+[1] TRUE
+

@@ -207,6 +207,8 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("prmatrix", crate::print::do_prmatrix, Inline::None, 111, 6),
     builtin("deparse", crate::builtin::do_deparse, Inline::None, 11, 5),
     builtin("dput", crate::builtin::do_dput, Inline::None, 111, 3),
+    builtin("dump", crate::builtin::do_dump, Inline::None, 111, 5),
+    builtin("inspect", crate::inspect::do_inspect, Inline::None, 111, -1),
     // main.c: {"quit", do_quit, 0, 111, 3, ...}
     builtin("quit", crate::repl::do_quit, Inline::None, 111, 3),
     builtin("enableJIT", crate::jit::do_enablejit, Inline::None, 11, 1),
@@ -306,9 +308,13 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("detach", crate::search::do_detach, Inline::None, 111, 1),
     builtin("search", crate::search::do_search, Inline::None, 11, 0),
     builtin("mkUnbound", crate::search::do_mkunbound, Inline::None, 111, 1),
-    // builtin.c, objects.c (L2: parse()'s and attach()'s)
+    // builtin.c, objects.c (L2: parse()'s and attach()'s; M4: S4 runtime)
     special_fn("expression", crate::specials::do_expression, 0, -1),
-    builtin(".isMethodsDispatchOn", crate::specials::do_s4on, Inline::None, 1, -1),
+    builtin(".isMethodsDispatchOn", crate::s4::do_s4on, Inline::None, 1, -1),
+    builtin(".cache_class", crate::s4::do_cache_class, Inline::None, 1, 2),
+    builtin(".class2", crate::s4::do_class2, Inline::None, 1, 1),
+    builtin("setS4Object", crate::s4::do_set_s4_object, Inline::None, 11, 3),
+    builtin("standardGeneric", crate::s4::do_standard_generic, Inline::None, 201, -1),
     builtin("R.home", crate::platform::do_rhome, Inline::None, 11, 0),
     builtin("dir.exists", crate::platform::do_direxists, Inline::None, 11, 1),
     builtin("dir.create", crate::platform::do_dircreate, Inline::None, 111, 4),

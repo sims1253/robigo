@@ -44,6 +44,7 @@ pub struct Routine {
     pub name: Vec<u8>,
     pub fun: *const c_void,
     pub num_args: i32,
+    pub types: Option<Box<[u32]>>,
 }
 
 /// One interface's routines, as `R_registerRoutines` copied them.
@@ -165,7 +166,7 @@ pub fn loaded_dlls(cx: &Cx) -> Vec<(String, String)> {
 /// `R_init_base`), and Rdynload.c's builtins bound.
 // R: Rdynload.c:InitDynload, registration.c:R_init_base
 pub(crate) fn install(cx: &mut Cx) {
-    let call = |name: &[u8], fun: *const c_void, num_args| Routine { name: name.to_vec(), fun, num_args };
+    let call = |name: &[u8], fun: *const c_void, num_args| Routine { name: name.to_vec(), fun, num_args, types: None };
     // R_registerRoutines sets useDynamicLookup from the handle; R_init_base's
     // R_useDynamicSymbols(dll, FALSE) and R_forceSymbols(dll, TRUE)
     let base = DllInfo::new("base".into(), "base".into(), std::ptr::null_mut(), false, true);
@@ -301,15 +302,16 @@ crate::entry! {
     }
 }
 
-/// A LINPACK routine base registers: unreachable while `.Fortran` raises
-/// "not implemented" before it calls a routine.
+/// A LINPACK routine base registers: raises a catchable R error until
+/// LINPACK is implemented (never aborts the process).
 macro_rules! linpack {
-    ($($f:ident),*) => {$(
-        extern "C" fn $f() {
-            eprintln!(concat!("robigo: LINPACK's '", stringify!($f), "' is not implemented yet"));
-            std::process::abort();
-        }
-    )*};
+    ($($f:ident),*) => {
+        crate::entry! {$(
+            [0] fn $f() -> () => |cx, _s| {
+                Err(not_yet(cx, concat!("LINPACK's '", stringify!($f), "'")))
+            }
+        )*}
+    };
 }
 linpack!(
     base_fortran_dqrcf,
@@ -1222,7 +1224,7 @@ const _: () = {
 unsafe fn copy_table<T>(
     defs: *const T,
     name: impl Fn(&T) -> *const c_char,
-    entry: impl Fn(&T) -> (*const c_void, c_int),
+    entry: impl Fn(&T) -> (*const c_void, c_int, *const u32),
 ) -> Routines {
     let mut out = Vec::new();
     if defs.is_null() {
@@ -1232,8 +1234,14 @@ unsafe fn copy_table<T>(
     unsafe {
         let mut p = defs;
         while !name(&*p).is_null() {
-            let (fun, n) = entry(&*p);
-            out.push(Routine { name: CStr::from_ptr(name(&*p)).to_bytes().to_vec(), fun, num_args: n.max(-1) });
+            let (fun, n, types_ptr) = entry(&*p);
+            let num_args = n.max(-1);
+            let types = if !types_ptr.is_null() && num_args > 0 {
+                Some(std::slice::from_raw_parts(types_ptr, num_args as usize).to_vec().into_boxed_slice())
+            } else {
+                None
+            };
+            out.push(Routine { name: CStr::from_ptr(name(&*p)).to_bytes().to_vec(), fun, num_args, types });
             p = p.add(1);
         }
     }
@@ -1263,8 +1271,8 @@ crate::entry! {
             let info = &*info.cast_const().cast::<DllInfo>();
             info.dynamic_lookup.set(!info.handle.is_null());
             info.force_symbols.set(false);
-            let c = |d: &CMethodDef| (d.fun, d.num_args);
-            let k = |d: &CallMethodDef| (d.fun, d.num_args);
+            let c = |d: &CMethodDef| (d.fun, d.num_args, d.types.cast::<u32>());
+            let k = |d: &CallMethodDef| (d.fun, d.num_args, std::ptr::null::<u32>());
             let mut tables = info.tables.borrow_mut();
             let mut old = std::mem::take(&mut *tables);
             if !croutines.is_null() {

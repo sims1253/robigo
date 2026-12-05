@@ -1,0 +1,31 @@
+[1] "+"   "sin" "+"   "x"   "*"   "y"   "x"   "cos" "z"  
+[1] "x" "y" "x" "z"
+[1] "+"   "sin" "+"   "x"   "*"   "y"   "x"   "cos" "z"  
+[1] "+"   "sin" "+"  
+character(0)
+[1] "x" "y" "z"
+[1] "+" "a" "b" "*" "c" "a"
+character(0)
+a <-
+1:3
+b <-
+list(x = "hi", y = TRUE)
+`non synt` <-
+42L
+[1] "a"        "b"        "non synt"
+[1] "a" "b"
+[1] TRUE
+[1] TRUE
+a <-
+1:3
+[1] "a"
+[1] "object 'no_such_var' not found"
+[1] ""
+[1] "use of NULL environment is defunct"
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE

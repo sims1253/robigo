@@ -458,3 +458,86 @@ pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
         })
     })
 }
+
+/// `.Internal(all.names(expr, functions, max.names, unique))` (also backs
+/// `all.vars` with `functions = FALSE`).
+// R: list.c:do_allnames, namewalk
+pub fn do_allnames(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("all.names", true).check_arity(cx, call, args)?;
+    let include_functions = match crate::util::as_logical(cx, args.get(cx, 1)) {
+        i32::MIN => false,
+        v => v != 0,
+    };
+    let max_count_i = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
+    let max_count = if max_count_i == -1 {
+        usize::MAX
+    } else if max_count_i < 0 || max_count_i == i32::MIN {
+        0
+    } else {
+        max_count_i as usize
+    };
+    let unique_names = match crate::util::as_logical(cx, args.get(cx, 3)) {
+        i32::MIN => true,
+        v => v != 0,
+    };
+    fn walk<'g>(
+        cx: &'g Cx,
+        s: Ref<'g>,
+        include_functions: bool,
+        max_count: usize,
+        unique_names: bool,
+        collected: &mut Vec<Char<'g>>,
+    ) {
+        if collected.len() >= max_count {
+            return;
+        }
+        match s.sexptype() {
+            SYMSXP => {
+                let name = s.as_sym().unwrap().name(cx);
+                if name.bytes().is_empty() {
+                    return;
+                }
+                if unique_names && collected.contains(&name) {
+                    return;
+                }
+                collected.push(name);
+            }
+            LANGSXP => {
+                let mut cur = s;
+                if !include_functions {
+                    cur = match cur.as_cons() {
+                        Some(c) => c.cdr(),
+                        None => return,
+                    };
+                }
+                while let Some(c) = cur.as_cons() {
+                    walk(cx, c.car(), include_functions, max_count, unique_names, collected);
+                    if collected.len() >= max_count {
+                        return;
+                    }
+                    cur = c.cdr();
+                }
+            }
+            EXPRSXP => {
+                let v = s.as_vector::<Ref<'_>>().unwrap();
+                for i in 0..v.len() {
+                    walk(cx, v.get(i), include_functions, max_count, unique_names, collected);
+                    if collected.len() >= max_count {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let expr = args.root(0);
+    cx.build(out, |cx| {
+        let mut collected = Vec::new();
+        walk(cx, expr.bind(cx), include_functions, max_count, unique_names, &mut collected);
+        let mut v = cx.alloc_vector::<Char<'_>>(collected.len())?;
+        for (i, c) in collected.into_iter().enumerate() {
+            v.set(i, c);
+        }
+        Ok(v.finish().into())
+    })
+}

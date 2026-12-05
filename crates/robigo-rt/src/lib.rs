@@ -62,6 +62,7 @@ pub mod fin;
 pub mod fold;
 mod format;
 mod inline;
+mod inspect;
 pub mod ir;
 pub mod jit;
 pub mod jitcache;
@@ -80,6 +81,7 @@ pub mod purity;
 pub mod rconn;
 pub mod reader;
 pub mod repl;
+pub mod s4;
 pub mod search;
 pub mod serialize;
 pub mod source;
@@ -208,9 +210,10 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
     });
-    // the connection table and the lazy-load databases' cache (L1)
+    // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
     cx.set_ext(serialize::RdbCache::default());
+    cx.set_ext(s4::S4State::default());
     // the evaluator, closure application and forcing behind the isolate's
     // hook table (B1's), for the code below `rt`: environments' active
     // bindings and `findFun`'s promises, the builtins' callbacks

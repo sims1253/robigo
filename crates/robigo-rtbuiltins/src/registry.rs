@@ -571,6 +571,7 @@ pub static BUILTINS: &[Builtin] = &[
     row("parent.frame", context::do_parentframe, 0, 11, 1, FUNCALL, Env),
     // builtin.c, array.c, util.c
     row("vector", builtin::do_makevector, 0, 11, 2, FUNCALL, Pure),
+    row("all.names", builtin::do_allnames, 0, 11, 4, FUNCALL, Pure),
     row("length", builtin::do_length, 0, 1, 1, FUNCALL, Pure),
     row("environment", builtin::do_envir, 0, 11, 1, FUNCALL, Env),
     row("formals", builtin::do_formals, 0, 11, 1, FUNCALL, Pure),
