@@ -145,7 +145,7 @@ impl<'a> Input<'a> {
 /// What a console read gives: a line, the end of the input, or a user
 /// interrupt while it waited, after which the console starts a new
 /// statement at a new prompt (its jump landed at the top level).
-enum Read {
+pub(crate) enum Read {
     Line(Vec<u8>),
     End,
     Reset,
@@ -185,7 +185,7 @@ pub fn run_console(cx: &mut Cx, input: &mut Input<'_>) -> bool {
     let mut prompt_type = 1;
     // Rf_ReplIteration: the next line is read once the last is used up
     loop {
-        let line = match read_console(cx, input, prompt_type) {
+        let line = match read_console(cx, input, prompt_type, 0) {
             Ok(Read::Line(line)) => line,
             Ok(Read::End) => break,
             Ok(Read::Reset) => {
@@ -276,7 +276,7 @@ pub fn run_console(cx: &mut Cx, input: &mut Input<'_>) -> bool {
                         error_at_top_after(cx, &warnings, crate::reader::NON_ASCII_REFUSED);
                         false
                     } else {
-                        eval_statement(cx, &exprs[0], &iob, &warnings, savestack)
+                        eval_statement_with_input(cx, input, &exprs[0], &iob, &warnings, savestack)
                     }
                 }
             };
@@ -340,7 +340,7 @@ pub fn run_session(cx: &mut Cx, input: &mut Input<'_>) -> bool {
 /// error reported).
 // R: main.c:R_ReplConsole, unix/sys-std.c:Rstd_ReadConsole
 fn console_at_end(cx: &mut Cx) -> bool {
-    match read_console(cx, &mut Input::Bytes(b""), 1) {
+    match read_console(cx, &mut Input::Bytes(b""), 1, 0) {
         Ok(_) => true,
         Err(err) => {
             // (reported where it was raised)
@@ -449,14 +449,38 @@ pub(crate) fn check_session_exit(cx: &mut Cx) -> bool {
 /// (`--no-readline`; robigo-rt has no readline): the prompt written and
 /// flushed (unless `R_NoEcho`), then the line `fgets` reads, as it is.
 // R: unix/sys-std.c:Rstd_ReadConsole
-fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult<Read> {
+#[allow(unsafe_code)]
+fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32, browselevel: i32) -> RResult<Read> {
+    // SAFETY: `input` is live for the duration of this call; `read_console_raw`
+    // only borrows it transiently for buffer inspection and `fgets` (neither of
+    // which re-enters R).
+    unsafe { read_console_raw(cx, std::ptr::from_mut(input).cast(), prompt_type, browselevel, false) }
+}
+
+/// Shared console-read implementation for both top-level `run_console`
+/// (`in_browser == false`) and `browser()`'s REPL (`in_browser == true`).
+///
+/// # Safety
+/// `input_ptr` must point to a valid, live [`Input`] for the duration of this
+/// call. Any borrow of `*input_ptr` is released before running R code
+/// (`prompt_string`, interrupt handlers) so re-entrant `browser()` calls never
+/// alias `&mut Input`.
+// R: unix/sys-std.c:Rstd_ReadConsole
+#[allow(unsafe_code)]
+unsafe fn read_console_raw(
+    cx: &mut Cx,
+    input_ptr: *mut Input<'static>,
+    prompt_type: i32,
+    browselevel: i32,
+    in_browser: bool,
+) -> RResult<Read> {
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     // the prompt unless R_NoEcho (R_PromptString's ""); interactive,
     // without readline, the line is not written back (the terminal shows
     // what is typed)
     let echo = !interactive && !cx.no_echo();
     if !cx.no_echo() {
-        let prompt = prompt_string(cx, prompt_type)?;
+        let prompt = prompt_string(cx, browselevel, prompt_type)?;
         cx.rprintf(&prompt);
         // fflush(stdout): the prompt shows before the read waits
         cx.flush_console();
@@ -465,27 +489,43 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
     // interactive: the wait for input takes a user interrupt (sys-std.c's
     // R_checkActivityEx with handleInterrupt), one already pending first
     // (the input buffered or at its end, there is no wait)
-    if interactive && let Input::Stdin(r) = input {
-        let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
-            Some(shared) => {
-                let b = shared.0.borrow();
-                (b.buffered(), b.eof)
+    if interactive {
+        // SAFETY: `input_ptr` is live; borrow is dropped before any R code runs.
+        let stdin_state = match unsafe { &*input_ptr } {
+            Input::Stdin(r) => Some(match cx.ext::<ConsoleStdin>() {
+                Some(shared) => {
+                    let b = shared.0.borrow();
+                    (b.buffered(), b.eof)
+                }
+                None => (r.buffered(), r.eof),
+            }),
+            _ => None,
+        };
+        if let Some((buffered, eof)) = stdin_state {
+            let interrupted = if !buffered && !eof {
+                matches!(
+                    robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()),
+                    Ok(robigo_rtcore::clib::Ready::Interrupt)
+                )
+            } else {
+                cx.take_user_interrupt()
+            };
+            if interrupted {
+                if in_browser {
+                    // R: unix/sys-std.c:handleInterrupt -> onintrNoResume() inside
+                    // the active browser context (never a fresh repl_toplevel).
+                    return Err(crate::conditions::onintr_no_resume(cx));
+                }
+                interrupt_at_top(cx);
+                return Ok(Read::Reset);
             }
-            None => (r.buffered(), r.eof),
-        };
-        let interrupted = if !buffered && !eof {
-            r_wait(cx)
-        } else if cx.take_user_interrupt() {
-            interrupt_at_top(cx);
-            true
-        } else {
-            false
-        };
-        if interrupted {
-            return Ok(Read::Reset);
         }
     }
-    let Some(read) = input.fgets(cx, len) else { return Ok(Read::End) };
+    // SAFETY: `input_ptr` is live; `fgets` performs only raw I/O / slice
+    // operations and never re-enters R, so this `&mut` borrow cannot alias.
+    let Some(read) = (unsafe { &mut *input_ptr }).fgets(cx, len) else {
+        return Ok(Read::End);
+    };
     // feof: fgets stopped at the end of the input, not at a newline or the
     // end of the buffer
     let eof = !read.ends_with(b"\n") && read.len() < len - 1;
@@ -611,23 +651,6 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
     Ok(Some(out))
 }
 
-/// The interactive console's wait for stdin: true when a user interrupt
-/// came while it waited, taken (`onintrNoResume`) and landed at the top
-/// level; false when input (or its end) is there to read.
-// R: unix/sys-std.c:Rstd_ReadConsole, R_checkActivityEx, handleInterrupt
-fn r_wait(cx: &mut Cx) -> bool {
-    // (a SIGINT noted before the wait, or during it; the check and the
-    // wait leave no gap between them)
-    match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
-        Ok(robigo_rtcore::clib::Ready::Interrupt) => {
-            interrupt_at_top(cx);
-            true
-        }
-        // (a read error: fgets's NULL, the end, follows)
-        Ok(robigo_rtcore::clib::Ready::Input) | Err(_) => false,
-    }
-}
-
 /// `onintrNoResume()` at the top level: its jump lands on a REPL top-level
 /// record, as [`error_at_top`]'s.
 fn interrupt_at_top(cx: &mut Cx) {
@@ -641,11 +664,36 @@ fn interrupt_at_top(cx: &mut Cx) {
     })
 }
 
-/// `R_PromptString(0, prompt_type)` with echo: `getOption("prompt")` for a
-/// new statement, `getOption("continue")` inside one (the browser's prompt
-/// is `browser()`'s console, which this loop is not).
+/// Read one console line for `browser()`'s REPL from the active `run_console`
+/// stream if one is live, otherwise from `fallback` (or EOF immediately when
+/// non-interactive with no active console, as in embedded/unit-test `eval`).
+#[allow(unsafe_code)]
+pub(crate) fn read_browser_console(
+    cx: &mut Cx,
+    fallback: &mut Input<'_>,
+    prompt_type: i32,
+    browselevel: i32,
+) -> RResult<Read> {
+    let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
+    let ptr = crate::prims::state(cx).console_input.get();
+    let input_ptr: *mut Input<'static> = if !ptr.is_null() {
+        ptr
+    } else if interactive {
+        std::ptr::from_mut(fallback).cast()
+    } else {
+        return Ok(Read::End);
+    };
+    // SAFETY: `input_ptr` points to a live `Input` on `run_console`'s or
+    // `browser_repl`'s stack frame.
+    unsafe { read_console_raw(cx, input_ptr, prompt_type, browselevel, true) }
+}
+
+/// `R_PromptString(browselevel, prompt_type)` with echo.
 // R: main.c:R_PromptString
-fn prompt_string(cx: &mut Cx, prompt_type: i32) -> RResult<Vec<u8>> {
+fn prompt_string(cx: &mut Cx, browselevel: i32, prompt_type: i32) -> RResult<Vec<u8>> {
+    if prompt_type == 1 && browselevel > 0 {
+        return Ok(format!("Browse[{browselevel}]> ").into_bytes());
+    }
     let name: &[u8] = if prompt_type == 1 { b"prompt" } else { b"continue" };
     cx.scope(|cx, s| {
         let v = robigo_rtbuiltins::options::get_option(cx, s, name)?;
@@ -697,6 +745,35 @@ pub(crate) fn parse_error_message(src: robigo_syntax::Source<'_>, e: &robigo_syn
             }
         }
     }
+}
+
+/// Restores the isolate's `console_input` on every exit path, including
+/// unwinding, so a stale pointer into `run_console`'s frame cannot survive a
+/// panic.
+struct ConsoleInputScope<'a> {
+    cx: &'a mut Cx,
+    prev: *mut Input<'static>,
+}
+
+impl Drop for ConsoleInputScope<'_> {
+    fn drop(&mut self) {
+        crate::prims::state(self.cx).console_input.set(self.prev);
+    }
+}
+
+/// Run [`eval_statement`] with `input` installed as the isolate's active
+/// console input so `browser()` reads from the same stream.
+fn eval_statement_with_input(
+    cx: &mut Cx,
+    input: &mut Input<'_>,
+    expr: &robigo_syntax::Expr<'_>,
+    src: &[u8],
+    warnings: &[String],
+    savestack: i32,
+) -> bool {
+    let prev = crate::prims::state(cx).console_input.replace(std::ptr::from_mut(input).cast());
+    let guard = ConsoleInputScope { cx, prev };
+    eval_statement(guard.cx, expr, src, warnings, savestack)
 }
 
 /// `Rf_ReplIteration`'s PARSE_OK branch: evaluate in the global
@@ -830,9 +907,9 @@ pub fn error_text(cx: &Cx, e: &RError) -> String {
 /// `check_session_exit` halts R, or GNU R goes back to the main loop (and,
 /// `.Last` failing again at the end, never ends), which robigo-rt refuses
 /// (and halts). Without it the save runs in quit()'s context, its error
-/// quit()'s. No browser context can be active (robigo
-/// has no `browser`), so "cannot quit from browser" cannot arise; there is
-/// no session temporary directory to remove and no device to close.
+/// quit()'s. If a `browser()` context is active, `quit()` warns
+/// `"cannot quit from browser"` and returns `NULL` invisibly; there is no
+/// session temporary directory to remove and no device to close.
 // R: main.c:do_quit, R_dot_Last; unix/sys-std.c:Rstd_CleanUp;
 // saveload.c:R_SaveGlobalEnvToFile
 pub fn do_quit(
@@ -840,9 +917,15 @@ pub fn do_quit(
     call: Root<'_>,
     args: robigo_rtcore::Args<'_>,
     _env: Root<'_>,
-    _out: robigo_rtcore::Out<'_>,
+    out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "quit", 3, true)?;
+    // R: main.c:1590
+    if cx.count_contexts(robigo_rtcore::ctxt::BROWSER, true) > 0 {
+        cx.warning("cannot quit from browser")?;
+        out.set(cx, cx.nil());
+        return Ok(());
+    }
     let save = args.get(cx, 0);
     if save.sexptype() != STRSXP {
         return Err(cx.error("one of \"yes\", \"no\", \"ask\" or \"default\" expected."));

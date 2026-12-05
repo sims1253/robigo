@@ -1946,7 +1946,11 @@ fn dispatch_method(
         if op.bind(cx).sexptype() == CLOSXP && prims::state(cx).cond.forward_locals.get() != 2 {
             forward_locals(cx, op, cptr)?;
         }
-        // (debugging a method with its generic: robigo has no debugger)
+        // R: objects.c:466-467: propagate debugging from generic/frame to method
+        let op_r = op.bind(cx);
+        if (op_r.rdebug() && cx.debugging_state()) || op_r.rstep() || rho.bind(cx).rdebug() {
+            cx.set_rstep(sxp.bind(cx), true);
+        }
         let rec = cx.context(cptr).expect("robigo: the generic's context");
         let gcall = s.root(cx, rec.call());
         let newcall = s.out(cx).root();

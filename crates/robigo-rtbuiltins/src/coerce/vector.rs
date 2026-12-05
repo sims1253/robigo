@@ -600,21 +600,28 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
         out.set(cx, r);
         return Ok(());
     }
+    let res = out.root();
+    let traced = r.rtrace();
+    // R: coerce.c:461, 514, 567, 620, 674, 752, 811, 860, 1074
+    // Only these exact source/target pairs report and propagate RTRACE in GNU R.
+    let should_trace = traced
+        && ((is_vector_atomic(r)
+            && matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP))
+            || (t == EXPRSXP && ty == VECSXP)
+            || (t == VECSXP && ty == EXPRSXP)
+            || (matches!(t, VECSXP | EXPRSXP) && ty == STRSXP));
+    let mut deferred_warns: Option<Warns> = None;
     if !r.is_package_altrep() && !(r.is_s4() && t == OBJSXP) {
         if ty == STRSXP && to_strings_fills(r) {
-            return atomic_to_strings(cx, v, keep_attrs, out);
-        }
-        if ty == STRSXP && matches!(t, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {
-            return list_or_pairlist_to_strings_fill(cx, v, keep_attrs, out);
-        }
-        if matches!(ty, VECSXP | EXPRSXP) && is_vector_atomic(r) {
-            return atomic_to_list_fill(cx, v, ty, out);
-        }
-        if ty == LISTSXP && is_vector_atomic(r) {
-            return atomic_to_pairlist_fill(cx, v, out);
-        }
-        if ty == LISTSXP && matches!(t, VECSXP | EXPRSXP) {
-            return cx.scope(|cx, s| {
+            atomic_to_strings(cx, v, keep_attrs, out)?;
+        } else if ty == STRSXP && matches!(t, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {
+            list_or_pairlist_to_strings_fill(cx, v, keep_attrs, out)?;
+        } else if matches!(ty, VECSXP | EXPRSXP) && is_vector_atomic(r) {
+            atomic_to_list_fill(cx, v, ty, out)?;
+        } else if ty == LISTSXP && is_vector_atomic(r) {
+            atomic_to_pairlist_fill(cx, v, out)?;
+        } else if ty == LISTSXP && matches!(t, VECSXP | EXPRSXP) {
+            cx.scope(|cx, s| {
                 let res = s.capture(cx, |cx, o| vector_to_pair_list_fill(cx, v, o))?;
                 if res.bind(cx).sexptype() != NILSXP {
                     let tags_vals: Vec<_> = attrib::attrs(v.bind(cx))
@@ -627,11 +634,26 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
                 }
                 out.set(cx, res.bind(cx));
                 Ok(())
-            });
+            })?;
+        } else {
+            deferred_warns = Some(cx.build_with(out, |cx| coerce(cx, v.bind(cx), ty, keep_attrs))?);
+        }
+    } else {
+        deferred_warns = Some(cx.build_with(out, |cx| coerce(cx, v.bind(cx), ty, keep_attrs))?);
+    }
+    // Report and propagate RTRACE before warning handlers run (matching coerce.c).
+    if should_trace {
+        let src = v.bind(cx);
+        let dst = res.bind(cx);
+        if src != dst {
+            cx.memtrace_report_refs(src, dst);
+            cx.set_rtrace(dst, true);
         }
     }
-    let w = cx.build_with(out, |cx| coerce(cx, v.bind(cx), ty, keep_attrs))?;
-    w.signal(cx)
+    if let Some(w) = deferred_warns {
+        w.signal(cx)?;
+    }
+    Ok(())
 }
 
 /// Attach `names` from `src` (if any) as the sole attribute of the freshly

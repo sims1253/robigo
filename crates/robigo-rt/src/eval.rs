@@ -244,6 +244,15 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
     if t == LANGSXP {
         // the compiled call ticks and raises the depth at its own root
         check_env(cx, rho.bind(cx).sexp())?;
+        // R: eval.c:do_begin, do_if, do_for, do_while, do_repeat stepping
+        let out = if cx.any_debug() && profile == Profile::Eval && rho.bind(cx).rdebug() {
+            match crate::debug::try_eval_debug_special(cx, e, rho, out)? {
+                None => return Ok(()),
+                Some(o) => o,
+            }
+        } else {
+            out
+        };
         return cx.scope(|cx, s| {
             let code = expr_code(cx, e, rho, profile)?;
             // SAFETY: a fresh or cached code object.
@@ -508,7 +517,7 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
 /// native loop JIT probe on the single cold path so `vm::run`'s register
 /// allocation stays untouched.
 #[inline(always)]
-pub fn bc_tick_backjmp(cx: &mut Cx, act: &mut crate::vm::Act, tgt: usize, backjmp_pc: usize) -> RResult<usize> {
+pub fn bc_tick_backjmp(cx: &mut Cx, act: &mut crate::vm::Act, tgt: usize, backjmp_pc: usize) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
@@ -516,9 +525,9 @@ pub fn bc_tick_backjmp(cx: &mut Cx, act: &mut crate::vm::Act, tgt: usize, backjm
     // 1024, so `c == 1024` always satisfies `(c & mask) == 0` in this single
     // branch.
     if (c & cx.native_loop_mask()) == 0 {
-        return bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc);
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc)?, true));
     }
-    Ok(tgt)
+    Ok((tgt, false))
 }
 
 #[cold]

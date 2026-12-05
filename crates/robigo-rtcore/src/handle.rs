@@ -148,6 +148,33 @@ impl<'g> Ref<'g> {
         self.refcnt() > 1
     }
 
+    /// GNU R's `RDEBUG(x)`.
+    #[inline(always)]
+    pub fn rdebug(self) -> bool {
+        // SAFETY: live.
+        unsafe { self.sexp().rdebug() }
+    }
+
+    /// GNU R's `RSTEP(x)`.
+    #[inline(always)]
+    pub fn rstep(self) -> bool {
+        // SAFETY: live.
+        unsafe { self.sexp().rstep() }
+    }
+
+    /// GNU R's `RTRACE(x)`.
+    #[inline(always)]
+    pub fn rtrace(self) -> bool {
+        // SAFETY: live.
+        unsafe { self.sexp().rtrace() }
+    }
+
+    /// The object's address as a raw pointer (for `tracemem`'s `<%p>`).
+    #[inline(always)]
+    pub fn addr_ptr(self) -> *const () {
+        self.p.as_ptr() as *const ()
+    }
+
     /// GNU R's MAYBE_REFERENCED.
     #[inline(always)]
     pub fn maybe_referenced(self) -> bool {

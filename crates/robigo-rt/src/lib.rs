@@ -52,6 +52,7 @@ pub mod code;
 pub mod compile;
 pub mod conditions;
 pub mod connections;
+pub mod debug;
 mod declare;
 pub mod deparse;
 pub mod dispatch;
@@ -218,6 +219,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         early_baseline: Default::default(),
         watched_fetches: Default::default(),
         witness: witness::Witness::from_env(),
+        console_input: std::cell::Cell::new(std::ptr::null_mut()),
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
@@ -407,6 +409,11 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         early_baseline: st.early_baseline.clone(),
         watched_fetches: st.watched_fetches.clone(),
         witness: st.witness.clone(),
+        // (`'static`-cast borrow of `run_console`'s frame: valid only while
+        // the `eval_statement_with_input` that installed it is on the stack;
+        // `ConsoleInputScope`'s Drop guard restores the previous pointer on
+        // every exit, including unwinding)
+        console_input: std::cell::Cell::new(st.console_input.get()),
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),

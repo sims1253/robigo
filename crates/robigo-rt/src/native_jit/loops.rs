@@ -160,7 +160,12 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     let v = unsafe { View::of(code) };
     let st = crate::prims::state(cx);
     let cfg = st.native_jit_cfg.get();
-    if !cfg.loops || target >= backjmp_pc || backjmp_pc >= v.nins {
+    if !cfg.loops
+        || target >= backjmp_pc
+        || backjmp_pc >= v.nins
+        || cx.any_fun_trace()
+        || act.root(crate::ir::R_ENV).bind(cx).rdebug()
+    {
         return Ok(target);
     }
     // SAFETY: `hdr` points to `code`'s live `Header`.
@@ -895,6 +900,9 @@ fn analyze_loop(
                 }
             }
             Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {}
+            // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
+            // because `on_backjmp` guards `!cx.any_fun_trace()` on entry.
+            Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::BaseGuard => {
                 // SAFETY: call constant whose CAR is a symbol.
                 let call = unsafe { v.k(ins.e) };
@@ -1522,6 +1530,9 @@ fn analyze_loop(
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
             Op::BaseGuard | Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {
+                push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+            }
+            Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
             _ => return None,
@@ -2495,6 +2506,9 @@ fn compile_loop(
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 Op::Clear | Op::ClearRange | Op::BaseGuard | Op::Nop | Op::Loop | Op::LoopEnd => {
+                    fb.ins().jump(ins_blks[rel + 1], &[]);
+                }
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 _ => unreachable!(),

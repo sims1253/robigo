@@ -41,6 +41,7 @@ pub mod complex;
 pub mod context;
 pub mod cum;
 pub mod datetime;
+pub mod debug;
 pub mod dist;
 pub mod envir;
 pub mod errors;

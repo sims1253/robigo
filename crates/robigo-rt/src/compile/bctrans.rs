@@ -2227,14 +2227,15 @@ impl<'g> Comp<'g> {
                 self.emit(s);
             }
             GETFUN => {
+                let sym = k(i.a[0]);
                 let starts = starts_new(t);
                 let dst = self.alloc();
                 let r = self.alloc();
                 let mut g = Ins::new(Op::GetFun);
                 g.a = r;
-                g.e = self.k(k(i.a[0]));
+                g.e = self.k(sym);
                 let get = self.emit(g);
-                let fun = Fun::Found { get: Some(get), sym: Some(k(i.a[0])) };
+                let fun = Fun::Found { get: Some(get), sym: Some(sym) };
                 let f = Frame { fun, dst, base: r, args: Vec::new(), fun_code: None };
                 t.stack.push(Item { what: What::Frame(f), starts });
             }
@@ -2257,6 +2258,20 @@ impl<'g> Comp<'g> {
                 let Some(prim) = prim.filter(|p| unsafe { p.typ() } == BUILTINSXP) else {
                     return self.untranslated(i, "byte code calling a builtin robigo-rt lacks");
                 };
+                // SAFETY: `prim` is a live primitive of this isolate.
+                if i.op == GETBUILTIN {
+                    // R: eval.c:7952 (GETBUILTIN traces before argument evaluation;
+                    // when guarded by BASEGUARD, mark the guard so mid-activation
+                    // `.primTrace()` toggles are also observed live).
+                    if let Some(bg) = self.ins.last_mut().filter(|ins| ins.op == Op::BaseGuard) {
+                        bg.c = 1;
+                    } else {
+                        // Unguarded GETBUILTIN (e.g. optimize = 3): always emit
+                        // a live pre-argument trace check (fast no-op when no
+                        // function is traced).
+                        self.emit_prim_trace(sym, prim);
+                    }
+                }
                 let starts = starts_new(t);
                 let dst = self.alloc();
                 let fun = Fun::Builtin { prim, internal: i.op == GETINTLBUILTIN };
@@ -2380,8 +2395,11 @@ impl<'g> Comp<'g> {
                     // its arguments' code on them)
                     Some((o, _)) if planning && special(o) => {}
                     // a language special: what its PRIMFUN does, compiled
+                    // (except `quote`, so CALLSPECIAL keeps live RTRACE(quote))
                     // SAFETY: as above.
-                    Some((_, Kind::Special(s))) => unsafe { self.special(s, call, call.cdr(), r, 0, tail.into())? },
+                    Some((_, Kind::Special(s))) if s != crate::prims::Special::Quote => unsafe {
+                        self.special(s, call, call.cdr(), r, 0, tail.into())?
+                    },
                     // getPrimitive(symbol, SPECIALSXP) on the call
                     Some((o, _)) if special(o) => {
                         let prim = self.st.objs[o].bind(self.cx).sexp();

@@ -209,8 +209,9 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("dput", crate::builtin::do_dput, Inline::None, 111, 3),
     builtin("dump", crate::builtin::do_dump, Inline::None, 111, 5),
     builtin("inspect", crate::inspect::do_inspect, Inline::None, 111, -1),
-    // main.c: {"quit", do_quit, 0, 111, 3, ...}
+    // main.c: {"quit", do_quit, 0, 111, 3, ...}, {"browser", do_browser, 0, 101, -1, ...}
     builtin("quit", crate::repl::do_quit, Inline::None, 111, 3),
+    builtin("browser", crate::debug::do_browser, Inline::None, 101, -1),
     builtin("enableJIT", crate::jit::do_enablejit, Inline::None, 11, 1),
     builtin("compilePKGS", crate::jit::do_compilepkgs, Inline::None, 11, 1),
     builtin("args", crate::builtin::do_args, Inline::None, 11, 1),
@@ -672,6 +673,10 @@ pub struct RtState {
     pub watched_fetches: std::cell::RefCell<Vec<(u64, &'static [u8])>>,
     /// `ROBIGO_JIT_WITNESS`'s state ([`crate::witness`]), when it is set.
     pub witness: Option<crate::witness::Witness>,
+    /// Active console input stream while [`crate::repl::run_console`] is
+    /// running, so nested `browser()` calls read from the same stream (script
+    /// or stdin) as GNU R's `R_ReplConsole`. Null outside `run_console`.
+    pub(crate) console_input: std::cell::Cell<*mut crate::repl::Input<'static>>,
     /// `ROBIGO_BC_CROSSCHECK`'s closures whose compile from source, before
     /// [`crate::jit::init_jit_enabled`], met a lazy-load fetch whose read
     /// runs R code (base's `.ArgsEnv`, which that init forces): compared
@@ -776,6 +781,16 @@ pub unsafe fn offset(op: Sexp) -> usize {
 pub unsafe fn def(cx: &Cx, op: Sexp) -> &PrimDef {
     // SAFETY: the caller's contract.
     &state(cx).defs[unsafe { offset(op) }]
+}
+
+/// Whether `op` is the base language special `want` (`SPECIALSXP` with
+/// `Kind::Special(want)`).
+pub(crate) fn is_special(cx: &Cx, op: Ref<'_>, want: Special) -> bool {
+    if op.sexptype() != SPECIALSXP {
+        return false;
+    }
+    // SAFETY: a live SPECIALSXP of this isolate.
+    matches!(unsafe { def(cx, op.sexp()).kind }, Kind::Special(s) if s == want)
 }
 
 /// `PRIMNAME(op)` of a primitive object (BUILTINSXP or SPECIALSXP) of

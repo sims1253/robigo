@@ -390,382 +390,428 @@ pub(crate) fn num_slot(v: Num) -> Slot {
 }
 
 /// Run `act`'s code from `pc` until it returns or its region ends.
+#[inline(always)]
 pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
-    // SAFETY: the code register holds the activation's live code object.
-    let mut v = unsafe { View::of(act.obj(R_CODE)) };
-    // an evaluation point of depth d errs when depth + d > R_Expressions
-    let mut slack = cx.expressions() - act.depth;
-    macro_rules! reload {
-        () => {{
-            // SAFETY: as above: the code register is rooted, and its object
-            // may have moved.
-            v = unsafe { View::of(act.obj(R_CODE)) };
-            slack = cx.expressions() - act.depth;
-        }};
-    }
-    loop {
-        // SAFETY: the compiler ends every path in Ret, Return or LoopEnd,
-        // and its jump targets are instructions of the code.
-        let i = unsafe { v.at(pc) };
-        pc += 1;
-        if i.fl & (F_TICK | F_DEPTH) != 0 {
-            if i.fl & F_TICK != 0 && crate::eval::tick(cx)? {
-                reload!();
-            }
-            if i.fl & F_DEPTH != 0 && i.d as i32 > slack {
-                // R: eval.c:INCREMENT_EVAL_DEPTH
-                cx.eval_depth_at(act.depth + i.d as i32)?;
-            }
+    (|| {
+        // SAFETY: the code register holds the activation's live code object.
+        let mut v = unsafe { View::of(act.obj(R_CODE)) };
+        // an evaluation point of depth d errs when depth + d > R_Expressions
+        let mut slack = cx.expressions() - act.depth;
+        macro_rules! reload {
+            () => {{
+                // SAFETY: as above: the code register is rooted, and its object
+                // may have moved.
+                v = unsafe { View::of(act.obj(R_CODE)) };
+                slack = cx.expressions() - act.depth;
+            }};
         }
-        match i.op {
-            Op::Nop => {}
-            Op::LdConst => {
-                // SAFETY: a constant of the live code object.
-                unsafe { act.set(i.a, Slot::object(v.k(i.e))) };
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
+        loop {
+            // SAFETY: the compiler ends every path in Ret, Return or LoopEnd,
+            // and its jump targets are instructions of the code.
+            let i = unsafe { v.at(pc) };
+            pc += 1;
+            if i.fl & (F_TICK | F_DEPTH) != 0 {
+                if i.fl & F_TICK != 0 && crate::eval::tick(cx)? {
+                    reload!();
+                }
+                if i.fl & F_DEPTH != 0 && i.d as i32 > slack {
+                    // R: eval.c:INCREMENT_EVAL_DEPTH
+                    cx.eval_depth_at(act.depth + i.d as i32)?;
                 }
             }
-            Op::LdScalar => {
-                // SAFETY: the compiler loads plain scalar constants only, with
-                // their payloads inline (`compile::plain_scalar_const`).
-                let s = unsafe {
-                    let k = v.k(i.e);
-                    let d = k.inline_data();
-                    match k.typ() {
-                        REALSXP => Slot::real(*(d as *const f64)),
-                        INTSXP => Slot::int(*(d as *const i32)),
-                        _ => Slot::logical(*(d as *const i32)),
+            match i.op {
+                Op::Nop => {}
+                Op::LdConst => {
+                    // SAFETY: a constant of the live code object.
+                    unsafe { act.set(i.a, Slot::object(v.k(i.e))) };
+                    if i.fl & F_VIS != 0 {
+                        cx.set_visible(true);
                     }
-                };
-                // SAFETY: unboxed values hold no object.
-                unsafe { act.set(i.a, s) };
-            }
-            Op::GetVar => {
-                // SAFETY: the symbol is a constant of the code.
-                let sym = unsafe { v.k(i.e) };
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
                 }
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                if !unsafe { crate::eval::get_var_fast(cx, act, i.a, sym, i.f, v.shape) } {
+                Op::LdScalar => {
+                    // SAFETY: the compiler loads plain scalar constants only, with
+                    // their payloads inline (`compile::plain_scalar_const`).
+                    let s = unsafe {
+                        let k = v.k(i.e);
+                        let d = k.inline_data();
+                        match k.typ() {
+                            REALSXP => Slot::real(*(d as *const f64)),
+                            INTSXP => Slot::int(*(d as *const i32)),
+                            _ => Slot::logical(*(d as *const i32)),
+                        }
+                    };
+                    // SAFETY: unboxed values hold no object.
+                    unsafe { act.set(i.a, s) };
+                }
+                Op::GetVar => {
+                    // SAFETY: the symbol is a constant of the code.
+                    let sym = unsafe { v.k(i.e) };
+                    if i.fl & F_VIS != 0 {
+                        cx.set_visible(true);
+                    }
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    if !unsafe { crate::eval::get_var_fast(cx, act, i.a, sym, i.f, v.shape) } {
+                        cx.set_eval_depth(act.depth + i.d as i32);
+                        pp_point(cx, act, &v, pc - 1);
+                        // a formal's first read: its slot (the index compiled
+                        // in) forced in place, as `get_var` would find and force
+                        // it, without the lookup
+                        let at = i.f as usize;
+                        let thunk = at != 0 && {
+                            // SAFETY: the activation's rooted environment and the
+                            // code's shape, for which the index was compiled.
+                            let b = unsafe { cx.frame_slot_raw(act.rho(), v.shape, at - 1) };
+                            matches!(b, Some(robigo_rtcore::RawBinding::Thunk(_)))
+                        };
+                        if thunk {
+                            cx.force_arg(act.root(R_ENV), at - 1, act.out(i.a))?;
+                        } else {
+                            // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                            unsafe { crate::eval::get_var(cx, act, i.a, sym, false, v.profile == Profile::Bc) }?;
+                        }
+                        reload!();
+                    }
+                }
+                Op::GetDdVar => {
+                    // SAFETY: as above.
+                    let sym = unsafe { v.k(i.e) };
+                    if i.fl & F_VIS != 0 {
+                        cx.set_visible(true);
+                    }
                     cx.set_eval_depth(act.depth + i.d as i32);
                     pp_point(cx, act, &v, pc - 1);
-                    // a formal's first read: its slot (the index compiled
-                    // in) forced in place, as `get_var` would find and force
-                    // it, without the lookup
-                    let at = i.f as usize;
-                    let thunk = at != 0 && {
-                        // SAFETY: the activation's rooted environment and the
-                        // code's shape, for which the index was compiled.
-                        let b = unsafe { cx.frame_slot_raw(act.rho(), v.shape, at - 1) };
-                        matches!(b, Some(robigo_rtcore::RawBinding::Thunk(_)))
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::eval::get_var(cx, act, i.a, sym, true, v.profile == Profile::Bc) }?;
+                    reload!();
+                }
+                Op::SetVar | Op::SetVar2 => {
+                    // SAFETY: as above.
+                    let sym = unsafe { v.k(i.e) };
+                    set_var(cx, act, i.a, sym, i.op == Op::SetVar2, i.f, v.shape)?;
+                    reload!();
+                }
+                Op::Jmp => pc = i.target(),
+                Op::StartSubset => {
+                    // SAFETY: a constant of the live code object.
+                    let call = unsafe { v.k(i.e) };
+                    let done = start_subset(cx, act, i.a, i.b, call, i.c == 2)?;
+                    reload!();
+                    if done {
+                        pc = i.target();
+                    }
+                }
+                Op::DfltSubset => {
+                    // SAFETY: as above.
+                    let call = unsafe { v.k(i.e) };
+                    dflt_subset(cx, act, i.a, call, i.b, i.c as usize, i.fl & F_NAMES != 0, i.g == 2)?;
+                    reload!();
+                }
+                Op::Dollar => {
+                    // SAFETY: as above.
+                    let (call, sym) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    dollar(cx, act, i.a, i.b, call, sym)?;
+                    reload!();
+                }
+                Op::GetVarMissOk => {
+                    // SAFETY: as above.
+                    let sym = unsafe { v.k(i.e) };
+                    if i.fl & F_VIS != 0 {
+                        cx.set_visible(true);
+                    }
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc) }?;
+                    reload!();
+                }
+                Op::Switch => {
+                    // SAFETY: constants of the live code object.
+                    let (call, names) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    let at = switch_entry(cx, act, i.b, call, names, i.f as usize);
+                    act.kill(i.b, pc as u32 - 1);
+                    reload!();
+                    pc += at?;
+                }
+                Op::BrFalse => {
+                    let s = act.get(i.b);
+                    // SAFETY: as above.
+                    let call = unsafe { v.k(i.e) };
+                    let c = match s.tag() {
+                        Tag::Logical if s.as_int() != Some(ops::NA_LOGICAL) => s.as_int().unwrap() != 0,
+                        _ => {
+                            let c = as_logical_no_na(cx, act, i.b, call)?;
+                            reload!();
+                            c
+                        }
                     };
-                    if thunk {
-                        cx.force_arg(act.root(R_ENV), at - 1, act.out(i.a))?;
-                    } else {
-                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe { crate::eval::get_var(cx, act, i.a, sym, false, v.profile == Profile::Bc) }?;
+                    if i.fl & F_CLR_B != 0 {
+                        act.kill(i.b, pc as u32 - 1);
+                    }
+                    if !c {
+                        pc = i.target();
+                    }
+                }
+                Op::Guard => {
+                    // SAFETY: constants of the code; the environment is rooted.
+                    let ok = unsafe {
+                        let sym = v.k(i.e);
+                        let want = v.k(i.c);
+                        cx.fun_lookup_raw(sym, act.rho()) == Some(want)
+                    };
+                    if !ok {
+                        pc = i.target();
+                    } else if i.a != 0 {
+                        // a check site's `save` (eval's, after PROTECT(op))
+                        // SAFETY: an unboxed value.
+                        unsafe { act.set(i.a, Slot::int(cx.pp_top())) };
+                    }
+                }
+                Op::GetFun => {
+                    // SAFETY: as above.
+                    let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    // (`f` 1: the code's shape lacks the name, so a frame of that
+                    // shape binding nothing else is passed over)
+                    let shape = if i.f != 0 { v.shape } else { cx.nil().sexp() };
+                    // SAFETY: as above; `shape` (if not R_NilValue) lacks `sym`.
+                    match unsafe { cx.fun_lookup_skip_raw(sym, act.rho(), shape) } {
+                        // SAFETY: a function bound in a live frame.
+                        Some(f) => unsafe { act.set(i.a, Slot::object(f)) },
+                        None => {
+                            cx.set_eval_depth(act.depth + i.d as i32);
+                            pp_point(cx, act, &v, pc - 1);
+                            // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                            unsafe { crate::call::find_fun(cx, act, i.a, sym, call) }?;
+                            reload!();
+                        }
+                    }
+                }
+                Op::Call => {
+                    // SAFETY: as above.
+                    let call = unsafe { v.k(i.e) };
+                    cx.set_eval_depth(act.depth + i.d as i32);
+                    pp_point(cx, act, &v, pc - 1);
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::call::call(cx, act, i.a, i.b, call, i.c, v.profile == Profile::Bc) }?;
+                    if i.fl & F_CLR_B != 0 && i.b != i.a {
+                        act.kill(i.b, pc as u32 - 1);
                     }
                     reload!();
                 }
-            }
-            Op::GetDdVar => {
-                // SAFETY: as above.
-                let sym = unsafe { v.k(i.e) };
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
-                }
-                cx.set_eval_depth(act.depth + i.d as i32);
-                pp_point(cx, act, &v, pc - 1);
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::eval::get_var(cx, act, i.a, sym, true, v.profile == Profile::Bc) }?;
-                reload!();
-            }
-            Op::SetVar | Op::SetVar2 => {
-                // SAFETY: as above.
-                let sym = unsafe { v.k(i.e) };
-                set_var(cx, act, i.a, sym, i.op == Op::SetVar2, i.f, v.shape)?;
-                reload!();
-            }
-            Op::Jmp => pc = i.target(),
-            Op::StartSubset => {
-                // SAFETY: a constant of the live code object.
-                let call = unsafe { v.k(i.e) };
-                let done = start_subset(cx, act, i.a, i.b, call, i.c == 2)?;
-                reload!();
-                if done {
-                    pc = i.target();
-                }
-            }
-            Op::DfltSubset => {
-                // SAFETY: as above.
-                let call = unsafe { v.k(i.e) };
-                dflt_subset(cx, act, i.a, call, i.b, i.c as usize, i.fl & F_NAMES != 0, i.g == 2)?;
-                reload!();
-            }
-            Op::Dollar => {
-                // SAFETY: as above.
-                let (call, sym) = unsafe { (v.k(i.e), v.k(i.c)) };
-                dollar(cx, act, i.a, i.b, call, sym)?;
-                reload!();
-            }
-            Op::GetVarMissOk => {
-                // SAFETY: as above.
-                let sym = unsafe { v.k(i.e) };
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
-                }
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc) }?;
-                reload!();
-            }
-            Op::Switch => {
-                // SAFETY: constants of the live code object.
-                let (call, names) = unsafe { (v.k(i.e), v.k(i.c)) };
-                let at = switch_entry(cx, act, i.b, call, names, i.f as usize);
-                act.kill(i.b, pc as u32 - 1);
-                reload!();
-                pc += at?;
-            }
-            Op::BrFalse => {
-                let s = act.get(i.b);
-                // SAFETY: as above.
-                let call = unsafe { v.k(i.e) };
-                let c = match s.tag() {
-                    Tag::Logical if s.as_int() != Some(ops::NA_LOGICAL) => s.as_int().unwrap() != 0,
-                    _ => {
-                        let c = as_logical_no_na(cx, act, i.b, call)?;
-                        reload!();
-                        c
-                    }
-                };
-                if i.fl & F_CLR_B != 0 {
-                    act.kill(i.b, pc as u32 - 1);
-                }
-                if !c {
-                    pc = i.target();
-                }
-            }
-            Op::Guard => {
-                // SAFETY: constants of the code; the environment is rooted.
-                let ok = unsafe {
-                    let sym = v.k(i.e);
-                    let want = v.k(i.c);
-                    cx.fun_lookup_raw(sym, act.rho()) == Some(want)
-                };
-                if !ok {
-                    pc = i.target();
-                } else if i.a != 0 {
-                    // a check site's `save` (eval's, after PROTECT(op))
-                    // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, Slot::int(cx.pp_top())) };
-                }
-            }
-            Op::GetFun => {
-                // SAFETY: as above.
-                let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
-                // (`f` 1: the code's shape lacks the name, so a frame of that
-                // shape binding nothing else is passed over)
-                let shape = if i.f != 0 { v.shape } else { cx.nil().sexp() };
-                // SAFETY: as above; `shape` (if not R_NilValue) lacks `sym`.
-                match unsafe { cx.fun_lookup_skip_raw(sym, act.rho(), shape) } {
-                    // SAFETY: a function bound in a live frame.
-                    Some(f) => unsafe { act.set(i.a, Slot::object(f)) },
-                    None => {
-                        cx.set_eval_depth(act.depth + i.d as i32);
-                        pp_point(cx, act, &v, pc - 1);
-                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe { crate::call::find_fun(cx, act, i.a, sym, call) }?;
-                        reload!();
-                    }
-                }
-            }
-            Op::Call => {
-                // SAFETY: as above.
-                let call = unsafe { v.k(i.e) };
-                cx.set_eval_depth(act.depth + i.d as i32);
-                pp_point(cx, act, &v, pc - 1);
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::call::call(cx, act, i.a, i.b, call, i.c, v.profile == Profile::Bc) }?;
-                if i.fl & F_CLR_B != 0 && i.b != i.a {
-                    act.kill(i.b, pc as u32 - 1);
-                }
-                reload!();
-            }
-            Op::CallCodes => {
-                // `Call` with the call's promise codes (`consts[f]`), which
-                // the promises it makes hold (translated code: `Bc`)
-                // SAFETY: a constant of the code.
-                let call = unsafe { v.k(i.e) };
-                cx.set_eval_depth(act.depth + i.d as i32);
-                pp_point(cx, act, &v, pc - 1);
-                // (the codes by their pool index `f`: read where used)
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::call::call_codes(cx, act, i.a, i.b, call, i.f, i.c) }?;
-                if i.fl & F_CLR_B != 0 && i.b != i.a {
-                    act.kill(i.b, pc as u32 - 1);
-                }
-                reload!();
-            }
-            Op::SpecialFn => {
-                // SAFETY: constants of the code.
-                let (call, prim) = unsafe { (v.k(i.e), v.k(i.c)) };
-                cx.set_eval_depth(act.depth + i.d as i32);
-                pp_point(cx, act, &v, pc - 1);
-                if i.g == 1 {
-                    // R: names.c:do_internal (save, PROTECT(args), check);
-                    // the name read now (the call may move the primitive)
-                    // SAFETY: a primitive constant of the code.
-                    let name = unsafe { crate::prims::def(cx, prim) }.name;
-                    let save = cx.pp_save(0);
-                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    cx.with_pp_excess(1, |cx| unsafe { crate::apply::special_fn(cx, act, i.a, prim, call) })?;
-                    cx.check_stack_balance(name.as_bytes(), save);
-                } else {
-                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::apply::special_fn(cx, act, i.a, prim, call) }?;
-                }
-                reload!();
-            }
-            Op::BcAssign => {
-                // SAFETY: a constant of the code.
-                let plan = unsafe { v.k(i.e) };
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::bcassign::run(cx, act, i.a, i.b, plan, i.g == 1) }?;
-                reload!();
-            }
-            Op::BcAssignTop => {
-                // SAFETY: a constant of the code.
-                let plan = unsafe { v.k(i.e) };
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                if unsafe { bc_assign_top(cx, act, i.a, i.b, plan, i.g == 1) }? {
-                    return Ok(Flow::Ret);
-                }
-                reload!();
-            }
-            Op::BaseGuard => {
-                // SAFETY: a constant of the code.
-                let call = unsafe { v.k(i.e) };
-                if !base_guard(cx, act, i.a, call)? {
-                    pc = i.target();
-                }
-                reload!();
-            }
-            Op::TopLoop => {
-                if crate::jit::compiles_top_loop(cx, act.root(R_ENV).bind(cx)) {
+                Op::CallCodes => {
+                    // `Call` with the call's promise codes (`consts[f]`), which
+                    // the promises it makes hold (translated code: `Bc`)
                     // SAFETY: a constant of the code.
                     let call = unsafe { v.k(i.e) };
+                    cx.set_eval_depth(act.depth + i.d as i32);
                     pp_point(cx, act, &v, pc - 1);
-                    if top_loop(cx, act, i.a, call, act.depth + i.d as i32)? {
+                    // (the codes by their pool index `f`: read where used)
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::call::call_codes(cx, act, i.a, i.b, call, i.f, i.c) }?;
+                    if i.fl & F_CLR_B != 0 && i.b != i.a {
+                        act.kill(i.b, pc as u32 - 1);
+                    }
+                    reload!();
+                }
+                Op::SpecialFn => {
+                    if i.a == NO_REG && !cx.any_fun_trace() {
+                        continue;
+                    }
+                    // SAFETY: constants of the code.
+                    let (call, prim) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    cx.set_eval_depth(act.depth + i.d as i32);
+                    pp_point(cx, act, &v, pc - 1);
+                    if i.g == 1 {
+                        // R: names.c:do_internal (save, PROTECT(args), check);
+                        // the name read now (the call may move the primitive)
+                        // SAFETY: a primitive constant of the code.
+                        let name = unsafe { crate::prims::def(cx, prim) }.name;
+                        let save = cx.pp_save(0);
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        cx.with_pp_excess(1, |cx| unsafe { crate::apply::special_fn(cx, act, i.a, prim, call) })?;
+                        cx.check_stack_balance(name.as_bytes(), save);
+                    } else {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe { crate::apply::special_fn(cx, act, i.a, prim, call) }?;
+                    }
+                    reload!();
+                }
+                Op::BcAssign => {
+                    // SAFETY: a constant of the code.
+                    let plan = unsafe { v.k(i.e) };
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::bcassign::run(cx, act, i.a, i.b, plan, i.g == 1) }?;
+                    reload!();
+                }
+                Op::BcAssignTop => {
+                    // SAFETY: a constant of the code.
+                    let plan = unsafe { v.k(i.e) };
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    if unsafe { bc_assign_top(cx, act, i.a, i.b, plan, i.g == 1) }? {
+                        return Ok(Flow::Ret);
+                    }
+                    reload!();
+                }
+                Op::BaseGuard => {
+                    // SAFETY: a constant of the code.
+                    let call = unsafe { v.k(i.e) };
+                    if !base_guard(cx, act, i.a, call, i.c != 0)? {
                         pc = i.target();
                     }
                     reload!();
                 }
-            }
-            Op::ComplexAssign => {
-                // SAFETY: a constant of the code.
-                let call = unsafe { v.k(i.e) };
-                cx.set_eval_depth(act.depth + i.d as i32);
-                pp_point(cx, act, &v, pc - 1);
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                unsafe { crate::assign::applydefine(cx, act, i.a, i.b, call, i.g) }?;
-                reload!();
-            }
-            Op::CallBuiltin | Op::Internal => {
-                // SAFETY: as above.
-                let (call, fun) = unsafe { (v.k(i.e), v.k(i.f)) };
-                cx.set_eval_depth(act.depth + i.d as i32);
-                if v.profile == Profile::Bc {
-                    // the expression bcEval is at, for error() and
-                    // warning() (R_getBCInterpreterExpression)
-                    // SAFETY: a constant of the rooted code object.
-                    unsafe { cx.set_bc_expression(if i.g != 0 { v.k(i.g) } else { call }) };
-                } else {
-                    pp_point(cx, act, &v, pc - 1);
-                }
-                let r = if i.c == crate::ir::SPECIAL_INTERNAL {
-                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::call::call_special_internal(cx, act, i.a, fun, call) }
-                } else if i.c == u16::MAX {
-                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::call::call_builtin_list(cx, act, i.a, fun, call, v.profile == Profile::Bc) }
-                } else {
-                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe {
-                        crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, i.fl & F_NAMES != 0)
+                Op::TopLoop => {
+                    if crate::jit::compiles_top_loop(cx, act.root(R_ENV).bind(cx)) {
+                        // SAFETY: a constant of the code.
+                        let call = unsafe { v.k(i.e) };
+                        pp_point(cx, act, &v, pc - 1);
+                        if top_loop(cx, act, i.a, call, act.depth + i.d as i32)? {
+                            pc = i.target();
+                        }
+                        reload!();
                     }
-                };
-                if v.profile == Profile::Bc {
-                    // SAFETY: R_NilValue.
-                    unsafe { cx.set_bc_expression(cx.nil().sexp()) };
                 }
-                r?;
-                reload!();
-            }
-            Op::Arith => {
+                Op::ComplexAssign => {
+                    // SAFETY: a constant of the code.
+                    let call = unsafe { v.k(i.e) };
+                    cx.set_eval_depth(act.depth + i.d as i32);
+                    pp_point(cx, act, &v, pc - 1);
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    unsafe { crate::assign::applydefine(cx, act, i.a, i.b, call, i.g) }?;
+                    reload!();
+                }
+                Op::CallBuiltin | Op::Internal => {
+                    // SAFETY: as above.
+                    let (call, fun) = unsafe { (v.k(i.e), v.k(i.f)) };
+                    cx.set_eval_depth(act.depth + i.d as i32);
+                    if v.profile == Profile::Bc {
+                        // the expression bcEval is at, for error() and
+                        // warning() (R_getBCInterpreterExpression)
+                        // SAFETY: a constant of the rooted code object.
+                        unsafe { cx.set_bc_expression(if i.g != 0 { v.k(i.g) } else { call }) };
+                    } else {
+                        pp_point(cx, act, &v, pc - 1);
+                    }
+                    let r = if i.c == crate::ir::SPECIAL_INTERNAL {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe { crate::call::call_special_internal(cx, act, i.a, fun, call) }
+                    } else if i.c == u16::MAX {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe { crate::call::call_builtin_list(cx, act, i.a, fun, call, v.profile == Profile::Bc) }
+                    } else {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe {
+                            crate::call::call_builtin_regs(
+                                cx,
+                                act,
+                                i.a,
+                                fun,
+                                call,
+                                i.b,
+                                i.c as usize,
+                                i.fl & F_NAMES != 0,
+                            )
+                        }
+                    };
+                    if v.profile == Profile::Bc {
+                        // SAFETY: R_NilValue.
+                        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+                    }
+                    r?;
+                    reload!();
+                }
+                Op::Arith => {
+                    // SAFETY: registers of the running activation: their objects are live, rooted.
+                    let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
+                    let fast = match (x, y) {
+                        (Some(x), Some(y)) => match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc) {
+                            (r, false) => Some(r),
+                            // an overflow's or a lost modulus's warning is the
+                            // builtin's to signal
+                            (_, true) => None,
+                        },
+                        _ => None,
+                    };
+                    match fast {
+                        Some(r) => {
+                            // SAFETY: an unboxed value.
+                            unsafe { act.set(i.a, num_slot(r)) };
+                            clear_operands(act, &i, pc);
+                            if i.fl & F_VIS != 0 {
+                                cx.set_visible(true);
+                            }
+                        }
+                        None => {
+                            slow_builtin(cx, act, &v, &i, pc - 1, 2)?;
+                            reload!();
+                        }
+                    }
+                }
                 // SAFETY: registers of the running activation: their objects are live, rooted.
-                let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
-                let fast = match (x, y) {
-                    (Some(x), Some(y)) => match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc) {
-                        (r, false) => Some(r),
-                        // an overflow's or a lost modulus's warning is the
-                        // builtin's to signal
-                        (_, true) => None,
-                    },
-                    _ => None,
-                };
-                match fast {
-                    Some(r) => {
+                Op::Arith1 => match unsafe { num(cx, act.get(i.b)) } {
+                    Some(x) => {
                         // SAFETY: an unboxed value.
-                        unsafe { act.set(i.a, num_slot(r)) };
+                        unsafe { act.set(i.a, num_slot(ops::arith1(i.g as u8, x))) };
                         clear_operands(act, &i, pc);
                         if i.fl & F_VIS != 0 {
                             cx.set_visible(true);
                         }
                     }
                     None => {
-                        slow_builtin(cx, act, &v, &i, pc - 1, 2)?;
+                        slow_builtin(cx, act, &v, &i, pc - 1, 1)?;
                         reload!();
                     }
-                }
-            }
-            // SAFETY: registers of the running activation: their objects are live, rooted.
-            Op::Arith1 => match unsafe { num(cx, act.get(i.b)) } {
-                Some(x) => {
-                    // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, num_slot(ops::arith1(i.g as u8, x))) };
-                    clear_operands(act, &i, pc);
-                    if i.fl & F_VIS != 0 {
-                        cx.set_visible(true);
-                    }
-                }
-                None => {
-                    slow_builtin(cx, act, &v, &i, pc - 1, 1)?;
-                    reload!();
-                }
-            },
-            Op::Relop => {
-                // SAFETY: registers of the running activation: their objects are live, rooted.
-                let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
-                let fast = match (x, y) {
-                    (Some(x), Some(y)) => Some(ops::relop2(i.g as u8, x, y)),
-                    _ if matches!(i.g as u8, EQOP | NEOP) => {
-                        match (act.get(i.b).as_object(), act.get(i.c).as_object()) {
-                            // SAFETY: registers' objects are live.
-                            (Some(a), Some(b)) => unsafe {
-                                ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx)).map(|e| match e {
-                                    None => ops::NA_LOGICAL,
-                                    Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
-                                })
-                            },
-                            _ => None,
+                },
+                Op::Relop => {
+                    // SAFETY: registers of the running activation: their objects are live, rooted.
+                    let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
+                    let fast = match (x, y) {
+                        (Some(x), Some(y)) => Some(ops::relop2(i.g as u8, x, y)),
+                        _ if matches!(i.g as u8, EQOP | NEOP) => {
+                            match (act.get(i.b).as_object(), act.get(i.c).as_object()) {
+                                // SAFETY: registers' objects are live.
+                                (Some(a), Some(b)) => unsafe {
+                                    ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx)).map(|e| match e {
+                                        None => ops::NA_LOGICAL,
+                                        Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
+                                    })
+                                },
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match fast {
+                        Some(r) => {
+                            // SAFETY: an unboxed value.
+                            unsafe { act.set(i.a, Slot::logical(r)) };
+                            clear_operands(act, &i, pc);
+                            if i.fl & F_VIS != 0 {
+                                cx.set_visible(true);
+                            }
+                        }
+                        None => {
+                            slow_builtin(cx, act, &v, &i, pc - 1, 2)?;
+                            reload!();
                         }
                     }
-                    _ => None,
-                };
-                match fast {
-                    Some(r) => {
+                }
+                // SAFETY: registers of the running activation: their objects are live, rooted.
+                Op::Not => match unsafe { num(cx, act.get(i.b)) } {
+                    Some(x) => {
+                        // SAFETY: an unboxed value.
+                        unsafe { act.set(i.a, Slot::logical(ops::not1(x))) };
+                        clear_operands(act, &i, pc);
+                        if i.fl & F_VIS != 0 {
+                            cx.set_visible(true);
+                        }
+                    }
+                    None => {
+                        slow_builtin(cx, act, &v, &i, pc - 1, 1)?;
+                        reload!();
+                    }
+                },
+                // SAFETY: registers of the running activation: their objects are live, rooted.
+                Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
+                    (Some(x), Some(y)) => {
+                        let r = ops::logic2(i.g, x, y);
                         // SAFETY: an unboxed value.
                         unsafe { act.set(i.a, Slot::logical(r)) };
                         clear_operands(act, &i, pc);
@@ -773,273 +819,250 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                             cx.set_visible(true);
                         }
                     }
-                    None => {
+                    _ => {
                         slow_builtin(cx, act, &v, &i, pc - 1, 2)?;
                         reload!();
                     }
+                },
+                Op::Math1 => {
+                    // (out of line: the arm leaves vm::run's own code as it was)
+                    math1(cx, act, &v, &i, pc - 1)?;
+                    reload!();
                 }
-            }
-            // SAFETY: registers of the running activation: their objects are live, rooted.
-            Op::Not => match unsafe { num(cx, act.get(i.b)) } {
-                Some(x) => {
-                    // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, Slot::logical(ops::not1(x))) };
-                    clear_operands(act, &i, pc);
+                Op::AndOr1 | Op::AndOr2 => {
+                    // SAFETY: as above.
+                    let call = unsafe { v.k(i.e) };
+                    let x = and_or_operand(cx, act, i.b, call, i.c, i.op == Op::AndOr1)?;
+                    let r = if i.op == Op::AndOr1 {
+                        let decided = if i.c == 1 { x == 0 } else { x == 1 };
+                        if decided {
+                            pc = i.target();
+                        }
+                        Some(x)
+                    } else {
+                        // R: eval.c:bcEval's AND2ND/OR2ND: the second operand's
+                        // value replaces the first's where it decides (`&&`:
+                        // FALSE or NA; `||`: not FALSE), and the first's stays
+                        // otherwise, unread: what AND1ST left there, or in
+                        // byte code from elsewhere whatever is there (#976)
+                        let decides = if i.c == 1 { x == 0 || x == ops::NA_LOGICAL } else { x != 0 };
+                        decides.then_some(x)
+                    };
+                    if i.op == Op::AndOr2 && i.fl & F_CLR_B != 0 {
+                        act.kill(i.b, pc as u32 - 1);
+                    }
+                    if let Some(r) = r {
+                        // SAFETY: an unboxed value.
+                        unsafe { act.set(i.a, Slot::logical(r)) };
+                    }
+                    // R_Visible = TRUE whatever the flag, as bcEval's AND1ST,
+                    // AND2ND, OR1ST and OR2ND set it (the AST's do_logic2 is
+                    // visible too); the IR's F_VIS says where it is observed. A
+                    // store, not a test: a branch here shifted vm::run's code
+                    // (~1% on perf-rt's closure-call rows)
+                    cx.set_visible(true);
+                }
+                Op::MkClosure => {
+                    mk_closure(cx, act, i)?;
+                    if i.fl & F_VIS != 0 {
+                        cx.set_visible(true);
+                    }
+                    reload!();
+                }
+                Op::Quote => {
+                    // SAFETY: a constant of the code: MARK_NOT_MUTABLE, then the
+                    // value.
+                    unsafe {
+                        let x = v.k(i.e);
+                        x.mark_not_mutable();
+                        act.set(i.a, Slot::object(x));
+                    }
                     if i.fl & F_VIS != 0 {
                         cx.set_visible(true);
                     }
                 }
-                None => {
-                    slow_builtin(cx, act, &v, &i, pc - 1, 1)?;
-                    reload!();
-                }
-            },
-            // SAFETY: registers of the running activation: their objects are live, rooted.
-            Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
-                (Some(x), Some(y)) => {
-                    let r = ops::logic2(i.g, x, y);
+                Op::Missing => {
+                    // SAFETY: as above.
+                    let sym = unsafe { v.k(i.e) };
+                    // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                    let m = unsafe { crate::missing::r_missing(cx, act, sym) }?;
                     // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, Slot::logical(r)) };
-                    clear_operands(act, &i, pc);
+                    unsafe { act.set(i.a, Slot::logical(m as i32)) };
                     if i.fl & F_VIS != 0 {
                         cx.set_visible(true);
                     }
-                }
-                _ => {
-                    slow_builtin(cx, act, &v, &i, pc - 1, 2)?;
                     reload!();
                 }
-            },
-            Op::Math1 => {
-                // (out of line: the arm leaves vm::run's own code as it was)
-                math1(cx, act, &v, &i, pc - 1)?;
-                reload!();
-            }
-            Op::AndOr1 | Op::AndOr2 => {
-                // SAFETY: as above.
-                let call = unsafe { v.k(i.e) };
-                let x = and_or_operand(cx, act, i.b, call, i.c, i.op == Op::AndOr1)?;
-                let r = if i.op == Op::AndOr1 {
-                    let decided = if i.c == 1 { x == 0 } else { x == 1 };
-                    if decided {
+                Op::Return => {
+                    if act.body && act.unboxed && is_unboxed(act.get(i.b)) {
+                        // SAFETY: an unboxed value into the empty out slot, whose
+                        // reader takes it so (`Act::unboxed`).
+                        unsafe { act.out.write(act.get(i.b)) };
+                        act.left_unboxed = true;
+                        act.kill(i.b, pc as u32 - 1);
+                        return Ok(Flow::Return);
+                    }
+                    let x = boxed(cx, act, i.b)?;
+                    if act.body {
+                        // SAFETY: a live object (rooted in register b) into the
+                        // empty out slot.
+                        unsafe { act.out.write(Slot::object(x)) };
+                        act.kill(i.b, pc as u32 - 1);
+                        return Ok(Flow::Return);
+                    }
+                    if i.g != 0 {
+                        return Err(part_return(cx, act, i.b));
+                    }
+                    // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
+                    return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
+                }
+                Op::Ret => {
+                    let r = act.get(i.b);
+                    if act.unboxed && is_unboxed(r) {
+                        // SAFETY: as in `Return`.
+                        unsafe { act.out.write(r) };
+                        act.left_unboxed = true;
+                    } else {
+                        let x = boxed(cx, act, i.b)?;
+                        // SAFETY: as above.
+                        unsafe { act.out.write(Slot::object(x)) };
+                    }
+                    act.kill(i.b, pc as u32 - 1);
+                    match i.g {
+                        1 => cx.set_visible(true),
+                        2 => cx.set_visible(false),
+                        _ => {}
+                    }
+                    return Ok(Flow::Ret);
+                }
+                Op::LoopEnd => return Ok(Flow::RegionEnd),
+                Op::Loop => {
+                    let end = i.target();
+                    match crate::call::loop_region(cx, act, pc, i.a, v.nregs as Reg, v.profile)? {
+                        Flow::Return => return Ok(Flow::Return),
+                        _ => pc = end + 1,
+                    }
+                    reload!();
+                }
+                Op::ForPrep => {
+                    // SAFETY: as above.
+                    let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    for_prep(cx, act, i.a, sym, call)?;
+                    reload!();
+                }
+                Op::ForStep => {
+                    // SAFETY: as above.
+                    let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    if !for_step(cx, act, i.a, sym, call, v.profile)? {
                         pc = i.target();
                     }
-                    Some(x)
-                } else {
-                    // R: eval.c:bcEval's AND2ND/OR2ND: the second operand's
-                    // value replaces the first's where it decides (`&&`:
-                    // FALSE or NA; `||`: not FALSE), and the first's stays
-                    // otherwise, unread: what AND1ST left there, or in
-                    // byte code from elsewhere whatever is there (#976)
-                    let decides = if i.c == 1 { x == 0 || x == ops::NA_LOGICAL } else { x != 0 };
-                    decides.then_some(x)
-                };
-                if i.op == Op::AndOr2 && i.fl & F_CLR_B != 0 {
-                    act.kill(i.b, pc as u32 - 1);
-                }
-                if let Some(r) = r {
-                    // SAFETY: an unboxed value.
-                    unsafe { act.set(i.a, Slot::logical(r)) };
-                }
-                // R_Visible = TRUE whatever the flag, as bcEval's AND1ST,
-                // AND2ND, OR1ST and OR2ND set it (the AST's do_logic2 is
-                // visible too); the IR's F_VIS says where it is observed. A
-                // store, not a test: a branch here shifted vm::run's code
-                // (~1% on perf-rt's closure-call rows)
-                cx.set_visible(true);
-            }
-            Op::MkClosure => {
-                mk_closure(cx, act, i)?;
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
-                }
-                reload!();
-            }
-            Op::Quote => {
-                // SAFETY: a constant of the code: MARK_NOT_MUTABLE, then the
-                // value.
-                unsafe {
-                    let x = v.k(i.e);
-                    x.mark_not_mutable();
-                    act.set(i.a, Slot::object(x));
-                }
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
-                }
-            }
-            Op::Missing => {
-                // SAFETY: as above.
-                let sym = unsafe { v.k(i.e) };
-                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                let m = unsafe { crate::missing::r_missing(cx, act, sym) }?;
-                // SAFETY: an unboxed value.
-                unsafe { act.set(i.a, Slot::logical(m as i32)) };
-                if i.fl & F_VIS != 0 {
-                    cx.set_visible(true);
-                }
-                reload!();
-            }
-            Op::Return => {
-                if act.body && act.unboxed && is_unboxed(act.get(i.b)) {
-                    // SAFETY: an unboxed value into the empty out slot, whose
-                    // reader takes it so (`Act::unboxed`).
-                    unsafe { act.out.write(act.get(i.b)) };
-                    act.left_unboxed = true;
-                    act.kill(i.b, pc as u32 - 1);
-                    return Ok(Flow::Return);
-                }
-                let x = boxed(cx, act, i.b)?;
-                if act.body {
-                    // SAFETY: a live object (rooted in register b) into the
-                    // empty out slot.
-                    unsafe { act.out.write(Slot::object(x)) };
-                    act.kill(i.b, pc as u32 - 1);
-                    return Ok(Flow::Return);
-                }
-                if i.g != 0 {
-                    return Err(part_return(cx, act, i.b));
-                }
-                // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
-                return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
-            }
-            Op::Ret => {
-                let r = act.get(i.b);
-                if act.unboxed && is_unboxed(r) {
-                    // SAFETY: as in `Return`.
-                    unsafe { act.out.write(r) };
-                    act.left_unboxed = true;
-                } else {
-                    let x = boxed(cx, act, i.b)?;
-                    // SAFETY: as above.
-                    unsafe { act.out.write(Slot::object(x)) };
-                }
-                act.kill(i.b, pc as u32 - 1);
-                match i.g {
-                    1 => cx.set_visible(true),
-                    2 => cx.set_visible(false),
-                    _ => {}
-                }
-                return Ok(Flow::Ret);
-            }
-            Op::LoopEnd => return Ok(Flow::RegionEnd),
-            Op::Loop => {
-                let end = i.target();
-                match crate::call::loop_region(cx, act, pc, i.a, v.nregs as Reg, v.profile)? {
-                    Flow::Return => return Ok(Flow::Return),
-                    _ => pc = end + 1,
-                }
-                reload!();
-            }
-            Op::ForPrep => {
-                // SAFETY: as above.
-                let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
-                for_prep(cx, act, i.a, sym, call)?;
-                reload!();
-            }
-            Op::ForStep => {
-                // SAFETY: as above.
-                let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
-                if !for_step(cx, act, i.a, sym, call, v.profile)? {
-                    pc = i.target();
-                }
-                reload!();
-            }
-            Op::ForDone => {
-                // R: eval.c:do_for, DECREMENT_LINKS(val): the sequence's
-                // (a compact one's is in `a + 5`, its buffer in `a`)
-                let seq = match act.get(i.a + 5).as_object() {
-                    // SAFETY: a live object.
-                    Some(s) if unsafe { s.typ() } != NILSXP => Some(s),
-                    _ => act.get(i.a).as_object(),
-                };
-                if let Some(x) = seq {
-                    // SAFETY: a live object.
-                    unsafe { x.decref() };
-                }
-            }
-            Op::BackJmp => {
-                // a VM back-edge: a safepoint (docs/g3.md §3 item 2), and
-                // bcEval's back-branch poll in the `Bc` profile
-                cx.safepoint(Safepoint::Loop)?;
-                pc = if v.profile == Profile::Bc {
-                    crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1)?
-                } else {
-                    i.target()
-                };
-                reload!();
-            }
-            Op::Resume | Op::LoopResume => {
-                // the check inline, the deopt out of line
-                // SAFETY: the code register holds the running code object.
-                if !cx.code_is_current(unsafe { crate::code::stamp(act.obj(R_CODE)) }, true, false) {
-                    pp_point(cx, act, &v, pc - 1);
-                    pc = boundary(cx, act, i)?;
                     reload!();
                 }
-            }
-            Op::BreakJump => {
-                // R: eval.c:do_break, findcontext(PRIMVAL(op), rho, R_NilValue)
-                let mask = if i.g == 2 { ctxt::BREAK } else { ctxt::NEXT };
-                return Err(cx.find_context(mask, act.root(R_ENV), None));
-            }
-            Op::Clear => act.kill(i.a, pc as u32 - 1),
-            Op::ClearRange => {
-                for r in i.a..i.b {
-                    act.kill(r, pc as u32 - 1);
+                Op::ForDone => {
+                    // R: eval.c:do_for, DECREMENT_LINKS(val): the sequence's
+                    // (a compact one's is in `a + 5`, its buffer in `a`)
+                    let seq = match act.get(i.a + 5).as_object() {
+                        // SAFETY: a live object.
+                        Some(s) if unsafe { s.typ() } != NILSXP => Some(s),
+                        _ => act.get(i.a).as_object(),
+                    };
+                    if let Some(x) = seq {
+                        // SAFETY: a live object.
+                        unsafe { x.decref() };
+                    }
                 }
-            }
-            Op::Move => {
-                // SAFETY: a copy of a register of this activation.
-                unsafe { act.set(i.a, act.get(i.b)) };
-            }
-            Op::SetVis => cx.set_visible(i.g != 0),
-            Op::EvalConst => {
-                // SAFETY: a constant of the rooted code.
-                let e = unsafe { act.scratch(R_SCRATCH, v.k(i.e)) };
-                // (byte code's `eval` runs one level below bcEval's)
-                let base = if v.profile == Profile::Bc { act.depth } else { act.depth + i.d as i32 - 1 };
-                cx.set_eval_depth(base);
-                pp_point(cx, act, &v, pc - 1);
-                let r = crate::eval::eval(cx, e, act.root(R_ENV), act.out(i.a));
-                act.kill(R_SCRATCH, pc as u32 - 1);
-                r?;
-                reload!();
-            }
-            Op::PpCheck => {
-                let saved = act.get(i.b).as_int().unwrap();
-                if cx.pp_top() != saved {
-                    // SAFETY: a primitive constant of the `Eval` code, and
-                    // its instruction's offset.
-                    unsafe { pp_imbalance(cx, act, v.k(i.e), v.ppk(pc - 1), saved) };
+                Op::BackJmp => {
+                    // a VM back-edge: a safepoint (docs/g3.md §3 item 2), and
+                    // bcEval's back-branch poll + M6 OSR in the `Bc` profile
+                    let mut moved = false;
+                    if cx.safepoint_pending() {
+                        cx.safepoint(Safepoint::Loop)?;
+                        moved = true;
+                    }
+                    pc = if v.profile == Profile::Bc {
+                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1)?;
+                        moved |= ticked;
+                        next_pc
+                    } else {
+                        i.target()
+                    };
+                    if moved {
+                        reload!();
+                    }
                 }
-            }
-            Op::PpRestore => cx.pp_restore_innermost(),
-            // SAFETY: an unboxed value.
-            Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_top())) },
-            Op::ErrorCall => {
-                // SAFETY: constants of the code.
-                let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
-                // SAFETY: a CHARSXP of the code.
-                let msg = String::from_utf8_lossy(unsafe { msg.char_bytes() }).into_owned();
-                return Err(if i.g != 0 {
-                    // SAFETY: the call is a live constant.
-                    let c = unsafe { act.scratch(R_SCRATCH, call) };
-                    cx.error_call(Some(c), &msg)
-                } else if i.c != 0 && v.profile == Profile::Bc {
-                    // the expression bcEval is at, for error()
-                    // (R_getBCInterpreterExpression)
-                    // SAFETY: a constant of the rooted code object.
-                    unsafe { cx.set_bc_expression(v.k(i.c)) };
-                    let e = cx.error(&msg);
-                    // SAFETY: R_NilValue.
-                    unsafe { cx.set_bc_expression(cx.nil().sexp()) };
-                    e
-                } else {
-                    cx.error(&msg)
-                });
+                Op::Resume | Op::LoopResume => {
+                    // the check inline, the deopt out of line
+                    // SAFETY: the code register holds the running code object.
+                    if !cx.ast_resume_is_current(unsafe { crate::code::stamp(act.obj(R_CODE)) }) {
+                        pp_point(cx, act, &v, pc - 1);
+                        pc = boundary(cx, act, i, pc)?;
+                        reload!();
+                    }
+                }
+                Op::BreakJump => {
+                    // R: eval.c:do_break, findcontext(PRIMVAL(op), rho, R_NilValue)
+                    let mask = if i.g == 2 { ctxt::BREAK } else { ctxt::NEXT };
+                    return Err(cx.find_context(mask, act.root(R_ENV), None));
+                }
+                Op::Clear => act.kill(i.a, pc as u32 - 1),
+                Op::ClearRange => {
+                    for r in i.a..i.b {
+                        act.kill(r, pc as u32 - 1);
+                    }
+                }
+                Op::Move => {
+                    // SAFETY: a copy of a register of this activation.
+                    unsafe { act.set(i.a, act.get(i.b)) };
+                }
+                Op::SetVis => cx.set_visible(i.g != 0),
+                Op::EvalConst => {
+                    // SAFETY: a constant of the rooted code.
+                    let e = unsafe { act.scratch(R_SCRATCH, v.k(i.e)) };
+                    // (byte code's `eval` runs one level below bcEval's)
+                    let base = if v.profile == Profile::Bc { act.depth } else { act.depth + i.d as i32 - 1 };
+                    cx.set_eval_depth(base);
+                    pp_point(cx, act, &v, pc - 1);
+                    let r = crate::eval::eval(cx, e, act.root(R_ENV), act.out(i.a));
+                    act.kill(R_SCRATCH, pc as u32 - 1);
+                    r?;
+                    reload!();
+                }
+                Op::PpCheck => {
+                    let saved = act.get(i.b).as_int().unwrap();
+                    if cx.pp_top() != saved {
+                        // SAFETY: a primitive constant of the `Eval` code, and
+                        // its instruction's offset.
+                        unsafe { pp_imbalance(cx, act, v.k(i.e), v.ppk(pc - 1), saved) };
+                    }
+                }
+                Op::PpRestore => cx.pp_restore_innermost(),
+                // SAFETY: an unboxed value.
+                Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_top())) },
+                Op::ErrorCall => {
+                    // SAFETY: constants of the code.
+                    let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
+                    // SAFETY: a CHARSXP of the code.
+                    let msg = String::from_utf8_lossy(unsafe { msg.char_bytes() }).into_owned();
+                    return Err(if i.g != 0 {
+                        // SAFETY: the call is a live constant.
+                        let c = unsafe { act.scratch(R_SCRATCH, call) };
+                        cx.error_call(Some(c), &msg)
+                    } else if i.c != 0 && v.profile == Profile::Bc {
+                        // the expression bcEval is at, for error()
+                        // (R_getBCInterpreterExpression)
+                        // SAFETY: a constant of the rooted code object.
+                        unsafe { cx.set_bc_expression(v.k(i.c)) };
+                        let e = cx.error(&msg);
+                        // SAFETY: R_NilValue.
+                        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+                        e
+                    } else {
+                        cx.error(&msg)
+                    });
+                }
             }
         }
-    }
+    })()
 }
 
 /// [`Op::PpCheck`]'s warning: the primitive `prim`'s site saved C's top
@@ -1294,19 +1317,110 @@ unsafe fn store_object_slot(cx: &Cx, rho: Sexp, shape: Sexp, index: usize, sym: 
 /// instruction to go on at.
 #[cold]
 #[inline(never)]
-fn boundary(cx: &mut Cx, act: &Act, i: Ins) -> RResult<usize> {
+fn boundary(cx: &mut Cx, act: &Act, i: Ins, pc: usize) -> RResult<usize> {
     // SAFETY: the code register holds the running code object.
     let v = unsafe { View::of(act.obj(R_CODE)) };
+    // SAFETY: the code register holds the running code object; `act.rho()` is live.
+    let stale = !cx.code_is_current(unsafe { crate::code::stamp(act.obj(R_CODE)) }, true, false);
+    // SAFETY: `act.rho()` is the activation's live environment.
+    let rho_dbg = unsafe { act.rho().extra() & robigo_heap::extra::env::DEBUG != 0 };
+    // Both RDEBUG save (`c == 0`) and restore (`c == 1`) must always run so
+    // the restore never reads an uninitialized/poisoned slot when another frame
+    // holds a debug flag.
+    if !stale && !rho_dbg && !(i.op == Op::Resume && i.e == NO_CONST) {
+        return Ok(pc);
+    }
     cx.set_eval_depth(act.depth + i.d as i32 - 1);
     if i.op == Op::Resume {
-        // SAFETY: a constant of the code.
-        let prev = unsafe { v.k(i.e) };
-        resume_begin(cx, act, prev, i.b, i.a, i.c == 1)?;
+        if i.e == NO_CONST {
+            if i.c == 1 {
+                // R: eval.c:2883: restore RDEBUG(rho) saved before `for`'s sequence eval.
+                let saved = act.get(i.a).as_int() == Some(1);
+                // SAFETY: `act.rho()` is the activation's live ENVSXP.
+                unsafe {
+                    let rho = act.rho();
+                    let ex = rho.extra();
+                    let was = ex & robigo_heap::extra::env::DEBUG != 0;
+                    if was != saved {
+                        rho.set_extra(if saved {
+                            ex | robigo_heap::extra::env::DEBUG
+                        } else {
+                            ex & !robigo_heap::extra::env::DEBUG
+                        });
+                        cx.adjust_debug_count(saved);
+                    }
+                }
+                if saved {
+                    cx.adjust_debug_count(false);
+                }
+                return Ok(i.target());
+            }
+            // Save RDEBUG(rho) before `for`'s sequence expression runs.
+            let on = act.root(R_ENV).bind(cx).rdebug();
+            if on {
+                // Keep `ast_resume_floor` active until the matching restore at loop exit.
+                cx.adjust_debug_count(true);
+            }
+            // SAFETY: an unboxed integer into a register of this activation.
+            unsafe { act.set(i.a, Slot::int(i32::from(on))) };
+            return Ok(i.target());
+        }
+        if i.c == 2 || i.c == 3 {
+            if act.root(R_ENV).bind(cx).rdebug() && !cx.current_browserfinish() {
+                // SAFETY: a constant of the rooted code object.
+                let raw = unsafe { v.k(i.e) };
+                let (stmt, sr) = if i.b == 1 {
+                    // SAFETY: `raw` is `(stmt . srcref)` made by `if_step` / `while_step`.
+                    (unsafe { raw.car() }, Some(unsafe { raw.cdr() }))
+                } else {
+                    (raw, None)
+                };
+                cx.scope(|cx, s| {
+                    // SAFETY: `stmt` is kept live by the rooted code object.
+                    let stmt = s.root(cx, unsafe { Ref::from_sexp(stmt, cx) });
+                    let saved = if let Some(sr) = sr
+                        && cx.srcref() == cx.nil()
+                    {
+                        let prev = s.root(cx, cx.srcref());
+                        // SAFETY: `sr` is kept live by the rooted code object.
+                        cx.set_srcref(unsafe { Ref::from_sexp(sr, cx) });
+                        Some(prev)
+                    } else {
+                        None
+                    };
+                    let r = crate::debug::debug_step(cx, stmt, stmt, act.root(R_ENV), i.c == 3);
+                    if let Some(prev) = saved {
+                        cx.set_srcref(prev.bind(cx));
+                    }
+                    r
+                })?;
+            }
+            return Ok(i.target());
+        }
+        // SAFETY: constants of the code.
+        let (prev, block_e) = if i.c == 4 || i.c == 5 {
+            // SAFETY: `v.k(i.e)` is the `(prev . block_e)` pair for large blocks.
+            let pair = unsafe { v.k(i.e) };
+            // SAFETY: `pair` is a live cons cell of the rooted code object.
+            (unsafe { pair.car() }, Some(unsafe { pair.cdr() }))
+        } else {
+            // SAFETY: `i.e` is a verified constant index of the code.
+            let prev = unsafe { v.k(i.e) };
+            let block_e = if i.c >= 6 && i.c & 2 != 0 {
+                // SAFETY: `i.c >> 2` is a verified constant index of the code.
+                Some(unsafe { v.k(i.c >> 2) })
+            } else {
+                None
+            };
+            (prev, block_e)
+        };
+        resume_begin(cx, act, prev, block_e, i.b, i.a, (i.c & 1) != 0)?;
         return Ok(i.target());
     }
     // SAFETY: constants of the code.
     let (body, cond) = unsafe { (v.k(i.e), (i.c != NO_CONST).then(|| (v.k(i.b), v.k(i.c)))) };
-    Ok(if resume_iteration(cx, act, body, cond, i.a)? { i.target() } else { i.target() + 1 })
+    let is_repeat = i.c == NO_CONST && i.b == 1;
+    Ok(if resume_iteration(cx, act, body, cond, i.a, is_repeat)? { i.target() } else { i.target() + 1 })
 }
 
 /// [`Op::Resume`]: the rest of a `{` as GNU R's `do_begin` runs it, from
@@ -1318,7 +1432,15 @@ fn boundary(cx: &mut Cx, act: &Act, i: Ins) -> RResult<usize> {
 // R: eval.c:do_begin
 #[cold]
 #[inline(never)]
-fn resume_begin(cx: &mut Cx, act: &Act, prev: Sexp, val: Reg, dst: Reg, assign: bool) -> RResult<()> {
+fn resume_begin(
+    cx: &mut Cx,
+    act: &Act,
+    prev: Sexp,
+    block_e: Option<Sexp>,
+    val: Reg,
+    dst: Reg,
+    assign: bool,
+) -> RResult<()> {
     // SAFETY: `prev` is a cell of the source, a constant of the rooted code.
     if assign && unsafe { prev.cdr().typ() } != LISTSXP {
         cx.set_visible(false);
@@ -1333,18 +1455,54 @@ fn resume_begin(cx: &mut Cx, act: &Act, prev: Sexp, val: Reg, dst: Reg, assign: 
         act.kill(val, u32::MAX);
     }
     cx.scope(|cx, s| {
-        // SAFETY: `prev` is a cell of the source, a constant of the rooted
-        // code object.
+        // SAFETY: `prev` and `block_e` are constants of the rooted code object.
         let cur = s.root(cx, unsafe { Ref::from_sexp(prev.cdr(), cx) });
-        while cur.bind(cx).as_cons().is_some() {
-            // (a scope per statement: a statement done is not kept alive)
-            cx.scope(|cx, s| {
-                let e = s.root(cx, cur.bind(cx).as_cons().unwrap().car());
-                crate::eval::eval(cx, e, act.root(R_ENV), act.out(dst))
-            })?;
-            cur.replace_with(cx, |cx| Ok(cur.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr())))?;
+        let (sr_root, mut stmt_idx) = match block_e {
+            // SAFETY: `be` and `prev` are constants of the rooted code object.
+            Some(be) => unsafe {
+                let sr = robigo_rtbuiltins::attrib::get_value(Ref::from_sexp(be, cx), b"srcref");
+                if let Some(sr) = sr {
+                    let mut idx = 1usize;
+                    let mut walk = be;
+                    while walk != prev && matches!(walk.typ(), LANGSXP | LISTSXP) {
+                        walk = walk.cdr();
+                        idx += 1;
+                    }
+                    (Some(s.root(cx, sr)), idx)
+                } else {
+                    (None, 0)
+                }
+            },
+            None => (None, 0),
+        };
+        let saved_srcref = sr_root.map(|_| s.root(cx, cx.srcref()));
+        let res = (|| -> RResult<()> {
+            while cur.bind(cx).as_cons().is_some() {
+                if let Some(sr) = sr_root {
+                    let sref = sr
+                        .bind(cx)
+                        .as_vector::<Ref<'_>>()
+                        .and_then(|v| (stmt_idx < v.len()).then(|| v.get(stmt_idx)))
+                        .unwrap_or_else(|| cx.nil());
+                    cx.set_srcref(sref);
+                    stmt_idx += 1;
+                }
+                // (a scope per statement: a statement done is not kept alive)
+                cx.scope(|cx, s| {
+                    let e = s.root(cx, cur.bind(cx).as_cons().unwrap().car());
+                    if act.root(R_ENV).bind(cx).rdebug() && !cx.current_browserfinish() {
+                        crate::debug::debug_step(cx, e, e, act.root(R_ENV), false)?;
+                    }
+                    crate::eval::eval(cx, e, act.root(R_ENV), act.out(dst))
+                })?;
+                cur.replace_with(cx, |cx| Ok(cur.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr())))?;
+            }
+            Ok(())
+        })();
+        if let Some(prev_sr) = saved_srcref {
+            cx.set_srcref(prev_sr.bind(cx));
         }
-        Ok(())
+        res
     })
 }
 
@@ -1356,7 +1514,14 @@ fn resume_begin(cx: &mut Cx, act: &Act, prev: Sexp, val: Reg, dst: Reg, assign: 
 // R: eval.c:do_for, do_while, do_repeat
 #[cold]
 #[inline(never)]
-fn resume_iteration(cx: &mut Cx, act: &Act, body: Sexp, cond: Option<(Sexp, Sexp)>, r: Reg) -> RResult<bool> {
+fn resume_iteration(
+    cx: &mut Cx,
+    act: &Act,
+    body: Sexp,
+    cond: Option<(Sexp, Sexp)>,
+    r: Reg,
+    is_repeat: bool,
+) -> RResult<bool> {
     cx.scope(|cx, s| {
         // all rooted before anything runs: an evaluation may move them
         // SAFETY: constants of the rooted code object.
@@ -1364,6 +1529,10 @@ fn resume_iteration(cx: &mut Cx, act: &Act, body: Sexp, cond: Option<(Sexp, Sexp
         // SAFETY: as above.
         let cond = cond.map(|(a, c)| unsafe { (s.root(cx, Ref::from_sexp(a, cx)), s.root(cx, Ref::from_sexp(c, cx))) });
         if let Some((args, call)) = cond {
+            if act.root(R_ENV).bind(cx).rdebug() && !cx.current_browserfinish() {
+                let cond_expr = s.root(cx, args.bind(cx).as_cons().unwrap().car());
+                crate::debug::debug_step(cx, call, cond_expr, act.root(R_ENV), true)?;
+            }
             // the condition `CAR(args)`, read now, in a scope of its own: as
             // in do_while, nothing of its evaluation stays protected while
             // the body runs
@@ -1377,9 +1546,17 @@ fn resume_iteration(cx: &mut Cx, act: &Act, body: Sexp, cond: Option<(Sexp, Sexp
                 return Ok(false);
             }
         }
+        if !is_repeat
+            && !crate::debug::body_has_braces(cx, body.bind(cx))
+            && act.root(R_ENV).bind(cx).rdebug()
+            && !cx.current_browserfinish()
+        {
+            crate::debug::debug_step(cx, body, body, act.root(R_ENV), false)?;
+        }
         let res = crate::eval::eval(cx, body, act.root(R_ENV), act.out(r));
         act.kill(r, u32::MAX);
-        res.map(|()| true)
+        res?;
+        Ok(true)
     })
 }
 
@@ -1583,7 +1760,7 @@ fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
 /// rho)` is base's binding of the symbol (`SymbolValue`). Register `r` is
 /// scratch.
 // R: eval.c:DO_BASEGUARD, SymbolValue
-fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
+fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, trace_builtin: bool) -> RResult<bool> {
     // SAFETY: a constant call of the rooted code: its head is a symbol.
     let sym = unsafe { call.car() };
     // both found without running code: one compare
@@ -1600,9 +1777,15 @@ fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
             }
         }
     }
+    base_guard_slow(cx, act, r, sym, call, trace_builtin)
+}
+
+#[cold]
+#[inline(never)]
+fn base_guard_slow(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, call: Sexp, trace_builtin: bool) -> RResult<bool> {
     // findFun (it may force a promise), then base's value (forced)
     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-    unsafe { crate::call::find_fun(cx, act, r, sym, call) }?;
+    unsafe { crate::call::find_fun_notrace(cx, act, r, sym, call) }?;
     let same = cx.scope(|cx, s| {
         let o = s.out(cx);
         let v = o.root();
@@ -1610,9 +1793,18 @@ fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
         // SAFETY: the running code's constants (or rooted values): live, of this isolate.
         unsafe { crate::eval::symbol_value(cx, sym, base, o) }?;
         Ok(v.bind(cx).sexp() == act.obj(r))
-    });
+    })?;
+    // R: eval.c:7952 (GETBUILTIN guarded by BASEGUARD traces live RTRACE before
+    // argument evaluation)
+    if same && trace_builtin {
+        // SAFETY: `act.obj(r)` is the live resolved function in register `r`.
+        if unsafe { act.obj(r).extra() & robigo_heap::extra::prim::TRACE != 0 } {
+            // SAFETY: `sym` is an immortal symbol.
+            unsafe { crate::call::trace_call_raw(cx, act, sym, true) }?;
+        }
+    }
     act.kill(r, u32::MAX);
-    same
+    Ok(same)
 }
 
 /// bcEval's `STARTSUBSET_N` (`STARTSUBSET`): an object in register `r`
@@ -2012,6 +2204,26 @@ fn part_return(cx: &mut Cx, act: &Act, b: Reg) -> robigo_rtcore::RError {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn for_prep_factor(cx: &mut Cx, act: &Act, a: Reg) -> RResult<()> {
+    // R: eval.c:2787 (asCharacterFactor)
+    cx.scope(|cx, s| {
+        let v = act.root(a);
+        let o = s.out(cx);
+        let r = o.root();
+        cx.build_with(o, |cx| {
+            Ok(match robigo_rtbuiltins::coerce::vector::as_character_factor(cx, v.bind(cx))? {
+                Ok(c) => robigo_rtcore::Built::done(c),
+                Err(m) => robigo_rtcore::Built::fail(robigo_rtcore::Diag::error(m)),
+            })
+        })?;
+        // SAFETY: `r` is a rooted fresh STRSXP of this heap.
+        unsafe { act.set(a, Slot::object(r.bind(cx).sexp())) };
+        Ok(())
+    })
+}
+
 /// `do_for`'s set-up: the sequence is in register `a`; registers `a..a+5`
 /// become (sequence or pairlist node, index, length, loop value, binding
 /// cell).
@@ -2021,8 +2233,11 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
     // SAFETY: a register's object is live.
     let x = unsafe { Ref::from_sexp(val, cx) };
     if inherits(cx, x, b"factor") {
-        return Err(cx.error("robigo: 'for' over a factor (asCharacterFactor) is not implemented yet"));
+        for_prep_factor(cx, act, a)?;
     }
+    let val = act.obj(a);
+    // SAFETY: a register's object is live.
+    let x = unsafe { Ref::from_sexp(val, cx) };
     let n = match x.sexptype() {
         NILSXP | LISTSXP | LANGSXP | DOTSXP => x.len().unwrap(),
         _ if robigo_heap::is_vector_type(x.sexptype()) => match x.len() {

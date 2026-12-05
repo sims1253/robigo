@@ -164,6 +164,26 @@ pub struct Isolate {
     pub(crate) no_echo: Cell<bool>,
     /// `R_Quiet` ([`Cx::quiet`]).
     pub(crate) quiet: Cell<bool>,
+    /// GNU R's `tracing_state` (`debug.c:92`, `R_current_trace_state()`).
+    pub(crate) tracing_state: Cell<bool>,
+    /// GNU R's `debugging_state` (`debug.c:92`, `R_current_debug_state()`).
+    pub(crate) debugging_state: Cell<bool>,
+    /// GNU R's `R_BrowserLastCommand` (`main.c`, default `'n'`).
+    pub(crate) browser_last_command: Cell<u8>,
+    /// Count of active `RDEBUG`/`RSTEP` flags in this isolate.
+    pub(crate) debug_count: Cell<u32>,
+    /// Count of active `RTRACE` flags on functions (`CLOSXP`/`BUILTINSXP`/`SPECIALSXP`).
+    pub(crate) fun_trace_count: Cell<u32>,
+    /// Sum of `debug_count + fun_trace_count` so closure entry pays a single load.
+    pub(crate) debug_or_trace_count: Cell<u32>,
+    /// Count of active `RTRACE` flags on all objects (for `tracemem` fast path).
+    pub(crate) rtrace_count: Cell<u32>,
+    /// `Core::collections()` at the last `resync_debug_trace_after_gc`, so
+    /// `flush_gc_report` only rescans when a collection actually ran.
+    pub(crate) last_resync_gc: Cell<u64>,
+    /// Per-isolate `tracemem` marks for process-shared immutable `SYMSXP`s (H5:
+    /// symbols never have their header mutated after publication).
+    pub(crate) traced_syms: std::cell::RefCell<Vec<usize>>,
     /// Where `Rprintf` and `REprintf` write (`console.rs`); holds no object.
     pub(crate) console: std::cell::RefCell<crate::console::Console>,
     /// Active `sink()` hooks installed by the runtime (`console.rs`); `None`
@@ -660,6 +680,190 @@ impl Cx {
         self.ctxs().visible.set(on);
     }
 
+    /// GNU R's `R_current_trace_state()` (`debug.c:121`).
+    #[inline(always)]
+    pub fn tracing_state(&self) -> bool {
+        self.iso().tracing_state.get()
+    }
+
+    /// Set GNU R's `tracing_state` (`debug.c:108`).
+    #[inline(always)]
+    pub fn set_tracing_state(&self, on: bool) {
+        self.iso().tracing_state.set(on);
+    }
+
+    /// GNU R's `R_current_debug_state()` (`debug.c:119`).
+    #[inline(always)]
+    pub fn debugging_state(&self) -> bool {
+        self.iso().debugging_state.get()
+    }
+
+    /// Set GNU R's `debugging_state` (`debug.c:109`).
+    #[inline(always)]
+    pub fn set_debugging_state(&self, on: bool) {
+        self.iso().debugging_state.set(on);
+    }
+
+    /// GNU R's `R_BrowserLastCommand` (`'n'`, `'s'`, `'f'`).
+    #[inline(always)]
+    pub fn browser_last_command(&self) -> u8 {
+        self.iso().browser_last_command.get()
+    }
+
+    /// True only when the last browser command was `'s'` (step-into).
+    #[inline(always)]
+    pub fn step_in(&self) -> bool {
+        self.iso().browser_last_command.get() == b's'
+    }
+
+    /// True while any `RDEBUG`/`RSTEP` flag is active in this isolate.
+    #[inline(always)]
+    pub fn any_debug(&self) -> bool {
+        self.iso().debug_count.get() != 0
+    }
+
+    /// True while any function (`CLOSXP`/`BUILTINSXP`/`SPECIALSXP`) has `RTRACE` set.
+    #[inline(always)]
+    pub fn any_fun_trace(&self) -> bool {
+        self.iso().fun_trace_count.get() != 0
+    }
+
+    /// True while any `RDEBUG`/`RSTEP` or function `RTRACE` flag is active.
+    #[inline(always)]
+    pub fn any_debug_or_fun_trace(&self) -> bool {
+        self.iso().debug_or_trace_count.get() != 0
+    }
+
+    /// True while any object has `RTRACE` set (`tracemem` or `.primTrace`).
+    #[inline(always)]
+    pub fn any_rtrace(&self) -> bool {
+        self.iso().rtrace_count.get() != 0
+    }
+
+    /// Set GNU R's `R_BrowserLastCommand`.
+    #[inline(always)]
+    pub fn set_browser_last_command(&self, cmd: u8) {
+        self.iso().browser_last_command.set(cmd);
+    }
+
+    /// Adjust `debug_count` when a caller flips `env::DEBUG` directly.
+    #[inline(always)]
+    pub fn adjust_debug_count(&self, inc: bool) {
+        let iso = self.iso();
+        let d = if inc { iso.debug_count.get().saturating_add(1) } else { iso.debug_count.get().saturating_sub(1) };
+        iso.debug_count.set(d);
+        iso.debug_or_trace_count.set(d.saturating_add(iso.fun_trace_count.get()));
+        self.sync_ast_resume_floor();
+    }
+
+    /// Safe wrapper for `SET_RDEBUG(x, on)`.
+    #[inline(always)]
+    pub fn set_rdebug(&self, x: crate::Ref<'_>, on: bool) {
+        let s = x.sexp();
+        // SAFETY: `s` is a live object of this isolate.
+        let was = unsafe { s.rdebug() };
+        // SAFETY: `s` is a live object of this isolate.
+        if on != was && unsafe { s.set_rdebug(on) } {
+            self.adjust_debug_count(on);
+        }
+    }
+
+    /// Safe wrapper for `SET_RSTEP(x, on)`.
+    #[inline(always)]
+    pub fn set_rstep(&self, x: crate::Ref<'_>, on: bool) {
+        let s = x.sexp();
+        // SAFETY: `s` is a live object of this isolate.
+        let was = unsafe { s.rstep() };
+        // SAFETY: `s` is a live object of this isolate.
+        if on != was && unsafe { s.set_rstep(on) } {
+            self.adjust_debug_count(on);
+        }
+    }
+
+    /// Safe wrapper for `RTRACE(x)`, including per-isolate `SYMSXP` marks
+    /// (H5: symbols are shared and immutable, so their trace state is stored
+    /// per isolate rather than in the symbol header).
+    #[inline(always)]
+    pub fn rtrace(&self, x: crate::Ref<'_>) -> bool {
+        let s = x.sexp();
+        // SAFETY: `s` is a live object of this isolate.
+        if unsafe { s.typ() } == robigo_heap::types::SYMSXP {
+            let list = self.iso().traced_syms.borrow();
+            !list.is_empty() && list.contains(&(s.as_ptr() as usize))
+        } else {
+            // SAFETY: `s` is a live object of this isolate.
+            unsafe { s.rtrace() }
+        }
+    }
+
+    /// Safe wrapper for `SET_RTRACE(x, on)`.
+    #[inline(always)]
+    pub fn set_rtrace(&self, x: crate::Ref<'_>, on: bool) {
+        let s = x.sexp();
+        // SAFETY: `s` is a live object of this isolate.
+        let typ = unsafe { s.typ() };
+        if typ == robigo_heap::types::SYMSXP {
+            let addr = s.as_ptr() as usize;
+            let mut list = self.iso().traced_syms.borrow_mut();
+            if on {
+                if !list.contains(&addr) {
+                    list.push(addr);
+                }
+            } else if let Some(pos) = list.iter().position(|&a| a == addr) {
+                list.swap_remove(pos);
+            }
+            return;
+        }
+        // SAFETY: `s` is a live object of this isolate.
+        let was = unsafe { s.rtrace() };
+        // SAFETY: `s` is a live object of this isolate.
+        if on != was && unsafe { s.set_rtrace(on) } {
+            let iso = self.iso();
+            if matches!(
+                typ,
+                robigo_heap::types::CLOSXP | robigo_heap::types::BUILTINSXP | robigo_heap::types::SPECIALSXP
+            ) {
+                let c = &iso.fun_trace_count;
+                let next = if on { c.get().saturating_add(1) } else { c.get().saturating_sub(1) };
+                c.set(next);
+                iso.debug_or_trace_count.set(iso.debug_count.get().saturating_add(next));
+                iso.envs().set_fun_trace_active(next != 0);
+            } else {
+                let rc = &iso.rtrace_count;
+                rc.set(if on { rc.get().saturating_add(1) } else { rc.get().saturating_sub(1) });
+            }
+        }
+    }
+
+    /// Re-sync debug/trace fast-path counters after a GC collection so
+    /// collected debugged or traced objects do not keep slow paths active.
+    #[inline(always)]
+    pub(crate) fn maybe_resync_debug_trace_after_gc(&self) {
+        let iso = self.iso();
+        if (iso.debug_or_trace_count.get() | iso.rtrace_count.get()) != 0 {
+            // SAFETY: one read of the core's collection counter.
+            let gc = unsafe { iso.core() }.collections();
+            if gc != iso.last_resync_gc.get() {
+                iso.last_resync_gc.set(gc);
+                self.resync_debug_trace_after_gc();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resync_debug_trace_after_gc(&self) {
+        let iso = self.iso();
+        // SAFETY: one read of the core after collection; no other borrow is live.
+        let (debug, fun_trace, rtrace) = unsafe { iso.core() }.count_debug_trace_flags();
+        iso.debug_count.set(debug);
+        iso.fun_trace_count.set(fun_trace);
+        iso.debug_or_trace_count.set(debug.saturating_add(fun_trace));
+        iso.rtrace_count.set(rtrace);
+        iso.envs().set_fun_trace_active(fun_trace != 0);
+        self.sync_ast_resume_floor();
+    }
+
     /// Value-stack slots in use.
     pub fn stack_depth(&self) -> usize {
         self.iso().stack().depth()
@@ -1082,6 +1286,22 @@ impl Cx {
         stamp >= c.floors[(ast as usize) | ((closure as usize) << 1)].get()
     }
 
+    /// Fast check for `Op::Resume` / `Op::LoopResume`: equals
+    /// `code_is_current(stamp, true, false)` when no frame/closure has
+    /// `RDEBUG` set, and returns `false` while `debug_count != 0` so
+    /// `boundary` can check `act.rho().rdebug()` out of line.
+    #[inline(always)]
+    pub fn ast_resume_is_current(&self, stamp: u64) -> bool {
+        stamp >= self.iso().code.ast_resume_floor.get()
+    }
+
+    #[inline]
+    fn sync_ast_resume_floor(&self) {
+        let iso = self.iso();
+        let f = if iso.debug_count.get() != 0 { u64::MAX } else { iso.code.floors[1].get() };
+        iso.code.ast_resume_floor.set(f);
+    }
+
     /// Mark the cells `x`'s code is made from as a source of code: from now
     /// on a write into one through a setter (`set_car`, `set_cdr`,
     /// `set_tag`, the C API's `SETCAR`, `SETCDR`, `SET_TAG`) makes the code
@@ -1142,6 +1362,7 @@ impl Cx {
                 f.set(floor);
             }
         }
+        self.sync_ast_resume_floor();
         for bit in [robigo_heap::extra::cell::AST_SOURCE, robigo_heap::extra::cell::FORMALS_SOURCE] {
             if e & bit != 0 {
                 // SAFETY: `v` is a live object (a `Ref`'s, from the caller);
@@ -1242,6 +1463,7 @@ impl CodeSource {
 pub(crate) struct CodeStamps {
     last: Cell<u64>,
     floors: [Cell<u64>; 4],
+    ast_resume_floor: Cell<u64>,
 }
 
 /// errors.c's globals that `options()` sets (options.c's `do_options`) and
@@ -1569,6 +1791,15 @@ impl OwnedIsolate {
             report_options: ReportOptions::default(),
             no_echo: Cell::new(true),
             quiet: Cell::new(true),
+            tracing_state: Cell::new(true),
+            debugging_state: Cell::new(true),
+            browser_last_command: Cell::new(b'n'),
+            debug_count: Cell::new(0),
+            fun_trace_count: Cell::new(0),
+            debug_or_trace_count: Cell::new(0),
+            rtrace_count: Cell::new(0),
+            last_resync_gc: Cell::new(0),
+            traced_syms: std::cell::RefCell::new(Vec::new()),
             console: std::cell::RefCell::new(crate::console::Console::std()),
             out_sink: Cell::new(None),
             err_sink: Cell::new(None),

@@ -1910,6 +1910,9 @@ struct Comp<'g> {
     /// branch) sets it as the tail does.
     cut_assign: Option<Sexp>,
     live_stmt: Option<Sexp>,
+    /// Current statement's `srcref` while compiling a `{` block under `Eval`
+    /// with `keep.source = TRUE`, so `if_step` / `while_step` keep `file#line`.
+    cur_srcref: Option<Sexp>,
     /// What of the code is past the IR's 16-bit operands (its constants,
     /// its registers, a `switch`'s alternatives), once something is: the
     /// counters stop at a valid placeholder so the compile ends, and
@@ -2013,8 +2016,10 @@ enum Handler {
     /// `cmpBuiltin`: the builtin `prim` called with its evaluated
     /// arguments, `tags` theirs (else none: the code of a handler that drops
     /// them, cmpIs's `ISNULL`, cmpPrim1's `SEQLEN`, whose builtin gets the
-    /// values untagged: [`shape::Tags::Dropped`]).
-    Builtin { prim: Sexp, tags: bool },
+    /// values untagged: [`shape::Tags::Dropped`]). `getbuiltin` is true when
+    /// cmp.R emits `GETBUILTIN` (`shape::Shape::Call`) rather than a
+    /// dedicated opcode (`IS*`, `SEQLEN`, `SEQALONG`, `COLON`, `DOTCALL`).
+    Builtin { prim: Sexp, tags: bool, getbuiltin: bool },
 }
 
 /// What a call's function is, for the compiler.
@@ -2056,6 +2061,7 @@ impl<'g> Comp<'g> {
             bc_untranslated: None,
             cut_assign: None,
             live_stmt: None,
+            cur_srcref: None,
             too_large: None,
             check_parts: None,
         }
@@ -2712,7 +2718,7 @@ impl<'g> Comp<'g> {
         unsafe {
             match known {
                 Known::Special(s, _) => self.special(s, e, args, dst, d, tail)?,
-                Known::Inline(inl, _) => self.inline_builtin(inl, prim, e, args, dst, d, tail)?,
+                Known::Inline(inl, _) => self.inline_builtin(inl, prim, e, args, dst, d, tail, None)?,
                 Known::Fn(_) => {
                     // eval's SPECIALSXP case: the special sets R_Visible
                     let mut i = Ins::new(Op::SpecialFn);
@@ -2781,19 +2787,19 @@ impl<'g> Comp<'g> {
         // SAFETY: as above.
         unsafe {
             match h {
-                Handler::Known(Known::Special(s, _)) => self.special(s, e, args, dst, d, tail)?,
                 Handler::Known(Known::Inline(inl, off)) => {
                     let prim = self.st.objs[off].bind(self.cx).sexp();
-                    self.inline_builtin(inl, prim, e, args, dst, d, tail)?
+                    self.inline_builtin(inl, prim, e, args, dst, d, tail, guard)?
                 }
                 Handler::Known(Known::Fn(_)) if f == self.st.syms.switch && self.bc_switch(e, dst, d, tail)? => {}
                 Handler::Known(Known::Fn(_))
                     if (f == self.st.syms.subset || f == self.st.syms.subset2) && self.bc_subset(f, e, dst, d)? => {}
                 Handler::Known(Known::Fn(_)) if f == self.st.syms.dollar && self.bc_dollar(e, dst, d)? => {}
                 Handler::Known(Known::Fn(off)) if self.st.defs[off].name == "log" && self.bc_log(e, dst, d)? => {}
-                Handler::Known(Known::Fn(off)) => {
+                Handler::Known(Known::Fn(off) | Known::Special(Special::Quote, off)) => {
                     // (`cmpSpecial`: `ci <- cb$putconst(call)`, shared as
-                    // for `Op::Call` below)
+                    // for `Op::Call` below; `quote` also routes here to keep
+                    // live RTRACE(quote) matching bctrans.rs:CALLSPECIAL)
                     let prim = self.st.objs[off].bind(self.cx).sexp();
                     let mut i = Ins::new(Op::SpecialFn);
                     i.a = dst;
@@ -2803,6 +2809,7 @@ impl<'g> Comp<'g> {
                     i.d = d;
                     self.emit(i);
                 }
+                Handler::Known(Known::Special(s, _)) => self.special(s, e, args, dst, d, tail)?,
                 Handler::SimpleInternal { inner, internal } => {
                     self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, false, true)?;
                     // the expression bcEval is at: the wrapper's call
@@ -2811,7 +2818,17 @@ impl<'g> Comp<'g> {
                     self.set_internal_site(ke);
                 }
                 Handler::Local(ee) => self.call(ee, dst, d, tail)?,
-                Handler::Builtin { prim, tags } => {
+                Handler::Builtin { prim, tags, getbuiltin } => {
+                    // R: eval.c:7952 (GETBUILTIN traces live RTRACE before
+                    // argument evaluation; matches bctrans.rs:GETBUILTIN.
+                    // Dedicated opcodes such as ISNULL/SEQLEN/DOTCALL do not.)
+                    if getbuiltin {
+                        if let Some(g) = guard {
+                            self.ins[g].c = 1;
+                        } else {
+                            self.emit_prim_trace(f, prim);
+                        }
+                    }
                     // where cmp.R's handler compiles the first argument
                     // (`.Call`'s, cmpPrim1's, cmpPrim2's: in the call's
                     // context, where cmpBuiltinArgs puts each in an
@@ -3073,7 +3090,7 @@ impl<'g> Comp<'g> {
                 if args.iter().any(|&(a, _)| a == dots || a == missing) {
                     return Ok(None);
                 }
-                return Ok(Some(Handler::Builtin { prim, tags }));
+                return Ok(Some(Handler::Builtin { prim, tags, getbuiltin: shape == shape::Shape::Call }));
             }
         }
         Ok(None)
@@ -4102,10 +4119,17 @@ impl<'g> Comp<'g> {
                     // list (Op::Resume)
                     let live = self.profile == Profile::Eval;
                     let mut resumes = Vec::new();
+                    let block_sr = if live && e.attrib_raw() != self.nil() { Some(e) } else { None };
+                    let block_k = block_sr.map(|be| self.k(be));
+                    let block_srcrefs = block_sr.and_then(|be| {
+                        robigo_rtbuiltins::attrib::get_value(robigo_rtcore::Ref::from_sexp(be, self.cx), b"srcref")
+                            .map(|r| r.sexp())
+                    });
+                    let prev_srcref = self.cur_srcref;
                     // (at the start too: the guard's evaluation tick before
                     // it may run R code, a finalizer)
                     if live {
-                        resumes.push(self.resume(e, NO_REG, dst, d + 1));
+                        resumes.push(self.resume(e, NO_REG, dst, d + 1, block_sr, block_k)?);
                     }
                     if n == 0 {
                         self.ld_nil(dst, self.vis(tail));
@@ -4115,10 +4139,16 @@ impl<'g> Comp<'g> {
                     let p = self.pp + 4;
                     let mut cell = args;
                     for (i, &(st, _)) in a.iter().enumerate() {
+                        if let Some(sr_vec) = block_srcrefs {
+                            let sref = robigo_rtcore::Ref::from_sexp(sr_vec, self.cx)
+                                .as_vector::<robigo_rtcore::Ref<'_>>()
+                                .and_then(|v| (i + 1 < v.len()).then(|| v.get(i + 1).sexp()));
+                            self.cur_srcref = sref;
+                        }
                         if i + 1 == n {
                             self.expr_at(st, dst, d + 1, p, tail)?;
                             if live {
-                                resumes.push(self.resume(cell, dst, dst, d + 1));
+                                resumes.push(self.resume(cell, dst, dst, d + 1, block_sr, block_k)?);
                             }
                         } else {
                             let r = self.alloc();
@@ -4135,9 +4165,9 @@ impl<'g> Comp<'g> {
                             self.live_stmt = Some(st);
                             self.expr_at(st, r, d + 1, p, ctx)?;
                             if live {
-                                let at = self.resume(cell, r, dst, d + 1);
+                                let at = self.resume(cell, r, dst, d + 1, block_sr, block_k)?;
                                 if self.cut_assign == Some(st) {
-                                    self.ins[at].c = 1;
+                                    self.ins[at].c |= 1;
                                 }
                                 resumes.push(at);
                             }
@@ -4146,6 +4176,7 @@ impl<'g> Comp<'g> {
                         }
                         cell = cell.cdr();
                     }
+                    self.cur_srcref = prev_srcref;
                     let end = self.pc();
                     for at in resumes {
                         self.patch(at, end);
@@ -4200,11 +4231,18 @@ impl<'g> Comp<'g> {
                     br.e = self.k(e);
                     let br = self.emit(br);
                     self.free_to(r);
+                    let step = self.cond_may_debug(a[0].0);
+                    if step {
+                        self.if_step(a[1].0, d + 1);
+                    }
                     self.expr_at(a[1].0, dst, d + 1, p, tail)?;
                     let j = self.emit(Ins::new(Op::Jmp));
                     let els = self.pc();
                     self.patch(br, els);
                     if n == 3 {
+                        if step {
+                            self.if_step(a[2].0, d + 1);
+                        }
                         self.expr_at(a[2].0, dst, d + 1, p, tail)?;
                     } else {
                         self.ld_nil(dst, tail.ret() || self.vis_all);
@@ -4234,6 +4272,15 @@ impl<'g> Comp<'g> {
                         self.locals.push(sym);
                     }
                     let state = self.alloc_n(FOR_STATE);
+                    // R: eval.c:2773: save RDEBUG(rho) BEFORE evaluating the
+                    // sequence expression, and restore it at ForDone.
+                    let dbg_reg = if self.profile == Profile::Eval {
+                        let r = self.alloc();
+                        self.save_debug_flag(r, d + 1);
+                        r
+                    } else {
+                        0
+                    };
                     // (as `return()`'s operand, the sequence and the body
                     // compile in its context: ENDFOR leaves R_Visible as the
                     // last load or call of the loop set it, which `return()`
@@ -4273,6 +4320,10 @@ impl<'g> Comp<'g> {
                     let mut done = Ins::new(Op::ForDone);
                     done.a = state;
                     self.emit(done);
+                    if dbg_reg != 0 {
+                        self.restore_debug_flag(dbg_reg, d);
+                        self.clear(dbg_reg);
+                    }
                     for r in state..state + FOR_STATE as Reg {
                         self.clear(r);
                     }
@@ -4301,7 +4352,11 @@ impl<'g> Comp<'g> {
                     let br = self.emit(br);
                     self.free_to(r);
                     self.loops.last_mut().unwrap().breaks.push(br);
-                    self.loop_body(a[1].0, d, self.pp + 2, Tail::No)?;
+                    if self.cond_may_debug(a[0].0) {
+                        self.if_step(a[1].0, d + 1);
+                    }
+                    self.loop_body_expr(a[1].0, d, self.pp + 2, Tail::No)?;
+                    self.loop_backjmp();
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
                     self.top_loop_end(top);
@@ -4319,6 +4374,11 @@ impl<'g> Comp<'g> {
                     let top = self.top_loop(e, dst, d);
                     let lp = self.loop_begin(e, ctx);
                     let resume = self.loop_resume(a[0].0, None, d);
+                    if let Some(at) = resume {
+                        // Mark `repeat` so resume_iteration skips the body
+                        // debug prompt (GNU R's do_repeat does not prompt).
+                        self.ins[at].b = 1;
+                    }
                     self.loop_body(a[0].0, d, self.pp + 2, Tail::No)?;
                     self.patch_loop_resume(resume);
                     self.loop_end(lp);
@@ -4929,16 +4989,153 @@ impl<'g> Comp<'g> {
         }
     }
 
+    /// Emit a pre-argument primitive trace check (`Op::SpecialFn` with
+    /// `a == NO_REG`, `c = k(prim)`, `e = k(call)`).
+    fn emit_prim_trace(&mut self, call: Sexp, prim: Sexp) {
+        let mut i = Ins::new(Op::SpecialFn);
+        i.a = NO_REG;
+        i.c = self.k(prim);
+        i.e = self.k(call);
+        self.emit(i);
+    }
+
+    /// Under `Eval`, save `RDEBUG(rho)` into `dst` before `for`'s sequence
+    /// expression runs (`Op::Resume` with `e == NO_CONST`, `c == 0`).
+    fn save_debug_flag(&mut self, dst: Reg, d: u16) {
+        let mut i = Ins::new(Op::Resume);
+        i.a = dst;
+        i.e = NO_CONST;
+        i.d = d;
+        let at = self.emit(i);
+        let next = self.pc();
+        self.patch(at, next);
+    }
+
+    /// Under `Eval`, restore `RDEBUG(rho)` from `src` after `for` finishes
+    /// (`Op::Resume` with `e == NO_CONST`, `c == 1`).
+    fn restore_debug_flag(&mut self, src: Reg, d: u16) {
+        let mut i = Ins::new(Op::Resume);
+        i.a = src;
+        i.c = 1;
+        i.e = NO_CONST;
+        i.d = d;
+        let at = self.emit(i);
+        let next = self.pc();
+        self.patch(at, next);
+    }
+
+    /// True when an `if` or `while` condition expression could plausibly enter
+    /// `browser()` / enable `RDEBUG(rho)` on its own fast path. Pure literals
+    /// and simple comparisons/arithmetic over them cannot.
+    fn cond_may_debug(&self, e: Sexp) -> bool {
+        // SAFETY: `e` is a live AST expression of this isolate.
+        unsafe {
+            match e.typ() {
+                LGLSXP | INTSXP | REALSXP | STRSXP | NILSXP => false,
+                LANGSXP => {
+                    let head = e.car();
+                    if head.typ() != SYMSXP {
+                        return true;
+                    }
+                    let Some(prim) = self.cx.fun_lookup_raw(head, self.cx.base_env().sexp()) else {
+                        return true;
+                    };
+                    let ok = matches!(
+                        crate::prims::prim_name(self.cx, robigo_rtcore::Ref::from_sexp(prim, self.cx)),
+                        Some(
+                            "==" | "!="
+                                | "<"
+                                | "<="
+                                | ">"
+                                | ">="
+                                | "+"
+                                | "-"
+                                | "*"
+                                | "/"
+                                | "&"
+                                | "|"
+                                | "!"
+                                | "&&"
+                                | "||"
+                        )
+                    );
+                    if !ok {
+                        return true;
+                    }
+                    let mut a = e.cdr();
+                    while a != self.nil() && a.typ() == LISTSXP {
+                        if self.cond_may_debug(a.car()) {
+                            return true;
+                        }
+                        a = a.cdr();
+                    }
+                    false
+                }
+                _ => true,
+            }
+        }
+    }
+
+    /// Under `Eval`, a debug-stepping check before a non-braced `if` or `while`
+    /// body (`eval.c:do_if`, `do_while`): reuses [`Op::Resume`] with `c == 2`,
+    /// `e = k(stmt)` (or `k((stmt . srcref))` with `b == 1`), target = next instruction.
+    fn if_step(&mut self, stmt: Sexp, d: u16) {
+        // SAFETY: `stmt` is a live AST expression of this isolate.
+        let braced = unsafe { stmt.typ() == LANGSXP && stmt.car() == self.st.syms.brace };
+        if self.profile == Profile::Eval && !braced {
+            let mut i = Ins::new(Op::Resume);
+            i.a = 0;
+            i.c = 2;
+            if let Some(sr) = self.cur_srcref
+                // SAFETY: `stmt` and `sr` are live objects of this isolate.
+                && let Ok(pair) = unsafe { self.cx.alloc_node_raw(LISTSXP, stmt, sr, self.nil()) }
+            {
+                i.b = 1;
+                i.e = self.k(pair);
+            } else {
+                i.b = 0;
+                i.e = self.k(stmt);
+            }
+            i.d = d;
+            let at = self.emit(i);
+            let next = self.pc();
+            self.patch(at, next);
+        }
+    }
+
     /// Under `Eval`, a statement boundary of a `{` ([`Op::Resume`]): the
     /// rest from the cell after `prev`, the value so far in `val`, the
-    /// `{`'s value into `dst`. Its target is patched to the `{`'s end.
-    fn resume(&mut self, prev: Sexp, val: Reg, dst: Reg, d: u16) -> usize {
+    /// `{`'s value into `dst`, and optionally the `{` call constant packed in
+    /// `c` (`(block_k << 2) | 2` when `block_k < 0x3fff`, else `c = 4` with
+    /// `e = k((prev . block_e))`) for cold-path `srcref` lookup. Its target
+    /// is patched to the `{`'s end.
+    fn resume(
+        &mut self,
+        prev: Sexp,
+        val: Reg,
+        dst: Reg,
+        d: u16,
+        block_sr: Option<Sexp>,
+        block_k: Option<u16>,
+    ) -> Result<usize, Need> {
         let mut i = Ins::new(Op::Resume);
         i.a = dst;
         i.b = val;
-        i.e = self.k(prev);
+        if let (Some(be), Some(bk)) = (block_sr, block_k) {
+            if bk < 0x3fff {
+                i.e = self.k(prev);
+                i.c = (bk << 2) | 2;
+            } else {
+                // SAFETY: `prev` and `be` are live cells of this isolate.
+                let pair = unsafe { self.cx.alloc_node_raw(LISTSXP, prev, be, self.nil()) }?;
+                i.e = self.k(pair);
+                i.c = 4;
+            }
+        } else {
+            i.e = self.k(prev);
+        }
         i.d = d;
-        self.emit(i)
+        Ok(self.emit(i))
     }
 
     /// Under `Eval`, a loop iteration boundary ([`Op::LoopResume`]) for the
@@ -5060,17 +5257,28 @@ impl<'g> Comp<'g> {
 
     /// A loop's body (its value discarded, its `eval` `p` protections
     /// above the root's; in `tail` Ret, `return()`'s operand, the
-    /// visibility it leaves observed) and its back-edge.
-    unsafe fn loop_body(&mut self, body: Sexp, d: u16, p: i32, tail: Tail) -> Result<(), Need> {
+    /// visibility it leaves observed) without its back-edge.
+    unsafe fn loop_body_expr(&mut self, body: Sexp, d: u16, p: i32, tail: Tail) -> Result<(), Need> {
         let r = self.alloc();
         // SAFETY: the caller's contract.
         unsafe { self.expr_at(body, r, d + 1, p, tail)? };
         self.clear(r);
         self.free_to(r);
+        Ok(())
+    }
+
+    fn loop_backjmp(&mut self) {
         let start = self.loops.last().unwrap().start;
         let mut j = Ins::new(Op::BackJmp);
         j.set_target(start);
         self.emit(j);
+    }
+
+    /// A loop's body and its back-edge.
+    unsafe fn loop_body(&mut self, body: Sexp, d: u16, p: i32, tail: Tail) -> Result<(), Need> {
+        // SAFETY: the caller's contract.
+        unsafe { self.loop_body_expr(body, d, p, tail)? };
+        self.loop_backjmp();
         Ok(())
     }
 
@@ -5117,6 +5325,7 @@ impl<'g> Comp<'g> {
         dst: Reg,
         d: u16,
         tail: Tail,
+        guard: Option<usize>,
     ) -> Result<(), Need> {
         // SAFETY: the caller's contract.
         let a = unsafe { self.arglist(args) };
@@ -5146,14 +5355,27 @@ impl<'g> Comp<'g> {
         // R: cmp.R:cmpBuiltin
         // SAFETY: `prim` is a live primitive of this isolate.
         let name = self.st.defs[unsafe { crate::prims::offset(prim) }].name.as_bytes();
-        let tagged = self.from_source()
-            && shape::Handler::of(name).tags() == shape::Tags::Kept
-            && a.iter().any(|&(_, t)| t != self.nil());
-        if !(plain && n_ok) || tagged {
+        let handler = shape::Handler::of(name);
+        let tagged =
+            self.from_source() && handler.tags() == shape::Tags::Kept && a.iter().any(|&(_, t)| t != self.nil());
+        let fallback = !(plain && n_ok) || tagged;
+        if self.profile == Profile::Bc && (fallback || handler == shape::Handler::Builtin) {
+            // R: eval.c:7952 (trace primitive builtins in Bc before evaluating args;
+            // matches bctrans.rs:GETBUILTIN; `%%` and `%/%` use cmpBuiltin in cmp.R)
+            if let Some(g) = guard {
+                self.ins[g].c = 1;
+            } else {
+                // SAFETY: `e` is a live LANGSXP.
+                let shown = unsafe { e.car() };
+                self.emit_prim_trace(shown, prim);
+            }
+        }
+        if fallback {
             // evalList and the builtin itself (its arity errors); cmp.R's
             // handler punts to cmpBuiltin (or is cmpBuiltin: `%%`)
-            // SAFETY: as above.
-            return unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, false, true) };
+            // SAFETY: `prim`, `e`, and `args` are live objects of this isolate.
+            unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, false, true)? };
+            return Ok(());
         }
         // where cmp.R's handler compiles each operand (cmpPrim1's, the
         // first of cmpPrim2's: in the call's context; cmpPrim2's second

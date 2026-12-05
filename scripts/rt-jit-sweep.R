@@ -612,9 +612,10 @@ local({
 for (id in top) add(paste0("top:", id), FE[[id]])
 ids <- FID[seq_len(nf)]
 # the forms f(1000L) does not run: those that may loop, wait or read, or
-# whose value is a time, whether the form's head or a nested form's call
-# (nest:m/repeat/1 is repeat around a malformed call that need not stop it)
-skip <- "^(noloop:|nest:[^/]*/)?(repeat|while|Recall|browser|source|require|tryCatch|eval|evalq|with|gc.time|proc.time|Sys.time|gc)(/|$)"
+# whose value is a time or heap address, whether the form's head or a nested
+# form's call (nest:m/repeat/1 is repeat around a malformed call that need not
+# stop it)
+skip <- "^(noloop:|nest:[^/]*/)?(repeat|while|Recall|browser|source|require|tryCatch|eval|evalq|with|gc.time|proc.time|Sys.time|gc|tracemem|retracemem)(/|$)"
 # a value as printable ASCII on one line, at most 300 bytes (a message
 # may quote an invalid name's bytes)
 ascii <- function(r) {
