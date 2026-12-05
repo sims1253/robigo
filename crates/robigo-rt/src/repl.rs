@@ -519,7 +519,8 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
 pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Vec<u8>>> {
     const MAX_KEEP: usize = 8190;
     if !prompt.is_empty() {
-        cx.rprintf(prompt);
+        // R: unix/sys-std.c:Rstd_ReadConsole writes the prompt directly to stdout, past any sink()
+        cx.write_console_out(prompt);
         cx.flush_console();
     }
     let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
