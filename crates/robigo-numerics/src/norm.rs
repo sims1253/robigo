@@ -66,6 +66,15 @@ pub fn pnorm(x: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool) -> f64 
 /// R: nmath/pnorm.c:pnorm_both. Returns (cum, ccum); `i_tail` in
 /// {0, 1, 2} = lower, upper, both. Unrequested parts are unspecified.
 pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
+    let mut cum = 0.0;
+    let mut ccum = 0.0;
+    pnorm_both_mut(x, &mut cum, &mut ccum, i_tail, log_p);
+    (cum, ccum)
+}
+
+/// R: nmath/pnorm.c:pnorm_both — mutates `*cum` and `*ccum` in place with the
+/// exact write pattern of GNU R's `Rf_pnorm_both`.
+pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p: bool) {
     const A: [f64; 5] = [
         2.2352520354606839287,
         161.02823106855587881,
@@ -112,10 +121,10 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
     ];
 
     if x.is_nan() {
-        return (x, x);
+        *cum = x;
+        *ccum = x;
+        return;
     }
-    let mut cum = 0.0;
-    let mut ccum = 0.0;
     let eps = DBL_EPSILON * 0.5;
     let lower = i_tail != 1;
     let upper = i_tail != 0;
@@ -162,17 +171,17 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
         }
         let temp = x * (xnum + A[3]) / (xden + B[3]);
         if lower {
-            cum = 0.5 + temp;
+            *cum = 0.5 + temp;
         }
         if upper {
-            ccum = 0.5 - temp;
+            *ccum = 0.5 - temp;
         }
         if log_p {
             if lower {
-                cum = cum.ln();
+                *cum = (*cum).ln();
             }
             if upper {
-                ccum = ccum.ln();
+                *ccum = (*ccum).ln();
             }
         }
     } else if y <= M_SQRT_32 {
@@ -183,7 +192,7 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
             xden = (xden + D[i]) * y;
         }
         let temp = (xnum + C[7]) / (xden + D[7]);
-        do_del(y, temp, &mut cum, &mut ccum);
+        do_del(y, temp, cum, ccum);
     } else if (log_p && y < 1e170) || (lower && -38.4674 < x && x < 8.2924) || (upper && -8.2924 < x && x < 38.4674) {
         let xsq = 1.0 / (x * x);
         let mut xnum = P[5] * xsq;
@@ -194,15 +203,14 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
         }
         let mut temp = xsq * (xnum + P[4]) / (xden + Q[4]);
         temp = (M_1_SQRT_2PI - temp) / y;
-        do_del(x, temp, &mut cum, &mut ccum);
+        do_del(x, temp, cum, ccum);
     } else if x > 0.0 {
-        cum = r_d__1(log_p);
-        ccum = r_d__0(log_p);
+        *cum = r_d__1(log_p);
+        *ccum = r_d__0(log_p);
     } else {
-        cum = r_d__0(log_p);
-        ccum = r_d__1(log_p);
+        *cum = r_d__0(log_p);
+        *ccum = r_d__1(log_p);
     }
-    (cum, ccum)
 }
 
 /// R: nmath/qnorm.c:qnorm5

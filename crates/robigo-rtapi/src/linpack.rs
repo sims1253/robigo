@@ -555,7 +555,7 @@ pub unsafe extern "C" fn dqrsl_(
         let cxb = job % 10 != 0;
         let mut qy_buf = if cqy { vec![0.0; n] } else { Vec::new() };
         let mut qty_buf = if cqty { vec![0.0; n] } else { Vec::new() };
-        let mut b_buf = if cb { sl(b, k).to_vec() } else { Vec::new() };
+        let mut b_buf = if cb { vec![0.0; k] } else { Vec::new() };
         let mut rsd_buf = if cr { vec![0.0; n] } else { Vec::new() };
         let mut xb_buf = if cxb { vec![0.0; n] } else { Vec::new() };
         let mut o = Qrsl::default();
@@ -582,7 +582,12 @@ pub unsafe extern "C" fn dqrsl_(
             std::ptr::copy_nonoverlapping(qty_buf.as_ptr(), qty, n);
         }
         if cb && k > 0 {
-            std::ptr::copy_nonoverlapping(b_buf.as_ptr(), b, k);
+            // R: appl/dqrsl.f — back-substitution runs j = k down to 1 and breaks
+            // with info = j when x[j,j] == 0, leaving b[0..j] untouched.
+            let start = if ret > 0 { (ret as usize).min(k) } else { 0 };
+            if start < k {
+                std::ptr::copy_nonoverlapping(b_buf.as_ptr().add(start), b.add(start), k - start);
+            }
         }
         if cr && n > 0 {
             std::ptr::copy_nonoverlapping(rsd_buf.as_ptr(), rsd, n);

@@ -627,30 +627,16 @@ entry! {
     }
 
     [4] fn Rf_pnorm_both(x: f64, cum: *mut f64, ccum: *mut f64, i_tail: c_int, log_p: c_int) -> () => |cx, _s| {
-        if x.is_nan() {
-            // R: nmath/pnorm.c:pnorm_both — NaN writes input x to both outputs.
-            // SAFETY: caller's contract per Rmath.h.
-            unsafe {
-                if !cum.is_null() {
-                    *cum = x;
-                }
-                if !ccum.is_null() {
-                    *ccum = x;
-                }
-            }
-            return Ok(());
-        }
-        let (c, cc) = norm::pnorm_both(x, i_tail, log_p != 0);
-        // R: nmath/pnorm.c:pnorm_both writes both *cum and *ccum for finite inputs.
-        // SAFETY: caller's contract per Rmath.h.
-        unsafe {
-            if !cum.is_null() {
-                *cum = c;
-            }
-            if !ccum.is_null() {
-                *ccum = cc;
-            }
-        }
+        let mut dummy_c = 0.0;
+        let mut dummy_cc = 0.0;
+        // SAFETY: caller's contract per Rmath.h; null pointers fall back to local scratch.
+        let (c_ref, cc_ref) = unsafe {
+            (
+                if cum.is_null() { &mut dummy_c } else { &mut *cum },
+                if ccum.is_null() { &mut dummy_cc } else { &mut *ccum },
+            )
+        };
+        norm::pnorm_both_mut(x, c_ref, cc_ref, i_tail, log_p != 0);
         flush_nmath(cx)
     }
 

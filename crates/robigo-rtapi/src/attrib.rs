@@ -246,15 +246,15 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, ski
                     is_object = false;
                     is_s4_object = false;
                 } else {
-                    // R: attrib.c:copyMostAttribNoTs allocates LENGTH(cl) - 1 (trailing unused entries stay NA).
+                    // R: attrib.c:copyMostAttribNoTs allocates LENGTH(cl) - 1 (trailing unused entries stay R_BlankString).
                     let new_cl = s.capture(cx, |cx, o| {
                         cx.build(o, |cx| {
                             let sv = val_r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
                             let l = sv.len();
-                            let na = cx.na_string();
+                            let blank = cx.blank_string();
                             let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(l - 1)?;
                             for i in 0..l - 1 {
-                                v.set(i, na);
+                                v.set(i, blank);
                             }
                             let mut j = 0;
                             for i in 0..l {

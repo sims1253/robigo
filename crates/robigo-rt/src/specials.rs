@@ -1708,7 +1708,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
                 if let Some(env_r) = env {
                     let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(env_r, car_r, true, o))?;
                     let vt = v.bind(cx).sexptype();
-                    if v.bind(cx) == cx.unbound() || v.bind(cx) == cx.missing_arg() {
+                    if v.bind(cx) == cx.unbound() {
                         items.push((tag_r, car_r, false));
                     } else if vt == DOTSXP {
                         let mut dcur = Some(v);
@@ -1732,7 +1732,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
                             items.push((dtag, dcar, false));
                             dcur = dnext;
                         }
-                    } else if vt == NILSXP {
+                    } else if vt == NILSXP || v.bind(cx) == cx.missing_arg() {
                         // empty ... splices nothing
                     } else {
                         return Err(cx.error("'...' used in an incorrect context"));
