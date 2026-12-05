@@ -48,6 +48,10 @@ pub struct StdinBuf {
     eof: bool,
 }
 
+/// Isolate-owned stdin buffer shared between the REPL and `readline()`.
+#[derive(Default)]
+pub struct ConsoleStdin(std::cell::RefCell<StdinBuf>);
+
 impl StdinBuf {
     pub fn new() -> StdinBuf {
         StdinBuf::default()
@@ -55,6 +59,28 @@ impl StdinBuf {
 
     fn buffered(&self) -> bool {
         self.pos < self.buf.len()
+    }
+
+    /// Read one line (up to `len - 1` bytes, through `\n`).
+    fn fgets(&mut self, len: usize) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        loop {
+            if !self.buffered() && !self.refill() {
+                break;
+            }
+            let avail = &self.buf[self.pos..];
+            let room = len - 1 - line.len();
+            let take = match avail.iter().take(room).position(|&c| c == b'\n') {
+                Some(i) => i + 1,
+                None => avail.len().min(room),
+            };
+            line.extend_from_slice(&avail[..take]);
+            self.pos += take;
+            if line.ends_with(b"\n") || line.len() == len - 1 {
+                break;
+            }
+        }
+        (!line.is_empty()).then_some(line)
     }
 
     /// More bytes from fd 0 (a signal's interruption retried); false at the
@@ -91,7 +117,7 @@ impl<'a> Input<'a> {
     /// `len - 1`; None at the end of the input (or a read error, as
     /// `fgets`'s NULL). Borrowed from a byte input, read into a new buffer
     /// from stdin.
-    fn fgets(&mut self, len: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
+    fn fgets(&mut self, cx: &Cx, len: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
             Input::Bytes(b) => {
                 if b.is_empty() {
@@ -106,24 +132,11 @@ impl<'a> Input<'a> {
                 Some(std::borrow::Cow::Borrowed(read))
             }
             Input::Stdin(r) => {
-                let mut line = Vec::new();
-                loop {
-                    if !r.buffered() && !r.refill() {
-                        break;
-                    }
-                    let avail = &r.buf[r.pos..];
-                    let room = len - 1 - line.len();
-                    let take = match avail.iter().take(room).position(|&c| c == b'\n') {
-                        Some(i) => i + 1,
-                        None => avail.len().min(room),
-                    };
-                    line.extend_from_slice(&avail[..take]);
-                    r.pos += take;
-                    if line.ends_with(b"\n") || line.len() == len - 1 {
-                        break;
-                    }
+                if let Some(shared) = cx.ext::<ConsoleStdin>() {
+                    shared.0.borrow_mut().fgets(len).map(std::borrow::Cow::Owned)
+                } else {
+                    r.fgets(len).map(std::borrow::Cow::Owned)
                 }
-                (!line.is_empty()).then_some(std::borrow::Cow::Owned(line))
             }
         }
     }
@@ -453,7 +466,14 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
     // R_checkActivityEx with handleInterrupt), one already pending first
     // (the input buffered or at its end, there is no wait)
     if interactive && let Input::Stdin(r) = input {
-        let interrupted = if !r.buffered() && !r.eof {
+        let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+            Some(shared) => {
+                let b = shared.0.borrow();
+                (b.buffered(), b.eof)
+            }
+            None => (r.buffered(), r.eof),
+        };
+        let interrupted = if !buffered && !eof {
             r_wait(cx)
         } else if cx.take_user_interrupt() {
             interrupt_at_top(cx);
@@ -465,7 +485,7 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
             return Ok(Read::Reset);
         }
     }
-    let Some(read) = input.fgets(len) else { return Ok(Read::End) };
+    let Some(read) = input.fgets(cx, len) else { return Ok(Read::End) };
     // feof: fgets stopped at the end of the input, not at a newline or the
     // end of the buffer
     let eof = !read.ends_with(b"\n") && read.len() < len - 1;
@@ -489,6 +509,69 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
         cx.rprintf(&buf);
     }
     Ok(Read::Line(buf))
+}
+
+/// Read one interactive line from the shared console stdin buffer (used by
+/// `readline()`), draining the full line through `\n` or EOF while retaining
+/// at most `MAXELTSIZE - 2` (8190) bytes after skipping leading spaces/tabs,
+/// and checking for user interrupts while waiting.
+// R: scan.c:do_readln, unix/sys-std.c:Rstd_ReadConsole
+pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Vec<u8>>> {
+    const MAX_KEEP: usize = 8190;
+    if !prompt.is_empty() {
+        cx.rprintf(prompt);
+        cx.flush_console();
+    }
+    let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+        Some(shared) => {
+            let b = shared.0.borrow();
+            (b.buffered(), b.eof)
+        }
+        None => (false, true),
+    };
+    if !buffered && !eof {
+        match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+            Ok(robigo_rtcore::clib::Ready::Interrupt) => {
+                return Err(crate::conditions::onintr_no_resume(cx));
+            }
+            Ok(robigo_rtcore::clib::Ready::Input) | Err(_) => {}
+        }
+    } else if cx.take_user_interrupt() {
+        return Err(crate::conditions::onintr_no_resume(cx));
+    }
+    let Some(shared) = cx.ext::<ConsoleStdin>() else {
+        return Ok(None);
+    };
+    let mut r = shared.0.borrow_mut();
+    let mut out = Vec::new();
+    let mut skipping_leading = true;
+    let mut saw_any = false;
+    while let Some(chunk) = r.fgets(CONSOLE_BUFFER_SIZE) {
+        saw_any = true;
+        let ended = chunk.ends_with(b"\n");
+        let body = if ended { &chunk[..chunk.len() - 1] } else { &chunk[..] };
+        for &b in body {
+            if skipping_leading {
+                if b == b' ' || b == b'\t' {
+                    continue;
+                }
+                skipping_leading = false;
+            }
+            if out.len() < MAX_KEEP {
+                out.push(b);
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    while matches!(out.last(), Some(b'\r' | b' ' | b'\t')) {
+        out.pop();
+    }
+    Ok(Some(out))
 }
 
 /// The interactive console's wait for stdin: true when a user interrupt

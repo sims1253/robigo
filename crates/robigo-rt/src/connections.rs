@@ -37,8 +37,11 @@ use std::fs::File;
 use std::io::{Read, Write};
 
 pub mod binary;
+pub mod compress;
+pub mod internet;
 pub mod readers;
 pub mod scan;
+pub mod sock;
 mod stdio;
 
 /// `NCONNECTIONS`.
@@ -74,6 +77,9 @@ pub struct Connections {
     error_con: Cell<i32>,
     /// Preserved `ex_ptr` for `error_con` when `error_con > 2`.
     error_con_pin: RefCell<Option<Global>>,
+    /// True if any output `textConnection` received bytes via a `&Cx` sink
+    /// and needs its bound R variable synced when `&mut Cx` is available.
+    dirty_outtext: Cell<bool>,
 }
 
 impl Connections {
@@ -96,6 +102,7 @@ impl Connections {
             sinks: RefCell::new(Vec::new()),
             error_con: Cell::new(2),
             error_con_pin: RefCell::new(None),
+            dirty_outtext: Cell::new(false),
         }
     }
 }
@@ -218,6 +225,13 @@ impl Conn {
         self.c.set_encname(e);
     }
 
+    pub(crate) fn set_description(&mut self, desc: &[u8]) {
+        self.description = desc.to_vec();
+        let cut = desc.iter().position(|&b| b == 0).unwrap_or(desc.len());
+        self.description_c = CString::new(&desc[..cut]).expect("cut at NUL");
+        self.c.description = self.description_c.as_ptr().cast_mut();
+    }
+
     /// Point `c.push_back` at the lines and set `c.n_push_back` (the
     /// position is the caller's).
     fn sync_push_back(&mut self) {
@@ -282,6 +296,13 @@ impl Conn {
 enum Imp {
     Std,
     Text(TextConn),
+    OutText(OutTextConn),
+    Raw(RawConn),
+    Fifo(FifoConn),
+    Pipe(PipeConn),
+    Sock(sock::SockConn),
+    ServSock(sock::ServSockConn),
+    Url(internet::UrlConn),
     File(FileConn),
     Gz(GzFile),
     Gzcon(Box<GzconConn>),
@@ -329,6 +350,37 @@ impl FileConn {
 pub(crate) struct TextConn {
     pub(crate) data: Vec<u8>,
     pub(crate) cur: usize,
+}
+
+/// An output text connection (`struct outtextconn`): accumulated lines
+/// (`None` = `NA_character_`, preserving encoding marks), current partial
+/// line, and optional target `(env, sym)`.
+pub(crate) struct OutTextConn {
+    pub(crate) lines: Vec<Option<(Vec<u8>, Encoding)>>,
+    pub(crate) names: Option<Vec<Option<(Vec<u8>, Encoding)>>>,
+    pub(crate) lastline: Vec<u8>,
+    pub(crate) env: Option<Global>,
+    pub(crate) sym: Option<Global>,
+    pub(crate) dirty: bool,
+}
+
+/// A raw connection (`struct rawconn`): byte buffer and shared read/write
+/// position.
+pub(crate) struct RawConn {
+    pub(crate) data: Vec<u8>,
+    pub(crate) pos: usize,
+}
+
+/// A FIFO connection (`struct fifoconn`).
+struct FifoConn {
+    file: Option<File>,
+}
+
+/// A pipe connection (`pipe()`).
+struct PipeConn {
+    child: Option<std::process::Child>,
+    stdout: Option<std::process::ChildStdout>,
+    stdin: Option<std::process::ChildStdin>,
 }
 
 /// A gzfile's state once open.
@@ -427,7 +479,9 @@ impl Write for ConnWriter {
         // gzcon_write's one `icon->write` per block: a short count is the
         // write error, not a request to write the rest (a file's short count
         // is a flush that failed and dropped the buffer)
-        let n = conn_write(c, buf)?;
+        let n = match conn_write(c, buf, false)? {
+            WriteRes::Done(n) | WriteRes::Interrupted(n) => n,
+        };
         if n < buf.len() {
             return Err(std::io::Error::other("write error on 'gzcon' connection"));
         }
@@ -439,10 +493,15 @@ impl Write for ConnWriter {
 }
 
 impl Conn {
-    /// Whether reading the connection may warn or print (a gzip stream's
-    /// reader): its reads are made outside the connection table's borrow.
+    /// Whether reading the connection may warn, print, or wait on an
+    /// interruptible stream: its reads are made outside the connection table's
+    /// borrow.
     pub(crate) fn is_gz(&self) -> bool {
         matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_))
+    }
+
+    pub(crate) fn needs_cx_read(&self) -> bool {
+        matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_))
     }
 
     /// What reads of the connection a gzcon wraps held ([`ConnReader`]),
@@ -824,10 +883,10 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
 }
 
 // R: connections.c:gzcon_open
-fn gzcon_open(c: &mut Conn) -> Result<(), (String, bool)> {
+fn gzcon_open(c: &mut Conn, allow_intr: bool) -> Result<(), (String, bool)> {
     let Imp::Gzcon(g) = &mut c.imp else { unreachable!() };
     if !g.inner.isopen() {
-        open_conn(&mut g.inner).map_err(|m| (m, false))?;
+        open_conn(&mut g.inner, allow_intr).map_err(|m| (m, false))?;
     }
     // (c.c's fields: the gzcon's private part stays borrowed)
     c.c.isopen = 1;
@@ -867,7 +926,7 @@ fn gzcon_open(c: &mut Conn) -> Result<(), (String, bool)> {
 }
 
 /// `con->open(con)`: false with the warning GNU R gives.
-fn open_conn(c: &mut Conn) -> OpenResult {
+fn open_conn(c: &mut Conn, allow_intr: bool) -> OpenResult {
     match c.imp {
         Imp::Std => Ok(()),
         // text_open: nothing saved
@@ -875,9 +934,19 @@ fn open_conn(c: &mut Conn) -> OpenResult {
             c.c.save = crate::rconn::NO_SAVE;
             Ok(())
         }
+        Imp::OutText(_) => {
+            c.c.save = crate::rconn::NO_SAVE;
+            Ok(())
+        }
+        Imp::Raw(_) => Ok(()),
         Imp::File(_) => file_open(c),
+        Imp::Fifo(_) => fifo_open(c),
+        Imp::Pipe(_) => pipe_open(c),
+        Imp::Sock(_) => sock::sock_open(c, allow_intr),
+        Imp::ServSock(_) => Ok(()),
+        Imp::Url(_) => internet::url_open(c, allow_intr),
         Imp::Gz(_) => gzfile_open(c),
-        Imp::Gzcon(_) => match gzcon_open(c) {
+        Imp::Gzcon(_) => match gzcon_open(c, allow_intr) {
             Ok(()) => Ok(()),
             Err((m, _)) => Err(m),
         },
@@ -890,7 +959,33 @@ fn close_conn(c: &mut Conn) -> Option<String> {
     let mut err = None;
     buff_free(c);
     match &mut c.imp {
-        Imp::Std | Imp::Text(_) => {}
+        Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) => {}
+        Imp::Fifo(f) => {
+            f.file = None;
+            c.set_status(0);
+        }
+        Imp::Pipe(p) => {
+            use std::os::unix::process::ExitStatusExt;
+            p.stdin = None;
+            p.stdout = None;
+            let status = match p.child.take() {
+                Some(mut ch) => match ch.wait() {
+                    Ok(s) => s.into_raw(),
+                    Err(_) => -1,
+                },
+                None => 0,
+            };
+            c.set_status(status);
+        }
+        Imp::Sock(s) => {
+            s.close();
+        }
+        Imp::ServSock(s) => {
+            s.fd = None;
+        }
+        Imp::Url(u) => {
+            u.close();
+        }
         Imp::File(f) => {
             // (c.c's fields: the file's private part stays borrowed)
             // con->status = fclose(this->fp): the buffered output written,
@@ -950,6 +1045,11 @@ pub(crate) enum Held {
     Warn { msg: &'static str, z: Zerr, depth: u8, undo: Undo },
     /// `REprintf(text)`.
     Print(String),
+    /// A libcurl streaming error on a wrapped URL connection: warn first, then
+    /// close the inner URL connection.
+    UrlError(String),
+    /// A deliverable user interrupt arrived during a held read (`read_raw`).
+    Interrupted,
 }
 
 impl Held {
@@ -984,11 +1084,65 @@ pub(crate) enum Undo {
 /// `con->read(buf, 1, n, con)` up to the first thing a gzip stream's
 /// reader warns or prints ([`GzStep`]): the bytes read, or [`GZ_NEG`] (a
 /// damaged gzfile's -1, as C's `size_t`).
-fn conn_read_raw(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<GzStep> {
+fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Result<GzStep> {
+    let canread = c.canread();
     match &mut c.imp {
         Imp::Std => Err(std::io::Error::other("robigo: reading the standard connections is not implemented yet")),
         // null_read
-        Imp::Text(_) => Err(std::io::Error::other("'read' not enabled for this connection")),
+        Imp::Text(_) | Imp::OutText(_) => Err(std::io::Error::other("'read' not enabled for this connection")),
+        Imp::Raw(r) => {
+            if !canread {
+                return Err(std::io::Error::other("'read' not enabled for this connection"));
+            }
+            let avail = r.data.len().saturating_sub(r.pos);
+            let used = buf.len().min(avail);
+            buf[..used].copy_from_slice(&r.data[r.pos..r.pos + used]);
+            r.pos += used;
+            Ok(GzStep::Done(used))
+        }
+        Imp::Fifo(f) => {
+            let Some(file) = f.file.as_mut() else {
+                return Err(std::io::Error::other("connection is not open"));
+            };
+            match file.read(buf) {
+                Ok(n) => Ok(GzStep::Done(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(GzStep::Done(0)),
+                Err(e) => Err(e),
+            }
+        }
+        Imp::Pipe(p) => {
+            let Some(stdout) = p.stdout.as_mut() else {
+                return Err(std::io::Error::other("cannot read from this connection"));
+            };
+            // Loop like fread(3) so blocking binary reads don't return short
+            // when the child writes in bursts.
+            let mut total = 0;
+            while total < buf.len() {
+                match stdout.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return if total > 0 { Ok(GzStep::Done(total)) } else { Err(e) },
+                }
+            }
+            Ok(GzStep::Done(total))
+        }
+        Imp::Sock(s) => {
+            let blocking = c.c.blocking != 0;
+            match s.read_bytes(buf, blocking, allow_intr) {
+                sock::SockRead::Done(n, inc) => {
+                    c.c.incomplete = i32::from(inc);
+                    Ok(GzStep::Done(n))
+                }
+                sock::SockRead::Interrupted(n) => Ok(GzStep::Interrupted(n)),
+            }
+        }
+        Imp::ServSock(_) => Err(std::io::Error::other("'read' not enabled for this connection")),
+        Imp::Url(u) => match u.read_bytes(buf, allow_intr) {
+            Ok(n) => Ok(GzStep::Done(n)),
+            Err(internet::UrlFetchErr::Interrupted(n)) => Ok(GzStep::Interrupted(n)),
+            Err(internet::UrlFetchErr::Transfer(msg)) => Ok(GzStep::UrlError(msg)),
+        },
         // R: connections.c:file_read
         Imp::File(f) => {
             let fp = f.to_read().ok_or_else(|| std::io::Error::other("not open"))?;
@@ -1036,14 +1190,20 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
 /// `held` for a caller that cannot run R code here; `depth`: how far down
 /// this connection is from the caller's.
 #[inline(always)]
-fn conn_read_raw_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>) -> std::io::Result<usize> {
+fn conn_read_raw_held(
+    c: &mut Conn,
+    buf: &mut [u8],
+    depth: u8,
+    held: &mut Vec<Held>,
+    allow_intr: bool,
+) -> std::io::Result<usize> {
     // a gzfile's read the block serves: no step to make or drop
     if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
         && let Some(k) = r.read_fast(buf)
     {
         return Ok(k);
     }
-    match conn_read_raw(c, buf) {
+    match conn_read_raw(c, buf, allow_intr) {
         Ok(GzStep::Done(k)) if !matches!(c.imp, Imp::Gzcon(_)) => Ok(k),
         r => held_rest(c, buf, r, depth, held),
     }
@@ -1073,6 +1233,14 @@ fn held_rest(
             GzStep::Print(t, k) => {
                 held.push(Held::Print(t));
                 Ok(conn_resume(c, k))
+            }
+            GzStep::UrlError(msg) => {
+                held.push(Held::UrlError(msg));
+                return Err(std::io::Error::other("cannot read from connection"));
+            }
+            GzStep::Interrupted(_) => {
+                held.push(Held::Interrupted);
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted"));
             }
             GzStep::Again => conn_read_on(c, buf),
         };
@@ -1115,7 +1283,7 @@ fn conn_read_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>)
     if k == buf.len() {
         return Ok(k);
     }
-    let n = conn_read_raw_held(c, &mut buf[k..], depth, held)?;
+    let n = conn_read_raw_held(c, &mut buf[k..], depth, held, false)?;
     Ok(after_buffer(k, n, buf.len() - k))
 }
 
@@ -1135,8 +1303,10 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
 /// are ([`GzStep::Whole`]).
 // R: connections.c:file_read, gzfile_read, gzcon_read
 pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RResult<std::io::Result<usize>> {
+    let mut offset = 0usize;
+    let allow_intr = !cx.interrupts_suspended();
     let (id, mut r, held) = with_conn(cx, n, |c| {
-        let r = conn_read_raw(c, buf);
+        let r = conn_read_raw(c, buf, allow_intr);
         (c.id, r, c.take_held())
     })?;
     // (what the step held came before what it says, or its error)
@@ -1147,8 +1317,17 @@ pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RR
             Err(e) => return Ok(Err(e)),
         };
         let next = match st {
-            GzStep::Done(k) => return Ok(Ok(k / size)),
+            GzStep::Done(k) => return Ok(Ok((offset + k) / size)),
             GzStep::Whole(k) => return Ok(Ok(k)),
+            GzStep::Interrupted(k) => {
+                offset += k;
+                cx.check_user_interrupt()?;
+                if offset >= buf.len() {
+                    return Ok(Ok(offset / size));
+                }
+                let allow_intr = !cx.interrupts_suspended();
+                with_conn_id(cx, n, id, |c| (conn_read_raw(c, &mut buf[offset..], allow_intr), c.take_held()))?
+            }
             GzStep::Warn(msg, k) => {
                 cx.warning(msg)?;
                 with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
@@ -1157,7 +1336,20 @@ pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RR
                 cx.reprintf(t.as_bytes());
                 with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
             }
-            GzStep::Again => with_conn_id(cx, n, id, |c| (conn_read_on(c, buf), c.take_held()))?,
+            GzStep::UrlError(msg) => {
+                // R: libcurl.c:Curl_read — warning from curlMultiCheckerrs
+                // runs before Curl_close(con) and error("cannot read from
+                // connection"), so options(warn = 2) leaves isOpen() true.
+                cx.warning(&msg)?;
+                with_conn_id(cx, n, id, |c| {
+                    if let Imp::Url(u) = &mut c.imp {
+                        u.close();
+                    }
+                    c.set_isopen(false);
+                })?;
+                return Ok(Err(std::io::Error::other("cannot read from connection")));
+            }
+            GzStep::Again => with_conn_id(cx, n, id, |c| (conn_read_on(c, &mut buf[offset..]), c.take_held()))?,
         };
         raise_held(cx, n, id, next.1)?;
         r = next.0;
@@ -1204,7 +1396,9 @@ fn conn_read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::Result<
     if k == buf.len() {
         return Ok(Ok(k));
     }
-    Ok(read_cx(cx, n, &mut buf[k..])?.map(|m| after_buffer(k, m, buf.len() - k)))
+    let r = read_cx(cx, n, &mut buf[k..])?;
+    cx.check_user_interrupt()?;
+    Ok(r.map(|m| after_buffer(k, m, buf.len() - k)))
 }
 
 /// Give R what a read of connection `n` held ([`Held`]), in order. A
@@ -1245,30 +1439,91 @@ fn raise_held(cx: &mut Cx, n: i32, id: usize, held: Vec<Held>) -> RResult<()> {
                 }
             }
             Held::Print(text) => cx.reprintf(text.as_bytes()),
+            Held::UrlError(msg) => {
+                cx.warning(&msg)?;
+                with_conn_quiet(cx, n, |c| {
+                    if c.id == id {
+                        close_url_inner(c);
+                    }
+                });
+            }
+            Held::Interrupted => cx.check_user_interrupt()?,
         }
     }
     Ok(())
 }
 
+fn close_url_inner(c: &mut Conn) {
+    match &mut c.imp {
+        Imp::Url(u) => {
+            u.close();
+            c.set_isopen(false);
+        }
+        Imp::Gzcon(g) => close_url_inner(&mut g.inner),
+        _ => {}
+    }
+}
+
+/// Outcome of `conn_write`: either completed writing `usize` bytes, or
+/// interrupted after writing `usize` bytes (for resumable interrupt delivery).
+pub(crate) enum WriteRes {
+    Done(usize),
+    Interrupted(usize),
+}
+
 /// `con->write(buf, 1, n, con)`.
-fn conn_write(c: &mut Conn, buf: &[u8]) -> std::io::Result<usize> {
+fn conn_write(c: &mut Conn, buf: &[u8], allow_intr: bool) -> std::io::Result<WriteRes> {
     if c.reencode {
         return Err(std::io::Error::other("robigo: re-encoding a connection is not implemented yet"));
     }
+    let canwrite = c.canwrite();
     match &mut c.imp {
         Imp::Std => Err(std::io::Error::other("robigo: writing the standard connections is not implemented yet")),
         // null_write
-        Imp::Text(_) => Err(std::io::Error::other("'write' not enabled for this connection")),
+        Imp::Text(_) | Imp::OutText(_) => Err(std::io::Error::other("'write' not enabled for this connection")),
+        Imp::Raw(r) => {
+            if !canwrite {
+                return Err(std::io::Error::other("'write' not enabled for this connection"));
+            }
+            let end = r
+                .pos
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::other("attempting to add too many elements to raw vector"))?;
+            if end > r.data.len() {
+                r.data.resize(end, 0);
+            }
+            r.data[r.pos..end].copy_from_slice(buf);
+            r.pos = end;
+            Ok(WriteRes::Done(buf.len()))
+        }
+        Imp::Fifo(f) => {
+            let Some(file) = f.file.as_mut() else {
+                return Err(std::io::Error::other("connection is not open"));
+            };
+            file.write(buf).map(WriteRes::Done)
+        }
+        Imp::Pipe(p) => {
+            let Some(stdin) = p.stdin.as_mut() else {
+                return Err(std::io::Error::other("cannot write to this connection"));
+            };
+            stdin.write(buf).map(WriteRes::Done)
+        }
+        Imp::Sock(s) => match s.write_bytes(buf, allow_intr) {
+            sock::SockWrite::Done(true) => Ok(WriteRes::Done(buf.len())),
+            sock::SockWrite::Done(false) => Ok(WriteRes::Done(0)),
+            sock::SockWrite::Interrupted(n) => Ok(WriteRes::Interrupted(n)),
+        },
+        Imp::ServSock(_) | Imp::Url(_) => Err(std::io::Error::other("'write' not enabled for this connection")),
         // R: connections.c:file_write
         Imp::File(f) => {
             let fp = f.to_write().ok_or_else(|| std::io::Error::other("not open"))?;
-            Ok(fp.fwrite(buf))
+            Ok(WriteRes::Done(fp.fwrite(buf)))
         }
         Imp::Gz(g) => match &mut g.io {
-            Some(GzIo::Write(w)) => w.write_data(buf),
-            _ => Ok(0),
+            Some(GzIo::Write(w)) => w.write_data(buf).map(WriteRes::Done),
+            _ => Ok(WriteRes::Done(0)),
         },
-        Imp::Gzcon(g) => g.writing(|w| w.write_data(buf)).unwrap_or(Ok(0)),
+        Imp::Gzcon(g) => g.writing(|w| w.write_data(buf)).unwrap_or(Ok(0)).map(WriteRes::Done),
     }
 }
 
@@ -1324,12 +1579,12 @@ fn buff_store(c: &mut Conn, bytes: &[u8]) {
 /// that is a negative `int` is GNU R's error. What a gzip stream's read
 /// warns or prints is held ([`Held`]).
 // R: connections.c:buff_fill
-fn buff_fill_held(c: &mut Conn, held: &mut Vec<Held>) -> std::io::Result<usize> {
+fn buff_fill_held(c: &mut Conn, held: &mut Vec<Held>, allow_intr: bool) -> std::io::Result<usize> {
     let free = buff_reset(c);
     let stored = c.c.buff_stored_len;
     let mut tmp = std::mem::take(&mut c.buff);
     let from = held.len();
-    let r = conn_read_raw_held(c, &mut tmp[stored..stored + free], 0, held);
+    let r = conn_read_raw_held(c, &mut tmp[stored..stored + free], 0, held, allow_intr);
     c.buff = tmp;
     c.c.buff = c.buff.as_mut_ptr();
     for h in &mut held[from..] {
@@ -1386,10 +1641,10 @@ fn buff_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
         return Ok(v);
     }
     if c.c.buff_stored_len == c.c.buff_pos {
-        if c.is_gz() {
+        if c.needs_cx_read() {
             return Err(FgetcErr::Need);
         }
-        match buff_fill_held(c, &mut Vec::new()) {
+        match buff_fill_held(c, &mut Vec::new(), false) {
             Ok(0) => return Ok(R_EOF),
             Ok(_) => {}
             Err(_) => return Err(FgetcErr::Msg("error reading from the connection".to_owned())),
@@ -1422,11 +1677,11 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
             }
         });
     }
-    if c.is_gz() {
+    if c.needs_cx_read() {
         return Err(FgetcErr::Need);
     }
     let mut b = [0u8; 1];
-    match conn_read_raw_held(c, &mut b, 0, &mut Vec::new()) {
+    match conn_read_raw_held(c, &mut b, 0, &mut Vec::new(), false) {
         Ok(1) => Ok(b[0] as c_int),
         Ok(_) => Ok(R_EOF),
         Err(e) => Err(FgetcErr::Msg(e.to_string())),
@@ -1481,6 +1736,22 @@ fn dummy_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
             }
             None => R_EOF,
         });
+    }
+    let canread = c.canread();
+    if let Imp::Raw(r) = &mut c.imp {
+        if !canread {
+            return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
+        }
+        return Ok(match r.data.get(r.pos) {
+            Some(&b) => {
+                r.pos += 1;
+                b as c_int
+            }
+            None => R_EOF,
+        });
+    }
+    if let Imp::OutText(_) = &c.imp {
+        return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
     }
     if !c.c.inconv.is_null() || c.reencode {
         return Err(FgetcErr::Msg("robigo: re-encoding a connection is not implemented yet".to_owned()));
@@ -1700,10 +1971,15 @@ pub fn c_open(cx: &mut Cx, con: *mut RconnC) -> RResult<bool> {
     let Some(n) = slot_of(cx, con) else {
         return Err(cx.error("robigo: a connection robigo did not make is not implemented yet"));
     };
-    match run_open(cx, n, open_conn)? {
+    let allow_intr = !cx.interrupts_suspended();
+    match run_open(cx, n, |c| open_conn(c, allow_intr))? {
         Ok(()) => Ok(true),
         Err(w) => {
-            cx.warning(&w)?;
+            if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
+                cx.reprintf(msg.as_bytes());
+            } else if !w.is_empty() {
+                cx.warning(&w)?;
+            }
             Ok(false)
         }
     }
@@ -1757,7 +2033,21 @@ pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RRe
 /// `con->write(ptr, size, nitems, con)`: the items written.
 // R: connections.c:file_write (fwrite)
 pub fn c_write(cx: &mut Cx, buf: &[u8], size: usize, con: *mut RconnC) -> RResult<usize> {
-    with_c(cx, con, |c| conn_write(c, buf).map(|n| n.checked_div(size).unwrap_or(0)).map_err(|e| e.to_string()))
+    let mut offset = 0usize;
+    loop {
+        let allow_intr = !cx.interrupts_suspended();
+        let res = with_c(cx, con, |c| conn_write(c, &buf[offset..], allow_intr).map_err(|e| e.to_string()))?;
+        match res {
+            WriteRes::Done(n) => return Ok((offset + n).checked_div(size).unwrap_or(0)),
+            WriteRes::Interrupted(n) => {
+                offset += n;
+                cx.check_user_interrupt()?;
+                if offset >= buf.len() {
+                    return Ok(offset.checked_div(size).unwrap_or(0));
+                }
+            }
+        }
+    }
 }
 
 /// What the process's `exit` does for the isolate's file connections left
@@ -1771,7 +2061,16 @@ pub fn flush_at_exit(cx: &Cx) {
         match &mut c.imp {
             Imp::File(f) => out.extend(f.fp.as_mut()),
             Imp::Gzcon(g) => streams(&mut g.inner, out),
-            Imp::Std | Imp::Text(_) | Imp::Gz(_) => {}
+            Imp::Std
+            | Imp::Text(_)
+            | Imp::OutText(_)
+            | Imp::Raw(_)
+            | Imp::Fifo(_)
+            | Imp::Pipe(_)
+            | Imp::Sock(_)
+            | Imp::ServSock(_)
+            | Imp::Url(_)
+            | Imp::Gz(_) => {}
         }
     }
     let mut slots = table(cx).slots.borrow_mut();
@@ -1796,6 +2095,256 @@ pub fn c_fflush(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
     }
 }
 
+/// `con->seek(con, where, origin, rw)`.
+// R: connections.c:file_seek, gzfile_seek, raw_seek, null_seek
+pub fn c_seek(cx: &mut Cx, con: *mut RconnC, where_pos: f64, origin: c_int, rw: c_int) -> RResult<f64> {
+    let n = slot_c(cx, con)?;
+    conn_seek_inner(cx, n, where_pos, origin, rw)
+}
+
+/// `con->truncate(con)`.
+// R: connections.c:file_truncate, raw_truncate, null_truncate
+pub fn c_truncate(cx: &mut Cx, con: *mut RconnC) -> RResult<()> {
+    let n = slot_c(cx, con)?;
+    conn_truncate_cx(cx, n)
+}
+
+/// `Rconn_seek(con, where, origin, rw)`: handles buffered text connections
+/// via `buff_seek`, then delegates to `conn_seek_inner`.
+// R: connections.c:Rconn_seek, buff_seek
+fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) -> RResult<f64> {
+    let (buffered, unread_len) =
+        with_conn(cx, n, |c| (!c.c.buff.is_null(), (c.c.buff_stored_len - c.c.buff_pos) as f64))?;
+    if !buffered || rw == 2 {
+        return conn_seek_inner(cx, n, where_pos, origin, rw);
+    }
+    if where_pos.is_nan() {
+        return Ok(conn_seek_inner(cx, n, where_pos, origin, rw)? - unread_len);
+    }
+    if origin == 2 {
+        if where_pos >= 0.0 && where_pos < unread_len {
+            with_conn(cx, n, |c| c.c.buff_pos += where_pos as usize)?;
+            return conn_seek_inner(cx, n, f64::NAN, origin, rw);
+        } else {
+            where_pos -= unread_len;
+        }
+    }
+    with_conn(cx, n, |c| {
+        c.c.buff_pos = 0;
+        c.c.buff_stored_len = 0;
+    })?;
+    conn_seek_inner(cx, n, where_pos, origin, rw)
+}
+
+/// Connection-specific seek (`con->seek`).
+// R: connections.c:file_seek, gzfile_seek, raw_seek, null_seek
+fn conn_seek_inner(cx: &mut Cx, n: i32, where_pos: f64, origin: i32, rw: i32) -> RResult<f64> {
+    enum SeekOut {
+        Pos(f64),
+        WarnPos(String, f64),
+        Err(String),
+    }
+    let out = with_conn(cx, n, |c| {
+        let (canread, canwrite) = (c.canread(), c.canwrite());
+        match &mut c.imp {
+            Imp::File(f) => {
+                let Some(fp) = f.fp.as_mut() else {
+                    return SeekOut::Err("connection is not open".into());
+                };
+                let mut pos = fp.ftello();
+                if f.last_was_write {
+                    f.wpos = pos;
+                } else {
+                    f.rpos = pos;
+                }
+                if rw == 1 {
+                    if !canread {
+                        return SeekOut::Err("connection is not open for reading".into());
+                    }
+                    pos = f.rpos;
+                    f.last_was_write = false;
+                }
+                if rw == 2 {
+                    if !canwrite {
+                        return SeekOut::Err("connection is not open for writing".into());
+                    }
+                    pos = f.wpos;
+                    f.last_was_write = true;
+                }
+                if where_pos.is_nan() {
+                    return SeekOut::Pos(pos as f64);
+                }
+                let whence = match origin {
+                    2 => stdio::Whence::Cur,
+                    3 => stdio::Whence::End,
+                    _ => stdio::Whence::Set,
+                };
+                fp.fseeko(where_pos as i64, whence);
+                if f.last_was_write {
+                    f.wpos = fp.ftello();
+                } else {
+                    f.rpos = fp.ftello();
+                }
+                SeekOut::Pos(pos as f64)
+            }
+            Imp::Gz(gz) => {
+                use std::io::Seek;
+                match gz.io.as_mut() {
+                    Some(GzIo::Read(r)) => {
+                        let pos = r.out_pos;
+                        if where_pos.is_nan() {
+                            return SeekOut::Pos(pos as f64);
+                        }
+                        let target: i64 = match origin {
+                            2 => pos as i64 + where_pos as i64,
+                            3 => {
+                                return SeekOut::Err(
+                                    "whence = \"end\" is not implemented for gzfile connections".into(),
+                                );
+                            }
+                            _ => where_pos as i64,
+                        };
+                        if target < 0 {
+                            return SeekOut::WarnPos(
+                                "seek on a gzfile connection returned an internal error".into(),
+                                pos as f64,
+                            );
+                        }
+                        let target = target as u64;
+                        if target < pos {
+                            if r.src.seek(std::io::SeekFrom::Start(0)).is_err() {
+                                return SeekOut::WarnPos(
+                                    "seek on a gzfile connection returned an internal error".into(),
+                                    pos as f64,
+                                );
+                            }
+                            let mut file = match r.src.try_clone() {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    return SeekOut::WarnPos(
+                                        "seek on a gzfile connection returned an internal error".into(),
+                                        pos as f64,
+                                    );
+                                }
+                            };
+                            let _ = file.seek(std::io::SeekFrom::Start(0));
+                            *r = GzReader::new(file, GzKind::File, true);
+                        }
+                        let mut skip = target.saturating_sub(r.out_pos);
+                        let mut scratch = [0u8; 4096];
+                        while skip > 0 {
+                            let want = (skip as usize).min(scratch.len());
+                            match r.read(&mut scratch[..want]) {
+                                Ok(GzStep::Done(0)) | Ok(GzStep::Done(GZ_NEG)) | Err(_) => break,
+                                Ok(GzStep::Done(k)) => skip -= k as u64,
+                                _ => break,
+                            }
+                        }
+                        SeekOut::Pos(pos as f64)
+                    }
+                    Some(GzIo::Write(w)) => {
+                        let pos = w.deflate.total_in();
+                        if where_pos.is_nan() {
+                            return SeekOut::Pos(pos as f64);
+                        }
+                        let target: i64 = match origin {
+                            2 => pos as i64 + where_pos as i64,
+                            3 => {
+                                return SeekOut::Err(
+                                    "whence = \"end\" is not implemented for gzfile connections".into(),
+                                );
+                            }
+                            _ => where_pos as i64,
+                        };
+                        if target < pos as i64 {
+                            return SeekOut::WarnPos(
+                                "seek on a gzfile connection returned an internal error".into(),
+                                pos as f64,
+                            );
+                        }
+                        let mut pad = (target as u64) - pos;
+                        let zeros = [0u8; 4096];
+                        while pad > 0 {
+                            let chunk = (pad as usize).min(zeros.len());
+                            if w.write_data(&zeros[..chunk]).is_err() {
+                                return SeekOut::WarnPos(
+                                    "seek on a gzfile connection returned an internal error".into(),
+                                    pos as f64,
+                                );
+                            }
+                            pad -= chunk as u64;
+                        }
+                        SeekOut::Pos(pos as f64)
+                    }
+                    None => SeekOut::Err("connection is not open".into()),
+                }
+            }
+            Imp::Raw(r) => {
+                let oldpos = r.pos;
+                if where_pos.is_nan() {
+                    return SeekOut::Pos(oldpos as f64);
+                }
+                let newpos = match origin {
+                    2 => oldpos as f64 + where_pos,
+                    3 => r.data.len() as f64 + where_pos,
+                    _ => where_pos,
+                };
+                if newpos < 0.0 || newpos > r.data.len() as f64 {
+                    return SeekOut::Err("attempt to seek outside the range of the raw connection".into());
+                }
+                r.pos = newpos as usize;
+                SeekOut::Pos(oldpos as f64)
+            }
+            Imp::Text(_) | Imp::OutText(_) => SeekOut::Err("'seek' is not useful for a text connection".into()),
+            _ => SeekOut::Err("'seek' not enabled for this connection".into()),
+        }
+    })?;
+    match out {
+        SeekOut::Pos(p) => Ok(p),
+        SeekOut::WarnPos(w, p) => {
+            cx.warning(&w)?;
+            Ok(p)
+        }
+        SeekOut::Err(m) => Err(cx.error(&m)),
+    }
+}
+
+/// Connection-specific truncate (`con->truncate`).
+// R: connections.c:file_truncate, raw_truncate, null_truncate
+fn conn_truncate_cx(cx: &mut Cx, n: i32) -> RResult<()> {
+    let r = with_conn(cx, n, |c| {
+        let (isopen, canwrite) = (c.isopen(), c.canwrite());
+        match &mut c.imp {
+            Imp::File(f) => {
+                use std::io::Seek;
+                if !isopen || !canwrite {
+                    return Err("can only truncate connections open for writing".to_string());
+                }
+                let Some(fp) = f.fp.as_mut() else {
+                    return Err("can only truncate connections open for writing".to_string());
+                };
+                if !f.last_was_write {
+                    f.rpos = fp.ftello();
+                }
+                let size = fp.fd().stream_position().map_err(|_| "file truncation failed".to_string())?;
+                fp.fd().set_len(size).map_err(|_| "file truncation failed".to_string())?;
+                f.last_was_write = true;
+                f.wpos = fp.ftello();
+                Ok(())
+            }
+            Imp::Raw(r) => {
+                if !canwrite {
+                    return Err("truncation not enabled for this connection".to_string());
+                }
+                r.data.truncate(r.pos);
+                Ok(())
+            }
+            _ => Err("truncation not enabled for this connection".to_string()),
+        }
+    })?;
+    r.map_err(|m| cx.error(&m))
+}
+
 /// `con->fflush(con)`: a file's stream flushed, `fflush`'s 0 or `EOF`
 /// (none open: `fflush(NULL)`, which flushes the C library's streams,
 /// none of them robigo's); 0 for the classes without a buffer of their
@@ -1806,7 +2355,21 @@ fn conn_fflush(c: &mut Conn) -> Option<c_int> {
     match &mut c.imp {
         Imp::File(f) => Some(f.fp.as_mut().map_or(0, |fp| fp.fflush())),
         Imp::Std => None,
-        Imp::Text(_) | Imp::Gz(_) | Imp::Gzcon(_) => Some(0),
+        Imp::Text(_)
+        | Imp::OutText(_)
+        | Imp::Raw(_)
+        | Imp::Fifo(_)
+        | Imp::Sock(_)
+        | Imp::ServSock(_)
+        | Imp::Url(_)
+        | Imp::Gz(_)
+        | Imp::Gzcon(_) => Some(0),
+        Imp::Pipe(p) => {
+            if let Some(stdin) = p.stdin.as_mut() {
+                let _ = stdin.flush();
+            }
+            Some(0)
+        }
     }
 }
 
@@ -1820,6 +2383,7 @@ pub fn do_flush(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if r == Some(None) {
         cx.flush_console();
     }
+    sync_outtext_slot(cx, i)?;
     out.set(cx, cx.nil());
     Ok(())
 }
@@ -1965,6 +2529,13 @@ pub(crate) enum GzStep {
     Whole(usize),
     Warn(&'static str, Cont),
     Print(String, Cont),
+    /// A libcurl streaming read failed: warn with the message outside the
+    /// connection borrow, then close the URL connection and raise
+    /// `"cannot read from connection"`.
+    UrlError(String),
+    /// A deliverable user interrupt arrived after placing `usize` bytes into
+    /// the destination buffer.
+    Interrupted(usize),
     /// A gzcon's read of the connection it wraps held something (a
     /// warning there): the read stopped before it used the bytes, for the
     /// caller to give that and go on ([`GzReader::read_on`]); a warning
@@ -2101,6 +2672,8 @@ struct GzReader<R> {
     /// gzcon_read returned a wrapped connection's negative count: GNU R's
     /// `avail_in` holds it, and its next read inflates a stale buffer.
     stale: bool,
+    /// Uncompressed bytes delivered so far (`R_gztell`).
+    out_pos: u64,
 }
 
 impl<R: GzSrc> GzReader<R> {
@@ -2127,6 +2700,7 @@ impl<R: GzSrc> GzReader<R> {
             partial: None,
             inflate_init: true,
             stale: false,
+            out_pos: 0,
         }
     }
 
@@ -2553,10 +3127,16 @@ impl<R: GzSrc> GzReader<R> {
     /// read.
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
-        match self.read_fast(out) {
+        let step = match self.read_fast(out) {
             Some(k) => Ok(GzStep::Done(k)),
             None => self.read_slow(out),
+        }?;
+        if let GzStep::Done(k) = step
+            && k != GZ_NEG
+        {
+            self.out_pos = self.out_pos.saturating_add(k as u64);
         }
+        Ok(step)
     }
 
     /// A read the block serves short of its boundary: R_gzread would
@@ -2601,7 +3181,13 @@ impl<R: GzSrc> GzReader<R> {
     /// into the same `out`.
     fn read_on(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
         let n = self.partial.take().unwrap_or(0);
-        self.read_from(out, n)
+        let step = self.read_from(out, n)?;
+        if let GzStep::Done(k) = step
+            && k != GZ_NEG
+        {
+            self.out_pos = self.out_pos.saturating_add(k as u64);
+        }
+        Ok(step)
     }
 
     /// The read's loop from `n` bytes made.
@@ -2839,6 +3425,7 @@ pub(crate) fn raise_pending(cx: &mut Cx, n: i32, held: Vec<Held>) -> RResult<()>
 /// is reading into objects no R code may see yet.
 // R: serialize.c:InBytesConn, CheckInConn; connections.c:buff_fgetc
 pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) -> Result<(), String> {
+    let allow_intr = !cx.interrupts_suspended();
     let mut t = table(cx).slots.borrow_mut();
     let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()) else {
         return Err("invalid connection".into());
@@ -2856,7 +3443,7 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
             if k == buf.len() {
                 break;
             }
-            match buff_fill_held(c, held) {
+            match buff_fill_held(c, held, allow_intr) {
                 Ok(0) => return Err("error reading from connection".into()),
                 Ok(_) => {}
                 Err(e) if e.raw_os_error().is_none() => return Err(e.to_string()),
@@ -2866,7 +3453,7 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         return Ok(());
     }
     // (a binary connection: con->read)
-    match conn_read_raw_held(c, buf, 0, held) {
+    match conn_read_raw_held(c, buf, 0, held, allow_intr) {
         Ok(k) if k == buf.len() => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
         _ => Err("error reading from connection".into()),
@@ -2875,20 +3462,40 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
 
 /// The streams' write: all of `buf`, or `msg`.
 pub fn write_all(cx: &mut Cx, n: i32, buf: &[u8], msg: &str) -> RResult<()> {
-    let r = with_conn(cx, n, |c| {
-        if !c.isopen() {
-            return Err("connection is not open".to_string());
+    let mut offset = 0usize;
+    loop {
+        let allow_intr = !cx.interrupts_suspended();
+        let r = with_conn(cx, n, |c| {
+            if !c.isopen() {
+                return Err("connection is not open".to_string());
+            }
+            if !c.canwrite() {
+                return Err("cannot write to this connection".to_string());
+            }
+            match conn_write(c, &buf[offset..], allow_intr) {
+                Ok(WriteRes::Done(k)) if offset + k == buf.len() => Ok(None),
+                Ok(WriteRes::Interrupted(k)) => Ok(Some(k)),
+                Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
+                _ => Err(msg.to_string()),
+            }
+        })?;
+        match r {
+            Ok(None) => return Ok(()),
+            Ok(Some(k)) => {
+                offset += k;
+                cx.check_user_interrupt()?;
+                if offset >= buf.len() {
+                    return Ok(());
+                }
+            }
+            Err(m) => return Err(cx.error(&m)),
         }
-        if !c.canwrite() {
-            return Err("cannot write to this connection".to_string());
-        }
-        match conn_write(c, buf) {
-            Ok(k) if k == buf.len() => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
-            _ => Err(msg.to_string()),
-        }
-    })?;
-    r.map_err(|m| cx.error(&m))
+    }
+}
+
+enum WriteErr {
+    Interrupted,
+    Msg(String),
 }
 
 /// `Rconn_printf(con, ...)` of the bytes `parts` (what the format made):
@@ -2898,10 +3505,10 @@ pub fn write_all(cx: &mut Cx, n: i32, buf: &[u8], msg: &str) -> RResult<()> {
 /// is the one whose bytes do not fit and whose flush fails; the other
 /// classes write at once (`dummy_vfprintf`'s `con->write`).
 // R: connections.c:Rconn_printf, file_vfprintf
-fn rconn_printf(c: &mut Conn, parts: &[&[u8]]) -> Result<(), String> {
+fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), WriteErr> {
     if c.reencode {
         // (con->outconv: dummy_vfprintf's re-encoding)
-        return Err("robigo: re-encoding a connection is not implemented yet".into());
+        return Err(WriteErr::Msg("robigo: re-encoding a connection is not implemented yet".into()));
     }
     // errno = 0, then con->vfprintf: file_vfprintf's move to the write
     // position is inside the call, and its errno is the message's
@@ -2911,24 +3518,40 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]]) -> Result<(), String> {
             if let Some(fp) = f.fp.as_mut() {
                 fp.clear_errno();
             }
-            let Some(fp) = f.to_write() else { return Err("not open".into()) };
+            let Some(fp) = f.to_write() else { return Err(WriteErr::Msg("not open".into())) };
             let res = fp.vfprintf(parts);
             (res, robigo_rtcore::clib::errno())
         }
-        _ => match conn_write(c, &parts.concat()) {
-            Ok(_) => (0, 0),
+        Imp::OutText(ot) => {
+            for part in parts {
+                for &b in *part {
+                    if b == b'\n' {
+                        ot.lines.push(Some((std::mem::take(&mut ot.lastline), Encoding::Native)));
+                        ot.dirty = true;
+                    } else {
+                        ot.lastline.push(b);
+                    }
+                }
+            }
+            let incomplete = !ot.lastline.is_empty();
+            c.set_incomplete(incomplete);
+            (0, 0)
+        }
+        _ => match conn_write(c, &parts.concat(), allow_intr) {
+            Ok(WriteRes::Done(_)) => (0, 0),
+            Ok(WriteRes::Interrupted(_)) => return Err(WriteErr::Interrupted),
             Err(e) => match e.raw_os_error() {
                 Some(errno) => (-1, errno),
                 // robigo-rt's own refusals
-                None => return Err(e.to_string()),
+                None => return Err(WriteErr::Msg(e.to_string())),
             },
         },
     };
     if res < 0 {
-        return Err(match errno {
+        return Err(WriteErr::Msg(match errno {
             0 => "Error writing to connection".to_string(),
             e => format!("Error writing to connection:  {}", errno_text(e)),
-        });
+        }));
     }
     Ok(())
 }
@@ -2946,8 +3569,15 @@ pub fn printf_write(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
         }
         return Ok(());
     }
-    let r = with_conn(cx, n, |c| rconn_printf(c, &[buf]))?;
-    r.map_err(|m| cx.error(&m))
+    let allow_intr = !cx.interrupts_suspended();
+    let r = with_conn(cx, n, |c| rconn_printf(c, &[buf], allow_intr))?;
+    match r {
+        Ok(()) => {}
+        Err(WriteErr::Interrupted) => cx.check_user_interrupt()?,
+        Err(WriteErr::Msg(m)) => return Err(cx.error(&m)),
+    }
+    sync_outtext_slot(cx, n)?;
+    Ok(())
 }
 
 /// Run an open `f` on connection `n`, after the warnings `R_ExpandFileName`
@@ -2959,6 +3589,7 @@ fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RRe
         cx.warning(&w)?;
     }
     let r = with_conn(cx, n, f)?;
+    cx.check_user_interrupt()?;
     finish_open(cx, n)?;
     Ok(r)
 }
@@ -2979,11 +3610,12 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 /// `strcpy(con->mode, "rb")`), then the mode back: false and the warning
 /// on failure.
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
+    let allow_intr = !cx.interrupts_suspended();
     let (mut old, mut id) = (String::new(), 0);
     let r = run_open(cx, n, |c| {
         (old, id) = (c.mode(), c.id);
         c.set_mode(mode);
-        open_conn(c)
+        open_conn(c, allow_intr)
     })?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
@@ -2995,7 +3627,11 @@ pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
             Ok(true)
         }
         Err(w) => {
-            cx.warning(&w)?;
+            if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
+                cx.reprintf(msg.as_bytes());
+            } else if !w.is_empty() {
+                cx.warning(&w)?;
+            }
             Ok(false)
         }
     }
@@ -3030,6 +3666,7 @@ fn con_destroy(cx: &mut Cx, i: usize) -> RResult<i32> {
     let err = if c.isopen() { close_conn(&mut c) } else { None };
     let status = c.status();
     c.clear_push_back();
+    close_outtext(cx, &mut c, true)?;
     if let Some(w) = err {
         cx.warning(&w)?;
     }
@@ -3059,14 +3696,34 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
             break;
         }
     }
-    let r = if warned.is_ok() { with_conn(cx, ncon as i32, open_conn)? } else { Ok(()) };
+    let r = if warned.is_ok() {
+        loop {
+            let allow_intr = !cx.interrupts_suspended();
+            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr))?;
+            if res.is_err() && allow_intr && robigo_rtcore::sigint_pending() {
+                if let Err(e) = cx.check_user_interrupt() {
+                    let _ = con_destroy(cx, ncon);
+                    return Err(e);
+                }
+                // Handler invoked `resume`: retry the open.
+                continue;
+            }
+            break res;
+        }
+    } else {
+        Ok(())
+    };
     if warned.is_ok() {
         warned = finish_open(cx, ncon as i32);
     }
     if warned.is_ok()
         && let Err(w) = &r
     {
-        warned = cx.warning(w);
+        if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
+            cx.reprintf(msg.as_bytes());
+        } else {
+            warned = cx.warning(w);
+        }
     }
     if warned.is_err() || r.is_err() {
         con_destroy(cx, ncon)?;
@@ -3190,7 +3847,13 @@ fn write_to_sink_con(cx: &Cx, con_num: i32, b: &[u8]) -> bool {
     let Some(slot) = slots.get_mut(con_num as usize).and_then(|s| s.as_deref_mut()) else {
         return false;
     };
-    let _ = rconn_printf(slot, &[b]);
+    let _ = rconn_printf(slot, &[b], false);
+    if let Imp::OutText(ot) = &slot.imp
+        && ot.dirty
+        && ot.sym.is_some()
+    {
+        table(cx).dirty_outtext.set(true);
+    }
     let _ = conn_fflush(slot);
     true
 }
@@ -3268,10 +3931,11 @@ fn switch_or_tee_stdout(cx: &mut Cx, icon: i32, close_on_exit: bool, tee: bool) 
         let (isopen, canwrite) = with_conn(cx, icon, |c| (c.isopen(), c.canwrite()))?;
         let mut toclose = if close_on_exit { 2u8 } else { 0u8 };
         if !isopen {
+            let allow_intr = !cx.interrupts_suspended();
             let (open_res, canwrite_after) = with_conn(cx, icon, |c| {
                 let saved_mode = c.mode();
                 c.set_mode("wt");
-                let r = open_conn(c);
+                let r = open_conn(c, allow_intr);
                 c.set_mode(&saved_mode);
                 let cw = c.canwrite();
                 if r.is_ok() && !cw {
@@ -3302,6 +3966,7 @@ fn switch_or_tee_stdout(cx: &mut Cx, icon: i32, close_on_exit: bool, tee: bool) 
         if table(cx).sinks.borrow().is_empty() {
             cx.set_out_sink(None);
         }
+        flush_dirty_outtext(cx)?;
         if let Some(pin) = entry.pin {
             cx.release_global(pin);
         }
@@ -3352,6 +4017,8 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
     if changed {
         switch_or_tee_stdout(cx, -1, false, false)?;
     }
+    flush_dirty_outtext(cx)?;
+    sync_outtext_slot(cx, icon)?;
     // (the line before might have closed it); con->close(con), whose
     // status no one checks (checkClose is close()'s)
     with_conn(cx, icon, |c| {
@@ -3646,6 +4313,547 @@ pub fn do_close(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     }
 }
 
+/// `open(con, open, blocking)`.
+// R: connections.c:do_open
+pub fn do_open(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "open", 3, true)?;
+    let i = conn_number(cx, args.root(0))?;
+    let isopen = with_conn(cx, i, |c| c.isopen())?;
+    if i < 3 {
+        return Err(cx.error("cannot open standard connections"));
+    }
+    if isopen {
+        cx.warning("connection is already open")?;
+        out.set(cx, cx.nil());
+        return Ok(());
+    }
+    let open_str = {
+        let s = args.get(cx, 1);
+        let Some(sv) = s.as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'open' argument"));
+        };
+        if sv.len() != 1 {
+            return Err(cx.error("invalid 'open' argument"));
+        }
+        String::from_utf8_lossy(sv.get(0).bytes()).into_owned()
+    };
+    let block = robigo_rtbuiltins::util::as_bool2(cx, call, args.root(2))?;
+    with_conn(cx, i, |c| {
+        if !open_str.is_empty() {
+            c.set_mode(&open_str);
+        }
+        c.set_blocking(block);
+    })?;
+    let allow_intr = !cx.interrupts_suspended();
+    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr))? {
+        if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
+            cx.reprintf(msg.as_bytes());
+        } else if !w.is_empty() {
+            cx.warning(&w)?;
+        }
+        return Err(cx.error("cannot open the connection"));
+    }
+    with_conn(cx, i, |c| {
+        if let Imp::Sock(s) = &mut c.imp {
+            s.release_server();
+        }
+    })?;
+    out.set(cx, cx.nil());
+    Ok(())
+}
+
+/// `isSeekable(con)`.
+// R: connections.c:do_isseekable
+pub fn do_isseekable(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "isSeekable", 1, true)?;
+    let i = conn_number(cx, args.root(0))?;
+    let can = with_conn(cx, i, |c| c.canseek())?;
+    out.set(cx, cx.logical_value(can as i32));
+    Ok(())
+}
+
+/// `seek(con, where, origin, rw)`.
+// R: connections.c:do_seek
+pub fn do_seek(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "seek", 4, true)?;
+    let i = conn_number(cx, args.root(0))?;
+    if !with_conn(cx, i, |c| c.isopen())? {
+        return Err(cx.error("connection is not open"));
+    }
+    let where_pos = robigo_rtbuiltins::coerce::vector::as_real_warn(cx, args.root(1))?;
+    let origin = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(2))?;
+    let rw = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(3))?;
+    if !where_pos.is_nan() {
+        with_conn(cx, i, |c| {
+            if c.push_back_len() > 0 {
+                c.clear_push_back();
+            }
+        })?;
+    }
+    let pos = rconn_seek_cx(cx, i, where_pos, origin, rw)?;
+    cx.build_scalar(out, pos)
+}
+
+/// `truncate(con)`.
+// R: connections.c:do_truncate
+pub fn do_truncate(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "truncate", 1, true)?;
+    let i = conn_number(cx, args.root(0))?;
+    conn_truncate_cx(cx, i)?;
+    out.set(cx, cx.nil());
+    Ok(())
+}
+
+/// `isatty(con)`.
+// R: connections.c:do_isatty
+pub fn do_isatty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "isatty", 1, true)?;
+    let con = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(0))?;
+    use std::io::IsTerminal;
+    let is = match con {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
+    };
+    out.set(cx, cx.logical_value(is as i32));
+    Ok(())
+}
+
+/// Sync an output `textConnection`'s bound R variable in its target
+/// environment (locking it, as GNU R's `text_vfprintf` does on each newline).
+// R: connections.c:text_vfprintf
+pub(crate) fn sync_outtext_slot(cx: &mut Cx, n: i32) -> RResult<()> {
+    let update = {
+        let mut slots = table(cx).slots.borrow_mut();
+        let Some(slot) = slots.get_mut(n as usize).and_then(|s| s.as_deref_mut()) else {
+            return Ok(());
+        };
+        if let Imp::OutText(ot) = &mut slot.imp
+            && ot.dirty
+            && let (Some(env_g), Some(sym_g)) = (&ot.env, &ot.sym)
+        {
+            ot.dirty = false;
+            Some((ot.lines.clone(), ot.names.clone(), cx.global(env_g.bind(cx)), cx.global(sym_g.bind(cx))))
+        } else {
+            None
+        }
+    };
+    if let Some((lines, names, env_g, sym_g)) = update {
+        let r = cx.scope(|cx, s| {
+            let env = s.root(cx, env_g.bind(cx));
+            let sym = s.root(cx, sym_g.bind(cx));
+            let val_out = s.out(cx);
+            let val = val_out.root();
+            build_outtext_vec(cx, &lines, names.as_deref(), val_out)?;
+            let _ = cx.unlock_binding(sym, env);
+            cx.define_var(sym, val, env)?;
+            cx.lock_binding(sym, env)?;
+            Ok(())
+        });
+        cx.release_global(env_g);
+        cx.release_global(sym_g);
+        r?;
+    }
+    Ok(())
+}
+
+/// Sync any output `textConnection` that received bytes through a `&Cx` sink.
+pub fn flush_dirty_outtext(cx: &mut Cx) -> RResult<()> {
+    if !table(cx).dirty_outtext.replace(false) {
+        return Ok(());
+    }
+    for i in 3..NCONNECTIONS {
+        sync_outtext_slot(cx, i as i32)?;
+    }
+    Ok(())
+}
+
+/// Close/destroy an output `textConnection`: flush `lastline`, unlock the
+/// target binding, define the final vector, and release globals when
+/// `release` is true.
+// R: connections.c:outtext_close, outtext_destroy
+fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
+    let update = {
+        let Imp::OutText(ot) = &mut c.imp else {
+            return Ok(());
+        };
+        let had_last = !ot.lastline.is_empty();
+        if had_last {
+            ot.lines.push(Some((std::mem::take(&mut ot.lastline), Encoding::Native)));
+        }
+        let u = if let (Some(env_g), Some(sym_g)) = (&ot.env, &ot.sym) {
+            Some((
+                had_last || ot.dirty,
+                ot.lines.clone(),
+                ot.names.clone(),
+                cx.global(env_g.bind(cx)),
+                cx.global(sym_g.bind(cx)),
+            ))
+        } else {
+            None
+        };
+        ot.dirty = false;
+        u
+    };
+    c.set_incomplete(false);
+    if let Some((need_write, lines, names, env_g, sym_g)) = update {
+        let r = cx.scope(|cx, s| {
+            let env = s.root(cx, env_g.bind(cx));
+            let sym = s.root(cx, sym_g.bind(cx));
+            let _ = cx.unlock_binding(sym, env);
+            if need_write {
+                let val_out = s.out(cx);
+                let val = val_out.root();
+                build_outtext_vec(cx, &lines, names.as_deref(), val_out)?;
+                cx.define_var(sym, val, env)?;
+            }
+            Ok(())
+        });
+        cx.release_global(env_g);
+        cx.release_global(sym_g);
+        r?;
+    }
+    if release {
+        let Imp::OutText(ot) = &mut c.imp else {
+            return Ok(());
+        };
+        if let Some(sym_g) = ot.sym.take() {
+            cx.release_global(sym_g);
+        }
+        if let Some(env_g) = ot.env.take() {
+            cx.release_global(env_g);
+        }
+    }
+    Ok(())
+}
+
+/// `getConnectionCheck(rcon, cls, var)`: verify R class and internal class.
+// R: connections.c:getConnectionCheck
+fn conn_number_check(cx: &mut Cx, x: Root<'_>, cls: &str, var: &str) -> RResult<i32> {
+    if !robigo_rtbuiltins::attrib::inherits(x.bind(cx), cls.as_bytes()) {
+        return Err(cx.error(&format!("'{var}' is not a {cls}")));
+    }
+    let i = robigo_rtbuiltins::coerce::vector::as_integer(cx, x.bind(cx)).0;
+    let internal_cls = with_conn(cx, i, |c| c.class)?;
+    if internal_cls != cls {
+        return Err(cx.error(&format!("internal connection is not a {cls}")));
+    }
+    Ok(i)
+}
+
+/// `rawConnection(description, object, open)`.
+// R: connections.c:do_rawconnection, newraw, raw_init
+pub fn do_rawconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "rawConnection", 3, true)?;
+    let desc = match args.get(cx, 0).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 && v.get(0) != cx.na_string() => {
+            let s = robigo_rtbuiltins::coerce::text(v.get(0));
+            robigo_rtbuiltins::text::to_native(s, cx.locale())
+                .map(|b| b.into_owned())
+                .unwrap_or_else(|_| v.get(0).bytes().to_vec())
+        }
+        _ => return Err(cx.error("invalid 'description' argument")),
+    };
+    let open = match args.get(cx, 2).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 => String::from_utf8_lossy(v.get(0).bytes()).into_owned(),
+        _ => return Err(cx.error("invalid 'open' argument")),
+    };
+    if open.contains('t') {
+        return Err(cx.error("invalid 'open' argument"));
+    }
+    let ncon = next_connection(cx)?;
+    let data = match args.get(cx, 1).as_vector::<u8>() {
+        Some(rv) => rv.as_slice().map(<[u8]>::to_vec).unwrap_or_else(|| (0..rv.len()).map(|i| rv.get(i)).collect()),
+        None => return Err(cx.error("invalid 'raw' argument")),
+    };
+    let mut canwrite = open.starts_with('w') || open.starts_with('a');
+    let mut canread = open.starts_with('r');
+    if open.len() >= 2 && open.as_bytes()[1] == b'+' {
+        canread = true;
+        canwrite = true;
+    }
+    let pos = if open.starts_with('a') { data.len() } else { 0 };
+    let mut con = Conn::new("rawConnection", &desc, &open, Imp::Raw(RawConn { data, pos }));
+    con.set_isopen(true);
+    con.set_text(false);
+    con.set_blocking(true);
+    con.set_canseek(true);
+    con.set_canread(canread);
+    con.set_canwrite(canwrite);
+    publish(cx, ncon, con, "rawConnection", out)
+}
+
+/// `rawConnectionValue(con)`.
+// R: connections.c:do_rawconvalue
+pub fn do_rawconvalue(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "rawConnectionValue", 1, true)?;
+    let i = conn_number_check(cx, args.root(0), "rawConnection", "con")?;
+    let bytes = with_conn(cx, i, |c| -> Result<Vec<u8>, String> {
+        if !c.canwrite() {
+            return Err("'con' is not an output rawConnection".into());
+        }
+        let Imp::Raw(r) = &c.imp else {
+            return Err("internal connection is not a rawConnection".into());
+        };
+        Ok(r.data.clone())
+    })?
+    .map_err(|m| cx.error(&m))?;
+    cx.build(out, |cx| Ok(cx.alloc_copy(&bytes)?.finish().into()))
+}
+
+/// `fifo_open(con)` (Unix).
+// R: connections.c:fifo_open
+fn fifo_open(c: &mut Conn) -> OpenResult {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let mode = c.mode();
+    let (name, is_temp) = if c.description.is_empty() {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("Rf{}-{seq}", std::process::id()));
+        (p.into_os_string().into_encoded_bytes(), true)
+    } else {
+        (expand_file_name(&c.description).0, false)
+    };
+    let shown = String::from_utf8_lossy(&name);
+    let canwrite = mode.starts_with('w') || mode.starts_with('a');
+    let mut canread = !canwrite;
+    if mode.len() >= 2 && mode.as_bytes()[1] == b'+' {
+        canread = true;
+    }
+    c.set_canwrite(canwrite);
+    c.set_canread(canread);
+    let path = path_of(&name);
+    if canwrite {
+        match std::fs::metadata(&path) {
+            Err(_) => {
+                let Ok(cname) = CString::new(name.as_slice()) else {
+                    return Err(format!("cannot create fifo '{shown}', reason 'invalid path'"));
+                };
+                // SAFETY: `cname` is a valid NUL-terminated C path string.
+                #[allow(unsafe_code)]
+                let res = unsafe { libc::mkfifo(cname.as_ptr(), 0o644) };
+                if res != 0 {
+                    let e = std::io::Error::last_os_error();
+                    return Err(format!("cannot create fifo '{shown}', reason '{}'", strerror(&e)));
+                }
+            }
+            Ok(md) => {
+                if !md.file_type().is_fifo() {
+                    return Err(format!("'{shown}' exists but is not a fifo"));
+                }
+            }
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    if canread && canwrite {
+        opts.read(true).write(true);
+    } else if canread {
+        opts.read(true);
+    } else {
+        opts.write(true);
+    }
+    if mode.starts_with('a') {
+        opts.append(true);
+    }
+    if !c.blocking() {
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                return Err(format!("fifo '{shown}' is not ready"));
+            }
+            return Err(format!("cannot open fifo '{shown}'"));
+        }
+    };
+    if is_temp {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Imp::Fifo(f) = &mut c.imp {
+        f.file = Some(file);
+    }
+    c.set_isopen(true);
+    c.set_text(!(mode.len() >= 2 && mode.ends_with('b')));
+    c.c.save = crate::rconn::NO_SAVE;
+    Ok(())
+}
+
+/// `pipe_open(con)` (Unix).
+// R: connections.c:pipe_open
+fn pipe_open(c: &mut Conn) -> OpenResult {
+    use std::process::{Command, Stdio};
+    let mode = c.mode();
+    let canwrite = match mode.as_bytes().first() {
+        Some(b'w') => true,
+        Some(b'r') => false,
+        _ => {
+            let cmd_str = String::from_utf8_lossy(&c.description);
+            return Err(format!("cannot open pipe() cmd '{cmd_str}': Invalid argument"));
+        }
+    };
+    let canread = !canwrite;
+    let cmd_str = String::from_utf8_lossy(&c.description).into_owned();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(&cmd_str);
+    if canwrite {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::piped());
+    }
+    let mut child = match cmd.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Err(format!("cannot open pipe() cmd '{cmd_str}': {}", strerror(&e))),
+    };
+    let stdin = if canwrite { child.stdin.take() } else { None };
+    let stdout = if canread { child.stdout.take() } else { None };
+    if let Imp::Pipe(p) = &mut c.imp {
+        p.child = Some(child);
+        p.stdin = stdin;
+        p.stdout = stdout;
+    }
+    c.set_isopen(true);
+    c.set_canwrite(canwrite);
+    c.set_canread(canread);
+    c.set_text(!(mode.len() >= 2 && mode.ends_with('b')));
+    c.c.save = crate::rconn::NO_SAVE;
+    Ok(())
+}
+
+/// `fifo(description, open, blocking, encoding)`.
+// R: connections.c:do_fifo
+pub fn do_fifo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "fifo", 4, true)?;
+    let desc = match args.get(cx, 0).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 && v.get(0) != cx.na_string() => {
+            let s = robigo_rtbuiltins::coerce::text(v.get(0));
+            robigo_rtbuiltins::text::to_native(s, cx.locale())
+                .map(|b| b.into_owned())
+                .unwrap_or_else(|_| v.get(0).bytes().to_vec())
+        }
+        _ => return Err(cx.error("invalid 'description' argument")),
+    };
+    let mut open = match args.get(cx, 1).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 => String::from_utf8_lossy(v.get(0).bytes()).into_owned(),
+        _ => return Err(cx.error("invalid 'open' argument")),
+    };
+    let block = robigo_rtbuiltins::util::as_bool2(cx, call, args.root(2))?;
+    let enc = match args.get(cx, 3).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 && v.get(0).bytes().len() <= 100 => {
+            String::from_utf8_lossy(v.get(0).bytes()).into_owned()
+        }
+        _ => return Err(cx.error("invalid 'encoding' argument")),
+    };
+    if desc.is_empty() {
+        if open.is_empty() {
+            open = "w+".to_string();
+        }
+        if open != "w+" && open != "w+b" {
+            open = "w+".to_string();
+            cx.warning("fifo(\"\") only supports open = \"w+\" and open = \"w+b\": using the former")?;
+        }
+    }
+    let ncon = next_connection(cx)?;
+    let mode = if open.is_empty() { "r" } else { &open };
+    let mut con = Conn::new("fifo", &desc, mode, Imp::Fifo(FifoConn { file: None }));
+    con.set_blocking(block);
+    con.set_encname(&enc);
+    con.reencode = !enc.is_empty() && enc != "native.enc";
+    publish(cx, ncon, con, "fifo", out)?;
+    if !open.is_empty() {
+        checked_open(cx, ncon)?;
+    }
+    Ok(())
+}
+
+/// `pipe(description, open, encoding)`.
+// R: connections.c:do_pipe
+pub fn do_pipe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "pipe", 3, true)?;
+    let desc = match args.get(cx, 0).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 && v.get(0) != cx.na_string() => {
+            let s = robigo_rtbuiltins::coerce::text(v.get(0));
+            robigo_rtbuiltins::text::to_native(s, cx.locale())
+                .map(|b| b.into_owned())
+                .unwrap_or_else(|_| v.get(0).bytes().to_vec())
+        }
+        _ => return Err(cx.error("invalid 'description' argument")),
+    };
+    let open = match args.get(cx, 1).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 => String::from_utf8_lossy(v.get(0).bytes()).into_owned(),
+        _ => return Err(cx.error("invalid 'open' argument")),
+    };
+    let enc = match args.get(cx, 2).as_vector::<Char<'_>>() {
+        Some(v) if v.len() == 1 && v.get(0).bytes().len() <= 100 => {
+            String::from_utf8_lossy(v.get(0).bytes()).into_owned()
+        }
+        _ => return Err(cx.error("invalid 'encoding' argument")),
+    };
+    let ncon = next_connection(cx)?;
+    let mode = if open.is_empty() { "r" } else { &open };
+    let mut con = Conn::new("pipe", &desc, mode, Imp::Pipe(PipeConn { child: None, stdout: None, stdin: None }));
+    con.set_encname(&enc);
+    con.reencode = !enc.is_empty() && enc != "native.enc";
+    publish(cx, ncon, con, "pipe", out)?;
+    if !open.is_empty() {
+        checked_open(cx, ncon)?;
+    }
+    Ok(())
+}
+
+/// `textConnectionValue(con)`.
+// R: connections.c:do_textconvalue
+pub fn do_textconvalue(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "textConnectionValue", 1, true)?;
+    let i = conn_number_check(cx, args.root(0), "textConnection", "con")?;
+    sync_outtext_slot(cx, i)?;
+    let (lines, names) = with_conn(cx, i, |c| -> Result<_, String> {
+        if !c.canwrite() {
+            return Err("'con' is not an output textConnection".into());
+        }
+        let Imp::OutText(ot) = &c.imp else {
+            return Err("internal connection is not a textConnection".into());
+        };
+        Ok((ot.lines.clone(), ot.names.clone()))
+    })?
+    .map_err(|m| cx.error(&m))?;
+    build_outtext_vec(cx, &lines, names.as_deref(), out)
+}
+
+fn build_outtext_vec(
+    cx: &mut Cx,
+    lines: &[Option<(Vec<u8>, Encoding)>],
+    names: Option<&[Option<(Vec<u8>, Encoding)>]>,
+    out: Out<'_>,
+) -> RResult<()> {
+    cx.build(out, |cx| {
+        let mut v = cx.alloc_vector::<Char<'_>>(lines.len())?;
+        for (idx, line) in lines.iter().enumerate() {
+            let ch = match line {
+                Some((bytes, enc)) => cx.mk_char(bytes, *enc)?,
+                None => cx.na_string(),
+            };
+            v.set(idx, ch);
+        }
+        if let Some(ns) = names {
+            let mut nv = cx.alloc_vector::<Char<'_>>(lines.len())?;
+            for idx in 0..lines.len() {
+                let ch = match ns.get(idx) {
+                    Some(Some((bytes, enc))) => cx.mk_char(bytes, *enc)?,
+                    Some(None) => cx.na_string(),
+                    None => cx.mk_char(b"", Encoding::Native)?,
+                };
+                nv.set(idx, ch);
+            }
+            let mut a = Attrs::new();
+            a.install(Attr { tag: cx.sym(RSym::Names), value: nv.finish().into() });
+            a.apply(cx, &mut v)?;
+        }
+        Ok(v.finish().into())
+    })
+}
+
 /// `gzcon(con, level, allowNonCompressed, text)`.
 // R: connections.c:do_gzcon
 pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -3715,7 +4923,8 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         for w in ws {
             cx.warning(&w)?;
         }
-        let r = with_conn(cx, icon, gzcon_open)?;
+        let allow_intr = !cx.interrupts_suspended();
+        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr))?;
         finish_open(cx, icon)?;
         if let Err((w, true)) = r {
             cx.warning(&w)?;
@@ -3760,11 +4969,16 @@ pub fn do_sumconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
 /// `con->open(con)` in the connection's own mode: false and the warning on
 /// failure (do_parse's `if(!con->open(con)) error(...)`).
 pub fn open(cx: &mut Cx, n: i32) -> RResult<bool> {
-    let r = run_open(cx, n, open_conn)?;
+    let allow_intr = !cx.interrupts_suspended();
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr))?;
     match r {
         Ok(()) => Ok(true),
         Err(w) => {
-            cx.warning(&w)?;
+            if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
+                cx.reprintf(msg.as_bytes());
+            } else if !w.is_empty() {
+                cx.warning(&w)?;
+            }
             Ok(false)
         }
     }
@@ -3797,7 +5011,7 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
     // (with the connection borrowed throughout, unless a gzip stream's
     // read may need it released)
     let pre = with_conn(cx, n, |c| -> Option<Result<bool, FgetcErr>> {
-        if c.is_gz() {
+        if c.needs_cx_read() {
             return None;
         }
         Some((|| {
@@ -3825,7 +5039,7 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
         }
     }
     let mut raw = Vec::new();
-    let (gz, buffered) = with_conn(cx, n, |c| (c.is_gz(), !c.c.buff.is_null()))?;
+    let (gz, buffered) = with_conn(cx, n, |c| (c.needs_cx_read(), !c.c.buff.is_null()))?;
     if gz && buffered {
         // Rconn_fgetc's: the buffer, filled again as it empties
         let mut buf = vec![0u8; RBUFFCON_LEN_DEFAULT];
@@ -3927,22 +5141,46 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             } else {
                 cx.reprintf(&buf)
             }
+            flush_dirty_outtext(cx)?;
             return Ok(());
         }
         // Rconn_printf(con, "%s%s", ...) for each string as it is
         // translated: the first that fails raises its error, the rest are
         // not written
-        let r: Result<(), String> = {
+        let allow_intr = !cx.interrupts_suspended();
+        let r: Result<(), WriteErr> = {
             let cx: &Cx = cx;
             let text = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked");
             let mut slots = table(cx).slots.borrow_mut();
             match usize::try_from(n).ok().and_then(|i| slots.get_mut(i)).and_then(|s| s.as_deref_mut()) {
-                None => Err("invalid connection".to_string()),
-                Some(c) => (0..text.len())
-                    .try_for_each(|i| rconn_printf(c, &[&translate_char0(cx, text.get(i), use_bytes), &sep])),
+                None => Err(WriteErr::Msg("invalid connection".to_string())),
+                Some(c) if matches!(c.imp, Imp::Sock(_)) => (|| -> Result<(), WriteErr> {
+                    let mut buf = Vec::new();
+                    for i in 0..text.len() {
+                        let line = translate_char0(cx, text.get(i), use_bytes);
+                        if !buf.is_empty() && buf.len() + line.len() + sep.len() > 65536 {
+                            rconn_printf(c, &[&buf], allow_intr)?;
+                            buf.clear();
+                        }
+                        buf.extend_from_slice(&line);
+                        buf.extend_from_slice(&sep);
+                    }
+                    if !buf.is_empty() {
+                        rconn_printf(c, &[&buf], allow_intr)?;
+                    }
+                    Ok(())
+                })(),
+                Some(c) => (0..text.len()).try_for_each(|i| {
+                    rconn_printf(c, &[&translate_char0(cx, text.get(i), use_bytes), &sep], allow_intr)
+                }),
             }
         };
-        r.map_err(|m| cx.error(&m))?;
+        match r {
+            Ok(()) => {}
+            Err(WriteErr::Interrupted) => cx.check_user_interrupt()?,
+            Err(WriteErr::Msg(m)) => return Err(cx.error(&m)),
+        }
+        sync_outtext_slot(cx, n)?;
         Ok(())
     })();
     if !wasopen {
@@ -4144,6 +5382,8 @@ mod gz_reader_tests {
                     st = r.read_on(&mut b).unwrap();
                     continue;
                 }
+                GzStep::UrlError(m) => panic!("unexpected url error: {m}"),
+                GzStep::Interrupted(n) => panic!("unexpected interrupt: {n}"),
             };
             st = r.resume(k);
         }
@@ -4158,6 +5398,8 @@ mod gz_reader_tests {
             GzStep::Print(t, k) => (format!("print: {t}"), k),
             GzStep::Done(k) | GzStep::Whole(k) => panic!("the read ended with {k}"),
             GzStep::Again => panic!("the read stopped for its source"),
+            GzStep::UrlError(m) => panic!("unexpected url error: {m}"),
+            GzStep::Interrupted(n) => panic!("unexpected interrupt: {n}"),
         }
     }
 
@@ -4444,7 +5686,7 @@ mod gz_conn_tests {
     fn read(c: &mut Conn, n: usize) -> (std::io::Result<Vec<u8>>, Vec<Held>) {
         let mut b = vec![0; n];
         let mut held = c.take_held();
-        let r = conn_read_raw_held(c, &mut b, 0, &mut held).map(|k| b[..k.min(n)].to_vec());
+        let r = conn_read_raw_held(c, &mut b, 0, &mut held, false).map(|k| b[..k.min(n)].to_vec());
         (r, held)
     }
 
@@ -4513,7 +5755,7 @@ mod gz_conn_tests {
         // read short of the member's end, whose next read would fail)
         let mut c = fresh();
         let mut b = vec![0; 35000];
-        let st = conn_read_raw(&mut c, &mut b).unwrap();
+        let st = conn_read_raw(&mut c, &mut b, false).unwrap();
         assert_eq!(st, GzStep::Again);
         assert_eq!(c.take_held(), vec![inner_warn(Zerr::StreamEnd, Undo::GzconInput)]);
         // the warning returned: the read goes on with the bytes it got
@@ -4523,11 +5765,11 @@ mod gz_conn_tests {
         // as it was when it warned, gives none
         let mut c = fresh();
         let mut b = vec![0; 35000];
-        assert_eq!(conn_read_raw(&mut c, &mut b).unwrap(), GzStep::Again);
+        assert_eq!(conn_read_raw(&mut c, &mut b, false).unwrap(), GzStep::Again);
         c.take_held();
         c.gz_restore(1, Zerr::StreamEnd, Undo::GzconInput);
         let mut b = vec![0; 100];
-        assert_eq!(conn_read_raw(&mut c, &mut b).unwrap(), GzStep::Done(0));
+        assert_eq!(conn_read_raw(&mut c, &mut b, false).unwrap(), GzStep::Done(0));
     }
 
     #[test]
@@ -4565,11 +5807,14 @@ mod gz_conn_tests {
     fn a_text_fill_holds_its_warning_as_a_fills() {
         let mut c = gzfile(&bad_crc(b"a\nb\n"), "r");
         let mut held = Vec::new();
-        assert_eq!(buff_fill_held(&mut c, &mut held).unwrap(), 4);
+        assert_eq!(buff_fill_held(&mut c, &mut held, false).unwrap(), 4);
         assert_eq!(held, vec![Held::Warn { msg: GZ_INVALID, z: Zerr::StreamEnd, depth: 0, undo: Undo::Fill }]);
         assert_eq!(c.c.buff_stored_len, 4);
         let mut held = Vec::new();
-        assert_eq!(buff_fill_held(&mut c, &mut held).unwrap_err().to_string(), "error reading from the connection");
+        assert_eq!(
+            buff_fill_held(&mut c, &mut held, false).unwrap_err().to_string(),
+            "error reading from the connection"
+        );
         assert_eq!(held, vec![Held::Warn { msg: GZ_INVALID, z: Zerr::DataError, depth: 0, undo: Undo::Fill }]);
     }
 }

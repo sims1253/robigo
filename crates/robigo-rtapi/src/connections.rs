@@ -88,16 +88,14 @@ entry! {
         robigo_rt::connections::c_fgetc_internal(cx, con)
     }
 
-    /// `con->seek(con, where, origin, rw)`: robigo-rt has no seek yet.
+    /// `con->seek(con, where, origin, rw)`.
     [3] fn robigo_rtapi_conn_seek(con: *mut RconnC, at: f64, origin: c_int, rw: c_int) -> f64 => |cx, _s| {
-        let _ = (con, at, origin, rw);
-        Err(not_yet(cx, "a connection's seek method called from C"))
+        robigo_rt::connections::c_seek(cx, con, at, origin, rw)
     }
 
     /// `con->truncate(con)`.
     [1] fn robigo_rtapi_conn_truncate(con: *mut RconnC) -> () => |cx, _s| {
-        let _ = con;
-        Err(not_yet(cx, "a connection's truncate method called from C"))
+        robigo_rt::connections::c_truncate(cx, con)
     }
 
     /// `con->fflush(con)`.

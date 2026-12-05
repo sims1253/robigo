@@ -1089,8 +1089,11 @@ version = "0.0.1"
 name = "robigo-rt"
 version = "0.0.1"
 dependencies = [
+ "bzip2",
  "cc",
  "flate2",
+ "libc",
+ "liblzma",
  "robigo-heap",
  "robigo-numerics",
  "robigo-rtbuiltins",

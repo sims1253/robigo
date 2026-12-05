@@ -1,0 +1,11 @@
+null target: alpha,beta 
+incomplete: TRUE 
+incomplete after nl: FALSE 
+locked while open: TRUE 
+mid value: hello world|second 
+locked after close: FALSE 
+final out: hello world|second|tail 
+after append: hello world|second|tail|third 
+append NA: FALSE TRUE FALSE names: first|second| 
+sink print mid: [1] 123 
+sink captured: from sink 1|from sink 2 

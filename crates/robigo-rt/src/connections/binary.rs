@@ -40,12 +40,27 @@ fn read_sized(cx: &mut Cx, ncon: i32, buf: &mut [u8], size: usize) -> RResult<us
 /// wrote (a write the system fails writes none; robigo-rt's own refusals
 /// are errors).
 fn write_bytes(cx: &mut Cx, ncon: i32, buf: &[u8]) -> RResult<usize> {
-    let r = with_conn(cx, ncon, |c| match conn_write(c, buf) {
-        Ok(k) => Ok(k),
-        Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
-        Err(_) => Ok(0),
-    })?;
-    r.map_err(|m| cx.error(&m))
+    let mut offset = 0usize;
+    loop {
+        let allow_intr = !cx.interrupts_suspended();
+        let r = with_conn(cx, ncon, |c| match conn_write(c, &buf[offset..], allow_intr) {
+            Ok(super::WriteRes::Done(k)) => Ok(Ok(k)),
+            Ok(super::WriteRes::Interrupted(k)) => Ok(Err(k)),
+            Err(e) if e.raw_os_error().is_none() => Err(e.to_string()),
+            Err(_) => Ok(Ok(0)),
+        })?;
+        match r {
+            Ok(Ok(k)) => return Ok(offset + k),
+            Ok(Err(k)) => {
+                offset += k;
+                cx.check_user_interrupt()?;
+                if offset >= buf.len() {
+                    return Ok(offset);
+                }
+            }
+            Err(m) => return Err(cx.error(&m)),
+        }
+    }
 }
 
 /// `swapb(p, size)`: the bytes of each `size`-byte element of `buf`
@@ -610,4 +625,137 @@ fn encode(x: Ref<'_>, size: usize) -> Result<Vec<u8>, String> {
         _ => unreachable!("an atomic vector"),
     }
     Ok(buf)
+}
+
+/// `writeChar(object, con, nchars, sep, useBytes)`.
+// R: connections.c:do_writechar
+pub fn do_writechar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "writeChar", 5, true)?;
+    if args.get(cx, 0).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'object' argument"));
+    }
+    let is_raw = args.get(cx, 1).sexptype() == RAWSXP;
+    let (ncon, wasopen) = if is_raw {
+        (-1, true)
+    } else {
+        let i = as_integer_warn(cx, args.root(1))?;
+        let f = flags(cx, i)?;
+        if !f.canwrite {
+            return Err(cx.error("cannot write to this connection"));
+        }
+        (i, f.isopen)
+    };
+    let use_bytes = as_logical(cx, args.get(cx, 4));
+    if use_bytes == NA_INTEGER {
+        return Err(cx.error("invalid 'useBytes' argument"));
+    }
+    let use_bytes = use_bytes != 0;
+    let sep_bytes: Option<Vec<u8>> = if args.get(cx, 3).sexptype() == NILSXP {
+        None
+    } else {
+        let Some(sv) = args.get(cx, 3).as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'sep' argument"));
+        };
+        if sv.len() != 1 {
+            return Err(cx.error("invalid 'sep' argument"));
+        }
+        let mut s = translate_char0(cx, sv.get(0), use_bytes).into_owned();
+        s.push(0); // NUL terminator included in slen = strlen(ssep) + 1
+        Some(s)
+    };
+    let nchars_vals: Vec<i32> = match args.get(cx, 2).as_ints() {
+        Some(iv) => iv.to_vec(),
+        None => return Err(cx.error("invalid 'nchars' argument")),
+    };
+    let obj_len = args
+        .get(cx, 0)
+        .as_vector::<Char<'_>>()
+        .map(|v| v.len())
+        .ok_or_else(|| not_yet(cx, Some(call), "writeChar() of a package ALTREP character vector"))?;
+    let n = nchars_vals.len();
+    if obj_len < n {
+        return Err(cx.error("'object' is too short"));
+    }
+    if n == 0 {
+        if is_raw {
+            cx.build(out, |cx| Ok(cx.alloc_copy::<u8>(&[])?.finish().into()))?;
+            cx.set_visible(true);
+        } else {
+            out.set(cx, cx.nil());
+            cx.set_visible(false);
+        }
+        return Ok(());
+    }
+    for &tt in &nchars_vals {
+        if tt == NA_INTEGER || tt < 0 {
+            return Err(cx.error("invalid 'nchars' argument"));
+        }
+    }
+    if !wasopen && !open_with_mode(cx, ncon, "wb")? {
+        return Err(cx.error("cannot open the connection"));
+    }
+    let r = (|| -> RResult<Option<Vec<u8>>> {
+        if !wasopen && !flags(cx, ncon)?.canwrite {
+            return Err(cx.error("cannot write to this connection"));
+        }
+        let mut raw_out = if is_raw { Some(Vec::new()) } else { None };
+        let utf8_loc = cx.locale().utf8;
+        for (i, &req_i32) in nchars_vals.iter().enumerate() {
+            let req = req_i32 as usize;
+            let bytes: Vec<u8> = {
+                let sv = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked");
+                translate_char0(cx, sv.get(i), use_bytes).into_owned()
+            };
+            let mut piece = Vec::new();
+            if !utf8_loc {
+                if req > bytes.len() {
+                    cx.warning("writeChar: more characters requested than are in the string - will zero-pad")?;
+                    piece.extend_from_slice(&bytes);
+                    piece.resize(req, 0);
+                } else {
+                    piece.extend_from_slice(&bytes[..req]);
+                }
+            } else {
+                let s = String::from_utf8_lossy(&bytes);
+                let char_count = s.chars().count();
+                if req > char_count {
+                    cx.warning("writeChar: more characters requested than are in the string - will zero-pad")?;
+                    piece.extend_from_slice(&bytes);
+                    piece.resize(bytes.len() + (req - char_count), 0);
+                } else if req < char_count {
+                    let byte_end = s.char_indices().nth(req).map_or(s.len(), |(idx, _)| idx);
+                    piece.extend_from_slice(&s.as_bytes()[..byte_end]);
+                } else {
+                    piece.extend_from_slice(&bytes);
+                }
+            }
+            if let Some(ref sep) = sep_bytes {
+                piece.extend_from_slice(sep);
+            }
+            if let Some(ref mut acc) = raw_out {
+                acc.extend_from_slice(&piece);
+            } else if !piece.is_empty() {
+                let nw = write_bytes(cx, ncon, &piece)?;
+                if nw == 0 {
+                    cx.warning("problem writing to connection")?;
+                    break;
+                }
+            }
+        }
+        Ok(raw_out)
+    })();
+    if !wasopen {
+        if let Some(w) = with_conn(cx, ncon, close_conn)? {
+            cx.warning(&w)?;
+        }
+    }
+    let raw_out = r?;
+    if let Some(buf) = raw_out {
+        cx.build(out, |cx| Ok(cx.alloc_copy(&buf)?.finish().into()))?;
+        cx.set_visible(true);
+    } else {
+        out.set(cx, cx.nil());
+        cx.set_visible(false);
+    }
+    Ok(())
 }

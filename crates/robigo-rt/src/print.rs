@@ -178,6 +178,7 @@ pub fn print_value_env(cx: &mut Cx, s: Root<'_>, env: Root<'_>) -> RResult<()> {
     let data = PrintData::init(cx, Some(g))?;
     let r = if is_function(s.bind(cx)) { print_object(cx, s, &data) } else { print_dispatch(cx, s, &data) };
     data.release(cx);
+    crate::connections::flush_dirty_outtext(cx)?;
     r
 }
 
@@ -1384,6 +1385,7 @@ pub fn do_printdefault(
     let mut data = PrintData::init(cx, Some(g))?;
     let r = printdefault(cx, x, pargs, &missings, &mut data);
     data.release(cx);
+    crate::connections::flush_dirty_outtext(cx)?;
     r?;
     out.set(cx, x.bind(cx));
     Ok(())

@@ -1,0 +1,4 @@
+c seek tell: 8 
+c seek to 3: 8 
+NULL
+c after truncate: 1 2 3 

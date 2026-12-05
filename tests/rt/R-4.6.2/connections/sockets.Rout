@@ -1,0 +1,7 @@
+server readable: TRUE 
+old timeout: 5 new timeout: 10 
+acc readable: TRUE 
+server got: ping 
+cli readable: TRUE 
+client got: pong 
+duplex rb->wb: dx 

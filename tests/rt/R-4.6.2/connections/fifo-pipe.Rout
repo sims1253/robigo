@@ -1,0 +1,7 @@
+fifo anon: line1|line2 
+fifo named: hello fifo 
+[1] TRUE
+pipe read: one|two 
+pipe write: alpha|beta 
+pipe exit status: 1792 
+fifo NA blocking: NA in coercion to boolean 

@@ -872,8 +872,137 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         con.set_canwrite(false);
         super::publish(cx, ncon, con, "textConnection", out)
     } else if open[0] == b'w' || open[0] == b'a' {
-        Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), "an output textConnection (open = \"w\" or \"a\")"))
+        let mode_str = String::from_utf8_lossy(&open).into_owned();
+        let stext_type = args.get(cx, 1).sexptype();
+        let (out_desc, sym_opt, init_lines, init_names) = if stext_type == robigo_heap::types::NILSXP {
+            (b"NULL".to_vec(), None, Vec::new(), None)
+        } else if let Some(v) = args.get(cx, 1).as_vector::<Char<'_>>()
+            && v.len() == 1
+        {
+            let Some(name_bytes) = text_bytes(cx, v.get(0), 1) else {
+                return Err(cx.error(BYTES_REFUSED));
+            };
+            let (sym_g, lines, names) = cx.scope(
+                |cx,
+                 s|
+                 -> RResult<(
+                    robigo_rtcore::Global,
+                    Vec<Option<(Vec<u8>, Encoding)>>,
+                    Option<Vec<Option<(Vec<u8>, Encoding)>>>,
+                )> {
+                    let sym = cx.install_rooted(s, &name_bytes)?;
+                    let venv_root = args.root(3);
+                    let mut lines = Vec::new();
+                    let mut names = None;
+                    if mode_str == "w" {
+                        let val_out = s.out(cx);
+                        let val = val_out.root();
+                        cx.build(val_out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
+                        cx.define_var(sym, val, venv_root)?;
+                    } else {
+                        // append mode: find existing character vector in venv frame
+                        let found_out = s.out(cx);
+                        let found = found_out.root();
+                        cx.find_var_in_frame3(venv_root, sym, true, found_out)?;
+                        let is_existing_str = found.bind(cx).sexptype() == STRSXP;
+                        if is_existing_str {
+                            if let Some(sv) = found.bind(cx).as_vector::<Char<'_>>() {
+                                for idx in 0..sv.len() {
+                                    let ch = sv.get(idx);
+                                    if ch == cx.na_string() {
+                                        lines.push(None);
+                                    } else {
+                                        lines.push(Some((ch.bytes().to_vec(), ch.enc())));
+                                    }
+                                }
+                            }
+                            let names_ref =
+                                robigo_rtbuiltins::attrib::get_attrib(cx, found.bind(cx), b"names").ok().flatten();
+                            if let Some(nv) = names_ref.and_then(|r| r.as_vector::<Char<'_>>()) {
+                                let mut nvec = Vec::with_capacity(nv.len());
+                                for idx in 0..nv.len() {
+                                    let ch = nv.get(idx);
+                                    if ch == cx.na_string() {
+                                        nvec.push(None);
+                                    } else {
+                                        nvec.push(Some((ch.bytes().to_vec(), ch.enc())));
+                                    }
+                                }
+                                names = Some(nvec);
+                            }
+                        } else {
+                            cx.warning("text connection: appending to a non-existent char vector")?;
+                            let val_out = s.out(cx);
+                            let val = val_out.root();
+                            cx.build(val_out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
+                            cx.define_var(sym, val, venv_root)?;
+                        }
+                        cx.lock_binding(sym, venv_root)?;
+                    }
+                    Ok((cx.global(sym.bind(cx)), lines, names))
+                },
+            )?;
+            (name_bytes, Some(sym_g), lines, names)
+        } else {
+            return Err(cx.error("invalid 'text' argument"));
+        };
+        let env_g = cx.global(args.get(cx, 3));
+        let mut con = Conn::new(
+            "textConnection",
+            &out_desc,
+            &mode_str,
+            super::Imp::OutText(super::OutTextConn {
+                lines: init_lines,
+                names: init_names,
+                lastline: Vec::new(),
+                env: Some(env_g),
+                sym: sym_opt,
+                dirty: false,
+            }),
+        );
+        con.set_isopen(true);
+        con.set_canread(false);
+        con.set_canwrite(true);
+        super::publish(cx, ncon, con, "textConnection", out)
     } else {
         Err(cx.error("unsupported mode"))
+    }
+}
+
+/// `readline(prompt)`: read a line from the terminal (or simulate CR in
+/// non-interactive mode).
+// R: scan.c:do_readln
+pub fn do_readln(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "readline", 1, true)?;
+    let prompt_bytes: Vec<u8> = if args.get(cx, 0).sexptype() == robigo_heap::types::NILSXP {
+        Vec::new()
+    } else {
+        cx.scope(|cx, s| -> RResult<Vec<u8>> {
+            let coerced_out = s.out(cx);
+            let coerced = coerced_out.root();
+            robigo_rtbuiltins::coerce::vector::coerce_vector(cx, args.root(0), STRSXP, coerced_out)?;
+            let Some(sv) = coerced.bind(cx).as_vector::<Char<'_>>() else {
+                return Ok(Vec::new());
+            };
+            if sv.is_empty() {
+                return Ok(Vec::new());
+            }
+            let c = sv.get(0);
+            let s = robigo_rtbuiltins::coerce::text(c);
+            let b = robigo_rtbuiltins::text::to_native(s, cx.locale())
+                .map(|x| x.into_owned())
+                .unwrap_or_else(|_| c.bytes().to_vec());
+            Ok(b)
+        })?
+    };
+    if robigo_rtbuiltins::sysutils::interactive(cx) {
+        let line = crate::repl::read_console_line(cx, &prompt_bytes)?.unwrap_or_default();
+        cx.build(out, |cx| cx.mk_string(&line, Encoding::Native))
+    } else {
+        let mut msg = prompt_bytes;
+        msg.push(b'\n');
+        cx.rprintf(&msg);
+        super::flush_dirty_outtext(cx)?;
+        cx.build(out, |cx| cx.mk_string(b"", Encoding::Native))
     }
 }
