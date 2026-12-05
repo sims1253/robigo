@@ -75,6 +75,10 @@ default_packages = "datasets,utils,grDevices,graphics,stats,methods"
 timeout = 120
 packages = ["base", "stats", "utils", "methods", "graphics", "grDevices", "datasets", "tools", "splines",
             "stats4", "grid", "parallel", "compiler"]
+# utils/nsl runs nsl("www.r-project.org"), expecting GNU R's recorded IP
+# ("137.208.57.37"). Pin it in /etc/hosts under CI's --net-fixture so
+# upstream DNS outages on wu-wien.ac.at do not flake CI.
+net_fixture = { hosts_map = { "www.r-project.org" = "137.208.57.37" } }
 # Whole R programs: everyday scripts, not snippets (see
 # tests/corpora/{gnur-demos,r-intro}/README.md). Both import from GNU R
 # 4.5.0's sources with scripts/import-corpus-scripts.py.

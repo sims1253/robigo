@@ -725,17 +725,19 @@ def fixture_preflight(name, conf):
     if os.geteuid() != 0 or not (os.path.exists("/.dockerenv") or os.environ.get("CI") == "true"):
         sys.exit("--net-fixture needs root inside a container (/.dockerenv, or CI=true): "
                  "it serves 127.0.0.1:80 and edits /etc/hosts")
-    root = os.path.join(cdir(name), fx["root"])
-    missing = [f for f in fx["files"] if not os.path.isfile(os.path.join(root, f))]
-    if missing:
-        sys.exit(f"{name}: the net fixture lacks {', '.join(missing)} under {os.path.relpath(root, ROOT)}")
+    if "root" in fx:
+        root = os.path.join(cdir(name), fx["root"])
+        missing = [f for f in fx.get("files", ()) if not os.path.isfile(os.path.join(root, f))]
+        if missing:
+            sys.exit(f"{name}: the net fixture lacks {', '.join(missing)} under {os.path.relpath(root, ROOT)}")
     return fx
 
 
 @contextlib.contextmanager
 def net_fixture(name, fx, hosts_file="/etc/hosts"):
     """`run --net-fixture`: `fx` (a corpus's `net_fixture`) served on
-    127.0.0.1:80, its hosts mapped there in `hosts_file`, for the block.
+    127.0.0.1:80 (when `root` is given), its hosts mapped in `hosts_file`
+    (`hosts` to 127.0.0.1, `hosts_map` to explicit IPs), for the block.
     The block only appends to the file, so cutting it back to its old
     length restores it, in one call: os.replace cannot, since Docker
     bind-mounts /etc/hosts (EBUSY). It is restored when the block ends, on
@@ -753,9 +755,16 @@ def net_fixture(name, fx, hosts_file="/etc/hosts"):
     handlers = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
         size = os.path.getsize(hosts_file)
-        srv = start_fixture_server(os.path.join(cdir(name), fx["root"]))
-        with open(hosts_file, "a") as f:
-            f.write("\n127.0.0.1 " + " ".join(fx["hosts"]) + "\n")
+        if "root" in fx:
+            srv = start_fixture_server(os.path.join(cdir(name), fx["root"]))
+        lines = []
+        if fx.get("hosts"):
+            lines.append("127.0.0.1 " + " ".join(fx["hosts"]))
+        for host, ip in fx.get("hosts_map", {}).items():
+            lines.append(f"{ip} {host}")
+        if lines:
+            with open(hosts_file, "a") as f:
+                f.write("\n" + "\n".join(lines) + "\n")
         yield
     finally:
         try:
