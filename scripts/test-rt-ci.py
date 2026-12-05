@@ -792,6 +792,10 @@ class RtCi(unittest.TestCase):
                  os.path.join(db, "library", "grDevices", "R", "grDevices.rdx"),
                  os.path.join(db, "library", "graphics", "R", "graphics.rdb"),
                  os.path.join(db, "library", "graphics", "R", "graphics.rdx"),
+                 os.path.join(db, "library", "stats", "R", "stats.rdb"),
+                 os.path.join(db, "library", "stats", "R", "stats.rdx"),
+                 os.path.join(db, "library", "methods", "R", "methods.rdb"),
+                 os.path.join(db, "library", "methods", "R", "methods.rdx"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdb"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdx"),
                  os.path.join(db, "library", "datasets", "Meta", "data.rds"),
@@ -799,7 +803,9 @@ class RtCi(unittest.TestCase):
                  os.path.join(d, ".robigo", "rt-home-db-cache", "compiler.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "grDevices.rtc"),
-                 os.path.join(d, ".robigo", "rt-home-db-cache", "graphics.rtc")]
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "graphics.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "stats.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "methods.rtc")]
         def make_whole():
             for f in files:
                 os.makedirs(os.path.dirname(f), exist_ok=True)

@@ -1,0 +1,14 @@
+ts_tsp: 2020 2025.75 4 
+ts_window: 5 6 7 8 
+acf: 1 0.948047 0.875575 0.806681 0.752625 
+arima_coef: 0.57393 2.413288 
+arima_loglik: -29.37916 
+fft_re: 10 -2 -2 -2 
+fft_im: 0 2 0 -2 
+optim_par: 3 -2 val: 0 
+optimize: 1.5 2 
+uniroot: 1.414213 
+integrate: 2 
+pnorm: 0.975002 
+qnorm: 1.959964 
+rnorm: -0.560476 -0.230177 1.558708 

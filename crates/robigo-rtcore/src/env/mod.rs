@@ -1433,6 +1433,18 @@ impl Cx {
         }
     }
 
+    /// GNU R's `SYMVALUE(sym)`: the raw base-environment cell value (or
+    /// `R_UnboundValue` if unbound), without invoking active bindings.
+    // R: memory.c:SYMVALUE
+    pub fn symvalue<'g>(&'g self, sym: Sym<'g>) -> Ref<'g> {
+        // SAFETY: a live symbol; a non-null entry is a live object of this
+        // isolate (the table roots it).
+        unsafe {
+            let x = self.iso().envs().cell(sym.as_ref().sexp()).value;
+            if x.is_null() { self.unbound() } else { Ref::from_sexp(x, self) }
+        }
+    }
+
     /// `PRINTNAME(sym)` for code that holds raw objects: the isolate's
     /// CHARSXP of the name ([`crate::Sym::name`]).
     ///

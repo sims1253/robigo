@@ -69,9 +69,10 @@ print(dirs[0])
 ')
 [ -f "$layout/robigo_layout.h" ] || { echo "rt-home.sh: no robigo_layout.h from robigo-heap's build" >&2; exit 1; }
 cc=${CC:-cc}
+fc=${FC:-gfortran}
 headers=(crates/robigo-rtapi/internal crates/robigo-rtapi/include crates/robigo-rtcore/include "$layout")
 # the natives' inputs: the headers, in C order whatever the caller's locale
-# (the stamp is their hash), and the compiler (the sources are the
+# (the stamp is their hash), and the compilers (the sources are the
 # tarball's, named by its directory)
 hfiles=()
 for d in "${headers[@]}"; do
@@ -79,7 +80,7 @@ for d in "${headers[@]}"; do
   [ "${#hs[@]}" -gt 0 ] || { echo "rt-home.sh: no headers in $d" >&2; exit 1; }
   hfiles+=("${hs[@]}")
 done
-natives=$( (cat "${hfiles[@]}" && "$cc" --version) | sha256sum | cut -c1-16)
+natives=$( (cat "${hfiles[@]}" && "$cc" --version && "$fc" --version) | sha256sum | cut -c1-16)
 stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $natives"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ]; then
   echo "$out"
@@ -129,6 +130,25 @@ for sub in afm enc fonts/Roboto fonts/Montserrat/static icc; do
   cp -p "$lib/grDevices/inst/$sub"/* "$tmp/library/grDevices/$sub/"
 done
 gzip -9f "$tmp/library/grDevices/afm"/*.afm
+# R: src/library/stats/Makefile.in (mkR1, front, instdirs)
+mkdir -p "$tmp/library/stats/R" "$tmp/library/stats/doc"
+desc stats
+cp "$lib/stats/NAMESPACE" "$tmp/library/stats/NAMESPACE"
+# shellcheck disable=SC2046
+(cd "$lib/stats" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R)) > "$tmp/library/stats/R/stats"
+for f in COPYRIGHTS.modreg SOURCES.ts; do
+  cp -p "$lib/stats/$f" "$tmp/library/stats/$f"
+done
+cp -p "$lib/stats/inst/doc"/* "$tmp/library/stats/doc/"
+# R: src/library/methods/Makefile.in (mkR2: prepends `.packageName <- "methods"`)
+mkdir -p "$tmp/library/methods/R"
+desc methods
+cp "$lib/methods/NAMESPACE" "$tmp/library/methods/NAMESPACE"
+{
+  echo '.packageName <- "methods"'
+  # shellcheck disable=SC2046
+  (cd "$lib/methods" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R))
+} > "$tmp/library/methods/R/methods"
 # R: share/Makefile.in install-sources: each glob in its order, expanded once
 # against the tarball's share/ (installdirs makes each one's directory)
 share_globs=('R/*.R' 'bibliographies/*.R' 'dictionaries/*.txt' 'encodings/*' 'java/*' 'licenses/*'
@@ -197,6 +217,38 @@ for f in init.c base.c graphics.c par.c plot.c plot3d.c stem.c; do
     -I"$tmp/include" -I"$src/src/main" -I"$lib/graphics/src" -c "$lib/graphics/src/$f" -o "$tmp/build/graphics/${f%.c}.o"
 done
 "$cc" -shared -o "$tmp/library/graphics/libs/graphics.so" "$tmp/build/graphics"/*.o -lm
+# R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)
+mkdir -p "$tmp/build/stats" "$tmp/library/stats/libs"
+for f in init.c kmeans.c \
+  ansari.c bandwidths.c chisqsim.c d2x2xk.c fexact.c kendall.c ks.c \
+  line.c smooth.c \
+  prho.c swilk.c \
+  ksmooth.c loessc.c monoSpl.c isoreg.c Srunmed.c \
+  dblcen.c distance.c hclust-utils.c \
+  nls.c rWishart.c \
+  HoltWinters.c PPsum.c arima.c burg.c filter.c \
+  mAR.c pacf.c starma.c stl.c port.c family.c sbart.c \
+  approx.c loglin.c lowess.c massdist.c splines.c lm.c \
+  complete_cases.c cov.c deriv.c fft.c fourier.c model.c optim.c optimize.c \
+  integrate.c random.c distn.c zeroin.c rcont.c influence.c permdist.c; do
+  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
+    -I"$tmp/include" -I"$lib/stats/src" -c "$lib/stats/src/$f" -o "$tmp/build/stats/${f%.c}.o"
+done
+for f in bsplvd.f bvalue.f bvalus.f loessf.f ppr.f qsbart.f \
+  sgram.f sinerp.f sslvrg.f stxwx.f \
+  hclust.f kmns.f \
+  eureka.f portsrc.f lminfl.f; do
+  "$fc" -O2 -fPIC -fvisibility=hidden -c "$lib/stats/src/$f" -o "$tmp/build/stats/${f%.f}.o"
+done
+"$cc" -shared -o "$tmp/library/stats/libs/stats.so" "$tmp/build/stats"/*.o -llapack -lblas -lgfortran -lm
+# R: src/library/methods/src/Makefile.in (SOURCES_C)
+mkdir -p "$tmp/build/methods" "$tmp/library/methods/libs"
+for f in do_substitute_direct.c init.c methods_list_dispatch.c \
+  slot.c class_support.c tests.c utils.c; do
+  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
+    -I"$tmp/include" -I"$lib/methods/src" -c "$lib/methods/src/$f" -o "$tmp/build/methods/${f%.c}.o"
+done
+"$cc" -shared -o "$tmp/library/methods/libs/methods.so" "$tmp/build/methods"/*.o
 rm -rf "$tmp/build"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"

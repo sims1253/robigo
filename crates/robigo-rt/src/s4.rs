@@ -391,7 +391,16 @@ pub fn as_s4(cx: &mut Cx, obj: Root<'_>, flag: bool, complete: i32, out: Out<'_>
     cx.scope(|cx, s| {
         let target =
             if obj.bind(cx).maybe_shared() { s.capture(cx, |cx, o| cx.shallow_duplicate(obj, o))? } else { obj };
-        if target.bind(cx).maybe_shared() {
+        // Process-shared immutable singletons (NILSXP, SYMSXP, CHARSXP; H5/L6)
+        // cannot have their header S4 bit mutated. `methods` calls
+        // `asS4(as.name("<UNDEFINED>"), TRUE, 0L)` during `.InitBasicClasses`;
+        // leave only that bootstrap prototype untouched and keep the explicit
+        // error for other immutable singletons.
+        if matches!(target.bind(cx).sexptype(), NILSXP | SYMSXP | CHARSXP) {
+            if flag && complete == 0 && target.bind(cx).as_sym().is_some_and(|sym| sym.name_bytes() == b"<UNDEFINED>") {
+                out.set(cx, target.bind(cx));
+                return Ok(());
+            }
             return Err(cx.error("robigo: setting S4 bit on a shared singleton (e.g. NULL) is not supported"));
         }
         if flag {
@@ -1302,5 +1311,76 @@ pub fn possible_dispatch(
         }
         out.set(cx, val.bind(cx));
         Ok(true)
+    })
+}
+
+/// `.Internal(inherits(x, what, which))` with S4 `R_data_class2` / `S4_extends`
+/// and `base::nameOfClass` support.
+// R: objects.c:do_inherits, inherits3, nameOfClass
+pub(crate) fn do_inherits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    prims::check_arity(cx, call, args.len(), "inherits", 3, true)?;
+    cx.scope(|cx, s| {
+        let x = args.root(0);
+        let mut what = args.root(1);
+        let which = args.root(2);
+        if what.bind(cx).is_object() && what.bind(cx).sexptype() != STRSXP {
+            // R: objects.c:nameOfClass: bind `what` to `X` in a child env so a
+            // classed call/language object is not evaluated as an argument.
+            let xsym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"X")?.as_ref())))?;
+            let callenv = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(env.bind(cx), false, 0)))?;
+            cx.define_var(xsym, what, callenv)?;
+            let call_expr = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let dc = cx.sym(robigo_rtcore::RSym::DoubleColon);
+                    let base = cx.sym(robigo_rtcore::RSym::Base);
+                    let noc = cx.install(b"nameOfClass")?;
+                    let fun = cx.lang3(dc.as_ref(), base.as_ref(), noc.as_ref())?;
+                    cx.lang2(fun, xsym.bind(cx))
+                })
+            })?;
+            let name = s.capture(cx, |cx, o| crate::eval(cx, call_expr, callenv, o))?;
+            if name.bind(cx).sexptype() != NILSXP {
+                what = name;
+            }
+        }
+        let klass = s.capture(cx, |cx, o| {
+            if x.bind(cx).is_s4() {
+                crate::dispatch::data_class2(cx, x, o)
+            } else {
+                cx.build(o, |cx| robigo_rtbuiltins::attrib::data_class(cx, x.bind(cx)))
+            }
+        })?;
+        if what.bind(cx).sexptype() != STRSXP {
+            return Err(cx.error("'what' must be a character vector or an object with a nameOfClass() method"));
+        }
+        if which.bind(cx).sexptype() != LGLSXP || which.bind(cx).len() != Some(1) {
+            return Err(cx.error("'which' must be a length 1 logical vector"));
+        }
+        let isvec = {
+            let v = which.bind(cx).as_vector::<robigo_rtcore::Lgl>().unwrap().get(0).0;
+            if v == i32::MIN {
+                return Err(cx.error_call(None, "NA in coercion to boolean"));
+            }
+            v != 0
+        };
+        cx.build(out, |cx| {
+            let kv = klass.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+            let loc = cx.locale();
+            let tr = |c: robigo_rtcore::Char<'_>| {
+                robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc).map(|b| b.into_owned()).ok()
+            };
+            let kl: Vec<Option<Vec<u8>>> = (0..kv.len()).map(|i| tr(kv.get(i))).collect();
+            let wv = what.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+            let pos = |j: usize| {
+                let w = tr(wv.get(j));
+                kl.iter().position(|k| k.is_some() && *k == w).map_or(0, |i| i + 1) as i32
+            };
+            if isvec {
+                Ok(cx.alloc_with(wv.len(), pos)?.finish().into())
+            } else {
+                let any = (0..wv.len()).any(|j| pos(j) > 0);
+                Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(any as i32)])?.finish().into())
+            }
+        })
     })
 }

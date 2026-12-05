@@ -307,44 +307,37 @@ fn a_user_profile_s_errors_end_it_as_in_gnu_r() {
     assert_eq!((caught.0.as_str(), caught.1.as_str(), caught.2), ("one\nscript ran\n", caught_err.as_str(), Some(0)));
 }
 
-/// The tree declares the default packages it has (scripts/rt-home-db.sh's
-/// line in etc/Renviron, R_DEFAULT_PACKAGES): datasets, utils, grDevices
-/// and graphics today, so a start with no R_DEFAULT_PACKAGES of its own
-/// attaches those four and says nothing, and `library()` of an uninstalled
-/// one (`stats`) still fails as GNU R's does in a tree without it
-/// (find.package's short cut for the standard packages gives
-/// `.Library/stats`, which holds no installed package: recorded on 4.6.2
-/// with stats removed from the tree, in a throwaway container).
+/// A default start with no `R_DEFAULT_PACKAGES` attaches all six GNU R 4.6.2
+/// default packages (`datasets`, `utils`, `grDevices`, `graphics`, `stats`,
+/// `methods`) cleanly with no error or warning (recorded on GNU R 4.6.2).
 #[test]
 fn the_default_start_attaches_the_packages_the_tree_has() {
-    let expr = "cat(length(getOption('defaultPackages')), search(), '\\n'); \
-                tryCatch(library(stats), error = function(e) cat(conditionMessage(e), '\\n'))";
+    let expr = "cat(length(getOption('defaultPackages')), search(), '\\n')";
     let (out, err, status) =
         boot_without(&["--vanilla".as_ref(), "-e".as_ref(), expr.as_ref()], &[], &["R_DEFAULT_PACKAGES"]);
     assert_eq!(
         (out.as_str(), err.as_str(), status),
         (
-            "4 .GlobalEnv package:graphics package:grDevices package:utils package:datasets Autoloads package:base \n\u{2018}stats\u{2019} is not a valid installed package \n",
+            "6 .GlobalEnv package:stats package:graphics package:grDevices package:utils package:datasets package:methods Autoloads package:base \n",
             "",
             Some(0)
         )
     );
 }
 
-/// A user's own R_DEFAULT_PACKAGES is kept over the tree's line: a package
-/// the tree lacks gives GNU R's warning at the end of the start (recorded
-/// on 4.6.2 with a package GNU R lacks, under C.UTF-8).
+/// A user's own `R_DEFAULT_PACKAGES` naming a package the tree lacks gives
+/// GNU R's warning at the end of the start (recorded on 4.6.2 under C.UTF-8).
 #[test]
 fn a_user_s_default_packages_warn_as_in_gnu_r() {
     let (out, err, status) = boot(
         &["--vanilla".as_ref(), "-e".as_ref(), "cat('ran\\n')".as_ref()],
-        &[("R_DEFAULT_PACKAGES", "stats".as_ref())],
+        &[("R_DEFAULT_PACKAGES", "nosuchpkg".as_ref())],
     );
     assert_eq!(
         (out.as_str(), err.as_str(), status),
         (
             "ran\n",
-            "During startup - Warning message:\npackage \u{2018}stats\u{2019} in options(\"defaultPackages\") was not found \n",
+            "During startup - Warning message:\npackage \u{2018}nosuchpkg\u{2019} in options(\"defaultPackages\") was not found \n",
             Some(0)
         )
     );

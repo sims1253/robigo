@@ -339,7 +339,6 @@ pub static BUILTINS: &[Builtin] = &[
     row("oldClass", attrib::do_oldclass, 0, 1, 1, FUNCALL, Pure),
     row("dim", attrib::do_dim, 0, 1, 1, FUNCALL, Pure),
     row("dimnames", attrib::do_dimnames, 0, 1, 1, FUNCALL, Pure),
-    row("inherits", attrib::do_inherits, 0, 11, 3, FUNCALL, Pure),
     // attrib.c, coerce.c, objects.c: the writers (B2a)
     row("oldClass<-", attrib::do_classgets, 0, 1, 2, pp(PpKind::Funcall, Prec::Left, true), Pure),
     row("class<-", attrib::do_set_class, 0, 1, 2, FUNCALL, Pure),

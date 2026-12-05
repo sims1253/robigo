@@ -1,0 +1,12 @@
+median: 5 
+sd: 2.516611 
+var: 6.333333 
+cor: 0.9903 
+cov: 5.712222 
+quantile: 1.9 3.6 5 7.075 9 
+ttest_stat: 0.549407 p: 0.596093 
+density_bw: 1.429087 y_head: 0.000524 0.003822 0.016744 0.045308 
+hclust_order: 5 6 3 4 1 2 
+hclust_height: 0.255 0.600333 0.716955 1.88362 4.83628 
+kmeans_sizes: 38 50 62 
+kmeans_totss: 681.3706 

@@ -53,6 +53,32 @@ pub fn get_value<'g>(x: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
     get(x, name).map(|a| a.value)
 }
 
+/// Read-only fast path of `R_getS4DataSlot(obj, ty)` for `OBJSXP` when `ty != OBJSXP`:
+/// checks `.Data` then `.xData` and returns the slot if its type matches `ty` (or `ty == ANYSXP`).
+// R: attrib.c:R_getS4DataSlot
+pub fn get_s4_data_slot_readonly<'g>(obj: Ref<'g>, ty: u8) -> Option<Ref<'g>> {
+    debug_assert_eq!(obj.sexptype(), OBJSXP);
+    debug_assert_ne!(ty, OBJSXP);
+    let val = get_value(obj, b".Data")
+        .filter(|v| v.sexptype() != NILSXP)
+        .or_else(|| get_value(obj, b".xData").filter(|v| v.sexptype() != NILSXP))?;
+    if ty == ANYSXP || val.sexptype() == ty { Some(val) } else { None }
+}
+
+/// `simple_as_environment(arg)` (`envir.c:simple_as_environment`): returns `arg`
+/// if it is an `ENVSXP`, or its `.Data`/`.xData` `ENVSXP` slot if it is an S4
+/// `OBJSXP`.
+// R: envir.c:simple_as_environment
+pub fn simple_as_environment<'g>(arg: Ref<'g>) -> Option<Ref<'g>> {
+    if arg.sexptype() == ENVSXP {
+        Some(arg)
+    } else if arg.is_s4() && arg.sexptype() == OBJSXP {
+        get_s4_data_slot_readonly(arg, ENVSXP)
+    } else {
+        None
+    }
+}
+
 /// GNU R's `isVector`: an atomic vector, a list or an expression vector.
 #[inline]
 pub fn is_vector(x: Ref<'_>) -> bool {
@@ -531,52 +557,6 @@ pub fn do_dim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
 
 pub fn do_dimnames(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dim_or_dimnames(cx, crate::row!("dimnames"), &DIMNAMES, call, args, env, out)
-}
-
-/// `.Internal(inherits(x, what, which))`.
-// R: objects.c:do_inherits, inherits3
-pub fn do_inherits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    crate::row!("inherits", true).check_arity(cx, call, args)?;
-    let (x, what, which) = (args.root(0), args.get(cx, 1), args.get(cx, 2));
-    if what.is_object() && what.sexptype() != STRSXP {
-        return Err(crate::util::not_yet(cx, Some(call), "inherits() of an object 'what' (nameOfClass)"));
-    }
-    if x.bind(cx).is_s4() {
-        return Err(crate::util::not_yet(cx, Some(call), "inherits() of an S4 object (S4_extends)"));
-    }
-    if what.sexptype() != STRSXP {
-        return Err(cx.error("'what' must be a character vector or an object with a nameOfClass() method"));
-    }
-    if which.sexptype() != LGLSXP || which.len() != Some(1) {
-        return Err(cx.error("'which' must be a length 1 logical vector"));
-    }
-    let isvec = {
-        let v = which.as_vector::<robigo_rtcore::Lgl>().unwrap().get(0).0;
-        if v == i32::MIN {
-            return Err(cx.error_call(None, "NA in coercion to boolean"));
-        }
-        v != 0
-    };
-    let what = args.root(1);
-    cx.build(out, |cx| {
-        let klass = data_class(cx, x.bind(cx))?;
-        let kv = klass.as_vector::<Char<'_>>().unwrap();
-        let loc = cx.locale();
-        let tr = |c: Char<'_>| crate::text::to_native(crate::coerce::text(c), loc).map(|b| b.into_owned()).ok();
-        let kl: Vec<Option<Vec<u8>>> = (0..kv.len()).map(|i| tr(kv.get(i))).collect();
-        let wv = what.bind(cx).as_vector::<Char<'_>>().unwrap();
-        // stringPositionTr: the first class equal to what[j]
-        let pos = |j: usize| {
-            let w = tr(wv.get(j));
-            kl.iter().position(|k| k.is_some() && *k == w).map_or(0, |i| i + 1) as i32
-        };
-        if isvec {
-            Ok(cx.alloc_with(wv.len(), pos)?.finish().into())
-        } else {
-            let any = (0..wv.len()).any(|j| pos(j) > 0);
-            Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(any as i32)])?.finish().into())
-        }
-    })
 }
 
 /// `.Internal(shortRowNames(x, type))`: the row.names attribute as stored

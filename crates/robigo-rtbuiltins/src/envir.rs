@@ -49,17 +49,6 @@ fn mode_class(t: u8) -> u8 {
     }
 }
 
-/// `simple_as_environment(arg)` failing: an S4 object is robigo's to add
-/// (`R_getS4DataSlot`), anything else GNU R's "invalid 'envir' argument".
-fn bad_envir(cx: &mut Cx, call: Root<'_>, env: Root<'_>) -> RError {
-    let e = env.bind(cx);
-    if e.is_s4() && e.sexptype() == OBJSXP {
-        not_yet(cx, Some(call), "an S4 object as an environment")
-    } else {
-        cx.error("invalid 'envir' argument")
-    }
-}
-
 /// `.Internal(assign(x, value, envir, inherits))`.
 // R: envir.c:do_assign
 pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -79,11 +68,14 @@ pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.scope(|cx, s| {
         let name = crate::text::install_tr_char(cx, s, x, 0)?;
         let (val, aenv) = (args.root(1), args.root(2));
-        match aenv.bind(cx).sexptype() {
+        let aenv = match aenv.bind(cx).sexptype() {
             NILSXP => return Err(cx.error("use of NULL environment is defunct")),
-            ENVSXP => {}
-            _ => return Err(bad_envir(cx, call, aenv)),
-        }
+            ENVSXP => aenv,
+            _ => match crate::attrib::simple_as_environment(aenv.bind(cx)) {
+                Some(e) => s.root(cx, e),
+                None => return Err(cx.error("invalid 'envir' argument")),
+            },
+        };
         let inherits = as_logical(cx, args.get(cx, 3));
         if inherits == i32::MIN {
             return Err(cx.error("invalid 'inherits' argument"));
@@ -266,12 +258,15 @@ pub fn do_get<const CODE: u8>(
             _ => return Err(cx.error("invalid first argument")),
         };
         let genv = args.root(1);
-        match genv.bind(cx).sexptype() {
-            ENVSXP => {}
+        let genv = match genv.bind(cx).sexptype() {
+            ENVSXP => genv,
             REALSXP | INTSXP => return Err(not_yet(cx, Some(call), "a frame number as 'envir' (R_sysframe)")),
             NILSXP => return Err(cx.error("use of NULL environment is defunct")),
-            _ => return Err(bad_envir(cx, call, genv)),
-        }
+            _ => match crate::attrib::simple_as_environment(genv.bind(cx)) {
+                Some(e) => s.root(cx, e),
+                None => return Err(cx.error("invalid 'envir' argument")),
+            },
+        };
         let mode = mode_arg(cx, args.root(2))?;
         let inherits = as_logical(cx, args.get(cx, 3));
         if inherits == i32::MIN {
@@ -999,22 +994,24 @@ pub fn do_list2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 pub fn do_newenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("new.env", true).check_arity(cx, call, args)?;
     let hash = crate::coerce::vector::as_integer_warn(cx, args.root(0))?;
-    let enclos = args.get(cx, 1);
-    match enclos.sexptype() {
-        NILSXP => return Err(cx.error("use of NULL environment is defunct")),
-        ENVSXP => {}
-        OBJSXP if enclos.is_s4() => {
-            return Err(not_yet(cx, Some(call), "an S4 object as an environment (R_getS4DataSlot)"));
-        }
-        _ => return Err(cx.error("'enclos' must be an environment")),
-    }
-    let size = if hash != 0 {
-        let s = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
-        if s == i32::MIN { 0 } else { s }
-    } else {
-        0
-    };
-    cx.build(out, |cx| cx.new_env(args.get(cx, 1), hash != 0, size))
+    cx.scope(|cx, s| {
+        let enclos = match args.get(cx, 1).sexptype() {
+            NILSXP => return Err(cx.error("use of NULL environment is defunct")),
+            ENVSXP => args.root(1),
+            OBJSXP if args.get(cx, 1).is_s4() => match crate::attrib::simple_as_environment(args.get(cx, 1)) {
+                Some(e) => s.root(cx, e),
+                None => return Err(cx.error("'enclos' must be an environment")),
+            },
+            _ => return Err(cx.error("'enclos' must be an environment")),
+        };
+        let size = if hash != 0 {
+            let sz = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
+            if sz == i32::MIN { 0 } else { sz }
+        } else {
+            0
+        };
+        cx.build(out, |cx| cx.new_env(enclos.bind(cx), hash != 0, size))
+    })
 }
 
 /// `R_findDotsEnv(env)` then the frame's `...` value: the first
@@ -1527,47 +1524,50 @@ pub fn do_remove(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         STRSXP => {}
         _ => return Err(cx.error("invalid first argument")),
     }
-    match args.get(cx, 1).sexptype() {
-        NILSXP => return Err(cx.error("use of NULL environment is defunct")),
-        ENVSXP => {}
-        OBJSXP if args.get(cx, 1).is_s4() => {
-            return Err(not_yet(cx, Some(call), "an S4 object as an environment (R_getS4DataSlot)"));
+    cx.scope(|cx, s| {
+        let rm_env = match args.get(cx, 1).sexptype() {
+            NILSXP => return Err(cx.error("use of NULL environment is defunct")),
+            ENVSXP => args.root(1),
+            OBJSXP if args.get(cx, 1).is_s4() => match crate::attrib::simple_as_environment(args.get(cx, 1)) {
+                Some(e) => s.root(cx, e),
+                None => return Err(cx.error("invalid 'envir' argument")),
+            },
+            _ => return Err(cx.error("invalid 'envir' argument")),
+        };
+        let inh = as_logical(cx, args.get(cx, 2));
+        if inh == i32::MIN {
+            return Err(cx.error("invalid 'inherits' argument"));
         }
-        _ => return Err(cx.error("invalid 'envir' argument")),
-    }
-    let inh = as_logical(cx, args.get(cx, 2));
-    if inh == i32::MIN {
-        return Err(cx.error("invalid 'inherits' argument"));
-    }
-    let n = name.bind(cx).len().unwrap_or(0);
-    for i in 0..n {
-        cx.scope(|cx, s| {
-            let sym = crate::text::install_tr_char(cx, s, name, i)?;
-            let tenv = s.root(cx, args.get(cx, 1));
-            let mut done = false;
-            while tenv.bind(cx) != cx.empty_env() {
-                done = cx.remove_variable(sym, tenv)?;
-                if done || inh == 0 {
-                    break;
+        let n = name.bind(cx).len().unwrap_or(0);
+        for i in 0..n {
+            cx.scope(|cx, s| {
+                let sym = crate::text::install_tr_char(cx, s, name, i)?;
+                let tenv = s.root(cx, rm_env.bind(cx));
+                let mut done = false;
+                while tenv.bind(cx) != cx.empty_env() {
+                    done = cx.remove_variable(sym, tenv)?;
+                    if done || inh == 0 {
+                        break;
+                    }
+                    if !matches!(tenv.bind(cx).view(), View::Env(_)) {
+                        break;
+                    }
+                    tenv.replace_with(cx, |cx| match tenv.bind(cx).view() {
+                        View::Env(e) => Ok(e.enclos()),
+                        _ => unreachable!("robigo: checked above"),
+                    })?;
                 }
-                if !matches!(tenv.bind(cx).view(), View::Env(_)) {
-                    break;
+                if !done {
+                    // R: warning(_("object '%s' not found"), EncodeChar(PRINTNAME(tsym)))
+                    let nm = cx.encode_sym_name(sym.bind(cx).as_sym().unwrap());
+                    cx.warning(&format!("object '{nm}' not found"))?;
                 }
-                tenv.replace_with(cx, |cx| match tenv.bind(cx).view() {
-                    View::Env(e) => Ok(e.enclos()),
-                    _ => unreachable!("robigo: checked above"),
-                })?;
-            }
-            if !done {
-                // R: warning(_("object '%s' not found"), EncodeChar(PRINTNAME(tsym)))
-                let nm = cx.encode_sym_name(sym.bind(cx).as_sym().unwrap());
-                cx.warning(&format!("object '{nm}' not found"))?;
-            }
-            Ok(())
-        })?;
-    }
-    out.set(cx, cx.nil());
-    Ok(())
+                Ok(())
+            })?;
+        }
+        out.set(cx, cx.nil());
+        Ok(())
+    })
 }
 
 /// `as.environment(x)`: an environment itself; a search-list name; a
@@ -1669,7 +1669,13 @@ pub fn do_as_environment(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<
             Ok(())
         }
         NILSXP => Err(cx.error_call(Some(call), "using 'as.environment(NULL)' is defunct")),
-        OBJSXP => Err(not_yet(cx, Some(call), "as.environment() of an S4 object (R_getS4DataSlot)")),
+        OBJSXP => match crate::attrib::get_s4_data_slot_readonly(arg, ENVSXP) {
+            Some(e) => {
+                out.set(cx, e);
+                Ok(())
+            }
+            None => Err(cx.error_call(Some(call), "S4 object does not extend class \"environment\"")),
+        },
         // as.environment.list(): `list2env(x, NULL, emptyenv())` evaluated in
         // the caller's environment, so `list2env` is looked up from there
         VECSXP => cx.scope(|cx, s| {

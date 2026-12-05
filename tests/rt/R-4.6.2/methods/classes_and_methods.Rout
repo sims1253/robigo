@@ -1,0 +1,28 @@
+Class "Point" [in ".GlobalEnv"]
+
+Slots:
+                      
+Name:        x       y
+Class: numeric numeric
+An object of class "Point"
+Slot "x":
+[1] 3
+
+Slot "y":
+[1] 4
+
+slots: 3 4 
+updated: 6 8 
+is_Point: TRUE TRUE 
+valid_err: caught 
+getClass_slots: x y 
+[1] "norm2"
+norm2_Point: 100 
+norm2_Point3D: 9 
+is_Point3D_Point: TRUE TRUE 
+as_numeric: 6 8 
+showMethods_has_Point: TRUE 
+showMethods_has_Point3D: TRUE 
+ref_inc1: 15 
+ref_inc2: 16 
+ref_n: 16 

@@ -57,6 +57,7 @@ impl Cx {
                 Ok(())
             }
             CLOSXP => self.duplicate_closure(x, out, false),
+            OBJSXP => self.duplicate_object(x, out, false),
             LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP => self.duplicate_vector(x, out),
             LISTSXP | LANGSXP | DOTSXP => self.duplicate_list(x, out),
             t => Err(self.error_call(None, &format!("robigo: 'duplicate' of SEXPTYPE {t} is not implemented yet"))),
@@ -597,6 +598,7 @@ impl Cx {
                 Ok(())
             }
             CLOSXP => self.duplicate_closure(x, out, true),
+            OBJSXP => self.duplicate_object(x, out, true),
             LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP => {
                 self.duplicate_vector(x, out)?;
                 if matches!(t, VECSXP | EXPRSXP) {
@@ -657,6 +659,46 @@ impl Cx {
                 }
                 let (f, t, attrib) = (x.bind(cx).sexp(), res.bind(cx).sexp(), ar.bind(cx).sexp());
                 // SAFETY: `t` is the closure made above and `attrib` a live
+                // pairlist of this heap.
+                unsafe { copy_attrib_bits(t, attrib, f) };
+                Ok(())
+            })?;
+        } else {
+            let (f, t) = (x.bind(self).sexp(), res.bind(self).sexp());
+            // SAFETY: as above; the bits change no body.
+            unsafe { copy_object_bits(t, f) };
+        }
+        Ok(())
+    }
+
+    /// `duplicate1`'s OBJSXP case: a new `OBJSXP` node with attributes and
+    /// OBJECT/S4 bits copied (`DUPLICATE_ATTRIB(t, s, deep)`).
+    // R: duplicate.c:duplicate1 (case OBJSXP)
+    fn duplicate_object(&mut self, x: Root<'_>, out: Out<'_>, deep: bool) -> RResult<()> {
+        let res = out.root();
+        let obj = self.retry_alloc(|cx| {
+            let nil = cx.nil().sexp();
+            // SAFETY: fresh OBJSXP node with nil fields; does not collect.
+            unsafe { cx.iso().core().alloc_node(OBJSXP, nil, nil, nil) }
+        })?;
+        let has_attrib = {
+            let cx = &*self;
+            // SAFETY: fresh, of this heap.
+            out.set(cx, unsafe { Ref::from_sexp(obj, cx) });
+            x.bind(cx).attrib().is_some_and(|a| a != cx.nil())
+        };
+        if has_attrib {
+            self.scope(|cx, s| {
+                let a = s.root(cx, x.bind(cx).attrib().expect("robigo: an object has attributes"));
+                let o = s.out(cx);
+                let ar = o.root();
+                if deep {
+                    cx.duplicate(a, o)?;
+                } else {
+                    cx.shallow_duplicate(a, o)?;
+                }
+                let (f, t, attrib) = (x.bind(cx).sexp(), res.bind(cx).sexp(), ar.bind(cx).sexp());
+                // SAFETY: `t` is the object made above and `attrib` a live
                 // pairlist of this heap.
                 unsafe { copy_attrib_bits(t, attrib, f) };
                 Ok(())

@@ -338,6 +338,7 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin(".cache_class", crate::s4::do_cache_class, Inline::None, 1, 2),
     builtin(".class2", crate::s4::do_class2, Inline::None, 1, 1),
     builtin("setS4Object", crate::s4::do_set_s4_object, Inline::None, 11, 3),
+    builtin("inherits", crate::s4::do_inherits, Inline::None, 11, 3),
     builtin("standardGeneric", crate::s4::do_standard_generic, Inline::None, 201, -1),
     builtin("R.home", crate::platform::do_rhome, Inline::None, 11, 0),
     builtin("dir.exists", crate::platform::do_direxists, Inline::None, 11, 1),

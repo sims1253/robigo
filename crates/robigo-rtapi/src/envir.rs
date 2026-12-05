@@ -544,6 +544,27 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `SYMVALUE(x)` (`memory.c:SYMVALUE`): the symbol's raw base-environment
+    /// cell value (`R_UnboundValue` if unbound), without invoking active
+    /// bindings.
+    // R: memory.c:SYMVALUE
+    [1] fn SYMVALUE(x: Sexp) -> Sexp => |cx, _s| {
+        let Some(sym) = x.bind(cx).as_sym() else {
+            return Err(cx.error("'SYMVALUE' must be called on a symbol"));
+        };
+        Ok(cx.symvalue(sym).sexp())
+    }
+
+    /// `INTERNAL(x)` (`memory.c:INTERNAL`): the `.Internal` function bound to
+    /// symbol `x`, or `R_NilValue` if none.
+    // R: memory.c:INTERNAL
+    [1] fn INTERNAL(x: Sexp) -> Sexp => |cx, _s| {
+        let Some(sym) = x.bind(cx).as_sym() else {
+            return Err(cx.error("'INTERNAL' must be called on a symbol"));
+        };
+        Ok(cx.internal(sym).sexp())
+    }
+
     /// `Rf_NewEnvironment(namelist, valuelist, rho)` (`memory.c:NewEnvironment`).
     // R: memory.c:NewEnvironment
     [3] fn Rf_NewEnvironment(namelist: Sexp, valuelist: Sexp, rho: Sexp) -> Sexp => |cx, s| {
