@@ -2261,14 +2261,26 @@ impl<'g> Comp<'g> {
                 // SAFETY: `prim` is a live primitive of this isolate.
                 if i.op == GETBUILTIN {
                     // R: eval.c:7952 (GETBUILTIN traces before argument evaluation;
-                    // when guarded by BASEGUARD, mark the guard so mid-activation
-                    // `.primTrace()` toggles are also observed live).
-                    if let Some(bg) = self.ins.last_mut().filter(|ins| ins.op == Op::BaseGuard) {
+                    // when immediately guarded by BASEGUARD for this same symbol,
+                    // mark that guard so mid-activation `.primTrace()` toggles are
+                    // also observed live. Check `c == 0` and `car == sym` so an
+                    // unguarded inner GETBUILTIN such as `c(n %% 6)` or
+                    // `seq_len(n %% 6)` does not mistakenly attach to an enclosing
+                    // call's BASEGUARD.)
+                    if let Some(bg) = self.ins.last_mut().filter(|ins| {
+                        ins.op == Op::BaseGuard
+                            && ins.c == 0
+                            && self
+                                .consts
+                                .get((ins.e as usize).wrapping_sub(crate::code::FIRST_CONST))
+                                // SAFETY: constants in `self.consts` are live SEXPs.
+                                .is_some_and(|&c| unsafe { c.typ() == LANGSXP && c.car() == sym })
+                    }) {
                         bg.c = 1;
                     } else {
-                        // Unguarded GETBUILTIN (e.g. optimize = 3): always emit
-                        // a live pre-argument trace check (fast no-op when no
-                        // function is traced).
+                        // Unguarded GETBUILTIN (e.g. languageFuns or optimize = 3):
+                        // always emit a live pre-argument trace check (fast no-op
+                        // when no function is traced).
                         self.emit_prim_trace(sym, prim);
                     }
                 }
