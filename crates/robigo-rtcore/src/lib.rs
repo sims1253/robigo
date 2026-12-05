@@ -244,6 +244,7 @@ mod fresh;
 mod handle;
 mod hooks;
 mod isolate;
+pub mod lapack;
 mod limits;
 mod namebuf;
 mod native;

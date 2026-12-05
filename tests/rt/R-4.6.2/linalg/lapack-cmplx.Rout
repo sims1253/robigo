@@ -1,0 +1,50 @@
+[1] 2 5
+[1] 2 2
+[1] "values"
+[1] 2 5
+[1] 5+0i 2+0i
+[1] 2 2
+[1] "values"
+[1] 5 2
+[1] 2 2
+[1] 2 2
+[1] "qr"    "rank"  "qraux" "pivot"
+[[1]]
+[1] "r1" "r2"
+
+[[2]]
+[1] "c1" "c2"
+
+[1] 2
+[1] 1 2
+           [,1]
+[1,] 0.05+0.00i
+[2,] 0.65-0.15i
+                     [,1]
+[1,] -1.532065-0.8249579i
+[2,]  1.532065-0.3535534i
+                     [,1]
+[1,] -1.532065-0.8249579i
+[2,]  1.532065-0.3535534i
+           [,1]
+[1,] 0.05+0.00i
+[2,] 0.65-0.15i
+      c1       c2 
+0.1-0.2i 0.7+0.1i
+O 5.414214 
+1 5.414214 
+I 5.414214 
+F 5.385165 
+E 5.385165 
+M 4 
+[1] 0.3411373
+[1] 0.3411373
+[1] 0.3798735
+[1] 0.3798735
+[1] 0.3798735
+[1] "'A' must be a complex matrix"
+[1] "'A' must be a *square* matrix"
+[1] "argument type[1]='X' must be 'U' or 'L'"
+[1] "BLAS/LAPACK routine 'ZGEBAL' gave error code -3"
+[1] "BLAS/LAPACK routine 'ZGEBAL' gave error code -3"
+[1] "BLAS/LAPACK routine 'ZGEBAL' gave error code -3"

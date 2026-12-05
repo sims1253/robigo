@@ -1738,3 +1738,340 @@ fn dimnames<'g>(
     }
     Ok(Some(dn.finish().into()))
 }
+
+/// GNU R's `nrows(s)` (util.c:nrows).
+// R: util.c:nrows
+fn nrows_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
+    let r = x.bind(cx);
+    if attrib::is_vector(r) || matches!(r.sexptype(), NILSXP | LISTSXP) {
+        if let Some(d) = attrib::dims(r)
+            && !d.is_empty()
+        {
+            return Ok(d[0]);
+        }
+        return Ok(r.len().unwrap_or(0) as i32);
+    }
+    Err(cx.error("object is not a matrix"))
+}
+
+/// GNU R's `ncols(s)` (util.c:ncols).
+// R: util.c:ncols
+fn ncols_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
+    let r = x.bind(cx);
+    if attrib::is_vector(r) || matches!(r.sexptype(), NILSXP | LISTSXP) {
+        if let Some(d) = attrib::dims(r) {
+            return Ok(if d.len() >= 2 { d[1] } else { 1 });
+        }
+        return Ok(1);
+    }
+    Err(cx.error("object is not a matrix"))
+}
+
+/// `.Internal(diag(x, nrow, ncol))`
+// R: array.c:do_diag
+pub fn do_diag(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("diag").check_arity(cx, call, args)?;
+    let x = args.root(0);
+    let nr = as_integer_warn(cx, args.root(1))?;
+    if nr == NA_INTEGER {
+        return Err(cx.error("invalid 'nrow' value (too large or NA)"));
+    }
+    if nr < 0 {
+        return Err(cx.error("invalid 'nrow' value (< 0)"));
+    }
+    let nc = as_integer_warn(cx, args.root(2))?;
+    if nc == NA_INTEGER {
+        return Err(cx.error("invalid 'ncol' value (too large or NA)"));
+    }
+    if nc < 0 {
+        return Err(cx.error("invalid 'ncol' value (< 0)"));
+    }
+    let mn = nr.min(nc) as usize;
+    if x.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, Some(call), "diag() of an ALTREP vector"));
+    }
+    let xlen = x.bind(cx).len().unwrap_or(0);
+    if mn > 0 && xlen == 0 {
+        return Err(cx.error("'x' must have positive length"));
+    }
+    if (nr as f64) * (nc as f64) > R_XLEN_T_MAX {
+        return Err(cx.error("too many elements specified"));
+    }
+    let (nr_u, nc_u) = (nr as usize, nc as usize);
+    let total = nr_u * nc_u;
+    let ans_root = out.root();
+    cx.scope(|cx, s| {
+        let x_use = match x.bind(cx).sexptype() {
+            REALSXP | CPLXSXP | INTSXP | LGLSXP | RAWSXP => x,
+            _ => s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, x, REALSXP, o))?,
+        };
+        let nx = x_use.bind(cx).len().unwrap_or(0);
+        match x_use.bind(cx).sexptype() {
+            REALSXP => {
+                let mut r = cx.alloc_rooted::<f64>(total)?;
+                r.as_mut_slice().fill(0.0);
+                for i in 0..mn {
+                    let v = x_use.bind(r.cx()).as_vector::<f64>().unwrap().get(i % nx);
+                    r.as_mut_slice()[i * (nr_u + 1)] = v;
+                }
+                let c = r.cx();
+                out.set(c, r.finish());
+            }
+            CPLXSXP => {
+                let mut r = cx.alloc_rooted::<Rcomplex>(total)?;
+                r.as_mut_slice().fill(Rcomplex { r: 0.0, i: 0.0 });
+                for i in 0..mn {
+                    let v = x_use.bind(r.cx()).as_vector::<Rcomplex>().unwrap().get(i % nx);
+                    r.as_mut_slice()[i * (nr_u + 1)] = v;
+                }
+                let c = r.cx();
+                out.set(c, r.finish());
+            }
+            INTSXP => {
+                let mut r = cx.alloc_rooted::<i32>(total)?;
+                r.as_mut_slice().fill(0);
+                for i in 0..mn {
+                    let v = x_use.bind(r.cx()).as_vector::<i32>().unwrap().get(i % nx);
+                    r.as_mut_slice()[i * (nr_u + 1)] = v;
+                }
+                let c = r.cx();
+                out.set(c, r.finish());
+            }
+            LGLSXP => {
+                let mut r = cx.alloc_rooted::<Lgl>(total)?;
+                r.as_mut_slice().fill(Lgl(0));
+                for i in 0..mn {
+                    let v = x_use.bind(r.cx()).as_vector::<Lgl>().unwrap().get(i % nx);
+                    r.as_mut_slice()[i * (nr_u + 1)] = v;
+                }
+                let c = r.cx();
+                out.set(c, r.finish());
+            }
+            RAWSXP => {
+                let mut r = cx.alloc_rooted::<u8>(total)?;
+                r.as_mut_slice().fill(0);
+                for i in 0..mn {
+                    let v = x_use.bind(r.cx()).as_vector::<u8>().unwrap().get(i % nx);
+                    r.as_mut_slice()[i * (nr_u + 1)] = v;
+                }
+                let c = r.cx();
+                out.set(c, r.finish());
+            }
+            _ => unreachable!("diag coerces every other type to REALSXP"),
+        }
+        let dim = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[nr, nc])?.finish().into())))?;
+        crate::attrib::set::set_attrib(cx, ans_root, b"dim", dim)
+    })
+}
+
+/// Reference BLAS `dtrsm("L", upper?"U":"L", trans?"T":"N", "N", k, ncb, 1.0, a, lda, b, ldb)`.
+// reference BLAS: dtrsm.f
+#[allow(clippy::too_many_arguments)]
+fn dtrsm_left(upper: bool, trans: bool, k: usize, ncb: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
+    for j in 0..ncb {
+        let col = &mut b[j * ldb..j * ldb + k];
+        if !trans {
+            if upper {
+                for kk in (0..k).rev() {
+                    if col[kk] != 0.0 {
+                        col[kk] /= a[kk + kk * lda];
+                        let t = col[kk];
+                        for ii in 0..kk {
+                            col[ii] -= t * a[ii + kk * lda];
+                        }
+                    }
+                }
+            } else {
+                for kk in 0..k {
+                    if col[kk] != 0.0 {
+                        col[kk] /= a[kk + kk * lda];
+                        let t = col[kk];
+                        for ii in (kk + 1)..k {
+                            col[ii] -= t * a[ii + kk * lda];
+                        }
+                    }
+                }
+            }
+        } else if upper {
+            for ii in 0..k {
+                let mut temp = col[ii];
+                for kk in 0..ii {
+                    temp -= a[kk + ii * lda] * col[kk];
+                }
+                col[ii] = temp / a[ii + ii * lda];
+            }
+        } else {
+            for ii in (0..k).rev() {
+                let mut temp = col[ii];
+                for kk in (ii + 1)..k {
+                    temp -= a[kk + ii * lda] * col[kk];
+                }
+                col[ii] = temp / a[ii + ii * lda];
+            }
+        }
+    }
+}
+
+/// `.Internal(backsolve(r, b, k, upper.tri, transpose))`
+// R: array.c:do_backsolve
+pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("backsolve").check_arity(cx, call, args)?;
+    let r = args.root(0);
+    let b = args.root(1);
+    let nrr = nrows_of(cx, r)?;
+    let ncr = ncols_of(cx, r)?;
+    let nrb = nrows_of(cx, b)?;
+    let ncb = ncols_of(cx, b)?;
+    let k = as_integer_warn(cx, args.root(2))?;
+    if k == NA_INTEGER || k <= 0 || k > nrr || k > ncr || k > nrb {
+        return Err(cx.error("invalid 'k' argument"));
+    }
+    let upper = as_logical(cx, args.get(cx, 3));
+    if upper == NA_INTEGER {
+        return Err(cx.error("invalid 'upper.tri' argument"));
+    }
+    let trans = as_logical(cx, args.get(cx, 4));
+    if trans == NA_INTEGER {
+        return Err(cx.error("invalid 'transpose' argument"));
+    }
+    if r.bind(cx).is_package_altrep() || b.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, Some(call), "backsolve() of an ALTREP vector"));
+    }
+    let (nrr_u, nrb_u, ncb_u, k_u) = (nrr as usize, nrb as usize, ncb.max(0) as usize, k as usize);
+    let ans_root = out.root();
+    cx.scope(|cx, s| {
+        cx.materialize(r)?;
+        cx.materialize(b)?;
+        let r_real = if r.bind(cx).sexptype() == REALSXP {
+            r
+        } else {
+            s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, r, REALSXP, o))?
+        };
+        let b_real = if b.bind(cx).sexptype() == REALSXP {
+            b
+        } else {
+            s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, b, REALSXP, o))?
+        };
+        let rr = r_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap().to_vec();
+        let incr = nrr_u + 1;
+        for i in 0..k_u {
+            if rr[i * incr] == 0.0 {
+                return Err(cx.error(&format!("singular matrix in 'backsolve'. First zero in diagonal [{}]", i + 1)));
+            }
+        }
+        let mut ans = cx.alloc_rooted::<f64>(k_u * ncb_u)?;
+        if k_u > 0 && ncb_u > 0 {
+            for j in 0..ncb_u {
+                for i in 0..k_u {
+                    let v = b_real.bind(ans.cx()).as_vector::<f64>().unwrap().get(j * nrb_u + i);
+                    ans.as_mut_slice()[j * k_u + i] = v;
+                }
+            }
+            dtrsm_left(upper != 0, trans != 0, k_u, ncb_u, &rr, nrr_u, ans.as_mut_slice(), k_u);
+        }
+        let c = ans.cx();
+        out.set(c, ans.finish());
+        let dim = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[k, ncb])?.finish().into())))?;
+        crate::attrib::set::set_attrib(cx, ans_root, b"dim", dim)
+    })
+}
+
+/// `.Internal(max.col(m, ties.method))`
+// R: array.c:do_maxcol, appl/maxcol.c:R_max_col
+pub fn do_maxcol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("max.col").check_arity(cx, call, args)?;
+    let m = args.root(0);
+    let method = as_integer_warn(cx, args.root(1))?;
+    let nr = nrows_of(cx, m)?;
+    let nc = ncols_of(cx, m)?;
+    if m.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, Some(call), "max.col() of an ALTREP vector"));
+    }
+    let (nr_u, nc_u) = (nr.max(0) as usize, nc.max(0) as usize);
+    let mat = cx.scope(|cx, s| {
+        cx.materialize(m)?;
+        let m_real = if m.bind(cx).sexptype() == REALSXP {
+            m
+        } else {
+            s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, m, REALSXP, o))?
+        };
+        Ok(m_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap().to_vec())
+    })?;
+    const RELTOL: f64 = 1e-5;
+    let do_rand = method == 1;
+    let mut used_random = false;
+    let mut maxes = vec![0i32; nr_u];
+    for (r, slot) in maxes.iter_mut().enumerate() {
+        let mut large: f64 = 0.0;
+        let mut isna = true;
+        for c in 0..nc_u {
+            let a = mat[r + c * nr_u];
+            if a.is_nan() {
+                isna = true;
+                break;
+            } else if isna {
+                isna = false;
+            }
+            if !a.is_finite() {
+                continue;
+            }
+            if do_rand {
+                large = large.max(a.abs());
+            }
+        }
+        if isna {
+            *slot = NA_INTEGER;
+            continue;
+        }
+        let mut best = 0usize;
+        let mut a = mat[r];
+        if do_rand {
+            let tol = RELTOL * large;
+            let mut ntie = 1i32;
+            for c in 1..nc_u {
+                let b = mat[r + c * nr_u];
+                if b > a + tol {
+                    a = b;
+                    best = c;
+                    ntie = 1;
+                } else if b >= a - tol {
+                    ntie += 1;
+                    if !used_random {
+                        crate::rng::get_rng_state(cx)?;
+                        used_random = true;
+                    }
+                    if (ntie as f64) * crate::rng::unif_rand(cx)? < 1.0 {
+                        best = c;
+                    }
+                }
+            }
+        } else if method == 2 {
+            for c in 1..nc_u {
+                let b = mat[r + c * nr_u];
+                if a < b {
+                    a = b;
+                    best = c;
+                }
+            }
+        } else if method == 3 {
+            for c in 1..nc_u {
+                let b = mat[r + c * nr_u];
+                if a <= b {
+                    a = b;
+                    best = c;
+                }
+            }
+        } else {
+            return Err(cx.error("invalid 'ties_meth' {should not happen}"));
+        }
+        *slot = (best + 1) as i32;
+    }
+    if used_random {
+        crate::rng::put_rng_state(cx)?;
+    }
+    let mut r = cx.alloc_rooted::<i32>(nr_u)?;
+    r.as_mut_slice().copy_from_slice(&maxes);
+    let c = r.cx();
+    out.set(c, r.finish());
+    Ok(())
+}
