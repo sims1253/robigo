@@ -1423,7 +1423,7 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
 
 /// `asLogical(x)` for an object of length at least 1: its first element.
 // R: coerce.c:asLogical2 (checking = 0)
-fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
+pub(crate) fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     use robigo_rtcore::View as V;
     match x.view() {
         V::Lgl(v) => v.get(0).0,

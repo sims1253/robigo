@@ -1624,7 +1624,7 @@ impl Cx {
                 return Ok(true);
             }
             let v = if v.is_null() { cx.iso().nil } else { v };
-            if slot.bind(cx).sexp() != v {
+            if !slot.is_written(cx) || slot.bind(cx).sexp() != v {
                 let out = slot.reset(cx);
                 // SAFETY: the record's returnValue is traced and nothing
                 // collected since it was read.

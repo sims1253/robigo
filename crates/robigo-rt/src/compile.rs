@@ -5418,7 +5418,7 @@ unsafe fn check1arg(tag: Sexp, nil: Sexp, formal: &str) -> Option<String> {
 
 /// `CheckFormals`: every tag a symbol.
 // R: eval.c:CheckFormals
-pub(super) unsafe fn check_formals(mut ls: Sexp, nil: Sexp) -> bool {
+pub(crate) unsafe fn check_formals(mut ls: Sexp, nil: Sexp) -> bool {
     // SAFETY: the caller's contract: a live object.
     unsafe {
         if !matches!(ls.typ(), NILSXP | LISTSXP) {

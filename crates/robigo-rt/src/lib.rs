@@ -80,6 +80,7 @@ pub mod printarray;
 pub mod purity;
 pub mod rconn;
 pub mod reader;
+pub mod ref_eval;
 pub mod repl;
 pub mod s4;
 pub mod search;
@@ -135,6 +136,11 @@ pub fn install(cx: &mut Cx) {
 /// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     let syms = prims::Syms::new(cx);
+    let ref_eval = match std::env::var("ROBIGO_REF_EVAL").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Ok("") | Err(_) => false,
+        Ok(other) => panic!("robigo: ROBIGO_REF_EVAL={other:?} is neither \"0\" nor \"1\""),
+    };
     let materialize = match std::env::var("ROBIGO_MATERIALIZE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
@@ -178,6 +184,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     let (objs, names) = prims::make_prims(cx, &defs, 0, &mut by_sym, prims::Policy::Replace);
     cx.set_ext(prims::RtState {
         forced,
+        ref_eval,
         jit: std::cell::Cell::new(jit::Config::from_env()),
         compile_pkgs: std::cell::Cell::new(jit::compile_pkgs_from_env()),
         jit_cache: Default::default(),
@@ -219,12 +226,19 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // hook table (B1's), for the code below `rt`: environments' active
     // bindings and `findFun`'s promises, the builtins' callbacks
     let mut h = cx.hooks();
-    h.eval = eval::eval;
-    h.eval_bytecode = eval::eval_bytecode;
-    h.eval_call = apply::eval_call;
     h.apply = call::apply_hook;
     h.force_and_call = apply::force_and_call;
-    h.force_and_call_indexed = apply::force_and_call_indexed;
+    if ref_eval {
+        h.eval = ref_eval::eval;
+        h.eval_bytecode = ref_eval::eval;
+        h.eval_call = ref_eval::eval_call;
+        h.force_and_call_indexed = ref_eval::force_and_call_indexed;
+    } else {
+        h.eval = eval::eval;
+        h.eval_bytecode = eval::eval_bytecode;
+        h.eval_call = apply::eval_call;
+        h.force_and_call_indexed = apply::force_and_call_indexed;
+    }
     h.force = eval::force;
     h.eval_promise = eval::eval_promise;
     h.force_arg = eval::force_arg_eval;
@@ -354,6 +368,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
     names.extend_from_slice(&st.names);
     prims::RtState {
         forced: st.forced,
+        ref_eval: st.ref_eval,
         jit: st.jit.clone(),
         compile_pkgs: st.compile_pkgs.clone(),
         jit_cache: std::cell::RefCell::new(st.jit_cache.borrow_mut().take()),

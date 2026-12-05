@@ -1877,6 +1877,28 @@ pub(crate) fn bind_s3_vars(cx: &mut Cx, frame: Root<'_>, vars: &S3Vars<'_>) -> R
     cx.bind_frame_slots(frame, &binds[..n])
 }
 
+/// `addMissingVarsToNewEnv(newrho, vars)` into a plain environment
+/// ([`crate::ref_eval`]): each dispatch variable not already bound in `frame`
+/// is defined there, in reverse order so `ls(sorted = FALSE)` lists them
+/// first in GNU R's order.
+// R: envir.c:addMissingVarsToNewEnv
+pub(crate) fn bind_s3_vars_env(cx: &mut Cx, frame: Root<'_>, vars: &S3Vars<'_>) -> RResult<()> {
+    let syms = s3_var_syms(cx);
+    cx.scope(|cx, s| {
+        for k in (0..6).rev() {
+            // SAFETY: `syms[k]` is an immortal symbol.
+            let sym = s.root(cx, unsafe { Ref::from_sexp(syms[k], cx) });
+            let o = s.out(cx);
+            let cur = o.root();
+            cx.find_var_in_frame3(frame, sym, false, o)?;
+            if cur.bind(cx) == cx.unbound() {
+                cx.define_var(sym, vars.vals[k], frame)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// `mkString(b)` into `out`.
 fn mk_string(cx: &mut Cx, b: &[u8], out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| cx.mk_string(b, robigo_rtcore::Encoding::Native))
