@@ -384,17 +384,29 @@ pub fn error_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rtco
         Some("expressionStackOverflowError" | "nodeStackOverflowError" | "protectStackOverflowError")
     );
     cx.scope(|cx, s| {
-        let call = if preset { None } else { call };
-        let cond = match make_condition(cx, s, call, CondBase::Error, c.class, c.subclass, c.fields, &msg) {
+        let sig_call = if preset { None } else { call };
+        // R: errors.c:R_vmakeErrorCondition resolves R_CurrentExpression to
+        // getCurrentCall() for the condition's $call field, while
+        // R_signalErrorConditionEx keeps the original call (R_CurrentExpression)
+        // for default error reporting (verrorcall_dflt).
+        let cond_call = if sig_call
+            .is_some_and(|c| c.bind(cx).as_sym().is_some_and(|y| y.name_bytes() == b"<current-expression>"))
+        {
+            let ctx = cx.error_context_call();
+            (ctx.sexptype() != NILSXP).then(|| s.root(cx, ctx))
+        } else {
+            sig_call
+        };
+        let cond = match make_condition(cx, s, cond_call, CondBase::Error, c.class, c.subclass, c.fields, &msg) {
             Ok(cond) => cond,
             Err(e) => return e,
         };
         let oldstack = s.root(cx, cx.handler_stack());
-        if let Some(e) = signal_condition_c(cx, cond, call, c.exit_only) {
+        if let Some(e) = signal_condition_c(cx, cond, sig_call, c.exit_only) {
             return e;
         }
         cx.set_handler_stack(oldstack);
-        verrorcall_dflt(cx, call, &msg)
+        verrorcall_dflt(cx, sig_call, &msg)
     })
 }
 
@@ -888,9 +900,10 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
         // fail-safe handler for recursive errors
         if st.in_error.get() == 3 {
             cx.reprintf(b"Error during wrapup: ");
-            let mut b = trunc(msg, BUFSIZE).to_vec();
-            b.push(b'\n');
-            cx.reprintf(&b);
+            let slice = trunc(msg, BUFSIZE - 1);
+            *st.errbuf.borrow_mut() = slice.to_vec();
+            cx.reprintf(slice);
+            cx.reprintf(b"\n");
         }
         if !cx.collected_warnings().is_empty() {
             cx.clear_warnings();
