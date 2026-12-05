@@ -288,9 +288,18 @@ fn inet_addr(ip: std::net::Ipv4Addr, port: i32) -> libc::sockaddr_in {
     a
 }
 
+fn set_cloexec(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: `fd` is a live open descriptor.
+    #[allow(unsafe_code)]
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD, 0);
+        flags != -1 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) != -1
+    }
+}
+
 fn socket_listen(port: i32) -> Option<OwnedFd> {
     let sock = new_socket(libc::AF_INET, 0)?;
-    if !set_nonblocking(sock.as_fd()) {
+    if !set_nonblocking(sock.as_fd()) || !set_cloexec(sock.as_fd()) {
         return None;
     }
     set_int_option(sock.as_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR);
@@ -300,10 +309,6 @@ fn socket_listen(port: i32) -> Option<OwnedFd> {
     // SAFETY: `fd` is a live socket and `server` is a valid `sockaddr_in`.
     #[allow(unsafe_code)]
     unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD, 0);
-        if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
-            return None;
-        }
         if libc::bind(fd, &server as *const _ as *const libc::sockaddr, size) < 0
             || libc::listen(fd, libc::SOMAXCONN) < 0
         {
@@ -365,7 +370,7 @@ fn socket_accept(fd: BorrowedFd<'_>, timeout: i32, allow_intr: bool) -> Option<(
         // SAFETY: `accept` returned a fresh descriptor owned exclusively by us.
         #[allow(unsafe_code)]
         let s = unsafe { OwnedFd::from_raw_fd(s) };
-        if !set_nonblocking(s.as_fd()) {
+        if !set_nonblocking(s.as_fd()) || !set_cloexec(s.as_fd()) {
             return None;
         }
         return Some((s, peer_name(&client)));
@@ -383,7 +388,7 @@ fn socket_connect(port: i32, host: &str, timeout: i32, allow_intr: bool) -> Opti
         })
         .or_else(|| (host == "localhost").then_some(std::net::Ipv4Addr::LOCALHOST))?;
     let s = new_socket(libc::PF_INET, libc::IPPROTO_TCP)?;
-    if !set_nonblocking(s.as_fd()) {
+    if !set_nonblocking(s.as_fd()) || !set_cloexec(s.as_fd()) {
         return None;
     }
     let server = inet_addr(ip, port);
