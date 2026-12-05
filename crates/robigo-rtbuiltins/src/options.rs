@@ -669,10 +669,15 @@ fn check_option<'s>(
                 s.root(cx, argi.bind(cx))
             }
         }
+        b"contrasts" => {
+            if !matches!(argi.bind(cx).as_vector::<Char<'_>>(), Some(v) if v.len() == 2) {
+                return Err(invalid(cx));
+            }
+            s.root(cx, argi.bind(cx))
+        }
         b"OutDec"
         | b"prompt"
         | b"continue"
-        | b"contrasts"
         | b"max.contour.segments"
         | b"rl_word_breaks"
         | b"matprod"

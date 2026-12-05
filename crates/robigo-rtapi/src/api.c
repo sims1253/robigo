@@ -1754,15 +1754,30 @@ void R_ReleaseFromMSet(SEXP x, SEXP mset)
 
 /* ---- utils.so C API / internal helpers -------------------------------- */
 
-/* R: memory.c:IS_ASCII, IS_UTF8, ENC_KNOWN */
+/* R: memory.c:IS_ASCII, IS_UTF8, ENC_KNOWN, IS_CACHED, DDVAL */
 int IS_ASCII(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_ASCII) != 0; }
 int IS_UTF8(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_UTF8) != 0; }
 int ENC_KNOWN(SEXP x) { return (RB_GP(x) & (ROBIGO_GP_CHAR_LATIN1 | ROBIGO_GP_CHAR_UTF8)) != 0; }
+int IS_CACHED(SEXP x) { return (RB_GP(x) & ROBIGO_GP_CHAR_CACHED) != 0; }
+int DDVAL(SEXP x) { return (RB_GP(x) & ROBIGO_GP_SYM_DDVAL) != 0; }
 
 /* R: memory.c:SET_TYPEOF */
 void SET_TYPEOF(SEXP x, int v)
 {
     ((unsigned char *) (x))[ROBIGO_HDR_OFF_TYPE] = (unsigned char) v;
+}
+
+/* R: Rinlinedfuns.h:listAppend */
+SEXP Rf_listAppend(SEXP s, SEXP t)
+{
+    SEXP r;
+    if (s == R_NilValue)
+        return t;
+    r = s;
+    while (CDR(r) != R_NilValue)
+        r = CDR(r);
+    SETCDR(r, t);
+    return s;
 }
 
 /* R: util.c:isBlankString */

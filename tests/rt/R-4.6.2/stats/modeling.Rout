@@ -1,0 +1,15 @@
+coef: 37.22727 -3.877831 -0.031773 
+r.squared: 0.826785 
+adj.r.squared: 0.81484 
+resid_head: -2.572329 -1.583483 -2.475819 
+fitted_head: 23.57233 22.58348 25.27582 
+predict: 24.03767 17.93573 
+mm_dim: 5 4 
+mm_colnames: (Intercept) wt cyl wt:cyl 
+mm_row1: 1 2.62 6 15.72 
+formula_class: formula 
+update_formula: mpg ~ wt + hp + disp 
+anova_F: 12.38133 
+glm_coef: 18.8663 -8.08348 0.03626 
+glm_pred: 0.933747 0.052161 
+loess_pred: 22.97901 17.58182 

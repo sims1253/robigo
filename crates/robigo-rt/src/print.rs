@@ -194,17 +194,56 @@ fn print_dispatch(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     if s.bind(cx).is_object() { print_object(cx, s, data) } else { print_value_rec(cx, s, data) }
 }
 
-/// `PrintObject(s, data)`: `print(x)` evaluated in a new environment
-/// whose `x` is the value, forwarding `print.default`'s arguments; the tag
-/// buffer saved and restored around it. (`show()` for S4 objects needs
-/// `methods`, which is not loaded: `isMethodsDispatchOn()` is false.)
-// R: print.c:PrintObject, PrintObjectS3
+/// `PrintObject(s, data)`: `methods::show(s)` for S4 objects when methods
+/// dispatch is on, else `print(x)` evaluated in a new environment whose `x` is
+/// the value, forwarding `print.default`'s arguments; the tag buffer saved and
+/// restored around it.
+// R: print.c:PrintObject, PrintObjectS3, PrintObjectS4
 fn print_object(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let save = tagbuf(cx).clone();
     if save.len() >= TAGBUFLEN0 * 2 {
         return Err(cx.error("tagbuf overflow"));
     }
-    let r = cx.scope(|cx, sc| {
+    let r = if crate::s4::is_methods_dispatch_on(cx) && s.bind(cx).is_s4() {
+        print_object_s4(cx, s, data)
+    } else {
+        print_object_s3(cx, s, data)
+    };
+    *tagbuf(cx) = save;
+    r
+}
+
+// R: print.c:PrintObjectS4
+fn print_object_s4(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
+    cx.scope(|cx, sc| {
+        let mns = crate::s4::methods_namespace(cx, sc);
+        if mns.bind(cx) == cx.unbound() || mns.bind(cx) == cx.global_env() {
+            return Err(cx.error("missing methods namespace: this should not happen"));
+        }
+        let show_sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"show")?.as_ref())))?;
+        let fun = sc.out(cx);
+        let funr = fun.root();
+        cx.find_var_in_frame3(mns, show_sym, true, fun)?;
+        if funr.bind(cx).sexptype() == PROMSXP {
+            let base = sc.root(cx, cx.base_env());
+            let forced = sc.out(cx);
+            let forcedr = forced.root();
+            crate::eval(cx, funr, base, forced)?;
+            funr.replace_from(cx, forcedr);
+        }
+        if funr.bind(cx) == cx.unbound() {
+            return Err(cx.error("missing show() in methods namespace: this should not happen"));
+        }
+        let env = sc.root(cx, data.env.as_ref().map(|g| g.bind(cx)).unwrap_or(cx.global_env()));
+        let call = sc.capture(cx, |cx, o| cx.build(o, |cx| cx.lang2(funr.bind(cx), s.bind(cx))))?;
+        let res = sc.out(cx);
+        crate::eval(cx, call, env, res)
+    })
+}
+
+// R: print.c:PrintObjectS3
+fn print_object_s3(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
+    cx.scope(|cx, sc| {
         let xsym = sc.out(cx);
         let xsym = {
             let r = xsym.root();
@@ -236,9 +275,7 @@ fn print_object(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
         // To eliminate reference to s
         let nil = sc.root(cx, cx.nil());
         cx.define_var(xsym, nil, maskr)
-    });
-    *tagbuf(cx) = save;
-    r
+    })
 }
 
 /// Where `x` holds a package ALTREP vector, if it does: `x` itself, one of
@@ -274,7 +311,7 @@ pub(crate) fn package_altrep_in(x: Ref<'_>) -> Option<String> {
 pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let v = s.bind(cx);
     // !isMethodsDispatchOn(): methods is never loaded here
-    if v.is_s4() || v.sexptype() == OBJSXP {
+    if !crate::s4::is_methods_dispatch_on(cx) && (v.is_s4() || v.sexptype() == OBJSXP) {
         let cl = attrib::get_value(v, b"class");
         let text = match cl {
             None => {
@@ -363,6 +400,13 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
         }
         BCODESXP => cx.rprintf(format!("<bytecode: {}>\n", c_pointer(v.sexp().as_ptr() as usize)).as_bytes()),
         WEAKREFSXP => cx.rprintf(b"<weak reference>\n"),
+        OBJSXP => {
+            if v.is_s4() {
+                cx.rprintf(b"<S4 Type Object>\n");
+            } else {
+                cx.rprintf(b"<object>\n");
+            }
+        }
         t => {
             // UNIMPLEMENTED_TYPE("PrintValueRec", s)
             let msg =
@@ -1593,9 +1637,11 @@ fn printdefault(cx: &mut Cx, x: Root<'_>, pargs: Root<'_>, missings: &[bool], da
             Ok(l)
         })?;
         data.call_args = Some(cx.global(fwdr.bind(cx)));
-        // (noParams && IS_S4_OBJECT(x) && isMethodsDispatchOn() is false:
-        // methods is not loaded)
         tagbuf(cx).clear();
-        print_value_rec(cx, x, data)
+        if keep.is_empty() && x.bind(cx).is_s4() && crate::s4::is_methods_dispatch_on(cx) {
+            print_object(cx, x, data)
+        } else {
+            print_value_rec(cx, x, data)
+        }
     })
 }

@@ -89,9 +89,10 @@ fn is(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>, 
         t == STRSXP
     } else if code(SYMSXP) || code(ENVSXP) {
         if x.is_s4() && t == OBJSXP {
-            return Err(cx.error_call(Some(call), "robigo: the .xData slot of an S4 object is not implemented yet"));
+            attrib::get_s4_data_slot_readonly(x, CODE as u8).is_some()
+        } else {
+            t as i32 == CODE
         }
-        t as i32 == CODE
     } else if code(VECSXP) {
         matches!(t, VECSXP | LISTSXP)
     } else if code(LISTSXP) {

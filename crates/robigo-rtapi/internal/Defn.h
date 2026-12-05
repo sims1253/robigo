@@ -13,6 +13,9 @@
 #ifndef DEFN_H_
 #define DEFN_H_
 #endif
+#ifndef USE_BASE_R_SUPPORT
+#define USE_BASE_R_SUPPORT
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -170,16 +173,43 @@ SEXP R_execMethod(SEXP op, SEXP rho);
 SEXP R_subassign3_dflt(SEXP call, SEXP x, SEXP nlist, SEXP val);
 const char *getPRIMNAME(SEXP object);
 void Rf_copyMostAttribNoTs(SEXP inp, SEXP ans);
+#define copyMostAttribNoTs Rf_copyMostAttribNoTs
 SEXP Rf_deparse1(SEXP call, bool abbrev, int opts);
+#define deparse1 Rf_deparse1
+#define SIMPLEDEPARSE 0
 SEXP Rf_deparse1line(SEXP call, bool abbrev);
+#define deparse1line Rf_deparse1line
 const char *Rf_EncodeChar(SEXP x);
+#define EncodeChar Rf_EncodeChar
 SEXP Rf_NewEnvironment(SEXP namelist, SEXP valuelist, SEXP rho);
+#define NewEnvironment Rf_NewEnvironment
 SEXP Rf_allocLang(int n);
 SEXP Rf_mkFalse(void);
+#define mkFalse Rf_mkFalse
 int IS_LONG_VEC(SEXP x);
 SEXP SETCADDDR(SEXP x, SEXP y);
 void SET_ATTRIB(SEXP x, SEXP v);
+void SET_OBJECT(SEXP x, int v);
 SEXP R_ParentEnv(SEXP env);
+#define CLOENV(x) R_ClosureEnv(x)
+#define ENSURE_NAMEDMAX(v) MARK_NOT_MUTABLE(v)
+#define LDOUBLE long double
+int IS_CACHED(SEXP x);
+int ENC_KNOWN(SEXP x);
+int DDVAL(SEXP x);
+SEXP SYMVALUE(SEXP x);
+SEXP INTERNAL(SEXP x);
+SEXP Rf_findVarInFrame(SEXP, SEXP);
+SEXP Rf_substitute(SEXP, SEXP);
+const char *R_typeToChar(SEXP);
+SEXP R_data_class(SEXP, Rboolean);
+typedef SEXP (*R_stdGen_ptr_t)(SEXP, SEXP, SEXP);
+R_stdGen_ptr_t R_set_standardGeneric_ptr(R_stdGen_ptr_t, SEXP);
+void R_set_quick_method_check(R_stdGen_ptr_t);
+SEXP R_deferred_default_method(void);
+SEXP R_set_prim_method(SEXP fname, SEXP op, SEXP code_vec, SEXP fundef, SEXP mlist);
+SEXP R_primitive_methods(SEXP op);
+SEXP R_primitive_generic(SEXP op);
 typedef struct { SEXP cell; } R_varloc_t;
 #define R_VARLOC_IS_NULL(loc) ((loc).cell == NULL)
 R_varloc_t R_findVarLocInFrame(SEXP rho, SEXP symbol);

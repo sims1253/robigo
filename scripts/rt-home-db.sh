@@ -75,12 +75,15 @@ stamp="$(cat "$src_tree/.rt-home") $(sha256sum "$0" | cut -c1-16) $(sha256sum "$
 whole() {
   for f in "$out-cache/base.rtc" "$out-cache/compiler.rtc" "$out-cache/utils.rtc" \
            "$out-cache/grDevices.rtc" "$out-cache/graphics.rtc" \
+           "$out-cache/stats.rtc" "$out-cache/methods.rtc" \
            "$out/library/base/R/base" "$out/library/base/R/base.rdb" "$out/library/base/R/base.rdx" \
            "$out/library/compiler/R/compiler.rdb" "$out/library/compiler/R/compiler.rdx" \
            "$out/library/tools/R/tools.rdb" "$out/library/tools/R/tools.rdx" \
            "$out/library/utils/R/utils.rdb" "$out/library/utils/R/utils.rdx" \
            "$out/library/grDevices/R/grDevices.rdb" "$out/library/grDevices/R/grDevices.rdx" \
            "$out/library/graphics/R/graphics.rdb" "$out/library/graphics/R/graphics.rdx" \
+           "$out/library/stats/R/stats.rdb" "$out/library/stats/R/stats.rdx" \
+           "$out/library/methods/R/methods.rdb" "$out/library/methods/R/methods.rdx" \
            "$out/library/datasets/data/Rdata.rdb" "$out/library/datasets/data/Rdata.rdx" \
            "$out/library/datasets/Meta/data.rds"; do
     [ -f "$f" ] && [ -s "$f" ] || return 1
@@ -109,7 +112,7 @@ lib=$tmp/lib/robigo/library
 version=4.6.2
 # each package's configured DESCRIPTION (DESCRIPTION.in, config.status's),
 # the build directory's that mkdesc reads
-for p in base tools compiler datasets utils grDevices graphics; do
+for p in base tools compiler datasets utils grDevices graphics stats methods; do
   mkdir -p "$tmp/src/$p"
   cp "$lib/$p/DESCRIPTION" "$tmp/src/$p/DESCRIPTION"
 done
@@ -185,34 +188,22 @@ echo 'tools:::makeLazyLoading("utils")' |
 for f in utils.rdb utils.rdx; do
   [ -s "$lib/utils/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
 done
+# R: share/make/vars.mk R_PKGS_BASE1 order: utils, grDevices, graphics, stats, datasets, methods
+for pkg in grDevices graphics stats; do
+  (cd "$tmp/src/$pkg" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+    rexe rdb RT_OUT="$lib/$pkg" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+  echo "tools:::makeLazyLoading(\"$pkg\")" |
+    rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
+  for f in "$pkg.rdb" "$pkg.rdx"; do
+    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+  done
+done
 # R: src/library/datasets/Makefile.in all (mkdesc, data2LazyLoadDB, morley.tab)
 (cd "$tmp/src/datasets" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
   rexe rdb RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL TZ=UTC)
 rm -f "$lib/datasets/data/Rdata."*
-if [ -f "$lib/stats/DESCRIPTION" ]; then
-  echo 'tools:::data2LazyLoadDB("datasets", compress=3)' |
-    rexe rdb R_DEFAULT_PACKAGES=NULL LC_ALL=C
-else
-  # INTERIM(M5 Wave 2a): datasets/data/*.R calls stats::ts and stats::time;
-  # until Wave 2b builds stats, load GNU R 4.6.2's pure-R stats/R/ts.R into a
-  # build-time-only stats namespace (never installed in the tree).
-  cat <<'EOF' | rexe rdb RT_STATS_TS="$rsrc/src/library/stats/R/ts.R" R_DEFAULT_PACKAGES=NULL LC_ALL=C
-options(ts.eps = 1e-5)
-ns <- new.env(hash = TRUE, parent = .BaseNamespaceEnv)
-info <- new.env(hash = TRUE, parent = baseenv())
-assign("spec", c(name = "stats", version = "4.6.2"), envir = info)
-assign("exports", as.environment(list(ts = "ts", time = "time")), envir = info)
-assign(".__NAMESPACE__.", info, envir = ns)
-sys.source(Sys.getenv("RT_STATS_TS"), envir = ns)
-s3 <- new.env(hash = TRUE, parent = baseenv())
-for (m in c("time.default", "time.ts", "as.ts.default", "as.ts.ts")) {
-  if (exists(m, envir = ns, inherits = FALSE)) assign(m, get(m, envir = ns, inherits = FALSE), envir = s3)
-}
-assign(".__S3MethodsTable__.", s3, envir = ns)
-.Internal(registerNamespace("stats", ns))
-tools:::data2LazyLoadDB("datasets", compress=3)
-EOF
-fi
+echo 'tools:::data2LazyLoadDB("datasets", compress=3)' |
+  rexe rdb R_DEFAULT_PACKAGES=NULL LC_ALL=C
 install -m 644 "$rsrc/src/library/datasets/data/morley.tab" "$lib/datasets/data/morley.tab"
 for f in Rdata.rdb Rdata.rdx; do
   [ -s "$lib/datasets/data/$f" ] || { echo "rt-home-db.sh: data2LazyLoadDB wrote no $f" >&2; exit 1; }
@@ -227,40 +218,27 @@ echo 'tools:::.install_package_Rd_objects(Sys.getenv("RT_SRC"), Sys.getenv("RT_O
 echo 'tools:::.install_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"))' |
   rexe rdb RT_SRC="$rsrc/src/library/datasets" RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL LC_ALL=C
 [ -s "$lib/datasets/Meta/data.rds" ] || { echo "rt-home-db.sh: .install_package_indices wrote no Meta/data.rds" >&2; exit 1; }
+# R: src/library/methods/Makefile.in (mkdesc, RfilesLazy: loadNamespace writes
+# methods.rdb/.rdx via ...onLoad, then install share/R/nspackloader.R)
+(cd "$tmp/src/methods" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+  rexe rdb RT_OUT="$lib/methods" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+rm -f "$lib/methods/Meta/nsInfo.rds" "$lib/methods/R/methods.rdb"
+echo 'invisible(loadNamespace("methods"))' |
+  rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
+install -m 644 "$rsrc/share/R/nspackloader.R" "$lib/methods/R/methods"
+for f in methods.rdb methods.rdx; do
+  [ -s "$lib/methods/R/$f" ] || { echo "rt-home-db.sh: loadNamespace(\"methods\") wrote no $f" >&2; exit 1; }
+done
 # R: src/library/Makefile.in R: base's mkdesc (base's R_EXE, `TZ=UTC
-# bin/R --vanilla --no-echo`), then grDevices and graphics lazy-load DBs,
-# then the descriptions and parsed NAMESPACE files as RDS
+# bin/R --vanilla --no-echo`), then the descriptions and parsed NAMESPACE
+# files as RDS
 (cd "$tmp/src/base" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
   rexe rdb RT_OUT="$lib/base" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-for pkg in grDevices graphics; do
-  (cd "$tmp/src/$pkg" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
-    rexe rdb RT_OUT="$lib/$pkg" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-  echo "tools:::makeLazyLoading(\"$pkg\")" |
-    rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
-  for f in "$pkg.rdb" "$pkg.rdx"; do
-    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
-  done
-done
-echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics")' |
+echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics stats methods")' |
   rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
 rm -f "$lib/tools/Meta/nsInfo.rds"
-echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics")' |
+echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics stats methods")' |
   rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
-# the default packages the tree has, declared as GNU R's own mechanism
-# reads them (profile/Common.R: R_DEFAULT_PACKAGES, "NULL" for none), in
-# the system Renviron every start reads (--vanilla too): of GNU R's six,
-# in their order, those with a DESCRIPTION here, so the line never names a
-# package the tree lacks and grows as they are built; a user's own
-# R_DEFAULT_PACKAGES, set or empty, is kept (${VAR-...}). INTERIM(L5): the
-# line goes when the tree has all six (GNU R's Renviron has none)
-dp=
-for p in datasets utils grDevices graphics stats methods; do
-  [ -f "$lib/$p/DESCRIPTION" ] && dp=${dp:+$dp,}$p
-done
-{
-  echo "## robigo-rt's tree (scripts/rt-home-db.sh): the default packages it has"
-  echo "R_DEFAULT_PACKAGES=\${R_DEFAULT_PACKAGES-'${dp:-NULL}'}"
-} >> "$tmp/lib/robigo/etc/Renviron"
 # where the tree was built, which its databases record (.Library, the
 # namespaces' path) as GNU R's record its build tree: for
 # scripts/rt-rdb-compare.sh's path mapping
@@ -280,10 +258,10 @@ scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(realpath "$bin")" > "$tmp/lib/robi
 cache=$tmp/lib/robigo-cache
 mkdir -p "$cache"
 echo "$stamp" > "$tmp/lib/robigo/.rt-home-db"
-force='for (p in c("base", "compiler", "utils", "grDevices", "graphics")) { ns <- asNamespace(p); for (n in ls(ns, all.names = TRUE)) tryCatch(get(n, envir = ns), error = function(e) NULL) }'
+force='for (p in c("base", "compiler", "utils", "grDevices", "graphics", "stats", "methods")) { ns <- asNamespace(p); for (n in ls(ns, all.names = TRUE)) tryCatch(get(n, envir = ns), error = function(e) NULL) }'
 echo "$force" | rexe rdb ROBIGO_TRANSLATION_CACHE_WRITE=1 R_DEFAULT_PACKAGES=NULL ||
   { echo "rt-home-db.sh: writing the translation cache failed" >&2; exit 1; }
-for f in base.rtc compiler.rtc utils.rtc grDevices.rtc graphics.rtc; do
+for f in base.rtc compiler.rtc utils.rtc grDevices.rtc graphics.rtc stats.rtc methods.rtc; do
   [ -s "$cache/$f" ] || { echo "rt-home-db.sh: the translation cache has no $f" >&2; exit 1; }
 done
 echo "$force" | rexe rdb ROBIGO_TRANSLATION_CACHE=verify R_DEFAULT_PACKAGES=NULL ||

@@ -313,7 +313,10 @@ unsafe extern "C" {
     fn IS_ASCII();
     fn IS_UTF8();
     fn ENC_KNOWN();
+    fn IS_CACHED();
+    fn DDVAL();
     fn SET_TYPEOF();
+    fn Rf_listAppend();
     fn Rf_isBlankString();
     fn Rf_acopy_string();
     fn R_AllocStringBuffer();
@@ -415,6 +418,7 @@ exports! {
     (entry 2), true => R_allocResizableVector R_resizeVector R_GetBindingType R_MakeMissingBinding
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
         R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt Rf_findVarInFrame R_findVarLocInFrame;
+    (entry 1), true => SYMVALUE INTERNAL;
     (entry 3), true => R_MakeActiveBinding R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
@@ -445,7 +449,7 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN SET_TYPEOF R_FreeStringBuffer;
+        IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
