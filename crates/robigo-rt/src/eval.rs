@@ -504,6 +504,39 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     Ok(false)
 }
 
+/// `bcEval`'s `BC_CHECK_SIGINT()` at a `BackJmp`, combined with the Tier 1
+/// native loop JIT probe on the single cold path so `vm::run`'s register
+/// allocation stays untouched.
+#[inline(always)]
+pub fn bc_tick_backjmp(cx: &mut Cx, act: &mut crate::vm::Act, tgt: usize, backjmp_pc: usize) -> RResult<usize> {
+    let c = cx.bc_evalcount().get() + 1;
+    cx.bc_evalcount().set(c);
+    // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
+    // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
+    // 1024, so `c == 1024` always satisfies `(c & mask) == 0` in this single
+    // branch.
+    if (c & cx.native_loop_mask()) == 0 {
+        return bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc);
+    }
+    Ok(tgt)
+}
+
+#[cold]
+#[inline(never)]
+fn bc_tick_backjmp_slow(
+    cx: &mut Cx,
+    act: &mut crate::vm::Act,
+    c: i32,
+    tgt: usize,
+    backjmp_pc: usize,
+) -> RResult<usize> {
+    if c > 1023 {
+        poll(cx)?;
+        cx.bc_evalcount().set(0);
+    }
+    Ok(crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc))
+}
+
 /// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every
 /// 1024 iterations by its index.
 #[inline(always)]

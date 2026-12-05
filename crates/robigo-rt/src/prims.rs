@@ -673,6 +673,10 @@ pub struct RtState {
     /// (`crate::vm`'s `part_return`). Shared, so that the guard that
     /// restores the outer one holds it without the isolate's borrow.
     pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
+    /// Tier 1 Cranelift native JIT configuration (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
+    pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
+    /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
+    pub native_hot: crate::native_jit::HotTable,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

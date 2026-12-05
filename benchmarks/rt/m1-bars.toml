@@ -160,12 +160,11 @@ against = "gnur"
 max = 1.0
 
 [[bar]]
-# E2, unmet in M1 and owed to the native tier for hot pure closures (G8):
-# the lead's decision, docs/ledger/g3/2026-11-16-e2-fib-decision.md
+# E2, met in M6 by the Tier 1 Cranelift native JIT (0.060x today):
+# see docs/ledger/g3/2026-11-16-e2-fib-decision.md
 row = "fib"
 against = "today"
 max = 1.0
-met = false
 
 [[bar]]
 # E2

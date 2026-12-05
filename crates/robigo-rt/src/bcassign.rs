@@ -442,6 +442,68 @@ fn kind(cx: &Cx, step: Root<'_>) -> u8 {
     unsafe { *(k.sexp().std_data() as *const i32) as u8 }
 }
 
+/// If `plan` is a simple 1-index subassignment `x[idx] <- rhs` or
+/// `x[[idx]] <- rhs` (no getters, one `K_SUB`/`K_SUB2` setter, no custom
+/// promise/part codes, one untagged index expression), return
+/// `(target_sym, idx_expr, is_sub2)`. Used by the Tier 1 native loop JIT.
+///
+/// # Safety
+/// `plan` is a live assignment plan constant of a rooted code object.
+pub(crate) unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, bool)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract: `plan` is a live VECSXP plan from `compile`.
+    unsafe {
+        if plan.typ() != VECSXP || plan.std_len() as usize != PLAN_LEN {
+            return None;
+        }
+        let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let sym = el(plan, P_SYM);
+        let getters = el(plan, P_GETTERS);
+        let setters = el(plan, P_SETTERS);
+        if sym.typ() != SYMSXP
+            || getters.typ() != VECSXP
+            || getters.std_len() != 0
+            || setters.typ() != VECSXP
+            || setters.std_len() != 1
+        {
+            return None;
+        }
+        let step = el(setters, 0);
+        if step.typ() != VECSXP || step.std_len() as usize != STEP_LEN {
+            return None;
+        }
+        let k_obj = el(step, S_KIND);
+        if k_obj.typ() != INTSXP || k_obj.std_len() != 1 {
+            return None;
+        }
+        let k = *(k_obj.std_data() as *const i32) as u8;
+        if k != K_SUB && k != K_SUB2 {
+            return None;
+        }
+        if el(step, S_CODES) != nil || el(step, S_PARTS) != nil {
+            return None;
+        }
+        // call is `` `[<-`(`*tmp*`, idx, value = vexpr) ``
+        let call = el(step, S_CALL);
+        if call.typ() != LANGSXP {
+            return None;
+        }
+        let a1 = call.cdr(); // *tmp*
+        if a1 == nil || a1.typ() != LISTSXP {
+            return None;
+        }
+        let a2 = a1.cdr(); // idx
+        if a2 == nil || a2.typ() != LISTSXP || a2.tag() != nil {
+            return None;
+        }
+        let a3 = a2.cdr(); // value = vexpr
+        if a3 == nil || a3.typ() != LISTSXP || a3.cdr() != nil {
+            return None;
+        }
+        Some((sym, a2.car(), k == K_SUB2))
+    }
+}
+
 /// The complex assignment of `plan` (`super_`: `<<-`), the right-hand
 /// side's value in register `rhs`: bcEval's `STARTASSIGN`, the getter
 /// calls, the setter calls and `ENDASSIGN`; the value in `dst`.

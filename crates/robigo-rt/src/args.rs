@@ -1428,6 +1428,21 @@ pub(crate) fn apply(
     unpromise: bool,
     out: Out<'_>,
 ) -> RResult<()> {
+    if matches!(src, Source::Site(..))
+        && let Some(act) = caller
+    {
+        let fun = op.bind(cx).sexp();
+        // SAFETY: `fun` is the rooted closure; `call` is rooted; `out` is a live empty slot.
+        if unsafe { crate::native_jit::closures::may_be_native(fun) }
+            && unsafe {
+                // SAFETY: `out.root()` points to a live empty value-stack slot.
+                let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                crate::native_jit::closures::try_call(cx, act, slot, fun, call.bind(cx).sexp())
+            }?
+        {
+            return Ok(());
+        }
+    }
     // (a method called with its generic's arguments has its own instance:
     // every other call's has none of that code)
     match src {

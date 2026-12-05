@@ -34,6 +34,9 @@ fn seen(r: &mut Session, src: &str) -> Seen {
 /// compiled at its second call), which would differ between the two
 /// otherwise.
 fn both(r: &mut Session, src: &str) -> (Seen, Seen, u64) {
+    // Isolate the VM pure-closure inliner (`crate::inline`) from the Tier 1
+    // native Cranelift JIT so `inline_runs` measures `crate::inline` directly.
+    robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
     let _ = (r.run(src), r.run(src));
     let before = robigo_rt::inline_runs(r.cx());
     let on = seen(r, src);

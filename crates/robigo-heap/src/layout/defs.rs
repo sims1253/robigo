@@ -548,7 +548,7 @@ pub mod extra {
     /// other types.
     pub const TYPE_BLIND: u16 = SEEN_BY_C | MOVED | cell::AST_SOURCE | cell::FORMALS_SOURCE;
 
-    /// A closure. Free: 8-12.
+    /// A closure. Free: 9-12.
     pub mod closure {
         /// GNU R's RDEBUG (`sxpinfo.debug`).
         pub const DEBUG: u16 = 1 << 0;
@@ -579,12 +579,18 @@ pub mod extra {
         /// never cleared: a stale mark only costs an inline run, never a
         /// result.
         pub const NO_INLINE: u16 = 1 << 14;
+        /// robigo-rt's Tier 1 native JIT verdict on its attached byte code:
+        /// this closure cannot run natively (`robigo-rt`'s `native_jit`). Set
+        /// once, never cleared: a stale mark only costs a native run, never a
+        /// result.
+        pub const NO_NATIVE: u16 = 1 << 8;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             DEBUG_BITS as u64,
             BYTECODE as u64,
             JIT_CHECK as u64,
-            NO_INLINE as u64
+            NO_INLINE as u64,
+            NO_NATIVE as u64,
         ]));
     }
 

@@ -522,6 +522,14 @@ impl Cx {
         true
     }
 
+    /// Whether a user interrupt (a SIGINT or [`Cx::set_interrupt_pending`])
+    /// is waiting and interrupts are not suspended, without consuming it.
+    #[inline(always)]
+    pub fn has_pending_interrupt(&self) -> bool {
+        let st = self.ctxs();
+        !st.intr_suspended.get() && (st.intr_pending.get() || SIGINT.load(Ordering::Relaxed))
+    }
+
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
     /// of kind [`ExitKind::Interrupt`] to the top level, with no condition
     /// signalled.
