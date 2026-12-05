@@ -737,7 +737,29 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
             let l2 = libc::newlocale(libc::LC_MONETARY_MASK, mon_c.as_ptr(), l);
             if l2.is_null() { l } else { l2 }
         };
-        assert!(!loc.is_null(), "robigo: newlocale failed for C locale");
+        if loc.is_null() {
+            let max = libc::c_char::MAX as i32;
+            return LocaleConv {
+                decimal_point: b".".to_vec(),
+                thousands_sep: Vec::new(),
+                grouping: Vec::new(),
+                int_curr_symbol: Vec::new(),
+                currency_symbol: Vec::new(),
+                mon_decimal_point: Vec::new(),
+                mon_thousands_sep: Vec::new(),
+                mon_grouping: Vec::new(),
+                positive_sign: Vec::new(),
+                negative_sign: Vec::new(),
+                int_frac_digits: max,
+                frac_digits: max,
+                p_cs_precedes: max,
+                p_sep_by_space: max,
+                n_cs_precedes: max,
+                n_sep_by_space: max,
+                p_sign_posn: max,
+                n_sign_posn: max,
+            };
+        }
         let s = |cat: libc::c_int, idx: libc::c_int| -> Vec<u8> {
             let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
             if p.is_null() { Vec::new() } else { std::ffi::CStr::from_ptr(p).to_bytes().to_vec() }
@@ -747,10 +769,11 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
             if p.is_null() {
                 libc::c_char::MAX as i32
             } else {
-                // glibc stores -1 (0xff) for unspecified monetary fields and
-                // localeconv() reports CHAR_MAX (127).
-                let v = *p as i32;
-                if v == -1 { libc::c_char::MAX as i32 } else { v }
+                // glibc stores 0xff for unspecified monetary fields and
+                // localeconv() reports CHAR_MAX; compare the raw byte so this
+                // does not depend on c_char signedness.
+                let v = *p as u8 as i32;
+                if v == 0xff { libc::c_char::MAX as i32 } else { v }
             }
         };
         let res = LocaleConv {

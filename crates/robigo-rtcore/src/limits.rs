@@ -319,13 +319,13 @@ impl Cx {
         self.ctxs().intr_pending.set(true);
     }
 
-    /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], time limits
-    /// (`R_CheckTimeLimits`), then, unless interrupts are suspended, take a
-    /// pending interrupt (a SIGINT [`note_sigint`] noted, or
-    /// [`Cx::set_interrupt_pending`]) through the isolate's interrupt hook
-    /// ([`crate::Hooks::interrupt`], `onintr`): the condition system's
-    /// handlers, then its jump to the top level, or `Ok` when a handler
-    /// invoked the `resume` restart.
+    /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
+    /// interrupts are suspended (`R_interrupts_suspended`), check time limits
+    /// (`R_CheckTimeLimits`) and take a pending interrupt (a SIGINT
+    /// [`note_sigint`] noted, or [`Cx::set_interrupt_pending`]) through the
+    /// isolate's interrupt hook ([`crate::Hooks::interrupt`], `onintr`): the
+    /// condition system's handlers, then its jump to the top level, or `Ok`
+    /// when a handler invoked the `resume` restart.
     pub fn check_user_interrupt(&mut self) -> RResult<()> {
         self.check_c_stack()?;
         // R: errors.c:R_CheckUserInterrupt — suspended interrupts suppress
