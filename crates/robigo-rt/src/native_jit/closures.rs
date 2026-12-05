@@ -65,6 +65,9 @@ pub(crate) struct CompiledClosure {
     ret_ty: JType,
     /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
     self_sym: Option<Sexp>,
+    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
+    /// that must still resolve to base's bindings in `fun`'s enclosure.
+    guard_syms: Vec<Sexp>,
     /// `Cx::watched_changes()` at compile time.
     watched: u64,
 }
@@ -311,15 +314,21 @@ unsafe fn try_call_hot(
         }
     }
 
-    // 3. Validate self-recursion binding (if any) and invoke native closure!
+    // 3. Validate self-recursion & operator bindings and invoke native closure!
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, ret_ty, self_sym) = {
+    let (code_ptr, ret_ty, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return false;
         };
-        (cc.code_ptr, cc.ret_ty, cc.self_sym)
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
+        let cloenv = unsafe { fun.tag() };
+        let ok = cc.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv));
+        (cc.code_ptr, cc.ret_ty, cc.self_sym, ok)
     };
+    if !guards_ok {
+        return false;
+    }
 
     if let Some(sym) = self_sym {
         // Verify `sym` in `fun`'s enclosure (`fun.tag()`) still resolves to `fun`!
@@ -339,7 +348,7 @@ unsafe fn try_call_hot(
         status: STATUS_OK,
         visible: VIS_KEEP,
         no_inplace: u8::from(cx.no_inplace()),
-        _pad: 0,
+        op_lost: 0,
     };
 
     // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
@@ -530,6 +539,8 @@ struct ClosurePlan {
     slot_types: Vec<Option<JType>>,
     ret_ty: JType,
     self_sym: Option<Sexp>,
+    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`).
+    guard_syms: Vec<Sexp>,
     /// For each self-recursive `Op::Call` PC: compiled argument expressions.
     self_calls: HashMap<usize, Vec<SelfArgExpr>>,
     reg_types_before: Vec<Vec<Option<JType>>>,
@@ -573,6 +584,7 @@ unsafe fn analyze_closure(
     // the body contains a loop (`BackJmp`). Small non-recursive, loop-free closures
     // are already handled faster by `crate::inline::site` with zero FFI crossing.
     let mut self_sym: Option<Sexp> = None;
+    let mut guard_syms: Vec<Sexp> = Vec::new();
     let mut has_loop = false;
     let mut fun_reg_is_self: Vec<bool> = vec![false; v.nregs];
     let mut self_calls: HashMap<usize, Vec<SelfArgExpr>> = HashMap::new();
@@ -636,8 +648,10 @@ unsafe fn analyze_closure(
                     if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
                         return None;
                     }
-                    // SAFETY: `a.car()` is a live argument expression in `call`.
-                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types) }?;
+                    // SAFETY: `a.car()` is a live argument expression in `call`; `fun.tag()` is `fun`'s enclosure.
+                    let e = unsafe {
+                        parse_self_arg_expr(cx, fun.tag(), a.car(), &shape_syms, &slot_types, &mut guard_syms)
+                    }?;
                     exprs.push(e);
                     // SAFETY: `a` is a live pairlist node.
                     a = unsafe { a.cdr() };
@@ -883,7 +897,16 @@ unsafe fn analyze_closure(
         if ret_ty == Some(rt) || self_sym.is_none() {
             let reg_types_before: Vec<Vec<Option<JType>>> =
                 reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
-            return Some(ClosurePlan { nargs, nslots, slot_types, ret_ty: rt, self_sym, self_calls, reg_types_before });
+            return Some(ClosurePlan {
+                nargs,
+                nslots,
+                slot_types,
+                ret_ty: rt,
+                self_sym,
+                guard_syms,
+                self_calls,
+                reg_types_before,
+            });
         }
         ret_ty = Some(rt);
     }
@@ -891,12 +914,15 @@ unsafe fn analyze_closure(
     None
 }
 
-/// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument.
+/// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
+/// verifying every lowered operator resolves to base's binding in `cloenv` and is not shadowed.
 unsafe fn parse_self_arg_expr(
     cx: &Cx,
+    cloenv: Sexp,
     expr: Sexp,
     shape_syms: &[Sexp],
     slot_types: &[Option<JType>],
+    guard_syms: &mut Vec<Sexp>,
 ) -> Option<SelfArgExpr> {
     let nil = cx.nil().sexp();
     // SAFETY: `expr` is a live AST node of the call constant.
@@ -921,6 +947,11 @@ unsafe fn parse_self_arg_expr(
                 if head.typ() != SYMSXP {
                     return None;
                 }
+                // S3: Reject if the operator is shadowed by a formal/local or
+                // does not resolve to base's binding in `cloenv`.
+                if shape_syms.contains(&head) || !super::loops::base_guard_ok(cx, head, cloenv) {
+                    return None;
+                }
                 let st = crate::prims::state(cx);
                 let off = st.by_sym.get(head)?;
                 let def = &st.defs[off];
@@ -928,11 +959,14 @@ unsafe fn parse_self_arg_expr(
                 if a1 == nil || a1.typ() != LISTSXP || a1.tag() != nil {
                     return None;
                 }
+                if !guard_syms.contains(&head) {
+                    guard_syms.push(head);
+                }
                 if def.name == "(" {
                     if a1.cdr() != nil {
                         return None;
                     }
-                    return parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types);
+                    return parse_self_arg_expr(cx, cloenv, a1.car(), shape_syms, slot_types, guard_syms);
                 }
                 let op = match def.name {
                     "+" => PLUSOP,
@@ -941,7 +975,7 @@ unsafe fn parse_self_arg_expr(
                     "/" => DIVOP,
                     _ => return None,
                 };
-                let e1 = parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types)?;
+                let e1 = parse_self_arg_expr(cx, cloenv, a1.car(), shape_syms, slot_types, guard_syms)?;
                 let a2 = a1.cdr();
                 if a2 == nil {
                     if op == PLUSOP || op == MINUSOP {
@@ -952,7 +986,7 @@ unsafe fn parse_self_arg_expr(
                 if a2.typ() != LISTSXP || a2.tag() != nil || a2.cdr() != nil {
                     return None;
                 }
-                let e2 = parse_self_arg_expr(cx, a2.car(), shape_syms, slot_types)?;
+                let e2 = parse_self_arg_expr(cx, cloenv, a2.car(), shape_syms, slot_types, guard_syms)?;
                 Some(SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)))
             }
             _ => None,
@@ -977,10 +1011,10 @@ unsafe fn compile_closure(
 ) -> Option<CompiledClosure> {
     // SAFETY: `code` is a live code object.
     let v = unsafe { View::of(code) };
-    let ptr_ty = inner.module.target_config().pointer_type();
+    let ptr_ty = inner.module_mut().target_config().pointer_type();
 
     // Uniform 5-param signature: `(ctx, a0, a1, a2, a3) -> u64`.
-    let mut sig = Signature::new(inner.module.target_config().default_call_conv);
+    let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
     sig.params.push(AbiParam::new(ptr_ty));
     for _ in 0..MAX_ARGS {
         sig.params.push(AbiParam::new(types::I64));
@@ -990,16 +1024,17 @@ unsafe fn compile_closure(
     let fn_id = inner.next_fn;
     inner.next_fn += 1;
     let name = format!("robigo_clos_{fn_id}");
-    let func_id: FuncId = inner.module.declare_function(&name, Linkage::Local, &sig).ok()?;
+    let func_id: FuncId = inner.module_mut().declare_function(&name, Linkage::Local, &sig).ok()?;
 
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let self_ref: FuncRef = inner.module.declare_func_in_func(func_id, &mut inner.cl_ctx.func);
-    let poll_ref = inner.module.declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
-    let pow_ref = inner.module.declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
-    let fmod_ref = inner.module.declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
-    let floor_ref = inner.module.declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+    let self_ref: FuncRef = inner.module.as_mut().unwrap().declare_func_in_func(func_id, &mut inner.cl_ctx.func);
+    let poll_ref =
+        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
+    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
+    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
@@ -1165,7 +1200,8 @@ unsafe fn compile_closure(
                     let exprs = &plan.self_calls[&pc];
                     let mut call_args = [fb.ins().iconst(types::I64, 0); MAX_ARGS];
                     for (k, ex) in exprs.iter().enumerate() {
-                        let val = emit_self_arg(&mut fb, ex, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
+                        let val =
+                            emit_self_arg(&mut fb, ctx_ptr, ex, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
                         call_args[k] = match ex.ty() {
                             JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), val),
                             _ => fb.ins().uextend(types::I64, val),
@@ -1205,7 +1241,19 @@ unsafe fn compile_closure(
                         } else {
                             JType::Int
                         };
-                    let res = emit_arith(&mut fb, ins.g as u8, vb, tb, vc, tc, bail_blk, pow_ref, fmod_ref, floor_ref);
+                    let res = emit_arith(
+                        &mut fb,
+                        ctx_ptr,
+                        ins.g as u8,
+                        vb,
+                        tb,
+                        vc,
+                        tc,
+                        bail_blk,
+                        pow_ref,
+                        fmod_ref,
+                        floor_ref,
+                    );
                     write_reg(&mut fb, ins.a, res_ty, res);
                     if ins.fl & F_VIS != 0 {
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
@@ -1397,31 +1445,39 @@ unsafe fn compile_closure(
         fb.ins().return_(&[z64]);
 
         fb.seal_all_blocks();
-        fb.finalize(inner.module.target_config());
+        fb.finalize(inner.module.as_ref().unwrap().target_config());
     }
 
     if cfg.dump {
         eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
     }
 
-    if let Err(e) = inner.module.define_function(func_id, &mut inner.cl_ctx) {
+    if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
         return None;
     }
-    if inner.module.finalize_definitions().is_err() {
+    if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
-    let raw_ptr = inner.module.get_finalized_function(func_id);
+    let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is finalized Cranelift code matching `ClosureFn`.
     let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };
 
-    Some(CompiledClosure { code_ptr, ret_ty: plan.ret_ty, self_sym: plan.self_sym, watched: cx.watched_changes() })
+    Some(CompiledClosure {
+        code_ptr,
+        ret_ty: plan.ret_ty,
+        self_sym: plan.self_sym,
+        guard_syms: plan.guard_syms.clone(),
+        watched: cx.watched_changes(),
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_self_arg(
     fb: &mut FunctionBuilder,
+    ctx_ptr: CValue,
     ex: &SelfArgExpr,
     slot_vars: &[Option<Variable>],
     bail: Block,
@@ -1435,7 +1491,7 @@ fn emit_self_arg(
         SelfArgExpr::ConstLgl(l) => fb.ins().iconst(types::I32, *l as i64),
         SelfArgExpr::Slot(idx, _) => fb.use_var(slot_vars[*idx].unwrap()),
         SelfArgExpr::Unary(op, inner) => {
-            let v = emit_self_arg(fb, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
             let t = inner.ty();
             if *op == PLUSOP {
                 v
@@ -1449,13 +1505,13 @@ fn emit_self_arg(
             }
         }
         SelfArgExpr::Binary(op, a, b) => {
-            let va = emit_self_arg(fb, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
-            let vb = emit_self_arg(fb, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let va = emit_self_arg(fb, ctx_ptr, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let vb = emit_self_arg(fb, ctx_ptr, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
             let ta = a.ty();
             let tb = b.ty();
             // Promote to real if needed by emit_arith.
             let _ = emit_int_to_real;
-            emit_arith(fb, *op, va, ta, vb, tb, bail, pow_ref, fmod_ref, floor_ref)
+            emit_arith(fb, ctx_ptr, *op, va, ta, vb, tb, bail, pow_ref, fmod_ref, floor_ref)
         }
     }
 }

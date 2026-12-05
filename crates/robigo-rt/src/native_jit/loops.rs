@@ -17,10 +17,10 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    FOR_DESC_SIZE, ForDesc, JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEOPT_PC, OFF_CTX_POLL_PTR,
-    OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_CUR_VAL, OFF_FOR_DATA, OFF_FOR_IDX, OFF_FOR_LEN, OFF_FOR_START,
-    OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE,
-    VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
+    FOR_DESC_SIZE, ForDesc, JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEOPT_PC, OFF_CTX_OP_LOST,
+    OFF_CTX_POLL_PTR, OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_CUR_VAL, OFF_FOR_DATA, OFF_FOR_IDX, OFF_FOR_LEN,
+    OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK,
+    VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
 };
 use super::{LOOP_THRESHOLD, ensure_engine};
 use crate::code::View;
@@ -968,7 +968,7 @@ fn probe_for_elem_type(act: &Act, state_reg: Reg) -> Option<JType> {
     }
 }
 
-fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
+pub(crate) fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
     // SAFETY: `sym` is immortal, `rho` is rooted, `base_env` is immortal.
     unsafe {
         let base = cx.base_env().sexp();
@@ -997,8 +997,8 @@ fn compile_loop(
     plan: &LoopPlan,
     cfg: super::Config,
 ) -> Option<CompiledLoop> {
-    let ptr_ty = inner.module.target_config().pointer_type();
-    let mut sig = Signature::new(inner.module.target_config().default_call_conv);
+    let ptr_ty = inner.module_mut().target_config().pointer_type();
+    let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
     // (ctx, scalars, scalars_dirty, vecs, fors, regs_out)
     for _ in 0..6 {
         sig.params.push(AbiParam::new(ptr_ty));
@@ -1007,15 +1007,16 @@ fn compile_loop(
     let fn_id = inner.next_fn;
     inner.next_fn += 1;
     let name = format!("robigo_loop_{fn_id}");
-    let func_id = inner.module.declare_function(&name, Linkage::Local, &sig).ok()?;
+    let func_id = inner.module_mut().declare_function(&name, Linkage::Local, &sig).ok()?;
 
     inner.cl_ctx.clear();
     inner.cl_ctx.func.signature = sig;
 
-    let poll_ref = inner.module.declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
-    let pow_ref = inner.module.declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
-    let fmod_ref = inner.module.declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
-    let floor_ref = inner.module.declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+    let poll_ref =
+        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
+    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
+    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
 
     let len = plan.end - plan.head + 1;
     let mut deopt_map: HashMap<usize, DeoptPoint> = HashMap::new();
@@ -1199,7 +1200,8 @@ fn compile_loop(
                     let vc = read_reg(&mut fb, ins.c, tc);
                     let res_ty = arith_result_type(ins.g as u8, tb, tc);
                     let deopt = make_deopt(pc, &mut fb);
-                    let res = emit_arith(&mut fb, ins.g as u8, vb, tb, vc, tc, deopt, pow_ref, fmod_ref, floor_ref);
+                    let res =
+                        emit_arith(&mut fb, ctx_ptr, ins.g as u8, vb, tb, vc, tc, deopt, pow_ref, fmod_ref, floor_ref);
                     write_reg(&mut fb, ins.a, res_ty, res);
                     if ins.fl & F_VIS != 0 {
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
@@ -1388,10 +1390,15 @@ fn compile_loop(
                     fb.switch_to_block(after_poll);
 
                     // 2. `bc_evalcount` tick (poll helper every 1024 back-edges).
+                    // Only store the incremented count on the fast (<= 1023)
+                    // path: if `slow_poll` deopts to `BackJmp`, `ctx.bc_evalcount`
+                    // retains the pre-increment count (1023) so the VM's
+                    // `bc_tick_backjmp` increments 1023 -> 1024 and fires the
+                    // pending poll immediately.
                     let cnt = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
                     let cnt1 = fb.ins().iadd_imm_s(cnt, 1);
-                    fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
                     let over = fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cnt1, 1023);
+                    let fast_store = fb.create_block();
                     let slow_poll = fb.create_block();
                     let tgt = ins.target();
                     let tgt_blk = if tgt >= plan.head && tgt <= plan.end {
@@ -1399,7 +1406,10 @@ fn compile_loop(
                     } else {
                         get_exit_blk(tgt, &mut exit_blks, &mut fb)
                     };
-                    fb.ins().brif(over, slow_poll, &[], tgt_blk, &[]);
+                    fb.ins().brif(over, slow_poll, &[], fast_store, &[]);
+                    fb.switch_to_block(fast_store);
+                    fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.ins().jump(tgt_blk, &[]);
                     fb.switch_to_block(slow_poll);
                     let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
                     let call = fb.ins().call(poll_ref, &[cx_p]);
@@ -1701,23 +1711,23 @@ fn compile_loop(
         }
 
         fb.seal_all_blocks();
-        fb.finalize(inner.module.target_config());
+        fb.finalize(inner.module.as_ref().unwrap().target_config());
     }
 
     if cfg.dump {
         eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
     }
 
-    if let Err(e) = inner.module.define_function(func_id, &mut inner.cl_ctx) {
+    if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
         if cfg.verify {
             panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
         }
         return None;
     }
-    if inner.module.finalize_definitions().is_err() {
+    if inner.module_mut().finalize_definitions().is_err() {
         return None;
     }
-    let raw_ptr = inner.module.get_finalized_function(func_id);
+    let raw_ptr = inner.module_mut().get_finalized_function(func_id);
     // SAFETY: `raw_ptr` is the finalized JIT function matching `LoopFn`'s ABI.
     let code_ptr: LoopFn = unsafe { std::mem::transmute(raw_ptr) };
 
@@ -1830,6 +1840,7 @@ pub(crate) fn emit_logic(fb: &mut FunctionBuilder, is_and: bool, a: CValue, b: C
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_arith(
     fb: &mut FunctionBuilder,
+    ctx_ptr: CValue,
     op: u8,
     a: CValue,
     ta: JType,
@@ -1849,13 +1860,16 @@ pub(crate) fn emit_arith(
             MINUSOP => fb.ins().fsub(fa, fbv),
             TIMESOP => fb.ins().fmul(fa, fbv),
             DIVOP => fb.ins().fdiv(fa, fbv),
-            POWOP => {
-                let c = fb.ins().call(pow_ref, &[fa, fbv]);
-                fb.inst_results(c)[0]
-            }
-            MODOP => {
-                let c = fb.ins().call(fmod_ref, &[fa, fbv]);
-                fb.inst_results(c)[0]
+            POWOP | MODOP => {
+                let helper = if op == POWOP { pow_ref } else { fmod_ref };
+                let c = fb.ins().call(helper, &[ctx_ptr, fa, fbv]);
+                let v = fb.inst_results(c)[0];
+                let lost = fb.ins().load(types::I8, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_OP_LOST);
+                let lost_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, lost, 0);
+                let ok_blk = fb.create_block();
+                fb.ins().brif(lost_nz, deopt, &[], ok_blk, &[]);
+                fb.switch_to_block(ok_blk);
+                v
             }
             IDIVOP => {
                 let c = fb.ins().call(floor_ref, &[fa, fbv]);
@@ -1988,18 +2002,31 @@ fn run_compiled_loop(cx: &mut Cx, act: &mut Act, v: &View, key: &LoopKey, cfg: s
     let no_inplace = cx.no_inplace();
 
     for (vi, vs) in vars.iter().enumerate() {
+        // S1: every deferred write (`SetVar` / `ForStep`) must target a writable
+        // local slot (not locked, active, pending, aliased, or an unbound slot
+        // in a locked frame). Otherwise fall back to the VM so R's exact error
+        // is raised at the right iteration.
+        if vs.written {
+            if vs.slot == 0 {
+                return None;
+            }
+            // SAFETY: `rho` and `v.shape` are live; `vs.slot - 1` is in-bounds for `v.shape`.
+            if !unsafe { cx.frame_slot_writable_raw(rho, v.shape, vs.slot as usize - 1, true) } {
+                return None;
+            }
+        }
         if !vs.needs_entry {
             continue;
         }
         // SAFETY: `rho` and `v.shape` are live, `vs.sym` is immortal.
-        let b = unsafe {
+        let (is_local, b) = unsafe {
             if vs.slot != 0 {
                 match cx.frame_slot_raw(rho, v.shape, vs.slot as usize - 1) {
-                    Some(b) => b,
-                    None => cx.var_lookup_raw(vs.sym, rho),
+                    Some(b) => (true, b),
+                    None => (false, cx.var_lookup_raw(vs.sym, rho)),
                 }
             } else {
-                cx.var_lookup_skip_raw(vs.sym, rho, v.shape)
+                (false, cx.var_lookup_skip_raw(vs.sym, rho, v.shape))
             }
         };
         match (vs.ty, b) {
@@ -2035,10 +2062,14 @@ fn run_compiled_loop(cx: &mut Cx, act: &mut Act, v: &View, key: &LoopKey, cfg: s
                 if unsafe { probe_sexp_type(cx, x) } != Some(vs.ty) {
                     return None;
                 }
-                // Writable ONLY if local (`vs.slot != 0`), unshared (`refcnt <= 1`),
-                // not traced (`!traced`), and `!cx.no_inplace()`.
+                // S2: Writable ONLY if the binding actually lives in `rho`'s own
+                // writable local slot (not inherited from an enclosing env and
+                // not locked/active/pending), unshared (`refcnt <= 1`), not
+                // traced (`!traced`), and `!cx.no_inplace()`.
                 let writable = !no_inplace
-                    && vs.slot != 0
+                    && is_local
+                    // SAFETY: `rho` and `v.shape` are live; `is_local` implies `vs.slot != 0`.
+                    && unsafe { cx.frame_slot_writable_raw(rho, v.shape, vs.slot as usize - 1, false) }
                     // SAFETY: `x` is a live standard vector.
                     && unsafe { x.refcnt() <= 1 && (x.extra() & robigo_heap::extra::vector::TRACE == 0) };
                 vecs[vs.buf_idx] = VecDesc {
@@ -2118,7 +2149,7 @@ fn run_compiled_loop(cx: &mut Cx, act: &mut Act, v: &View, key: &LoopKey, cfg: s
         status: STATUS_OK,
         visible: VIS_KEEP,
         no_inplace: u8::from(no_inplace),
-        _pad: 0,
+        op_lost: 0,
     };
 
     // 4. Call the compiled native loop!

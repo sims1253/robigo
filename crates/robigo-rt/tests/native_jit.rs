@@ -271,3 +271,84 @@ fn shadowed_builtin_invalidates_native_closure() {
     "#;
     assert_eq!(jit.val(shadow), vm.val(shadow));
 }
+
+#[test]
+fn locked_binding_write_is_not_swallowed() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S1: locked local binding must raise the exact VM error, not return a stale value.
+    let code = r#"
+        env_here <- function() .Internal(environment(NULL))
+        f <- function() {
+            x <- 0
+            .Internal(lockBinding(quote(x), env_here()))
+            for (i in 1:5) x <- x + 1
+            x
+        }
+        f()
+    "#;
+    assert_eq!(jit.err(code), vm.err(code));
+    assert!(jit.err(code).contains("locked binding"));
+}
+
+#[test]
+fn inherited_vector_subassign_does_not_mutate_enclosing() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S2: an empty local slot that resolves to an enclosing vector must NOT be
+    // mutated in place; the enclosing vector must remain untouched.
+    let code = r#"
+        x <- c(1, 2, 3, 4, 5)
+        f <- function() {
+            for (i in 1:5) {
+                if (i == 3L) x[i] <- 88
+            }
+            x
+        }
+        local_x <- f()
+        c(local_x[3], x[3])
+    "#;
+    assert_eq!(jit.val(code), vm.val(code));
+    assert_eq!(jit.val("x[3]"), real(3.0));
+}
+
+#[test]
+fn shadowed_operator_before_first_call_prevents_native_self_call() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S3: `-` shadowed BEFORE the first call to `fib` must not be bypassed by
+    // recursive argument lowering.
+    let code = r#"
+        `-` <- function(a, b) 0
+        fib <- function(n) if (n < 2) n else fib(n - 1) + fib(n - 2)
+        g <- function() { s <- 0; for (i in 1:5) s <- s + fib(6); s }
+        g()
+    "#;
+    assert_eq!(jit.val(code), real(0.0));
+    assert_eq!(jit.val(code), vm.val(code));
+}
+
+#[test]
+fn real_modulus_precision_loss_warning_deopts() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S4: `%%` losing accuracy must deopt to the VM so `options(warn = 2)`
+    // turns the warning into an error.
+    let code = r#"
+        .Internal(options(list(warn = 2L)))
+        f <- function() {
+            s <- 0
+            for (i in 1:5) {
+                x <- if (i == 4L) 1e20 else 7
+                s <- x %% 3
+            }
+            s
+        }
+        f()
+    "#;
+    assert_eq!(jit.err(code), vm.err(code));
+}

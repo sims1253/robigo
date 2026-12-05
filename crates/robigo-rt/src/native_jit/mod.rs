@@ -130,7 +130,7 @@ pub struct Engine {
 }
 
 pub(crate) struct EngineInner {
-    pub(crate) module: JITModule,
+    pub(crate) module: Option<JITModule>,
     pub(crate) builder_ctx: FunctionBuilderContext,
     pub(crate) cl_ctx: cranelift_codegen::Context,
     pub(crate) helpers: Helpers,
@@ -138,6 +138,29 @@ pub(crate) struct EngineInner {
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) stats: Stats,
+}
+
+impl EngineInner {
+    #[inline]
+    pub(crate) fn module_mut(&mut self) -> &mut JITModule {
+        self.module.as_mut().expect("robigo: JITModule used after drop")
+    }
+}
+
+impl Drop for Engine {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut();
+        // Drop all compiled function-pointer tables before unmapping their code.
+        inner.loops.clear();
+        inner.closures.clear();
+        if let Some(module) = inner.module.take() {
+            // SAFETY: `Engine` is dropped only during isolate teardown after
+            // every compiled entry point has been removed from `loops` and
+            // `closures` and no native JIT frame is active on the stack.
+            unsafe { module.free_memory() };
+        }
+    }
 }
 
 impl Engine {
@@ -169,19 +192,27 @@ impl Engine {
         let poll_check =
             module.declare_function("robigo_jit_poll_check", Linkage::Import, &sig_poll).expect("declare poll_check");
 
+        let mut sig_ctx_f64_2 = Signature::new(module.target_config().default_call_conv);
+        sig_ctx_f64_2.params.push(AbiParam::new(ptr_ty));
+        sig_ctx_f64_2.params.push(AbiParam::new(types::F64));
+        sig_ctx_f64_2.params.push(AbiParam::new(types::F64));
+        sig_ctx_f64_2.returns.push(AbiParam::new(types::F64));
+        let r_pow =
+            module.declare_function("robigo_jit_r_pow", Linkage::Import, &sig_ctx_f64_2).expect("declare r_pow");
+        let myfmod =
+            module.declare_function("robigo_jit_myfmod", Linkage::Import, &sig_ctx_f64_2).expect("declare myfmod");
+
         let mut sig_f64_2 = Signature::new(module.target_config().default_call_conv);
         sig_f64_2.params.push(AbiParam::new(types::F64));
         sig_f64_2.params.push(AbiParam::new(types::F64));
         sig_f64_2.returns.push(AbiParam::new(types::F64));
-        let r_pow = module.declare_function("robigo_jit_r_pow", Linkage::Import, &sig_f64_2).expect("declare r_pow");
-        let myfmod = module.declare_function("robigo_jit_myfmod", Linkage::Import, &sig_f64_2).expect("declare myfmod");
         let myfloor =
             module.declare_function("robigo_jit_myfloor", Linkage::Import, &sig_f64_2).expect("declare myfloor");
 
         let cl_ctx = module.make_context();
         Engine {
             inner: RefCell::new(EngineInner {
-                module,
+                module: Some(module),
                 builder_ctx: FunctionBuilderContext::new(),
                 cl_ctx,
                 helpers: Helpers { poll_check, r_pow, myfmod, myfloor },

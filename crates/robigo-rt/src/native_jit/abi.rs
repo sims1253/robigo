@@ -75,7 +75,9 @@ pub struct JitCtx {
     pub visible: u8,
     /// Nonzero when `ROBIGO_NO_INPLACE=1` is active (forbids in-place vector writes).
     pub no_inplace: u8,
-    pub _pad: u8,
+    /// Set to `1` by `jit_r_pow` / `jit_myfmod` when `arith::real_op_lost`
+    /// indicates a precision-loss warning must be emitted by the VM.
+    pub op_lost: u8,
 }
 
 pub const OFF_CTX_CX: i32 = offset_of!(JitCtx, cx) as i32;
@@ -86,6 +88,7 @@ pub const OFF_CTX_DEOPT_PC: i32 = offset_of!(JitCtx, deopt_pc) as i32;
 pub const OFF_CTX_STATUS: i32 = offset_of!(JitCtx, status) as i32;
 pub const OFF_CTX_VISIBLE: i32 = offset_of!(JitCtx, visible) as i32;
 pub const OFF_CTX_NO_INPLACE: i32 = offset_of!(JitCtx, no_inplace) as i32;
+pub const OFF_CTX_OP_LOST: i32 = offset_of!(JitCtx, op_lost) as i32;
 
 /// Descriptor for a plain standard-storage vector (`REALSXP` or `INTSXP`)
 /// passed into a compiled loop.
@@ -155,24 +158,43 @@ pub const FOR_DESC_SIZE: i32 = size_of::<ForDesc>() as i32;
 /// # Safety
 /// `cx_ptr` must point to a valid `&Cx` on the caller's stack for the duration
 /// of the native call.
-pub extern "C" fn jit_poll_check(cx_ptr: *const std::ffi::c_void) -> i32 {
+pub(crate) unsafe extern "C" fn jit_poll_check(cx_ptr: *const std::ffi::c_void) -> i32 {
     // SAFETY: `JitCtx::cx` points to the live `&Cx` local on the caller's
     // stack, and we perform only read-only checks.
     let cx: &Cx = unsafe { *(cx_ptr as *const &Cx) };
     if cx.safepoint_pending() || cx.finalizers_pending() || cx.has_pending_interrupt() { 1 } else { 0 }
 }
 
-/// Helper for double power `a ^ b` using GNU R's exact `R_pow` semantics.
-pub extern "C" fn jit_r_pow(a: f64, b: f64) -> f64 {
-    robigo_numerics::r_pow(a, b)
+/// Helper for double power `a ^ b` using GNU R's exact `real_op_lost`
+/// semantics; sets `ctx.op_lost = 1` when the VM must emit a warning.
+///
+/// # Safety
+/// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
+/// duration of the call.
+pub(crate) unsafe extern "C" fn jit_r_pow(ctx: *mut JitCtx, a: f64, b: f64) -> f64 {
+    let (v, lost) =
+        robigo_rtbuiltins::kernel::arith::real_op_lost(robigo_rtbuiltins::kernel::arith::ArithOp::Pow, a, b, true);
+    // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
+    unsafe { (*ctx).op_lost = u8::from(lost) };
+    v
 }
 
-/// Helper for `a %% b` on doubles using GNU R's `myfmod`.
-pub extern "C" fn jit_myfmod(a: f64, b: f64) -> f64 {
-    robigo_numerics::arith::myfmod(a, b)
+/// Helper for `a %% b` on doubles using GNU R's exact `real_op_lost`
+/// semantics; sets `ctx.op_lost = 1` when the VM must emit the precision-loss
+/// warning.
+///
+/// # Safety
+/// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
+/// duration of the call.
+pub(crate) unsafe extern "C" fn jit_myfmod(ctx: *mut JitCtx, a: f64, b: f64) -> f64 {
+    let (v, lost) =
+        robigo_rtbuiltins::kernel::arith::real_op_lost(robigo_rtbuiltins::kernel::arith::ArithOp::Mod, a, b, true);
+    // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
+    unsafe { (*ctx).op_lost = u8::from(lost) };
+    v
 }
 
 /// Helper for `a %/% b` on doubles using GNU R's `myfloor`.
-pub extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
+pub(crate) extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
     robigo_numerics::arith::myfloor(a, b)
 }
