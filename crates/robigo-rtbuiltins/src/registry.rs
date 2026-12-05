@@ -7,8 +7,8 @@
 
 use crate::{
     apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, dist,
-    envir, errors, glob, grep, identical, is, logic, math, maththreads, options, paste, random, raw, relop, rng, seq,
-    sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
+    envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, random, raw, relop,
+    rng, seq, sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
 };
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
@@ -320,6 +320,9 @@ pub static BUILTINS: &[Builtin] = &[
     op!("row", 1, array::do_rowscols, 11, 1, FUNCALL, Pure),
     op!("col", 2, array::do_rowscols, 11, 1, FUNCALL, Pure),
     row("asplit", array::do_asplit, 0, 11, 8, FUNCALL, Pure),
+    row("diag", array::do_diag, 0, 11, 3, FUNCALL, Pure),
+    row("backsolve", array::do_backsolve, 0, 11, 5, FUNCALL, Pure),
+    row("max.col", array::do_maxcol, 0, 11, 2, FUNCALL, Rng),
     // bind.c
     row("c", bind::do_c, 0, 1, -1, FUNCALL, Pure),
     row("unlist", bind::do_unlist, 0, 11, 3, FUNCALL, Pure),
@@ -742,6 +745,34 @@ pub static BUILTINS: &[Builtin] = &[
     // eval.c (the isolate's math thread counts)
     row("setNumMathThreads", maththreads::do_setnumthreads, 0, 11, 1, FUNCALL, Env),
     row("setMaxNumMathThreads", maththreads::do_setmaxnumthreads, 0, 11, 1, FUNCALL, Env),
+    // modules/lapack/Lapack.c
+    row("La_qr_cmplx", lapack::do_la_qr_cmplx, 0, 11, 1, FUNCALL, Pure),
+    row("La_rs", lapack::do_la_rs, 5, 11, 2, FUNCALL, Pure),
+    row("La_rs_cmplx", lapack::do_la_rs_cmplx, 51, 11, 2, FUNCALL, Pure),
+    row("La_rg", lapack::do_la_rg, 3, 11, 2, FUNCALL, Pure),
+    row("La_rg_cmplx", lapack::do_la_rg_cmplx, 41, 11, 2, FUNCALL, Pure),
+    row("La_dlange", lapack::do_la_dlange, 6, 11, 2, FUNCALL, Pure),
+    row("La_dgecon", lapack::do_la_dgecon, 7, 11, 2, FUNCALL, Pure),
+    row("La_dtrcon", lapack::do_la_dtrcon, 8, 11, 2, FUNCALL, Pure),
+    row("La_dtrcon3", lapack::do_la_dtrcon3, 81, 11, 3, FUNCALL, Pure),
+    row("La_zlange", lapack::do_la_zlange, 61, 11, 2, FUNCALL, Pure),
+    row("La_zgecon", lapack::do_la_zgecon, 9, 11, 2, FUNCALL, Pure),
+    row("La_ztrcon", lapack::do_la_ztrcon, 10, 11, 2, FUNCALL, Pure),
+    row("La_ztrcon3", lapack::do_la_ztrcon3, 13, 11, 3, FUNCALL, Pure),
+    row("La_solve_cmplx", lapack::do_la_solve_cmplx, 11, 11, 3, FUNCALL, Pure),
+    row("La_solve", lapack::do_la_solve, 100, 11, 3, FUNCALL, Pure),
+    row("La_qr", lapack::do_la_qr, 101, 11, 1, FUNCALL, Pure),
+    row("La_chol", lapack::do_la_chol, 200, 11, 3, FUNCALL, Pure),
+    row("La_chol2inv", lapack::do_la_chol2inv, 201, 11, 2, FUNCALL, Pure),
+    row("qr_coef_real", lapack::do_qr_coef_real, 300, 11, 2, FUNCALL, Pure),
+    row("qr_qy_real", lapack::do_qr_qy_real, 301, 11, 3, FUNCALL, Pure),
+    row("det_ge_real", lapack::do_det_ge_real, 302, 11, 2, FUNCALL, Pure),
+    row("qr_coef_cmplx", lapack::do_qr_coef_cmplx, 303, 11, 2, FUNCALL, Pure),
+    row("qr_qy_cmplx", lapack::do_qr_qy_cmplx, 304, 11, 3, FUNCALL, Env),
+    row("La_svd", lapack::do_la_svd, 400, 11, 5, FUNCALL, Env),
+    row("La_svd_cmplx", lapack::do_la_svd_cmplx, 401, 11, 5, FUNCALL, Env),
+    row("La_version", lapack::do_la_version, 1000, 11, 0, FUNCALL, Pure),
+    row("La_library", lapack::do_la_library, 1001, 11, 0, FUNCALL, Pure),
 ];
 
 /// The row named `name`: among the `.Internal`s (`internal` `Some(true)`)

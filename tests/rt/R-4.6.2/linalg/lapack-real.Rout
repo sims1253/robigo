@@ -1,0 +1,130 @@
+[1] 1.438447 5.561553
+          [,1]      [,2]
+[1,] 0.6154122 0.7882054
+[2,] 0.7882054 0.6154122
+[1] "values"
+[1] 1.438447 5.561553
+[1] 0+1i 0-1i
+[1] 2 2
+[1] "values"  "vectors"
+[1] TRUE
+[1] 5.561553 1.438447
+[1] 9.5080320 0.7728696
+[1] 3 2
+[1] 2 2
+[1] "qr"    "rank"  "qraux" "pivot"
+[[1]]
+[1] "r1" "r2"
+
+[[2]]
+[1] "c1" "c2"
+
+[1] 2
+[1] 1 2
+       [,1]  [,2]
+[1,] -0.125 0.125
+[2,]  0.750 1.250
+          [,1]      [,2]
+[1,] -1.788854 -4.472136
+[2,]  1.341641  2.236068
+          [,1]      [,2]
+[1,] -1.788854 -4.472136
+[2,]  1.341641  2.236068
+       r1    r2
+c1  0.375 -0.25
+c2 -0.250  0.50
+    c1     c2 
+-0.125  0.750 
+[1] "Lapack routine dgesv: system is exactly singular: U[2,2] = 0"
+   c1       c2
+r1  2 1.000000
+r2  0 1.414214
+       [,1]  [,2]
+[1,]  0.375 -0.25
+[2,] -0.250  0.50
+[1] 1
+[1] 1 2
+$modulus
+[1] 2.079442
+attr(,"logarithm")
+[1] TRUE
+
+$sign
+[1] 1
+
+attr(,"class")
+[1] "det"
+$modulus
+[1] 8
+attr(,"logarithm")
+[1] FALSE
+
+$sign
+[1] 1
+
+attr(,"class")
+[1] "det"
+$modulus
+[1] 0
+attr(,"logarithm")
+[1] FALSE
+
+$sign
+[1] 1
+
+attr(,"class")
+[1] "det"
+$modulus
+[1] 0
+attr(,"logarithm")
+[1] TRUE
+
+$sign
+[1] 1
+
+attr(,"class")
+[1] "det"
+$modulus
+[1] 1
+attr(,"logarithm")
+[1] FALSE
+
+$sign
+[1] 1
+
+attr(,"class")
+[1] "det"
+O 6 
+1 6 
+I 6 
+F 5.744563 
+E 5.744563 
+M 4 
+[1] 0.2222222
+[1] 0.2222222
+[1] 0.4
+[1] 0.4
+[1] 0.4
+[1] TRUE
+[1] TRUE
+[1] "'A' must be a numeric matrix"
+[1] "argument type[1]='Z' must be one of 'M','1','O','I','F' or 'E'"
+[1] "argument type[1]='X' must be 'U' or 'L'"
+[1] "'a' must be a square matrix"
+[1] "'size' argument must be a positive integer"
+[1] "argument 'logarithm' must be logical"
+[1] "BLAS/LAPACK routine 'DGETRF' gave error code -4"
+[1] "BLAS/LAPACK routine 'DGEBAL' gave error code -3"
+[1] "BLAS/LAPACK routine 'DGEBAL' gave error code -3"
+[1] "BLAS/LAPACK routine 'DGEBAL' gave error code -3"
+$values
+[1] NaN NaN
+
+$vectors
+NULL
+
+[1] TRUE
+     [,1]
+[1,]    7
+     [,1]
+[1,]    7

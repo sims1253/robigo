@@ -1,0 +1,3 @@
+Warning message:
+In chol.default(matrix(c(1, 1, 1, 1), 2, 2), pivot = TRUE) :
+  the matrix is either rank-deficient or not positive definite
