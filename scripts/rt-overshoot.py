@@ -49,7 +49,9 @@ BOUND_FLOOR = 32 << 20
 REPORT_DIR = os.path.join("benchmarks", "rt", "mem-report")
 REPORT_HEADER = re.compile(r"^# E4 report-only: (.+?); cured by: (.+)$")
 
-COLLECTIONS = re.compile(r"^robigo gc: collections (\d+)", re.M)
+# The first GC-stats line may follow an R stderr write with no trailing newline
+# (e.g. GNU R libcurl.c's REprintf("can only open URLs for reading")).
+COLLECTIONS = re.compile(r"robigo gc: collections (\d+) \(")
 OVERSHOOT = re.compile(
     r"^robigo gc: overshoot max (\d+) bytes \(live (\d+) bytes after it\), total (\d+) bytes, "
     r"over max\(32 MiB, 10% live\) (\d+)$",
