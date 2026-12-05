@@ -1,0 +1,15 @@
+[1] "logical"
+[1] 19
+ [1] "jpeg"        "png"         "tiff"        "tcltk"       "X11"        
+ [6] "aqua"        "http/ftp"    "sockets"     "libxml"      "fifo"       
+[11] "cledit"      "iconv"       "NLS"         "Rprof"       "profmem"    
+[16] "cairo"       "ICU"         "long.double" "libcurl"    
+      iconv         ICU long.double        aqua      libxml 
+       TRUE        TRUE        TRUE       FALSE       FALSE 
+[1] FALSE
+[1] "character"
+[1] 11
+ [1] "zlib"       "bzlib"      "xz"         "libdeflate" "zstd"      
+ [6] "PCRE"       "ICU"        "TRE"        "iconv"      "readline"  
+[11] "BLAS"      
+[1] TRUE

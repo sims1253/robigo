@@ -1,0 +1,37 @@
+$value
+NULL
+
+$visible
+[1] FALSE
+
+$value
+NULL
+
+$visible
+[1] FALSE
+
+[1] "invalid 'time' value"
+[1] "invalid 'time' value"
+    decimal_point     thousands_sep          grouping   int_curr_symbol 
+              "."                ""                ""                "" 
+  currency_symbol mon_decimal_point mon_thousands_sep      mon_grouping 
+               ""                ""                ""                "" 
+    positive_sign     negative_sign   int_frac_digits       frac_digits 
+               ""                ""             "127"             "127" 
+    p_cs_precedes    p_sep_by_space     n_cs_precedes    n_sep_by_space 
+            "127"             "127"             "127"             "127" 
+      p_sign_posn       n_sign_posn 
+            "127"             "127" 
+[1] TRUE
+[1] TRUE
+[1] "proc_time"
+[1] "user.self"  "sys.self"   "elapsed"    "user.child" "sys.child" 
+[1] TRUE
+[1] TRUE
+[1] "reached elapsed time limit"
+$value
+NULL
+
+$visible
+[1] FALSE
+

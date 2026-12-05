@@ -487,10 +487,20 @@ impl Glob {
     /// Match `pattern` (`GLOB_MARK`: a `/` after each directory, for
     /// `mark`), appending to the earlier matches.
     pub fn append(&mut self, pattern: &[u8], mark: bool) -> GlobRes {
+        self.append_flags(pattern, if mark { libc::GLOB_MARK } else { 0 })
+    }
+
+    /// Match `pattern` with `GLOB_NOCHECK` (for `unlink(..., expand = TRUE)`:
+    /// an unmatched pattern is kept as-is).
+    pub fn append_nocheck(&mut self, pattern: &[u8]) -> GlobRes {
+        self.append_flags(pattern, libc::GLOB_NOCHECK)
+    }
+
+    fn append_flags(&mut self, pattern: &[u8], extra: libc::c_int) -> GlobRes {
         // a pattern with a NUL in it is C's pattern up to the NUL
         let end = pattern.iter().position(|&b| b == 0).unwrap_or(pattern.len());
         let pat = std::ffi::CString::new(&pattern[..end]).expect("no NUL before end");
-        let flags = if mark { libc::GLOB_MARK } else { 0 } | if self.initialized { libc::GLOB_APPEND } else { 0 };
+        let flags = extra | if self.initialized { libc::GLOB_APPEND } else { 0 };
         let res = {
             // (fnmatch reads POSIXLY_CORRECT)
             let _env = env_read();
@@ -530,15 +540,217 @@ impl Drop for Glob {
     }
 }
 
-/// The process's file mode creation mask, read as GNU R reads it: `um =
-/// umask(0); umask(um)` (a process global: another thread creating a file
-/// in between is created with no mask, as in GNU R).
+/// Serializes the non-procfs `umask(0); umask(um)` fallback and `umask_set`
+/// so two concurrent callers can never leave the process umask at 0.
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The process's file mode creation mask, read from `/proc/self/status`
+/// (`Umask:`, parsed as raw bytes so non-UTF-8 process names cannot fail)
+/// without mutating the process mask; falls back to `umask(0); umask(um)`
+/// under `UMASK_LOCK` only if procfs is unavailable.
 pub fn umask_get() -> u32 {
+    if let Ok(bytes) = std::fs::read("/proc/self/status") {
+        for line in bytes.split(|&b| b == b'\n') {
+            if let Some(rest) = line.strip_prefix(b"Umask:")
+                && let Ok(s) = std::str::from_utf8(rest)
+                && let Ok(um) = u32::from_str_radix(s.trim(), 8)
+            {
+                return um;
+            }
+        }
+    }
+    let _g = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: umask has no preconditions.
     let um = unsafe { libc::umask(0) };
     // SAFETY: as above.
     unsafe { libc::umask(um) };
     um as u32
+}
+
+/// Set the process's file mode creation mask (`umask(mode)`), returning the
+/// previous mask.
+// R: platform.c:do_sysumask
+pub fn umask_set(mode: u32) -> u32 {
+    let _g = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: umask has no preconditions and cannot fail.
+    unsafe { libc::umask(mode as libc::mode_t) as u32 }
+}
+
+/// `access(path, modemask)` for R's `file.access(names, mode)` (`mode` is a
+/// bitmask of 1=X_OK, 2=W_OK, 4=R_OK; 0=F_OK): returns 0 on success, -1 on
+/// failure or if `path` contains a NUL byte.
+// R: platform.c:do_fileaccess
+pub fn access(path: &[u8], mode: i32) -> i32 {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return -1 };
+    let mut mask = libc::F_OK;
+    if mode & 1 != 0 {
+        mask |= libc::X_OK;
+    }
+    if mode & 2 != 0 {
+        mask |= libc::W_OK;
+    }
+    if mode & 4 != 0 {
+        mask |= libc::R_OK;
+    }
+    // SAFETY: `cpath` is a valid NUL-terminated path; access only reads it.
+    unsafe { libc::access(cpath.as_ptr(), mask) }
+}
+
+/// POSIX `EINVAL`, for callers of [`readlink`] (not a symbolic link).
+pub const EINVAL: i32 = libc::EINVAL;
+
+/// `readlink(path, buf, max_len)`: returns `Ok(bytes)` (length `max_len`
+/// signals possible truncation, as in GNU R's `do_readlink`), or `Err(errno)`
+/// on failure (`EINVAL` when `path` is not a symlink).
+// R: platform.c:do_readlink
+pub fn readlink(path: &[u8], max_len: usize) -> Result<Vec<u8>, i32> {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return Err(libc::ENOENT) };
+    let mut buf = vec![0u8; max_len];
+    // SAFETY: `cpath` is NUL-terminated; `buf` is valid for `max_len` bytes of writes.
+    let res = unsafe { libc::readlink(cpath.as_ptr(), buf.as_mut_ptr().cast(), max_len) };
+    if res < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT));
+    }
+    buf.truncate(res as usize);
+    Ok(buf)
+}
+
+/// `utimensat(AT_FDCWD, path, times, 0)` setting both atime and mtime to
+/// `(sec, nsec)`: returns `true` on success.
+// R: platform.c:do_setFileTime, copyFileTime
+pub fn utimensat(path: &[u8], sec: i64, nsec: i64) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path) else { return false };
+    let ts = libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as libc::c_long };
+    let times = [ts, ts];
+    // SAFETY: `cpath` is NUL-terminated; `times` is a valid 2-element timespec array.
+    unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) == 0 }
+}
+
+/// POSIX signals for `system(..., timeout = ...)` (`unix/sys-unix.c`).
+pub const SIGINT: i32 = libc::SIGINT;
+pub const SIGTERM: i32 = libc::SIGTERM;
+pub const SIGKILL: i32 = libc::SIGKILL;
+
+/// Send `sig` (plus `SIGCONT` when `sig != SIGKILL`) to `pid` and its process
+/// group `-pid`, matching `unix/sys-unix.c:timeout_handler`.
+// R: unix/sys-unix.c:timeout_handler
+pub fn signal_pg(pid: i32, sig: i32) {
+    if pid > 0 {
+        // SAFETY: signaling a live child and its process group has no memory-safety preconditions.
+        unsafe {
+            libc::kill(pid, sig);
+            libc::kill(-pid, sig);
+            if sig != libc::SIGKILL {
+                libc::kill(pid, libc::SIGCONT);
+                libc::kill(-pid, libc::SIGCONT);
+            }
+        }
+    }
+}
+
+/// `getrusage(RUSAGE_SELF)` and `getrusage(RUSAGE_CHILDREN)` in seconds
+/// rounded to milliseconds, as `R_getProcTime` computes them.
+// R: unix/sys-unix.c:R_getProcTime
+pub fn getrusage_times() -> (f64, f64, f64, f64) {
+    if cfg!(miri) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let to_sec = |tv: libc::timeval| tv.tv_sec as f64 + 1e-3 * (tv.tv_usec / 1000) as f64;
+    // SAFETY: zeroed rusage structs are valid out-arguments for getrusage.
+    unsafe {
+        let mut self_ru: libc::rusage = std::mem::zeroed();
+        let mut child_ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut self_ru);
+        libc::getrusage(libc::RUSAGE_CHILDREN, &mut child_ru);
+        (to_sec(self_ru.ru_utime), to_sec(self_ru.ru_stime), to_sec(child_ru.ru_utime), to_sec(child_ru.ru_stime))
+    }
+}
+
+/// The 18 fields of C's `struct lconv` that `Sys.localeconv()` returns.
+// R: platform.c:do_localeconv
+#[derive(Clone, Debug)]
+pub struct LocaleConv {
+    pub decimal_point: Vec<u8>,
+    pub thousands_sep: Vec<u8>,
+    pub grouping: Vec<u8>,
+    pub int_curr_symbol: Vec<u8>,
+    pub currency_symbol: Vec<u8>,
+    pub mon_decimal_point: Vec<u8>,
+    pub mon_thousands_sep: Vec<u8>,
+    pub mon_grouping: Vec<u8>,
+    pub positive_sign: Vec<u8>,
+    pub negative_sign: Vec<u8>,
+    pub int_frac_digits: i32,
+    pub frac_digits: i32,
+    pub p_cs_precedes: i32,
+    pub p_sep_by_space: i32,
+    pub n_cs_precedes: i32,
+    pub n_sep_by_space: i32,
+    pub p_sign_posn: i32,
+    pub n_sign_posn: i32,
+}
+
+/// Read the 18 `lconv` fields for the isolate's `LC_NUMERIC` and `LC_MONETARY`
+/// locale names via thread-safe `newlocale` + `nl_langinfo_l` (never touching
+/// glibc's shared static `localeconv()` buffer).
+// R: platform.c:do_localeconv
+pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
+    const fn nl_item(cat: libc::c_int, idx: libc::c_int) -> libc::nl_item {
+        ((cat << 16) | idx) as libc::nl_item
+    }
+    let num_c = std::ffi::CString::new(numeric).unwrap_or_else(|_| c"C".to_owned());
+    let mon_c = std::ffi::CString::new(monetary).unwrap_or_else(|_| c"C".to_owned());
+    // SAFETY: newlocale/nl_langinfo_l/freelocale operate on a private locale_t
+    // owned exclusively by this call; env_read() guards LOCPATH reads.
+    unsafe {
+        let loc = {
+            let _env = env_read();
+            let mut l = libc::newlocale(libc::LC_NUMERIC_MASK, num_c.as_ptr(), std::ptr::null_mut());
+            if l.is_null() {
+                l = libc::newlocale(libc::LC_NUMERIC_MASK, c"C".as_ptr(), std::ptr::null_mut());
+            }
+            let l2 = libc::newlocale(libc::LC_MONETARY_MASK, mon_c.as_ptr(), l);
+            if l2.is_null() { l } else { l2 }
+        };
+        assert!(!loc.is_null(), "robigo: newlocale failed for C locale");
+        let s = |cat: libc::c_int, idx: libc::c_int| -> Vec<u8> {
+            let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
+            if p.is_null() { Vec::new() } else { std::ffi::CStr::from_ptr(p).to_bytes().to_vec() }
+        };
+        let b = |cat: libc::c_int, idx: libc::c_int| -> i32 {
+            let p = libc::nl_langinfo_l(nl_item(cat, idx), loc);
+            if p.is_null() {
+                libc::c_char::MAX as i32
+            } else {
+                // glibc stores -1 (0xff) for unspecified monetary fields and
+                // localeconv() reports CHAR_MAX (127).
+                let v = *p as i32;
+                if v == -1 { libc::c_char::MAX as i32 } else { v }
+            }
+        };
+        let res = LocaleConv {
+            decimal_point: s(libc::LC_NUMERIC, 0),
+            thousands_sep: s(libc::LC_NUMERIC, 1),
+            grouping: s(libc::LC_NUMERIC, 2),
+            int_curr_symbol: s(libc::LC_MONETARY, 0),
+            currency_symbol: s(libc::LC_MONETARY, 1),
+            mon_decimal_point: s(libc::LC_MONETARY, 2),
+            mon_thousands_sep: s(libc::LC_MONETARY, 3),
+            mon_grouping: s(libc::LC_MONETARY, 4),
+            positive_sign: s(libc::LC_MONETARY, 5),
+            negative_sign: s(libc::LC_MONETARY, 6),
+            int_frac_digits: b(libc::LC_MONETARY, 7),
+            frac_digits: b(libc::LC_MONETARY, 8),
+            p_cs_precedes: b(libc::LC_MONETARY, 9),
+            p_sep_by_space: b(libc::LC_MONETARY, 10),
+            n_cs_precedes: b(libc::LC_MONETARY, 11),
+            n_sep_by_space: b(libc::LC_MONETARY, 12),
+            p_sign_posn: b(libc::LC_MONETARY, 13),
+            n_sign_posn: b(libc::LC_MONETARY, 14),
+        };
+        libc::freelocale(loc);
+        res
+    }
 }
 
 // Like the rest of this module (glibc's `bindtextdomain`,
@@ -682,16 +894,22 @@ fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
-/// The running C library's version (`gnu_get_libc_version`), read once.
-pub fn glibc_version() -> (u32, u32) {
+/// The running C library's version string (`gnu_get_libc_version`), read once.
+pub fn glibc_version_str() -> &'static str {
     unsafe extern "C" {
         fn gnu_get_libc_version() -> *const libc::c_char;
     }
-    static V: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *robigo_heap::once_excluding_fork(&V, || {
-        // SAFETY: glibc returns a static NUL-terminated string.
-        parse_glibc_version(unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_bytes())
+    static S: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    robigo_heap::once_excluding_fork(&S, || {
+        // SAFETY: glibc returns a static NUL-terminated ASCII version string.
+        unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_str().unwrap_or("")
     })
+}
+
+/// The running C library's version (`gnu_get_libc_version`), read once.
+pub fn glibc_version() -> (u32, u32) {
+    static V: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *robigo_heap::once_excluding_fork(&V, || parse_glibc_version(glibc_version_str().as_bytes()))
 }
 
 /// The embedder's grant of the process environment's writes: what lets an
@@ -1309,9 +1527,9 @@ impl TzSession {
 
 impl<'a> EnvWriter<'a> {
     /// `getenv(name)`, read while this writer holds the environment.
-    fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
+    pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
         use std::os::unix::ffi::OsStrExt;
-        if name.contains(&0) {
+        if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
             return None;
         }
         std::env::var_os(std::ffi::OsStr::from_bytes(name)).map(|v| v.as_bytes().to_vec())

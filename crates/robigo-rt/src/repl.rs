@@ -590,6 +590,8 @@ fn eval_statement(
     warnings: &[String],
     savestack: i32,
 ) -> bool {
+    // R: main.c:Rf_ReplIteration (resetTimeLimits before evaluating each top-level statement)
+    cx.reset_time_limits();
     // under PROTECT(thisExpr), then PROTECT(value) for the print
     crate::base::repl_eval_toplevel(cx, expr, Some(src), warnings, |cx| cx.global_env(), savestack, (1, 2))
 }

@@ -1,0 +1,1042 @@
+//! platform.c's file, filesystem, locale, date, sleep, capabilities and
+//! external software version builtins: `file.access`, `file.copy`,
+//! `file.show`, `file.symlink`, `list.dirs`, `Sys.readlink`, `Sys.umask`,
+//! `unlink`, `setFileTime`, `date`, `Sys.sleep`, `Sys.localeconv`,
+//! `capabilities`, `capabilitiesX11`, and `eSoftVersion`.
+
+use crate::attrib::{Attr, Attrs};
+use robigo_rtcore::clib::{self, Glob, GlobRes};
+use robigo_rtcore::types::*;
+use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, RSym, Root};
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+
+/// GNU R's `R_PATH_MAX`: Linux's `PATH_MAX`.
+pub(crate) const R_PATH_MAX: usize = 4096;
+
+/// Copy buffer size (`APPENDBUFSIZE` in platform.c).
+const COPY_BUF_SIZE: usize = 65536;
+
+/// `strerror(errno)` of an I/O error without Rust's `" (os error N)"` suffix.
+pub(crate) fn strerror(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => {
+            let s = std::io::Error::from_raw_os_error(code).to_string();
+            match s.rfind(" (os error ") {
+                Some(i) => s[..i].to_string(),
+                None => s,
+            }
+        }
+        None => e.to_string(),
+    }
+}
+
+/// `R_ExpandFileName_unix(s)`: `~` and `~user` expansion with `R_PATH_MAX` check.
+// R: sys-unix.c:R_ExpandFileName_unix
+fn expand_file_name_unix(s: &[u8]) -> (Vec<u8>, Option<String>) {
+    if s.first() != Some(&b'~') {
+        return (s.to_vec(), None);
+    }
+    let slash = s[1..].iter().position(|&c| c == b'/').map(|k| k + 1);
+    let user = &s[1..slash.unwrap_or(s.len())];
+    let home: Option<Vec<u8>> = if user.is_empty() {
+        match std::env::var_os("HOME") {
+            Some(h) if !h.is_empty() => Some(h.as_os_str().as_bytes().to_vec()),
+            _ => clib::passwd_home(None),
+        }
+    } else {
+        clib::passwd_home(Some(user))
+    };
+    let Some(home) = home else { return (s.to_vec(), None) };
+    match slash {
+        None => (home, None),
+        Some(k) => {
+            let mut v = home;
+            v.push(b'/');
+            v.extend_from_slice(&s[k + 1..]);
+            if v.len() >= R_PATH_MAX {
+                let msg =
+                    format!("expanded path length {} would be too long for\n{}\n", v.len(), String::from_utf8_lossy(s));
+                return (s.to_vec(), Some(msg));
+            }
+            (v, None)
+        }
+    }
+}
+
+/// readline's `tilde_expand_word(s)`.
+// R: readline's tilde.c:tilde_expand_word
+fn tilde_expand_word(s: &[u8]) -> Vec<u8> {
+    if s.first() != Some(&b'~') {
+        return s.to_vec();
+    }
+    let user_len = s[1..].iter().position(|&c| c == b'/').map_or(s.len(), |k| k + 1);
+    let home = if user_len == 1 {
+        match std::env::var_os("HOME") {
+            Some(h) => Some(h.as_os_str().as_bytes().to_vec()),
+            None => clib::passwd_home(None),
+        }
+        .unwrap_or_default()
+    } else {
+        match clib::passwd_home(Some(&s[1..user_len])) {
+            Some(h) => h,
+            None => return s.to_vec(),
+        }
+    };
+    [&home[..], &s[user_len..]].concat()
+}
+
+/// `R_ExpandFileName_readline(s)`.
+// R: sys-std.c:R_ExpandFileName_readline
+fn expand_file_name_readline(s: &[u8]) -> (Vec<u8>, Option<String>) {
+    let mut v = tilde_expand_word(s);
+    if v.len() >= R_PATH_MAX {
+        let msg = format!("expanded path length {} would be too long for\n{}\n", v.len(), String::from_utf8_lossy(s));
+        v.truncate(R_PATH_MAX - 1);
+        return (v, Some(msg));
+    }
+    (v, None)
+}
+
+/// `R_ExpandFileName(name)`, emitting any expansion warning.
+// R: sys-unix.c:R_ExpandFileName
+pub(crate) fn r_expand_file_name(cx: &mut Cx, name: &[u8]) -> RResult<Vec<u8>> {
+    let (c, w) = expand_file_name_readline(name);
+    if let Some(w) = w {
+        cx.warning(&w)?;
+    }
+    if c.first() != Some(&b'~') || (c.len() > 1 && c[1] != b'/') {
+        return Ok(c);
+    }
+    let (u, w2) = expand_file_name_unix(name);
+    if let Some(w) = w2 {
+        cx.warning(&w)?;
+    }
+    Ok(u)
+}
+
+/// `translateCharFP(STRING_ELT(x, i))`: native bytes or R error.
+// R: sysutils.c:translateCharFP
+pub(crate) fn translate_fp(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
+    let r = {
+        let c = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+        crate::text::to_native_fp(crate::coerce::text(c), cx.locale()).map(|b| b.into_owned())
+    };
+    r.map_err(|m| cx.error(&m))
+}
+
+/// `translateCharFP2(STRING_ELT(x, i))`: native bytes, `None` with warning if
+/// untranslatable, or error on `"bytes"` encoding.
+// R: sysutils.c:translateCharFP2
+pub(crate) fn translate_fp2(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Option<Vec<u8>>> {
+    let r = {
+        let c = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+        robigo_text::translate_char2(crate::coerce::text(c), crate::text::ctype(cx.locale())).map(|b| b.into_owned())
+    };
+    match r {
+        Ok(b) => Ok(Some(b)),
+        Err(robigo_text::Untranslatable::Bytes) => {
+            Err(cx.error("translating strings with \"bytes\" encoding is not allowed"))
+        }
+        Err(robigo_text::Untranslatable::Failed(m)) => {
+            cx.warning(&crate::text::unable_to_translate(&m))?;
+            Ok(None)
+        }
+    }
+}
+
+/// `.Internal(file.access(names, mode))`: `access(2)` on each path; 0 on
+/// success, -1 on failure or NA.
+// R: platform.c:do_fileaccess
+pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.access", true).check_arity(cx, call, args)?;
+    let fn_ = args.root(0);
+    if fn_.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'names' argument"));
+    }
+    if fn_.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "file.access() of a package ALTREP vector"));
+    }
+    let n = fn_.bind(cx).len().unwrap_or(0);
+    let mode = crate::coerce::vector::as_integer_warn(cx, args.root(1))?;
+    if !(0..=7).contains(&mode) {
+        return Err(cx.error("invalid 'mode' argument"));
+    }
+    let mut ans = Vec::with_capacity(n);
+    for i in 0..n {
+        let is_na = fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+        if is_na {
+            ans.push(-1);
+        } else if let Some(p) = translate_fp2(cx, fn_, i)? {
+            let exp = r_expand_file_name(cx, &p)?;
+            ans.push(clib::access(&exp, mode));
+        } else {
+            ans.push(-1);
+        }
+    }
+    cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+}
+
+/// Set a file's atime and mtime from an R double timestamp (`ftime`), matching
+/// GNU R's 32-bit `int` cast (`platform.c:do_setFileTime`, `copyFileTime`).
+fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
+    if !ftime.is_finite() {
+        return false;
+    }
+    let trunc = ftime.trunc();
+    if trunc < i32::MIN as f64 || trunc > i32::MAX as f64 {
+        return false;
+    }
+    let sec = trunc as i32 as i64;
+    let nsec = (1e9 * (ftime - sec as f64)) as i32 as i64;
+    clib::utimensat(path, sec, nsec)
+}
+
+/// `copyFileTime(from, to)`: copy `from`'s mtime to `to`'s atime and mtime.
+// R: platform.c:copyFileTime
+fn copy_file_time(from: &[u8], to: &[u8]) {
+    let Ok(md) = std::fs::metadata(OsStr::from_bytes(from)) else { return };
+    let ftime = md.mtime() as f64 + 1e-9 * md.mtime_nsec() as f64;
+    set_file_time_f64(to, ftime);
+}
+
+/// Recursive file/directory copy helper for `do_filecopy`.
+// R: platform.c:do_copy
+#[allow(clippy::too_many_arguments)]
+fn do_copy_one(
+    cx: &mut Cx,
+    from: &[u8],
+    name: &[u8],
+    to: &[u8],
+    over: bool,
+    recursive: bool,
+    perms: bool,
+    dates: bool,
+    depth: usize,
+) -> RResult<usize> {
+    cx.check_user_interrupt()?;
+    if depth > 100 {
+        cx.warning("too deep nesting")?;
+        return Ok(1);
+    }
+    let um = clib::umask_get();
+    let mask = 0o777 & !um;
+    if from.len() + name.len() >= R_PATH_MAX {
+        cx.warning("over-long path")?;
+        return Ok(1);
+    }
+    let mut this = Vec::with_capacity(from.len() + name.len());
+    this.extend_from_slice(from);
+    this.extend_from_slice(name);
+    let md = std::fs::metadata(OsStr::from_bytes(&this));
+    let is_dir = md.as_ref().is_ok_and(|m| m.is_dir());
+    let src_mode = md.as_ref().map_or(0, |m| m.permissions().mode());
+    if is_dir {
+        if !recursive {
+            return Ok(1);
+        }
+        if to.len() + name.len() >= R_PATH_MAX {
+            cx.warning("over-long path")?;
+            return Ok(1);
+        }
+        let mut dest = Vec::with_capacity(to.len() + name.len() + 1);
+        dest.extend_from_slice(to);
+        dest.extend_from_slice(name);
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(OsStr::from_bytes(&dest)) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                if over && std::fs::metadata(OsStr::from_bytes(&dest)).is_ok_and(|m| !m.is_dir()) {
+                    cx.warning(&format!(
+                        "cannot overwrite non-directory {} with directory {}",
+                        String::from_utf8_lossy(&dest),
+                        String::from_utf8_lossy(&this)
+                    ))?;
+                    return Ok(1);
+                }
+            } else {
+                cx.warning(&format!(
+                    "problem creating directory {}: {}",
+                    String::from_utf8_lossy(&this),
+                    strerror(&e)
+                ))?;
+                return Ok(1);
+            }
+        }
+        dest.push(b'/');
+        let mut nfail = 0usize;
+        match std::fs::read_dir(OsStr::from_bytes(&this)) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let ename = entry.file_name();
+                    let eb = ename.as_os_str().as_bytes();
+                    if eb == b"." || eb == b".." {
+                        continue;
+                    }
+                    if name.len() + 1 + eb.len() >= R_PATH_MAX {
+                        cx.warning("over-long path")?;
+                        return Ok(1);
+                    }
+                    let mut p = Vec::with_capacity(name.len() + 1 + eb.len());
+                    p.extend_from_slice(name);
+                    p.push(b'/');
+                    p.extend_from_slice(eb);
+                    nfail += do_copy_one(cx, from, &p, to, over, recursive, perms, dates, depth + 1)?;
+                }
+            }
+            Err(e) => {
+                cx.warning(&format!("problem reading directory {}: {}", String::from_utf8_lossy(&this), strerror(&e)))?;
+                nfail += 1;
+            }
+        }
+        let target_mode = if perms { src_mode & mask } else { mask };
+        let _ = std::fs::set_permissions(OsStr::from_bytes(&dest), std::fs::Permissions::from_mode(target_mode));
+        if dates {
+            copy_file_time(&this, &dest);
+        }
+        Ok(nfail)
+    } else {
+        if to.len() + name.len() >= R_PATH_MAX {
+            cx.warning("over-long path")?;
+            return Ok(1);
+        }
+        let mut dest = Vec::with_capacity(to.len() + name.len());
+        dest.extend_from_slice(to);
+        dest.extend_from_slice(name);
+        let dest_exists = std::fs::metadata(OsStr::from_bytes(&dest)).is_ok();
+        if over || !dest_exists {
+            let mut fp1 = match std::fs::File::open(OsStr::from_bytes(&this)) {
+                Ok(f) => f,
+                Err(e) => {
+                    cx.warning(&format!(
+                        "problem copying {} to {}: {}",
+                        String::from_utf8_lossy(&this),
+                        String::from_utf8_lossy(&dest),
+                        strerror(&e)
+                    ))?;
+                    return Ok(1);
+                }
+            };
+            let mut fp2 = match std::fs::File::create(OsStr::from_bytes(&dest)) {
+                Ok(f) => f,
+                Err(e) => {
+                    cx.warning(&format!(
+                        "problem copying {} to {}: {}",
+                        String::from_utf8_lossy(&this),
+                        String::from_utf8_lossy(&dest),
+                        strerror(&e)
+                    ))?;
+                    return Ok(1);
+                }
+            };
+            let mut buf = vec![0u8; COPY_BUF_SIZE];
+            loop {
+                match fp1.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if fp2.write_all(&buf[..n]).is_err() {
+                            return Ok(1);
+                        }
+                    }
+                    Err(_) => return Ok(1),
+                }
+            }
+            drop(fp1);
+            drop(fp2);
+            if perms {
+                let _ = std::fs::set_permissions(
+                    OsStr::from_bytes(&dest),
+                    std::fs::Permissions::from_mode(src_mode & mask),
+                );
+            }
+            if dates {
+                copy_file_time(&this, &dest);
+            }
+            Ok(0)
+        } else {
+            Ok(1)
+        }
+    }
+}
+
+/// `.Internal(file.copy(from, to, overwrite, recursive, copy.mode, copy.date))`.
+// R: platform.c:do_filecopy (Unix)
+pub fn do_filecopy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.copy", true).check_arity(cx, call, args)?;
+    let fn_ = args.root(0);
+    let nfiles = crate::builtin::length_mut(cx, fn_)?.unwrap_or(0);
+    let mut ans = Vec::with_capacity(nfiles);
+    if nfiles > 0 {
+        if fn_.bind(cx).sexptype() != STRSXP {
+            return Err(cx.error("invalid 'from' argument"));
+        }
+        if fn_.bind(cx).is_package_altrep() {
+            return Err(crate::util::not_yet(cx, Some(call), "file.copy() of a package ALTREP vector"));
+        }
+        let to = args.root(1);
+        if to.bind(cx).sexptype() != STRSXP || to.bind(cx).len() != Some(1) {
+            return Err(cx.error("invalid 'to' argument"));
+        }
+        if to.bind(cx).is_package_altrep() {
+            return Err(crate::util::not_yet(cx, Some(call), "file.copy() of a package ALTREP 'to'"));
+        }
+        let over = crate::util::as_logical(cx, args.get(cx, 2));
+        if over == i32::MIN {
+            return Err(cx.error("invalid 'overwrite' argument"));
+        }
+        let recursive = crate::util::as_logical(cx, args.get(cx, 3));
+        if recursive == i32::MIN {
+            return Err(cx.error("invalid 'recursive' argument"));
+        }
+        let perms = crate::util::as_logical(cx, args.get(cx, 4));
+        if perms == i32::MIN {
+            return Err(cx.error("invalid 'copy.mode' argument"));
+        }
+        let dates = crate::util::as_logical(cx, args.get(cx, 5));
+        if dates == i32::MIN {
+            return Err(cx.error("invalid 'copy.date' argument"));
+        }
+        let to_fp = translate_fp(cx, to, 0)?;
+        let q = r_expand_file_name(cx, &to_fp)?;
+        if q.len() > R_PATH_MAX - 2 {
+            return Err(cx.error("invalid 'to' argument"));
+        }
+        let mut dir = q;
+        if dir.last() != Some(&b'/') {
+            dir.push(b'/');
+        }
+        for i in 0..nfiles {
+            let is_na = fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+            let nfail = if is_na {
+                1
+            } else {
+                let fp = translate_fp(cx, fn_, i)?;
+                let mut from = r_expand_file_name(cx, &fp)?;
+                if from.len() >= R_PATH_MAX {
+                    from.truncate(R_PATH_MAX - 1);
+                }
+                if from.is_empty() {
+                    1
+                } else {
+                    if from.last() == Some(&b'/') {
+                        from.pop();
+                    }
+                    let (from_dir, name) = match from.iter().rposition(|&b| b == b'/') {
+                        Some(p) => (from[..=p].to_vec(), from[p + 1..].to_vec()),
+                        None => (b"./".to_vec(), from),
+                    };
+                    do_copy_one(cx, &from_dir, &name, &dir, over != 0, recursive != 0, perms != 0, dates != 0, 1)?
+                }
+            };
+            ans.push(Lgl((nfail == 0) as i32));
+        }
+    }
+    cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+}
+
+/// `.Internal(file.show(files, headers, title, delete.file, pager))`.
+// R: platform.c:do_fileshow, unix/sys-std.c:Rstd_ShowFiles
+pub fn do_fileshow(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.show", true).check_arity(cx, call, args)?;
+    let fn_ = args.root(0);
+    let hd = args.root(1);
+    let tl = args.root(2);
+    let dl = crate::util::as_bool2(cx, call, args.root(3))?;
+    let pg = args.root(4);
+    if fn_.bind(cx).sexptype() != STRSXP || fn_.bind(cx).len().unwrap_or(0) < 1 {
+        return Err(cx.error("invalid filename specification"));
+    }
+    let n = fn_.bind(cx).len().unwrap();
+    if hd.bind(cx).sexptype() != STRSXP || hd.bind(cx).len() != Some(n) {
+        return Err(cx.error("invalid 'headers' argument"));
+    }
+    if tl.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'title' argument"));
+    }
+    if pg.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'pager' argument"));
+    }
+    for x in [fn_, hd, tl, pg] {
+        if x.bind(cx).is_package_altrep() {
+            return Err(crate::util::not_yet(cx, Some(call), "file.show() of a package ALTREP vector"));
+        }
+    }
+    let mut files = Vec::with_capacity(n);
+    let mut headers = Vec::with_capacity(n);
+    for i in 0..n {
+        let fn_na = fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+        if fn_na {
+            return Err(cx.error("invalid filename specification"));
+        }
+        files.push(translate_fp(cx, fn_, i)?);
+        let hd_na = hd.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+        if hd_na {
+            return Err(cx.error("invalid 'headers' argument"));
+        }
+        headers.push(translate_fp(cx, hd, i)?);
+    }
+    // title: validated for translation if non-empty
+    if tl.bind(cx).len().unwrap_or(0) > 0 {
+        let c = tl.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
+        if c != cx.na_string() && !c.bytes().is_empty() {
+            let _ = translate_fp(cx, tl, 0)?;
+        }
+    }
+    let pager: Vec<u8> = if pg.bind(cx).len().unwrap_or(0) > 0 {
+        let c = pg.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
+        if c == cx.na_string() {
+            return Err(cx.error("invalid 'pager' argument"));
+        }
+        let b = c.bytes();
+        if b.is_empty() { b"more".to_vec() } else { b.to_vec() }
+    } else {
+        b"more".to_vec()
+    };
+
+    // Rstd_ShowFiles
+    if cx.temp_dir().is_none() {
+        if let Err(m) = crate::sysutils::init_temp_dir(cx, false) {
+            return Err(cx.error_call(None, &m));
+        }
+    }
+    let tmpdir = cx.temp_dir().unwrap_or_else(|| b"/tmp".to_vec());
+    let tmpfile = match crate::sysutils::r_tmpnam2(b"Rtmp", &tmpdir, b"") {
+        Ok(p) => p,
+        Err(m) => return Err(cx.error(m)),
+    };
+    if let Ok(mut tfp) = std::fs::File::create(OsStr::from_bytes(&tmpfile)) {
+        for (f, h) in files.iter().zip(headers.iter()) {
+            if !h.is_empty() {
+                let _ = tfp.write_all(h);
+                let _ = tfp.write_all(b"\n\n");
+            }
+            let exp = r_expand_file_name(cx, f)?;
+            match std::fs::read(OsStr::from_bytes(&exp)) {
+                Ok(data) => {
+                    let _ = tfp.write_all(&data);
+                    let _ = tfp.write_all(b"\n");
+                    if dl {
+                        let _ = std::fs::remove_file(OsStr::from_bytes(&exp));
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(tfp, "Cannot open file '{}': {}\n", String::from_utf8_lossy(f), strerror(&e));
+                }
+            }
+        }
+    }
+    cx.flush_console();
+    let cmd = format!("'{}' < '{}'", String::from_utf8_lossy(&pager), String::from_utf8_lossy(&tmpfile));
+    let res = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env_clear()
+        .envs(clib::env_vars())
+        .status()
+        .map_or(127, |s| s.code().unwrap_or(0));
+    if res == 127 {
+        cx.warning_call(None, "error in running command")?;
+    }
+    let _ = std::fs::remove_file(OsStr::from_bytes(&tmpfile));
+    out.set(cx, cx.nil());
+    Ok(())
+}
+
+/// `.Internal(file.symlink(from, to))`: create symbolic links.
+// R: platform.c:do_filesymlink
+pub fn do_filesymlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.symlink", true).check_arity(cx, call, args)?;
+    let (f1, f2) = (args.root(0), args.root(1));
+    if f1.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid first filename"));
+    }
+    if f2.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid second filename"));
+    }
+    if f1.bind(cx).is_package_altrep() || f2.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "file.symlink() of a package ALTREP vector"));
+    }
+    let n1 = f1.bind(cx).len().unwrap_or(0);
+    let n2 = f2.bind(cx).len().unwrap_or(0);
+    if n1 < 1 {
+        return Err(cx.error("nothing to link"));
+    }
+    if n2 < 1 {
+        return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
+    }
+    let n = n1.max(n2);
+    let mut ans = Vec::with_capacity(n);
+    for i in 0..n {
+        let na1 = f1.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % n1) == cx.na_string();
+        let na2 = f2.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % n2) == cx.na_string();
+        if na1 || na2 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let fp1 = translate_fp(cx, f1, i % n1)?;
+        let from = r_expand_file_name(cx, &fp1)?;
+        if from.len() >= R_PATH_MAX - 1 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let fp2 = translate_fp(cx, f2, i % n2)?;
+        let to = r_expand_file_name(cx, &fp2)?;
+        if to.len() >= R_PATH_MAX - 1 {
+            ans.push(Lgl(0));
+            continue;
+        }
+        let ok = match std::os::unix::fs::symlink(OsStr::from_bytes(&from), OsStr::from_bytes(&to)) {
+            Ok(()) => true,
+            Err(e) => {
+                cx.warning(&format!(
+                    "cannot symlink '{}' to '{}', reason '{}'",
+                    String::from_utf8_lossy(&from),
+                    String::from_utf8_lossy(&to),
+                    strerror(&e)
+                ))?;
+                false
+            }
+        };
+        ans.push(Lgl(ok as i32));
+    }
+    cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+}
+
+/// Recursive directory listing helper for `do_listdirs`.
+// R: platform.c:list_dirs
+fn list_dirs_rec(
+    cx: &mut Cx,
+    base: &mut Vec<u8>,
+    offset: usize,
+    recursive: bool,
+    out: &mut Vec<Vec<u8>>,
+) -> RResult<()> {
+    cx.check_user_interrupt()?;
+    let Ok(entries) = std::fs::read_dir(OsStr::from_bytes(&base[..base.len().saturating_sub(1)])) else {
+        return Ok(());
+    };
+    let orig_len = base.len();
+    for entry in entries.flatten() {
+        let ename = entry.file_name();
+        let eb = ename.as_os_str().as_bytes();
+        base.truncate(orig_len);
+        base.extend_from_slice(eb);
+        if base.len() + 1 > R_PATH_MAX {
+            cx.warning("over-long path")?;
+        }
+        if std::fs::metadata(OsStr::from_bytes(base)).is_ok_and(|m| m.is_dir()) && eb != b"." && eb != b".." {
+            out.push(base[offset..].to_vec());
+            if recursive {
+                base.push(b'/');
+                list_dirs_rec(cx, base, offset, true, out)?;
+            }
+        }
+    }
+    base.truncate(orig_len);
+    Ok(())
+}
+
+/// `.Internal(list.dirs(path, full.names, recursive))`.
+// R: platform.c:do_listdirs
+pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("list.dirs", true).check_arity(cx, call, args)?;
+    let d = args.root(0);
+    if d.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'directory' argument"));
+    }
+    if d.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "list.dirs() of a package ALTREP vector"));
+    }
+    let fullnames = crate::util::as_logical(cx, args.get(cx, 1));
+    if fullnames == i32::MIN {
+        return Err(cx.error("invalid 'full.names' argument"));
+    }
+    let recursive = crate::util::as_bool2(cx, call, args.root(2))?;
+    let n = d.bind(cx).len().unwrap_or(0);
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    for i in 0..n {
+        let is_na = d.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+        if is_na {
+            continue;
+        }
+        let Some(p) = translate_fp2(cx, d, i)? else { continue };
+        let dnp = r_expand_file_name(cx, &p)?;
+        if std::fs::read_dir(OsStr::from_bytes(&dnp)).is_err() {
+            continue;
+        }
+        if recursive {
+            if fullnames == 0 {
+                found.push(Vec::new());
+            } else {
+                found.push(dnp.clone());
+            }
+        }
+        let mut pb = dnp;
+        pb.push(b'/');
+        let offset = if fullnames != 0 { 0 } else { pb.len() };
+        list_dirs_rec(cx, &mut pb, offset, recursive, &mut found)?;
+    }
+    // R: ssort(STRING_PTR(ans), count) uses Scollate
+    let loc = cx.locale();
+    let mut sort_err = None;
+    found.sort_by(|a, b| {
+        if sort_err.is_some() {
+            return std::cmp::Ordering::Equal;
+        }
+        let sa = robigo_text::Str::new(a, robigo_text::Enc::Native);
+        let sb = robigo_text::Str::new(b, robigo_text::Enc::Native);
+        match crate::text::scollate(sa, sb, loc) {
+            Ok(ord) => ord,
+            Err(e) => {
+                sort_err = Some(e);
+                std::cmp::Ordering::Equal
+            }
+        }
+    });
+    if let Some(e) = sort_err {
+        return Err(cx.raise(e.diag(Some(call))));
+    }
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(found.len())?;
+        for (i, s) in found.iter().enumerate() {
+            ans.set(i, cx.mk_char(s, Encoding::Native)?);
+        }
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(Sys.readlink(paths))`: target of each symbolic link (`""` if not
+/// a symlink, `NA` on other errors).
+// R: platform.c:do_readlink
+pub fn do_readlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.readlink", true).check_arity(cx, call, args)?;
+    let paths = args.root(0);
+    if paths.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'paths' argument"));
+    }
+    if paths.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "Sys.readlink() of a package ALTREP vector"));
+    }
+    let n = paths.bind(cx).len().unwrap_or(0);
+    let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(p) = translate_fp2(cx, paths, i)? else {
+            results.push(None);
+            continue;
+        };
+        let exp = r_expand_file_name(cx, &p)?;
+        match clib::readlink(&exp, R_PATH_MAX) {
+            Ok(buf) => {
+                if buf.len() == R_PATH_MAX {
+                    cx.warning(&format!("possible truncation of value for element {}", i + 1))?;
+                }
+                results.push(Some(buf));
+            }
+            Err(e) if e == clib::EINVAL => results.push(Some(Vec::new())),
+            Err(_) => results.push(None),
+        }
+    }
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
+        for (i, r) in results.iter().enumerate() {
+            let c = match r {
+                Some(b) => cx.mk_char(b, Encoding::Native)?,
+                None => cx.na_string(),
+            };
+            ans.set(i, c);
+        }
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(Sys.umask(mode))`: read (`mode = NA`, visible) or set
+/// (`mode = int`, invisible) the process umask, returned as class `"octmode"`.
+// R: platform.c:do_sysumask
+pub fn do_sysumask(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.umask", true).check_arity(cx, call, args)?;
+    let mode = crate::coerce::vector::as_integer_warn(cx, args.root(0))?;
+    let (res, visible) =
+        if mode == i32::MIN { (clib::umask_get(), true) } else { (clib::umask_set(mode as u32), false) };
+    cx.set_visible(visible);
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_copy(&[res as i32])?;
+        let cls = cx.mk_string(b"octmode", Encoding::Native)?;
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Class), value: cls });
+        a.apply(cx, &mut ans)?;
+        ans.set_object(true);
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(unlink(x, recursive, force, expand))`: remove files/directories;
+/// returns 0 on success, 1 on any failure (invisible).
+// R: platform.c:do_unlink
+pub fn do_unlink(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("unlink", true).check_arity(cx, call, args)?;
+    let fn_ = args.root(0);
+    let nfiles = crate::builtin::length_mut(cx, fn_)?.unwrap_or(0);
+    let mut failures = 0usize;
+    if nfiles > 0 {
+        if fn_.bind(cx).sexptype() != STRSXP {
+            return Err(cx.error("invalid 'x' argument"));
+        }
+        if fn_.bind(cx).is_package_altrep() {
+            return Err(crate::util::not_yet(cx, Some(call), "unlink() of a package ALTREP vector"));
+        }
+        let recursive = crate::util::as_logical(cx, args.get(cx, 1));
+        if recursive == i32::MIN {
+            return Err(cx.error("invalid 'recursive' argument"));
+        }
+        let force = crate::util::as_logical(cx, args.get(cx, 2));
+        if force == i32::MIN {
+            return Err(cx.error("invalid 'force' argument"));
+        }
+        let expand = crate::util::as_logical(cx, args.get(cx, 3));
+        if expand == i32::MIN {
+            return Err(cx.error("invalid 'expand' argument"));
+        }
+        for i in 0..nfiles {
+            let is_na = fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i) == cx.na_string();
+            if is_na {
+                failures += 1;
+                continue;
+            }
+            let name = crate::text::native_elt(cx, fn_, i)?;
+            if name == b"~" {
+                continue;
+            }
+            let name = if expand != 0 { r_expand_file_name(cx, &name)? } else { name };
+            if expand != 0 {
+                let mut g = Glob::new();
+                match g.append_nocheck(&name) {
+                    GlobRes::Ok => {}
+                    GlobRes::Aborted => {
+                        cx.warning(&format!("read error on '{}'", String::from_utf8_lossy(&name)))?;
+                    }
+                    GlobRes::NoSpace => return Err(cx.error("internal out-of-memory condition")),
+                }
+                for p in g.paths() {
+                    failures += clib::r_unlink(Path::new(OsStr::from_bytes(&p)), recursive != 0, force != 0);
+                }
+            } else {
+                failures += clib::r_unlink(Path::new(OsStr::from_bytes(&name)), recursive != 0, force != 0);
+            }
+        }
+    }
+    cx.build_scalar(out, if failures > 0 { 1i32 } else { 0i32 })
+}
+
+/// `.Internal(setFileTime(path, time))`: set modification and access times of
+/// files (`utimensat`).
+// R: platform.c:do_setFileTime
+pub fn do_setfiletime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("setFileTime", true).check_arity(cx, call, args)?;
+    let paths = args.root(0);
+    if paths.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'path' argument"));
+    }
+    if paths.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "setFileTime() of a package ALTREP vector"));
+    }
+    let n = crate::coerce::xlength(paths.bind(cx));
+    cx.scope(|cx, s| {
+        let times = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(1), REALSXP, o))?;
+        if times.bind(cx).is_package_altrep() {
+            return Err(crate::util::not_yet(cx, Some(call), "setFileTime() with a package ALTREP 'time'"));
+        }
+        let m = crate::coerce::xlength(times.bind(cx));
+        if m == 0 && n > 0 {
+            return Err(cx.error("'time' must be of length at least one"));
+        }
+        let mut ans = Vec::with_capacity(n);
+        for i in 0..n {
+            let fn_ = translate_fp(cx, paths, i)?;
+            let ftime = times.bind(cx).as_vector::<f64>().unwrap().get(i % m);
+            let ok = set_file_time_f64(&fn_, ftime);
+            ans.push(Lgl(ok as i32));
+        }
+        cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+    })
+}
+
+/// `.Internal(date())`: current local date/time in POSIX `ctime` format
+/// (`"Www Mmm dd hh:mm:ss yyyy"`, 24 chars, no trailing newline).
+// R: platform.c:do_date, R_Date
+pub fn do_date(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("date", true).check_arity(cx, call, args)?;
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let tm = clib::localtime(clib::time_now()).unwrap_or_default();
+    let wday = DAYS.get(tm.wday as usize).copied().unwrap_or("???");
+    let mon = MONTHS.get(tm.mon as usize).copied().unwrap_or("???");
+    let s = format!("{wday} {mon} {:2} {:02}:{:02}:{:02} {:4}", tm.mday, tm.hour, tm.min, tm.sec, tm.year + 1900);
+    cx.build(out, |cx| cx.mk_string(s.as_bytes(), Encoding::Native))
+}
+
+/// `.Internal(Sys.sleep(time))`: sleep for `time` seconds, polling user
+/// interrupts and time limits.
+// R: platform.c:do_syssleep, unix/sys-std.c:Rsleep
+pub fn do_syssleep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.sleep", true).check_arity(cx, call, args)?;
+    let time = crate::coerce::vector::as_real_warn(cx, args.root(0))?;
+    if time.is_nan() || time < 0.0 {
+        return Err(cx.error("invalid 'time' value"));
+    }
+    let start = crate::times::current_time();
+    loop {
+        cx.check_user_interrupt()?;
+        let elapsed = crate::times::current_time() - start;
+        if elapsed >= time {
+            break;
+        }
+        let rem = (time - elapsed).min(0.05);
+        std::thread::sleep(std::time::Duration::from_secs_f64(rem));
+    }
+    out.set(cx, cx.nil());
+    Ok(())
+}
+
+/// `.Internal(Sys.localeconv())`: 18-element named character vector from C's
+/// `localeconv()`.
+// R: platform.c:do_localeconv
+pub fn do_localeconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Sys.localeconv", true).check_arity(cx, call, args)?;
+    let num = cx.locale_name(clib::category::LC_NUMERIC);
+    let mon = cx.locale_name(clib::category::LC_MONETARY);
+    let lc = clib::localeconv_for(&num, &mon);
+    let fields: [(&[u8], Vec<u8>); 18] = [
+        (b"decimal_point", lc.decimal_point),
+        (b"thousands_sep", lc.thousands_sep),
+        (b"grouping", lc.grouping),
+        (b"int_curr_symbol", lc.int_curr_symbol),
+        (b"currency_symbol", lc.currency_symbol),
+        (b"mon_decimal_point", lc.mon_decimal_point),
+        (b"mon_thousands_sep", lc.mon_thousands_sep),
+        (b"mon_grouping", lc.mon_grouping),
+        (b"positive_sign", lc.positive_sign),
+        (b"negative_sign", lc.negative_sign),
+        (b"int_frac_digits", lc.int_frac_digits.to_string().into_bytes()),
+        (b"frac_digits", lc.frac_digits.to_string().into_bytes()),
+        (b"p_cs_precedes", lc.p_cs_precedes.to_string().into_bytes()),
+        (b"p_sep_by_space", lc.p_sep_by_space.to_string().into_bytes()),
+        (b"n_cs_precedes", lc.n_cs_precedes.to_string().into_bytes()),
+        (b"n_sep_by_space", lc.n_sep_by_space.to_string().into_bytes()),
+        (b"p_sign_posn", lc.p_sign_posn.to_string().into_bytes()),
+        (b"n_sign_posn", lc.n_sign_posn.to_string().into_bytes()),
+    ];
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(18)?;
+        let mut names = cx.alloc_vector::<Char<'_>>(18)?;
+        for (i, (k, v)) in fields.iter().enumerate() {
+            ans.set(i, cx.mk_char(v, Encoding::Native)?);
+            names.set(i, cx.mk_char(k, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(capabilitiesX11())`: `FALSE` (robigo-rt has no X11 module).
+// R: platform.c:do_capabilitiesX11
+pub fn do_capabilities_x11(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("capabilitiesX11", true).check_arity(cx, call, args)?;
+    cx.build_scalar(out, Lgl(0))
+}
+
+/// `.Internal(capabilities())`: 19-element named logical vector of platform
+/// capabilities in GNU R 4.6.2's exact order.
+// R: platform.c:do_capabilities
+pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("capabilities", true).check_arity(cx, call, args)?;
+    let long_double = size_of::<robigo_numerics::ldouble::LDouble>() > size_of::<f64>();
+    let caps: [(&[u8], bool); 19] = [
+        (b"jpeg", false),
+        (b"png", false),
+        (b"tiff", false),
+        (b"tcltk", false),
+        (b"X11", false),
+        (b"aqua", false),
+        (b"http/ftp", false),
+        (b"sockets", false),
+        (b"libxml", false),
+        (b"fifo", false),
+        (b"cledit", false),
+        (b"iconv", true),
+        (b"NLS", false),
+        (b"Rprof", false),
+        (b"profmem", false),
+        (b"cairo", false),
+        (b"ICU", true),
+        (b"long.double", long_double),
+        (b"libcurl", false),
+    ];
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Lgl>(19)?;
+        let mut names = cx.alloc_vector::<Char<'_>>(19)?;
+        for (i, (k, v)) in caps.iter().enumerate() {
+            ans.as_mut_slice()[i] = Lgl(*v as i32);
+            names.set(i, cx.mk_char(k, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+/// External library versions wired by the runtime (`robigo-rt`) for
+/// `.Internal(eSoftVersion())`.
+struct SoftVersions {
+    libdeflate: &'static str,
+    pcre: String,
+}
+
+/// Record the linked `libdeflate` and `PCRE` version strings on `cx`.
+pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: String) {
+    cx.set_ext(SoftVersions { libdeflate, pcre });
+}
+
+/// `.Internal(eSoftVersion())`: 11-element named character vector of external
+/// software versions in GNU R 4.6.2's exact order (`""` for libraries not
+/// linked).
+// R: platform.c:do_eSoftVersion
+pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("eSoftVersion", true).check_arity(cx, call, args)?;
+    let iconv = format!("glibc {}", clib::glibc_version_str());
+    let (libdeflate, pcre) = match cx.ext::<SoftVersions>() {
+        Some(sv) => (sv.libdeflate, sv.pcre.clone()),
+        None => {
+            let (pmaj, pmin) = pcre2::version();
+            ("", format!("{pmaj}.{pmin}"))
+        }
+    };
+    let entries: [(&[u8], &[u8]); 11] = [
+        (b"zlib", b""),
+        (b"bzlib", b""),
+        (b"xz", b""),
+        (b"libdeflate", libdeflate.as_bytes()),
+        (b"zstd", b""),
+        (b"PCRE", pcre.as_bytes()),
+        (b"ICU", b""),
+        (b"TRE", b""),
+        (b"iconv", iconv.as_bytes()),
+        (b"readline", b""),
+        (b"BLAS", b""),
+    ];
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(11)?;
+        let mut names = cx.alloc_vector::<Char<'_>>(11)?;
+        for (i, (k, v)) in entries.iter().enumerate() {
+            ans.set(i, cx.mk_char(v, Encoding::Native)?);
+            names.set(i, cx.mk_char(k, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}

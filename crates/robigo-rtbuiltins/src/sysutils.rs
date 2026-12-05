@@ -820,7 +820,7 @@ const R_PATH_MAX: usize = 4096;
 /// `R_tmpnam2(prefix, tempdir, fileext)`: `<tempdir>/<prefix><pid><rand>
 /// <fileext>` (hex) that names no file, of 100 tries; or GNU R's error.
 // R: sysutils.c:R_tmpnam2
-fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn r_tmpnam2(prefix: &[u8], tempdir: &[u8], fileext: &[u8]) -> Result<Vec<u8>, &'static str> {
     use std::os::unix::ffi::OsStrExt;
     let pid = std::process::id();
     for _ in 0..100 {
@@ -900,4 +900,365 @@ pub fn do_tempfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
         Ok(ans.finish().into())
     })
+}
+
+// ---- commandArgs, readRenviron, system --------------------------------------
+
+/// The session's command-line arguments (`CommandLineArgs.c`), set by the
+/// front end ([`set_command_args`]).
+struct CommandArgs(Vec<Vec<u8>>);
+
+/// Record the command-line arguments returned by `.Internal(commandArgs())`.
+// R: CommandLineArgs.c:R_set_command_line_arguments
+pub fn set_command_args(cx: &mut Cx, args: Vec<Vec<u8>>) {
+    cx.set_ext(CommandArgs(args));
+}
+
+/// `.Internal(commandArgs())`: the recorded command-line arguments.
+// R: CommandLineArgs.c:do_commandArgs
+pub fn do_command_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("commandArgs", true).check_arity(cx, call, args)?;
+    let cli = cx.ext::<CommandArgs>().map(|c| c.0.clone()).unwrap_or_default();
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(cli.len())?;
+        for (i, a) in cli.iter().enumerate() {
+            ans.set(i, cx.mk_char(a, Encoding::Native)?);
+        }
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(readRenviron(x))`: read an `Renviron` file and apply its
+/// bindings to the process environment; TRUE if the file was opened, FALSE
+/// with a warning otherwise.
+// R: Renviron.c:do_readEnviron
+pub fn do_read_renviron(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("readRenviron", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if x.bind(cx).sexptype() != STRSXP || x.bind(cx).len() != Some(1) {
+        return Err(cx.error("argument 'x' must be a character string"));
+    }
+    if x.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "readRenviron() of a package ALTREP vector"));
+    }
+    let name = crate::text::native_elt(cx, x, 0)?;
+    let fn_ = crate::platform::r_expand_file_name(cx, &name)?;
+    let w = match robigo_rtcore::clib::env_writer(cx) {
+        Ok(w) => w,
+        Err(why) => return Err(refused(cx, call, "readRenviron()", why)),
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    let res = crate::renviron::read_renviron(&fn_, &|k| w.get(k), &mut |k, v| w.set(k, v), &mut |m| {
+        warnings.push(String::from_utf8_lossy(m).into_owned())
+    });
+    drop(w);
+    for msg in warnings {
+        // R: Renviron.c:Renviron_warning uses warningcall(R_NilValue, ...)
+        cx.warning_call(None, &msg)?;
+    }
+    if !res {
+        cx.warning(&format!("file '{}' cannot be opened for reading", String::from_utf8_lossy(&fn_)))?;
+    }
+    cx.build_scalar(out, Lgl(res as i32))
+}
+
+/// Split `system(..., intern = TRUE)` stdout bytes into lines as GNU R's
+/// `getline` loop does (chopping a single trailing `\n` per line).
+fn split_intern_lines(out: &[u8]) -> Vec<&[u8]> {
+    if out.is_empty() {
+        return Vec::new();
+    }
+    out.split_inclusive(|&b| b == b'\n').map(|line| line.strip_suffix(b"\n").unwrap_or(line)).collect()
+}
+
+/// Whether `cmd` ends with `&` (ignoring trailing ASCII whitespace).
+// R: unix/sys-unix.c:do_system (last_is_amp)
+fn ends_with_amp(cmd: &[u8]) -> bool {
+    let mut last_is_amp = false;
+    for &b in cmd {
+        if b == b'&' {
+            last_is_amp = true;
+        } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            last_is_amp = false;
+        }
+    }
+    last_is_amp
+}
+
+/// Signal GNU R's `cmdError` condition with `cmd` (and optional `errno` + `error`).
+// R: unix/sys-unix.c:cmdError
+fn raise_cmd_error(cx: &mut Cx, cmd: &[u8], msg: &str, errno: Option<i32>) -> robigo_rtcore::RError {
+    cx.scope(|cx, s| {
+        let o_cmd = s.out(cx);
+        let cmd_val = o_cmd.root();
+        if let Err(e) = cx.build(o_cmd, |cx| cx.mk_string(cmd, Encoding::Native)) {
+            return e;
+        }
+        if let Some(code) = errno {
+            let o_errno = s.out(cx);
+            let errno_val = o_errno.root();
+            if let Err(e) = cx.build_scalar(o_errno, code) {
+                return e;
+            }
+            let err_str = crate::platform::strerror(&std::io::Error::from_raw_os_error(code));
+            let o_err = s.out(cx);
+            let err_val = o_err.root();
+            if let Err(e) = cx.build(o_err, |cx| cx.mk_string(err_str.as_bytes(), Encoding::Native)) {
+                return e;
+            }
+            let cond = robigo_rtcore::ErrorCond {
+                class: "cmdError",
+                subclass: None,
+                msg: msg.as_bytes(),
+                fields: &[("cmd", cmd_val), ("errno", errno_val), ("error", err_val)],
+                exit_only: false,
+            };
+            cx.error_condition(&cond)
+        } else {
+            let cond = robigo_rtcore::ErrorCond {
+                class: "cmdError",
+                subclass: None,
+                msg: msg.as_bytes(),
+                fields: &[("cmd", cmd_val)],
+                exit_only: false,
+            };
+            cx.error_condition(&cond)
+        }
+    })
+}
+
+/// `.Internal(system(command, intern, timeout, receive.console.signals))`.
+// R: unix/sys-unix.c:do_system
+pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    use robigo_rtcore::clib;
+    use std::ffi::OsStr;
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    crate::row!("system", true).check_arity(cx, call, args)?;
+    let cmd_arg = args.root(0);
+    if cmd_arg.bind(cx).sexptype() == STRSXP && cmd_arg.bind(cx).is_package_altrep() {
+        return Err(crate::util::not_yet(cx, Some(call), "system() of a package ALTREP command"));
+    }
+    // R: isValidStringF(x) accepts NA_STRING ("NA") and rejects only ""
+    let valid_cmd = {
+        let v = cmd_arg.bind(cx);
+        v.sexptype() == STRSXP
+            && v.len().unwrap_or(0) >= 1
+            && !v.as_vector::<Char<'_>>().unwrap().get(0).bytes().is_empty()
+    };
+    if !valid_cmd {
+        return Err(cx.error("non-empty character argument expected"));
+    }
+    let intern = crate::util::as_logical(cx, args.get(cx, 1));
+    if intern == i32::MIN {
+        return Err(cx.error("'intern' must be logical and not NA"));
+    }
+    let timeout = crate::coerce::vector::as_integer_warn(cx, args.root(2))?;
+    if timeout == i32::MIN || timeout < 0 {
+        return Err(cx.error("invalid 'timeout' argument"));
+    }
+    let consignals = crate::util::as_logical(cx, args.get(cx, 3));
+    if consignals == i32::MIN {
+        return Err(cx.error("'receive.console.signals' must be logical and not NA"));
+    }
+    let cmd = crate::platform::translate_fp(cx, cmd_arg, 0)?;
+    let cmd_str = String::from_utf8_lossy(&cmd).into_owned();
+    let last_is_amp = ends_with_amp(&cmd);
+    if timeout > 0 && last_is_amp {
+        return Err(cx.error("Timeout with background running processes is not supported."));
+    }
+    cx.flush_console();
+    let _ = std::io::stdout().flush();
+
+    let env_snap = clib::env_vars();
+    let use_pg_no_timeout = intern == 0 && timeout == 0 && interactive(cx) && last_is_amp && consignals == 0;
+    let raw_status = |s: std::process::ExitStatus, intern: bool| -> i32 {
+        if intern { s.code().unwrap_or(0) } else { s.code().unwrap_or_else(|| s.into_raw()) }
+    };
+
+    let (status, stdout, timed_out) = if timeout > 0 {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(OsStr::from_bytes(&cmd))
+            .env_clear()
+            .envs(env_snap)
+            .stdin(std::process::Stdio::null())
+            .process_group(0);
+        if intern != 0 {
+            command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+        }
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) if intern != 0 => {
+                // R: unix/sys-unix.c:R_popen_timeout — child exec failures (e.g. E2BIG)
+                // exit 127 ("error in running command"), while parent pipe/fork failures
+                // report "cannot popen" with errno/error fields.
+                const E2BIG: i32 = 7;
+                if e.raw_os_error() == Some(E2BIG) {
+                    return Err(raise_cmd_error(cx, &cmd, "error in running command", None));
+                }
+                let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
+            }
+            Err(_) => {
+                cx.warning("error in running command")?;
+                cx.set_visible(false);
+                return cx.build_scalar(out, 127i32);
+            }
+        };
+        let pid = child.id() as i32;
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(timeout as u64);
+        let mut reader = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let mut status = None;
+        let mut timed_out = false;
+        let mut buf = Vec::new();
+        loop {
+            if cx.take_user_interrupt() {
+                clib::signal_pg(pid, clib::SIGINT);
+            }
+            // Keep `child` unreaped while `reader` is alive so its PID/PGID
+            // cannot be reused before timeout signals are delivered, and keep
+            // enforcing `limit` even after stdout reaches EOF.
+            if let Some(r) = reader.take_if(|r| r.is_finished()) {
+                buf = r.join().unwrap_or_default();
+            }
+            if reader.is_none()
+                && let Some(s) = child.try_wait().ok().flatten()
+            {
+                status = Some(s);
+                break;
+            }
+            let now = start.elapsed();
+            if now >= limit {
+                timed_out = true;
+                // R: unix/sys-unix.c:timeout_handler — SIGINT, then SIGTERM, then SIGKILL,
+                // with EMERGENCY_TIMEOUT = 20s between escalation signals.
+                const EMERGENCY_TIMEOUT_MS: u64 = 20_000;
+                for (sig, grace_ms) in
+                    [(clib::SIGINT, EMERGENCY_TIMEOUT_MS), (clib::SIGTERM, EMERGENCY_TIMEOUT_MS), (clib::SIGKILL, 0u64)]
+                {
+                    if status.is_some() && reader.is_none() {
+                        break;
+                    }
+                    clib::signal_pg(pid, sig);
+                    if grace_ms == 0 {
+                        if let Some(r) = reader.take() {
+                            buf = r.join().unwrap_or_default();
+                        }
+                        if status.is_none() {
+                            status = child.wait().ok();
+                        }
+                        break;
+                    }
+                    let grace_start = std::time::Instant::now();
+                    let grace = std::time::Duration::from_millis(grace_ms);
+                    while grace_start.elapsed() < grace {
+                        if cx.take_user_interrupt() {
+                            clib::signal_pg(pid, clib::SIGINT);
+                        }
+                        if let Some(r) = reader.take_if(|r| r.is_finished()) {
+                            buf = r.join().unwrap_or_default();
+                        }
+                        if reader.is_none() {
+                            if status.is_none() {
+                                status = child.try_wait().ok().flatten();
+                            }
+                            if status.is_some() {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                break;
+            }
+            std::thread::sleep((limit - now).min(std::time::Duration::from_millis(10)));
+        }
+        let code = status.map_or(0, |s| raw_status(s, intern != 0));
+        (code, buf, timed_out)
+    } else if intern != 0 {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(OsStr::from_bytes(&cmd))
+            .env_clear()
+            .envs(env_snap)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        let output = match command.output() {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = format!("cannot popen '{cmd_str}', probable reason '{}'", crate::platform::strerror(&e));
+                return Err(raise_cmd_error(cx, &cmd, &msg, e.raw_os_error()));
+            }
+        };
+        (raw_status(output.status, true), output.stdout, false)
+    } else {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(OsStr::from_bytes(&cmd)).env_clear().envs(env_snap);
+        if use_pg_no_timeout {
+            command.stdin(std::process::Stdio::null()).process_group(0);
+        }
+        let code = match command.status() {
+            Ok(s) => raw_status(s, false),
+            Err(_) => 127,
+        };
+        (code, Vec::new(), false)
+    };
+
+    if intern != 0 {
+        // R: unix/sys-unix.c:1012 — checked before timed_out overrides status to 124.
+        if (status & 0xff) == 127 {
+            return Err(raise_cmd_error(cx, &cmd, "error in running command", None));
+        }
+        let status = if timed_out {
+            cx.warning(&format!("command '{cmd_str}' timed out after {timeout}s"))?;
+            124
+        } else {
+            if status != 0 {
+                cx.warning(&format!("running command '{cmd_str}' had status {status}"))?;
+            }
+            status
+        };
+        let lines = split_intern_lines(&stdout);
+        cx.set_visible(true);
+        cx.build(out, |cx| {
+            let mut ans = cx.alloc_vector::<Char<'_>>(lines.len())?;
+            for (i, line) in lines.iter().enumerate() {
+                // R: mkChar(buf) stops at the first NUL byte.
+                let end = line.iter().position(|&b| b == 0).unwrap_or(line.len());
+                ans.set(i, cx.mk_char(&line[..end], Encoding::Native)?);
+            }
+            if status != 0 {
+                let mut a = Attrs::new();
+                let st = cx.alloc_copy(&[status])?.finish().into();
+                a.install(Attr { tag: cx.install(b"status")?, value: st });
+                a.apply(cx, &mut ans)?;
+            }
+            Ok(ans.finish().into())
+        })
+    } else {
+        if status == 127 {
+            cx.warning("error in running command")?;
+        }
+        let status = if timed_out {
+            cx.warning(&format!("command '{cmd_str}' timed out after {timeout}s"))?;
+            124
+        } else {
+            status
+        };
+        cx.set_visible(false);
+        cx.build_scalar(out, status)
+    }
 }

@@ -1,0 +1,45 @@
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+ ROBIGO_TEST_A  ROBIGO_TEST_B  ROBIGO_TEST_C  ROBIGO_TEST_D 
+       "hello" "quoted value" "hello-suffix"     "fallback" 
+[1] TRUE
+[1] TRUE
+[1] FALSE
+[1] TRUE
+[1] "a" "b"
+character(0)
+[1] "a"
+[1] "out"
+[1] 3
+[1] "running command 'printf 'out\\n'; exit 3' had status 3"
+$value
+[1] 0
+
+$visible
+[1] FALSE
+
+$value
+[1] 7
+
+$visible
+[1] FALSE
+
+[1] 15
+[1] "Timeout with background running processes is not supported."
+[1] "non-empty character argument expected"
+[1] "'intern' must be TRUE or FALSE"
+[1] "invalid 'timeout' argument"
+[1] 124
+[1] "command 'sleep 5' timed out after 1s"
+[1] "interrupted"
+[1] 124
+character(0)
+[1] 124
+$class
+[1] "cmdError"  "error"     "condition"
+
+$cmd
+[1] "exit 127"
+

@@ -13,6 +13,16 @@ fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rt: cargo sets CARGO_MANIFEST_DIR");
     let dir = std::path::Path::new(&manifest).join("../../vendor/libdeflate");
     println!("cargo:rerun-if-changed={}", dir.display());
+    // Expose LIBDEFLATE_VERSION_STRING for extSoftVersion()[["libdeflate"]].
+    let header = std::fs::read_to_string(dir.join("libdeflate.h")).expect("robigo-rt: read libdeflate.h");
+    let libdeflate_ver = header
+        .lines()
+        .find_map(|l| {
+            let rest = l.strip_prefix("#define LIBDEFLATE_VERSION_STRING")?.trim();
+            rest.strip_prefix('"')?.strip_suffix('"')
+        })
+        .expect("robigo-rt: LIBDEFLATE_VERSION_STRING in libdeflate.h");
+    println!("cargo:rustc-env=ROBIGO_LIBDEFLATE_VERSION={libdeflate_ver}");
     let lib = dir.join("lib");
     cc::Build::new()
         .file(lib.join("deflate_decompress.c"))

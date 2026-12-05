@@ -7,8 +7,8 @@
 
 use crate::{
     apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, dist,
-    envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, random, raw, relop,
-    rng, seq, sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
+    envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, platform, random, raw,
+    relop, rng, seq, sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
 };
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
@@ -379,6 +379,25 @@ pub static BUILTINS: &[Builtin] = &[
     row("l10n_info", sysutils::do_l10n_info, 0, 11, 0, FUNCALL, Pure),
     row("Sys.getlocale", sysutils::do_getlocale, 0, 11, 1, FUNCALL, External),
     row("Sys.setlocale", sysutils::do_setlocale, 0, 11, 2, FUNCALL, External),
+    row("commandArgs", sysutils::do_command_args, 0, 11, 0, FUNCALL, External),
+    row("readRenviron", sysutils::do_read_renviron, 0, 111, 1, FUNCALL, External),
+    row("system", sysutils::do_system, 0, 211, 4, FUNCALL, External),
+    // platform.c
+    row("file.access", platform::do_fileaccess, 0, 11, 2, FUNCALL, External),
+    row("file.copy", platform::do_filecopy, 0, 11, 6, FUNCALL, External),
+    row("file.show", platform::do_fileshow, 0, 111, 5, FUNCALL, External),
+    row("file.symlink", platform::do_filesymlink, 0, 11, 2, FUNCALL, External),
+    row("list.dirs", platform::do_listdirs, 0, 11, 3, FUNCALL, External),
+    row("Sys.readlink", platform::do_readlink, 0, 11, 1, FUNCALL, External),
+    row("Sys.umask", platform::do_sysumask, 0, 211, 1, FUNCALL, External),
+    row("unlink", platform::do_unlink, 0, 111, 4, FUNCALL, External),
+    row("setFileTime", platform::do_setfiletime, 0, 111, 2, FUNCALL, External),
+    row("date", platform::do_date, 0, 11, 0, FUNCALL, External),
+    row("Sys.sleep", platform::do_syssleep, 0, 111, 1, FUNCALL, External),
+    row("Sys.localeconv", platform::do_localeconv, 0, 11, 0, FUNCALL, External),
+    row("capabilities", platform::do_capabilities, 0, 11, 0, FUNCALL, External),
+    row("capabilitiesX11", platform::do_capabilities_x11, 0, 11, 0, FUNCALL, External),
+    row("eSoftVersion", platform::do_esoftversion, 0, 11, 0, FUNCALL, External),
     // summary.c, logic.c, arithmetic.c
     op!("sum", 0, summary::do_summary, 1, -1, FUNCALL, Pure),
     op!("prod", 4, summary::do_summary, 1, -1, FUNCALL, Pure),
@@ -391,8 +410,11 @@ pub static BUILTINS: &[Builtin] = &[
     row("Date2POSIXlt", datetime::do_d2posixlt, 0, 11, 2, FUNCALL, Pure),
     row("POSIXlt2Date", datetime::do_posixlt2d, 0, 11, 1, FUNCALL, Pure),
     row("format.POSIXlt", datetime::do_format_posixlt, 0, 11, 4, FUNCALL, External),
-    // times.c
+    // times.c, sysutils.c (proc.time, time limits)
     row("Sys.time", times::do_systime, 0, 11, 0, FUNCALL, External),
+    row("proc.time", times::do_proctime, 0, 1, 0, FUNCALL, External),
+    row("setTimeLimit", times::do_settimelimit, 0, 111, 3, FUNCALL, External),
+    row("setSessionTimeLimit", times::do_setsessiontimelimit, 0, 111, 2, FUNCALL, External),
     // sys-unix.c
     row("Sys.info", sysinfo::do_sysinfo, 0, 11, 0, FUNCALL, External),
     // sysutils.c

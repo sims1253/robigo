@@ -170,6 +170,9 @@ pub struct Isolate {
     /// while no sink is active so the common path pays only a null check.
     pub(crate) out_sink: Cell<Option<crate::console::SinkHook>>,
     pub(crate) err_sink: Cell<Option<crate::console::SinkHook>>,
+    /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
+    /// (`limits.rs`, `sysutils.c`).
+    pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
     /// Every precise root the isolate holds: what a collection marks first
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
@@ -1514,6 +1517,7 @@ impl OwnedIsolate {
             console: std::cell::RefCell::new(crate::console::Console::std()),
             out_sink: Cell::new(None),
             err_sink: Cell::new(None),
+            time_limits: Cell::new(crate::limits::TimeLimits::new()),
             roots: UnsafeCell::new(Roots {
                 stack: ValueStack::new(opts.value_stack_slots),
                 globals: Globals::default(),

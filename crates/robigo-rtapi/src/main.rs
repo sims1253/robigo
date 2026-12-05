@@ -65,7 +65,9 @@ fn main() {
         }
     }
     let home = init_r_home();
-    std::process::exit(run(std::env::args_os().skip(1).collect(), &home));
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from("robigo-rt"));
+    std::process::exit(run(argv0, raw_args.collect(), &home));
 }
 
 /// The `R_HOME` in effect, and where it came from.
@@ -268,7 +270,97 @@ fn common_option(b: &[u8]) -> bool {
     ) || b.starts_with(b"--default-packages=")
 }
 
-fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
+/// Build the `commandArgs()` vector for R or Rscript mode.
+// R: unix/Rscript.c:main, CommandLineArgs.c:R_set_command_line_arguments
+fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mode: bool) -> Vec<Vec<u8>> {
+    let mut out = vec![argv0.as_bytes().to_vec()];
+    if !r_mode {
+        out.push(b"--no-echo".to_vec());
+        out.push(b"--no-restore".to_vec());
+        let mut e_mode = false;
+        let mut i0: isize = -1;
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"-e" {
+                e_mode = true;
+                out.push(b"-e".to_vec());
+                if let Some(e) = raw.get(k + 1) {
+                    out.push(e.as_bytes().to_vec());
+                }
+                i0 = k as isize + 1;
+                k += 2;
+                continue;
+            }
+            if e_mode {
+                break;
+            }
+            if !b.starts_with(b"--") {
+                break;
+            }
+            if b == b"--verbose" || b.starts_with(b"--default-packages=") {
+                i0 = k as isize;
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            i0 = k as isize;
+            k += 1;
+        }
+        if !e_mode && i0 + 1 < raw.len() as isize {
+            let mut f = b"--file=".to_vec();
+            f.extend_from_slice(raw[(i0 + 1) as usize].as_bytes());
+            out.push(f);
+        }
+        let user = (if e_mode { i0 + 1 } else { i0 + 2 }) as usize;
+        if user < raw.len() {
+            out.push(b"--args".to_vec());
+            out.extend(raw[user..].iter().map(|a| a.as_bytes().to_vec()));
+        }
+    } else {
+        // R: unix/R.sh.in escapes spaces as `~+~` in `-f` / `--file=` operands before `--args`.
+        let esc_spaces = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                if c == b' ' {
+                    v.extend_from_slice(b"~+~");
+                } else {
+                    v.push(c);
+                }
+            }
+            v
+        };
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"--args" {
+                out.extend(raw[k..].iter().map(|a| a.as_bytes().to_vec()));
+                break;
+            }
+            if b == b"-f"
+                && let Some(f) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_spaces(f.as_bytes()));
+                k += 2;
+                continue;
+            }
+            if let Some(rest) = b.strip_prefix(b"--file=") {
+                let mut v = b"--file=".to_vec();
+                v.extend_from_slice(&esc_spaces(rest));
+                out.push(v);
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            k += 1;
+        }
+    }
+    out
+}
+
+fn run(argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
+    let raw_args = args.clone();
     // Rf_initialize_R's system Renviron, before the options are read
     // (not read from a tree that is not there: the start stops at the
     // check below, after the options as R's script checks R_HOME after its
@@ -534,6 +626,7 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     // negation and `quiet` the second
     cx.set_no_echo(!echo);
     cx.set_quiet(r_quiet);
+    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
     // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
     // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
     robigo_rtbuiltins::sysutils::seed_rand();
