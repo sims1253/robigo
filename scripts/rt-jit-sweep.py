@@ -70,19 +70,8 @@ KNOWN_STOPS = [
 # the forms whose run (f(1000L)) is checked against GNU R's
 RUN_CHECKED = r"^(top:)?[mx]:"
 # (id pattern, run pattern, the gap): runs of RUN_CHECKED's forms that may
-# differ from GNU R's, loudly (C1's follow-up f13)
-F13_END = r"^ERROR: robigo: translating a complex assignment with a getter or setter whose end is dead code "
-KNOWN_RUNS = [
-    (r"^top:m:", r"^ERROR: robigo: translating a 'return' in an inline argument of a loop compiled at top level ",
-     "follow-up f13: a `return` in an inline argument of a loop compiled at top level: V2 hands it off and the "
-     "translation of cmp.R's code refuses it"),
-    (r"^top:m:[^/]+/ret/top$", F13_END,
-     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a loop compiled "
-     "at top level: V2 hands it off and the translation of cmp.R's code refuses it"),
-    (r"^m:[^/]+/ret/ho$", F13_END,
-     "follow-up f13: a `return` as a getter's or setter's index, which makes its end dead code, in a closure whose "
-     "compile V2 hands off: the translation of cmp.R's code refuses it"),
-]
+# differ from GNU R's, loudly: none (C1's follow-up f13, #1113, was the last)
+KNOWN_RUNS = []
 HEADER = """\
 # GNU R 4.6.2's outcome of each form of scripts/rt-jit-sweep.R
 # (scripts/rt-jit-sweep.py --record RSCRIPT, R_DEFAULT_PACKAGES=NULL): the
@@ -152,9 +141,19 @@ def read_recording(path=RECORDING):
     return rec
 
 
+# How long a run of the script may take (a shard's, or the recording's),
+# in seconds: a form that loops (a dead `repeat next` a translation made
+# reachable, MR2's `retnx2`) fails the sweep naming the form, rather than
+# stall the step until the job's timeout. A shard takes about a minute.
+RUN_TIMEOUT = 900
+
+
 def record(rscript):
-    p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True, errors="replace",
-                       env=env_for({}), cwd=tempfile.gettempdir())
+    try:
+        p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True,
+                           errors="replace", env=env_for({}), cwd=tempfile.gettempdir(), timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"rt-jit-sweep: {rscript} did not finish in {RUN_TIMEOUT} s")
     count, rows = parse_rows(p.stdout)
     if p.returncode or count is None or len(rows) != count:
         sys.exit(f"rt-jit-sweep: {rscript} exited {p.returncode} with {len(rows)} of {count} forms:\n{p.stderr[-2000:]}")
@@ -237,19 +236,37 @@ def run(binary, jobs, tmp):
     rows = {"always": {}, "auto": {}, "plain": {}}
     output = {"always": {}, "auto": {}, "plain": {}}
     counts = set()
+    deadline = time.monotonic() + RUN_TIMEOUT
+    timed_out = False
     for mode, i, p, out, err in procs:
-        code = p.wait()
+        try:
+            code = p.wait(timeout=max(1.0, deadline - time.monotonic()))
+            late = False
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = p.wait()
+            late = timed_out = True
         out.seek(0)
         err.seek(0)
         count, got = parse_rows(out.read())
         text = err.read()
-        if code:
+        if late:
+            # (the shard's own stderr marks each form it starts)
+            marks = [line[len("#form\t"):] for line in text.splitlines() if line.startswith("#form\t")]
+            problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) did not finish in {RUN_TIMEOUT} s; "
+                            f"its last form started: {marks[-1] if marks else 'none'}")
+        elif code:
             problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) exited {code}: {text[-2000:]}")
         counts.add(count)
         rows[mode].update((r[0], r[1:]) for r in got)
         output[mode].update(form_output(text))
         out.close()
         err.close()
+    if timed_out:
+        # (a killed shard's rows are partial: judging them would add a
+        # problem for each form it did not reach)
+        return problems, {"forms": rec["count"], "stops": len(rec["stops"]), "kept": 0, "watched": 0,
+                          "reasons": {}, "shards": shards}
     ho, bad, watched = {}, [], 0
     for i in range(shards):
         ho.update(handoffs(os.path.join(tmp, f"h{i}.txt")))

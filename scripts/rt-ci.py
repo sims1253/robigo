@@ -1167,13 +1167,14 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # time, the factor above (that day's pair, CI 0.41 against 0.44 min
     # locally for the plain conformance, is the smaller: 24 local CPUs
     # against a hosted runner's 4)
-    "modes": (26, 20.89, "2026-12-02, run 143123762924: 18.10 (18.02 in 143290308625); and C1's jit slice "
+    "modes": (26, 21.15, "2026-12-02, run 143123762924: 18.10 (18.02 in 143290308625); and C1's jit slice "
               "with the JIT's compiles by cmp.R, 0.07 (143290308625's); and C1's conformance with the "
               "routing witnessed, 0.95 (35.7 s locally against 26.2 s plain, 2026-12-03); and C1's "
-              "cmp.R dispatch step, 0.78 (29.3 s locally, cold; 14.9 s warm); and C1's jit sweep, 0.99 "
+              "cmp.R dispatch step, 0.78 (29.3 s locally, cold; 14.9 s warm); and C1's jit sweep, 1.25 "
               "(37 s locally at --jobs 4, a hosted runner's CPUs, 2026-12-03: 12,895 forms, its round "
               "13's msweep cut and round 15's x1 cut included, each shard run always, witnessed and "
-              "plain)"),
+              "plain; 47 s with f13's 13,638 forms and runs, scaled by 66 s against main's 52 s, both "
+              "at --jobs 4 on the same 4 CPUs, 2026-12-04)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
     "feature-builds": (17, 13.90, "2026-11-23, run 45104024474: 13.30 (11.01 and 12.66 in the other two), and "
                        "#979's tree for the retry-torture build and its verification test, estimated 0.6 (0.3 "

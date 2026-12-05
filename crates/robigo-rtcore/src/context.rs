@@ -2046,6 +2046,39 @@ impl Cx {
         })
     }
 
+    /// Run `body` in a record GNU R has no context for (R-level walks skip
+    /// it, as [`CtxRef::next`] does; its end restores nothing) that an exit
+    /// can target ([`Cx::jump_to`] to the id `body` gets): the end of code
+    /// that robigo-rt runs apart from the code bcEval runs it inline in (a
+    /// complex assignment's plan, whose index's RETURN ends the code it is
+    /// part of, whatever runs that code), `cloenv` the environment the code runs
+    /// in. An exit that targets the
+    /// record lands, as [`Cx::with_context`]'s does: GNU R's globals
+    /// restored, its value written to `value` (if given), its mask reported
+    /// as [`Left::Landed`]. Other exits pass.
+    pub fn with_hidden_target<T>(
+        &mut self,
+        cloenv: Root<'_>,
+        value: Option<Out<'_>>,
+        body: impl FnOnce(&mut Cx, ContextId) -> RResult<T>,
+    ) -> Result<T, Left> {
+        let mut init = Init::plain(self, ctxt::CCODE, rflags::HIDDEN);
+        init.cloenv = cloenv.bind(self).sexp();
+        self.with_record(&init, |cx, c| match body(cx, c.id()) {
+            Ok(t) => Ok(t),
+            Err(e) => match cx.arrive(c, e) {
+                Arrival::Pass(e) | Arrival::Stop(e) => Err(Left::Exit(e)),
+                Arrival::Landed(e) => {
+                    let rec = cx.take_exit(e);
+                    if let Some(out) = value {
+                        out.set(cx, cx.raw_ref(rec.value));
+                    }
+                    Err(Left::Landed(rec.info))
+                }
+            },
+        })
+    }
+
     /// The live record `id` for this `&Cx` interval, or None if it is no
     /// longer on the chain.
     pub fn context(&self, id: ContextId) -> Option<CtxRef<'_>> {

@@ -635,6 +635,15 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 unsafe { crate::bcassign::run(cx, act, i.a, i.b, plan, i.g == 1) }?;
                 reload!();
             }
+            Op::BcAssignTop => {
+                // SAFETY: a constant of the code.
+                let plan = unsafe { v.k(i.e) };
+                // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                if unsafe { bc_assign_top(cx, act, i.a, i.b, plan, i.g == 1) }? {
+                    return Ok(Flow::Ret);
+                }
+                reload!();
+            }
             Op::BaseGuard => {
                 // SAFETY: a constant of the code.
                 let call = unsafe { v.k(i.e) };
@@ -886,6 +895,9 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     unsafe { act.out.write(Slot::object(x)) };
                     act.kill(i.b, pc as u32 - 1);
                     return Ok(Flow::Return);
+                }
+                if i.g != 0 {
+                    return Err(part_return(cx, act, i.b));
                 }
                 // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
                 return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
@@ -1914,6 +1926,89 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
         unsafe { exec(cx, code.bind(cx).sexp(), act.rho(), slot, false, false)? };
         Ok(true)
     })
+}
+
+/// [`Op::BcAssignTop`]: the plan `plan` run as [`Op::BcAssign`] runs it,
+/// in a record its argument codes' RETURN ([`part_return`]) ends; true
+/// when one did, the code's value (the RETURN's operand) then in its out
+/// slot, as the code's end leaves it (bcEval's RETURN, inline in the
+/// code: `goto done`, R_Visible as the operand left it).
+///
+/// # Safety
+/// As [`crate::bcassign::run`]'s.
+// R: eval.c:bcEval (RETURN)
+#[cold]
+#[inline(never)]
+unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<bool> {
+    cx.scope(|cx, s| {
+        // (the RETURN's operand: `dst` is the right-hand side's register
+        // until the plan is done)
+        let value = s.out(cx);
+        let landed = value.root();
+        let r = {
+            // (the outer record restored on every path out, a panic's
+            // unwinding too, as rtcore restores the record chain)
+            let _outer = PartHost::save(cx);
+            cx.with_hidden_target(act.root(R_ENV), Some(value), |cx, id| {
+                crate::prims::state(cx).part_host.set(Some(id));
+                // SAFETY: the caller's contract.
+                unsafe { crate::bcassign::run(cx, act, dst, rhs, plan, super_) }
+            })
+        };
+        match r {
+            Ok(()) => Ok(false),
+            Err(robigo_rtcore::Left::Landed(_)) => {
+                // SAFETY: a live object (rooted in this scope) into the
+                // empty out slot, as `Ret` writes it.
+                unsafe { act.out.write(Slot::object(landed.bind(cx).sexp())) };
+                Ok(true)
+            }
+            Err(robigo_rtcore::Left::Exit(e)) => Err(e),
+        }
+    })
+}
+
+/// The running [`Op::BcAssignTop`]'s record (`RtState::part_host`) as it
+/// was, set back when this drops.
+struct PartHost {
+    cell: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
+    outer: Option<robigo_rtcore::ContextId>,
+}
+
+impl PartHost {
+    fn save(cx: &Cx) -> PartHost {
+        let cell = crate::prims::state(cx).part_host.clone();
+        let outer = cell.get();
+        PartHost { cell, outer }
+    }
+}
+
+impl Drop for PartHost {
+    fn drop(&mut self) {
+        self.cell.set(self.outer);
+    }
+}
+
+/// A RETURN in an argument's code ([`crate::compile::Comp::part`]: a
+/// complex assignment's index; [`Op::Return`]'s `g` 1): bcEval's RETURN,
+/// inline in the code the argument's is part of, ends that code, at the
+/// record its [`Op::BcAssignTop`] runs the plan in: the innermost one with
+/// the code's environment (a plan another such code runs inside the index
+/// has ended by the time this RETURN runs; a function's frame is a new
+/// environment). Such a code is its step's own (`bcassign::S_PARTS`), V2's
+/// and the translation's, which only that plan runs, so there is always
+/// one; none is malformed code, raised loudly.
+// R: eval.c:bcEval (RETURN)
+#[cold]
+#[inline(never)]
+fn part_return(cx: &mut Cx, act: &Act, b: Reg) -> robigo_rtcore::RError {
+    let rho = act.root(R_ENV);
+    let host =
+        crate::prims::state(cx).part_host.get().filter(|&id| cx.context(id).is_some_and(|c| c.cloenv_is(rho.bind(cx))));
+    match host {
+        Some(id) => cx.jump_to(id, ctxt::FUNCTION, Some(act.root(b))),
+        None => cx.error("robigo: malformed code: a RETURN of an argument's code outside its complex assignment"),
+    }
 }
 
 /// `do_for`'s set-up: the sequence is in register `a`; registers `a..a+5`

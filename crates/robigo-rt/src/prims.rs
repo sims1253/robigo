@@ -467,6 +467,8 @@ pub struct Syms {
     pub for_: Sexp,
     pub while_: Sexp,
     pub repeat: Sexp,
+    /// `break`
+    pub break_: Sexp,
     /// `=`
     pub assign_eq: Sexp,
     /// `assign`
@@ -514,6 +516,7 @@ impl Syms {
             for_: sym(b"for"),
             while_: sym(b"while"),
             repeat: sym(b"repeat"),
+            break_: sym(b"break"),
             assign_eq: sym(b"="),
             assign_fn: sym(b"assign"),
             delayed_assign: sym(b"delayedAssign"),
@@ -633,6 +636,11 @@ pub struct RtState {
     /// when it has ([`crate::compile::crosscheck_deferred`]), not skipped;
     /// each with whether its crosscheck was routed when it was deferred.
     pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
+    /// The record the innermost running [`crate::ir::Op::BcAssignTop`]
+    /// runs its plan in, which a RETURN in the plan's argument codes ends
+    /// (`crate::vm`'s `part_return`). Shared, so that the guard that
+    /// restores the outer one holds it without the isolate's borrow.
+    pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

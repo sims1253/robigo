@@ -1,0 +1,282 @@
+[1] 5
+[1] 6
+[1] 8
+[1] 2
+[1] 11
+[1] 12
+[1] 13
+[1] 14
+a
+b
+[1] 15
+[1] 16
+[1] 17
+[1] 18
+[1] 19
+[1] 20
+[1] 21
+[1] 22
+[1] 23
+[1] 5
+[1] 6
+[1] 8
+[1] 2
+[1] 11
+[1] 12
+[1] 13
+[1] 14
+a
+b
+[1] 15
+[1] 16
+[1] 17
+[1] 18
+[1] 19
+[1] 20
+[1] 21
+[1] 22
+[1] 23
+[1] 5
+[1] 6
+[1] 7
+[1] 8
+[1] 9
+[1] 10
+[1] 11
+[1] 12
+[1] 13
+[1] 14
+[1] 4
+[1] 15
+[1] 16
+[1] 17
+[1] 18
+[1] 19
+[1] 20
+[1] 5
+[1] 6
+[1] 7
+[1] 8
+[1] 9
+[1] 10
+[1] 11
+[1] 12
+[1] 13
+[1] 14
+[1] 4
+[1] 15
+[1] 16
+[1] 17
+[1] 18
+[1] 19
+[1] 20
+[1] 1
+[1] 2
+[1] 3
+[1] 3
+[1] 200
+[1] 1
+[1] 2
+[1] 3
+[1] 3
+[1] 200
+Error: out 
+[[1]]
+[1] 5
+
+[[2]]
+[1] 2
+
+Error: out 
+Error: s 
+Error: s 
+[[1]]
+[1] 2
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 3
+
+Error: out 
+[[1]]
+[1] 5
+
+[[2]]
+[1] 2
+
+Error: out 
+Error: s 
+Error: s 
+[[1]]
+[1] 2
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 3
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+     [,1] [,2]
+[1,]    1    0
+[2,]    2    4
+     [,1] [,2]
+[1,]    1    3
+[2,]    0    4
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[[1]][[1]]
+[1] 2
+
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+Error: incorrect number of subscripts 
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+     [,1] [,2]
+[1,]    1    0
+[2,]    2    4
+     [,1] [,2]
+[1,]    1    3
+[2,]    0    4
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+[[1]]
+[[1]][[1]]
+[1] 2
+
+
+[[2]]
+[1] 2
+
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+Error: incorrect number of subscripts 
+[[1]]
+[1] 1
+
+[[2]]
+[1] 2
+
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 2L, visible = FALSE) 
+list(value = "a", visible = TRUE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 2L, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = FALSE) 
+list(value = "a", visible = FALSE) 
+list(value = 9, visible = FALSE) 
+list(value = 9, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 9, visible = TRUE) 
+list(value = 2L, visible = TRUE) 
+list(value = "a", visible = TRUE) 
+list(value = "a", visible = TRUE) 

@@ -117,7 +117,9 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         // take the `function` call's fourth element; 0 when it is NULL)
         Op::MkClosure => ([W, C, C0, C, C, I], false),
         Op::Missing => ([W, X, X, C, C, X], false),
-        Op::Return | Op::PpCheck => ([X, R, X, C0, X, X], false),
+        // (g: an argument's code's RETURN, which ends the code it is part of)
+        Op::Return => ([X, R, X, C0, X, I], false),
+        Op::PpCheck => ([X, R, X, C0, X, X], false),
         Op::Ret => ([X, R, X, X, X, I], false),
         Op::Loop => ([X, X, X, X, X, X], true),
         Op::ForPrep => ([R, X, C, C, X, X], false),
@@ -128,7 +130,7 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::SpecialFn => ([W, X, C, C, X, X], false),
         Op::ComplexAssign => ([W, R, X, C, X, I], false),
         Op::BaseGuard => ([X, X, X, C, X, X], true),
-        Op::BcAssign => ([W, R, X, C, X, I], false),
+        Op::BcAssign | Op::BcAssignTop => ([W, R, X, C, X, I], false),
         Op::Switch => ([X, R, C, C, I, X], false),
         Op::StartSubset => ([W, R, I, C, X, X], true),
         Op::DfltSubset => ([W, Win, I, C, X, I], false),
@@ -264,7 +266,8 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
 /// `b`'s instructions without the translation's bookkeeping for bcEval's
 /// stale `INCLNKSTK` entry ([`crate::ir::F_LINK`]), each jump's target moved
 /// to the instruction it then reaches, and the number of pieces passed
-/// over; None when it has none (the port never has any). A `break` or
+/// over; None when it has none (the port never has any: [`walk`] reports
+/// one there, and reads only the translation's through this). A `break` or
 /// `next` leaving a complex assignment's value is a jump in both codes,
 /// compared as any; the translation also sets its loop's flag before it
 /// (an `LdConst` of a logical), clears it where the loop's region starts,
@@ -402,9 +405,10 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
 /// the code (a `Ret`, a jump or a `SetVis` that leads to one,
 /// [`exit`]) read as a `Ret` of the value it returns with the visibility
 /// it leaves, a `Return` as one that keeps the visibility, a jump to the
-/// next instruction dropped.
-fn normalize(b: &Built, part: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
-    let unlinked = unlinked(b);
+/// next instruction dropped; the translation's (`translated`) without its
+/// `F_LINK` bookkeeping ([`unlinked`]).
+fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
+    let unlinked = if translated { unlinked(b) } else { None };
     let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
     let linked = unlinked.map_or(0, |(_, n)| n);
     let ins = &ins[..];
@@ -704,7 +708,7 @@ fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
     };
     a.len() == b.len()
         && a.iter().zip(b).all(|(&x, &y)| {
-            if op == Op::BcAssign {
+            if matches!(op, Op::BcAssign | Op::BcAssignTop) {
                 // SAFETY: `BcAssign`'s constant is its plan, live.
                 unsafe { crate::bcassign::same_but_codes(x, y, &eq) }
             } else {
@@ -1010,6 +1014,15 @@ pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Fin
     })
 }
 
+/// An `F_LINK` instruction in the code from source `s`, described: the
+/// flag marks the translation's bookkeeping only ([`unlinked`], which reads
+/// the translation's code alone), so in the port's code it is a difference,
+/// whatever its shape.
+fn linked_from_source(s: &Built) -> Option<String> {
+    let k = s.ins.iter().position(|i| i.fl & crate::ir::F_LINK != 0)?;
+    Some(format!("the code from source has an F_LINK instruction at {k} (the translation's bookkeeping)"))
+}
+
 /// [`compare`]'s walk of one code (`depth` its nesting): the first
 /// unexpected difference, described, or None; the expected classes passed
 /// counted into `classes`.
@@ -1022,10 +1035,13 @@ fn walk(
     exprs: &mut Exprs,
     part: bool,
 ) -> Result<Option<String>, crate::cenv::Need> {
-    let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part), normalize(s, part));
+    if let Some(d) = linked_from_source(s) {
+        return Ok(Some(d));
+    }
+    let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part, true), normalize(s, part, false));
     // (the translation's complex assignments kept: their inline codes are
     // the parts [`parts`] must pair)
-    for n in nt.iter().filter(|n| n.op == Op::BcAssign) {
+    for n in nt.iter().filter(|n| matches!(n.op, Op::BcAssign | Op::BcAssignTop)) {
         if let Some(&plan) = n.consts.first() {
             // SAFETY: the pool's live plan.
             exprs.kept.extend(unsafe { crate::bcassign::part_exprs(cx, plan) });
@@ -1165,6 +1181,7 @@ fn walk(
             break;
         }
         let mut pairs: Vec<(String, Sexp, Sexp)> = Vec::new();
+        let mut own: Vec<(String, Sexp, Sexp)> = Vec::new();
         // SAFETY: the pools' live constants: a call, a VECSXP of codes, a plan.
         unsafe {
             if let (Some((_, Some(codes))), Some((call, _))) = (nt[a].prom, ns[b].prom)
@@ -1175,13 +1192,42 @@ fn walk(
                     pairs.push((format!("argument {}", k + 1), *(codes.std_data() as *const Sexp).add(k), arg));
                 }
             }
-            if nt[a].op == Op::BcAssign
-                && ns[b].op == Op::BcAssign
+            if matches!(nt[a].op, Op::BcAssign | Op::BcAssignTop)
+                && matches!(ns[b].op, Op::BcAssign | Op::BcAssignTop)
                 && let (Some(&x), Some(&y)) = (nt[a].consts.first(), ns[b].consts.first())
             {
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
+                own = crate::bcassign::own_codes(cx, x, y);
                 // (the expressions of its inline codes, for [`parts`])
-                exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
+                exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v, c)| (u, v, c)));
+            }
+        }
+        // the steps' own index codes (a RETURN in them), walked as a
+        // part's against the port's (`arg_code`'s own)
+        for (what, code_t, code_s) in own {
+            // SAFETY: the plans' live elements: code objects or R_NilValue.
+            let (mut it, mut is) = unsafe {
+                let nil = robigo_heap::types::NILSXP;
+                match (code_t.typ() == nil, code_s.typ() == nil) {
+                    (false, false) => (crate::code::decode(code_t), crate::code::decode(code_s)),
+                    // (the port keeps every inline index code in `S_PARTS`;
+                    // the translation's non-RETURN slices are in `parts`)
+                    (true, _) => continue,
+                    (_, true) => {
+                        return Ok(Some(format!(
+                            "the translation's step holds the code of {what} at {a}, the port's not"
+                        )));
+                    }
+                }
+            };
+            // (slot indices: the port's are its frame's, the translation's not)
+            for i in it.ins.iter_mut().chain(is.ins.iter_mut()) {
+                if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
+                    i.f = 0;
+                }
+            }
+            if let Some(d) = walk(cx, &it, &is, classes, depth + 1, exprs, true)? {
+                return Ok(Some(format!("in the step's own code of {what} at {a}: {d}")));
             }
         }
         for (what, bc, arg) in pairs {
@@ -1242,8 +1288,11 @@ fn parts(
     if depth >= NESTED_DEPTH {
         return Ok(None);
     }
+    let nil = cx.nil().sexp();
     for &(arg, code_t) in parts {
-        let Some(&(_, arg_s)) = exprs.paired.iter().find(|p| p.0 == arg) else {
+        let Some(&(_, arg_s, code_s_own)) =
+            exprs.paired.iter().find(|p| p.0 == arg && p.2 != nil).or_else(|| exprs.paired.iter().find(|p| p.0 == arg))
+        else {
             // (a part of a complex assignment in dead code, which the
             // translation drops as the port does: both arms of its value
             // leave, `O[[i]] <- if (c) break else return(v)` outside a
@@ -1259,10 +1308,11 @@ fn parts(
         // SAFETY: the translation's live code object and the source's
         // live call; the port's code, when there is one, a code object.
         let (mut it, mut is) = unsafe {
-            let Some(code_s) = (arg_s.typ() == robigo_heap::types::LANGSXP)
-                .then(|| crate::code::cached(cx, arg_s.aux(), crate::ir::Profile::Bc))
-                .flatten()
-            else {
+            let Some(code_s) = (code_s_own.typ() != robigo_heap::types::NILSXP).then_some(code_s_own).or_else(|| {
+                (arg_s.typ() == robigo_heap::types::LANGSXP)
+                    .then(|| crate::code::cached(cx, arg_s.aux(), crate::ir::Profile::Bc))
+                    .flatten()
+            }) else {
                 return Ok(Some(format!(
                     "the inline code of the argument {} is cmp.R's, and the port has none",
                     deparsed(cx, arg)
@@ -1287,9 +1337,10 @@ fn parts(
 /// ([`parts`] pairs each part by its expression).
 #[derive(Default)]
 struct Exprs {
-    /// The translated plans' expressions with the port's: the paired
-    /// complex assignments'.
-    paired: Vec<(Sexp, Sexp)>,
+    /// The translated plans' expressions with the port's and the port
+    /// step's own index code (or R_NilValue): the paired complex
+    /// assignments'.
+    paired: Vec<(Sexp, Sexp, Sexp)>,
     /// The translated plans' expressions: every complex assignment the
     /// translation's code keeps, paired or not.
     kept: Vec<Sexp>,
@@ -1525,6 +1576,37 @@ mod tests {
         let mut i = Ins::new(Op::Jmp);
         i.set_target(to);
         i
+    }
+
+    #[test]
+    fn an_f_link_instruction_from_source_is_a_difference() {
+        let built = |ins: Vec<Ins>| Built {
+            ins,
+            consts: Vec::new(),
+            nregs: 4,
+            max_depth: 0,
+            profile: crate::ir::Profile::Bc,
+            locals: Vec::new(),
+            nsites: 0,
+            ppk: Vec::new(),
+        };
+        let mut flag = ins(Op::LdConst, 3, 0, 0);
+        assert_eq!(linked_from_source(&built(vec![flag, ins(Op::Ret, 0, 1, 0)])), None);
+        let plain = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
+        flag.fl |= crate::ir::F_LINK;
+        let linked = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
+        let got = linked_from_source(&linked);
+        assert!(got.is_some_and(|d| d.contains("F_LINK instruction at 1")));
+        // the comparison's walk reports it: the translation's flag is its
+        // bookkeeping, the code from source's a difference
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        let walked = |t: &Built, s: &Built| {
+            let mut exprs = Exprs { paired: Vec::new(), kept: Vec::new() };
+            walk(cx, t, s, &mut Vec::new(), 0, &mut exprs, false).ok().flatten()
+        };
+        assert_eq!(walked(&plain, &plain), None);
+        assert!(walked(&plain, &linked).is_some_and(|d| d.contains("F_LINK instruction at 1")));
     }
 
     /// The register and the visibility a way out from 0 returns.

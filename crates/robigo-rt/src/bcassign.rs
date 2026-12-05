@@ -34,6 +34,13 @@
 //! ([`P_SETTERS`]). A step ([`make_step`]) is its kind, its call constant,
 //! what it calls (a function symbol or expression; `$`'s member), the
 //! setter's value expression, and the expression `error()` reports.
+//!
+//! An index's code is kept on its expression (its fourth word, as a
+//! call's argument code is), except a code with a RETURN that ends the
+//! code the assignment is part of (a translation's, [`S_PARTS`]): the
+//! step holds that one, as bcEval's code holds the index's instructions
+//! inline, so another compile of the same expression (a promise's, with
+//! RETURNJMP) never replaces it.
 
 #![allow(unsafe_code)]
 
@@ -62,7 +69,12 @@ const S_FINAL: usize = 5;
 /// A translated step's promise codes (`MAKEPROM`'s BCODESXPs) by argument
 /// after the object (`args::arg_code`), or R_NilValue.
 const S_CODES: usize = 6;
-const STEP_LEN: usize = 7;
+/// A translated step's own index codes by argument after the object (code
+/// objects and R_NilValue), or R_NilValue: the codes with a RETURN
+/// ([`crate::ir::Op::Return`]'s `g` 1, theirs or a part's inside them),
+/// which only this step runs.
+const S_PARTS: usize = 7;
+const STEP_LEN: usize = 8;
 
 /// A call of the function the step names (`GETFUN`, or `CHECKFUN` of an
 /// expression): `GETTER_CALL` / `SETTER_CALL`.
@@ -84,7 +96,8 @@ pub const K_SUB2_PUNT: u8 = 5;
 /// `same` (`identical()`), but for their steps' promise codes
 /// ([`S_CODES`]): the translation's own, which the from-source compiler's
 /// steps have none of (`ROBIGO_BC_CROSSCHECK`'s comparison, as it ignores
-/// `Call`'s codes).
+/// `Call`'s codes), and their own index codes ([`S_PARTS`]), which
+/// [`own_codes`] pairs for the comparison to walk.
 ///
 /// # Safety
 /// `a` and `b` are live plans ([`PLAN_LEN`] elements, steps of
@@ -106,7 +119,7 @@ pub unsafe fn same_but_codes(a: Sexp, b: Sexp, same: &dyn Fn(Sexp, Sexp) -> bool
                     let (s, t) = (elt(x, j), elt(y, j));
                     list(s, STEP_LEN)
                         && list(t, STEP_LEN)
-                        && (0..STEP_LEN).all(|k| k == S_CODES || same(elt(s, k), elt(t, k)))
+                        && (0..STEP_LEN).all(|k| k == S_CODES || k == S_PARTS || same(elt(s, k), elt(t, k)))
                 })
         })
     }
@@ -157,27 +170,15 @@ pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
     out
 }
 
-/// The expressions of plan `p`'s steps, as [`part_args`] lists them for
-/// one plan: each step's function and its call's arguments after the
-/// object.
+/// The own index codes ([`S_PARTS`]) of the plans `t` (the translation's)
+/// and `s` (the port's), by step and argument where either has one, with
+/// where (R_NilValue where one has none): for `ROBIGO_BC_CROSSCHECK`,
+/// which walks each pair as it walks a part's codes.
 ///
 /// # Safety
 /// As for [`code_args`].
-pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
-    // SAFETY: the caller's contract.
-    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _)| u).collect() }
-}
-
-/// The expressions of the translated plan `t`'s steps (each step's
-/// function, `pkg::f`, and its call's arguments after the object), each
-/// with the same of the port's plan `s` and where: the expressions whose
-/// code cmp.R compiles inline in the assignment (the translation's slices)
-/// are among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of
-/// each (kept on the port's expression).
-///
-/// # Safety
-/// As for [`code_args`].
-pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+pub unsafe fn own_codes(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+    let nil = cx.nil().sexp();
     let mut out = Vec::new();
     // SAFETY: the caller's contract, as in `code_args`.
     unsafe {
@@ -197,11 +198,78 @@ pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
                 if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
                     continue;
                 }
-                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT)));
+                let (a, b) = (elt(ts, S_PARTS), elt(ss, S_PARTS));
+                let len = |v: Sexp| if v.typ() == VECSXP { v.std_len() as usize } else { 0 };
+                for k in 0..len(a).max(len(b)) {
+                    let at = |v: Sexp| if k < len(v) { elt(v, k) } else { nil };
+                    let (u, w) = (at(a), at(b));
+                    if u.typ() != NILSXP || w.typ() != NILSXP {
+                        out.push((format!("the {side} step {j}'s argument {}", k + 2), u, w));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The expressions of plan `p`'s steps, as [`part_args`] lists them for
+/// one plan: each step's function and its call's arguments after the
+/// object.
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
+    // SAFETY: the caller's contract.
+    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _, _)| u).collect() }
+}
+
+/// The expressions of the translated plan `t`'s steps (each step's
+/// function, `pkg::f`, and its call's arguments after the object), each
+/// with the same of the port's plan `s`, the port step's own index code
+/// ([`S_PARTS`], or R_NilValue), and where: the expressions whose code
+/// cmp.R compiles inline in the assignment (the translation's slices) are
+/// among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of each.
+///
+/// # Safety
+/// As for [`code_args`].
+pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp, Sexp)> {
+    let nil = cx.nil().sexp();
+    let mut out = Vec::new();
+    // SAFETY: the caller's contract, as in `code_args`.
+    unsafe {
+        let elt = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        let list = |x: Sexp, n: usize| x.typ() == VECSXP && x.std_len() as usize == n;
+        if !list(t, PLAN_LEN) || !list(s, PLAN_LEN) {
+            return out;
+        }
+        for (p, side) in [(P_GETTERS, "getter"), (P_SETTERS, "setter")] {
+            let (x, y) = (elt(t, p), elt(s, p));
+            let n = x.std_len() as usize;
+            if !list(x, n) || !list(y, n) {
+                continue;
+            }
+            for j in 0..n {
+                let (ts, ss) = (elt(x, j), elt(y, j));
+                if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
+                    continue;
+                }
+                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT), nil));
+                let kind = elt(ts, S_KIND);
+                let is_generic =
+                    kind.typ() == INTSXP && kind.std_len() >= 1 && *(kind.std_data() as *const i32) == K_GENERIC as i32;
+                if is_generic {
+                    continue;
+                }
+                let sp = elt(ss, S_PARTS);
+                let splen = if sp.typ() == VECSXP { sp.std_len() as usize } else { 0 };
                 let a = crate::cenv::elements(cx, elt(ts, S_CALL), true);
                 let b = crate::cenv::elements(cx, elt(ss, S_CALL), true);
-                for (k, (&(u, _), &(v, _))) in a.iter().zip(&b).enumerate().skip(1) {
-                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v));
+                // (a setter's last argument is `value = vexpr`, never an inline index)
+                let end = if p == P_SETTERS { a.len().saturating_sub(1) } else { a.len() };
+                for (k, (&(u, _), &(v, _))) in a[..end].iter().zip(&b).enumerate().skip(1) {
+                    let own = if k - 1 < splen { elt(sp, k - 1) } else { nil };
+                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v, own));
                 }
             }
         }
@@ -257,7 +325,8 @@ pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> Result<bool, ()> {
 }
 
 /// A step of a plan; `codes`, a translated step's promise codes by
-/// argument after the object (a VECSXP of BCODESXPs and R_NilValue).
+/// argument after the object (a VECSXP of BCODESXPs and R_NilValue);
+/// `parts`, its own index codes likewise ([`S_PARTS`]: code objects).
 ///
 /// # Safety
 /// The objects are live, reachable from the source or immortal.
@@ -271,6 +340,7 @@ pub unsafe fn make_step(
     report: Sexp,
     fin: bool,
     codes: Option<Sexp>,
+    parts: Option<Sexp>,
 ) -> Result<Sexp, crate::cenv::Need> {
     let nil = cx.nil().sexp();
     // SAFETY: the caller's contract; a fresh vector, nothing collects.
@@ -287,6 +357,7 @@ pub unsafe fn make_step(
         s.set_elt(S_REPORT, report);
         s.set_elt(S_FINAL, f);
         s.set_elt(S_CODES, codes.unwrap_or(nil));
+        s.set_elt(S_PARTS, parts.unwrap_or(nil));
         Ok(s)
     }
 }
@@ -348,6 +419,21 @@ fn step_code(cx: &Cx, step: Root<'_>, j: usize) -> Sexp {
     // SAFETY: a field of the rooted step: R_NilValue or a VECSXP of
     // BCODESXPs and R_NilValue.
     unsafe { crate::args::arg_code(field(cx, step, S_CODES).sexp(), j) }
+}
+
+/// The step's own code of its argument `j` after the object
+/// ([`S_PARTS`]), or null.
+fn step_part(cx: &Cx, step: Root<'_>, j: usize) -> Sexp {
+    let parts = field(cx, step, S_PARTS).sexp();
+    // SAFETY: a field of the rooted step: R_NilValue or a VECSXP of code
+    // objects and R_NilValue.
+    unsafe {
+        if parts.typ() != VECSXP || j >= parts.std_len() as usize {
+            return Sexp::NULL;
+        }
+        let c = *(parts.std_data() as *const Sexp).add(j);
+        if c.typ() == NILSXP { Sexp::NULL } else { c }
+    }
 }
 
 fn kind(cx: &Cx, step: Root<'_>) -> u8 {
@@ -525,9 +611,9 @@ fn getter<'s>(cx: &mut Cx, s: Scope<'s>, step: Root<'_>, lhs: Root<'_>, rho: Roo
             // an index bcEval loads (LDCONST) sets R_Visible; a punt step's
             // (PUSHCONSTARG) does not
             let ev = if matches!(k, K_SUB | K_SUB2) {
-                default_args::<true>(cx, s, call, lhs, rho, None)?
+                default_args::<true>(cx, s, call, step, lhs, rho, None)?
             } else {
-                default_args::<false>(cx, s, call, lhs, rho, None)?
+                default_args::<false>(cx, s, call, step, lhs, rho, None)?
             };
             let args = ev.args(cx);
             cx.materialize_subset_args(args)?;
@@ -590,9 +676,9 @@ fn setter<'s>(
             // an index bcEval loads (LDCONST) sets R_Visible; a punt step's
             // (PUSHCONSTARG) does not
             let ev = if matches!(k, K_SUB | K_SUB2) {
-                default_args::<true>(cx, s, call, lhs, rho, Some(rhs))?
+                default_args::<true>(cx, s, call, step, lhs, rho, Some(rhs))?
             } else {
-                default_args::<false>(cx, s, call, lhs, rho, Some(rhs))?
+                default_args::<false>(cx, s, call, step, lhs, rho, Some(rhs))?
             };
             let args = ev.args(cx);
             cx.materialize_subset_args(args)?;
@@ -725,11 +811,13 @@ fn dollar_call<'s>(
 /// setter's value tagged `value`. `LOAD_CONST`: a constant index is a
 /// load that sets R_Visible (cmpIndices' LDCONST); not on a punt step
 /// (empty or named arguments: cmpBuiltinArgs' PUSHCONSTARG). One instance
-/// each, so the common one has no test.
+/// each, so the common one has no test. A call whose code the step holds
+/// ([`S_PARTS`]) runs that code.
 fn default_args<'s, const LOAD_CONST: bool>(
     cx: &mut Cx,
     s: Scope<'s>,
     call: Root<'_>,
+    step: Root<'_>,
     x: Root<'_>,
     rho: Root<'_>,
     value: Option<Root<'_>>,
@@ -739,14 +827,50 @@ fn default_args<'s, const LOAD_CONST: bool>(
     let args = args_of(cx, s, call, value.is_some());
     let mut ev = Evaluated::new(cx, s, args.len() + 1 + value.is_some() as usize);
     ev.next(nil).set(cx, x.bind(cx));
-    for (a, tag) in args {
-        let o = ev.next(tag);
-        eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
+    // (read once: almost no step holds a code; direct read avoids an
+    // out-of-line `field` call on the hot `x[i] <- v` path)
+    // SAFETY: `step` is a rooted plan step VECSXP of length `STEP_LEN`.
+    let has_parts = unsafe { *(step.bind(cx).sexp().std_data() as *const Sexp).add(S_PARTS) } != nil;
+    if has_parts {
+        eval_default_args_with_parts::<LOAD_CONST>(cx, step, args, rho, &mut ev)?;
+    } else {
+        for (a, tag) in args {
+            let o = ev.next(tag);
+            eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
+        }
     }
     if let Some(v) = value {
         ev.next(st_value).set(cx, v.bind(cx));
     }
     Ok(ev)
+}
+
+/// [`default_args`]'s argument loop when the step carries its own index
+/// codes ([`S_PARTS`]). Kept out of [`default_args`] so the common
+/// no-parts path stays small.
+#[cold]
+#[inline(never)]
+fn eval_default_args_with_parts<'s, const LOAD_CONST: bool>(
+    cx: &mut Cx,
+    step: Root<'_>,
+    args: Vec<(Root<'s>, Sexp)>,
+    rho: Root<'_>,
+    ev: &mut Evaluated<'s>,
+) -> RResult<()> {
+    for (j, (a, tag)) in args.into_iter().enumerate() {
+        let o = ev.next(tag);
+        let part = step_part(cx, step, j);
+        if !part.is_null() {
+            cx.scope(|cx, s| {
+                // SAFETY: a constant of the step, live with the plan.
+                let c = s.root(cx, unsafe { Ref::from_sexp(part, cx) });
+                crate::eval::eval_code_inline(cx, c, rho, o)
+            })?;
+            continue;
+        }
+        eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
+    }
+    Ok(())
 }
 
 /// The argument expressions of a step's call after `*tmp*` (a setter's
@@ -771,6 +895,7 @@ fn args_of<'s>(cx: &Cx, s: Scope<'s>, call: Root<'_>, setter: bool) -> Vec<(Root
 /// empty argument R_MissingArg; a constant itself. R_Visible as bcEval
 /// leaves it: a symbol's GETVAR sets it, a constant's LDCONST with
 /// `LOAD_CONST` (PUSHCONSTARG does not), a call's code sets its own.
+#[inline(always)]
 fn eval_arg<const LOAD_CONST: bool>(
     cx: &mut Cx,
     a: Root<'_>,
@@ -1171,8 +1296,10 @@ fn promise<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>, bytecode: 
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
-/// Call the builtin `fun` with `args` for `call`, `R_Visible` as its
-/// `PRIMPRINT` says.
+/// Call the builtin `fun` with `args` for `call`, `R_Visible` as the
+/// builtin leaves it: GETTER_CALL and SETTER_CALL call `PRIMFUN` without
+/// its `PRIMPRINT` (`return(attr(z, "a") <- invisible(9))` is invisible).
+// R: eval.c:bcEval (GETTER_CALL, SETTER_CALL: BUILTINSXP)
 fn call_builtin(
     cx: &mut Cx,
     call: Root<'_>,
@@ -1185,16 +1312,8 @@ fn call_builtin(
     let def = *unsafe { prims::def(cx, fun.bind(cx).sexp()) };
     let Kind::Builtin(f, _) = def.kind else { unreachable!("robigo: a special called as a builtin") };
     crate::call::enter_builtin(cx, &def, args)?;
-    let flag = def.print();
     // a builtin may change what an argument expression evaluates to or
     // look at an argument: values computed early are dropped (crate::early)
     cx.note_effect();
-    if flag < 2 {
-        cx.set_visible(flag != 1);
-    }
-    f(cx, call, args, rho, out)?;
-    if flag < 2 {
-        cx.set_visible(flag != 1);
-    }
-    Ok(())
+    f(cx, call, args, rho, out)
 }

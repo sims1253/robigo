@@ -206,6 +206,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         watched_fetches: Default::default(),
         witness: witness::Witness::from_env(),
         crosscheck_deferred: Default::default(),
+        part_host: Default::default(),
     });
     // the connection table and the lazy-load databases' cache (L1)
     cx.set_ext(connections::Connections::new());
@@ -382,6 +383,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         witness: st.witness.clone(),
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
+        part_host: Default::default(),
     }
 }
 

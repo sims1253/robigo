@@ -221,23 +221,25 @@ impl PosIndex {
 /// `RETURNJMP` at once or through `GOTO`s and assignments (`SETVAR`,
 /// `SETVAR2`, a complex assignment from `STARTASSIGN` to its `ENDASSIGN`)
 /// and `for` loops run no time (a `STARTFOR` to its `ENDFOR`) only: no
-/// instruction that sets R_Visible between. `exit` is an argument's
-/// appended `RETURN` ([`Tr::exit`]; `usize::MAX` in a whole code), which
-/// is none: cmp.R compiles the argument in an argument context
-/// (make.argContext: no tail), and so does V2 ([`Comp::arg_code`]).
-// R: cmp.R:make.argContext, cmpBuiltinArgs
+/// instruction that sets R_Visible between. An argument's appended
+/// `RETURN` ([`Comp::slice_code`]) is one: its value's R_Visible is what
+/// its builtin getter or setter leaves (bcEval's GETTER_CALL and
+/// SETTER_CALL set none), and so what a `return()` of the assignment's
+/// value returns, as V2's argument code has it (`Tail::Ret`,
+/// [`Comp::arg_code`]).
+// R: eval.c:bcEval (GETTER_CALL, SETTER_CALL, LDCONST, GETVAR, ...)
 #[inline]
-fn returns_after(code: &[BcIns], j: usize, exit: usize) -> bool {
+fn returns_after(code: &[BcIns], j: usize) -> bool {
     // (the translation asks at every instruction, whose next one is
     // seldom one the walk goes on through or ends at: one load then)
-    code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j, exit)
+    code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j)
 }
 
 /// The instructions [`returns_after_walk`] ends at or goes on through: at
 /// any other, it is false at once.
 const WALKS_TO_RETURN: [bool; 256] = {
     let mut t = [false; 256];
-    let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO];
+    let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO, DECLNKSTK];
     let mut k = 0;
     while k < ops.len() {
         t[ops[k] as usize] = true;
@@ -248,10 +250,10 @@ const WALKS_TO_RETURN: [bool; 256] = {
 
 /// [`returns_after`]'s walk, from an instruction in [`WALKS_TO_RETURN`].
 #[inline(never)]
-fn returns_after_walk(code: &[BcIns], mut j: usize, exit: usize) -> bool {
+fn returns_after_walk(code: &[BcIns], mut j: usize) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
-            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit,
+            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return true,
             // (bcEval's STARTFOR, STEPFOR, STARTLOOPCNTXT, ENDLOOPCNTXT and
             // ENDFOR leave R_Visible: the sequence's load is the last to
             // set it when the loop runs no time)
@@ -262,6 +264,11 @@ fn returns_after_walk(code: &[BcIns], mut j: usize, exit: usize) -> bool {
             // (an assignment of `return()`'s operand: bcEval's SETVAR keeps
             // the value on the stack and R_Visible as its load set it)
             Some(n) if matches!(n.op, SETVAR | SETVAR2) => j += 1,
+            // (the end of a complex assignment's value in an index's code,
+            // `y[[return(z$a <- 9)]] <- 5`: bcEval's DECLNKSTK keeps the
+            // value and R_Visible)
+            // R: eval.c:bcEval (DECLNKSTK)
+            Some(n) if n.op == DECLNKSTK => j += 1,
             // (a complex assignment of it: past its ENDASSIGN, which keeps
             // the value; a step that sets R_Visible after the value's load
             // sets it at run time)
@@ -317,13 +324,13 @@ fn end_for(code: &[BcIns], s: usize) -> Option<usize> {
 /// loop's last load or operator set it, a `break`'s too, so each of them
 /// sets it there ([`Comp::vis_all`]).
 // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
-fn vis_all_at(code: &[BcIns], exit: usize) -> Vec<bool> {
+fn vis_all_at(code: &[BcIns]) -> Vec<bool> {
     let mut at = vec![false; code.len()];
     for (s, n) in code.iter().enumerate() {
         if n.op == STARTFOR
             && !at[s]
             && let Some(e) = end_for(code, s)
-            && returns_after(code, e + 1, exit)
+            && returns_after(code, e + 1)
         {
             at[s + 1..e].fill(true);
         }
@@ -518,8 +525,8 @@ struct Assign {
     /// Its getters' and setters' dispatch starts (`STARTSUBSET`,
     /// `STARTSUBASSIGN` and their `2` and `_N` forms): each records its
     /// step at its end instruction (a `_N` start's subset instruction, the
-    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), unless that end is dead
-    /// code.
+    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), which pass 1 walks to when
+    /// it is dead code ([`Tr::walk`]).
     begun: usize,
 }
 
@@ -605,12 +612,6 @@ struct Tr {
     patches: Vec<(usize, usize)>,
     /// `RETURN`s that jump to the code's end.
     returns: Vec<usize>,
-    /// An argument's code ([`Comp::slice_code`]): its appended `RETURN`
-    /// (the last instruction), which leaves the argument's value where
-    /// cmp.R's code goes on: no tail, and no `return()`, as cmp.R's
-    /// argument context and V2 have it ([`returns_after`]; `usize::MAX` in
-    /// a whole code).
-    exit: usize,
     /// Base guards waiting for their label: (label, the guard's IR index,
     /// the call, the guard's starts, the state at the guard, the guard's
     /// instruction index).
@@ -640,6 +641,22 @@ struct Tr {
     /// Whether the code has an `INCLNKSTK` (a loop's `break` or `next` can
     /// leave its region: [`link_flagged`]).
     link: bool,
+    /// Pass 1: the dead code it walks ([`Comp::pass`]), from a complex
+    /// assignment's dispatch start to its end instruction (instruction
+    /// indices, both included), when every path through the getter's or
+    /// setter's indices leaves the code (a `return` in its index:
+    /// `y[[return(5)]] <- 1`).
+    walk: Option<(usize, usize)>,
+    /// Pass 1: what the walks reach ([`reached_from`] from each walk's
+    /// dispatch start, through its RETURNs, a loop's head on to its end).
+    /// Empty until a walk starts.
+    walked: Vec<bool>,
+    /// Pass 1: each loop's head and end ([`loop_ends`]), found when a walk
+    /// starts.
+    loop_ends: Vec<(usize, usize)>,
+    /// The code's expressions index, found the first time a forward `GOTO`
+    /// could carry a value ([`Comp::goto_breaks`]).
+    eindex: Option<Option<Sexp>>,
 }
 
 /// What a loop's step or end raises after a `break` or `next` of the loop
@@ -717,11 +734,24 @@ impl Tr {
                 x.typ() == INTSXP
                     && robigo_rtbuiltins::attrib::inherits(robigo_rtcore::Ref::from_sexp(x, cx), b"expressionsIndex")
             })?;
+            self.expr_in(index, at)
+        }
+    }
+
+    /// [`Tr::expr_at`] by the code's expressions index `index` (an INTSXP
+    /// of the constants).
+    ///
+    /// # Safety
+    /// As for [`Tr::expr_at`].
+    unsafe fn expr_in(&self, index: Sexp, at: usize) -> Option<Sexp> {
+        // SAFETY: the caller's contract.
+        unsafe {
             if at >= index.std_len() as usize {
                 return None;
             }
+            let n = self.consts.std_len() as usize;
             let k = *(index.std_data() as *const i32).add(at);
-            (0..n as i32).contains(&k).then(|| *p.add(k as usize))
+            (0..n as i32).contains(&k).then(|| *(self.consts.std_data() as *const Sexp).add(k as usize))
         }
     }
 
@@ -861,9 +891,9 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
 /// it there). Any begun inside it is over too: its own end was dead code
 /// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
 /// runs, and its label, where the outer one's is, is reached by the inner
-/// dispatch's jump only). A complex assignment's getter or setter dropped
-/// so never records its step, which its assignment's end counts
-/// ([`Assign::begun`]).
+/// dispatch's jump only). A complex assignment's getter or setter is not
+/// dropped so: pass 1 walks to its end when it is dead code ([`Tr::walk`]),
+/// and its assignment's end counts the steps ([`Assign::begun`]).
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
 fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
     let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
@@ -1029,6 +1059,9 @@ unsafe fn offsets(x: Sexp) -> Result<Vec<usize>, Need> {
 ///
 /// # Safety
 /// `consts` are the code's live constants.
+// (inlined into [`reachable`]'s loop, which every translation runs:
+// scripts/perf.py rt-starts' rdb-nocache start counts it)
+#[inline(always)]
 unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec<usize>, Need> {
     let mut s = Vec::new();
     // SAFETY: the caller's contract: a VECSXP's elements.
@@ -1067,17 +1100,33 @@ struct Reach {
     /// `INCLNKSTK` ([`Tr::link`]): read once for the two passes.
     has_for: bool,
     has_link: bool,
+    /// Whether any instruction is dead code: only then can pass 1 walk
+    /// ([`Tr::walk`]; [`Comp::pass`]'s `WALK`).
+    has_dead: bool,
 }
 
-/// The instructions control reaches from the first, and the targets of
-/// the jumps among them that go back.
+/// The instructions control reaches from instruction `start`, and the
+/// targets of the jumps among them that go back (ascending, each once);
+/// with `ends` (pass 1's walk of dead code, [`Tr::walk`]), a `RETURN` or
+/// `RETURNJMP` goes on to the instruction after it, and a loop's head
+/// (each pair's first, [`loop_ends`]) reaches its end too, which a
+/// `break` reaches with the head's stack: `repeat return(1)`'s, or
+/// `repeat next`'s, whose closing `GOTO` nothing reaches.
 ///
 /// # Safety
 /// `consts` are the code's live constants.
-unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Reach, Need> {
+// (as [`successors`]: [`reachable`]'s copy has no `ends`)
+#[inline(always)]
+unsafe fn reached_from(
+    dec: &[BcIns],
+    index: &PosIndex,
+    consts: Sexp,
+    start: usize,
+    ends: Option<&[(usize, usize)]>,
+) -> Result<(Vec<bool>, Vec<usize>), Need> {
     let mut live = vec![false; dec.len()];
     let mut back = Vec::new();
-    let mut todo = vec![0usize];
+    let mut todo = vec![start];
     while let Some(k) = todo.pop() {
         if k >= dec.len() || live[k] {
             continue;
@@ -1085,7 +1134,14 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
         live[k] = true;
         let next = dec.get(k + 1).map(|i| i.at);
         // SAFETY: the caller's contract.
-        for p in unsafe { successors(&dec[k], next, consts)? } {
+        let mut succ = unsafe { successors(&dec[k], next, consts)? };
+        if let Some(ends) = ends {
+            if matches!(dec[k].op, RETURN | RETURNJMP) {
+                succ.extend(next);
+            }
+            todo.extend(ends.iter().filter(|&&(h, _)| h == k).map(|&(_, e)| e));
+        }
+        for p in succ {
             match index.get(p) {
                 Some(j) => {
                     if p <= dec[k].at {
@@ -1099,15 +1155,110 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
     }
     back.sort_unstable();
     back.dedup();
+    Ok((live, back))
+}
+
+/// The loops of `t`'s code by their closing `GOTO`s, the `GOTO` back to a
+/// head whose expression (the code's `expressionsIndex`) is the
+/// `repeat` or `while` call, which cmp.R emits after the body, the
+/// loop's end label after it (a `next`'s `GOTO` back to the same head is
+/// the `next` call's; nested loops can share a head): each as the head's
+/// instruction and the end's. `loops`: the symbols `repeat` and `while`.
+///
+/// # Safety
+/// `t`'s constants are live.
+// R: cmp.R:cmpRepeatBody, cmpWhileBody
+unsafe fn loop_ends(t: &Tr, cx: &Cx, loops: [Sexp; 2]) -> Vec<(usize, usize)> {
+    let mut ends = Vec::new();
+    for (k, i) in t.code.iter().enumerate() {
+        if i.op != GOTO || i.a[0] as usize > i.at || k + 1 >= t.code.len() {
+            continue;
+        }
+        // SAFETY: the caller's contract.
+        let Some(e) = (unsafe { t.expr_at(cx, i.at) }) else { continue };
+        // SAFETY: as above: a constant of the code.
+        let looping = unsafe { e.typ() == LANGSXP && loops.contains(&e.car()) };
+        if looping && let Some(h) = t.ix.get(i.a[0] as usize) {
+            ends.push((h, k + 1));
+        }
+    }
+    ends
+}
+
+/// The instructions control reaches from the first, and the targets of
+/// the jumps among them that go back.
+///
+/// # Safety
+/// `consts` are the code's live constants.
+unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Reach, Need> {
+    // SAFETY: the caller's contract.
+    let (live, back) = unsafe { reached_from(dec, index, consts, 0, None)? };
     let (mut has_for, mut has_link) = (false, false);
     for c in dec {
         has_for |= c.op == STARTFOR;
         has_link |= c.op == INCLNKSTK;
     }
-    Ok(Reach { live, back, has_for, has_link })
+    let has_dead = live.contains(&false);
+    Ok(Reach { live, back, has_for, has_link, has_dead })
 }
 
 impl<'g> Comp<'g> {
+    /// Whether the `GOTO` at code position `at` is a `break`'s (its
+    /// expression the `break` call: cmp.R's expressions index).
+    ///
+    /// # Safety
+    /// `t`'s constants are live.
+    #[inline(never)]
+    unsafe fn goto_breaks(&self, t: &mut Tr, at: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let index = match t.eindex {
+                Some(x) => x,
+                None => {
+                    let x = (t.consts.typ() == VECSXP)
+                        .then(|| {
+                            let p = t.consts.std_data() as *const Sexp;
+                            (0..t.consts.std_len() as usize).rev().map(|j| *p.add(j)).find(|&x| {
+                                x.typ() == INTSXP
+                                    && robigo_rtbuiltins::attrib::inherits(
+                                        robigo_rtcore::Ref::from_sexp(x, self.cx),
+                                        b"expressionsIndex",
+                                    )
+                            })
+                        })
+                        .flatten();
+                    t.eindex = Some(x);
+                    x
+                }
+            };
+            index.and_then(|ix| t.expr_in(ix, at)).is_some_and(|e| e.typ() == LANGSXP && e.car() == self.st.syms.break_)
+        }
+    }
+
+    /// Pass 1: a complex assignment's getter or setter whose dispatch start
+    /// is instruction `k` has its end instruction `end` in dead code: walk
+    /// to it ([`Tr::walk`]), through what [`reached_from`] reaches from the
+    /// start (the code's loops found the first time: [`loop_ends`]).
+    ///
+    /// # Safety
+    /// `t`'s constants are live.
+    #[cold]
+    #[inline(never)]
+    unsafe fn start_walk(&self, t: &mut Tr, k: usize, end: usize) -> Result<(), Need> {
+        t.walk = Some(t.walk.map_or((k, end), |(from, e)| (from.min(k), e.max(end))));
+        if t.walked.is_empty() {
+            // SAFETY: the caller's contract.
+            t.loop_ends = unsafe { loop_ends(t, self.cx, [self.st.syms.repeat, self.st.syms.while_]) };
+            t.walked = vec![false; t.code.len()];
+        }
+        // SAFETY: as above.
+        let (reached, _) = unsafe { reached_from(&t.code, &t.ix, t.consts, k, Some(&t.loop_ends))? };
+        for (w, r) in t.walked.iter_mut().zip(reached) {
+            *w |= r;
+        }
+        Ok(())
+    }
+
     /// Translate the byte code `bc` (a live BCODESXP) into this code, its
     /// value into `dst` (the code object's result). A malformed code
     /// vector is a compiler error (GNU R's `bcEval` would misread it).
@@ -1174,7 +1325,13 @@ impl<'g> Comp<'g> {
         // of a long list's)
         let r = p.alloc();
         // SAFETY: the caller's contract.
-        let plan = match unsafe { p.pass(dec, &reach, consts, ix, None, r) } {
+        let plan = match unsafe {
+            if reach.has_dead {
+                p.pass::<true>(dec, &reach, consts, ix, None, r)
+            } else {
+                p.pass::<false>(dec, &reach, consts, ix, None, r)
+            }
+        } {
             Ok(t) => t.plan(),
             Err(e) => {
                 self.bc_untranslated = p.bc_untranslated.take();
@@ -1182,21 +1339,30 @@ impl<'g> Comp<'g> {
             }
         };
         // SAFETY: as above.
-        unsafe { self.pass(dec, &reach, consts, PosIndex::default(), Some(plan), dst) }.map(drop)
+        unsafe { self.pass::<false>(dec, &reach, consts, PosIndex::default(), Some(plan), dst) }.map(drop)
     }
 
     /// The code of instructions `from..to` of `t`'s code (an argument's,
     /// which leaves its value), a code object for `arg`, kept on it as a
     /// call's argument code is ([`crate::code::cache_on`]: what
-    /// [`crate::bcassign`]'s evaluation of the argument runs).
+    /// [`crate::bcassign`]'s evaluation of the argument runs). A code with
+    /// a RETURN that ends this code (its own or a part's inside it,
+    /// [`Comp::part_returns`]) is returned instead, for the step to hold
+    /// (`S_PARTS`): another compile of the same expression (a promise's,
+    /// whose RETURN is RETURNJMP) would replace it on the expression. A
+    /// RETURN counts whether or not it is reachable, as V2 counts each
+    /// `return` it compiles (`{ repeat stop(); return(1) }`).
     ///
     /// # Safety
     /// `t`'s constants are live; `arg` is a live call.
-    unsafe fn slice_code(&mut self, t: &Tr, from: usize, to: usize, arg: Sexp) -> Result<(), Need> {
+    unsafe fn slice_code(&mut self, t: &Tr, from: usize, to: usize, arg: Sexp) -> Result<Option<Sexp>, Need> {
         if from >= to || to >= t.code.len() {
             return Err(mismatch());
         }
         let mut dec = t.code[from..to].to_vec();
+        // (the slice's RETURNs: each a part's, the end of code this is part
+        // of, reachable or not; nested parts' included)
+        let returns = dec.iter().filter(|c| c.op == RETURN).count() as u32;
         // the value left: the code's, at the position after it
         dec.push(BcIns { at: t.code[to].at, op: RETURN, a: [0; 4] });
         let cenv = self.bc.take().expect("robigo: byte code outside the Bc profile");
@@ -1204,7 +1370,6 @@ impl<'g> Comp<'g> {
         // (a RETURN before the slice's own: the end of the code the slice
         // is part of)
         sub.part = true;
-        sub.top_loop = self.top_loop;
         sub.check_parts = self.check_parts.as_ref().map(|_| Vec::new());
         let r = sub.alloc();
         // SAFETY: the caller's contract.
@@ -1220,6 +1385,8 @@ impl<'g> Comp<'g> {
             Ok(sub.finish())
         });
         self.bc = sub.bc.take();
+        debug_assert!(sub.part_returns <= returns, "robigo: a part RETURN outside its slice");
+        self.part_returns += returns;
         if res.is_err() && sub.bc_untranslated.is_some() {
             self.bc_untranslated = sub.bc_untranslated.take();
         }
@@ -1235,6 +1402,18 @@ impl<'g> Comp<'g> {
         };
         // SAFETY: as above.
         unsafe {
+            if returns > 0 {
+                // (the step's own: neither on the expression nor in the
+                // translation cache, whose plans hold no code; a check's
+                // parts inside it are checked)
+                let built = sub.build_verified(v, arg, None)?;
+                if let (Some(parts), Some(inner)) = (self.check_parts.as_mut(), sub.check_parts.as_mut()) {
+                    parts.append(inner);
+                }
+                self.arg_codes.push(built);
+                self.arg_codes.append(&mut sub.arg_codes);
+                return Ok(Some(built));
+            }
             if let Some(parts) = self.check_parts.as_mut() {
                 // (a check's: beside the expression, which keeps V2's)
                 let built = sub.build_verified(v, arg, None)?;
@@ -1242,7 +1421,7 @@ impl<'g> Comp<'g> {
                 parts.append(sub.check_parts.as_mut().expect("robigo: a check's part"));
                 self.arg_codes.push(built);
                 self.arg_codes.append(&mut sub.arg_codes);
-                return Ok(());
+                return Ok(None);
             }
             // (the translation cache's writer keeps it with the translation)
             crate::tcache::writer_arg(self.cx, arg, v.built());
@@ -1251,15 +1430,20 @@ impl<'g> Comp<'g> {
             self.arg_codes.push(built);
             self.arg_codes.append(&mut sub.arg_codes);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// One pass over the reachable instructions, in order: pass 1 (no
-    /// `plan`) learns where operands begin, pass 2 emits the code.
+    /// `plan`) learns where operands begin, pass 2 emits the code. `WALK`:
+    /// pass 1 of code with dead instructions, which may walk them
+    /// ([`Tr::walk`]); the rest skip that bookkeeping.
     ///
     /// # Safety
     /// `consts` are the live byte code's constants.
-    unsafe fn pass(
+    // (its own function, as the hot loop of every translation: inlined
+    // into [`Comp::translate_ins`] it costs the rdb-nocache start ~1%)
+    #[inline(never)]
+    unsafe fn pass<const WALK: bool>(
         &mut self,
         dec: &[BcIns],
         reach: &Reach,
@@ -1269,6 +1453,8 @@ impl<'g> Comp<'g> {
         dst: Reg,
     ) -> Result<Tr, Need> {
         let pass2 = plan.is_some();
+        // (only pass 1 walks)
+        debug_assert!(!(WALK && pass2), "robigo: a walking pass 2");
         // (pass 2's index is pass 1's, carried by the plan)
         let ix = match plan.as_mut() {
             Some(p) => std::mem::take(&mut p.ix),
@@ -1284,7 +1470,6 @@ impl<'g> Comp<'g> {
             at: (0..=n).map(|_| At::default()).collect(),
             patches: Vec::new(),
             returns: Vec::new(),
-            exit: if self.part { dec.len().wrapping_sub(1) } else { usize::MAX },
             guards: Vec::new(),
             stack: Vec::new(),
             cur: 0,
@@ -1298,6 +1483,10 @@ impl<'g> Comp<'g> {
             assigning: Vec::new(),
             skip_to: None,
             link: reach.has_link,
+            walk: None,
+            walked: Vec::new(),
+            loop_ends: Vec::new(),
+            eindex: None,
         };
         // the instructions a jump reaches backwards (a loop's head, a for
         // body): reached first by falling in, their stack is kept as their
@@ -1309,7 +1498,7 @@ impl<'g> Comp<'g> {
         // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
         // (empty, allocating nothing, in code without a `for` loop)
-        let vis_all = if reach.has_for { vis_all_at(&t.code, t.exit) } else { Vec::new() };
+        let vis_all = if reach.has_for { vis_all_at(&t.code) } else { Vec::new() };
         // (set at each instruction in code with a loop; false throughout
         // otherwise, whatever a pass that failed before left)
         self.vis_all = false;
@@ -1321,7 +1510,17 @@ impl<'g> Comp<'g> {
         self.free_to(dst);
         let mut fell = true;
         for k in 0..t.code.len() {
-            if !live[k] {
+            // (dead code pass 1 walks: [`Tr::walk`], what it reaches)
+            let walking = WALK
+                && match t.walk {
+                    Some((from, end)) if k <= end => k > from,
+                    Some(_) => {
+                        t.walk = None;
+                        false
+                    }
+                    None => false,
+                };
+            if !live[k] && !(walking && t.walked[k]) {
                 fell = false;
                 continue;
             }
@@ -1413,6 +1612,24 @@ impl<'g> Comp<'g> {
                     t.at[k].label = Some((t.stack.clone(), self.next, t.open.clone()));
                 }
             }
+            // a loop's head the walk goes through: its end, dead code a
+            // `break` would reach (reached from the head alone when no
+            // `break`, loop context or `while` test labels it:
+            // [`loop_ends`]), has the head's stack. What the walk's last
+            // instruction before the end left is not that stack when it is
+            // a `next` out of a complex assignment's value (`O[[1L]] <- for
+            // (i in next) 1`: the GOTO meets the head with the region cut,
+            // its own stack keeps the region's mark)
+            // R: eval.c:bcEval (GOTO, INCLNKSTK), cmp.R:cmpRepeatBody
+            if walking && !t.loop_ends.is_empty() {
+                let ends: Vec<usize> = t.loop_ends.iter().filter(|&&(h, _)| h == k).map(|&(_, e)| e).collect();
+                for e in ends {
+                    if !live[e] {
+                        let (st, at) = (t.stack.clone(), t.code[e].at);
+                        meet(&mut t, at, st, self.next)?;
+                    }
+                }
+            }
             match &t.plan {
                 None => t.depth[k] = Some(t.stack.len()),
                 Some(p) if p.depth[k] != Some(t.stack.len()) => return Err(mismatch()),
@@ -1436,16 +1653,78 @@ impl<'g> Comp<'g> {
             // the tail (make.nonTailCallContext), so a branch of
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
-            let tail = returns_after(&t.code, k + 1, t.exit);
+            let tail = returns_after(&t.code, k + 1);
             if reach.has_for {
                 self.vis_all = vis_all[k];
             }
-            // SAFETY: constants of the live byte code.
-            unsafe { self.op(&mut t, i, tail)? };
-            fell = falls_through(i.op);
+            // a complex assignment's getter or setter whose end instruction
+            // is dead code, every path through its indices leaving the code
+            // (`y[[return(5)]] <- 1`, `mm[1L, sqrt(return(i))] <- 9L`):
+            // pass 1 walks on through the dead code to that end, the code a
+            // RETURN would fall into were it not one (what [`reached_from`]
+            // reaches from the dispatch start through the RETURNs: a jump's
+            // path goes where the jump goes), as if each RETURN left its
+            // operand, the value cmp.R's code after it assumes, and the end
+            // records the step as it does when it is reached, each index's
+            // code where cmp.R compiled it, the one with the RETURN up to
+            // the end (its RETURN ends the code it is part of when the
+            // plan's evaluation of the index runs it). Pass 2 translates the
+            // assignment whole ([`Op::BcAssign`]), skipping the code walked.
+            // A jump out of the indices cmp.R never compiles there: a
+            // `break` or `next` in an index is a call (make.argContext's
+            // `gotoOK` FALSE), a loop's in it jumps within it.
+            // R: cmp.R:cmpIndices, cmpReturn, cmpBreak, make.argContext;
+            // eval.c:bcEval (RETURN)
+            let exit = walking
+                && match i.op {
+                    RETURN | RETURNJMP => true,
+                    GOTO => {
+                        let (from, end) = t.walk.ok_or_else(mismatch)?;
+                        if t.ix.get(i.a[0] as usize).is_none_or(|j| j <= from || j > end + 1) {
+                            return Err(mismatch());
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+            // (a getter's or setter's dispatch start, pass 1: its end dead
+            // code?)
+            let begun = if WALK
+                && !pass2
+                && matches!(
+                    i.op,
+                    STARTSUBSET_N
+                        | STARTSUBSET2_N
+                        | STARTSUBSET
+                        | STARTSUBSET2
+                        | STARTSUBASSIGN_N
+                        | STARTSUBASSIGN2_N
+                        | STARTSUBASSIGN
+                        | STARTSUBASSIGN2
+                ) {
+                t.assigning.last().map(|a| (t.assigning.len(), a.1.begun))
+            } else {
+                None
+            };
+            if !exit {
+                // SAFETY: constants of the live byte code.
+                unsafe { self.op(&mut t, i, tail)? };
+            }
+            fell = exit || falls_through(i.op);
+            if let Some((n, b)) = begun
+                && t.assigning.last().map(|a| (t.assigning.len(), a.1.begun)) == Some((n, b + 1))
+            {
+                let end = t.ix.get(i.a[1] as usize).ok_or_else(mismatch)?.checked_sub(1).ok_or_else(mismatch)?;
+                if !live[end] {
+                    // SAFETY: constants of the live byte code.
+                    unsafe { self.start_walk(&mut t, k, end)? };
+                }
+            }
             // the code toward the next slot begins after an instruction that
-            // wrote the top one (not after a pop or a jump)
-            if !matches!(i.op, POP | BRIFNOT | SWITCH | RETURN | RETURNJMP | ENDLOOPCNTXT | GOTO | BASEGUARD) {
+            // wrote the top one (not after a pop or a jump; a RETURN walked
+            // past leaves its operand: the next index's code begins after
+            // it)
+            if exit || !matches!(i.op, POP | BRIFNOT | SWITCH | RETURN | RETURNJMP | ENDLOOPCNTXT | GOTO | BASEGUARD) {
                 let d = t.stack.len();
                 if t.open.len() <= d {
                     t.open.resize(d + 1, 0);
@@ -1473,6 +1752,8 @@ impl<'g> Comp<'g> {
     /// it: the inline code's value is the stack's top, and a failed guard
     /// evaluates the call as `eval` does into the same register (bcEval's
     /// `DO_BASEGUARD`).
+    // (inlined into [`Comp::pass`]'s loop: rdb-nocache, as above)
+    #[inline(always)]
     fn guard_joins(&mut self, t: &mut Tr, at: usize) -> Result<(), Need> {
         let mut k = 0;
         while k < t.guards.len() {
@@ -1583,7 +1864,8 @@ impl<'g> Comp<'g> {
     /// The plan of the complex assignment `a` (what
     /// [`Comp::bc_assign_plan`] makes from source): its steps as their
     /// opcodes say: an argument's inline code (`StepArg::Code`) translated
-    /// now, a code object kept on its expression ([`Tr::slice_code`]); a
+    /// now, a code object kept on its expression or, with a RETURN, by the
+    /// step ([`Comp::slice_code`]); a
     /// promise's code (`StepArg::Prom`, `MAKEPROM`'s) kept untranslated in
     /// the plan (`S_CODES`), translated at its first force
     /// (`compile::bytecode_code`).
@@ -1637,17 +1919,32 @@ impl<'g> Comp<'g> {
                 return Err(Need::Fail);
             }
             let mut cell = first.cdr();
-            // (the promises' codes by argument: the step's, as `Call`'s)
+            // (the promises' codes by argument: the step's, as `Call`'s;
+            // the index codes it holds likewise)
             let nil = self.nil();
             let mut codes = Vec::new();
+            let mut parts = Vec::new();
             for arg in &s.args {
                 if cell.typ() != LISTSXP {
                     return Err(Need::Fail);
                 }
                 let e = cell.car();
                 codes.push(nil);
+                parts.push(nil);
                 match *arg {
-                    StepArg::Code(from, to) if e.typ() == LANGSXP => self.slice_code(t, from, to, e)?,
+                    StepArg::Code(from, to) if e.typ() == LANGSXP => {
+                        if let Some(own) = self.slice_code(t, from, to, e)? {
+                            // (only a subset or subassignment's default
+                            // arguments run a step's own code)
+                            if !SUB_KINDS.contains(&s.kind) {
+                                self.bc_untranslated = Some(
+                                    "a RETURN in a getter's or setter's argument code that is not an index".to_owned(),
+                                );
+                                return Err(Need::Fail);
+                            }
+                            *parts.last_mut().unwrap() = own;
+                        }
+                    }
                     // (translated at its first force, as a call's)
                     StepArg::Prom(code) if code.typ() == BCODESXP => *codes.last_mut().unwrap() = code,
                     _ => {}
@@ -1655,10 +1952,14 @@ impl<'g> Comp<'g> {
                 cell = cell.cdr();
             }
             let codes = self.codes_vector(&codes)?;
+            let parts = self.codes_vector(&parts)?;
             if let Some((from, to)) = s.fun_code
                 && s.what.typ() == LANGSXP
+                && self.slice_code(t, from, to, s.what)?.is_some()
             {
-                self.slice_code(t, from, to, s.what)?;
+                // (a `pkg::f` head, the only one cmp.R takes, has no RETURN)
+                self.bc_untranslated = Some("a RETURN in a getter's or setter's function code".to_owned());
+                return Err(Need::Fail);
             }
             let Some(cexpr) = t.expr_at(cx, t.code[s.at].at) else {
                 self.bc_untranslated = Some("byte code without its expressions index".to_owned());
@@ -1666,7 +1967,7 @@ impl<'g> Comp<'g> {
             };
             let fin = setter && s.call.car().typ() == SYMSXP;
             let report = if fin { ba::inflate_assignment_call(cx, cexpr)? } else { cexpr };
-            ba::make_step(cx, s.kind, s.call, s.what, s.vexpr, report, fin, codes)
+            ba::make_step(cx, s.kind, s.call, s.what, s.vexpr, report, fin, codes, parts)
         }
     }
 
@@ -1786,19 +2087,19 @@ impl<'g> Comp<'g> {
         match i.op {
             // a RETURN of an argument's code that cmp.R compiles inline (a
             // subassignment's index, [`Comp::part`]) ends the code it is
-            // part of: a function's body, which the search for its context
-            // ends too (bcEval's RETURN returns from the body's bcEval); a
-            // top-level loop's, which nothing of a part can end
-            // R: eval.c:bcEval (RETURN)
+            // part of (`g` 1), whatever runs that code (bcEval's RETURN
+            // returns from the bcEval of the code: a function's body, a
+            // top-level loop's, byte code `eval` or a promise runs, or a
+            // body's run bare): at the record its [`Op::BcAssignTop`] runs
+            // the plan in (for a loop, R_compileAndExecute's bcEval is over
+            // and the loop's value NULL)
+            // R: eval.c:bcEval (RETURN), R_compileAndExecute
             RETURN if self.part && t.cur + 1 < t.code.len() => {
-                if self.top_loop {
-                    self.bc_untranslated =
-                        Some("a 'return' in an inline argument of a loop compiled at top level".to_owned());
-                    return Err(Need::Fail);
-                }
                 let r = self.pop(t)?;
                 let mut ret = Ins::new(Op::Return);
                 ret.b = r;
+                ret.g = 1;
+                self.part_returns += 1;
                 self.emit(ret);
             }
             RETURN => {
@@ -1853,6 +2154,20 @@ impl<'g> Comp<'g> {
                     return meet(t, to, st, self.next);
                 }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
+                // a `break` carries no value, even right after a value
+                // another construct wrote (a dispatch start's frame, an
+                // index before it): `y[[{ repeat { break; return(1) }; 2 }]]`,
+                // whose index's code begins at the loop
+                // R: cmp.R:cmpBreak
+                if to > i.at && t.open.get(t.stack.len()) == Some(&t.cur) && {
+                    // SAFETY: `t`'s constants are live.
+                    unsafe { self.goto_breaks(t, i.at) }
+                } {
+                    let at = self.emit(Ins::new(op));
+                    t.patches.push((at, to));
+                    let st = t.stack.clone();
+                    return meet(t, to, st, self.next);
+                }
                 self.jump(t, GOTO, Ins::new(op), to)?;
             }
             BRIFNOT => {
@@ -2549,9 +2864,18 @@ impl<'g> Comp<'g> {
                 // opcodes make, the right-hand side's register its value
                 let a = t.plan.as_ref().and_then(|p| p.at[t.cur].assigned.clone()).ok_or_else(mismatch)?;
                 let r = self.top(t)?;
+                let returns = self.part_returns;
                 // SAFETY: the code's live constants.
                 let plan = unsafe { self.assign_plan(t, &a)? };
-                let mut b = Ins::new(Op::BcAssign);
+                // (its parts' RETURNs end this code, at the record of its
+                // own op, which ends the code; never in a loop's context,
+                // where cmp.R compiles a RETURNJMP instead, its region's
+                // end not the code's)
+                let top = !self.part && self.part_returns > returns;
+                if top && t.stack.iter().any(|e| matches!(e.what, What::LoopCtx { .. })) {
+                    return self.untranslated(i, "a RETURN in an argument's code inside a loop's context");
+                }
+                let mut b = Ins::new(if top { Op::BcAssignTop } else { Op::BcAssign });
                 b.a = r;
                 b.b = r;
                 b.e = self.k(plan);
@@ -2577,17 +2901,16 @@ impl<'g> Comp<'g> {
                     return Err(mismatch());
                 }
                 t.stack.truncate(t.stack.len() - 2);
-                // a getter or setter whose end instruction is dead code (a
-                // `return` in its index: `O[[return(i)]][[1L]] <- 9L`,
-                // `mm[return(i), ][1L] <- 9L`, `y[[return(n)]] <- 1`): its
-                // step was never recorded, so the plan cannot hold the
-                // assignment. Each dispatch start records one step, `_N` or
-                // not. Follow-up f13 (the count check below caught only a
-                // lost setter)
+                // each dispatch start records one step, `_N` or not, its end
+                // reached or walked to ([`Tr::walk`]): a step lost is code
+                // the walk does not follow
                 let (start, mut a) = t.assigning.pop().ok_or(Need::Fail)?;
                 let ended = a.getters.iter().chain(&a.setters).filter(|s| SUB_KINDS.contains(&s.kind)).count();
                 if ended != a.begun {
-                    return self.untranslated(i, "a complex assignment with a getter or setter whose end is dead code");
+                    return self.untranslated(
+                        i,
+                        "a complex assignment with a getter or setter whose end the translation's walk does not reach",
+                    );
                 }
                 if a.sym != k(i.a[0]) || a.setters.len() != a.getters.len() + 1 {
                     return self.untranslated(i, "a complex assignment of a shape cmp.R does not make");
@@ -2728,7 +3051,7 @@ impl<'g> Comp<'g> {
                 // the only one when its AND2ND is unreachable
                 // (`a && return(x)`)
                 let join = t.code.binary_search_by_key(&(i.a[1] as usize), |c| c.at);
-                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit)) {
+                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j)) {
                     a.fl |= F_VIS;
                 }
                 self.jump(t, i.op, a, i.a[1] as usize)?;
@@ -2975,9 +3298,10 @@ impl<'g> Comp<'g> {
 
     /// The promise codes of a call's arguments, by argument
     /// (R_NilValue where an argument has none), as one VECSXP: a
-    /// translated call's (`Op::CallCodes`'s `f`) or a step's (`S_CODES`).
-    /// None when no argument has one.
-    fn codes_vector(&self, codes: &[Sexp]) -> Result<Option<Sexp>, Need> {
+    /// translated call's (`Op::CallCodes`'s `f`) or a step's (`S_CODES`,
+    /// and its own index codes, `S_PARTS`, V2's too). None when no
+    /// argument has one.
+    pub(super) fn codes_vector(&self, codes: &[Sexp]) -> Result<Option<Sexp>, Need> {
         let nil = self.nil();
         if codes.iter().all(|&c| c == nil) {
             return Ok(None);
@@ -3054,10 +3378,10 @@ mod tests {
         for op in 0..=255u8 {
             let code = [BcIns { at: 1, op, a: [0; 4] }, BcIns { at: 2, op: RETURN, a: [0; 4] }];
             if !WALKS_TO_RETURN[op as usize] {
-                assert!(!returns_after_walk(&code, 0, usize::MAX), "opcode {op}");
+                assert!(!returns_after_walk(&code, 0), "opcode {op}");
             }
         }
-        assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0, usize::MAX));
+        assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0));
     }
 
     /// A jump to the code's end position (one past its last word) or into

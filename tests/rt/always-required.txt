@@ -124,6 +124,11 @@ tests/rt/jit/compile-route-rebound-plus.R
 tests/rt/jit/compile-route-registered-method.R
 tests/rt/jit/compile-route-reloaded-compiler.R
 tests/rt/jit/compile-route-return-empty-context.R
+tests/rt/jit/compile-route-return-index-bare.R
+tests/rt/jit/compile-route-return-index-eval.R
+tests/rt/jit/compile-route-return-index-shared.R
+tests/rt/jit/compile-route-return-index-toploop.R
+tests/rt/jit/compile-route-return-index.R
 tests/rt/jit/compile-route-setter-long.R
 tests/rt/jit/compile-route-simple-internal-body-class.R
 tests/rt/jit/compile-route-simple-internal-env-arg.R
