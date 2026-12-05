@@ -459,7 +459,9 @@ pub const MARK_NATIVE_REJECT: u8 = 4;
 /// [`Header::marks`]: all loops in this code object were rejected by Tier 1
 /// native loop JIT (`crate::native_jit::loops`); future back-edges skip in one bit test.
 pub const MARK_LOOP_REJECT: u8 = 8;
-/// [`Header::marks`]: closure has a compiled Tier 1 native entry in `Engine::closures`.
+/// [`Header::marks`]: closure has a compiled Tier 1 native entry in
+/// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
+/// copies the code under a new stamp (the copy has no entry yet).
 pub const MARK_NATIVE_READY: u8 = 16;
 
 #[repr(C)]

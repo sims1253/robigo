@@ -29,14 +29,21 @@ fn seen(r: &mut Session, src: &str) -> Seen {
     Seen { result, evalcount: cx.evalcount().get(), bc_evalcount: cx.bc_evalcount().get() }
 }
 
+/// A session with the Tier 1 native JIT disabled from the start so
+/// `inline_runs` measures `crate::inline` alone, including warm-up runs (a
+/// natively compiled closure's `hdr.inline` mark is permanent and would
+/// silence the VM inliner for it even after `set_config(Config::disabled())`).
+fn jit_isolated() -> Session {
+    let mut s = Session::jit();
+    robigo_rt::native_jit::set_config(s.cx(), robigo_rt::native_jit::Config::disabled());
+    s
+}
+
 /// `src` run with inlining on and then off: what each leaves, and the calls
 /// run inline. Two runs first settle the JIT's decisions (a closure is
 /// compiled at its second call), which would differ between the two
 /// otherwise.
 fn both(r: &mut Session, src: &str) -> (Seen, Seen, u64) {
-    // Isolate the VM pure-closure inliner (`crate::inline`) from the Tier 1
-    // native Cranelift JIT so `inline_runs` measures `crate::inline` directly.
-    robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
     let _ = (r.run(src), r.run(src));
     let before = robigo_rt::inline_runs(r.cx());
     let on = seen(r, src);
@@ -79,7 +86,7 @@ locs <- function(n) { s <- 0; for (i in 1:n) s <- s + weigh(y = 2, x = i) + ul(i
 
 #[test]
 fn inlined_calls_leave_what_real_calls_leave() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(PROGRAMS);
     // the first calls compile the closures
     for _ in 0..3 {
@@ -108,7 +115,7 @@ fn inlined_calls_leave_what_real_calls_leave() {
 
 #[test]
 fn debugged_closures_are_not_inlined() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val("f <- function(x) x + 1; g <- function() { s <- 0; for (i in 1:20) s <- s + f(i); s }");
     for _ in 0..3 {
         r.val("g()");
@@ -142,7 +149,7 @@ fn and2nd_or2nd_keep_the_first_operand_inline_as_the_vm_does() {
     // FALSE. The inline run must leave what the VM leaves.
     // LDCONST 0, LDCONST 1, ADD 2, LDCONST 1, LDCONST 3, LT/GT 4,
     // OR2ND/AND2ND 5, RETURN
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         r#"
 mk <- function(op, rel) .Internal(bcClose(NULL, .Internal(mkCode(
@@ -168,7 +175,7 @@ h <- function(n) { s <- 0L; for (i in 1:n) s <- s + or2() + and2() + or2t() + an
 
 #[test]
 fn the_depth_limit_falls_where_real_calls_put_it() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val("d <- function(n) if (n == 0) 0 else d(n - 1) + 1; h <- function(n) d(n)");
     for _ in 0..3 {
         r.val("h(5)");
@@ -196,7 +203,7 @@ fn the_depth_limit_falls_where_real_calls_put_it() {
 /// are more than an inline frame holds, so the calls are real ones.
 #[test]
 fn code_reshaped_for_new_formals_is_judged_again() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         "f <- function(x) x + 1; g <- function() { s <- 0; for (i in 1:20) s <- s + f(i); s }; \
          h <- function(a = 1, b = 2, c = 3, d = 4) NULL",
@@ -229,7 +236,7 @@ fn code_reshaped_for_new_formals_is_judged_again() {
 /// (tests/rt/capi/inline-reshape.R shows them).
 #[test]
 fn bodies_that_reassign_a_formal_are_not_inlined() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(PROGRAMS);
     for _ in 0..3 {
         r.val("weigh(1, 2); sw(1); sw(3)");
@@ -272,7 +279,7 @@ fn gctorture() -> bool {
 
 #[test]
 fn superassigning_eval_bodies_leave_what_real_calls_leave() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(SUPER);
     let mut runs = 0;
     for (src, inline) in [
@@ -301,7 +308,7 @@ fn superassigning_eval_bodies_leave_what_real_calls_leave() {
 /// raises the error or calls the binding's function.
 #[test]
 fn locked_and_active_targets_are_left_to_the_real_call() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(SUPER);
     r.val("a <- acct(); d <- a$dep; got <- NULL");
     r.val("aa <- (function() function(x) { ab <<- x; invisible(x) })()");
@@ -336,7 +343,7 @@ fn locked_and_active_targets_are_left_to_the_real_call() {
 /// the innermost one.
 #[test]
 fn the_depth_limit_falls_where_real_calls_put_it_in_eval_bodies() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(SUPER);
     r.val("a <- acct(); deep <- function(n) if (n == 0) a$dep(1) else deep(n - 1) + 0; h <- function(n) deep(n)");
     for _ in 0..3 {
@@ -370,7 +377,7 @@ fn the_depth_limit_falls_where_real_calls_put_it_in_eval_bodies() {
 /// exactly where those would.
 #[test]
 fn fused_steps_leave_what_their_instructions_leave() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         "ci <- function(n) if (n < 2L) n else ci(n - 1L) + 1L; \
          ov <- function(n) if (n < 1L) n + 2147483647L else ov(n - 1L) + 0L; \
@@ -397,7 +404,7 @@ fn fused_steps_leave_what_their_instructions_leave() {
 /// compared as `is.na`: NaN equals nothing.)
 #[test]
 fn argument_shapes_leave_what_their_code_leaves() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         "id <- function(x) x; add <- function(x) x + 1; \
          a1 <- function() { s <- 0; for (i in 1:20) s <- s + add(i) + add(2 * i) + add(i + i) + id(i - 1); s }; \
@@ -423,7 +430,7 @@ fn argument_shapes_leave_what_their_code_leaves() {
 /// nothing.)
 #[test]
 fn double_operands_leave_what_the_general_path_leaves() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         "add <- function(x, y) x + y; sub <- function(x, y) x - y; mul <- function(x, y) x * y; \
          dvd <- function(x, y) x / y; pw <- function(x, y) x ^ y; md <- function(x, y) x %% y; \
@@ -458,7 +465,7 @@ fn double_operands_leave_what_the_general_path_leaves() {
 /// what they leave is what the real calls leave.
 #[test]
 fn list_reads_leave_what_the_real_calls_leave() {
-    let mut r = Session::jit();
+    let mut r = jit_isolated();
     r.val(
         "e1 <- function(x) x[[1]]; isn <- function(x) is.null(x); \
          check <- function(t) if (is.null(t[[1]])) 1 else 1 + check(t[[1]]) + check(t[[2]]); \

@@ -3492,11 +3492,13 @@ impl Cx {
         }
     }
 
-    /// True if slot `index` of `rho`'s own frame can be written directly by
-    /// [`Cx::frame_store_scalar_raw`]'s rule (a slot-backed, non-object frame
-    /// matching `shape` or keying `index` by the same symbol, whose slot is a
-    /// plain unlocked/non-pending/non-aliased binding, or — when `allow_unbound`
-    /// is true — unbound in an unlocked frame).
+    /// True if slot `index` of `rho`'s own frame takes a deferred scalar write
+    /// (a slot-backed, non-object frame matching `shape` or keying `index` by
+    /// the same symbol, whose slot is a plain unlocked/non-pending/non-aliased
+    /// binding, an unlocked cell-backed binding, or — when `allow_unbound` is
+    /// true — unbound in an unlocked frame). The write itself is committed
+    /// through `define_scalar`/`define_var` (cell-backed bindings included),
+    /// not [`Cx::frame_store_scalar_raw`], which refuses `CELL` slots.
     ///
     /// # Safety
     /// As for [`Cx::frame_slot_raw`].

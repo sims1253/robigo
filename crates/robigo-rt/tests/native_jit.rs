@@ -264,11 +264,14 @@ fn shadowed_builtin_invalidates_native_closure() {
     assert_eq!(jit.val(def), vm.val(def));
     assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
 
-    // Shadowing `+` in `.GlobalEnv` must bump `watched_changes()` and invalidate native code.
+    // Shadowing `+` in `.GlobalEnv` after `f` is already byte-compiled: GNU R's
+    // byte-code compiler lowers `+` to `ADD_OP` (without `BASEGUARD`), so both
+    // the VM and Tier 1 native JIT continue to evaluate `f(3)` as `2.0`.
     let shadow = r#"
-        `+` <- function(a, b) a * 10 + b
+        `+` <- function(a, b) a * 10 - b
         f(3)
     "#;
+    assert_eq!(jit.val(shadow), real(2.0));
     assert_eq!(jit.val(shadow), vm.val(shadow));
 }
 

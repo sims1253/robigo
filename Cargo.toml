@@ -43,6 +43,14 @@ icu_normalizer = { version = "~2.3.0", default-features = false }
 # zlib (connections.c's gzip, the lazy-load databases) on zlib-rs, one
 # configuration for every crate that reads them
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Cranelift codegen stack shared by robigo-runtime and robigo-rt's Tier 1 JIT.
+# Disable default `unwind` (`gimli`) and `timing` features on cranelift-codegen
+# to cut binary size and startup RSS.
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
 
 # Most of the code is a port of GNU R's C, and the contract is to stay close
 # to it: these lints would move the code away from its source, or change what
@@ -84,9 +92,28 @@ lto = "thin"
 debug = "line-tables-only"
 panic = "unwind"
 
-# Cranelift with one codegen unit exceeds the 4 GiB build budget.
+# Cranelift with one codegen unit exceeds the 4 GiB build budget; optimize
+# the JIT compiler crates for size (`z`) so linking Cranelift does not bloat
+# `robigo-rt`'s binary size or cold startup RSS (hot R execution runs the
+# emitted native code, not Cranelift itself).
 [profile.release.package.cranelift-codegen]
 codegen-units = 16
+opt-level = "z"
+
+[profile.release.package.cranelift-frontend]
+opt-level = "z"
+
+[profile.release.package.cranelift-jit]
+opt-level = "z"
+
+[profile.release.package.cranelift-module]
+opt-level = "z"
+
+[profile.release.package.regalloc2]
+opt-level = "z"
+
+[profile.release.package.cranelift-assembler-x64]
+opt-level = "z"
 
 # Unoptimized code evaluates floating-point operands in another order, which
 # changes the NaN payload that survives complex arithmetic: conformance needs

@@ -530,6 +530,12 @@ fn bc_tick_backjmp_slow(
     tgt: usize,
     backjmp_pc: usize,
 ) -> RResult<usize> {
+    // The fast path's single `(c & mask) == 0` branch keeps `poll` reachable
+    // only while the mask is `(1 << k) - 1` with `k <= 10`
+    // (`native_jit::loop_mask`, the `Contexts` default): any other value could
+    // leave hot loops uninterruptible on SIGINT.
+    let mask = cx.native_loop_mask();
+    debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
     if c > 1023 {
         poll(cx)?;
         cx.bc_evalcount().set(0);

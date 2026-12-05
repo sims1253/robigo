@@ -44,7 +44,8 @@ impl Cx {
         &self.ctxs().bc_evalcount
     }
 
-    /// Bitmask for Tier 1 native loop back-edge probing (`15` default, `0` eager).
+    /// Bitmask for Tier 1 native loop back-edge probing (`127` default, `0`
+    /// eager, `1023` loops disabled; see `native_jit::loop_mask`).
     #[inline(always)]
     pub fn native_loop_mask(&self) -> i32 {
         self.ctxs().native_loop_mask.get()
