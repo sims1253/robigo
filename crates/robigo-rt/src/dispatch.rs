@@ -179,7 +179,10 @@ pub fn data_class2(cx: &mut Cx, obj: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = obj.bind(cx);
     if let Some(k) = get_attrib(x, s.class_attr).filter(|k| len_of(Some(*k)) > 0) {
         if x.is_s4() {
-            return Err(cx.error("robigo: S3 dispatch on an S4 object is not implemented yet"));
+            return cx.scope(|cx, sc| {
+                let kr = sc.root(cx, get_attrib(obj.bind(cx), s.class_attr).unwrap());
+                crate::s4::s4_extends(cx, kr, true, out)
+            });
         }
         out.set(cx, k);
         return Ok(());
@@ -1730,6 +1733,7 @@ fn same_dispatch(cx: &Cx, e: &DispatchEntry, generic: &[u8], klass: Ref<'_>, def
 /// of the method frame's shape ([`method_shape`], [`bind_s3_vars`]).
 pub struct S3Vars<'a> {
     vals: [Root<'a>; 6],
+    count: u8,
     /// Each variable's slot in the method frame's shape, as
     /// [`method_shape`] chose it for the call.
     slots: std::cell::Cell<[u32; 6]>,
@@ -1745,7 +1749,18 @@ fn create_s3_vars<'a>(
     callenv: Root<'a>,
     defenv: Root<'a>,
 ) -> S3Vars<'a> {
-    S3Vars { vals: [generic, class, method, group, callenv, defenv], slots: std::cell::Cell::new([NO_SLOT; 6]) }
+    S3Vars {
+        vals: [generic, class, method, group, callenv, defenv],
+        count: 6,
+        slots: std::cell::Cell::new([NO_SLOT; 6]),
+    }
+}
+
+/// `list1(mkString(PRIMNAME(op)))` tagged with `.Generic`, supplied to an S4
+/// primitive quick method (`R_possible_dispatch`).
+// R: objects.c:R_possible_dispatch
+pub(crate) fn create_generic_var<'a>(generic: Root<'a>) -> S3Vars<'a> {
+    S3Vars { vals: [generic; 6], count: 1, slots: std::cell::Cell::new([NO_SLOT; 6]) }
 }
 
 /// The six dispatch variables' symbols, in [`S3Vars`]' order.
@@ -1766,6 +1781,7 @@ const METHOD_SHAPES: usize = 16;
 pub struct MethodShape {
     code: Global,
     nformals: usize,
+    count: u8,
     shape: Global,
     slots: [u32; 6],
 }
@@ -1794,7 +1810,9 @@ pub(crate) fn method_shape<'s>(
         let st = &prims::state(cx).cond;
         let memo = st.method_shapes.borrow();
         let c = code.bind(cx).sexp();
-        if let Some(e) = memo.0.iter().find(|e| e.code.bind(cx).sexp() == c && e.nformals == nformals) {
+        if let Some(e) =
+            memo.0.iter().find(|e| e.code.bind(cx).sexp() == c && e.nformals == nformals && e.count == vars.count)
+        {
             vars.slots.set(e.slots);
             return Ok(s.root(cx, e.shape.bind(cx)));
         }
@@ -1805,7 +1823,7 @@ pub(crate) fn method_shape<'s>(
         None => Vec::new(),
     };
     let mut slots = [NO_SLOT; 6];
-    for (k, &v) in syms.iter().enumerate() {
+    for (k, &v) in syms[..vars.count as usize].iter().enumerate() {
         match names.iter().position(|&x| x == v) {
             Some(i) if i < nformals => {}
             Some(i) => slots[k] = i as u32,
@@ -1822,7 +1840,13 @@ pub(crate) fn method_shape<'s>(
     })?;
     // SAFETY: fresh, of this isolate.
     let shape = s.root(cx, unsafe { Ref::from_sexp(shape, cx) });
-    let entry = MethodShape { code: cx.global(code.bind(cx)), nformals, shape: cx.global(shape.bind(cx)), slots };
+    let entry = MethodShape {
+        code: cx.global(code.bind(cx)),
+        nformals,
+        count: vars.count,
+        shape: cx.global(shape.bind(cx)),
+        slots,
+    };
     let evicted = {
         let st = prims::state(cx).cond.clone();
         let mut memo = st.method_shapes.borrow_mut();
@@ -1844,7 +1868,7 @@ pub(crate) fn method_shape<'s>(
 pub(crate) fn bind_s3_vars(cx: &mut Cx, frame: Root<'_>, vars: &S3Vars<'_>) -> RResult<()> {
     let mut binds: [(usize, Root<'_>); 6] = [(0, vars.vals[0]); 6];
     let mut n = 0;
-    for (k, &slot) in vars.slots.get().iter().enumerate() {
+    for (k, &slot) in vars.slots.get()[..vars.count as usize].iter().enumerate() {
         if slot != NO_SLOT {
             binds[n] = (slot as usize, vars.vals[k]);
             n += 1;
@@ -2832,8 +2856,26 @@ fn dispatch_or_eval<'o>(
     if args.is_empty() || !args.get(cx, 0).is_object() {
         return Ok(Dispatched::Default(out));
     }
-    if args.get(cx, 0).is_s4() {
-        return Err(cx.error("robigo: S4 dispatch is not implemented yet"));
+    if args.get(cx, 0).is_s4() && crate::s4::is_methods_dispatch_on(cx) {
+        let hit = cx.scope(|cx, s| {
+            let op = s.root(cx, primitive_named(cx, generic));
+            if !crate::s4::has_methods(cx, op.bind(cx)) {
+                return Ok(None);
+            }
+            let pargs = promise_values(cx, s, args, rho, true)?;
+            let o = s.out(cx);
+            let r = o.root();
+            if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {
+                Ok(Some(r.bind(cx).sexp()))
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(v) = hit {
+            // SAFETY: returned live SEXP from `possible_dispatch`.
+            out.set(cx, unsafe { Ref::from_sexp(v, cx) });
+            return Ok(Dispatched::Done);
+        }
     }
     if call_is_default(cx, call, true) {
         return Ok(Dispatched::Default(out));
@@ -3235,13 +3277,51 @@ fn primitive_named<'g>(cx: &'g Cx, name: &str) -> Ref<'g> {
     }
 }
 
+/// Evaluate a pairlist of promises/missing args produced by `promise_args`
+/// into a fresh pairlist of values (preserving `R_MissingArg` and tags).
+// R: eval.c:DispatchOrEval (evalArgs after R_possible_dispatch miss)
+fn eval_promised_rest<'s>(cx: &mut Cx, s: Scope<'s>, rest_p: Root<'_>, rho: Root<'_>) -> RResult<Root<'s>> {
+    let missing = cx.missing_arg().sexp();
+    let mut vals: Vec<(Root<'_>, Sexp)> = Vec::new();
+    let cur = s.root(cx, rest_p.bind(cx));
+    while cur.bind(cx).as_cons().is_some() {
+        let (car, tag, next) = {
+            let cell = cur.bind(cx).as_cons().unwrap();
+            (s.root(cx, cell.car()), cell.tag().sexp(), s.root(cx, cell.cdr()))
+        };
+        let val = if car.bind(cx).sexp() == missing {
+            s.root(cx, cx.missing_arg())
+        } else {
+            s.capture(cx, |cx, o| crate::eval(cx, car, rho, o))?
+        };
+        vals.push((val, tag));
+        cur.replace_from(cx, next);
+    }
+    let out = s.out(cx);
+    let r = out.root();
+    cx.build(out, |cx| {
+        let mut l = cx.nil().sexp();
+        for &(v, tag) in vals.iter().rev() {
+            // SAFETY: `v` is rooted, `tag` is nil or an immortal symbol, `l` is fresh.
+            l = unsafe { cx.alloc_node_raw(LISTSXP, v.bind(cx).sexp(), l, tag)? };
+        }
+        // SAFETY: fresh pairlist of this isolate.
+        Ok(unsafe { Ref::from_sexp(l, cx) })
+    })?;
+    Ok(r)
+}
+
 /// `DispatchOrEval(call, op, generic, args, rho, &ans, 0, 0)` for a
 /// special whose first argument has been evaluated to an object
 /// (`R_DispatchOrEvalSP`): `first` is the promise GNU R makes for it
 /// (`R_mkEVPROMISE_NR(expr, value)`), `rest` the call's other argument
 /// expressions (a pairlist). `Ok(true)`: a method ran and wrote `out`;
 /// `Ok(false)`: no method applies, and the caller evaluates the rest and
-/// runs the default (`out` untouched).
+/// runs the default (`out` untouched). When `rest_out` is `Some((out, flag))`
+/// and S4 dispatch ran before declining, `rest` is evaluated once into `out`
+/// (setting `*flag = true`) before S3 lookup (matching `eval.c:4176-4210`),
+/// and S3 receives a fresh `promise_args(evaled, rho)` list (only the first
+/// promise primed) so `unpromise_args` cannot clobber `out`.
 // R: eval.c:DispatchOrEval, subset.c:R_DispatchOrEvalSP
 pub fn dispatch_special(
     cx: &mut Cx,
@@ -3251,6 +3331,7 @@ pub fn dispatch_special(
     rest: Root<'_>,
     rho: Root<'_>,
     out: &Out<'_>,
+    rest_out: Option<(Out<'_>, &mut bool)>,
 ) -> RResult<bool> {
     // the value of the promise (eval(CAR(args), rho))
     let hit = cx.scope(|cx, s| {
@@ -3263,8 +3344,33 @@ pub fn dispatch_special(
         if !x.bind(cx).is_object() {
             return Ok(None);
         }
-        if x.bind(cx).is_s4() {
-            return Err(cx.error("robigo: S4 dispatch is not implemented yet"));
+        enum S4Rest<'s> {
+            None,
+            Lazy(Root<'s>),
+            Evaled(Root<'s>),
+        }
+        let mut s4_rest = S4Rest::None;
+        if x.bind(cx).is_s4() && crate::s4::is_methods_dispatch_on(cx) {
+            let op = s.root(cx, primitive_named(cx, generic));
+            if crate::s4::has_methods(cx, op.bind(cx)) {
+                let rest_p = s.out(cx).root();
+                let o = rest_p.reset(cx);
+                promise_args(cx, rest, rho, o)?;
+                let pargs = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(first.bind(cx), rest_p.bind(cx))))?;
+                let o = s.out(cx);
+                let r = o.root();
+                if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {
+                    return Ok(Some(r.bind(cx).sexp()));
+                }
+                if let Some((ro, evaled_flag)) = rest_out {
+                    let evaled = eval_promised_rest(cx, s, rest_p, rho)?;
+                    ro.set(cx, evaled.bind(cx));
+                    *evaled_flag = true;
+                    s4_rest = S4Rest::Evaled(evaled);
+                } else {
+                    s4_rest = S4Rest::Lazy(rest_p);
+                }
+            }
         }
         if call_is_default(cx, call, true) {
             return Ok(None);
@@ -3284,10 +3390,23 @@ pub fn dispatch_special(
             pre = Some(found);
         }
         // pargs = promiseArgs(args, rho): the first a promise of the
-        // promise, its value the object; the rest promised in turn
-        let rest_p = s.out(cx).root();
-        let o = rest_p.reset(cx);
-        promise_args(cx, rest, rho, o)?;
+        // promise, its value the object; the rest promised in turn (or freshly
+        // promised from S4's already-evaluated rest, matching `eval.c:4206`).
+        let rest_p = match s4_rest {
+            S4Rest::Lazy(rp) => rp,
+            S4Rest::Evaled(evaled) => {
+                let rp = s.out(cx).root();
+                let o = rp.reset(cx);
+                promise_args(cx, evaled, rho, o)?;
+                rp
+            }
+            S4Rest::None => {
+                let rp = s.out(cx).root();
+                let o = rp.reset(cx);
+                promise_args(cx, rest, rho, o)?;
+                rp
+            }
+        };
         let p0 = s.out(cx).root();
         let o = p0.reset(cx);
         cx.build(o, |cx| {

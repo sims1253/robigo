@@ -1,0 +1,28 @@
+[1] FALSE
+[1] FALSE
+[1] "integer" "numeric"
+[1] "double"  "numeric"
+[1] "matrix"  "array"   "integer" "numeric"
+[1] "a" "b"
+[1] "foo" "bar"
+NULL
+[1] "invalid class argument to internal .class_cache"
+[1] FALSE
+[1] TRUE
+[1] FALSE
+[1] "myS4"
+[1] FALSE
+[1] "myS4"
+[1] FALSE
+[1] "sub"  "base"
+NULL
+[1] "'length = 2' in coercion to 'logical(1)'"
+[1] "NA in coercion to boolean"
+[1] "argument to 'standardGeneric' must be a non-empty character string"
+[1] "argument to 'standardGeneric' must be a non-empty character string"
+[1] "call to standardGeneric(\"foo\") apparently not from the body of that generic function"
+[1] "bad value"
+[1] "got:hello"
+[1] 20
+[1] "formal classes cannot be used without the 'methods' package"
+[1] "could not find function \"initMethodDispatch\""

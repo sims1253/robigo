@@ -1103,6 +1103,7 @@ fn reads_by_element(name: &str) -> bool {
             | "names"
             | "dim"
             | "dimnames"
+            | "inspect"
             | "invisible"
             | "assign"
             | "identical"

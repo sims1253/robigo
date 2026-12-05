@@ -189,6 +189,148 @@ pub fn do_dput(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     Ok(())
 }
 
+/// `.Internal(dump(list, file, envir, opts, evaluate))`.
+// R: deparse.c:do_dump
+pub fn do_dump(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    check_arity(cx, call, args, "dump", 5, true)?;
+    let names_arg = args.get(cx, 0);
+    let file_arg = args.get(cx, 1);
+    if !robigo_rtbuiltins::attrib::inherits(file_arg, b"connection") {
+        return Err(cx.error("'file' must be a character string or connection"));
+    }
+    if names_arg.sexptype() != STRSXP {
+        return Err(cx.error("character arguments expected"));
+    }
+    let nobjs = names_arg.len().unwrap_or(0);
+    if nobjs < 1 || file_arg.len().unwrap_or(0) < 1 {
+        return Err(cx.error("zero-length argument"));
+    }
+    let source_t = args.get(cx, 2).sexptype();
+    if source_t != NILSXP && source_t != ENVSXP {
+        return Err(cx.error("invalid 'envir' argument"));
+    }
+    let mut opts = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(3))?;
+    if opts == robigo_heap::NA_INTEGER || !(0..=2048).contains(&opts) {
+        return Err(cx.error("'opts' should be small non-negative integer"));
+    }
+    if robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 4)) == 0 {
+        opts |= deparse::DELAYPROMISES;
+    }
+    let ifile = as_integer(args.get(cx, 1));
+    cx.scope(|cx, s| {
+        let names = args.root(0);
+        if source_t == NILSXP {
+            return Err(cx.error("use of NULL environment is defunct"));
+        }
+        let source = args.root(2);
+        let mut entries: Vec<Option<(usize, Vec<u8>, Root<'_>)>> = Vec::with_capacity(nobjs);
+        let mut nout = 0usize;
+        for i in 0..nobjs {
+            let native_bytes: Vec<u8> = {
+                let sv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
+                robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(i)), cx.locale())
+                    .map(|b| b.into_owned())
+                    .map_err(|e| e.to_string())
+            }
+            .map_err(|e| cx.error(&e))?;
+            let sym = cx.install_rooted(s, &native_bytes)?;
+            let val = s.capture(cx, |cx, o| cx.find_var(sym, source, o))?;
+            if val.bind(cx).sexp() == cx.unbound().sexp() {
+                let shown = String::from_utf8_lossy(&native_bytes);
+                cx.warning(&format!("object '{shown}' not found"))?;
+                entries.push(None);
+            } else {
+                nout += 1;
+                entries.push(Some((i, native_bytes, val)));
+            }
+        }
+        // R: deparse.c:do_dump lines 474-485 & 506-532: the output loop stops
+        // advancing `o` at the first unbound entry, so only the leading prefix
+        // of bound entries is emitted and recorded in `outnames` (whose length
+        // is `nout`, with any remaining slots left as `""`).
+        let emit: Vec<(usize, Vec<u8>, Root<'_>)> = entries.into_iter().map_while(|e| e).collect();
+        let header_for = |obj_name: &[u8]| -> Vec<u8> {
+            let valid = std::str::from_utf8(obj_name).is_ok_and(robigo_syntax::is_valid_name);
+            let mut h = Vec::with_capacity(obj_name.len() + 7);
+            if valid {
+                h.extend_from_slice(obj_name);
+                h.extend_from_slice(b" <-\n");
+            } else if opts & deparse::S_COMPAT != 0 {
+                h.push(b'"');
+                h.extend_from_slice(obj_name);
+                h.extend_from_slice(b"\" <-\n");
+            } else {
+                h.push(b'`');
+                h.extend_from_slice(obj_name);
+                h.extend_from_slice(b"` <-\n");
+            }
+            h
+        };
+        if nout > 0 {
+            if ifile == 1 {
+                for &(_, ref obj_name, val) in &emit {
+                    cx.rprintf(&header_for(obj_name));
+                    let d =
+                        deparse::deparse1_with_cutoff_forcing(cx, val, false, deparse::DEFAULT_CUTOFF, true, opts, 0)?
+                            .map_err(|m| cx.error(&m))?;
+                    for l in &d.lines {
+                        let mut line = Vec::with_capacity(l.len() + 1);
+                        line.extend_from_slice(l);
+                        line.push(b'\n');
+                        cx.rprintf(&line);
+                    }
+                }
+            } else {
+                use crate::connections as conn;
+                let wasopen = conn::flags(cx, ifile)?.isopen;
+                if !wasopen && !conn::open_with_mode(cx, ifile, "w")? {
+                    return Err(cx.error("cannot open the connection"));
+                }
+                let write = |cx: &mut Cx| -> RResult<()> {
+                    if !conn::flags(cx, ifile)?.canwrite {
+                        return Err(cx.error("cannot write to this connection"));
+                    }
+                    for &(_, ref obj_name, val) in &emit {
+                        conn::printf_write(cx, ifile, &header_for(obj_name))?;
+                        let d = deparse::deparse1_with_cutoff_forcing(
+                            cx,
+                            val,
+                            false,
+                            deparse::DEFAULT_CUTOFF,
+                            true,
+                            opts,
+                            0,
+                        )?
+                        .map_err(|m| cx.error(&m))?;
+                        for l in &d.lines {
+                            let mut line = Vec::with_capacity(l.len() + 1);
+                            line.extend_from_slice(l);
+                            line.push(b'\n');
+                            conn::printf_write(cx, ifile, &line)?;
+                        }
+                    }
+                    Ok(())
+                };
+                let r = write(cx);
+                if !wasopen {
+                    conn::close_only(cx, ifile)?;
+                }
+                r?;
+            }
+        }
+        let out_indices: Vec<usize> = emit.iter().map(|&(i, _, _)| i).collect();
+        cx.build(out, |cx| {
+            let sv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
+            let blank = cx.mk_char(b"", robigo_rtcore::Encoding::Native)?;
+            let mut v = cx.alloc_vector::<Char<'_>>(nout)?;
+            for k in 0..nout {
+                v.set(k, out_indices.get(k).map_or(blank, |&i| sv.get(i)));
+            }
+            Ok(v.finish().into())
+        })
+    })
+}
+
 /// `.Internal(args(name))`: a closure of `name`'s formals with a NULL body
 /// in the global environment, for a closure or a primitive (whose formals
 /// are those of its entry in base's `.ArgsEnv`, else `.GenericArgsEnv`);

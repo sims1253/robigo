@@ -521,15 +521,41 @@ fn dispatch_or_eval_sp<'s>(
             }
             let prom = ev_promise(cx, s, e, x)?;
             let rest = s.root(cx, ev_call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr());
-            let r = crate::dispatch::dispatch_special(cx, generic, call, prom, rest, rho, out);
+            let rest_p_out = s.out(cx);
+            let rest_p = rest_p_out.root();
+            let mut rest_evaled = false;
+            let r = crate::dispatch::dispatch_special(
+                cx,
+                generic,
+                call,
+                prom,
+                rest,
+                rho,
+                out,
+                Some((rest_p_out, &mut rest_evaled)),
+            );
             lx.release();
             if r? {
                 return Ok(Disp::Done);
             }
             // DispatchOrEval's evalArgs, under R_DispatchOrEvalSP's
             // PROTECT(args) and its own PROTECT(x), PROTECT(pargs),
-            // PROTECT(rho1)
-            eval_list_keep_missing(cx, s, ev_call, 1, rho, &mut ev, 4)?;
+            // PROTECT(rho1). If S4 dispatch evaluated `rest` before declining,
+            // copy those already-evaluated values and tags directly.
+            if rest_evaled {
+                let cur = s.root(cx, rest_p.bind(cx));
+                while cur.bind(cx).as_cons().is_some() {
+                    let (val, tag, next) = {
+                        let cell = cur.bind(cx).as_cons().unwrap();
+                        (s.root(cx, cell.car()), cell.tag().sexp(), s.root(cx, cell.cdr()))
+                    };
+                    let o = ev.next(tag);
+                    o.set(cx, val.bind(cx));
+                    cur.replace_from(cx, next);
+                }
+            } else {
+                eval_list_keep_missing(cx, s, ev_call, 1, rho, &mut ev, 4)?;
+            }
             Ok(Disp::Default(ev))
         }
         Some(_) => {
@@ -727,7 +753,7 @@ pub fn do_subset3(
                 cx.shallow_duplicate(after, o)?;
                 cx.set_car(rest, str);
             }
-            let r = crate::dispatch::dispatch_special(cx, "$", call, prom, rest, rho, &out);
+            let r = crate::dispatch::dispatch_special(cx, "$", call, prom, rest, rho, &out, None);
             lx.release();
             if r? {
                 return Ok(());
@@ -832,6 +858,9 @@ pub fn do_subassign3(
         let x = eval_root(cx, s, e, rho)?;
         // x holds a link while the rest is evaluated (or dispatched)
         let lx = link_root(x);
+        let rest_p_out = s.out(cx);
+        let rest_p = rest_p_out.root();
+        let mut rest_evaled = false;
         if x.bind(cx).is_object() {
             let prom = ev_promise(cx, s, e, x)?;
             // fixSubset3Args: a shallow copy of the call's cells after the
@@ -839,7 +868,16 @@ pub fn do_subassign3(
             let str = scalar_string(cx, s, input)?;
             let after = s.root(cx, ac.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr());
             let rest = tagged_rest(cx, s, after, str)?;
-            match crate::dispatch::dispatch_special(cx, "$<-", call, prom, rest, rho, &out) {
+            match crate::dispatch::dispatch_special(
+                cx,
+                "$<-",
+                call,
+                prom,
+                rest,
+                rho,
+                &out,
+                Some((rest_p_out, &mut rest_evaled)),
+            ) {
                 // no method: the default below, with the arguments
                 // evaluated (x still holds its link)
                 Ok(false) => {}
@@ -853,16 +891,21 @@ pub fn do_subassign3(
             }
         }
         // the name (a constant) and the value are evaluated as arguments
-        let str = scalar_string(cx, s, input)?;
-        let _ = eval_root(cx, s, str, rho)?;
-        let ve = s.root(cx, arg(cx, ac, 2).unwrap().0);
-        // evalListKeepMissing: an empty argument, or a missing argument's
-        // symbol, is R_MissingArg
-        let vs = ve.bind(cx).sexp();
-        // SAFETY: a part of the rooted call and the rooted environment.
-        let is_missing = vs == cx.missing_arg().sexp()
-            || (unsafe { vs.typ() } == SYMSXP && unsafe { crate::missing::r_is_missing(cx, vs, rho.bind(cx).sexp()) }?);
-        let val = if is_missing { s.root(cx, cx.missing_arg()) } else { eval_root(cx, s, ve, rho)? };
+        let val = if rest_evaled {
+            s.root(cx, list_elt(cx, rest_p, 1))
+        } else {
+            let str = scalar_string(cx, s, input)?;
+            let _ = eval_root(cx, s, str, rho)?;
+            let ve = s.root(cx, arg(cx, ac, 2).unwrap().0);
+            // evalListKeepMissing: an empty argument, or a missing argument's
+            // symbol, is R_MissingArg
+            let vs = ve.bind(cx).sexp();
+            // SAFETY: a part of the rooted call and the rooted environment.
+            let is_missing = vs == cx.missing_arg().sexp()
+                || (unsafe { vs.typ() } == SYMSXP
+                    && unsafe { crate::missing::r_is_missing(cx, vs, rho.bind(cx).sexp()) }?);
+            if is_missing { s.root(cx, cx.missing_arg()) } else { eval_root(cx, s, ve, rho)? }
+        };
         lx.release();
         let nlist = match sym {
             Some(sy) => sy,
@@ -912,14 +955,9 @@ pub fn do_tilde(
 
 /// `isMethodsDispatchOn()`: never, in robigo-rt yet (no methods package;
 /// [`do_s4on`]).
-// R: objects.c:R_isMethodsDispatchOn
-fn methods_dispatch_on() -> bool {
-    false
-}
-
 /// `do_AT`: `object@name`. An S3 object (not S4) dispatches on `@` first,
 /// the name made a string as `$`'s is; then, without the methods package,
-/// formal classes are an error.
+/// formal classes are an error; with methods, delegates to `R_do_slot`.
 // R: attrib.c:do_AT
 pub fn do_at(
     cx: &mut Cx,
@@ -949,18 +987,62 @@ pub fn do_at(
             // (the arguments' tags kept)
             let after = s.root(cx, ac.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr());
             let rest = tagged_rest(cx, s, after, str)?;
-            let r = crate::dispatch::dispatch_special(cx, "@", call, prom, rest, rho, &out);
+            let r = crate::dispatch::dispatch_special(cx, "@", call, prom, rest, rho, &out, None);
             lx.release();
             if r? {
                 return Ok(());
             }
             // fall through to handle @.Data or signal an error
         }
-        if !methods_dispatch_on() {
+        if !crate::s4::is_methods_dispatch_on(cx) {
             return Err(cx.error("formal classes cannot be used without the 'methods' package"));
         }
-        // R_do_slot: only with the methods package
-        Err(cx.error("robigo: '@' with the methods package (R_do_slot) is not implemented yet"))
+        let nlist = s.root(cx, arg(cx, ac, 1).unwrap().0);
+        let sym = {
+            let nv = nlist.bind(cx);
+            match nv.sexptype() {
+                SYMSXP => nlist,
+                STRSXP => {
+                    let Some(sv) = nv.as_vector::<Char<'_>>().filter(|v| v.len() == 1) else {
+                        return Err(cx.error("invalid type or length for slot name"));
+                    };
+                    let b = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
+                        .map(|b| b.into_owned())
+                        .map_err(|e| e.to_string());
+                    let b = b.map_err(|e| cx.error(&e))?;
+                    s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&b)?.into())))?
+                }
+                _ => return Err(cx.error("invalid type or length for slot name")),
+            }
+        };
+        let is_dot_data = sym.bind(cx).as_sym().is_some_and(|sy| sy.name_bytes() == b".Data");
+        if !is_dot_data && !x.bind(cx).is_s4() {
+            let cname = {
+                let xv = x.bind(cx);
+                let cls = robigo_rtbuiltins::attrib::get_value(xv, b"class");
+                if let Some(c) = cls
+                    && let Some(sv) = c.as_vector::<Char<'_>>()
+                    && !sv.is_empty()
+                {
+                    robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default()
+                } else {
+                    let dc =
+                        s.capture(cx, |cx, o| cx.build(o, |cx| robigo_rtbuiltins::attrib::data_class(cx, x.bind(cx))))?;
+                    dc.bind(cx)
+                        .as_vector::<Char<'_>>()
+                        .filter(|v| !v.is_empty())
+                        .map(|v| String::from_utf8_lossy(v.get(0).bytes()).into_owned())
+                        .unwrap_or_default()
+                }
+            };
+            return Err(cx.error_call(
+                Some(call),
+                &format!("no applicable method for `@` applied to an object of class \"{cname}\""),
+            ));
+        }
+        crate::s4::do_slot(cx, x, sym, out)
     })
 }
 
@@ -1031,6 +1113,9 @@ pub(crate) fn slot_gets(
         }
         let x = eval_root(cx, s, e, rho)?;
         let lx = link_root(x);
+        let rest_p_out = s.out(cx);
+        let rest_p = rest_p_out.root();
+        let mut rest_evaled = false;
         if x.bind(cx).is_object() {
             let prom = ev_promise(cx, s, e, x)?;
             // the arguments after the object, their tags kept (`value =`),
@@ -1048,7 +1133,16 @@ pub(crate) fn slot_gets(
             } else {
                 call
             };
-            match crate::dispatch::dispatch_special(cx, "@<-", dcall, prom, rest, rho, &out) {
+            match crate::dispatch::dispatch_special(
+                cx,
+                "@<-",
+                dcall,
+                prom,
+                rest,
+                rho,
+                &out,
+                Some((rest_p_out, &mut rest_evaled)),
+            ) {
                 Ok(false) => {}
                 r => {
                     lx.release();
@@ -1061,35 +1155,27 @@ pub(crate) fn slot_gets(
         }
         // evalListKeepMissing of the rest: the name (a constant), then the
         // value
-        let _ = eval_root(cx, s, input, rho)?;
-        let ve = s.root(cx, list_elt(cx, args, 2));
-        let vs = ve.bind(cx).sexp();
-        // SAFETY: a part of the rooted call and the rooted environment.
-        let is_missing = vs == cx.missing_arg().sexp()
-            || (unsafe { vs.typ() } == SYMSXP && unsafe { crate::missing::r_is_missing(cx, vs, rho.bind(cx).sexp()) }?);
-        let value = if is_missing { s.root(cx, cx.missing_arg()) } else { eval_root(cx, s, ve, rho)? };
+        let value = if rest_evaled {
+            s.root(cx, list_elt(cx, rest_p, 1))
+        } else {
+            let _ = eval_root(cx, s, input, rho)?;
+            let ve = s.root(cx, list_elt(cx, args, 2));
+            let vs = ve.bind(cx).sexp();
+            // SAFETY: a part of the rooted call and the rooted environment.
+            let is_missing = vs == cx.missing_arg().sexp()
+                || (unsafe { vs.typ() } == SYMSXP
+                    && unsafe { crate::missing::r_is_missing(cx, vs, rho.bind(cx).sexp()) }?);
+            if is_missing { s.root(cx, cx.missing_arg()) } else { eval_root(cx, s, ve, rho)? }
+        };
         lx.release();
-        // check_slot_assign(obj, input, value, env), after the classes of
-        // both (R_data_class: nothing to observe)
-        if !methods_dispatch_on() {
-            // eval(lang1(install("initMethodDispatch")), R_MethodsNamespace),
-            // which is R_GlobalEnv without methods
-            let f = subset::install_sym(cx, s, b"initMethodDispatch")?;
-            let o = s.out(cx);
-            let lang = o.root();
-            cx.build(o, |cx| cx.lang1(f.bind(cx)))?;
-            let g = s.root(cx, cx.global_env());
-            let _ = eval_root(cx, s, lang, g)?;
-        }
-        // findFun(install("checkAtAssignment"), R_MethodsNamespace)
-        let f = subset::install_sym(cx, s, b"checkAtAssignment")?;
-        let g = s.root(cx, cx.global_env());
-        let o = s.out(cx);
-        cx.find_fun3(f, g, None, o)?;
-        let _ = value;
-        Err(cx.error(
-            "robigo: '@<-' with the methods package (checkAtAssignment, R_do_slot_assign) is not implemented yet",
-        ))
+        let target =
+            if x.bind(cx).maybe_shared() || (!call.bind(cx).is_assignment_call() && x.bind(cx).maybe_referenced()) {
+                s.capture(cx, |cx, o| cx.shallow_duplicate(x, o))?
+            } else {
+                x
+            };
+        crate::s4::check_slot_assign(cx, target, input, value, rho)?;
+        crate::s4::do_slot_assign(cx, target, input, value, out)
     })
 }
 
@@ -1695,21 +1781,4 @@ pub fn do_expression(
             Ok(ans.finish().into())
         })
     })
-}
-
-/// `.isMethodsDispatchOn(onOff)`: whether S4 dispatch is on, which it
-/// never is in robigo-rt yet (no methods package); `FALSE` turns it off.
-// R: objects.c:do_S4on, R_isMethodsDispatchOn
-pub fn do_s4on(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    if !args.is_empty() && args.get(cx, 0).len().unwrap_or(0) > 0 {
-        match robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 0)) {
-            i32::MIN => return Err(cx.error("'onOff' must be TRUE or FALSE")),
-            0 => {}
-            _ => {
-                cx.warning("R_isMethodsDispatchOn(TRUE) called -- may not work correctly")?;
-                return Err(cx.error("robigo: the methods package (initMethodDispatch) is not implemented yet"));
-            }
-        }
-    }
-    cx.build_scalar(out, robigo_rtcore::Lgl(0))
 }
