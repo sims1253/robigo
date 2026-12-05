@@ -467,6 +467,8 @@ pub struct Syms {
     pub for_: Sexp,
     pub while_: Sexp,
     pub repeat: Sexp,
+    /// `break`
+    pub break_: Sexp,
     /// `=`
     pub assign_eq: Sexp,
     /// `assign`
@@ -514,6 +516,7 @@ impl Syms {
             for_: sym(b"for"),
             while_: sym(b"while"),
             repeat: sym(b"repeat"),
+            break_: sym(b"break"),
             assign_eq: sym(b"="),
             assign_fn: sym(b"assign"),
             delayed_assign: sym(b"delayedAssign"),

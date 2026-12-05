@@ -237,7 +237,7 @@ fn returns_after(code: &[BcIns], j: usize, exit: usize) -> bool {
 /// any other, it is false at once.
 const WALKS_TO_RETURN: [bool; 256] = {
     let mut t = [false; 256];
-    let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO];
+    let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO, DECLNKSTK];
     let mut k = 0;
     while k < ops.len() {
         t[ops[k] as usize] = true;
@@ -262,6 +262,11 @@ fn returns_after_walk(code: &[BcIns], mut j: usize, exit: usize) -> bool {
             // (an assignment of `return()`'s operand: bcEval's SETVAR keeps
             // the value on the stack and R_Visible as its load set it)
             Some(n) if matches!(n.op, SETVAR | SETVAR2) => j += 1,
+            // (the end of a complex assignment's value in an index's code,
+            // `y[[return(z$a <- 9)]] <- 5`: bcEval's DECLNKSTK keeps the
+            // value and R_Visible)
+            // R: eval.c:bcEval (DECLNKSTK)
+            Some(n) if n.op == DECLNKSTK => j += 1,
             // (a complex assignment of it: past its ENDASSIGN, which keeps
             // the value; a step that sets R_Visible after the value's load
             // sets it at run time)
@@ -653,6 +658,9 @@ struct Tr {
     /// Pass 1: each loop's head and end ([`loop_ends`]), found when a walk
     /// starts.
     loop_ends: Vec<(usize, usize)>,
+    /// The code's expressions index, found the first time a forward `GOTO`
+    /// could carry a value ([`Comp::goto_breaks`]).
+    eindex: Option<Option<Sexp>>,
 }
 
 /// What a loop's step or end raises after a `break` or `next` of the loop
@@ -730,11 +738,24 @@ impl Tr {
                 x.typ() == INTSXP
                     && robigo_rtbuiltins::attrib::inherits(robigo_rtcore::Ref::from_sexp(x, cx), b"expressionsIndex")
             })?;
+            self.expr_in(index, at)
+        }
+    }
+
+    /// [`Tr::expr_at`] by the code's expressions index `index` (an INTSXP
+    /// of the constants).
+    ///
+    /// # Safety
+    /// As for [`Tr::expr_at`].
+    unsafe fn expr_in(&self, index: Sexp, at: usize) -> Option<Sexp> {
+        // SAFETY: the caller's contract.
+        unsafe {
             if at >= index.std_len() as usize {
                 return None;
             }
+            let n = self.consts.std_len() as usize;
             let k = *(index.std_data() as *const i32).add(at);
-            (0..n as i32).contains(&k).then(|| *p.add(k as usize))
+            (0..n as i32).contains(&k).then(|| *(self.consts.std_data() as *const Sexp).add(k as usize))
         }
     }
 
@@ -1186,6 +1207,38 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
 }
 
 impl<'g> Comp<'g> {
+    /// Whether the `GOTO` at code position `at` is a `break`'s (its
+    /// expression the `break` call: cmp.R's expressions index).
+    ///
+    /// # Safety
+    /// `t`'s constants are live.
+    #[inline(never)]
+    unsafe fn goto_breaks(&self, t: &mut Tr, at: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let index = match t.eindex {
+                Some(x) => x,
+                None => {
+                    let x = (t.consts.typ() == VECSXP)
+                        .then(|| {
+                            let p = t.consts.std_data() as *const Sexp;
+                            (0..t.consts.std_len() as usize).rev().map(|j| *p.add(j)).find(|&x| {
+                                x.typ() == INTSXP
+                                    && robigo_rtbuiltins::attrib::inherits(
+                                        robigo_rtcore::Ref::from_sexp(x, self.cx),
+                                        b"expressionsIndex",
+                                    )
+                            })
+                        })
+                        .flatten();
+                    t.eindex = Some(x);
+                    x
+                }
+            };
+            index.and_then(|ix| t.expr_in(ix, at)).is_some_and(|e| e.typ() == LANGSXP && e.car() == self.st.syms.break_)
+        }
+    }
+
     /// Pass 1: a complex assignment's getter or setter whose dispatch start
     /// is instruction `k` has its end instruction `end` in dead code: walk
     /// to it ([`Tr::walk`]), through what [`reached_from`] reaches from the
@@ -1438,6 +1491,7 @@ impl<'g> Comp<'g> {
             walk: None,
             walked: Vec::new(),
             loop_ends: Vec::new(),
+            eindex: None,
         };
         // the instructions a jump reaches backwards (a loop's head, a for
         // body): reached first by falling in, their stack is kept as their
@@ -2105,6 +2159,17 @@ impl<'g> Comp<'g> {
                     return meet(t, to, st, self.next);
                 }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };
+                // a `break` carries no value, even right after a value
+                // another construct wrote (a dispatch start's frame, an
+                // index before it): `y[[{ repeat { break; return(1) }; 2 }]]`,
+                // whose index's code begins at the loop
+                // R: cmp.R:cmpBreak
+                if to > i.at && t.open.get(t.stack.len()) == Some(&t.cur) && unsafe { self.goto_breaks(t, i.at) } {
+                    let at = self.emit(Ins::new(op));
+                    t.patches.push((at, to));
+                    let st = t.stack.clone();
+                    return meet(t, to, st, self.next);
+                }
                 self.jump(t, GOTO, Ins::new(op), to)?;
             }
             BRIFNOT => {

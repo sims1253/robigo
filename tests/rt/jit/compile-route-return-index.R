@@ -92,3 +92,38 @@ for (k in 1:2) {
   r(print(e1())); r(print(e2(TRUE))); r(print(e2(FALSE))); r(print(e3(TRUE))); r(print(e4(TRUE)))
   r(print(e5())); r(print(e6()))
 }
+# a `break` first in an index's code (a dead RETURN after it): it carries
+# no value, so the index's code begins at its loop and holds the RETURN
+mx <- matrix(1:4, 2)
+f1 <- function() { y <- list(1, 2); y[[{ repeat { break; return(1) }; 2 }]] <- 2; y }
+f2 <- function() { mx[(1), { repeat { break; return(1) }; 2 }] <- 0L; mx }
+f3 <- function() { mx[{ repeat { break; return(1) }; 2 }, (1)] <- 0L; mx }
+f4 <- function() { y <- list(1, 2); y[[{ repeat { (break); return(1) }; 2 }]] <- 2; y }
+f5 <- function() { y <- list(1, 2); y[[{ repeat { if (TRUE) break; return(1) }; 2 }]] <- 2; y }
+f6 <- function() { y <- list(1, 2); y[[{ repeat { break; z <- list(1); z[[return(1)]] <- 3 }; 2 }]] <- 2; y }
+f7 <- function() { y <- list(list(1), 2); y[[1]][[{ repeat { break; return(1) }; 1 }]] <- 2; y }
+f8 <- function() { y <- list(1, 2); y[{ repeat { break; return(1) }; 2 }] <- 2; y }
+f9 <- function() { mx[(1), (2), { repeat { break; return(1) }; TRUE }] <- 0L; mx }
+f10 <- function() { y <- list(1, 2); for (i in 1:2) y[[{ repeat { break; return(1) }; 2 }]] <- i; y }
+for (k in 1:2) {
+  r(print(f1())); r(print(f2())); r(print(f3())); r(print(f4())); r(print(f5()))
+  r(print(f6())); r(print(f7())); r(print(f8())); r(print(f9())); r(print(f10()))
+}
+# the value of a complex assignment an index returns: visible, as its
+# load left it (bcEval's DECLNKSTK keeps it)
+wv <- function(f) r(cat(deparse(withVisible(f())), "\n"))
+v1 <- function() { y <- list(1, 2); z <- list(1); y[[return(z[[1]] <- 9)]] <- 5; y }
+v2 <- function() { y <- list(1, 2); z <- list(1); y[[return(z$a <- 9)]] <- 5; y }
+v3 <- function() { y <- list(1, 2); z <- list(1); y[[return(names(z) <- "a")]] <- 5; y }
+v4 <- function() { y <- list(1, 2); z <- list(1); y[[return(attr(z, "a") <- 9)]] <- 5; y }
+v5 <- function() { y <- list(1, 2); z <- list(1); y[[return({ invisible(3); z$a <- 9 })]] <- 5; y }
+v6 <- function() { y <- list(1, 2); z <- new.env(); y[[return({ invisible(3); z$a <- 9 })]] <- 5; y }
+# a builtin getter's or setter's call leaves R_Visible as the builtin
+# does (bcEval's GETTER_CALL and SETTER_CALL: no PRIMPRINT)
+v7 <- function() { y <- list(1, 2); z <- list(1); y[[return(attr(z, "a") <- invisible(9))]] <- 5; y }
+v8 <- function() { y <- list(1, 2); z <- list(1); y[[return(names(z) <- invisible("a"))]] <- 5; y }
+v9 <- function() { z <- list(1); return(attr(z, "a") <- invisible(9)) }
+v10 <- function() { z <- list(a = list(1)); return(attr(z$a, "b") <- invisible(9)) }
+for (k in 1:3) {
+  wv(v1); wv(v2); wv(v3); wv(v4); wv(v5); wv(v6); wv(v7); wv(v8); wv(v9); wv(v10)
+}

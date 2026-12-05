@@ -1259,8 +1259,10 @@ fn promise<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>, bytecode: 
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
-/// Call the builtin `fun` with `args` for `call`, `R_Visible` as its
-/// `PRIMPRINT` says.
+/// Call the builtin `fun` with `args` for `call`, `R_Visible` as the
+/// builtin leaves it: GETTER_CALL and SETTER_CALL call `PRIMFUN` without
+/// its `PRIMPRINT` (`return(attr(z, "a") <- invisible(9))` is invisible).
+// R: eval.c:bcEval (GETTER_CALL, SETTER_CALL: BUILTINSXP)
 fn call_builtin(
     cx: &mut Cx,
     call: Root<'_>,
@@ -1273,16 +1275,8 @@ fn call_builtin(
     let def = *unsafe { prims::def(cx, fun.bind(cx).sexp()) };
     let Kind::Builtin(f, _) = def.kind else { unreachable!("robigo: a special called as a builtin") };
     crate::call::enter_builtin(cx, &def, args)?;
-    let flag = def.print();
     // a builtin may change what an argument expression evaluates to or
     // look at an argument: values computed early are dropped (crate::early)
     cx.note_effect();
-    if flag < 2 {
-        cx.set_visible(flag != 1);
-    }
-    f(cx, call, args, rho, out)?;
-    if flag < 2 {
-        cx.set_visible(flag != 1);
-    }
-    Ok(())
+    f(cx, call, args, rho, out)
 }
