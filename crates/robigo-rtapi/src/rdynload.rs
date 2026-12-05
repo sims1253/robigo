@@ -180,12 +180,12 @@ pub(crate) fn install(cx: &mut Cx) {
         ]),
         // registration.c's fortranMethods (LINPACK)
         fortran: Box::new([
-            call(b"dqrcf", base_fortran_dqrcf as *const c_void, 8),
-            call(b"dqrdc2", base_fortran_dqrdc2 as *const c_void, 9),
-            call(b"dqrqty", base_fortran_dqrqty as *const c_void, 7),
-            call(b"dqrqy", base_fortran_dqrqy as *const c_void, 7),
-            call(b"dqrrsd", base_fortran_dqrrsd as *const c_void, 7),
-            call(b"dqrxb", base_fortran_dqrxb as *const c_void, 7),
+            call(b"dqrcf", crate::linpack::dqrcf_ as *const c_void, 8),
+            call(b"dqrdc2", crate::linpack::dqrdc2_ as *const c_void, 9),
+            call(b"dqrqty", crate::linpack::dqrqty_ as *const c_void, 7),
+            call(b"dqrqy", crate::linpack::dqrqy_ as *const c_void, 7),
+            call(b"dqrrsd", crate::linpack::dqrrsd_ as *const c_void, 7),
+            call(b"dqrxb", crate::linpack::dqrxb_ as *const c_void, 7),
             call(b"dtrco", base_fortran_dtrco as *const c_void, 6),
         ]),
         external: Box::default(),
@@ -313,15 +313,7 @@ macro_rules! linpack {
         )*}
     };
 }
-linpack!(
-    base_fortran_dqrcf,
-    base_fortran_dqrdc2,
-    base_fortran_dqrqty,
-    base_fortran_dqrqy,
-    base_fortran_dqrrsd,
-    base_fortran_dqrxb,
-    base_fortran_dtrco
-);
+linpack!(base_fortran_dtrco);
 
 // --- symbol lookup ------------------------------------------------------
 

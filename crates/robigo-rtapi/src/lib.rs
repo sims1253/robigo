@@ -363,8 +363,11 @@ exports! {
         R_set_altstring_Is_sorted_method R_set_altstring_No_NA_method R_set_altlist_Elt_method
         R_set_altlist_Set_elt_method;
     // altrep.c
+    (entry 1), true => ALTREP_LENGTH ALTVEC_DATAPTR ALTVEC_DATAPTR_RO;
+    (entry 2), true => ALTSTRING_ELT;
     (entry 3), true => R_make_altinteger_class R_make_altreal_class R_make_altlogical_class
         R_make_altraw_class R_make_altcomplex_class R_make_altstring_class R_make_altlist_class R_new_altrep;
+    (entry 4), true => INTEGER_GET_REGION;
     // errors and warnings (the entries api.c calls)
     (entry 1), true =>
         robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
@@ -373,8 +376,7 @@ exports! {
         robigo_rtapi_extptr_error UNIMPLEMENTED_TYPE;
     (leaf), false => R_typeToChar;
     (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
-    (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr
-        robigo_rtapi_altvec_dataptr_or_null;
+    (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr_or_null;
     (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt;
     (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error Rf_onintr;
     // memory.c
@@ -444,21 +446,24 @@ exports! {
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print R_FlushConsole R_ProcessEvents R_Busy
-        R_ClearerrConsole Ri18n_wctype Ri18n_iswctype;
+        R_ClearerrConsole Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
         Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
-    (entry 2), true => Rf_deparse1line;
+    (entry 2), true => Rf_deparse1line Rf_utf8ToLatin1AdobeSymbol2utf8;
     (entry 3), true => RC_fopen Rf_deparse1;
-    (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0;
+    (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0 Rf_reEnc;
     (entry 5), true => R_strtod5;
     // connections.c's C view (connections.rs): getConnection and the
     // methods every connection's struct Rconn points at
+    (leaf), false => R_InitOutPStream;
     (entry 1), true => getConnection R_GetConnection Rconn_fgetc robigo_rtapi_conn_open robigo_rtapi_conn_close
         robigo_rtapi_conn_destroy robigo_rtapi_conn_fgetc robigo_rtapi_conn_fgetc_internal robigo_rtapi_conn_truncate
-        robigo_rtapi_conn_fflush;
-    (entry 3), true => robigo_rtapi_conn_write_formatted Rf_con_pushback robigo_rtapi_conn_seek;
-    (entry 4), true => robigo_rtapi_conn_read robigo_rtapi_conn_write;
+        robigo_rtapi_conn_fflush robigo_rtapi_conn_finalizer;
+    (entry 2), true => R_Serialize;
+    (entry 3), true => robigo_rtapi_conn_write_formatted Rf_con_pushback robigo_rtapi_conn_seek
+        R_ReadConnection R_WriteConnection;
+    (entry 4), true => robigo_rtapi_conn_read robigo_rtapi_conn_write R_new_custom_connection;
     // source.c (gram.rs)
     (entry 2), true => parseError;
     // the internet module, unzip, edit, Rprof (internet.rs): not implemented yet
@@ -475,9 +480,7 @@ exports! {
     // registration.c: base's routines (rdynload.rs)
     (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
     (entry 1), true => robigo_rtapi_base_R_removeTaskCallback;
-    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames
-        base_fortran_dqrcf base_fortran_dqrdc2 base_fortran_dqrqty base_fortran_dqrqy
-        base_fortran_dqrrsd base_fortran_dqrxb base_fortran_dtrco;
+    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames base_fortran_dtrco;
     // objects.c, attrib.c: S4 C API (s4.rs)
     (leaf), false => isMethodsDispatchOn R_set_quick_method_check R_primitive_methods
         R_primitive_generic R_deferred_default_method robigo_rtapi_methods_namespace;

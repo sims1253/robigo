@@ -32,7 +32,7 @@ use robigo_heap::types::*;
 use robigo_rtbuiltins::attrib::{Attr, Attrs};
 use robigo_rtcore::{Args, Char, Cx, Encoding, Global, Out, RResult, RSym, Ref, Root};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
 
@@ -153,8 +153,11 @@ pub struct Conn {
     /// `c.buff` points into this (`buff_init`'s buffer).
     buff: Vec<u8>,
     pub id: usize,
-    /// `ex_ptr`: the `conn_id` external pointer.
+    /// `ex_ptr`: the `conn_id` external pointer (strong root for built-in connections).
     ex_ptr: Option<Global>,
+    /// Weak reference whose key is `conn_id` (for custom connections so GC can finalize it,
+    /// while `getConnection()` can still recover the live `conn_id`).
+    ex_ptr_weak: Option<Global>,
     imp: Imp,
     /// `PushBack`'s lines, GNU R's order (the last is the line being read);
     /// `c.push_back` points at `push_back_ptrs`, their addresses, so C
@@ -306,6 +309,7 @@ enum Imp {
     File(FileConn),
     Gz(GzFile),
     Gzcon(Box<GzconConn>),
+    Custom,
 }
 
 /// `struct fileconn`: the C library's buffered stream ([`stdio::Stream`])
@@ -501,7 +505,15 @@ impl Conn {
     }
 
     pub(crate) fn needs_cx_read(&self) -> bool {
-        matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_))
+        matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom)
+    }
+
+    pub(crate) fn is_custom(&self) -> bool {
+        matches!(self.imp, Imp::Custom)
+    }
+
+    pub fn class_bytes(&self) -> &[u8] {
+        self.class_c.as_bytes()
     }
 
     /// What reads of the connection a gzcon wraps held ([`ConnReader`]),
@@ -579,6 +591,7 @@ impl Conn {
             buff: Vec::new(),
             id: 0,
             ex_ptr: None,
+            ex_ptr_weak: None,
             imp,
             push_back: Vec::new(),
             push_back_ptrs: Vec::new(),
@@ -980,6 +993,7 @@ fn open_conn(c: &mut Conn, allow_intr: bool) -> OpenResult {
             Ok(()) => Ok(()),
             Err((m, _)) => Err(m),
         },
+        Imp::Custom => Err("robigo: custom connection open must run via Cx".to_owned()),
     }
 }
 
@@ -989,7 +1003,7 @@ fn close_conn(c: &mut Conn) -> Option<String> {
     let mut err = None;
     buff_free(c);
     match &mut c.imp {
-        Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) => {}
+        Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) | Imp::Custom => {}
         Imp::Fifo(f) => {
             f.file = None;
             c.set_status(0);
@@ -1201,6 +1215,7 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             Some(GzconIo::Read(_)) => g.reading(|r| r.read(buf)).expect("a reader"),
             _ => Ok(GzStep::Done(0)),
         },
+        Imp::Custom => Err(std::io::Error::other("robigo: custom connection read must run via Cx")),
     }
 }
 
@@ -1333,6 +1348,34 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
 /// are ([`GzStep::Whole`]).
 // R: connections.c:file_read, gzfile_read, gzcon_read
 pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RResult<std::io::Result<usize>> {
+    if let Some((con_ptr, canread, read_fn)) =
+        with_conn(cx, n, |c| if c.is_custom() { Some((&mut c.c as *mut RconnC, c.canread(), c.c.read)) } else { None })?
+    {
+        if !canread {
+            return Ok(Err(std::io::Error::other("'read' not enabled for this connection")));
+        }
+        let Some(f) = read_fn else {
+            return Ok(Err(std::io::Error::other("'read' not enabled for this connection")));
+        };
+        let nitems = buf.len().checked_div(size).unwrap_or(0);
+        // SAFETY: `f` is `size_t (*read)(void *, size_t, size_t, Rconnection)`.
+        #[allow(unsafe_code)]
+        let w = match unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [buf.as_mut_ptr() as usize, size, nitems, con_ptr as usize, 0, 0],
+                0,
+                robigo_rtcore::Ret6::Word,
+            )
+        }? {
+            robigo_rtcore::Native6::Word(w) => w,
+            _ => unreachable!(),
+        };
+        if w == usize::MAX {
+            return Ok(Err(std::io::Error::other("error reading from the connection")));
+        }
+        return Ok(Ok(w));
+    }
     let mut offset = 0usize;
     let allow_intr = !cx.interrupts_suspended();
     let (id, mut r, held) = with_conn(cx, n, |c| {
@@ -1415,7 +1458,21 @@ pub(crate) fn with_conn_quiet<T>(cx: &Cx, n: i32, f: impl FnOnce(&mut Conn) -> T
 /// Close connection `n` if it is still the one `id` names and open (the
 /// cleanup of a reader that opened it, on its error: a handler may have
 /// closed it and another taken its slot): `checkClose`'s warning, if any.
-pub(crate) fn close_quiet(cx: &Cx, n: i32, id: usize) -> Option<String> {
+pub(crate) fn close_quiet(cx: &mut Cx, n: i32, id: usize) -> Option<String> {
+    let custom = with_conn_quiet(cx, n, |c| {
+        if c.id == id && c.isopen() && c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.close)) } else { None }
+    })
+    .flatten();
+    if let Some((con_ptr, close_fn)) = custom {
+        if let Some(f) = close_fn {
+            // SAFETY: `f` is `void (*close)(Rconnection)`.
+            #[allow(unsafe_code)]
+            let _ = unsafe {
+                cx.call_native6(f as *const c_void, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word)
+            };
+        }
+        return None;
+    }
     with_conn_quiet(cx, n, |c| if c.id == id && c.isopen() { close_conn(c) } else { None }).flatten()
 }
 
@@ -1554,6 +1611,7 @@ fn conn_write(c: &mut Conn, buf: &[u8], allow_intr: bool) -> std::io::Result<Wri
             _ => Ok(WriteRes::Done(0)),
         },
         Imp::Gzcon(g) => g.writing(|w| w.write_data(buf)).unwrap_or(Ok(0)).map(WriteRes::Done),
+        Imp::Custom => Err(std::io::Error::other("robigo: custom connection write must run via Cx")),
     }
 }
 
@@ -1727,8 +1785,35 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
 pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
     // Rconn_fgetc's CR is on its stack in GNU R: a read in a handler does
     // not see it, and an error or a jump out of the read loses it
-    let (id, buffered, cr) = with_conn(cx, n, |c| (c.id, !c.c.buff.is_null(), std::mem::take(&mut c.cr_pending)))?;
-    let ready = if buffered {
+    let (id, buffered, cr, custom) = with_conn(cx, n, |c| {
+        let custom = if c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.fgetc, c.c.fgetc_internal)) } else { None };
+        (c.id, !c.c.buff.is_null(), std::mem::take(&mut c.cr_pending), custom)
+    })?;
+    let ready = if let Some((con_ptr, fgetc_fn, fgetc_int_fn)) = custom {
+        let ours = our_fgetc(cx);
+        let call_f = if fgetc_fn.map(|f| f as usize) != ours && fgetc_fn.is_some() {
+            fgetc_fn.map(|f| f as *const c_void)
+        } else {
+            fgetc_int_fn.map(|f| f as *const c_void)
+        };
+        if let Some(f) = call_f {
+            // SAFETY: `f` is `int (*)(Rconnection)`.
+            #[allow(unsafe_code)]
+            let w =
+                match unsafe { cx.call_native6(f, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word) }? {
+                    robigo_rtcore::Native6::Word(w) => w as c_int,
+                    _ => unreachable!(),
+                };
+            Some(w)
+        } else {
+            let mut b = [0u8; 1];
+            match read_cx(cx, n, &mut b)? {
+                Ok(1) => Some(b[0] as c_int),
+                Ok(_) => Some(R_EOF),
+                Err(e) => return Ok(Err(e.to_string())),
+            }
+        }
+    } else if buffered {
         match buff_fill_cx(cx, n)? {
             Ok(0) => Some(R_EOF),
             Ok(_) => None,
@@ -1995,6 +2080,91 @@ pub fn get_connection(cx: &mut Cx, n: i32) -> RResult<*mut RconnC> {
     with_conn(cx, n, |c| &mut c.c as *mut RconnC)
 }
 
+/// Allocate a custom connection slot for `R_new_custom_connection`: returns
+/// `(slot_index, con_ptr, id_ptr)`.
+// R: connections.c:R_new_custom_connection
+pub fn new_custom_connection_slot(
+    cx: &mut Cx,
+    description: &[u8],
+    mode: &str,
+    class_name: &[u8],
+) -> RResult<(i32, *mut RconnC, *mut c_void)> {
+    let t = table(cx);
+    let mut slots = t.slots.borrow_mut();
+    let Some(ncon) = (3..NCONNECTIONS).find(|&i| slots[i].is_none()) else {
+        drop(slots);
+        return Err(cx.error("all connections are in use"));
+    };
+    let id = t.current_id.get().wrapping_add(1);
+    t.current_id.set(id);
+    let mut c = Conn::new("custom", description, mode, Imp::Custom);
+    c.class_c =
+        CString::new(class_name.iter().copied().filter(|&b| b != 0).collect::<Vec<u8>>()).expect("NULs removed");
+    c.c.class = c.class_c.as_ptr().cast_mut();
+    c.c.description = c.description_c.as_ptr().cast_mut();
+    c.id = id;
+    c.c.id = id as *mut c_void;
+    c.c.encname[0] = 0;
+    c.set_canread(true);
+    c.set_canwrite(true);
+    c.set_canseek(false);
+    c.set_blocking(true);
+    c.set_isopen(false);
+    c.set_text(!mode.contains('b'));
+    if let Some(m) = t.c_methods.get() {
+        c.c.vfprintf = Some(m.vfprintf);
+        c.c.fgetc = Some(m.fgetc);
+    }
+    let mut b = Box::new(c);
+    let con_ptr: *mut RconnC = &mut b.c;
+    let id_ptr = b.c.id;
+    slots[ncon] = Some(b);
+    Ok((ncon as i32, con_ptr, id_ptr))
+}
+
+/// Store the weak reference holding a custom connection's `conn_id` key so
+/// `getConnection()` can recover it while live without preventing GC finalization.
+pub fn set_custom_ex_ptr_weak(cx: &mut Cx, ncon: i32, weak: Root<'_>) {
+    let g = cx.global(weak.bind(cx));
+    let unused = {
+        let mut slots = table(cx).slots.borrow_mut();
+        if let Some(Some(c)) = slots.get_mut(ncon as usize) {
+            c.ex_ptr_weak = Some(g);
+            None
+        } else {
+            Some(g)
+        }
+    };
+    if let Some(g) = unused {
+        cx.release_global(g);
+    }
+}
+
+/// `conFinalizer(ptr)` for a custom connection whose `conn_id` external
+/// pointer became unreachable.
+// R: connections.c:conFinalizer
+pub fn finalize_connection_by_id(cx: &mut Cx, id_ptr: *mut c_void) -> RResult<()> {
+    if id_ptr.is_null() {
+        return Ok(());
+    }
+    let found = {
+        let slots = table(cx).slots.borrow();
+        (3..NCONNECTIONS).find_map(|i| {
+            let c = slots[i].as_deref()?;
+            if c.c.id == id_ptr { Some((i, c.isopen(), c.description.clone())) } else { None }
+        })
+    };
+    if let Some((i, isopen, desc)) = found {
+        // Destroy first, then warn (GNU R's order: options(warn = 2) must not skip cleanup).
+        let _ = con_destroy(cx, i)?;
+        if isopen {
+            let d = String::from_utf8_lossy(&desc);
+            cx.warning(&format!("closing unused connection {i} ({d})"))?;
+        }
+    }
+    Ok(())
+}
+
 /// `con->open(con)`: true, or false after the warning GNU R's open gives.
 // R: connections.c:file_open, gzfile_open, gzcon_open
 pub fn c_open(cx: &mut Cx, con: *mut RconnC) -> RResult<bool> {
@@ -2100,7 +2270,8 @@ pub fn flush_at_exit(cx: &Cx) {
             | Imp::Sock(_)
             | Imp::ServSock(_)
             | Imp::Url(_)
-            | Imp::Gz(_) => {}
+            | Imp::Gz(_)
+            | Imp::Custom => {}
         }
     }
     let mut slots = table(cx).slots.borrow_mut();
@@ -2411,7 +2582,8 @@ fn conn_fflush(c: &mut Conn) -> Option<c_int> {
         | Imp::ServSock(_)
         | Imp::Url(_)
         | Imp::Gz(_)
-        | Imp::Gzcon(_) => Some(0),
+        | Imp::Gzcon(_)
+        | Imp::Custom => Some(0),
         Imp::Pipe(p) => {
             if let Some(stdin) = p.stdin.as_mut() {
                 let _ = stdin.flush();
@@ -2475,7 +2647,7 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
             c.c.save = crate::rconn::NO_SAVE;
             return Ok(v);
         }
-        if c.c.fgetc.map(|f| f as usize) != ours {
+        if !c.is_custom() && c.c.fgetc.map(|f| f as usize) != ours {
             return Err(FgetcErr::Msg("robigo: a connection whose fgetc C replaced is not implemented yet".to_owned()));
         }
         let v = dummy_fgetc(c)?;
@@ -3510,6 +3682,36 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
 
 /// The streams' write: all of `buf`, or `msg`.
 pub fn write_all(cx: &mut Cx, n: i32, buf: &[u8], msg: &str) -> RResult<()> {
+    if let Some((con_ptr, isopen, canwrite, write_fn)) = with_conn(cx, n, |c| {
+        if c.is_custom() { Some((&mut c.c as *mut RconnC, c.isopen(), c.canwrite(), c.c.write)) } else { None }
+    })? {
+        if !isopen {
+            return Err(cx.error("connection is not open"));
+        }
+        if !canwrite {
+            return Err(cx.error("cannot write to this connection"));
+        }
+        let Some(f) = write_fn else {
+            return Err(cx.error("'write' not enabled for this connection"));
+        };
+        // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
+        #[allow(unsafe_code)]
+        let w = match unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize, 0, 0],
+                0,
+                robigo_rtcore::Ret6::Word,
+            )
+        }? {
+            robigo_rtcore::Native6::Word(w) => w,
+            _ => unreachable!(),
+        };
+        if w != buf.len() {
+            return Err(cx.error(msg));
+        }
+        return Ok(());
+    }
     let mut offset = 0usize;
     loop {
         let allow_intr = !cx.interrupts_suspended();
@@ -3608,7 +3810,39 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), W
 /// connections' `vfprintf` writes the console (stdout's, under no sink) or
 /// `REvprintf` (stderr's, under the message sink).
 // R: connections.c:Rconn_printf, stdout_vfprintf, stderr_vfprintf
+/// `dummy_vfprintf` for a custom connection: calls `con->write`, ignores its
+/// numeric return value, and propagates errors raised by the callback.
+fn custom_printf_bytes(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
+    let (con_ptr, isopen, canwrite, write_fn) =
+        with_conn(cx, n, |c| (&mut c.c as *mut RconnC, c.isopen(), c.canwrite(), c.c.write))?;
+    if !isopen {
+        return Err(cx.error("connection is not open"));
+    }
+    if !canwrite {
+        return Err(cx.error("cannot write to this connection"));
+    }
+    let Some(f) = write_fn else {
+        return Err(cx.error("'write' not enabled for this connection"));
+    };
+    // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
+    // GNU R's `dummy_vfprintf` ignores `con->write`'s return value (only propagating
+    // errors raised inside the callback).
+    #[allow(unsafe_code)]
+    let _ = unsafe {
+        cx.call_native6(
+            f as *const c_void,
+            [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize, 0, 0],
+            0,
+            robigo_rtcore::Ret6::Word,
+        )?
+    };
+    Ok(())
+}
+
 pub fn printf_write(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
+    if with_conn(cx, n, |c| c.is_custom())? {
+        return custom_printf_bytes(cx, n, buf);
+    }
     if with_conn(cx, n, |c| matches!(c.imp, Imp::Std) && c.canwrite())? {
         if n == 1 {
             cx.write_console_out(buf);
@@ -3632,6 +3866,21 @@ pub fn printf_write(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
 /// gives in it (GNU R gives them inside the open, before it opens the file,
 /// so before the open's own warning, which is the caller's).
 fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RResult<OpenResult> {
+    let custom = with_conn(cx, n, |c| if c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.open)) } else { None })?;
+    if let Some((con_ptr, open_fn)) = custom {
+        let Some(open_f) = open_fn else {
+            return Ok(Err("'open' not enabled for this connection".to_owned()));
+        };
+        // SAFETY: `open_f` is `Rboolean (*open)(Rconnection)`.
+        #[allow(unsafe_code)]
+        let ok = match unsafe {
+            cx.call_native6(open_f as *const c_void, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word)
+        }? {
+            robigo_rtcore::Native6::Word(w) => (w as c_int) != 0,
+            _ => unreachable!(),
+        };
+        return Ok(if ok { Ok(()) } else { Err(String::new()) });
+    }
     let ws = with_conn(cx, n, |c| c.open_warnings())?;
     for w in ws {
         cx.warning(&w)?;
@@ -3659,12 +3908,13 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 /// on failure.
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
-    let (mut old, mut id) = (String::new(), 0);
-    let r = run_open(cx, n, |c| {
-        (old, id) = (c.mode(), c.id);
+    let (old, id) = with_conn(cx, n, |c| {
+        let old = c.mode();
+        let id = c.id;
         c.set_mode(mode);
-        open_conn(c, allow_intr)
+        (old, id)
     })?;
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr))?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
         // refused leaves `mode` set; one whose handler closed the
@@ -3687,6 +3937,34 @@ pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
 
 /// `con->close(con)` (not destroying it).
 pub fn close_only(cx: &mut Cx, n: i32) -> RResult<()> {
+    let custom =
+        with_conn(
+            cx,
+            n,
+            |c| {
+                if c.is_custom() && c.isopen() { Some((&mut c.c as *mut RconnC, c.c.close)) } else { None }
+            },
+        )?;
+    if let Some((con_ptr, close_fn)) = custom {
+        if let Some(f) = close_fn {
+            robigo_rtcore::clib::set_errno(0);
+            // SAFETY: `f` is `void (*close)(Rconnection)`.
+            #[allow(unsafe_code)]
+            unsafe {
+                cx.call_native6(f as *const c_void, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word)?;
+            }
+            let e = robigo_rtcore::clib::errno();
+            let status = with_conn(cx, n, |c| c.status())?;
+            if status < 0 && status != NA_INTEGER {
+                let msg = match e {
+                    0 => "Problem closing connection".to_string(),
+                    e => format!("Problem closing connection:  {}", errno_text(e)),
+                };
+                cx.warning(&msg)?;
+            }
+        }
+        return Ok(());
+    }
     with_conn(cx, n, |c| {
         close_conn(c);
     })
@@ -3711,6 +3989,35 @@ pub fn flags(cx: &mut Cx, n: i32) -> RResult<Flags> {
 fn con_destroy(cx: &mut Cx, i: usize) -> RResult<i32> {
     let c = table(cx).slots.borrow_mut()[i].take();
     let Some(mut c) = c else { return Err(cx.error("invalid connection")) };
+    if c.is_custom() {
+        c.c.ex_ptr = std::ptr::null_mut();
+        let con_ptr = &mut c.c as *mut RconnC;
+        if c.isopen()
+            && let Some(f) = c.c.close
+        {
+            // SAFETY: `f` is `void (*close)(Rconnection)` and `c` is alive on the stack.
+            #[allow(unsafe_code)]
+            let _ = unsafe {
+                cx.call_native6(f as *const c_void, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word)
+            };
+        }
+        let status = c.status();
+        c.clear_push_back();
+        if let Some(f) = c.c.destroy {
+            // SAFETY: `f` is `void (*destroy)(Rconnection)` and `c` is alive on the stack.
+            #[allow(unsafe_code)]
+            let _ = unsafe {
+                cx.call_native6(f as *const c_void, [con_ptr as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word)
+            };
+        }
+        if let Some(g) = c.ex_ptr.take() {
+            cx.release_global(g);
+        }
+        if let Some(g) = c.ex_ptr_weak.take() {
+            cx.release_global(g);
+        }
+        return Ok(status);
+    }
     let err = if c.isopen() { close_conn(&mut c) } else { None };
     let status = c.status();
     c.clear_push_back();
@@ -3844,9 +4151,17 @@ pub fn do_getconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
         return Err(cx.error("there is no connection NA"));
     }
     let found = if (0..NCONNECTIONS as i32).contains(&what) {
-        table(cx).slots.borrow()[what as usize]
-            .as_ref()
-            .map(|c| (c.class, c.ex_ptr.as_ref().map(|g| g.bind(cx).sexp())))
+        table(cx).slots.borrow()[what as usize].as_ref().map(|c| {
+            let ptr = c.ex_ptr.as_ref().map(|g| g.bind(cx).sexp()).or_else(|| {
+                let wr = c.ex_ptr_weak.as_ref()?.bind(cx).sexp();
+                // SAFETY: `wr` is a live WEAKREFSXP vector; payload element 0 is the key
+                // (`R_WeakRefKey`, or `R_NilValue` once dead).
+                #[allow(unsafe_code)]
+                let key = unsafe { *(wr.std_data() as *const robigo_rtcore::Sexp) };
+                (key != cx.nil().sexp()).then_some(key)
+            });
+            (c.class_bytes().to_vec(), ptr)
+        })
     } else {
         None
     };
@@ -3863,7 +4178,7 @@ pub fn do_getconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
         cx.build(out, |cx| {
             let mut v = cx.alloc_copy(&[what])?;
             let mut cl = cx.alloc_vector::<Char<'_>>(2)?;
-            cl.set(0, cx.mk_char(class.as_bytes(), Encoding::Native)?);
+            cl.set(0, cx.mk_char(&class, Encoding::Native)?);
             cl.set(1, cx.mk_char(b"connection", Encoding::Native)?);
             let mut a = Attrs::new();
             a.set_class(cx.sym(RSym::Class), Some(cl.finish().into()));
@@ -4997,7 +5312,7 @@ pub fn do_sumconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
         let yn = |b: bool| if b { b"yes".to_vec() } else { b"no".to_vec() };
         [
             c.description.clone(),
-            c.class.as_bytes().to_vec(),
+            c.class_bytes().to_vec(),
             c.mode().as_bytes().to_vec(),
             if c.text() { b"text".to_vec() } else { b"binary".to_vec() },
             if c.isopen() { b"opened".to_vec() } else { b"closed".to_vec() },
@@ -5198,6 +5513,18 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             flush_dirty_outtext(cx)?;
             return Ok(());
         }
+        if with_conn(cx, n, |c| c.is_custom())? {
+            let nlines = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked").len();
+            for i in 0..nlines {
+                let mut line = {
+                    let text = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked");
+                    translate_char0(cx, text.get(i), use_bytes).into_owned()
+                };
+                line.extend_from_slice(&sep);
+                custom_printf_bytes(cx, n, &line)?;
+            }
+            return Ok(());
+        }
         // Rconn_printf(con, "%s%s", ...) for each string as it is
         // translated: the first that fails raises its error, the rest are
         // not written
@@ -5239,7 +5566,9 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })();
     if !wasopen {
         // checkClose (con_cleanup's, on an error)
-        if let Some(w) = with_conn(cx, n, close_conn)? {
+        if with_conn(cx, n, |c| c.is_custom())? {
+            close_only(cx, n)?;
+        } else if let Some(w) = with_conn(cx, n, close_conn)? {
             cx.warning(&w)?;
         }
     }

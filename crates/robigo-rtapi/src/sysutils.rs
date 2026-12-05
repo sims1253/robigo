@@ -675,6 +675,309 @@ pub extern "C" fn R_ProcessEvents() {}
 #[unsafe(no_mangle)]
 pub extern "C" fn R_Busy(_which: c_int) {}
 
+// --- Adobe Symbol & reEnc (util.c, sysutils.c) -----------------------------
+
+const CE_NATIVE: c_int = 0;
+const CE_UTF8: c_int = 1;
+const CE_LATIN1: c_int = 2;
+const CE_SYMBOL: c_int = 5;
+const CE_ANY: c_int = 99;
+
+/// R: util.c:s2u (Adobe Symbol byte 32..=255 -> UCS-2 with PUA)
+#[rustfmt::skip]
+const S2U: [u16; 224] = [
+    0x0020, 0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220D,
+    0x0028, 0x0029, 0x2217, 0x002B, 0x002C, 0x2212, 0x002E, 0x002F,
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+    0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
+    0x2245, 0x0391, 0x0392, 0x03A7, 0x0394, 0x0395, 0x03A6, 0x0393,
+    0x0397, 0x0399, 0x03D1, 0x039A, 0x039B, 0x039C, 0x039D, 0x039F,
+    0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9,
+    0x039E, 0x03A8, 0x0396, 0x005B, 0x2234, 0x005D, 0x22A5, 0x005F,
+    0xF8E5, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6, 0x03B3,
+    0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF,
+    0x03C0, 0x03B8, 0x03C1, 0x03C3, 0x03C4, 0x03C5, 0x03D6, 0x03C9,
+    0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663,
+    0x2666, 0x2665, 0x2660, 0x2194, 0x2190, 0x2191, 0x2192, 0x2193,
+    0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022,
+    0x00F7, 0x2260, 0x2261, 0x2248, 0x2026, 0xF8E6, 0xF8E7, 0x21B5,
+    0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229,
+    0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209,
+    0x2220, 0x2207, 0xF6DA, 0xF6D9, 0xF6DB, 0x220F, 0x221A, 0x22C5,
+    0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3,
+    0x25CA, 0x2329, 0xF8E8, 0xF8E9, 0xF8EA, 0x2211, 0xF8EB, 0xF8EC,
+    0xF8ED, 0xF8EE, 0xF8EF, 0xF8F0, 0xF8F1, 0xF8F2, 0xF8F3, 0xF8F4,
+    0x0020, 0x232A, 0x222B, 0x2320, 0xF8F5, 0x2321, 0xF8F6, 0xF8F7,
+    0xF8F8, 0xF8F9, 0xF8FA, 0xF8FB, 0xF8FC, 0xF8FD, 0xF8FE, 0x0020,
+];
+
+/// R: util.c:s2unicode (Adobe Symbol byte 32..=255 -> Unicode without PUA)
+#[rustfmt::skip]
+const S2UNICODE: [u16; 224] = [
+    0x0020, 0x0021, 0x2200, 0x0023, 0x2203, 0x0025, 0x0026, 0x220D,
+    0x0028, 0x0029, 0x2217, 0x002B, 0x002C, 0x2212, 0x002E, 0x002F,
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+    0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
+    0x2245, 0x0391, 0x0392, 0x03A7, 0x0394, 0x0395, 0x03A6, 0x0393,
+    0x0397, 0x0399, 0x03D1, 0x039A, 0x039B, 0x039C, 0x039D, 0x039F,
+    0x03A0, 0x0398, 0x03A1, 0x03A3, 0x03A4, 0x03A5, 0x03C2, 0x03A9,
+    0x039E, 0x03A8, 0x0396, 0x005B, 0x2234, 0x005D, 0x22A5, 0x005F,
+    0x23AF, 0x03B1, 0x03B2, 0x03C7, 0x03B4, 0x03B5, 0x03C6, 0x03B3,
+    0x03B7, 0x03B9, 0x03D5, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BF,
+    0x03C0, 0x03B8, 0x03C1, 0x03C3, 0x03C4, 0x03C5, 0x03D6, 0x03C9,
+    0x03BE, 0x03C8, 0x03B6, 0x007B, 0x007C, 0x007D, 0x223C, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020, 0x0020,
+    0x20AC, 0x03D2, 0x2032, 0x2264, 0x2044, 0x221E, 0x0192, 0x2663,
+    0x2666, 0x2665, 0x2660, 0x2194, 0x2190, 0x2191, 0x2192, 0x2193,
+    0x00B0, 0x00B1, 0x2033, 0x2265, 0x00D7, 0x221D, 0x2202, 0x2022,
+    0x00F7, 0x2260, 0x2261, 0x2248, 0x2026, 0x23D0, 0x23AF, 0x21B5,
+    0x2135, 0x2111, 0x211C, 0x2118, 0x2297, 0x2295, 0x2205, 0x2229,
+    0x222A, 0x2283, 0x2287, 0x2284, 0x2282, 0x2286, 0x2208, 0x2209,
+    0x2220, 0x2207, 0x00AE, 0x00A9, 0x2122, 0x220F, 0x221A, 0x22C5,
+    0x00AC, 0x2227, 0x2228, 0x21D4, 0x21D0, 0x21D1, 0x21D2, 0x21D3,
+    0x25CA, 0x2329, 0x00AE, 0x00A9, 0x2122, 0x2211, 0x239B, 0x239C,
+    0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA,
+    0x0020, 0x232A, 0x222B, 0x2320, 0x23AE, 0x2321, 0x239E, 0x239F,
+    0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD, 0x0020,
+];
+
+fn adobe_symbol_to_utf8_bytes(bytes: &[u8], use_pua: bool) -> Vec<u8> {
+    let table = if use_pua { &S2U } else { &S2UNICODE };
+    let mut out = Vec::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b < 32 {
+            out.push(b' ');
+        } else {
+            let u = table[(b - 32) as usize] as u32;
+            if u < 0x80 {
+                out.push(u as u8);
+            } else if u < 0x800 {
+                out.push((0xc0 | (u >> 6)) as u8);
+                out.push((0x80 | (u & 0x3f)) as u8);
+            } else {
+                out.push((0xe0 | (u >> 12)) as u8);
+                out.push((0x80 | ((u >> 6) & 0x3f)) as u8);
+                out.push((0x80 | (u & 0x3f)) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn push_subst(out: &mut Vec<u8>, bad: &[u8], subst: c_int) {
+    match subst {
+        1 => {
+            for &b in bad {
+                let hex = b"0123456789abcdef";
+                out.push(b'<');
+                out.push(hex[(b >> 4) as usize]);
+                out.push(hex[(b & 0xf) as usize]);
+                out.push(b'>');
+            }
+        }
+        2 => {
+            for _ in bad {
+                out.push(b'.');
+            }
+        }
+        3 => {
+            for _ in bad {
+                out.push(b'?');
+            }
+        }
+        _ => {}
+    }
+}
+
+fn utf8_to_latin1(bytes: &[u8], subst: c_int) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match mb_char(&bytes[i..], true) {
+            Some((cp, used)) => {
+                if cp <= 0xff {
+                    out.push(cp as u8);
+                } else {
+                    push_subst(&mut out, &bytes[i..i + used], subst);
+                }
+                i += used;
+            }
+            None => {
+                push_subst(&mut out, &bytes[i..i + 1], subst);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn latin1_to_utf8(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        if b < 0x80 {
+            out.push(b);
+        } else {
+            out.push(0xc0 | (b >> 6));
+            out.push(0x80 | (b & 0x3f));
+        }
+    }
+    out
+}
+
+/// `Rf_AdobeSymbol2ucs2(n)`.
+// R: util.c:Rf_AdobeSymbol2ucs2
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_AdobeSymbol2ucs2(n: c_int) -> c_int {
+    if (32..256).contains(&n) { S2U[(n - 32) as usize] as c_int } else { 0 }
+}
+
+/// `Rf_AdobeSymbol2utf8(work, c0, nwork, usePUA)`.
+///
+/// # Safety
+/// `c0` is a NUL-terminated string and `work` has room for `nwork` bytes.
+// R: util.c:Rf_AdobeSymbol2utf8
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_AdobeSymbol2utf8(
+    work: *mut c_char,
+    c0: *const c_char,
+    nwork: usize,
+    use_pua: c_int,
+) -> *mut c_void {
+    if work.is_null() || nwork == 0 {
+        return work.cast();
+    }
+    // SAFETY: C's contract: `c0` is a NUL-terminated string.
+    let bytes = unsafe { CStr::from_ptr(c0) }.to_bytes();
+    let table = if use_pua != 0 { &S2U } else { &S2UNICODE };
+    // SAFETY: `work` is writable for `nwork` bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(work.cast::<u8>(), nwork) };
+    let mut pos = 0usize;
+    for &b in bytes {
+        let glyph_len = if b < 32 {
+            1
+        } else {
+            let u = table[(b - 32) as usize] as u32;
+            if u < 0x80 {
+                1
+            } else if u < 0x800 {
+                2
+            } else {
+                3
+            }
+        };
+        if pos + glyph_len >= nwork {
+            break;
+        }
+        if b < 32 {
+            dst[pos] = b' ';
+            pos += 1;
+        } else {
+            let u = table[(b - 32) as usize] as u32;
+            if u < 0x80 {
+                dst[pos] = u as u8;
+                pos += 1;
+            } else if u < 0x800 {
+                dst[pos] = (0xc0 | (u >> 6)) as u8;
+                dst[pos + 1] = (0x80 | (u & 0x3f)) as u8;
+                pos += 2;
+            } else {
+                dst[pos] = (0xe0 | (u >> 12)) as u8;
+                dst[pos + 1] = (0x80 | ((u >> 6) & 0x3f)) as u8;
+                dst[pos + 2] = (0x80 | (u & 0x3f)) as u8;
+                pos += 3;
+            }
+        }
+        if pos + 6 > nwork {
+            break;
+        }
+    }
+    dst[pos] = 0;
+    work.cast()
+}
+
+entry! {
+    /// `Rf_reEnc(x, ce_in, ce_out, subst)`: re-encode a C string (returns `x`
+    /// unchanged without allocating when no conversion is needed or possible).
+    // R: sysutils.c:reEnc, reEncode
+    [4] fn Rf_reEnc(x: *const c_char, ce_in: c_int, ce_out: c_int, subst: c_int) -> *const c_char => |cx, s| {
+        if ce_in == ce_out || ce_out == CE_SYMBOL || ce_in == CE_ANY || ce_out == CE_ANY {
+            return Ok(x);
+        }
+        // SAFETY: C's contract: `x` is a NUL-terminated string.
+        let bytes = unsafe { CStr::from_ptr(x) }.to_bytes();
+        if ce_in == CE_SYMBOL {
+            if ce_out != CE_UTF8 {
+                return Ok(x);
+            }
+            let out = adobe_symbol_to_utf8_bytes(bytes, true);
+            return r_alloc_cstr(cx, s, &out);
+        }
+        if bytes.is_ascii() {
+            return Ok(x);
+        }
+        let loc = cx.locale();
+        let eff_in = if ce_in == CE_NATIVE && loc.utf8 { CE_UTF8 } else { ce_in };
+        let eff_out = if ce_out == CE_NATIVE && loc.utf8 { CE_UTF8 } else { ce_out };
+        if eff_in == eff_out {
+            return Ok(x);
+        }
+        let out = match (eff_in, eff_out) {
+            (CE_UTF8, CE_LATIN1) => utf8_to_latin1(bytes, subst),
+            (CE_LATIN1, CE_UTF8) => latin1_to_utf8(bytes),
+            (CE_UTF8, CE_NATIVE) => {
+                // Non-UTF-8 (C) locale: ASCII passes, non-ASCII substituted.
+                let mut v = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] < 0x80 {
+                        v.push(bytes[i]);
+                        i += 1;
+                    } else if let Some((_, used)) = mb_char(&bytes[i..], true) {
+                        push_subst(&mut v, &bytes[i..i + used], subst);
+                        i += used;
+                    } else {
+                        push_subst(&mut v, &bytes[i..i + 1], subst);
+                        i += 1;
+                    }
+                }
+                v
+            }
+            (CE_NATIVE, CE_UTF8 | CE_LATIN1) | (CE_LATIN1, CE_NATIVE) => {
+                // Non-UTF-8 (C) locale: ASCII passes, non-ASCII bytes are substituted.
+                let mut v = Vec::with_capacity(bytes.len());
+                for &b in bytes {
+                    if b < 0x80 {
+                        v.push(b);
+                    } else {
+                        push_subst(&mut v, &[b], subst);
+                    }
+                }
+                v
+            }
+            _ => return Ok(x),
+        };
+        r_alloc_cstr(cx, s, &out)
+    }
+
+    /// `Rf_utf8ToLatin1AdobeSymbol2utf8(in, usePUA)`.
+    // R: util.c:Rf_utf8ToLatin1AdobeSymbol2utf8
+    [2] fn Rf_utf8ToLatin1AdobeSymbol2utf8(input: *const c_char, use_pua: c_int) -> *const c_char => |cx, s| {
+        // SAFETY: C's contract: `input` is a NUL-terminated UTF-8 string.
+        let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
+        let latin = if bytes.is_ascii() { bytes.to_vec() } else { utf8_to_latin1(bytes, 2) };
+        let out = adobe_symbol_to_utf8_bytes(&latin, use_pua != 0);
+        r_alloc_cstr(cx, s, &out)
+    }
+}
+
 /// One character at the start of `b` in the locale: its code point and
 /// length, None if `b` does not start with a whole valid one (mbrtowc's
 /// (size_t) -1 and -2).
