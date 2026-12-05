@@ -35,3 +35,18 @@ cat("first", i, "\n")
 print(g3(2L))
 eval(L3)
 cat("end", i, "\n")
+# a shared index without a return(): inline index code and promise code do
+# not overwrite each other's visibility behavior
+e4 <- quote(z$a <- 1L)
+g4 <- function() NULL
+body(g4) <- call("{",
+                 quote(w <- c(u = 1, v = 2)),
+                 quote(z <- list(a = 0L)),
+                 call("return",
+                      call("<-",
+                           call("[", quote(names(w)), e4),
+                           call("invisible", call("identity", e4)))))
+for (k in 1:2) {
+  v <- withVisible(g4())
+  cat("g4", k, v$visible, v$value, "\n")
+}

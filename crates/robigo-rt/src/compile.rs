@@ -3652,7 +3652,7 @@ impl<'g> Comp<'g> {
             // (a `pkg::f` head: cmp.R's `cmp(fun, cb, ncntxt)`, its code
             // compiled now and kept on it, which the step's CHECKFUN runs)
             // R: cmp.R:cmpGetterCall
-            if fun.typ() == LANGSXP && self.arg_code(fun, false)?.is_some() {
+            if fun.typ() == LANGSXP && self.arg_code(fun, false, false)?.is_some() {
                 // (a `pkg::f` head has no RETURN)
                 return Err(Need::Fail);
             }
@@ -3698,7 +3698,7 @@ impl<'g> Comp<'g> {
                     // now and kept on it, which the step's CHECKFUN runs
                     // (else a lazy compile no routing decided)
                     // R: cmp.R:cmpSetterCall, cmpGetterCall
-                    if self.arg_code(afun, false)?.is_some() {
+                    if self.arg_code(afun, false, false)?.is_some() {
                         // (a `pkg::f<-` head has no RETURN)
                         return Err(Need::Fail);
                     }
@@ -3825,11 +3825,12 @@ impl<'g> Comp<'g> {
     }
 
     /// The code of each argument expression of the list `args` that is a
-    /// call, compiled now with this code's compile environment and kept on
-    /// it (cmpCallArgs' and cmpBuiltinArgs' `cmp` of each: `promise`, a
-    /// promise's code, or this code's part); a promise or byte-code literal
-    /// is a compiler error. The parts with a RETURN ([`Comp::arg_code`]'s
-    /// own codes), by argument: a step's `S_PARTS`, or None.
+    /// call, compiled now with this code's compile environment (cmpCallArgs'
+    /// and cmpBuiltinArgs' `cmp` of each: `promise`, a promise's code kept
+    /// on the expression, or this code's inline index part); a promise or
+    /// byte-code literal is a compiler error. Inline index parts (`!promise`)
+    /// are returned by argument for the step's `S_PARTS`, separate from the
+    /// expression's promise cache.
     ///
     /// # Safety
     /// `args` is a live pairlist of the source.
@@ -3843,7 +3844,7 @@ impl<'g> Comp<'g> {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
                     LANGSXP => {
-                        if let Some(own) = self.arg_code(a, promise)? {
+                        if let Some(own) = self.arg_code(a, promise, !promise)? {
                             *parts.last_mut().unwrap() = own;
                         }
                     }
@@ -3858,16 +3859,17 @@ impl<'g> Comp<'g> {
     }
 
     /// Compile the call `a` (an argument) with this code's compile
-    /// environment and keep the code on it: a promise's code (`promise`,
-    /// make.promiseContext), or a part of this code that cmp.R compiles
-    /// inline (in this code's context: [`Comp::part`]). A part with a
-    /// RETURN that ends this code (its own or a part's inside it,
-    /// [`Comp::part_returns`]) is returned instead, for the step to hold,
-    /// as the translation's ([`Comp::slice_code`]).
+    /// environment: a promise's code (`promise`, make.promiseContext), or a
+    /// part of this code that cmp.R compiles inline (in this code's context:
+    /// [`Comp::part`]). When `own` is set (inline index arguments) or the
+    /// part has a RETURN that ends this code ([`Comp::part_returns`]), the
+    /// code is returned for the step to hold (`S_PARTS`) instead of cached
+    /// on `a`, so a promise compile of a shared expression cannot overwrite
+    /// an inline index's visibility or RETURN behavior.
     ///
     /// # Safety
     /// `a` is a live call of the source.
-    unsafe fn arg_code(&mut self, a: Sexp, promise: bool) -> Result<Option<Sexp>, Need> {
+    unsafe fn arg_code(&mut self, a: Sexp, promise: bool, own: bool) -> Result<Option<Sexp>, Need> {
         // a check's compile of source (a CALLSPECIAL's special: V2 hands
         // off every one whose call has arguments it compiles) would cache
         // its code on the call, which holds V2's: it says what it cannot
@@ -3897,7 +3899,7 @@ impl<'g> Comp<'g> {
         // SAFETY: as above.
         unsafe {
             let code = sub.build(b, a, None)?;
-            let own = sub.part_returns > 0;
+            let own = own || sub.part_returns > 0;
             if !own {
                 crate::code::cache_on(a, code);
             }
@@ -3949,7 +3951,7 @@ impl<'g> Comp<'g> {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
                     // (a promise's code: RETURNJMP, never its own)
-                    LANGSXP if !nse => drop(self.arg_code(a, true)?),
+                    LANGSXP if !nse => drop(self.arg_code(a, true, false)?),
                     // (a symbol's promise code is cmpSym's, which V2 does
                     // not build: its check alone)
                     SYMSXP if !nse && a != self.cx.missing_arg().sexp() => self.check_sym(a)?,

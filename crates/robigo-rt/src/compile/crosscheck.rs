@@ -1199,7 +1199,7 @@ fn walk(
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
                 own = crate::bcassign::own_codes(cx, x, y);
                 // (the expressions of its inline codes, for [`parts`])
-                exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
+                exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v, c)| (u, v, c)));
             }
         }
         // the steps' own index codes (a RETURN in them), walked as a
@@ -1210,11 +1210,9 @@ fn walk(
                 let nil = robigo_heap::types::NILSXP;
                 match (code_t.typ() == nil, code_s.typ() == nil) {
                     (false, false) => (crate::code::decode(code_t), crate::code::decode(code_s)),
-                    (true, _) => {
-                        return Ok(Some(format!(
-                            "the port's step holds the code of {what} at {a}, the translation's not"
-                        )));
-                    }
+                    // (the port keeps every inline index code in `S_PARTS`;
+                    // the translation's non-RETURN slices are in `parts`)
+                    (true, _) => continue,
                     (_, true) => {
                         return Ok(Some(format!(
                             "the translation's step holds the code of {what} at {a}, the port's not"
@@ -1291,7 +1289,7 @@ fn parts(
         return Ok(None);
     }
     for &(arg, code_t) in parts {
-        let Some(&(_, arg_s)) = exprs.paired.iter().find(|p| p.0 == arg) else {
+        let Some(&(_, arg_s, code_s_own)) = exprs.paired.iter().find(|p| p.0 == arg) else {
             // (a part of a complex assignment in dead code, which the
             // translation drops as the port does: both arms of its value
             // leave, `O[[i]] <- if (c) break else return(v)` outside a
@@ -1307,10 +1305,11 @@ fn parts(
         // SAFETY: the translation's live code object and the source's
         // live call; the port's code, when there is one, a code object.
         let (mut it, mut is) = unsafe {
-            let Some(code_s) = (arg_s.typ() == robigo_heap::types::LANGSXP)
-                .then(|| crate::code::cached(cx, arg_s.aux(), crate::ir::Profile::Bc))
-                .flatten()
-            else {
+            let Some(code_s) = (code_s_own.typ() != robigo_heap::types::NILSXP).then_some(code_s_own).or_else(|| {
+                (arg_s.typ() == robigo_heap::types::LANGSXP)
+                    .then(|| crate::code::cached(cx, arg_s.aux(), crate::ir::Profile::Bc))
+                    .flatten()
+            }) else {
                 return Ok(Some(format!(
                     "the inline code of the argument {} is cmp.R's, and the port has none",
                     deparsed(cx, arg)
@@ -1335,9 +1334,10 @@ fn parts(
 /// ([`parts`] pairs each part by its expression).
 #[derive(Default)]
 struct Exprs {
-    /// The translated plans' expressions with the port's: the paired
-    /// complex assignments'.
-    paired: Vec<(Sexp, Sexp)>,
+    /// The translated plans' expressions with the port's and the port
+    /// step's own index code (or R_NilValue): the paired complex
+    /// assignments'.
+    paired: Vec<(Sexp, Sexp, Sexp)>,
     /// The translated plans' expressions: every complex assignment the
     /// translation's code keeps, paired or not.
     kept: Vec<Sexp>,

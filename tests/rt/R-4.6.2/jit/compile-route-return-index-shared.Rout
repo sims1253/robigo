@@ -24,3 +24,5 @@ first 2
 i 1 
 [1] 9
 end 2 
+g4 1 FALSE 1 
+g4 2 TRUE 1 

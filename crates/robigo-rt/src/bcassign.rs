@@ -221,19 +221,20 @@ pub unsafe fn own_codes(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
 /// As for [`code_args`].
 pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
     // SAFETY: the caller's contract.
-    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _)| u).collect() }
+    unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _, _)| u).collect() }
 }
 
 /// The expressions of the translated plan `t`'s steps (each step's
 /// function, `pkg::f`, and its call's arguments after the object), each
-/// with the same of the port's plan `s` and where: the expressions whose
-/// code cmp.R compiles inline in the assignment (the translation's slices)
-/// are among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of
-/// each (kept on the port's expression).
+/// with the same of the port's plan `s`, the port step's own index code
+/// ([`S_PARTS`], or R_NilValue), and where: the expressions whose code
+/// cmp.R compiles inline in the assignment (the translation's slices) are
+/// among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of each.
 ///
 /// # Safety
 /// As for [`code_args`].
-pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
+pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp, Sexp)> {
+    let nil = cx.nil().sexp();
     let mut out = Vec::new();
     // SAFETY: the caller's contract, as in `code_args`.
     unsafe {
@@ -253,11 +254,14 @@ pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
                 if !list(ts, STEP_LEN) || !list(ss, STEP_LEN) {
                     continue;
                 }
-                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT)));
+                out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT), nil));
+                let sp = elt(ss, S_PARTS);
+                let splen = if sp.typ() == VECSXP { sp.std_len() as usize } else { 0 };
                 let a = crate::cenv::elements(cx, elt(ts, S_CALL), true);
                 let b = crate::cenv::elements(cx, elt(ss, S_CALL), true);
                 for (k, (&(u, _), &(v, _))) in a.iter().zip(&b).enumerate().skip(1) {
-                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v));
+                    let own = if k - 1 < splen { elt(sp, k - 1) } else { nil };
+                    out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v, own));
                 }
             }
         }
