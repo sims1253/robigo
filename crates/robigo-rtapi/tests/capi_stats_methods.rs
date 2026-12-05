@@ -126,5 +126,19 @@ fn stats_and_methods_capi_surface() {
         assert_eq!(rt[7], str1("double"), "R_typeToChar");
         assert_eq!(rt[8], Val::Lgl(vec![1]), "Rf_allocS4Object + IS_S4_OBJECT");
         assert_eq!(rt[9], Val::Lgl(vec![1]), "R_MakeExternalPtrFn");
+
+        // 7. Review fixes: Rf_copyMostAttribNoTs stripping "ts", Rf_pnorm_both NaN, R_num_math_threads live sync
+        let Val::List(rf) = s.val(
+            "a <- structure(c(1, 2), class = 'ts', tsp = c(1, 2, 1)); \
+             b <- structure(c(1, 2), class = c('foo', 'ts'), tsp = c(1, 2, 1)); \
+             .Internal(setNumMathThreads(0L)); \
+             .Call('probe_review_fixes', a, b)",
+        ) else {
+            panic!("expected list from probe_review_fixes");
+        };
+        assert_eq!(rf[0], Val::Lgl(vec![1]), "Rf_copyMostAttribNoTs sole ts");
+        assert_eq!(rf[1], Val::Lgl(vec![1]), "Rf_copyMostAttribNoTs multi-class ts");
+        assert_eq!(rf[2], Val::Lgl(vec![1]), "Rf_pnorm_both NaN writes both outputs");
+        assert_eq!(rf[3], int(0), "R_num_math_threads syncs with setNumMathThreads");
     });
 }

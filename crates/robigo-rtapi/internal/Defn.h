@@ -72,7 +72,8 @@ char *Rf_strchr(char *s, int c);
 const char *Rf_strchr_const(const char *s, int c);
 
 /* stats / methods internals */
-extern int R_num_math_threads;
+int robigo_rtapi_num_math_threads(void);
+#define R_num_math_threads (robigo_rtapi_num_math_threads())
 SEXP robigo_rtapi_methods_namespace(void);
 #define R_MethodsNamespace (robigo_rtapi_methods_namespace())
 NORET void UNIMPLEMENTED_TYPE(const char *s, SEXP x);
@@ -81,8 +82,8 @@ SEXP R_execMethod(SEXP op, SEXP rho);
 SEXP R_subassign3_dflt(SEXP call, SEXP x, SEXP nlist, SEXP val);
 const char *getPRIMNAME(SEXP object);
 void Rf_copyMostAttribNoTs(SEXP inp, SEXP ans);
-SEXP Rf_deparse1(SEXP call, Rboolean abbrev, int opts);
-SEXP Rf_deparse1line(SEXP call, Rboolean abbrev);
+SEXP Rf_deparse1(SEXP call, bool abbrev, int opts);
+SEXP Rf_deparse1line(SEXP call, bool abbrev);
 const char *Rf_EncodeChar(SEXP x);
 SEXP Rf_NewEnvironment(SEXP namelist, SEXP valuelist, SEXP rho);
 SEXP Rf_allocLang(int n);

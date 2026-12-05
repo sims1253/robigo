@@ -541,28 +541,56 @@ pub unsafe extern "C" fn dqrsl_(
     info: *mut c_int,
 ) {
     // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
+    // Outputs may alias each other in Fortran `dqrsl.f` (e.g., `qty` with `b`/`rsd`/`xb`), so compute
+    // into disjoint temporary buffers and write back in `dqrsl.f` order (`qy`, `qty`, `b`, `rsd`, `xb`).
     unsafe {
         let (ldx, n, k, job) = (us(*ldx), us(*n), us(*k), *job);
         let yv = sl(y, n).to_vec();
         let x = sl_mut(x, ldx * k);
         let q = sl(qraux, k);
+        let cqy = job / 10000 != 0;
+        let cqty = job % 10000 != 0;
+        let cb = (job % 1000) / 100 != 0;
+        let cr = (job % 100) / 10 != 0;
+        let cxb = job % 10 != 0;
+        let mut qy_buf = if cqy { vec![0.0; n] } else { Vec::new() };
+        let mut qty_buf = if cqty { vec![0.0; n] } else { Vec::new() };
+        let mut b_buf = if cb { vec![0.0; k] } else { Vec::new() };
+        let mut rsd_buf = if cr { vec![0.0; n] } else { Vec::new() };
+        let mut xb_buf = if cxb { vec![0.0; n] } else { Vec::new() };
         let mut o = Qrsl::default();
-        if job / 10000 != 0 {
-            o.qy = Some(sl_mut(qy, n));
+        if cqy {
+            o.qy = Some(&mut qy_buf);
         }
-        if job % 10000 != 0 {
-            o.qty = Some(sl_mut(qty, n));
+        if cqty {
+            o.qty = Some(&mut qty_buf);
         }
-        if (job % 1000) / 100 != 0 {
-            o.b = Some(sl_mut(b, k));
+        if cb {
+            o.b = Some(&mut b_buf);
         }
-        if (job % 100) / 10 != 0 {
-            o.rsd = Some(sl_mut(rsd, n));
+        if cr {
+            o.rsd = Some(&mut rsd_buf);
         }
-        if job % 10 != 0 {
-            o.xb = Some(sl_mut(xb, n));
+        if cxb {
+            o.xb = Some(&mut xb_buf);
         }
-        *info = dqrsl_impl(x, ldx, n, k, q, &yv, &mut o, job);
+        let ret = dqrsl_impl(x, ldx, n, k, q, &yv, &mut o, job);
+        if cqy && n > 0 {
+            std::ptr::copy_nonoverlapping(qy_buf.as_ptr(), qy, n);
+        }
+        if cqty && n > 0 {
+            std::ptr::copy_nonoverlapping(qty_buf.as_ptr(), qty, n);
+        }
+        if cb && k > 0 {
+            std::ptr::copy_nonoverlapping(b_buf.as_ptr(), b, k);
+        }
+        if cr && n > 0 {
+            std::ptr::copy_nonoverlapping(rsd_buf.as_ptr(), rsd, n);
+        }
+        if cxb && n > 0 {
+            std::ptr::copy_nonoverlapping(xb_buf.as_ptr(), xb, n);
+        }
+        *info = ret;
     }
 }
 

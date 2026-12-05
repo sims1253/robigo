@@ -202,32 +202,35 @@ crate::entry! {
             // SAFETY: C string argument.
             unsafe { CStr::from_ptr(code_string) }.to_bytes()
         };
-        let code_vec = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
-                v.set(0, cx.mk_char(code_bytes, robigo_rtcore::Encoding::Native)?);
-                Ok(v.finish().into())
-            })
-        })?;
-        let fname = s.root(cx, cx.nil());
         let o = s.out(cx);
         let r = o.root();
-        robigo_rt::s4::set_prim_method(cx, fname, op, code_vec, fundef, mlist, o)?;
+        robigo_rt::s4::do_set_prim_method(cx, op, code_bytes, fundef, mlist, o)?;
         Ok(r.bind(cx).sexp())
     }
 
     /// `getPRIMNAME(object)` (`names.c:getPRIMNAME`).
+    /// Returns a permanent NUL-terminated pointer for the isolate's lifetime
+    /// without allocating on the R heap.
     // R: names.c:getPRIMNAME
-    [1] fn getPRIMNAME(object: Sexp) -> *const c_char => |cx, s| {
+    [1] fn getPRIMNAME(object: Sexp) -> *const c_char => |cx, _s| {
         let Some(name) = robigo_rt::prims::prim_name(cx, object.bind(cx)) else {
             return Err(cx.error("invalid object: must be a primitive function"));
         };
-        let mut buf = Vec::with_capacity(name.len() + 1);
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        let p = crate::memory::r_alloc(cx, s, buf.len(), 1)?;
-        // SAFETY: `p` is freshly allocated with `buf.len()` bytes on R_VStack.
-        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), p.cast::<u8>(), buf.len()) };
-        Ok(p.cast::<c_char>())
+        Ok(cached_prim_name(cx, name))
     }
+}
+
+/// Isolate-local table of permanent NUL-terminated primitive names (`getPRIMNAME`).
+struct PrimNameCache(std::cell::RefCell<std::collections::HashMap<usize, std::ffi::CString>>);
+
+fn cached_prim_name(cx: &mut robigo_rtcore::Cx, name: &'static str) -> *const c_char {
+    if cx.ext::<PrimNameCache>().is_none() {
+        cx.set_ext(PrimNameCache(std::cell::RefCell::new(std::collections::HashMap::new())));
+    }
+    let key = name.as_ptr() as usize;
+    let cache = cx.ext::<PrimNameCache>().unwrap();
+    let mut map = cache.0.borrow_mut();
+    let cstr =
+        map.entry(key).or_insert_with(|| std::ffi::CString::new(name.as_bytes()).expect("primitive name has no NUL"));
+    cstr.as_ptr()
 }

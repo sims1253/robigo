@@ -979,43 +979,26 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
                 crate::eval::eval(cx, expr, env, o)
             })
         };
+        let res_r = out.root();
         let r = cx.function_context(&spec, out, &mut on_exit, |cx, _id, out| crate::eval::eval(cx, body, newrho, out));
-        cx.cleanup_envir(newrho, None);
+        cx.cleanup_envir(newrho, r.is_ok().then_some(res_r));
         r
     })
 }
 
-/// `R_set_prim_method` / `do_set_prim_method`.
-// R: objects.c:R_set_prim_method, do_set_prim_method
-pub fn set_prim_method(
+/// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
+/// Returns the previous generic (`prim_generics[offset]`, or `R_NilValue`) without
+/// allocating on the R heap.
+// R: objects.c:do_set_prim_method
+pub fn do_set_prim_method(
     cx: &mut Cx,
-    fname: Root<'_>,
     op: Root<'_>,
-    code_vec: Root<'_>,
+    code_bytes: &[u8],
     fundef: Root<'_>,
     mlist: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
-    let code_bytes: Vec<u8> = {
-        let cv = code_vec.bind(cx);
-        let Some(sv) = cv.as_vector::<Char<'_>>().filter(|v| !v.is_empty()) else {
-            return Err(cx.error("argument 'code' must be a character string"));
-        };
-        robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
-            .map(|b| b.into_owned())
-            .map_err(|e| e.to_string())
-    }
-    .map_err(|e| cx.error(&e))?;
-    if op.bind(cx).sexptype() == NILSXP {
-        let prev = s4(cx).allow_prim_methods.get();
-        match code_bytes.first() {
-            Some(b'c' | b'C') => s4(cx).allow_prim_methods.set(false),
-            Some(b's' | b'S') => s4(cx).allow_prim_methods.set(true),
-            _ => {}
-        }
-        return cx.build_scalar(out, Lgl(prev as i32));
-    }
-    let code = match code_bytes.as_slice() {
+    let code = match code_bytes {
         [b'c', ..] => PrimMethodState::NoMethods,
         [b'r', ..] => PrimMethodState::NeedsReset,
         [b's', b'e', ..] => PrimMethodState::HasMethods,
@@ -1023,7 +1006,7 @@ pub fn set_prim_method(
         _ => {
             return Err(cx.error(&format!(
                 "invalid primitive methods code (\"{}\"): should be \"clear\", \"reset\", \"set\", or \"suppress\"",
-                String::from_utf8_lossy(&code_bytes)
+                String::from_utf8_lossy(code_bytes)
             )));
         }
     };
@@ -1036,18 +1019,26 @@ pub fn set_prim_method(
         _ => return Err(cx.error("invalid object: must be a primitive function")),
     };
     let mut to_release: Vec<Global> = Vec::new();
-    let need_generic = {
+    let (prev_generic, need_generic) = {
         let table = s4(cx).prim_methods.borrow();
-        code != PrimMethodState::NoMethods
+        let prev = table.get(offset).and_then(|e| e.generic.as_ref()).map(|g| g.bind(cx).sexp());
+        let need = code != PrimMethodState::NoMethods
             && code != PrimMethodState::Suppressed
             && fundef.bind(cx).sexptype() != NILSXP
-            && table.get(offset).is_none_or(|e| e.generic.is_none())
+            && prev.is_none();
+        (prev, need)
     };
     if need_generic && fundef.bind(cx).sexptype() != CLOSXP {
         let tname = robigo_rtbuiltins::util::type_to_char(fundef.bind(cx));
         return Err(cx.error(&format!(
             "the formal definition of a primitive generic must be a function object (got type '{tname}')"
         )));
+    }
+    // Root `prev_generic` in `out` before releasing its global handle if cleared.
+    match prev_generic {
+        // SAFETY: live global object of this isolate.
+        Some(sexp) => out.set(cx, unsafe { Ref::from_sexp(sexp, cx) }),
+        None => out.set(cx, cx.nil()),
     }
     let new_generic = need_generic.then(|| cx.global(fundef.bind(cx)));
     let new_mlist =
@@ -1079,6 +1070,40 @@ pub fn set_prim_method(
     for g in to_release {
         cx.release_global(g);
     }
+    Ok(())
+}
+
+/// `R_set_prim_method`.
+// R: objects.c:R_set_prim_method
+pub fn set_prim_method(
+    cx: &mut Cx,
+    fname: Root<'_>,
+    op: Root<'_>,
+    code_vec: Root<'_>,
+    fundef: Root<'_>,
+    mlist: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let code_bytes: Vec<u8> = {
+        let cv = code_vec.bind(cx);
+        let Some(sv) = cv.as_vector::<Char<'_>>().filter(|v| !v.is_empty()) else {
+            return Err(cx.error("argument 'code' must be a character string"));
+        };
+        robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
+            .map(|b| b.into_owned())
+            .map_err(|e| e.to_string())
+    }
+    .map_err(|e| cx.error(&e))?;
+    if op.bind(cx).sexptype() == NILSXP {
+        let prev = s4(cx).allow_prim_methods.get();
+        match code_bytes.first() {
+            Some(b'c' | b'C') => s4(cx).allow_prim_methods.set(false),
+            Some(b's' | b'S') => s4(cx).allow_prim_methods.set(true),
+            _ => {}
+        }
+        return cx.build_scalar(out, Lgl(prev as i32));
+    }
+    cx.scope(|cx, s| do_set_prim_method(cx, op, &code_bytes, fundef, mlist, s.out(cx)))?;
     out.set(cx, fname.bind(cx));
     Ok(())
 }

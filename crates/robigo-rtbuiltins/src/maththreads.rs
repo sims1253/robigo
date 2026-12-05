@@ -9,6 +9,11 @@ use std::cell::Cell;
 /// `R_num_math_threads`, `R_max_num_math_threads`.
 struct MathThreads(Cell<(i32, i32)>);
 
+/// Current isolate's `R_num_math_threads`.
+pub fn num_math_threads(cx: &Cx) -> i32 {
+    get(cx).0
+}
+
 fn get(cx: &Cx) -> (i32, i32) {
     match cx.ext::<MathThreads>() {
         Some(t) => t.0.get(),

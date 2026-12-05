@@ -5,6 +5,7 @@
 #define R_NO_REMAP
 #define USE_BASE_R_SUPPORT
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include <R.h>
@@ -18,7 +19,8 @@
 /* Internal symbols from robigo-rt's Defn.h / Rinternals.h */
 extern double Rf_pythag(double, double);
 extern double F77_NAME(d1mach)(int *);
-extern int R_num_math_threads;
+extern int robigo_rtapi_num_math_threads(void);
+#define R_num_math_threads (robigo_rtapi_num_math_threads())
 extern int IS_LONG_VEC(SEXP);
 extern int IS_S4_OBJECT(SEXP);
 extern SEXP Rf_allocLang(int);
@@ -31,8 +33,10 @@ typedef struct { SEXP cell; } R_varloc_t;
 extern R_varloc_t R_findVarLocInFrame(SEXP, SEXP);
 extern int R_GetVarLocMISSING(R_varloc_t);
 extern SEXP Rf_substitute(SEXP, SEXP);
-extern SEXP Rf_deparse1(SEXP, Rboolean, int);
-extern SEXP Rf_deparse1line(SEXP, Rboolean);
+extern SEXP Rf_deparse1(SEXP, bool, int);
+extern SEXP Rf_deparse1line(SEXP, bool);
+extern void Rf_copyMostAttribNoTs(SEXP, SEXP);
+extern const char *Rf_EncodeChar(SEXP);
 extern const char *getPRIMNAME(SEXP);
 extern const char *R_typeToChar(SEXP);
 
@@ -312,17 +316,19 @@ SEXP probe_runtime_helpers(SEXP env, SEXP expr, SEXP vec, SEXP prim) {
     /* 0: R_getS4DataSlot with ty > 255 must return R_NilValue */
     SET_VECTOR_ELT(out, 0, R_getS4DataSlot(vec, 256u + REALSXP));
 
-    /* 1: Rf_allocLang(3) + SETCADDDR / Rf_mkFalse / IS_LONG_VEC */
+    /* 1: Rf_allocLang(3) + Rf_deparse1line(bool) */
     SEXP lang = PROTECT(Rf_allocLang(3));
     SETCAR(lang, Rf_install("+"));
     SETCADR(lang, Rf_ScalarInteger(1));
     SETCADDR(lang, Rf_ScalarInteger(2));
-    SET_VECTOR_ELT(out, 1, Rf_deparse1line(lang, FALSE));
+    SET_VECTOR_ELT(out, 1, Rf_deparse1line(lang, false));
     UNPROTECT(1);
 
-    /* 2: Rf_mkFalse() and IS_LONG_VEC(vec) */
-    SEXP fval = Rf_mkFalse();
-    SET_VECTOR_ELT(out, 2, Rf_ScalarLogical(LOGICAL(fval)[0] == 0 && IS_LONG_VEC(vec) == 0));
+    /* 2: Rf_mkFalse() allocates fresh vector + IS_LONG_VEC(vec) */
+    SEXP fval1 = PROTECT(Rf_mkFalse());
+    SEXP fval2 = PROTECT(Rf_mkFalse());
+    SET_VECTOR_ELT(out, 2, Rf_ScalarLogical(LOGICAL(fval1)[0] == 0 && fval1 != fval2 && IS_LONG_VEC(vec) == 0));
+    UNPROTECT(2);
 
     /* 3: Rf_NewEnvironment + R_ParentEnv + Rf_findVarInFrame + R_findVarLocInFrame + R_GetVarLocMISSING */
     SEXP names = PROTECT(Rf_cons(R_NilValue, R_NilValue));
@@ -338,7 +344,7 @@ SEXP probe_runtime_helpers(SEXP env, SEXP expr, SEXP vec, SEXP prim) {
 
     /* 4: Rf_substitute(expr, env) */
     SEXP sub = PROTECT(Rf_substitute(expr, env));
-    SET_VECTOR_ELT(out, 4, Rf_deparse1(sub, FALSE, 0));
+    SET_VECTOR_ELT(out, 4, Rf_deparse1(sub, false, 0));
     UNPROTECT(1);
 
     /* 5: Rf_duplicated(vec, FALSE) */
@@ -364,6 +370,36 @@ SEXP probe_runtime_helpers(SEXP env, SEXP expr, SEXP vec, SEXP prim) {
     return out;
 }
 
+SEXP probe_review_fixes(SEXP ts_sole, SEXP ts_multi) {
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 4));
+
+    /* 0: Rf_copyMostAttribNoTs strips sole "ts" class and clears OBJECT bit */
+    SEXP dst1 = PROTECT(Rf_allocVector(REALSXP, 2));
+    Rf_copyMostAttribNoTs(ts_sole, dst1);
+    SET_VECTOR_ELT(out, 0, Rf_ScalarLogical(!Rf_isObject(dst1) && Rf_getAttrib(dst1, R_ClassSymbol) == R_NilValue));
+    UNPROTECT(1);
+
+    /* 1: Rf_copyMostAttribNoTs strips "ts" from c("foo", "ts") keeping "foo" */
+    SEXP dst2 = PROTECT(Rf_allocVector(REALSXP, 2));
+    Rf_copyMostAttribNoTs(ts_multi, dst2);
+    SEXP cl2 = Rf_getAttrib(dst2, R_ClassSymbol);
+    SET_VECTOR_ELT(out, 1, Rf_ScalarLogical(
+        Rf_isObject(dst2) && TYPEOF(cl2) == STRSXP && Rf_length(cl2) == 1 &&
+        strcmp(CHAR(STRING_ELT(cl2, 0)), "foo") == 0));
+    UNPROTECT(1);
+
+    /* 2: Rf_pnorm_both writes NaN to both cum and ccum even when i_tail == 0 */
+    double cum = 1.0, ccum = 2.0;
+    Rf_pnorm_both(R_NaN, &cum, &ccum, 0, 0);
+    SET_VECTOR_ELT(out, 2, Rf_ScalarLogical(ISNAN(cum) && ISNAN(ccum)));
+
+    /* 3: R_num_math_threads reads live per-isolate value */
+    SET_VECTOR_ELT(out, 3, Rf_ScalarInteger(R_num_math_threads));
+
+    UNPROTECT(1);
+    return out;
+}
+
 static const R_CallMethodDef CallEntries[] = {
     {"probe_nmath", (DL_FUNC) &probe_nmath, 0},
     {"probe_rng", (DL_FUNC) &probe_rng, 0},
@@ -371,6 +407,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"probe_appl", (DL_FUNC) &probe_appl, 0},
     {"probe_sort", (DL_FUNC) &probe_sort, 0},
     {"probe_runtime_helpers", (DL_FUNC) &probe_runtime_helpers, 4},
+    {"probe_review_fixes", (DL_FUNC) &probe_review_fixes, 2},
     {NULL, NULL, 0}
 };
 

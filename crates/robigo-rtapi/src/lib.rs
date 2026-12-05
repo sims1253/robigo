@@ -312,7 +312,7 @@ exports! {
         UNSET_S4_OBJECT NO_REFERENCES MAYBE_SHARED MARK_NOT_MUTABLE ANY_ATTRIB SET_ATTRIB CLEAR_ATTRIB LOGICAL LOGICAL_RO INTEGER
         INTEGER_RO REAL REAL_RO COMPLEX COMPLEX_RO RAW RAW_RO R_CHAR STRING_ELT VECTOR_ELT SET_STRING_ELT
         SET_VECTOR_ELT CAR CDR TAG CAAR CDAR CADR CDDR CDDDR CADDR CADDDR CAD4R CAD5R SETCAR SETCDR SET_TAG
-        SETCADR SETCADDR SETCADDDR Rf_mkFalse PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
+        SETCADR SETCADDR SETCADDDR PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
         R_SetExternalPtrAddr R_SetExternalPtrTag R_SetExternalPtrProtected R_ExternalPtrAddrFn R_WeakRefKey
         R_WeakRefValue Rf_protect Rf_unprotect R_ProtectWithIndex R_Reprotect Rf_unprotect_ptr Rprintf REprintf
         Rvprintf REvprintf R_ClosureFormals R_ClosureBody R_ClosureEnv R_ClosureExpr ALTREP ALTREP_CLASS
@@ -321,7 +321,7 @@ exports! {
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
         R_getAttribCount;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
-    (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_allocVector3 S_alloc S_realloc
+    (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         R_mapAttrib R_getAttribNames R_hasAttrib;
     // C over entries that allocate (the error's condition, the cleanup's
     // continuation)
@@ -459,7 +459,8 @@ exports! {
     (entry 5), true => R_set_prim_method;
     // nmath.rs (Rmath.h + RNG.c)
     (leaf), false => unif_rand norm_rand exp_rand R_unif_index Rf_sign Rf_fsign Rf_fround Rf_fprec Rf_ftrunc
-        Rf_pythag R_log1pexp Rf_log1pexp R_log1pmx Rf_log1pmx R_lgamma1p Rf_lgamma1p signrank_free wilcox_free;
+        Rf_pythag R_log1pexp Rf_log1pexp R_log1pmx Rf_log1pmx R_lgamma1p Rf_lgamma1p signrank_free wilcox_free
+        robigo_rtapi_num_math_threads;
     (entry 0), true => GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
         Rf_digamma Rf_trigamma Rf_tetragamma Rf_pentagamma Rf_psigamma Rf_bessel_i Rf_bessel_j Rf_bessel_k Rf_bessel_y
         Rf_rbeta Rf_rbinom Rf_rcauchy Rf_rchisq Rf_rexp Rf_rf Rf_rgamma Rf_rgeom Rf_rhyper Rf_rlnorm Rf_rlogis
@@ -521,7 +522,6 @@ pub fn install(cx: &mut Cx) {
         // GNU R's locale globals as data (robigo-rtcore's capi.rs)
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
-        &nmath::R_num_math_threads as *const _ as usize,
     ]);
     attrib::install(cx);
     envir::install(cx);

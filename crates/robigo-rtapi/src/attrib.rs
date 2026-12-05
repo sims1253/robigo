@@ -217,6 +217,8 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, ski
     if ans.bind(cx).sexptype() == NILSXP {
         return Err(cx.error("attempt to set an attribute on NULL"));
     }
+    let mut is_object = inp.bind(cx).is_object();
+    let mut is_s4_object = inp.bind(cx).is_s4();
     let mut cur = inp.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP).map(|a| s.root(cx, a));
     while let Some(cell_r) = cur {
         let (tag_r, val_r, next_r) = {
@@ -231,18 +233,60 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, ski
         };
         if let Some(tag_r) = tag_r {
             let name = tag_r.bind(cx).as_sym().unwrap().name_bytes();
-            let skip = matches!(name, b"names" | b"dim" | b"dimnames") || (skip_tsp && name == b"tsp");
-            if !skip {
-                install_attrib(cx, s, ans, tag_r, val_r)?;
+            if skip_tsp && name == b"class" {
+                let (has_ts, keep_count) = {
+                    let cl = val_r.bind(cx);
+                    if let Some(sv) = cl.as_vector::<robigo_rtcore::Char<'_>>() {
+                        let mut found = false;
+                        let mut keep = 0usize;
+                        for i in 0..sv.len() {
+                            if sv.get(i).bytes() == b"ts" {
+                                found = true;
+                            } else {
+                                keep += 1;
+                            }
+                        }
+                        (found, keep)
+                    } else {
+                        (false, 0)
+                    }
+                };
+                if !has_ts {
+                    install_attrib(cx, s, ans, tag_r, val_r)?;
+                } else if keep_count == 0 {
+                    // dropping class attribute
+                    is_object = false;
+                    is_s4_object = false;
+                } else {
+                    let new_cl = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let sv = val_r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(keep_count)?;
+                            let mut j = 0;
+                            for i in 0..sv.len() {
+                                let el = sv.get(i);
+                                if el.bytes() != b"ts" {
+                                    v.set(j, el);
+                                    j += 1;
+                                }
+                            }
+                            Ok(v.finish().into())
+                        })
+                    })?;
+                    install_attrib(cx, s, ans, tag_r, new_cl)?;
+                }
+            } else {
+                let skip = matches!(name, b"names" | b"dim" | b"dimnames") || (skip_tsp && name == b"tsp");
+                if !skip {
+                    install_attrib(cx, s, ans, tag_r, val_r)?;
+                }
             }
         }
         cur = next_r;
     }
-    if inp.bind(cx).is_object() {
-        // SAFETY: live object of this isolate, not NULL (checked above).
-        unsafe { ans.bind(cx).sexp().set_object(true) };
-    }
-    cx.set_s4_bit(ans, inp.bind(cx).is_s4());
+    // SAFETY: live object of this isolate, not NULL (checked above).
+    unsafe { ans.bind(cx).sexp().set_object(is_object) };
+    cx.set_s4_bit(ans, is_s4_object);
     Ok(())
 }
 

@@ -17,11 +17,17 @@ use robigo_numerics::{
 use robigo_rtbuiltins::rng::{get_rng_state, put_rng_state, with_rng};
 use robigo_rtcore::{Cx, RResult};
 use std::ffi::c_int;
-use std::sync::atomic::AtomicI32;
 
-/// GNU R's `R_num_math_threads` (`Defn.h`, default 1): read by `stats/src/distance.c`.
+/// Per-isolate `R_num_math_threads` (`Defn.h`, default 1): read by `stats/src/distance.c`
+/// via `#define R_num_math_threads (robigo_rtapi_num_math_threads())` in `internal/Defn.h`.
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
 #[unsafe(no_mangle)]
-pub static R_num_math_threads: AtomicI32 = AtomicI32::new(1);
+pub unsafe extern "C" fn robigo_rtapi_num_math_threads() -> c_int {
+    // SAFETY: called from C code of the thread's isolate; reads without allocating.
+    unsafe { robigo_rtcore::enter_leaf(|cx| robigo_rtbuiltins::maththreads::num_math_threads(cx) as c_int) }
+}
 
 /// Flush any warnings or allocation errors queued by `robigo-numerics` onto `cx`.
 // R: nmath/nmath.h:MATHLIB_WARNING
@@ -621,6 +627,19 @@ entry! {
     }
 
     [4] fn Rf_pnorm_both(x: f64, cum: *mut f64, ccum: *mut f64, i_tail: c_int, log_p: c_int) -> () => |cx, _s| {
+        if x.is_nan() {
+            // R: nmath/pnorm.c:pnorm_both — NaN writes input x to both outputs.
+            // SAFETY: caller's contract per Rmath.h.
+            unsafe {
+                if !cum.is_null() {
+                    *cum = x;
+                }
+                if !ccum.is_null() {
+                    *ccum = x;
+                }
+            }
+            return Ok(());
+        }
         let (c, cc) = norm::pnorm_both(x, i_tail, log_p != 0);
         // SAFETY: caller's contract per Rmath.h: `cum` and `ccum` point to writable doubles
         // when requested by `i_tail` (0: lower, 1: upper, 2: both).

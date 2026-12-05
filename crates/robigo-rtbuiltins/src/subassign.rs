@@ -1368,10 +1368,19 @@ pub fn subassign3_dflt(
         let val = s.root(cx, val.bind(cx));
         let s4 = x.bind(cx).is_s4();
         make_local(cx, s, call, x)?;
-        let t = x.bind(cx).sexptype();
-        if t == OBJSXP {
-            return Err(util::not_yet(cx, Some(call), "'$<-' on an S4 object"));
+        let mut x_s4 = None;
+        if x.bind(cx).sexptype() == OBJSXP {
+            x_s4 = Some(s.root(cx, x.bind(cx)));
+            let slot = attrib::get_value(x.bind(cx), b".Data")
+                .filter(|v| v.sexptype() != NILSXP)
+                .or_else(|| attrib::get_value(x.bind(cx), b".xData").filter(|v| v.sexptype() != NILSXP));
+            let Some(slot_ref) = slot else {
+                return Err(cx.error_call(Some(call), "no method for assigning subsets of this S4 class"));
+            };
+            let slot_r = s.root(cx, slot_ref);
+            x.replace_from(cx, slot_r);
         }
+        let t = x.bind(cx).sexptype();
         let name = nlist.bind(cx).as_sym().expect("robigo: '$<-' takes a symbol").name_bytes().to_vec();
         if matches!(t, LISTSXP | LANGSXP) {
             pairlist_assign(cx, s, x, nlist, val)?;
@@ -1450,6 +1459,9 @@ pub fn subassign3_dflt(
                 clear_vector(cx, x)?;
                 x.replace_from(cx, r);
             }
+        }
+        if let Some(orig) = x_s4 {
+            x.replace_from(cx, orig);
         }
         if s4 {
             cx.set_s4_bit(x, true);

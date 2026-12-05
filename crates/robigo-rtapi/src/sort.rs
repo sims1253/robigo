@@ -161,47 +161,44 @@ pub unsafe extern "C" fn revsort(a: *mut f64, ib: *mut c_int, n: c_int) {
         return;
     }
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
-    unsafe {
-        let a = a.sub(1);
-        let ib = ib.sub(1);
-        let mut l = ((n >> 1) + 1) as isize;
-        let mut ir = n as isize;
-        loop {
-            let (ra, ii);
-            if l > 1 {
-                l -= 1;
-                ra = *a.offset(l);
-                ii = *ib.offset(l);
-            } else {
-                ra = *a.offset(ir);
-                ii = *ib.offset(ir);
-                *a.offset(ir) = *a.offset(1);
-                *ib.offset(ir) = *ib.offset(1);
-                ir -= 1;
-                if ir == 1 {
-                    *a.offset(1) = ra;
-                    *ib.offset(1) = ii;
-                    return;
-                }
+    let (a, ib) = unsafe { (slice_mut(a, n), slice_mut(ib, n)) };
+    let mut l = (n as usize >> 1) + 1;
+    let mut ir = n as usize;
+    loop {
+        let (ra, ii);
+        if l > 1 {
+            l -= 1;
+            ra = a[l - 1];
+            ii = ib[l - 1];
+        } else {
+            ra = a[ir - 1];
+            ii = ib[ir - 1];
+            a[ir - 1] = a[0];
+            ib[ir - 1] = ib[0];
+            ir -= 1;
+            if ir == 1 {
+                a[0] = ra;
+                ib[0] = ii;
+                return;
             }
-            let mut i = l;
-            let mut j = l << 1;
-            while j <= ir {
-                if j < ir && *a.offset(j) > *a.offset(j + 1) {
-                    j += 1;
-                }
-                if ra > *a.offset(j) {
-                    *a.offset(i) = *a.offset(j);
-                    *ib.offset(i) = *ib.offset(j);
-                    i = j;
-                    j += i;
-                } else {
-                    j = ir + 1;
-                }
-            }
-            *a.offset(i) = ra;
-            *ib.offset(i) = ii;
         }
+        let mut i = l;
+        let mut j = l << 1;
+        while j <= ir {
+            if j < ir && a[j - 1] > a[j] {
+                j += 1;
+            }
+            if ra > a[j - 1] {
+                a[i - 1] = a[j - 1];
+                ib[i - 1] = ib[j - 1];
+                i = j;
+                j += i;
+            } else {
+                j = ir + 1;
+            }
+        }
+        a[i - 1] = ra;
+        ib[i - 1] = ii;
     }
 }
 

@@ -857,11 +857,13 @@ SEXP (SETCADDDR)(SEXP x, SEXP y)
     return y;
 }
 
-/* R: memory.c:Rf_mkFalse */
-extern SEXP Rf_ScalarLogical(int x);
+/* R: dstruct.c:mkFalse — allocates a fresh length-1 LGLSXP set to FALSE. */
+extern SEXP Rf_allocVector(SEXPTYPE type, R_xlen_t length);
 SEXP Rf_mkFalse(void)
 {
-    return Rf_ScalarLogical(0);
+    SEXP s = Rf_allocVector(LGLSXP, 1);
+    LOGICAL(s)[0] = 0;
+    return s;
 }
 
 /* ---- symbols -------------------------------------------------------- */

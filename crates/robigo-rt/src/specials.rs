@@ -1665,19 +1665,62 @@ pub fn do_substitute(
 // R: coerce.c:substitute
 pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
+        // Unwrap top-level PROMSXP (coerce.c:substitute case PROMSXP).
+        let mut cur = lang;
+        while cur.bind(cx).sexptype() == PROMSXP {
+            let p = cur.bind(cx).sexp();
+            // SAFETY: live PROMSXP; cdr holds PRCODE/PREXPR.
+            let expr = unsafe { Ref::from_sexp(p.cdr(), cx) };
+            cur = s.root(cx, expr);
+        }
+        let ty = cur.bind(cx).sexptype();
+        if !matches!(ty, SYMSXP | LANGSXP) {
+            out.set(cx, cur.bind(cx));
+            return Ok(());
+        }
         let ev = rho.bind(cx);
-        let env = if ev == cx.global_env() || ev.sexptype() == NILSXP {
-            None
-        } else {
-            match ev.sexptype() {
-                ENVSXP => Some(rho),
-                VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
-                _ => return Err(cx.error("invalid environment specified")),
-            }
+        let is_global = ev == cx.global_env();
+        let env = match ev.sexptype() {
+            NILSXP => None,
+            ENVSXP => Some(rho),
+            VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
+            _ => return Err(cx.error("invalid environment specified")),
         };
+        if ty == SYMSXP {
+            if let Some(env) = env {
+                let o = s.out(cx);
+                let r = o.root();
+                cx.find_var_in_frame3(env, cur, true, o)?;
+                let v = r.bind(cx);
+                if v != cx.unbound() {
+                    if v.sexptype() == PROMSXP {
+                        let mut p = v.sexp();
+                        while {
+                            // SAFETY: live PROMSXP; cdr holds PREXPR.
+                            unsafe { p.typ() == PROMSXP }
+                        } {
+                            // SAFETY: live PROMSXP.
+                            p = unsafe { p.cdr() };
+                        }
+                        // SAFETY: live object of this isolate.
+                        out.set(cx, unsafe { Ref::from_sexp(p, cx) });
+                        return Ok(());
+                    } else if v.sexptype() == DOTSXP {
+                        return Err(cx.error("'...' used in an incorrect context"));
+                    }
+                    if !is_global {
+                        out.set(cx, v);
+                        return Ok(());
+                    }
+                }
+            }
+            out.set(cx, cur.bind(cx));
+            return Ok(());
+        }
+        // LANGSXP: substituteList(lang, rho)
         let o = s.out(cx);
         let expr = o.root();
-        cx.duplicate(lang, o)?;
+        cx.duplicate(cur, o)?;
         let syms = {
             let mut v = Vec::new();
             symbols_of(cx, expr.bind(cx), &mut v);
@@ -1702,6 +1745,10 @@ pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>)
                 }
                 if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
                     return Err(cx.error("'...' used in an incorrect context"));
+                }
+                if is_global && v.sexptype() != PROMSXP {
+                    found.push((sym, None));
+                    continue;
                 }
                 found.push((sym, Some(r)));
             }

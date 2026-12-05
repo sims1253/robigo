@@ -534,11 +534,30 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// `Rf_NewEnvironment(namelist, valuelist, rho)` (`dstruct.c:NewEnvironment`).
-    // R: dstruct.c:NewEnvironment
+    /// `Rf_NewEnvironment(namelist, valuelist, rho)` (`memory.c:NewEnvironment`).
+    // R: memory.c:NewEnvironment
     [3] fn Rf_NewEnvironment(namelist: Sexp, valuelist: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0)))?;
-        let mut ncur = (namelist.bind(cx).sexptype() != NILSXP).then_some(namelist);
+        // R: overwrite valuelist tags from namelist in place (including R_NilValue),
+        // then populate bindings so the first occurrence of any duplicate symbol wins.
+        {
+            let mut v = valuelist.bind(cx);
+            let mut n = namelist.bind(cx);
+            while v.sexptype() != NILSXP && n.sexptype() != NILSXP {
+                let Some(vc) = v.as_cons() else {
+                    return Err(cx.error("invalid value list in NewEnvironment"));
+                };
+                let Some(nc) = n.as_cons() else {
+                    return Err(cx.error("invalid name list in NewEnvironment"));
+                };
+                let new_tag = nc.tag().sexp();
+                // SAFETY: `v` is a live pairlist cell and `new_tag` is a live object of this isolate.
+                unsafe { v.sexp().set_tag(new_tag) };
+                v = vc.cdr();
+                n = nc.cdr();
+            }
+        }
+        let mut pairs = Vec::new();
         let mut vcur = (valuelist.bind(cx).sexptype() != NILSXP).then_some(valuelist);
         while let Some(v_r) = vcur {
             let (v_val, v_tag, v_next) = {
@@ -547,29 +566,19 @@ entry! {
                 };
                 (
                     s.root(cx, c.car()),
-                    (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag())),
+                    (c.tag().sexptype() == SYMSXP).then(|| s.root(cx, c.tag())),
                     (c.cdr().sexptype() != NILSXP).then(|| s.root(cx, c.cdr())),
                 )
             };
-            let sym = if let Some(n_r) = ncur {
-                let (n_tag, n_next) = {
-                    let Some(c) = n_r.bind(cx).as_cons() else {
-                        return Err(cx.error("invalid name list in NewEnvironment"));
-                    };
-                    (
-                        (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag())),
-                        (c.cdr().sexptype() != NILSXP).then(|| s.root(cx, c.cdr())),
-                    )
-                };
-                ncur = n_next;
-                n_tag.or(v_tag)
-            } else {
-                v_tag
-            };
-            if let Some(sym) = sym {
-                cx.define_var(sym, v_val, env)?;
+            if let Some(sym) = v_tag {
+                pairs.push((sym, v_val));
             }
             vcur = v_next;
+        }
+        // Define in reverse order so the first occurrence of duplicate symbols wins,
+        // matching GNU R pairlist FRAME lookup.
+        for (sym, val) in pairs.into_iter().rev() {
+            cx.define_var(sym, val, env)?;
         }
         Ok(env.bind(cx).sexp())
     }
