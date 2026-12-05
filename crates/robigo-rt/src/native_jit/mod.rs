@@ -264,7 +264,7 @@ pub(crate) const fn loop_mask(cfg: Config) -> i32 {
     } else if cfg.eager {
         0
     } else {
-        31
+        127
     }
 }
 

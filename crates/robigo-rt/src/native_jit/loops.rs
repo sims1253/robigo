@@ -2156,16 +2156,22 @@ fn compile_loop(
                     fb.ins().brif(done, exit_blk, &[], step_blk, &[]);
                     fb.switch_to_block(step_blk);
 
-                    // `BC_CHECK_SIGINT_LOOP(idx)`: every 1024 steps (when idx > 0), check poll helper BEFORE advancing.
-                    let idx_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, idx, 0);
+                    // `BC_CHECK_SIGINT_LOOP(idx)`: every 1024 steps, check poll helper BEFORE advancing.
                     let masked = fb.ins().band_imm_s(idx, 1023);
-                    let mod_z = fb.ins().icmp_imm_s(IntCC::Equal, masked, 0);
-                    let at_tick = fb.ins().band(idx_nz, mod_z);
+                    let at_tick = fb.ins().icmp_imm_s(IntCC::Equal, masked, 0);
                     let tick_blk = fb.create_block();
                     let load_blk = fb.create_block();
                     fb.ins().brif(at_tick, tick_blk, &[], load_blk, &[]);
 
                     fb.switch_to_block(tick_blk);
+                    if fspec.is_inner {
+                        // Skip poll on the initial `idx == 0` step of an inner `for` loop
+                        // inside this cold block so the hot loop pays zero extra instructions.
+                        let idx_z = fb.ins().icmp_imm_s(IntCC::Equal, idx, 0);
+                        let do_poll = fb.create_block();
+                        fb.ins().brif(idx_z, load_blk, &[], do_poll, &[]);
+                        fb.switch_to_block(do_poll);
+                    }
                     let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
                     let call = fb.ins().call(poll_ref, &[cx_p]);
                     let need_vm = fb.inst_results(call)[0];
