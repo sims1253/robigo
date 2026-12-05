@@ -143,6 +143,9 @@ struct Dlls {
     /// searches. Cached or not, the routine found is the same.)
     #[allow(clippy::type_complexity)]
     found: RefCell<std::collections::HashMap<Vec<u8>, Vec<(Option<String>, usize, Found)>, robigo_heap::BuildFx>>,
+    /// Per-isolate `R_RegisterCCallable` / `R_GetCCallable` registry:
+    /// `(package, name) -> DL_FUNC`.
+    ccallables: RefCell<std::collections::HashMap<(String, String), *const c_void>>,
 }
 
 /// `R_registerSymbolEptr`'s `MAXCOUNT`.
@@ -198,6 +201,7 @@ pub(crate) fn install(cx: &mut Cx) {
         symbol_eptrs,
         clean_count: Cell::new(MAX_COUNT),
         found: Default::default(),
+        ccallables: Default::default(),
     });
     let mut h = cx.hooks();
     h.has_native_symbol = has_symbol;
@@ -258,6 +262,42 @@ crate::entry! {
     [1] fn robigo_rtapi_base_R_removeTaskCallback(which: Sexp) -> Sexp => |cx, _s| {
         let _ = which;
         Err(not_yet(cx, "R_removeTaskCallback"))
+    }
+
+    /// `R_RegisterCCallable(package, name, fptr)`.
+    // R: Rdynload.c:R_RegisterCCallable
+    [3] fn R_RegisterCCallable(package: *const c_char, name: *const c_char, fptr: *const c_void) -> () => |cx, _s| {
+        crate::memory::safepoint(cx)?;
+        // SAFETY: C's contract: NUL-terminated strings.
+        let (pkg, sym) = unsafe {
+            (
+                CStr::from_ptr(package).to_string_lossy().into_owned(),
+                CStr::from_ptr(name).to_string_lossy().into_owned(),
+            )
+        };
+        dlls(cx).ccallables.borrow_mut().insert((pkg, sym), fptr);
+        Ok(())
+    }
+
+    /// `R_GetCCallable(package, name)`: hits in the registry allocate nothing
+    /// (L8 allocation parity).
+    // R: Rdynload.c:R_GetCCallable
+    [2] fn R_GetCCallable(package: *const c_char, name: *const c_char) -> *mut c_void => |cx, _s| {
+        // SAFETY: C's contract: NUL-terminated strings.
+        let (pkg, sym) = unsafe {
+            (
+                CStr::from_ptr(package).to_string_lossy().into_owned(),
+                CStr::from_ptr(name).to_string_lossy().into_owned(),
+            )
+        };
+        let found = dlls(cx).ccallables.borrow().get(&(pkg.clone(), sym.clone())).copied();
+        match found {
+            Some(f) => Ok(f.cast_mut()),
+            None => {
+                crate::memory::safepoint(cx)?;
+                Err(cx.error(&format!("function '{sym}' not provided by package '{pkg}'")))
+            }
+        }
     }
 }
 

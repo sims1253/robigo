@@ -24,6 +24,7 @@
  * table as this file was compiled with it, which the runtime checks
  * against the heap's (lib.rs, check_layout). */
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <limits.h>
 #include <stdint.h>
@@ -41,6 +42,7 @@
 #ifndef R_INTERNALS_H_
 #define R_NilValue (robigo_cg->R_NilValue)
 #define R_BaseEnv (robigo_cg->R_BaseEnv)
+#define R_NamesSymbol (robigo_cg->R_NamesSymbol)
 typedef ptrdiff_t R_xlen_t;
 typedef unsigned int SEXPTYPE;
 typedef int PROTECT_INDEX;
@@ -94,9 +96,13 @@ _Static_assert(ROBIGO_CHAR_OFF_LEN == ROBIGO_VEC_OFF_LEN, "a CHARSXP's LENGTH is
 
 #define RB_TYPE(x) (((const unsigned char *) (x))[ROBIGO_HDR_OFF_TYPE])
 #define RB_FLAGS(x) (((const unsigned char *) (x))[RB_OFF_FLAGS])
+#define RB_FLAGS_MUT(x) (((unsigned char *) (x))[RB_OFF_FLAGS])
+#define RB_GP(x) (*(unsigned short *) ((char *) (x) + ROBIGO_HDR_OFF_GP))
+#define RB_REFCNT(x) (*(unsigned short *) ((char *) (x) + ROBIGO_HDR_OFF_REFCNT))
 #define RB_EXTRA(x) (*(unsigned short *) ((char *) (x) + RB_OFF_EXTRA))
 #define RB_WORD(x, off) (*(SEXP *) ((char *) (x) + (off)))
 #define RB_LEN(x) (*(R_xlen_t *) ((char *) (x) + RB_OFF_LEN))
+#define RB_TRUELEN(x) (*(R_xlen_t *) ((char *) (x) + ROBIGO_VEC_OFF_TRUELEN))
 #define RB_IS_ALTREP(x) (RB_FLAGS(x) & RB_ALTREP)
 /* where a standard vector's payload is: a CHARSXP's bytes have a layout of
  * their own (robigo-heap's layout::data_off) */
@@ -182,7 +188,13 @@ void (SET_TAG)(SEXP x, SEXP v);
 SEXP (VECTOR_ELT)(SEXP x, R_xlen_t i);
 SEXP (SET_VECTOR_ELT)(SEXP x, R_xlen_t i, SEXP v);
 R_xlen_t (XLENGTH)(SEXP x);
+SEXP Rf_list5(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w);
+SEXP Rf_lcons(SEXP car, SEXP cdr);
+SEXP Rf_installTrChar(SEXP x);
+char *R_alloc(size_t nelem, int eltsize);
+typedef struct R_allocator R_allocator_t;
 #endif
+SEXP robigo_rtapi_scalar_complex(double r, double i);
 
 /* ---- types and lengths --------------------------------------------- */
 
@@ -273,6 +285,59 @@ SEXP (ATTRIB)(SEXP x)
 int (OBJECT)(SEXP x)
 {
     return RB_FLAGS(x) & RB_OBJECT;
+}
+
+void (SET_OBJECT)(SEXP x, int v)
+{
+    if (v)
+        RB_FLAGS_MUT(x) |= RB_OBJECT;
+    else
+        RB_FLAGS_MUT(x) &= (unsigned char) ~RB_OBJECT;
+}
+
+int (IS_S4_OBJECT)(SEXP x)
+{
+    return (RB_GP(x) & ROBIGO_GP_S4) != 0;
+}
+
+void (SET_S4_OBJECT)(SEXP x)
+{
+    RB_GP(x) |= (unsigned short) ROBIGO_GP_S4;
+}
+
+void (UNSET_S4_OBJECT)(SEXP x)
+{
+    RB_GP(x) &= (unsigned short) ~ROBIGO_GP_S4;
+}
+
+int (NO_REFERENCES)(SEXP x)
+{
+    return RB_REFCNT(x) == 0;
+}
+
+int (MAYBE_SHARED)(SEXP x)
+{
+    return RB_REFCNT(x) > 1;
+}
+
+void (MARK_NOT_MUTABLE)(SEXP x)
+{
+    if (RB_REFCNT(x) != UINT16_MAX)
+        RB_REFCNT(x) = UINT16_MAX;
+}
+
+int (ANY_ATTRIB)(SEXP x)
+{
+    return RB_TYPE(x) != CHARSXP && RB_WORD(x, RB_OFF_ATTRIB) != R_NilValue;
+}
+
+/* R: memory.c:CLEAR_ATTRIB */
+void (CLEAR_ATTRIB)(SEXP x)
+{
+    if (RB_TYPE(x) != CHARSXP)
+        robigo_rtapi_store(x, &RB_WORD(x, RB_OFF_ATTRIB), R_NilValue);
+    SET_OBJECT(x, 0);
+    UNSET_S4_OBJECT(x);
 }
 
 /* ---- vectors ------------------------------------------------------- */
@@ -389,6 +454,129 @@ double (REAL_ELT)(SEXP x, R_xlen_t i)
         robigo_rtapi_error("bad REALSXP vector");
     check_bounds_elt(x, i);
     return RB_IS_ALTREP(x) ? robigo_rtapi_altreal_elt(x, i) : ((double *) RB_DATA(x))[i];
+}
+
+int (LOGICAL_ELT)(SEXP x, R_xlen_t i)
+{
+    if (RB_TYPE(x) != LGLSXP)
+        robigo_rtapi_error("bad LGLSXP vector");
+    check_bounds_elt(x, i);
+    if (RB_IS_ALTREP(x))
+        return ((const int *) DATAPTR_RO(x))[i];
+    return ((int *) RB_DATA(x))[i];
+}
+
+Rbyte (RAW_ELT)(SEXP x, R_xlen_t i)
+{
+    if (RB_TYPE(x) != RAWSXP)
+        robigo_rtapi_error("bad RAWSXP vector");
+    check_bounds_elt(x, i);
+    if (RB_IS_ALTREP(x))
+        return ((const Rbyte *) DATAPTR_RO(x))[i];
+    return ((Rbyte *) RB_DATA(x))[i];
+}
+
+Rcomplex (COMPLEX_ELT)(SEXP x, R_xlen_t i)
+{
+    if (RB_TYPE(x) != CPLXSXP)
+        robigo_rtapi_error("bad CPLXSXP vector");
+    check_bounds_elt(x, i);
+    if (RB_IS_ALTREP(x))
+        return ((const Rcomplex *) DATAPTR_RO(x))[i];
+    return ((Rcomplex *) RB_DATA(x))[i];
+}
+
+void (SET_LOGICAL_ELT)(SEXP x, R_xlen_t i, int v)
+{
+    if (RB_TYPE(x) != LGLSXP)
+        robigo_rtapi_error("bad LGLSXP vector");
+    check_bounds_elt(x, i);
+    ((int *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
+}
+
+void (SET_INTEGER_ELT)(SEXP x, R_xlen_t i, int v)
+{
+    if (RB_TYPE(x) != INTSXP && RB_TYPE(x) != LGLSXP)
+        robigo_rtapi_error("bad INTSXP vector");
+    check_bounds_elt(x, i);
+    ((int *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
+}
+
+void (SET_REAL_ELT)(SEXP x, R_xlen_t i, double v)
+{
+    if (RB_TYPE(x) != REALSXP)
+        robigo_rtapi_error("bad REALSXP vector");
+    check_bounds_elt(x, i);
+    ((double *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
+}
+
+void (SET_COMPLEX_ELT)(SEXP x, R_xlen_t i, Rcomplex v)
+{
+    if (RB_TYPE(x) != CPLXSXP)
+        robigo_rtapi_error("bad CPLXSXP vector");
+    check_bounds_elt(x, i);
+    ((Rcomplex *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
+}
+
+void (SET_RAW_ELT)(SEXP x, R_xlen_t i, Rbyte v)
+{
+    if (RB_TYPE(x) != RAWSXP)
+        robigo_rtapi_error("bad RAWSXP vector");
+    check_bounds_elt(x, i);
+    ((Rbyte *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
+}
+
+const SEXP *(STRING_PTR_RO)(SEXP x)
+{
+    if (RB_TYPE(x) != STRSXP)
+        robigo_rtapi_type_error("STRING_PTR_RO", "character", x);
+    if (!RB_IS_ALTREP(x) && RB_LEN(x) == 0)
+        return (const SEXP *) 1;
+    return (const SEXP *) DATAPTR_RO(x);
+}
+
+const SEXP *(VECTOR_PTR_RO)(SEXP x)
+{
+    if (RB_TYPE(x) != VECSXP)
+        robigo_rtapi_type_error("VECTOR_PTR_RO", "list", x);
+    if (!RB_IS_ALTREP(x) && RB_LEN(x) == 0)
+        return (const SEXP *) 1;
+    return (const SEXP *) DATAPTR_RO(x);
+}
+
+const int *(LOGICAL_OR_NULL)(SEXP x)
+{
+    if (RB_TYPE(x) != LGLSXP)
+        robigo_rtapi_type_error("LOGICAL_OR_NULL", "logical", x);
+    return (const int *) DATAPTR_OR_NULL(x);
+}
+
+const int *(INTEGER_OR_NULL)(SEXP x)
+{
+    if (RB_TYPE(x) != INTSXP && RB_TYPE(x) != LGLSXP)
+        robigo_rtapi_type_error("INTEGER_OR_NULL", "integer", x);
+    return (const int *) DATAPTR_OR_NULL(x);
+}
+
+const double *(REAL_OR_NULL)(SEXP x)
+{
+    if (RB_TYPE(x) != REALSXP)
+        robigo_rtapi_type_error("REAL_OR_NULL", "numeric", x);
+    return (const double *) DATAPTR_OR_NULL(x);
+}
+
+const Rcomplex *(COMPLEX_OR_NULL)(SEXP x)
+{
+    if (RB_TYPE(x) != CPLXSXP)
+        robigo_rtapi_type_error("COMPLEX_OR_NULL", "complex", x);
+    return (const Rcomplex *) DATAPTR_OR_NULL(x);
+}
+
+const Rbyte *(RAW_OR_NULL)(SEXP x)
+{
+    if (RB_TYPE(x) != RAWSXP)
+        robigo_rtapi_type_error("RAW_OR_NULL", "raw", x);
+    return (const Rbyte *) DATAPTR_OR_NULL(x);
 }
 
 int *(LOGICAL)(SEXP x)
@@ -738,7 +926,7 @@ static void reset_pp_stack(void *data)
  * from a CTXT_CCODE context whose cend restores R_PPStackSize, which the
  * signal may raise to open the red zone (robigo_rtapi_protect_error): the
  * cend runs as the exit leaves this context, before any cend above it. */
-__attribute__((noreturn)) static void R_signal_protect_error(void)
+__attribute__((noreturn)) void R_signal_protect_error(void)
 {
     RCNTXT cntxt;
     int oldpps = robigo_cg->R_PPStackSize;
@@ -747,6 +935,11 @@ __attribute__((noreturn)) static void R_signal_protect_error(void)
     cntxt.cend = &reset_pp_stack;
     cntxt.cenddata = &oldpps;
     robigo_rtapi_protect_error();
+}
+
+__attribute__((noreturn)) void R_signal_reprotect_error(PROTECT_INDEX i)
+{
+    robigo_rtapi_reprotect_error(i);
 }
 
 SEXP Rf_protect(SEXP s)
@@ -838,6 +1031,15 @@ void Rf_error(const char *format, ...)
     robigo_rtapi_error(buf);
 }
 
+/* R: memory.c:R_BadLongVector */
+int R_BadLongVector(SEXP x, const char *file, int line)
+{
+    (void) x;
+    char buf[BUFSIZE];
+    snprintf(buf, sizeof buf, "long vectors not supported yet: %s:%d", file, line);
+    robigo_rtapi_error(buf);
+}
+
 void Rf_errorcall(SEXP call, const char *format, ...)
 {
     char buf[BUFSIZE];
@@ -869,6 +1071,18 @@ void Rf_warningcall(SEXP call, const char *format, ...)
     vsnprintf_mbcs(buf, BUFSIZE, format, ap);
     va_end(ap);
     robigo_rtapi_warningcall(call, buf);
+}
+
+void robigo_rtapi_warningcall_immediate(SEXP call, const char *msg);
+
+void Rf_warningcall_immediate(SEXP call, const char *format, ...)
+{
+    char buf[BUFSIZE];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf_mbcs(buf, BUFSIZE, format, ap);
+    va_end(ap);
+    robigo_rtapi_warningcall_immediate(call, buf);
 }
 
 /* R: printutils.c:Rvprintf and REvprintf, as Rscript has them: every byte
@@ -1072,14 +1286,127 @@ void R_chk_free(void *ptr)
     if (ptr) free(ptr);
 }
 
+/* R: memory.c:R_chk_memcpy, R_chk_memset */
+void *R_chk_memcpy(void *dest, const void *src, size_t n)
+{
+    if (n >= PTRDIFF_MAX)
+        Rf_error("object is too large (%llu bytes)", (unsigned long long) n);
+    return n ? memcpy(dest, src, n) : dest;
+}
+
+void *R_chk_memset(void *s, int c, size_t n)
+{
+    if (n >= PTRDIFF_MAX)
+        Rf_error("object is too large (%llu bytes)", (unsigned long long) n);
+    return n ? memset(s, c, n) : s;
+}
+
 /* R: Rinlinedfuns.h's predicates, as libR exports them */
 Rboolean (Rf_isNull)(SEXP s) { return RB_TYPE(s) == NILSXP; }
+Rboolean (Rf_isSymbol)(SEXP s) { return RB_TYPE(s) == SYMSXP; }
 Rboolean (Rf_isLogical)(SEXP s) { return RB_TYPE(s) == LGLSXP; }
+Rboolean (Rf_isReal)(SEXP s) { return RB_TYPE(s) == REALSXP; }
+Rboolean (Rf_isComplex)(SEXP s) { return RB_TYPE(s) == CPLXSXP; }
+Rboolean (Rf_isExpression)(SEXP s) { return RB_TYPE(s) == EXPRSXP; }
 Rboolean (Rf_isEnvironment)(SEXP s) { return RB_TYPE(s) == ENVSXP; }
 Rboolean (Rf_isString)(SEXP s) { return RB_TYPE(s) == STRSXP; }
+Rboolean (Rf_isObject)(SEXP s) { return OBJECT(s) != 0; }
+Rboolean (Rf_isS4)(SEXP s) { return IS_S4_OBJECT(s); }
+Rboolean (Rf_isFunction)(SEXP s)
+{
+    int t = RB_TYPE(s);
+    return t == CLOSXP || t == BUILTINSXP || t == SPECIALSXP;
+}
+Rboolean (Rf_isPrimitive)(SEXP s)
+{
+    int t = RB_TYPE(s);
+    return t == BUILTINSXP || t == SPECIALSXP;
+}
+Rboolean (Rf_isList)(SEXP s) { return s == R_NilValue || RB_TYPE(s) == LISTSXP; }
+Rboolean (Rf_isNewList)(SEXP s) { return s == R_NilValue || RB_TYPE(s) == VECSXP; }
+Rboolean (Rf_isPairList)(SEXP s)
+{
+    switch (RB_TYPE(s)) {
+    case NILSXP: case LISTSXP: case LANGSXP: case DOTSXP: return 1;
+    default: return 0;
+    }
+}
+Rboolean (Rf_isLanguage)(SEXP s) { return s == R_NilValue || RB_TYPE(s) == LANGSXP; }
+Rboolean (Rf_isVectorAtomic)(SEXP s)
+{
+    switch (RB_TYPE(s)) {
+    case LGLSXP: case INTSXP: case REALSXP: case CPLXSXP: case STRSXP: case RAWSXP: return 1;
+    default: return 0;
+    }
+}
+Rboolean (Rf_isVectorList)(SEXP s)
+{
+    int t = RB_TYPE(s);
+    return t == VECSXP || t == EXPRSXP;
+}
+Rboolean (Rf_isVector)(SEXP s) { return Rf_isVectorAtomic(s) || Rf_isVectorList(s); }
+/* R: Rinlinedfuns.h:isVectorizable */
+Rboolean (Rf_isVectorizable)(SEXP s)
+{
+    if (s == R_NilValue)
+        return 1;
+    if (Rf_isNewList(s)) {
+        R_xlen_t n = XLENGTH(s);
+        for (R_xlen_t i = 0; i < n; i++) {
+            SEXP e = VECTOR_ELT(s, i);
+            if (!Rf_isVector(e) || XLENGTH(e) > 1)
+                return 0;
+        }
+        return 1;
+    }
+    if (Rf_isList(s)) {
+        for (; s != R_NilValue; s = CDR(s)) {
+            SEXP e = CAR(s);
+            if (!Rf_isVector(e) || LENGTH(e) > 1)
+                return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+Rboolean (Rf_isValidString)(SEXP x)
+{
+    return RB_TYPE(x) == STRSXP && LENGTH(x) > 0 && RB_TYPE(STRING_ELT(x, 0)) != NILSXP;
+}
+Rboolean (Rf_isValidStringF)(SEXP x)
+{
+    return Rf_isValidString(x) && R_CHAR(STRING_ELT(x, 0))[0] != '\0';
+}
+Rboolean (Rf_isScalarString)(SEXP x)
+{
+    return RB_TYPE(x) == STRSXP && XLENGTH(x) == 1;
+}
 
-/* R: arithmetic.c:imax2 */
+/* R: arithmetic.c:R_IsNA, R_IsNaN, R_finite, R_isnancpp, imax2, imin2, fmin2, fmax2 */
+static inline int r_is_na_bits(double x)
+{
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    return (uint32_t) (bits & 0xffffffffu) == 1954u;
+}
+int R_IsNA(double x) { return __builtin_isnan(x) && r_is_na_bits(x); }
+int R_IsNaN(double x) { return __builtin_isnan(x) && !r_is_na_bits(x); }
+int R_finite(double x) { return __builtin_isfinite(x); }
+int R_isnancpp(double x) { return __builtin_isnan(x) != 0; }
 int Rf_imax2(int x, int y) { return (x < y) ? y : x; }
+int Rf_imin2(int x, int y) { return (x < y) ? x : y; }
+double Rf_fmin2(double x, double y)
+{
+    if (__builtin_isnan(x) || __builtin_isnan(y))
+        return x + y;
+    return (x < y) ? x : y;
+}
+double Rf_fmax2(double x, double y)
+{
+    if (__builtin_isnan(x) || __builtin_isnan(y))
+        return x + y;
+    return (x < y) ? y : x;
+}
 
 /* R: util.c:Rf_strchr, Rf_strchr_const. GNU R walks multibyte characters
  * only in a multibyte locale other than UTF-8; robigo models UTF-8 and C,
@@ -1196,6 +1523,158 @@ void R_PreserveInMSet(SEXP x, SEXP mset)
     }
     Rf_unprotect(1); /* x */
     SET_VECTOR_ELT(store, (*n)++, x);
+}
+
+/* R: Rinlinedfuns.h:list6, lang6, ScalarComplex; memory.c:allocVector3, S_alloc, S_realloc */
+SEXP Rf_list6(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w, SEXP x)
+{
+    Rf_protect(s);
+    SEXP tail = Rf_list5(t, u, v, w, x);
+    Rf_protect(tail);
+    SEXP ans = Rf_cons(s, tail);
+    Rf_unprotect(2);
+    return ans;
+}
+
+SEXP Rf_lang6(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w, SEXP x)
+{
+    Rf_protect(s);
+    SEXP tail = Rf_list5(t, u, v, w, x);
+    Rf_protect(tail);
+    SEXP ans = Rf_lcons(s, tail);
+    Rf_unprotect(2);
+    return ans;
+}
+
+SEXP Rf_ScalarComplex(Rcomplex x)
+{
+    return robigo_rtapi_scalar_complex(x.r, x.i);
+}
+
+SEXP Rf_allocVector3(SEXPTYPE type, R_xlen_t length, R_allocator_t *allocator)
+{
+    if (allocator != NULL)
+        robigo_rtapi_not_yet("allocVector3 with a custom R_allocator_t");
+    return Rf_allocVector(type, length);
+}
+
+char *S_alloc(long nelem, int eltsize)
+{
+    size_t size = (size_t) nelem * (size_t) eltsize;
+    char *p = R_alloc((size_t) nelem, eltsize);
+    if (p)
+        memset(p, 0, size);
+    return p;
+}
+
+char *S_realloc(char *p, long new_n, long old_n, int size)
+{
+    if (new_n <= old_n)
+        return p;
+    char *q = R_alloc((size_t) new_n, size);
+    size_t nold = (size_t) old_n * (size_t) size;
+    if (nold)
+        memcpy(q, p, nold);
+    memset(q + nold, 0, (size_t) new_n * (size_t) size - nold);
+    return q;
+}
+
+/* ---- R 4.6 attribute API (attrib.c) ------------------------------------ */
+
+/* R: attrib.c:isListWithNames */
+static bool is_list_with_names(SEXP x)
+{
+    switch (RB_TYPE(x)) {
+    case LISTSXP:
+    case LANGSXP:
+    case DOTSXP:
+        while (x != R_NilValue) {
+            if (TAG(x) != R_NilValue)
+                return true;
+            x = CDR(x);
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+/* R: attrib.c:R_mapAttrib */
+SEXP R_mapAttrib(SEXP x, SEXP (*FUN)(SEXP, SEXP, void *), void *data)
+{
+    PROTECT_INDEX api;
+    Rf_protect(x);
+    SEXP a = ATTRIB(x);
+    SEXP val = NULL;
+
+    R_ProtectWithIndex(a, &api);
+    while (a != R_NilValue) {
+        SEXP tag = Rf_protect(TAG(a));
+        SEXP attr = Rf_protect(CAR(a));
+        val = FUN(tag, attr, data);
+        Rf_unprotect(2);
+        if (val != NULL)
+            break;
+        a = CDR(a);
+        R_Reprotect(a, api);
+    }
+    Rf_unprotect(2);
+    return val;
+}
+
+/* R: attrib.c:R_getAttribCount */
+R_xlen_t R_getAttribCount(SEXP x)
+{
+    R_xlen_t n = Rf_xlength(ATTRIB(x));
+    return is_list_with_names(x) ? n + 1 : n;
+}
+
+/* R: attrib.c:R_getAttribNames */
+SEXP R_getAttribNames(SEXP x)
+{
+    Rf_protect(x);
+    SEXP attr = Rf_protect(ATTRIB(x));
+    R_xlen_t n = Rf_xlength(attr);
+    bool list_with_names = is_list_with_names(x);
+    R_xlen_t nval = list_with_names ? n + 1 : n;
+    SEXP val = Rf_protect(Rf_allocVector(STRSXP, nval));
+    for (R_xlen_t i = 0; i < n; i++) {
+        SEXP tag = TAG(attr);
+        if (RB_TYPE(tag) != SYMSXP)
+            robigo_rtapi_error("bad attribute tag");
+        SET_STRING_ELT(val, i, PRINTNAME(tag));
+        attr = CDR(attr);
+    }
+    if (list_with_names)
+        SET_STRING_ELT(val, n, PRINTNAME(R_NamesSymbol));
+    Rf_unprotect(3);
+    return val;
+}
+
+/* R: attrib.c:R_hasAttrib */
+bool R_hasAttrib(SEXP x, SEXP name)
+{
+    Rf_protect(x);
+    if (Rf_isScalarString(name))
+        name = Rf_installTrChar(STRING_ELT(name, 0));
+    if (!Rf_isSymbol(name)) {
+        Rf_unprotect(1);
+        robigo_rtapi_error("'name' is not a symbol or a scalar string");
+    }
+    if (name == R_NamesSymbol && is_list_with_names(x)) {
+        Rf_unprotect(1);
+        return true;
+    }
+    SEXP attr = ATTRIB(x);
+    while (attr != R_NilValue) {
+        if (TAG(attr) == name) {
+            Rf_unprotect(1);
+            return true;
+        }
+        attr = CDR(attr);
+    }
+    Rf_unprotect(1);
+    return false;
 }
 
 void R_ReleaseFromMSet(SEXP x, SEXP mset)

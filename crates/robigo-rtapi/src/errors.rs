@@ -168,6 +168,29 @@ entry! {
         let m = unsafe { text(msg) };
         if call.bind(cx).sexptype() == NILSXP { cx.warning_call(None, &m) } else { cx.warning_call(Some(call), &m) }
     }
+
+    /// GNU R's `warningcall_immediate(call, ...)`.
+    // R: errors.c:warningcall_immediate
+    [2] fn robigo_rtapi_warningcall_immediate(call: Sexp, msg: *const c_char) -> () => |cx, _s| {
+        // SAFETY: C's contract: NUL-terminated strings, kept for the call.
+        let m = unsafe { text(msg) };
+        let st = robigo_rt::conditions::state(cx);
+        let prev = st.immediate_warning.replace(true);
+        let res = if call.bind(cx).sexptype() == NILSXP {
+            cx.warning_call(None, &m)
+        } else {
+            cx.warning_call(Some(call), &m)
+        };
+        robigo_rt::conditions::state(cx).immediate_warning.set(prev);
+        res
+    }
+
+    /// GNU R's `Rf_onintr()`: raise a user interrupt (respecting `suspendInterrupts`).
+    // R: errors.c:onintr
+    [0] fn Rf_onintr() -> () => |cx, _s| {
+        cx.set_interrupt_pending();
+        cx.check_user_interrupt()
+    }
 }
 
 /// `R_WarnLength` (`options(warning.length)`, the isolate's), which bounds

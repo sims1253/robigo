@@ -220,6 +220,7 @@ class RtRuntimeTests(unittest.TestCase):
 
     def test_rt_refuses_what_it_cannot_run_yet(self):
         self.assertIn("build step", corpus.rt_unsupported("x", {"build": "build.sh"}))
+        self.assertIsNone(corpus.rt_unsupported("x", {"build": "build.sh", "rt_build": True}))
         self.assertIsNone(corpus.rt_unsupported("x", {"mode": "script"}))
         self.assertIsNone(corpus.rt_unsupported("x", {"mode": "echo"}))
 

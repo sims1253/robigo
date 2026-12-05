@@ -276,7 +276,7 @@ entry! {
     [1] fn robigo_rtapi_length_slow(x: Sexp) -> isize => |cx, _s| {
         let r = x.bind(cx);
         match r.sexptype() {
-            ENVSXP => Err(not_yet(cx, "length of an environment from C")),
+            ENVSXP => Ok(crate::envir::env_len(cx, r) as isize),
             // ALTREP_LENGTH: one of robigo's classes has its `Length` in
             // Rust (it runs no code); a package class's is not dispatched
             // from C yet

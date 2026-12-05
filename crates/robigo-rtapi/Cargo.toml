@@ -11,9 +11,11 @@ publish = false
 [dependencies]
 libc = "0.2"
 robigo-heap = { path = "../robigo-heap" }
+robigo-numerics = { path = "../robigo-numerics" }
 robigo-rt = { path = "../robigo-rt" }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-text = { path = "../robigo-text" }
 
 [build-dependencies]
 cc = "1"

@@ -250,16 +250,21 @@ def ensure_natives():
         os.environ["ROBIGO_NATIVES"] = natives
 
 
-def build_corpus(name, conf, version, gnur=False):
+def build_corpus(name, conf, version, gnur=False, rt=False):
     """A per-corpus build step: the corpus's `build` key names a script in
     its directory, run once before cases (the capi corpus compiles its C
     cases with R CMD SHLIB; built artifacts are gitignored). `version` is
     the GNU R that builds (ROBIGO_R_VERSION for the script); `gnur` builds
-    for GNU R, never with robigo (capi: R CMD SHLIB, not robigo's)."""
+    for GNU R, never with robigo (capi: R CMD SHLIB, not robigo's); `rt`
+    builds for robigo-rt against GNU R 4.6.2's headers."""
     script = conf.get("build")
     if not script:
         return
     env = dict(os.environ, **BASE_ENV, ROBIGO_R_VERSION=version)
+    if rt:
+        env["ROBIGO_RUNTIME"] = "rt"
+    else:
+        env.pop("ROBIGO_RUNTIME", None)
     if gnur:
         env["ROBIGO"] = "/nonexistent"
     p = os.path.join(cdir(name), script)
@@ -504,7 +509,7 @@ def _robigo_rt_binary(arg):
 
 def rt_unsupported(name, conf):
     """Why robigo-rt cannot run a corpus yet, or None."""
-    if conf.get("build"):
+    if conf.get("build") and not conf.get("rt_build"):
         return f"{name} has a build step ({conf['build']}), which robigo-rt cannot run yet"
     return None
 
@@ -580,6 +585,20 @@ def cmd_record(a):
         sys.exit(f"the oracle must be GNU R {version}, found: {ver}")
     build_corpus(a.name, conf, version, gnur=True)
     cases = load_cases(a.name)
+    if conf.get("support") and version != GATED_R_VERSION:
+        # Skip cases whose support .c source failed to compile under this R version
+        # (e.g. R 4.5-only C API tests that do not compile on R 4.6 headers).
+        sdir = os.path.join(cdir(a.name), conf["support"])
+
+        def libs_built(src):
+            libs = [m.decode("utf-8", "replace")
+                    for m in re.findall(rb'dyn\.load\(["\']([^"\']+)\.so["\']\)', src)]
+            return all(
+                os.path.exists(os.path.join(sdir, f"{lib}.so")) or not os.path.exists(os.path.join(sdir, f"{lib}.c"))
+                for lib in libs
+            )
+
+        cases = [c for c in cases if libs_built(c[1])]
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c[0])]
@@ -808,8 +827,9 @@ def cmd_run(a):
     os.environ["ROBIGO"] = os.path.abspath(robigo)
     ensure_natives()
     # what robigo loads (cran-purer's library) is built as for the runtime
-    # under test, which is gated on 4.5.0, whatever the recordings compared
-    build_corpus(a.name, conf, GATED_R_VERSION)
+    # under test, which is gated on 4.5.0, whatever the recordings compared;
+    # robigo-rt builds against its own pinned R version's headers.
+    build_corpus(a.name, conf, version if rt else GATED_R_VERSION, rt=rt)
     exp = load_expected(a.name, expected_file(conf, version))
     vflag = "" if version == GATED_R_VERSION else f" --r-version {version}"
     if not exp:
@@ -897,14 +917,17 @@ def cmd_show(a):
         # robigo-rt ignores an inherited R_HOME (GNU R's) with GNU R's
         # warning on stdout, in every case's output: none for its runs
         os.environ.pop("R_HOME", None)
+    robigo = robigo_rt_path(a.robigo) if rt else robigo_path(a.robigo)
+    os.environ["ROBIGO"] = os.path.abspath(robigo)
+    ensure_natives()
+    build_corpus(a.name, conf, version if rt else GATED_R_VERSION, rt=rt)
     cases = dict(load_cases(a.name))
     if a.id not in cases:
         sys.exit(f"no case {a.id}")
     src = cases[a.id]
     exp = load_expected(a.name, expected_file(conf, version)).get(a.id)
     print("== source\n" + src.decode("utf-8", "replace"))
-    o, e, s = run_case(a.name, conf, a.id, src, "rt" if rt else "robigo", robigo_rt_path(a.robigo) if rt else robigo_path(a.robigo),
-                       a.tier)
+    o, e, s = run_case(a.name, conf, a.id, src, "rt" if rt else "robigo", robigo, a.tier)
     if exp:
         for label, key, want, got in (("stdout", "out", dec(exp["out"]), o), ("stderr", "err", dec(exp["err"]), e)):
             if masked(want, exp.get("mask_" + key)) == masked(got, exp.get("mask_" + key)):
