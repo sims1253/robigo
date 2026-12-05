@@ -1,0 +1,118 @@
+[1] 1 2
+         a          b 
+    "lasy" "1 lazy 2" 
+[1] 1 2 3
+[1]  TRUE  TRUE FALSE FALSE FALSE
+[1] NA NA NA NA NA
+[[1]]
+[1] 3
+attr(,"match.length")
+[1] 4
+
+[[2]]
+[1] -1
+attr(,"match.length")
+[1] -1
+
+[[3]]
+[1] NA
+attr(,"match.length")
+[1] NA
+
+[[1]]
+[1] 1 0
+attr(,"match.length")
+[1] 1 0
+
+[1] "number of characters is not computable in \"bytes\" encoding, element 2"
+     [,1] [,2]
+[1,]    3    5
+[2,]    7    2
+attr(,"counts")
+, , ins
+
+     [,1] [,2]
+[1,]    1    0
+[2,]    3    1
+
+, , del
+
+     [,1] [,2]
+[1,]    0    2
+[2,]    0    1
+
+, , sub
+
+     [,1] [,2]
+[1,]    2    3
+[2,]    4    0
+
+attr(,"trafos")
+     [,1]      [,2]    
+[1,] "SMMMSMI" "SSSDDM"
+[2,] "SSSSIII" "DMMMI" 
+   u  v
+p  0  1
+q NA NA
+attr(,"counts")
+, , ins
+
+   u  v
+p  0  0
+q NA NA
+
+, , del
+
+   u  v
+p  0  0
+q NA NA
+
+, , sub
+
+   u  v
+p  0  1
+q NA NA
+
+attr(,"offsets")
+, , first
+
+   u  v
+p  3  1
+q -1 -1
+
+, , last
+
+   u  v
+p  5  3
+q -1 -1
+
+[1] 1
+[1]  1  9 17
+[1] 66 6f 6f
+ [1] 20 62 61 72 20 66 6f 6f 20 62 61 7a 20 66 6f 6f
+[[1]]
+raw(0)
+
+[[2]]
+[1] 20 62 61 72 20
+
+[[3]]
+[1] 20 62 61 7a 20
+
+[[4]]
+raw(0)
+
+[1]  1  9 17
+[[1]]
+[1] 66 6f 6f
+
+[[2]]
+[1] 66 6f 6f
+
+[[3]]
+[1] 66 6f 6f
+
+[1]  1  9 17
+[1] 2
+             UTF-8 Unicode properties                JIT              stack 
+              TRUE               TRUE               TRUE              FALSE 

@@ -1164,3 +1164,147 @@ pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
     };
     seq_1_to(cx, call, len, out)
 }
+
+/// `.Internal(sequence(nvec, from, by, recycle))` (`seq.c:do_sequence`, R 4.6.2).
+// R: seq.c:do_sequence
+pub fn do_sequence(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("sequence", true).check_arity(cx, call, args)?;
+    let is_int = |r: Ref<'_>| r.sexptype() == INTSXP && !crate::attrib::inherits(r, b"factor");
+    if !is_int(args.get(cx, 0)) {
+        return Err(cx.error("'nvec' is not of mode integer"));
+    }
+    if !is_int(args.get(cx, 1)) {
+        return Err(cx.error("'from' is not of mode integer"));
+    }
+    if !is_int(args.get(cx, 2)) {
+        return Err(cx.error("'by' is not of mode integer"));
+    }
+    let maybe_warn = is_int(args.get(cx, 3));
+    let recycle_1st = crate::util::as_bool2(cx, call, args.root(3))?;
+
+    let lengths_len = args.get(cx, 0).as_vector::<i32>().unwrap().len();
+    if lengths_len == 0 {
+        return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
+    }
+    let from_len = args.get(cx, 1).as_vector::<i32>().unwrap().len();
+    let by_len = args.get(cx, 2).as_vector::<i32>().unwrap().len();
+
+    if !recycle_1st {
+        if from_len == 0 {
+            return Err(cx.error("'from' has length 0, but not 'nvec'; 'recycle = TRUE' returns empty here"));
+        }
+        if by_len == 0 {
+            return Err(cx.error("'by' has length 0, but not 'nvec'; 'recycle = TRUE' returns empty here"));
+        }
+    } else if from_len == 0 || by_len == 0 {
+        return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
+    }
+
+    let mut max_len = lengths_len.max(from_len).max(by_len);
+    if !recycle_1st && lengths_len < max_len {
+        if !cx.seq_recycle_warned() && maybe_warn {
+            cx.warning(&format!(
+                "length(nvec) {lengths_len} < {max_len} = max(length(from), length(by)) -- future R`s default 'recycle = TRUE' will recycle 'nvec'"
+            ))?;
+            cx.set_seq_recycle_warned(true);
+        }
+        max_len = lengths_len;
+    }
+
+    let mut ans_len = 0usize;
+    let mut bad_nvec = false;
+    let mut overflow = false;
+    {
+        let lv = args.get(cx, 0).as_vector::<i32>().unwrap();
+        let mut i1 = 0usize;
+        for _ in 0..max_len {
+            if i1 >= lengths_len {
+                i1 = 0;
+            }
+            let len = lv.get(i1);
+            if len == i32::MIN || len < 0 {
+                bad_nvec = true;
+                break;
+            }
+            match ans_len.checked_add(len as usize) {
+                Some(v) => ans_len = v,
+                None => {
+                    overflow = true;
+                    break;
+                }
+            }
+            i1 += 1;
+        }
+    }
+    if bad_nvec {
+        return Err(cx.error("'nvec' must be a vector of non-negative integers"));
+    }
+    if overflow {
+        return Err(cx.error("vector is too large"));
+    }
+
+    // Validate NAs in `from` and `by` before writing/returning, matching C loop order.
+    {
+        let lv = args.get(cx, 0).as_vector::<i32>().unwrap();
+        let fv = args.get(cx, 1).as_vector::<i32>().unwrap();
+        let bv = args.get(cx, 2).as_vector::<i32>().unwrap();
+        let (mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize);
+        for _ in 0..max_len {
+            if recycle_1st && i1 >= lengths_len {
+                i1 = 0;
+            }
+            if i2 >= from_len {
+                i2 = 0;
+            }
+            if i3 >= by_len {
+                i3 = 0;
+            }
+            let length = lv.get(i1);
+            let from_elt = fv.get(i2);
+            if length != 0 && from_elt == i32::MIN {
+                return Err(cx.error("'from' contains NAs"));
+            }
+            let by_elt = bv.get(i3);
+            if length >= 2 && by_elt == i32::MIN {
+                return Err(cx.error("'by' contains NAs"));
+            }
+            i1 += 1;
+            i2 += 1;
+            i3 += 1;
+        }
+    }
+
+    let mut dst = cx.alloc_rooted::<i32>(ans_len)?;
+    let c = dst.cx();
+    let lv = args.get(c, 0).as_vector::<i32>().unwrap();
+    let fv = args.get(c, 1).as_vector::<i32>().unwrap();
+    let bv = args.get(c, 2).as_vector::<i32>().unwrap();
+    let buf = dst.as_mut_slice();
+    let (mut i1, mut i2, mut i3, mut pos) = (0usize, 0usize, 0usize, 0usize);
+    for _ in 0..max_len {
+        if recycle_1st && i1 >= lengths_len {
+            i1 = 0;
+        }
+        if i2 >= from_len {
+            i2 = 0;
+        }
+        if i3 >= by_len {
+            i3 = 0;
+        }
+        let length = lv.get(i1);
+        let from_elt = fv.get(i2);
+        let by_elt = bv.get(i3);
+        let mut j = from_elt;
+        for _ in 0..length {
+            buf[pos] = j;
+            pos += 1;
+            j = j.wrapping_add(by_elt);
+        }
+        i1 += 1;
+        i2 += 1;
+        i3 += 1;
+    }
+    let c = dst.cx();
+    out.set(c, dst.finish());
+    Ok(())
+}

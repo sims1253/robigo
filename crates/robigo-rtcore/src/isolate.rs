@@ -57,11 +57,14 @@ pub struct Locale {
     /// (unless the environment GNU R reads at the first `Scollate` says
     /// otherwise: robigo-rtbuiltins' `text::scollate`).
     pub collate_c: bool,
+    /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
+    /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
+    pub icu_override: bool,
 }
 
 impl Default for Locale {
     fn default() -> Locale {
-        Locale { utf8: true, collate_c: false }
+        Locale { utf8: true, collate_c: false, icu_override: false }
     }
 }
 
@@ -119,6 +122,10 @@ pub struct Isolate {
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
+    /// Per-isolate ICU collation state (`0`: not in use, `1`: root/default, `2`: ASCII).
+    pub(crate) icu_collate: Cell<u8>,
+    /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
+    pub(crate) seq_recycle_warned: Cell<bool>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -683,6 +690,34 @@ impl Cx {
     /// Set the locale's names (startup's, `Sys.setlocale`'s).
     pub fn set_locale_names(&mut self, n: crate::clib::LocaleNames) {
         *self.iso().locale_names.borrow_mut() = n;
+    }
+
+    /// Per-isolate ICU collation mode (`0`: unset, `1`: root/default, `2`: ASCII, `3`: none).
+    pub fn icu_collate(&self) -> u8 {
+        self.iso().icu_collate.get()
+    }
+
+    /// Set the per-isolate ICU collation mode.
+    pub fn set_icu_collate(&mut self, mode: u8) {
+        self.iso().icu_collate.set(mode);
+    }
+
+    /// Record that `Scollate` ran: lazily activates ICU root collation (`0 -> 1`)
+    /// when `LC_COLLATE` is not C, matching GNU R's `util.c:Scollate`.
+    pub fn mark_icu_used(&self) {
+        if self.iso().icu_collate.get() == 0 && !self.iso().locale.get().collate_c {
+            self.iso().icu_collate.set(1);
+        }
+    }
+
+    /// Whether `sequence()` has already issued its once-per-session recycle warning.
+    pub fn seq_recycle_warned(&self) -> bool {
+        self.iso().seq_recycle_warned.get()
+    }
+
+    /// Record that `sequence()` has issued its once-per-session recycle warning.
+    pub fn set_seq_recycle_warned(&mut self, warned: bool) {
+        self.iso().seq_recycle_warned.set(warned);
     }
 
     /// GNU R's `R_TempDir`: the session's temporary directory, if made.
@@ -1423,6 +1458,8 @@ impl OwnedIsolate {
             hooks: Cell::new(Hooks::default()),
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
+            icu_collate: Cell::new(0),
+            seq_recycle_warned: Cell::new(false),
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             warn_partial_match_args: Cell::new(false),

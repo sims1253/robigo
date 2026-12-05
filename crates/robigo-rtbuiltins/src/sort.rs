@@ -293,6 +293,9 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         let r = if crate::coerce::xlength(xv) < 2 {
             Ok(false)
         } else {
+            if xv.sexptype() == STRSXP && xv.len().unwrap_or(0) > 1 {
+                cx.mark_icu_used();
+            }
             is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale())
         };
         return match r {
@@ -450,6 +453,9 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         return Err(not_yet(cx, Some(call), "sort() of a package ALTREP vector"));
     }
     let t = x.sexptype();
+    if x.sexptype() == STRSXP && x.len().unwrap_or(0) > 1 {
+        cx.mark_icu_used();
+    }
     let vals = match sort_vector(x, decreasing != 0, cx.na_string(), cx.locale()) {
         Ok(v) => v,
         Err(e) => return Err(e.raise(cx, call)),

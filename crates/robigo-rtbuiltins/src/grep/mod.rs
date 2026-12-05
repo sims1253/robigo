@@ -16,12 +16,14 @@
 //! would in GNU R: what phase 2 did after it is never seen.
 
 // named after its C function (do_grep), like its siblings
+pub mod agrep;
 #[allow(clippy::module_inception)]
 pub mod grep;
 pub mod regexpr;
 pub mod strsplit;
 pub mod sub;
 
+pub use agrep::{do_adist, do_agrep, do_aregexec, do_grepraw, do_pcre_config};
 pub use grep::do_grep;
 pub use regexpr::{do_regexec, do_regexpr};
 pub use strsplit::do_strsplit;

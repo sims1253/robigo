@@ -321,6 +321,9 @@ fn collation(loc: Locale) -> Collation {
         });
         (use_c, get("R_ICU_LOCALE").map(|v| v.as_encoded_bytes().to_vec()), root)
     });
+    if loc.icu_override {
+        return if loc.collate_c { Collation::C } else { Collation::Root };
+    }
     match icu {
         _ if *use_c => Collation::C,
         Some(l) if l.as_slice() == b"C" => Collation::C,

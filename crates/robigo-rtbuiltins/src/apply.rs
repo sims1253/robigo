@@ -766,3 +766,171 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         Ok(())
     })
 }
+
+/// Evaluate `FUN(X, ...)` on a leaf value for `do_rapply` (`apply.c:do_one`).
+// R: apply.c:do_one (leaf branch)
+#[allow(clippy::too_many_arguments)]
+fn rapply_leaf(
+    cx: &mut Cx,
+    x: Root<'_>,
+    fun: Root<'_>,
+    classes: Root<'_>,
+    deflt: Root<'_>,
+    replace: bool,
+    rho: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let matched = {
+        let cv = classes.bind(cx).as_vector::<Char<'_>>().unwrap();
+        if !cv.is_empty() && cv.get(0).bytes() == b"ANY" {
+            true
+        } else {
+            let loc = cx.locale();
+            cx.scope(|cx, s| {
+                let klass = s.capture(cx, |cx, o| cx.build(o, |cx| crate::attrib::data_class(cx, x.bind(cx))))?;
+                let kv = klass.bind(cx).as_vector::<Char<'_>>().unwrap();
+                let cv = classes.bind(cx).as_vector::<Char<'_>>().unwrap();
+                let mut m = false;
+                'outer: for i in 0..kv.len() {
+                    let ki = crate::coerce::text(kv.get(i));
+                    for j in 0..cv.len() {
+                        if crate::text::seql(ki, crate::coerce::text(cv.get(j)), loc) {
+                            m = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                Ok(m)
+            })?
+        }
+    };
+
+    if matched {
+        cx.scope(|cx, s| {
+            let xsym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"X")?.into())))?;
+            cx.define_var(xsym, x, rho)?;
+            let fcall = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let dots = cx.sym(RSym::Dots);
+                    cx.lang3(fun.bind(cx), xsym.bind(cx), dots.into())
+                })
+            })?;
+            cx.force_and_call(fcall, 1, rho, out)
+        })
+    } else if replace {
+        out.set(cx, x.bind(cx));
+        Ok(())
+    } else {
+        out.set(cx, deflt.bind(cx));
+        Ok(())
+    }
+}
+
+/// Allocate the output container for a list/expression/NULL node in `rapply`.
+fn rapply_container(cx: &mut Cx, x: Root<'_>, replace: bool, out: Out<'_>) -> RResult<()> {
+    if replace {
+        cx.shallow_duplicate(x, out)
+    } else {
+        let n = crate::coerce::xlength(x.bind(cx));
+        let ans = out.root();
+        cx.build(out, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into()))?;
+        cx.scope(|cx, s| {
+            let nms = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| Ok(crate::attrib::get_attrib(cx, x.bind(cx), b"names")?.unwrap_or_else(|| cx.nil())))
+            })?;
+            if nms.bind(cx).sexptype() != NILSXP {
+                crate::attrib::set::set_attrib(cx, ans, b"names", nms)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// `.Internal(rapply(object, f, classes, deflt, how))`.
+/// Uses an explicit work stack so deeply nested lists never overflow the
+/// native Rust stack.
+// R: apply.c:do_rapply
+pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("rapply", true).check_arity(cx, call, args)?;
+    let x = args.root(0);
+    if !matches!(x.bind(cx).sexptype(), VECSXP | EXPRSXP) {
+        return Err(cx.error("'object' must be a list or expression"));
+    }
+    let fun = args.root(1);
+    if !matches!(fun.bind(cx).sexptype(), CLOSXP | BUILTINSXP | SPECIALSXP) {
+        return Err(cx.error("invalid 'f' argument"));
+    }
+    let classes = args.root(2);
+    if classes.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'classes' argument"));
+    }
+    let deflt = args.root(3);
+    let how = args.root(4);
+    if how.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'how' argument"));
+    }
+    let replace = how.bind(cx).as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty() && v.get(0).bytes() == b"replace");
+
+    cx.scope(|cx, s| {
+        let root_ans = s.capture(cx, |cx, o| rapply_container(cx, x, replace, o))?;
+        let root_len = crate::coerce::xlength(x.bind(cx));
+        // Keep active `(src, dst)` containers on two R pairlists rooted in two
+        // constant value-stack slots so both deep (40k) and wide (500k+) inputs
+        // use O(1) Rust stack AND O(1) value-stack slots.
+        let src_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(x.bind(cx), cx.nil())))?;
+        let dst_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(root_ans.bind(cx), cx.nil())))?;
+        let mut frames: Vec<(usize, usize)> = vec![(0, root_len)];
+
+        while let Some(&mut (ref mut idx, len)) = frames.last_mut() {
+            if *idx >= len {
+                frames.pop();
+                cx.scope(|cx, t| {
+                    let done_dst = t.root(cx, dst_stack.bind(cx).as_cons().unwrap().car());
+                    let next_src = t.root(cx, src_stack.bind(cx).as_cons().unwrap().cdr());
+                    let next_dst = t.root(cx, dst_stack.bind(cx).as_cons().unwrap().cdr());
+                    src_stack.replace_from(cx, next_src);
+                    dst_stack.replace_from(cx, next_dst);
+                    if let Some(&(parent_idx, _)) = frames.last() {
+                        let parent_dst = t.root(cx, dst_stack.bind(cx).as_cons().unwrap().car());
+                        cx.owned_list(parent_dst)?.set(parent_idx - 1, done_dst);
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
+            let i = *idx;
+            *idx += 1;
+            let pushed_len = cx.scope(|cx, t| {
+                let src = t.root(cx, src_stack.bind(cx).as_cons().unwrap().car());
+                let dst = t.root(cx, dst_stack.bind(cx).as_cons().unwrap().car());
+                let elt = {
+                    let v = match src.bind(cx).view() {
+                        View::List(l) => l.get(i),
+                        View::Expr(e) => e.get(i),
+                        _ => unreachable!(),
+                    };
+                    t.root(cx, v)
+                };
+                if matches!(elt.bind(cx).sexptype(), NILSXP | VECSXP | EXPRSXP) {
+                    let child_dst = t.capture(cx, |cx, o| rapply_container(cx, elt, replace, o))?;
+                    let child_len = crate::coerce::xlength(elt.bind(cx));
+                    let new_src = t.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(elt.bind(cx), src_stack.bind(cx))))?;
+                    let new_dst =
+                        t.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(child_dst.bind(cx), dst_stack.bind(cx))))?;
+                    src_stack.replace_from(cx, new_src);
+                    dst_stack.replace_from(cx, new_dst);
+                    Ok(Some(child_len))
+                } else {
+                    let res = t.capture(cx, |cx, o| rapply_leaf(cx, elt, fun, classes, deflt, replace, rho, o))?;
+                    cx.owned_list(dst)?.set(i, res);
+                    Ok(None)
+                }
+            })?;
+            if let Some(child_len) = pushed_len {
+                frames.push((0, child_len));
+            }
+        }
+        out.set(cx, root_ans.bind(cx));
+        Ok(())
+    })
+}

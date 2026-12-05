@@ -1,0 +1,33 @@
+# Bitwise operations and raw bit-packing builtins (raw.c / relop.c)
+
+print(bitwAnd(12L, 10L))
+print(bitwOr(12L, 10L))
+print(bitwXor(12L, 10L))
+print(bitwNot(c(0L, 1L, -1L, NA_integer_)))
+print(bitwShiftL(c(1L, 3L, NA_integer_), c(0L, 2L, 31L, 32L, -1L)))
+print(bitwShiftR(c(-1L, 8L, NA_integer_), c(1L, 2L, 31L, 32L, -1L)))
+print(bitwAnd(c(15, 7), c(6, 3, 1)))
+print(tryCatch(bitwAnd(1L, "a"), error = conditionMessage))
+
+# rawShift
+r <- as.raw(c(0x01, 0x80, 0xff))
+names(r) <- c("a", "b", "c")
+print(rawShift(r, 1L))
+print(rawShift(r, -1L))
+print(rawShift(r, 8L))
+print(rawShift(r, -8L))
+print(tryCatch(rawShift(r, 9L), error = conditionMessage))
+
+# rawToBits / intToBits / numToInts / numToBits / packBits
+print(rawToBits(as.raw(c(0x05, 0xa0))))
+print(packBits(rawToBits(as.raw(c(0x05, 0xa0))), "raw"))
+ib <- intToBits(c(0L, 1L, -1L, 42L))
+print(length(ib))
+print(packBits(ib, "integer"))
+print(numToInts(c(0.0, 1.0, -2.5)))
+nb <- numToBits(c(0.0, 1.0, -2.5, pi))
+print(length(nb))
+print(packBits(nb, "double"))
+print(packBits(c(TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE), "raw"))
+print(tryCatch(packBits(c(TRUE, NA, rep(FALSE, 6)), "raw"), error = conditionMessage))
+print(tryCatch(packBits(raw(7), "raw"), error = conditionMessage))

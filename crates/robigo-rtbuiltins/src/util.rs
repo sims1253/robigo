@@ -5,7 +5,9 @@
 use crate::attrib;
 use crate::kernel::logic;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Char, Cx, Diag, Encoding, LARGE, NeedGc, RError, Rcomplex, Ref, Root};
+use robigo_rtcore::{
+    Args, Char, Cx, Diag, Encoding, LARGE, NeedGc, Out, RError, RResult, RSym, Rcomplex, Ref, Root, View,
+};
 
 /// GNU R's `sexptype2char`: a type's C name ("REALSXP"), as memory.c's
 /// messages give it.
@@ -807,5 +809,381 @@ pub fn do_tabulate(
             }
             Ok(ans.finish().into())
         }
+    })
+}
+
+/// CRC-64/XZ as liblzma's `lzma_crc64` computes it (poly 0xC96C5795D7870F42,
+/// reflected, init and final xor of all ones).
+// R: xz src/liblzma/check/crc64_table.c + crc64_fast.c:lzma_crc64
+fn lzma_crc64(bytes: &[u8]) -> u64 {
+    const POLY: u64 = 0xC96C_5795_D787_0F42;
+    static TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u64; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u64;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    });
+    let mut crc = !0u64;
+    for &b in bytes {
+        crc = table[((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// `.Internal(crc64(input))`.
+// R: util.c:do_crc64
+pub fn do_crc64(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("crc64", true).check_arity(cx, call, args)?;
+    let input = args.get(cx, 0);
+    if input.sexptype() != STRSXP {
+        return Err(cx.error("input must be a character string"));
+    }
+    let v = input.as_vector::<Char<'_>>().unwrap();
+    let bytes: Vec<u8> = if v.is_empty() {
+        Vec::new()
+    } else {
+        let c = v.get(0);
+        if c == cx.na_string() { b"NA".to_vec() } else { c.bytes().to_vec() }
+    };
+    let hex = format!("{:x}", lzma_crc64(&bytes));
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(1)?;
+        ans.set(0, cx.mk_char(hex.as_bytes(), Encoding::Native)?);
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(icuSetCollate(...))`.
+// R: util.c:do_ICUset
+pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    for i in 0..args.len() {
+        let Some(tag) = args.name(cx, i) else {
+            return Err(cx.error("all arguments must be named"));
+        };
+        let name = tag.name_bytes().to_vec();
+        let x = args.get(cx, i);
+        let val: Vec<u8> = match x.view() {
+            View::Str(v) if v.len() == 1 => {
+                let c = v.get(0);
+                if c == cx.na_string() { b"NA".to_vec() } else { c.bytes().to_vec() }
+            }
+            _ => {
+                let nm = String::from_utf8_lossy(&name);
+                return Err(cx.error(&format!("invalid '{nm}' argument")));
+            }
+        };
+        if name.as_slice() == b"locale" {
+            let mut loc = cx.locale();
+            match val.as_slice() {
+                b"ASCII" => {
+                    cx.set_icu_collate(2);
+                    loc.collate_c = true;
+                    loc.icu_override = true;
+                    cx.set_locale(loc);
+                }
+                b"none" => {
+                    cx.set_icu_collate(3);
+                    loc.collate_c = true;
+                    loc.icu_override = true;
+                    cx.set_locale(loc);
+                }
+                b"C" | b"POSIX" | b"default" | b"root" | b"C.UTF-8" | b"C.utf8" => {
+                    cx.set_icu_collate(1);
+                    loc.collate_c = false;
+                    loc.icu_override = true;
+                    cx.set_locale(loc);
+                }
+                other => {
+                    let s = String::from_utf8_lossy(other);
+                    return Err(not_yet(cx, None, &format!("icuSetCollate(locale = \"{s}\")")));
+                }
+            }
+        } else {
+            let nm = String::from_utf8_lossy(&name);
+            return Err(not_yet(cx, None, &format!("icuSetCollate({nm} = ...)")));
+        }
+    }
+    cx.build(out, |cx| Ok(cx.nil()))
+}
+
+/// `.Internal(icuGetCollate(type))`.
+// R: util.c:do_ICUget
+pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("icuGetCollate", true).check_arity(cx, call, args)?;
+    let ans: &[u8] = match cx.icu_collate() {
+        2 => b"ASCII",
+        1 => {
+            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
+            crate::coerce::vector::coercion_warning(cx, w)?;
+            if !(1..=2).contains(&ty) {
+                return Err(cx.error("invalid 'type' value"));
+            }
+            b"root"
+        }
+        _ => b"ICU not in use",
+    };
+    cx.build(out, |cx| {
+        let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+        v.set(0, cx.mk_char(ans, Encoding::Native)?);
+        Ok(v.finish().into())
+    })
+}
+
+/// `appl/pretty.c:R_pretty`: the "pretty" interval algorithm.
+// R: appl/pretty.c:R_pretty
+#[allow(clippy::too_many_arguments)]
+fn r_pretty(
+    cx: &mut Cx,
+    lo: &mut f64,
+    up: &mut f64,
+    ndiv: &mut i32,
+    min_n: i32,
+    shrink_sml: f64,
+    high_u_fact: [f64; 3],
+    eps_correction: i32,
+    return_bounds: bool,
+) -> RResult<f64> {
+    const ROUNDING_EPS: f64 = 1e-10;
+    let h = high_u_fact[0];
+    let h5 = high_u_fact[1];
+    let f_min = high_u_fact[2];
+
+    let (lo_, up_) = (*lo, *up);
+    let dx = up_ - lo_;
+    let cell;
+    let i_small;
+    if dx == 0.0 && up_ == 0.0 {
+        cell = 1.0;
+        i_small = true;
+    } else {
+        cell = lo_.abs().max(up_.abs());
+        let mut u = 1.0 + if h5 >= 1.5 * h + 0.5 { 1.0 / (1.0 + h) } else { 1.5 / (1.0 + h5) };
+        u *= 1.max(*ndiv) as f64 * f64::EPSILON;
+        i_small = dx < cell * u * 3.0;
+    }
+    let cell = if i_small {
+        let mut c = cell;
+        if c > 10.0 {
+            c = 9.0 + c / 10.0;
+        }
+        c *= shrink_sml;
+        if min_n > 1 {
+            c /= min_n as f64;
+        }
+        c
+    } else {
+        let mut c = dx;
+        if c.is_finite() {
+            if *ndiv > 1 {
+                c /= *ndiv as f64;
+            }
+        } else if *ndiv < 2 {
+            cx.warning(&format!("R_pretty(): infinite range; *ndiv={}, should have ndiv >= 2", *ndiv))?;
+        } else {
+            c = up_ / (*ndiv as f64) - lo_ / (*ndiv as f64);
+        }
+        c
+    };
+
+    let max_f = 1.25;
+    let mut cell = cell;
+    let subsmall = {
+        let s = f_min * f64::MIN_POSITIVE;
+        if s == 0.0 { f64::MIN_POSITIVE } else { s }
+    };
+    let fmt_g = |spec: &[u8], x: f64| -> String {
+        if x.is_nan() {
+            return "NaN".to_string();
+        }
+        if !x.is_finite() {
+            return if x.is_sign_negative() { "-inf" } else { "inf" }.to_string();
+        }
+        let mut b = Vec::new();
+        robigo_text::printf::Spec::parse(spec).unwrap().double(&mut b, x);
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    if cell < subsmall {
+        if cell > 0.0 {
+            let c_str = fmt_g(b"%.3g", cell);
+            let s_str = fmt_g(b"%g", subsmall);
+            cx.warning(&format!("R_pretty(): very small range 'cell'={c_str}, increased to {s_str}"))?;
+        }
+        cell = subsmall;
+    } else if cell > f64::MAX / max_f {
+        let lim = f64::MAX / max_f;
+        let c_str = fmt_g(b"%.3g", cell);
+        let l_str = fmt_g(b"%g", lim);
+        cx.warning(&format!("R_pretty(): very large range 'cell'={c_str}, decreased to {l_str}"))?;
+        cell = lim;
+    }
+
+    let base = 10.0f64.powf(cell.log10().floor());
+    let mut unit = base;
+    let u2 = 2.0 * base;
+    if u2 - cell < h * (cell - unit) {
+        unit = u2;
+        let u5 = 5.0 * base;
+        if u5 - cell < h5 * (cell - unit) {
+            unit = u5;
+            let u10 = 10.0 * base;
+            if u10 - cell < h * (cell - unit) {
+                unit = u10;
+            }
+        }
+    }
+
+    let mut ns = (lo_ / unit + ROUNDING_EPS).floor();
+    let mut nu = (up_ / unit - ROUNDING_EPS).ceil();
+    if eps_correction != 0 && (eps_correction > 1 || !i_small) {
+        let eps = f64::EPSILON;
+        let d_max = f64::MAX * (1.0 - 0.5 * eps);
+        if lo_ < 0.0 {
+            *lo *= 1.0 + eps;
+        } else if lo_ > 0.0 {
+            *lo *= 1.0 - eps;
+        } else {
+            *lo = -unit.min(f64::MIN_POSITIVE);
+        }
+        if up_ < 0.0 {
+            *up *= 1.0 - eps;
+        } else if up_ > 0.0 {
+            if up_ < d_max {
+                *up *= 1.0 + eps;
+            }
+        } else {
+            *up = unit.min(f64::MIN_POSITIVE);
+        }
+    }
+    while ns * unit > *lo + ROUNDING_EPS * unit {
+        ns -= 1.0;
+    }
+    while !(ns * unit).is_finite() {
+        ns += 1.0;
+    }
+    while nu * unit < *up - ROUNDING_EPS * unit {
+        nu += 1.0;
+    }
+    while !(nu * unit).is_finite() {
+        nu -= 1.0;
+    }
+
+    let mut k = (0.5 + nu - ns) as i32;
+    if k < min_n {
+        k = min_n - k;
+        if lo_ == 0.0 && ns == 0.0 && up_ != 0.0 {
+            nu += k as f64;
+        } else if up_ == 0.0 && nu == 0.0 && lo_ != 0.0 {
+            ns -= k as f64;
+        } else if ns >= 0.0 {
+            nu += (k / 2) as f64;
+            ns -= (k / 2 + k % 2) as f64;
+        } else {
+            ns -= (k / 2) as f64;
+            nu += (k / 2 + k % 2) as f64;
+        }
+        *ndiv = min_n;
+    } else {
+        *ndiv = k;
+    }
+    if return_bounds {
+        if ns * unit < *lo {
+            *lo = ns * unit;
+        }
+        if nu * unit > *up {
+            *up = nu * unit;
+        }
+    } else {
+        *lo = ns;
+        *up = nu;
+    }
+    Ok(unit)
+}
+
+/// `.Internal(pretty(l, u, n, min.n, shrink.sml, high.u.fact, eps.correct, bounds))`.
+// R: util.c:do_pretty
+pub fn do_pretty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("pretty", true).check_arity(cx, call, args)?;
+    let (mut lo, w) = crate::coerce::vector::as_real(cx, args.get(cx, 0));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if !lo.is_finite() {
+        return Err(cx.error("invalid 'l' argument"));
+    }
+    let (mut up, w) = crate::coerce::vector::as_real(cx, args.get(cx, 1));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if !up.is_finite() {
+        return Err(cx.error("invalid 'u' argument"));
+    }
+    let (mut n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 2));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if n == i32::MIN || n < 0 {
+        return Err(cx.error("invalid 'n' argument"));
+    }
+    let (min_n, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 3));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if min_n == i32::MIN || min_n < 0 || min_n > n {
+        return Err(cx.error("invalid 'min.n' argument"));
+    }
+    let (shrink, w) = crate::coerce::vector::as_real(cx, args.get(cx, 4));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if !shrink.is_finite() || shrink <= 0.0 {
+        return Err(cx.error("invalid 'shrink.sml' argument"));
+    }
+    let hf: [f64; 3] = cx.scope(|cx, s| {
+        let hi = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, args.root(5), REALSXP, o))?;
+        let hv = hi.bind(cx).as_vector::<f64>().unwrap();
+        let z = |k: usize| if k < hv.len() { hv.get(k) } else { f64::NAN };
+        let z0 = z(0);
+        let z1 = z(1);
+        let z2 = z(2);
+        if !z0.is_finite() || z0 < 0.0 {
+            return Err(cx.error("invalid 'high.u.bias' argument"));
+        }
+        if !z1.is_finite() || z1 < 0.0 {
+            return Err(cx.error("invalid 'u5.bias' argument"));
+        }
+        if !z2.is_finite() || z2 <= 0.0 {
+            return Err(cx.error("invalid 'f.min' argument"));
+        }
+        Ok([z0, z1, z2])
+    })?;
+    let (eps, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 6));
+    crate::coerce::vector::coercion_warning(cx, w)?;
+    if eps == i32::MIN || !(0..=2).contains(&eps) {
+        return Err(cx.error("'eps.correct' must be 0, 1, or 2"));
+    }
+    let bounds = as_logical(cx, args.get(cx, 7));
+    if bounds == i32::MIN {
+        return Err(cx.error("'bounds' must be TRUE or FALSE"));
+    }
+    let return_bounds = bounds != 0;
+    let unit = r_pretty(cx, &mut lo, &mut up, &mut n, min_n, shrink, hf, eps, return_bounds)?;
+    cx.build(out, |cx| {
+        let l_ans = if return_bounds { 3 } else { 4 };
+        let mut ans = cx.alloc_vector::<Ref<'_>>(l_ans)?;
+        ans.set(0, cx.alloc_copy(&[lo])?.finish().into());
+        ans.set(1, cx.alloc_copy(&[up])?.finish().into());
+        ans.set(2, cx.alloc_copy(&[n])?.finish().into());
+        let mut nm = cx.alloc_vector::<Char<'_>>(l_ans)?;
+        if return_bounds {
+            nm.set(0, cx.mk_char(b"l", Encoding::Native)?);
+            nm.set(1, cx.mk_char(b"u", Encoding::Native)?);
+            nm.set(2, cx.mk_char(b"n", Encoding::Native)?);
+        } else {
+            nm.set(0, cx.mk_char(b"ns", Encoding::Native)?);
+            nm.set(1, cx.mk_char(b"nu", Encoding::Native)?);
+            nm.set(2, cx.mk_char(b"n", Encoding::Native)?);
+            nm.set(3, cx.mk_char(b"unit", Encoding::Native)?);
+            ans.set(3, cx.alloc_copy(&[unit])?.finish().into());
+        }
+        let mut a = crate::attrib::Attrs::new();
+        a.install(crate::attrib::Attr { tag: cx.sym(RSym::Names), value: nm.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
     })
 }

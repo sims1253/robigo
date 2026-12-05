@@ -43,3 +43,27 @@ pub fn do_sysinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         Ok(ans.finish().into())
     })
 }
+
+/// `.Internal(Cstack_info())`: `size`, `current`, `direction`, `eval_depth`.
+// R: platform.c:do_Cstack_info
+pub fn do_cstack_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("Cstack_info", true).check_arity(cx, call, args)?;
+    let info = cx.c_stack_info();
+    let (size, current) = match info.limit {
+        None => (i32::MIN, i32::MIN),
+        Some(lim) => (lim as i32, info.usage as i32),
+    };
+    let vals = [size, current, info.dir as i32, cx.eval_depth()];
+    const NAMES: [&[u8]; 4] = [b"size", b"current", b"direction", b"eval_depth"];
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_copy(&vals)?;
+        let mut names = cx.alloc_vector::<Char<'_>>(4)?;
+        for (i, n) in NAMES.iter().enumerate() {
+            names.set(i, cx.mk_char(n, Encoding::Native)?);
+        }
+        let mut a = Attrs::new();
+        a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+        a.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}

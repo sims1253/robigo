@@ -1,0 +1,36 @@
+ a  b  c  d 
+ 3 -1  0 NA 
+ a  b  c  d 
+ 4  0 -2 NA 
+ a  b  c  d 
+ 5  1  2 NA 
+         a          b          c          d 
+ 0.9272952  3.1415927 -1.5707963         NA 
+    a     b     c     d 
+ 3-4i -1+0i  0+2i    NA
+   p    q    r    s 
+-2.5  0.0  3.5   NA 
+p q r s 
+0 0 0 0 
+  p   q   r   s 
+2.5 0.0 3.5  NA 
+       p        q        r        s 
+3.141593 0.000000 0.000000       NA 
+   p    q    r    s 
+-2.5  0.0  3.5   NA 
+ a  b  c 
+ 1 -2 NA 
+[1]  0  0 NA
+[1] "non-numeric argument to function"
+[1] "Re:5"
+[1] "Conj:5"
+[1] 1 2 3
+[1] 0 0 0
+[1] 0+1i 0-1i
+complex(0)
+complex(0)
+[1] "invalid polynomial coefficient"
+[1] "size"       "current"    "direction"  "eval_depth"
+[1] "integer"
+[1] TRUE
+[1] TRUE

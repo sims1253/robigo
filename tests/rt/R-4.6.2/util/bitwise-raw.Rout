@@ -1,0 +1,27 @@
+[1] 8
+[1] 14
+[1] 6
+[1] -1 -2  0 NA
+[1]  1 12 NA NA NA
+[1] 2147483647          2         NA         NA         NA
+[1] 6 3 1
+[1] "'a' and 'b' must have the same type"
+ a  b  c 
+02 00 fe 
+ a  b  c 
+00 40 7f 
+ a  b  c 
+00 00 00 
+ a  b  c 
+00 00 00 
+[1] "argument 'n' must be a small integer"
+ [1] 01 00 01 00 00 00 00 00 00 00 00 00 00 01 00 01
+[1] 05 a0
+[1] 128
+[1]  0  1 -1 42
+[1]           0           0           0  1072693248           0 -1073479680
+[1] 256
+[1]  0.000000  1.000000 -2.500000  3.141593
+[1] 05
+[1] "argument 'x' must not contain NAs"
+[1] "argument 'x' must be a multiple of 8 long"
