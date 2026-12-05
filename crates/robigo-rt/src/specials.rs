@@ -576,15 +576,6 @@ fn dispatch_or_eval_sp<'s>(
             } else {
                 first
             };
-            if x.bind(cx).is_object() {
-                let prom = if first.bind(cx).sexptype() == PROMSXP { first } else { ev_promise(cx, s, first, x)? };
-                if crate::dispatch::dispatch_special_tagged(
-                    cx, generic, call, prom, first_tag, rest, true, rho, out, None,
-                )? {
-                    return Ok(Disp::Done);
-                }
-            }
-            // No method (or not an object): evaluate remaining promised args keeping missing.
             let mut n_rest = 0usize;
             let mut cur_r = rest.bind(cx);
             while let Some(c) = cur_r.as_cons() {
@@ -592,7 +583,23 @@ fn dispatch_or_eval_sp<'s>(
                 cur_r = c.cdr();
             }
             let mut ev = Evaluated::new(cx, s, 1 + n_rest);
+            // x is `R_DispatchOrEvalSP`'s object and the window's values are
+            // evalList's: each holds a link while R code runs across dispatch
+            // and later arguments' evaluation, as GNU R's do.
+            let mut lk = ev.linked_from(0);
             ev.next(first_tag_sexp).set(cx, x.bind(cx));
+            // SAFETY: the slot just written holds x.
+            unsafe { lk.link_next() };
+            if x.bind(cx).is_object() {
+                let prom = if first.bind(cx).sexptype() == PROMSXP { first } else { ev_promise(cx, s, first, x)? };
+                if crate::dispatch::dispatch_special_tagged(
+                    cx, generic, call, prom, first_tag, rest, true, rho, out, None,
+                )? {
+                    lk.release();
+                    return Ok(Disp::Done);
+                }
+            }
+            // No method (or not an object): evaluate remaining promised args keeping missing.
             let missing = cx.missing_arg().sexp();
             let cur = s.root(cx, rest.bind(cx));
             while let Some(cell) = cur.bind(cx).as_cons() {
@@ -605,8 +612,11 @@ fn dispatch_or_eval_sp<'s>(
                 } else {
                     o.set(cx, car.bind(cx));
                 }
+                // SAFETY: the slot just written holds the value.
+                unsafe { lk.link_next() };
                 cur.replace_from(cx, next);
             }
+            lk.release();
             Ok(Disp::Default(ev))
         }
         None => Ok(Disp::Default(Evaluated::new(cx, s, 0))),

@@ -2182,7 +2182,7 @@ pub fn do_balance_posixlt<const OP: u8>(
             }
         }
 
-        let nm = names_of(cx, s, comps[5]);
+        let nm = names_of(cx, s, comps[5]).filter(|r| r.bind(cx).sexptype() == STRSXP);
         let set_nm = (nlen[5] < n || !fill_only) && nm.is_some();
 
         if fill_only {

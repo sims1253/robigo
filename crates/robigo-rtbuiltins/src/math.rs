@@ -655,10 +655,9 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
             }
             View::Cplx(v) => {
                 let na = crate::kernel::arith::NA_REAL;
-                let na_bits = na.to_bits();
                 let mut r = cx.alloc_with(v.len(), |i| {
                     let z = v.get(i);
-                    if z.r.to_bits() == na_bits || z.i.to_bits() == na_bits { na } else { z.r.hypot(z.i) }
+                    if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { na } else { z.r.hypot(z.i) }
                 })?;
                 a.apply(cx, &mut r)?;
                 Ok(r.finish().into())

@@ -453,12 +453,13 @@ fn scan_vector(
             }
         } else {
             if let Err(e) = ans.push(d, &buf) {
-                // R: scan.c:expected
+                // R: scan.c:expected (tty skip is best-effort; preserve `e`)
                 if d.ttyflag {
                     loop {
-                        let c = d.scanchar(false, con)?;
-                        if c == nl || c == R_EOF {
-                            break;
+                        match d.scanchar(false, con) {
+                            Ok(c) if c == nl || c == R_EOF => break,
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
                     }
                 }
@@ -550,11 +551,13 @@ fn scan_frame(
             }
         } else {
             if let Err(e) = ans[ii].push(d, &buf) {
+                // R: scan.c:expected (tty skip is best-effort; preserve `e`)
                 if d.ttyflag {
                     loop {
-                        let c = d.scanchar(false, con)?;
-                        if c == nl || c == R_EOF {
-                            break;
+                        match d.scanchar(false, con) {
+                            Ok(c) if c == nl || c == R_EOF => break,
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
                     }
                 }

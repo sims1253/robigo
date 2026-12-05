@@ -749,20 +749,16 @@ fn check_option<'s>(
                         .filter(|v| !v.is_empty())
                         .filter(|v| crate::coerce::int_string(&mut buf, v.get(0)))
                         .map(|_| Ok(())),
-                    REALSXP => x.as_vector::<f64>().filter(|v| !v.is_empty()).map(|v| {
-                        // R: coerce.c:asChar (REALSXP -> StringFromReal, NA renders as "NA")
-                        if !crate::coerce::real_string(&mut buf, v.get(0), &dec) {
-                            buf.extend_from_slice(b"NA");
-                        }
-                        Ok(())
-                    }),
-                    CPLXSXP => x.as_vector::<robigo_rtcore::Rcomplex>().filter(|v| !v.is_empty()).map(|v| {
-                        // R: coerce.c:asChar (CPLXSXP -> StringFromComplex, NA renders as "NA")
-                        if !crate::coerce::complex_string(&mut buf, v.get(0), &dec) {
-                            buf.extend_from_slice(b"NA");
-                        }
-                        Ok(())
-                    }),
+                    REALSXP => x
+                        .as_vector::<f64>()
+                        .filter(|v| !v.is_empty())
+                        .filter(|v| crate::coerce::real_string(&mut buf, v.get(0), &dec))
+                        .map(|_| Ok(())),
+                    CPLXSXP => x
+                        .as_vector::<robigo_rtcore::Rcomplex>()
+                        .filter(|v| !v.is_empty())
+                        .filter(|v| crate::coerce::complex_string(&mut buf, v.get(0), &dec))
+                        .map(|_| Ok(())),
                     _ => None,
                 };
                 match ok {
