@@ -66,6 +66,22 @@ pub fn pnorm(x: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool) -> f64 
 /// R: nmath/pnorm.c:pnorm_both. Returns (cum, ccum); `i_tail` in
 /// {0, 1, 2} = lower, upper, both. Unrequested parts are unspecified.
 pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
+    let cum = std::cell::Cell::new(Some(0.0));
+    let ccum = std::cell::Cell::new(Some(0.0));
+    pnorm_both_cell(x, &cum, &ccum, i_tail, log_p);
+    (cum.get().unwrap_or(0.0), ccum.get().unwrap_or(0.0))
+}
+
+/// R: nmath/pnorm.c:pnorm_both — writes through `&Cell<Option<f64>>` so callers can
+/// track exactly which outputs were written (never reading uninitialized storage) and
+/// handle aliased `cum == ccum` pointers without UB while preserving GNU R's write order.
+pub fn pnorm_both_cell(
+    x: f64,
+    cum: &std::cell::Cell<Option<f64>>,
+    ccum: &std::cell::Cell<Option<f64>>,
+    i_tail: i32,
+    log_p: bool,
+) {
     const A: [f64; 5] = [
         2.2352520354606839287,
         161.02823106855587881,
@@ -112,34 +128,35 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
     ];
 
     if x.is_nan() {
-        return (x, x);
+        cum.set(Some(x));
+        ccum.set(Some(x));
+        return;
     }
-    let mut cum = 0.0;
-    let mut ccum = 0.0;
     let eps = DBL_EPSILON * 0.5;
     let lower = i_tail != 1;
     let upper = i_tail != 0;
 
     let d_2 = |v: f64| ldexp(v, -1);
     // do_del(X) followed by swap_tail
-    let do_del = |xv: f64, temp: f64, cum: &mut f64, ccum: &mut f64| {
+    let do_del = |xv: f64, temp: f64| {
         let xsq = ldexp(ldexp(xv, 4).trunc(), -4);
         let del = (xv - xsq) * (xv + xsq);
         if log_p {
-            *cum = (-xsq * d_2(xsq)) - d_2(del) + temp.ln();
+            cum.set(Some((-xsq * d_2(xsq)) - d_2(del) + temp.ln()));
             if (lower && x > 0.0) || (upper && x <= 0.0) {
-                *ccum = log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp);
+                ccum.set(Some(log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp)));
             }
         } else {
-            *cum = (-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp;
-            *ccum = 1.0 - *cum;
+            let v = (-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp;
+            cum.set(Some(v));
+            ccum.set(Some(1.0 - cum.get().unwrap()));
         }
         if x > 0.0 {
-            let t = *cum;
+            let t = cum.get();
             if lower {
-                *cum = *ccum;
+                cum.set(ccum.get());
             }
-            *ccum = t;
+            ccum.set(t);
         }
     };
 
@@ -162,17 +179,17 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
         }
         let temp = x * (xnum + A[3]) / (xden + B[3]);
         if lower {
-            cum = 0.5 + temp;
+            cum.set(Some(0.5 + temp));
         }
         if upper {
-            ccum = 0.5 - temp;
+            ccum.set(Some(0.5 - temp));
         }
         if log_p {
             if lower {
-                cum = cum.ln();
+                cum.set(cum.get().map(f64::ln));
             }
             if upper {
-                ccum = ccum.ln();
+                ccum.set(ccum.get().map(f64::ln));
             }
         }
     } else if y <= M_SQRT_32 {
@@ -183,7 +200,7 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
             xden = (xden + D[i]) * y;
         }
         let temp = (xnum + C[7]) / (xden + D[7]);
-        do_del(y, temp, &mut cum, &mut ccum);
+        do_del(y, temp);
     } else if (log_p && y < 1e170) || (lower && -38.4674 < x && x < 8.2924) || (upper && -8.2924 < x && x < 38.4674) {
         let xsq = 1.0 / (x * x);
         let mut xnum = P[5] * xsq;
@@ -194,15 +211,14 @@ pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
         }
         let mut temp = xsq * (xnum + P[4]) / (xden + Q[4]);
         temp = (M_1_SQRT_2PI - temp) / y;
-        do_del(x, temp, &mut cum, &mut ccum);
+        do_del(x, temp);
     } else if x > 0.0 {
-        cum = r_d__1(log_p);
-        ccum = r_d__0(log_p);
+        cum.set(Some(r_d__1(log_p)));
+        ccum.set(Some(r_d__0(log_p)));
     } else {
-        cum = r_d__0(log_p);
-        ccum = r_d__1(log_p);
+        cum.set(Some(r_d__0(log_p)));
+        ccum.set(Some(r_d__1(log_p)));
     }
-    (cum, ccum)
 }
 
 /// R: nmath/qnorm.c:qnorm5

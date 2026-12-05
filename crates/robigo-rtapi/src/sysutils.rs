@@ -256,7 +256,64 @@ entry! {
         // SAFETY: a NUL-terminated path and C's mode string.
         Ok(unsafe { libc::fopen(cname.as_ptr(), mode) }.cast())
     }
+
+    /// `Rf_deparse1(call, abbrev, opts)` (`deparse.c:deparse1`).
+    // R: deparse.c:deparse1
+    [3] fn Rf_deparse1(call: Sexp, abbrev: bool, opts: c_int) -> Sexp => |cx, s| {
+        let lines = match robigo_rt::deparse::deparse1(cx, call.bind(cx), abbrev, opts) {
+            Ok(d) => d.lines,
+            Err(e) => return Err(cx.error(&e.to_string())),
+        };
+        crate::memory::alloc(cx, s, |cx| {
+            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(lines.len())?;
+            for (i, line) in lines.iter().enumerate() {
+                v.set(i, cx.mk_char(line, Encoding::Native)?);
+            }
+            Ok(v.finish().into())
+        })
+    }
+
+    /// `Rf_deparse1line(call, abbrev)` (`deparse.c:deparse1line`).
+    // R: deparse.c:deparse1line
+    [2] fn Rf_deparse1line(call: Sexp, abbrev: bool) -> Sexp => |cx, s| {
+        // SIMPLEDEPARSE = 0 in Defn.h
+        let line = match robigo_rt::deparse::deparse1line(cx, call.bind(cx), abbrev, 0) {
+            Ok(b) => b,
+            Err(e) => return Err(cx.error(&e.to_string())),
+        };
+        crate::memory::alloc(cx, s, |cx| {
+            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+            v.set(0, cx.mk_char(&line, Encoding::Native)?);
+            Ok(v.finish().into())
+        })
+    }
+
+    /// `Rf_EncodeChar(x)` (`printutils.c:EncodeChar`).
+    /// Reuses an isolate-local formatting buffer (matching GNU R's `R_StringBuffer`
+    /// in `printutils.c`) without allocating on the R heap.
+    // R: printutils.c:EncodeChar
+    [1] fn Rf_EncodeChar(x: Sexp) -> *const c_char => |cx, _s| {
+        check_charsxp(cx, x, "EncodeChar")?;
+        let encoded = {
+            let c = x.bind(cx).as_char().unwrap();
+            let bytes = c.bytes();
+            let enc = c.enc();
+            cx.encode_char(bytes, enc).into_bytes()
+        };
+        if cx.ext::<EncodeCharBuf>().is_none() {
+            cx.set_ext(EncodeCharBuf(std::cell::RefCell::new(Vec::new())));
+        }
+        let buf = cx.ext::<EncodeCharBuf>().unwrap();
+        let mut b = buf.0.borrow_mut();
+        b.clear();
+        b.extend_from_slice(&encoded);
+        b.push(0);
+        Ok(b.as_ptr().cast::<c_char>())
+    }
 }
+
+/// Reusable isolate-local buffer for `Rf_EncodeChar` (GNU R's `printutils.c` buffer).
+struct EncodeCharBuf(std::cell::RefCell<Vec<u8>>);
 
 /// Shared body of `Rf_installTrChar` and `Rf_installChar`.
 // R: sysutils.c:installTrChar

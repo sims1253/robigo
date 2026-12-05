@@ -599,6 +599,33 @@ fn any_duplicated<K: Keys>(cx: &Cx, x: &K, incomp: Option<&K>, from_last: bool) 
     Ok(0)
 }
 
+/// C API `Rf_duplicated(x, from_last)` (`unique.c:duplicated`).
+// R: unique.c:duplicated
+pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RResult<()> {
+    let n = crate::coerce::xlength(x.bind(cx));
+    if n == 0 {
+        return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
+    }
+    if !attrib::is_vector(x.bind(cx)) {
+        return Err(cx.error("duplicated() applies only to vectors"));
+    }
+    if x.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, None, "duplicated() of a package ALTREP vector"));
+    }
+    cx.build_with(out, |cx| {
+        let xv = x.bind(cx);
+        let utf8 = any_known(xv).unwrap_or(false);
+        let res: Result<Ref<'_>, Fail> =
+            (|| Ok(with_keys!(cx, xv, utf8, |k| duplicated_flags(cx, &k, None, from_last, None))?.finish().into()))();
+        match res {
+            Ok(r) => Ok(Built::done(r)),
+            Err(Fail::Gc(e)) => Err(e),
+            Err(Fail::Full) => Ok(Built::fail(Diag::error("hash table is full"))),
+            Err(Fail::NotYet(e)) => Ok(Built::fail(Diag::error(format!("robigo: {} is not implemented yet", e.0)))),
+        }
+    })
+}
+
 /// `.Internal(duplicated(x, incomparables, fromLast, nmax))` (`CODE` 0),
 /// `unique(...)` (1), `anyDuplicated(x, incomparables, fromLast)` (2).
 // R: unique.c:do_duplicated

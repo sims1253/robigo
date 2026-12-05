@@ -864,8 +864,239 @@ pub fn do_new_object(cx: &mut Cx, class_def: Root<'_>, out: Out<'_>) -> RResult<
     })
 }
 
-/// `R_set_prim_method` / `do_set_prim_method`.
-// R: objects.c:R_set_prim_method, do_set_prim_method
+/// `R_execMethod(op, rho)`: execute an S4 method closure `op` with bindings
+/// copied from the generic's frame `rho` (`eval.c:R_execMethod`).
+// R: eval.c:R_execMethod
+pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        if op.bind(cx).sexptype() != CLOSXP {
+            return Err(cx.error("attempt to apply non-function"));
+        }
+        let (cloenv, formals, body) = {
+            let p = op.bind(cx).sexp();
+            // SAFETY: live CLOSXP of this isolate (car=formals, cdr=body, tag=cloenv).
+            unsafe {
+                (
+                    s.root(cx, Ref::from_sexp(p.tag(), cx)),
+                    s.root(cx, Ref::from_sexp(p.car(), cx)),
+                    s.root(cx, Ref::from_sexp(p.cdr(), cx)),
+                )
+            }
+        };
+        let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cloenv.bind(cx), false, 0)))?;
+
+        // Copy formal bindings from `rho` to `newrho`, preserving missingness
+        // and re-binding default promises to `newrho`.
+        let mut cur = (formals.bind(cx).sexptype() != NILSXP).then_some(formals);
+        while let Some(cell_r) = cur {
+            let (sym_r, deflt_r, next_r) = {
+                let Some(c) = cell_r.bind(cx).as_cons() else {
+                    return Err(cx.error("malformed formals in a method closure"));
+                };
+                let t = c.tag();
+                let d = c.car();
+                let n = c.cdr();
+                (s.root(cx, t), s.root(cx, d), (n.sexptype() != NILSXP).then(|| s.root(cx, n)))
+            };
+            let loc = s.out(cx);
+            let loc_r = loc.root();
+            let found = cx.find_var_loc_in_frame(rho, sym_r, loc)?;
+            if !found {
+                let name = sym_r
+                    .bind(cx)
+                    .as_sym()
+                    .map(|sym| String::from_utf8_lossy(sym.name_bytes()).into_owned())
+                    .unwrap_or_default();
+                return Err(
+                    cx.error(&format!("could not find symbol \"{name}\" in environment of the generic function"))
+                );
+            }
+            let loc_cell = loc_r.bind(cx).sexp();
+            // SAFETY: `loc_cell` is a live binding cell in `rho`.
+            let missing = unsafe { loc_cell.gp() & robigo_heap::gp::cell::MISSING };
+            let val = s.capture(cx, |cx, o| cx.find_var_in_frame3(rho, sym_r, false, o))?;
+            if missing != 0 && val.bind(cx).sexptype() == PROMSXP {
+                let p = val.bind(cx).sexp();
+                // SAFETY: `p` is a live PROMSXP of this isolate (tag=PRENV, cdr=PRCODE).
+                let prenv = unsafe { p.tag() };
+                if prenv == rho.bind(cx).sexp() {
+                    let nr_sexp = newrho.bind(cx).sexp();
+                    let df_sexp = deflt_r.bind(cx).sexp();
+                    // SAFETY: live PROMSXP, updating PRENV and PRCODE with barrier as in R_execMethod.
+                    unsafe {
+                        p.set_tag(nr_sexp);
+                        p.set_cdr(df_sexp);
+                    }
+                }
+            }
+            cx.define_var(sym_r, val, newrho)?;
+            if missing != 0 {
+                let nloc = s.out(cx);
+                let nloc_r = nloc.root();
+                if cx.find_var_loc_in_frame(newrho, sym_r, nloc)? {
+                    let nc = nloc_r.bind(cx).sexp();
+                    // SAFETY: live binding cell in `newrho`.
+                    unsafe { nc.set_gp((nc.gp() & !robigo_heap::gp::cell::MISSING) | missing) };
+                }
+            }
+            cur = next_r;
+        }
+
+        // Copy special dispatch variables (.defined, .Method, .target from frame; .Generic, .Methods via findVar).
+        for sym_name in [b".defined".as_slice(), b".Method", b".target"] {
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(sym_name)?.into())))?;
+            let val = s.capture(cx, |cx, o| cx.find_var_in_frame3(rho, sym, false, o))?;
+            cx.define_var(sym, val, newrho)?;
+        }
+        for sym_name in [b".Generic".as_slice(), b".Methods"] {
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(sym_name)?.into())))?;
+            let val = s.capture(cx, |cx, o| cx.find_var(sym, rho, o))?;
+            cx.define_var(sym, val, newrho)?;
+        }
+
+        // Evaluate the method body in a function context with `newrho`.
+        // Walk past any non-function frames (e.g. `.Call` / `CTXT_BUILTIN` /
+        // `CTXT_GENERIC` wrappers) to the enclosing generic function context,
+        // and materialize lazy promargs so `sys.calls()` / `match.call()` see
+        // the real argument list.
+        let cptr_id = {
+            let mut cptr = cx.global_context();
+            while cptr.callflag() & robigo_rtcore::ctxt::FUNCTION == 0
+                && let Some(next) = cptr.next()
+            {
+                cptr = next;
+            }
+            cptr.id()
+        };
+        cx.materialize_promargs(cptr_id)?;
+        let (call_r, sysparent_r, promargs_r) = {
+            let cptr = cx.context(cptr_id).expect("robigo: R_execMethod context");
+            let call_s = cptr.call();
+            let sys_s = cptr.sysparent();
+            let pa_s = cptr.promargs().unwrap_or_else(|| cx.nil());
+            (s.root(cx, call_s), s.root(cx, sys_s), s.root(cx, pa_s))
+        };
+        let spec = robigo_rtcore::FunctionContext {
+            callflag: robigo_rtcore::ctxt::RETURN,
+            call: call_r,
+            cloenv: newrho,
+            sysparent: sysparent_r,
+            callfun: op,
+            promargs: robigo_rtcore::Promargs::Filled(promargs_r),
+        };
+        let mut on_exit = |cx: &mut Cx, expr: Root<'_>, env: Root<'_>| -> RResult<()> {
+            cx.scope(|cx, s| {
+                let o = s.out(cx);
+                crate::eval::eval(cx, expr, env, o)
+            })
+        };
+        let res_r = out.root();
+        let r = cx.function_context(&spec, out, &mut on_exit, |cx, _id, out| crate::eval::eval(cx, body, newrho, out));
+        cx.cleanup_envir(newrho, r.is_ok().then_some(res_r));
+        r
+    })
+}
+
+/// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
+/// Writes the previous generic (`prim_generics[offset]`) into `out` and returns `true`
+/// if one was present (or `false` when GNU R returns C `NULL`), without allocating on
+/// the R heap.
+// R: objects.c:do_set_prim_method
+pub fn do_set_prim_method(
+    cx: &mut Cx,
+    op: Root<'_>,
+    code_bytes: &[u8],
+    fundef: Option<Root<'_>>,
+    mlist: Option<Root<'_>>,
+    out: Out<'_>,
+) -> RResult<bool> {
+    let code = match code_bytes {
+        [b'c', ..] => PrimMethodState::NoMethods,
+        [b'r', ..] => PrimMethodState::NeedsReset,
+        [b's', b'e', ..] => PrimMethodState::HasMethods,
+        [b's', b'u', ..] => PrimMethodState::Suppressed,
+        _ => {
+            return Err(cx.error(&format!(
+                "invalid primitive methods code (\"{}\"): should be \"clear\", \"reset\", \"set\", or \"suppress\"",
+                String::from_utf8_lossy(code_bytes)
+            )));
+        }
+    };
+    let op_t = op.bind(cx).sexptype();
+    let offset = match op_t {
+        BUILTINSXP | SPECIALSXP => {
+            // SAFETY: BUILTINSXP/SPECIALSXP car holds PRIMOFFSET.
+            unsafe { prims::offset(op.bind(cx).sexp()) }
+        }
+        _ => return Err(cx.error("invalid object: must be a primitive function")),
+    };
+    let mut to_release: Vec<Global> = Vec::new();
+    let fundef_present = fundef.filter(|f| f.bind(cx).sexptype() != NILSXP);
+    let mlist_present = mlist.filter(|m| m.bind(cx).sexptype() != NILSXP);
+    let (prev_generic, need_generic) = {
+        let table = s4(cx).prim_methods.borrow();
+        let prev = table.get(offset).and_then(|e| e.generic.as_ref()).map(|g| g.bind(cx).sexp());
+        let need = code != PrimMethodState::NoMethods
+            && code != PrimMethodState::Suppressed
+            && fundef_present.is_some()
+            && prev.is_none();
+        (prev, need)
+    };
+    if let (true, Some(f)) = (need_generic, fundef_present) {
+        if f.bind(cx).sexptype() != CLOSXP {
+            let tname = robigo_rtbuiltins::util::type_to_char(f.bind(cx));
+            return Err(cx.error(&format!(
+                "the formal definition of a primitive generic must be a function object (got type '{tname}')"
+            )));
+        }
+    }
+    // Root `prev_generic` in `out` before releasing its global handle if cleared.
+    let has_prev = match prev_generic {
+        Some(sexp) => {
+            // SAFETY: live global object of this isolate.
+            out.set(cx, unsafe { Ref::from_sexp(sexp, cx) });
+            true
+        }
+        None => {
+            out.set(cx, cx.nil());
+            false
+        }
+    };
+    let new_generic = if need_generic { fundef_present.map(|f| cx.global(f.bind(cx))) } else { None };
+    let new_mlist =
+        if code == PrimMethodState::HasMethods { mlist_present.map(|m| cx.global(m.bind(cx))) } else { None };
+    {
+        let mut table = s4(cx).prim_methods.borrow_mut();
+        if offset >= table.len() {
+            table.resize_with(offset + 1, PrimMethodEntry::default);
+        }
+        let entry = &mut table[offset];
+        entry.state = code;
+        if code == PrimMethodState::NoMethods {
+            if let Some(g) = entry.generic.take() {
+                to_release.push(g);
+            }
+            if let Some(m) = entry.mlist.take() {
+                to_release.push(m);
+            }
+        } else if let Some(g) = new_generic {
+            entry.generic = Some(g);
+        }
+        if let Some(m) = new_mlist {
+            if let Some(old) = entry.mlist.take() {
+                to_release.push(old);
+            }
+            entry.mlist = Some(m);
+        }
+    }
+    for g in to_release {
+        cx.release_global(g);
+    }
+    Ok(has_prev)
+}
+
+/// `R_set_prim_method`.
+// R: objects.c:R_set_prim_method
 pub fn set_prim_method(
     cx: &mut Cx,
     fname: Root<'_>,
@@ -894,70 +1125,7 @@ pub fn set_prim_method(
         }
         return cx.build_scalar(out, Lgl(prev as i32));
     }
-    let code = match code_bytes.as_slice() {
-        [b'c', ..] => PrimMethodState::NoMethods,
-        [b'r', ..] => PrimMethodState::NeedsReset,
-        [b's', b'e', ..] => PrimMethodState::HasMethods,
-        [b's', b'u', ..] => PrimMethodState::Suppressed,
-        _ => {
-            return Err(cx.error(&format!(
-                "invalid primitive methods code (\"{}\"): should be \"clear\", \"reset\", \"set\", or \"suppress\"",
-                String::from_utf8_lossy(&code_bytes)
-            )));
-        }
-    };
-    let op_t = op.bind(cx).sexptype();
-    let offset = match op_t {
-        BUILTINSXP | SPECIALSXP => {
-            // SAFETY: BUILTINSXP/SPECIALSXP car holds PRIMOFFSET.
-            unsafe { prims::offset(op.bind(cx).sexp()) }
-        }
-        _ => return Err(cx.error("invalid object: must be a primitive function")),
-    };
-    let mut to_release: Vec<Global> = Vec::new();
-    let need_generic = {
-        let table = s4(cx).prim_methods.borrow();
-        code != PrimMethodState::NoMethods
-            && code != PrimMethodState::Suppressed
-            && fundef.bind(cx).sexptype() != NILSXP
-            && table.get(offset).is_none_or(|e| e.generic.is_none())
-    };
-    if need_generic && fundef.bind(cx).sexptype() != CLOSXP {
-        let tname = robigo_rtbuiltins::util::type_to_char(fundef.bind(cx));
-        return Err(cx.error(&format!(
-            "the formal definition of a primitive generic must be a function object (got type '{tname}')"
-        )));
-    }
-    let new_generic = need_generic.then(|| cx.global(fundef.bind(cx)));
-    let new_mlist =
-        (code == PrimMethodState::HasMethods && mlist.bind(cx).sexptype() != NILSXP).then(|| cx.global(mlist.bind(cx)));
-    {
-        let mut table = s4(cx).prim_methods.borrow_mut();
-        if offset >= table.len() {
-            table.resize_with(offset + 1, PrimMethodEntry::default);
-        }
-        let entry = &mut table[offset];
-        entry.state = code;
-        if code == PrimMethodState::NoMethods {
-            if let Some(g) = entry.generic.take() {
-                to_release.push(g);
-            }
-            if let Some(m) = entry.mlist.take() {
-                to_release.push(m);
-            }
-        } else if let Some(g) = new_generic {
-            entry.generic = Some(g);
-        }
-        if let Some(m) = new_mlist {
-            if let Some(old) = entry.mlist.take() {
-                to_release.push(old);
-            }
-            entry.mlist = Some(m);
-        }
-    }
-    for g in to_release {
-        cx.release_global(g);
-    }
+    cx.scope(|cx, s| do_set_prim_method(cx, op, &code_bytes, Some(fundef), Some(mlist), s.out(cx)))?;
     out.set(cx, fname.bind(cx));
     Ok(())
 }

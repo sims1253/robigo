@@ -46,6 +46,16 @@ pub unsafe extern "C" fn R_primitive_generic(op: Sexp) -> Sexp {
     unsafe { robigo_rtcore::enter_leaf(|cx| robigo_rt::s4::primitive_generic(cx, op)) }
 }
 
+/// `R_MethodsNamespace` getter (per-isolate, for `internal/Defn.h`).
+// R: objects.c:R_MethodsNamespace
+#[unsafe(no_mangle)]
+pub extern "C" fn robigo_rtapi_methods_namespace() -> Sexp {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe {
+        robigo_rtcore::enter_leaf_mut(|cx| cx.scope(|cx, s| robigo_rt::s4::methods_namespace(cx, s).bind(cx).sexp()))
+    }
+}
+
 /// `R_deferred_default_method()`: leaf accessor (immortal symbol).
 // R: objects.c:R_deferred_default_method
 #[unsafe(no_mangle)]
@@ -165,6 +175,9 @@ crate::entry! {
     /// `R_getS4DataSlot(obj, type)`.
     // R: attrib.c:R_getS4DataSlot
     [2] fn R_getS4DataSlot(obj: Sexp, ty: c_uint) -> Sexp => |cx, s| {
+        if ty > u8::MAX as c_uint {
+            return Ok(cx.nil().sexp());
+        }
         let o = s.out(cx);
         let r = o.root();
         robigo_rt::s4::get_s4_data_slot(cx, obj, ty as u8, o)?;
@@ -179,4 +192,50 @@ crate::entry! {
         robigo_rt::s4::set_prim_method(cx, fname, op, code_vec, fundef, mlist, o)?;
         Ok(r.bind(cx).sexp())
     }
+
+    /// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
+    // R: objects.c:do_set_prim_method
+    [4] fn do_set_prim_method(op: Sexp, code_string: *const c_char, fundef: crate::entry::OrNull, mlist: crate::entry::OrNull) -> Sexp => |cx, s| {
+        let code_bytes = if code_string.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: C string argument.
+            unsafe { CStr::from_ptr(code_string) }.to_bytes()
+        };
+        let o = s.out(cx);
+        let r = o.root();
+        let has_prev = robigo_rt::s4::do_set_prim_method(cx, op, code_bytes, fundef, mlist, o)?;
+        if has_prev {
+            Ok(r.bind(cx).sexp())
+        } else {
+            // GNU R returns C NULL when prim_generics[offset] was unset.
+            Ok(Sexp::NULL)
+        }
+    }
+
+    /// `getPRIMNAME(object)` (`names.c:getPRIMNAME`).
+    /// Returns a permanent NUL-terminated pointer for the isolate's lifetime
+    /// without allocating on the R heap.
+    // R: names.c:getPRIMNAME
+    [1] fn getPRIMNAME(object: Sexp) -> *const c_char => |cx, _s| {
+        let Some(name) = robigo_rt::prims::prim_name(cx, object.bind(cx)) else {
+            return Err(cx.error("invalid object: must be a primitive function"));
+        };
+        Ok(cached_prim_name(cx, name))
+    }
+}
+
+/// Isolate-local table of permanent NUL-terminated primitive names (`getPRIMNAME`).
+struct PrimNameCache(std::cell::RefCell<std::collections::HashMap<usize, std::ffi::CString>>);
+
+fn cached_prim_name(cx: &mut robigo_rtcore::Cx, name: &'static str) -> *const c_char {
+    if cx.ext::<PrimNameCache>().is_none() {
+        cx.set_ext(PrimNameCache(std::cell::RefCell::new(std::collections::HashMap::new())));
+    }
+    let key = name.as_ptr() as usize;
+    let cache = cx.ext::<PrimNameCache>().unwrap();
+    let mut map = cache.0.borrow_mut();
+    let cstr =
+        map.entry(key).or_insert_with(|| std::ffi::CString::new(name.as_bytes()).expect("primitive name has no NUL"));
+    cstr.as_ptr()
 }

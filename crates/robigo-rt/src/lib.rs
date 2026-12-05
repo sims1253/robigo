@@ -87,6 +87,7 @@ pub mod search;
 pub mod serialize;
 pub mod source;
 mod specials;
+pub use specials::substitute_sexp;
 pub(crate) mod srcref;
 mod tailcall;
 mod tcache;
