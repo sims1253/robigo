@@ -647,7 +647,6 @@ fn run(argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome) -
     // negation and `quiet` the second
     cx.set_no_echo(!echo);
     cx.set_quiet(r_quiet);
-    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
     // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
     // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
     robigo_rtbuiltins::sysutils::seed_rand();
@@ -656,6 +655,9 @@ fn run(argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome) -
         std::process::exit(2);
     }
     robigo_rt::install(cx);
+    // Install `CommandArgs` after `robigo_rt::install` so `RtState` stays at
+    // `ext_index[0]` (every hot `prims::state(cx)` lookup scans `ext_index`).
+    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
     // R_Interactive, as Rf_initialize_R left it, before base and the profiles
     robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
     // `.Call` and `dyn.load`, before base binds its stubs

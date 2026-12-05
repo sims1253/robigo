@@ -992,11 +992,11 @@ pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 /// `.Internal(eSoftVersion())`.
 struct SoftVersions {
     libdeflate: &'static str,
-    pcre: String,
+    pcre: fn() -> String,
 }
 
-/// Record the linked `libdeflate` and `PCRE` version strings on `cx`.
-pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: String) {
+/// Record the linked `libdeflate` version and lazy `PCRE` version query on `cx`.
+pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: fn() -> String) {
     cx.set_ext(SoftVersions { libdeflate, pcre });
 }
 
@@ -1008,7 +1008,7 @@ pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     crate::row!("eSoftVersion", true).check_arity(cx, call, args)?;
     let iconv = format!("glibc {}", clib::glibc_version_str());
     let (libdeflate, pcre) = match cx.ext::<SoftVersions>() {
-        Some(sv) => (sv.libdeflate, sv.pcre.clone()),
+        Some(sv) => (sv.libdeflate, (sv.pcre)()),
         None => {
             let (pmaj, pmin) = pcre2::version();
             ("", format!("{pmaj}.{pmin}"))

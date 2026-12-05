@@ -239,7 +239,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // R: platform.c:Init_R_Variables (.Machine, then .Platform)
     platform::init_machine(cx).expect("robigo: no room for .Machine");
     platform::init(cx).expect("robigo: no room for .Platform");
-    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string());
+    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
     // the message domains (main.c's BindDomain, in setup_Rmainloop); its
     // failure is R_Suicide's (stdout this early, status 2)
     if let Err(msg) = robigo_rtbuiltins::errors::bind_domain(cx) {
