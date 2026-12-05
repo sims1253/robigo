@@ -555,7 +555,7 @@ pub unsafe extern "C" fn dqrsl_(
         let cxb = job % 10 != 0;
         let mut qy_buf = if cqy { vec![0.0; n] } else { Vec::new() };
         let mut qty_buf = if cqty { vec![0.0; n] } else { Vec::new() };
-        let mut b_buf = if cb { vec![0.0; k] } else { Vec::new() };
+        let mut b_buf = if cb { sl(b, k).to_vec() } else { Vec::new() };
         let mut rsd_buf = if cr { vec![0.0; n] } else { Vec::new() };
         let mut xb_buf = if cxb { vec![0.0; n] } else { Vec::new() };
         let mut o = Qrsl::default();

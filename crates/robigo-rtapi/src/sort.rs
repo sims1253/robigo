@@ -292,9 +292,9 @@ unsafe fn qsort_body<T: Copy + PartialOrd>(v: *mut T, idx: *mut c_int, mut i: is
         let mut il = [0isize; 40];
         let mut iu = [0isize; 40];
         let mut r = 0.375f64;
-        let v = v.sub(1);
         let has_idx = !idx.is_null();
-        let idx = if has_idx { idx.sub(1) } else { idx };
+        let vp = |k: isize| v.offset(k - 1);
+        let ip = |k: isize| idx.offset(k - 1);
         let ii = i;
         let mut m = 1usize;
 
@@ -323,50 +323,50 @@ unsafe fn qsort_body<T: Copy + PartialOrd>(v: *mut T, idx: *mut c_int, mut i: is
                 Step::L20 => {
                     let mut k = i;
                     let ij = i + ((j - i) as f64 * r) as isize;
-                    let mut it = if has_idx { *idx.offset(ij) } else { 0 };
-                    let mut vt = *v.offset(ij);
-                    if *v.offset(i) > vt {
+                    let mut it = if has_idx { *ip(ij) } else { 0 };
+                    let mut vt = *vp(ij);
+                    if *vp(i) > vt {
                         if has_idx {
-                            *idx.offset(ij) = *idx.offset(i);
-                            *idx.offset(i) = it;
-                            it = *idx.offset(ij);
+                            *ip(ij) = *ip(i);
+                            *ip(i) = it;
+                            it = *ip(ij);
                         }
-                        *v.offset(ij) = *v.offset(i);
-                        *v.offset(i) = vt;
-                        vt = *v.offset(ij);
+                        *vp(ij) = *vp(i);
+                        *vp(i) = vt;
+                        vt = *vp(ij);
                     }
                     let mut l = j;
-                    if *v.offset(j) < vt {
+                    if *vp(j) < vt {
                         if has_idx {
-                            *idx.offset(ij) = *idx.offset(j);
-                            *idx.offset(j) = it;
-                            it = *idx.offset(ij);
+                            *ip(ij) = *ip(j);
+                            *ip(j) = it;
+                            it = *ip(ij);
                         }
-                        *v.offset(ij) = *v.offset(j);
-                        *v.offset(j) = vt;
-                        vt = *v.offset(ij);
-                        if *v.offset(i) > vt {
+                        *vp(ij) = *vp(j);
+                        *vp(j) = vt;
+                        vt = *vp(ij);
+                        if *vp(i) > vt {
                             if has_idx {
-                                *idx.offset(ij) = *idx.offset(i);
-                                *idx.offset(i) = it;
+                                *ip(ij) = *ip(i);
+                                *ip(i) = it;
                             }
-                            *v.offset(ij) = *v.offset(i);
-                            *v.offset(i) = vt;
-                            vt = *v.offset(ij);
+                            *vp(ij) = *vp(i);
+                            *vp(i) = vt;
+                            vt = *vp(ij);
                         }
                     }
                     loop {
                         loop {
                             l -= 1;
-                            if !(*v.offset(l) > vt) {
+                            if !(*vp(l) > vt) {
                                 break;
                             }
                         }
-                        let tt = if has_idx { *idx.offset(l) } else { 0 };
-                        let vtt = *v.offset(l);
+                        let tt = if has_idx { *ip(l) } else { 0 };
+                        let vtt = *vp(l);
                         loop {
                             k += 1;
-                            if !(*v.offset(k) < vt) {
+                            if !(*vp(k) < vt) {
                                 break;
                             }
                         }
@@ -374,11 +374,11 @@ unsafe fn qsort_body<T: Copy + PartialOrd>(v: *mut T, idx: *mut c_int, mut i: is
                             break;
                         }
                         if has_idx {
-                            *idx.offset(l) = *idx.offset(k);
-                            *idx.offset(k) = tt;
+                            *ip(l) = *ip(k);
+                            *ip(k) = tt;
                         }
-                        *v.offset(l) = *v.offset(k);
-                        *v.offset(k) = vtt;
+                        *vp(l) = *vp(k);
+                        *vp(k) = vtt;
                     }
                     m += 1;
                     if l - i <= j - k {
@@ -421,24 +421,24 @@ unsafe fn qsort_body<T: Copy + PartialOrd>(v: *mut T, idx: *mut c_int, mut i: is
                         step = Step::L80;
                         break;
                     }
-                    let it = if has_idx { *idx.offset(i + 1) } else { 0 };
-                    let vt = *v.offset(i + 1);
-                    if !(*v.offset(i) <= vt) {
+                    let it = if has_idx { *ip(i + 1) } else { 0 };
+                    let vt = *vp(i + 1);
+                    if !(*vp(i) <= vt) {
                         let mut k = i;
                         loop {
                             if has_idx {
-                                *idx.offset(k + 1) = *idx.offset(k);
+                                *ip(k + 1) = *ip(k);
                             }
-                            *v.offset(k + 1) = *v.offset(k);
+                            *vp(k + 1) = *vp(k);
                             k -= 1;
-                            if !(vt < *v.offset(k)) {
+                            if !(vt < *vp(k)) {
                                 break;
                             }
                         }
                         if has_idx {
-                            *idx.offset(k + 1) = it;
+                            *ip(k + 1) = it;
                         }
-                        *v.offset(k + 1) = vt;
+                        *vp(k + 1) = vt;
                         break;
                     }
                 },

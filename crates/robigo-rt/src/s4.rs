@@ -987,17 +987,18 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
 }
 
 /// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
-/// Returns the previous generic (`prim_generics[offset]`, or `R_NilValue`) without
-/// allocating on the R heap.
+/// Writes the previous generic (`prim_generics[offset]`) into `out` and returns `true`
+/// if one was present (or `false` when GNU R returns C `NULL`), without allocating on
+/// the R heap.
 // R: objects.c:do_set_prim_method
 pub fn do_set_prim_method(
     cx: &mut Cx,
     op: Root<'_>,
     code_bytes: &[u8],
-    fundef: Root<'_>,
-    mlist: Root<'_>,
+    fundef: Option<Root<'_>>,
+    mlist: Option<Root<'_>>,
     out: Out<'_>,
-) -> RResult<()> {
+) -> RResult<bool> {
     let code = match code_bytes {
         [b'c', ..] => PrimMethodState::NoMethods,
         [b'r', ..] => PrimMethodState::NeedsReset,
@@ -1019,30 +1020,40 @@ pub fn do_set_prim_method(
         _ => return Err(cx.error("invalid object: must be a primitive function")),
     };
     let mut to_release: Vec<Global> = Vec::new();
+    let fundef_present = fundef.filter(|f| f.bind(cx).sexptype() != NILSXP);
+    let mlist_present = mlist.filter(|m| m.bind(cx).sexptype() != NILSXP);
     let (prev_generic, need_generic) = {
         let table = s4(cx).prim_methods.borrow();
         let prev = table.get(offset).and_then(|e| e.generic.as_ref()).map(|g| g.bind(cx).sexp());
         let need = code != PrimMethodState::NoMethods
             && code != PrimMethodState::Suppressed
-            && fundef.bind(cx).sexptype() != NILSXP
+            && fundef_present.is_some()
             && prev.is_none();
         (prev, need)
     };
-    if need_generic && fundef.bind(cx).sexptype() != CLOSXP {
-        let tname = robigo_rtbuiltins::util::type_to_char(fundef.bind(cx));
-        return Err(cx.error(&format!(
-            "the formal definition of a primitive generic must be a function object (got type '{tname}')"
-        )));
+    if let (true, Some(f)) = (need_generic, fundef_present) {
+        if f.bind(cx).sexptype() != CLOSXP {
+            let tname = robigo_rtbuiltins::util::type_to_char(f.bind(cx));
+            return Err(cx.error(&format!(
+                "the formal definition of a primitive generic must be a function object (got type '{tname}')"
+            )));
+        }
     }
     // Root `prev_generic` in `out` before releasing its global handle if cleared.
-    match prev_generic {
-        // SAFETY: live global object of this isolate.
-        Some(sexp) => out.set(cx, unsafe { Ref::from_sexp(sexp, cx) }),
-        None => out.set(cx, cx.nil()),
-    }
-    let new_generic = need_generic.then(|| cx.global(fundef.bind(cx)));
+    let has_prev = match prev_generic {
+        Some(sexp) => {
+            // SAFETY: live global object of this isolate.
+            out.set(cx, unsafe { Ref::from_sexp(sexp, cx) });
+            true
+        }
+        None => {
+            out.set(cx, cx.nil());
+            false
+        }
+    };
+    let new_generic = if need_generic { fundef_present.map(|f| cx.global(f.bind(cx))) } else { None };
     let new_mlist =
-        (code == PrimMethodState::HasMethods && mlist.bind(cx).sexptype() != NILSXP).then(|| cx.global(mlist.bind(cx)));
+        if code == PrimMethodState::HasMethods { mlist_present.map(|m| cx.global(m.bind(cx))) } else { None };
     {
         let mut table = s4(cx).prim_methods.borrow_mut();
         if offset >= table.len() {
@@ -1070,7 +1081,7 @@ pub fn do_set_prim_method(
     for g in to_release {
         cx.release_global(g);
     }
-    Ok(())
+    Ok(has_prev)
 }
 
 /// `R_set_prim_method`.
@@ -1103,7 +1114,7 @@ pub fn set_prim_method(
         }
         return cx.build_scalar(out, Lgl(prev as i32));
     }
-    cx.scope(|cx, s| do_set_prim_method(cx, op, &code_bytes, fundef, mlist, s.out(cx)))?;
+    cx.scope(|cx, s| do_set_prim_method(cx, op, &code_bytes, Some(fundef), Some(mlist), s.out(cx)))?;
     out.set(cx, fname.bind(cx));
     Ok(())
 }

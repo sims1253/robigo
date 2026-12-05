@@ -641,13 +641,13 @@ entry! {
             return Ok(());
         }
         let (c, cc) = norm::pnorm_both(x, i_tail, log_p != 0);
-        // SAFETY: caller's contract per Rmath.h: `cum` and `ccum` point to writable doubles
-        // when requested by `i_tail` (0: lower, 1: upper, 2: both).
+        // R: nmath/pnorm.c:pnorm_both writes both *cum and *ccum for finite inputs.
+        // SAFETY: caller's contract per Rmath.h.
         unsafe {
-            if !cum.is_null() && i_tail != 1 {
+            if !cum.is_null() {
                 *cum = c;
             }
-            if !ccum.is_null() && i_tail != 0 {
+            if !ccum.is_null() {
                 *ccum = cc;
             }
         }

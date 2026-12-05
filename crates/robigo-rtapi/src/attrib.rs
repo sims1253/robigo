@@ -234,36 +234,30 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, ski
         if let Some(tag_r) = tag_r {
             let name = tag_r.bind(cx).as_sym().unwrap().name_bytes();
             if skip_tsp && name == b"class" {
-                let (has_ts, keep_count) = {
+                let has_ts = {
                     let cl = val_r.bind(cx);
-                    if let Some(sv) = cl.as_vector::<robigo_rtcore::Char<'_>>() {
-                        let mut found = false;
-                        let mut keep = 0usize;
-                        for i in 0..sv.len() {
-                            if sv.get(i).bytes() == b"ts" {
-                                found = true;
-                            } else {
-                                keep += 1;
-                            }
-                        }
-                        (found, keep)
-                    } else {
-                        (false, 0)
-                    }
+                    cl.as_vector::<robigo_rtcore::Char<'_>>()
+                        .is_some_and(|sv| (0..sv.len()).any(|i| sv.get(i).bytes() == b"ts"))
                 };
                 if !has_ts {
                     install_attrib(cx, s, ans, tag_r, val_r)?;
-                } else if keep_count == 0 {
+                } else if val_r.bind(cx).len().unwrap_or(0) <= 1 {
                     // dropping class attribute
                     is_object = false;
                     is_s4_object = false;
                 } else {
+                    // R: attrib.c:copyMostAttribNoTs allocates LENGTH(cl) - 1 (trailing unused entries stay NA).
                     let new_cl = s.capture(cx, |cx, o| {
                         cx.build(o, |cx| {
                             let sv = val_r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
-                            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(keep_count)?;
+                            let l = sv.len();
+                            let na = cx.na_string();
+                            let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(l - 1)?;
+                            for i in 0..l - 1 {
+                                v.set(i, na);
+                            }
                             let mut j = 0;
-                            for i in 0..sv.len() {
+                            for i in 0..l {
                                 let el = sv.get(i);
                                 if el.bytes() != b"ts" {
                                     v.set(j, el);
@@ -284,8 +278,15 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, ski
         }
         cur = next_r;
     }
-    // SAFETY: live object of this isolate, not NULL (checked above).
-    unsafe { ans.bind(cx).sexp().set_object(is_object) };
+    if skip_tsp {
+        // R: attrib.c:copyMostAttribNoTs — SET_OBJECT(ans, is_object)
+        // SAFETY: live object of this isolate, not NULL (checked above).
+        unsafe { ans.bind(cx).sexp().set_object(is_object) };
+    } else if is_object {
+        // R: attrib.c:copyMostAttrib — if (OBJECT(inp)) SET_OBJECT(ans, 1)
+        // SAFETY: live object of this isolate, not NULL (checked above).
+        unsafe { ans.bind(cx).sexp().set_object(true) };
+    }
     cx.set_s4_bit(ans, is_s4_object);
     Ok(())
 }

@@ -195,7 +195,7 @@ crate::entry! {
 
     /// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
     // R: objects.c:do_set_prim_method
-    [4] fn do_set_prim_method(op: Sexp, code_string: *const c_char, fundef: Sexp, mlist: Sexp) -> Sexp => |cx, s| {
+    [4] fn do_set_prim_method(op: Sexp, code_string: *const c_char, fundef: crate::entry::OrNull, mlist: crate::entry::OrNull) -> Sexp => |cx, s| {
         let code_bytes = if code_string.is_null() {
             &[][..]
         } else {
@@ -204,8 +204,13 @@ crate::entry! {
         };
         let o = s.out(cx);
         let r = o.root();
-        robigo_rt::s4::do_set_prim_method(cx, op, code_bytes, fundef, mlist, o)?;
-        Ok(r.bind(cx).sexp())
+        let has_prev = robigo_rt::s4::do_set_prim_method(cx, op, code_bytes, fundef, mlist, o)?;
+        if has_prev {
+            Ok(r.bind(cx).sexp())
+        } else {
+            // SAFETY: GNU R returns C NULL when prim_generics[offset] was unset.
+            Ok(unsafe { Sexp::from_ptr(std::ptr::null_mut()) })
+        }
     }
 
     /// `getPRIMNAME(object)` (`names.c:getPRIMNAME`).
