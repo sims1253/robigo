@@ -827,12 +827,39 @@ fn default_args<'s, const LOAD_CONST: bool>(
     let args = args_of(cx, s, call, value.is_some());
     let mut ev = Evaluated::new(cx, s, args.len() + 1 + value.is_some() as usize);
     ev.next(nil).set(cx, x.bind(cx));
-    // (read once: almost no step holds a code)
-    // SAFETY: a field of the rooted step.
-    let parts = unsafe { field(cx, step, S_PARTS).sexp().typ() } != NILSXP;
+    // (read once: almost no step holds a code; direct read avoids an
+    // out-of-line `field` call on the hot `x[i] <- v` path)
+    // SAFETY: `step` is a rooted plan step VECSXP of length `STEP_LEN`.
+    let has_parts = unsafe { *(step.bind(cx).sexp().std_data() as *const Sexp).add(S_PARTS) } != nil;
+    if has_parts {
+        eval_default_args_with_parts::<LOAD_CONST>(cx, step, args, rho, &mut ev)?;
+    } else {
+        for (a, tag) in args {
+            let o = ev.next(tag);
+            eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
+        }
+    }
+    if let Some(v) = value {
+        ev.next(st_value).set(cx, v.bind(cx));
+    }
+    Ok(ev)
+}
+
+/// [`default_args`]'s argument loop when the step carries its own index
+/// codes ([`S_PARTS`]). Kept out of [`default_args`] so the common
+/// no-parts path stays small.
+#[cold]
+#[inline(never)]
+fn eval_default_args_with_parts<'s, const LOAD_CONST: bool>(
+    cx: &mut Cx,
+    step: Root<'_>,
+    args: Vec<(Root<'s>, Sexp)>,
+    rho: Root<'_>,
+    ev: &mut Evaluated<'s>,
+) -> RResult<()> {
     for (j, (a, tag)) in args.into_iter().enumerate() {
         let o = ev.next(tag);
-        let part = if parts { step_part(cx, step, j) } else { Sexp::NULL };
+        let part = step_part(cx, step, j);
         if !part.is_null() {
             cx.scope(|cx, s| {
                 // SAFETY: a constant of the step, live with the plan.
@@ -843,10 +870,7 @@ fn default_args<'s, const LOAD_CONST: bool>(
         }
         eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
     }
-    if let Some(v) = value {
-        ev.next(st_value).set(cx, v.bind(cx));
-    }
-    Ok(ev)
+    Ok(())
 }
 
 /// The argument expressions of a step's call after `*tmp*` (a setter's
@@ -871,6 +895,7 @@ fn args_of<'s>(cx: &Cx, s: Scope<'s>, call: Root<'_>, setter: bool) -> Vec<(Root
 /// empty argument R_MissingArg; a constant itself. R_Visible as bcEval
 /// leaves it: a symbol's GETVAR sets it, a constant's LDCONST with
 /// `LOAD_CONST` (PUSHCONSTARG does not), a call's code sets its own.
+#[inline(always)]
 fn eval_arg<const LOAD_CONST: bool>(
     cx: &mut Cx,
     a: Root<'_>,
