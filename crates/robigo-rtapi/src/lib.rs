@@ -48,6 +48,7 @@ mod envir;
 mod errors;
 mod eval;
 mod gram;
+mod graphics;
 mod hashtab;
 mod internet;
 mod linpack;
@@ -56,6 +57,7 @@ mod nmath;
 mod rdynload;
 mod s4;
 mod sort;
+mod support;
 mod sysutils;
 mod trycatch;
 mod unwind;
@@ -121,6 +123,7 @@ use envir::*;
 use errors::*;
 use eval::*;
 use gram::*;
+use graphics::*;
 use hashtab::*;
 use internet::*;
 use linpack::*;
@@ -129,6 +132,7 @@ use nmath::*;
 use rdynload::*;
 use s4::*;
 use sort::*;
+use support::*;
 use sysutils::*;
 use trycatch::*;
 use unwind::*;
@@ -218,6 +222,7 @@ unsafe extern "C" {
     fn SETCADR();
     fn SETCADDR();
     fn SETCADDDR();
+    fn SETCAD4R();
     fn Rf_mkFalse();
     fn PRINTNAME();
     fn R_ExternalPtrAddr();
@@ -314,6 +319,7 @@ unsafe extern "C" {
     fn R_AllocStringBuffer();
     fn R_FreeStringBuffer();
     fn Rconn_printf();
+    fn GEXspline();
     static ptr_do_dataentry: *const std::ffi::c_void;
     static ptr_do_dataviewer: *const std::ffi::c_void;
     static ptr_do_selectlist: *const std::ffi::c_void;
@@ -329,7 +335,7 @@ exports! {
         UNSET_S4_OBJECT NO_REFERENCES MAYBE_SHARED MARK_NOT_MUTABLE ANY_ATTRIB SET_ATTRIB CLEAR_ATTRIB LOGICAL LOGICAL_RO INTEGER
         INTEGER_RO REAL REAL_RO COMPLEX COMPLEX_RO RAW RAW_RO R_CHAR STRING_ELT VECTOR_ELT SET_STRING_ELT
         SET_VECTOR_ELT CAR CDR TAG CAAR CDAR CADR CDDR CDDDR CADDR CADDDR CAD4R CAD5R SETCAR SETCDR SET_TAG
-        SETCADR SETCADDR SETCADDDR PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
+        SETCADR SETCADDR SETCADDDR SETCAD4R PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
         R_SetExternalPtrAddr R_SetExternalPtrTag R_SetExternalPtrProtected R_ExternalPtrAddrFn R_WeakRefKey
         R_WeakRefValue Rf_protect Rf_unprotect R_ProtectWithIndex R_Reprotect Rf_unprotect_ptr Rprintf REprintf
         Rvprintf REvprintf R_ClosureFormals R_ClosureBody R_ClosureEnv R_ClosureExpr ALTREP ALTREP_CLASS
@@ -404,7 +410,7 @@ exports! {
         Rf_isMatrix Rf_isArray Rf_isDataFrame R_pow R_pow_di;
     // envir.rs (envir.c, dstruct.c, R 4.6 resizable vectors & bindings & dots)
     (leaf), false => R_isResizable R_maxLength R_GetVarLocMISSING;
-    (entry 1), true => R_duplicateAsResizable R_EnvironmentIsLocked Rf_envlength R_DotsExist R_DotsLength
+    (entry 1), true => R_duplicateAsResizable R_EnvironmentIsLocked Rf_envlength Rf_envxlength R_DotsExist R_DotsLength
         R_DotsNames R_IsNamespaceEnv R_NamespaceEnvSpec R_getRegisteredNamespace R_FindNamespace R_ParentEnv;
     (entry 2), true => R_allocResizableVector R_resizeVector R_GetBindingType R_MakeMissingBinding
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
@@ -441,7 +447,7 @@ exports! {
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
         IS_ASCII IS_UTF8 ENC_KNOWN SET_TYPEOF R_FreeStringBuffer;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
-        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf;
+        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print R_FlushConsole R_ProcessEvents R_Busy
         R_ClearerrConsole Ri18n_wctype Ri18n_iswctype;
@@ -469,7 +475,7 @@ exports! {
     // Rdynload.c's registration API (rdynload.rs): R_registerRoutines may
     // raise its error; the setters touch only the record
     (entry 5), true => R_registerRoutines;
-    (entry 3), true => R_RegisterCCallable;
+    (entry 3), true => R_RegisterCCallable R_FindSymbol;
     (entry 2), true => R_GetCCallable;
     (leaf), false => R_useDynamicSymbols R_forceSymbols;
     // registration.c: base's routines (rdynload.rs)
@@ -517,6 +523,39 @@ exports! {
     // sort.rs (sort.c, qsort.c)
     (leaf), false => R_isort R_rsort R_csort rsort_with_index revsort Rf_revsort iPsort Rf_iPsort rPsort
         Rf_rPsort cPsort Rf_cPsort R_qsort R_qsort_int R_qsort_I R_qsort_int_I;
+    // support.rs: per-isolate globals, file/gz/iconv/mbcs/format, headless stubs
+    (leaf), false => robigo_rtapi_R_Home robigo_rtapi_R_TempDir robigo_rtapi_R_Visible robigo_rtapi_utf8locale
+        robigo_rtapi_known_to_be_latin1 robigo_rtapi_OutDec robigo_rtapi_R_interrupts_suspended
+        robigo_rtapi_R_interrupts_pending robigo_rtapi_max_contour_segments
+        R_fopen R_popen R_system R_tmpnam R_gzopen R_gzgets R_gzclose Riconv_open Riconv Riconv_close
+        locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid
+        Ri18n_wcwidth Rf_formatReal Rf_formatComplex Rf_EncodeLogical Rf_EncodeInteger
+        Rf_EncodeReal0 Rf_EncodeComplex R_cairoCdynload;
+    (entry 0), true => do_bmVersion;
+    (entry 1), true => Rf_asRboolean Rf_translateCharFP;
+    (entry 4), true => do_X11 do_saveplot;
+    // graphics/: pure-Rust GNU R 4.6.2 Graphics Engine
+    (leaf), false => robigo_rtapi_baseRegisterIndex Rg_set_col_ptrs Rf_NoDevices Rf_NumDevices Rf_curDevice
+        Rf_nextDevice Rf_prevDevice GEgetDevice GEfreeDD R_GE_checkVersionOrDie GEdirtyDevice GErecording
+        GEMode GENewPage GESetClip GECircle GELine GERect GEPolygon GEPolyline GEPath GERaster GECap
+        GEStrWidth GEStrHeight GEText GESymbol R_GE_rasterInterpolate
+        GEExpressionWidth GEExpressionHeight GEMathText;
+    (entry 0), true => R_CheckDeviceAvailable GEcreateDD GEcurrentDevice;
+    (entry 1), true => GEcreateDevDesc Rf_selectDevice Rf_killDevice GEkillDevice Rf_NewFrameConfirm
+        GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget GE_LTYget GEstring_to_pch
+        robigo_rtapi_ge_xspline
+        Rf_col2name R_GE_str2col R_GE_patternType R_GE_linearGradientX1 R_GE_linearGradientY1
+        R_GE_linearGradientX2 R_GE_linearGradientY2 R_GE_linearGradientNumStops R_GE_linearGradientExtend
+        R_GE_radialGradientCX1 R_GE_radialGradientCY1 R_GE_radialGradientR1 R_GE_radialGradientCX2
+        R_GE_radialGradientCY2 R_GE_radialGradientR2 R_GE_radialGradientNumStops R_GE_radialGradientExtend
+        R_GE_tilingPatternFunction R_GE_tilingPatternX R_GE_tilingPatternY R_GE_tilingPatternWidth
+        R_GE_tilingPatternHeight R_GE_clipPathFillRule R_GE_maskType R_GE_glyphFontPSname;
+    (entry 2), true => GEregisterSystem GE_LENDpar GE_LJOINpar GE_LTYpar R_GE_linearGradientStop
+        R_GE_linearGradientColour R_GE_radialGradientStop R_GE_radialGradientColour;
+    (entry 3), true => GEaddDevice2f GErecordGraphicOperation Rf_eval_with_gd Rf_RGBpar3 Rf_GPretty;
+    (entry 4), true => do_getGraphicsEvent do_getGraphicsEventEnv do_setGraphicsEventEnv
+        do_getSnapshot do_playSnapshot Rf_CreateAtVector do_contourLines;
+    (entry 5), true => Rf_GAxisPars;
 }
 
 /// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,
@@ -567,6 +606,8 @@ pub fn install(cx: &mut Cx) {
     dotcode::install(cx);
     connections::install(cx);
     trycatch::install(cx);
+    support::install(cx);
+    graphics::state::install(cx);
 }
 
 /// The layout `api.c` was compiled with (the table of its

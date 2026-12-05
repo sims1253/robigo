@@ -938,7 +938,7 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 /// `appl/pretty.c:R_pretty`: the "pretty" interval algorithm.
 // R: appl/pretty.c:R_pretty
 #[allow(clippy::too_many_arguments)]
-fn r_pretty(
+pub fn r_pretty(
     cx: &mut Cx,
     lo: &mut f64,
     up: &mut f64,

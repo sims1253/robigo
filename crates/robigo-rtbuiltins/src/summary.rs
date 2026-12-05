@@ -58,6 +58,22 @@ const SUMMARY: [Generic; 5] = [
     Generic::group("Summary", "prod"),
 ];
 
+const RANGE_GENERIC: Generic = Generic::group("Summary", "range");
+
+/// `range(..., na.rm = FALSE, finite = FALSE)`: dispatches `Summary::range`,
+/// else calls `range.default` (R: `summary.c:do_range`).
+// R: summary.c:do_range
+pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let Dispatched::Default(out) = summary_dispatch(cx, &RANGE_GENERIC, call, args, env, out)? else {
+        return Ok(());
+    };
+    cx.scope(|cx, s| {
+        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"range.default")?.into())))?;
+        let fun = s.capture(cx, |cx, o| cx.find_fun3(sym, env, Some(call), o))?;
+        cx.apply(call, fun, args, env, out)
+    })
+}
+
 /// The integer (or logical) data of a summary's argument: one of robigo's
 /// compact sequences is read by element (`ITERATE_BY_REGION`), not
 /// expanded.
@@ -66,6 +82,84 @@ fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
         a.as_vector::<i32>().expect("robigo: a compact integer sequence").elements()
     } else {
         std::borrow::Cow::Borrowed(a.as_ints().unwrap())
+    }
+}
+
+/// `.Internal(mean(x))`: two-pass mean (R: `summary.c:do_mean`).
+// R: summary.c:do_mean
+pub fn do_mean(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("mean", true).check_arity(cx, call, args)?;
+    let x = args.get(cx, 0);
+    match x.sexptype() {
+        LGLSXP | INTSXP => {
+            let v = int_data(x);
+            let n = v.len();
+            if n == 0 {
+                return cx.build(out, |cx| Ok(cx.alloc_copy(&[f64::NAN])?.finish().into()));
+            }
+            let mut s = 0.0f64;
+            for &elt in v.iter() {
+                if elt == crate::kernel::arith::NA_INTEGER {
+                    return cx.build(out, |cx| Ok(cx.alloc_copy(&[crate::kernel::arith::NA_REAL])?.finish().into()));
+                }
+                s += elt as f64;
+            }
+            let mean = s / (n as f64);
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[mean])?.finish().into()))
+        }
+        REALSXP => {
+            use robigo_numerics::ldouble::LDouble;
+            let v = x.as_vector::<f64>().unwrap().elements();
+            let n = v.len();
+            if n == 0 {
+                return cx.build(out, |cx| Ok(cx.alloc_copy(&[f64::NAN])?.finish().into()));
+            }
+            let nf = LDouble::from_f64(n as f64);
+            let s = LDouble::from_f64(0.0).sum_from(&v);
+            let mut mean = s / nf;
+            if mean.to_f64().is_finite() {
+                let t = mean.sum_dev(&v);
+                mean += t / nf;
+            }
+            let res = mean.to_f64();
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
+        }
+        CPLXSXP => {
+            use robigo_numerics::ldouble::LDouble;
+            let v = x.as_vector::<robigo_rtcore::Rcomplex>().unwrap().elements();
+            let n = v.len();
+            if n == 0 {
+                return cx.build(out, |cx| {
+                    Ok(cx.alloc_copy(&[robigo_rtcore::Rcomplex { r: f64::NAN, i: f64::NAN }])?.finish().into())
+                });
+            }
+            let nf = LDouble::from_f64(n as f64);
+            let mut sr = LDouble::from_f64(0.0);
+            let mut si = LDouble::from_f64(0.0);
+            for &elt in v.iter() {
+                sr += LDouble::from_f64(elt.r);
+                si += LDouble::from_f64(elt.i);
+            }
+            let mut mr = sr / nf;
+            let mut mi = si / nf;
+            if mr.to_f64().is_finite() && mi.to_f64().is_finite() {
+                let mut tr = LDouble::from_f64(0.0);
+                let mut ti = LDouble::from_f64(0.0);
+                for &elt in v.iter() {
+                    tr += LDouble::from_f64(elt.r) - mr;
+                    ti += LDouble::from_f64(elt.i) - mi;
+                }
+                mr += tr / nf;
+                mi += ti / nf;
+            }
+            cx.build(out, |cx| {
+                Ok(cx.alloc_copy(&[robigo_rtcore::Rcomplex { r: mr.to_f64(), i: mi.to_f64() }])?.finish().into())
+            })
+        }
+        _ => {
+            cx.warning("argument is not numeric or logical: returning NA")?;
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[crate::kernel::arith::NA_REAL])?.finish().into()))
+        }
     }
 }
 

@@ -421,6 +421,8 @@ pub static BUILTINS: &[Builtin] = &[
     row("Sys.glob", glob::do_glob, 0, 11, 2, FUNCALL, External),
     op!("min", 2, summary::do_summary, 1, -1, FUNCALL, Pure),
     op!("max", 3, summary::do_summary, 1, -1, FUNCALL, Pure),
+    row("mean", summary::do_mean, 0, 11, 1, FUNCALL, Pure),
+    row("range", summary::do_range, 0, 1, -1, FUNCALL, Pure),
     // cum.c
     op!("cumsum", 1, cum::do_cum, 1, 1, FUNCALL, Pure),
     op!("cumprod", 2, cum::do_cum, 1, 1, FUNCALL, Pure),

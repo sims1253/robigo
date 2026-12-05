@@ -489,66 +489,119 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             a[0] = list.bind(cx).sexp().as_ptr().cast();
             1
         };
+        if two {
+            crate::support::sync_visible_to_c(cx);
+        }
         let w = call_routine(cx, call, r.fun, &mut a, n)?;
+        if two {
+            crate::support::sync_visible_from_c(cx);
+        }
         set_result(cx, call, out, w)
     })
 }
 
-/// `devices.c:GEcurrentDevice()` when no graphics device is active yet:
-/// tries `getOption("device")` as GNU R does, and raises GNU R's exact error.
+/// `devices.c:GEcurrentDevice()`: returns the active graphics device,
+/// opening the default device from `getOption("device")` if none is open.
 // R: devices.c:GEcurrentDevice
-fn check_current_device(cx: &mut Cx) -> RResult<()> {
-    cx.scope(|cx, s| {
-        let defdev = robigo_rtbuiltins::options::get_option(cx, s, b"device")?;
-        let t = defdev.bind(cx).sexptype();
-        if t == STRSXP && defdev.bind(cx).len().unwrap_or(0) > 0 {
-            let name_bytes: Vec<u8> = {
-                let sv = defdev.bind(cx).as_vector::<Char<'_>>().unwrap();
-                robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
-                    .map(|b| b.into_owned())
-                    .map_err(|e| e.to_string())
-            }
-            .map_err(|e| cx.error(&e))?;
-            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&name_bytes)?.into())))?;
-            let global = s.root(cx, cx.global_env());
-            let found = s.capture(cx, |cx, o| cx.find_var(sym, global, o))?;
-            if found.bind(cx).sexp() != cx.unbound().sexp() {
-                let lang = s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang1(sym.bind(cx))))?;
-                let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, lang, global, o))?;
-            } else {
-                return Err(cx.error("no active or default device"));
-            }
-        } else if t == CLOSXP {
-            let global = s.root(cx, cx.global_env());
-            let lang = s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang1(defdev.bind(cx))))?;
-            let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, lang, global, o))?;
-        } else {
-            return Err(cx.error("no active or default device"));
-        }
-        Err(cx.error("no active device and default getOption(\"device\") is invalid"))
-    })
+fn check_current_device(cx: &mut Cx) -> RResult<*mut crate::graphics::abi::GEDevDesc> {
+    crate::graphics::devices::current_device_impl(cx)
 }
 
-/// `.Call.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, then runs `.Call`.
+/// Build a pairlist of the evaluated `args` (with names) for display-list recording.
+fn args_to_pairlist<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>) -> RResult<Root<'s>> {
+    let mut list = s.root(cx, cx.nil());
+    for i in (0..args.len()).rev() {
+        let val = args.root(i);
+        let tag = args.name(cx, i).map(|n| s.root(cx, n));
+        list = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| match tag {
+                Some(t) => cx.cons_tagged(val.bind(cx), list.bind(cx), t.bind(cx).as_sym().unwrap()),
+                None => cx.cons(val.bind(cx), list.bind(cx)),
+            })
+        })?;
+    }
+    Ok(list)
+}
+
+/// Whether `dd` is still registered in the isolate's live device table
+/// (a callback like `dev.off()` can force-unlock and free a device).
+fn is_device_alive(cx: &Cx, dd: *mut crate::graphics::abi::GEDevDesc) -> bool {
+    !dd.is_null() && crate::graphics::state::find_device_index(crate::graphics::state::graphics_state(cx), dd) != 0
+}
+
+/// `.Call.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, locks the device
+/// during the call, runs `.Call`, and records on the display list if active.
 // R: dotcode.c:do_dotcallgr
 fn do_dotcall_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    check_current_device(cx)?;
-    do_dotcall(cx, call, args, env, out)
+    let dd = check_current_device(cx)?;
+    // SAFETY: live GEDevDesc; lock signals active graphics call.
+    let saved_lock = unsafe { (*dd).lock };
+    // SAFETY: live GEDevDesc.
+    unsafe { (*dd).lock = 1 };
+    let res = do_dotcall(cx, call, args, env, out);
+    if is_device_alive(cx, dd) {
+        // SAFETY: verified still in live device table.
+        unsafe { (*dd).lock = saved_lock };
+    }
+    res?;
+    if !is_device_alive(cx, dd) {
+        return Ok(());
+    }
+    // SAFETY: verified still in live device table.
+    let should_rec = unsafe { (*dd).display_list_on != 0 && (*dd).record_graphics != 0 };
+    if should_rec {
+        cx.scope(|cx, s| {
+            if let Some(op) = robigo_rt::prims::primitive(cx, ".Call.graphics") {
+                let op_r = s.root(cx, op);
+                let plist = args_to_pairlist(cx, s, args)?;
+                crate::graphics::engine::record_graphic_op_impl(cx, op_r, plist, dd)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
-/// `.External.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, then runs `.External`.
+/// `.External.graphics(.NAME, ...)`: checks `GEcurrentDevice()`, locks the
+/// device during the call, runs `.External`, and records on the display list.
 // R: dotcode.c:do_Externalgr
 fn do_external_gr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    check_current_device(cx)?;
-    do_external(cx, call, args, env, out)
+    let dd = check_current_device(cx)?;
+    // SAFETY: live GEDevDesc; lock signals active graphics call.
+    let saved_lock = unsafe { (*dd).lock };
+    // SAFETY: live GEDevDesc.
+    unsafe { (*dd).lock = 1 };
+    let res = do_external(cx, call, args, env, out);
+    if is_device_alive(cx, dd) {
+        // SAFETY: verified still in live device table.
+        unsafe { (*dd).lock = saved_lock };
+    }
+    res?;
+    if !is_device_alive(cx, dd) {
+        return Ok(());
+    }
+    // SAFETY: verified still in live device table.
+    let should_rec = unsafe { (*dd).display_list_on != 0 && (*dd).record_graphics != 0 };
+    if should_rec {
+        cx.scope(|cx, s| {
+            if let Some(op) = robigo_rt::prims::primitive(cx, ".External.graphics") {
+                let op_r = s.root(cx, op);
+                let plist = args_to_pairlist(cx, s, args)?;
+                crate::graphics::engine::record_graphic_op_impl(cx, op_r, plist, dd)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// `.Internal(recordGraphics(expr, list, env))`: checks `GEcurrentDevice()`,
-/// then evaluates `expr` in a fresh environment populated from `list` with
-/// parent `env`.
+/// locks the device and disables nested display-list recording while evaluating
+/// `expr` in a fresh environment populated from `list` with parent `env`, then
+/// records the `recordGraphics` call itself on the display list.
 // R: engine.c:do_recordGraphics
 fn do_record_graphics(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    check_current_device(cx)?;
+    let dd = check_current_device(cx)?;
     robigo_rt::prims::check_arity(cx, call, args.len(), "recordGraphics", 3, true)?;
     let code_t = args.get(cx, 0).sexptype();
     if code_t != LANGSXP && code_t != NILSXP {
@@ -564,7 +617,15 @@ fn do_record_graphics(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if parent_t != ENVSXP {
         return Err(cx.error("'env' argument must be an environment"));
     }
-    cx.scope(|cx, s| {
+    // SAFETY: live GEDevDesc; lock signals active graphics call, and disabling
+    // `record_graphics` prevents inner drawing calls from being recorded separately.
+    let (saved_lock, saved_rec) = unsafe { ((*dd).lock, (*dd).record_graphics) };
+    // SAFETY: live GEDevDesc.
+    unsafe {
+        (*dd).lock = 1;
+        (*dd).record_graphics = 0;
+    }
+    let eval_res = cx.scope(|cx, s| {
         let code = args.root(0);
         let list = args.root(1);
         let parent = args.root(2);
@@ -595,7 +656,31 @@ fn do_record_graphics(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             }
         }
         robigo_rt::eval(cx, code, evalenv, out)
-    })
+    });
+    if is_device_alive(cx, dd) {
+        // SAFETY: verified still in live device table.
+        unsafe {
+            (*dd).lock = saved_lock;
+            (*dd).record_graphics = saved_rec;
+        }
+    }
+    eval_res?;
+    if !is_device_alive(cx, dd) {
+        return Ok(());
+    }
+    // SAFETY: verified still in live device table.
+    let should_rec = unsafe { (*dd).display_list_on != 0 && (*dd).record_graphics != 0 };
+    if should_rec {
+        cx.scope(|cx, s| {
+            if let Some(op) = robigo_rt::prims::internal(cx, "recordGraphics") {
+                let op_r = s.root(cx, op);
+                let plist = args_to_pairlist(cx, s, args)?;
+                crate::graphics::engine::record_graphic_op_impl(cx, op_r, plist, dd)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// `.Internal(is.loaded(symbol, PACKAGE, type))`.

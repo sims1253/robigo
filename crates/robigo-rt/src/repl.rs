@@ -1057,13 +1057,21 @@ fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
     std::process::exit(status)
 }
 
-/// What `Rstd_CleanUp` does after its save action ([`clean_up`]): the
-/// exit finalizers, then `R_CleanTempDir` (the session's temporary directory), then the
-/// deferred warnings unless it is R_Suicide's (SA_SUICIDE), then the
+/// Optional per-isolate cleanup callback invoked before tempdir removal
+/// (used by `robigo-rtapi` to close open graphics devices on session exit).
+pub struct ExitCleanupHook(pub fn(&mut Cx));
+
+/// What `Rstd_CleanUp` does after its save action ([`clean_up`]): the exit
+/// finalizers, then graphics device shutdown (the [`ExitCleanupHook`], skipped
+/// for R_Suicide), then `R_CleanTempDir` (the session's temporary directory),
+/// then the deferred warnings unless it is R_Suicide's (SA_SUICIDE), then the
 /// console flushed. The caller ends the process with its status.
 // R: unix/sys-std.c:Rstd_CleanUp
 fn clean_up_tail(cx: &mut Cx, suicide: bool) {
     crate::fin::run_exit_finalizers(cx);
+    if !suicide && let Some(hook) = cx.ext::<ExitCleanupHook>().map(|h| h.0) {
+        hook(cx);
+    }
     // R_CleanTempDir: the session's temporary directory removed
     robigo_rtbuiltins::sysutils::clean_temp_dir(cx);
     if !suicide {

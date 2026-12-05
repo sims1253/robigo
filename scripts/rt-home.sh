@@ -95,7 +95,7 @@ mkdir -p "$tmp/library/base/R"
   sed -e "s:@WHICH@:$which_path:" > "$tmp/library/base/R/base"
 cat "$lib/profile/Common.R" "$lib/profile/Rprofile.unix" > "$tmp/library/base/R/Rprofile"
 desc base
-for pkg in compiler tools; do
+for pkg in compiler tools graphics; do
   mkdir -p "$tmp/library/$pkg/R"
   desc "$pkg"
   cp "$lib/$pkg/NAMESPACE" "$tmp/library/$pkg/NAMESPACE"
@@ -118,6 +118,17 @@ for d in Sweave doc misc; do
   cp "$lib/utils/inst/$d"/* "$tmp/library/utils/$d/"
 done
 iconv -l > "$tmp/library/utils/iconvlist" 2> /dev/null || touch "$tmp/library/utils/iconvlist"
+# grDevices: R/*.R and R/unix/*.R, plus inst/{afm,enc,fonts,icc} (afm/*.afm gzipped)
+mkdir -p "$tmp/library/grDevices/R"
+desc grDevices
+cp "$lib/grDevices/NAMESPACE" "$tmp/library/grDevices/NAMESPACE"
+# shellcheck disable=SC2046
+(cd "$lib/grDevices" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/grDevices/R/grDevices"
+for sub in afm enc fonts/Roboto fonts/Montserrat/static icc; do
+  mkdir -p "$tmp/library/grDevices/$sub"
+  cp -p "$lib/grDevices/inst/$sub"/* "$tmp/library/grDevices/$sub/"
+done
+gzip -9f "$tmp/library/grDevices/afm"/*.afm
 # R: share/Makefile.in install-sources: each glob in its order, expanded once
 # against the tarball's share/ (installdirs makes each one's directory)
 share_globs=('R/*.R' 'bibliographies/*.R' 'dictionaries/*.txt' 'encodings/*' 'java/*' 'licenses/*'
@@ -174,6 +185,18 @@ for f in init io size sock stubs utils hashtab; do
     -I"$tmp/include" -I"$src/src/main" -I"$lib/utils/src" -c "$lib/utils/src/$f.c" -o "$tmp/build/utils/$f.o"
 done
 "$cc" -shared -o "$tmp/library/utils/libs/utils.so" "$tmp/build/utils"/*.o -llzma
+mkdir -p "$tmp/build/grDevices" "$tmp/library/grDevices/libs"
+for f in axis_scales.c chull.c devices.c init.c stubs.c colors.c clippath.c patterns.c mask.c group.c devCairo.c devPicTeX.c devPS.c devQuartz.c; do
+  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
+    -I"$tmp/include" -I"$lib/grDevices/src" -c "$lib/grDevices/src/$f" -o "$tmp/build/grDevices/${f%.c}.o"
+done
+"$cc" -shared -o "$tmp/library/grDevices/libs/grDevices.so" "$tmp/build/grDevices"/*.o -lz -lm
+mkdir -p "$tmp/build/graphics" "$tmp/library/graphics/libs"
+for f in init.c base.c graphics.c par.c plot.c plot3d.c stem.c; do
+  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
+    -I"$tmp/include" -I"$src/src/main" -I"$lib/graphics/src" -c "$lib/graphics/src/$f" -o "$tmp/build/graphics/${f%.c}.o"
+done
+"$cc" -shared -o "$tmp/library/graphics/libs/graphics.so" "$tmp/build/graphics"/*.o -lm
 rm -rf "$tmp/build"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"

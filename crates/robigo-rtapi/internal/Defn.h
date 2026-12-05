@@ -14,18 +14,27 @@
 #define DEFN_H_
 #endif
 
+#include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 #include <R.h>
 #include <Rinternals.h>
+#include <R_ext/Visibility.h>
 #include_next <Defn.h>
 
 #define MAXELTSIZE 8192                        /* 85 */
 #define FILESEP "/"                            /* 993 (Unix) */
+#ifdef PATH_MAX
+#define R_PATH_MAX PATH_MAX                    /* 1150 */
+#else
+#define R_PATH_MAX 5000                        /* 1153 */
+#endif
 #define streql(s, t) (!strcmp((s), (t)))       /* 1498 */
 #define R_EOF -1                               /* 1531 */
+#define Rexp10(x) pow(10.0, (x))               /* 2589 */
 
 /* the symbols (1553-1554) */
 #define R_SrcfileSymbol (robigo_cg->R_SrcfileSymbol)
@@ -46,9 +55,6 @@ _Static_assert(sizeof(((struct robigo_cglobals *) 0)->R_ParseContext) == PARSE_C
 /* the locale's (1680, 1682) */
 #define mbcslocale (robigo_cg->mbcslocale)
 #define R_MB_CUR_MAX (robigo_cg->R_MB_CUR_MAX)
-/* robigo-rt isolates run under C.UTF-8 or C (never latin1); revisit if a
- * latin1 locale is ever added. */
-#define known_to_be_latin1 0
 
 /* contexts (1864, 1895, 2310, 2312) */
 #define begincontext Rf_begincontext
@@ -71,15 +77,87 @@ int R_closedir(R_DIR *rdir);
 SEXP Rf_findVar(SEXP, SEXP);
 SEXP R_NewHashedEnv(SEXP, int);
 
-/* multibyte strings (1949, 2444-2456) */
+/* multibyte strings (1949, 2425-2456, 2512) */
 #define Mbrtowc Rf_mbrtowc
 #define mbs_init(x) memset(x, 0, sizeof(mbstate_t))
+#define mbcsToUcs2 Rf_mbcsToUcs2
+#define mbcsValid Rf_mbcsValid
+#define strIsASCII Rf_strIsASCII
+#define translateCharFP Rf_translateCharFP
+#define ucstoutf8 Rf_ucstoutf8
+#define utf8clen Rf_utf8clen
+#define utf8toucs Rf_utf8toucs
+#define utf8towcs Rf_utf8towcs
+typedef unsigned short R_ucs2_t;
 SEXP Rf_installTrChar(SEXP);
 #define wtransChar Rf_wtransChar
 const wchar_t *Rf_wtransChar(SEXP);
 size_t Mbrtowc(wchar_t *wc, const char *s, size_t n, mbstate_t *ps);
 char *Rf_strchr(char *s, int c);
 const char *Rf_strchr_const(const char *s, int c);
+Rboolean Rf_strIsASCII(const char *str);
+int Rf_utf8clen(char c);
+size_t Rf_mbcsToUcs2(const char *in, R_ucs2_t *out, int nout, int enc);
+size_t Rf_utf8toucs(wchar_t *wc, const char *s);
+size_t Rf_utf8towcs(wchar_t *wc, const char *s, size_t n);
+size_t Rf_ucstoutf8(char *s, const unsigned int wc);
+Rboolean Rf_mbcsValid(const char *str);
+const char *Rf_translateCharFP(SEXP);
+extern const char *locale2charset(const char *);
+
+/* process / pipes (1843, 1846) */
+FILE *R_popen(const char *, const char *);
+int R_system(const char *);
+
+/* per-isolate globals reached via leaf getters (L6) */
+char *robigo_rtapi_R_Home(void);
+const char *robigo_rtapi_R_TempDir(void);
+Rboolean *robigo_rtapi_R_Visible(void);
+Rboolean robigo_rtapi_utf8locale(void);
+Rboolean robigo_rtapi_known_to_be_latin1(void);
+const char *robigo_rtapi_OutDec(void);
+Rboolean *robigo_rtapi_R_interrupts_suspended(void);
+int *robigo_rtapi_R_interrupts_pending(void);
+unsigned int robigo_rtapi_max_contour_segments(void);
+
+#define R_Home (robigo_rtapi_R_Home())
+#define R_TempDir (robigo_rtapi_R_TempDir())
+#define R_Visible (*robigo_rtapi_R_Visible())
+#define utf8locale (robigo_rtapi_utf8locale())
+#define known_to_be_latin1 (robigo_rtapi_known_to_be_latin1())
+#define OutDec (robigo_rtapi_OutDec())
+#define R_interrupts_suspended (*robigo_rtapi_R_interrupts_suspended())
+#define R_interrupts_pending (*robigo_rtapi_R_interrupts_pending())
+#define max_contour_segments (robigo_rtapi_max_contour_segments())
+
+/* interrupt suspension (2537, also suppresses GraphicsDevice.h's fallback) */
+extern void Rf_onintr(void);
+#define BEGIN_SUSPEND_INTERRUPTS do { \
+    Rboolean __oldsusp__ = R_interrupts_suspended; \
+    R_interrupts_suspended = TRUE;
+#define END_SUSPEND_INTERRUPTS R_interrupts_suspended = __oldsusp__; \
+    if (R_interrupts_pending && !R_interrupts_suspended) \
+        Rf_onintr(); \
+} while(0)
+
+/* ../../main/print.c (2096-2112) */
+typedef struct {
+    int width;
+    int na_width;
+    int na_width_noquote;
+    int digits;
+    int scipen;
+    int gap;
+    int quote;
+    int right;
+    int max;
+    SEXP na_string;
+    SEXP na_string_noquote;
+    int useSource;
+    int cutoff;
+    SEXP env;
+    SEXP callArgs;
+} R_PrintData;
 
 /* stats / methods internals */
 int robigo_rtapi_num_math_threads(void);
@@ -120,24 +198,6 @@ void sortVector(SEXP, Rboolean);
 SEXP Rf_matchE(SEXP, SEXP, int, SEXP);
 #define PrintDefaults Rf_PrintDefaults
 void PrintDefaults(void);
-
-typedef struct {
-    int width;
-    int na_width;
-    int na_width_noquote;
-    int digits;
-    int scipen;
-    int gap;
-    int quote;
-    int right;
-    int max;
-    SEXP na_string;
-    SEXP na_string_noquote;
-    int useSource;
-    int cutoff;
-    SEXP env;
-    SEXP callArgs;
-} R_PrintData;
 
 /* object.size (205-227, 1043, 1291-1304, 2423): GNU R 4.6.2 LP64 sizes */
 typedef size_t R_size_t;

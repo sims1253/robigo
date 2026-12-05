@@ -364,6 +364,16 @@ entry! {
         Ok(env_len(cx, r) as c_int)
     }
 
+    /// `Rf_envxlength(rho)`: `R_xlen_t` length of an environment.
+    // R: envir.c:envxlength
+    [1] fn Rf_envxlength(rho: Sexp) -> isize => |cx, _s| {
+        let r = rho.bind(cx);
+        if r.sexptype() != ENVSXP {
+            return Err(cx.error("argument is not an environment"));
+        }
+        Ok(env_len(cx, r) as isize)
+    }
+
     // ---- R 4.6 dots API (envir.c) ------------------------------------------
 
     /// `R_DotsExist(env)`.

@@ -1171,3 +1171,60 @@ pub fn do_fileinfo(
         Ok(ans.finish().into())
     })
 }
+
+/// `.Internal(capabilities())`: 19-element named logical vector (R: `platform.c:do_capabilities`).
+// R: platform.c:do_capabilities
+pub fn do_capabilities(
+    cx: &mut Cx,
+    call: robigo_rtcore::Root<'_>,
+    args: robigo_rtcore::Args<'_>,
+    _env: robigo_rtcore::Root<'_>,
+    out: robigo_rtcore::Out<'_>,
+) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "capabilities", 0, true)?;
+    const CAPS: &[(&[u8], bool)] = &[
+        (b"jpeg", false),
+        (b"png", false),
+        (b"tiff", false),
+        (b"tcltk", false),
+        (b"X11", false),
+        (b"aqua", false),
+        (b"http/ftp", true),
+        (b"sockets", true),
+        (b"libxml", false),
+        (b"fifo", true),
+        (b"cledit", false),
+        (b"iconv", true),
+        (b"NLS", false),
+        (b"Rprof", false),
+        (b"profmem", false),
+        (b"cairo", false),
+        (b"ICU", true),
+        (b"long.double", cfg!(target_arch = "x86_64")),
+        (b"libcurl", true),
+    ];
+    let vals: Vec<robigo_rtcore::Lgl> = CAPS.iter().map(|&(_, v)| robigo_rtcore::Lgl(v as i32)).collect();
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_copy(&vals)?;
+        let mut nms = cx.alloc_vector::<Char<'_>>(CAPS.len())?;
+        for (i, &(name, _)) in CAPS.iter().enumerate() {
+            nms.set(i, cx.mk_char(name, Encoding::Native)?);
+        }
+        let attr = cx.cons_tagged(nms.finish().into(), cx.nil(), cx.sym(robigo_rtcore::RSym::Names))?;
+        ans.set_attrib(attr);
+        Ok(ans.finish().into())
+    })
+}
+
+/// `.Internal(capabilitiesX11())`: FALSE in headless mode.
+// R: platform.c:do_capabilitiesX11
+pub fn do_capabilities_x11(
+    cx: &mut Cx,
+    call: robigo_rtcore::Root<'_>,
+    args: robigo_rtcore::Args<'_>,
+    _env: robigo_rtcore::Root<'_>,
+    out: robigo_rtcore::Out<'_>,
+) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "capabilitiesX11", 0, true)?;
+    cx.build(out, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(0)])?.finish().into()))
+}

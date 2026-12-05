@@ -1,0 +1,344 @@
+//! Colors, patterns, clip paths, masks, and glyph font PS names
+//! (R: `src/main/{colors.c, patterns.c, clippath.c, mask.c}` and
+//! `src/main/engine.c:R_GE_glyphFontPSname`).
+
+use super::abi::R_TRANWHITE;
+use super::state::{FnCol2Name, FnRgbPar3, FnSavePalette, FnStr2Col, graphics_state};
+use crate::entry;
+use robigo_rtcore::{Cx, Native6, RResult, Ref, Ret6, Root, Sexp};
+use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
+
+const R_GE_LINEAR_GRADIENT_PATTERN: c_int = 1;
+const R_GE_RADIAL_GRADIENT_PATTERN: c_int = 2;
+const R_GE_TILING_PATTERN: c_int = 3;
+
+const GLYPH_FONT_PSNAME: usize = 5;
+
+/// `Rg_set_col_ptrs(f1, f2, f3, f4)`: called by `grDevices::initPalette`.
+// R: colors.c:Rg_set_col_ptrs
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rg_set_col_ptrs(
+    f1: Option<FnRgbPar3>,
+    f2: Option<FnCol2Name>,
+    f3: Option<FnStr2Col>,
+    f4: Option<FnSavePalette>,
+) {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe {
+        robigo_rtcore::enter_leaf(|cx| {
+            let gs = graphics_state(cx);
+            gs.ptr_rgb_par3.set(f1);
+            gs.ptr_col2name.set(f2);
+            gs.ptr_str2col.set(f3);
+            gs.ptr_save_palette.set(f4);
+        });
+    }
+}
+
+/// Helper: read `INTEGER(VECTOR_ELT(pattern, idx))[0]`.
+fn vec_elt_int(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
+        if idx >= lv.len() {
+            return None;
+        }
+        lv.get(idx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)))
+    });
+    match v {
+        Some(x) => Ok(x),
+        None => Err(cx.error("invalid pattern object")),
+    }
+}
+
+/// Helper: read `REAL(VECTOR_ELT(pattern, idx))[pos]`.
+fn vec_elt_real(cx: &mut Cx, pattern: Root<'_>, idx: usize, pos: usize) -> RResult<c_double> {
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
+        if idx >= lv.len() {
+            return None;
+        }
+        lv.get(idx).as_vector::<f64>().and_then(|rv| (pos < rv.len()).then(|| rv.get(pos)))
+    });
+    match v {
+        Some(x) => Ok(x),
+        None => Err(cx.error("invalid pattern object")),
+    }
+}
+
+fn vec_elt_len(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
+    let v = pattern
+        .bind(cx)
+        .as_vector::<Ref<'_>>()
+        .and_then(|lv| (idx < lv.len()).then(|| lv.get(idx).len().unwrap_or(0) as c_int));
+    match v {
+        Some(n) => Ok(n),
+        None => Err(cx.error("invalid pattern object")),
+    }
+}
+
+fn vec_elt_sexp(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<Sexp> {
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| (idx < lv.len()).then(|| lv.get(idx).sexp()));
+    match v {
+        Some(x) => Ok(x),
+        None => Err(cx.error("invalid pattern object")),
+    }
+}
+
+fn check_pattern_type(cx: &mut Cx, pattern: Root<'_>, want: c_int, msg: &str) -> RResult<()> {
+    if vec_elt_int(cx, pattern, 0)? != want {
+        return Err(cx.error(msg));
+    }
+    Ok(())
+}
+
+/// Call `ptr_rgb_par3(x, i, bg)` via `call_native6`.
+pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResult<c_uint> {
+    let Some(f) = graphics_state(cx).ptr_rgb_par3.get() else {
+        return Err(cx.error("package grDevices must be loaded"));
+    };
+    // SAFETY: `f` is `inRGBpar3` registered by `grDevices`.
+    let res = unsafe {
+        cx.call_native6(
+            f as *const c_void,
+            [x.as_ptr() as usize, i as usize, bg as usize, 0, 0, 0],
+            1 << 0,
+            Ret6::Word,
+        )?
+    };
+    match res {
+        Native6::Word(w) => Ok(w as c_uint),
+        _ => unreachable!(),
+    }
+}
+
+entry! {
+    /// `Rf_RGBpar3(x, i, bg)`.
+    // R: colors.c:RGBpar3
+    [3] fn Rf_RGBpar3(x: Sexp, i: c_int, bg: c_uint) -> c_uint => |cx, _s| {
+        let xs = x.bind(cx).sexp();
+        call_rgb_par3(cx, xs, i, bg)
+    }
+
+    /// `Rf_col2name(col)`.
+    // R: colors.c:col2name
+    [1] fn Rf_col2name(col: c_uint) -> *const c_char => |cx, _s| {
+        let Some(f) = graphics_state(cx).ptr_col2name.get() else {
+            return Err(cx.error("package grDevices must be loaded"));
+        };
+        // SAFETY: `f` is `incol2name` registered by `grDevices`.
+        let res = unsafe {
+            cx.call_native6(f as *const c_void, [col as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)?
+        };
+        match res {
+            Native6::Word(w) => Ok(w as *const c_char),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `R_GE_str2col(s)`.
+    // R: colors.c:R_GE_str2col
+    [1] fn R_GE_str2col(s: *const c_char) -> c_uint => |cx, _s| {
+        let Some(f) = graphics_state(cx).ptr_str2col.get() else {
+            return Err(cx.error("package grDevices must be loaded"));
+        };
+        // SAFETY: `f` is `inR_GE_str2col` registered by `grDevices`.
+        let res = unsafe {
+            cx.call_native6(f as *const c_void, [s as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)?
+        };
+        match res {
+            Native6::Word(w) => Ok(w as c_uint),
+            _ => unreachable!(),
+        }
+    }
+
+    // ---- patterns.c ---------------------------------------------------------
+
+    // R: patterns.c:R_GE_patternType
+    [1] fn R_GE_patternType(pattern: Sexp) -> c_int => |cx, _s| {
+        vec_elt_int(cx, pattern, 0)
+    }
+
+    // R: patterns.c:R_GE_linearGradientX1
+    [1] fn R_GE_linearGradientX1(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_real(cx, pattern, 1, 0)
+    }
+
+    // R: patterns.c:R_GE_linearGradientY1
+    [1] fn R_GE_linearGradientY1(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_real(cx, pattern, 2, 0)
+    }
+
+    // R: patterns.c:R_GE_linearGradientX2
+    [1] fn R_GE_linearGradientX2(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_real(cx, pattern, 3, 0)
+    }
+
+    // R: patterns.c:R_GE_linearGradientY2
+    [1] fn R_GE_linearGradientY2(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_real(cx, pattern, 4, 0)
+    }
+
+    // R: patterns.c:R_GE_linearGradientNumStops
+    [1] fn R_GE_linearGradientNumStops(pattern: Sexp) -> c_int => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_len(cx, pattern, 5)
+    }
+
+    // R: patterns.c:R_GE_linearGradientStop
+    [2] fn R_GE_linearGradientStop(pattern: Sexp, i: c_int) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        let Ok(pos) = usize::try_from(i) else {
+            return Err(cx.error("invalid pattern object"));
+        };
+        vec_elt_real(cx, pattern, 5, pos)
+    }
+
+    // R: patterns.c:R_GE_linearGradientColour
+    [2] fn R_GE_linearGradientColour(pattern: Sexp, i: c_int) -> c_uint => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        let cols = vec_elt_sexp(cx, pattern, 6)?;
+        call_rgb_par3(cx, cols, i, R_TRANWHITE)
+    }
+
+    // R: patterns.c:R_GE_linearGradientExtend
+    [1] fn R_GE_linearGradientExtend(pattern: Sexp) -> c_int => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
+        vec_elt_int(cx, pattern, 7)
+    }
+
+    // R: patterns.c:R_GE_radialGradientCX1
+    [1] fn R_GE_radialGradientCX1(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 1, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientCY1
+    [1] fn R_GE_radialGradientCY1(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 2, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientR1
+    [1] fn R_GE_radialGradientR1(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 3, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientCX2
+    [1] fn R_GE_radialGradientCX2(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 4, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientCY2
+    [1] fn R_GE_radialGradientCY2(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 5, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientR2
+    [1] fn R_GE_radialGradientR2(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_real(cx, pattern, 6, 0)
+    }
+
+    // R: patterns.c:R_GE_radialGradientNumStops
+    [1] fn R_GE_radialGradientNumStops(pattern: Sexp) -> c_int => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_len(cx, pattern, 7)
+    }
+
+    // R: patterns.c:R_GE_radialGradientStop
+    [2] fn R_GE_radialGradientStop(pattern: Sexp, i: c_int) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        let Ok(pos) = usize::try_from(i) else {
+            return Err(cx.error("invalid pattern object"));
+        };
+        vec_elt_real(cx, pattern, 7, pos)
+    }
+
+    // R: patterns.c:R_GE_radialGradientColour
+    [2] fn R_GE_radialGradientColour(pattern: Sexp, i: c_int) -> c_uint => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        let cols = vec_elt_sexp(cx, pattern, 8)?;
+        call_rgb_par3(cx, cols, i, R_TRANWHITE)
+    }
+
+    // R: patterns.c:R_GE_radialGradientExtend
+    [1] fn R_GE_radialGradientExtend(pattern: Sexp) -> c_int => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
+        vec_elt_int(cx, pattern, 9)
+    }
+
+    // R: patterns.c:R_GE_tilingPatternFunction
+    [1] fn R_GE_tilingPatternFunction(pattern: Sexp) -> Sexp => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_sexp(cx, pattern, 1)
+    }
+
+    // R: patterns.c:R_GE_tilingPatternX
+    [1] fn R_GE_tilingPatternX(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_real(cx, pattern, 2, 0)
+    }
+
+    // R: patterns.c:R_GE_tilingPatternY
+    [1] fn R_GE_tilingPatternY(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_real(cx, pattern, 3, 0)
+    }
+
+    // R: patterns.c:R_GE_tilingPatternWidth
+    [1] fn R_GE_tilingPatternWidth(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_real(cx, pattern, 4, 0)
+    }
+
+    // R: patterns.c:R_GE_tilingPatternHeight
+    [1] fn R_GE_tilingPatternHeight(pattern: Sexp) -> c_double => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_real(cx, pattern, 5, 0)
+    }
+
+    // ---- clippath.c, mask.c, engine.c:R_GE_glyphFontPSname ------------------
+
+    // R: clippath.c:R_GE_clipPathFillRule
+    [1] fn R_GE_clipPathFillRule(path: Sexp) -> c_int => |cx, s| {
+        let attr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| Ok(robigo_rtbuiltins::attrib::get_attrib(cx, path.bind(cx), b"rule")?.unwrap_or_else(|| cx.nil())))
+        })?;
+        let v = attr.bind(cx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)));
+        match v {
+            Some(x) => Ok(x),
+            None => Err(cx.error("invalid clipPath rule")),
+        }
+    }
+
+    // R: mask.c:R_GE_maskType
+    [1] fn R_GE_maskType(mask: Sexp) -> c_int => |cx, s| {
+        let attr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| Ok(robigo_rtbuiltins::attrib::get_attrib(cx, mask.bind(cx), b"type")?.unwrap_or_else(|| cx.nil())))
+        })?;
+        let v = attr.bind(cx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)));
+        match v {
+            Some(x) => Ok(x),
+            None => Err(cx.error("invalid mask type")),
+        }
+    }
+
+    // R: engine.c:R_GE_glyphFontPSname
+    [1] fn R_GE_glyphFontPSname(glyph_font: Sexp) -> *const c_char => |cx, _s| {
+        let p = glyph_font
+            .bind(cx)
+            .as_vector::<Ref<'_>>()
+            .and_then(|lv| (GLYPH_FONT_PSNAME < lv.len()).then(|| lv.get(GLYPH_FONT_PSNAME)))
+            .and_then(|elt| elt.as_vector::<robigo_rtcore::Char<'_>>())
+            .and_then(|sv| (!sv.is_empty()).then(|| sv.get(0).bytes().as_ptr().cast::<c_char>()));
+        match p {
+            Some(ptr) => Ok(ptr),
+            None => Err(cx.error("invalid glyphFont PSname")),
+        }
+    }
+}
