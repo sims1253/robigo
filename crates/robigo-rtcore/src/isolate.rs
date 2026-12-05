@@ -170,9 +170,6 @@ pub struct Isolate {
     /// while no sink is active so the common path pays only a null check.
     pub(crate) out_sink: Cell<Option<crate::console::SinkHook>>,
     pub(crate) err_sink: Cell<Option<crate::console::SinkHook>>,
-    /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
-    /// (`limits.rs`, `sysutils.c`).
-    pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
     /// Every precise root the isolate holds: what a collection marks first
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
@@ -186,6 +183,12 @@ pub struct Isolate {
     pub(crate) seq_recycle_warned: Cell<bool>,
     /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
     pub(crate) cpoly_relstp: Cell<f64>,
+    /// True once `setTimeLimit`/`setSessionTimeLimit` has configured a limit.
+    pub(crate) time_limits_configured: Cell<bool>,
+    /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
+    /// (`limits.rs`, `sysutils.c`). Kept at the tail so hot `Isolate` fields
+    /// (`roots`, etc.) keep their offsets.
+    pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
 }
 
 /// The isolate's precise roots: the live object slots of the value stack,
@@ -1517,7 +1520,6 @@ impl OwnedIsolate {
             console: std::cell::RefCell::new(crate::console::Console::std()),
             out_sink: Cell::new(None),
             err_sink: Cell::new(None),
-            time_limits: Cell::new(crate::limits::TimeLimits::new()),
             roots: UnsafeCell::new(Roots {
                 stack: ValueStack::new(opts.value_stack_slots),
                 globals: Globals::default(),
@@ -1527,6 +1529,8 @@ impl OwnedIsolate {
                 warnings: Warnings::default(),
                 capi,
             }),
+            time_limits_configured: Cell::new(false),
+            time_limits: Cell::new(crate::limits::TimeLimits::new()),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers

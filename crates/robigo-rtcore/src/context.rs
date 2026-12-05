@@ -569,9 +569,10 @@ pub(crate) struct Contexts {
     pub(crate) cstack_limit: Cell<usize>,
     pub(crate) cstack_dir: isize,
     pub(crate) old_cstack_limit: Cell<usize>,
-    /// R_interrupts_suspended, R_interrupts_pending
+    /// R_interrupts_suspended; and bitflags (`INTR_PENDING`, `TIME_LIMIT_ACTIVE`)
+    /// checked together in `check_user_interrupt`'s fast path.
     pub(crate) intr_suspended: Cell<bool>,
-    pub(crate) intr_pending: Cell<bool>,
+    pub(crate) intr_flags: Cell<u8>,
     /// What a function record does when it is pushed, beyond the record
     /// ([`record_mode`]): one byte, read once per record, so that the modes
     /// cost a record nothing while they are off.
@@ -638,7 +639,7 @@ impl Contexts {
             cstack_dir: 1,
             old_cstack_limit: Cell::new(0),
             intr_suspended: Cell::new(false),
-            intr_pending: Cell::new(false),
+            intr_flags: Cell::new(0),
             record_mode: Cell::new(0),
             evalcount: Cell::new(0),
             bc_evalcount: Cell::new(0),

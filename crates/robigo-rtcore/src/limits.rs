@@ -316,7 +316,8 @@ impl Cx {
     /// Mark a user interrupt pending (`R_interrupts_pending = 1`, what the
     /// SIGINT handler does): the next poll takes it.
     pub fn set_interrupt_pending(&mut self) {
-        self.ctxs().intr_pending.set(true);
+        let st = self.ctxs();
+        st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
     }
 
     /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
@@ -328,16 +329,34 @@ impl Cx {
     /// when a handler invoked the `resume` restart.
     pub fn check_user_interrupt(&mut self) -> RResult<()> {
         self.check_c_stack()?;
-        // R: errors.c:R_CheckUserInterrupt — suspended interrupts suppress
-        // both SIGINT and R_CheckTimeLimits.
-        if self.interrupts_suspended() {
+        let st = self.ctxs();
+        // handleInterrupt's R_interrupts_pending = 1, from the signal
+        if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+        }
+        let flags = st.intr_flags.get();
+        // Fast path: 1-byte load on `Contexts`, never touching `TimeLimits`
+        // unless a time limit or interrupt is actually active.
+        if flags == 0 || st.intr_suspended.get() {
             return Ok(());
         }
-        self.check_time_limits()?;
-        // R: errors.c:R_CheckUserInterrupt, onintrEx
-        if !self.take_user_interrupt() {
+        self.check_user_interrupt_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_user_interrupt_slow(&mut self) -> RResult<()> {
+        // R: errors.c:R_CheckUserInterrupt — R_ProcessEvents (time limits)
+        // runs before checking R_interrupts_pending.
+        if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) != 0 {
+            self.check_time_limits_slow()?;
+        }
+        let st = self.ctxs();
+        let flags = st.intr_flags.get();
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
             return Ok(());
         }
+        st.intr_flags.set(flags & !INTR_PENDING);
         let hook = self.iso().hooks.get().interrupt;
         hook(self)
     }
@@ -352,11 +371,20 @@ impl Cx {
         [u_self, s_self, elapsed, u_child, s_child]
     }
 
+    fn set_time_limit_active(&self, active: bool) {
+        let st = self.ctxs();
+        let flags = st.intr_flags.get();
+        st.intr_flags.set(if active { flags | TIME_LIMIT_ACTIVE } else { flags & !TIME_LIMIT_ACTIVE });
+    }
+
     /// `resetTimeLimits()`: recompute active `elapsedLimit` and `cpuLimit` from
     /// the configured per-expression and session limits. Called at the start of
     /// each top-level REPL iteration (`repl.rs`, matching `main.c:R_ReplIteration`).
     // R: sysutils.c:resetTimeLimits
     pub fn reset_time_limits(&self) {
+        if !self.iso().time_limits_configured.get() && (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
+            return;
+        }
         let mut tl = self.iso().time_limits.get();
         if tl.cpu_limit_value <= 0.0
             && tl.elapsed_limit_value <= 0.0
@@ -366,6 +394,8 @@ impl Cx {
             tl.cpu_limit = -1.0;
             tl.elapsed_limit = -1.0;
             self.iso().time_limits.set(tl);
+            self.iso().time_limits_configured.set(false);
+            self.set_time_limit_active(false);
             return;
         }
         let data = self.proc_time();
@@ -378,7 +408,9 @@ impl Cx {
         if tl.cpu_limit2 > 0.0 && (tl.cpu_limit <= 0.0 || tl.cpu_limit2 < tl.cpu_limit) {
             tl.cpu_limit = tl.cpu_limit2;
         }
+        let active = tl.cpu_limit > 0.0 || tl.elapsed_limit > 0.0;
         self.iso().time_limits.set(tl);
+        self.set_time_limit_active(active);
     }
 
     /// `do_setTimeLimit` state update.
@@ -389,6 +421,7 @@ impl Cx {
         tl.cpu_limit_value = if cpu.is_finite() && cpu > 0.0 { cpu } else { -1.0 };
         tl.elapsed_limit_value = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { -1.0 };
         self.iso().time_limits.set(tl);
+        self.iso().time_limits_configured.set(true);
         self.reset_time_limits();
         if transient {
             let mut tl = self.iso().time_limits.get();
@@ -406,6 +439,7 @@ impl Cx {
         tl.cpu_limit2 = if cpu.is_finite() && cpu > 0.0 { cpu + data[0] + data[1] + data[3] + data[4] } else { -1.0 };
         tl.elapsed_limit2 = if elapsed.is_finite() && elapsed > 0.0 { elapsed + data[2] } else { -1.0 };
         self.iso().time_limits.set(tl);
+        self.iso().time_limits_configured.set(true);
     }
 
     /// `R_CheckTimeLimits()`: raise GNU R's time-limit error when the active
@@ -413,8 +447,7 @@ impl Cx {
     // R: sysutils.c:R_CheckTimeLimits
     #[inline]
     pub fn check_time_limits(&mut self) -> RResult<()> {
-        let tl = self.iso().time_limits.get();
-        if tl.cpu_limit <= 0.0 && tl.elapsed_limit <= 0.0 {
+        if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
             return Ok(());
         }
         self.check_time_limits_slow()
@@ -445,6 +478,7 @@ impl Cx {
         if tl.elapsed_limit > 0.0 && data[2] > tl.elapsed_limit {
             tl.cpu_limit = -1.0;
             tl.elapsed_limit = -1.0;
+            self.set_time_limit_active(false);
             if tl.elapsed_limit2 > 0.0 && data[2] > tl.elapsed_limit2 {
                 tl.elapsed_limit2 = -1.0;
                 self.iso().time_limits.set(tl);
@@ -456,6 +490,7 @@ impl Cx {
         if tl.cpu_limit > 0.0 && cpu > tl.cpu_limit {
             tl.cpu_limit = -1.0;
             tl.elapsed_limit = -1.0;
+            self.set_time_limit_active(false);
             if tl.cpu_limit2 > 0.0 && cpu > tl.cpu_limit2 {
                 tl.cpu_limit2 = -1.0;
                 self.iso().time_limits.set(tl);
@@ -477,12 +512,13 @@ impl Cx {
         let st = self.ctxs();
         // handleInterrupt's R_interrupts_pending = 1, from the signal
         if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
-            st.intr_pending.set(true);
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
         }
-        if st.intr_suspended.get() || !st.intr_pending.get() {
+        let flags = st.intr_flags.get();
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
             return false;
         }
-        st.intr_pending.set(false);
+        st.intr_flags.set(flags & !INTR_PENDING);
         true
     }
 
@@ -493,6 +529,9 @@ impl Cx {
         self.exit(Exit::new(ExitKind::Interrupt))
     }
 }
+
+const INTR_PENDING: u8 = 1 << 0;
+const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
 
 /// A SIGINT arrived and no poll has taken it yet: process state, as a
 /// signal is the process's ([`note_sigint`]).
