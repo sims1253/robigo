@@ -1940,6 +1940,8 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let (nrr_u, nrb_u, ncb_u, k_u) = (nrr as usize, nrb as usize, ncb.max(0) as usize, k as usize);
     let ans_root = out.root();
     cx.scope(|cx, s| {
+        cx.materialize(r)?;
+        cx.materialize(b)?;
         let r_real = if r.bind(cx).sexptype() == REALSXP {
             r
         } else {
@@ -1957,16 +1959,16 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 return Err(cx.error(&format!("singular matrix in 'backsolve'. First zero in diagonal [{}]", i + 1)));
             }
         }
-        let mut buf = vec![0.0f64; k_u * ncb_u];
-        if k_u > 0 && ncb_u > 0 {
-            let bb = b_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
-            for j in 0..ncb_u {
-                buf[j * k_u..j * k_u + k_u].copy_from_slice(&bb[j * nrb_u..j * nrb_u + k_u]);
-            }
-            dtrsm_left(upper != 0, trans != 0, k_u, ncb_u, &rr, nrr_u, &mut buf, k_u);
-        }
         let mut ans = cx.alloc_rooted::<f64>(k_u * ncb_u)?;
-        ans.as_mut_slice().copy_from_slice(&buf);
+        if k_u > 0 && ncb_u > 0 {
+            for j in 0..ncb_u {
+                for i in 0..k_u {
+                    let v = b_real.bind(ans.cx()).as_vector::<f64>().unwrap().get(j * nrb_u + i);
+                    ans.as_mut_slice()[j * k_u + i] = v;
+                }
+            }
+            dtrsm_left(upper != 0, trans != 0, k_u, ncb_u, &rr, nrr_u, ans.as_mut_slice(), k_u);
+        }
         let c = ans.cx();
         out.set(c, ans.finish());
         let dim = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[k, ncb])?.finish().into())))?;
@@ -1987,6 +1989,7 @@ pub fn do_maxcol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
     let (nr_u, nc_u) = (nr.max(0) as usize, nc.max(0) as usize);
     let mat = cx.scope(|cx, s| {
+        cx.materialize(m)?;
         let m_real = if m.bind(cx).sexptype() == REALSXP {
             m
         } else {

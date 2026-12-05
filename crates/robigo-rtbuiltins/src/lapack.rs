@@ -89,10 +89,11 @@ fn square_order(cx: &mut Cx, a: Root<'_>) -> RResult<usize> {
 
 /// Copy `x` as a `Vec<f64>`, coercing to `REALSXP` (with warnings) if needed.
 fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
-    let r = x.bind(cx);
-    if r.is_package_altrep() {
+    if x.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
     }
+    cx.materialize(x)?;
+    let r = x.bind(cx);
     if r.sexptype() == REALSXP {
         let v = r.as_vector::<f64>().unwrap();
         return Ok(v.as_slice().unwrap().to_vec());
@@ -105,10 +106,11 @@ fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
 
 /// Copy `x` as a `Vec<Rcomplex>`, coercing to `CPLXSXP` (with warnings) if needed.
 fn to_cplxs(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<Rcomplex>> {
-    let r = x.bind(cx);
-    if r.is_package_altrep() {
+    if x.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
     }
+    cx.materialize(x)?;
+    let r = x.bind(cx);
     if r.sexptype() == CPLXSXP {
         let v = r.as_vector::<Rcomplex>().unwrap();
         return Ok(v.as_slice().unwrap().to_vec());
