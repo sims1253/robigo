@@ -239,6 +239,22 @@ pub(crate) fn new_weak_ref<'s>(
     }
 }
 
+/// Register a C finalizer `fun` on `x` (shared by `R_RegisterCFinalizerEx`
+/// and `R_new_custom_connection`), returning the created weak reference.
+pub(crate) fn register_c_finalizer_ex<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    x: Root<'_>,
+    fun: *const c_void,
+    onexit: bool,
+) -> RResult<Root<'s>> {
+    let f = c_finalizer(cx, s, fun)?;
+    let nil = s.root(cx, cx.nil());
+    let wr = new_weak_ref(cx, s, x, nil, f, onexit)?;
+    // SAFETY: `wr` is the freshly allocated live WEAKREFSXP of this isolate.
+    Ok(s.root(cx, unsafe { Ref::from_sexp(wr, cx) }))
+}
+
 /// `MakeCFinalizer(fun)`: GNU R keeps a C finalizer's address in a raw
 /// vector, which `R_RunWeakRefFinalizer` recognizes.
 // R: memory.c:MakeCFinalizer

@@ -134,6 +134,47 @@ impl Ref<'_> {
         // by value, so no borrow outlives a method that rewrites it.
         unsafe { (c.sexp().std_data() as *const AltrepMethods).read() }
     }
+
+    fn altvec_methods(self) -> AltvecMethods {
+        let c = self.altrep_class();
+        assert!(c.sexptype() == RAWSXP);
+        // SAFETY: vector ALTREP class method tables start with AltvecMethods.
+        unsafe { (c.sexp().std_data() as *const AltvecMethods).read() }
+    }
+
+    fn altvec_elt_method(self) -> Method {
+        let c = self.altrep_class();
+        assert!(c.sexptype() == RAWSXP);
+        const _: () = {
+            assert!(std::mem::offset_of!(AltnumMethods, elt) == std::mem::offset_of!(AltlogicalMethods, elt));
+            assert!(std::mem::offset_of!(AltnumMethods, elt) == std::mem::offset_of!(AltrawMethods, elt));
+            assert!(std::mem::offset_of!(AltnumMethods, elt) == std::mem::offset_of!(AltstringMethods, elt));
+        };
+        // SAFETY: AltnumMethods, AltlogicalMethods, AltrawMethods, AltstringMethods,
+        // and AltlistMethods all place `elt: Method` immediately after `AltvecMethods`.
+        unsafe { (c.sexp().std_data().add(std::mem::offset_of!(AltnumMethods, elt)) as *const Method).read() }
+    }
+
+    fn altvec_get_region_method(self) -> Method {
+        let c = self.altrep_class();
+        assert!(c.sexptype() == RAWSXP);
+        const _: () = {
+            assert!(
+                std::mem::offset_of!(AltnumMethods, get_region) == std::mem::offset_of!(AltlogicalMethods, get_region)
+            );
+            assert!(std::mem::offset_of!(AltnumMethods, get_region) == std::mem::offset_of!(AltrawMethods, get_region));
+        };
+        // SAFETY: AltnumMethods, AltlogicalMethods, and AltrawMethods all place
+        // `get_region: Method` at the same offset.
+        unsafe { (c.sexp().std_data().add(std::mem::offset_of!(AltnumMethods, get_region)) as *const Method).read() }
+    }
+
+    fn altstring_methods(self) -> AltstringMethods {
+        let c = self.altrep_class();
+        assert!(c.sexptype() == RAWSXP);
+        // SAFETY: STRSXP ALTREP class method tables are AltstringMethods.
+        unsafe { (c.sexp().std_data() as *const AltstringMethods).read() }
+    }
 }
 
 /// `ALTREP_ERROR_IN_CLASS(msg, x)`'s message: `msg` with the class's and
@@ -170,6 +211,153 @@ impl Cx {
             return Err(self.error_call(None, "robigo: 'a negative ALTREP length' is not implemented yet"));
         }
         Ok(n as usize)
+    }
+
+    /// GNU R's `ALTVEC_DATAPTR_EX(x, writeable)` for a package ALTREP object.
+    /// Runs with GC inhibited, matching GNU R's `R_gc_inhibit` around `Dataptr`.
+    // R: altrep.c:ALTVEC_DATAPTR_EX
+    pub fn altvec_dataptr(&mut self, x: Root<'_>, writeable: bool) -> RResult<*mut c_void> {
+        if writeable && x.bind(self).sexptype() == VECSXP {
+            let msg = error_in_class("cannot take a writable DATAPTR of an ALTLIST", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        let f = x.bind(self).altvec_methods().dataptr;
+        if f.is_null() {
+            let msg = error_in_class("cannot access data pointer for this ALTREP object", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: single-threaded isolate capability `&mut Cx`; inhibit GC for
+        // the `Dataptr` callback and restore unconditionally on return or unwind.
+        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: `f` is `void *(*)(SEXP, Rboolean)`; `x` is rooted.
+        let res = unsafe { self.call_native6(f, [w, writeable as usize, 0, 0, 0, 0], 1, Ret6::Word) };
+        // SAFETY: matches the increment above.
+        unsafe { self.iso().core().gc_inhibit -= 1 };
+        let p = match res? {
+            crate::Native6::Word(p) => p as *mut c_void,
+            _ => unreachable!(),
+        };
+        Ok(p)
+    }
+
+    /// GNU R's `ALTVEC_DATAPTR_OR_NULL(x)` for a package ALTREP object.
+    // R: altrep.c:ALTVEC_DATAPTR_OR_NULL
+    pub fn altvec_dataptr_or_null(&mut self, x: Root<'_>) -> RResult<*const c_void> {
+        let f = x.bind(self).altvec_methods().dataptr_or_null;
+        if f.is_null() {
+            return Ok(std::ptr::null());
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `const void *(*)(SEXP)`; `x` is rooted.
+        let p = match unsafe { self.call_native6(f, [w, 0, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(p) => p as *const c_void,
+            _ => unreachable!(),
+        };
+        Ok(p)
+    }
+
+    /// GNU R's `ALTINTEGER_ELT(x, i)` for a package ALTREP object (INTSXP or LGLSXP).
+    // R: altrep.c:ALTINTEGER_ELT
+    pub fn altinteger_elt(&mut self, x: Root<'_>, i: usize) -> RResult<i32> {
+        let f = x.bind(self).altvec_elt_method();
+        if f.is_null() {
+            let p = self.altvec_dataptr(x, false)? as *const i32;
+            // SAFETY: `p` is the materialized INTSXP/LGLSXP data pointer; `i` is in bounds.
+            return Ok(unsafe { *p.add(i) });
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `int (*)(SEXP, R_xlen_t)`; `x` is rooted.
+        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(v) => v as i32,
+            _ => unreachable!(),
+        };
+        Ok(v)
+    }
+
+    /// GNU R's `ALTREAL_ELT(x, i)` for a package ALTREP object.
+    // R: altrep.c:ALTREAL_ELT
+    pub fn altreal_elt(&mut self, x: Root<'_>, i: usize) -> RResult<f64> {
+        let f = x.bind(self).altvec_elt_method();
+        if f.is_null() {
+            let p = self.altvec_dataptr(x, false)? as *const f64;
+            // SAFETY: `p` is the materialized REALSXP data pointer; `i` is in bounds.
+            return Ok(unsafe { *p.add(i) });
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `double (*)(SEXP, R_xlen_t)`; `x` is rooted.
+        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Double) }? {
+            crate::Native6::Double(v) => v,
+            _ => unreachable!(),
+        };
+        Ok(v)
+    }
+
+    /// GNU R's `ALTSTRING_ELT(x, i)` for a package ALTREP object.
+    // R: altrep.c:ALTSTRING_ELT
+    pub fn altstring_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
+        let f = x.bind(self).altstring_methods().elt;
+        if f.is_null() {
+            let msg = error_in_class("no ALTSTRING Elt method defined", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is rooted; result is a live CHARSXP.
+        let r = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(p) => {
+                // SAFETY: `Elt` returned a live CHARSXP pointer of this isolate.
+                unsafe { Sexp::from_ptr(p as *mut u8) }
+            }
+            _ => unreachable!(),
+        };
+        Ok(r)
+    }
+
+    /// GNU R's `ALTSTRING_SET_ELT(x, i, v)` for a package ALTREP object.
+    // R: altrep.c:ALTSTRING_SET_ELT
+    pub fn altstring_set_elt(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
+        let f = x.bind(self).altstring_methods().set_elt;
+        if f.is_null() {
+            let msg = error_in_class("no ALTSTRING Set_elt method defined", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        let wx = x.bind(self).sexp().as_ptr() as usize;
+        let wv = v.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `void (*)(SEXP, R_xlen_t, SEXP)`; `x` and `v` are rooted.
+        unsafe {
+            self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word)?;
+        }
+        Ok(())
+    }
+
+    /// GNU R's `ALTINTEGER_GET_REGION(x, i, n, buf)` for a package ALTREP object.
+    // R: altrep.c:ALTINTEGER_GET_REGION, altinteger_Get_region_default
+    pub fn altinteger_get_region(
+        &mut self,
+        x: Root<'_>,
+        i: usize,
+        buf: &mut [std::mem::MaybeUninit<i32>],
+    ) -> RResult<usize> {
+        let n = buf.len();
+        let f = x.bind(self).altvec_get_region_method();
+        if !f.is_null() {
+            let wx = x.bind(self).sexp().as_ptr() as usize;
+            // SAFETY: `f` is `R_xlen_t (*)(SEXP, R_xlen_t, R_xlen_t, int *)`; `buf` has `n` ints.
+            let k = match unsafe { self.call_native6(f, [wx, i, n, buf.as_mut_ptr() as usize, 0, 0], 1, Ret6::Word) }? {
+                crate::Native6::Word(k) => k,
+                _ => unreachable!(),
+            };
+            return Ok(k);
+        }
+        let len = self.altrep_length(x)?;
+        if i >= len {
+            return Ok(0);
+        }
+        let count = n.min(len - i);
+        for (k, slot) in buf[..count].iter_mut().enumerate() {
+            slot.write(self.altinteger_elt(x, i + k)?);
+        }
+        Ok(count)
     }
 }
 

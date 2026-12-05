@@ -457,7 +457,7 @@ entry! {
     }
 
     [1] fn Rf_dnbinom_mu(x: f64, size: f64, mu: f64, give_log: c_int) -> f64 => |cx, _s| {
-        let r = nbinom::dnbinom_mu(x, size, mu, give_log != 0);
+        let r = nbinom::dnbinom_mu_462(x, size, mu, give_log != 0);
         flush_nmath(cx)?;
         Ok(r)
     }

@@ -147,4 +147,243 @@ entry! {
         };
         robigo_rt::connections::c_write(cx, buf, size, con)
     }
+
+    /// `R_new_custom_connection(description, mode, class_name, ptr)`.
+    // R: connections.c:R_new_custom_connection
+    [4] fn R_new_custom_connection(
+        description: *const c_char,
+        mode: *const c_char,
+        class_name: *const c_char,
+        ptr: *mut c_void,
+    ) -> Sexp => |cx, s| {
+        crate::memory::safepoint(cx)?;
+        // SAFETY: C's contract: `description` is NULL or a NUL-terminated string.
+        let desc = if description.is_null() { &[][..] } else { unsafe { CStr::from_ptr(description) }.to_bytes() };
+        // SAFETY: C's contract: `mode` is NULL or a NUL-terminated string.
+        let mode_s = if mode.is_null() { "" } else { unsafe { CStr::from_ptr(mode) }.to_str().unwrap_or("") };
+        // SAFETY: C's contract: `class_name` is NULL or a NUL-terminated string.
+        let cls = if class_name.is_null() { &[][..] } else { unsafe { CStr::from_ptr(class_name) }.to_bytes() };
+        let (ncon, con_ptr, id_ptr) = robigo_rt::connections::new_custom_connection_slot(cx, desc, mode_s, cls)?;
+        let ex_ptr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let tag = robigo_rtcore::Ref::from(cx.install(b"connection")?).sexp();
+                let nil = cx.nil().sexp();
+                // SAFETY: allocates an EXTPTRSXP with untraced `id_ptr`, tag, and nil prot.
+                unsafe {
+                    let x = cx.alloc_node_raw(robigo_rtcore::types::EXTPTRSXP, nil, nil, tag)?;
+                    x.set_extptr_addr(id_ptr.cast());
+                    Ok(robigo_rtcore::Ref::from_sexp(x, cx))
+                }
+            })
+        })?;
+        // SAFETY: `ex_ptr` is a live EXTPTRSXP of this isolate; mark as seen by C
+        // so `ROBIGO_GC_MOVE=1` keeps `con->ex_ptr` stable while `ex_ptr` lives.
+        unsafe {
+            let sexp = ex_ptr.bind(cx).sexp();
+            cx.hand_to_c(sexp);
+            (*con_ptr).ex_ptr = sexp.as_ptr().cast();
+        }
+        let weak =
+            crate::memory::register_c_finalizer_ex(cx, s, ex_ptr, robigo_rtapi_conn_finalizer as *const c_void, false)?;
+        robigo_rt::connections::set_custom_ex_ptr_weak(cx, ncon, weak);
+        let ans = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_copy(&[ncon])?;
+                let mut cl = cx.alloc_vector::<robigo_rtcore::Char<'_>>(2)?;
+                cl.set(0, cx.mk_char(cls, robigo_rtcore::Encoding::Native)?);
+                cl.set(1, cx.mk_char(b"connection", robigo_rtcore::Encoding::Native)?);
+                let mut a = robigo_rtbuiltins::attrib::Attrs::new();
+                a.set_class(cx.sym(robigo_rtcore::RSym::Class), Some(cl.finish().into()));
+                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"conn_id")?, value: ex_ptr.bind(cx) });
+                a.apply(cx, &mut v)?;
+                Ok(v.finish().into())
+            })
+        })?;
+        if !ptr.is_null() {
+            // SAFETY: caller passed `Rconnection *ptr` (`*mut *mut RconnC`).
+            unsafe { *(ptr as *mut *mut RconnC) = con_ptr };
+        }
+        Ok(ans.bind(cx).sexp())
+    }
+
+    /// `conFinalizer(ptr)` for custom connections.
+    [1] fn robigo_rtapi_conn_finalizer(ptr: Sexp) -> () => |cx, _s| {
+        let r = ptr.bind(cx);
+        if r.sexptype() != robigo_rtcore::types::EXTPTRSXP {
+            return Ok(());
+        }
+        // SAFETY: `r` is a live EXTPTRSXP; read its untraced address and clear it
+        // (matching GNU R's `R_ClearExternalPtr(ptr)` in `conFinalizer`).
+        let addr = unsafe {
+            let sexp = r.sexp();
+            let a = sexp.car().as_ptr().cast::<c_void>();
+            sexp.set_extptr_addr(std::ptr::null_mut());
+            a
+        };
+        robigo_rt::connections::finalize_connection_by_id(cx, addr)
+    }
+
+    /// `R_ReadConnection(con, buf, n)`.
+    // R: connections.c:R_ReadConnection
+    [3] fn R_ReadConnection(con: *mut RconnC, buf: *mut c_void, n: usize) -> usize => |cx, _s| {
+        if con.is_null() {
+            return Err(cx.error("invalid connection"));
+        }
+        // SAFETY: `con` is a live `Rconnection` from `R_GetConnection` or `R_new_custom_connection`.
+        let (isopen, canread, read_fn) = unsafe { ((*con).isopen != 0, (*con).canread != 0, (*con).read) };
+        if !isopen {
+            return Err(cx.error("connection is not open"));
+        }
+        if !canread {
+            return Err(cx.error("cannot read from this connection"));
+        }
+        let Some(f) = read_fn else {
+            return Err(cx.error("cannot read from this connection"));
+        };
+        // SAFETY: `f` is `size_t (*read)(void *, size_t, size_t, Rconnection)`.
+        match unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [buf as usize, 1, n, con as usize, 0, 0],
+                0,
+                robigo_rtcore::Ret6::Word,
+            )
+        }? {
+            robigo_rtcore::Native6::Word(w) => Ok(w),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `R_WriteConnection(con, buf, n)`.
+    // R: connections.c:R_WriteConnection
+    [3] fn R_WriteConnection(con: *mut RconnC, buf: *const c_void, n: usize) -> usize => |cx, _s| {
+        if con.is_null() {
+            return Err(cx.error("invalid connection"));
+        }
+        // SAFETY: `con` is a live `Rconnection` from `R_GetConnection` or `R_new_custom_connection`.
+        let (isopen, canwrite, write_fn) = unsafe { ((*con).isopen != 0, (*con).canwrite != 0, (*con).write) };
+        if !isopen {
+            return Err(cx.error("connection is not open"));
+        }
+        if !canwrite {
+            return Err(cx.error("cannot write to this connection"));
+        }
+        let Some(f) = write_fn else {
+            return Err(cx.error("cannot write to this connection"));
+        };
+        // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
+        match unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [buf as usize, 1, n, con as usize, 0, 0],
+                0,
+                robigo_rtcore::Ret6::Word,
+            )
+        }? {
+            robigo_rtcore::Native6::Word(w) => Ok(w),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `R_Serialize(object, stream)`.
+    // R: serialize.c:R_Serialize
+    [2] fn R_Serialize(object: Sexp, stream: *mut c_void) -> () => |cx, _s| {
+        if stream.is_null() {
+            return Err(cx.error("invalid output stream"));
+        }
+        // SAFETY: `stream` is a caller-initialized `struct R_outpstream_st`.
+        let st = unsafe { &*(stream as *const ROutPStreamSt) };
+        if st.out_persist_hook_func.is_some() {
+            return Err(not_yet(cx, "R_Serialize with OutPersistHookFunc"));
+        }
+        let fmt = match st.kind {
+            1 => robigo_rt::serialize::Format::Ascii,
+            2 => robigo_rt::serialize::Format::Binary,
+            3 => robigo_rt::serialize::Format::Xdr,
+            4 => robigo_rt::serialize::Format::AsciiHex,
+            _ => return Err(cx.error("unsupported serialization format")),
+        };
+        let version = if st.version == 0 { 3 } else { st.version };
+        let bytes = robigo_rt::serialize::serialize_bytes(cx, object, fmt, version, None)?;
+        if let Some(out_bytes) = st.out_bytes {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let chunk = (bytes.len() - offset).min(c_int::MAX as usize);
+                let ptr = bytes[offset..].as_ptr() as usize;
+                // SAFETY: `out_bytes` is `void (*)(R_outpstream_t, void *, int)`.
+                unsafe {
+                    cx.call_native6(
+                        out_bytes as *const c_void,
+                        [stream as usize, ptr, chunk, 0, 0, 0],
+                        0,
+                        robigo_rtcore::Ret6::Word,
+                    )?;
+                }
+                offset += chunk;
+            }
+        } else if let Some(out_char) = st.out_char {
+            for &b in &bytes {
+                // SAFETY: `out_char` is `void (*)(R_outpstream_t, int)`.
+                unsafe {
+                    cx.call_native6(
+                        out_char as *const c_void,
+                        [stream as usize, b as usize, 0, 0, 0, 0],
+                        0,
+                        robigo_rtcore::Ret6::Word,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// GNU R's `struct R_outpstream_st` (`Rinternals.h`).
+#[repr(C)]
+struct ROutPStreamSt {
+    data: *mut c_void,
+    kind: c_int,
+    version: c_int,
+    out_char: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
+    out_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+    out_persist_hook_func: Option<unsafe extern "C" fn(Sexp, Sexp) -> Sexp>,
+    out_persist_hook_data: Sexp,
+}
+
+/// `R_InitOutPStream(stream, data, type, version, outchar, outbytes, phook, pdata)`.
+///
+/// # Safety
+/// `stream` must point to a writable `struct R_outpstream_st`.
+// R: serialize.c:R_InitOutPStream
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn R_InitOutPStream(
+    stream: *mut c_void,
+    data: *mut c_void,
+    kind: c_int,
+    version: c_int,
+    out_char: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
+    out_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+    phook: Option<unsafe extern "C" fn(Sexp, Sexp) -> Sexp>,
+    pdata: Sexp,
+) {
+    let default_ver = || {
+        std::env::var("R_DEFAULT_SERIALIZE_VERSION")
+            .ok()
+            .and_then(|s| s.parse::<c_int>().ok())
+            .filter(|&v| v == 2 || v == 3)
+            .unwrap_or(3)
+    };
+    let ver = if version != 0 { version } else { default_ver() };
+    // SAFETY: caller's contract: `stream` points to a valid `struct R_outpstream_st`.
+    unsafe {
+        *(stream as *mut ROutPStreamSt) = ROutPStreamSt {
+            data,
+            kind,
+            version: ver,
+            out_char,
+            out_bytes,
+            out_persist_hook_func: phook,
+            out_persist_hook_data: pdata,
+        };
+    }
 }

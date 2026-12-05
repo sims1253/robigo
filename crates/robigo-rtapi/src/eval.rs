@@ -282,7 +282,7 @@ entry! {
             // from C yet
             t if robigo_heap::is_vector_type(t) => match r.len() {
                 Some(n) => Ok(n as isize),
-                None => Err(not_yet(cx, "the length of an ALTREP vector from C")),
+                None => Ok(cx.altrep_length(x)? as isize),
             },
             _ => {
                 let t = r_type_to_char(r);

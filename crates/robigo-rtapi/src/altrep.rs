@@ -321,37 +321,124 @@ setters! {
     R_set_altlist_Set_elt_method => AltlistMethods.set_elt;
 }
 
-/// The class methods api.c reaches for an ALTREP vector: `DATAPTR` (and
-/// `INTEGER`, `REAL`, ... over it), `DATAPTR_OR_NULL` and the elements.
-/// robigo's own classes are served here (`robigo_rtcore::altrep::own`);
-/// a package class's `Dataptr`, `Dataptr_or_null` and `Elt` are not
-/// dispatched yet (M5).
-fn not_own(cx: &mut Cx, what: &str) -> robigo_rtcore::RError {
-    crate::errors::not_yet(cx, &format!("{what} of a package ALTREP object"))
-}
-
+// The class methods api.c reaches for an ALTREP vector: `DATAPTR` (and
+// `INTEGER`, `REAL`, ... over it), `DATAPTR_OR_NULL` and the elements.
 entry! {
-    /// `ALTVEC_DATAPTR(x)`: the class's `Dataptr`, which expands one of
-    /// robigo's compact sequences into its data2 the first time
-    /// (`compact_intseq_Dataptr`). GNU R runs the method with the
-    /// collector disabled, so no collection is due here: this one collects
-    /// only if the heap refuses the expansion. The expansion is C's from
-    /// here on: under ROBIGO_GC_MOVE=1 it stays where it is.
-    // R: altrep.c:ALTVEC_DATAPTR_EX, altclasses.c:compact_intseq_Dataptr
-    [1] fn robigo_rtapi_altvec_dataptr(x: Sexp) -> *mut c_void => |cx, s| {
+    /// `ALTVEC_DATAPTR(x)` (writable).
+    // R: altrep.c:ALTVEC_DATAPTR, ALTVEC_DATAPTR_EX
+    [1] fn ALTVEC_DATAPTR(x: Sexp) -> *mut c_void => |cx, s| {
         if x.bind(cx).own_class().is_none() {
-            return Err(not_own(cx, "DATAPTR"));
+            return cx.altvec_dataptr(x, true);
         }
         let x = s.root(cx, x.bind(cx));
         cx.materialize(x)?;
         let e = x.bind(cx).sexp();
-        // SAFETY: a materialized instance: data2 is its expansion, a live
-        // standard vector of at least two elements, handed to C.
+        // SAFETY: a materialized instance: data2 is its expansion, handed to C.
         unsafe {
             let e = e.cdr();
             cx.hand_to_c(e);
             Ok(e.std_data().cast())
         }
+    }
+
+    /// `ALTVEC_DATAPTR_RO(x)` (read-only).
+    // R: altrep.c:ALTVEC_DATAPTR_RO, ALTVEC_DATAPTR_EX
+    [1] fn ALTVEC_DATAPTR_RO(x: Sexp) -> *mut c_void => |cx, s| {
+        if x.bind(cx).own_class().is_none() {
+            return cx.altvec_dataptr(x, false);
+        }
+        let x = s.root(cx, x.bind(cx));
+        cx.materialize(x)?;
+        let e = x.bind(cx).sexp();
+        // SAFETY: a materialized instance: data2 is its expansion, handed to C.
+        unsafe {
+            let e = e.cdr();
+            cx.hand_to_c(e);
+            Ok(e.std_data().cast())
+        }
+    }
+
+    /// `ALTREP_LENGTH(x)`.
+    // R: altrep.c:ALTREP_LENGTH
+    [1] fn ALTREP_LENGTH(x: Sexp) -> isize => |cx, _s| {
+        let r = x.bind(cx);
+        if let Some(n) = r.len() {
+            return Ok(n as isize);
+        }
+        Ok(cx.altrep_length(x)? as isize)
+    }
+
+    /// `ALTSTRING_ELT(x, i)`.
+    // R: altrep.c:ALTSTRING_ELT
+    [2] fn ALTSTRING_ELT(x: Sexp, i: isize) -> Sexp => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("negative index in ALTSTRING_ELT"));
+        }
+        cx.altstring_elt(x, i as usize)
+    }
+
+    /// `INTEGER_GET_REGION(x, i, n, buf)`.
+    // R: altrep.c:INTEGER_GET_REGION
+    [4] fn INTEGER_GET_REGION(x: Sexp, i: isize, n: isize, buf: *mut c_int) -> isize => |cx, _s| {
+        if i < 0 || n <= 0 {
+            return Ok(0);
+        }
+        let r = x.bind(cx);
+        if r.sexptype() != INTSXP {
+            return Err(cx.error("INTEGER_GET_REGION can only be applied to an 'integer'"));
+        }
+        let start = i as usize;
+        if !r.is_altrep() {
+            let len = r.len().unwrap_or(0);
+            if start >= len {
+                return Ok(0);
+            }
+            let count = (n as usize).min(len - start);
+            // SAFETY: standard INTSXP vector, `start..start+count` in bounds; `std::ptr::copy`
+            // is overlap-safe in case `buf` aliases `x`'s payload.
+            unsafe {
+                let src = (r.sexp().std_data() as *const c_int).add(start);
+                std::ptr::copy(src, buf, count);
+            }
+            return Ok(count as isize);
+        }
+        if r.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq) {
+            let (len, n1, inc) = r.compact_info();
+            if start >= len {
+                return Ok(0);
+            }
+            let count = (n as usize).min(len - start);
+            if r.own_is_expanded() {
+                // SAFETY: expanded compact_intseq holds a standard INTSXP in `cdr()`.
+                unsafe {
+                    let src = (r.sexp().cdr().std_data() as *const c_int).add(start);
+                    std::ptr::copy(src, buf, count);
+                }
+            } else {
+                for k in 0..count {
+                    // SAFETY: `buf` has room for `n` ints.
+                    unsafe { *buf.add(k) = (n1 as i64 + inc as i64 * (start + k) as i64) as c_int };
+                }
+            }
+            return Ok(count as isize);
+        }
+        // Package ALTREP: GNU R checks `DATAPTR_OR_NULL` before `Get_region`.
+        let p = cx.altvec_dataptr_or_null(x)?;
+        if !p.is_null() {
+            let len = cx.altrep_length(x)?;
+            if start >= len {
+                return Ok(0);
+            }
+            let count = (n as usize).min(len - start);
+            // SAFETY: `p` is the non-null materialized INTSXP buffer; `std::ptr::copy` is overlap-safe.
+            unsafe {
+                std::ptr::copy((p as *const c_int).add(start), buf, count);
+            }
+            return Ok(count as isize);
+        }
+        // SAFETY: C's contract: `buf` is writable for `n` ints (possibly uninitialized).
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf.cast::<std::mem::MaybeUninit<i32>>(), n as usize) };
+        Ok(cx.altinteger_get_region(x, start, slice)? as isize)
     }
 
     /// `ALTVEC_DATAPTR_OR_NULL(x)`: the expansion's data, or NULL before
@@ -360,7 +447,7 @@ entry! {
     [1] fn robigo_rtapi_altvec_dataptr_or_null(x: Sexp) -> *mut c_void => |cx, _s| {
         let r = x.bind(cx);
         if r.own_class().is_none() {
-            return Err(not_own(cx, "DATAPTR_OR_NULL"));
+            return Ok(cx.altvec_dataptr_or_null(x)?.cast_mut());
         }
         if !r.own_is_expanded() {
             return Ok(std::ptr::null_mut());
@@ -380,7 +467,7 @@ entry! {
     [2] fn robigo_rtapi_altinteger_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
         let r = x.bind(cx);
         if r.own_class() != Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq) {
-            return Err(not_own(cx, "INTEGER_ELT"));
+            return cx.altinteger_elt(x, i as usize);
         }
         Ok(match in_range(r, i) {
             // SAFETY: a live compact integer sequence, `k` below its length.
@@ -395,7 +482,7 @@ entry! {
     [2] fn robigo_rtapi_altreal_elt(x: Sexp, i: isize) -> f64 => |cx, _s| {
         let r = x.bind(cx);
         if r.own_class() != Some(robigo_rtcore::altrep::own::OwnClass::CompactRealseq) {
-            return Err(not_own(cx, "REAL_ELT"));
+            return cx.altreal_elt(x, i as usize);
         }
         Ok(match in_range(r, i) {
             // SAFETY: a live compact real sequence, `k` below its length.

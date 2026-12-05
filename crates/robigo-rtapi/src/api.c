@@ -162,9 +162,9 @@ void robigo_rtapi_warningcall(SEXP call, const char *msg);
 void robigo_rtapi_print(int to_stderr, const char *buf, size_t n);
 int robigo_rtapi_warn_length(void);
 R_xlen_t robigo_rtapi_length_slow(SEXP x);
-/* an ALTREP vector's Dataptr, Dataptr_or_null and Elt methods (altrep.rs):
- * robigo's own classes; a package class's are not yet */
-void *robigo_rtapi_altvec_dataptr(SEXP x);
+/* an ALTREP vector's Dataptr, Dataptr_or_null and Elt methods (altrep.rs) */
+void *ALTVEC_DATAPTR(SEXP x);
+const void *ALTVEC_DATAPTR_RO(SEXP x);
 void *robigo_rtapi_altvec_dataptr_or_null(SEXP x);
 int robigo_rtapi_altinteger_elt(SEXP x, R_xlen_t i);
 double robigo_rtapi_altreal_elt(SEXP x, R_xlen_t i);
@@ -368,7 +368,7 @@ void (CLEAR_ATTRIB)(SEXP x)
 static inline void *dataptr(SEXP x)
 {
     if (RB_IS_ALTREP(x))
-        return robigo_rtapi_altvec_dataptr(x); /* ALTVEC_DATAPTR */
+        return ALTVEC_DATAPTR(x);
     if (RB_LEN(x) == 0)
         return (void *) 1;
     return RB_DATA(x);
@@ -441,7 +441,7 @@ const void *(DATAPTR_RO)(SEXP x)
 {
     chkvec(x);
     if (RB_IS_ALTREP(x))
-        return seen_payload(x, robigo_rtapi_altvec_dataptr(x)); /* ALTVEC_DATAPTR_RO */
+        return seen_payload(x, ALTVEC_DATAPTR_RO(x));
     return seen_payload(x, RB_DATA(x));
 }
 

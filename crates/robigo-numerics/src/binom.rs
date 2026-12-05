@@ -39,6 +39,46 @@ pub fn bd0(x: f64, np: f64) -> f64 {
     x * (x / np).ln() + np - x
 }
 
+/// R 4.6.2: nmath/bd0.c:bd0 -- x * log(x/np) + np - x, computed stably
+pub fn bd0_462(x: f64, np: f64) -> f64 {
+    if !x.is_finite() || !np.is_finite() || np == 0.0 {
+        return ML_NAN;
+    }
+    if (x - np).abs() < 0.1 * (x + np) {
+        let d = x - np;
+        let mut v = d / (x + np);
+        if d != 0.0 && v == 0.0 {
+            let x_ = ldexp(x, -2);
+            let n_ = ldexp(np, -2);
+            v = (x_ - n_) / (x_ + n_);
+        }
+        let mut s = ldexp(d, -1) * v;
+        if ldexp(s, 1).abs() < DBL_MIN {
+            return ldexp(s, 1);
+        }
+        let mut ej = x * v;
+        v *= v;
+        for j in 1..1000 {
+            ej *= v;
+            let s_ = s;
+            s += ej / ((j << 1) + 1) as f64;
+            if s == s_ {
+                return ldexp(s, 1);
+            }
+        }
+        mathlib_warning(format!(
+            "bd0({}, {}): T.series failed to converge in 1000 it.; s={}, ej/(2j+1)={}\n",
+            fmt_g(x),
+            fmt_g(np),
+            fmt_g(s),
+            fmt_g(ej / ((1000 << 1) + 1) as f64)
+        ));
+    }
+    let ratio = x / np;
+    let lg_x_n = if ratio.is_finite() { ratio.ln() } else { x.ln() - np.ln() };
+    if x > np { x * (lg_x_n - 1.0) + np } else { x * lg_x_n + np - x }
+}
+
 include!("bd0_table.rs");
 
 /// C `frexp`: x = r * 2^e with r in [0.5, 1).
@@ -163,6 +203,50 @@ pub fn dbinom_raw(x: f64, n: f64, p: f64, q: f64, give_log: bool) -> f64 {
         return r_d__0(give_log);
     }
     let lc = stirlerr(n) - stirlerr(x) - stirlerr(n - x) - bd0(x, n * p) - bd0(n - x, n * q);
+    let lf = M_LN_2PI + x.ln() + log1p(-x / n);
+    r_d_exp(lc - 0.5 * lf, give_log)
+}
+
+/// R 4.6.2: nmath/dbinom.c:dbinom_raw
+pub fn dbinom_raw_462(x: f64, mut n: f64, p: f64, q: f64, give_log: bool) -> f64 {
+    if p == 0.0 {
+        return if x == 0.0 { r_d__1(give_log) } else { r_d__0(give_log) };
+    }
+    if q == 0.0 {
+        return if x == n { r_d__1(give_log) } else { r_d__0(give_log) };
+    }
+    if x == 0.0 {
+        if n == 0.0 {
+            return r_d__1(give_log);
+        }
+        return if p > q {
+            if give_log { n * q.ln() } else { q.powf(n) }
+        } else if give_log {
+            n * log1p(-p)
+        } else {
+            pow1p(-p, n)
+        };
+    }
+    if x == n {
+        return if p > q {
+            if give_log { n * log1p(-q) } else { pow1p(-q, n) }
+        } else if give_log {
+            n * p.ln()
+        } else {
+            p.powf(n)
+        };
+    }
+    if x < 0.0 || x > n {
+        return r_d__0(give_log);
+    }
+    if !n.is_finite() {
+        if x.is_finite() {
+            return r_d__0(give_log);
+        } else {
+            n = DBL_MAX;
+        }
+    }
+    let lc = stirlerr(n) - stirlerr(x) - stirlerr(n - x) - bd0_462(x, n * p) - bd0_462(n - x, n * q);
     let lf = M_LN_2PI + x.ln() + log1p(-x / n);
     r_d_exp(lc - 0.5 * lf, give_log)
 }
