@@ -15,10 +15,10 @@
 #   base-mklazycomp      makebasedb.R (base.rdb, .rdx), baseloader.R
 #                        installed as library/base/R/base
 #   base-mkdesc          base's description installed by R
+#   tools-mklazycomp     makeLazyLoading("tools") (tools.rdb, .rdx)
 #   vdesc, vns           Meta/package.rds and Meta/nsInfo.rds of base,
-#                        tools and compiler
-# Not run: tools-mklazycomp (tools stays source, loadNamespace's
-# sys.source), the R target's bibliographies and dictionaries (utils).
+#                        tools, compiler, datasets and utils
+# Not run: the R target's dictionaries.
 # The tree is rebuilt when the source tree, this script or the binary
 # changes (the stamp holds the three).
 #   scripts/rt-home-db.sh --robigo-rt BIN [DIR]   # default .robigo/rt-home-db
@@ -76,6 +76,7 @@ whole() {
   for f in "$out-cache/base.rtc" "$out-cache/compiler.rtc" "$out-cache/utils.rtc" \
            "$out/library/base/R/base" "$out/library/base/R/base.rdb" "$out/library/base/R/base.rdx" \
            "$out/library/compiler/R/compiler.rdb" "$out/library/compiler/R/compiler.rdx" \
+           "$out/library/tools/R/tools.rdb" "$out/library/tools/R/tools.rdx" \
            "$out/library/utils/R/utils.rdb" "$out/library/utils/R/utils.rdx" \
            "$out/library/datasets/data/Rdata.rdb" "$out/library/datasets/data/Rdata.rdx" \
            "$out/library/datasets/Meta/data.rds"; do
@@ -161,6 +162,14 @@ for f in base.rdb base.rdx; do
   [ -s "$lib/base/R/$f" ] || { echo "rt-home-db.sh: makebasedb.R wrote no $f" >&2; exit 1; }
 done
 install -m 644 "$rsrc/src/library/base/baseloader.R" "$lib/base/R/base"
+# R: src/library/tools/Makefile.in ($(top_builddir)/library/tools/R/tools.rdb):
+# pack tools into a lazy-load database as GNU R does, so callers like
+# utils::getS3method and utils::data do not re-parse 2.15 MB of raw R source.
+(cat "$rsrc/src/library/tools/R/makeLazyLoad.R"; echo 'makeLazyLoading("tools")') |
+  rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C
+for f in tools.rdb tools.rdx; do
+  [ -s "$lib/tools/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+done
 # R: share/make/vars.mk R_PKGS_BASE1 builds utils before datasets (datasets'
 # data2LazyLoadDB uses utils::read.table for .tab files).
 # R: src/library/utils/Makefile.in all (mkdesc, sysdata, mklazycomp)
