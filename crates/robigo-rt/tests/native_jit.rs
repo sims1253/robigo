@@ -665,4 +665,43 @@ fn sol_review_soundness_regressions() {
         f7b()
     "#;
     assert_eq!(jit.err(s7b), vm.err(s7b));
+
+    // S8: early `return(n)` / `return(NULL)` exiting a native-compiled loop must
+    // spill live exit registers (not leave stale outer `for` state in `act[r]`).
+    let s8 = r#"
+        f8 <- function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) {
+                n <- 0L
+                for (j in 1:2) {
+                    for (i in 1:4) {
+                        n <- n + 1L
+                        if (i == 2L) return(n)
+                        n <- n + 10L
+                    }
+                    n <- n + 100L
+                }
+                n + 1000L
+            } else {
+                x + 1L
+            }
+        }
+        f8(1L); f8(1L)
+        f8(1000L)
+    "#;
+    assert_eq!(jit.val(s8), int(12));
+    assert_eq!(jit.val(s8), vm.val(s8));
+
+    let s8b = r#"
+        f8b <- function() {
+            for (j in 1:3) {
+                for (i in 1:4) {
+                    if (i == 2L) return(NULL)
+                }
+            }
+            99L
+        }
+        f8b(); f8b()
+    "#;
+    assert_eq!(jit.val(s8b), vm.val(s8b));
 }

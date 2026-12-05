@@ -108,6 +108,8 @@ enum DeoptReg {
     VecVar(usize),
     /// Function object coming from `CompiledLoop::callees[callee_idx]`.
     Callee(usize),
+    /// `R_NilValue` (`Op::LdConst NULL`).
+    Nil,
 }
 
 /// A compiled native loop and its entry/deopt metadata.
@@ -389,6 +391,8 @@ struct LoopPlan {
     has_seq: bool,
     /// Inferred register types before each instruction `pc - head`.
     reg_types_before: Vec<Vec<Option<RegValKind>>>,
+    /// Inferred register types arriving at each external exit target `tgt` (`tgt < head || tgt > end`).
+    exit_reg_types: HashMap<usize, Vec<Option<RegValKind>>>,
     /// Which PCs in `head..=end` are reachable from `head` (skipping dead
     /// `BaseGuard` / `StartSubset` fallback blocks!).
     reachable: Vec<bool>,
@@ -402,6 +406,8 @@ enum RegValKind {
     Seq,
     /// Pure scalar closure loaded by `Op::GetFun` (index into `LoopPlan::callees`).
     Callee(usize),
+    /// `R_NilValue` (`Op::LdConst NULL`).
+    Nil,
 }
 
 #[derive(Clone, Debug)]
@@ -1137,6 +1143,7 @@ fn analyze_loop(
 
     // Pass 3: abstractly infer register types across `head..=end` (fixed-point).
     let mut reg_in: Vec<Option<Vec<Option<RegValKind>>>> = vec![None; len];
+    let mut exit_reg_types: HashMap<usize, Vec<Option<RegValKind>>> = HashMap::new();
     reg_in[0] = Some(vec![None; v.nregs]);
     let mut work = vec![0usize];
     let mut in_work = vec![false; len];
@@ -1149,13 +1156,30 @@ fn analyze_loop(
         // SAFETY: `pc <= end < v.nins`.
         let ins = unsafe { v.at(pc) };
 
-        let push_succ = |tgt: usize,
-                         st: &Vec<Option<RegValKind>>,
-                         work: &mut Vec<usize>,
-                         in_work: &mut Vec<bool>,
-                         reg_in: &mut Vec<Option<Vec<Option<RegValKind>>>>|
+        let mut push_succ = |tgt: usize,
+                             st: &Vec<Option<RegValKind>>,
+                             work: &mut Vec<usize>,
+                             in_work: &mut Vec<bool>,
+                             reg_in: &mut Vec<Option<Vec<Option<RegValKind>>>>|
          -> Option<()> {
             if tgt < head || tgt > end {
+                match exit_reg_types.get_mut(&tgt) {
+                    None => {
+                        exit_reg_types.insert(tgt, st.clone());
+                    }
+                    Some(existing) => {
+                        for k in 0..existing.len() {
+                            if existing[k] != st[k] {
+                                if existing[k].is_some() && st[k].is_some() {
+                                    return None;
+                                }
+                                if existing[k].is_some() && st[k].is_none() {
+                                    existing[k] = None;
+                                }
+                            }
+                        }
+                    }
+                }
                 return Some(());
             }
             let r = tgt - head;
@@ -1171,12 +1195,18 @@ fn analyze_loop(
                     let mut changed = false;
                     for k in 0..existing.len() {
                         if existing[k] != st[k] {
-                            // If a register is live on one path and dead on another, drop it;
-                            // if two paths disagree on type, reject the loop.
-                            if existing[k].is_some() && st[k].is_some() {
+                            // If a register is live on one path and dead on another (or holds
+                            // `LdConst NULL`, which is commonly a dead loop-result value),
+                            // drop it to `None` at internal joins; if two non-Nil value paths
+                            // disagree on type, reject the loop.
+                            if existing[k].is_some()
+                                && st[k].is_some()
+                                && existing[k] != Some(RegValKind::Nil)
+                                && st[k] != Some(RegValKind::Nil)
+                            {
                                 return None;
                             }
-                            if existing[k].is_some() && st[k].is_none() {
+                            if existing[k].is_some() {
                                 existing[k] = None;
                                 changed = true;
                             }
@@ -1218,7 +1248,7 @@ fn analyze_loop(
                 // SAFETY: constant.
                 let k = unsafe { v.k(ins.e) };
                 if k == cx.nil().sexp() {
-                    state[ins.a as usize] = None;
+                    state[ins.a as usize] = Some(RegValKind::Nil);
                 // SAFETY: `k` is a live constant in `v`.
                 } else if unsafe { compact_intseq_const(k).is_some() } {
                     state[ins.a as usize] = Some(RegValKind::Seq);
@@ -1517,6 +1547,7 @@ fn analyze_loop(
         calls,
         has_seq,
         reg_types_before,
+        exit_reg_types,
         reachable,
     })
 }
@@ -2490,28 +2521,13 @@ fn compile_loop(
             fb.ins().store(MemFlagsData::trusted(), vis, ctx_ptr, OFF_CTX_VISIBLE);
         };
 
-        // Emit normal exit blocks.
-        for (&tgt, &blk) in &exit_blks {
-            fb.switch_to_block(blk);
-            emit_spill_locals(&mut fb);
-            let st_ok = fb.ins().iconst(types::I8, STATUS_OK as i64);
-            fb.ins().store(MemFlagsData::trusted(), st_ok, ctx_ptr, OFF_CTX_STATUS);
-            let pc_c = fb.ins().iconst(types::I32, tgt as i64);
-            fb.ins().store(MemFlagsData::trusted(), pc_c, ctx_ptr, OFF_CTX_DEOPT_PC);
-            fb.ins().return_(&[]);
-        }
-
-        // Emit exact op-granularity deopt blocks.
-        for (pc, blk) in deopt_blks {
-            fb.switch_to_block(blk);
-            emit_spill_locals(&mut fb);
-            let rtypes = &plan.reg_types_before[pc - plan.head];
+        let mut emit_spill_regs = |fb: &mut FunctionBuilder, rtypes: &[Option<RegValKind>]| -> Vec<(Reg, DeoptReg)> {
             let mut live_regs = Vec::new();
             for (r, rk) in rtypes.iter().enumerate() {
                 if let Some(rk) = *rk {
                     match rk {
                         RegValKind::Scalar(t) => {
-                            let val = read_reg(&mut fb, r as Reg, t);
+                            let val = read_reg(fb, r as Reg, t);
                             let off = (r * 8) as i32;
                             match t {
                                 JType::Real => {
@@ -2531,12 +2547,42 @@ fn compile_loop(
                         RegValKind::Callee(ci) => {
                             live_regs.push((r as Reg, DeoptReg::Callee(ci)));
                         }
+                        RegValKind::Nil => {
+                            live_regs.push((r as Reg, DeoptReg::Nil));
+                        }
                         RegValKind::Seq => {
                             seq_live_at_deopt = true;
                         }
                     }
                 }
             }
+            live_regs
+        };
+
+        // Emit normal exit blocks (spilling live registers too, e.g. `return(x)`
+        // jumping to an external `Op::Return r`).
+        for (&tgt, &blk) in &exit_blks {
+            fb.switch_to_block(blk);
+            emit_spill_locals(&mut fb);
+            if let Some(rtypes) = plan.exit_reg_types.get(&tgt) {
+                let live_regs = emit_spill_regs(&mut fb, rtypes);
+                if !live_regs.is_empty() {
+                    deopt_map.insert(tgt, DeoptPoint { live_regs });
+                }
+            }
+            let st_ok = fb.ins().iconst(types::I8, STATUS_OK as i64);
+            fb.ins().store(MemFlagsData::trusted(), st_ok, ctx_ptr, OFF_CTX_STATUS);
+            let pc_c = fb.ins().iconst(types::I32, tgt as i64);
+            fb.ins().store(MemFlagsData::trusted(), pc_c, ctx_ptr, OFF_CTX_DEOPT_PC);
+            fb.ins().return_(&[]);
+        }
+
+        // Emit exact op-granularity deopt blocks.
+        for (pc, blk) in deopt_blks {
+            fb.switch_to_block(blk);
+            emit_spill_locals(&mut fb);
+            let rtypes = &plan.reg_types_before[pc - plan.head];
+            let live_regs = emit_spill_regs(&mut fb, rtypes);
             deopt_map.insert(pc, DeoptPoint { live_regs });
             let st_deopt = fb.ins().iconst(types::I8, STATUS_DEOPT as i64);
             fb.ins().store(MemFlagsData::trusted(), st_deopt, ctx_ptr, OFF_CTX_STATUS);
@@ -3275,29 +3321,33 @@ fn run_compiled_loop(
             cl.entries += 1;
             if jctx.status == STATUS_DEOPT {
                 cl.deopts += 1;
-                if let Some(dp) = cl.deopt_map.get(&next_pc) {
-                    for &(r, dr) in &dp.live_regs {
-                        // SAFETY: unboxed scalar or live Sexp from this activation
-                        // (nothing has allocated or collected since native code returned).
-                        unsafe {
-                            match dr {
-                                DeoptReg::Scalar(JType::Real) => {
-                                    act.set(r, Slot::real(f64::from_bits(regs_out[r as usize])));
-                                }
-                                DeoptReg::Scalar(JType::Int) => {
-                                    act.set(r, Slot::int(regs_out[r as usize] as u32 as i32));
-                                }
-                                DeoptReg::Scalar(JType::Lgl) => {
-                                    act.set(r, Slot::logical(regs_out[r as usize] as u32 as i32));
-                                }
-                                DeoptReg::VecVar(vi) => {
-                                    act.set(r, Slot::object(vec_sexps[vi]));
-                                }
-                                DeoptReg::Callee(ci) => {
-                                    act.set(r, Slot::object(callee_sexps[ci]));
-                                }
-                                DeoptReg::Scalar(_) => unreachable!(),
+            }
+            if let Some(dp) = cl.deopt_map.get(&next_pc) {
+                let nil_sexp = cx.nil().sexp();
+                for &(r, dr) in &dp.live_regs {
+                    // SAFETY: unboxed scalar or live Sexp from this activation
+                    // (nothing has allocated or collected since native code returned).
+                    unsafe {
+                        match dr {
+                            DeoptReg::Scalar(JType::Real) => {
+                                act.set(r, Slot::real(f64::from_bits(regs_out[r as usize])));
                             }
+                            DeoptReg::Scalar(JType::Int) => {
+                                act.set(r, Slot::int(regs_out[r as usize] as u32 as i32));
+                            }
+                            DeoptReg::Scalar(JType::Lgl) => {
+                                act.set(r, Slot::logical(regs_out[r as usize] as u32 as i32));
+                            }
+                            DeoptReg::VecVar(vi) => {
+                                act.set(r, Slot::object(vec_sexps[vi]));
+                            }
+                            DeoptReg::Callee(ci) => {
+                                act.set(r, Slot::object(callee_sexps[ci]));
+                            }
+                            DeoptReg::Nil => {
+                                act.set(r, Slot::object(nil_sexp));
+                            }
+                            DeoptReg::Scalar(_) => unreachable!(),
                         }
                     }
                 }
@@ -3310,7 +3360,7 @@ fn run_compiled_loop(
         let fd = for_descs[fi];
         let a = fspec.state_reg;
         if fspec.is_inner {
-            if jctx.status == STATUS_DEOPT && fd.active != 0 {
+            if fd.active != 0 {
                 materialize_inner_for(cx, act, a, vars[fspec.var_idx].sym, fd)?;
             }
             if fd.stepped != 0 {
