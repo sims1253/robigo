@@ -318,7 +318,8 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
             out.extend(raw[user..].iter().map(|a| a.as_bytes().to_vec()));
         }
     } else {
-        // R: unix/R.sh.in escapes spaces as `~+~` in `-f` / `--file=` operands before `--args`.
+        // R: scripts/R.sh.in escapes spaces as `~+~` in `-f`/`--file=`, and
+        // spaces/newlines/tabs as `~+~`/`~n~`/`~t~` in `-e`, before `--args`.
         let esc_spaces = |b: &[u8]| -> Vec<u8> {
             let mut v = Vec::with_capacity(b.len());
             for &c in b {
@@ -330,12 +331,32 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
             }
             v
         };
+        let esc_expr = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                match c {
+                    b' ' => v.extend_from_slice(b"~+~"),
+                    b'\n' => v.extend_from_slice(b"~n~"),
+                    b'\t' => v.extend_from_slice(b"~t~"),
+                    _ => v.push(c),
+                }
+            }
+            v
+        };
         let mut k = 0usize;
         while k < raw.len() {
             let b = raw[k].as_bytes();
             if b == b"--args" {
                 out.extend(raw[k..].iter().map(|a| a.as_bytes().to_vec()));
                 break;
+            }
+            if b == b"-e"
+                && let Some(e) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_expr(e.as_bytes()));
+                k += 2;
+                continue;
             }
             if b == b"-f"
                 && let Some(f) = raw.get(k + 1)
@@ -805,5 +826,35 @@ mod tests {
                 .ends_with(&format!("(scripts/rt-home-db.sh --robigo-rt {})", shell_word(exe.to_str().unwrap())))
         );
         assert_eq!(missing_tree(&RHome::Given(h), Boot::Rdb), None);
+    }
+
+    #[test]
+    fn build_command_args_shapes_rscript_and_r_modes() {
+        let os = |xs: &[&str]| -> Vec<std::ffi::OsString> { xs.iter().map(std::ffi::OsString::from).collect() };
+        let strs = |v: Vec<Vec<u8>>| -> Vec<String> { v.into_iter().map(|b| String::from_utf8(b).unwrap()).collect() };
+
+        // Rscript -e mode with user trailing args
+        assert_eq!(
+            strs(build_command_args(std::ffi::OsStr::new("R"), &os(&["--vanilla", "-e", "1+1", "a", "b"]), false)),
+            vec!["R", "--no-echo", "--no-restore", "--vanilla", "-e", "1+1", "--args", "a", "b"]
+        );
+        // Rscript file mode drops --verbose and --default-packages=, emits --file= and --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["--verbose", "--default-packages=base", "script.R", "x", "y"]),
+                false
+            )),
+            vec!["R", "--no-echo", "--no-restore", "--file=script.R", "--args", "x", "y"]
+        );
+        // R mode escapes spaces/tabs/newlines in -e, spaces only in -f/--file=, stops at --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["-e", "a b\tc\nd", "-f", "my file.R", "--file=a b.R", "--args", "k v"]),
+                true
+            )),
+            vec!["R", "-e", "a~+~b~t~c~n~d", "-f", "my~+~file.R", "--file=a~+~b.R", "--args", "k v"]
+        );
     }
 }

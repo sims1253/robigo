@@ -353,7 +353,8 @@ impl Cx {
     }
 
     /// `resetTimeLimits()`: recompute active `elapsedLimit` and `cpuLimit` from
-    /// the configured per-expression and session limits.
+    /// the configured per-expression and session limits. Called at the start of
+    /// each top-level REPL iteration (`repl.rs`, matching `main.c:R_ReplIteration`).
     // R: sysutils.c:resetTimeLimits
     pub fn reset_time_limits(&self) {
         let mut tl = self.iso().time_limits.get();

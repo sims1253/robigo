@@ -547,7 +547,7 @@ static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The process's file mode creation mask, read from `/proc/self/status`
 /// (`Umask:`, parsed as raw bytes so non-UTF-8 process names cannot fail)
 /// without mutating the process mask; falls back to `umask(0); umask(um)`
-/// under `UMASK_LOCK` only if procfs is unavailable.
+/// under `UMASK_LOCK` if `/proc/self/status` is unavailable or omits `Umask:`.
 pub fn umask_get() -> u32 {
     if let Ok(bytes) = std::fs::read("/proc/self/status") {
         for line in bytes.split(|&b| b == b'\n') {
@@ -726,7 +726,9 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
     let num_c = std::ffi::CString::new(numeric).unwrap_or_else(|_| c"C".to_owned());
     let mon_c = std::ffi::CString::new(monetary).unwrap_or_else(|_| c"C".to_owned());
     // SAFETY: newlocale/nl_langinfo_l/freelocale operate on a private locale_t
-    // owned exclusively by this call; env_read() guards LOCPATH reads.
+    // owned exclusively by this call; env_read() guards LOCPATH reads. Per POSIX,
+    // newlocale(LC_MONETARY_MASK, mon_c, l) consumes `l` on non-null return and
+    // leaves `l` valid and unconsumed when returning null.
     unsafe {
         let loc = {
             let _env = env_read();
