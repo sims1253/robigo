@@ -303,7 +303,7 @@ crate::entry! {
 
     /// `R_FindSymbol(name, pkg, symbol)`.
     // R: Rdynload.c:R_FindSymbol
-    [3] fn R_FindSymbol(name: *const c_char, pkg: *const c_char, _symbol: *mut c_void) -> *mut c_void => |cx, _s| {
+    [3] fn R_FindSymbol(name: *const c_char, pkg: *const c_char, symbol: *mut c_void) -> *mut c_void => |cx, _s| {
         if name.is_null() {
             return Ok(std::ptr::null_mut());
         }
@@ -319,6 +319,11 @@ crate::entry! {
         let list = d.list.borrow();
         let mut found = Found::of(SymType::Any);
         let p = find_symbol_in(&list, name_b, pkg_s, &mut found);
+        if !p.is_null() && !symbol.is_null() {
+            // SAFETY: GNU R's contract fills the caller's `R_RegisteredNativeSymbol`
+            // (`Found` is `#[repr(C)]` matching its layout).
+            unsafe { symbol.cast::<Found>().write(found) };
+        }
         Ok(p.cast_mut())
     }
 }

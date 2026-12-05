@@ -5,13 +5,14 @@
 mod db_tree;
 
 fn run_rt(expr: &str) -> (String, String, Option<i32>) {
-    let home = db_tree::unique_dir(&std::env::temp_dir(), "robigo-gfx-test");
+    let home = db_tree::home_in(&std::env::temp_dir(), "robigo-gfx-test");
     let mut cmd = db_tree::rt_command();
     db_tree::without_modes(&mut cmd);
     let out = cmd
         .args(["--vanilla", "--no-echo", "-e", expr])
         .current_dir(&home)
         .env("HOME", &home)
+        .env("TMPDIR", &home)
         .env("ROBIGO_RT_BOOT", "rdb")
         .env("LC_ALL", "C.UTF-8")
         .env_remove("R_DEFAULT_PACKAGES")
@@ -254,12 +255,15 @@ fn sol_regression_tests_cover_all_fixes() {
     assert!(out.ends_with("OK\n"), "stderr:\n{err}\nstdout:\n{out}");
 
     // S2: session exit without dev.off() flushes and closes open PDF
-    let pdf_path = db_tree::unique_dir(&std::env::temp_dir(), "robigo-gfx-exit").join("unclosed.pdf");
-    let exit_expr = format!("pdf('{}', encoding = 'ISOLatin1'); plot(1:5)", pdf_path.display());
+    let exit_dir = db_tree::home_in(&std::env::temp_dir(), "robigo-gfx-exit");
+    let pdf_path = exit_dir.join("unclosed.pdf");
+    let path_r = pdf_path.display().to_string().replace('\\', "\\\\").replace('\'', "\\'");
+    let exit_expr = format!("pdf('{path_r}', encoding = 'ISOLatin1'); plot(1:5)");
     let (_out, err, status) = run_rt(&exit_expr);
     assert_eq!(status, Some(0), "stderr:\n{err}");
     let bytes = std::fs::read(&pdf_path).expect("unclosed PDF should be flushed on exit");
-    let _ = std::fs::remove_dir_all(pdf_path.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&exit_dir);
     assert!(bytes.len() > 1000, "PDF too small ({} bytes), likely not closed at exit", bytes.len());
-    assert!(bytes.windows(5).any(|w| w == b"%%EOF"), "PDF missing %%EOF trailer");
+    let tail = &bytes[bytes.len().saturating_sub(32)..];
+    assert!(tail.windows(5).any(|w| w == b"%%EOF"), "PDF missing %%EOF trailer at end of file");
 }
