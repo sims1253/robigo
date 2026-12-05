@@ -1,0 +1,4 @@
+Warning message:
+In print(.Internal(rnorm(3, numeric(0), 1))) : NAs produced
+Warning message:
+In print(.Internal(rnorm(2, 0, -1))) : NAs produced

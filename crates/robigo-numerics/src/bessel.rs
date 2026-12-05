@@ -187,6 +187,32 @@ pub fn bessel_j_ex(x: f64, alpha: f64, bj: &mut [f64]) -> f64 {
     bessel_j_core(x, alpha, nb, bj)
 }
 
+/// R 4.6.2: nmath/bessel_j.c:bessel_j_ex (M_bessel_j_max_alpha = 1e9).
+pub fn bessel_j_ex_462(x: f64, alpha: f64, bj: &mut [f64]) -> f64 {
+    const MAX_ALPHA_J: f64 = 1e9;
+    if x.is_nan() || alpha.is_nan() {
+        return x + alpha;
+    }
+    if x < 0.0 {
+        ml_warning(ME_RANGE, "bessel_j");
+        return ML_NAN;
+    }
+    let na = alpha.floor();
+    if alpha < 0.0 {
+        return (if alpha - na == 0.5 { 0.0 } else { bessel_j_ex_462(x, -alpha, bj) * cospi(alpha) })
+            + (if alpha == na { 0.0 } else { bessel_y_ex_462(x, -alpha, bj) * sinpi(alpha) });
+    } else if alpha > MAX_ALPHA_J {
+        mathlib_warning(format!(
+            "besselJ(x, nu): nu={} > max_alpha_j (= {}): too large for bessel_j() algorithm",
+            fmt_g(alpha),
+            fmt_g(MAX_ALPHA_J)
+        ));
+        return ML_NAN;
+    }
+    let nb = 1 + na as i32;
+    bessel_j_core(x, alpha, nb, bj)
+}
+
 fn bessel_j_core(x: f64, alpha: f64, nb: i32, bj: &mut [f64]) -> f64 {
     let alpha = alpha - (nb - 1) as f64;
     let mut ncalc = 0;
@@ -593,6 +619,41 @@ pub fn bessel_y_ex(x: f64, alpha: f64, by: &mut [f64]) -> f64 {
             - (if alpha == na { 0.0 } else { bessel_j_ex(x, -alpha, by) * sinpi(alpha) });
     } else if alpha > 1e7 {
         mathlib_warning(format!("besselY(x, nu): nu={} too large for bessel_y() algorithm", fmt_g(alpha)));
+        return ML_NAN;
+    }
+    let nb = 1 + na as i32;
+    bessel_y_core(x, alpha, nb, by)
+}
+
+/// R 4.6.2: nmath/bessel_y.c:bessel_y_ex (`M_bessel_y_max_alpha = 1e7`,
+/// negative and positive bound checks with R 4.6.2 warning text).
+pub fn bessel_y_ex_462(x: f64, alpha: f64, by: &mut [f64]) -> f64 {
+    const MAX_ALPHA_Y: f64 = 1e7;
+    if x.is_nan() || alpha.is_nan() {
+        return x + alpha;
+    }
+    if x < 0.0 {
+        ml_warning(ME_RANGE, "bessel_y");
+        return ML_NAN;
+    }
+    let na = alpha.floor();
+    if alpha < 0.0 {
+        if -alpha > MAX_ALPHA_Y {
+            mathlib_warning(format!(
+                "besselY(x, -nu): nu = {} > {} =: max_alpha_y, too large for bessel_y() algorithm",
+                fmt_g(-alpha),
+                fmt_g(MAX_ALPHA_Y)
+            ));
+            return ML_NAN;
+        }
+        return (if alpha - na == 0.5 { 0.0 } else { bessel_y_ex_462(x, -alpha, by) * cospi(alpha) })
+            - (if alpha == na { 0.0 } else { bessel_j_ex_462(x, -alpha, by) * sinpi(alpha) });
+    } else if alpha > MAX_ALPHA_Y {
+        mathlib_warning(format!(
+            "besselY(x, nu): nu={} > {} =: max_alpha_y, too large for bessel_y() algorithm",
+            fmt_g(alpha),
+            fmt_g(MAX_ALPHA_Y)
+        ));
         return ML_NAN;
     }
     let nb = 1 + na as i32;

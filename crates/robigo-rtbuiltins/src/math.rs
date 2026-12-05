@@ -585,10 +585,14 @@ pub fn do_math2_internal<const CODE: i32>(
         return Err(not_yet(cx, Some(call), &what));
     }
     // (math2's errorcall(lcall, ...) with lcall the context's call)
-    if !is_numeric(a) || !is_numeric(b) {
-        return Err(cx.error(NONNUM));
+    if CODE == 0 {
+        if !is_numeric(a) || !is_numeric(b) {
+            return Err(cx.error(NONNUM));
+        }
+        math2(cx, call, args.root(0), args.root(1), f, out)
+    } else {
+        crate::dist::math2_nmath(cx, args.root(0), args.root(1), f, out)
     }
-    math2(cx, call, args.root(0), args.root(1), f, out)
 }
 
 const TRUNC: Generic = Generic::group("Math", "trunc");
