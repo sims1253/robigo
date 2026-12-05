@@ -62,7 +62,11 @@ _Static_assert(offsetof(struct Rconn, buff_len) == 464, "Rconn.buff_len");
 _Static_assert(offsetof(struct Rconn, buff_stored_len) == 472, "Rconn.buff_stored_len");
 _Static_assert(offsetof(struct Rconn, buff_pos) == 480, "Rconn.buff_pos");
 
+#define con_pushback Rf_con_pushback
+
 int Rconn_fgetc(Rconnection con);
+int Rconn_printf(Rconnection con, const char *format, ...);
 Rconnection getConnection(int n);
+void con_pushback(Rconnection con, Rboolean newLine, char *line);
 
 #endif

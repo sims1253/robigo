@@ -48,6 +48,7 @@ mod envir;
 mod errors;
 mod eval;
 mod gram;
+mod hashtab;
 mod internet;
 mod linpack;
 mod memory;
@@ -120,6 +121,7 @@ use envir::*;
 use errors::*;
 use eval::*;
 use gram::*;
+use hashtab::*;
 use internet::*;
 use linpack::*;
 use memory::*;
@@ -303,6 +305,21 @@ unsafe extern "C" {
     fn R_NewPreciousMSet();
     fn R_PreserveInMSet();
     fn R_ReleaseFromMSet();
+    fn IS_ASCII();
+    fn IS_UTF8();
+    fn ENC_KNOWN();
+    fn SET_TYPEOF();
+    fn Rf_isBlankString();
+    fn Rf_acopy_string();
+    fn R_AllocStringBuffer();
+    fn R_FreeStringBuffer();
+    fn Rconn_printf();
+    static ptr_do_dataentry: *const std::ffi::c_void;
+    static ptr_do_dataviewer: *const std::ffi::c_void;
+    static ptr_do_selectlist: *const std::ffi::c_void;
+    static ptr_R_addhistory: *const std::ffi::c_void;
+    static ptr_R_loadhistory: *const std::ffi::c_void;
+    static ptr_R_savehistory: *const std::ffi::c_void;
 }
 
 exports! {
@@ -371,12 +388,18 @@ exports! {
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
     (entry 5), true => Rf_list5 Rf_lang5;
-    // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c)
+    // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c, unique.c, sort.c)
     (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
-        Rf_nrows Rf_ncols Rf_nlevels;
+        Rf_nrows Rf_ncols Rf_nlevels Rf_csduplicated;
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
-        Rf_copyMostAttribNoTs Rf_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc;
+        Rf_copyMostAttribNoTs Rf_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc
+        Rf_copyVector Rf_sortVector;
     (entry 3), true => R_compute_identical;
+    (entry 4), true => Rf_matchE;
+    // hashtab.rs (unique.c)
+    (entry 1), true => R_asHashtable R_HashtabSEXP R_isHashtable R_numhash R_typhash R_clrhash;
+    (entry 2), true => R_mkhashtab R_remhash R_maphash;
+    (entry 3), true => R_gethash R_sethash;
     (leaf), false => Rf_str2type Rf_inherits Rf_isFactor Rf_isOrdered Rf_isUnordered Rf_isNumeric Rf_isNumber
         Rf_isMatrix Rf_isArray Rf_isDataFrame R_pow R_pow_di;
     // envir.rs (envir.c, dstruct.c, R 4.6 resizable vectors & bindings & dots)
@@ -415,28 +438,34 @@ exports! {
         Rf_isString Rf_isObject Rf_isS4 Rf_isFunction Rf_isPrimitive Rf_isList Rf_isNewList Rf_isPairList
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
-        Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset;
-    (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet;
+        Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
+        IS_ASCII IS_UTF8 ENC_KNOWN SET_TYPEOF R_FreeStringBuffer;
+    (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
+        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf;
     // sysutils.c, util.c, print.c (sysutils.rs)
-    (leaf), false => Rf_PrintDefaults R_FlushConsole R_ProcessEvents R_Busy;
-    (entry 0), true => R_CheckStack;
+    (leaf), false => robigo_rtapi_r_print R_FlushConsole R_ProcessEvents R_Busy
+        R_ClearerrConsole Ri18n_wctype Ri18n_iswctype;
+    (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
-        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar;
+        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
     (entry 2), true => Rf_deparse1line;
     (entry 3), true => RC_fopen Rf_deparse1;
-    (entry 4), true => Rf_mbrtowc;
+    (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0;
+    (entry 5), true => R_strtod5;
     // connections.c's C view (connections.rs): getConnection and the
     // methods every connection's struct Rconn points at
     (entry 1), true => getConnection R_GetConnection Rconn_fgetc robigo_rtapi_conn_open robigo_rtapi_conn_close
         robigo_rtapi_conn_destroy robigo_rtapi_conn_fgetc robigo_rtapi_conn_fgetc_internal robigo_rtapi_conn_truncate
         robigo_rtapi_conn_fflush;
-    (entry 3), true => robigo_rtapi_conn_vfprintf robigo_rtapi_conn_seek;
+    (entry 3), true => robigo_rtapi_conn_write_formatted Rf_con_pushback robigo_rtapi_conn_seek;
     (entry 4), true => robigo_rtapi_conn_read robigo_rtapi_conn_write;
     // source.c (gram.rs)
     (entry 2), true => parseError;
-    // the internet module's help server (internet.rs): not implemented yet
-    (entry 2), true => extR_HTTPDCreate;
+    // the internet module, unzip, edit, Rprof (internet.rs): not implemented yet
     (entry 0), true => extR_HTTPDStop;
+    (entry 1), true => Rdownload Rsockopen Rsocklisten Rsockclose Runzip do_Rprof do_Rprofmem;
+    (entry 2), true => extR_HTTPDCreate Rsockconnect Rsockread Rsockwrite;
+    (entry 4), true => do_edit R_EditFiles;
     // Rdynload.c's registration API (rdynload.rs): R_registerRoutines may
     // raise its error; the setters touch only the record
     (entry 5), true => R_registerRoutines;
@@ -522,9 +551,18 @@ pub fn install(cx: &mut Cx) {
         // GNU R's locale globals as data (robigo-rtcore's capi.rs)
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
+        &robigo_rtcore::utf8locale as *const _ as usize,
+        // Rinterface.h function pointers (api.c)
+        (&raw const ptr_do_dataentry) as usize,
+        (&raw const ptr_do_dataviewer) as usize,
+        (&raw const ptr_do_selectlist) as usize,
+        (&raw const ptr_R_addhistory) as usize,
+        (&raw const ptr_R_loadhistory) as usize,
+        (&raw const ptr_R_savehistory) as usize,
     ]);
     attrib::install(cx);
     envir::install(cx);
+    sysutils::install(cx);
     rdynload::install(cx);
     dotcode::install(cx);
     connections::install(cx);

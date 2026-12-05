@@ -316,6 +316,18 @@ pub(crate) fn r_alloc_cstr(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<*
     Ok(p.cast_const().cast())
 }
 
+/// Allocate `bytes.len()` bytes on the `R_alloc` stack and copy `bytes` into it.
+pub(crate) fn r_alloc_bytes(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<*const u8> {
+    let n = bytes.len().max(1);
+    let p = r_alloc(cx, s, n, 1)?.cast::<u8>();
+    assert!(!p.is_null(), "R_alloc of {n} bytes gave null");
+    if !bytes.is_empty() {
+        // SAFETY: `p` is a fresh block of at least `bytes.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+    }
+    Ok(p.cast_const())
+}
+
 entry! {
     /// `allocVector(type, length)`.
     // R: memory.c:allocVector3

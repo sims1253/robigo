@@ -786,8 +786,14 @@ class RtCi(unittest.TestCase):
                  os.path.join(db, "library", "base", "R", "base"),
                  os.path.join(db, "library", "compiler", "R", "compiler.rdb"),
                  os.path.join(db, "library", "compiler", "R", "compiler.rdx"),
+                 os.path.join(db, "library", "utils", "R", "utils.rdb"),
+                 os.path.join(db, "library", "utils", "R", "utils.rdx"),
+                 os.path.join(db, "library", "datasets", "data", "Rdata.rdb"),
+                 os.path.join(db, "library", "datasets", "data", "Rdata.rdx"),
+                 os.path.join(db, "library", "datasets", "Meta", "data.rds"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "base.rtc"),
-                 os.path.join(d, ".robigo", "rt-home-db-cache", "compiler.rtc")]
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "compiler.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc")]
         def make_whole():
             for f in files:
                 os.makedirs(os.path.dirname(f), exist_ok=True)

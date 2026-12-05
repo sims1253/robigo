@@ -1456,6 +1456,7 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
                     }
                 }
                 cx.reprintf(&out);
+                crate::connections::flush_dirty_outtext(cx)?;
             } else {
                 let mut buf = buf;
                 if cx.report_options().show_warn_calls.get()
@@ -1550,6 +1551,7 @@ pub fn print_warnings(cx: &mut Cx) {
         }
     }
     cx.reprintf(&out);
+    let _ = crate::connections::flush_dirty_outtext(cx);
     // now truncate and install last.warning
     let _ = save_last_warning(cx);
     state(cx).in_print_warnings.set(false);

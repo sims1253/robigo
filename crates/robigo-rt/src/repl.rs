@@ -512,6 +512,42 @@ fn read_console(cx: &mut Cx, input: &mut Input<'_>, prompt_type: i32) -> RResult
 }
 
 /// Read one interactive line from the shared console stdin buffer (used by
+/// Read one raw console line up to `len - 1` bytes (through `\n` or EOF) for
+/// native `R_ReadConsole` callers (`utils/src/io.c`), sharing the isolate's
+/// `ConsoleStdin` buffer and checking for user interrupts while waiting.
+// R: unix/sys-std.c:Rstd_ReadConsole
+pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Option<Vec<u8>>> {
+    if !prompt.is_empty() {
+        cx.write_console_out(prompt);
+    }
+    cx.flush_console();
+    if len <= 1 {
+        return Ok(None);
+    }
+    let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+        Some(shared) => {
+            let b = shared.0.borrow();
+            (b.buffered(), b.eof)
+        }
+        None => (false, true),
+    };
+    if !buffered && !eof {
+        match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+            Ok(robigo_rtcore::clib::Ready::Interrupt) => {
+                return Err(crate::conditions::onintr_no_resume(cx));
+            }
+            Ok(robigo_rtcore::clib::Ready::Input) | Err(_) => {}
+        }
+    } else if cx.take_user_interrupt() {
+        return Err(crate::conditions::onintr_no_resume(cx));
+    }
+    let Some(shared) = cx.ext::<ConsoleStdin>() else {
+        return Ok(None);
+    };
+    let line = shared.0.borrow_mut().fgets(len);
+    Ok(line)
+}
+
 /// `readline()`), draining the full line through `\n` or EOF while retaining
 /// at most `MAXELTSIZE - 2` (8190) bytes after skipping leading spaces/tabs,
 /// and checking for user interrupts while waiting.

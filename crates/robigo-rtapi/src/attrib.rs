@@ -744,6 +744,277 @@ entry! {
             Err(e) => Err(not_yet(cx, e.0)),
         }
     }
+
+    /// `Rf_copyVector(s, t)`: copy elements from `t` into `s` (of the same type).
+    // R: duplicate.c:copyVector
+    [2] fn Rf_copyVector(dst: Sexp, src: Sexp) -> () => |cx, _s| {
+        copy_vector_impl(cx, dst, src)
+    }
+
+    /// `Rf_csduplicated(x)`: logical vector marking duplicate `CHARSXP` pointers in a `STRSXP`.
+    // R: unique.c:Rf_csduplicated
+    [1] fn Rf_csduplicated(x: Sexp) -> Sexp => |cx, s| {
+        let r = x.bind(cx);
+        if r.sexptype() != STRSXP {
+            return Err(cx.error("C function 'Rf_csduplicated' not called on a STRSXP"));
+        }
+        if r.is_altrep() {
+            return Err(not_yet(cx, "csduplicated on ALTREP"));
+        }
+        let n = r.len().unwrap_or(0);
+        let out = crate::memory::alloc_vector(cx, s, LGLSXP as u32, n as isize)?;
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        let src = x.bind(cx).sexp();
+        for i in 0..n {
+            // SAFETY: `src` is a live STRSXP of length `n`; `out` is a fresh LGLSXP of length `n`.
+            unsafe {
+                let elt = src.std_data().cast::<Sexp>().add(i).read();
+                let dup = !seen.insert(elt);
+                *out.std_data().cast::<i32>().add(i) = dup as i32;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Rf_sortVector(x, decreasing)`: sort atomic vector `x` in place without
+    /// allocating an R vector (preserving L8 allocation parity).
+    // R: sort.c:sortVector
+    [2] fn Rf_sortVector(x: Sexp, decreasing: c_int) -> () => |cx, _s| {
+        sort_vector_in_place(cx, x, decreasing != 0)
+    }
+
+    /// `Rf_matchE(itable, ix, nmatch, env)`.
+    // R: unique.c:matchE
+    [4] fn Rf_matchE(itable: Sexp, ix: Sexp, nmatch: c_int, env: Sexp) -> Sexp => |cx, s| {
+        safepoint(cx)?;
+        let nil = s.root(cx, cx.nil());
+        let nm = alloc(cx, s, |cx| {
+            let mut v = cx.alloc_vector::<i32>(1)?;
+            v.as_mut_slice()[0] = nmatch;
+            Ok(v.finish().into())
+        })?;
+        // SAFETY: freshly allocated live INTSXP of this isolate.
+        let nm_root = s.root(cx, unsafe { Ref::from_sexp(nm, cx) });
+        let args = s.args(cx, &[ix.bind(cx), itable.bind(cx), nm_root.bind(cx), nil.bind(cx)], None);
+        let out = s.out(cx);
+        let res = out.root();
+        robigo_rtbuiltins::unique::do_match(cx, nil, args, env, out)?;
+        Ok(res.bind(cx).sexp())
+    }
+}
+
+/// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
+// R: sort.c:sortVector
+fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<()> {
+    let (ty, n, sx, is_alt) = {
+        let r = x.bind(cx);
+        (r.sexptype(), r.len().unwrap_or(0), r.sexp(), r.is_altrep())
+    };
+    if n < 2 {
+        return Ok(());
+    }
+    if is_alt {
+        return Err(not_yet(cx, "sortVector on ALTREP"));
+    }
+    match ty {
+        LGLSXP | INTSXP => {
+            // SAFETY: live standard LGLSXP/INTSXP of length `n`.
+            let sl = unsafe { std::slice::from_raw_parts_mut(sx.std_data().cast::<i32>(), n) };
+            if !decreasing && sl.windows(2).all(|w| w[0] <= w[1]) {
+                return Ok(());
+            }
+            if decreasing {
+                sl.sort_by(|a, b| b.cmp(a));
+            } else {
+                sl.sort();
+            }
+            Ok(())
+        }
+        REALSXP => {
+            // SAFETY: live standard REALSXP of length `n`.
+            let sl = unsafe { std::slice::from_raw_parts_mut(sx.std_data().cast::<f64>(), n) };
+            let cmp = |a: &f64, b: &f64| {
+                let ord = match (a.is_nan(), b.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => a.total_cmp(b),
+                };
+                if decreasing { ord.reverse() } else { ord }
+            };
+            sl.sort_by(cmp);
+            Ok(())
+        }
+        STRSXP => {
+            let loc = cx.locale();
+            let na = cx.na_string().as_ref().sexp();
+            // SAFETY: live standard STRSXP of length `n`.
+            let ptr = unsafe { sx.std_data().cast::<Sexp>() };
+            let mut elts: Vec<Sexp> = (0..n)
+                .map(|i| {
+                    // SAFETY: `i < n` in live STRSXP.
+                    unsafe { ptr.add(i).read() }
+                })
+                .collect();
+            if elts.iter().any(|&e| {
+                e.is_null()
+                    // SAFETY: non-null element read from live STRSXP of this isolate.
+                    || unsafe { Ref::from_sexp(e, cx) }.as_char().is_none()
+            }) {
+                return Err(cx.error("invalid CHARSXP element in sortVector"));
+            }
+            let cmp_sexp = |a: Sexp, b: Sexp| -> std::cmp::Ordering {
+                if a == b {
+                    return std::cmp::Ordering::Equal;
+                }
+                if a == na {
+                    return std::cmp::Ordering::Greater;
+                }
+                if b == na {
+                    return std::cmp::Ordering::Less;
+                }
+                // SAFETY: live CHARSXPs of this isolate.
+                let ca = unsafe { Ref::from_sexp(a, cx) }.as_char().unwrap();
+                // SAFETY: live CHARSXPs of this isolate.
+                let cb = unsafe { Ref::from_sexp(b, cx) }.as_char().unwrap();
+                let ord = match robigo_rtbuiltins::text::scollate(
+                    robigo_rtbuiltins::coerce::text(ca),
+                    robigo_rtbuiltins::coerce::text(cb),
+                    loc,
+                ) {
+                    Ok(c) => c,
+                    Err(_) => ca.bytes().cmp(cb.bytes()),
+                };
+                if decreasing { ord.reverse() } else { ord }
+            };
+            if !decreasing && elts.windows(2).all(|w| cmp_sexp(w[0], w[1]) != std::cmp::Ordering::Greater) {
+                return Ok(());
+            }
+            elts.sort_by(|&a, &b| cmp_sexp(a, b));
+            for (i, &v) in elts.iter().enumerate() {
+                // SAFETY: `i < n` in live STRSXP; `v` is a live CHARSXP of this isolate.
+                unsafe { sx.store(ptr.add(i), v) };
+            }
+            Ok(())
+        }
+        _ => Err(cx.error("only atomic vectors can be sorted")),
+    }
+}
+
+/// Copy elements from `src` into `dst` (same SEXPTYPE), recycling `src` to
+/// `length(dst)` and handling self-copy / ALTREP sources.
+// R: duplicate.c:copyVector
+fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
+    let (dt, st, ns, nt, ds, ss, dst_alt) = {
+        let d = dst.bind(cx);
+        let s = src.bind(cx);
+        (d.sexptype(), s.sexptype(), d.len().unwrap_or(0), s.len().unwrap_or(0), d.sexp(), s.sexp(), d.is_altrep())
+    };
+    if dt != st {
+        return Err(cx.error("type mismatch in copyVector"));
+    }
+    if src.bind(cx).is_altrep() && src.bind(cx).own_class().is_none() {
+        return Err(not_yet(cx, "copyVector from package ALTREP"));
+    }
+    if ns == 0 || nt == 0 || (ds == ss && ns == nt) {
+        return Ok(());
+    }
+    let ds = if dst_alt {
+        if dst.bind(cx).own_class().is_none() {
+            return Err(not_yet(cx, "copyVector into package ALTREP"));
+        }
+        cx.materialize(dst)?;
+        // SAFETY: materialized own-ALTREP's data2 (`cdr`) is its live standard backing vector.
+        let e = unsafe { dst.bind(cx).sexp().cdr() };
+        // SAFETY: live standard vector handed to C/writable mutation.
+        unsafe { cx.hand_to_c(e) };
+        e
+    } else {
+        ds
+    };
+    match dt {
+        LGLSXP => {
+            let vals: Vec<i32> = {
+                let sv = src.bind(cx).as_vector::<robigo_rtcore::Lgl>().unwrap();
+                (0..nt).map(|i| sv.get(i).0).collect()
+            };
+            // SAFETY: live standard LGLSXP of length `ns`.
+            let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<i32>(), ns) };
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = vals[i % nt];
+            }
+        }
+        INTSXP => {
+            let vals: Vec<i32> = {
+                let sv = src.bind(cx).as_vector::<i32>().unwrap();
+                (0..nt).map(|i| sv.get(i)).collect()
+            };
+            // SAFETY: live standard INTSXP of length `ns`.
+            let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<i32>(), ns) };
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = vals[i % nt];
+            }
+        }
+        REALSXP => {
+            let vals: Vec<f64> = {
+                let sv = src.bind(cx).as_vector::<f64>().unwrap();
+                (0..nt).map(|i| sv.get(i)).collect()
+            };
+            // SAFETY: live standard REALSXP of length `ns`.
+            let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<f64>(), ns) };
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = vals[i % nt];
+            }
+        }
+        CPLXSXP => {
+            let vals: Vec<robigo_rtcore::Rcomplex> = {
+                let sv = src.bind(cx).as_vector::<robigo_rtcore::Rcomplex>().unwrap();
+                (0..nt).map(|i| sv.get(i)).collect()
+            };
+            // SAFETY: live standard CPLXSXP of length `ns`.
+            let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<robigo_rtcore::Rcomplex>(), ns) };
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = vals[i % nt];
+            }
+        }
+        RAWSXP => {
+            let vals: Vec<u8> = {
+                let sv = src.bind(cx).as_vector::<u8>().unwrap();
+                (0..nt).map(|i| sv.get(i)).collect()
+            };
+            // SAFETY: live standard RAWSXP of length `ns`.
+            let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<u8>(), ns) };
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = vals[i % nt];
+            }
+        }
+        STRSXP => {
+            let vals: Vec<Sexp> = {
+                let sv = src.bind(cx).as_vector::<Char<'_>>().unwrap();
+                (0..nt).map(|i| sv.get(i).as_ref().sexp()).collect()
+            };
+            // SAFETY: live standard STRSXP of length `ns`.
+            let ddata = unsafe { ds.std_data().cast::<Sexp>() };
+            for i in 0..ns {
+                // SAFETY: `i < ns` and `vals[i % nt]` is a live CHARSXP of this isolate.
+                unsafe { ds.store(ddata.add(i), vals[i % nt]) };
+            }
+        }
+        VECSXP | EXPRSXP => {
+            let vals: Vec<Sexp> = {
+                let sv = src.bind(cx).as_vector::<Ref<'_>>().unwrap();
+                (0..nt).map(|i| sv.get(i).sexp()).collect()
+            };
+            // SAFETY: live standard VECSXP/EXPRSXP of length `ns`.
+            let ddata = unsafe { ds.std_data().cast::<Sexp>() };
+            for i in 0..ns {
+                // SAFETY: `i < ns` and `vals[i % nt]` is a live object of this isolate.
+                unsafe { ds.store(ddata.add(i), vals[i % nt]) };
+            }
+        }
+        _ => return Err(cx.error("unimplemented type in copyVector")),
+    }
+    Ok(())
 }
 
 // ---- pure leaf predicates & helpers (no allocation, no exit) ----------------

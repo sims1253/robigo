@@ -124,6 +124,8 @@ pub fn gmtime(t: i64) -> Option<Tm> {
 
 unsafe extern "C" {
     fn wcstod_l(nptr: *const libc::wchar_t, endptr: *mut *mut libc::wchar_t, loc: libc::locale_t) -> f64;
+    fn wctype_l(property: *const libc::c_char, loc: libc::locale_t) -> libc::c_ulong;
+    fn iswctype_l(wc: libc::c_uint, desc: libc::c_ulong, loc: libc::locale_t) -> libc::c_int;
     /// What glibc's and musl's `MB_CUR_MAX` macro calls: the most bytes of
     /// a character in the calling thread's `LC_CTYPE`.
     fn __ctype_get_mb_cur_max() -> libc::size_t;
@@ -2180,6 +2182,34 @@ pub fn srand(seed: u32) {
 pub fn rand() -> i32 {
     // SAFETY: as for srand.
     unsafe { libc::rand() }
+}
+
+/// POSIX `wctype_l(name, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or `C`),
+/// independent of the ambient process/thread locale.
+pub fn wctype_in_locale(name: &std::ffi::CStr, utf8: bool) -> libc::c_ulong {
+    let Some(loc) = (if utf8 { c_utf8() } else { c_locale() }) else {
+        return 0;
+    };
+    // SAFETY: `name` is a NUL-terminated C string and `loc` is a live `locale_t`.
+    unsafe { wctype_l(name.as_ptr(), loc) }
+}
+
+/// POSIX `iswctype_l(wc, desc, loc)` in the isolate's `LC_CTYPE` (`C.UTF-8` or
+/// `C`), independent of the ambient process/thread locale.
+///
+/// # Safety
+/// `desc` must be `0` or a descriptor previously returned by
+/// [`wctype_in_locale`] for the same `utf8` locale.
+pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> libc::c_int {
+    if desc == 0 {
+        return 0;
+    }
+    let Some(loc) = (if utf8 { c_utf8() } else { c_locale() }) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `desc` came from `wctype_in_locale` for `loc`,
+    // and `loc` is a live `locale_t`.
+    unsafe { iswctype_l(wc, desc, loc) }
 }
 
 #[cfg(test)]

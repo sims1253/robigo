@@ -645,6 +645,76 @@ fn compress1(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `R_compress3(in)` (raw LZMA2, preset 6): 4-byte BE length, type byte `'Z'`
+/// (or `'0'` uncompressed if expansion exceeds `inlen + 5`), then payload.
+// R: connections.c:R_compress3
+fn compress3(data: &[u8]) -> Vec<u8> {
+    use liblzma::stream::{Action, Filters, LzmaOptions, Status, Stream};
+    let mut out = Vec::with_capacity(data.len() + 5);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let encoded = (|| {
+        let opts = LzmaOptions::new_preset(6).ok()?;
+        let mut filters = Filters::new();
+        filters.lzma2(&opts);
+        let mut strm = Stream::new_raw_encoder(&filters).ok()?;
+        let mut buf = vec![0u8; data.len() + 5];
+        match strm.process(data, &mut buf, Action::Finish) {
+            Ok(Status::StreamEnd) if strm.total_in() as usize == data.len() => {
+                buf.truncate(strm.total_out() as usize);
+                Some(buf)
+            }
+            _ => None,
+        }
+    })();
+    match encoded {
+        Some(buf) => {
+            out.push(b'Z');
+            out.extend_from_slice(&buf);
+        }
+        None => {
+            out.push(b'0');
+            out.extend_from_slice(data);
+        }
+    }
+    out
+}
+
+/// `R_decompress3(in, &err)`: decode 4-byte BE length + type byte (`'Z'` raw
+/// LZMA2, `'1'` zlib, `'0'` uncompressed).
+// R: connections.c:R_decompress3
+fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
+    if data.len() < 5 {
+        return Ok(None);
+    }
+    let outlen = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    match data[4] {
+        b'Z' => {
+            use liblzma::stream::{Action, Filters, LzmaOptions, Status, Stream};
+            let Ok(opts) = LzmaOptions::new_preset(6) else { return Ok(None) };
+            let mut filters = Filters::new();
+            filters.lzma2(&opts);
+            let Ok(mut strm) = Stream::new_raw_decoder(&filters) else { return Ok(None) };
+            let mut out = vec![0u8; outlen];
+            match strm.process(&data[5..], &mut out, Action::Finish) {
+                Ok(Status::StreamEnd | Status::Ok) => Ok(Some(out)),
+                _ => Ok(None),
+            }
+        }
+        b'1' => {
+            let mut with_len = Vec::with_capacity(4 + data.len() - 5);
+            with_len.extend_from_slice(&data[..4]);
+            with_len.extend_from_slice(&data[5..]);
+            decompress1(cx, &with_len)
+        }
+        b'2' => Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet")),
+        b'0' => Ok(Some(data[5..].to_vec())),
+        _ => {
+            cx.warning("unknown type in R_decompress3")?;
+            Ok(None)
+        }
+    }
+}
+
 /// `lazyLoadDBfetch(key, file, compressed, hook)`: the value stored at
 /// `key`, unserialized (a promise forced).
 // R: serialize.c:do_lazyLoadDBfetch
@@ -664,9 +734,10 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     });
     let data = match compressed {
         0 => Some(raw),
-        2 | 3 => {
-            return Err(cx.error("robigo: bzip2 and xz compressed lazy-load databases are not implemented yet"));
+        2 => {
+            return Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet"));
         }
+        3 => decompress3(cx, &raw)?,
         _ => decompress1(cx, &raw)?,
     };
     let Some(data) = data else {
@@ -828,9 +899,10 @@ pub fn do_lazyload_dbinsert_value(
     let bytes = write::serialize(cx, value, OutStream::new(fmt, version), hook)?;
     let bytes = match compress {
         0 => bytes,
-        2 | 3 => {
-            return Err(cx.error("robigo: bzip2 and xz compressed lazy-load databases are not implemented yet"));
+        2 => {
+            return Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet"));
         }
+        3 => compress3(&bytes),
         _ => compress1(&bytes),
     };
     // appendRawToFile

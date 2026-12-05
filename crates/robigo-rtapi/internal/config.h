@@ -15,4 +15,10 @@
 #define HAVE_SYS_STAT_H 1
 #define HAVE_SYS_TYPES_H 1
 
+/* utils */
+#define HAVE_ARPA_INET_H 1
+#define HAVE_ISWCTYPE 1
+#define HAVE_WCTYPE 1
+#define USE_RI18N_FNS 1
+
 #endif /* ROBIGO_CONFIG_H_ */

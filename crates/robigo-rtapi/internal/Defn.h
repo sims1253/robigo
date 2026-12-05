@@ -8,6 +8,11 @@
  * robigo_cg (robigo_capi.h), as robigo's Rinternals.h makes them. */
 #ifndef ROBIGO_NATIVES_DEFN_H_
 #define ROBIGO_NATIVES_DEFN_H_
+/* Prevent GNU R's internal headers (e.g. Print.h -> "Defn.h") from pulling
+ * in GNU R's own src/include/Defn.h on top of this header. */
+#ifndef DEFN_H_
+#define DEFN_H_
+#endif
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -41,6 +46,9 @@ _Static_assert(sizeof(((struct robigo_cglobals *) 0)->R_ParseContext) == PARSE_C
 /* the locale's (1680, 1682) */
 #define mbcslocale (robigo_cg->mbcslocale)
 #define R_MB_CUR_MAX (robigo_cg->R_MB_CUR_MAX)
+/* robigo-rt isolates run under C.UTF-8 or C (never latin1); revisit if a
+ * latin1 locale is ever added. */
+#define known_to_be_latin1 0
 
 /* contexts (1864, 1895, 2310, 2312) */
 #define begincontext Rf_begincontext
@@ -67,6 +75,8 @@ SEXP R_NewHashedEnv(SEXP, int);
 #define Mbrtowc Rf_mbrtowc
 #define mbs_init(x) memset(x, 0, sizeof(mbstate_t))
 SEXP Rf_installTrChar(SEXP);
+#define wtransChar Rf_wtransChar
+const wchar_t *Rf_wtransChar(SEXP);
 size_t Mbrtowc(wchar_t *wc, const char *s, size_t n, mbstate_t *ps);
 char *Rf_strchr(char *s, int c);
 const char *Rf_strchr_const(const char *s, int c);
@@ -96,5 +106,53 @@ typedef struct { SEXP cell; } R_varloc_t;
 #define R_VARLOC_IS_NULL(loc) ((loc).cell == NULL)
 R_varloc_t R_findVarLocInFrame(SEXP rho, SEXP symbol);
 Rboolean R_GetVarLocMISSING(R_varloc_t vl);
+
+/* console (2031-2035) */
+#define CONSOLE_BUFFER_SIZE 4096
+int R_ReadConsole(const char *, unsigned char *, int, int);
+void R_ClearerrConsole(void);
+
+/* io.c / typeconvert / writetable (Defn.h 1919, 1986, 2003, 2112, 2324, 2403) */
+double R_strtod5(const char *str, char **endptr, char dec, Rboolean NA, int exact);
+void SET_TYPEOF(SEXP x, int v);
+#define sortVector Rf_sortVector
+void sortVector(SEXP, Rboolean);
+SEXP Rf_matchE(SEXP, SEXP, int, SEXP);
+#define PrintDefaults Rf_PrintDefaults
+void PrintDefaults(void);
+
+typedef struct {
+    int width;
+    int na_width;
+    int na_width_noquote;
+    int digits;
+    int scipen;
+    int gap;
+    int quote;
+    int right;
+    int max;
+    SEXP na_string;
+    SEXP na_string_noquote;
+    int useSource;
+    int cutoff;
+    SEXP env;
+    SEXP callArgs;
+} R_PrintData;
+
+/* object.size (205-227, 1043, 1291-1304, 2423): GNU R 4.6.2 LP64 sizes */
+typedef size_t R_size_t;
+typedef struct SEXPREC { void *_words[7]; } SEXPREC;
+typedef struct { void *_words[6]; } SEXPREC_ALIGN;
+typedef union { SEXP backpointer; double align; } VECREC;
+#define BYTE2VEC(n) (((n)>0)?(((n)-1)/sizeof(VECREC)+1):0)
+#define INT2VEC(n) (((n)>0)?(((n)*sizeof(int)-1)/sizeof(VECREC)+1):0)
+#define FLOAT2VEC(n) (((n)>0)?(((n)*sizeof(double)-1)/sizeof(VECREC)+1):0)
+#define COMPLEX2VEC(n) (((n)>0)?(((n)*sizeof(Rcomplex)-1)/sizeof(VECREC)+1):0)
+#define PTR2VEC(n) (((n)>0)?(((n)*sizeof(SEXP)-1)/sizeof(VECREC)+1):0)
+SEXP ATTRIB(SEXP);
+#define FORMALS(x) R_ClosureFormals(x)
+#define BODY(x) R_ClosureBody(x)
+#define EXTPTR_PROT(x) R_ExternalPtrProtected(x)
+#define EXTPTR_TAG(x) R_ExternalPtrTag(x)
 
 #endif /* ROBIGO_NATIVES_DEFN_H_ */

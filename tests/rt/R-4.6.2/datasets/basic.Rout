@@ -1,0 +1,9 @@
+iris: 150 5 Sepal.Length,Sepal.Width,Petal.Length,Petal.Width,Species 
+iris levels: setosa,versicolor,virginica 
+iris[1,1]: 5.1 
+mtcars: 32 11 21 
+AirPassengers: ts 1949,1960.91666666667,12 144 112,118,132,129 
+morley.tab exists: TRUE 
+morley: 100 3 Expt,Run,Speed 
+data() count > 90: TRUE 
+data() has iris/mtcars: TRUE 

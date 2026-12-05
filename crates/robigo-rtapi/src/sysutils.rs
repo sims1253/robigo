@@ -14,6 +14,65 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 /// static `newFileName[PATH_MAX]` buffer without violating L6).
 struct ExpandBuf(RefCell<Box<[u8; 4096]>>);
 
+/// Per-isolate `R_PrintData` (matching `internal/Defn.h:R_PrintData`),
+/// boxed so `robigo_rtapi_r_print()` returns a stable pointer (L6).
+#[repr(C)]
+pub struct RPrintDataC {
+    pub width: c_int,
+    pub na_width: c_int,
+    pub na_width_noquote: c_int,
+    pub digits: c_int,
+    pub scipen: c_int,
+    pub gap: c_int,
+    pub quote: c_int,
+    pub right: c_int,
+    pub max: c_int,
+    pub na_string: Sexp,
+    pub na_string_noquote: Sexp,
+    pub use_source: c_int,
+    pub cutoff: c_int,
+    pub env: Sexp,
+    pub call_args: Sexp,
+}
+
+struct PrintDataCell {
+    data: Box<std::cell::UnsafeCell<RPrintDataC>>,
+    encode_buf: RefCell<Vec<u8>>,
+    /// Permanent isolate roots for `R_print.na_string` (`"NA"`) and
+    /// `R_print.na_string_noquote` (`"<NA>"`) so GC never collects them while
+    /// cached in the untraced `RPrintDataC` struct.
+    na_roots: RefCell<Option<(robigo_rtcore::Global, robigo_rtcore::Global)>>,
+}
+
+pub(crate) fn install(cx: &mut Cx) {
+    let nil = cx.nil().sexp();
+    cx.set_ext(PrintDataCell {
+        data: Box::new(std::cell::UnsafeCell::new(RPrintDataC {
+            width: 80,
+            na_width: 2,
+            na_width_noquote: 4,
+            digits: 7,
+            scipen: 0,
+            gap: 1,
+            quote: 1,
+            right: 0,
+            max: 99999,
+            na_string: nil,
+            na_string_noquote: nil,
+            use_source: 1,
+            cutoff: 60,
+            env: nil,
+            call_args: nil,
+        })),
+        encode_buf: RefCell::new(Vec::with_capacity(256)),
+        na_roots: RefCell::new(None),
+    });
+}
+
+fn r_print_ptr(cx: &Cx) -> *mut RPrintDataC {
+    cx.ext::<PrintDataCell>().expect("robigo-rtapi: sysutils::install not called").data.get()
+}
+
 /// `CHECK_CHARSXP(x)` in function `f`: the CHARSXP `x` is.
 // R: sysutils.c:CHECK_CHARSXP
 fn check_charsxp(cx: &mut Cx, x: Root<'_>, f: &str) -> RResult<()> {
@@ -310,6 +369,219 @@ entry! {
         b.push(0);
         Ok(b.as_ptr().cast::<c_char>())
     }
+
+    /// `Rf_wtransChar(x)`: `CHARSXP` converted to NUL-terminated `wchar_t *`
+    /// on the `R_alloc` stack (src/main/sysutils.c; called by utils/src/utils.c:charClass).
+    // R: sysutils.c:Rf_wtransChar
+    [1] fn Rf_wtransChar(x: Sexp) -> *mut c_void => |cx, s| {
+        check_charsxp(cx, x, "wtransChar")?;
+        let utf8: Vec<u8> = {
+            let loc = cx.locale();
+            let c = x.bind(cx).as_char().unwrap();
+            match robigo_rtbuiltins::text::to_utf8(robigo_rtbuiltins::coerce::text(c), loc) {
+                Ok(cow) => cow.into_owned(),
+                Err(e) => return Err(cx.error(&e.to_string())),
+            }
+        };
+        let text = String::from_utf8_lossy(&utf8);
+        let mut wide: Vec<u8> = Vec::with_capacity((text.chars().count() + 1) * std::mem::size_of::<libc::wchar_t>());
+        for ch in text.chars() {
+            let Ok(w) = libc::wchar_t::try_from(u32::from(ch)) else {
+                return Err(cx.error(&format!("cannot represent U+{:04X} in wchar_t", u32::from(ch))));
+            };
+            wide.extend_from_slice(&w.to_ne_bytes());
+        }
+        let nul: libc::wchar_t = 0;
+        wide.extend_from_slice(&nul.to_ne_bytes());
+        let ptr = crate::memory::r_alloc_bytes(cx, s, &wide)?;
+        Ok(ptr.cast_mut().cast())
+    }
+
+    /// `R_ReadConsole(prompt, buf, len, addtohistory)` (src/unix/sys-std.c;
+    /// declared in Rinterface.h): reads from the isolate's shared `ConsoleStdin`
+    /// so interactive `menu()` / `scan()` see lines already buffered by the REPL.
+    // R: unix/sys-std.c:Rstd_ReadConsole
+    [4] fn R_ReadConsole(prompt: *const c_char, buf: *mut c_void, len: c_int, _addtohistory: c_int) -> c_int => |cx, _s| {
+        let prompt_bytes: &[u8] = if robigo_rtbuiltins::sysutils::interactive(cx) && !prompt.is_null() {
+            // SAFETY: NUL-terminated prompt string.
+            unsafe { CStr::from_ptr(prompt) }.to_bytes()
+        } else {
+            b""
+        };
+        if buf.is_null() || len <= 1 {
+            if !prompt_bytes.is_empty() {
+                cx.write_console_out(prompt_bytes);
+            }
+            cx.flush_console();
+            return Ok(0);
+        }
+        let Some(line) = robigo_rt::repl::read_console_bytes(cx, prompt_bytes, len as usize)? else {
+            return Ok(0);
+        };
+        let n = line.len().min((len as usize) - 1);
+        let dst = buf.cast::<u8>();
+        // SAFETY: caller provides `buf` of size `len > n`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(line.as_ptr(), dst, n);
+            *dst.add(n) = 0;
+        }
+        Ok(1)
+    }
+
+    /// `R_strtod5(str, endptr, dec, NA, exact)` (src/main/util.c):
+    /// propagates `numerals = "warn.loss"` accuracy-loss warnings.
+    // R: util.c:R_strtod5
+    [5] fn R_strtod5(
+        s: *const c_char,
+        endptr: *mut c_void,
+        dec: c_int,
+        na: c_int,
+        exact: c_int,
+    ) -> f64 => |cx, _s| {
+        let endp = endptr.cast::<*mut c_char>();
+        if s.is_null() {
+            if !endp.is_null() {
+                // SAFETY: caller's writable `endptr`.
+                unsafe { *endp = std::ptr::null_mut() };
+            }
+            return Ok(0.0);
+        }
+        // SAFETY: `s` is a NUL-terminated C string.
+        let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+        let (val, consumed, warn_loss) =
+            robigo_text::strtod::r_strtod5_checked(bytes, (dec & 0xff) as u8, na != 0, exact);
+        if !endp.is_null() {
+            // SAFETY: `consumed <= bytes.len()`, within the C string.
+            unsafe { *endp = s.add(consumed).cast_mut() };
+        }
+        if warn_loss {
+            let shown = String::from_utf8_lossy(bytes);
+            cx.warning(&format!("accuracy loss in conversion from \"{shown}\" to numeric"))?;
+        }
+        Ok(val)
+    }
+
+    /// `Rf_PrintDefaults()`: populate the isolate's `R_print` from `options()`.
+    // R: print.c:PrintDefaults
+    [0] fn Rf_PrintDefaults() -> () => |cx, s| {
+        let opt_i32 = |cx: &mut Cx, name: &[u8]| -> RResult<Option<i32>> {
+            let v = robigo_rtbuiltins::options::get_option(cx, s, name)?;
+            let r = v.bind(cx);
+            Ok(match r.view() {
+                robigo_rtcore::View::Int(iv) if !iv.is_empty() => Some(iv.get(0)),
+                robigo_rtcore::View::Real(rv) if !rv.is_empty() => {
+                    let d = rv.get(0);
+                    if d.is_finite() && d >= i32::MIN as f64 && d <= i32::MAX as f64 {
+                        Some(d as i32)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+        };
+        let digits = opt_i32(cx, b"digits")?.filter(|d| (1..=22).contains(d)).unwrap_or(7);
+        let scipen = opt_i32(cx, b"scipen")?.filter(|&sp| sp != i32::MIN).unwrap_or(0);
+        let width = opt_i32(cx, b"width")?.filter(|w| (10..=10000).contains(w)).unwrap_or(80);
+        let max = opt_i32(cx, b"max.print")?.filter(|&m| m >= 0).unwrap_or(99999);
+        let cutoff = opt_i32(cx, b"deparse.cutoff")?.filter(|c| (12..=500).contains(c)).unwrap_or(60);
+        let (na_str_live, na_nq_live) = {
+            let existing = cx
+                .ext::<PrintDataCell>()
+                .expect("robigo-rtapi: sysutils::install not called")
+                .na_roots
+                .borrow()
+                .as_ref()
+                .map(|(a, b)| (a.bind(cx).sexp(), b.bind(cx).sexp()));
+            match existing {
+                Some(pair) => pair,
+                None => {
+                    let na_str =
+                        crate::memory::alloc(cx, s, |cx| Ok(cx.mk_char(b"NA", robigo_rtcore::Encoding::Native)?.into()))?;
+                    // SAFETY: `na_str` is a freshly allocated live CHARSXP; root across the next allocation.
+                    let na_str_r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(na_str, cx) });
+                    let na_nq = crate::memory::alloc(cx, s, |cx| {
+                        Ok(cx.mk_char(b"<NA>", robigo_rtcore::Encoding::Native)?.into())
+                    })?;
+                    // SAFETY: `na_nq` is a freshly allocated live CHARSXP of this isolate.
+                    let na_nq_r = s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(na_nq, cx) });
+                    let g_str = cx.global(na_str_r.bind(cx));
+                    let g_nq = cx.global(na_nq_r.bind(cx));
+                    let pair = (g_str.bind(cx).sexp(), g_nq.bind(cx).sexp());
+                    *cx.ext::<PrintDataCell>()
+                        .expect("robigo-rtapi: sysutils::install not called")
+                        .na_roots
+                        .borrow_mut() = Some((g_str, g_nq));
+                    pair
+                }
+            }
+        };
+        let global_env = cx.global_env().sexp();
+        // SAFETY: per-isolate `R_PrintData` initialized by `sysutils::install`.
+        unsafe {
+            let p = &mut *r_print_ptr(cx);
+            p.width = width;
+            p.na_width = 2;
+            p.na_width_noquote = 4;
+            p.digits = digits;
+            p.scipen = scipen;
+            p.gap = 1;
+            p.quote = 1;
+            p.right = 0;
+            p.max = max;
+            p.na_string = na_str_live;
+            p.na_string_noquote = na_nq_live;
+            p.use_source = 1;
+            p.cutoff = cutoff;
+            p.env = global_env;
+        }
+        Ok(())
+    }
+
+    /// `Rf_EncodeElement0(x, indx, quote, dec)` (src/main/printutils.c; called
+    /// by utils/src/io.c:writetable): formats into the isolate's reusable
+    /// buffer (no R heap allocation, no GC safepoint). The returned pointer is
+    /// valid only until the next `Rf_EncodeElement0` call on this isolate: the
+    /// shared buffer is cleared (and may reallocate) then, so C callers must
+    /// consume or copy it before calling again.
+    // R: printutils.c:EncodeElement0
+    [4] fn Rf_EncodeElement0(x: Sexp, indx: isize, quote: c_int, dec: *const c_char) -> *const c_char => |cx, _s| {
+        let r = x.bind(cx);
+        if !matches!(
+            r.view(),
+            robigo_rtcore::View::Lgl(_)
+                | robigo_rtcore::View::Int(_)
+                | robigo_rtcore::View::Real(_)
+                | robigo_rtcore::View::Str(_)
+                | robigo_rtcore::View::Cplx(_)
+                | robigo_rtcore::View::Raw(_)
+        ) {
+            let t = robigo_rtbuiltins::util::type_to_char(r);
+            return Err(cx.error(&format!("unimplemented type '{t}' in 'EncodeElement0'")));
+        }
+        debug_assert!(indx >= 0, "Rf_EncodeElement0: negative indx");
+        let idx = usize::try_from(indx).unwrap_or(0);
+        let quote_byte = (quote as u32 & 0xff) as u8;
+        // SAFETY: `dec` is NULL or a NUL-terminated C string.
+        let dec_bytes: &[u8] = if dec.is_null() { b"." } else { unsafe { CStr::from_ptr(dec) }.to_bytes() };
+        let cell = cx.ext::<PrintDataCell>().expect("robigo-rtapi: sysutils::install not called");
+        // SAFETY: per-isolate `R_PrintData` initialized by `sysutils::install`.
+        let p = unsafe { &*cell.data.get() };
+        let pp = robigo_text::PrintParams {
+            digits: p.digits.clamp(1, 22),
+            scipen: p.scipen,
+            na_string: robigo_text::Str::new(b"NA", robigo_text::Enc::Native),
+            na_string_noquote: robigo_text::Str::new(b"<NA>", robigo_text::Enc::Native),
+            na_width: 2,
+            na_width_noquote: 4,
+            locale: robigo_rtbuiltins::text::ctype(cx.locale()),
+        };
+        let mut buf = cell.encode_buf.borrow_mut();
+        buf.clear();
+        robigo_rt::deparse::encode_element0(cx, r, idx, quote_byte, dec_bytes, &pp, &mut buf);
+        buf.push(0);
+        Ok(buf.as_ptr().cast())
+    }
 }
 
 /// Reusable isolate-local buffer for `Rf_EncodeChar` (GNU R's `printutils.c` buffer).
@@ -334,10 +606,53 @@ fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>) -> RRe
     crate::memory::alloc(cx, s, |cx| Ok(cx.install_tr(x.bind(cx).as_char().unwrap(), &name)?.into()))
 }
 
-/// `Rf_PrintDefaults()`: robigo-rt reads print options on demand.
-// R: print.c:PrintDefaults
+/// Per-isolate `R_print` accessor (`internal/Print.h`).
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
 #[unsafe(no_mangle)]
-pub extern "C" fn Rf_PrintDefaults() {}
+pub unsafe extern "C" fn robigo_rtapi_r_print() -> *mut RPrintDataC {
+    // SAFETY: called from C code of the thread's isolate; does not collect.
+    unsafe { robigo_rtcore::enter_leaf(r_print_ptr) }
+}
+
+/// `Ri18n_wctype(name)` (`rlocale.c`): character-class descriptor in the
+/// isolate's `LC_CTYPE` (`C.UTF-8` or `C`), independent of ambient C locale.
+///
+/// # Safety
+/// `name` is a NUL-terminated C string; called from C code of the thread's isolate.
+// R: main/rlocale.c:Ri18n_wctype
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Ri18n_wctype(name: *const c_char) -> libc::c_ulong {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: NUL-terminated C string; called inside an isolate.
+    let cstr = unsafe { CStr::from_ptr(name) };
+    // SAFETY: called from C code of the thread's isolate; reading locale does not collect.
+    let utf8 = unsafe { robigo_rtcore::enter_leaf(|cx| cx.locale().utf8) };
+    robigo_rtcore::clib::wctype_in_locale(cstr, utf8)
+}
+
+/// `Ri18n_iswctype(wc, desc)` (`rlocale.c`): classify `wc` using the C
+/// library's `iswctype_l` in the isolate's `LC_CTYPE` (`C.UTF-8` or `C`).
+///
+/// # Safety
+/// Called from C code of the thread's isolate, with `desc` either `0` or a
+/// descriptor returned by [`Ri18n_wctype`] under the isolate's current locale.
+// R: main/rlocale.c:Ri18n_iswctype
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -> c_int {
+    // SAFETY: called from C code of the thread's isolate; reading locale does not collect.
+    let utf8 = unsafe { robigo_rtcore::enter_leaf(|cx| cx.locale().utf8) };
+    // SAFETY: caller guarantees `desc` came from `Ri18n_wctype` in the same locale.
+    unsafe { robigo_rtcore::clib::iswctype_in_locale(wc, desc, utf8) }
+}
+
+/// `R_ClearerrConsole()` (src/unix/sys-std.c; called by utils/src/io.c).
+// R: unix/sys-std.c:Rstd_ClearerrConsole
+#[unsafe(no_mangle)]
+pub extern "C" fn R_ClearerrConsole() {}
 
 /// `R_FlushConsole()`: flush the isolate's console output.
 ///

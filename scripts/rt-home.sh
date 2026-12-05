@@ -102,6 +102,22 @@ for pkg in compiler tools; do
   # shellcheck disable=SC2046
   (cd "$lib/$pkg" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R)) > "$tmp/library/$pkg/R/$pkg"
 done
+# R: src/library/datasets/Makefile.in
+mkdir -p "$tmp/library/datasets/data"
+desc datasets
+cp "$lib/datasets/NAMESPACE" "$tmp/library/datasets/NAMESPACE"
+cp "$lib/datasets/data"/* "$tmp/library/datasets/data/"
+# R: src/library/utils/Makefile.in
+mkdir -p "$tmp/library/utils/R"
+desc utils
+cp "$lib/utils/NAMESPACE" "$tmp/library/utils/NAMESPACE"
+# shellcheck disable=SC2046
+(cd "$lib/utils" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/utils/R/utils"
+for d in Sweave doc misc; do
+  mkdir -p "$tmp/library/utils/$d"
+  cp "$lib/utils/inst/$d"/* "$tmp/library/utils/$d/"
+done
+iconv -l > "$tmp/library/utils/iconvlist" 2> /dev/null || touch "$tmp/library/utils/iconvlist"
 # R: share/Makefile.in install-sources: each glob in its order, expanded once
 # against the tarball's share/ (installdirs makes each one's directory)
 share_globs=('R/*.R' 'bibliographies/*.R' 'dictionaries/*.txt' 'encodings/*' 'java/*' 'licenses/*'
@@ -124,6 +140,7 @@ libs_site="R_LIBS_SITE=\${R_LIBS_SITE:-'/usr/local/lib/R/site-library:%S'}"
 # Debian's set_R_LIBS_USER_and_SITE_in_Renviron.patch changes, as the image
 # reproduces it (.github/ci-image/oracle.Dockerfile)
 mkdir -p "$tmp/etc"
+cp -p "$src/etc/repositories" "$tmp/etc/repositories"
 sed -e 's|@configure_input@|etc/Renviron.  Generated from Renviron.in by configure.|' \
   -e 's|@R_PLATFORM@|x86_64-pc-linux-gnu|' -e 's|@R_PAPERSIZE@|letter|' -e 's|@R_PRINTCMD@|/usr/bin/lpr|' \
   -e 's|@R_RD4PDF@|times,inconsolata,hyper|' -e 's|@TEXI2DVICMD@|texi2dvi|' -e 's|@R_GZIPCMD@|/bin/gzip -n|' \
@@ -150,6 +167,13 @@ for f in "$lib/tools/src"/*.c; do
     -I"$tmp/include" -I"$lib/tools/src" -c "$f" -o "$tmp/build/tools/$(basename "$f" .c).o"
 done
 "$cc" -shared -o "$tmp/library/tools/libs/tools.so" "$tmp/build/tools"/*.o
+# R: src/library/utils/src/Makefile.in (SOURCES_C, PKG_CPPFLAGS, PKG_CFLAGS)
+mkdir -p "$tmp/build/utils" "$tmp/library/utils/libs"
+for f in init io size sock stubs utils hashtab; do
+  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
+    -I"$tmp/include" -I"$src/src/main" -I"$lib/utils/src" -c "$lib/utils/src/$f.c" -o "$tmp/build/utils/$f.o"
+done
+"$cc" -shared -o "$tmp/library/utils/libs/utils.so" "$tmp/build/utils"/*.o -llzma
 rm -rf "$tmp/build"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"

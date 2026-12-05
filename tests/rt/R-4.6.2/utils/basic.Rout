@@ -1,0 +1,70 @@
+[1] 1 2 3
+[1]  8  9 10
+[1] 1 2 3
+[1] 3 4 5
+  a b
+1 1 a
+2 2 b
+  a b
+5 5 e
+6 6 f
+size NULL: 0 
+size 1:10: 96 
+size rep a: 232 
+size list: 304 
+     [,1] [,2] [,3] [,4] [,5] [,6]
+[1,]    1    1    1    2    2    3
+[2,]    2    3    4    3    4    4
+[1] 3 4 5 5 6 7
+$a
+[1] 1
+
+$b
+$b$c
+[1] 99
+
+$b$d
+[1] 3
+
+
+$e
+[1] 4
+
+$f
+[1] 5
+
+URLencode: hello%20world/a+b 
+URLdecode: hello world/a+b 
+glob2rx: ^.*\.R$ ^foo.\.txt$ 
+pkgDesc utils: utils 
+pkgDesc datasets: datasets 
+getS3method: TRUE 
+[1] "line1"     "[1] 1 2 3"
+[1] TRUE TRUE
+[1] FALSE
+[1] TRUE
+[1] FALSE
+locked before write: FALSE 
+locked after write: TRUE 
+tc_out after writeLines: first | value: first 
+isIncomplete partial: TRUE 
+isIncomplete after nl: FALSE | tc_out: first;partial done 
+tc_out after sink: first;partial done;from sink 
+locked after close: FALSE 
+tc_msg during sink: TRUE TRUE 
+append locked on open: TRUE 
+append untouched identical: TRUE unlocked: TRUE 
+append NA preserved: TRUE | names: a,b, | enc: UTF-8 
+manual lock write: ok 
+append warning: text connection: appending to a non-existent char vector | exists: TRUE | len: 0 
+[1] 16
+[1] 1 2 3 4
+seek read1: alpha | tell: 6 
+seek 0 cur: 17 | read2: beta 
+seek NaN: 17 17 
+sys 127: error in running command | class: cmdError,error,condition | cmd: exit 127 
+sys no-intern 127: 127 | warn: error in running command 
+sys no-intern TERM: 15 
+sys TERM: 0 TRUE 
+unlink dir non-recursive: 1 TRUE 
+unlink dir recursive: 0 FALSE 
