@@ -3883,9 +3883,12 @@ impl<'g> Comp<'g> {
         sub.part = !promise || self.part;
         sub.top_loop = self.top_loop;
         // (a promise's code is a code of its own, make.promiseContext's
-        // tail; an inline argument is make.argContext's, no tail)
-        // R: cmp.R:make.promiseContext, make.argContext
-        let tail = if promise { Tail::Yes } else { Tail::No };
+        // tail; an inline argument is make.argContext's, no tail, but its
+        // value's R_Visible is what its builtin getter or setter leaves,
+        // bcEval's GETTER_CALL and SETTER_CALL setting none: as a
+        // `return()` operand's, which its loads and LDNULLs set)
+        // R: cmp.R:make.promiseContext, make.argContext; eval.c:bcEval (GETTER_CALL, SETTER_CALL)
+        let tail = if promise { Tail::Yes } else { Tail::Ret };
         // SAFETY: the caller's contract.
         let r = unsafe { sub.root_in(a, tail) };
         self.bc = sub.bc.take();

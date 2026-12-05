@@ -124,6 +124,17 @@ v7 <- function() { y <- list(1, 2); z <- list(1); y[[return(attr(z, "a") <- invi
 v8 <- function() { y <- list(1, 2); z <- list(1); y[[return(names(z) <- invisible("a"))]] <- 5; y }
 v9 <- function() { z <- list(1); return(attr(z, "a") <- invisible(9)) }
 v10 <- function() { z <- list(a = list(1)); return(attr(z$a, "b") <- invisible(9)) }
+# an index's code sets R_Visible as bcEval's loads and operators do, and
+# the builtin getter and setter after it leave it
+v11 <- function() { i <- 1L; z <- c(u = 1, v = 2); return(names(z)[i + 0L] <- invisible("a")) }
+v12 <- function() { z <- c(u = 1, v = 2); return(names(z)[(1)] <- invisible("a")) }
+v13 <- function() { i <- 1L; z <- list(a = c(u = 1)); return(attr(z, "a")[i + 0L] <- invisible(9)) }
+v14 <- function() { w <- list(1); z <- list(1, 2); return(z[[names(w) <- "1"]] <- invisible(9)) }
+v15 <- function() { i <- 1L; z <- list(1, 2); return(z[[i + 0L]] <- invisible(9)) }
+v16 <- function() { m <- matrix(1:4, 2); return(dim(m)[{ 1 }] <- invisible(2L)) }
+v17 <- function() { z <- c(u = 1, v = 2); return(names(z)[repeat break] <- invisible("a")) }
+v18 <- function() { z <- c(u = 1, v = 2); return(names(z)[switch(1, 1, 2)] <- invisible("a")) }
 for (k in 1:3) {
   wv(v1); wv(v2); wv(v3); wv(v4); wv(v5); wv(v6); wv(v7); wv(v8); wv(v9); wv(v10)
+  wv(v11); wv(v12); wv(v13); wv(v14); wv(v15); wv(v16); wv(v17); wv(v18)
 }

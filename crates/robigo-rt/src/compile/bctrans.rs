@@ -221,16 +221,18 @@ impl PosIndex {
 /// `RETURNJMP` at once or through `GOTO`s and assignments (`SETVAR`,
 /// `SETVAR2`, a complex assignment from `STARTASSIGN` to its `ENDASSIGN`)
 /// and `for` loops run no time (a `STARTFOR` to its `ENDFOR`) only: no
-/// instruction that sets R_Visible between. `exit` is an argument's
-/// appended `RETURN` ([`Tr::exit`]; `usize::MAX` in a whole code), which
-/// is none: cmp.R compiles the argument in an argument context
-/// (make.argContext: no tail), and so does V2 ([`Comp::arg_code`]).
-// R: cmp.R:make.argContext, cmpBuiltinArgs
+/// instruction that sets R_Visible between. An argument's appended
+/// `RETURN` ([`Comp::slice_code`]) is one: its value's R_Visible is what
+/// its builtin getter or setter leaves (bcEval's GETTER_CALL and
+/// SETTER_CALL set none), and so what a `return()` of the assignment's
+/// value returns, as V2's argument code has it (`Tail::Ret`,
+/// [`Comp::arg_code`]).
+// R: eval.c:bcEval (GETTER_CALL, SETTER_CALL, LDCONST, GETVAR, ...)
 #[inline]
-fn returns_after(code: &[BcIns], j: usize, exit: usize) -> bool {
+fn returns_after(code: &[BcIns], j: usize) -> bool {
     // (the translation asks at every instruction, whose next one is
     // seldom one the walk goes on through or ends at: one load then)
-    code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j, exit)
+    code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j)
 }
 
 /// The instructions [`returns_after_walk`] ends at or goes on through: at
@@ -248,10 +250,10 @@ const WALKS_TO_RETURN: [bool; 256] = {
 
 /// [`returns_after`]'s walk, from an instruction in [`WALKS_TO_RETURN`].
 #[inline(never)]
-fn returns_after_walk(code: &[BcIns], mut j: usize, exit: usize) -> bool {
+fn returns_after_walk(code: &[BcIns], mut j: usize) -> bool {
     for _ in 0..code.len() {
         match code.get(j) {
-            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return j != exit,
+            Some(n) if matches!(n.op, RETURN | RETURNJMP) => return true,
             // (bcEval's STARTFOR, STEPFOR, STARTLOOPCNTXT, ENDLOOPCNTXT and
             // ENDFOR leave R_Visible: the sequence's load is the last to
             // set it when the loop runs no time)
@@ -322,13 +324,13 @@ fn end_for(code: &[BcIns], s: usize) -> Option<usize> {
 /// loop's last load or operator set it, a `break`'s too, so each of them
 /// sets it there ([`Comp::vis_all`]).
 // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
-fn vis_all_at(code: &[BcIns], exit: usize) -> Vec<bool> {
+fn vis_all_at(code: &[BcIns]) -> Vec<bool> {
     let mut at = vec![false; code.len()];
     for (s, n) in code.iter().enumerate() {
         if n.op == STARTFOR
             && !at[s]
             && let Some(e) = end_for(code, s)
-            && returns_after(code, e + 1, exit)
+            && returns_after(code, e + 1)
         {
             at[s + 1..e].fill(true);
         }
@@ -610,12 +612,6 @@ struct Tr {
     patches: Vec<(usize, usize)>,
     /// `RETURN`s that jump to the code's end.
     returns: Vec<usize>,
-    /// An argument's code ([`Comp::slice_code`]): its appended `RETURN`
-    /// (the last instruction), which leaves the argument's value where
-    /// cmp.R's code goes on: no tail, and no `return()`, as cmp.R's
-    /// argument context and V2 have it ([`returns_after`]; `usize::MAX` in
-    /// a whole code).
-    exit: usize,
     /// Base guards waiting for their label: (label, the guard's IR index,
     /// the call, the guard's starts, the state at the guard, the guard's
     /// instruction index).
@@ -1474,7 +1470,6 @@ impl<'g> Comp<'g> {
             at: (0..=n).map(|_| At::default()).collect(),
             patches: Vec::new(),
             returns: Vec::new(),
-            exit: if self.part { dec.len().wrapping_sub(1) } else { usize::MAX },
             guards: Vec::new(),
             stack: Vec::new(),
             cur: 0,
@@ -1503,7 +1498,7 @@ impl<'g> Comp<'g> {
         // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
         // (empty, allocating nothing, in code without a `for` loop)
-        let vis_all = if reach.has_for { vis_all_at(&t.code, t.exit) } else { Vec::new() };
+        let vis_all = if reach.has_for { vis_all_at(&t.code) } else { Vec::new() };
         // (set at each instruction in code with a loop; false throughout
         // otherwise, whatever a pass that failed before left)
         self.vis_all = false;
@@ -1658,7 +1653,7 @@ impl<'g> Comp<'g> {
             // the tail (make.nonTailCallContext), so a branch of
             // `return(if ...)` jumps to the RETURN; bcEval's loads set
             // R_Visible either way)
-            let tail = returns_after(&t.code, k + 1, t.exit);
+            let tail = returns_after(&t.code, k + 1);
             if reach.has_for {
                 self.vis_all = vis_all[k];
             }
@@ -3053,7 +3048,7 @@ impl<'g> Comp<'g> {
                 // the only one when its AND2ND is unreachable
                 // (`a && return(x)`)
                 let join = t.code.binary_search_by_key(&(i.a[1] as usize), |c| c.at);
-                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j, t.exit)) {
+                if self.vis_all || join.is_ok_and(|j| returns_after(&t.code, j)) {
                     a.fl |= F_VIS;
                 }
                 self.jump(t, i.op, a, i.a[1] as usize)?;
@@ -3380,10 +3375,10 @@ mod tests {
         for op in 0..=255u8 {
             let code = [BcIns { at: 1, op, a: [0; 4] }, BcIns { at: 2, op: RETURN, a: [0; 4] }];
             if !WALKS_TO_RETURN[op as usize] {
-                assert!(!returns_after_walk(&code, 0, usize::MAX), "opcode {op}");
+                assert!(!returns_after_walk(&code, 0), "opcode {op}");
             }
         }
-        assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0, usize::MAX));
+        assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0));
     }
 
     /// A jump to the code's end position (one past its last word) or into
