@@ -1222,13 +1222,17 @@ fn expand_dots<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho: Root<'_>) -> 
 }
 
 /// `setDflt(arg, dflt)`: a second default alternative is GNU R's error,
-/// which deparses both (B3's deparse is not ported yet).
+/// which deparses both.
 // R: builtin.c:setDflt
-fn set_dflt(cx: &mut Cx, i: usize, dflt: &mut Option<usize>) -> RResult<()> {
-    if dflt.is_some() {
-        return Err(
-            cx.error("robigo: the error for duplicate 'switch' defaults (it deparses them) is not implemented yet")
-        );
+fn set_dflt(cx: &mut Cx, w: &[(Root<'_>, Sexp)], i: usize, dflt: &mut Option<usize>) -> RResult<()> {
+    if let Some(prev) = *dflt {
+        let d1 = crate::deparse::deparse1line(cx, w[prev].0.bind(cx), true, crate::deparse::SIMPLEDEPARSE)
+            .map_err(|m| cx.error(&m))?;
+        let d2 = crate::deparse::deparse1line(cx, w[i].0.bind(cx), true, crate::deparse::SIMPLEDEPARSE)
+            .map_err(|m| cx.error(&m))?;
+        let s1 = String::from_utf8_lossy(&d1);
+        let s2 = String::from_utf8_lossy(&d2);
+        return Err(cx.error(&format!("duplicate 'switch' defaults: '{s1}' and '{s2}'")));
     }
     *dflt = Some(i);
     Ok(())
@@ -1336,7 +1340,7 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
                                     break;
                                 }
                                 if w[y].1 == nil {
-                                    set_dflt(cx, y, &mut dflt)?;
+                                    set_dflt(cx, &w, y, &mut dflt)?;
                                 }
                             }
                             if y == w.len() {
@@ -1346,14 +1350,14 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
                             }
                             for z in y + 1..w.len() {
                                 if w[z].1 == nil {
-                                    set_dflt(cx, z, &mut dflt)?;
+                                    set_dflt(cx, &w, z, &mut dflt)?;
                                 }
                             }
                             // (under PROTECT(x), PROTECT(w): robigo_rtcore's ppacct)
                             return cx.with_pp_excess(2, |cx| eval(cx, w[y].0, rho, out));
                         }
                     } else {
-                        set_dflt(cx, i, &mut dflt)?;
+                        set_dflt(cx, &w, i, &mut dflt)?;
                     }
                     i += 1;
                 }

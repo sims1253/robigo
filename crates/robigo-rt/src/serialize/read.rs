@@ -1621,6 +1621,53 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             let Some((cls, pkg, t)) = names(cx) else {
                 return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
             };
+            // R: altclasses.c: wrapper_UnserializeEX (base's wrap_* ALTREP classes)
+            if pkg == b"base"
+                && matches!(
+                    cls.as_slice(),
+                    b"wrap_integer"
+                        | b"wrap_real"
+                        | b"wrap_logical"
+                        | b"wrap_string"
+                        | b"wrap_complex"
+                        | b"wrap_raw"
+                        | b"wrap_list"
+                )
+            {
+                let inner = state.bind(cx).as_cons().map(|c| s.root(cx, c.car()));
+                let Some(inner) = inner else {
+                    return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
+                };
+                let res = s.capture(cx, |cx, o| {
+                    if attr.bind(cx).sexptype() != NILSXP || objf {
+                        cx.shallow_duplicate(inner, o)
+                    } else {
+                        o.set(cx, inner.bind(cx));
+                        Ok(())
+                    }
+                })?;
+                if attr.bind(cx).sexptype() != NILSXP {
+                    let pairs: Vec<_> = {
+                        let mut v = Vec::new();
+                        let mut c = attr.bind(cx).as_cons();
+                        while let Some(cell) = c {
+                            if let Some(sym) = cell.tag().as_sym() {
+                                v.push((s.root(cx, sym.as_ref()), s.root(cx, cell.car())));
+                            }
+                            c = cell.cdr().as_cons();
+                        }
+                        v
+                    };
+                    for (tag, val) in pairs {
+                        cx.install_attrib(res, tag, val)?;
+                    }
+                }
+                if objf {
+                    cx.set_object_bit(res, true);
+                }
+                let _ = levs;
+                return Ok(res.bind(cx).sexp());
+            }
             let Some(class) = robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t) else {
                 let msg = format!(
                     "robigo: unserializing an ALTREP object of class '{}' from package '{}' is not implemented yet",
@@ -1654,9 +1701,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 x.set_attrib(attr.bind(cx).sexp());
                 x.set_object(objf);
                 x.set_gp(levs);
-            }
-            if self.depth > if V { self.init_depth } else { 0 } {
-                cx.materialize(v)?;
             }
             Ok(v.bind(cx).sexp())
         })

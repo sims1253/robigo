@@ -289,7 +289,7 @@ impl Conn {
     fn open_warnings(&self) -> Vec<String> {
         match &self.imp {
             Imp::File(_) if !self.description.is_empty() => expand_file_name(&self.description).1,
-            Imp::Gz(_) => expand_file_name(&self.description).1,
+            Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) => expand_file_name(&self.description).1,
             Imp::Gzcon(g) if !g.inner.isopen() => g.inner.open_warnings(),
             _ => Vec::new(),
         }
@@ -308,8 +308,101 @@ enum Imp {
     Url(internet::UrlConn),
     File(FileConn),
     Gz(GzFile),
+    Bz(BzFile),
+    Xz(XzFile),
     Gzcon(Box<GzconConn>),
     Custom,
+}
+
+struct BzFile {
+    compress: u32,
+    io: Option<BzIo>,
+}
+
+enum BzIo {
+    Read(bzip2::read::MultiBzDecoder<std::io::BufReader<File>>),
+    Write(bzip2::write::BzEncoder<File>),
+}
+
+struct XzFile {
+    compress: i32,
+    alone: bool,
+    io: Option<XzIo>,
+}
+
+struct XzReader {
+    file: File,
+    stream: liblzma::stream::Stream,
+    buf: [u8; 8192],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl XzReader {
+    // R: connections.c:xzfile_read
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
+        if out.is_empty() {
+            return Ok(GzStep::Done(0));
+        }
+        let mut given = 0usize;
+        loop {
+            if self.pos == self.len && !self.eof {
+                self.pos = 0;
+                self.len = 0;
+                while self.len < self.buf.len() {
+                    let n = std::io::Read::read(&mut self.file, &mut self.buf[self.len..])?;
+                    if n == 0 {
+                        self.eof = true;
+                        break;
+                    }
+                    self.len += n;
+                }
+            }
+            let action = if self.eof { liblzma::stream::Action::Finish } else { liblzma::stream::Action::Run };
+            let before_in = self.stream.total_in();
+            let before_out = self.stream.total_out();
+            let res = self.stream.process(&self.buf[self.pos..self.len], &mut out[given..], action);
+            let used = (self.stream.total_in() - before_in) as usize;
+            let have = (self.stream.total_out() - before_out) as usize;
+            self.pos += used;
+            given += have;
+            match res {
+                Ok(liblzma::stream::Status::Ok) => {
+                    if given == out.len() {
+                        return Ok(GzStep::Done(given));
+                    }
+                }
+                Ok(liblzma::stream::Status::StreamEnd) => {
+                    return Ok(GzStep::Done(given));
+                }
+                Ok(liblzma::stream::Status::MemNeeded) => {
+                    // liblzma-rs maps LZMA_BUF_ERROR (10) to Status::MemNeeded
+                    return Ok(GzStep::Warn("lzma decoding result 10", Cont::Ret(given)));
+                }
+                Ok(liblzma::stream::Status::GetCheck) => {
+                    return Ok(GzStep::Warn("lzma decoding result 3", Cont::Ret(given)));
+                }
+                Err(e) => {
+                    let msg = match e {
+                        liblzma::stream::Error::Mem | liblzma::stream::Error::MemLimit => {
+                            "lzma decoder needed more memory"
+                        }
+                        liblzma::stream::Error::Format => "lzma decoder format error",
+                        liblzma::stream::Error::Data => "lzma decoder corrupt data",
+                        liblzma::stream::Error::Program => "lzma decoding result 11",
+                        _ => "lzma decoder corrupt data",
+                    };
+                    return Ok(GzStep::Warn(msg, Cont::Ret(given)));
+                }
+            }
+        }
+    }
+}
+
+enum XzIo {
+    Read(Box<XzReader>),
+    Write(liblzma::write::XzEncoder<File>),
 }
 
 /// `struct fileconn`: the C library's buffered stream ([`stdio::Stream`])
@@ -501,11 +594,14 @@ impl Conn {
     /// interruptible stream: its reads are made outside the connection table's
     /// borrow.
     pub(crate) fn is_gz(&self) -> bool {
-        matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_))
+        matches!(self.imp, Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_))
     }
 
     pub(crate) fn needs_cx_read(&self) -> bool {
-        matches!(self.imp, Imp::Gz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom)
+        matches!(
+            self.imp,
+            Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom
+        )
     }
 
     pub(crate) fn is_custom(&self) -> bool {
@@ -771,49 +867,69 @@ fn open_file(name: &[u8], mode: &str) -> std::io::Result<File> {
 }
 
 // R: connections.c:file_open
-fn file_open(c: &mut Conn) -> OpenResult {
-    let mut fp = if c.description.is_empty() {
-        // R: connections.c:file_open anonymous temp file (unlinked on open)
+fn file_open(c: &mut Conn, temp_dir: Option<&[u8]>) -> OpenResult {
+    let temp = c.description.is_empty();
+    let (name, mut fp) = if temp {
+        // R: connections.c:828-830: R_tmpnam("Rf", R_TempDir); create atomically
+        // with O_CREAT|O_EXCL in the session's private temp directory and retain
+        // the open handle.
         if c.mode().is_empty() {
             c.set_mode("w+");
         }
-        let dir = std::env::temp_dir();
+        let dir = match temp_dir {
+            Some(d) => path_of(d).to_path_buf(),
+            None => std::env::temp_dir(),
+        };
         let pid = std::process::id();
+        let mode = c.mode();
         let mut opened = None;
-        for attempt in 0u64..1024 {
-            let p = dir.join(format!("robigo-anon-{pid}-{:p}-{attempt}", c as *const Conn));
-            match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p) {
-                Ok(f) => {
-                    let _ = std::fs::remove_file(&p);
-                    opened = Some(f);
+        for _ in 0..1000 {
+            let r = robigo_rtcore::clib::rand() as u32;
+            let cand = dir.join(format!("Rf{pid:x}{r:06x}"));
+            match std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&cand) {
+                Ok(file) => {
+                    let _ = std::fs::remove_file(&cand);
+                    let name = cand.into_os_string().into_encoded_bytes();
+                    let fp = match stdio::Stream::open(file, &mode) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let shown = String::from_utf8_lossy(&name);
+                            return Err(format!("cannot open file '{shown}': {}", strerror(&e)));
+                        }
+                    };
+                    opened = Some((name, fp));
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("cannot open anonymous file: {}", strerror(&e))),
+                Err(e) => {
+                    let shown = cand.to_string_lossy();
+                    return Err(format!("cannot open file '{shown}': {}", strerror(&e)));
+                }
             }
         }
-        let Some(f) = opened else {
-            return Err("cannot open anonymous file".into());
-        };
         c.c.canseek = 1;
         c.c.save = crate::rconn::NO_SAVE;
-        stdio::Stream::open(f, "w+b").map_err(|e| format!("cannot open anonymous file: {}", strerror(&e)))?
+        match opened {
+            Some(pair) => pair,
+            None => return Err("cannot open temporary file".into()),
+        }
     } else {
         let name = expand_file_name(&c.description).0;
         if name == b"stdin" {
             return Err("robigo: 'file(\"stdin\")' is not implemented yet".into());
         }
         let shown = String::from_utf8_lossy(&name).into_owned();
-        let mut fp = match fopen(&name, &c.mode()) {
+        let fp = match fopen(&name, &c.mode()) {
             Ok(f) => f,
             Err(e) => return Err(format!("cannot open file '{shown}': {}", strerror(&e))),
         };
-        // isDir: fstat's S_ISDIR
-        if stdio::SysFile::stat(fp.fd()).is_ok_and(|m| m.is_dir) {
-            return Err(format!("cannot open file '{shown}': it is a directory"));
-        }
-        fp
+        (name, fp)
     };
+    let shown = String::from_utf8_lossy(&name).into_owned();
+    // isDir: fstat's S_ISDIR
+    if stdio::SysFile::stat(fp.fd()).is_ok_and(|m| m.is_dir) {
+        return Err(format!("cannot open file '{shown}': it is a directory"));
+    }
     let mode = c.mode();
     let m = mode.as_bytes();
     let mlen = m.len();
@@ -880,9 +996,9 @@ fn comp_type_from_file(name: &[u8]) -> u8 {
     } else if n >= 6 && buf[0] == 0xFD && &buf[1..6] == b"7zXZ\0" {
         3
     } else if n >= 5 && buf[0] == 0xFF && &buf[1..5] == b"LZMA" {
-        3
+        5
     } else if n >= 5 && buf[0] == 0x5D && buf[1] == 0 && buf[2] == 0 && buf[3] == 0x80 && buf[4] == 0 {
-        3
+        5
     } else if n >= 4 && buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         4
     } else {
@@ -925,11 +1041,99 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
     Ok(())
 }
 
+// R: connections.c:bzfile_open
+fn bzfile_open(c: &mut Conn) -> OpenResult {
+    let name = expand_file_name(&c.description).0;
+    let shown = String::from_utf8_lossy(&name).into_owned();
+    if is_dir(&name) {
+        return Err(format!("cannot open file '{shown}': it is a directory"));
+    }
+    let mode = c.mode();
+    let write = mode.contains('w') || mode.starts_with('a');
+    let Imp::Bz(b) = &mut c.imp else { unreachable!() };
+    let io = if write {
+        if b.compress == 0 {
+            return Err(format!("cannot open bzip2-ed file '{shown}', probable reason 'Invalid argument'"));
+        }
+        let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
+        match f {
+            Ok(f) => BzIo::Write(bzip2::write::BzEncoder::new(f, bzip2::Compression::new(b.compress.clamp(1, 9)))),
+            Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
+        }
+    } else {
+        match File::open(path_of(&name)) {
+            Ok(f) => BzIo::Read(bzip2::read::MultiBzDecoder::new(std::io::BufReader::new(f))),
+            Err(e) => return Err(format!("cannot open bzip2-ed file '{shown}', probable reason '{}'", strerror(&e))),
+        }
+    };
+    b.io = Some(io);
+    c.set_isopen(true);
+    c.set_canwrite(mode.starts_with('w') || mode.starts_with('a'));
+    c.set_canread(!c.canwrite());
+    c.set_text(!mode.contains('b'));
+    if c.canread() && c.text() {
+        buff_init(c);
+    }
+    set_iconv(c);
+    Ok(())
+}
+
+// R: connections.c:xzfile_open
+fn xzfile_open(c: &mut Conn) -> OpenResult {
+    let name = expand_file_name(&c.description).0;
+    let shown = String::from_utf8_lossy(&name).into_owned();
+    if is_dir(&name) {
+        return Err(format!("cannot open file '{shown}': it is a directory"));
+    }
+    let mode = c.mode();
+    let write = mode.contains('w') || mode.starts_with('a');
+    let Imp::Xz(x) = &mut c.imp else { unreachable!() };
+    let io = if write {
+        let f = if mode.starts_with('a') { open_file(&name, "ab") } else { open_file(&name, "wb") };
+        match f {
+            Ok(f) => {
+                let mut preset = x.compress.unsigned_abs().min(9);
+                if x.compress < 0 {
+                    preset |= liblzma::stream::PRESET_EXTREME;
+                }
+                let stream = liblzma::stream::Stream::new_easy_encoder(preset, liblzma::stream::Check::Crc64)
+                    .map_err(|e| format!("cannot initialize xz encoder: {e}"))?;
+                XzIo::Write(liblzma::write::XzEncoder::new_stream(f, stream))
+            }
+            Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
+        }
+    } else {
+        match File::open(path_of(&name)) {
+            Ok(f) => {
+                // R: connections.c:2213-2218
+                let stream = if x.alone {
+                    liblzma::stream::Stream::new_lzma_decoder(536_870_912)
+                } else {
+                    liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
+                }
+                .map_err(|e| format!("cannot initialize xz decoder: {e}"))?;
+                XzIo::Read(Box::new(XzReader { file: f, stream, buf: [0u8; 8192], pos: 0, len: 0, eof: false }))
+            }
+            Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
+        }
+    };
+    x.io = Some(io);
+    c.set_isopen(true);
+    c.set_canwrite(mode.starts_with('w') || mode.starts_with('a'));
+    c.set_canread(!c.canwrite());
+    c.set_text(!mode.contains('b'));
+    if c.canread() && c.text() {
+        buff_init(c);
+    }
+    set_iconv(c);
+    Ok(())
+}
+
 // R: connections.c:gzcon_open
-fn gzcon_open(c: &mut Conn, allow_intr: bool) -> Result<(), (String, bool)> {
+fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> Result<(), (String, bool)> {
     let Imp::Gzcon(g) = &mut c.imp else { unreachable!() };
     if !g.inner.isopen() {
-        open_conn(&mut g.inner, allow_intr).map_err(|m| (m, false))?;
+        open_conn(&mut g.inner, allow_intr, temp_dir).map_err(|m| (m, false))?;
     }
     // (c.c's fields: the gzcon's private part stays borrowed)
     c.c.isopen = 1;
@@ -969,7 +1173,7 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool) -> Result<(), (String, bool)> {
 }
 
 /// `con->open(con)`: false with the warning GNU R gives.
-fn open_conn(c: &mut Conn, allow_intr: bool) -> OpenResult {
+fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> OpenResult {
     match c.imp {
         Imp::Std => Ok(()),
         // text_open: nothing saved
@@ -982,14 +1186,16 @@ fn open_conn(c: &mut Conn, allow_intr: bool) -> OpenResult {
             Ok(())
         }
         Imp::Raw(_) => Ok(()),
-        Imp::File(_) => file_open(c),
+        Imp::File(_) => file_open(c, temp_dir),
         Imp::Fifo(_) => fifo_open(c),
         Imp::Pipe(_) => pipe_open(c),
         Imp::Sock(_) => sock::sock_open(c, allow_intr),
         Imp::ServSock(_) => Ok(()),
         Imp::Url(_) => internet::url_open(c, allow_intr),
         Imp::Gz(_) => gzfile_open(c),
-        Imp::Gzcon(_) => match gzcon_open(c, allow_intr) {
+        Imp::Bz(_) => bzfile_open(c),
+        Imp::Xz(_) => xzfile_open(c),
+        Imp::Gzcon(_) => match gzcon_open(c, allow_intr, temp_dir) {
             Ok(()) => Ok(()),
             Err((m, _)) => Err(m),
         },
@@ -1056,6 +1262,20 @@ fn close_conn(c: &mut Conn) -> Option<String> {
                 err = Some(format!("Problem closing connection:  {}", strerror(&e)));
             }
         }
+        Imp::Bz(b) => {
+            if let Some(BzIo::Write(w)) = b.io.take()
+                && let Err(e) = w.finish()
+            {
+                err = Some(format!("Problem closing connection:  {}", strerror(&e)));
+            }
+        }
+        Imp::Xz(x) => {
+            if let Some(XzIo::Write(w)) = x.io.take()
+                && let Err(e) = w.finish()
+            {
+                err = Some(format!("Problem closing connection:  {}", strerror(&e)));
+            }
+        }
         Imp::Gzcon(g) => {
             if let Some(GzconIo::Write(mut w)) = g.io.take()
                 && {
@@ -1087,6 +1307,8 @@ pub(crate) enum Held {
     /// ([`Conn::gz_restore`]), with what else GNU R's longjmp leaves
     /// (`undo`).
     Warn { msg: &'static str, z: Zerr, depth: u8, undo: Undo },
+    /// `warning(msg)` with an owned message (e.g. `bzfile_read`).
+    WarnOwned(String),
     /// `REprintf(text)`.
     Print(String),
     /// A libcurl streaming error on a wrapped URL connection: warn first, then
@@ -1205,6 +1427,28 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             Some(GzIo::Read(r)) => r.read(buf),
             _ => Ok(GzStep::Done(0)),
         },
+        Imp::Bz(b) => match &mut b.io {
+            Some(BzIo::Read(r)) => match std::io::Read::read(r, buf) {
+                Ok(n) => Ok(GzStep::Done(n)),
+                Err(e) => {
+                    b.io = None;
+                    if e.to_string().contains("bz2 header missing") {
+                        let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
+                        Ok(GzStep::WarnOwned(
+                            format!("file '{shown}' appears not to be compressed by bzip2"),
+                            Cont::Ret(0),
+                        ))
+                    } else {
+                        Ok(GzStep::Done(0))
+                    }
+                }
+            },
+            _ => Ok(GzStep::Done(0)),
+        },
+        Imp::Xz(x) => match &mut x.io {
+            Some(XzIo::Read(r)) => r.read(buf),
+            _ => Ok(GzStep::Done(0)),
+        },
         // R: connections.c:gzcon_read (the wrapped connection only needs
         // to handle INT_MAX)
         Imp::Gzcon(g) => match &g.io {
@@ -1225,9 +1469,15 @@ fn conn_resume(c: &mut Conn, cont: Cont) -> GzStep {
         Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) => r.resume(cont),
         Imp::Gzcon(g) => match &mut g.io {
             Some(GzconIo::Read(r)) => r.resume(cont),
+            _ => match cont {
+                Cont::Ret(n) => GzStep::Done(n),
+                _ => GzStep::Done(0),
+            },
+        },
+        _ => match cont {
+            Cont::Ret(n) => GzStep::Done(n),
             _ => GzStep::Done(0),
         },
-        _ => GzStep::Done(0),
     }
 }
 
@@ -1273,6 +1523,10 @@ fn held_rest(
             GzStep::Warn(msg, k) => {
                 let z = c.gz_z_err(0).unwrap_or(Zerr::Ok);
                 held.push(Held::Warn { msg, z, depth, undo: Undo::None });
+                Ok(conn_resume(c, k))
+            }
+            GzStep::WarnOwned(msg, k) => {
+                held.push(Held::WarnOwned(msg));
                 Ok(conn_resume(c, k))
             }
             GzStep::Print(t, k) => {
@@ -1405,6 +1659,10 @@ pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RR
                 cx.warning(msg)?;
                 with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
             }
+            GzStep::WarnOwned(msg, k) => {
+                cx.warning(&msg)?;
+                with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
+            }
             GzStep::Print(t, k) => {
                 cx.reprintf(t.as_bytes());
                 with_conn_id(cx, n, id, |c| (Ok(conn_resume(c, k)), c.take_held()))?
@@ -1525,6 +1783,9 @@ fn raise_held(cx: &mut Cx, n: i32, id: usize, held: Vec<Held>) -> RResult<()> {
                     });
                 }
             }
+            Held::WarnOwned(msg) => {
+                cx.warning(&msg)?;
+            }
             Held::Print(text) => cx.reprintf(text.as_bytes()),
             Held::UrlError(msg) => {
                 cx.warning(&msg)?;
@@ -1608,6 +1869,14 @@ fn conn_write(c: &mut Conn, buf: &[u8], allow_intr: bool) -> std::io::Result<Wri
         }
         Imp::Gz(g) => match &mut g.io {
             Some(GzIo::Write(w)) => w.write_data(buf).map(WriteRes::Done),
+            _ => Ok(WriteRes::Done(0)),
+        },
+        Imp::Bz(b) => match &mut b.io {
+            Some(BzIo::Write(w)) => std::io::Write::write_all(w, buf).map(|()| WriteRes::Done(buf.len())),
+            _ => Ok(WriteRes::Done(0)),
+        },
+        Imp::Xz(x) => match &mut x.io {
+            Some(XzIo::Write(w)) => std::io::Write::write_all(w, buf).map(|()| WriteRes::Done(buf.len())),
             _ => Ok(WriteRes::Done(0)),
         },
         Imp::Gzcon(g) => g.writing(|w| w.write_data(buf)).unwrap_or(Ok(0)).map(WriteRes::Done),
@@ -2172,7 +2441,8 @@ pub fn c_open(cx: &mut Cx, con: *mut RconnC) -> RResult<bool> {
         return Err(cx.error("robigo: a connection robigo did not make is not implemented yet"));
     };
     let allow_intr = !cx.interrupts_suspended();
-    match run_open(cx, n, |c| open_conn(c, allow_intr))? {
+    let temp_dir = cx.temp_dir();
+    match run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))? {
         Ok(()) => Ok(true),
         Err(w) => {
             if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
@@ -2271,6 +2541,8 @@ pub fn flush_at_exit(cx: &Cx) {
             | Imp::ServSock(_)
             | Imp::Url(_)
             | Imp::Gz(_)
+            | Imp::Bz(_)
+            | Imp::Xz(_)
             | Imp::Custom => {}
         }
     }
@@ -2582,6 +2854,8 @@ fn conn_fflush(c: &mut Conn) -> Option<c_int> {
         | Imp::ServSock(_)
         | Imp::Url(_)
         | Imp::Gz(_)
+        | Imp::Bz(_)
+        | Imp::Xz(_)
         | Imp::Gzcon(_)
         | Imp::Custom => Some(0),
         Imp::Pipe(p) => {
@@ -2748,6 +3022,7 @@ pub(crate) enum GzStep {
     /// transparent branch's `avail_out` when `(int) avail_out < 0`.
     Whole(usize),
     Warn(&'static str, Cont),
+    WarnOwned(String, Cont),
     Print(String, Cont),
     /// A libcurl streaming read failed: warn with the message outside the
     /// connection borrow, then close the URL connection and raise
@@ -3908,13 +4183,14 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 /// on failure.
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
+    let temp_dir = cx.temp_dir();
     let (old, id) = with_conn(cx, n, |c| {
         let old = c.mode();
         let id = c.id;
         c.set_mode(mode);
         (old, id)
     })?;
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr))?;
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
         // refused leaves `mode` set; one whose handler closed the
@@ -4054,7 +4330,8 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
     let r = if warned.is_ok() {
         loop {
             let allow_intr = !cx.interrupts_suspended();
-            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr))?;
+            let temp_dir = cx.temp_dir();
+            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
             if res.is_err() && allow_intr && robigo_rtcore::sigint_pending() {
                 if let Err(e) = cx.check_user_interrupt() {
                     let _ = con_destroy(cx, ncon);
@@ -4295,10 +4572,11 @@ fn switch_or_tee_stdout(cx: &mut Cx, icon: i32, close_on_exit: bool, tee: bool) 
         let mut toclose = if close_on_exit { 2u8 } else { 0u8 };
         if !isopen {
             let allow_intr = !cx.interrupts_suspended();
+            let temp_dir = cx.temp_dir();
             let (open_res, canwrite_after) = with_conn(cx, icon, |c| {
                 let saved_mode = c.mode();
                 c.set_mode("wt");
-                let r = open_conn(c, allow_intr);
+                let r = open_conn(c, allow_intr, temp_dir.as_deref());
                 c.set_mode(&saved_mode);
                 let cw = c.canwrite();
                 if r.is_ok() && !cw {
@@ -4550,7 +4828,10 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         match comp_type_from_file(&efn) {
             0 => new_file(&desc, &mode, raw),
             1 => new_gzfile(&desc, if open.is_empty() { "rt" } else { &open }, 0),
-            _ => return Err(cx.error("robigo: 'file()' of a bzip2, xz or zstd file is not implemented yet")),
+            2 => new_bzfile(&desc, if open.is_empty() { "rt" } else { &open }, 9),
+            3 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 6, false),
+            5 => new_xzfile(&desc, if open.is_empty() { "rt" } else { &open }, 6, true),
+            _ => return Err(cx.error("robigo: 'file()' of a zstd file is not implemented yet")),
         }
     } else {
         new_file(&desc, &mode, raw)
@@ -4584,6 +4865,22 @@ fn new_gzfile(desc: &[u8], mode: &str, compress: u32) -> Conn {
     c
 }
 
+// R: connections.c:newbzfile
+fn new_bzfile(desc: &[u8], mode: &str, compress: u32) -> Conn {
+    let mut c = Conn::new("bzfile", desc, mode, Imp::Bz(BzFile { compress, io: None }));
+    c.set_canseek(false);
+    c.set_text(!mode.contains('b'));
+    c
+}
+
+// R: connections.c:newxzfile
+fn new_xzfile(desc: &[u8], mode: &str, compress: i32, alone: bool) -> Conn {
+    let mut c = Conn::new("xzfile", desc, mode, Imp::Xz(XzFile { compress, alone, io: None }));
+    c.set_canseek(false);
+    c.set_text(!mode.contains('b'));
+    c
+}
+
 /// `gzfile(description, open, encoding, compression)` (`bzfile`, `xzfile`
 /// and `zstdfile` share it: `CODE`).
 // R: connections.c:do_gzfile
@@ -4612,28 +4909,38 @@ pub fn do_gzfile<const CODE: i32>(
         return Err(cx.error("invalid 'compress' argument"));
     }
     let mut ty = CODE;
+    let mut xz_alone = false;
     if ty == 0 && (open.is_empty() || open.starts_with('r')) {
         ty = match comp_type_from_file(&r_expand_file_name(cx, &file)?) {
             0 | 1 => 0,
             2 => 1,
             3 => 2,
+            5 => {
+                xz_alone = true;
+                2
+            }
             _ => 3,
         };
     }
-    if ty != 0 {
+    if ty > 2 {
         return Err(cx.error(&format!(
             "robigo: '{}' connections are not implemented yet",
             ["gzfile", "bzfile", "xzfile", "zstdfile"][ty as usize]
         )));
     }
-    let mut con = new_gzfile(&file, if open.is_empty() { "rb" } else { &open }, compress as u32);
+    let m = if open.is_empty() { "rb" } else { &open };
+    let (mut con, cls) = match ty {
+        0 => (new_gzfile(&file, m, compress as u32), "gzfile"),
+        1 => (new_bzfile(&file, m, compress as u32), "bzfile"),
+        _ => (new_xzfile(&file, m, compress, xz_alone), "xzfile"),
+    };
     let ncon = next_connection(cx)?;
     con.set_blocking(true);
     con.set_encname(&enc.clone());
     if !con.encname().is_empty() && con.encname() != "native.enc" {
         con.set_canseek(false);
     }
-    publish(cx, ncon, con, "gzfile", out)?;
+    publish(cx, ncon, con, cls, out)?;
     if !open.is_empty() {
         if !open.contains('b') {
             check_encoding(cx, &enc)?;
@@ -4708,7 +5015,8 @@ pub fn do_open(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         c.set_blocking(block);
     })?;
     let allow_intr = !cx.interrupts_suspended();
-    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr))? {
+    let temp_dir = cx.temp_dir();
+    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref()))? {
         if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
             cx.reprintf(msg.as_bytes());
         } else if !w.is_empty() {
@@ -5293,7 +5601,8 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             cx.warning(&w)?;
         }
         let allow_intr = !cx.interrupts_suspended();
-        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr))?;
+        let temp_dir = cx.temp_dir();
+        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr, temp_dir.as_deref()))?;
         finish_open(cx, icon)?;
         if let Err((w, true)) = r {
             cx.warning(&w)?;
@@ -5339,7 +5648,8 @@ pub fn do_sumconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
 /// failure (do_parse's `if(!con->open(con)) error(...)`).
 pub fn open(cx: &mut Cx, n: i32) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr))?;
+    let temp_dir = cx.temp_dir();
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
     match r {
         Ok(()) => Ok(true),
         Err(w) => {
@@ -5756,6 +6066,10 @@ mod gz_reader_tests {
                     said.push((format!("warning: {m}"), r.z_err()));
                     k
                 }
+                GzStep::WarnOwned(m, k) => {
+                    said.push((format!("warning: {m}"), r.z_err()));
+                    k
+                }
                 GzStep::Print(t, k) => {
                     said.push((format!("print: {t}"), r.z_err()));
                     k
@@ -5778,6 +6092,7 @@ mod gz_reader_tests {
         let mut b = vec![0; n];
         match r.read(&mut b).unwrap() {
             GzStep::Warn(m, k) => (format!("warning: {m}"), k),
+            GzStep::WarnOwned(m, k) => (format!("warning: {m}"), k),
             GzStep::Print(t, k) => (format!("print: {t}"), k),
             GzStep::Done(k) | GzStep::Whole(k) => panic!("the read ended with {k}"),
             GzStep::Again => panic!("the read stopped for its source"),

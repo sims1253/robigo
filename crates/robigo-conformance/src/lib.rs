@@ -398,7 +398,11 @@ pub const RT: Column = Column {
 /// `default-vsize`: the recording depends on GNU R's default vector heap
 /// sizes (how far from its limit a heap starts), so the case does not run
 /// where `R_VSIZE` or `R_MAX_VSIZE` sets them (rt-ci's small vector limit).
+/// `address-identity`: the recording compares raw object addresses printed
+/// by `.Internal(inspect())` across allocations, so the case does not run
+/// under a moving collector (`ROBIGO_GC_MOVE`).
 pub const KNOWN_FEATURES: &[&str] = &[
+    "address-identity",
     "bytecode-fidelity",
     "collection-schedule",
     "default-vsize",
@@ -439,6 +443,9 @@ pub fn identity_features() -> (Vec<&'static str>, bool) {
     }
     if std::env::var_os("R_VSIZE").is_none() && std::env::var_os("R_MAX_VSIZE").is_none() {
         f.push("default-vsize");
+    }
+    if std::env::var("ROBIGO_GC_MOVE").ok().as_deref().is_none_or(|v| v.is_empty() || v == "0") {
+        f.push("address-identity");
     }
     (f, inplace || materialize)
 }

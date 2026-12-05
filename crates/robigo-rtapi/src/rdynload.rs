@@ -237,11 +237,10 @@ pub(crate) fn install(cx: &mut Cx) {
 // --- base's routines ----------------------------------------------------
 //
 // R_init_base registers main.c's task-callback entries for `.Call` and
-// LINPACK's QR routines for `.Fortran`. robigo-rt has neither yet: the
-// first raise "not implemented" when called, and `.Fortran` itself is not
-// implemented, so nothing reaches the second. Their names are robigo's:
-// libR.so exports the LINPACK routines (`dqrdc2_`), which robigo does not
-// implement, and not the task-callback ones.
+// LINPACK's QR routines (`dqrdc2`, `dqrcf`, `dqrqty`, `dqrqy`, `dqrrsd`,
+// `dqrxb`, `dtrco`) for `.Fortran`. Task callbacks are not yet implemented
+// and raise "not implemented" when called; the LINPACK routines delegate to
+// `robigo_numerics::linpack`.
 
 crate::entry! {
     /// main.c's `R_addTaskCallback(f, data, useData, name)`, as base
@@ -328,18 +327,67 @@ crate::entry! {
     }
 }
 
-/// A LINPACK routine base registers: raises a catchable R error until
-/// LINPACK is implemented (never aborts the process).
-macro_rules! linpack {
-    ($($f:ident),*) => {
-        crate::entry! {$(
-            [0] fn $f() -> () => |cx, _s| {
-                Err(not_yet(cx, concat!("LINPACK's '", stringify!($f), "'")))
-            }
-        )*}
-    };
+// ---- LINPACK Fortran routines registered by base (appl/*.f) ----------------
+
+#[inline]
+fn flen(n: std::ffi::c_int) -> usize {
+    if n <= 0 { 0 } else { n as usize }
 }
-linpack!(base_fortran_dtrco);
+
+/// # Safety
+/// Caller must pass a valid pointer for `len` elements when `len > 0`.
+#[inline]
+unsafe fn fslice<'a, T>(p: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller upholds validity for `len` elements.
+        unsafe { std::slice::from_raw_parts(p, len) }
+    }
+}
+
+/// # Safety
+/// Caller must pass a valid mutable pointer for `len` elements when `len > 0`.
+#[inline]
+unsafe fn fslice_mut<'a, T>(p: *mut T, len: usize) -> &'a mut [T] {
+    if len == 0 {
+        &mut []
+    } else {
+        // SAFETY: caller upholds validity for `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(p, len) }
+    }
+}
+
+/// # Safety
+/// Caller must pass valid Fortran-ABI pointers matching `appl/dtrco.f`.
+// R: appl/dtrco.f
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn base_fortran_dtrco(
+    t: *const f64,
+    ldt: *const std::ffi::c_int,
+    n: *const std::ffi::c_int,
+    rcond: *mut f64,
+    z: *mut f64,
+    job: *const std::ffi::c_int,
+) {
+    // SAFETY: caller upholds Fortran ABI pointer validity; guard against
+    // invalid dimensions or null pointers instead of panicking across FFI.
+    unsafe {
+        if ldt.is_null() || n.is_null() || rcond.is_null() || job.is_null() {
+            return;
+        }
+        let (ldt, n) = (flen(*ldt), flen(*n));
+        let Some(tlen) = ldt.checked_mul(n) else {
+            *rcond = 0.0;
+            return;
+        };
+        if ldt < n || (tlen > 0 && t.is_null()) || (n > 0 && z.is_null()) {
+            *rcond = 0.0;
+            return;
+        }
+        *rcond = robigo_numerics::linpack::dtrco(fslice(t, tlen), ldt, n, fslice_mut(z, n), *job);
+    }
+}
 
 // --- symbol lookup ------------------------------------------------------
 

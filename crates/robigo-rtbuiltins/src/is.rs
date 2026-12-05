@@ -182,7 +182,30 @@ pub fn do_ascall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
             }
             call_from_list(cx, args, 0, n, out)
         }
-        LISTSXP => Err(crate::util::not_yet(cx, Some(call), "as.call() of a pairlist")),
+        LISTSXP => {
+            // R: coerce.c:do_ascall (duplicate pairlist, preserve attributes,
+            // set type to LANGSXP and clear head tag)
+            let xr = args.root(0);
+            cx.scope(|cx, s| {
+                let dup = s.capture(cx, |cx, o| cx.duplicate(xr, o))?;
+                let attr = dup.bind(cx).attrib().map(|a| s.root(cx, a));
+                let is_obj = dup.bind(cx).is_object();
+                let ans = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let c = dup.bind(cx).as_cons().unwrap();
+                        cx.lcons(c.car(), c.cdr())
+                    })
+                })?;
+                if let Some(a) = attr {
+                    cx.set_attrib_list(ans, a);
+                }
+                if is_obj {
+                    cx.set_object_bit(ans, true);
+                }
+                out.set(cx, ans.bind(cx));
+                Ok(())
+            })
+        }
         STRSXP => Err(cx.error_call(Some(call), "as.call(<character>) not feasible; consider str2lang(<char.>)")),
         _ => Err(cx.error_call(Some(call), "invalid argument list")),
     }

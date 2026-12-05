@@ -189,6 +189,34 @@ pub struct Isolate {
     /// (`limits.rs`, `sysutils.c`). Kept at the tail so hot `Isolate` fields
     /// (`roots`, etc.) keep their offsets.
     pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
+    /// GNU R's `R_warn_partial_match_dollar` (`options(warnPartialMatchDollar)`).
+    pub(crate) warn_partial_match_dollar: Cell<bool>,
+    /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes.
+    pub(crate) out_dec: Cell<OutDec>,
+}
+
+/// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
+#[derive(Clone, Copy)]
+pub struct OutDec {
+    buf: [u8; 10],
+    len: u8,
+}
+
+impl OutDec {
+    /// Construct from `options(OutDec)` bytes, truncated to 10 bytes as GNU R's `sdec[11]`.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut buf = [0u8; 10];
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        OutDec { buf, len: n as u8 }
+    }
+}
+
+impl std::ops::Deref for OutDec {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
 }
 
 /// The isolate's precise roots: the live object slots of the value stack,
@@ -899,6 +927,28 @@ impl Cx {
         self.iso().warn_partial_match_attr.set(on);
     }
 
+    /// GNU R's `R_warn_partial_match_dollar`: `$` warns of a partial
+    /// name match.
+    pub fn warn_partial_match_dollar(&self) -> bool {
+        self.iso().warn_partial_match_dollar.get()
+    }
+
+    /// Set `R_warn_partial_match_dollar` (`options()` does).
+    pub fn set_warn_partial_match_dollar(&mut self, on: bool) {
+        self.iso().warn_partial_match_dollar.set(on);
+    }
+
+    /// GNU R's `OutDec` (`options(OutDec)`): decimal point bytes (at most 10),
+    /// returned by value with no heap allocation.
+    pub fn out_dec(&self) -> OutDec {
+        self.iso().out_dec.get()
+    }
+
+    /// Set `OutDec` (`options()` does); truncated to 10 bytes as GNU R's `sdec[11]`.
+    pub fn set_out_dec(&mut self, bytes: &[u8]) {
+        self.iso().out_dec.set(OutDec::from_bytes(bytes));
+    }
+
     /// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every write that would
     /// modify an object in place copies it first, so a run compared with a
     /// normal one finds an in-place write that an uncounted reference (a
@@ -1511,6 +1561,8 @@ impl OwnedIsolate {
             watched_changes: Cell::new(0),
             method_defs: Cell::new(0),
             warn_partial_match_attr: Cell::new(false),
+            warn_partial_match_dollar: Cell::new(false),
+            out_dec: Cell::new(OutDec::from_bytes(b".")),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),
             code: CodeStamps::default(),

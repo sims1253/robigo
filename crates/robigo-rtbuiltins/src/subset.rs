@@ -974,7 +974,7 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
         OBJSXP if s4 => Err(util::not_yet(cx, Some(call), "'$' of an S4 object")),
         LISTSXP | LANGSXP | NILSXP => {
             let getter = is_getter_call(cx, call);
-            cx.scope(|cx, s| {
+            let warn_msg = cx.scope(|cx, s| {
                 // the exact match's value, or the partially matched cells
                 let mut cells = Vec::new();
                 let mut exact = None;
@@ -996,10 +996,18 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                 }
                 if let Some(v) = exact {
                     out.set(cx, v.bind(cx));
-                    return;
+                    return None;
                 }
-                // R_warn_partial_match_dollar is options(warnPartialMatchDollar),
-                // FALSE by default; options are B2b's
+                let mut warn_msg = None;
+                if cells.len() == 1 && cx.warn_partial_match_dollar() {
+                    let target = cells[0].bind(cx).as_cons().unwrap().tag();
+                    let st = target
+                        .as_sym()
+                        .map(|sym| String::from_utf8_lossy(sym.name_bytes()).into_owned())
+                        .unwrap_or_default();
+                    let inp_s = String::from_utf8_lossy(&inp);
+                    warn_msg = Some(format!("partial match of '{inp_s}' to '{st}'"));
+                }
                 if getter {
                     for &c in &cells {
                         cx.mark_not_mutable(c);
@@ -1007,7 +1015,11 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                 }
                 let v = if cells.len() == 1 { cells[0].bind(cx).as_cons().unwrap().car() } else { cx.nil() };
                 out.set(cx, v);
+                warn_msg
             });
+            if let Some(msg) = warn_msg {
+                cx.warning_call(Some(call), &msg)?;
+            }
             Ok(())
         }
         VECSXP | EXPRSXP => {
@@ -1015,11 +1027,13 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                 return Err(util::not_yet(cx, Some(call), "'$' of an ALTREP list"));
             }
             let getter = is_getter_call(cx, call);
-            let (exact, first, nmatch) = {
+            let warn_dollar = cx.warn_partial_match_dollar();
+            let (exact, first, nmatch, matched_st) = {
                 let cx = &*cx;
                 let names = attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>());
                 let n = names.map_or(0, |v| v.len());
                 let (mut exact, mut first, mut nmatch) = (None, None, 0);
+                let mut matched_st = None;
                 for i in 0..n {
                     let nm = names.unwrap().get(i);
                     // translateChar: a native name is read in place, not
@@ -1035,12 +1049,17 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                         }
                         1 => {
                             nmatch += 1;
-                            first = first.or(Some(i));
+                            if first.is_none() {
+                                first = Some(i);
+                                if warn_dollar {
+                                    matched_st = Some(String::from_utf8_lossy(&b).into_owned());
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
-                (exact, first, nmatch)
+                (exact, first, nmatch, matched_st)
             };
             if let Some(i) = exact {
                 let v = list_elt(cx, x, i);
@@ -1055,8 +1074,17 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                     cx.mark_not_mutable(v);
                 });
             }
-            let v = if nmatch == 1 { list_elt(cx, x, first.unwrap()) } else { cx.nil() };
-            out.set(cx, v);
+            if nmatch == 1 {
+                let idx = first.unwrap();
+                if let Some(st) = matched_st {
+                    let inp_s = String::from_utf8_lossy(&inp);
+                    cx.warning_call(Some(call), &format!("partial match of '{inp_s}' to '{st}'"))?;
+                }
+                let v = list_elt(cx, x, idx);
+                out.set(cx, v);
+            } else {
+                out.set(cx, cx.nil());
+            }
             Ok(())
         }
         ENVSXP => {

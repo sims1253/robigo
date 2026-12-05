@@ -1,9 +1,8 @@
 //! One C `printf` conversion as glibc performs it: `%[flags][width]
-//! [.precision]conv` for `d i o x X` (an `int`), `f F e E g G` (a finite
+//! [.precision]conv` for `d i o x X` (an `int`), `a A f F e E g G` (a finite
 //! `double`) and `s` (a byte string), what R's `sprintf()` hands to
 //! `snprintf`. Doubles are correctly rounded with ties to even, as glibc
-//! prints them. `%a`/`%A` (hexadecimal floating point) are not supported:
-//! [`Spec::parse`] reports them.
+//! prints them.
 
 /// A parsed conversion specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +58,7 @@ impl Spec {
             s.precision = Some(digits(&mut p).unwrap_or(0));
         }
         let (&c, rest) = p.split_first()?;
-        if !rest.is_empty() || !b"dioxXfFeEgGs".contains(&c) {
+        if !rest.is_empty() || !b"dioxXaAfFeEgGs".contains(&c) {
             return None;
         }
         s.conv = c;
@@ -141,16 +140,22 @@ impl Spec {
         self.pad(out, &body, lead, self.precision.is_none());
     }
 
-    /// `f F e E g G` of a finite `x`.
+    /// `a A f F e E g G` of a finite `x`.
     pub fn double(&self, out: &mut Vec<u8>, x: f64) {
         let neg = x.is_sign_negative();
         let a = x.abs();
-        let prec = self.precision.unwrap_or(6);
+        let mut body = self.sign(neg).to_vec();
         let mut digits: Vec<u8> = match self.conv {
-            b'f' | b'F' => fixed(a, prec, self.alt),
-            b'e' | b'E' => exp(a, prec, self.alt, self.conv == b'E'),
+            b'a' | b'A' => {
+                let upper = self.conv == b'A';
+                body.extend_from_slice(if upper { b"0X" } else { b"0x" });
+                hex_float(a, self.precision, upper, self.alt)
+            }
+            b'f' | b'F' => fixed(a, self.precision.unwrap_or(6), self.alt),
+            b'e' | b'E' => exp(a, self.precision.unwrap_or(6), self.alt, self.conv == b'E'),
             _ => {
                 // %g: the style by the exponent %e would show
+                let prec = self.precision.unwrap_or(6);
                 let p = if prec == 0 { 1 } else { prec };
                 let e = exp(a, p - 1, false, false);
                 let xexp = exponent_of(&e);
@@ -165,7 +170,6 @@ impl Spec {
                 d
             }
         };
-        let mut body = self.sign(neg).to_vec();
         let lead = body.len();
         body.append(&mut digits);
         self.pad(out, &body, lead, true);
@@ -179,6 +183,52 @@ impl Spec {
         };
         self.pad(out, s, 0, false);
     }
+}
+
+/// `%.*a`/`%.*A` of a non-negative finite `a` (without the `0x`/`0X` prefix),
+/// matching glibc's `printf`.
+fn hex_float(a: f64, prec: Option<usize>, upper: bool, alt: bool) -> Vec<u8> {
+    let bits = a.to_bits();
+    let bexp = ((bits >> 52) & 0x7ff) as i64;
+    let mut mant = bits & ((1u64 << 52) - 1);
+    let (mut lead, exp) =
+        if bexp == 0 { if mant == 0 { (0u64, 0i64) } else { (0u64, -1022i64) } } else { (1u64, bexp - 1023) };
+    if let Some(p) = prec
+        && p < 13
+    {
+        let shift = (13 - p) * 4;
+        let full = (lead << 52) | mant;
+        let rem = full & ((1u64 << shift) - 1);
+        let mut q = full >> shift;
+        let half = 1u64 << (shift - 1);
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        let full = q << shift;
+        lead = full >> 52;
+        mant = full & ((1u64 << 52) - 1);
+    }
+    let mut hex = format!("{mant:013x}");
+    match prec {
+        None => {
+            while hex.ends_with('0') {
+                hex.pop();
+            }
+        }
+        Some(p) if p <= 13 => hex.truncate(p),
+        Some(p) => hex.push_str(&"0".repeat(p - 13)),
+    }
+    let mut s = format!("{lead}");
+    if !hex.is_empty() || alt {
+        s.push('.');
+        s.push_str(&hex);
+    }
+    s.push('p');
+    s.push_str(&format!("{exp:+}"));
+    if upper {
+        s.make_ascii_uppercase();
+    }
+    s.into_bytes()
 }
 
 /// `%.*f` of a non-negative finite `a`; `alt` keeps the point at precision 0.
@@ -279,5 +329,10 @@ mod tests {
         assert_eq!(i("%+d", 5), "+5");
         assert_eq!(i("% d", 5), " 5");
         assert_eq!(i("%.0d", 0), "");
+        assert_eq!(f("%a", 0.0), "0x0p+0");
+        assert_eq!(f("%.0a", 1.9), "0x2p+0");
+        assert_eq!(f("%012a", -1.5), "-0x0001.8p+0");
+        assert_eq!(f("%#.0A", 0.0), "0X0.P+0");
+        assert_eq!(f("%a", 5e-324), "0x0.0000000000001p-1022");
     }
 }

@@ -441,6 +441,22 @@ pub fn format_complex(x: &[(f64, f64)], nsmall: i32, pp: &PrintParams) -> (RealF
 /// right-justified in `fr.w + fi.w + 2` when either part is `NA`.
 // R: printutils.c:EncodeComplex
 pub fn encode_complex(out: &mut Vec<u8>, x: (f64, f64), fr: RealFormat, fi: RealFormat, dec: &[u8], pp: &PrintParams) {
+    encode_complex_parts(out, x, fr, fi, dec, dec, pp);
+}
+
+/// Like [`encode_complex`], with separate real and imaginary decimal marks
+/// (for streaming paths where a warning handler may mutate `options(OutDec=)`
+/// between encoding the real and imaginary parts).
+// R: printutils.c:EncodeComplex
+pub fn encode_complex_parts(
+    out: &mut Vec<u8>,
+    x: (f64, f64),
+    fr: RealFormat,
+    fi: RealFormat,
+    dec_r: &[u8],
+    dec_i: &[u8],
+    pp: &PrintParams,
+) {
     // IEEE allows signed zeros; strip these here
     let (r, mut i) = (if x.0 == 0.0 { 0.0 } else { x.0 }, if x.1 == 0.0 { 0.0 } else { x.1 });
     let start = out.len();
@@ -449,7 +465,7 @@ pub fn encode_complex(out: &mut Vec<u8>, x: (f64, f64), fr: RealFormat, fi: Real
         truncate_nb(out, start);
         return;
     }
-    encode_real0(out, r, fr, dec, pp);
+    encode_real0(out, r, fr, dec_r, pp);
     // If x.i is very slightly negative, we printed -Oi, and that will
     // often be platform dependent
     let mut neg = i < 0.0;
@@ -457,7 +473,7 @@ pub fn encode_complex(out: &mut Vec<u8>, x: (f64, f64), fr: RealFormat, fi: Real
         i = -i;
     }
     let mut im = Vec::new();
-    encode_real0(&mut im, i, fi, dec, pp);
+    encode_real0(&mut im, i, fi, dec_i, pp);
     if im == b"0" {
         neg = false;
     }

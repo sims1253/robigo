@@ -560,6 +560,9 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             encode_string(&mut b, s, w, quote, jt, utf8, &pp);
             ans.set(i, cx.mk_char(&b, if utf8 { Encoding::Utf8 } else { Encoding::Native })?);
         }
+        let mut a = crate::attrib::Attrs::new();
+        a.copy_all(x.bind(cx));
+        a.apply(cx, &mut ans)?;
         Ok(ans.finish().into())
     })
 }

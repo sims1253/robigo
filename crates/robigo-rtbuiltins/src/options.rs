@@ -257,7 +257,7 @@ const MANDATORY: &[&str] = &[
 /// Options GNU R reads (or mirrors in C state) where robigo-rt does not
 /// yet: setting one would be accepted without effect, so it is refused
 /// (after GNU R's own checks of the value).
-const UNHONORED: &[&str] = &["verbose", "warnPartialMatchDollar"];
+const UNHONORED: &[&str] = &["verbose"];
 
 /// `.Internal(options(...))`: the sorted list with no arguments; else, per
 /// argument, a query (an unnamed string) or an assignment (`name =
@@ -584,8 +584,13 @@ fn check_option<'s>(
             }
             s.root(cx, argi.bind(cx))
         }
-        b"catch.script.errors" | b"warnPartialMatchDollar" | b"browserNLdisabled" | b"CBoundsCheck" => {
+        b"catch.script.errors" | b"browserNLdisabled" | b"CBoundsCheck" => {
             tf(cx)?;
+            s.root(cx, argi.bind(cx))
+        }
+        b"warnPartialMatchDollar" => {
+            let on = tf(cx)?;
+            cx.set_warn_partial_match_dollar(on);
             s.root(cx, argi.bind(cx))
         }
         b"warnPartialMatchArgs" => {
@@ -675,8 +680,25 @@ fn check_option<'s>(
             }
             s.root(cx, argi.bind(cx))
         }
-        b"OutDec"
-        | b"prompt"
+        b"OutDec" => {
+            // R: options.c:755-766
+            let a = argi.bind(cx);
+            let bytes = match a.view() {
+                View::Str(v) if v.len() == 1 => v.get(0).bytes().to_vec(),
+                _ => return Err(invalid(cx)),
+            };
+            let nchars = if cx.locale().utf8 {
+                std::str::from_utf8(&bytes).map_or(bytes.len(), |s| s.chars().count())
+            } else {
+                bytes.len()
+            };
+            if nchars != 1 {
+                cx.warning("'OutDec' must be a string of one character")?;
+            }
+            cx.set_out_dec(&bytes);
+            s.capture(cx, |cx, o| cx.duplicate(argi, o))?
+        }
+        b"prompt"
         | b"continue"
         | b"max.contour.segments"
         | b"rl_word_breaks"

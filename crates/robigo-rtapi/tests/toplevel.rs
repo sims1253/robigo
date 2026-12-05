@@ -110,13 +110,13 @@ fn a_booted_session_outside_its_child_panics() {
     assert!(m.contains("wrap the body of `a_booted_session_outside_its_child_panics` in common::booted"), "{m}");
 }
 
-/// What robigo-rt does not print yet says so (AGENTS rule 6): a primitive's
-/// header comes from `.ArgsEnv`, not ported.
+/// Printing a primitive resolves its header via `.ArgsEnv` / `.GenericArgsEnv`.
 #[test]
-fn printing_a_primitive_is_not_implemented_yet() {
+fn printing_a_primitive_prints_its_signature() {
     booted(|| {
         let mut s = Session::new(Profile::Eval);
-        let (_, err, ok) = run(&mut s, "list(sum)\n");
-        assert!(!ok && err.contains("robigo: printing the primitive 'sum'"), "{err}");
+        let (out, err, ok) = run(&mut s, "list(sum)\n");
+        assert!(ok, "unexpected error: {err}");
+        assert_eq!(out, "[[1]]\nfunction (..., na.rm = FALSE)  .Primitive(\"sum\")\n\n");
     });
 }
