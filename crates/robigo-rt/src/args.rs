@@ -1537,6 +1537,17 @@ fn apply_in<const GENERIC: bool, const EXEC: bool>(
     a: CallIn<'_, '_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    // R: eval.c:1223 (RTRACE on closure in Eval) and eval.c:2359 (RDEBUG/RSTEP/step-in).
+    // Direct closure applications (`forceAndCall`, `lapply`, `UseMethod`: `caller.is_none()`)
+    // bypass `eval` and do not trace; `do.call` traces in `apply::apply_resolved`.
+    if cx.any_debug_or_fun_trace() {
+        if a.caller.is_some() && cx.any_fun_trace() {
+            maybe_trace_closure_apply(cx, a.op, a.call, a.rho, a.caller)?;
+        }
+        if cx.any_debug() && debug_should_enter(cx, a.op, a.rho) {
+            return apply_in_debug::<GENERIC, EXEC>(cx, s, a, out);
+        }
+    }
     cx.with_reserved(move |cx, rec_slot| apply_reserved::<GENERIC, EXEC>(cx, s, a, rec_slot, out))
 }
 
@@ -2822,4 +2833,123 @@ pub unsafe fn call_closure_codes(
         let src = Source::Site(site, codes_k);
         apply(cx, callr, act.root(rf), src, None, act.root(R_ENV), Some(act), None, true, act.out(dst))
     })
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_trace_closure_apply(
+    cx: &mut Cx,
+    op: Root<'_>,
+    call: Root<'_>,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+) -> RResult<()> {
+    let profile = match caller {
+        // SAFETY: the caller's rooted code object.
+        Some(a) => unsafe { crate::code::View::of(a.obj(crate::ir::R_CODE)).profile },
+        None => prims::state(cx).forced.unwrap_or(Profile::Eval),
+    };
+    // SAFETY: `op` is a live rooted CLOSXP.
+    if profile == Profile::Eval && unsafe { op.bind(cx).sexp().extra() } & robigo_heap::extra::closure::TRACE != 0 {
+        crate::debug::trace_call(cx, call, rho, false)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn apply_in_debug<const GENERIC: bool, const EXEC: bool>(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    a: CallIn<'_, '_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    cx.with_reserved(move |cx, rec_slot: Reserved<'_, FillData>| {
+        let res = out.root();
+        let fill = rec_slot.fill();
+        // SAFETY: as in `apply_reserved`.
+        unsafe { fill.as_ptr().write(FillData::Unset) };
+        let _fill = FillGuard(fill);
+        let mut st = CallState { generic_list: None, early: None, fill };
+        let (_code, newrho) = prepare::<GENERIC>(cx, s, &a, &mut st)?;
+        let (src, arglist) = match st.generic_list {
+            Some(l) if GENERIC => (Source::List, Some(l)),
+            _ => (a.src, a.arglist),
+        };
+        let g = cx.global_context();
+        let sysparent = if g.callflag() == ctxt::GENERIC { g.sysparent().sexp() } else { a.rho.bind(cx).sexp() };
+        let promargs = match (src, arglist) {
+            (Source::List, Some(l)) => Ok(l.bind(cx).sexp()),
+            (Source::Generic(gr), _) if GENERIC => Err((
+                st.fill_data().nactuals() as i32,
+                generic_promargs as robigo_rtcore::PromargsFill,
+                gr.addr(),
+                FILL_GENERIC,
+            )),
+            _ => Err((
+                st.fill_data().nactuals() as i32,
+                fill_promargs as robigo_rtcore::PromargsFill,
+                st.fill.as_ptr() as usize,
+                FILL_ARGS,
+            )),
+        };
+        let spec = RawFunctionContext {
+            callflag: ctxt::RETURN,
+            call: a.call.bind(cx).sexp(),
+            cloenv: newrho.bind(cx).sexp(),
+            sysparent,
+            callfun: a.op.bind(cx).sexp(),
+            promargs,
+        };
+        let mut on_exit = |cx: &mut Cx, expr: Root<'_>, env: Root<'_>| -> RResult<()> {
+            cx.scope(|cx, s| {
+                let o = s.out(cx);
+                crate::eval::eval(cx, expr, env, o)
+            })
+        };
+        // SAFETY: as in `apply_reserved`.
+        let r = unsafe {
+            cx.function_context_raw(rec_slot, &spec, out, &mut on_exit, |cx, id, out| {
+                crate::debug::debug_enter_closure(cx, id, a.call, a.op, a.rho, newrho, out)?;
+                Ok(false)
+            })
+        };
+        st.end_early(cx, newrho);
+        if let Err(e) = r {
+            let l = if a.unpromise && matches!(src, Source::List) { arglist } else { None };
+            return call_left::<EXEC>(cx, e, newrho, l, res);
+        }
+        crate::debug::debug_exit_closure(cx, a.call, a.rho)?;
+        let nil = cx.nil().sexp();
+        // SAFETY: the rooted call: CAR and CADR read.
+        let is_getter_call = unsafe {
+            let c = a.call.bind(cx).sexp();
+            let tmp = prims::state(cx).syms.tmpval;
+            c.cdr() != nil && c.cdr().car() == tmp && !is_replace_symbol(c.car())
+        };
+        cx.cleanup_envir(newrho, Some(res));
+        if is_getter_call && cx.referenced(res.bind(cx)) {
+            let v = s.root(cx, res.bind(cx));
+            let o = res.reset(cx);
+            if let Err(e) = cx.shallow_duplicate(v, o) {
+                cx.end_call(newrho, false);
+                return Err(e);
+            }
+        }
+        cx.end_call(newrho, true);
+        if a.unpromise
+            && let (Source::List, Some(l)) = (src, arglist)
+        {
+            cx.unpromise_args(l);
+        }
+        cx.recycle_frame(newrho, Some(res));
+        Ok(())
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn debug_should_enter(cx: &Cx, op: Root<'_>, rho: Root<'_>) -> bool {
+    let f = op.bind(cx);
+    (f.rdebug() && cx.debugging_state()) || f.rstep() || (rho.bind(cx).rdebug() && cx.browser_last_command() == b's')
 }

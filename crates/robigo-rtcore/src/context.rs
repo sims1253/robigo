@@ -2085,6 +2085,233 @@ impl Cx {
         })
     }
 
+    /// Run `body` in a `CTXT_BROWSER` record with `call`, `cloenv`,
+    /// `sysparent` (`R_BaseEnv`) and `promargs` (`argList`: `list(text,
+    /// condition, expr, skipCalls)` for `browserText`/`browserCondition`).
+    // R: main.c:do_browser (begincontext(&returncontext, CTXT_BROWSER, ...))
+    pub fn with_browser_context<T>(
+        &mut self,
+        call: Root<'_>,
+        cloenv: Root<'_>,
+        sysparent: Root<'_>,
+        promargs: Root<'_>,
+        value: Option<Out<'_>>,
+        body: impl FnOnce(&mut Cx, ContextId) -> RResult<T>,
+    ) -> Result<T, Left> {
+        let mut init = Init::plain(self, ctxt::BROWSER, 0);
+        init.call = call.bind(self).sexp();
+        init.cloenv = cloenv.bind(self).sexp();
+        init.sysparent = sysparent.bind(self).sexp();
+        init.promargs = promargs.bind(self).sexp();
+        self.with_record(&init, |cx, c| {
+            let r = body(cx, c.id());
+            let r = match r {
+                Ok(t) => Ok(t),
+                Err(e) => match cx.arrive(c, e) {
+                    Arrival::Pass(e) | Arrival::Stop(e) => Err(Left::Exit(e)),
+                    Arrival::Landed(e) => {
+                        let rec = cx.take_exit(e);
+                        if let Some(out) = value {
+                            out.set(cx, cx.raw_ref(rec.value));
+                        }
+                        Err(Left::Landed(rec.info))
+                    }
+                },
+            };
+            let hs = cx.unwind_handler_stack(c.handlerstack());
+            cx.ctxs().handler_stack.set(hs);
+            cx.ctxs().restart_stack.set(c.restartstack());
+            r
+        })
+    }
+
+    /// Run `body` in a `CTXT_RESTART` record that loops when a restart
+    /// targeting it lands (GNU R's `SETJMP(thiscontext.cjmpbuf)` inside
+    /// `do_browser`).
+    // R: main.c:do_browser (thiscontext, CTXT_RESTART)
+    pub fn with_restart_loop(
+        &mut self,
+        cloenv: Root<'_>,
+        sysparent: Root<'_>,
+        mut body: impl FnMut(&mut Cx, ContextId) -> RResult<()>,
+    ) -> RResult<()> {
+        let mut init = Init::plain(self, ctxt::RESTART, 0);
+        init.cloenv = cloenv.bind(self).sexp();
+        init.sysparent = sysparent.bind(self).sexp();
+        self.with_record(&init, |cx, c| {
+            let res = loop {
+                match body(cx, c.id()) {
+                    Ok(()) => break Ok(()),
+                    Err(e) => match cx.arrive(c, e) {
+                        Arrival::Pass(e) | Arrival::Stop(e) => break Err(e),
+                        Arrival::Landed(e) => {
+                            let _ = cx.take_exit(e);
+                            c.set_callflag(c.callflag() | ctxt::RESTART);
+                            cx.set_visible(false);
+                        }
+                    },
+                }
+            };
+            let hs = cx.unwind_handler_stack(c.handlerstack());
+            cx.ctxs().handler_stack.set(hs);
+            cx.ctxs().restart_stack.set(c.restartstack());
+            res
+        })
+    }
+
+    /// Run `step` repeatedly inside a single `CTXT_LOOP` record (for debugged
+    /// `for`, `while`, `repeat` loops where `f` sets `browserfinish` on the
+    /// loop record and `break`/`next` land on it across iterations).
+    /// `step` returns `Ok(true)` to continue, `Ok(false)` to exit normally.
+    // R: eval.c:do_for, do_while, do_repeat (CTXT_LOOP)
+    pub fn with_loop_context(
+        &mut self,
+        cloenv: Root<'_>,
+        sysparent: Root<'_>,
+        mut step: impl FnMut(&mut Cx, ContextId) -> RResult<bool>,
+    ) -> RResult<()> {
+        let mut init = Init::plain(self, ctxt::LOOP, 0);
+        init.cloenv = cloenv.bind(self).sexp();
+        init.sysparent = sysparent.bind(self).sexp();
+        self.with_record(&init, |cx, c| {
+            let res = loop {
+                match step(cx, c.id()) {
+                    Ok(true) => continue,
+                    Ok(false) => break Ok(()),
+                    Err(e) => match cx.arrive(c, e) {
+                        Arrival::Pass(e) | Arrival::Stop(e) => break Err(e),
+                        Arrival::Landed(e) => {
+                            let rec = cx.take_exit(e);
+                            if rec.info.mask == ctxt::BREAK {
+                                break Ok(());
+                            }
+                            // CTXT_NEXT: continue to next iteration
+                        }
+                    },
+                }
+            };
+            let hs = cx.unwind_handler_stack(c.handlerstack());
+            cx.ctxs().handler_stack.set(hs);
+            cx.ctxs().restart_stack.set(c.restartstack());
+            res
+        })
+    }
+
+    /// GNU R's `countContexts(ctxttype, browser)` (`context.c:534`).
+    // R: context.c:countContexts
+    pub fn count_contexts(&self, ctxttype: i32, browser: bool) -> i32 {
+        let mut n = 0;
+        let top = self.toplevel_context().id();
+        let mut cur = Some(self.global_context());
+        while let Some(c) = cur {
+            if c.id() == top {
+                break;
+            }
+            if c.callflag() == ctxttype {
+                n += 1;
+            } else if browser && (c.callflag() & ctxt::FUNCTION != 0) && c.cloenv().rdebug() {
+                n += 1;
+            }
+            cur = c.next();
+        }
+        n
+    }
+
+    /// GNU R's `R_GlobalContext->browserfinish != 0`.
+    #[inline(always)]
+    pub fn current_browserfinish(&self) -> bool {
+        // SAFETY: `global` is always a live context record.
+        unsafe { (*self.ctxs().global.get()).browserfinish != 0 }
+    }
+
+    /// Set `browserfinish` on a live context record.
+    pub fn set_context_browserfinish(&self, id: ContextId, v: i32) {
+        if let Some(r) = self.context(id) {
+            r.rec().set_browserfinish(v);
+        }
+    }
+
+    /// `ParseBrowser`'s `'f'` command: walk from `R_GlobalContext` to the
+    /// nearest `CTXT_RETURN | CTXT_LOOP` (or `R_ToplevelContext`) and set
+    /// `browserfinish = 1`.
+    // R: main.c:ParseBrowser ('f')
+    pub fn set_browserfinish_enclosing(&self) {
+        let top = self.toplevel_context().id();
+        let mut cur = self.global_context();
+        while cur.id() != top && (cur.callflag() & (ctxt::RETURN | ctxt::LOOP)) == 0 {
+            match cur.next() {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        // R: main.c:ParseBrowser ('f'): `if (cptr != R_ToplevelContext)` — the
+        // toplevel record is never marked; later records inherit its flag.
+        if cur.id() != top {
+            cur.rec().set_browserfinish(1);
+        }
+    }
+
+    /// GNU R's `memtrace_stack_dump()` (`debug.c:199`).
+    // R: debug.c:memtrace_stack_dump
+    pub fn memtrace_stack_dump(&self) {
+        let mut buf = Vec::new();
+        let mut cur = Some(self.global_context());
+        while let Some(c) = cur {
+            if (c.callflag() & (ctxt::FUNCTION | ctxt::BUILTIN)) != 0 {
+                let call = c.call();
+                if call.sexptype() == types::LANGSXP {
+                    let fun = call.as_cons().expect("LANGSXP is cons").car();
+                    if let Some(sym) = fun.as_sym() {
+                        buf.extend_from_slice(sym.name_bytes());
+                        buf.push(b' ');
+                    } else {
+                        buf.extend_from_slice(b"<Anonymous> ");
+                    }
+                }
+            }
+            cur = c.next();
+        }
+        buf.push(b'\n');
+        self.rprintf(&buf);
+    }
+
+    /// GNU R's `memtrace_report(old, _new)` (`debug.c:215`).
+    // R: debug.c:memtrace_report
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn memtrace_report(&self, old: Sexp, new: Sexp) {
+        if !self.tracing_state() {
+            return;
+        }
+        let line = format!("tracemem[{:p} -> {:p}]: ", old.as_ptr(), new.as_ptr());
+        self.rprintf(line.as_bytes());
+        self.memtrace_stack_dump();
+    }
+
+    /// Safe wrapper around [`Cx::memtrace_report`] for `robigo-rtbuiltins`
+    /// (`coerce.c` vector coercions).
+    #[cold]
+    #[inline(never)]
+    pub fn memtrace_report_refs(&self, old: Ref<'_>, new: Ref<'_>) {
+        self.memtrace_report(old.sexp(), new.sexp());
+    }
+
+    /// GNU R's `do_retracemem` report with `previous` string (`debug.c:264`).
+    // R: debug.c:do_retracemem
+    #[cold]
+    #[inline(never)]
+    pub fn memtrace_report_prev(&self, prev: &[u8], new: Ref<'_>) {
+        if !self.tracing_state() {
+            return;
+        }
+        let mut line = Vec::with_capacity(prev.len() + 36);
+        line.extend_from_slice(b"tracemem[");
+        line.extend_from_slice(prev);
+        line.extend_from_slice(format!(" -> {:p}]: ", new.addr_ptr()).as_bytes());
+        self.rprintf(&line);
+        self.memtrace_stack_dump();
+    }
+
     /// The live record `id` for this `&Cx` interval, or None if it is no
     /// longer on the chain.
     pub fn context(&self, id: ContextId) -> Option<CtxRef<'_>> {

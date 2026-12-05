@@ -29,9 +29,6 @@ use crate::root::{Out, Root};
 use robigo_heap::types::*;
 use robigo_heap::{Sexp, gp};
 
-/// GNU R's RTRACE (`sxpinfo.trace`) on a vector: `tracemem` is on.
-use robigo_heap::extra::vector::TRACE as RTRACE;
-
 impl Cx {
     /// GNU R's `shallow_duplicate(x)`, written to `out`: a new vector with
     /// `x`'s elements (each gaining a reference), a new pairlist spine with
@@ -42,6 +39,35 @@ impl Cx {
     /// run first, as GNU R's `allocVector` does.
     // R: duplicate.c:duplicate1 (deep = FALSE), shallow_duplicate
     pub fn shallow_duplicate(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let res = out.root();
+        self.shallow_duplicate_inner(x, out)?;
+        self.report_dup_trace(x, res);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn report_dup_trace(&self, x: Root<'_>, res: Root<'_>) {
+        if self.any_rtrace() {
+            self.report_dup_trace_cold(x, res);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_dup_trace_cold(&self, x: Root<'_>, res: Root<'_>) {
+        let from = x.bind(self).sexp();
+        let copy = res.bind(self).sexp();
+        // R: duplicate.c:130, 218: function RTRACE is `.primTrace`, not `tracemem`.
+        // SAFETY: `from` and `copy` are live rooted objects of this heap.
+        let is_fun = matches!(unsafe { from.typ() }, CLOSXP | BUILTINSXP | SPECIALSXP);
+        // SAFETY: `from` is a live rooted object of this heap.
+        if from != copy && !is_fun && unsafe { from.rtrace() } {
+            self.memtrace_report(from, copy);
+            self.set_rtrace(res.bind(self), true);
+        }
+    }
+
+    fn shallow_duplicate_inner(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let r = x.bind(self);
         if r.is_altrep() {
             // duplicate1's ALTREP_DUPLICATE_EX(s, FALSE)
@@ -157,12 +183,6 @@ impl Cx {
         // duplicated here as a standard vector whatever its count
         if !self.shared(r) && r.own_class().is_none() {
             return Ok(());
-        }
-        // SAFETY: a live object's header.
-        if unsafe { r.sexp().extra() } & RTRACE != 0 {
-            // GNU R reports the copy (duplicate.c:shallow_duplicate,
-            // memtrace_report) and traces it
-            return Err(self.error_call(None, "robigo: 'tracemem' is not implemented yet"));
         }
         self.scope(|cx, s| {
             let o = s.out(cx);
@@ -580,10 +600,18 @@ impl Cx {
     /// duplicate: the result and the counts are `duplicate1`'s.
     // R: duplicate.c:duplicate1 (deep = TRUE)
     pub fn duplicate(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let res = out.root();
+        self.duplicate_inner(x, out)?;
+        self.report_dup_trace(x, res);
+        Ok(())
+    }
+
+    fn duplicate_inner(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let (t, alt) = {
             let r = x.bind(self);
             (r.sexptype(), r.is_altrep())
         };
+        let res = out.root();
         if alt {
             // duplicate1's ALTREP_DUPLICATE_EX(s, TRUE)
             if x.bind(self).own_class().is_some() {
@@ -591,7 +619,6 @@ impl Cx {
             }
             return Err(self.error_call(None, "robigo: 'duplicate' of an ALTREP object is not implemented yet"));
         }
-        let res = out.root();
         match t {
             _ if shared_by_duplicate(t) => {
                 out.set(self, x.bind(self));
@@ -653,9 +680,9 @@ impl Cx {
                 let o = s.out(cx);
                 let ar = o.root();
                 if deep {
-                    cx.duplicate(a, o)?;
+                    cx.duplicate_inner(a, o)?;
                 } else {
-                    cx.shallow_duplicate(a, o)?;
+                    cx.shallow_duplicate_inner(a, o)?;
                 }
                 let (f, t, attrib) = (x.bind(cx).sexp(), res.bind(cx).sexp(), ar.bind(cx).sexp());
                 // SAFETY: `t` is the closure made above and `attrib` a live
@@ -724,7 +751,7 @@ impl Cx {
                 let er = s.root(cx, e);
                 let o = s.out(cx);
                 let or = o.root();
-                cx.duplicate(er, o)?;
+                cx.duplicate_inner(er, o)?;
                 let (vv, d) = (v.bind(cx).sexp(), or.bind(cx).sexp());
                 // SAFETY: `vv` is the rooted copy (a standard list with more
                 // than `i` elements) and `d` a live object of this heap; the
@@ -768,7 +795,7 @@ impl Cx {
                         let e = s2.root(cx, cur.bind(cx).as_cons().unwrap().car());
                         let o = s2.out(cx);
                         let or = o.root();
-                        cx.duplicate(e, o)?;
+                        cx.duplicate_inner(e, o)?;
                         let (cell, d) = (cur.bind(cx).sexp(), or.bind(cx).sexp());
                         // SAFETY: a rooted cell of the copy and a live object
                         // of this heap; the store keeps the barrier and counts.

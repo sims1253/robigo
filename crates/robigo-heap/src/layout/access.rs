@@ -260,6 +260,102 @@ impl Sexp {
         // SAFETY: the `extra` word of a live, aligned object.
         unsafe { *(self.0.add(header::OFF_EXTRA) as *mut u16) = v }
     }
+    /// GNU R's `RDEBUG(x)`: bit 0 of `extra` on closures, environments, and
+    /// primitives (`BUILTINSXP`, `SPECIALSXP`).
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn rdebug(self) -> bool {
+        // SAFETY: live.
+        unsafe {
+            let t = self.typ();
+            matches!(t, CLOSXP | ENVSXP | BUILTINSXP | SPECIALSXP) && self.extra() & extra::closure::DEBUG != 0
+        }
+    }
+    /// GNU R's `SET_RDEBUG(x, v)`. Returns whether the bit was written
+    /// (`false` for types without a debug bit in their `extra` map).
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn set_rdebug(self, on: bool) -> bool {
+        // SAFETY: live.
+        unsafe {
+            if matches!(self.typ(), CLOSXP | ENVSXP | BUILTINSXP | SPECIALSXP) {
+                let x = self.extra();
+                self.set_extra(if on { x | extra::closure::DEBUG } else { x & !extra::closure::DEBUG });
+                true
+            } else {
+                false
+            }
+        }
+    }
+    /// GNU R's `RSTEP(x)`: bit 2 of `extra` on closures and primitives.
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn rstep(self) -> bool {
+        // SAFETY: live.
+        unsafe { matches!(self.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) && self.extra() & extra::closure::STEP != 0 }
+    }
+    /// GNU R's `SET_RSTEP(x, v)`. Returns whether the bit was written
+    /// (`false` for types without a step bit in their `extra` map).
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn set_rstep(self, on: bool) -> bool {
+        // SAFETY: live.
+        unsafe {
+            if matches!(self.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) {
+                let x = self.extra();
+                self.set_extra(if on { x | extra::closure::STEP } else { x & !extra::closure::STEP });
+                true
+            } else {
+                false
+            }
+        }
+    }
+    /// GNU R's `RTRACE(x)`: `sxpinfo.trace` (bit 2 on symbols, bit 1 on all
+    /// other types).
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn rtrace(self) -> bool {
+        // SAFETY: live.
+        unsafe {
+            let bit = if self.typ() == SYMSXP { extra::sym::TRACE } else { extra::vector::TRACE };
+            self.extra() & bit != 0
+        }
+    }
+    /// GNU R's `SET_RTRACE(x, v)`. Returns whether the bit was written.
+    ///
+    /// Process-shared symbols (`SYMSXP`) are immutable after publication (H5)
+    /// and never duplicated, so `set_rtrace` refuses to mutate their header
+    /// and returns `false`.
+    ///
+    /// When turning tracing on, also marks [`extra::SEEN_BY_C`] so a moving GC
+    /// (`ROBIGO_GC_MOVE=1`) never relocates an object whose address was exposed
+    /// by `tracemem()` / `retracemem()` / `memtrace_report()`.
+    ///
+    /// # Safety
+    /// `self` must be live.
+    #[inline(always)]
+    pub unsafe fn set_rtrace(self, on: bool) -> bool {
+        // SAFETY: live.
+        unsafe {
+            if self.typ() == SYMSXP {
+                return false;
+            }
+            let x = self.extra();
+            let v = if on { x | extra::vector::TRACE | extra::SEEN_BY_C } else { x & !extra::vector::TRACE };
+            self.set_extra(v);
+            true
+        }
+    }
     /// GNU R's `PROMISE_TAG` of a promise (`IMMEDIATE_PROMISE_VALUES`,
     /// `Defn.h:34-39, 1268-1275`): 0, or the type (REALSXP, INTSXP, LGLSXP)
     /// of the unboxed value whose raw bits PRVALUE (`promise::OFF_VALUE`) holds. A tagged

@@ -175,7 +175,11 @@ pub(crate) unsafe fn try_call(
     // `inline::site` sets `NO_INLINE` when we set `hdr.inline = 2` to bypass
     // the 12-deep recursive interpreter in favor of native Cranelift code.
     // SAFETY: `fun` is a live closure.
-    if unsafe { fun.extra() & extra::closure::DEBUG_BITS != 0 } || st.jit.get().disable_bytecode {
+    if unsafe { fun.extra() & extra::closure::DEBUG_BITS != 0 }
+        || cx.any_fun_trace()
+        || act.root(crate::ir::R_ENV).bind(cx).rdebug()
+        || st.jit.get().disable_bytecode
+    {
         return Ok(false);
     }
     // Only compile closures that GNU R's JIT has already compiled to `Bc` (or forced `Bc`).
@@ -484,8 +488,8 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
     let mut has_call_or_loop = false;
     for pc in 0..v.nins {
         // SAFETY: `pc < v.nins`.
-        let op = unsafe { v.at(pc).op };
-        match op {
+        let ins = unsafe { v.at(pc) };
+        match ins.op {
             Op::Call | Op::BackJmp => has_call_or_loop = true,
             Op::LdScalar
             | Op::LdConst
@@ -509,6 +513,9 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::Nop
             | Op::Ret
             | Op::Return => {}
+            // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
+            // because `try_call_native` guards `!cx.any_fun_trace()` on entry.
+            Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             _ => return false,
         }
     }
@@ -776,6 +783,7 @@ unsafe fn analyze_closure(
                 has_loop = true;
             }
             Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop => {}
+            Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::Ret | Op::Return => {}
             _ => return None,
         }
@@ -976,6 +984,9 @@ unsafe fn analyze_closure(
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::SetVis | Op::Nop => {
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::Ret | Op::Return => {
@@ -1531,6 +1542,9 @@ unsafe fn compile_closure(
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::Clear | Op::ClearRange | Op::Nop => {
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::Ret | Op::Return => {

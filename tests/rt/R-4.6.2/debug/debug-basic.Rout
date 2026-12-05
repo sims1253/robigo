@@ -1,0 +1,37 @@
+[1] FALSE
+[1] TRUE
+debugging in: f(3)
+debug: {
+    y <- x + 1
+    y * 2
+}
+debug: y <- x + 1
+debug: y * 2
+exiting from: f(3)
+[1] 8
+[1] FALSE
+[1] 8
+[1] TRUE
+[1] TRUE
+[1] FALSE
+[1] FALSE
+debugging in: f(5)
+debug: {
+    y <- x + 1
+    y * 2
+}
+exiting from: f(5)
+[1] 12
+[1] 12
+[1] TRUE
+[1] 16
+[1] FALSE
+debugging in: mygen(structure(1, class = "foo"))
+debug: UseMethod("mygen")
+debugging in: mygen.foo(structure(1, class = "foo"))
+debug: x + 10
+exiting from: mygen.foo(structure(1, class = "foo"))
+exiting from: mygen(structure(1, class = "foo"))
+[1] 11
+attr(,"class")
+[1] "foo"

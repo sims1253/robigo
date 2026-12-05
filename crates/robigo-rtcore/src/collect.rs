@@ -117,6 +117,7 @@ impl Cx {
     /// as GNU R's `REprintf` does during them.
     #[inline]
     pub(crate) fn flush_gc_report(&self) {
+        self.maybe_resync_debug_trace_after_gc();
         // SAFETY: one read of the core.
         if unsafe { self.iso().core() }.has_gc_report() {
             self.print_gc_report();
