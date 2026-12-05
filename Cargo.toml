@@ -92,28 +92,9 @@ lto = "thin"
 debug = "line-tables-only"
 panic = "unwind"
 
-# Cranelift with one codegen unit exceeds the 4 GiB build budget; optimize
-# the JIT compiler crates for size (`z`) so linking Cranelift does not bloat
-# `robigo-rt`'s binary size or cold startup RSS (hot R execution runs the
-# emitted native code, not Cranelift itself).
+# Cranelift with one codegen unit exceeds the 4 GiB build budget.
 [profile.release.package.cranelift-codegen]
 codegen-units = 16
-opt-level = "z"
-
-[profile.release.package.cranelift-frontend]
-opt-level = "z"
-
-[profile.release.package.cranelift-jit]
-opt-level = "z"
-
-[profile.release.package.cranelift-module]
-opt-level = "z"
-
-[profile.release.package.regalloc2]
-opt-level = "z"
-
-[profile.release.package.cranelift-assembler-x64]
-opt-level = "z"
 
 # Unoptimized code evaluates floating-point operands in another order, which
 # changes the NaN payload that survives complex arithmetic: conformance needs
