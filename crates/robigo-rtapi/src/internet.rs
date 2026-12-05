@@ -64,42 +64,42 @@ entry! {
         Err(not_yet(cx, "Rsockread"))
     }
 
-    /// `Rsockwrite(port, string)` (utils/src/sock.c).
+    /// `Rsockwrite(port, string)` (src/main/internet.c; called by utils/src/sock.c).
     // R: internet.c:Rsockwrite
-    [2] fn Rsockwrite(port: Sexp, sstring: Sexp) -> Sexp => |cx, _s| {
-        let _ = (port, sstring);
+    [2] fn Rsockwrite(port: Sexp, string: Sexp) -> Sexp => |cx, _s| {
+        let _ = (port, string);
         Err(not_yet(cx, "Rsockwrite"))
     }
 
-    /// `Runzip(args)` (utils/src/utils.c).
+    /// `Runzip(args)` (src/main/dounzip.c; called by utils/src/utils.c).
     // R: dounzip.c:Runzip
     [1] fn Runzip(args: Sexp) -> Sexp => |cx, _s| {
         let _ = args;
         Err(not_yet(cx, "unzip"))
     }
 
-    /// `do_edit(call, op, args, rho)` (utils/src/stubs.c).
+    /// `do_edit(call, op, args, rho)` (src/main/edit.c; called by utils/src/stubs.c).
     // R: edit.c:do_edit
     [4] fn do_edit(call: Sexp, op: Sexp, args: Sexp, rho: Sexp) -> Sexp => |cx, _s| {
         let _ = (call, op, args, rho);
         Err(not_yet(cx, "edit"))
     }
 
-    /// `R_EditFiles(nfile, file, title, editor)` (utils/src/stubs.c).
+    /// `R_EditFiles(nfile, file, title, editor)` (src/unix/sys-unix.c; called by utils/src/stubs.c).
     // R: unix/sys-unix.c:R_EditFiles
     [4] fn R_EditFiles(nfile: c_int, file: *const c_void, title: *const c_void, editor: *const c_char) -> c_int => |cx, _s| {
         let _ = (nfile, file, title, editor);
         Err(not_yet(cx, "file.edit"))
     }
 
-    /// `do_Rprof(args)` (utils/src/utils.c).
+    /// `do_Rprof(args)` (src/main/eval.c; called by utils/src/utils.c).
     // R: eval.c:do_Rprof
     [1] fn do_Rprof(args: Sexp) -> Sexp => |cx, _s| {
         let _ = args;
         Err(not_yet(cx, "Rprof"))
     }
 
-    /// `do_Rprofmem(args)` (utils/src/utils.c).
+    /// `do_Rprofmem(args)` (src/main/memory.c; called by utils/src/utils.c).
     // R: memory.c:do_Rprofmem
     [1] fn do_Rprofmem(args: Sexp) -> Sexp => |cx, _s| {
         let _ = args;

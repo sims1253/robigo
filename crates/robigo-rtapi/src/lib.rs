@@ -439,18 +439,18 @@ exports! {
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
-        IS_ASCII IS_UTF8 ENC_KNOWN SET_TYPEOF Rf_isBlankString R_FreeStringBuffer;
+        IS_ASCII IS_UTF8 ENC_KNOWN SET_TYPEOF R_FreeStringBuffer;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
-        Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf;
+        Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print R_FlushConsole R_ProcessEvents R_Busy
-        R_ClearerrConsole Rf_EncodeElement0 Ri18n_wctype Ri18n_iswctype;
+        R_ClearerrConsole Ri18n_wctype Ri18n_iswctype;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
         Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar Rf_wtransChar;
     (entry 2), true => Rf_deparse1line;
     (entry 3), true => RC_fopen Rf_deparse1;
-    (entry 4), true => Rf_mbrtowc R_ReadConsole;
+    (entry 4), true => Rf_mbrtowc R_ReadConsole Rf_EncodeElement0;
     (entry 5), true => R_strtod5;
     // connections.c's C view (connections.rs): getConnection and the
     // methods every connection's struct Rconn points at

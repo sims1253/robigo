@@ -14,6 +14,8 @@
 R_PrintData *robigo_rtapi_r_print(void);
 #define R_print (*robigo_rtapi_r_print())
 
+/* Returns a pointer into the isolate's reusable encoding buffer, valid only
+ * until the next EncodeElement0 call on the same isolate. */
 const char *EncodeElement0(SEXP, R_xlen_t, int, const char *);
 
 #endif /* PRINT_H_ */

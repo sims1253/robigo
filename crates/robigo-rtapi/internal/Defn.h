@@ -46,6 +46,8 @@ _Static_assert(sizeof(((struct robigo_cglobals *) 0)->R_ParseContext) == PARSE_C
 /* the locale's (1680, 1682) */
 #define mbcslocale (robigo_cg->mbcslocale)
 #define R_MB_CUR_MAX (robigo_cg->R_MB_CUR_MAX)
+/* robigo-rt isolates run under C.UTF-8 or C (never latin1); revisit if a
+ * latin1 locale is ever added. */
 #define known_to_be_latin1 0
 
 /* contexts (1864, 1895, 2310, 2312) */

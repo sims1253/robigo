@@ -67,7 +67,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
         }
         _ => {}
     }
-    let back_out = (NA_REAL, 0usize, false);
+    let back_out = |warn_loss: bool| -> (f64, usize, bool) { (NA_REAL, 0usize, warn_loss) };
     let mut ans = LD::ZERO;
     let mut expn: i64 = 0;
     let max_exp_prefix: i64 = 9999;
@@ -103,7 +103,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
             p += 1;
         }
         match exact_clause(ans) {
-            Some(true) => return back_out,
+            Some(true) => return back_out(false),
             Some(false) => warn_loss = true,
             None => {}
         }
@@ -125,7 +125,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
                 ndig += 1;
             }
             if ndig == 0 {
-                return back_out;
+                return back_out(warn_loss);
             }
             expn += expsign * n;
         }
@@ -192,7 +192,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
         }
     }
     if ndigits == 0 {
-        return back_out;
+        return back_out(false);
     }
     let loss = if big {
         exact_clause(ans)
@@ -202,7 +202,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
         None
     };
     match loss {
-        Some(true) => return back_out,
+        Some(true) => return back_out(false),
         Some(false) => warn_loss = true,
         None => {}
     }
@@ -224,7 +224,7 @@ pub fn r_strtod5_checked(s: &[u8], dec: u8, na: bool, exact: i32) -> (f64, usize
             nd += 1;
         }
         if nd == 0 {
-            return back_out;
+            return back_out(warn_loss);
         }
         expn += expsign * n;
     }

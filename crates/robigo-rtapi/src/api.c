@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <robigo_capi.h>
 #include <robigo_layout.h>
 #include <Defn.h> /* robigo-rtcore's: RCNTXT, CTXT_CCODE */
@@ -192,6 +193,8 @@ SEXP Rf_list5(SEXP s, SEXP t, SEXP u, SEXP v, SEXP w);
 SEXP Rf_lcons(SEXP car, SEXP cdr);
 SEXP Rf_installTrChar(SEXP x);
 char *R_alloc(size_t nelem, int eltsize);
+void *vmaxget(void);
+void vmaxset(const void *);
 typedef struct R_allocator R_allocator_t;
 #endif
 SEXP robigo_rtapi_scalar_complex(double r, double i);
@@ -1751,6 +1754,7 @@ void SET_TYPEOF(SEXP x, int v)
 /* R: util.c:isBlankString */
 int Ri18n_iswctype(unsigned int wc, unsigned long desc);
 unsigned long Ri18n_wctype(const char *name);
+size_t Rf_mbrtowc(wchar_t *wc, const char *s, size_t n, mbstate_t *ps);
 
 Rboolean Rf_isBlankString(const char *s)
 {
@@ -1759,25 +1763,16 @@ Rboolean Rf_isBlankString(const char *s)
     const unsigned char *p = (const unsigned char *) s;
     if (robigo_cg && robigo_cg->mbcslocale) {
         unsigned long sp = Ri18n_wctype("space");
+        mbstate_t mb;
+        memset(&mb, 0, sizeof mb);
         while (*p) {
-            unsigned int wc;
-            if (*p < 0x80) {
-                wc = *p++;
-            } else if ((*p & 0xe0) == 0xc0 && (p[1] & 0xc0) == 0x80) {
-                wc = ((unsigned int) (p[0] & 0x1f) << 6) | (p[1] & 0x3f);
-                p += 2;
-            } else if ((*p & 0xf0) == 0xe0 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80) {
-                wc = ((unsigned int) (p[0] & 0x0f) << 12) | ((unsigned int) (p[1] & 0x3f) << 6) | (p[2] & 0x3f);
-                p += 3;
-            } else if ((*p & 0xf8) == 0xf0 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 && (p[3] & 0xc0) == 0x80) {
-                wc = ((unsigned int) (p[0] & 0x07) << 18) | ((unsigned int) (p[1] & 0x3f) << 12)
-                   | ((unsigned int) (p[2] & 0x3f) << 6) | (p[3] & 0x3f);
-                p += 4;
-            } else {
+            wchar_t wc = 0;
+            size_t ll = Rf_mbrtowc(&wc, (const char *) p, (size_t) robigo_cg->R_MB_CUR_MAX, &mb);
+            if (!ll)
+                break;
+            if (!Ri18n_iswctype((unsigned int) wc, sp))
                 return 0;
-            }
-            if (!Ri18n_iswctype(wc, sp))
-                return 0;
+            p += ll;
         }
         return 1;
     }
@@ -1862,19 +1857,18 @@ int robigo_rtapi_conn_vfprintf(void *con, const char *format, va_list ap)
         va_end(ap2);
         return robigo_rtapi_conn_write_formatted(con, stack_buf, (size_t) n);
     }
-    char *heap_buf = (char *) malloc((size_t) n + 1);
-    if (!heap_buf) {
-        va_end(ap2);
-        return -1;
-    }
+    /* Use R_alloc + vmax so an R error/interrupt longjmp inside
+     * robigo_rtapi_conn_write_formatted never leaks the buffer. */
+    void *vmax = vmaxget();
+    char *heap_buf = R_alloc((size_t) n + 1, 1);
     int n2 = vsnprintf(heap_buf, (size_t) n + 1, format, ap2);
     va_end(ap2);
     if (n2 < 0) {
-        free(heap_buf);
+        vmaxset(vmax);
         return -1;
     }
     int res = robigo_rtapi_conn_write_formatted(con, heap_buf, (size_t) n2);
-    free(heap_buf);
+    vmaxset(vmax);
     return res;
 }
 
