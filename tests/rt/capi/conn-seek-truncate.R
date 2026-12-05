@@ -1,0 +1,10 @@
+# con->seek and con->truncate from package C (R_ext/Connections.h)
+dyn.load(paste0(Sys.getenv("RT_CAPI_LIBS"), "/conn_view.so"))
+
+rc <- rawConnection(raw(0), "wb")
+writeBin(as.raw(1:8), rc)
+cat("c seek tell:", .Call("rt_conn_seek", rc, NA_real_, 1L, 0L), "\n")
+cat("c seek to 3:", .Call("rt_conn_seek", rc, 3, 1L, 0L), "\n")
+.Call("rt_conn_truncate", rc)
+cat("c after truncate:", as.integer(rawConnectionValue(rc)), "\n")
+close(rc)

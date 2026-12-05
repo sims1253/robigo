@@ -1,0 +1,408 @@
+//! `memCompress` and `memDecompress` (`connections.c:do_memCompress`,
+//! `do_memDecompress`) supporting `"none"`, `"gzip"` (zlib / gzip),
+//! `"bzip2"`, `"xz"` (xz / legacy lzma), and `"zstd"` (via dynamically
+//! loaded `libzstd.so.1`, matching GNU R 4.6.2).
+
+use robigo_rtbuiltins::coerce::vector::as_integer_warn;
+use robigo_rtcore::{Args, Cx, Out, RResult, Root};
+use std::ffi::{CStr, c_char, c_int, c_ulonglong, c_void};
+use std::io::{Read, Write};
+use std::sync::OnceLock;
+
+const ZSTD_CONTENTSIZE_UNKNOWN: c_ulonglong = u64::MAX;
+const ZSTD_CONTENTSIZE_ERROR: c_ulonglong = u64::MAX - 1;
+
+struct ZstdLib {
+    compress_bound: unsafe extern "C" fn(usize) -> usize,
+    compress: unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize, c_int) -> usize,
+    is_error: unsafe extern "C" fn(usize) -> u32,
+    get_error_name: unsafe extern "C" fn(usize) -> *const c_char,
+    get_frame_content_size: unsafe extern "C" fn(*const c_void, usize) -> c_ulonglong,
+    decompress: unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize) -> usize,
+    decompress_bound: Option<unsafe extern "C" fn(*const c_void, usize) -> c_ulonglong>,
+}
+
+static ZSTD: OnceLock<Option<ZstdLib>> = OnceLock::new();
+
+struct LibDeflate {
+    alloc_compressor: unsafe extern "C" fn(c_int) -> *mut c_void,
+    zlib_compress_bound: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+    zlib_compress: unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_void, usize) -> usize,
+    free_compressor: unsafe extern "C" fn(*mut c_void),
+}
+
+static LIBDEFLATE: OnceLock<Option<LibDeflate>> = OnceLock::new();
+
+fn libdeflate() -> Option<&'static LibDeflate> {
+    LIBDEFLATE
+        .get_or_init(|| {
+            // SAFETY: dynamically loading `libdeflate` and resolving its C API symbols
+            // matching `<libdeflate.h>`.
+            #[allow(unsafe_code)]
+            unsafe {
+                let mut handle: *mut c_void = std::ptr::null_mut();
+                for name in [c"libdeflate.so.0", c"libdeflate.so"] {
+                    handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                    if !handle.is_null() {
+                        break;
+                    }
+                }
+                if handle.is_null() {
+                    return None;
+                }
+                macro_rules! sym {
+                    ($s:literal) => {{
+                        let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                        if p.is_null() {
+                            return None;
+                        }
+                        #[allow(clippy::missing_transmute_annotations)]
+                        std::mem::transmute::<*mut c_void, _>(p)
+                    }};
+                }
+                Some(LibDeflate {
+                    alloc_compressor: sym!("libdeflate_alloc_compressor"),
+                    zlib_compress_bound: sym!("libdeflate_zlib_compress_bound"),
+                    zlib_compress: sym!("libdeflate_zlib_compress"),
+                    free_compressor: sym!("libdeflate_free_compressor"),
+                })
+            }
+        })
+        .as_ref()
+}
+
+fn zstd_lib() -> Option<&'static ZstdLib> {
+    ZSTD.get_or_init(|| {
+        // SAFETY: dynamically loading `libzstd` and resolving its C API symbols
+        // whose signatures match `<zstd.h>`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for name in [c"libzstd.so.1", c"libzstd.so"] {
+                handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($s:literal) => {{
+                    let p = libc::dlsym(handle, concat!($s, "\0").as_ptr().cast());
+                    if p.is_null() {
+                        return None;
+                    }
+                    #[allow(clippy::missing_transmute_annotations)]
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }};
+            }
+            let db_ptr = libc::dlsym(handle, c"ZSTD_decompressBound".as_ptr());
+            #[allow(clippy::missing_transmute_annotations)]
+            let decompress_bound =
+                if db_ptr.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, _>(db_ptr)) };
+            Some(ZstdLib {
+                compress_bound: sym!("ZSTD_compressBound"),
+                compress: sym!("ZSTD_compress"),
+                is_error: sym!("ZSTD_isError"),
+                get_error_name: sym!("ZSTD_getErrorName"),
+                get_frame_content_size: sym!("ZSTD_getFrameContentSize"),
+                decompress: sym!("ZSTD_decompress"),
+                decompress_bound,
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Detect compression format from memory (`comp_type_from_memory` with
+/// `with_zlib = TRUE`). Returns `(type_code, subtype)` where `type_code`
+/// matches `do_memDecompress` (`2` = gzip/zlib, `3` = bzip2, `4` = xz/lzma,
+/// `6` = zstd), or `None` for unknown.
+// R: connections.c:comp_type_from_memory
+fn detect_compression(p: &[u8]) -> Option<(i32, i32)> {
+    // gzip
+    if p.len() >= 2 && p[0] == 0x1f && p[1] == 0x8b {
+        return Some((2, 0));
+    }
+    // zlib default header (with_zlib = TRUE in comp_type_from_memory)
+    if p.len() >= 2 && p[0] == 0x78 && p[1] == 0x9c {
+        return Some((2, 0));
+    }
+    // bzip2: "BZh" + block size '1'..'9' + block/eos magic (PR#18768)
+    if p.len() >= 10
+        && &p[..3] == b"BZh"
+        && (b'1'..=b'9').contains(&p[3])
+        && (&p[4..10] == b"\x31\x41\x59\x26\x53\x59" || &p[4..10] == b"\x17\x72\x45\x38\x50\x90")
+    {
+        return Some((3, 0));
+    }
+    // xz
+    if p.len() >= 5 && p[0] == 0xfd && &p[1..5] == b"7zXZ" {
+        return Some((4, 0));
+    }
+    // legacy lzma (alone)
+    if p.len() >= 5 && ((p[0] == 0xff && &p[1..5] == b"LZMA") || &p[..5] == b"]\x00\x00\x80\x00") {
+        return Some((4, 1));
+    }
+    // lzop (R errors on lzop)
+    if p.len() >= 4 && p[0] == 0x89 && &p[1..4] == b"LZO" {
+        return Some((-1, 0));
+    }
+    // zstd
+    if p.len() >= 4 && p[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Some((6, 0));
+    }
+    None
+}
+
+/// `memCompress(from, type)`.
+// R: connections.c:do_memCompress
+pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "memCompress", 2, true)?;
+    if args.get(cx, 0).as_vector::<u8>().is_none() {
+        return Err(cx.error("'from' must be raw or character"));
+    }
+    let ty = as_integer_warn(cx, args.root(1))?;
+    if !matches!(ty, 2..=5) {
+        out.set(cx, args.get(cx, 0));
+        return Ok(());
+    }
+    let res: Vec<u8> = {
+        let rv = args.get(cx, 0).as_vector::<u8>().expect("raw checked above");
+        let owned;
+        let from: &[u8] = match rv.as_slice() {
+            Some(s) => s,
+            None => {
+                owned = (0..rv.len()).map(|i| rv.get(i)).collect::<Vec<u8>>();
+                &owned
+            }
+        };
+        match ty {
+            2 => {
+                // gzip -> zlib format in R's memCompress (libdeflate level 6 when available, matching GNU R 4.6.2)
+                if let Some(ld) = libdeflate() {
+                    // SAFETY: `ld` symbols match `<libdeflate.h>`; compressor is allocated and freed in this block.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let comp = (ld.alloc_compressor)(6);
+                        if comp.is_null() {
+                            Err("allocation error in memCompress with libdeflate".to_string())
+                        } else {
+                            let bound = (ld.zlib_compress_bound)(comp, from.len());
+                            let mut buf = vec![0u8; bound];
+                            let res = (ld.zlib_compress)(
+                                comp,
+                                from.as_ptr().cast(),
+                                from.len(),
+                                buf.as_mut_ptr().cast(),
+                                buf.len(),
+                            );
+                            (ld.free_compressor)(comp);
+                            if res == 0 {
+                                Err("internal libdeflate error in memCompress".to_string())
+                            } else {
+                                buf.truncate(res);
+                                Ok(buf)
+                            }
+                        }
+                    }
+                } else {
+                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                    enc.write_all(from)
+                        .and_then(|()| enc.finish())
+                        .map_err(|_| "internal error in memCompress".to_string())
+                }
+            }
+            3 => {
+                // bzip2 (level 9)
+                let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+                enc.write_all(from).and_then(|()| enc.finish()).map_err(|_| "internal error in memCompress".to_string())
+            }
+            4 => {
+                // xz (LZMA2, preset 9 | EXTREME, CRC32)
+                let opts = liblzma::stream::LzmaOptions::new_preset(9 | liblzma::stream::PRESET_EXTREME)
+                    .map_err(|_| "problem setting presets".to_string());
+                opts.and_then(|opts| {
+                    let mut filters = liblzma::stream::Filters::new();
+                    filters.lzma2(&opts);
+                    let stream = liblzma::stream::Stream::new_stream_encoder(&filters, liblzma::stream::Check::Crc32)
+                        .map_err(|e| format!("internal error {} in memCompress", e as i32))?;
+                    let mut enc = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+                    enc.write_all(from)
+                        .and_then(|()| enc.finish())
+                        .map_err(|_| "internal error in memCompress".to_string())
+                })
+            }
+            5 => {
+                // zstd (level 3)
+                match zstd_lib() {
+                    None => Err("Zstd compression support was not included in this R binary.".to_string()),
+                    Some(lib) => {
+                        // SAFETY: calling libzstd's `ZSTD_compressBound` / `ZSTD_compress`
+                        // with valid input/output slices.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            let bound = (lib.compress_bound)(from.len());
+                            let mut buf = vec![0u8; bound];
+                            let n =
+                                (lib.compress)(buf.as_mut_ptr().cast(), buf.len(), from.as_ptr().cast(), from.len(), 3);
+                            if (lib.is_error)(n) != 0 {
+                                let msg = CStr::from_ptr((lib.get_error_name)(n)).to_string_lossy();
+                                Err(format!("internal libzstd error ({msg}) in memCompress"))
+                            } else {
+                                buf.truncate(n);
+                                Ok(buf)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    .map_err(|m| cx.error(&m))?;
+    cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
+}
+
+/// `memDecompress(from, type)`.
+// R: connections.c:do_memDecompress
+pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "memDecompress", 2, true)?;
+    if args.get(cx, 0).as_vector::<u8>().is_none() {
+        return Err(cx.error("'from' must be raw or character"));
+    }
+    let mut ty = as_integer_warn(cx, args.root(1))?;
+    let mut subtype = 0;
+    if ty == 5 {
+        let mut hdr = [0u8; 10];
+        let hlen = {
+            let rv = args.get(cx, 0).as_vector::<u8>().expect("raw checked above");
+            let n = rv.len().min(hdr.len());
+            for (i, b) in hdr.iter_mut().take(n).enumerate() {
+                *b = rv.get(i);
+            }
+            n
+        };
+        match detect_compression(&hdr[..hlen]) {
+            Some((-1, _)) => {
+                return Err(cx.error("this is a lzop-compressed file which this build of R does not support"));
+            }
+            Some((t, sub)) => {
+                ty = t;
+                subtype = sub;
+            }
+            None => {
+                cx.warning("unknown compression, assuming none")?;
+                ty = 1;
+            }
+        }
+    }
+    if !matches!(ty, 2 | 3 | 4 | 6) {
+        out.set(cx, args.get(cx, 0));
+        return Ok(());
+    }
+    let res: Vec<u8> = {
+        let rv = args.get(cx, 0).as_vector::<u8>().expect("raw checked above");
+        let owned;
+        let from: &[u8] = match rv.as_slice() {
+            Some(s) => s,
+            None => {
+                owned = (0..rv.len()).map(|i| rv.get(i)).collect::<Vec<u8>>();
+                &owned
+            }
+        };
+        match ty {
+            2 => {
+                // gzip or zlib (single stream, matching GNU R / libdeflate)
+                let mut buf = Vec::new();
+                let r = if from.len() >= 2 && from[0] == 0x1f && from[1] == 0x8b {
+                    let mut dec = flate2::read::GzDecoder::new(from);
+                    dec.read_to_end(&mut buf)
+                } else {
+                    let mut dec = flate2::read::ZlibDecoder::new(from);
+                    dec.read_to_end(&mut buf)
+                };
+                r.map(|_| buf).map_err(|_| "internal error 1 in memDecompress(type = \"libdeflate\")".to_string())
+            }
+            3 => {
+                // bzip2 (single stream, matching BZ2_bzBuffToBuffDecompress)
+                let mut buf = Vec::new();
+                let mut dec = bzip2::read::BzDecoder::new(from);
+                dec.read_to_end(&mut buf).map(|_| buf).map_err(|e| {
+                    let code = if from.len() < 4 || &from[..3] != b"BZh" || !(b'1'..=b'9').contains(&from[3]) {
+                        -5 // BZ_DATA_ERROR_MAGIC
+                    } else if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        -7 // BZ_UNEXPECTED_EOF
+                    } else {
+                        -4 // BZ_DATA_ERROR
+                    };
+                    format!("internal error {code} in memDecompress(type = \"bzip2\")")
+                })
+            }
+            4 => {
+                // xz / legacy lzma
+                let mut buf = Vec::new();
+                let stream = if subtype == 1 {
+                    liblzma::stream::Stream::new_lzma_decoder(536_870_912)
+                } else {
+                    liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
+                }
+                .map_err(|e| format!("cannot initialize lzma decoder, error {}", e as i32));
+                stream.and_then(|stream| {
+                    let mut dec = liblzma::read::XzDecoder::new_stream(from, stream);
+                    dec.read_to_end(&mut buf)
+                        .map(|_| buf)
+                        .map_err(|_| "internal error in memDecompress(type = \"xz\")".to_string())
+                })
+            }
+            6 => {
+                // zstd
+                match zstd_lib() {
+                    None => Err("Zstd compression support was not included in this R binary.".to_string()),
+                    Some(lib) => {
+                        // SAFETY: calling libzstd's frame size and decompress C APIs with
+                        // valid input/output slices.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            let mut outlen = (lib.get_frame_content_size)(from.as_ptr().cast(), from.len());
+                            if outlen == ZSTD_CONTENTSIZE_UNKNOWN {
+                                if let Some(bound_fn) = lib.decompress_bound {
+                                    outlen = bound_fn(from.as_ptr().cast(), from.len());
+                                }
+                            }
+                            if outlen == ZSTD_CONTENTSIZE_ERROR || outlen == ZSTD_CONTENTSIZE_UNKNOWN {
+                                Err("internal error in memDecompress(type = \"zstd\")".to_string())
+                            } else if let Ok(cap) = usize::try_from(outlen) {
+                                let mut buf = Vec::new();
+                                if buf.try_reserve_exact(cap).is_err() {
+                                    Err("cannot allocate memory for zstd decompression".to_string())
+                                } else {
+                                    buf.resize(cap, 0u8);
+                                    let n = (lib.decompress)(
+                                        buf.as_mut_ptr().cast(),
+                                        buf.len(),
+                                        from.as_ptr().cast(),
+                                        from.len(),
+                                    );
+                                    if (lib.is_error)(n) != 0 {
+                                        let msg = CStr::from_ptr((lib.get_error_name)(n)).to_string_lossy();
+                                        Err(format!("internal error in memDecompress({msg})"))
+                                    } else {
+                                        buf.truncate(n);
+                                        Ok(buf)
+                                    }
+                                }
+                            } else {
+                                Err("cannot allocate memory for zstd decompression".to_string())
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    .map_err(|m| cx.error(&m))?;
+    cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
+}

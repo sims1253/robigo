@@ -1,0 +1,27 @@
+raw seekable: TRUE 
+raw pos after write: 10 
+raw val len: 10 
+raw seek to 4: 10 
+NULL
+raw after truncate: 1 2 3 4 
+raw read 2: 10 20 
+[1] 2
+raw read all: 10 20 30 40 
+raw append: 1 2 3 4 
+file initially open: FALSE 
+file opened: TRUE seekable: TRUE 
+[1] 0
+read 5: abcde 
+[1] 10
+NULL
+[1] 5
+after truncate: abcdefghij 
+[1] TRUE
+writeChar raw: helloworld 
+writeChar pad: 97 98 99 0 0 
+writeChar file: foo|| 
+[1] TRUE
+writeChar utf8 useBytes: 195 169 
+isatty type: logical 1 
+prompt> 
+readline: EMPTY 

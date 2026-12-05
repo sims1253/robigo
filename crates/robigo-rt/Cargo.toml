@@ -19,6 +19,9 @@ robigo-text = { path = "../robigo-text" }
 # its `std` feature turns on the run-time CPU detection of its checksums
 flate2.workspace = true
 zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"] }
+bzip2 = "0.6"
+liblzma = "0.4"
+libc = "0.2"
 
 [build-dependencies]
 # libdeflate's decompressor (vendor/libdeflate), build.rs

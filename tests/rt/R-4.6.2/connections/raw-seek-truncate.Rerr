@@ -1,0 +1,3 @@
+Warning message:
+In writeChar("abc", raw(), nchars = 5, eos = NULL) :
+  writeChar: more characters requested than are in the string - will zero-pad

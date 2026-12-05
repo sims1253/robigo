@@ -324,6 +324,14 @@ pub fn note_sigint() {
     SIGINT.store(true, Ordering::Relaxed);
 }
 
+/// Non-destructive check of whether a SIGINT arrived since the last
+/// [`Cx::take_user_interrupt`] (for breaking out of blocking I/O waits
+/// before delivering the interrupt at a `Cx` boundary).
+#[inline]
+pub fn sigint_pending() -> bool {
+    SIGINT.load(Ordering::Relaxed)
+}
+
 /// `R_CStackDir * (R_CStackStart - (uintptr_t) &dummy)`: the C stack in
 /// use, measured at the caller's frame.
 #[inline(always)]

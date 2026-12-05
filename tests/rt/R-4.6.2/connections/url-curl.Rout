@@ -1,0 +1,9 @@
+curlVersion is char: TRUE len: 1 nonempty: TRUE 
+has ssl_version: TRUE 
+has protocols: TRUE 
+url file class: file,connection 
+url file lines: url line 1|url line 2 
+http readLines: hello-http|line2 
+http readChar: hello 
+http gzcon: hello-gz-url 
+download status: 0 content: hello-http|line2 

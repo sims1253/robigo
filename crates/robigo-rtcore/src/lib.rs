@@ -304,6 +304,7 @@ pub use isolate::{
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, note_sigint,
+    sigint_pending,
 };
 pub use namebuf::NameBuf;
 pub use native::{Landing, NATIVE_MAX_ARGS, Native6, enter_export, enter_leaf, enter_leaf_mut};

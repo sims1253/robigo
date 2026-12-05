@@ -1,0 +1,14 @@
+none roundtrip: TRUE 
+gzip roundtrip: TRUE 
+gzip auto: TRUE 
+bzip2 roundtrip: TRUE 
+bzip2 auto: TRUE 
+xz roundtrip: TRUE 
+xz auto: TRUE 
+zstd roundtrip: TRUE 
+zstd auto: TRUE 
+gzip bytes: 120 156 1 11 0 244 255 104 101 108 108 111 32 119 111 114 108 100 26 11 4 93 
+char roundtrip: hello world 
+none compress attr: keep 
+none decompress attr: keep 
+false bz2 warn: unknown compression, assuming none len: 14 

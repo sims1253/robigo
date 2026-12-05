@@ -212,6 +212,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
+    cx.set_ext(repl::ConsoleStdin::default());
     cx.set_ext(serialize::RdbCache::default());
     cx.set_ext(s4::S4State::default());
     // the evaluator, closure application and forcing behind the isolate's

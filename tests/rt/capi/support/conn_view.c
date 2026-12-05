@@ -65,3 +65,19 @@ SEXP rt_conn_write(SEXP sconn, SEXP x)
     INTEGER(ans)[1] = e;
     return ans;
 }
+
+/* con->seek(con, where, origin, rw) */
+SEXP rt_conn_seek(SEXP sconn, SEXP swhere, SEXP sorigin, SEXP srw)
+{
+    Rconnection con = R_GetConnection(sconn);
+    double pos = con->seek(con, asReal(swhere), asInteger(sorigin), asInteger(srw));
+    return ScalarReal(pos);
+}
+
+/* con->truncate(con) */
+SEXP rt_conn_truncate(SEXP sconn)
+{
+    Rconnection con = R_GetConnection(sconn);
+    con->truncate(con);
+    return R_NilValue;
+}
