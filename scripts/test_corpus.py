@@ -556,6 +556,19 @@ class NetFixtureTests(unittest.TestCase):
     def test_hosts_are_mapped_for_the_run_and_restored(self):
         self.assertEqual(self.fixture_run(lambda: None), ("127.0.0.1 localhost\n", None))
 
+    def test_hosts_map_without_http_server(self):
+        fx = corpus.corpus_conf("gnur-examples")["net_fixture"]
+        with patch.object(corpus.os, "geteuid", return_value=0), patch.dict(corpus.os.environ, {"CI": "true"}):
+            self.assertEqual(corpus.fixture_preflight("gnur-examples", corpus.corpus_conf("gnur-examples")), fx)
+        with tempfile.TemporaryDirectory() as tmp:
+            hosts = Path(tmp, "hosts")
+            hosts.write_text("127.0.0.1 localhost\n")
+            with patch.object(corpus, "start_fixture_server") as start_srv:
+                with corpus.net_fixture("gnur-examples", fx, hosts_file=str(hosts)):
+                    self.assertIn("137.208.57.37 www.r-project.org\n", hosts.read_text())
+                start_srv.assert_not_called()
+            self.assertEqual(hosts.read_text(), "127.0.0.1 localhost\n")
+
     def test_hosts_are_restored_after_an_exception_mid_run(self):
         def fail():
             raise RuntimeError("a case runner failed")
