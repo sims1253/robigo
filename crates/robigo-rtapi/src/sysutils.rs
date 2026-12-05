@@ -7,7 +7,12 @@ use crate::entry;
 use crate::memory::r_alloc_cstr;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Sexp};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+/// Fixed-address per-isolate buffer for `R_ExpandFileName` (matches GNU R's
+/// static `newFileName[PATH_MAX]` buffer without violating L6).
+struct ExpandBuf(RefCell<Box<[u8; 4096]>>);
 
 /// `CHECK_CHARSXP(x)` in function `f`: the CHARSXP `x` is.
 // R: sysutils.c:CHECK_CHARSXP
@@ -95,18 +100,80 @@ entry! {
     /// escapes where it cannot be: GNU R's back-compatible warning).
     // R: sysutils.c:installTrChar
     [1] fn Rf_installTrChar(x: Sexp) -> Sexp => |cx, s| {
-        check_charsxp(cx, x, "installTrChar")?;
-        // installTrChar's translation, warning and name checks (Sol S3)
-        let r = {
-            let c = x.bind(cx).as_char().unwrap();
-            robigo_rtbuiltins::text::install_tr_name(robigo_rtbuiltins::coerce::text(c), cx.locale())
-                .map(|(n, w)| (n.into_owned(), w))
-        };
-        let (name, w) = r.map_err(|d| cx.raise(d))?;
-        if let Some(w) = w {
-            cx.warning(&w)?;
+        install_tr_char(cx, s, x)
+    }
+
+    /// `installChar(x)`: in R >= 4.0, identical to `installTrChar(x)`.
+    // R: sysutils.c:installChar
+    [1] fn Rf_installChar(x: Sexp) -> Sexp => |cx, s| {
+        install_tr_char(cx, s, x)
+    }
+
+    /// `charIsASCII(x)`: whether CHARSXP `x` is pure ASCII.
+    // R: sysutils.c:charIsASCII
+    [1] fn Rf_charIsASCII(x: Sexp) -> c_int => |cx, _s| {
+        check_charsxp(cx, x, "charIsASCII")?;
+        Ok(x.bind(cx).as_char().unwrap().bytes().is_ascii() as c_int)
+    }
+
+    /// `Rstrdup(s)`: `malloc`-allocated copy of `s` (freed by caller with `free()`).
+    // R: util.c:Rstrdup
+    [1] fn Rstrdup(s: *const c_char) -> *mut c_void => |cx, _s| {
+        // SAFETY: C's contract: NUL-terminated string.
+        let bytes = unsafe { CStr::from_ptr(s) }.to_bytes_with_nul();
+        // SAFETY: libc::malloc of bytes.len() bytes.
+        let p = unsafe { libc::malloc(bytes.len()) };
+        if p.is_null() {
+            return Err(cx.error("cannot allocate memory for string"));
         }
-        crate::memory::alloc(cx, s, |cx| Ok(cx.install_tr(x.bind(cx).as_char().unwrap(), &name)?.into()))
+        // SAFETY: `p` is freshly allocated with `bytes.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len()) };
+        Ok(p)
+    }
+
+    /// `PrintValue(s)`: print `s` in `R_GlobalEnv`.
+    // R: print.c:PrintValue
+    [1] fn Rf_PrintValue(x: Sexp) -> () => |cx, s| {
+        let global = s.root(cx, cx.global_env());
+        robigo_rt::print::print_value_env(cx, x, global)
+    }
+
+    /// `R_ExpandFileName(s)`: expand leading `~` into a stable per-isolate
+    /// buffer; returns `s` directly when no tilde expansion is needed.
+    // R: unix/sys-unix.c:R_ExpandFileName
+    [1] fn R_ExpandFileName(s: *const c_char) -> *const c_char => |cx, _s| {
+        if s.is_null() {
+            return Ok(s);
+        }
+        // SAFETY: C's contract: NUL-terminated string.
+        let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+        if !bytes.starts_with(b"~") {
+            return Ok(s);
+        }
+        let expanded = robigo_rt::connections::r_expand_file_name(cx, bytes)?;
+        if expanded.len() >= 4096 {
+            return Ok(s);
+        }
+        if cx.ext::<ExpandBuf>().is_none() {
+            cx.set_ext(ExpandBuf(RefCell::new(Box::new([0u8; 4096]))));
+        }
+        let buf = cx.ext::<ExpandBuf>().unwrap();
+        let mut guard = buf.0.borrow_mut();
+        guard[..expanded.len()].copy_from_slice(&expanded);
+        guard[expanded.len()] = 0;
+        Ok(guard.as_ptr().cast())
+    }
+
+    /// `R_CheckStack()`.
+    // R: errors.c:R_CheckStack
+    [0] fn R_CheckStack() -> () => |cx, _s| {
+        cx.check_c_stack()
+    }
+
+    /// `R_CheckStack2(extra)`.
+    // R: errors.c:R_CheckStack2
+    [1] fn R_CheckStack2(extra: usize) -> () => |cx, _s| {
+        cx.check_c_stack_extra(extra)
     }
 
     /// `Mbrtowc(wc, s, n, ps)`: one character of `s` (at most `n` bytes)
@@ -190,6 +257,51 @@ entry! {
         Ok(unsafe { libc::fopen(cname.as_ptr(), mode) }.cast())
     }
 }
+
+/// Shared body of `Rf_installTrChar` and `Rf_installChar`.
+// R: sysutils.c:installTrChar
+fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
+    check_charsxp(cx, x, "installTrChar")?;
+    let r = {
+        let c = x.bind(cx).as_char().unwrap();
+        robigo_rtbuiltins::text::install_tr_name(robigo_rtbuiltins::coerce::text(c), cx.locale())
+            .map(|(n, w)| (n.into_owned(), w))
+    };
+    let (name, w) = r.map_err(|d| cx.raise(d))?;
+    if let Some(w) = w {
+        cx.warning(&w)?;
+    }
+    if let Some(sym) = cx.find_symbol(&name) {
+        return Ok(sym.as_ref().sexp());
+    }
+    crate::memory::alloc(cx, s, |cx| Ok(cx.install_tr(x.bind(cx).as_char().unwrap(), &name)?.into()))
+}
+
+/// `Rf_PrintDefaults()`: robigo-rt reads print options on demand.
+// R: print.c:PrintDefaults
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_PrintDefaults() {}
+
+/// `R_FlushConsole()`: flush the isolate's console output.
+///
+/// # Safety
+/// Called from C code of the thread's isolate.
+// R: main.c:R_FlushConsole
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn R_FlushConsole() {
+    // SAFETY: called from C code of the thread's isolate; flushing does not collect.
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.flush_console()) };
+}
+
+/// `R_ProcessEvents()`: no-op on non-GUI Unix.
+// R: unix/sys-unix.c:R_ProcessEvents
+#[unsafe(no_mangle)]
+pub extern "C" fn R_ProcessEvents() {}
+
+/// `R_Busy(which)`: no-op on non-GUI Unix.
+// R: unix/sys-unix.c:R_Busy
+#[unsafe(no_mangle)]
+pub extern "C" fn R_Busy(_which: c_int) {}
 
 /// One character at the start of `b` in the locale: its code point and
 /// length, None if `b` does not start with a whole valid one (mbrtowc's

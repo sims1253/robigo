@@ -54,7 +54,7 @@ pub(crate) fn alloc<'s>(
 /// its non-vector types (NULL, pairlists), then the allocation, through
 /// `alloc_rooted` for [`LARGE`] requests.
 // R: memory.c:allocVector3
-fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RResult<Sexp> {
+pub(crate) fn alloc_vector(cx: &mut Cx, s: Scope<'_>, t: c_uint, n: isize) -> RResult<Sexp> {
     let t8 = u8::try_from(t).unwrap_or(u8::MAX);
     // the scalars GNU R allocates first collect before its checks
     if n == 1 && matches!(t8, REALSXP | INTSXP | LGLSXP) {
@@ -156,7 +156,7 @@ fn c_len(cx: &mut Cx, name: *const c_char) -> RResult<c_int> {
 /// `install(name)`: the symbol, allocating (and collecting first if due)
 /// only for a name the isolate has not interned.
 // R: names.c:install
-fn install(cx: &mut Cx, s: Scope<'_>, name: &[u8]) -> RResult<Sexp> {
+pub(crate) fn install(cx: &mut Cx, s: Scope<'_>, name: &[u8]) -> RResult<Sexp> {
     if let Some(y) = cx.find_symbol(name) {
         return Ok(y.as_ref().sexp());
     }
@@ -341,15 +341,21 @@ entry! {
         cons(cx, s, car, cdr, true)
     }
 
-    // R: Rinlinedfuns.h:list1..list4, lang1..lang4
+    // R: Rinlinedfuns.h:list1..list5, lang1..lang5
     [1] fn Rf_list1(a: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a], false) }
     [2] fn Rf_list2(a: Sexp, b: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b], false) }
     [3] fn Rf_list3(a: Sexp, b: Sexp, c: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b, c], false) }
     [4] fn Rf_list4(a: Sexp, b: Sexp, c: Sexp, d: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b, c, d], false) }
+    [5] fn Rf_list5(a: Sexp, b: Sexp, c: Sexp, d: Sexp, e: Sexp) -> Sexp => |cx, s| {
+        list_of(cx, s, &[a, b, c, d, e], false)
+    }
     [1] fn Rf_lang1(a: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a], true) }
     [2] fn Rf_lang2(a: Sexp, b: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b], true) }
     [3] fn Rf_lang3(a: Sexp, b: Sexp, c: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b, c], true) }
     [4] fn Rf_lang4(a: Sexp, b: Sexp, c: Sexp, d: Sexp) -> Sexp => |cx, s| { list_of(cx, s, &[a, b, c, d], true) }
+    [5] fn Rf_lang5(a: Sexp, b: Sexp, c: Sexp, d: Sexp, e: Sexp) -> Sexp => |cx, s| {
+        list_of(cx, s, &[a, b, c, d, e], true)
+    }
 
     /// `mkChar(name)`.
     // R: envir.c:mkChar
@@ -397,6 +403,134 @@ entry! {
     /// `ScalarReal(x)`.
     // R: Rinlinedfuns.h:ScalarReal
     [0] fn Rf_ScalarReal(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
+
+    /// `ScalarRaw(x)`.
+    // R: Rinlinedfuns.h:ScalarRaw
+    [1] fn Rf_ScalarRaw(x: c_uint) -> Sexp => |cx, s| { scalar(cx, s, x as u8) }
+
+    /// `ScalarComplex(x)` body (api.c unpacks the 16-byte `Rcomplex`).
+    // R: Rinlinedfuns.h:ScalarComplex
+    [0] fn robigo_rtapi_scalar_complex(r: f64, i: f64) -> Sexp => |cx, s| {
+        scalar(cx, s, robigo_rtcore::Rcomplex { r, i })
+    }
+
+    /// `allocMatrix(mode, nrow, ncol)`.
+    // R: array.c:allocMatrix
+    [3] fn Rf_allocMatrix(mode: c_uint, nrow: c_int, ncol: c_int) -> Sexp => |cx, s| {
+        if nrow < 0 || ncol < 0 {
+            return Err(cx.error("negative extents to matrix"));
+        }
+        if (nrow as f64) * (ncol as f64) > R_XLEN_T_MAX as f64 {
+            return Err(cx.error("allocMatrix: too many elements specified"));
+        }
+        let n = (nrow as isize) * (ncol as isize);
+        let v = alloc_vector(cx, s, mode, n)?;
+        // SAFETY: fresh vector of this isolate, rooted right away.
+        let vr = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        let dim = s.out(cx);
+        let dimr = dim.root();
+        cx.build(dim, |cx| Ok(cx.alloc_copy(&[nrow, ncol])?.finish().into()))?;
+        robigo_rtbuiltins::attrib::set::set_attrib(cx, vr, b"dim", dimr)?;
+        Ok(vr.bind(cx).sexp())
+    }
+
+    /// `alloc3DArray(mode, nrow, ncol, nface)`.
+    // R: array.c:alloc3DArray
+    [4] fn Rf_alloc3DArray(mode: c_uint, nrow: c_int, ncol: c_int, nface: c_int) -> Sexp => |cx, s| {
+        if nrow < 0 || ncol < 0 || nface < 0 {
+            return Err(cx.error("negative extents to 3D array"));
+        }
+        if (nrow as f64) * (ncol as f64) * (nface as f64) > R_XLEN_T_MAX as f64 {
+            return Err(cx.error("alloc3Darray: too many elements specified"));
+        }
+        let n = (nrow as isize) * (ncol as isize) * (nface as isize);
+        let v = alloc_vector(cx, s, mode, n)?;
+        // SAFETY: fresh vector of this isolate, rooted right away.
+        let vr = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        let dim = s.out(cx);
+        let dimr = dim.root();
+        cx.build(dim, |cx| Ok(cx.alloc_copy(&[nrow, ncol, nface])?.finish().into()))?;
+        robigo_rtbuiltins::attrib::set::set_attrib(cx, vr, b"dim", dimr)?;
+        Ok(vr.bind(cx).sexp())
+    }
+
+    /// `allocArray(mode, dims)`.
+    // R: array.c:allocArray, dim2total
+    [2] fn Rf_allocArray(mode: c_uint, dims: Sexp) -> Sexp => |cx, s| {
+        let mut dn: f64 = 1.0;
+        {
+            let r = dims.bind(cx);
+            if r.sexptype() == NILSXP || r.len() == Some(0) {
+                return Err(cx.error("'dim' cannot be of length 0"));
+            }
+            let Some(iv) = r.as_vector::<i32>() else {
+                let t = crate::errors::r_type_to_char(r);
+                return Err(cx.error(&format!("INTEGER() can only be applied to a 'integer', not a '{t}'")));
+            };
+            for i in 0..iv.len() {
+                let d = iv.get(i);
+                if d == robigo_heap::NA_INTEGER {
+                    return Err(cx.error("the dims contain missing values"));
+                }
+                if d < 0 {
+                    return Err(cx.error("the dims contain negative values"));
+                }
+                if d != 0 {
+                    dn *= d as f64;
+                } else {
+                    dn = 0.0;
+                }
+            }
+        }
+        if dn > R_XLEN_T_MAX as f64 {
+            return Err(cx.error("'allocArray': too many elements specified by 'dims'"));
+        }
+        let n = dn as isize;
+        let dup_o = s.out(cx);
+        let dup_dims = dup_o.root();
+        cx.duplicate(dims, dup_o)?;
+        let v = alloc_vector(cx, s, mode, n)?;
+        // SAFETY: fresh vector of this isolate, rooted right away.
+        let vr = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        robigo_rtbuiltins::attrib::set::set_attrib(cx, vr, b"dim", dup_dims)?;
+        Ok(vr.bind(cx).sexp())
+    }
+
+    /// `mkNamed(TYP, names)`: vector of type `TYP` with `names` terminated by `""`.
+    // R: Rinlinedfuns.h:mkNamed
+    [2] fn Rf_mkNamed(t: c_uint, names: *const c_void) -> Sexp => |cx, s| {
+        let ptr = names.cast::<*const c_char>();
+        let mut items: Vec<&[u8]> = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            // SAFETY: C's contract: NULL-or-empty-string-terminated array of C strings.
+            let p = unsafe { *ptr.add(idx) };
+            if p.is_null() {
+                break;
+            }
+            // SAFETY: C's contract: NUL-terminated string.
+            let b = unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes();
+            if b.is_empty() {
+                break;
+            }
+            items.push(b);
+            idx += 1;
+        }
+        let v = alloc_vector(cx, s, t, items.len() as isize)?;
+        // SAFETY: fresh vector of this isolate, rooted right away.
+        let vr = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        let nms = s.out(cx);
+        let nmsr = nms.root();
+        cx.build(nms, |cx| {
+            let mut sv = cx.alloc_vector::<robigo_rtcore::Char<'_>>(items.len())?;
+            for (i, b) in items.iter().enumerate() {
+                sv.set(i, cx.mk_char(b, Encoding::Native)?);
+            }
+            Ok(sv.finish().into())
+        })?;
+        robigo_rtbuiltins::attrib::set::set_attrib(cx, vr, b"names", nmsr)?;
+        Ok(vr.bind(cx).sexp())
+    }
 
     /// `ScalarLogical(x)`: GNU R's shared `R_TrueValue`, `R_FalseValue` or
     /// `R_LogicalNAValue`, allocating nothing.

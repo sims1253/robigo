@@ -1,0 +1,127 @@
+$is_res
+[1] TRUE
+
+$max0
+[1] 5
+
+$len1
+[1] 3
+
+$max1
+[1] 5
+
+$len2
+[1] 5
+
+$v
+[1] 10 20 30 40 50
+
+$lst
+$lst[[1]]
+[1] 1
+
+
+$src_res
+[1] FALSE
+
+$dup_res
+[1] TRUE
+
+$dup
+[1] 1.5
+
+[1] "not a resizable vector"
+[1] "invalid negative 'newlen'"
+$types
+[1] 0 1 2 3 4 5
+
+$locked1
+[1] TRUE
+
+$locked2
+[1] FALSE
+
+$active1
+[1] TRUE
+
+$exists1
+[1] TRUE
+
+$exists2
+[1] FALSE
+
+$envlen
+[1] 4
+
+$env_locked
+[1] TRUE
+
+[1] 3
+[1] 99
+[1] 77
+$exist
+[1] TRUE
+
+$len
+[1] 2
+
+$names
+[1] "a" "b"
+
+$e1
+[1] 10
+
+$e2
+[1] 20
+
+[1] FALSE
+$count
+[1] 2
+
+$names
+[1] "a" "b"
+
+$has_a
+[1] TRUE
+
+$has_z
+[1] FALSE
+
+$found
+[1] "hello"
+
+$any1
+[1] TRUE
+
+$any2
+[1] FALSE
+
+$is_ns
+[1] TRUE
+
+$ns_none_null
+[1] TRUE
+
+$fn_val
+[1] 123
+
+$mat
+     [,1] [,2] [,3]
+[1,]    1    3    5
+[2,]    2    4    6
+
+$sc
+[1] 3+4i
+
+$sr
+[1] 2a
+
+$num
+[1] 1024   81    2    5    4
+
+$flags
+[1]  TRUE  TRUE FALSE  TRUE FALSE
+
+$ident
+[1] TRUE
+

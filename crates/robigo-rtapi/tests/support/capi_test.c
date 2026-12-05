@@ -252,6 +252,17 @@ static void probe_fin(SEXP p)
         *d = 1;
 }
 
+extern SEXP R_data_class(SEXP, Rboolean);
+extern SEXP Rf_type2rstr(SEXPTYPE);
+
+static void dummy_callable(void) {}
+
+SEXP rt_register_dummy_callable(void)
+{
+    R_RegisterCCallable("m5probe", "dummy", (DL_FUNC) dummy_callable);
+    return R_NilValue;
+}
+
 SEXP rt_collects_in(SEXP what, SEXP x)
 {
     const char *w = CHAR(STRING_ELT(what, 0));
@@ -271,6 +282,38 @@ SEXP rt_collects_in(SEXP what, SEXP x)
     else if (!strcmp(w, "PROTECT")) { PROTECT(x); UNPROTECT(1); }
     else if (!strcmp(w, "cons")) Rf_cons(x, R_NilValue);
     else if (!strcmp(w, "tryEval constant")) R_tryEval(x, R_GlobalEnv, NULL);
+    /* M5 wave 1 L8 parity probes */
+    else if (!strcmp(w, "type2char known")) Rf_type2char(INTSXP);
+    else if (!strcmp(w, "type2rstr known")) Rf_type2rstr(INTSXP);
+    else if (!strcmp(w, "asChar string")) Rf_asChar(x);
+    else if (!strcmp(w, "asChar cached real")) Rf_asChar(x);
+    else if (!strcmp(w, "installChar known")) Rf_installChar(STRING_ELT(x, 0));
+    else if (!strcmp(w, "shallow dup no attrib")) SHALLOW_DUPLICATE_ATTRIB(x, x);
+    else if (!strcmp(w, "classgets replace")) Rf_classgets(x, getAttrib(x, R_ClassSymbol));
+    else if (!strcmp(w, "classgets remove null")) Rf_classgets(x, R_NilValue);
+    else if (!strcmp(w, "namesgets replace")) Rf_namesgets(x, getAttrib(x, R_NamesSymbol));
+    else if (!strcmp(w, "namesgets null")) Rf_namesgets(x, R_NilValue);
+    else if (!strcmp(w, "makeActiveBinding existing")) R_MakeActiveBinding(install("act_bound"), x, R_GlobalEnv);
+    else if (!strcmp(w, "getCCallable hit")) R_GetCCallable("m5probe", "dummy");
+    else if (!strcmp(w, "data_class single")) R_data_class(x, TRUE);
+    else if (!strcmp(w, "getBindingType")) R_GetBindingType(install("bound"), R_GlobalEnv);
+    else if (!strcmp(w, "getRegisteredNamespace known")) R_getRegisteredNamespace("base");
+    else if (!strcmp(w, "namespaceSpec base")) R_NamespaceEnvSpec(R_BaseNamespace);
+    else if (!strcmp(w, "getAttribCount")) R_getAttribCount(x);
+    else if (!strcmp(w, "hasAttrib sym")) R_hasAttrib(x, R_NamesSymbol);
+    else if (!strcmp(w, "expandFileName")) R_ExpandFileName("/tmp/foo");
+    else if (!strcmp(w, "allocResizable")) R_allocResizableVector(INTSXP, 4);
+    else if (!strcmp(w, "duplicateAsResizable")) R_duplicateAsResizable(x);
+    else if (!strcmp(w, "allocMatrix")) Rf_allocMatrix(INTSXP, 2, 2);
+    else if (!strcmp(w, "mkNamed")) { const char *nms[] = {"a", "b", ""}; Rf_mkNamed(VECSXP, nms); }
+    else if (!strcmp(w, "list5")) Rf_list5(x, x, x, x, x);
+    else if (!strcmp(w, "list6")) Rf_list6(x, x, x, x, x, x);
+    else if (!strcmp(w, "lang5")) Rf_lang5(x, x, x, x, x);
+    else if (!strcmp(w, "lang6")) Rf_lang6(x, x, x, x, x, x);
+    else if (!strcmp(w, "ScalarRaw")) Rf_ScalarRaw(7);
+    else if (!strcmp(w, "ScalarComplex")) { Rcomplex z = {1.0, 2.0}; Rf_ScalarComplex(z); }
+    else if (!strcmp(w, "mkClosure")) R_mkClosure(R_NilValue, x, R_GlobalEnv);
+    else if (!strcmp(w, "getAttribNames")) R_getAttribNames(x);
     else error("rt_collects_in: no case %s", w);
     R_RunPendingFinalizers();
     return ScalarLogical(*done);

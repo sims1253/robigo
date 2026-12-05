@@ -40,8 +40,10 @@ pub mod entry;
 pub mod renviron;
 
 mod altrep;
+mod attrib;
 mod connections;
 mod dotcode;
+mod envir;
 mod errors;
 mod eval;
 mod gram;
@@ -106,7 +108,9 @@ macro_rules! exports {
 }
 
 use altrep::*;
+use attrib::*;
 use connections::*;
+use envir::*;
 use errors::*;
 use eval::*;
 use gram::*;
@@ -127,6 +131,15 @@ unsafe extern "C" {
     fn Rf_xlength();
     fn ATTRIB();
     fn OBJECT();
+    fn SET_OBJECT();
+    fn IS_S4_OBJECT();
+    fn SET_S4_OBJECT();
+    fn UNSET_S4_OBJECT();
+    fn NO_REFERENCES();
+    fn MAYBE_SHARED();
+    fn MARK_NOT_MUTABLE();
+    fn ANY_ATTRIB();
+    fn CLEAR_ATTRIB();
     fn LOGICAL();
     fn LOGICAL_RO();
     fn INTEGER();
@@ -138,6 +151,21 @@ unsafe extern "C" {
     fn DATAPTR_OR_NULL();
     fn INTEGER_ELT();
     fn REAL_ELT();
+    fn LOGICAL_ELT();
+    fn RAW_ELT();
+    fn COMPLEX_ELT();
+    fn SET_LOGICAL_ELT();
+    fn SET_INTEGER_ELT();
+    fn SET_REAL_ELT();
+    fn SET_COMPLEX_ELT();
+    fn SET_RAW_ELT();
+    fn STRING_PTR_RO();
+    fn VECTOR_PTR_RO();
+    fn LOGICAL_OR_NULL();
+    fn INTEGER_OR_NULL();
+    fn REAL_OR_NULL();
+    fn COMPLEX_OR_NULL();
+    fn RAW_OR_NULL();
     fn COMPLEX();
     fn COMPLEX_RO();
     fn RAW();
@@ -194,6 +222,10 @@ unsafe extern "C" {
     fn Rf_errorcall();
     fn Rf_warning();
     fn Rf_warningcall();
+    fn Rf_warningcall_immediate();
+    fn R_signal_protect_error();
+    fn R_signal_reprotect_error();
+    fn R_BadLongVector();
     fn Rprintf();
     fn REprintf();
     fn Rvprintf();
@@ -205,11 +237,49 @@ unsafe extern "C" {
     fn R_chk_calloc();
     fn R_chk_realloc();
     fn R_chk_free();
+    fn R_chk_memcpy();
+    fn R_chk_memset();
     fn Rf_isNull();
+    fn Rf_isSymbol();
     fn Rf_isLogical();
+    fn Rf_isReal();
+    fn Rf_isComplex();
+    fn Rf_isExpression();
     fn Rf_isEnvironment();
     fn Rf_isString();
+    fn Rf_isObject();
+    fn Rf_isS4();
+    fn Rf_isFunction();
+    fn Rf_isPrimitive();
+    fn Rf_isList();
+    fn Rf_isNewList();
+    fn Rf_isPairList();
+    fn Rf_isLanguage();
+    fn Rf_isVectorAtomic();
+    fn Rf_isVectorList();
+    fn Rf_isVector();
+    fn Rf_isVectorizable();
+    fn Rf_isValidString();
+    fn Rf_isValidStringF();
+    fn Rf_isScalarString();
+    fn R_IsNA();
+    fn R_IsNaN();
+    fn R_finite();
+    fn R_isnancpp();
     fn Rf_imax2();
+    fn Rf_imin2();
+    fn Rf_fmin2();
+    fn Rf_fmax2();
+    fn Rf_list6();
+    fn Rf_lang6();
+    fn Rf_ScalarComplex();
+    fn Rf_allocVector3();
+    fn S_alloc();
+    fn S_realloc();
+    fn R_mapAttrib();
+    fn R_getAttribCount();
+    fn R_getAttribNames();
+    fn R_hasAttrib();
     fn Rf_strchr();
     fn Rf_strchr_const();
     fn R_opendir();
@@ -223,19 +293,25 @@ unsafe extern "C" {
 exports! {
     // the hot accessors, C over the layout (errors through entries)
     (c), false =>
-        TYPEOF XLENGTH LENGTH Rf_XLENGTH Rf_length Rf_xlength ATTRIB OBJECT LOGICAL LOGICAL_RO INTEGER
+        TYPEOF XLENGTH LENGTH Rf_XLENGTH Rf_length Rf_xlength ATTRIB OBJECT SET_OBJECT IS_S4_OBJECT SET_S4_OBJECT
+        UNSET_S4_OBJECT NO_REFERENCES MAYBE_SHARED MARK_NOT_MUTABLE ANY_ATTRIB CLEAR_ATTRIB LOGICAL LOGICAL_RO INTEGER
         INTEGER_RO REAL REAL_RO COMPLEX COMPLEX_RO RAW RAW_RO R_CHAR STRING_ELT VECTOR_ELT SET_STRING_ELT
         SET_VECTOR_ELT CAR CDR TAG CAAR CDAR CADR CDDR CDDDR CADDR CADDDR CAD4R CAD5R SETCAR SETCDR SET_TAG
         SETCADR SETCADDR PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
         R_SetExternalPtrAddr R_SetExternalPtrTag R_SetExternalPtrProtected R_ExternalPtrAddrFn R_WeakRefKey
         R_WeakRefValue Rf_protect Rf_unprotect R_ProtectWithIndex R_Reprotect Rf_unprotect_ptr Rprintf REprintf
         Rvprintf REvprintf R_ClosureFormals R_ClosureBody R_ClosureEnv R_ClosureExpr ALTREP ALTREP_CLASS
-        R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT DATAPTR_OR_NULL;
+        R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
+        COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
+        VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
+        R_getAttribCount;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
-    (c), true => DATAPTR DATAPTR_RO;
+    (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_allocVector3 S_alloc S_realloc
+        R_mapAttrib R_getAttribNames R_hasAttrib;
     // C over entries that allocate (the error's condition, the cleanup's
     // continuation)
-    (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall R_UnwindProtect R_tryCatch R_tryCatchError
+    (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall Rf_warningcall_immediate
+        R_signal_protect_error R_signal_reprotect_error R_BadLongVector R_UnwindProtect R_tryCatch R_tryCatchError
         R_withCallingErrorHandler;
     // Rust leaves: no collection, no exit
     (leaf), false =>
@@ -261,22 +337,41 @@ exports! {
     (entry 1), true =>
         robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
         robigo_rtapi_charsxp_error;
-    (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_extptr_error;
+    (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_warningcall_immediate
+        robigo_rtapi_extptr_error;
     (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
     (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr
         robigo_rtapi_altvec_dataptr_or_null;
     (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt;
-    (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error;
+    (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error Rf_onintr;
     // memory.c
     (entry 2), true => Rf_allocVector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
-        Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc;
+        Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc Rf_allocArray Rf_mkNamed;
     (entry 1), true => Rf_allocList Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString Rf_ScalarInteger
-        Rf_ScalarLogical Rf_ScalarString Rf_install Rf_duplicate Rf_shallow_duplicate
+        Rf_ScalarLogical Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
         Rf_PairToVectorList Rf_VectorToPairList R_PreserveObject;
-    (entry 0), true => Rf_ScalarReal R_gc R_RunPendingFinalizers;
+    (entry 0), true => Rf_ScalarReal robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
     (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_RegisterCFinalizerEx
-        R_RegisterFinalizerEx;
-    (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC;
+        R_RegisterFinalizerEx Rf_allocMatrix;
+    (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
+    (entry 5), true => Rf_list5 Rf_lang5;
+    // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c)
+    (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
+        Rf_nrows Rf_ncols Rf_nlevels;
+    (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
+        SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc;
+    (entry 3), true => R_compute_identical;
+    (leaf), false => Rf_str2type Rf_inherits Rf_isFactor Rf_isOrdered Rf_isUnordered Rf_isNumeric Rf_isNumber
+        Rf_isMatrix Rf_isArray Rf_isDataFrame R_pow R_pow_di;
+    // envir.rs (envir.c, dstruct.c, R 4.6 resizable vectors & bindings & dots)
+    (leaf), false => R_isResizable R_maxLength;
+    (entry 1), true => R_duplicateAsResizable R_EnvironmentIsLocked Rf_envlength R_DotsExist R_DotsLength
+        R_DotsNames R_IsNamespaceEnv R_NamespaceEnvSpec R_getRegisteredNamespace R_FindNamespace;
+    (entry 2), true => R_allocResizableVector R_resizeVector R_GetBindingType R_MakeMissingBinding
+        R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
+        R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt;
+    (entry 3), true => R_MakeActiveBinding R_mkClosure;
+    (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
     (entry 2), true => Rf_eval Rf_nthcdr Rf_getAttrib Rf_coerceVector Rf_findVar R_NewHashedEnv;
     (entry 1), true => Rf_asBool;
@@ -298,11 +393,17 @@ exports! {
     // what GNU R's base-package natives use (api.c): libc wrappers and
     // predicates that cannot collect, and the allocators and multi-sets,
     // composed of entries as GNU R composes them
-    (c), false => Rf_isNull Rf_isLogical Rf_isEnvironment Rf_isString Rf_imax2 Rf_strchr Rf_strchr_const R_opendir
-        R_readdir R_closedir R_chk_free;
+    (c), false => Rf_isNull Rf_isSymbol Rf_isLogical Rf_isReal Rf_isComplex Rf_isExpression Rf_isEnvironment
+        Rf_isString Rf_isObject Rf_isS4 Rf_isFunction Rf_isPrimitive Rf_isList Rf_isNewList Rf_isPairList
+        Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
+        Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
+        Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet;
-    // sysutils.c, util.c (sysutils.rs)
-    (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar R_FileExists;
+    // sysutils.c, util.c, print.c (sysutils.rs)
+    (leaf), false => Rf_PrintDefaults R_FlushConsole R_ProcessEvents R_Busy;
+    (entry 0), true => R_CheckStack;
+    (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
+        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists;
     (entry 3), true => RC_fopen;
     (entry 4), true => Rf_mbrtowc;
     // connections.c's C view (connections.rs): getConnection and the
@@ -320,6 +421,8 @@ exports! {
     // Rdynload.c's registration API (rdynload.rs): R_registerRoutines may
     // raise its error; the setters touch only the record
     (entry 5), true => R_registerRoutines;
+    (entry 3), true => R_RegisterCCallable;
+    (entry 2), true => R_GetCCallable;
     (leaf), false => R_useDynamicSymbols R_forceSymbols;
     // registration.c: base's routines (rdynload.rs)
     (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
@@ -360,6 +463,8 @@ pub fn install(cx: &mut Cx) {
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
     ]);
+    attrib::install(cx);
+    envir::install(cx);
     rdynload::install(cx);
     dotcode::install(cx);
     connections::install(cx);

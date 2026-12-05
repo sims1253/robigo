@@ -532,8 +532,12 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
     booted(|| {
         let mut s = Session::new(Profile::Eval);
         s.val(
-        "bound <- 1; v <- c(a = 1); d <- structure(list(), row.names = c(\"a\", \"b\")); n <- \"no.one.has.this.name\"",
-    );
+            "bound <- 1; v <- c(a = 1); plain <- c(1L, 2L); d <- structure(list(), row.names = c(\"a\", \"b\")); \
+             cls <- structure(1, class = \"mycls\"); cls2 <- structure(1, class = \"mycls\"); \
+             kn <- \"names\"; r_cached <- 1.5; .tmp <- as.character(r_cached); \
+             act_fn <- function(v) 1L; makeActiveBinding(\"act_bound\", act_fn, globalenv()); \
+             .Call(\"rt_register_dummy_callable\"); n <- \"no.one.has.this.name\"",
+        );
         s.cx().gc_torture(1, 0);
         for (what, x) in [
             ("install known", "1"),
@@ -544,6 +548,24 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
             ("getAttrib absent", "v"),
             ("defineVar bound", "v"),
             ("PROTECT", "v"),
+            ("type2char known", "1"),
+            ("type2rstr known", "1"),
+            ("asChar string", "kn"),
+            ("asChar cached real", "r_cached"),
+            ("installChar known", "kn"),
+            ("shallow dup no attrib", "plain"),
+            ("classgets replace", "cls"),
+            ("classgets remove null", "cls2"),
+            ("namesgets replace", "v"),
+            ("makeActiveBinding existing", "act_fn"),
+            ("getCCallable hit", "1"),
+            ("data_class single", "cls"),
+            ("getBindingType", "1"),
+            ("getRegisteredNamespace known", "1"),
+            ("namespaceSpec base", "1"),
+            ("getAttribCount", "v"),
+            ("hasAttrib sym", "v"),
+            ("expandFileName", "1"),
         ] {
             assert_eq!(
                 s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")),
@@ -551,7 +573,24 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
                 "{what} collected"
             );
         }
-        for (what, x) in [("new name", "n"), ("cons", "v"), ("tryEval constant", "1L")] {
+        for (what, x) in [
+            ("new name", "n"),
+            ("cons", "v"),
+            ("tryEval constant", "1L"),
+            ("namesgets null", "v"),
+            ("allocResizable", "1"),
+            ("duplicateAsResizable", "plain"),
+            ("allocMatrix", "1"),
+            ("mkNamed", "1"),
+            ("list5", "v"),
+            ("list6", "v"),
+            ("lang5", "v"),
+            ("lang6", "v"),
+            ("ScalarRaw", "1"),
+            ("ScalarComplex", "1"),
+            ("mkClosure", "1"),
+            ("getAttribNames", "v"),
+        ] {
             assert_eq!(
                 s.val(&format!(".Call(\"rt_collects_in\", \"{what}\", {x})")),
                 Val::Lgl(vec![1]),

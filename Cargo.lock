@@ -1109,9 +1109,11 @@ dependencies = [
  "libc",
  "robigo-conformance",
  "robigo-heap",
+ "robigo-numerics",
  "robigo-rt",
  "robigo-rtbuiltins",
  "robigo-rtcore",
+ "robigo-text",
 ]
 
 [[package]]
