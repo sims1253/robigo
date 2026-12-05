@@ -381,7 +381,7 @@ entry! {
     [2] fn Rf_substitute(lang: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
         let r = o.root();
-        robigo_rt::specials::substitute_sexp(cx, lang, rho, o)?;
+        robigo_rt::substitute_sexp(cx, lang, rho, o)?;
         Ok(r.bind(cx).sexp())
     }
 

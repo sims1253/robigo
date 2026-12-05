@@ -890,7 +890,9 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
         let mut cur = (formals.bind(cx).sexptype() != NILSXP).then_some(formals);
         while let Some(cell_r) = cur {
             let (sym_r, deflt_r, next_r) = {
-                let c = cell_r.bind(cx).as_cons().unwrap();
+                let Some(c) = cell_r.bind(cx).as_cons() else {
+                    return Err(cx.error("malformed formals in a method closure"));
+                };
                 let t = c.tag();
                 let d = c.car();
                 let n = c.cdr();
@@ -953,13 +955,22 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
         }
 
         // Evaluate the method body in a function context with `newrho`.
-        let (call_r, sysparent_r, promargs_r) = {
+        // Walk past any non-function frames (e.g. `.Call` / `CTXT_BUILTIN` /
+        // `CTXT_GENERIC` wrappers) to the enclosing generic function context,
+        // and materialize lazy promargs so `sys.calls()` / `match.call()` see
+        // the real argument list.
+        let cptr_id = {
             let mut cptr = cx.global_context();
-            if cptr.callflag() & robigo_rtcore::ctxt::BUILTIN != 0
+            while cptr.callflag() & robigo_rtcore::ctxt::FUNCTION == 0
                 && let Some(next) = cptr.next()
             {
                 cptr = next;
             }
+            cptr.id()
+        };
+        cx.materialize_promargs(cptr_id)?;
+        let (call_r, sysparent_r, promargs_r) = {
+            let cptr = cx.context(cptr_id).expect("robigo: R_execMethod context");
             let call_s = cptr.call();
             let sys_s = cptr.sysparent();
             let pa_s = cptr.promargs().unwrap_or_else(|| cx.nil());
