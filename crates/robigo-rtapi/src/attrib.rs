@@ -758,6 +758,9 @@ entry! {
         if r.sexptype() != STRSXP {
             return Err(cx.error("C function 'Rf_csduplicated' not called on a STRSXP"));
         }
+        if r.is_altrep() {
+            return Err(not_yet(cx, "csduplicated on ALTREP"));
+        }
         let n = r.len().unwrap_or(0);
         let out = crate::memory::alloc_vector(cx, s, LGLSXP as u32, n as isize)?;
         let mut seen = std::collections::HashSet::with_capacity(n);
@@ -771,40 +774,6 @@ entry! {
             }
         }
         Ok(out)
-    }
-
-    /// `Rf_duplicated(x, from_last)`.
-    // R: unique.c:duplicated
-    [2] fn Rf_duplicated(x: Sexp, from_last: c_int) -> Sexp => |cx, s| {
-        safepoint(cx)?;
-        let nil = s.root(cx, cx.nil());
-        let env = s.root(cx, cx.base_env());
-        let incomp_s = alloc(cx, s, |cx| {
-            let mut v = cx.alloc_vector::<robigo_rtcore::Lgl>(1)?;
-            v.as_mut_slice()[0] = robigo_rtcore::Lgl(0);
-            Ok(v.finish().into())
-        })?;
-        // SAFETY: freshly allocated live LGLSXP of this isolate.
-        let incomp = s.root(cx, unsafe { Ref::from_sexp(incomp_s, cx) });
-        let fl_s = alloc(cx, s, |cx| {
-            let mut v = cx.alloc_vector::<robigo_rtcore::Lgl>(1)?;
-            v.as_mut_slice()[0] = robigo_rtcore::Lgl((from_last != 0) as i32);
-            Ok(v.finish().into())
-        })?;
-        // SAFETY: freshly allocated live LGLSXP of this isolate.
-        let fl = s.root(cx, unsafe { Ref::from_sexp(fl_s, cx) });
-        let nmax = alloc(cx, s, |cx| {
-            let mut v = cx.alloc_vector::<i32>(1)?;
-            v.as_mut_slice()[0] = i32::MIN;
-            Ok(v.finish().into())
-        })?;
-        // SAFETY: freshly allocated live INTSXP of this isolate.
-        let nmax_root = s.root(cx, unsafe { Ref::from_sexp(nmax, cx) });
-        let args = s.args(cx, &[x.bind(cx), incomp.bind(cx), fl.bind(cx), nmax_root.bind(cx)], None);
-        let out = s.out(cx);
-        let res = out.root();
-        robigo_rtbuiltins::unique::do_duplicated::<0>(cx, nil, args, env, out)?;
-        Ok(res.bind(cx).sexp())
     }
 
     /// `Rf_sortVector(x, decreasing)`: sort atomic vector `x` in place without
@@ -887,6 +856,13 @@ fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<(
                     unsafe { ptr.add(i).read() }
                 })
                 .collect();
+            if elts.iter().any(|&e| {
+                e.is_null()
+                    // SAFETY: non-null element read from live STRSXP of this isolate.
+                    || unsafe { Ref::from_sexp(e, cx) }.as_char().is_none()
+            }) {
+                return Err(cx.error("invalid CHARSXP element in sortVector"));
+            }
             let cmp_sexp = |a: Sexp, b: Sexp| -> std::cmp::Ordering {
                 if a == b {
                     return std::cmp::Ordering::Equal;
@@ -936,6 +912,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
     };
     if dt != st {
         return Err(cx.error("type mismatch in copyVector"));
+    }
+    if src.bind(cx).is_altrep() && src.bind(cx).own_class().is_none() {
+        return Err(not_yet(cx, "copyVector from package ALTREP"));
     }
     if ns == 0 || nt == 0 || (ds == ss && ns == nt) {
         return Ok(());
