@@ -205,59 +205,58 @@ pub fn do_lengths(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         return Err(cx.error("'x' must be a list or atomic vector"));
     }
     let x = args.root(0);
-    // the lengths (as int, then from scratch as double once one passes
-    // INT_MAX: do_lengths_long calls the methods again)
-    let mut long = false;
-    let lens = loop {
-        let n = dispatch_xlength(cx, x, call, env)?;
-        if n < 0 {
-            return Err(cx.error("negative length vectors are not allowed"));
-        }
-        let n = n as usize;
-        let mut lens: Vec<i64> = Vec::with_capacity(n);
+    let use_names = use_names != 0;
+    // Allocate the result directly into `out` (like GNU R's `allocVector(INTSXP, x_len)`)
+    // instead of buffering all lengths in a temporary Rust `Vec<i64>`, which would
+    // double peak memory on large lists (e.g. `benchmarks/rt/mem/listgrow.R`).
+    // If any element length passes `INT_MAX`, restart from scratch into a double
+    // vector (`do_lengths_long` calls the methods again).
+    let ans = out.root();
+    let n = dispatch_xlength(cx, x, call, env)?;
+    if n < 0 {
+        return Err(cx.error("negative length vectors are not allowed"));
+    }
+    let n = n as usize;
+    let mut r = cx.alloc_rooted::<i32>(n)?;
+    if !is_list {
+        r.as_mut_slice().fill(1);
+        let c = r.cx();
+        out.set(c, r.finish());
+    } else {
+        let c = r.cx();
+        out.set(c, r.finish());
         let mut restart = false;
-        if is_list {
+        for i in 0..n {
+            let l = cx.scope(|cx, s| {
+                let e = dispatch_subset2(cx, s, x, i, call, env)?;
+                dispatch_xlength(cx, e, call, env)
+            })?;
+            if l > i32::MAX as i64 {
+                restart = true;
+                break;
+            }
+            // (int)x_elt_len, NA_INTEGER for a method's NA
+            cx.owned_mut::<i32>(ans)?.as_mut_slice()[i] = l as i32;
+        }
+        if restart {
+            // R: array.c:do_lengths_long
+            let n = dispatch_xlength(cx, x, call, env)?;
+            if n < 0 {
+                return Err(cx.error("negative length vectors are not allowed"));
+            }
+            let n = n as usize;
+            let o = ans.reset(cx);
+            let r = cx.alloc_rooted::<f64>(n)?;
+            let c = r.cx();
+            o.set(c, r.finish());
             for i in 0..n {
                 let l = cx.scope(|cx, s| {
                     let e = dispatch_subset2(cx, s, x, i, call, env)?;
                     dispatch_xlength(cx, e, call, env)
                 })?;
-                if !long && l > i32::MAX as i64 {
-                    restart = true;
-                    break;
-                }
-                lens.push(l);
+                cx.owned_mut::<f64>(ans)?.as_mut_slice()[i] = l as f64;
             }
-        } else {
-            lens.resize(n, 1);
         }
-        if restart {
-            long = true;
-            continue;
-        }
-        break lens;
-    };
-    let n = lens.len();
-    let use_names = use_names != 0;
-    // the result as allocVector makes one, of any length: through
-    // `alloc_rooted`, which collects first if due (docs/g3.md §3 item 3), and
-    // rooted in `out` before its attributes are set
-    let ans = out.root();
-    if long {
-        let mut r = cx.alloc_rooted::<f64>(n)?;
-        for (d, &l) in r.as_mut_slice().iter_mut().zip(&lens) {
-            *d = l as f64;
-        }
-        let c = r.cx();
-        out.set(c, r.finish());
-    } else {
-        let mut r = cx.alloc_rooted::<i32>(n)?;
-        for (d, &l) in r.as_mut_slice().iter_mut().zip(&lens) {
-            // (int)x_elt_len, NA_INTEGER for a method's NA
-            *d = l as i32;
-        }
-        let c = r.cx();
-        out.set(c, r.finish());
     }
     // setAttrib(ans, R_DimSymbol, dim), then with use.names the names and
     // dimnames (a one-dimensional result's names are its dimnames:
