@@ -66,15 +66,22 @@ pub fn pnorm(x: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool) -> f64 
 /// R: nmath/pnorm.c:pnorm_both. Returns (cum, ccum); `i_tail` in
 /// {0, 1, 2} = lower, upper, both. Unrequested parts are unspecified.
 pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
-    let cum = std::cell::Cell::new(0.0);
-    let ccum = std::cell::Cell::new(0.0);
+    let cum = std::cell::Cell::new(Some(0.0));
+    let ccum = std::cell::Cell::new(Some(0.0));
     pnorm_both_cell(x, &cum, &ccum, i_tail, log_p);
-    (cum.get(), ccum.get())
+    (cum.get().unwrap_or(0.0), ccum.get().unwrap_or(0.0))
 }
 
-/// R: nmath/pnorm.c:pnorm_both — writes through `&Cell<f64>` so callers may pass
-/// aliased `cum` and `ccum` pointers without UB while preserving GNU R's exact write order.
-pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cell<f64>, i_tail: i32, log_p: bool) {
+/// R: nmath/pnorm.c:pnorm_both — writes through `&Cell<Option<f64>>` so callers can
+/// track exactly which outputs were written (never reading uninitialized storage) and
+/// handle aliased `cum == ccum` pointers without UB while preserving GNU R's write order.
+pub fn pnorm_both_cell(
+    x: f64,
+    cum: &std::cell::Cell<Option<f64>>,
+    ccum: &std::cell::Cell<Option<f64>>,
+    i_tail: i32,
+    log_p: bool,
+) {
     const A: [f64; 5] = [
         2.2352520354606839287,
         161.02823106855587881,
@@ -121,8 +128,8 @@ pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cel
     ];
 
     if x.is_nan() {
-        cum.set(x);
-        ccum.set(x);
+        cum.set(Some(x));
+        ccum.set(Some(x));
         return;
     }
     let eps = DBL_EPSILON * 0.5;
@@ -135,13 +142,14 @@ pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cel
         let xsq = ldexp(ldexp(xv, 4).trunc(), -4);
         let del = (xv - xsq) * (xv + xsq);
         if log_p {
-            cum.set((-xsq * d_2(xsq)) - d_2(del) + temp.ln());
+            cum.set(Some((-xsq * d_2(xsq)) - d_2(del) + temp.ln()));
             if (lower && x > 0.0) || (upper && x <= 0.0) {
-                ccum.set(log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp));
+                ccum.set(Some(log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp)));
             }
         } else {
-            cum.set((-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp);
-            ccum.set(1.0 - cum.get());
+            let v = (-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp;
+            cum.set(Some(v));
+            ccum.set(Some(1.0 - cum.get().unwrap()));
         }
         if x > 0.0 {
             let t = cum.get();
@@ -171,17 +179,17 @@ pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cel
         }
         let temp = x * (xnum + A[3]) / (xden + B[3]);
         if lower {
-            cum.set(0.5 + temp);
+            cum.set(Some(0.5 + temp));
         }
         if upper {
-            ccum.set(0.5 - temp);
+            ccum.set(Some(0.5 - temp));
         }
         if log_p {
             if lower {
-                cum.set(cum.get().ln());
+                cum.set(cum.get().map(f64::ln));
             }
             if upper {
-                ccum.set(ccum.get().ln());
+                ccum.set(ccum.get().map(f64::ln));
             }
         }
     } else if y <= M_SQRT_32 {
@@ -205,11 +213,11 @@ pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cel
         temp = (M_1_SQRT_2PI - temp) / y;
         do_del(x, temp);
     } else if x > 0.0 {
-        cum.set(r_d__1(log_p));
-        ccum.set(r_d__0(log_p));
+        cum.set(Some(r_d__1(log_p)));
+        ccum.set(Some(r_d__0(log_p)));
     } else {
-        cum.set(r_d__0(log_p));
-        ccum.set(r_d__1(log_p));
+        cum.set(Some(r_d__0(log_p)));
+        ccum.set(Some(r_d__1(log_p)));
     }
 }
 

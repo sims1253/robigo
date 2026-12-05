@@ -627,17 +627,30 @@ entry! {
     }
 
     [4] fn Rf_pnorm_both(x: f64, cum: *mut f64, ccum: *mut f64, i_tail: c_int, log_p: c_int) -> () => |cx, _s| {
-        let dummy_c = std::cell::Cell::new(0.0);
-        let dummy_cc = std::cell::Cell::new(0.0);
-        // SAFETY: `Cell<f64>` is `#[repr(transparent)]` over `f64`, and shared `&Cell<f64>`
-        // references may legally alias when `cum == ccum`. Null pointers fall back to local scratch.
-        let (c_ref, cc_ref) = unsafe {
-            (
-                if cum.is_null() { &dummy_c } else { &*cum.cast::<std::cell::Cell<f64>>() },
-                if ccum.is_null() { &dummy_cc } else { &*ccum.cast::<std::cell::Cell<f64>>() },
-            )
-        };
-        norm::pnorm_both_cell(x, c_ref, cc_ref, i_tail, log_p != 0);
+        if !cum.is_null() && cum == ccum {
+            let shared = std::cell::Cell::new(None);
+            norm::pnorm_both_cell(x, &shared, &shared, i_tail, log_p != 0);
+            if let Some(v) = shared.get() {
+                // SAFETY: caller guarantees `cum` is a valid writable `f64` pointer.
+                unsafe { cum.write(v) };
+            }
+        } else {
+            let c = std::cell::Cell::new(None);
+            let cc = std::cell::Cell::new(None);
+            norm::pnorm_both_cell(x, &c, &cc, i_tail, log_p != 0);
+            if let Some(v) = c.get()
+                && !cum.is_null()
+            {
+                // SAFETY: caller guarantees `cum` is a valid writable `f64` pointer.
+                unsafe { cum.write(v) };
+            }
+            if let Some(v) = cc.get()
+                && !ccum.is_null()
+            {
+                // SAFETY: caller guarantees `ccum` is a valid writable `f64` pointer.
+                unsafe { ccum.write(v) };
+            }
+        }
         flush_nmath(cx)
     }
 
