@@ -52,11 +52,6 @@ pub const fn r_transparent(col: c_int) -> bool {
     r_alpha(col) == 0
 }
 
-#[inline]
-pub const fn r_opaque(col: c_int) -> bool {
-    r_alpha(col) == 255
-}
-
 pub type Rboolean = c_int;
 pub type GEcallback = unsafe extern "C" fn(c_int, *mut GEDevDesc, Sexp) -> Sexp;
 

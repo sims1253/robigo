@@ -145,7 +145,6 @@ unsafe extern "C" {
     fn LENGTH();
     fn IS_LONG_VEC();
     fn Rf_XLENGTH();
-    fn IS_LONG_VEC();
     fn Rf_length();
     fn Rf_xlength();
     fn ATTRIB();

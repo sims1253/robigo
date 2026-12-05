@@ -37,7 +37,12 @@ pub unsafe extern "C" fn Rg_set_col_ptrs(
 
 /// Helper: read `INTEGER(VECTOR_ELT(pattern, idx))[0]`.
 fn vec_elt_int(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
-    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| lv.get(idx).as_vector::<i32>().map(|iv| iv.get(0)));
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
+        if idx >= lv.len() {
+            return None;
+        }
+        lv.get(idx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)))
+    });
     match v {
         Some(x) => Ok(x),
         None => Err(cx.error("invalid pattern object")),
@@ -46,7 +51,12 @@ fn vec_elt_int(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
 
 /// Helper: read `REAL(VECTOR_ELT(pattern, idx))[pos]`.
 fn vec_elt_real(cx: &mut Cx, pattern: Root<'_>, idx: usize, pos: usize) -> RResult<c_double> {
-    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| lv.get(idx).as_vector::<f64>().map(|rv| rv.get(pos)));
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| {
+        if idx >= lv.len() {
+            return None;
+        }
+        lv.get(idx).as_vector::<f64>().and_then(|rv| (pos < rv.len()).then(|| rv.get(pos)))
+    });
     match v {
         Some(x) => Ok(x),
         None => Err(cx.error("invalid pattern object")),
@@ -54,7 +64,10 @@ fn vec_elt_real(cx: &mut Cx, pattern: Root<'_>, idx: usize, pos: usize) -> RResu
 }
 
 fn vec_elt_len(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
-    let v = pattern.bind(cx).as_vector::<Ref<'_>>().map(|lv| lv.get(idx).len().unwrap_or(0) as c_int);
+    let v = pattern
+        .bind(cx)
+        .as_vector::<Ref<'_>>()
+        .and_then(|lv| (idx < lv.len()).then(|| lv.get(idx).len().unwrap_or(0) as c_int));
     match v {
         Some(n) => Ok(n),
         None => Err(cx.error("invalid pattern object")),
@@ -62,7 +75,7 @@ fn vec_elt_len(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<c_int> {
 }
 
 fn vec_elt_sexp(cx: &mut Cx, pattern: Root<'_>, idx: usize) -> RResult<Sexp> {
-    let v = pattern.bind(cx).as_vector::<Ref<'_>>().map(|lv| lv.get(idx).sexp());
+    let v = pattern.bind(cx).as_vector::<Ref<'_>>().and_then(|lv| (idx < lv.len()).then(|| lv.get(idx).sexp()));
     match v {
         Some(x) => Ok(x),
         None => Err(cx.error("invalid pattern object")),
@@ -176,7 +189,10 @@ entry! {
     // R: patterns.c:R_GE_linearGradientStop
     [2] fn R_GE_linearGradientStop(pattern: Sexp, i: c_int) -> c_double => |cx, _s| {
         check_pattern_type(cx, pattern, R_GE_LINEAR_GRADIENT_PATTERN, "pattern is not a linear gradient")?;
-        vec_elt_real(cx, pattern, 5, i as usize)
+        let Ok(pos) = usize::try_from(i) else {
+            return Err(cx.error("invalid pattern object"));
+        };
+        vec_elt_real(cx, pattern, 5, pos)
     }
 
     // R: patterns.c:R_GE_linearGradientColour
@@ -237,7 +253,10 @@ entry! {
     // R: patterns.c:R_GE_radialGradientStop
     [2] fn R_GE_radialGradientStop(pattern: Sexp, i: c_int) -> c_double => |cx, _s| {
         check_pattern_type(cx, pattern, R_GE_RADIAL_GRADIENT_PATTERN, "pattern is not a radial gradient")?;
-        vec_elt_real(cx, pattern, 7, i as usize)
+        let Ok(pos) = usize::try_from(i) else {
+            return Err(cx.error("invalid pattern object"));
+        };
+        vec_elt_real(cx, pattern, 7, pos)
     }
 
     // R: patterns.c:R_GE_radialGradientColour
@@ -290,7 +309,7 @@ entry! {
         let attr = s.capture(cx, |cx, o| {
             cx.build(o, |cx| Ok(robigo_rtbuiltins::attrib::get_attrib(cx, path.bind(cx), b"rule")?.unwrap_or_else(|| cx.nil())))
         })?;
-        let v = attr.bind(cx).as_vector::<i32>().map(|iv| iv.get(0));
+        let v = attr.bind(cx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)));
         match v {
             Some(x) => Ok(x),
             None => Err(cx.error("invalid clipPath rule")),
@@ -302,7 +321,7 @@ entry! {
         let attr = s.capture(cx, |cx, o| {
             cx.build(o, |cx| Ok(robigo_rtbuiltins::attrib::get_attrib(cx, mask.bind(cx), b"type")?.unwrap_or_else(|| cx.nil())))
         })?;
-        let v = attr.bind(cx).as_vector::<i32>().map(|iv| iv.get(0));
+        let v = attr.bind(cx).as_vector::<i32>().and_then(|iv| (!iv.is_empty()).then(|| iv.get(0)));
         match v {
             Some(x) => Ok(x),
             None => Err(cx.error("invalid mask type")),
@@ -314,8 +333,9 @@ entry! {
         let p = glyph_font
             .bind(cx)
             .as_vector::<Ref<'_>>()
-            .and_then(|lv| lv.get(GLYPH_FONT_PSNAME).as_vector::<robigo_rtcore::Char<'_>>())
-            .map(|sv| sv.get(0).bytes().as_ptr().cast::<c_char>());
+            .and_then(|lv| (GLYPH_FONT_PSNAME < lv.len()).then(|| lv.get(GLYPH_FONT_PSNAME)))
+            .and_then(|elt| elt.as_vector::<robigo_rtcore::Char<'_>>())
+            .and_then(|sv| (!sv.is_empty()).then(|| sv.get(0).bytes().as_ptr().cast::<c_char>()));
         match p {
             Some(ptr) => Ok(ptr),
             None => Err(cx.error("invalid glyphFont PSname")),

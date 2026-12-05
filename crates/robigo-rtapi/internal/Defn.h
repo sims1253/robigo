@@ -55,9 +55,6 @@ _Static_assert(sizeof(((struct robigo_cglobals *) 0)->R_ParseContext) == PARSE_C
 /* the locale's (1680, 1682) */
 #define mbcslocale (robigo_cg->mbcslocale)
 #define R_MB_CUR_MAX (robigo_cg->R_MB_CUR_MAX)
-/* robigo-rt isolates run under C.UTF-8 or C (never latin1); revisit if a
- * latin1 locale is ever added. */
-#define known_to_be_latin1 0
 
 /* contexts (1864, 1895, 2310, 2312) */
 #define begincontext Rf_begincontext
@@ -113,7 +110,7 @@ FILE *R_popen(const char *, const char *);
 int R_system(const char *);
 
 /* per-isolate globals reached via leaf getters (L6) */
-const char *robigo_rtapi_R_Home(void);
+char *robigo_rtapi_R_Home(void);
 const char *robigo_rtapi_R_TempDir(void);
 Rboolean *robigo_rtapi_R_Visible(void);
 Rboolean robigo_rtapi_utf8locale(void);
@@ -201,24 +198,6 @@ void sortVector(SEXP, Rboolean);
 SEXP Rf_matchE(SEXP, SEXP, int, SEXP);
 #define PrintDefaults Rf_PrintDefaults
 void PrintDefaults(void);
-
-typedef struct {
-    int width;
-    int na_width;
-    int na_width_noquote;
-    int digits;
-    int scipen;
-    int gap;
-    int quote;
-    int right;
-    int max;
-    SEXP na_string;
-    SEXP na_string_noquote;
-    int useSource;
-    int cutoff;
-    SEXP env;
-    SEXP callArgs;
-} R_PrintData;
 
 /* object.size (205-227, 1043, 1291-1304, 2423): GNU R 4.6.2 LP64 sizes */
 typedef size_t R_size_t;

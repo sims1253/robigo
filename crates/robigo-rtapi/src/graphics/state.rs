@@ -28,6 +28,18 @@ pub struct DeviceSlot {
     pub event_env_root: Option<Global>,
 }
 
+impl DeviceSlot {
+    /// Release all `Global` GC roots owned by this device slot.
+    pub fn release_roots(self, cx: &mut Cx) {
+        for g in [self.display_list_root, self.dl_last_elt_root, self.saved_snapshot_root, self.event_env_root]
+            .into_iter()
+            .flatten()
+        {
+            cx.release_global(g);
+        }
+    }
+}
+
 pub struct GraphicsState {
     /// Device slots 0..64; slot 0 is the null device.
     pub devices: RefCell<Vec<Option<DeviceSlot>>>,
@@ -101,7 +113,7 @@ fn root_sexp(cx: &mut Cx, sexp: Sexp) -> Option<Global> {
 }
 
 /// Update `dd->displayList`, `dd->DLlastElt`, `dd->savedSnapshot`, and `dd->dev->eventEnv`
-/// GC roots in the device slot matching `dd`.
+/// GC roots in the device slot matching `dd`, releasing any replaced `Global` roots.
 pub fn sync_device_roots(cx: &mut Cx, dd: *mut GEDevDesc) {
     if dd.is_null() {
         return;
@@ -115,16 +127,25 @@ pub fn sync_device_roots(cx: &mut Cx, dd: *mut GEDevDesc) {
     let last_g = root_sexp(cx, last);
     let snap_g = root_sexp(cx, snap);
     let ev_g = root_sexp(cx, ev);
-    let gs = graphics_state(cx);
-    let mut devs = gs.devices.borrow_mut();
-    for slot in devs.iter_mut().flatten() {
-        if slot.dd == dd {
-            slot.display_list_root = dl_g;
-            slot.dl_last_elt_root = last_g;
-            slot.saved_snapshot_root = snap_g;
-            slot.event_env_root = ev_g;
-            return;
+    let to_release = {
+        let gs = graphics_state(cx);
+        let mut devs = gs.devices.borrow_mut();
+        let mut old = [dl_g, last_g, snap_g, ev_g];
+        for slot in devs.iter_mut().flatten() {
+            if slot.dd == dd {
+                old = [
+                    std::mem::replace(&mut slot.display_list_root, old[0].take()),
+                    std::mem::replace(&mut slot.dl_last_elt_root, old[1].take()),
+                    std::mem::replace(&mut slot.saved_snapshot_root, old[2].take()),
+                    std::mem::replace(&mut slot.event_env_root, old[3].take()),
+                ];
+                break;
+            }
         }
+        old
+    };
+    for g in to_release.into_iter().flatten() {
+        cx.release_global(g);
     }
 }
 

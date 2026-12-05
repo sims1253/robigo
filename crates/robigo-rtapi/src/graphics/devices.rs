@@ -342,6 +342,7 @@ pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -
         // SAFETY: `gdd` was calloc'd by `GEcreateDevDesc`.
         unsafe { libc::free(gdd.cast()) };
     }
+    slot.release_roots(cx);
     Ok(())
 }
 

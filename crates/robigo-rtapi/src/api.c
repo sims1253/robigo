@@ -244,11 +244,6 @@ R_xlen_t Rf_XLENGTH(SEXP x)
     return XLENGTH(x);
 }
 
-int (IS_LONG_VEC)(SEXP x)
-{
-    return XLENGTH(x) > INT_MAX;
-}
-
 /* R_len_t length(SEXP) (Rinlinedfuns.h): vectors, pairlists by walking,
  * environments and package ALTREP objects in Rust, 1 for anything else */
 int Rf_length(SEXP s)

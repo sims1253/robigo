@@ -7,7 +7,7 @@ use super::abi::{
     GE_BEVEL_JOIN, GE_BUTT_CAP, GE_COPY_STATE, GE_FINALISE_STATE, GE_INIT_STATE, GE_MITRE_JOIN,
     GE_RESTORE_SNAPSHOT_STATE, GE_RESTORE_STATE, GE_ROUND_CAP, GE_ROUND_JOIN, GE_SAVE_SNAPSHOT_STATE, GE_SAVE_STATE,
     GE_SQUARE_CAP, GEDevDesc, GESystemDesc, GEcallback, LTY_BLANK, LTY_DASHED, LTY_DOTDASH, LTY_DOTTED, LTY_LONGDASH,
-    LTY_SOLID, LTY_TWODASH, MAX_GRAPHICS_SYSTEMS, R_GE_VERSION, R_MAX_DEVICES, RGeGcontext, r_opaque, r_transparent,
+    LTY_SOLID, LTY_TWODASH, MAX_GRAPHICS_SYSTEMS, R_GE_VERSION, R_MAX_DEVICES, RGeGcontext, r_transparent,
 };
 use super::devices::current_device_impl;
 use super::state::{graphics_state, sync_device_roots};
@@ -853,7 +853,7 @@ pub unsafe extern "C" fn GESymbol(
     gc: *const RGeGcontext,
     dd: *mut GEDevDesc,
 ) {
-    if dd.is_null() || gc.is_null() || !x.is_finite() || !y.is_finite() || !size.is_finite() {
+    if dd.is_null() || gc.is_null() || pch == i32::MIN || !x.is_finite() || !y.is_finite() || !size.is_finite() {
         return;
     }
     let r = 0.375 * size;
@@ -1186,7 +1186,6 @@ pub unsafe extern "C" fn R_GE_rasterInterpolate(
             dst[dy * dw + dx] = out;
         }
     }
-    let _ = r_opaque;
 }
 
 // ---- Entry exports (allocate, evaluate R, or signal R errors) ---------------
