@@ -300,6 +300,27 @@ crate::entry! {
             }
         }
     }
+
+    /// `R_FindSymbol(name, pkg, symbol)`.
+    // R: Rdynload.c:R_FindSymbol
+    [3] fn R_FindSymbol(name: *const c_char, pkg: *const c_char, _symbol: *mut c_void) -> *mut c_void => |cx, _s| {
+        if name.is_null() {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: C's contract: NUL-terminated strings (`pkg` may be NULL or "").
+        let name_b = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let pkg_s = if pkg.is_null() {
+            ""
+        } else {
+            // SAFETY: non-null NUL-terminated C string.
+            unsafe { CStr::from_ptr(pkg) }.to_str().unwrap_or("")
+        };
+        let Some(d) = cx.ext::<Dlls>() else { return Ok(std::ptr::null_mut()) };
+        let list = d.list.borrow();
+        let mut found = Found::of(SymType::Any);
+        let p = find_symbol_in(&list, name_b, pkg_s, &mut found);
+        Ok(p.cast_mut())
+    }
 }
 
 /// A LINPACK routine base registers: raises a catchable R error until

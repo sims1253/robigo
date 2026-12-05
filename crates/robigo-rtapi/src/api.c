@@ -244,6 +244,11 @@ R_xlen_t Rf_XLENGTH(SEXP x)
     return XLENGTH(x);
 }
 
+int (IS_LONG_VEC)(SEXP x)
+{
+    return XLENGTH(x) > INT_MAX;
+}
+
 /* R_len_t length(SEXP) (Rinlinedfuns.h): vectors, pairlists by walking,
  * environments and package ALTREP objects in Rust, 1 for anything else */
 int Rf_length(SEXP s)
@@ -867,6 +872,20 @@ SEXP Rf_mkFalse(void)
     SEXP s = Rf_allocVector(LGLSXP, 1);
     LOGICAL(s)[0] = 0;
     return s;
+}
+
+SEXP (SETCAD4R)(SEXP x, SEXP y)
+{
+    if (x == NULL || x == R_NilValue || CDR_(x) == NULL || CDR_(x) == R_NilValue ||
+        CDDR(x) == NULL || CDDR(x) == R_NilValue || CDDDR(x) == NULL || CDDDR(x) == R_NilValue)
+        robigo_rtapi_error("bad value");
+    SEXP c3 = CDR_(CDR_(CDR_(x)));
+    if (CDR_(c3) == NULL || CDR_(c3) == R_NilValue)
+        robigo_rtapi_error("bad value");
+    SEXP cell = CDR_(c3);
+    check_car_object(cell);
+    robigo_rtapi_store(cell, &CAR_(cell), y);
+    return y;
 }
 
 /* ---- symbols -------------------------------------------------------- */
@@ -1899,3 +1918,26 @@ SEXP (*ptr_do_selectlist)(SEXP, SEXP, SEXP, SEXP) = NULL;
 void (*ptr_R_addhistory)(SEXP, SEXP, SEXP, SEXP) = NULL;
 void (*ptr_R_loadhistory)(SEXP, SEXP, SEXP, SEXP) = robigo_no_history;
 void (*ptr_R_savehistory)(SEXP, SEXP, SEXP, SEXP) = robigo_no_history;
+
+/* ---- Graphics Engine 9-argument trampoline (L8: entry! takes <= 5 int args) ---- */
+
+struct rb_xspline_args {
+    int n;
+    double *x;
+    double *y;
+    double *s;
+    int open;
+    int rep_ends;
+    int draw;
+    const void *gc;
+    void *dd;
+};
+
+extern SEXP robigo_rtapi_ge_xspline(const struct rb_xspline_args *args);
+
+SEXP GEXspline(int n, double *x, double *y, double *s, int open, int repEnds, int draw,
+               const void *gc, void *dd)
+{
+    struct rb_xspline_args a = { n, x, y, s, open, repEnds, draw, gc, dd };
+    return robigo_rtapi_ge_xspline(&a);
+}

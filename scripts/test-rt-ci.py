@@ -788,12 +788,18 @@ class RtCi(unittest.TestCase):
                  os.path.join(db, "library", "compiler", "R", "compiler.rdx"),
                  os.path.join(db, "library", "utils", "R", "utils.rdb"),
                  os.path.join(db, "library", "utils", "R", "utils.rdx"),
+                 os.path.join(db, "library", "grDevices", "R", "grDevices.rdb"),
+                 os.path.join(db, "library", "grDevices", "R", "grDevices.rdx"),
+                 os.path.join(db, "library", "graphics", "R", "graphics.rdb"),
+                 os.path.join(db, "library", "graphics", "R", "graphics.rdx"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdb"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdx"),
                  os.path.join(db, "library", "datasets", "Meta", "data.rds"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "base.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "compiler.rtc"),
-                 os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc")]
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "grDevices.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "graphics.rtc")]
         def make_whole():
             for f in files:
                 os.makedirs(os.path.dirname(f), exist_ok=True)

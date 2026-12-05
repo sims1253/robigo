@@ -69,7 +69,7 @@ pub(crate) fn install(cx: &mut Cx) {
     });
 }
 
-fn r_print_ptr(cx: &Cx) -> *mut RPrintDataC {
+pub(crate) fn r_print_ptr(cx: &Cx) -> *mut RPrintDataC {
     cx.ext::<PrintDataCell>().expect("robigo-rtapi: sysutils::install not called").data.get()
 }
 

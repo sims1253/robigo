@@ -324,7 +324,7 @@ fn the_default_start_attaches_the_packages_the_tree_has() {
     assert_eq!(
         (out.as_str(), err.as_str(), status),
         (
-            "2 .GlobalEnv package:utils package:datasets Autoloads package:base \n\u{2018}stats\u{2019} is not a valid installed package \n",
+            "2 .GlobalEnv package:graphics package:grDevices package:utils package:datasets Autoloads package:base \n\u{2018}stats\u{2019} is not a valid installed package \n",
             "",
             Some(0)
         )

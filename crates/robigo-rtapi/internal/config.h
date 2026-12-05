@@ -21,4 +21,8 @@
 #define HAVE_WCTYPE 1
 #define USE_RI18N_FNS 1
 
+/* grDevices & graphics */
+#define HAVE_ERRNO_H 1
+#define Unix 1
+
 #endif /* ROBIGO_CONFIG_H_ */

@@ -281,6 +281,8 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("file.remove", crate::platform::do_fileremove, Inline::None, 11, 1),
     builtin("file.rename", crate::platform::do_filerename, Inline::None, 11, 2),
     builtin("Sys.getpid", crate::platform::do_sysgetpid, Inline::None, 11, 0),
+    builtin("capabilities", crate::platform::do_capabilities, Inline::None, 11, 0),
+    builtin("capabilitiesX11", crate::platform::do_capabilities_x11, Inline::None, 11, 0),
     // envir.c's namespaces, version.c (L2)
     builtin("getNamespaceValue", crate::ns::do_get_ns_value, Inline::None, 211, 3),
     builtin("isNamespaceEnv", crate::ns::do_is_ns_env, Inline::None, 11, 1),
@@ -444,6 +446,13 @@ fn do_paren(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Ou
 pub fn primitive<'g>(cx: &'g Cx, name: &str) -> Option<Ref<'g>> {
     let st = state(cx);
     let i = st.defs.iter().position(|d| !d.internal() && d.name == name)?;
+    Some(st.objs[i].bind(cx))
+}
+
+/// The `.Internal` builtin object named `name` (used by `recordGraphics` display-list recording).
+pub fn internal<'g>(cx: &'g Cx, name: &str) -> Option<Ref<'g>> {
+    let st = state(cx);
+    let i = st.defs.iter().position(|d| d.internal() && d.name == name)?;
     Some(st.objs[i].bind(cx))
 }
 

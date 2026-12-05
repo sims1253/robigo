@@ -9,6 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+flate2.workspace = true
 libc = "0.2"
 robigo-heap = { path = "../robigo-heap" }
 robigo-numerics = { path = "../robigo-numerics" }

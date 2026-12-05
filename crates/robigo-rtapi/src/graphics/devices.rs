@@ -1,0 +1,693 @@
+//! Graphics device table and lifecycle (`R-4.6.2/src/main/devices.c`).
+//!
+//! All device state lives in the isolate's [`GraphicsState`] (`Cx::ext`, L6).
+
+use super::abi::{
+    DevDesc, GE_FINALISE_STATE, GE_INIT_STATE, GEDevDesc, GESystemDesc, MAX_GRAPHICS_SYSTEMS, R_MAX_DEVICES,
+};
+use super::engine::init_display_list_impl;
+use super::state::{DeviceSlot, find_device_index, graphics_state, sync_device_roots};
+use crate::entry;
+use robigo_heap::types::*;
+use robigo_rtcore::{Cons, Cx, Encoding, RResult, RSym, Ref, Ret6, Root, Sexp, View};
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
+    match r.view() {
+        View::Pairlist(c) | View::Lang(c) | View::Dots(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Call a C device callback `void (*f)(DevDesc*)` safely via `call_native6`.
+fn call_dev_void(cx: &mut Cx, f: Option<unsafe extern "C" fn(*mut DevDesc)>, dev: *mut DevDesc) -> RResult<()> {
+    if let Some(cb) = f {
+        // SAFETY: C device callback.
+        unsafe { cx.call_native6(cb as *const c_void, [dev as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+    }
+    Ok(())
+}
+
+/// Set `.Device` in `baseenv()` to `val`.
+fn set_device_var(cx: &mut Cx, val: Root<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let base = s.root(cx, cx.base_env());
+        let sym = s.root(cx, cx.sym(RSym::Device));
+        cx.define_var(sym, val, base)
+    })
+}
+
+/// Read `.Devices` pairlist from `baseenv()`.
+fn get_devices_var<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>) -> RResult<Root<'s>> {
+    let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b".Devices")?.into())))?;
+    let base = s.root(cx, cx.base_env());
+    s.capture(cx, |cx, o| cx.find_var_in_frame3(base, sym, true, o))
+}
+
+/// Rebuild `.Devices` pairlist in `baseenv()` from the device table so `.Device`
+/// and `.Devices` always match GNU R's exact representation.
+fn rebuild_devices_var(cx: &mut Cx) -> RResult<()> {
+    let snapshot: Vec<(String, Option<String>)> = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        let max_idx = devs.iter().enumerate().rev().find(|(_, s)| s.is_some()).map(|(i, _)| i).unwrap_or(0);
+        let mut out = Vec::with_capacity(max_idx + 1);
+        out.push(("null device".to_string(), None));
+        for slot in devs.iter().skip(1).take(max_idx) {
+            match slot {
+                Some(s) => out.push((s.name.clone(), s.filepath.clone())),
+                None => out.push((String::new(), None)),
+            }
+        }
+        out
+    };
+    cx.scope(|cx, s| {
+        let mut list = s.root(cx, cx.nil());
+        for (name, fp) in snapshot.into_iter().rev() {
+            let item = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
+            if let Some(fp_str) = fp {
+                let fp_val =
+                    s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(fp_str.as_bytes(), Encoding::Native)))?;
+                robigo_rtbuiltins::attrib::set::set_attrib(cx, item, b"filepath", fp_val)?;
+            }
+            list = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(item.bind(cx), list.bind(cx))))?;
+        }
+        let sym_devs = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b".Devices")?.into())))?;
+        let base = s.root(cx, cx.base_env());
+        cx.define_var(sym_devs, list, base)
+    })
+}
+
+/// Set `.Device` to the `dev_num`-th entry of `.Devices`.
+fn sync_current_device_var(cx: &mut Cx, dev_num: c_int) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let devs = get_devices_var(cx, s)?;
+        let mut cur = devs.bind(cx);
+        for _ in 0..dev_num {
+            if let Some(p) = as_cons(cur) {
+                cur = p.cdr();
+            } else {
+                break;
+            }
+        }
+        let val = if let Some(p) = as_cons(cur) {
+            s.root(cx, p.car())
+        } else {
+            s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"null device", Encoding::Native)))?
+        };
+        set_device_var(cx, val)
+    })
+}
+
+/// `GEregisterWithDevice(dd)`: register all active graphics systems on `dd`.
+// R: engine.c:GEregisterWithDevice
+pub(crate) fn register_with_device(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<()> {
+    let callbacks: Vec<(usize, super::abi::GEcallback)> = {
+        let gs = graphics_state(cx);
+        let sys = gs.systems.borrow();
+        sys.iter().enumerate().filter_map(|(i, cb)| cb.map(|f| (i, f))).collect()
+    };
+    let nil = cx.nil().sexp();
+    for (i, cb) in callbacks {
+        // SAFETY: calloc'd GESystemDesc, freed in remove_device_impl.
+        let sd = unsafe { libc::calloc(1, std::mem::size_of::<GESystemDesc>()).cast::<GESystemDesc>() };
+        if sd.is_null() {
+            return Err(cx.error("unable to allocate memory (in GEregisterWithDevice)"));
+        }
+        // SAFETY: `sd` and `dd` are valid.
+        unsafe {
+            (*sd).callback = Some(cb);
+            (*dd).gesd[i] = sd;
+        }
+        // SAFETY: calling registered graphics system's `GE_InitState` callback.
+        unsafe {
+            cx.call_native6(
+                cb as *const c_void,
+                [GE_INIT_STATE as usize, dd as usize, nil.as_ptr() as usize, 0, 0, 0],
+                1 << 2,
+                Ret6::Word,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `nextDevice(from)`.
+// R: devices.c:nextDevice
+pub(crate) fn next_device_impl(cx: &Cx, from: c_int) -> c_int {
+    let gs = graphics_state(cx);
+    if gs.num_devices.get() == 1 {
+        return 0;
+    }
+    let devs = gs.devices.borrow();
+    let start = from.clamp(0, (R_MAX_DEVICES - 1) as c_int) as usize;
+    for (i, slot) in devs.iter().enumerate().skip(start + 1) {
+        if slot.is_some() {
+            return i as c_int;
+        }
+    }
+    for (i, slot) in devs.iter().enumerate().skip(1) {
+        if slot.is_some() {
+            return i as c_int;
+        }
+    }
+    0
+}
+
+/// `prevDevice(from)`.
+// R: devices.c:prevDevice
+pub(crate) fn prev_device_impl(cx: &Cx, from: c_int) -> c_int {
+    let gs = graphics_state(cx);
+    if gs.num_devices.get() == 1 {
+        return 0;
+    }
+    let devs = gs.devices.borrow();
+    let start = from.clamp(0, R_MAX_DEVICES as c_int) as usize;
+    for i in (1..start).rev() {
+        if devs[i].is_some() {
+            return i as c_int;
+        }
+    }
+    for i in (1..R_MAX_DEVICES).rev() {
+        if devs[i].is_some() {
+            return i as c_int;
+        }
+    }
+    0
+}
+
+/// `GEcurrentDevice()`: returns the active `GEDevDesc`, opening the default
+/// device (`getOption("device")`) if no device is active.
+// R: devices.c:GEcurrentDevice
+pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
+    let cur = graphics_state(cx).current_device.get();
+    if cur == 0 {
+        cx.scope(|cx, s| {
+            let defdev = robigo_rtbuiltins::options::get_option(cx, s, b"device")?;
+            let ty = defdev.bind(cx).sexptype();
+            if ty == STRSXP && defdev.bind(cx).len().unwrap_or(0) > 0 {
+                let name_bytes =
+                    defdev.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap().get(0).bytes().to_vec();
+                let dev_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&name_bytes)?.into())))?;
+                let call = s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang1(dev_sym.bind(cx))))?;
+                let global = s.root(cx, cx.global_env());
+                let found = s.capture(cx, |cx, o| cx.find_var(dev_sym, global, o))?;
+                if found.bind(cx).sexp() != cx.unbound().sexp() {
+                    let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, call, global, o))?;
+                } else {
+                    let gr_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"grDevices")?.into())))?;
+                    let ns_reg = s.root(cx, cx.namespace_registry());
+                    let ns = s.capture(cx, |cx, o| cx.find_var_in_frame3(ns_reg, gr_sym, false, o))?;
+                    if ns.bind(cx).sexptype() == ENVSXP {
+                        let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, call, ns, o))?;
+                    } else {
+                        return Err(cx.error("no active or default device"));
+                    }
+                }
+            } else if ty == CLOSXP {
+                let call = s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang1(defdev.bind(cx))))?;
+                let global = s.root(cx, cx.global_env());
+                let _ = s.capture(cx, |cx, o| robigo_rt::eval(cx, call, global, o))?;
+            } else {
+                return Err(cx.error("no active or default device"));
+            }
+            Ok(())
+        })?;
+        if graphics_state(cx).current_device.get() == 0 {
+            return Err(cx.error("unable to start device"));
+        }
+    }
+    let idx = graphics_state(cx).current_device.get() as usize;
+    let dd = graphics_state(cx).devices.borrow().get(idx).and_then(|s| s.as_ref()).map(|s| s.dd);
+    match dd {
+        Some(p) => Ok(p),
+        None => Err(cx.error("no active or default device")),
+    }
+}
+
+/// `selectDevice(devNum)`.
+// R: devices.c:selectDevice
+pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> {
+    let valid = if dev_num == 0 {
+        true
+    } else if dev_num > 0 && (dev_num as usize) < R_MAX_DEVICES {
+        graphics_state(cx).devices.borrow()[dev_num as usize].is_some()
+    } else {
+        false
+    };
+    if valid {
+        let old_idx = graphics_state(cx).current_device.get();
+        if old_idx > 0 {
+            // SAFETY: live GEDevDesc in active slot.
+            let old_dev = graphics_state(cx).devices.borrow()[old_idx as usize]
+                .as_ref()
+                .map(|s| unsafe { (*s.dd).dev })
+                .unwrap_or(std::ptr::null_mut());
+            if !old_dev.is_null() {
+                // SAFETY: live DevDesc.
+                call_dev_void(cx, unsafe { (*old_dev).deactivate }, old_dev)?;
+            }
+        }
+        graphics_state(cx).current_device.set(dev_num);
+        sync_current_device_var(cx, dev_num)?;
+        let gdd = current_device_impl(cx)?;
+        if !gdd.is_null() {
+            // SAFETY: live GEDevDesc.
+            let dev = unsafe { (*gdd).dev };
+            if !dev.is_null() {
+                // SAFETY: live DevDesc.
+                call_dev_void(cx, unsafe { (*dev).activate }, dev)?;
+            }
+        }
+        Ok(graphics_state(cx).current_device.get())
+    } else {
+        let next = next_device_impl(cx, dev_num);
+        select_device_impl(cx, next)
+    }
+}
+
+/// `removeDevice(devNum, findNext)`.
+// R: devices.c:removeDevice
+pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -> RResult<()> {
+    if dev_num <= 0 || (dev_num as usize) >= R_MAX_DEVICES {
+        return Ok(());
+    }
+    let slot_opt = graphics_state(cx).devices.borrow_mut()[dev_num as usize].take();
+    let Some(slot) = slot_opt else {
+        return Ok(());
+    };
+    let gdd = slot.dd;
+    let gs = graphics_state(cx);
+    gs.num_devices.set((gs.num_devices.get() - 1).max(1));
+
+    if find_next {
+        rebuild_devices_var(cx)?;
+        if dev_num == graphics_state(cx).current_device.get() {
+            let next = next_device_impl(cx, dev_num);
+            graphics_state(cx).current_device.set(next);
+            sync_current_device_var(cx, next)?;
+            if next > 0 {
+                // SAFETY: live GEDevDesc in active slot.
+                let next_dev = graphics_state(cx).devices.borrow()[next as usize]
+                    .as_ref()
+                    .map(|s| unsafe { (*s.dd).dev })
+                    .unwrap_or(std::ptr::null_mut());
+                if !next_dev.is_null() {
+                    // SAFETY: live DevDesc.
+                    call_dev_void(cx, unsafe { (*next_dev).activate }, next_dev)?;
+                }
+            }
+        }
+    }
+
+    // Finalise registered graphics systems on `gdd`, then close & free device.
+    if !gdd.is_null() {
+        let nil = cx.nil().sexp();
+        for i in 0..MAX_GRAPHICS_SYSTEMS {
+            // SAFETY: `gdd` is still allocated until freed below.
+            let sd = unsafe { (*gdd).gesd[i] };
+            if !sd.is_null() {
+                // SAFETY: valid GESystemDesc.
+                if let Some(cb) = unsafe { (*sd).callback } {
+                    // SAFETY: calling registered graphics system's `GE_FinaliseState` callback.
+                    let _ = unsafe {
+                        cx.call_native6(
+                            cb as *const c_void,
+                            [GE_FINALISE_STATE as usize, gdd as usize, nil.as_ptr() as usize, 0, 0, 0],
+                            1 << 2,
+                            Ret6::Word,
+                        )
+                    };
+                }
+                // SAFETY: `sd` was calloc'd in `register_with_device`.
+                unsafe {
+                    libc::free(sd.cast());
+                    (*gdd).gesd[i] = std::ptr::null_mut();
+                }
+            }
+        }
+        // SAFETY: live GEDevDesc.
+        let dev = unsafe { (*gdd).dev };
+        if !dev.is_null() {
+            // SAFETY: live DevDesc.
+            let _ = call_dev_void(cx, unsafe { (*dev).close }, dev);
+            // SAFETY: `dev` was calloc'd by `GEcreateDD` or device driver.
+            unsafe { libc::free(dev.cast()) };
+        }
+        // SAFETY: `gdd` was calloc'd by `GEcreateDevDesc`.
+        unsafe { libc::free(gdd.cast()) };
+    }
+    Ok(())
+}
+
+/// `KillAllDevices()`: shut down all open graphics devices at session exit
+/// before tempdir cleanup (R: `devices.c:KillAllDevices`).
+// R: devices.c:KillAllDevices
+pub(crate) fn kill_all_devices(cx: &mut Cx) {
+    if !super::state::is_initialized(cx) {
+        return;
+    }
+    for i in (1..R_MAX_DEVICES).rev() {
+        let _ = remove_device_impl(cx, i as c_int, false);
+    }
+    let gs = graphics_state(cx);
+    gs.current_device.set(0);
+    gs.num_devices.set(1);
+    let idx = gs.base_register_index.get();
+    if idx != -1 {
+        gs.systems.borrow_mut()[idx as usize] = None;
+        gs.base_register_index.set(-1);
+    }
+}
+
+/// `GEaddDevice(gdd)` with metadata `name` and optional `file`.
+// R: devices.c:GEaddDevice, GEaddDevice2f
+pub(crate) fn add_device_impl(cx: &mut Cx, gdd: *mut GEDevDesc, name: String, file: Option<String>) -> RResult<()> {
+    let old_idx = graphics_state(cx).current_device.get();
+    if old_idx > 0 {
+        // SAFETY: live GEDevDesc in active slot.
+        let old_dev = graphics_state(cx).devices.borrow()[old_idx as usize]
+            .as_ref()
+            .map(|s| unsafe { (*s.dd).dev })
+            .unwrap_or(std::ptr::null_mut());
+        if !old_dev.is_null() {
+            // SAFETY: live DevDesc.
+            call_dev_void(cx, unsafe { (*old_dev).deactivate }, old_dev)?;
+        }
+    }
+
+    // Find first free slot in 1..R_MAX_DEVICES.
+    let slot_idx = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        (1..R_MAX_DEVICES).find(|&i| devs[i].is_none())
+    };
+    let Some(idx) = slot_idx else {
+        return Err(cx.error("too many open devices"));
+    };
+
+    {
+        let gs = graphics_state(cx);
+        gs.devices.borrow_mut()[idx] = Some(DeviceSlot {
+            dd: gdd,
+            name: name.clone(),
+            filepath: file.clone(),
+            display_list_root: None,
+            dl_last_elt_root: None,
+            saved_snapshot_root: None,
+            event_env_root: None,
+        });
+        gs.current_device.set(idx as c_int);
+        gs.num_devices.set(gs.num_devices.get() + 1);
+    }
+
+    sync_device_roots(cx, gdd);
+    register_with_device(cx, gdd)?;
+    if !gdd.is_null() {
+        // SAFETY: live GEDevDesc.
+        let dev = unsafe { (*gdd).dev };
+        if !dev.is_null() {
+            // SAFETY: live DevDesc.
+            call_dev_void(cx, unsafe { (*dev).activate }, dev)?;
+        }
+    }
+
+    // Update `.Device` and `.Devices` in `baseenv()`.
+    cx.scope(|cx, s| {
+        let dev_val = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
+        if let Some(fp) = &file {
+            let fp_val = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(fp.as_bytes(), Encoding::Native)))?;
+            robigo_rtbuiltins::attrib::set::set_attrib(cx, dev_val, b"filepath", fp_val)?;
+        }
+        set_device_var(cx, dev_val)
+    })?;
+    rebuild_devices_var(cx)?;
+    init_display_list_impl(cx, gdd)?;
+    Ok(())
+}
+
+// ---- Leaf exports -----------------------------------------------------------
+
+/// `Rf_NoDevices()`: 1 if only null device is active, else 0.
+// R: devices.c:NoDevices
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_NoDevices() -> c_int {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe { robigo_rtcore::enter_leaf(|cx| (graphics_state(cx).num_devices.get() == 1) as c_int) }
+}
+
+/// `Rf_NumDevices()`: number of devices including null device (1..64).
+// R: devices.c:NumDevices
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_NumDevices() -> c_int {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).num_devices.get()) }
+}
+
+/// `Rf_curDevice()`: current device index (0 = null device).
+// R: devices.c:curDevice
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_curDevice() -> c_int {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe { robigo_rtcore::enter_leaf(|cx| graphics_state(cx).current_device.get()) }
+}
+
+/// `Rf_nextDevice(from)`.
+// R: devices.c:nextDevice
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_nextDevice(from: c_int) -> c_int {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe { robigo_rtcore::enter_leaf(|cx| next_device_impl(cx, from)) }
+}
+
+/// `Rf_prevDevice(from)`.
+// R: devices.c:prevDevice
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_prevDevice(from: c_int) -> c_int {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe { robigo_rtcore::enter_leaf(|cx| prev_device_impl(cx, from)) }
+}
+
+/// `GEgetDevice(i)`.
+// R: devices.c:GEgetDevice
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GEgetDevice(i: c_int) -> *mut GEDevDesc {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe {
+        robigo_rtcore::enter_leaf(|cx| {
+            if i <= 0 || (i as usize) >= R_MAX_DEVICES {
+                return std::ptr::null_mut();
+            }
+            graphics_state(cx).devices.borrow()[i as usize].as_ref().map_or(std::ptr::null_mut(), |s| s.dd)
+        })
+    }
+}
+
+/// `GEfreeDD(dd)`.
+// R: devices.c:GEfreeDD
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GEfreeDD(dd: *mut DevDesc) {
+    if !dd.is_null() {
+        // SAFETY: `dd` was allocated by `GEcreateDD`.
+        unsafe { libc::free(dd.cast()) };
+    }
+}
+
+// ---- Entry exports (may allocate or signal R errors) ------------------------
+
+entry! {
+    /// `R_CheckDeviceAvailable()`.
+    // R: devices.c:R_CheckDeviceAvailable
+    [0] fn R_CheckDeviceAvailable() -> () => |cx, _s| {
+        if graphics_state(cx).num_devices.get() >= R_MAX_DEVICES as c_int {
+            return Err(cx.error("too many open devices"));
+        }
+        Ok(())
+    }
+
+    /// `GEcreateDD()`: zero-initialized `DevDesc`.
+    // R: devices.c:GEcreateDD
+    [0] fn GEcreateDD() -> *mut c_void => |cx, _s| {
+        // SAFETY: zero-initialized allocation for C device driver.
+        let dd = unsafe { libc::calloc(1, std::mem::size_of::<DevDesc>()).cast::<DevDesc>() };
+        if dd.is_null() {
+            return Err(cx.error("not enough memory to allocate device (in GEcreateDD)"));
+        }
+        Ok(dd.cast())
+    }
+
+    /// `GEcreateDevDesc(dev)`.
+    // R: devices.c:GEcreateDevDesc
+    [1] fn GEcreateDevDesc(dev: *mut c_void) -> *mut c_void => |cx, s| {
+        // SAFETY: zero-initialized allocation for GEDevDesc.
+        let gdd = unsafe { libc::calloc(1, std::mem::size_of::<GEDevDesc>()).cast::<GEDevDesc>() };
+        if gdd.is_null() {
+            return Err(cx.error("not enough memory to allocate device (in GEcreateDevDesc)"));
+        }
+        let nil = cx.nil().sexp();
+        let dev_ptr = dev.cast::<DevDesc>();
+        let opt = robigo_rtbuiltins::options::get_option(cx, s, b"device.ask.default")?;
+        let ask = opt
+            .bind(cx)
+            .as_vector::<robigo_rtcore::Lgl>()
+            .filter(|v| v.len() == 1)
+            .map(|v| v.get(0).0 == 1)
+            .unwrap_or(false);
+        // SAFETY: `gdd` and `dev_ptr` are valid.
+        unsafe {
+            (*gdd).dev = dev_ptr;
+            (*gdd).display_list_on = if dev_ptr.is_null() { 0 } else { (*dev_ptr).display_list_on };
+            (*gdd).display_list = nil;
+            (*gdd).dl_last_elt = nil;
+            (*gdd).saved_snapshot = nil;
+            (*gdd).dirty = 0;
+            (*gdd).record_graphics = 1;
+            (*gdd).lock = 0;
+            (*gdd).ask = ask as c_int;
+            (*gdd).appending = 0;
+            if !dev_ptr.is_null() {
+                (*dev_ptr).event_env = nil;
+            }
+        }
+        Ok(gdd.cast())
+    }
+
+    /// `GEaddDevice2f(gdd, name, file)`.
+    // R: devices.c:GEaddDevice2f
+    [3] fn GEaddDevice2f(gdd: *mut c_void, name: *const c_char, file: *const c_char) -> () => |cx, _s| {
+        let name_s = if name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: non-null NUL-terminated C string.
+            unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+        };
+        let file_s = if file.is_null() {
+            None
+        } else {
+            // SAFETY: non-null NUL-terminated C string.
+            Some(unsafe { CStr::from_ptr(file) }.to_string_lossy().into_owned())
+        };
+        add_device_impl(cx, gdd.cast(), name_s, file_s)
+    }
+
+    /// `GEcurrentDevice()`.
+    // R: devices.c:GEcurrentDevice
+    [0] fn GEcurrentDevice() -> *mut c_void => |cx, _s| {
+        current_device_impl(cx).map(|p| p.cast())
+    }
+
+    /// `Rf_selectDevice(devNum)`.
+    // R: devices.c:selectDevice
+    [1] fn Rf_selectDevice(dev_num: c_int) -> c_int => |cx, _s| {
+        select_device_impl(cx, dev_num)
+    }
+
+    /// `Rf_killDevice(devNum)`.
+    // R: devices.c:killDevice
+    [1] fn Rf_killDevice(dev_num: c_int) -> () => |cx, _s| {
+        if dev_num > 0 && (dev_num as usize) < R_MAX_DEVICES {
+            // SAFETY: live GEDevDesc in active slot.
+            let locked = graphics_state(cx).devices.borrow()[dev_num as usize]
+                .as_ref()
+                .is_some_and(|s| !s.dd.is_null() && unsafe { (*s.dd).lock != 0 });
+            if locked {
+                cx.warning("can't shut down a locked device")?;
+                return Ok(());
+            }
+        }
+        remove_device_impl(cx, dev_num, true)
+    }
+
+    /// `GEkillDevice(gdd)`.
+    // R: devices.c:GEkillDevice
+    [1] fn GEkillDevice(gdd: *mut c_void) -> () => |cx, _s| {
+        let dd = gdd.cast::<GEDevDesc>();
+        // SAFETY: live GEDevDesc.
+        if !dd.is_null() && unsafe { (*dd).lock != 0 } {
+            cx.warning("can't shut down a locked device")?;
+            return Ok(());
+        }
+        let idx = find_device_index(graphics_state(cx), dd);
+        remove_device_impl(cx, idx, true)
+    }
+
+    /// `Rf_NewFrameConfirm(dd)`: in headless / non-interactive mode, no-op.
+    // R: devices.c:NewFrameConfirm
+    [1] fn Rf_NewFrameConfirm(dd: *mut c_void) -> () => |cx, _s| {
+        let dev = dd.cast::<DevDesc>();
+        if !dev.is_null() {
+            // SAFETY: live DevDesc callback.
+            if let Some(cb) = unsafe { (*dev).new_frame_confirm } {
+                // SAFETY: calling C new_frame_confirm callback.
+                let _ = unsafe { cx.call_native6(cb as *const c_void, [dev as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+            }
+        }
+        Ok(())
+    }
+
+    // ---- gevents.c ----------------------------------------------------------
+
+    /// `do_getGraphicsEvent(call, op, args, env)`.
+    // R: gevents.c:do_getGraphicsEvent
+    [4] fn do_getGraphicsEvent(_call: Sexp, _op: Sexp, _args: Sexp, _env: Sexp) -> Sexp => |cx, _s| {
+        Err(cx.error("no graphics event handlers are supported on this device"))
+    }
+
+    /// `do_getGraphicsEventEnv(call, op, args, env)`.
+    // R: gevents.c:do_getGraphicsEventEnv
+    [4] fn do_getGraphicsEventEnv(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
+        let first = as_cons(args.bind(cx)).map(|p| s.root(cx, p.car()));
+        let Some(first) = first else {
+            return Err(cx.error("invalid 'which' argument"));
+        };
+        let devnum = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, first)?;
+        if devnum == robigo_heap::NA_INTEGER || devnum < 1 || devnum >= R_MAX_DEVICES as c_int {
+            return Err(cx.error("invalid 'which' argument"));
+        }
+        let gdd = graphics_state(cx).devices.borrow()[devnum as usize]
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.dd);
+        if gdd.is_null() {
+            return Err(cx.error("graphics device is not active"));
+        }
+        // SAFETY: live GEDevDesc.
+        let ev = unsafe { if (*gdd).dev.is_null() { cx.nil().sexp() } else { (*(*gdd).dev).event_env } };
+        Ok(if ev.is_null() { cx.nil().sexp() } else { ev })
+    }
+
+    /// `do_setGraphicsEventEnv(call, op, args, env)`.
+    // R: gevents.c:do_setGraphicsEventEnv
+    [4] fn do_setGraphicsEventEnv(_call: Sexp, _op: Sexp, args: Sexp, _env: Sexp) -> Sexp => |cx, s| {
+        let parsed = as_cons(args.bind(cx)).and_then(|p1| {
+            as_cons(p1.cdr()).map(|p2| (s.root(cx, p1.car()), s.root(cx, p2.car())))
+        });
+        let Some((dn_r, new_env)) = parsed else {
+            return Err(cx.error("invalid arguments to setGraphicsEventEnv"));
+        };
+        let devnum = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, dn_r)?;
+        if devnum == robigo_heap::NA_INTEGER || devnum < 1 || devnum >= R_MAX_DEVICES as c_int {
+            return Err(cx.error("invalid 'which' argument"));
+        }
+        let gdd = graphics_state(cx).devices.borrow()[devnum as usize]
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.dd);
+        if gdd.is_null() {
+            return Err(cx.error("graphics device is not active"));
+        }
+        // SAFETY: live GEDevDesc.
+        let old_ev = unsafe { if (*gdd).dev.is_null() { cx.nil().sexp() } else { (*(*gdd).dev).event_env } };
+        // SAFETY: `old_ev` is a live SEXP rooted in `DeviceSlot` (or nil).
+        let old_root = s.root(cx, unsafe {
+            Ref::from_sexp(if old_ev.is_null() { cx.nil().sexp() } else { old_ev }, cx)
+        });
+        let new_sexp = new_env.bind(cx).sexp();
+        // SAFETY: live GEDevDesc.
+        unsafe {
+            if !(*gdd).dev.is_null() {
+                (*(*gdd).dev).event_env = new_sexp;
+            }
+        }
+        sync_device_roots(cx, gdd);
+        Ok(old_root.bind(cx).sexp())
+    }
+}
