@@ -277,19 +277,22 @@ fn locked_binding_write_is_not_swallowed() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S1: locked local binding must raise the exact VM error, not return a stale value.
+    // S1/S8: locked local binding must raise the exact VM error even after the
+    // loop compiles on iteration 1's back-edge.
     let code = r#"
         env_here <- function() .Internal(environment(NULL))
         f <- function() {
             x <- 0
             .Internal(lockBinding(quote(x), env_here()))
-            for (i in 1:5) x <- x + 1
+            for (i in 1:5) if (i > 1L) x <- x + 1
             x
         }
         f()
     "#;
-    assert_eq!(jit.err(code), vm.err(code));
-    assert!(jit.err(code).contains("locked binding"));
+    let err = jit.err(code);
+    assert_eq!(err, vm.err(code));
+    assert!(err.contains("locked binding"));
+    assert!(native_jit::stats(jit.cx()).loops_compiled >= 1);
 }
 
 #[test]
@@ -319,8 +322,9 @@ fn shadowed_operator_before_first_call_prevents_native_self_call() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S3: `-` shadowed BEFORE the first call to `fib` must not be bypassed by
-    // recursive argument lowering.
+    // S3/S9: `-` shadowed BEFORE the first call to `fib` must not be bypassed
+    // by recursive argument lowering, and restoring `-` must still allow `fib`
+    // to compile and execute natively.
     let code = r#"
         `-` <- function(a, b) 0
         fib <- function(n) if (n < 2) n else fib(n - 1) + fib(n - 2)
@@ -329,6 +333,14 @@ fn shadowed_operator_before_first_call_prevents_native_self_call() {
     "#;
     assert_eq!(jit.val(code), real(0.0));
     assert_eq!(jit.val(code), vm.val(code));
+
+    let restore = r#"
+        `-` <- .Primitive("-")
+        g()
+    "#;
+    assert_eq!(jit.val(restore), real(8.0 * 5.0));
+    assert_eq!(jit.val(restore), vm.val(restore));
+    assert!(native_jit::stats(jit.cx()).closure_entries >= 1);
 }
 
 #[test]

@@ -276,6 +276,13 @@ unsafe fn try_call_hot(
             }
             return false;
         };
+        // S9: Dynamic enclosure operator shadow is a retryable fallback (do not
+        // permanently mark `MARK_NATIVE_REJECT` or `ClosureEntry::Rejected`).
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
+        let cloenv = unsafe { fun.tag() };
+        if !plan.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv)) {
+            return false;
+        }
         ensure_engine(cx);
         let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
         let mut inner = eng.inner.borrow_mut();
@@ -648,10 +655,8 @@ unsafe fn analyze_closure(
                     if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
                         return None;
                     }
-                    // SAFETY: `a.car()` is a live argument expression in `call`; `fun.tag()` is `fun`'s enclosure.
-                    let e = unsafe {
-                        parse_self_arg_expr(cx, fun.tag(), a.car(), &shape_syms, &slot_types, &mut guard_syms)
-                    }?;
+                    // SAFETY: `a.car()` is a live argument expression in `call`.
+                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types, &mut guard_syms) }?;
                     exprs.push(e);
                     // SAFETY: `a` is a live pairlist node.
                     a = unsafe { a.cdr() };
@@ -915,10 +920,9 @@ unsafe fn analyze_closure(
 }
 
 /// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
-/// verifying every lowered operator resolves to base's binding in `cloenv` and is not shadowed.
+/// recording every lowered operator symbol in `guard_syms` for dynamic base-binding checks.
 unsafe fn parse_self_arg_expr(
     cx: &Cx,
-    cloenv: Sexp,
     expr: Sexp,
     shape_syms: &[Sexp],
     slot_types: &[Option<JType>],
@@ -947,9 +951,9 @@ unsafe fn parse_self_arg_expr(
                 if head.typ() != SYMSXP {
                     return None;
                 }
-                // S3: Reject if the operator is shadowed by a formal/local or
-                // does not resolve to base's binding in `cloenv`.
-                if shape_syms.contains(&head) || !super::loops::base_guard_ok(cx, head, cloenv) {
+                // Static reject if the operator is shadowed by a formal/local.
+                // Dynamic enclosure shadowing is checked as a retryable guard in `try_call_hot`.
+                if shape_syms.contains(&head) {
                     return None;
                 }
                 let st = crate::prims::state(cx);
@@ -966,7 +970,7 @@ unsafe fn parse_self_arg_expr(
                     if a1.cdr() != nil {
                         return None;
                     }
-                    return parse_self_arg_expr(cx, cloenv, a1.car(), shape_syms, slot_types, guard_syms);
+                    return parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms);
                 }
                 let op = match def.name {
                     "+" => PLUSOP,
@@ -975,7 +979,7 @@ unsafe fn parse_self_arg_expr(
                     "/" => DIVOP,
                     _ => return None,
                 };
-                let e1 = parse_self_arg_expr(cx, cloenv, a1.car(), shape_syms, slot_types, guard_syms)?;
+                let e1 = parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms)?;
                 let a2 = a1.cdr();
                 if a2 == nil {
                     if op == PLUSOP || op == MINUSOP {
@@ -986,7 +990,7 @@ unsafe fn parse_self_arg_expr(
                 if a2.typ() != LISTSXP || a2.tag() != nil || a2.cdr() != nil {
                     return None;
                 }
-                let e2 = parse_self_arg_expr(cx, cloenv, a2.car(), shape_syms, slot_types, guard_syms)?;
+                let e2 = parse_self_arg_expr(cx, a2.car(), shape_syms, slot_types, guard_syms)?;
                 Some(SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)))
             }
             _ => None,
