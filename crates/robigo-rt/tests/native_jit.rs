@@ -18,6 +18,12 @@ fn eager_verify_cfg() -> Config {
     Config { eager: true, verify: true, ..Config::default() }
 }
 
+/// True when `ROBIGO_MATERIALIZE=1` is set in the process environment (under
+/// which native closure compilation is intentionally bypassed).
+fn materialize_env() -> bool {
+    std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| v == "1")
+}
+
 #[test]
 fn zero_startup_engine_overhead() {
     let mut s = Session::new(Profile::Bc);
@@ -200,8 +206,10 @@ fn hot_self_recursive_fib_and_rebind_invalidation() {
     let call_dbl = "g <- function() { s <- 0; for (i in 1:5) s <- s + fib(18); s }; g()";
     assert_eq!(jit.val(call_dbl), real(2584.0 * 5.0));
     assert_eq!(jit.val(call_dbl), vm.val(call_dbl));
-    assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
-    assert!(native_jit::stats(jit.cx()).closure_entries >= 1);
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+        assert!(native_jit::stats(jit.cx()).closure_entries >= 1);
+    }
 
     // NaN argument must bail cleanly and produce GNU R's exact error.
     assert_eq!(jit.err("fib(NA_real_)"), vm.err("fib(NA_real_)"));
@@ -236,7 +244,9 @@ fn environment_mutation_invalidates_native_closure() {
     let warm = "g <- function() { s <- 0; for (i in 1:5) s <- s + h(10); s }; g()";
     assert_eq!(jit.val(warm), real(55.0 * 5.0));
     assert_eq!(jit.val(warm), vm.val(warm));
-    assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+    }
 
     // Mutating `environment(h)` must invalidate the compiled native code and
     // resolve `h` in the new environment.
@@ -262,7 +272,9 @@ fn shadowed_builtin_invalidates_native_closure() {
     "#;
     assert_eq!(jit.val(def), real(21.0 * 5.0));
     assert_eq!(jit.val(def), vm.val(def));
-    assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
+    }
 
     // Shadowing `+` in `.GlobalEnv` after `f` is already byte-compiled: GNU R's
     // byte-code compiler lowers `+` to `ADD_OP` (without `BASEGUARD`), so both
@@ -343,7 +355,9 @@ fn shadowed_operator_before_first_call_prevents_native_self_call() {
     "#;
     assert_eq!(jit.val(restore), real(8.0 * 5.0));
     assert_eq!(jit.val(restore), vm.val(restore));
-    assert!(native_jit::stats(jit.cx()).closure_entries >= 1);
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).closure_entries >= 1);
+    }
 }
 
 #[test]
