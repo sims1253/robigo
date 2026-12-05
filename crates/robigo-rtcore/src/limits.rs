@@ -523,11 +523,12 @@ impl Cx {
     }
 
     /// Whether a user interrupt (a SIGINT or [`Cx::set_interrupt_pending`])
-    /// is waiting and interrupts are not suspended, without consuming it.
+    /// or active time limit is waiting and interrupts are not suspended,
+    /// without consuming it.
     #[inline(always)]
     pub fn has_pending_interrupt(&self) -> bool {
         let st = self.ctxs();
-        !st.intr_suspended.get() && (st.intr_pending.get() || SIGINT.load(Ordering::Relaxed))
+        !st.intr_suspended.get() && (st.intr_flags.get() != 0 || SIGINT.load(Ordering::Relaxed))
     }
 
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
