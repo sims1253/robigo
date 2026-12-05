@@ -65,7 +65,9 @@ fn main() {
         }
     }
     let home = init_r_home();
-    std::process::exit(run(std::env::args_os().skip(1).collect(), &home));
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from("robigo-rt"));
+    std::process::exit(run(argv0, raw_args.collect(), &home));
 }
 
 /// The `R_HOME` in effect, and where it came from.
@@ -268,7 +270,118 @@ fn common_option(b: &[u8]) -> bool {
     ) || b.starts_with(b"--default-packages=")
 }
 
-fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
+/// Build the `commandArgs()` vector for R or Rscript mode.
+// R: unix/Rscript.c:main, CommandLineArgs.c:R_set_command_line_arguments
+fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mode: bool) -> Vec<Vec<u8>> {
+    let mut out = vec![argv0.as_bytes().to_vec()];
+    if !r_mode {
+        out.push(b"--no-echo".to_vec());
+        out.push(b"--no-restore".to_vec());
+        let mut e_mode = false;
+        let mut i0: isize = -1;
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"-e" {
+                e_mode = true;
+                out.push(b"-e".to_vec());
+                if let Some(e) = raw.get(k + 1) {
+                    out.push(e.as_bytes().to_vec());
+                }
+                i0 = k as isize + 1;
+                k += 2;
+                continue;
+            }
+            if e_mode {
+                break;
+            }
+            if !b.starts_with(b"--") {
+                break;
+            }
+            if b == b"--verbose" || b.starts_with(b"--default-packages=") {
+                i0 = k as isize;
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            i0 = k as isize;
+            k += 1;
+        }
+        if !e_mode && i0 + 1 < raw.len() as isize {
+            let mut f = b"--file=".to_vec();
+            f.extend_from_slice(raw[(i0 + 1) as usize].as_bytes());
+            out.push(f);
+        }
+        let user = (if e_mode { i0 + 1 } else { i0 + 2 }) as usize;
+        if user < raw.len() {
+            out.push(b"--args".to_vec());
+            out.extend(raw[user..].iter().map(|a| a.as_bytes().to_vec()));
+        }
+    } else {
+        // R: scripts/R.sh.in escapes spaces as `~+~` in `-f`/`--file=`, and
+        // spaces/newlines/tabs as `~+~`/`~n~`/`~t~` in `-e`, before `--args`.
+        let esc_spaces = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                if c == b' ' {
+                    v.extend_from_slice(b"~+~");
+                } else {
+                    v.push(c);
+                }
+            }
+            v
+        };
+        let esc_expr = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                match c {
+                    b' ' => v.extend_from_slice(b"~+~"),
+                    b'\n' => v.extend_from_slice(b"~n~"),
+                    b'\t' => v.extend_from_slice(b"~t~"),
+                    _ => v.push(c),
+                }
+            }
+            v
+        };
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"--args" {
+                out.extend(raw[k..].iter().map(|a| a.as_bytes().to_vec()));
+                break;
+            }
+            if b == b"-e"
+                && let Some(e) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_expr(e.as_bytes()));
+                k += 2;
+                continue;
+            }
+            if b == b"-f"
+                && let Some(f) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_spaces(f.as_bytes()));
+                k += 2;
+                continue;
+            }
+            if let Some(rest) = b.strip_prefix(b"--file=") {
+                let mut v = b"--file=".to_vec();
+                v.extend_from_slice(&esc_spaces(rest));
+                out.push(v);
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            k += 1;
+        }
+    }
+    out
+}
+
+fn run(argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
+    let raw_args = args.clone();
     // Rf_initialize_R's system Renviron, before the options are read
     // (not read from a tree that is not there: the start stops at the
     // check below, after the options as R's script checks R_HOME after its
@@ -542,6 +655,9 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
         std::process::exit(2);
     }
     robigo_rt::install(cx);
+    // Install `CommandArgs` after `robigo_rt::install` so `RtState` stays at
+    // `ext_index[0]` (every hot `prims::state(cx)` lookup scans `ext_index`).
+    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
     // R_Interactive, as Rf_initialize_R left it, before base and the profiles
     robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
     // `.Call` and `dyn.load`, before base binds its stubs
@@ -712,5 +828,35 @@ mod tests {
                 .ends_with(&format!("(scripts/rt-home-db.sh --robigo-rt {})", shell_word(exe.to_str().unwrap())))
         );
         assert_eq!(missing_tree(&RHome::Given(h), Boot::Rdb), None);
+    }
+
+    #[test]
+    fn build_command_args_shapes_rscript_and_r_modes() {
+        let os = |xs: &[&str]| -> Vec<std::ffi::OsString> { xs.iter().map(std::ffi::OsString::from).collect() };
+        let strs = |v: Vec<Vec<u8>>| -> Vec<String> { v.into_iter().map(|b| String::from_utf8(b).unwrap()).collect() };
+
+        // Rscript -e mode with user trailing args
+        assert_eq!(
+            strs(build_command_args(std::ffi::OsStr::new("R"), &os(&["--vanilla", "-e", "1+1", "a", "b"]), false)),
+            vec!["R", "--no-echo", "--no-restore", "--vanilla", "-e", "1+1", "--args", "a", "b"]
+        );
+        // Rscript file mode drops --verbose and --default-packages=, emits --file= and --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["--verbose", "--default-packages=base", "script.R", "x", "y"]),
+                false
+            )),
+            vec!["R", "--no-echo", "--no-restore", "--file=script.R", "--args", "x", "y"]
+        );
+        // R mode escapes spaces/tabs/newlines in -e, spaces only in -f/--file=, stops at --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["-e", "a b\tc\nd", "-f", "my file.R", "--file=a b.R", "--args", "k v"]),
+                true
+            )),
+            vec!["R", "-e", "a~+~b~t~c~n~d", "-f", "my~+~file.R", "--file=a~+~b.R", "--args", "k v"]
+        );
     }
 }

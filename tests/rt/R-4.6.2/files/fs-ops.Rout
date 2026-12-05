@@ -1,0 +1,40 @@
+[1]  0 -1 -1
+[1] 0
+[1] 0
+[1] "invalid 'mode' argument"
+[1] "invalid 'names' argument"
+[1] TRUE
+[1] FALSE
+[1] TRUE
+[1] "hello" "world"
+[1] TRUE
+[1] "nested content"
+logical(0)
+[1] TRUE
+[1] TRUE
+[1] FALSE
+[1] TRUE
+[1] TRUE
+[1] ""
+[1] TRUE
+[1] TRUE
+[1] ""       "nested"
+[1] "nested"
+[1] "<SUB1>"        "<SUB1>/nested"
+character(0)
+[1] "octmode"
+[1] TRUE
+[1] FALSE
+[1] "27"
+[1] TRUE
+HDR
+
+line one
+
+[1] FALSE
+[1] 0
+[1] FALSE FALSE
+[1] 0
+[1] 1
+[1] 0
+[1] FALSE

@@ -183,6 +183,12 @@ pub struct Isolate {
     pub(crate) seq_recycle_warned: Cell<bool>,
     /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
     pub(crate) cpoly_relstp: Cell<f64>,
+    /// True once `setTimeLimit`/`setSessionTimeLimit` has configured a limit.
+    pub(crate) time_limits_configured: Cell<bool>,
+    /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
+    /// (`limits.rs`, `sysutils.c`). Kept at the tail so hot `Isolate` fields
+    /// (`roots`, etc.) keep their offsets.
+    pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
 }
 
 /// The isolate's precise roots: the live object slots of the value stack,
@@ -1523,6 +1529,8 @@ impl OwnedIsolate {
                 warnings: Warnings::default(),
                 capi,
             }),
+            time_limits_configured: Cell::new(false),
+            time_limits: Cell::new(crate::limits::TimeLimits::new()),
         });
         let iso = NonNull::from(Box::leak(iso));
         // SAFETY: the isolate is boxed and never moves; nothing else refers

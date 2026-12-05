@@ -16,6 +16,56 @@ use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
+/// (`sysutils.c`: `cpuLimit`, `elapsedLimit`, `cpuLimitValue`,
+/// `elapsedLimitValue`, `cpuLimit2`, `elapsedLimit2`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimeLimits {
+    start_time: f64,
+    cpu_limit: f64,
+    elapsed_limit: f64,
+    cpu_limit_value: f64,
+    elapsed_limit_value: f64,
+    cpu_limit2: f64,
+    elapsed_limit2: f64,
+    check_count: u8,
+    check_time: f64,
+}
+
+impl TimeLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            start_time: current_time_secs(),
+            cpu_limit: -1.0,
+            elapsed_limit: -1.0,
+            cpu_limit_value: -1.0,
+            elapsed_limit_value: -1.0,
+            cpu_limit2: -1.0,
+            elapsed_limit2: -1.0,
+            check_count: 0,
+            check_time: 0.0,
+        }
+    }
+}
+
+/// Wall-clock seconds since UNIX epoch (`times.c:currentTime`), 0.0 under Miri.
+fn current_time_secs() -> f64 {
+    if cfg!(miri) {
+        return 0.0;
+    }
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64,
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                -(d.as_secs() as f64)
+            } else {
+                -(d.as_secs() as f64 + 1.0) + 1e-9 * (1_000_000_000 - d.subsec_nanos()) as f64
+            }
+        }
+    }
+}
+
 /// `Cstack_info()`'s numbers ([`Cx::c_stack_info`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CStackInfo {
@@ -266,23 +316,190 @@ impl Cx {
     /// Mark a user interrupt pending (`R_interrupts_pending = 1`, what the
     /// SIGINT handler does): the next poll takes it.
     pub fn set_interrupt_pending(&mut self) {
-        self.ctxs().intr_pending.set(true);
+        let st = self.ctxs();
+        st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
     }
 
     /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
-    /// interrupts are suspended, take a pending interrupt (a SIGINT
+    /// interrupts are suspended (`R_interrupts_suspended`), check time limits
+    /// (`R_CheckTimeLimits`) and take a pending interrupt (a SIGINT
     /// [`note_sigint`] noted, or [`Cx::set_interrupt_pending`]) through the
-    /// isolate's interrupt hook ([`crate::Hooks::interrupt`], `onintr`):
-    /// the condition system's handlers, then its jump to the top level, or
-    /// `Ok` when a handler invoked the `resume` restart.
+    /// isolate's interrupt hook ([`crate::Hooks::interrupt`], `onintr`): the
+    /// condition system's handlers, then its jump to the top level, or `Ok`
+    /// when a handler invoked the `resume` restart.
     pub fn check_user_interrupt(&mut self) -> RResult<()> {
         self.check_c_stack()?;
-        // R: errors.c:R_CheckUserInterrupt, onintrEx
-        if !self.take_user_interrupt() {
+        let st = self.ctxs();
+        // handleInterrupt's R_interrupts_pending = 1, from the signal
+        if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+        }
+        let flags = st.intr_flags.get();
+        // Fast path: 1-byte load on `Contexts`, never touching `TimeLimits`
+        // unless a time limit or interrupt is actually active.
+        if flags == 0 || st.intr_suspended.get() {
             return Ok(());
         }
+        self.check_user_interrupt_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_user_interrupt_slow(&mut self) -> RResult<()> {
+        // R: errors.c:R_CheckUserInterrupt — R_ProcessEvents (time limits)
+        // runs before checking R_interrupts_pending.
+        if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) != 0 {
+            self.check_time_limits_slow()?;
+        }
+        let st = self.ctxs();
+        let flags = st.intr_flags.get();
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
+            return Ok(());
+        }
+        st.intr_flags.set(flags & !INTR_PENDING);
         let hook = self.iso().hooks.get().interrupt;
         hook(self)
+    }
+
+    /// `R_getProcTime(data)`: `[user.self, sys.self, elapsed, user.child, sys.child]`.
+    // R: unix/sys-unix.c:R_getProcTime
+    pub fn proc_time(&self) -> [f64; 5] {
+        let start = self.iso().time_limits.get().start_time;
+        let et = current_time_secs() - start;
+        let elapsed = 1e-3 * (1000.0 * et).round_ties_even();
+        let (u_self, s_self, u_child, s_child) = crate::clib::getrusage_times();
+        [u_self, s_self, elapsed, u_child, s_child]
+    }
+
+    fn set_time_limit_active(&self, active: bool) {
+        let st = self.ctxs();
+        let flags = st.intr_flags.get();
+        st.intr_flags.set(if active { flags | TIME_LIMIT_ACTIVE } else { flags & !TIME_LIMIT_ACTIVE });
+    }
+
+    /// `resetTimeLimits()`: recompute active `elapsedLimit` and `cpuLimit` from
+    /// the configured per-expression and session limits. Called at the start of
+    /// each top-level REPL iteration (`repl.rs`, matching `main.c:R_ReplIteration`).
+    // R: sysutils.c:resetTimeLimits
+    pub fn reset_time_limits(&self) {
+        if !self.iso().time_limits_configured.get() && (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
+            return;
+        }
+        let mut tl = self.iso().time_limits.get();
+        if tl.cpu_limit_value <= 0.0
+            && tl.elapsed_limit_value <= 0.0
+            && tl.cpu_limit2 <= 0.0
+            && tl.elapsed_limit2 <= 0.0
+        {
+            tl.cpu_limit = -1.0;
+            tl.elapsed_limit = -1.0;
+            self.iso().time_limits.set(tl);
+            self.iso().time_limits_configured.set(false);
+            self.set_time_limit_active(false);
+            return;
+        }
+        let data = self.proc_time();
+        tl.elapsed_limit = if tl.elapsed_limit_value > 0.0 { data[2] + tl.elapsed_limit_value } else { -1.0 };
+        if tl.elapsed_limit2 > 0.0 && (tl.elapsed_limit <= 0.0 || tl.elapsed_limit2 < tl.elapsed_limit) {
+            tl.elapsed_limit = tl.elapsed_limit2;
+        }
+        tl.cpu_limit =
+            if tl.cpu_limit_value > 0.0 { data[0] + data[1] + data[3] + data[4] + tl.cpu_limit_value } else { -1.0 };
+        if tl.cpu_limit2 > 0.0 && (tl.cpu_limit <= 0.0 || tl.cpu_limit2 < tl.cpu_limit) {
+            tl.cpu_limit = tl.cpu_limit2;
+        }
+        let active = tl.cpu_limit > 0.0 || tl.elapsed_limit > 0.0;
+        self.iso().time_limits.set(tl);
+        self.set_time_limit_active(active);
+    }
+
+    /// `do_setTimeLimit` state update.
+    // R: sysutils.c:do_setTimeLimit
+    pub fn set_time_limit(&self, cpu: f64, elapsed: f64, transient: bool) {
+        let mut tl = self.iso().time_limits.get();
+        let (old_cpu, old_elapsed) = (tl.cpu_limit_value, tl.elapsed_limit_value);
+        tl.cpu_limit_value = if cpu.is_finite() && cpu > 0.0 { cpu } else { -1.0 };
+        tl.elapsed_limit_value = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { -1.0 };
+        self.iso().time_limits.set(tl);
+        self.iso().time_limits_configured.set(true);
+        self.reset_time_limits();
+        if transient {
+            let mut tl = self.iso().time_limits.get();
+            tl.cpu_limit_value = old_cpu;
+            tl.elapsed_limit_value = old_elapsed;
+            self.iso().time_limits.set(tl);
+        }
+    }
+
+    /// `do_setSessionTimeLimit` state update.
+    // R: sysutils.c:do_setSessionTimeLimit
+    pub fn set_session_time_limit(&self, cpu: f64, elapsed: f64) {
+        let data = self.proc_time();
+        let mut tl = self.iso().time_limits.get();
+        tl.cpu_limit2 = if cpu.is_finite() && cpu > 0.0 { cpu + data[0] + data[1] + data[3] + data[4] } else { -1.0 };
+        tl.elapsed_limit2 = if elapsed.is_finite() && elapsed > 0.0 { elapsed + data[2] } else { -1.0 };
+        self.iso().time_limits.set(tl);
+        self.iso().time_limits_configured.set(true);
+    }
+
+    /// `R_CheckTimeLimits()`: raise GNU R's time-limit error when the active
+    /// elapsed or CPU limit has been exceeded.
+    // R: sysutils.c:R_CheckTimeLimits
+    #[inline]
+    pub fn check_time_limits(&mut self) -> RResult<()> {
+        if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
+            return Ok(());
+        }
+        self.check_time_limits_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_time_limits_slow(&mut self) -> RResult<()> {
+        const TIME_CHECK_SKIP: u8 = 5;
+        const TIME_CHECK_DELTA: f64 = 0.05;
+        let mut tl = self.iso().time_limits.get();
+        if tl.check_count < TIME_CHECK_SKIP {
+            tl.check_count += 1;
+            self.iso().time_limits.set(tl);
+            return Ok(());
+        }
+        tl.check_count = 0;
+        let tm = current_time_secs();
+        if tm < tl.check_time {
+            self.iso().time_limits.set(tl);
+            return Ok(());
+        }
+        tl.check_time = tm + TIME_CHECK_DELTA;
+        self.iso().time_limits.set(tl);
+
+        let data = self.proc_time();
+        let cpu = data[0] + data[1] + data[3] + data[4];
+        if tl.elapsed_limit > 0.0 && data[2] > tl.elapsed_limit {
+            tl.cpu_limit = -1.0;
+            tl.elapsed_limit = -1.0;
+            self.set_time_limit_active(false);
+            if tl.elapsed_limit2 > 0.0 && data[2] > tl.elapsed_limit2 {
+                tl.elapsed_limit2 = -1.0;
+                self.iso().time_limits.set(tl);
+                return Err(self.error("reached session elapsed time limit"));
+            }
+            self.iso().time_limits.set(tl);
+            return Err(self.error("reached elapsed time limit"));
+        }
+        if tl.cpu_limit > 0.0 && cpu > tl.cpu_limit {
+            tl.cpu_limit = -1.0;
+            tl.elapsed_limit = -1.0;
+            self.set_time_limit_active(false);
+            if tl.cpu_limit2 > 0.0 && cpu > tl.cpu_limit2 {
+                tl.cpu_limit2 = -1.0;
+                self.iso().time_limits.set(tl);
+                return Err(self.error("reached session CPU time limit"));
+            }
+            self.iso().time_limits.set(tl);
+            return Err(self.error("reached CPU time limit"));
+        }
+        Ok(())
     }
 
     /// Take a pending user interrupt (a SIGINT [`note_sigint`] noted, or
@@ -295,12 +512,13 @@ impl Cx {
         let st = self.ctxs();
         // handleInterrupt's R_interrupts_pending = 1, from the signal
         if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
-            st.intr_pending.set(true);
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
         }
-        if st.intr_suspended.get() || !st.intr_pending.get() {
+        let flags = st.intr_flags.get();
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
             return false;
         }
-        st.intr_pending.set(false);
+        st.intr_flags.set(flags & !INTR_PENDING);
         true
     }
 
@@ -311,6 +529,9 @@ impl Cx {
         self.exit(Exit::new(ExitKind::Interrupt))
     }
 }
+
+const INTR_PENDING: u8 = 1 << 0;
+const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
 
 /// A SIGINT arrived and no poll has taken it yet: process state, as a
 /// signal is the process's ([`note_sigint`]).
