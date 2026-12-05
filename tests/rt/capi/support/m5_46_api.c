@@ -5,7 +5,14 @@
 #include <string.h>
 #include <R.h>
 #include <Rinternals.h>
-#include <Rmath.h>
+
+/* Declared directly rather than via <Rmath.h> (generated at configure time,
+ * absent from GNU R's raw src/include used by scripts/rt-capi-build.sh). */
+extern double R_pow(double x, double y);
+extern double R_pow_di(double x, int n);
+extern double Rf_fmin2(double x, double y);
+extern double Rf_fmax2(double x, double y);
+extern int Rf_imin2(int x, int y);
 
 /* ---- Resizable vectors -------------------------------------------------- */
 
@@ -198,9 +205,9 @@ SEXP rt_m5_misc(void)
     SEXP num = PROTECT(allocVector(REALSXP, 5));
     SET_REAL_ELT(num, 0, R_pow(2.0, 10.0));
     SET_REAL_ELT(num, 1, R_pow_di(3.0, 4));
-    SET_REAL_ELT(num, 2, fmin2(5.0, 2.0));
-    SET_REAL_ELT(num, 3, fmax2(5.0, 2.0));
-    SET_REAL_ELT(num, 4, (double) imin2(9, 4));
+    SET_REAL_ELT(num, 2, Rf_fmin2(5.0, 2.0));
+    SET_REAL_ELT(num, 3, Rf_fmax2(5.0, 2.0));
+    SET_REAL_ELT(num, 4, (double) Rf_imin2(9, 4));
 
     SEXP flags = PROTECT(allocVector(LGLSXP, 5));
     SET_LOGICAL_ELT(flags, 0, R_IsNA(NA_REAL));

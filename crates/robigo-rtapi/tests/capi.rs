@@ -524,9 +524,11 @@ fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
 
 /// L8's allocation parity, by experiment A's method: an external pointer
 /// held only by a C local is finalized if, and only if, the export called
-/// next collects (one is due). GNU R allocates on none of these paths, so
-/// none may collect here; a new name, a cons and `R_tryEval` of a constant
-/// (its `R_PreserveObject` of the value) do allocate.
+/// next collects (one is due). The first loop covers paths GNU R serves
+/// without allocating (none may collect here); the second covers paths that
+/// allocate in GNU R (a new name, cons, `R_tryEval`, resizable/matrix/named
+/// allocators, list/lang builders, `ScalarRaw`/`ScalarComplex`, `R_mkClosure`,
+/// `R_getAttribNames`, `namesgets` null) and must collect when due.
 #[test]
 fn paths_gnu_r_serves_without_allocating_never_collect() {
     booted(|| {

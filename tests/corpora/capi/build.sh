@@ -33,6 +33,7 @@ is_r45_only() {
 }
 
 if [ "${ROBIGO_RUNTIME:-}" = "rt" ]; then
+  trap 'rm -f support/*.so.tmp.$$' EXIT
   rsrc=$("$root/scripts/r-src.sh")
   cc=${CC:-cc}
   # Prefer the generated headers from .robigo/rt-home-db/include or
@@ -56,6 +57,8 @@ if [ "${ROBIGO_RUNTIME:-}" = "rt" ]; then
       continue
     fi
     so="${c%.c}.so"
+    # Note: compares against the C source and robigo's own headers only;
+    # pinned GNU R headers under $rsrc/$rt_inc change via $built_with above.
     if [ "$so" -nt "$c" ] && [ "$so" -nt "$root/crates/robigo-rtapi/include/Rinternals.h" ] &&
        [ "$so" -nt "$root/crates/robigo-rtcore/include/robigo_capi.h" ]; then
       continue
@@ -101,8 +104,9 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$built_with" ]; then
   rm -f support/*.o support/*.so
   echo "$built_with" > "$stamp"
 fi
+gated=$(sed -n 's/^gated=//p' "$root/scripts/oracle-versions")
 for c in support/*.c; do
-  if [ "${ROBIGO_R_VERSION:-4.5.0}" != "4.5.0" ] && is_r45_only "$c"; then
+  if [ "${ROBIGO_R_VERSION:-$gated}" != "$gated" ] && is_r45_only "$c"; then
     rm -f "${c%.c}.o" "${c%.c}.so"
     continue
   fi

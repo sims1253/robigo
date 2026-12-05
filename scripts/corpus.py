@@ -589,14 +589,16 @@ def cmd_record(a):
         # Skip cases whose support .c source failed to compile under this R version
         # (e.g. R 4.5-only C API tests that do not compile on R 4.6 headers).
         sdir = os.path.join(cdir(a.name), conf["support"])
-        cases = [
-            c for c in cases
-            if all(
-                os.path.exists(os.path.join(sdir, f"{m}.so")) or not os.path.exists(os.path.join(sdir, f"{m}.c"))
-                for m in re.findall(rb'dyn\.load\(["\']([^"\']+)\.so["\']\)', c[1])
-                for m in (m.decode("utf-8", "replace"),)
+
+        def libs_built(src):
+            libs = [m.decode("utf-8", "replace")
+                    for m in re.findall(rb'dyn\.load\(["\']([^"\']+)\.so["\']\)', src)]
+            return all(
+                os.path.exists(os.path.join(sdir, f"{lib}.so")) or not os.path.exists(os.path.join(sdir, f"{lib}.c"))
+                for lib in libs
             )
-        ]
+
+        cases = [c for c in cases if libs_built(c[1])]
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c[0])]
