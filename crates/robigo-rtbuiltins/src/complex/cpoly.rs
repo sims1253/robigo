@@ -20,21 +20,22 @@ const BASE: f64 = 2.0;
 const COSR: f64 = -0.06975647374412529990;
 const SINR: f64 = 0.99756405025982424767;
 
-// C's `vrshft` keeps `relstp` in a function-static that persists across
-// calls; keeping that value too avoids diverging when a call starts with
-// h(s) == 0 at the first iterate.
-thread_local! {
-    static RELSTP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
-}
-
 /// Find the zeros of the polynomial whose coefficients, in order of
 /// decreasing powers, are `opr[i] + opi[i]*I` for `i in 0..=degree`.
 ///
-/// `zeror`/`zeroi` receive `degree` zeros. Returns `true` when the root
-/// finder failed (R's `fail`), which `do_polyroot` turns into the error
-/// "root finding code failed".
+/// `zeror`/`zeroi` receive `degree` zeros. `relstp` carries C's `vrshft`
+/// function-static `relstp` across calls on the isolate. Returns `true`
+/// when the root finder failed (R's `fail`), which `do_polyroot` turns
+/// into the error "root finding code failed".
 // R: complex.c:R_cpolyroot
-pub fn cpolyroot(opr: &[f64], opi: &[f64], degree: usize, zeror: &mut [f64], zeroi: &mut [f64]) -> bool {
+pub fn cpolyroot(
+    opr: &[f64],
+    opi: &[f64],
+    degree: usize,
+    zeror: &mut [f64],
+    zeroi: &mut [f64],
+    relstp: &mut f64,
+) -> bool {
     let mut nn = degree as isize;
     let d1 = nn - 1;
     let mut xx = std::f64::consts::FRAC_1_SQRT_2;
@@ -77,6 +78,7 @@ pub fn cpolyroot(opr: &[f64], opi: &[f64], degree: usize, zeror: &mut [f64], zer
         ti: 0.0,
         pvr: 0.0,
         pvi: 0.0,
+        relstp: *relstp,
     };
     for i in 0..n {
         c.pr[i] = opr[i];
@@ -135,6 +137,7 @@ pub fn cpolyroot(opr: &[f64], opi: &[f64], degree: usize, zeror: &mut [f64], zer
         }
 
         // The zero finder failed on two major passes.
+        *relstp = c.relstp;
         return true;
     }
 
@@ -142,6 +145,7 @@ pub fn cpolyroot(opr: &[f64], opi: &[f64], degree: usize, zeror: &mut [f64], zer
     let (zr, zi) = cdivid(-c.pr[1], -c.pi[1], c.pr[0], c.pi[0]);
     zeror[d1 as usize] = zr;
     zeroi[d1 as usize] = zi;
+    *relstp = c.relstp;
     false
 }
 
@@ -163,6 +167,7 @@ struct Cpoly {
     ti: f64,
     pvr: f64,
     pvi: f64,
+    relstp: f64,
 }
 
 impl Cpoly {
@@ -289,8 +294,8 @@ impl Cpoly {
         let mut b = false;
         let mut omp = 0.0;
         // `relstp` is a function-static in the C file; it outlives this
-        // call and even the polynomial, so it lives in a module static.
-        let mut relstp = RELSTP.with(|r| r.get());
+        // call and even the polynomial, so it lives on the isolate.
+        let mut relstp = self.relstp;
         self.sr = zr;
         self.si = zi;
 
@@ -348,7 +353,7 @@ impl Cpoly {
             h_s_0 = self.calct();
             if !h_s_0 {
                 relstp = self.tr.hypot(self.ti) / self.sr.hypot(self.si);
-                RELSTP.with(|r| r.set(relstp));
+                self.relstp = relstp;
                 self.sr += self.tr;
                 self.si += self.ti;
             }

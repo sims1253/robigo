@@ -126,6 +126,8 @@ pub struct Isolate {
     pub(crate) icu_collate: Cell<u8>,
     /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
     pub(crate) seq_recycle_warned: Cell<bool>,
+    /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
+    pub(crate) cpoly_relstp: Cell<f64>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -718,6 +720,16 @@ impl Cx {
     /// Record that `sequence()` has issued its once-per-session recycle warning.
     pub fn set_seq_recycle_warned(&mut self, warned: bool) {
         self.iso().seq_recycle_warned.set(warned);
+    }
+
+    /// Last `vrshft` relative step size (`complex.c:vrshft` static `relstp`).
+    pub fn cpoly_relstp(&self) -> f64 {
+        self.iso().cpoly_relstp.get()
+    }
+
+    /// Update the per-isolate `vrshft` relative step size.
+    pub fn set_cpoly_relstp(&mut self, v: f64) {
+        self.iso().cpoly_relstp.set(v);
     }
 
     /// GNU R's `R_TempDir`: the session's temporary directory, if made.
@@ -1460,6 +1472,7 @@ impl OwnedIsolate {
             locale_names: Default::default(),
             icu_collate: Cell::new(0),
             seq_recycle_warned: Cell::new(false),
+            cpoly_relstp: Cell::new(0.0),
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             warn_partial_match_args: Cell::new(false),

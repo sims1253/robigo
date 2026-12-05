@@ -172,7 +172,10 @@ pub fn do_polyroot(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
         let mut zeror = vec![0.0; m];
         let mut zeroi = vec![0.0; m];
-        if cpoly::cpolyroot(&opr, &opi, degree, &mut zeror, &mut zeroi) {
+        let mut relstp = cx.cpoly_relstp();
+        let failed = cpoly::cpolyroot(&opr, &opi, degree, &mut zeror, &mut zeroi, &mut relstp);
+        cx.set_cpoly_relstp(relstp);
+        if failed {
             return Err(cx.error("root finding code failed"));
         }
         let mut dst = cx.alloc_rooted::<Rcomplex>(degree)?;
