@@ -1181,6 +1181,7 @@ fn walk(
             break;
         }
         let mut pairs: Vec<(String, Sexp, Sexp)> = Vec::new();
+        let mut own: Vec<(String, Sexp, Sexp)> = Vec::new();
         // SAFETY: the pools' live constants: a call, a VECSXP of codes, a plan.
         unsafe {
             if let (Some((_, Some(codes))), Some((call, _))) = (nt[a].prom, ns[b].prom)
@@ -1196,8 +1197,39 @@ fn walk(
                 && let (Some(&x), Some(&y)) = (nt[a].consts.first(), ns[b].consts.first())
             {
                 pairs.extend(crate::bcassign::code_args(cx, x, y));
+                own = crate::bcassign::own_codes(cx, x, y);
                 // (the expressions of its inline codes, for [`parts`])
                 exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v)| (u, v)));
+            }
+        }
+        // the steps' own index codes (a RETURN in them), walked as a
+        // part's against the port's (`arg_code`'s own)
+        for (what, code_t, code_s) in own {
+            // SAFETY: the plans' live elements: code objects or R_NilValue.
+            let (mut it, mut is) = unsafe {
+                let nil = robigo_heap::types::NILSXP;
+                match (code_t.typ() == nil, code_s.typ() == nil) {
+                    (false, false) => (crate::code::decode(code_t), crate::code::decode(code_s)),
+                    (true, _) => {
+                        return Ok(Some(format!(
+                            "the port's step holds the code of {what} at {a}, the translation's not"
+                        )));
+                    }
+                    (_, true) => {
+                        return Ok(Some(format!(
+                            "the translation's step holds the code of {what} at {a}, the port's not"
+                        )));
+                    }
+                }
+            };
+            // (slot indices: the port's are its frame's, the translation's not)
+            for i in it.ins.iter_mut().chain(is.ins.iter_mut()) {
+                if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
+                    i.f = 0;
+                }
+            }
+            if let Some(d) = walk(cx, &it, &is, classes, depth + 1, exprs, true)? {
+                return Ok(Some(format!("in the step's own code of {what} at {a}: {d}")));
             }
         }
         for (what, bc, arg) in pairs {

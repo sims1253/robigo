@@ -1,0 +1,46 @@
+[1] 106
+[1] 106
+[1] 6
+[1] 6
+[1] 106
+[1] 106
+[1] 6
+k 1 v 6 
+k 2 v 6 
+[1] 6
+[1] 6
+[1] 306
+[1] 306
+$value
+[1] 11
+
+$visible
+[1] TRUE
+
+$value
+[1] 2
+
+$visible
+[1] FALSE
+
+$value
+[1] 11
+
+$visible
+[1] TRUE
+
+$value
+[1] 2
+
+$visible
+[1] FALSE
+
+[1] 8
+[1] 8
+[1] 8
+[1] 8
+w exit
+[1] 1008
+w exit
+[1] 1008
+end

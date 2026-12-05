@@ -722,8 +722,9 @@ unsafe fn typed_ok(b: &Built) -> bool {
     let prim = |x: u16, ts: &[u8]| is(x, ts);
     let sym = |x: u16| is(x, &[SYMSXP]);
     // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}, each step a
-    // VECSXP[7] of {INTSXP kind, call, what, vexpr, report, LGLSXP final,
-    // NULL or a VECSXP of BCODESXP}
+    // VECSXP[8] of {INTSXP kind, call, what, vexpr, report, LGLSXP final,
+    // NULL or a VECSXP of BCODESXP, NULL} (a step's own index codes are
+    // never cached: the translation of code with them is not written)
     let plan = |x: u16| -> bool {
         let Some(p) = k(x) else { return false };
         // SAFETY: as above.
@@ -741,11 +742,14 @@ unsafe fn typed_ok(b: &Built) -> bool {
                 }
                 for i in 0..n as usize {
                     let s = el(steps, i);
-                    if vlen(s) != 7 {
+                    if vlen(s) != 8 {
                         return false;
                     }
                     let (kind, fin, codes) = (el(s, 0), el(s, 5), el(s, 6));
                     if kind.typ() != INTSXP || kind.std_len() < 1 || fin.typ() != LGLSXP || fin.std_len() < 1 {
+                        return false;
+                    }
+                    if el(s, 7).typ() != NILSXP {
                         return false;
                     }
                     if codes.typ() != NILSXP {

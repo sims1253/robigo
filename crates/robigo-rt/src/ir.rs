@@ -175,11 +175,9 @@ pub enum Op {
     /// function context of `rho` (`findcontext`). With `g` 1, the RETURN of
     /// an argument's code (a complex assignment's index): end the code it
     /// is part of, at the record its [`Op::BcAssignTop`] runs the plan in
-    /// when the translation that runs was made with no formals (a loop's
-    /// compiled at top level, `eval` of byte code), else by that search
-    /// (also when a closure's body code, translated with its formals,
-    /// runs bare: `do.call` of `.Internal(bodyCode(f))`, where GNU R's
-    /// RETURN ends that code: a known deviation).
+    /// (a code its step holds), whatever runs that code (a closure's call,
+    /// a loop's compiled at top level, `eval` of byte code, a closure's
+    /// body code run bare).
     Return,
     /// The end of a code object: its value is `b`. `g`: the visibility of
     /// the value (0 keep, 1 visible, 2 invisible).
@@ -337,11 +335,11 @@ pub enum Op {
     /// its own once translated code is the common path (V4 step 3, after
     /// L5; docs/ledger/g3/2026-11-17-v4-2-promise-code.md).
     CallCodes,
-    /// [`Op::BcAssign`] in code with no formals (a loop's compiled at top
-    /// level, byte code `eval` runs) whose argument codes hold a RETURN
-    /// (`y[[return(5)]] <- 1`): the plan runs in a record that RETURN
-    /// ([`Op::Return`]'s `g` 1) ends, and the code ends there with its
-    /// value, as bcEval's RETURN, inline in the code, ends the code.
+    /// [`Op::BcAssign`] whose argument codes hold a RETURN
+    /// (`y[[return(5)]] <- 1`): the plan runs in a
+    /// record that RETURN ([`Op::Return`]'s `g` 1) ends, and the code ends
+    /// there with its value, as bcEval's RETURN, inline in the code, ends
+    /// the code.
     BcAssignTop,
 }
 }

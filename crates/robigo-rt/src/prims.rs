@@ -635,8 +635,9 @@ pub struct RtState {
     pub crosscheck_deferred: std::cell::RefCell<Vec<(robigo_rtcore::Global, bool)>>,
     /// The record the innermost running [`crate::ir::Op::BcAssignTop`]
     /// runs its plan in, which a RETURN in the plan's argument codes ends
-    /// (`crate::vm`'s `part_return`).
-    pub(crate) part_host: std::cell::Cell<Option<robigo_rtcore::ContextId>>,
+    /// (`crate::vm`'s `part_return`). Shared, so that the guard that
+    /// restores the outer one holds it without the isolate's borrow.
+    pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

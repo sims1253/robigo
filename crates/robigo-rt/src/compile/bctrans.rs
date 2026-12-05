@@ -1296,11 +1296,15 @@ impl<'g> Comp<'g> {
     /// The code of instructions `from..to` of `t`'s code (an argument's,
     /// which leaves its value), a code object for `arg`, kept on it as a
     /// call's argument code is ([`crate::code::cache_on`]: what
-    /// [`crate::bcassign`]'s evaluation of the argument runs).
+    /// [`crate::bcassign`]'s evaluation of the argument runs). A code with
+    /// a RETURN that ends this code (its own or a part's inside it,
+    /// [`Comp::part_returns`]) is returned instead, for the step to hold
+    /// (`S_PARTS`): another compile of the same expression (a promise's,
+    /// whose RETURN is RETURNJMP) would replace it on the expression.
     ///
     /// # Safety
     /// `t`'s constants are live; `arg` is a live call.
-    unsafe fn slice_code(&mut self, t: &Tr, from: usize, to: usize, arg: Sexp) -> Result<(), Need> {
+    unsafe fn slice_code(&mut self, t: &Tr, from: usize, to: usize, arg: Sexp) -> Result<Option<Sexp>, Need> {
         if from >= to || to >= t.code.len() {
             return Err(mismatch());
         }
@@ -1312,7 +1316,6 @@ impl<'g> Comp<'g> {
         // (a RETURN before the slice's own: the end of the code the slice
         // is part of)
         sub.part = true;
-        sub.top_loop = self.top_loop;
         sub.check_parts = self.check_parts.as_ref().map(|_| Vec::new());
         let r = sub.alloc();
         // SAFETY: the caller's contract.
@@ -1344,6 +1347,18 @@ impl<'g> Comp<'g> {
         };
         // SAFETY: as above.
         unsafe {
+            if sub.part_returns > 0 {
+                // (the step's own: neither on the expression nor in the
+                // translation cache, whose plans hold no code; a check's
+                // parts inside it are checked)
+                let built = sub.build_verified(v, arg, None)?;
+                if let (Some(parts), Some(inner)) = (self.check_parts.as_mut(), sub.check_parts.as_mut()) {
+                    parts.append(inner);
+                }
+                self.arg_codes.push(built);
+                self.arg_codes.append(&mut sub.arg_codes);
+                return Ok(Some(built));
+            }
             if let Some(parts) = self.check_parts.as_mut() {
                 // (a check's: beside the expression, which keeps V2's)
                 let built = sub.build_verified(v, arg, None)?;
@@ -1351,7 +1366,7 @@ impl<'g> Comp<'g> {
                 parts.append(sub.check_parts.as_mut().expect("robigo: a check's part"));
                 self.arg_codes.push(built);
                 self.arg_codes.append(&mut sub.arg_codes);
-                return Ok(());
+                return Ok(None);
             }
             // (the translation cache's writer keeps it with the translation)
             crate::tcache::writer_arg(self.cx, arg, v.built());
@@ -1360,7 +1375,7 @@ impl<'g> Comp<'g> {
             self.arg_codes.push(built);
             self.arg_codes.append(&mut sub.arg_codes);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// One pass over the reachable instructions, in order: pass 1 (no
@@ -1794,7 +1809,8 @@ impl<'g> Comp<'g> {
     /// The plan of the complex assignment `a` (what
     /// [`Comp::bc_assign_plan`] makes from source): its steps as their
     /// opcodes say: an argument's inline code (`StepArg::Code`) translated
-    /// now, a code object kept on its expression ([`Tr::slice_code`]); a
+    /// now, a code object kept on its expression or, with a RETURN, by the
+    /// step ([`Comp::slice_code`]); a
     /// promise's code (`StepArg::Prom`, `MAKEPROM`'s) kept untranslated in
     /// the plan (`S_CODES`), translated at its first force
     /// (`compile::bytecode_code`).
@@ -1848,17 +1864,32 @@ impl<'g> Comp<'g> {
                 return Err(Need::Fail);
             }
             let mut cell = first.cdr();
-            // (the promises' codes by argument: the step's, as `Call`'s)
+            // (the promises' codes by argument: the step's, as `Call`'s;
+            // the index codes it holds likewise)
             let nil = self.nil();
             let mut codes = Vec::new();
+            let mut parts = Vec::new();
             for arg in &s.args {
                 if cell.typ() != LISTSXP {
                     return Err(Need::Fail);
                 }
                 let e = cell.car();
                 codes.push(nil);
+                parts.push(nil);
                 match *arg {
-                    StepArg::Code(from, to) if e.typ() == LANGSXP => self.slice_code(t, from, to, e)?,
+                    StepArg::Code(from, to) if e.typ() == LANGSXP => {
+                        if let Some(own) = self.slice_code(t, from, to, e)? {
+                            // (only a subset or subassignment's default
+                            // arguments run a step's own code)
+                            if !SUB_KINDS.contains(&s.kind) {
+                                self.bc_untranslated = Some(
+                                    "a RETURN in a getter's or setter's argument code that is not an index".to_owned(),
+                                );
+                                return Err(Need::Fail);
+                            }
+                            *parts.last_mut().unwrap() = own;
+                        }
+                    }
                     // (translated at its first force, as a call's)
                     StepArg::Prom(code) if code.typ() == BCODESXP => *codes.last_mut().unwrap() = code,
                     _ => {}
@@ -1866,10 +1897,14 @@ impl<'g> Comp<'g> {
                 cell = cell.cdr();
             }
             let codes = self.codes_vector(&codes)?;
+            let parts = self.codes_vector(&parts)?;
             if let Some((from, to)) = s.fun_code
                 && s.what.typ() == LANGSXP
+                && self.slice_code(t, from, to, s.what)?.is_some()
             {
-                self.slice_code(t, from, to, s.what)?;
+                // (a `pkg::f` head, the only one cmp.R takes, has no RETURN)
+                self.bc_untranslated = Some("a RETURN in a getter's or setter's function code".to_owned());
+                return Err(Need::Fail);
             }
             let Some(cexpr) = t.expr_at(cx, t.code[s.at].at) else {
                 self.bc_untranslated = Some("byte code without its expressions index".to_owned());
@@ -1877,7 +1912,7 @@ impl<'g> Comp<'g> {
             };
             let fin = setter && s.call.car().typ() == SYMSXP;
             let report = if fin { ba::inflate_assignment_call(cx, cexpr)? } else { cexpr };
-            ba::make_step(cx, s.kind, s.call, s.what, s.vexpr, report, fin, codes)
+            ba::make_step(cx, s.kind, s.call, s.what, s.vexpr, report, fin, codes, parts)
         }
     }
 
@@ -1997,10 +2032,10 @@ impl<'g> Comp<'g> {
         match i.op {
             // a RETURN of an argument's code that cmp.R compiles inline (a
             // subassignment's index, [`Comp::part`]) ends the code it is
-            // part of (`g` 1): a function's body, which the search for its
-            // context ends too (bcEval's RETURN returns from the body's
-            // bcEval); a code with no formals (a top-level loop's, byte
-            // code `eval` runs), at the record its [`Op::BcAssignTop`] runs
+            // part of (`g` 1), whatever runs that code (bcEval's RETURN
+            // returns from the bcEval of the code: a function's body, a
+            // top-level loop's, byte code `eval` or a promise runs, or a
+            // body's run bare): at the record its [`Op::BcAssignTop`] runs
             // the plan in (for a loop, R_compileAndExecute's bcEval is over
             // and the loop's value NULL)
             // R: eval.c:bcEval (RETURN), R_compileAndExecute
@@ -2009,7 +2044,7 @@ impl<'g> Comp<'g> {
                 let mut ret = Ins::new(Op::Return);
                 ret.b = r;
                 ret.g = 1;
-                self.part_returns += self.top_loop as u32;
+                self.part_returns += 1;
                 self.emit(ret);
             }
             RETURN => {
@@ -2763,10 +2798,10 @@ impl<'g> Comp<'g> {
                 let returns = self.part_returns;
                 // SAFETY: the code's live constants.
                 let plan = unsafe { self.assign_plan(t, &a)? };
-                // (its parts' RETURNs end this code: in code with no
-                // formals, at the record of its own op, which ends the
-                // code; never in a loop's context, where cmp.R compiles a
-                // RETURNJMP instead, its region's end not the code's)
+                // (its parts' RETURNs end this code, at the record of its
+                // own op, which ends the code; never in a loop's context,
+                // where cmp.R compiles a RETURNJMP instead, its region's
+                // end not the code's)
                 let top = !self.part && self.part_returns > returns;
                 if top && t.stack.iter().any(|e| matches!(e.what, What::LoopCtx { .. })) {
                     return self.untranslated(i, "a RETURN in an argument's code inside a loop's context");
@@ -3194,9 +3229,10 @@ impl<'g> Comp<'g> {
 
     /// The promise codes of a call's arguments, by argument
     /// (R_NilValue where an argument has none), as one VECSXP: a
-    /// translated call's (`Op::CallCodes`'s `f`) or a step's (`S_CODES`).
-    /// None when no argument has one.
-    fn codes_vector(&self, codes: &[Sexp]) -> Result<Option<Sexp>, Need> {
+    /// translated call's (`Op::CallCodes`'s `f`) or a step's (`S_CODES`,
+    /// and its own index codes, `S_PARTS`, V2's too). None when no
+    /// argument has one.
+    pub(super) fn codes_vector(&self, codes: &[Sexp]) -> Result<Option<Sexp>, Need> {
         let nil = self.nil();
         if codes.iter().all(|&c| c == nil) {
             return Ok(None);

@@ -1164,8 +1164,6 @@ unsafe fn translate_uncached_in(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index:
         let writing = crate::tcache::writer_begin(cx, bc);
         let st = prims::state(cx);
         let mut c = Comp::new(cx, st, Profile::Bc, Some(Cenv::for_translation()));
-        // (no formals: a loop's code compiled at top level, or a promise's)
-        c.top_loop = formals.is_none();
         let r = c.alloc();
         let res = c.translate(bc, r).and_then(|()| {
             let mut i = Ins::new(Op::Ret);
@@ -1869,14 +1867,14 @@ struct Comp<'g> {
     /// `pkg::f` head), so a RETURN in it ends that other code, which this
     /// code's [`Op::Ret`] does not.
     part: bool,
-    /// The code (or the code it is a part of) has no formals: a loop
-    /// compiled at top level ([`compile_top_loop`]), or, in a translation,
-    /// byte code `eval` or a promise runs ([`translate_code`] with none).
+    /// V2's: the code (or the code it is a part of) is a loop compiled at
+    /// top level ([`compile_top_loop`]), whose parts' RETURNs V2 hands off.
     top_loop: bool,
-    /// The translation's RETURNs of argument codes ([`Self::part`]) with
-    /// `g` 1 emitted so far, its parts' counted: a complex assignment of
-    /// code with no formals whose parts add some is an
-    /// [`Op::BcAssignTop`].
+    /// The RETURNs of argument codes ([`Self::part`]) with `g` 1 emitted so
+    /// far, its parts' counted (V2's and the translation's): a complex
+    /// assignment whose parts add some is an [`Op::BcAssignTop`], and such
+    /// a part's code is its step's own (`bcassign::S_PARTS`), whatever the
+    /// code's formals.
     part_returns: u32,
     /// Symbols the code binds in its frame (`<-`, `=`, `for`).
     locals: Vec<Sexp>,
@@ -3652,13 +3650,14 @@ impl<'g> Comp<'g> {
             // (a `pkg::f` head: cmp.R's `cmp(fun, cb, ncntxt)`, its code
             // compiled now and kept on it, which the step's CHECKFUN runs)
             // R: cmp.R:cmpGetterCall
-            if fun.typ() == LANGSXP {
-                self.arg_code(fun, false)?;
+            if fun.typ() == LANGSXP && self.arg_code(fun, false)?.is_some() {
+                // (a `pkg::f` head has no RETURN)
+                return Err(Need::Fail);
             }
             // (a call's arguments are promises, cmpCallArgs'; an inline
             // getter's are its code's, cmpBuiltinArgs')
-            self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
-            ba::make_step(self.cx, kind, place, what, None, origplace, false, None)
+            let parts = self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
+            ba::make_step(self.cx, kind, place, what, None, origplace, false, None, parts)
         }
     }
 
@@ -3697,7 +3696,10 @@ impl<'g> Comp<'g> {
                     // now and kept on it, which the step's CHECKFUN runs
                     // (else a lazy compile no routing decided)
                     // R: cmp.R:cmpSetterCall, cmpGetterCall
-                    self.arg_code(afun, false)?;
+                    if self.arg_code(afun, false)?.is_some() {
+                        // (a `pkg::f<-` head has no RETURN)
+                        return Err(Need::Fail);
+                    }
                     afun
                 }
                 _ => return Err(Need::Fail),
@@ -3751,8 +3753,8 @@ impl<'g> Comp<'g> {
                 kind = k;
                 what = w;
             }
-            self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
-            ba::make_step(cx, kind, acall, what, Some(vexpr), report, fin, None)
+            let parts = self.precompile_args(place.cdr().cdr(), kind == ba::K_GENERIC)?;
+            ba::make_step(cx, kind, acall, what, Some(vexpr), report, fin, None, parts)
         }
     }
 
@@ -3824,17 +3826,25 @@ impl<'g> Comp<'g> {
     /// call, compiled now with this code's compile environment and kept on
     /// it (cmpCallArgs' and cmpBuiltinArgs' `cmp` of each: `promise`, a
     /// promise's code, or this code's part); a promise or byte-code literal
-    /// is a compiler error.
+    /// is a compiler error. The parts with a RETURN ([`Comp::arg_code`]'s
+    /// own codes), by argument: a step's `S_PARTS`, or None.
     ///
     /// # Safety
     /// `args` is a live pairlist of the source.
-    unsafe fn precompile_args(&mut self, args: Sexp, promise: bool) -> Result<(), Need> {
+    unsafe fn precompile_args(&mut self, args: Sexp, promise: bool) -> Result<Option<Sexp>, Need> {
+        let nil = self.nil();
+        let mut parts = Vec::new();
         // SAFETY: the caller's contract.
         unsafe {
             for (a, _) in cenv::elements(self.cx, args, false) {
+                parts.push(nil);
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
-                    LANGSXP => self.arg_code(a, promise)?,
+                    LANGSXP => {
+                        if let Some(own) = self.arg_code(a, promise)? {
+                            *parts.last_mut().unwrap() = own;
+                        }
+                    }
                     // (a symbol: cmpSym's, as a promise's code or an
                     // index's)
                     SYMSXP if a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
@@ -3842,17 +3852,20 @@ impl<'g> Comp<'g> {
                 }
             }
         }
-        Ok(())
+        self.codes_vector(&parts)
     }
 
     /// Compile the call `a` (an argument) with this code's compile
     /// environment and keep the code on it: a promise's code (`promise`,
     /// make.promiseContext), or a part of this code that cmp.R compiles
-    /// inline (in this code's context: [`Comp::part`]).
+    /// inline (in this code's context: [`Comp::part`]). A part with a
+    /// RETURN that ends this code (its own or a part's inside it,
+    /// [`Comp::part_returns`]) is returned instead, for the step to hold,
+    /// as the translation's ([`Comp::slice_code`]).
     ///
     /// # Safety
     /// `a` is a live call of the source.
-    unsafe fn arg_code(&mut self, a: Sexp, promise: bool) -> Result<(), Need> {
+    unsafe fn arg_code(&mut self, a: Sexp, promise: bool) -> Result<Option<Sexp>, Need> {
         // a check's compile of source (a CALLSPECIAL's special: V2 hands
         // off every one whose call has arguments it compiles) would cache
         // its code on the call, which holds V2's: it says what it cannot
@@ -3875,16 +3888,20 @@ impl<'g> Comp<'g> {
         let r = unsafe { sub.root_in(a, tail) };
         self.bc = sub.bc.take();
         let b = r?;
+        self.part_returns += sub.part_returns;
         // SAFETY: as above.
         unsafe {
             let code = sub.build(b, a, None)?;
-            crate::code::cache_on(a, code);
+            let own = sub.part_returns > 0;
+            if !own {
+                crate::code::cache_on(a, code);
+            }
             // (its promises, and those of the arguments inside it, run in
             // this code's frame)
             self.arg_codes.push(code);
             self.arg_codes.append(&mut sub.arg_codes);
+            Ok(own.then_some(code))
         }
-        Ok(())
     }
 
     /// cmpSym's `is.ddsym(sym)` for the symbol `e` (`...` aside): a
@@ -3926,7 +3943,8 @@ impl<'g> Comp<'g> {
             for (a, _) in cenv::elements(self.cx, e, true) {
                 match a.typ() {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
-                    LANGSXP if !nse => self.arg_code(a, true)?,
+                    // (a promise's code: RETURNJMP, never its own)
+                    LANGSXP if !nse => drop(self.arg_code(a, true)?),
                     // (a symbol's promise code is cmpSym's, which V2 does
                     // not build: its check alone)
                     SYMSXP if !nse && a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
@@ -4398,8 +4416,10 @@ impl<'g> Comp<'g> {
                         return Err(Need::Handoff(crate::purity::Reason::Unported));
                     } else {
                         // a part of a function's body: RETURN ends the
-                        // function, as the search for its context does
-                        // (`g` 1: a part's, as the translation's)
+                        // body's code, at the record of its complex
+                        // assignment (`g` 1: a part's, as the translation's,
+                        // [`Op::BcAssignTop`])
+                        self.part_returns += 1;
                         (Op::Return, true)
                     };
                     let mut i = Ins::new(op);
@@ -4508,12 +4528,17 @@ impl<'g> Comp<'g> {
                         LANGSXP if self.bc.is_some() && crate::bcassign::check_assign(self.cx, lhs) == Ok(true) => {
                             // cmp.R's cmpComplexAssign: the right-hand side,
                             // then the getter and setter calls of its plan
+                            let returns = self.part_returns;
                             let plan = self.bc_assign_plan(lhs, a[1].0)?;
+                            // (its parts' RETURNs end this code, at the
+                            // record of its own op: the translation's rule;
+                            // a loop's context makes them RETURNJMP)
+                            let top = !self.part && self.part_returns > returns;
                             // (in `return()`'s operand the value's
                             // visibility stands where no step sets it:
                             // `x$a <- 2`)
                             self.expr(a[1].0, dst, d + 1, tail.value())?;
-                            let mut i = Ins::new(Op::BcAssign);
+                            let mut i = Ins::new(if top { Op::BcAssignTop } else { Op::BcAssign });
                             i.a = dst;
                             i.b = dst;
                             i.e = self.k(plan);

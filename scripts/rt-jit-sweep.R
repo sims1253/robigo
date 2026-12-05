@@ -451,7 +451,8 @@ for (v in names(MS))
 # loop at top level (MW, 6 wrappers). The 7,104 forms are cut to one per
 # (place, atom), the wrapper rotating, so that every (place, atom) and
 # (atom, wrapper) pair is met (checked after, with the atom `return`
-# itself, below, and the pairs it holds out). GNU R's value of each run
+# itself and the seven more of MR2 below, each (place, atom) of theirs
+# run in `ho`, `top` and one rotating wrapper). GNU R's value of each run
 # is recorded (tests/rt/jit-sweep-gnu.txt's run lines): always's must be
 # GNU R's (auto's is always's), so a silent wrong value is a problem here
 # even where the compile is handed off and the witness watches nothing.

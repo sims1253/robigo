@@ -49,16 +49,31 @@ pub fn eval_bytecode_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_
     }
     let profile = prims::state(cx).forced.unwrap_or(Profile::Bc);
     check_env(cx, rho.bind(cx).sexp())?;
-    let depth = cx.eval_depth();
-    let r = cx.scope(|cx, s| {
+    cx.scope(|cx, s| {
         let code = expr_code(cx, e, rho, profile)?;
         // SAFETY: a fresh or cached code object.
         let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
-        let slot = out_slot(&out);
-        cx.set_eval_depth(depth - 1);
-        // SAFETY: rooted code and environment; an empty out slot.
-        unsafe { vm::exec(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), slot, false, false) }.map(drop)
-    });
+        run_inline(cx, code, rho, out)
+    })
+}
+
+/// The code object `code` (a complex assignment step's own index code,
+/// [`crate::bcassign`]) run in place in `rho`, as
+/// [`eval_bytecode_inline`] runs a call's code.
+pub fn eval_code_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    check_env(cx, rho.bind(cx).sexp())?;
+    run_inline(cx, code, rho, out)
+}
+
+/// Run `code` at the code's own depth ([`vm::exec`] adds one level, taken
+/// off here).
+#[inline(always)]
+fn run_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let depth = cx.eval_depth();
+    let slot = out_slot(&out);
+    cx.set_eval_depth(depth - 1);
+    // SAFETY: rooted code and environment; an empty out slot.
+    let r = unsafe { vm::exec(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), slot, false, false) }.map(drop);
     cx.set_eval_depth(depth);
     r
 }

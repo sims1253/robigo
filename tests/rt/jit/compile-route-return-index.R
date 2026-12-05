@@ -70,3 +70,12 @@ for (k in 1:2) {
   r(print(b1())); r(print(b2())); r(print(b3())); r(print(b4())); r(print(b5()))
   r(print(c1())); r(print(c2())); r(print(c3()))
 }
+# every path of the index returns: each arm of a `switch`, and a loop with
+# a context inside the index, whose RETURN is RETURNJMP
+d1 <- function(x) { y <- list(1, 2, 3); y[[switch(x, a = return(1L), b = return(2L), return(3L))]] <- 3L; 9 }
+d2 <- function() { y <- list(1, 2, 3); n <- 0; y[[repeat { n <- n + 1; if (n < 3) id(next); return(n) }]] <- 1; 9 }
+d3 <- function() { y <- list(1, 2, 3); y[[for (i in 1:3) { if (i < 2) id(next); return(i * 100) }]] <- 1; 9 }
+for (k in 1:2) {
+  for (x in c("a", "b", "c")) r(print(d1(x)))
+  r(print(d2())); r(print(d3()))
+}

@@ -141,9 +141,19 @@ def read_recording(path=RECORDING):
     return rec
 
 
+# How long a run of the script may take (a shard's, or the recording's),
+# in seconds: a form that loops (a dead `repeat next` a translation made
+# reachable, MR2's `retnx2`) fails the sweep naming the form, rather than
+# stall the step until the job's timeout. A shard takes about a minute.
+RUN_TIMEOUT = 900
+
+
 def record(rscript):
-    p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True, errors="replace",
-                       env=env_for({}), cwd=tempfile.gettempdir())
+    try:
+        p = subprocess.run([rscript, "--vanilla", "-"], stdin=open(SCRIPT), capture_output=True, text=True,
+                           errors="replace", env=env_for({}), cwd=tempfile.gettempdir(), timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"rt-jit-sweep: {rscript} did not finish in {RUN_TIMEOUT} s")
     count, rows = parse_rows(p.stdout)
     if p.returncode or count is None or len(rows) != count:
         sys.exit(f"rt-jit-sweep: {rscript} exited {p.returncode} with {len(rows)} of {count} forms:\n{p.stderr[-2000:]}")
@@ -226,13 +236,30 @@ def run(binary, jobs, tmp):
     rows = {"always": {}, "auto": {}, "plain": {}}
     output = {"always": {}, "auto": {}, "plain": {}}
     counts = set()
+    deadline = time.monotonic() + RUN_TIMEOUT
     for mode, i, p, out, err in procs:
-        code = p.wait()
+        try:
+            code = p.wait(timeout=max(1.0, deadline - time.monotonic()))
+            late = False
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = p.wait()
+            late = True
         out.seek(0)
         err.seek(0)
         count, got = parse_rows(out.read())
         text = err.read()
-        if code:
+        if late:
+            # (the forms are marked in the witnessed run's report alone)
+            try:
+                with open(os.path.join(tmp, f"h{i}.txt"), errors="replace") as h:
+                    marks = [line.rstrip("\n").split("\t")[1:] for line in h if line.startswith("#form\t")]
+            except OSError:
+                marks = []
+            last = " ".join(marks[-1]) if marks else "none"
+            problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) did not finish in {RUN_TIMEOUT} s; "
+                            f"the shard's witnessed run was last at the form {last}")
+        elif code:
             problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) exited {code}: {text[-2000:]}")
         counts.add(count)
         rows[mode].update((r[0], r[1:]) for r in got)

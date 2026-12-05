@@ -545,3 +545,40 @@ fn a_return_in_an_arguments_code_inside_a_loop_context_refuses() {
         );
     }
 }
+
+/// cmp.R's byte code of `{ y <- list(1, 2); y[[if (k) return(invisible(6))
+/// else 1L]] <- 1; 7 }` compiled at top level (GNU R 4.6.2's
+/// `compiler::compile`, rebuilt as for [`LINK_JUMPS`]). With `k` TRUE the
+/// index's RETURN lands in the record `Op::BcAssignTop` runs the plan in,
+/// and the code ends with 6, invisible as the operand left it (bcEval's
+/// RETURN); with `k` FALSE the assignment runs and the code goes on to 7.
+/// The same in the body of a closure made of it (`bcClose`), and run bare
+/// again after the closure ran.
+const TOP_RETURN: &str = r#"
+top_return <- .Internal(mkCode(c(12L, 123L, 1L, 12L, 26L, 2L, 34L, 3L, 34L, 4L, 39L, 1L, 22L, 5L, 4L, 16L, 3L, 61L, 5L, 111L, 8L, 43L, 20L, 10L, 3L, 11L, 39L, 123L, 12L, 36L, 26L, 13L, 34L, 14L, 39L, 12L, 1L, 2L, 41L, 16L, 16L, 108L, 8L, 62L, 5L, 4L, 16L, 17L, 1L), list(quote({
+    y <- list(1, 2)
+    y[[if (k) 
+        return(invisible(6))
+    else 1L]] <- 1
+    7
+}), quote(list(1, 2)), quote(list), 1, 2, quote(y), quote(y <- list(1, 2)), quote(y[[if (k) return(invisible(6)) else 1L]] <- 1), quote(`[[<-`(`*tmp*`, if (k) return(invisible(6)) else 1L, value = 1)), quote(`[[<-`(y, if (k) return(invisible(6)) else 1L, value = 1)), quote(k), quote(if (k) return(invisible(6)) else 1L), quote(invisible(6)), quote(invisible), 6, quote(return(invisible(6))), 1L, 7, `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 6L, 6L, 6L, 3L, 3L, 7L, 7L, 9L, 9L, 9L, 10L, 10L, 11L, 11L, 11L, 12L, 12L, 12L, 12L, 12L, 12L, 12L, 12L, 12L, 15L, 11L, 11L, 16L, 16L, 9L, 9L, 7L, 7L, 7L, 17L, 17L, 17L), "expressionsIndex"))))
+"#;
+
+#[test]
+fn a_return_in_an_index_ends_the_code_it_is_part_of_with_its_value() {
+    let mut s = Session::jit();
+    s.val(TOP_RETURN);
+    s.val("g <- .Internal(bcClose(NULL, top_return, globalenv()))");
+    let run = |s: &mut Session, src: &str, k: bool| {
+        s.val(if k { "k <- TRUE" } else { "k <- FALSE" });
+        s.run(src).unwrap()
+    };
+    for _ in 0..2 {
+        for src in [".Internal(eval(top_return, globalenv(), NULL))", "g()"] {
+            let (v, vis) = run(&mut s, src, true);
+            assert!(same(&v, &reals(&[6.0])) && !vis, "{src}: {v:?} {vis}");
+            let (v, vis) = run(&mut s, src, false);
+            assert!(same(&v, &reals(&[7.0])) && vis, "{src}: {v:?} {vis}");
+        }
+    }
+}
