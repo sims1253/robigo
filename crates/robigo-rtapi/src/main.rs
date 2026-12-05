@@ -528,7 +528,7 @@ fn run(args: Vec<std::ffi::OsString>, home: &RHome) -> i32 {
     if robigo_heap::torture_after_start_from_env() {
         cx.hold_torture_until_armed();
     }
-    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c, icu_override: false });
+    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c });
     cx.set_locale_names(env_loc.names);
     // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
     // negation and `quiet` the second

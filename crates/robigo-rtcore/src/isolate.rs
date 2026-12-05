@@ -59,9 +59,6 @@ pub struct Locale {
     /// (unless the environment GNU R reads at the first `Scollate` says
     /// otherwise: robigo-rtbuiltins' `text::scollate`).
     pub collate_c: bool,
-    /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
-    /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
-    pub icu_override: bool,
 }
 
 /// Per-isolate ICU collation mode, matching GNU R's `util.c:do_ICUset` states.
@@ -79,7 +76,7 @@ pub enum IcuCollate {
 
 impl Default for Locale {
     fn default() -> Locale {
-        Locale { utf8: true, collate_c: false, icu_override: false }
+        Locale { utf8: true, collate_c: false }
     }
 }
 
@@ -137,12 +134,6 @@ pub struct Isolate {
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
-    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`).
-    pub(crate) icu_collate: Cell<IcuCollate>,
-    /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
-    pub(crate) seq_recycle_warned: Cell<bool>,
-    /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
-    pub(crate) cpoly_relstp: Cell<f64>,
     /// GNU R's `R_TempDir` (and `Sys_TempDir`): the session's temporary
     /// directory, made at startup (`InitTempDir`), removed at the end
     /// (`R_CleanTempDir`, [`Cx::clean_temp_dir`]).
@@ -183,6 +174,15 @@ pub struct Isolate {
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
     roots: UnsafeCell<Roots>,
+    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`).
+    pub(crate) icu_collate: Cell<IcuCollate>,
+    /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
+    /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
+    pub(crate) icu_override: Cell<bool>,
+    /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
+    pub(crate) seq_recycle_warned: Cell<bool>,
+    /// GNU R's `vrshft` function-static `relstp` in `complex.c`, kept per isolate.
+    pub(crate) cpoly_relstp: Cell<f64>,
 }
 
 /// The isolate's precise roots: the live object slots of the value stack,
@@ -717,6 +717,16 @@ impl Cx {
     /// Set the per-isolate ICU collation mode.
     pub fn set_icu_collate(&mut self, mode: IcuCollate) {
         self.iso().icu_collate.set(mode);
+    }
+
+    /// Whether `icuSetCollate(locale = ...)` explicitly overrode startup collation.
+    pub fn icu_override(&self) -> bool {
+        self.iso().icu_override.get()
+    }
+
+    /// Set whether `icuSetCollate(locale = ...)` overrides startup collation.
+    pub fn set_icu_override(&mut self, v: bool) {
+        self.iso().icu_override.set(v);
     }
 
     /// Lazily transition ICU collation from `NotInUse` to `Default` when
@@ -1486,6 +1496,7 @@ impl OwnedIsolate {
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
             icu_collate: Cell::new(IcuCollate::NotInUse),
+            icu_override: Cell::new(false),
             seq_recycle_warned: Cell::new(false),
             cpoly_relstp: Cell::new(0.0),
             temp_dir: Default::default(),

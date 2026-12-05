@@ -884,20 +884,20 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 b"ASCII" => {
                     cx.set_icu_collate(robigo_rtcore::IcuCollate::Ascii);
                     loc.collate_c = true;
-                    loc.icu_override = true;
                     cx.set_locale(loc);
+                    cx.set_icu_override(true);
                 }
                 b"none" => {
                     cx.set_icu_collate(robigo_rtcore::IcuCollate::None);
                     loc.collate_c = true;
-                    loc.icu_override = true;
                     cx.set_locale(loc);
+                    cx.set_icu_override(true);
                 }
                 b"C" | b"POSIX" | b"default" | b"root" | b"C.UTF-8" | b"C.utf8" => {
                     cx.set_icu_collate(robigo_rtcore::IcuCollate::Default);
                     loc.collate_c = false;
-                    loc.icu_override = true;
                     cx.set_locale(loc);
+                    cx.set_icu_override(true);
                 }
                 other => {
                     let s = String::from_utf8_lossy(other);

@@ -718,9 +718,9 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.set_locale_names(new.clone());
     if c == lc::LC_COLLATE || (c == lc::LC_ALL && p.is_some()) {
         let mut loc = cx.locale();
-        loc.icu_override = false;
         loc.collate_c = matches!(new.get(lc::LC_COLLATE).as_slice(), b"C" | b"POSIX");
         cx.set_locale(loc);
+        cx.set_icu_override(false);
         cx.set_icu_collate(robigo_rtcore::IcuCollate::NotInUse);
     }
     let Some(p) = p else {

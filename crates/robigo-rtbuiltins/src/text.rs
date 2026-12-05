@@ -300,7 +300,7 @@ enum Collation {
 /// locale otherwise. GNU R reads the environment once a process (until
 /// `Sys.setlocale`, which robigo-rt does not have).
 // R: util.c:Scollate, getLocale
-fn collation(loc: Locale) -> Collation {
+fn collation(loc: Locale, icu_override: bool) -> Collation {
     static ENV: OnceLock<(bool, Option<Vec<u8>>, bool)> = OnceLock::new();
     let (use_c, icu, root) = ENV.get_or_init(|| {
         let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
@@ -321,7 +321,7 @@ fn collation(loc: Locale) -> Collation {
         });
         (use_c, get("R_ICU_LOCALE").map(|v| v.as_encoded_bytes().to_vec()), root)
     });
-    if loc.icu_override {
+    if icu_override {
         return if loc.collate_c { Collation::C } else { Collation::Root };
     }
     match icu {
@@ -335,10 +335,10 @@ fn collation(loc: Locale) -> Collation {
 }
 
 /// Record that `Scollate` ran: lazily activates ICU root collation when
-/// `collation(cx.locale())` actually selects `Collation::Root`, matching
-/// GNU R's `util.c:Scollate`.
+/// `collation(cx.locale(), cx.icu_override())` actually selects `Collation::Root`,
+/// matching GNU R's `util.c:Scollate`.
 pub(crate) fn mark_icu_used(cx: &Cx) {
-    if cx.icu_collate() == IcuCollate::NotInUse && collation(cx.locale()) == Collation::Root {
+    if cx.icu_collate() == IcuCollate::NotInUse && collation(cx.locale(), cx.icu_override()) == Collation::Root {
         cx.mark_icu_default();
     }
 }
@@ -347,7 +347,12 @@ pub(crate) fn mark_icu_used(cx: &Cx) {
 /// collation, else ICU's root collator over the UTF-8 translations.
 // R: util.c:Scollate
 pub fn scollate(a: Str<'_>, b: Str<'_>, loc: Locale) -> Result<Ordering, CollateError> {
-    match collation(loc) {
+    scollate_with(a, b, loc, false)
+}
+
+/// `scollate` honoring an explicit `icuSetCollate(locale = ...)` override.
+pub fn scollate_with(a: Str<'_>, b: Str<'_>, loc: Locale, icu_override: bool) -> Result<Ordering, CollateError> {
+    match collation(loc, icu_override) {
         Collation::C => {
             let p = to_native(a, loc).map_err(|_| CollateError::Bytes)?;
             let q = to_native(b, loc).map_err(|_| CollateError::Bytes)?;

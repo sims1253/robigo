@@ -347,7 +347,7 @@ fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, 
                 _ if a.same_char(i1, &b, i2) => op.on_equal() as i32,
                 _ => {
                     crate::text::mark_icu_used(cx);
-                    op.on_order(text::scollate(s, t, loc)?) as i32
+                    op.on_order(text::scollate_with(s, t, loc, cx.icu_override())?) as i32
                 }
             },
         };
