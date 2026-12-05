@@ -382,7 +382,7 @@ pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp
 }
 
 /// [`applydefine`] once the links are committed.
-fn applydefine_body(
+pub(crate) fn applydefine_body(
     cx: &mut Cx,
     s: Scope<'_>,
     call: Root<'_>,

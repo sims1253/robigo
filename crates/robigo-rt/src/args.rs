@@ -2317,9 +2317,153 @@ fn learn_no_early(site: Option<(u16, &Act)>, stamp: u64, never: u16) {
 /// # Safety
 /// `f` is live.
 // R: eval.c:R_isReplaceSymbol
-unsafe fn is_replace_symbol(f: Sexp) -> bool {
+pub(crate) unsafe fn is_replace_symbol(f: Sexp) -> bool {
     // SAFETY: the caller's contract.
     unsafe { f.typ() == SYMSXP && f.sym_name_bytes().ends_with(b"<-") }
+}
+
+/// Build a closure's frame environment for [`crate::ref_eval`] directly from
+/// `FORMALS(op)` and the explicit `PROMSXP` `arglist` (`make_applyClosure_env`,
+/// eval.c:2240), without compiling the closure or using slot-frame match plans.
+// R: eval.c:make_applyClosure_env
+pub(crate) fn make_ref_closure_env<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    call: Root<'_>,
+    op: Root<'_>,
+    arglist: Root<'_>,
+    supplied: Option<&crate::dispatch::S3Vars<'_>>,
+) -> RResult<Root<'s>> {
+    let nil = cx.nil().sexp();
+    let missing = cx.missing_arg().sexp();
+    let dots = prims::state(cx).syms.dots;
+    let mut ftags: Buf<Sexp> = Buf::new();
+    let mut acts: Buf<Actual> = Buf::new();
+    // SAFETY: `op` and `arglist` are rooted; symbols are immortal; nothing
+    // collects while walking the formals and actuals.
+    unsafe {
+        let mut f = op.bind(cx).sexp().car();
+        while f != nil {
+            ftags.push(f.tag());
+            f = f.cdr();
+        }
+        list_actuals(cx, arglist.bind(cx).sexp(), &mut acts);
+    }
+    let nf = ftags.len();
+    let mut m = Matched::new(nf);
+    // SAFETY: `ftags` and `acts` hold live symbols/values from rooted lists.
+    if let Err(e) = unsafe { match_args(ftags.as_slice(), acts.as_slice(), nil, dots, &mut m) } {
+        return Err(match_error(cx, s, call, e, &acts, &m, &ftags));
+    }
+    if cx.warn_partial_match_args() && !m.partial.is_empty() {
+        partial_warnings(cx, call, m.partial.as_slice(), acts.as_slice(), ftags.as_slice())?;
+    }
+    // Root each actual's value and keep its immortal tag before allocating.
+    let mut actual_roots: Vec<(Root<'s>, Sexp)> = Vec::with_capacity(acts.len());
+    {
+        let mut a = arglist.bind(cx).as_cons();
+        while let Some(c) = a {
+            actual_roots.push((s.root(cx, c.car()), c.tag().sexp()));
+            a = c.cdr().as_cons();
+        }
+    }
+    // SAFETY: `op` is a rooted CLOSXP; its tag is CLOENV.
+    let savedrho = s.root(cx, unsafe { Ref::from_sexp(op.bind(cx).sexp().tag(), cx) });
+    let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(savedrho.bind(cx), false, 0)))?;
+    // Collect formals' defaults rooted before binding in reverse order so
+    // `ls(sorted = FALSE)` lists formals front-to-back as GNU R's
+    // `NewEnvironment` does.
+    let mut formal_defs: Vec<Root<'s>> = Vec::with_capacity(nf);
+    {
+        // SAFETY: `op` is a rooted CLOSXP; its car is FORMALS.
+        let mut f = unsafe { Ref::from_sexp(op.bind(cx).sexp().car(), cx) }.as_cons();
+        while let Some(c) = f {
+            formal_defs.push(s.root(cx, c.car()));
+            f = c.cdr().as_cons();
+        }
+    }
+    let missing_root = s.root(cx, cx.missing_arg());
+    for fi in (0..nf).rev() {
+        let ftag = ftags.as_slice()[fi];
+        let fdef = formal_defs[fi];
+        if ftag == nil {
+            continue;
+        }
+        // SAFETY: `ftag` is an immortal symbol.
+        let fsym = s.root(cx, unsafe { Ref::from_sexp(ftag, cx) });
+        let mut set_missing_bits: u16 = 0;
+        if fi == m.dots_formal as usize {
+            if m.dots.is_empty() {
+                if fdef.bind(cx).sexp() != missing {
+                    let p = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(fdef.bind(cx), newrho.bind(cx))))?;
+                    cx.define_var(fsym, p, newrho)?;
+                    set_missing_bits = 2;
+                } else {
+                    cx.define_var(fsym, missing_root, newrho)?;
+                }
+            } else {
+                let dval = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.nil().sexp();
+                        for &ai in m.dots.as_slice().iter().rev() {
+                            let (ar, tag) = actual_roots[ai as usize];
+                            let v = ar.bind(cx).sexp();
+                            // SAFETY: rooted value, immortal tag, list built so far;
+                            // nothing collects in this `cx.build` interval.
+                            l = unsafe {
+                                let cell = cx.alloc_node_raw(DOTSXP, v, l, tag)?;
+                                if v == missing {
+                                    cell.set_gp((cell.gp() & !15) | 1);
+                                }
+                                cell
+                            };
+                        }
+                        // SAFETY: fresh DOTSXP list of this heap.
+                        Ok(unsafe { Ref::from_sexp(l, cx) })
+                    })
+                })?;
+                cx.define_var(fsym, dval, newrho)?;
+            }
+        } else if m.src[fi] != NO {
+            let (ar, _) = actual_roots[m.src[fi] as usize];
+            if ar.bind(cx).sexp() == missing {
+                if fdef.bind(cx).sexp() != missing {
+                    let p = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(fdef.bind(cx), newrho.bind(cx))))?;
+                    cx.define_var(fsym, p, newrho)?;
+                    set_missing_bits = 2;
+                } else {
+                    cx.define_var(fsym, missing_root, newrho)?;
+                    set_missing_bits = 1;
+                }
+            } else {
+                cx.define_var(fsym, ar, newrho)?;
+            }
+        } else if fdef.bind(cx).sexp() != missing {
+            let p = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(fdef.bind(cx), newrho.bind(cx))))?;
+            cx.define_var(fsym, p, newrho)?;
+            set_missing_bits = 2;
+        } else {
+            cx.define_var(fsym, missing_root, newrho)?;
+        }
+        if set_missing_bits != 0 {
+            cx.scope(|cx, s2| {
+                let o = s2.out(cx);
+                let cell = o.root();
+                if cx.find_var_loc_in_frame(newrho, fsym, o)? {
+                    let c = cell.bind(cx).sexp();
+                    // SAFETY: `cell` is a rooted binding cell of `newrho`.
+                    unsafe {
+                        c.set_gp((c.gp() & !15) | set_missing_bits);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    if let Some(vars) = supplied {
+        crate::dispatch::bind_s3_vars_env(cx, newrho, vars)?;
+    }
+    Ok(newrho)
 }
 
 /// The kinds of this module's lazy `promargs` fillers (the tag a record

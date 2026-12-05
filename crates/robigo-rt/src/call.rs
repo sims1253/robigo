@@ -169,6 +169,9 @@ pub fn apply_closure(
     supplied: Option<&crate::dispatch::S3Vars<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    if prims::state(cx).ref_eval {
+        return crate::ref_eval::apply_closure(cx, call, op, arglist, rho, supplied, true, out);
+    }
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, true, out)
 }
 
@@ -185,6 +188,9 @@ pub fn apply_closure_keep(
     supplied: Option<&crate::dispatch::S3Vars<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    if prims::state(cx).ref_eval {
+        return crate::ref_eval::apply_closure(cx, call, op, arglist, rho, supplied, false, out);
+    }
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, false, out)
 }
 
@@ -203,6 +209,9 @@ pub fn apply_closure_generic(
     supplied: &crate::dispatch::S3Vars<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    if prims::state(cx).ref_eval {
+        return crate::ref_eval::apply_closure_generic(cx, call, op, generic, rho, supplied, out);
+    }
     args::apply(cx, call, op, Source::Generic(generic), None, rho, None, Some(supplied), false, out)
 }
 
@@ -626,6 +635,18 @@ pub fn builtin_evallist(
     codes: Option<Root<'_>>,
 ) -> RResult<()> {
     evallist_for::<false>(cx, callr, funr, rho, out, bc, codes)
+}
+
+/// [`builtin_evallist`] for a `.Internal(f(...))` call `callr` (the inner
+/// call's arguments evaluated, an empty argument reported against `callr`).
+pub(crate) fn internal_evallist(
+    cx: &mut Cx,
+    callr: Root<'_>,
+    funr: Root<'_>,
+    rho: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    evallist_for::<true>(cx, callr, funr, rho, out, false, None)
 }
 
 /// [`builtin_evallist`] of the call `callr`; with `WRAPPED`, `callr` is an

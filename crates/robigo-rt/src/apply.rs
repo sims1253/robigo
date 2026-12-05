@@ -68,20 +68,25 @@ pub fn apply_special_args(
             }
             Ok(())
         }
-        Kind::Special(_) => cx.scope(|cx, s| {
-            let code = compile::compile_special_with(cx, call, args, off)?;
-            // SAFETY: fresh.
-            let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
-            let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
-            // the code's root is the call's own `eval` (its operands are
-            // compiled under eval's PROTECT(op) and PROTECT(e)), two
-            // protections below the special's entry
-            cx.with_pp_excess(-2, |cx| {
-                // SAFETY: the code and environment rooted; the destination
-                // is an empty slot.
-                unsafe { vm::exec(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), slot, false, false) }.map(drop)
+        Kind::Special(sp) => {
+            if prims::state(cx).ref_eval {
+                return crate::ref_eval::run_special(cx, call, args, fun, sp, def, rho, out);
+            }
+            cx.scope(|cx, s| {
+                let code = compile::compile_special_with(cx, call, args, off)?;
+                // SAFETY: fresh.
+                let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                // the code's root is the call's own `eval` (its operands are
+                // compiled under eval's PROTECT(op) and PROTECT(e)), two
+                // protections below the special's entry
+                cx.with_pp_excess(-2, |cx| {
+                    // SAFETY: the code and environment rooted; the destination
+                    // is an empty slot.
+                    unsafe { vm::exec(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), slot, false, false) }.map(drop)
+                })
             })
-        }),
+        }
         // a special of the builtin registry (`rep`): its function gets the
         // call's argument expressions (eval.c's SPECIALSXP case)
         Kind::Builtin(f, _) => cx.scope(|cx, s| {
@@ -403,6 +408,9 @@ pub fn do_force_and_call(
 /// `eval`.
 // R: eval.c:eval (LANGSXP)
 pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    if prims::state(cx).ref_eval {
+        return crate::ref_eval::eval(cx, call, rho, out);
+    }
     cx.set_visible(true);
     crate::eval::tick(cx)?;
     let depthsave = cx.eval_depth();

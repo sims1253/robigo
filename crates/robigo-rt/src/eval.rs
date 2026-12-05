@@ -22,7 +22,11 @@ use std::ptr::NonNull;
 /// the roots after every call that may collect.
 // R: eval.c:eval
 pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let profile = prims::state(cx).forced.unwrap_or(Profile::Eval);
+    let st = prims::state(cx);
+    if st.ref_eval {
+        return crate::ref_eval::eval(cx, e, rho, out);
+    }
+    let profile = st.forced.unwrap_or(Profile::Eval);
     eval_in(cx, e, rho, profile, false, out)
 }
 
@@ -33,7 +37,11 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
 /// The isolate's `eval_bytecode` hook.
 // R: eval.c:eval (BCODESXP), bcEval
 pub fn eval_bytecode(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let profile = prims::state(cx).forced.unwrap_or(Profile::Bc);
+    let st = prims::state(cx);
+    if st.ref_eval {
+        return crate::ref_eval::eval(cx, e, rho, out);
+    }
+    let profile = st.forced.unwrap_or(Profile::Bc);
     eval_in(cx, e, rho, profile, true, out)
 }
 

@@ -271,7 +271,12 @@ fn step(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, val: Root<'_>, res: Root<'_>) 
     let o = arglist.reset(cx);
     crate::dispatch::promise_call_args(cx, call, rho, o)?;
     let o = res.reset(cx);
-    match crate::args::apply_exec(cx, call, op, arglist, rho, o) {
+    let r = if prims::state(cx).ref_eval {
+        crate::ref_eval::apply_closure_exec(cx, call, op, arglist, rho, o)
+    } else {
+        crate::args::apply_exec(cx, call, op, arglist, rho, o)
+    };
+    match r {
         Ok(()) => {
             cx.cleanup_envir(rho, Some(res));
             Ok(true)

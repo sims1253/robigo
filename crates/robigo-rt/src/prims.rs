@@ -571,6 +571,10 @@ pub struct RtState {
     /// The profile `ROBIGO_RT_PROFILE` forces on every code object (None:
     /// GNU R's decisions, [`crate::jit`]).
     pub forced: Option<Profile>,
+    /// `ROBIGO_REF_EVAL=1` (docs/g3.md §9.1, §16): run expressions through
+    /// the naive AST reference interpreter ([`crate::ref_eval`]) over
+    /// `LANGSXP` instead of compiling to VM IR.
+    pub ref_eval: bool,
     /// GNU R's JIT settings ([`crate::jit::Config`]); `enableJIT` sets the
     /// level.
     pub jit: std::cell::Cell<crate::jit::Config>,
