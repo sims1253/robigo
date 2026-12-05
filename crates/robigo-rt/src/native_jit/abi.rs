@@ -38,6 +38,8 @@ pub enum JType {
     VecReal = 3,
     /// Plain `INTSXP` vector descriptor (`VecDesc`).
     VecInt = 4,
+    /// Plain `LGLSXP` vector descriptor (`VecDesc`).
+    VecLgl = 5,
 }
 
 impl JType {
@@ -48,7 +50,7 @@ impl JType {
 
     #[inline(always)]
     pub const fn is_vector(self) -> bool {
-        matches!(self, JType::VecReal | JType::VecInt)
+        matches!(self, JType::VecReal | JType::VecInt | JType::VecLgl)
     }
 }
 
@@ -134,6 +136,9 @@ pub struct ForDesc {
     /// `1` if at least one step ran in native code and `cur_val` must be
     /// committed back to the loop variable cell.
     pub stepped: u64,
+    /// `1` if an inner virtual `for` loop is currently active (between
+    /// `ForPrep` and `ForDone`) and must be materialized into `act` on deopt.
+    pub active: u64,
 }
 
 pub const OFF_FOR_IDX: i32 = offset_of!(ForDesc, idx) as i32;
@@ -143,6 +148,7 @@ pub const OFF_FOR_STEP: i32 = offset_of!(ForDesc, step) as i32;
 pub const OFF_FOR_DATA: i32 = offset_of!(ForDesc, data) as i32;
 pub const OFF_FOR_CUR_VAL: i32 = offset_of!(ForDesc, cur_val) as i32;
 pub const OFF_FOR_STEPPED: i32 = offset_of!(ForDesc, stepped) as i32;
+pub const OFF_FOR_ACTIVE: i32 = offset_of!(ForDesc, active) as i32;
 pub const FOR_DESC_SIZE: i32 = size_of::<ForDesc>() as i32;
 
 /// Read-only poll check invoked by native code once every 1024 back-edges or
@@ -197,4 +203,54 @@ pub(crate) unsafe extern "C" fn jit_myfmod(ctx: *mut JitCtx, a: f64, b: f64) -> 
 /// Helper for `a %/% b` on doubles using GNU R's `myfloor`.
 pub(crate) extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
     robigo_numerics::arith::myfloor(a, b)
+}
+
+/// Helper for scalar `Op::Math1` (`exp`, `log`, and non-nmath `BC_MATH1`).
+/// Preserves input `NaN`/`NA_real_` payloads and sets `ctx.op_lost = 1` when
+/// a non-NaN input produces `NaN` (requiring GNU R's `"NaNs produced"` warning).
+///
+/// # Safety
+/// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
+/// duration of the call.
+pub(crate) unsafe extern "C" fn jit_math1(ctx: *mut JitCtx, kind: u32, a: f64) -> f64 {
+    let v = match kind {
+        k if k == crate::ir::MATH_SQRT as u32 => a.sqrt(),
+        k if k == crate::ir::MATH_EXP as u32 => a.exp(),
+        k if k == crate::ir::MATH_LOG as u32 => robigo_rtbuiltins::math::bc_log(a),
+        k => match robigo_rtbuiltins::math::BC_MATH1.get(k as usize) {
+            Some(entry) if !entry.2 => (entry.1)(a),
+            _ => {
+                // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
+                unsafe { (*ctx).op_lost = 1 };
+                return f64::NAN;
+            }
+        },
+    };
+    let (res, lost) = if v.is_nan() { if a.is_nan() { (a, false) } else { (v, true) } } else { (v, false) };
+    // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
+    unsafe { (*ctx).op_lost = u8::from(lost) };
+    res
+}
+
+/// Helper for scalar `Op::Math1` with `MATH_LOGBASE` (`log(x, base)`).
+///
+/// # Safety
+/// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
+/// duration of the call.
+pub(crate) unsafe extern "C" fn jit_logbase(ctx: *mut JitCtx, a: f64, b: f64) -> f64 {
+    let v = robigo_rtbuiltins::math::bc_logbase(a, b);
+    let (res, lost) = if v.is_nan() {
+        if a.is_nan() {
+            (a, false)
+        } else if b.is_nan() {
+            (b, false)
+        } else {
+            (v, true)
+        }
+    } else {
+        (v, false)
+    };
+    // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
+    unsafe { (*ctx).op_lost = u8::from(lost) };
+    res
 }

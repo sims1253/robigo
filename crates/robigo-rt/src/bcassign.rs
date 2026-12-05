@@ -480,9 +480,6 @@ pub(crate) unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp,
         if k != K_SUB && k != K_SUB2 {
             return None;
         }
-        if el(step, S_CODES) != nil || el(step, S_PARTS) != nil {
-            return None;
-        }
         // call is `` `[<-`(`*tmp*`, idx, value = vexpr) ``
         let call = el(step, S_CALL);
         if call.typ() != LANGSXP {
