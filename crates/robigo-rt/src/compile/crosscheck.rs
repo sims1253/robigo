@@ -1288,8 +1288,11 @@ fn parts(
     if depth >= NESTED_DEPTH {
         return Ok(None);
     }
+    let nil = cx.nil().sexp();
     for &(arg, code_t) in parts {
-        let Some(&(_, arg_s, code_s_own)) = exprs.paired.iter().find(|p| p.0 == arg) else {
+        let Some(&(_, arg_s, code_s_own)) =
+            exprs.paired.iter().find(|p| p.0 == arg && p.2 != nil).or_else(|| exprs.paired.iter().find(|p| p.0 == arg))
+        else {
             // (a part of a complex assignment in dead code, which the
             // translation drops as the port does: both arms of its value
             // leave, `O[[i]] <- if (c) break else return(v)` outside a

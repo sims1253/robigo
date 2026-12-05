@@ -50,3 +50,16 @@ for (k in 1:2) {
   v <- withVisible(g4())
   cat("g4", k, v$visible, v$value, "\n")
 }
+# shared between a setter's RHS (`a[1L] <- e`) and a later index (`b[e] <- 9L`)
+e5 <- quote(z$a <- 1L)
+g5 <- function() NULL
+body(g5) <- call("{",
+                 quote(z <- list(a = 0L)),
+                 quote(a <- 1:2),
+                 quote(b <- 1:2),
+                 call("<-", quote(a[1L]), e5),
+                 call("<-", call("[", quote(b), e5), 9L),
+                 quote(b))
+for (k in 1:2) {
+  cat("g5", k, g5(), "\n")
+}

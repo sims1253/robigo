@@ -255,11 +255,19 @@ pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp, S
                     continue;
                 }
                 out.push((format!("the {side} step {j}'s function"), elt(ts, S_WHAT), elt(ss, S_WHAT), nil));
+                let kind = elt(ts, S_KIND);
+                let is_generic =
+                    kind.typ() == INTSXP && kind.std_len() >= 1 && *(kind.std_data() as *const i32) == K_GENERIC as i32;
+                if is_generic {
+                    continue;
+                }
                 let sp = elt(ss, S_PARTS);
                 let splen = if sp.typ() == VECSXP { sp.std_len() as usize } else { 0 };
                 let a = crate::cenv::elements(cx, elt(ts, S_CALL), true);
                 let b = crate::cenv::elements(cx, elt(ss, S_CALL), true);
-                for (k, (&(u, _), &(v, _))) in a.iter().zip(&b).enumerate().skip(1) {
+                // (a setter's last argument is `value = vexpr`, never an inline index)
+                let end = if p == P_SETTERS { a.len().saturating_sub(1) } else { a.len() };
+                for (k, (&(u, _), &(v, _))) in a[..end].iter().zip(&b).enumerate().skip(1) {
                     let own = if k - 1 < splen { elt(sp, k - 1) } else { nil };
                     out.push((format!("the {side} step {j}'s argument {}", k + 1), u, v, own));
                 }
