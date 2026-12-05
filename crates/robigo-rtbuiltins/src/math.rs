@@ -258,7 +258,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             let x = args.get(cx, 0);
             if x != missing && !x.is_object() {
                 if x.sexptype() == CPLXSXP {
-                    return Err(not_yet(cx, Some(call), "log() of a complex vector (complex_math1)"));
+                    return complex_math1(cx, call, args.root(0), "log", out);
                 }
                 return math1(cx, call, args.root(0), r_log, false, out);
             }
@@ -267,7 +267,14 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             let (x, y) = (args.get(cx, 0), args.get(cx, 1));
             if x != missing && y != missing && !x.is_object() && !y.is_object() {
                 if x.sexptype() == CPLXSXP || y.sexptype() == CPLXSXP {
-                    return Err(not_yet(cx, Some(call), "log() of a complex vector (complex_math2)"));
+                    return complex_math2_fn(
+                        cx,
+                        args.root(0),
+                        args.root(1),
+                        "log",
+                        crate::kernel::complex::z_logbase,
+                        out,
+                    );
                 }
                 return math2(cx, call, args.root(0), args.root(1), logbase, out);
             }
@@ -278,7 +285,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             }
             let Dispatched::Default(out) = math_dispatch(cx, &LOG, call, args, env, out)? else { return Ok(()) };
             if args.get(cx, 0).sexptype() == CPLXSXP {
-                return Err(not_yet(cx, Some(call), "log() of a complex vector (complex_math1)"));
+                return complex_math1(cx, call, args.root(0), "log", out);
             }
             return math1(cx, call, args.root(0), r_log, false, out);
         }
@@ -304,7 +311,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             return Err(cx.error_call(Some(call), "invalid argument 'base' of length 0"));
         }
         if x.bind(cx).sexptype() == CPLXSXP || base.bind(cx).sexptype() == CPLXSXP {
-            return Err(not_yet(cx, Some(call), "log() of a complex vector (complex_math2)"));
+            return complex_math2_fn(cx, x, base, "log", crate::kernel::complex::z_logbase, out);
         }
         math2(cx, call, x, base, logbase, out)
     })
@@ -351,8 +358,7 @@ pub fn do_log1arg<const CODE: i32>(
             return Ok(());
         };
         if args.get(cx, 0).sexptype() == CPLXSXP {
-            let what = format!("{}() of a complex vector (complex_math2)", Log1::<CODE>::NAME);
-            return Err(not_yet(cx, Some(call2), &what));
+            return complex_math2_fn(cx, args.root(0), tmp, Log1::<CODE>::NAME, crate::kernel::complex::z_logbase, out);
         }
         math2(cx, call, args.root(0), tmp, logbase, out)
     })
@@ -551,8 +557,7 @@ pub fn do_math1<const CODE: i32>(
         return Ok(());
     };
     if args.get(cx, 0).sexptype() == CPLXSXP {
-        let what = format!("{}() of a complex vector (complex_math1)", Math1::<CODE>::NAME);
-        return Err(not_yet(cx, Some(call), &what));
+        return complex_math1(cx, call, args.root(0), Math1::<CODE>::NAME, out);
     }
     let (f, nmath) = Math1::<CODE>::KERNEL;
     math1(cx, call, args.root(0), f, nmath, out)
@@ -581,8 +586,10 @@ pub fn do_math2_internal<const CODE: i32>(
     row.check_arity(cx, call, args)?;
     let (a, b) = (args.get(cx, 0), args.get(cx, 1));
     if a.sexptype() == CPLXSXP || (CODE == 0 && b.sexptype() == CPLXSXP) {
-        let what = format!("{}() of a complex vector (complex_math2)", row.name);
-        return Err(not_yet(cx, Some(call), &what));
+        if CODE == 0 {
+            return complex_math2_fn(cx, args.root(0), args.root(1), "atan2", crate::kernel::complex::z_atan2, out);
+        }
+        return Err(cx.error("unimplemented complex function"));
     }
     // (math2's errorcall(lcall, ...) with lcall the context's call)
     if CODE == 0 {
@@ -624,8 +631,7 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
     let Dispatched::Default(out) = math_dispatch(cx, &ABS, call, args, env, out)? else { return Ok(()) };
     let x = args.root(0);
     match x.bind(cx).sexptype() {
-        INTSXP | LGLSXP | REALSXP => {}
-        CPLXSXP => return Err(not_yet(cx, Some(call), "abs() of a complex vector (do_cmathfuns)")),
+        INTSXP | LGLSXP | REALSXP | CPLXSXP => {}
         _ => return Err(cx.error_call(Some(call), NONNUM)),
     }
     if x.bind(cx).is_package_altrep() {
@@ -644,6 +650,12 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
             View::Real(v) => {
                 let v = v.as_slice().unwrap();
                 let mut r = cx.alloc_with(v.len(), |i| v[i].abs())?;
+                a.apply(cx, &mut r)?;
+                Ok(r.finish().into())
+            }
+            View::Cplx(v) => {
+                let v = v.as_slice().unwrap();
+                let mut r = cx.alloc_with(v.len(), |i| v[i].r.hypot(v[i].i))?;
                 a.apply(cx, &mut r)?;
                 Ok(r.finish().into())
             }
@@ -799,19 +811,86 @@ fn reargs<'s>(cx: &Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>, pick: &[Opti
     s.args(cx, &values, Some(&names))
 }
 
-/// `complex_math2` for `round` (`z_rround`) and `signif` (`z_prec`): both
-/// coerced to complex, recycled to the longer; NA where both parts of
-/// both are NA; "NaNs produced in function" when a NaN comes of no NaN.
-/// The longer's attributes are kept (the first's on a tie); none when
-/// either is empty.
+/// `cmath1` / `complex_math1` (R: complex.c).
+// R: complex.c:complex_math1
+fn complex_math1(cx: &mut Cx, call: Root<'_>, x: Root<'_>, name: &str, out: Out<'_>) -> RResult<()> {
+    use crate::kernel::complex as kc;
+    let f: fn(Rcomplex) -> Rcomplex = match name {
+        "sqrt" => kc::csqrt,
+        "exp" => kc::cexp,
+        "log" => kc::clog,
+        "cos" => kc::ccos,
+        "sin" => kc::csin,
+        "tan" => kc::z_tan,
+        "acos" => kc::z_acos,
+        "asin" => kc::z_asin,
+        "atan" => kc::z_atan,
+        "cosh" => kc::ccosh,
+        "sinh" => kc::csinh,
+        "tanh" => kc::ctanh,
+        "acosh" => kc::z_acosh,
+        "asinh" => kc::z_asinh,
+        "atanh" => kc::z_atanh,
+        _ => return Err(cx.error_call(Some(call), "unimplemented complex function")),
+    };
+    if x.bind(cx).is_package_altrep() {
+        return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
+    }
+    let naflag = cx.build_with(out, |cx| {
+        let xv = x.bind(cx);
+        let a = cplx_slice(xv).unwrap();
+        let n = a.len();
+        let mut attrs = Attrs::new();
+        attrs.copy_all(xv);
+        let a = a.to_vec();
+        let isna = robigo_text::is_na;
+        let mut naflag = false;
+        let mut r = cx.alloc_with(n, |i| {
+            let z = a[i];
+            if isna(z.r) || isna(z.i) {
+                Rcomplex { r: robigo_text::NA_REAL, i: robigo_text::NA_REAL }
+            } else {
+                let y = f(z);
+                if (y.r.is_nan() || y.i.is_nan()) && !(z.r.is_nan() || z.i.is_nan()) {
+                    naflag = true;
+                }
+                y
+            }
+        })?;
+        attrs.apply(cx, &mut r)?;
+        Ok(Built::done(r.finish()).with(naflag))
+    })?;
+    if naflag {
+        cx.warning(&format!("NaNs produced in function \"{name}\""))?;
+    }
+    Ok(())
+}
+
 // R: complex.c:complex_math2
 fn complex_math2(cx: &mut Cx, x: Root<'_>, digits: Root<'_>, is_signif: bool, out: Out<'_>) -> RResult<()> {
-    if x.bind(cx).is_package_altrep() || digits.bind(cx).is_package_altrep() {
+    if is_signif {
+        complex_math2_fn(cx, x, digits, "signif", |a, b| z_prec_r(a, b.r), out)
+    } else {
+        complex_math2_fn(cx, x, digits, "round", z_rround, out)
+    }
+}
+
+/// `complex_math2` for `round`, `signif`, `log`, and `atan2`.
+// R: complex.c:complex_math2
+fn complex_math2_fn(
+    cx: &mut Cx,
+    x: Root<'_>,
+    y_arg: Root<'_>,
+    name: &str,
+    f: fn(Rcomplex, Rcomplex) -> Rcomplex,
+    out: Out<'_>,
+) -> RResult<()> {
+    if x.bind(cx).is_package_altrep() || y_arg.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, None, "a math function of a package ALTREP vector"));
     }
     cx.scope(|cx, s| {
         let sa = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, x, CPLXSXP, o))?;
-        let sb = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, digits, CPLXSXP, o))?;
+        let sb = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, y_arg, CPLXSXP, o))?;
         let naflag = cx.build_with(out, |cx| {
             let (av, bv) = (sa.bind(cx), sb.bind(cx));
             let (Some(a), Some(b)) = (cplx_slice(av), cplx_slice(bv)) else {
@@ -838,7 +917,7 @@ fn complex_math2(cx: &mut Cx, x: Root<'_>, digits: Root<'_>, is_signif: bool, ou
                 if isna(ai.r) && isna(ai.i) && isna(bi.r) && isna(bi.i) {
                     Rcomplex { r: robigo_text::NA_REAL, i: robigo_text::NA_REAL }
                 } else {
-                    let y = if is_signif { z_prec_r(ai, bi.r) } else { z_rround(ai, bi) };
+                    let y = f(ai, bi);
                     if (y.r.is_nan() || y.i.is_nan())
                         && !(ai.r.is_nan() || ai.i.is_nan() || bi.r.is_nan() || bi.i.is_nan())
                     {
@@ -851,7 +930,6 @@ fn complex_math2(cx: &mut Cx, x: Root<'_>, digits: Root<'_>, is_signif: bool, ou
             Ok(Built::done(r.finish()).with(naflag))
         })?;
         if naflag {
-            let name = if is_signif { "signif" } else { "round" };
             cx.warning(&format!("NaNs produced in function \"{name}\""))?;
         }
         Ok(())

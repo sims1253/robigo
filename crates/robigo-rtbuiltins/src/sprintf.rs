@@ -106,7 +106,7 @@ fn strip_arg_index<'r>(fmt: &mut Vec<u8>, pos: usize, nargs: usize) -> Result<Op
 #[allow(clippy::too_many_arguments)]
 fn format_value<'r>(
     cx: &Cx,
-    call: Root<'r>,
+    _call: Root<'r>,
     this: Ref<'_>,
     ns: usize,
     thislen: usize,
@@ -146,11 +146,7 @@ fn format_value<'r>(
             if checkfmt(fmtp, b"aAfeEgG") {
                 return Err(invalid_format_diag(fmtp, "use format %f, %e, %g or %a for numeric objects"));
             }
-            let c = fmtp[findspec(fmtp)];
             if x.is_finite() {
-                if c == b'a' || c == b'A' {
-                    return Err(not_yet_diag(Some(call), "sprintf() with %a (hexadecimal floating point)"));
-                }
                 conv_diag(output, bit, fmtp, |sp, o| sp.double(o, x))?;
             } else {
                 match fmtp.iter().position(|&ch| ch == b'.') {

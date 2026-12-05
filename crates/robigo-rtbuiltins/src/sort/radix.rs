@@ -204,9 +204,6 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(not_yet(cx, Some(call), "radixsort() of a package ALTREP vector"));
         }
     }
-    if ret_grp && nalast == 0 {
-        return Err(not_yet(cx, Some(call), "radixsort() grouping with na.last = NA"));
-    }
     let x0 = args.get(cx, 4);
     if x0.sexptype() == STRSXP {
         // checkEncodings: the first string that is not NA
@@ -303,6 +300,26 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 }
             }
             let g = &mut o[start..end];
+            if g.iter().all(|&i| drop[i]) {
+                // R: radixsort.c — rows already dropped by an earlier key with
+                // na.last = NA remain in one group and are not split by later keys.
+                new_ends.push(end);
+                start = end;
+                continue;
+            }
+            if nalast == 0 && !keep_na && g.len() == 2 && (col.is_na(g[0], na) ^ col.is_na(g[1], na)) {
+                // R: radixsort.c:1468-1477 — 2-element group with one NA and
+                // nalast = NA zeroes the NA in place without swapping.
+                if col.is_na(g[0], na) {
+                    drop[g[0]] = true;
+                } else {
+                    drop[g[1]] = true;
+                }
+                new_ends.push(start + 1);
+                new_ends.push(end);
+                start = end;
+                continue;
+            }
             g.sort_by(|&a, &b| col.cmp(a, b, na, nalast));
             for i in start..end {
                 if i + 1 == end || col.cmp(o[i], o[i + 1], na, nalast) != Ordering::Equal {
@@ -323,10 +340,12 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if let Some(m) = col_err {
         return Err(cx.error(&m));
     }
-    let ans: Vec<i32> = o.iter().filter(|&&i| !drop[i]).map(|&i| i as i32 + 1).collect();
     if !ret_grp {
+        let ans: Vec<i32> = o.iter().filter(|&&i| !drop[i]).map(|&i| i as i32 + 1).collect();
         return cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()));
     }
+    // R: radixsort.c:1894-1915: retGrp keeps dropped entries as 0
+    let ans: Vec<i32> = o.iter().map(|&i| if drop[i] { 0 } else { i as i32 + 1 }).collect();
     // grouping: the ends of the runs, the biggest group, class "grouping"
     let gends: Vec<i32> = ends.iter().map(|&e| e as i32).collect();
     let mut maxgrpn = if ends.is_empty() { NA_INTEGER } else { 0 };

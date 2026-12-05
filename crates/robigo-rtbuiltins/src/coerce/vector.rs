@@ -384,8 +384,8 @@ pub(crate) fn string_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize, buf: &mut Vec<u8>
             None => false,
         },
         View::Int(x) => int_string(buf, x.get(i)),
-        View::Real(x) => real_string(buf, x.get(i)),
-        View::Cplx(x) => complex_string(buf, x.get(i)),
+        View::Real(x) => real_string(buf, x.get(i), &cx.out_dec()),
+        View::Cplx(x) => complex_string(buf, x.get(i), &cx.out_dec()),
         View::Raw(x) => {
             raw_string(buf, x.get(i));
             true
@@ -614,12 +614,20 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
             return atomic_to_pairlist_fill(cx, v, out);
         }
         if ty == LISTSXP && matches!(t, VECSXP | EXPRSXP) {
-            if attrib::attrs(r).any(|a| a.tag.name_bytes() != b"names") {
-                return Err(
-                    cx.error("robigo: as.pairlist() of a list with attributes besides names is not implemented yet")
-                );
-            }
-            return vector_to_pair_list_fill(cx, v, out);
+            return cx.scope(|cx, s| {
+                let res = s.capture(cx, |cx, o| vector_to_pair_list_fill(cx, v, o))?;
+                if res.bind(cx).sexptype() != NILSXP {
+                    let tags_vals: Vec<_> = attrib::attrs(v.bind(cx))
+                        .filter(|a| !matches!(a.tag.name_bytes(), b"names" | b"dim" | b"dimnames"))
+                        .map(|a| (s.root(cx, a.tag.as_ref()), s.root(cx, a.value)))
+                        .collect();
+                    for (tag, val) in tags_vals {
+                        cx.install_attrib(res, tag, val)?;
+                    }
+                }
+                out.set(cx, res.bind(cx));
+                Ok(())
+            });
         }
     }
     let w = cx.build_with(out, |cx| coerce(cx, v.bind(cx), ty, keep_attrs))?;

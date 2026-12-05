@@ -771,7 +771,7 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
   "...elt", "...length", "...names", "La_svd", "La_svd_cmplx", "copyDFattr", "delayedAssign",
   "env.profile", "getBindingType", "getOption", "icuGetCollate", "icuSetCollate", "ls",
   "match.call", "mget", "nargs", "options", "parent.frame", "putconst", "qr_qy_cmplx", "rapply",
-  "sys.call", "sys.calls", "sys.frame", "sys.frames", "sys.function", "sys.nframe", "sys.on.exit",
+  "setSessionTimeLimit", "setTimeLimit", "sys.call", "sys.calls", "sys.frame", "sys.frames", "sys.function", "sys.nframe", "sys.on.exit",
   "sys.parent", "sys.parents"
 ]
 "Rng: no row yet" = [

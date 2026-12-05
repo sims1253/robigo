@@ -697,17 +697,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         (lc::LC_MEASUREMENT, "LC_MEASUREMENT"),
     ] {
         let (a, b) = (old.get(c), new.get(c));
-        let modelled = a == b
-            || match c {
-                lc::LC_COLLATE => false,
-                // the character classes and case mapping are C.UTF-8's (or C's):
-                // only another name of the same locale
-                lc::LC_CTYPE => {
-                    let c_utf8 = |n: &[u8]| matches!(n, b"C.UTF-8" | b"C.utf8");
-                    c_utf8(&a) && c_utf8(&b)
-                }
-                _ => c_like(&a) && c_like(&b),
-            };
+        let modelled = a == b || (c_like(&a) && c_like(&b));
         if !modelled {
             let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
             return Err(
@@ -716,12 +706,20 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         }
     }
     cx.set_locale_names(new.clone());
+    let mut loc = cx.locale();
+    let mut loc_changed = false;
+    if c == lc::LC_CTYPE || (c == lc::LC_ALL && p.is_some()) {
+        loc.utf8 = matches!(new.get(lc::LC_CTYPE).as_slice(), b"C.UTF-8" | b"C.utf8");
+        loc_changed = true;
+    }
     if c == lc::LC_COLLATE || (c == lc::LC_ALL && p.is_some()) {
-        let mut loc = cx.locale();
         loc.collate_c = matches!(new.get(lc::LC_COLLATE).as_slice(), b"C" | b"POSIX");
-        cx.set_locale(loc);
+        loc_changed = true;
         cx.set_icu_override(false);
         cx.set_icu_collate(robigo_rtcore::IcuCollate::NotInUse);
+    }
+    if loc_changed {
+        cx.set_locale(loc);
     }
     let Some(p) = p else {
         cx.build(out, |cx| cx.mk_string(b"", Encoding::Native))?;

@@ -1,7 +1,7 @@
-//! summary.c's `sum`, `min`, `max` (`do_summary`), `.Internal(pmin(na.rm,
-//! ...))`/`pmax`, `which`, `which.min`/`which.max` (`do_first_min`), and
-//! logic.c's `all`/`any` (`do_logic3`). `prod`, `mean`
-//! and `range` are not ported: their rows are absent.
+//! summary.c's `sum`, `mean`, `min`, `max`, `prod` (`do_summary`), `range`
+//! (`do_range`), `.Internal(pmin(na.rm, ...))`/`pmax`, `which`,
+//! `which.min`/`which.max` (`do_first_min`), and logic.c's `all`/`any`
+//! (`do_logic3`).
 //!
 //! The "Summary" group dispatches for an object argument (GNU R's
 //! `DispatchGroup`), through the isolate's dispatch hook.
@@ -36,8 +36,10 @@ fn split_na_rm(cx: &mut Cx, args: Args<'_>) -> RResult<(Vec<usize>, Option<usize
     Ok((rest, narm))
 }
 
-/// GNU R's `DispatchGroup("Summary", ...)` gate: a method only for an
-/// object first argument.
+/// GNU R's `fixup_NaRm` + `DispatchGroup("Summary", ...)`: when the first
+/// argument is an object, ensures `na.rm` is last (defaulting to `FALSE`)
+/// before dispatching.
+// R: summary.c:fixup_NaRm, do_summary, do_range
 fn summary_dispatch<'o>(
     cx: &mut Cx,
     g: &'static Generic,
@@ -46,8 +48,50 @@ fn summary_dispatch<'o>(
     env: Root<'_>,
     out: Out<'o>,
 ) -> RResult<Dispatched<'o>> {
-    let obj = !args.is_empty() && args.get(cx, 0).is_object();
-    if obj { cx.try_dispatch(g, call, args, env, out) } else { Ok(Dispatched::Default(out)) }
+    // R: summary.c:fixup_NaRm runs before DispatchGroup checks CAR(args), so
+    // `sum(na.rm = TRUE, x)` still dispatches on `x`.
+    let (rest, narm_i) = split_na_rm(cx, args)?;
+    let obj = rest.first().is_some_and(|&i| args.get(cx, i).is_object());
+    if !obj {
+        return Ok(Dispatched::Default(out));
+    }
+    let dispatched = cx.scope(|cx, s| {
+        let narm_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"na.rm")?.into())))?;
+        let narm_val = match narm_i {
+            Some(i) => args.root(i),
+            None => s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0)))?,
+        };
+        let mut vals = Vec::with_capacity(rest.len() + 1);
+        let mut names = Vec::with_capacity(rest.len() + 1);
+        for &i in &rest {
+            vals.push(args.get(cx, i));
+            names.push(args.name(cx, i));
+        }
+        vals.push(narm_val.bind(cx));
+        names.push(narm_sym.bind(cx).as_sym());
+        let fixed_args = s.args(cx, &vals, Some(&names));
+        let call2 = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut list = cx.cons_tagged(narm_val.bind(cx), cx.nil(), narm_sym.bind(cx).as_sym().unwrap())?;
+                for &i in rest.iter().rev() {
+                    list = match args.name(cx, i) {
+                        Some(sym) => cx.cons_tagged(args.get(cx, i), list, sym)?,
+                        None => cx.cons(args.get(cx, i), list)?,
+                    };
+                }
+                let head = call.bind(cx).as_cons().map_or_else(|| cx.nil(), |c| c.car());
+                cx.lcons(head, list)
+            })
+        })?;
+        match cx.try_dispatch(g, call2, fixed_args, env, out)? {
+            Dispatched::Done => Ok(None),
+            Dispatched::Default(o) => Ok(Some(o)),
+        }
+    })?;
+    Ok(match dispatched {
+        None => Dispatched::Done,
+        Some(o) => Dispatched::Default(o),
+    })
 }
 
 const SUMMARY: [Generic; 5] = [
@@ -57,22 +101,6 @@ const SUMMARY: [Generic; 5] = [
     Generic::group("Summary", "max"),
     Generic::group("Summary", "prod"),
 ];
-
-const RANGE_GENERIC: Generic = Generic::group("Summary", "range");
-
-/// `range(..., na.rm = FALSE, finite = FALSE)`: dispatches `Summary::range`,
-/// else calls `range.default` (R: `summary.c:do_range`).
-// R: summary.c:do_range
-pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let Dispatched::Default(out) = summary_dispatch(cx, &RANGE_GENERIC, call, args, env, out)? else {
-        return Ok(());
-    };
-    cx.scope(|cx, s| {
-        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"range.default")?.into())))?;
-        let fun = s.capture(cx, |cx, o| cx.find_fun3(sym, env, Some(call), o))?;
-        cx.apply(call, fun, args, env, out)
-    })
-}
 
 /// The integer (or logical) data of a summary's argument: one of robigo's
 /// compact sequences is read by element (`ITERATE_BY_REGION`), not
@@ -85,85 +113,10 @@ fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
     }
 }
 
-/// `.Internal(mean(x))`: two-pass mean (R: `summary.c:do_mean`).
-// R: summary.c:do_mean
-pub fn do_mean(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    crate::row!("mean", true).check_arity(cx, call, args)?;
-    let x = args.get(cx, 0);
-    match x.sexptype() {
-        LGLSXP | INTSXP => {
-            let v = int_data(x);
-            let n = v.len();
-            if n == 0 {
-                return cx.build(out, |cx| Ok(cx.alloc_copy(&[f64::NAN])?.finish().into()));
-            }
-            let mut s = 0.0f64;
-            for &elt in v.iter() {
-                if elt == crate::kernel::arith::NA_INTEGER {
-                    return cx.build(out, |cx| Ok(cx.alloc_copy(&[crate::kernel::arith::NA_REAL])?.finish().into()));
-                }
-                s += elt as f64;
-            }
-            let mean = s / (n as f64);
-            cx.build(out, |cx| Ok(cx.alloc_copy(&[mean])?.finish().into()))
-        }
-        REALSXP => {
-            use robigo_numerics::ldouble::LDouble;
-            let v = x.as_vector::<f64>().unwrap().elements();
-            let n = v.len();
-            if n == 0 {
-                return cx.build(out, |cx| Ok(cx.alloc_copy(&[f64::NAN])?.finish().into()));
-            }
-            let nf = LDouble::from_f64(n as f64);
-            let s = LDouble::from_f64(0.0).sum_from(&v);
-            let mut mean = s / nf;
-            if mean.to_f64().is_finite() {
-                let t = mean.sum_dev(&v);
-                mean += t / nf;
-            }
-            let res = mean.to_f64();
-            cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
-        }
-        CPLXSXP => {
-            use robigo_numerics::ldouble::LDouble;
-            let v = x.as_vector::<robigo_rtcore::Rcomplex>().unwrap().elements();
-            let n = v.len();
-            if n == 0 {
-                return cx.build(out, |cx| {
-                    Ok(cx.alloc_copy(&[robigo_rtcore::Rcomplex { r: f64::NAN, i: f64::NAN }])?.finish().into())
-                });
-            }
-            let nf = LDouble::from_f64(n as f64);
-            let mut sr = LDouble::from_f64(0.0);
-            let mut si = LDouble::from_f64(0.0);
-            for &elt in v.iter() {
-                sr += LDouble::from_f64(elt.r);
-                si += LDouble::from_f64(elt.i);
-            }
-            let mut mr = sr / nf;
-            let mut mi = si / nf;
-            if mr.to_f64().is_finite() && mi.to_f64().is_finite() {
-                let mut tr = LDouble::from_f64(0.0);
-                let mut ti = LDouble::from_f64(0.0);
-                for &elt in v.iter() {
-                    tr += LDouble::from_f64(elt.r) - mr;
-                    ti += LDouble::from_f64(elt.i) - mi;
-                }
-                mr += tr / nf;
-                mi += ti / nf;
-            }
-            cx.build(out, |cx| {
-                Ok(cx.alloc_copy(&[robigo_rtcore::Rcomplex { r: mr.to_f64(), i: mi.to_f64() }])?.finish().into())
-            })
-        }
-        _ => {
-            cx.warning("argument is not numeric or logical: returning NA")?;
-            cx.build(out, |cx| Ok(cx.alloc_copy(&[crate::kernel::arith::NA_REAL])?.finish().into()))
-        }
-    }
-}
+const RANGE_GENERIC: Generic = Generic::group("Summary", "range");
 
-/// `sum(..., na.rm = FALSE)` (`CODE` 0), `min` (2), `max` (3), `prod` (4).
+/// `sum(..., na.rm = FALSE)` (`CODE` 0), `.Internal(mean(x))` (1), `min` (2),
+/// `max` (3), `prod` (4).
 // R: summary.c:do_summary
 pub fn do_summary<const CODE: i32>(
     cx: &mut Cx,
@@ -172,6 +125,10 @@ pub fn do_summary<const CODE: i32>(
     env: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    if CODE == 1 {
+        crate::row!("mean", true).check_arity(cx, call, args)?;
+        return mean(cx, args, out);
+    }
     let Dispatched::Default(out) = summary_dispatch(cx, &SUMMARY[CODE as usize], call, args, env, out)? else {
         return Ok(());
     };
@@ -223,6 +180,143 @@ pub fn do_summary<const CODE: i32>(
         return prod(cx, args, &rest, narm, out);
     }
     minmax(cx, call, args, &rest, narm, iop == 3, out)
+}
+
+/// `.Internal(mean(x))` (summary.c:logical_mean, integer_mean, real_mean,
+/// complex_mean).
+// R: summary.c:do_summary (op == 1)
+fn mean(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
+    let x = args.get(cx, 0);
+    match x.view() {
+        View::Lgl(_) | View::Int(_) => {
+            let res = {
+                let xs = &*int_data(x);
+                let n = xs.len();
+                let mut s = LD::from(0.0);
+                let mut has_na = false;
+                for &xi in xs {
+                    if xi == NA_INTEGER {
+                        has_na = true;
+                        break;
+                    }
+                    s += LD::from(xi as f64);
+                }
+                if has_na { NA_REAL } else { (s / LD::from(n as f64)).to_f64() }
+            };
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
+        }
+        View::Real(v) => {
+            let res = {
+                let xs = v.elements();
+                let n = xs.len();
+                let dn = LD::from(n as f64);
+                let mut s = LD::from(0.0);
+                for &xi in xs.iter() {
+                    s += LD::from(xi);
+                }
+                let finite_s = s.to_f64().is_finite();
+                if finite_s {
+                    s /= dn;
+                } else {
+                    s = LD::from(0.0);
+                    let nf = n as f64;
+                    for &xi in xs.iter() {
+                        s += LD::from(xi / nf);
+                    }
+                }
+                if finite_s && s.to_f64().is_finite() {
+                    let mut t = LD::from(0.0);
+                    for &xi in xs.iter() {
+                        t += LD::from(xi) - s;
+                    }
+                    s += t / dn;
+                } else if s.to_f64().is_finite() {
+                    let mut t = LD::from(0.0);
+                    for &xi in xs.iter() {
+                        t += (LD::from(xi) - s) / dn;
+                    }
+                    s += t;
+                }
+                s.to_f64()
+            };
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
+        }
+        View::Cplx(v) => {
+            let res = {
+                let xs = v.as_slice().unwrap();
+                let n = xs.len();
+                let dn = LD::from(n as f64);
+                let (mut s, mut si) = (LD::from(0.0), LD::from(0.0));
+                for &xi in xs {
+                    s += LD::from(xi.r);
+                    si += LD::from(xi.i);
+                }
+                s /= dn;
+                si /= dn;
+                if s.to_f64().is_finite() && si.to_f64().is_finite() {
+                    let (mut t, mut ti) = (LD::from(0.0), LD::from(0.0));
+                    for &xi in xs {
+                        t += LD::from(xi.r) - s;
+                        ti += LD::from(xi.i) - si;
+                    }
+                    s += t / dn;
+                    si += ti / dn;
+                }
+                Rcomplex { r: s.to_f64(), i: si.to_f64() }
+            };
+            cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
+        }
+        _ => {
+            let msg = format!("invalid 'type' ({}) of argument", type_to_char(x));
+            Err(cx.error(&msg))
+        }
+    }
+}
+
+/// `range(..., na.rm = FALSE)`.
+// R: summary.c:do_range
+pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let (rest, narm_i) = split_na_rm(cx, args)?;
+    cx.scope(|cx, s| {
+        let narm_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"na.rm")?.into())))?;
+        let narm_val = match narm_i {
+            Some(i) => args.root(i),
+            None => s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0)))?,
+        };
+        let mut vals = Vec::with_capacity(rest.len() + 1);
+        let mut names = Vec::with_capacity(rest.len() + 1);
+        for &i in &rest {
+            vals.push(args.get(cx, i));
+            names.push(args.name(cx, i));
+        }
+        vals.push(narm_val.bind(cx));
+        names.push(narm_sym.bind(cx).as_sym());
+        let fixed_args = s.args(cx, &vals, Some(&names));
+        if rest.first().is_some_and(|&i| args.get(cx, i).is_object()) {
+            let call2 = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut list = cx.cons_tagged(narm_val.bind(cx), cx.nil(), narm_sym.bind(cx).as_sym().unwrap())?;
+                    for &i in rest.iter().rev() {
+                        list = match args.name(cx, i) {
+                            Some(sym) => cx.cons_tagged(args.get(cx, i), list, sym)?,
+                            None => cx.cons(args.get(cx, i), list)?,
+                        };
+                    }
+                    let head = call.bind(cx).as_cons().map_or_else(|| cx.nil(), |c| c.car());
+                    cx.lcons(head, list)
+                })
+            })?;
+            let Dispatched::Default(out) = cx.try_dispatch(&RANGE_GENERIC, call2, fixed_args, env, out)? else {
+                return Ok(());
+            };
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"range.default")?.into())))?;
+            let f = s.capture(cx, |cx, o| cx.find_fun3(sym, env, Some(call), o))?;
+            return cx.apply(call, f, fixed_args, env, out);
+        }
+        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"range.default")?.into())))?;
+        let f = s.capture(cx, |cx, o| cx.find_fun3(sym, env, Some(call), o))?;
+        cx.apply(call, f, fixed_args, env, out)
+    })
 }
 
 /// `sum`'s accumulation: an integer sum in 64 bits while it fits (`isum`),
@@ -554,9 +648,10 @@ fn minmax(
         let mut b = Vec::new();
         crate::coerce::int_string(&mut b, v).then_some((b, Encoding::Native))
     };
+    let dec = cx.out_dec();
     let real_str = |v: f64| -> Option<(Vec<u8>, Encoding)> {
         let mut b = Vec::new();
-        crate::coerce::real_string(&mut b, v).then_some((b, Encoding::Native))
+        crate::coerce::real_string(&mut b, v, &dec).then_some((b, Encoding::Native))
     };
     for &i in rest {
         let a = args.get(cx, i);

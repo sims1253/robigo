@@ -490,7 +490,8 @@ exports! {
     // registration.c: base's routines (rdynload.rs)
     (entry 4), true => robigo_rtapi_base_R_addTaskCallback;
     (entry 1), true => robigo_rtapi_base_R_removeTaskCallback;
-    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames base_fortran_dtrco;
+    (entry 0), true => robigo_rtapi_base_R_getTaskCallbackNames;
+    (leaf), false => base_fortran_dtrco;
     // objects.c, attrib.c: S4 C API (s4.rs)
     (leaf), false => isMethodsDispatchOn R_set_quick_method_check R_primitive_methods
         R_primitive_generic R_deferred_default_method robigo_rtapi_methods_namespace;

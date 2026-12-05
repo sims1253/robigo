@@ -678,7 +678,19 @@ pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         return Err(cx.error("invalid to change the storage mode of a factor"));
     }
     if !atomic && attrib::has_attrib(obj.bind(cx)) {
-        return Err(not_yet(cx, Some(call), "'storage.mode<-' of a non-atomic object with attributes"));
+        return cx.scope(|cx, s| {
+            let ans = s.capture(cx, |cx, o| coerce_vector(cx, obj, ty, o))?;
+            if ans.bind(cx).sexptype() != NILSXP {
+                let pairs: Vec<_> =
+                    attrib::attrs(obj.bind(cx)).map(|a| (s.root(cx, a.tag.as_ref()), s.root(cx, a.value))).collect();
+                for (tag, val) in pairs {
+                    cx.install_attrib(ans, tag, val)?;
+                }
+                cx.set_object_bit(ans, obj.bind(cx).is_object());
+            }
+            out.set(cx, ans.bind(cx));
+            Ok(())
+        });
     }
     // coerceVector then SHALLOW_DUPLICATE_ATTRIB(ans, obj): an atomic
     // coercion keeps every attribute already

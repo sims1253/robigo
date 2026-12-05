@@ -18,17 +18,112 @@ use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
 use std::ffi::c_int;
 
-/// What a column holds: text, or nothing (a NULL in a `what` list).
+/// What a column holds: text, numeric/integer/logical, or nothing (NULL).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
     Str,
+    Real,
+    Int,
+    Lgl,
     Nil,
+}
+
+enum ColData {
+    Str(Vec<Option<Vec<u8>>>),
+    Real(Vec<f64>),
+    Int(Vec<i32>),
+    Lgl(Vec<robigo_rtcore::Lgl>),
+    Nil,
+}
+
+impl ColData {
+    fn new(ty: Ty) -> Self {
+        match ty {
+            Ty::Str => ColData::Str(Vec::new()),
+            Ty::Real => ColData::Real(Vec::new()),
+            Ty::Int => ColData::Int(Vec::new()),
+            Ty::Lgl => ColData::Lgl(Vec::new()),
+            Ty::Nil => ColData::Nil,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ColData::Str(v) => v.len(),
+            ColData::Real(v) => v.len(),
+            ColData::Int(v) => v.len(),
+            ColData::Lgl(v) => v.len(),
+            ColData::Nil => 0,
+        }
+    }
+
+    fn push(&mut self, d: &Local<'_>, b: &[u8]) -> Result<(), IoErr> {
+        match self {
+            ColData::Str(v) => {
+                v.push(d.item(b));
+                Ok(())
+            }
+            ColData::Real(v) => {
+                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                    v.push(robigo_text::NA_REAL);
+                    return Ok(());
+                }
+                let (val, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
+                if used == 0 || !robigo_text::strtod::is_blank(&b[used..]) {
+                    let s = String::from_utf8_lossy(b);
+                    return Err(format!("scan() expected 'a real', got '{s}'").into());
+                }
+                v.push(val);
+                Ok(())
+            }
+            ColData::Int(v) => {
+                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                    v.push(NA_INTEGER);
+                    return Ok(());
+                }
+                // R: scan.c:Strtoi — strtol skips leading C isspace() and requires *endp == '\0'.
+                let start =
+                    b.iter().position(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)).unwrap_or(b.len());
+                if let Ok(s) = std::str::from_utf8(&b[start..])
+                    && let Ok(n) = s.parse::<i32>()
+                    && n != NA_INTEGER
+                {
+                    v.push(n);
+                    return Ok(());
+                }
+                let s = String::from_utf8_lossy(b);
+                Err(format!("scan() expected 'an integer', got '{s}'").into())
+            }
+            ColData::Lgl(v) => {
+                if b.is_empty() || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                    v.push(robigo_rtcore::Lgl(NA_INTEGER));
+                    return Ok(());
+                }
+                let t = b.iter().position(|&c| !c.is_ascii_whitespace()).map_or(&b""[..], |i| {
+                    let e = b.iter().rposition(|&c| !c.is_ascii_whitespace()).map_or(i, |j| j + 1);
+                    &b[i..e]
+                });
+                let l = match t {
+                    b"T" | b"TRUE" | b"True" | b"true" => 1,
+                    b"F" | b"FALSE" | b"False" | b"false" => 0,
+                    _ => {
+                        let s = String::from_utf8_lossy(b);
+                        return Err(format!("scan() expected 'a logical', got '{s}'").into());
+                    }
+                };
+                v.push(robigo_rtcore::Lgl(l));
+                Ok(())
+            }
+            ColData::Nil => Ok(()),
+        }
+    }
 }
 
 /// scan.c's `LocalData`, the parts robigo reads.
 struct Local<'a> {
     na_strings: &'a [Vec<u8>],
     sepchar: c_int,
+    dec: u8,
     quoteset: Vec<u8>,
     /// `NO_COMCHAR` is `None`.
     comchar: Option<c_int>,
@@ -318,22 +413,24 @@ impl Local<'_> {
 /// What scan read: a vector, or a list of columns (`None`: NULL), and the
 /// count the message reports.
 enum Read {
-    Vector(Vec<Option<Vec<u8>>>),
+    Vector(ColData),
     /// The columns and the records read.
-    Frame(Vec<Option<Vec<Option<Vec<u8>>>>>, i64),
+    Frame(Vec<ColData>, i64),
 }
 
-// R: scan.c:scanVector (STRSXP, not the console)
+// R: scan.c:scanVector
+#[allow(clippy::too_many_arguments)]
 fn scan_vector(
     d: &mut Local<'_>,
     con: &mut impl Getc,
+    ty: Ty,
     maxitems: i64,
     maxlines: i64,
     flush: bool,
     strip: bool,
     blskip: bool,
-) -> Result<Vec<Option<Vec<u8>>>, IoErr> {
-    let mut ans = Vec::new();
+) -> Result<ColData, IoErr> {
+    let mut ans = ColData::new(ty);
     let (mut nprev, mut linesread) = (0usize, 0i64);
     let mut bch: c_int = 1;
     let nl = b'\n' as c_int;
@@ -347,14 +444,14 @@ fn scan_vector(
             }
             nprev = ans.len();
         }
-        let (buf, b) = d.fill_buffer(Ty::Str, strip, con)?;
+        let (buf, b) = d.fill_buffer(ty, strip, con)?;
         bch = b;
         if nprev == ans.len() && buf.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
             if bch == R_EOF {
                 break;
             }
         } else {
-            ans.push(d.item(&buf));
+            ans.push(d, &buf)?;
             if ans.len() as i64 == maxitems {
                 break;
             }
@@ -373,7 +470,7 @@ fn scan_vector(
     Ok(ans)
 }
 
-// R: scan.c:scanFrame (STRSXP and NILSXP columns, not the console)
+// R: scan.c:scanFrame
 #[allow(clippy::too_many_arguments)]
 fn scan_frame(
     d: &mut Local<'_>,
@@ -386,20 +483,15 @@ fn scan_frame(
     lstrip: &[i32],
     blskip: bool,
     multiline: bool,
-) -> Result<(Vec<Option<Vec<Option<Vec<u8>>>>>, i64), IoErr> {
+) -> Result<(Vec<ColData>, i64), IoErr> {
     let nc = cols.len();
-    let mut ans: Vec<Option<Vec<Option<Vec<u8>>>>> = cols.iter().map(|&t| (t == Ty::Str).then(Vec::new)).collect();
+    let mut ans: Vec<ColData> = cols.iter().map(|&t| ColData::new(t)).collect();
     let (mut n, mut linesread, mut colsread, mut ii) = (0i64, 0i64, 0usize, 0usize);
     let mut badline = 0i64;
     let mut bch: c_int = 1;
     let nl = b'\n' as c_int;
     let vec_strip = lstrip.len() == nc;
     let mut strip = lstrip[0] != 0;
-    let extract = |d: &Local<'_>, ans: &mut Vec<Option<Vec<Option<Vec<u8>>>>>, ii: usize, b: &[u8]| {
-        if let Some(col) = &mut ans[ii] {
-            col.push(d.item(b));
-        }
-    };
     loop {
         if bch == R_EOF {
             break;
@@ -408,7 +500,7 @@ fn scan_frame(
             if colsread != 0 {
                 if fill {
                     for k in colsread..nc {
-                        extract(d, &mut ans, k, b"");
+                        ans[k].push(d, b"")?;
                     }
                     n += 1;
                     ii = 0;
@@ -437,7 +529,7 @@ fn scan_frame(
                 break;
             }
         } else {
-            extract(d, &mut ans, ii, &buf);
+            ans[ii].push(d, &buf)?;
             ii += 1;
             colsread += 1;
             // a row filled: the next
@@ -465,7 +557,7 @@ fn scan_frame(
         }
         // (an empty item: NA only if na.strings has "")
         for k in colsread..nc {
-            extract(d, &mut ans, k, b"");
+            ans[k].push(d, b"")?;
         }
         n += 1;
     }
@@ -475,6 +567,7 @@ fn scan_frame(
 /// `do_scan`'s arguments for the read.
 struct Params<'a> {
     nskip: i64,
+    vec_ty: Ty,
     frame_cols: Option<&'a [Ty]>,
     nmax: i64,
     nlines: i64,
@@ -501,6 +594,7 @@ fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Re
         None => Read::Vector(scan_vector(
             d,
             con,
+            p.vec_ty,
             p.nmax,
             p.nlines,
             p.flush,
@@ -622,16 +716,19 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         return Err(cx.error("invalid 'sep' argument"));
     };
     let dec = args.get(cx, 4);
-    if matches!(dec.sexptype(), STRSXP | NILSXP) {
-        if dec.len().unwrap_or(0) != 0 {
+    let decchar: u8 = if matches!(dec.sexptype(), STRSXP | NILSXP) {
+        if dec.len().unwrap_or(0) == 0 {
+            b'.'
+        } else {
             let dc = first_native(cx, dec).unwrap_or_default();
             if strlen(&dc) != 1 {
                 return Err(cx.error("invalid decimal separator: must be one byte"));
             }
+            dc[0]
         }
     } else {
         return Err(cx.error("invalid decimal separator"));
-    }
+    };
     let quotes = args.get(cx, 5);
     let quoteset = match quotes.sexptype() {
         STRSXP if quotes.len().unwrap_or(0) > 0 => {
@@ -660,8 +757,11 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         let ty = robigo_rtbuiltins::util::type2char(t);
         robigo_rtbuiltins::util::not_yet(cx, Some(call), &format!("scan() of a '{ty}' 'what'"))
     };
-    let frame: Option<(Vec<Ty>, Option<Ref<'_>>)> = match what.sexptype() {
-        STRSXP => None,
+    let (vec_ty, frame_cols) = match what.sexptype() {
+        STRSXP => (Ty::Str, None),
+        robigo_heap::types::REALSXP => (Ty::Real, None),
+        robigo_heap::types::INTSXP => (Ty::Int, None),
+        LGLSXP => (Ty::Lgl, None),
         VECSXP => {
             let v = what.as_vector::<Ref<'_>>().unwrap();
             if v.is_empty() {
@@ -673,20 +773,18 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
                 match w.sexptype() {
                     NILSXP => cols.push(Ty::Nil),
                     STRSXP => cols.push(Ty::Str),
+                    robigo_heap::types::REALSXP => cols.push(Ty::Real),
+                    robigo_heap::types::INTSXP => cols.push(Ty::Int),
+                    LGLSXP => cols.push(Ty::Lgl),
                     t if robigo_rtbuiltins::attrib::is_vector(w) => return Err(not_yet(cx, t)),
                     _ => return Err(cx.error("invalid 'what' argument")),
                 }
             }
-            Some((cols, None))
+            (Ty::Str, Some(cols))
         }
-        t @ (robigo_heap::types::LGLSXP
-        | robigo_heap::types::INTSXP
-        | robigo_heap::types::REALSXP
-        | robigo_heap::types::CPLXSXP
-        | robigo_heap::types::RAWSXP) => return Err(not_yet(cx, t)),
+        t @ (robigo_heap::types::CPLXSXP | robigo_heap::types::RAWSXP) => return Err(not_yet(cx, t)),
         _ => return Err(cx.error("invalid 'what' argument")),
     };
-    let frame_cols = frame.map(|(c, _)| c);
     let na_strings = strings(args.get(cx, 8));
 
     let ii = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(0))?;
@@ -729,6 +827,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let mut d = Local {
         na_strings: &na_strings,
         sepchar,
+        dec: decchar,
         quoteset,
         comchar,
         escapes: escapes != 0,
@@ -741,6 +840,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     };
     let p = Params {
         nskip,
+        vec_ty,
         frame_cols: frame_cols.as_deref(),
         nmax,
         nlines,
@@ -814,14 +914,11 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         Encoding::Native
     };
     cx.build(out, |cx| match &read {
-        Read::Vector(items) => strvec(cx, items, enc),
+        Read::Vector(col) => colvec(cx, col, enc),
         Read::Frame(cols, _) => {
             let mut l = cx.alloc_vector::<Ref<'_>>(cols.len())?;
             for (i, c) in cols.iter().enumerate() {
-                match c {
-                    Some(items) => l.set(i, strvec(cx, items, enc)?),
-                    None => l.set(i, cx.nil()),
-                }
+                l.set(i, colvec(cx, c, enc)?);
             }
             // setAttrib(ans, R_NamesSymbol, getAttrib(what, R_NamesSymbol))
             if let Some(nm) = robigo_rtbuiltins::attrib::names(args.get(cx, 1)) {
@@ -832,6 +929,16 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
             Ok(l.finish().into())
         }
     })
+}
+
+fn colvec<'g>(cx: &'g Cx, col: &ColData, enc: Encoding) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
+    match col {
+        ColData::Str(items) => strvec(cx, items, enc),
+        ColData::Real(v) => Ok(cx.alloc_copy(v)?.finish().into()),
+        ColData::Int(v) => Ok(cx.alloc_copy(v)?.finish().into()),
+        ColData::Lgl(v) => Ok(cx.alloc_copy(v)?.finish().into()),
+        ColData::Nil => Ok(cx.nil()),
+    }
 }
 
 /// A character vector of `items` (None: NA), marked `enc`.

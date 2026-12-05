@@ -10,7 +10,7 @@ use crate::attrib::{Attr, Attrs};
 use crate::util::not_yet;
 use robigo_numerics::ldouble::LDouble as LD;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Built, Cx, Dispatched, Generic, Out, RResult, RSym, Root};
+use robigo_rtcore::{Args, Built, Cx, Dispatched, Generic, Out, RResult, RSym, Rcomplex, Root};
 
 const NAME: [&str; 4] = ["cumsum", "cumprod", "cummax", "cummin"];
 
@@ -43,7 +43,33 @@ pub fn do_cum<const CODE: i32>(
     };
     let xt = args.get(cx, 0).sexptype();
     if xt == CPLXSXP {
-        return Err(not_yet(cx, Some(call), &format!("{}() of a complex vector (ccumsum, ccumprod)", NAME[k])));
+        if CODE == 3 {
+            return Err(cx.error_call(Some(call), "'cummax' not defined for complex numbers"));
+        }
+        if CODE == 4 {
+            return Err(cx.error_call(Some(call), "'cummin' not defined for complex numbers"));
+        }
+        let x = args.root(0);
+        return cx.build(out, |cx| {
+            let tv = x.bind(cx);
+            let names = crate::attrib::names(tv);
+            let mut a = Attrs::new();
+            if let Some(nm) = names {
+                a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
+            }
+            let xs = tv.as_vector::<Rcomplex>().unwrap().as_slice().unwrap();
+            let mut s = cx.alloc_with(xs.len(), |_| Rcomplex { r: 0.0, i: 0.0 })?;
+            if !xs.is_empty() {
+                let cs = s.as_mut_slice();
+                if CODE == 1 {
+                    ccumsum(xs, cs)
+                } else {
+                    ccumprod(xs, cs)
+                };
+            }
+            a.apply(cx, &mut s)?;
+            Ok(s.finish().into())
+        });
     }
     let int = matches!(xt, INTSXP | LGLSXP) && CODE != 2;
     cx.scope(|cx, s| {
@@ -119,6 +145,57 @@ fn cumsum(x: &[f64], s: &mut [f64]) {
     let sum = LD::cumsum_from(LD::ZERO, x, s);
     if sum.is_nan() {
         handle_nan(x, s);
+    }
+}
+
+// R: cum.c:chandleNaN
+fn chandle_nan(x: &[Rcomplex], s: &mut [Rcomplex], r_isn: bool, i_isn: bool) {
+    let (mut has_na, mut has_nan) = (false, false);
+    for (xi, si) in x.iter().zip(s.iter_mut()) {
+        has_nan = has_nan || xi.r.is_nan() || xi.i.is_nan();
+        has_na = has_na || (has_nan && (robigo_text::is_na(xi.r) || robigo_text::is_na(xi.i)));
+        if has_na {
+            if r_isn {
+                si.r = robigo_text::NA_REAL;
+            }
+            if i_isn {
+                si.i = robigo_text::NA_REAL;
+            }
+        } else if has_nan {
+            if r_isn {
+                si.r = f64::NAN;
+            }
+            if i_isn {
+                si.i = f64::NAN;
+            }
+        }
+    }
+}
+
+// R: cum.c:ccumsum
+fn ccumsum(x: &[Rcomplex], s: &mut [Rcomplex]) {
+    let mut sum = Rcomplex { r: 0.0, i: 0.0 };
+    for (xi, si) in x.iter().zip(s.iter_mut()) {
+        sum.r += xi.r;
+        sum.i += xi.i;
+        *si = sum;
+    }
+    if sum.r.is_nan() || sum.i.is_nan() {
+        chandle_nan(x, s, sum.r.is_nan(), sum.i.is_nan());
+    }
+}
+
+// R: cum.c:ccumprod
+fn ccumprod(x: &[Rcomplex], s: &mut [Rcomplex]) {
+    let mut prod = Rcomplex { r: 1.0, i: 0.0 };
+    for (xi, si) in x.iter().zip(s.iter_mut()) {
+        let tmp = prod;
+        prod.r = xi.r * tmp.r - xi.i * tmp.i;
+        prod.i = xi.r * tmp.i + xi.i * tmp.r;
+        *si = prod;
+    }
+    if prod.r.is_nan() || prod.i.is_nan() {
+        chandle_nan(x, s, prod.r.is_nan(), prod.i.is_nan());
     }
 }
 

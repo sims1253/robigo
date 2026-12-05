@@ -260,7 +260,20 @@ pub fn do_get<const CODE: u8>(
         let genv = args.root(1);
         let genv = match genv.bind(cx).sexptype() {
             ENVSXP => genv,
-            REALSXP | INTSXP => return Err(not_yet(cx, Some(call), "a frame number as 'envir' (R_sysframe)")),
+            REALSXP | INTSXP => {
+                let n = crate::coerce::vector::as_integer_warn(cx, genv)?;
+                let res = cx.sys_frame(n, cx.global_context()).map(|f| {
+                    let fref = match f {
+                        robigo_rtcore::Frame::Global => cx.global_env(),
+                        robigo_rtcore::Frame::Env(e) => e,
+                    };
+                    s.root(cx, fref)
+                });
+                match res {
+                    Ok(r) => r,
+                    Err(e) => return Err(cx.walk_error(e)),
+                }
+            }
             NILSXP => return Err(cx.error("use of NULL environment is defunct")),
             _ => match crate::attrib::simple_as_environment(genv.bind(cx)) {
                 Some(e) => s.root(cx, e),
@@ -341,25 +354,21 @@ pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     if nmode != nvals && nmode != 1 {
         return Err(cx.error("wrong length for 'mode' argument"));
     }
-    // coerceVector(ifnotfound, VECSXP): a list, or an atomic vector's
-    // elements one by one
-    let ifnf = args.root(3);
-    let nifnfnd = match ifnf.bind(cx).view() {
-        View::List(v) | View::Expr(v) => v.len(),
-        View::Null => 0,
-        View::Lgl(_) | View::Int(_) | View::Real(_) | View::Cplx(_) | View::Str(_) | View::Raw(_) => {
-            ifnf.bind(cx).len().unwrap_or(0)
-        }
-        _ => return Err(not_yet(cx, Some(call), "this 'ifnotfound' (coerceVector to a list)")),
-    };
-    if nifnfnd != nvals && nifnfnd != 1 {
-        return Err(cx.error("wrong length for 'ifnotfound' argument"));
-    }
     let inherits = as_logical(cx, args.get(cx, 4));
     if inherits == i32::MIN {
         return Err(cx.error("invalid 'inherits' argument"));
     }
     cx.scope(|cx, s| {
+        let ifnf_raw = args.root(3);
+        let ifnf = if ifnf_raw.bind(cx).sexptype() == VECSXP {
+            ifnf_raw
+        } else {
+            s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, ifnf_raw, VECSXP, o))?
+        };
+        let nifnfnd = ifnf.bind(cx).as_vector::<Ref<'_>>().map_or(0, |v| v.len());
+        if nifnfnd != nvals && nifnfnd != 1 {
+            return Err(cx.error("wrong length for 'ifnotfound' argument"));
+        }
         // each value stored as it comes (SET_VECTOR_ELT's link: code a later
         // lookup runs, an active binding, a promise or an ifnotfound
         // function, copies a value it writes)
@@ -370,7 +379,7 @@ pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                 return Err(bad_mode(cx, &m));
             };
             cx.scope(|cx, t| {
-                let nf = ifnotfound_elt(cx, t, ifnf, i % nifnfnd)?;
+                let nf = t.root(cx, ifnf.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i % nifnfnd));
                 let r = gfind(cx, t, x, i, envr, gmode, nf, inherits != 0, env)?;
                 cx.owned_list(ans)?.set(i, r);
                 Ok(())
@@ -381,30 +390,6 @@ pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         out.set(cx, ans.bind(cx));
         Ok(())
     })
-}
-
-/// Element `i` of `coerceVector(ifnotfound, VECSXP)`, rooted.
-fn ifnotfound_elt<'s>(cx: &mut Cx, s: Scope<'s>, ifnf: Root<'_>, i: usize) -> RResult<Root<'s>> {
-    let o = s.out(cx);
-    let r = o.root();
-    cx.build(o, |cx| {
-        let v = ifnf.bind(cx);
-        Ok(match v.view() {
-            View::List(l) | View::Expr(l) => l.get(i),
-            View::Lgl(l) => cx.alloc_copy(&[l.get(i)])?.finish().into(),
-            View::Int(l) => cx.alloc_copy(&[l.get(i)])?.finish().into(),
-            View::Real(l) => cx.alloc_copy(&[l.get(i)])?.finish().into(),
-            View::Cplx(l) => cx.alloc_copy(&[l.get(i)])?.finish().into(),
-            View::Raw(l) => cx.alloc_copy(&[l.get(i)])?.finish().into(),
-            View::Str(l) => {
-                let mut f = cx.alloc_vector::<Char<'_>>(1)?;
-                f.set(0, l.get(i));
-                f.finish().into()
-            }
-            _ => unreachable!("robigo: checked in do_mget"),
-        })
-    })?;
-    Ok(r)
 }
 
 /// `gfind(name, env, mode, wants_S4, ifnotfound, inherits, enclos)`: the

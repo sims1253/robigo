@@ -1545,19 +1545,38 @@ impl<'g> State<'g> {
                 } else if t == RAWSXP {
                     encode_raw(&mut buf, vector.as_vector::<u8>().unwrap().get(i), b"0x");
                 } else if matches!(t, REALSXP | CPLXSXP) && self.opts & (HEXNUMERIC | DIGITS17) != 0 {
-                    let finite = match t {
-                        REALSXP => reals.unwrap().get(i).is_finite(),
+                    // R: deparse.c:1786-1816
+                    let hex = self.opts & HEXNUMERIC != 0;
+                    let fmt_f64 = |spec: &[u8], x: f64, out: &mut Vec<u8>| {
+                        robigo_text::printf::Spec::parse(spec).unwrap().double(out, x);
+                    };
+                    match t {
+                        REALSXP => {
+                            let x = reals.unwrap().get(i);
+                            if x.is_finite() {
+                                fmt_f64(if hex { b"%a" } else { b"%.17g" }, x, &mut buf);
+                            } else {
+                                self.encode_element(vector, i, quote, &mut buf);
+                            }
+                        }
                         _ => {
                             let z = cplx.unwrap().get(i);
-                            z.r.is_finite() && z.i.is_finite()
+                            if z.r.is_finite() && z.i.is_finite() {
+                                if hex {
+                                    fmt_f64(b"%a", z.r, &mut buf);
+                                    buf.extend_from_slice(b" + ");
+                                    fmt_f64(b"%a", z.i, &mut buf);
+                                    buf.push(b'i');
+                                } else {
+                                    fmt_f64(b"%.17g", z.r, &mut buf);
+                                    fmt_f64(b"%+.17g", z.i, &mut buf);
+                                    buf.push(b'i');
+                                }
+                            } else {
+                                self.encode_element(vector, i, quote, &mut buf);
+                            }
                         }
-                    };
-                    if finite {
-                        return Err(
-                            "robigo: deparse with control \"hexNumeric\" or \"digits17\" is not implemented yet".into(),
-                        );
                     }
-                    self.encode_element(vector, i, quote, &mut buf);
                 } else {
                     self.encode_element(vector, i, quote, &mut buf);
                 }

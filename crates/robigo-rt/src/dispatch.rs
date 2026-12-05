@@ -3023,6 +3023,61 @@ fn findmethod<'s>(
     Ok(None)
 }
 
+/// `R_chooseOpsMethod(x, y, mx, my, call, rev, rho)`: call
+/// `base::chooseOpsMethod(x, y, mx, my, call, rev)` in `rho` and return
+/// whether the result is `TRUE`.
+// R: eval.c:R_chooseOpsMethod
+#[allow(clippy::too_many_arguments)]
+fn choose_ops_method(
+    cx: &mut Cx,
+    x: Root<'_>,
+    y: Root<'_>,
+    mx: Root<'_>,
+    my: Root<'_>,
+    call: Root<'_>,
+    rev: bool,
+    rho: Root<'_>,
+) -> RResult<bool> {
+    // R: eval.c:R_chooseOpsMethod — bind x, y, mx, my, cl, rev in a fresh child
+    // env of rho and evaluate `base::chooseOpsMethod(x, y, mx, my, cl, rev)`.
+    cx.scope(|cx, s| {
+        let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0)))?;
+        let x_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"x")?.into())))?;
+        let y_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"y")?.into())))?;
+        let mx_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"mx")?.into())))?;
+        let my_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"my")?.into())))?;
+        let cl_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"cl")?.into())))?;
+        let rev_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"rev")?.into())))?;
+        let rev_v = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_rtcore::Lgl(rev as i32)))?;
+        cx.define_var(x_sym, x, newrho)?;
+        cx.define_var(y_sym, y, newrho)?;
+        cx.define_var(mx_sym, mx, newrho)?;
+        cx.define_var(my_sym, my, newrho)?;
+        cx.define_var(cl_sym, call, newrho)?;
+        cx.define_var(rev_sym, rev_v, newrho)?;
+        let expr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let dcolon = cx.install(b"::")?;
+                let base_sym = cx.install(b"base")?;
+                let com_sym = cx.install(b"chooseOpsMethod")?;
+                let head = cx.lang3(dcolon.into(), base_sym.into(), com_sym.into())?;
+                let mut list = cx.cons(rev_sym.bind(cx), cx.nil())?;
+                list = cx.cons(cl_sym.bind(cx), list)?;
+                list = cx.cons(my_sym.bind(cx), list)?;
+                list = cx.cons(mx_sym.bind(cx), list)?;
+                list = cx.cons(y_sym.bind(cx), list)?;
+                list = cx.cons(x_sym.bind(cx), list)?;
+                cx.lcons(head, list)
+            })
+        })?;
+        let ans = s.capture(cx, |cx, o| cx.eval(expr, newrho, o))?;
+        if ans.bind(cx).sexptype() == NILSXP {
+            return Ok(false);
+        }
+        robigo_rtbuiltins::util::as_bool2(cx, call, ans)
+    })
+}
+
 /// `DispatchGroup(group, call, op, args, rho, &ans)`: the group method of
 /// the first (or, for `Ops`, either) argument's class, called with the
 /// arguments as evaluated promises.
@@ -3074,9 +3129,33 @@ fn dispatch_group<'o>(
                     } else if ln == b"Ops.difftime" && matches!(rn, b"+.POSIXt" | b"+.Date") {
                         (r.0, r.1, r.2, r.3, rclass)
                     } else {
-                        return Err(cx.error(
-                            "robigo: group dispatch between two different methods (R_compute_identical, chooseOpsMethod) is not implemented yet",
-                        ));
+                        // R: eval.c:4446 (16 + 1 + 2 + 4: cloenv, bitwise nums/NAs, attr order; ignore bytecode/srcref)
+                        let flags = robigo_rtbuiltins::identical::IDENT_USE_CLOENV
+                            | robigo_rtbuiltins::identical::IDENT_NUM_AS_BITS
+                            | robigo_rtbuiltins::identical::IDENT_NA_AS_BITS
+                            | robigo_rtbuiltins::identical::IDENT_ATTR_BY_ORDER;
+                        let same =
+                            robigo_rtbuiltins::identical::compute_identical(cx, l.1.bind(cx), r.1.bind(cx), flags)
+                                .map_err(|ny| robigo_rtbuiltins::util::not_yet(cx, None, ny.0))?;
+                        if same {
+                            (l.0, l.1, l.2, l.3, lclass)
+                        } else {
+                            let x_arg = args.root(0);
+                            let y_arg = args.root(1);
+                            if choose_ops_method(cx, x_arg, y_arg, l.1, r.1, call, false, rho)? {
+                                (l.0, l.1, l.2, l.3, lclass)
+                            } else if choose_ops_method(cx, y_arg, x_arg, r.1, l.1, call, true, rho)? {
+                                (r.0, r.1, r.2, r.3, rclass)
+                            } else {
+                                let msg = format!(
+                                    "Incompatible methods (\"{}\", \"{}\") for \"{generic}\"",
+                                    String::from_utf8_lossy(ln),
+                                    String::from_utf8_lossy(rn),
+                                );
+                                cx.warning(&msg)?;
+                                return Ok(None);
+                            }
+                        }
                     }
                 } else {
                     (l.0, l.1, l.2, l.3, lclass)

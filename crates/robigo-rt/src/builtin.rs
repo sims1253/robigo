@@ -463,6 +463,22 @@ fn cat(cx: &mut Cx, args: Args<'_>, data: &PrintData, pwidth: usize, fill_int: i
             if c == na {
                 return Ok(b"NA".to_vec());
             }
+            if c.enc() == robigo_rtcore::Encoding::Bytes {
+                // R: builtin.c:trChar (CE_BYTES)
+                let bytes = c.bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                for &k in bytes {
+                    if (0x20..0x80).contains(&k) {
+                        out.push(k);
+                    } else {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        out.extend_from_slice(b"\\x");
+                        out.push(HEX[(k >> 4) as usize]);
+                        out.push(HEX[(k & 0x0f) as usize]);
+                    }
+                }
+                return Ok(out);
+            }
             robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
                 .map(|b| b.into_owned())
                 .map_err(|e| e.to_string())

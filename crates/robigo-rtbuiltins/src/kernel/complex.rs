@@ -386,6 +386,755 @@ pub fn cexp(x: Rcomplex) -> Rcomplex {
     }
 }
 
+const T_709: i32 = ((f64::MAX_EXP - 1) as f64 * std::f64::consts::LN_2) as i32;
+const T_354: i32 = ((f64::MAX_EXP - 1) as f64 * std::f64::consts::LN_2 / 2.0) as i32;
+
+/// glibc's `csqrt`.
+// R: glibc math/s_csqrt_template.c:__csqrt
+pub fn csqrt(x: Rcomplex) -> Rcomplex {
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let mut res = c(0.0, 0.0);
+    if rcls == FpClass::Nan || rcls == FpClass::Infinite || icls == FpClass::Nan || icls == FpClass::Infinite {
+        if icls == FpClass::Infinite {
+            res.r = f64::INFINITY;
+            res.i = x.i;
+        } else if rcls == FpClass::Infinite {
+            if x.r < 0.0 {
+                res.r = if icls == FpClass::Nan { f64::NAN } else { 0.0 };
+                res.i = f64::copysign(f64::INFINITY, x.i);
+            } else {
+                res.r = x.r;
+                res.i = if icls == FpClass::Nan { f64::NAN } else { f64::copysign(0.0, x.i) };
+            }
+        } else {
+            res.r = f64::NAN;
+            res.i = f64::NAN;
+        }
+    } else if icls == FpClass::Zero {
+        if x.r < 0.0 {
+            res.r = 0.0;
+            res.i = f64::copysign((-x.r).sqrt(), x.i);
+        } else {
+            res.r = x.r.sqrt().abs();
+            res.i = f64::copysign(0.0, x.i);
+        }
+    } else if rcls == FpClass::Zero {
+        let r = if x.i.abs() >= 2.0 * f64::MIN_POSITIVE {
+            (0.5 * x.i.abs()).sqrt()
+        } else {
+            0.5 * (2.0 * x.i.abs()).sqrt()
+        };
+        res.r = r;
+        res.i = f64::copysign(r, x.i);
+    } else {
+        let mut xre = x.r;
+        let mut xim = x.i;
+        let mut scale = 0i32;
+        if xre.abs() > f64::MAX / 4.0 {
+            scale = 1;
+            xre = robigo_numerics::ldexp(xre, -2 * scale);
+            xim = robigo_numerics::ldexp(xim, -2 * scale);
+        } else if xim.abs() > f64::MAX / 4.0 {
+            scale = 1;
+            if xre.abs() >= 4.0 * f64::MIN_POSITIVE {
+                xre = robigo_numerics::ldexp(xre, -2 * scale);
+            } else {
+                xre = 0.0;
+            }
+            xim = robigo_numerics::ldexp(xim, -2 * scale);
+        } else if xre.abs() < 2.0 * f64::MIN_POSITIVE && xim.abs() < 2.0 * f64::MIN_POSITIVE {
+            scale = -((f64::MANTISSA_DIGITS as i32 + 1) / 2);
+            xre = robigo_numerics::ldexp(xre, -2 * scale);
+            xim = robigo_numerics::ldexp(xim, -2 * scale);
+        }
+        let d = xre.hypot(xim);
+        let (mut r, mut s);
+        if xre > 0.0 {
+            r = (0.5 * (d + xre)).sqrt();
+            if scale == 1 && xim.abs() < 1.0 {
+                s = xim / r;
+                r = robigo_numerics::ldexp(r, scale);
+                scale = 0;
+            } else {
+                s = 0.5 * (xim / r);
+            }
+        } else {
+            s = (0.5 * (d - xre)).sqrt();
+            if scale == 1 && xim.abs() < 1.0 {
+                r = (xim / s).abs();
+                s = robigo_numerics::ldexp(s, scale);
+                scale = 0;
+            } else {
+                r = (0.5 * (xim / s)).abs();
+            }
+        }
+        if scale != 0 {
+            r = robigo_numerics::ldexp(r, scale);
+            s = robigo_numerics::ldexp(s, scale);
+        }
+        res.r = r;
+        res.i = f64::copysign(s, x.i);
+    }
+    res
+}
+
+/// glibc's `ccosh`.
+// R: glibc math/s_ccosh_template.c:__ccosh
+pub fn ccosh(x: Rcomplex) -> Rcomplex {
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let mut retval = c(0.0, 0.0);
+    if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+        if icls != FpClass::Nan && icls != FpClass::Infinite {
+            let t = T_709;
+            let (mut sinix, mut cosix) =
+                if x.i.abs() > f64::MIN_POSITIVE { (x.i.sin(), x.i.cos()) } else { (x.i, 1.0) };
+            if x.r.abs() > t as f64 {
+                let exp_t = (t as f64).exp();
+                let mut rx = x.r.abs();
+                if x.r.is_sign_negative() {
+                    sinix = -sinix;
+                }
+                rx -= t as f64;
+                sinix *= exp_t / 2.0;
+                cosix *= exp_t / 2.0;
+                if rx > t as f64 {
+                    rx -= t as f64;
+                    sinix *= exp_t;
+                    cosix *= exp_t;
+                }
+                if rx > t as f64 {
+                    retval.r = f64::MAX * cosix;
+                    retval.i = f64::MAX * sinix;
+                } else {
+                    let exp_val = rx.exp();
+                    retval.r = exp_val * cosix;
+                    retval.i = exp_val * sinix;
+                }
+            } else {
+                retval.r = x.r.cosh() * cosix;
+                retval.i = x.r.sinh() * sinix;
+            }
+        } else {
+            retval.i = if x.r == 0.0 { 0.0 } else { f64::NAN };
+            retval.r = x.i - x.i;
+        }
+    } else if rcls == FpClass::Infinite {
+        if icls != FpClass::Nan && icls != FpClass::Infinite && icls != FpClass::Zero {
+            let (sinix, cosix) = if x.i.abs() > f64::MIN_POSITIVE { (x.i.sin(), x.i.cos()) } else { (x.i, 1.0) };
+            retval.r = f64::copysign(f64::INFINITY, cosix);
+            retval.i = f64::copysign(f64::INFINITY, sinix) * f64::copysign(1.0, x.r);
+        } else if icls == FpClass::Zero {
+            retval.r = f64::INFINITY;
+            retval.i = x.i * f64::copysign(1.0, x.r);
+        } else {
+            retval.r = f64::INFINITY;
+            retval.i = x.i - x.i;
+        }
+    } else {
+        retval.r = f64::NAN;
+        retval.i = if x.i == 0.0 { x.i } else { f64::NAN };
+    }
+    retval
+}
+
+/// glibc's `ccos`.
+// R: glibc math/s_ccos_template.c:__ccos
+pub fn ccos(x: Rcomplex) -> Rcomplex {
+    ccosh(c(-x.i, x.r))
+}
+
+/// glibc's `csin`.
+// R: glibc math/s_csin_template.c:__csin
+pub fn csin(x: Rcomplex) -> Rcomplex {
+    let negate = x.r.is_sign_negative();
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let xre = x.r.abs();
+    let mut retval = c(0.0, 0.0);
+    if icls != FpClass::Nan && icls != FpClass::Infinite {
+        if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+            let t = T_709;
+            let (mut sinix, mut cosix) = if xre > f64::MIN_POSITIVE { (xre.sin(), xre.cos()) } else { (xre, 1.0) };
+            if negate {
+                sinix = -sinix;
+            }
+            if x.i.abs() > t as f64 {
+                let exp_t = (t as f64).exp();
+                let mut ix = x.i.abs();
+                if x.i.is_sign_negative() {
+                    cosix = -cosix;
+                }
+                ix -= t as f64;
+                sinix *= exp_t / 2.0;
+                cosix *= exp_t / 2.0;
+                if ix > t as f64 {
+                    ix -= t as f64;
+                    sinix *= exp_t;
+                    cosix *= exp_t;
+                }
+                if ix > t as f64 {
+                    retval.r = f64::MAX * sinix;
+                    retval.i = f64::MAX * cosix;
+                } else {
+                    let exp_val = ix.exp();
+                    retval.r = exp_val * sinix;
+                    retval.i = exp_val * cosix;
+                }
+            } else {
+                retval.r = x.i.cosh() * sinix;
+                retval.i = x.i.sinh() * cosix;
+            }
+        } else if icls == FpClass::Zero {
+            retval.r = xre - xre;
+            retval.i = x.i;
+        } else {
+            retval.r = f64::NAN;
+            retval.i = f64::NAN;
+        }
+    } else if icls == FpClass::Infinite {
+        if rcls == FpClass::Zero {
+            retval.r = f64::copysign(0.0, if negate { -1.0 } else { 1.0 });
+            retval.i = x.i;
+        } else if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+            let (sinix, cosix) = if xre > f64::MIN_POSITIVE { (xre.sin(), xre.cos()) } else { (xre, 1.0) };
+            retval.r = f64::copysign(f64::INFINITY, sinix);
+            retval.i = f64::copysign(f64::INFINITY, cosix);
+            if negate {
+                retval.r = -retval.r;
+            }
+            if x.i.is_sign_negative() {
+                retval.i = -retval.i;
+            }
+        } else {
+            retval.r = xre - xre;
+            retval.i = f64::INFINITY;
+        }
+    } else {
+        if rcls == FpClass::Zero {
+            retval.r = f64::copysign(0.0, if negate { -1.0 } else { 1.0 });
+        } else {
+            retval.r = f64::NAN;
+        }
+        retval.i = f64::NAN;
+    }
+    retval
+}
+
+/// glibc's `csinh`.
+// R: glibc math/s_csinh_template.c:__csinh
+pub fn csinh(x: Rcomplex) -> Rcomplex {
+    let negate = x.r.is_sign_negative();
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let xre = x.r.abs();
+    let mut retval = c(0.0, 0.0);
+    if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+        if icls != FpClass::Nan && icls != FpClass::Infinite {
+            let t = T_709;
+            let (mut sinix, mut cosix) =
+                if x.i.abs() > f64::MIN_POSITIVE { (x.i.sin(), x.i.cos()) } else { (x.i, 1.0) };
+            if negate {
+                cosix = -cosix;
+            }
+            if xre > t as f64 {
+                let exp_t = (t as f64).exp();
+                let mut rx = xre;
+                rx -= t as f64;
+                sinix *= exp_t / 2.0;
+                cosix *= exp_t / 2.0;
+                if rx > t as f64 {
+                    rx -= t as f64;
+                    sinix *= exp_t;
+                    cosix *= exp_t;
+                }
+                if rx > t as f64 {
+                    retval.r = f64::MAX * cosix;
+                    retval.i = f64::MAX * sinix;
+                } else {
+                    let exp_val = rx.exp();
+                    retval.r = exp_val * cosix;
+                    retval.i = exp_val * sinix;
+                }
+            } else {
+                retval.r = xre.sinh() * cosix;
+                retval.i = xre.cosh() * sinix;
+            }
+        } else if rcls == FpClass::Zero {
+            retval.r = f64::copysign(0.0, if negate { -1.0 } else { 1.0 });
+            retval.i = x.i - x.i;
+        } else {
+            retval.r = f64::NAN;
+            retval.i = f64::NAN;
+        }
+    } else if rcls == FpClass::Infinite {
+        if icls != FpClass::Nan && icls != FpClass::Infinite && icls != FpClass::Zero {
+            let (sinix, cosix) = if x.i.abs() > f64::MIN_POSITIVE { (x.i.sin(), x.i.cos()) } else { (x.i, 1.0) };
+            retval.r = f64::copysign(f64::INFINITY, cosix);
+            retval.i = f64::copysign(f64::INFINITY, sinix);
+            if negate {
+                retval.r = -retval.r;
+            }
+        } else if icls == FpClass::Zero {
+            retval.r = if negate { -f64::INFINITY } else { f64::INFINITY };
+            retval.i = x.i;
+        } else {
+            retval.r = f64::INFINITY;
+            retval.i = x.i - x.i;
+        }
+    } else {
+        retval.r = f64::NAN;
+        retval.i = if x.i == 0.0 { x.i } else { f64::NAN };
+    }
+    retval
+}
+
+/// glibc's `ctan`.
+// R: glibc math/s_ctan_template.c:__ctan
+pub fn ctan(x: Rcomplex) -> Rcomplex {
+    let mut res = c(0.0, 0.0);
+    if !x.r.is_finite() || !x.i.is_finite() {
+        if x.i.is_infinite() {
+            if x.r.is_finite() && x.r.abs() > 1.0 {
+                let (sinrx, cosrx) = (x.r.sin(), x.r.cos());
+                res.r = f64::copysign(0.0, sinrx * cosrx);
+            } else {
+                res.r = f64::copysign(0.0, x.r);
+            }
+            res.i = f64::copysign(1.0, x.i);
+        } else if x.r == 0.0 {
+            res = x;
+        } else {
+            res.r = f64::NAN;
+            res.i = if x.i == 0.0 { x.i } else { f64::NAN };
+        }
+    } else {
+        let t = T_354;
+        let (sinrx, cosrx) = if x.r.abs() > f64::MIN_POSITIVE { (x.r.sin(), x.r.cos()) } else { (x.r, 1.0) };
+        if x.i.abs() > t as f64 {
+            let exp_2t = (2.0 * t as f64).exp();
+            res.i = f64::copysign(1.0, x.i);
+            res.r = 4.0 * sinrx * cosrx;
+            let mut im = x.i.abs();
+            im -= t as f64;
+            res.r /= exp_2t;
+            if im > t as f64 {
+                res.r /= exp_2t;
+            } else {
+                res.r /= (2.0 * im).exp();
+            }
+        } else {
+            let (sinhix, coshix) = if x.i.abs() > f64::MIN_POSITIVE { (x.i.sinh(), x.i.cosh()) } else { (x.i, 1.0) };
+            let den =
+                if sinhix.abs() > cosrx.abs() * f64::EPSILON { cosrx * cosrx + sinhix * sinhix } else { cosrx * cosrx };
+            res.r = sinrx * cosrx / den;
+            res.i = sinhix * coshix / den;
+        }
+    }
+    res
+}
+
+/// glibc's `ctanh`.
+// R: glibc math/s_ctanh_template.c:__ctanh
+pub fn ctanh(x: Rcomplex) -> Rcomplex {
+    let mut res = c(0.0, 0.0);
+    if !x.r.is_finite() || !x.i.is_finite() {
+        if x.r.is_infinite() {
+            res.r = f64::copysign(1.0, x.r);
+            if x.i.is_finite() && x.i.abs() > 1.0 {
+                let (sinix, cosix) = (x.i.sin(), x.i.cos());
+                res.i = f64::copysign(0.0, sinix * cosix);
+            } else {
+                res.i = f64::copysign(0.0, x.i);
+            }
+        } else if x.i == 0.0 {
+            res = x;
+        } else {
+            res.r = if x.r == 0.0 { x.r } else { f64::NAN };
+            res.i = f64::NAN;
+        }
+    } else {
+        let t = T_354;
+        let (sinix, cosix) = if x.i.abs() > f64::MIN_POSITIVE { (x.i.sin(), x.i.cos()) } else { (x.i, 1.0) };
+        if x.r.abs() > t as f64 {
+            let exp_2t = (2.0 * t as f64).exp();
+            res.r = f64::copysign(1.0, x.r);
+            res.i = 4.0 * sinix * cosix;
+            let mut re = x.r.abs();
+            re -= t as f64;
+            res.i /= exp_2t;
+            if re > t as f64 {
+                res.i /= exp_2t;
+            } else {
+                res.i /= (2.0 * re).exp();
+            }
+        } else {
+            let (sinhrx, coshrx) = if x.r.abs() > f64::MIN_POSITIVE { (x.r.sinh(), x.r.cosh()) } else { (x.r, 1.0) };
+            let den =
+                if sinhrx.abs() > cosix.abs() * f64::EPSILON { sinhrx * sinhrx + cosix * cosix } else { cosix * cosix };
+            res.r = sinhrx * coshrx / den;
+            res.i = sinix * cosix / den;
+        }
+    }
+    res
+}
+
+// R: glibc math/k_casinh_template.c:__kernel_casinh
+fn kernel_casinh(x: Rcomplex, adj: bool) -> Rcomplex {
+    let mut res = c(0.0, 0.0);
+    let rx = x.r.abs();
+    let ix = x.i.abs();
+    if rx >= 1.0 / f64::EPSILON || ix >= 1.0 / f64::EPSILON {
+        let mut yv = c(rx, ix);
+        if adj {
+            let t = yv.r;
+            yv.r = f64::copysign(yv.i, x.i);
+            yv.i = t;
+        }
+        res = clog(yv);
+        res.r += std::f64::consts::LN_2;
+    } else if rx >= 0.5 && ix < f64::EPSILON / 8.0 {
+        let s = 1.0f64.hypot(rx);
+        res.r = (rx + s).ln();
+        res.i = if adj { f64::atan2(s, x.i) } else { f64::atan2(ix, s) };
+    } else if rx < f64::EPSILON / 8.0 && ix >= 1.5 {
+        let s = ((ix + 1.0) * (ix - 1.0)).sqrt();
+        res.r = (ix + s).ln();
+        res.i = if adj { f64::atan2(rx, f64::copysign(s, x.i)) } else { f64::atan2(s, rx) };
+    } else if ix > 1.0 && ix < 1.5 && rx < 0.5 {
+        if rx < f64::EPSILON * f64::EPSILON {
+            let ix2m1 = (ix + 1.0) * (ix - 1.0);
+            let s = ix2m1.sqrt();
+            res.r = (2.0 * (ix2m1 + ix * s)).ln_1p() / 2.0;
+            res.i = if adj { f64::atan2(rx, f64::copysign(s, x.i)) } else { f64::atan2(s, rx) };
+        } else {
+            let ix2m1 = (ix + 1.0) * (ix - 1.0);
+            let rx2 = rx * rx;
+            let f = rx2 * (2.0 + rx2 + 2.0 * ix * ix);
+            let d = (ix2m1 * ix2m1 + f).sqrt();
+            let dp = d + ix2m1;
+            let dm = f / dp;
+            let r1 = ((dm + rx2) / 2.0).sqrt();
+            let r2 = rx * ix / r1;
+            res.r = (rx2 + dp + 2.0 * (rx * r1 + ix * r2)).ln_1p() / 2.0;
+            res.i = if adj { f64::atan2(rx + r1, f64::copysign(ix + r2, x.i)) } else { f64::atan2(ix + r2, rx + r1) };
+        }
+    } else if ix == 1.0 && rx < 0.5 {
+        if rx < f64::EPSILON / 8.0 {
+            res.r = (2.0 * (rx + rx.sqrt())).ln_1p() / 2.0;
+            res.i = if adj { f64::atan2(rx.sqrt(), f64::copysign(1.0, x.i)) } else { f64::atan2(1.0, rx.sqrt()) };
+        } else {
+            let d = rx * (4.0 + rx * rx).sqrt();
+            let s1 = ((d + rx * rx) / 2.0).sqrt();
+            let s2 = ((d - rx * rx) / 2.0).sqrt();
+            res.r = (rx * rx + d + 2.0 * (rx * s1 + s2)).ln_1p() / 2.0;
+            res.i = if adj { f64::atan2(rx + s1, f64::copysign(1.0 + s2, x.i)) } else { f64::atan2(1.0 + s2, rx + s1) };
+        }
+    } else if ix < 1.0 && rx < 0.5 {
+        if ix >= f64::EPSILON {
+            if rx < f64::EPSILON * f64::EPSILON {
+                let onemix2 = (1.0 + ix) * (1.0 - ix);
+                let s = onemix2.sqrt();
+                res.r = (2.0 * rx / s).ln_1p() / 2.0;
+                res.i = if adj { f64::atan2(s, x.i) } else { f64::atan2(ix, s) };
+            } else {
+                let onemix2 = (1.0 + ix) * (1.0 - ix);
+                let rx2 = rx * rx;
+                let f = rx2 * (2.0 + rx2 + 2.0 * ix * ix);
+                let d = (onemix2 * onemix2 + f).sqrt();
+                let dp = d + onemix2;
+                let dm = f / dp;
+                let r1 = ((dp + rx2) / 2.0).sqrt();
+                let r2 = rx * ix / r1;
+                res.r = (rx2 + dm + 2.0 * (rx * r1 + ix * r2)).ln_1p() / 2.0;
+                res.i =
+                    if adj { f64::atan2(rx + r1, f64::copysign(ix + r2, x.i)) } else { f64::atan2(ix + r2, rx + r1) };
+            }
+        } else {
+            let s = 1.0f64.hypot(rx);
+            res.r = (2.0 * rx * (rx + s)).ln_1p() / 2.0;
+            res.i = if adj { f64::atan2(s, x.i) } else { f64::atan2(ix, s) };
+        }
+    } else {
+        let mut yv = c((rx - ix) * (rx + ix) + 1.0, 2.0 * rx * ix);
+        yv = csqrt(yv);
+        yv.r += rx;
+        yv.i += ix;
+        if adj {
+            let t = yv.r;
+            yv.r = f64::copysign(yv.i, x.i);
+            yv.i = t;
+        }
+        res = clog(yv);
+    }
+    res.r = f64::copysign(res.r, x.r);
+    res.i = f64::copysign(res.i, if adj { 1.0 } else { x.i });
+    res
+}
+
+/// glibc's `casinh`.
+// R: glibc math/s_casinh_template.c:__casinh
+pub fn casinh(x: Rcomplex) -> Rcomplex {
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let mut res = c(0.0, 0.0);
+    if rcls == FpClass::Nan || rcls == FpClass::Infinite || icls == FpClass::Nan || icls == FpClass::Infinite {
+        if icls == FpClass::Infinite {
+            res.r = f64::copysign(f64::INFINITY, x.r);
+            if rcls == FpClass::Nan {
+                res.i = f64::NAN;
+            } else {
+                res.i = f64::copysign(
+                    if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+                        std::f64::consts::FRAC_PI_2
+                    } else {
+                        std::f64::consts::FRAC_PI_4
+                    },
+                    x.i,
+                );
+            }
+        } else if rcls == FpClass::Nan || rcls == FpClass::Infinite {
+            res.r = x.r;
+            if (rcls == FpClass::Infinite && icls != FpClass::Nan && icls != FpClass::Infinite)
+                || (rcls == FpClass::Nan && icls == FpClass::Zero)
+            {
+                res.i = f64::copysign(0.0, x.i);
+            } else {
+                res.i = f64::NAN;
+            }
+        } else {
+            res.r = f64::NAN;
+            res.i = f64::NAN;
+        }
+    } else if rcls == FpClass::Zero && icls == FpClass::Zero {
+        res = x;
+    } else {
+        res = kernel_casinh(x, false);
+    }
+    res
+}
+
+/// glibc's `casin`.
+// R: glibc math/s_casin_template.c:__casin
+pub fn casin(x: Rcomplex) -> Rcomplex {
+    let mut res = c(0.0, 0.0);
+    if x.r.is_nan() || x.i.is_nan() {
+        if x.r == 0.0 {
+            res = x;
+        } else if x.r.is_infinite() || x.i.is_infinite() {
+            res.r = f64::NAN;
+            res.i = f64::copysign(f64::INFINITY, x.i);
+        } else {
+            res.r = f64::NAN;
+            res.i = f64::NAN;
+        }
+    } else {
+        let y = casinh(c(-x.i, x.r));
+        res.r = y.i;
+        res.i = -y.r;
+    }
+    res
+}
+
+/// glibc's `cacos`.
+// R: glibc math/s_cacos_template.c:__cacos
+pub fn cacos(x: Rcomplex) -> Rcomplex {
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let mut res = c(0.0, 0.0);
+    if rcls == FpClass::Nan
+        || rcls == FpClass::Infinite
+        || icls == FpClass::Nan
+        || icls == FpClass::Infinite
+        || (rcls == FpClass::Zero && icls == FpClass::Zero)
+    {
+        let y = casin(x);
+        res.r = std::f64::consts::FRAC_PI_2 - y.r;
+        if res.r == 0.0 {
+            res.r = 0.0;
+        }
+        res.i = -y.i;
+    } else {
+        let y = kernel_casinh(c(-x.i, x.r), true);
+        res.r = y.i;
+        res.i = y.r;
+    }
+    res
+}
+
+/// glibc's `catan`.
+// R: glibc math/s_catan_template.c:__catan
+pub fn catan(x: Rcomplex) -> Rcomplex {
+    let rcls = classify(x.r);
+    let icls = classify(x.i);
+    let mut res = c(0.0, 0.0);
+    if rcls == FpClass::Nan || rcls == FpClass::Infinite || icls == FpClass::Nan || icls == FpClass::Infinite {
+        if rcls == FpClass::Infinite {
+            res.r = f64::copysign(std::f64::consts::FRAC_PI_2, x.r);
+            res.i = f64::copysign(0.0, x.i);
+        } else if icls == FpClass::Infinite {
+            if rcls != FpClass::Nan && rcls != FpClass::Infinite {
+                res.r = f64::copysign(std::f64::consts::FRAC_PI_2, x.r);
+            } else {
+                res.r = f64::NAN;
+            }
+            res.i = f64::copysign(0.0, x.i);
+        } else if icls == FpClass::Zero {
+            res.r = f64::NAN;
+            res.i = f64::copysign(0.0, x.i);
+        } else {
+            res.r = f64::NAN;
+            res.i = f64::NAN;
+        }
+    } else if rcls == FpClass::Zero && icls == FpClass::Zero {
+        res = x;
+    } else if x.r.abs() >= 16.0 / f64::EPSILON || x.i.abs() >= 16.0 / f64::EPSILON {
+        res.r = f64::copysign(std::f64::consts::FRAC_PI_2, x.r);
+        if x.r.abs() <= 1.0 {
+            res.i = 1.0 / x.i;
+        } else if x.i.abs() <= 1.0 {
+            res.i = x.i / x.r / x.r;
+        } else {
+            let h = (x.r / 2.0).hypot(x.i / 2.0);
+            res.i = x.i / h / h / 4.0;
+        }
+    } else {
+        let mut den;
+        let mut absx = x.r.abs();
+        let mut absy = x.i.abs();
+        if absx < absy {
+            std::mem::swap(&mut absx, &mut absy);
+        }
+        if absy < f64::EPSILON / 2.0 {
+            den = (1.0 - absx) * (1.0 + absx);
+            if den == 0.0 {
+                den = 0.0;
+            }
+        } else if absx >= 1.0 {
+            den = (1.0 - absx) * (1.0 + absx) - absy * absy;
+        } else if absx >= 0.75 || absy >= 0.5 {
+            den = -x2y2m1(absx, absy);
+        } else {
+            den = (1.0 - absx) * (1.0 + absx) - absy * absy;
+        }
+        res.r = 0.5 * f64::atan2(2.0 * x.r, den);
+        if x.i.abs() == 1.0 && x.r.abs() < f64::EPSILON * f64::EPSILON {
+            res.i = f64::copysign(0.5, x.i) * (std::f64::consts::LN_2 - x.r.abs().ln());
+        } else {
+            let mut r2 = 0.0f64;
+            if x.r.abs() >= f64::EPSILON * f64::EPSILON {
+                r2 = x.r * x.r;
+            }
+            let mut num = x.i + 1.0;
+            num = r2 + num * num;
+            den = x.i - 1.0;
+            den = r2 + den * den;
+            let f = num / den;
+            if f < 0.5 {
+                res.i = 0.25 * f.ln();
+            } else {
+                num = 4.0 * x.i;
+                res.i = 0.25 * (num / den).ln_1p();
+            }
+        }
+    }
+    res
+}
+
+// R: complex.c:z_tan
+pub fn z_tan(x: Rcomplex) -> Rcomplex {
+    let y = x.i;
+    let mut r = ctan(x);
+    if y.is_finite() && y.abs() > 25.0 {
+        r.i = if y < 0.0 { -1.0 } else { 1.0 };
+    }
+    r
+}
+
+// R: complex.c:z_asin
+pub fn z_asin(x: Rcomplex) -> Rcomplex {
+    if x.i == 0.0 && x.r.abs() > 1.0 {
+        let xr = x.r;
+        let t1 = 0.5 * (xr + 1.0).abs();
+        let t2 = 0.5 * (xr - 1.0).abs();
+        let alpha = t1 + t2;
+        let mut ri = (alpha + (alpha * alpha - 1.0).sqrt()).ln();
+        if xr > 1.0 {
+            ri *= -1.0;
+        }
+        cadd(c((t1 - t2).asin(), 0.0), cmul(c(ri, 0.0), c(0.0, 1.0)))
+    } else {
+        casin(x)
+    }
+}
+
+// R: complex.c:z_acos
+pub fn z_acos(x: Rcomplex) -> Rcomplex {
+    if x.i == 0.0 && x.r.abs() > 1.0 { csub(c(std::f64::consts::FRAC_PI_2, 0.0), z_asin(x)) } else { cacos(x) }
+}
+
+// R: complex.c:z_atan
+pub fn z_atan(x: Rcomplex) -> Rcomplex {
+    if x.r == 0.0 && x.i.abs() > 1.0 {
+        let y = x.i;
+        let rr = if y > 0.0 { std::f64::consts::FRAC_PI_2 } else { -std::f64::consts::FRAC_PI_2 };
+        let ri = 0.25 * (((y + 1.0) * (y + 1.0)) / ((y - 1.0) * (y - 1.0))).ln();
+        cadd(c(rr, 0.0), cmul(c(ri, 0.0), c(0.0, 1.0)))
+    } else {
+        catan(x)
+    }
+}
+
+// R: complex.c:z_acosh
+pub fn z_acosh(x: Rcomplex) -> Rcomplex {
+    cmul(z_acos(x), c(0.0, 1.0))
+}
+
+// R: complex.c:z_asinh
+pub fn z_asinh(x: Rcomplex) -> Rcomplex {
+    cmul(c(-0.0, -1.0), z_asin(cmul(x, c(0.0, 1.0))))
+}
+
+// R: complex.c:z_atanh
+pub fn z_atanh(x: Rcomplex) -> Rcomplex {
+    cmul(c(-0.0, -1.0), z_atan(cmul(x, c(0.0, 1.0))))
+}
+
+// R: complex.c:z_logbase
+pub fn z_logbase(z: Rcomplex, base: Rcomplex) -> Rcomplex {
+    cdiv(clog(z), clog(base))
+}
+
+// R: complex.c:z_atan2
+pub fn z_atan2(csn: Rcomplex, ccs: Rcomplex) -> Rcomplex {
+    if ccs.r == 0.0 && ccs.i == 0.0 {
+        if csn.r == 0.0 && csn.i == 0.0 {
+            return c(robigo_text::NA_REAL, robigo_text::NA_REAL);
+        }
+        let y = csn.r;
+        c(
+            if y.is_nan() {
+                y
+            } else if y >= 0.0 {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                -std::f64::consts::FRAC_PI_2
+            },
+            0.0,
+        )
+    } else {
+        let mut d = catan(cdiv(csn, ccs));
+        if ccs.r < 0.0 {
+            d.r += std::f64::consts::PI;
+        }
+        if d.r > std::f64::consts::PI {
+            d.r -= 2.0 * std::f64::consts::PI;
+        }
+        d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1156,18 +1156,103 @@ pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
                 clear_vector(cx, old_x)?;
             }
         } else if matches!(xt, LISTSXP | LANGSXP) {
-            if nsubs != 1 {
-                return Err(util::not_yet(cx, Some(call), "'[[<-' on a pairlist with matrix or array subscripts"));
-            }
-            let thesub = args.root(1);
-            let o = s.out(cx);
-            let r = o.root();
-            if y.bind(cx).sexptype() == NILSXP {
-                list_remove(cx, x, thesub, len as i64 - 1, o)?;
+            if nsubs == 1 {
+                let thesub = args.root(1);
+                let o = s.out(cx);
+                let r = o.root();
+                if y.bind(cx).sexptype() == NILSXP {
+                    list_remove(cx, x, thesub, len as i64 - 1, o)?;
+                } else {
+                    simple_list_assign(cx, x, thesub, y, len as i64 - 1, o)?;
+                }
+                x.replace_from(cx, r);
             } else {
-                simple_list_assign(cx, x, thesub, y, len as i64 - 1, o)?;
+                // R: subassign.c:2083-2109
+                if nsubs == 0 {
+                    return Err(subscript::missing_subscript(cx, None, Some(x)));
+                }
+                let pdims = attrib::get_value(x.bind(cx), b"dim").and_then(|d| d.as_ints()).map(|d| d.to_vec());
+                let Some(dims) = pdims else {
+                    return Err(cx.error("[[ ]] improper number of subscripts"));
+                };
+                if dims.len() != nsubs {
+                    return Err(cx.error("[[ ]] improper number of subscripts"));
+                }
+                let ndims = dims.len();
+                let mut pos = Vec::with_capacity(ndims);
+                for (i, &d) in dims.iter().enumerate() {
+                    let r = {
+                        let cx = &*cx;
+                        let xv = x.bind(cx);
+                        let dn = attrib::get_value(xv, b"dimnames");
+                        match dn.and_then(|d| d.as_vector::<Ref<'_>>()) {
+                            Some(l) => {
+                                let names = if i < l.len() {
+                                    subscript::Names::of_vector(l.get(i))
+                                } else {
+                                    subscript::Names::None
+                                };
+                                Ok(get1index(cx, args.get(cx, 1 + i), &names, d as usize, 0, None).map(|(o, _)| o))
+                            }
+                            None => {
+                                let t = dn.map_or("NULL", type_to_char);
+                                Err(format!("VECTOR_ELT() can only be applied to a 'list', not a '{t}'"))
+                            }
+                        }
+                    };
+                    let p = match r {
+                        Ok(res) => res.map_err(|m| subscript::raise_get1(cx, Some(call), m))?,
+                        Err(msg) => return Err(cx.error(&msg)),
+                    };
+                    if p < 0 || p >= d as i64 {
+                        let thesub = args.root(1 + i);
+                        return Err(subscript::out_of_bounds(
+                            cx,
+                            None,
+                            x,
+                            i as i32,
+                            Sindex::Value(thesub),
+                            Some("[[ ]]"),
+                        ));
+                    }
+                    pos.push(p);
+                }
+                let mut o = 0i64;
+                for i in (1..ndims).rev() {
+                    o = o
+                        .checked_add(pos[i])
+                        .and_then(|v| v.checked_mul(dims[i - 1] as i64))
+                        .ok_or_else(|| cx.error("[[ ]] improper number of subscripts"))?;
+                }
+                let offset = o
+                    .checked_add(pos[0])
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| cx.error("[[ ]] improper number of subscripts"))?;
+                let (cell, walked) = {
+                    let mut cur = x.bind(cx).as_cons();
+                    let mut walked = 0usize;
+                    while walked < offset {
+                        let Some(c) = cur else { break };
+                        cur = c.cdr().as_cons();
+                        walked += 1;
+                    }
+                    (cur.map(|c| s.root(cx, c.as_ref())), walked)
+                };
+                let Some(xi) = cell else {
+                    // R: util.c:nthcdr / memory.c:SETCAR on R_NilValue
+                    let msg = if offset > walked {
+                        format!("'nthcdr' list shorter than {}", offset - walked - 1)
+                    } else {
+                        "bad value".to_string()
+                    };
+                    return Err(cx.error(&msg));
+                };
+                let cur = xi.bind(cx).as_cons().unwrap().car();
+                if y.bind(cx).maybe_referenced() && cur != y.bind(cx) {
+                    fixup_rhs(cx, x, y)?;
+                }
+                cx.set_car(xi, y);
             }
-            x.replace_from(cx, r);
         } else {
             // errorNotSubsettable(x)
             return Err(subscript::not_subsettable(cx, None, x));

@@ -27,12 +27,12 @@ const PP15: PrintParams<'static> = PrintParams { digits: 15, ..PrintParams::DEFA
 /// `StringFromReal(x)` under `coerceToString`: the text appended to `out`;
 /// false (nothing appended) for NA, which becomes `NA_STRING`.
 // R: printutils.c:StringFromReal
-pub fn real_string(out: &mut Vec<u8>, x: f64) -> bool {
+pub fn real_string(out: &mut Vec<u8>, x: f64, dec: &[u8]) -> bool {
     if robigo_text::is_na(x) {
         return false;
     }
     let f = num::format_real(&[x], 0, &PP15);
-    num::encode_real_drop0(out, x, f, b".", &PP15);
+    num::encode_real_drop0(out, x, f, dec, &PP15);
     true
 }
 
@@ -60,12 +60,12 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
 /// `StringFromComplex(x)` under `coerceToString` (15 digits): false
 /// (nothing appended) when either part is NA (not just NaN).
 // R: coerce.c:StringFromComplex
-pub fn complex_string(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex) -> bool {
+pub fn complex_string(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8]) -> bool {
     let (fr, fi) = num::format_complex(&[(x.r, x.i)], 0, &PP15);
     if robigo_text::is_na(x.r) || robigo_text::is_na(x.i) {
         return false;
     }
-    num::encode_complex(out, (x.r, x.i), fr, fi, b".", &PP15);
+    num::encode_complex(out, (x.r, x.i), fr, fi, dec, &PP15);
     true
 }
 
@@ -192,7 +192,8 @@ impl<'g> Strings<'g> {
             }
             View::Real(v) => {
                 let v = v.as_slice().unwrap();
-                owned(v.len(), Box::new(move |b, i| real_string(b, v[i])))
+                let dec = cx.out_dec();
+                owned(v.len(), Box::new(move |b, i| real_string(b, v[i], &dec)))
             }
             View::Raw(v) => {
                 let v = v.as_slice().unwrap();
@@ -206,7 +207,8 @@ impl<'g> Strings<'g> {
             }
             View::Cplx(v) => {
                 let v = v.as_slice().unwrap();
-                owned(v.len(), Box::new(move |b, i| complex_string(b, v[i])))
+                let dec = cx.out_dec();
+                owned(v.len(), Box::new(move |b, i| complex_string(b, v[i], &dec)))
             }
             View::List(v) | View::Expr(v) => {
                 let mut e = Vec::with_capacity(v.len());

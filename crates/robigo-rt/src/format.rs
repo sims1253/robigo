@@ -140,12 +140,7 @@ pub fn do_format(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
     let dec: Vec<u8> = {
         let c = dm.as_vector::<Char<'_>>().unwrap().get(0);
-        if c == cx.na_string() {
-            // OutDec (options(OutDec = ) is not settable yet: ".")
-            b".".to_vec()
-        } else {
-            c.bytes().iter().copied().take(10).collect()
-        }
+        if c == cx.na_string() { cx.out_dec().to_vec() } else { c.bytes().iter().copied().take(10).collect() }
     };
     if x.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, Some(call), "format() of a package ALTREP vector"));

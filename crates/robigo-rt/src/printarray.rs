@@ -151,8 +151,11 @@ fn print_typed_matrix(
     print_ij: bool,
     data: &PrintData,
     pp: &PrintParams,
+    dec: &[u8],
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
+    let dec_warn = robigo_text::num::decimal_mark_warning(dec, pp);
     let gap = data.gap;
     // _PRINT_INIT_rl_rn
     let mut rlabw = match &labels.rl {
@@ -319,16 +322,28 @@ fn print_typed_matrix(
                 match &cols {
                     Cols::Lgl(v) => encode_logical(out, v[k], w[j], pp),
                     Cols::Int(v) => encode_integer(out, v[k], w[j], pp),
-                    Cols::Real(v, f) => encode_real0(out, v[k], RealFormat { w: w[j], ..f[j] }, b".", pp),
+                    Cols::Real(v, f) => {
+                        if let Some(m) = dec_warn {
+                            warnings.push((out.len(), m));
+                        }
+                        encode_real0(out, v[k], RealFormat { w: w[j], ..f[j] }, dec, pp);
+                    }
                     Cols::Cplx(v, f) => {
                         let z = v[k];
                         if is_na(z.0) || is_na(z.1) {
-                            encode_real0(out, robigo_text::NA_REAL, RealFormat { w: w[j], d: 0, e: 0 }, b".", pp);
+                            if let Some(m) = dec_warn {
+                                warnings.push((out.len(), m));
+                            }
+                            encode_real0(out, robigo_text::NA_REAL, RealFormat { w: w[j], d: 0, e: 0 }, dec, pp);
                         } else {
+                            if let Some(m) = dec_warn {
+                                warnings.push((out.len(), m));
+                                warnings.push((out.len(), m));
+                            }
                             // the label may have widened w[j]: the real part
                             // takes w[j] - wi - 2
                             let (fr, fi) = f[j];
-                            encode_complex(out, z, RealFormat { w: w[j] - fi.w - 2, ..fr }, fi, b".", pp);
+                            encode_complex(out, z, RealFormat { w: w[j] - fi.w - 2, ..fr }, fi, dec, pp);
                         }
                     }
                     Cols::Str(v, q, just) => {
@@ -356,6 +371,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 /// `printMatrix(x, offset 0, dim, quote, right, rl, cl, rn, cn)`: the
 /// matrix `x` (`r` x `c`) with its labels, at most `max.print` elements.
 // R: printarray.c:printMatrix
+#[allow(clippy::too_many_arguments)]
 pub fn print_matrix(
     cx: &Cx,
     x: Ref<'_>,
@@ -365,9 +381,10 @@ pub fn print_matrix(
     labels: &Labels<'_>,
     data: &PrintData,
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     let elts = Elts::of(cx, x, x.len().unwrap_or(0));
-    print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out)
+    print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out, warnings)
 }
 
 /// [`print_matrix`] of elements already read.
@@ -381,6 +398,7 @@ pub(crate) fn print_matrix_of(
     labels: &Labels<'_>,
     data: &PrintData,
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     // PR#850
     if labels.rl.as_ref().is_some_and(|rl| r > rl.len()) {
@@ -407,7 +425,8 @@ pub(crate) fn print_matrix_of(
     }
     let pp = data.params(cx);
     let q = if quote { b'"' } else { 0 };
-    print_typed_matrix(elts, 0, r_pr, r, c_pr, labels, q, right, true, data, &pp, out)?;
+    let dec = cx.out_dec();
+    print_typed_matrix(elts, 0, r_pr, r, c_pr, labels, q, right, true, data, &pp, &dec, out, warnings)?;
     if r_pr < r || c_pr < c {
         out.extend_from_slice(b" [ reached 'max' / getOption(\"max.print\") -- omitted");
         if r_pr < r {
@@ -442,6 +461,7 @@ fn type_name(t: u8) -> &'static str {
 /// or each `, , k` slice of the first two extents as a matrix, headed by
 /// the indices or dimnames of the others, at most `max.print` elements.
 // R: printarray.c:printArray
+#[allow(clippy::too_many_arguments)]
 pub fn print_array(
     cx: &Cx,
     x: Ref<'_>,
@@ -451,14 +471,15 @@ pub fn print_array(
     dimnames: Option<Ref<'_>>,
     data: &PrintData,
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     let ndim = dims.len();
     if ndim == 1 {
-        crate::print::print_vector(cx, x, true, quote, data, out);
+        crate::print::print_vector(cx, x, true, quote, data, out, warnings);
         return Ok(());
     }
     let elts = Elts::of(cx, x, x.len().unwrap_or(0));
-    print_array_of(cx, &elts, x.sexptype(), dims, quote, right, dimnames, data, out)
+    print_array_of(cx, &elts, x.sexptype(), dims, quote, right, dimnames, data, out, warnings)
 }
 
 /// [`print_array`] of two or more extents, of elements already read (of
@@ -474,12 +495,13 @@ pub(crate) fn print_array_of(
     dimnames: Option<Ref<'_>>,
     data: &PrintData,
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     let ndim = dims.len();
     if ndim == 2 {
         let labels = matrix_labels(cx, dimnames)?;
         let rc = (dims[0].max(0) as usize, dims[1].max(0) as usize);
-        return print_matrix_of(cx, elts, rc, quote, Justify::Left, &labels, data, out);
+        return print_matrix_of(cx, elts, rc, quote, Justify::Left, &labels, data, out, warnings);
     }
     let pp = data.params(cx);
     let (nr, nc) = (dims[0].max(0) as usize, dims[1].max(0) as usize);
@@ -561,7 +583,8 @@ pub(crate) fn print_array_of(
             }
             out.extend_from_slice(format!(" array of {}>\n", type_name(typ)).as_bytes());
         }
-        print_typed_matrix(elts, i * b, use_nr, nr, use_nc, &labels, q, right, do_ij, data, &pp, out)?;
+        let dec = cx.out_dec();
+        print_typed_matrix(elts, i * b, use_nr, nr, use_nc, &labels, q, right, do_ij, data, &pp, &dec, out, warnings)?;
         out.push(b'\n');
     }
     if max_reached {

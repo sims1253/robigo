@@ -353,10 +353,34 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
             cx.rprintf(&line);
         }
         SPECIALSXP | BUILTINSXP => {
-            let name = crate::prims::prim_name(cx, v).unwrap_or("");
-            let msg =
-                format!("robigo: printing the primitive '{name}' (its arguments from .ArgsEnv) is not implemented yet");
-            return Err(cx.error(&msg));
+            let name = crate::prims::prim_name(cx, v).unwrap_or("").to_owned();
+            // R: print.c:PrintSpecial
+            let line = cx.scope(|cx, sc| -> RResult<Option<Vec<u8>>> {
+                let base = sc.root(cx, cx.base_env());
+                let sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name.as_bytes())?.into())))?;
+                for env_name in [b".ArgsEnv".as_slice(), b".GenericArgsEnv".as_slice()] {
+                    let esym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(env_name)?.into())))?;
+                    let mut env_val = sc.capture(cx, |cx, o| cx.find_var_in_frame3(base, esym, true, o))?;
+                    if env_val.bind(cx).sexptype() == PROMSXP {
+                        env_val = sc.capture(cx, |cx, o| cx.eval(env_val, base, o))?;
+                    }
+                    if env_val.bind(cx).sexptype() == ENVSXP {
+                        let s2 = sc.capture(cx, |cx, o| cx.find_var_in_frame3(env_val, sym, true, o))?;
+                        if s2.bind(cx) != cx.unbound() {
+                            let d =
+                                deparse::deparse1(cx, s2.bind(cx), false, DEFAULTDEPARSE).map_err(|m| cx.error(&m))?;
+                            return Ok(d.lines.into_iter().next());
+                        }
+                    }
+                }
+                Ok(None)
+            })?;
+            if let Some(mut first) = line {
+                first.extend_from_slice(format!(" .Primitive(\"{name}\")\n").as_bytes());
+                cx.rprintf(&first);
+            } else {
+                cx.rprintf(format!(".Primitive(\"{name}\")\n").as_bytes());
+            }
         }
         CHARSXP => {
             let pp = data.params(cx);
@@ -425,12 +449,28 @@ fn first_string(x: Ref<'_>) -> String {
     }
 }
 
+fn flush_with_warnings(cx: &mut Cx, out: &[u8], warnings: &[(usize, &'static str)]) -> RResult<()> {
+    let mut pos = 0;
+    for &(at, msg) in warnings {
+        if at > pos {
+            cx.rprintf(&out[pos..at]);
+            pos = at;
+        }
+        cx.warning(msg)?;
+    }
+    if pos < out.len() {
+        cx.rprintf(&out[pos..]);
+    }
+    Ok(())
+}
+
 /// The atomic case of `PrintValueRec`: by its `dim` (a one-dimensional
 /// array prints as a vector named by its dimnames), names, or as a plain
 /// vector.
 // R: print.c:PrintValueRec (case LGLSXP ... RAWSXP)
 fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     let mut out = Vec::new();
+    let mut warnings = Vec::new();
     let v = s.bind(cx);
     let dim = attrib::get_value(v, b"dim").filter(|d| d.sexptype() == INTSXP);
     if let Some(dim) = dim {
@@ -454,9 +494,17 @@ fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
                             Some(Err(e)) => return Err(cx.error(&e.to_string())),
                             None => None,
                         };
-                        print_named_vector(cx, v, names, data.quote, title.as_deref(), data, &mut out)
+                        if outdec_streams(cx, v, data) {
+                            return print_named_vector_streaming(cx, s, true, title.as_deref(), data);
+                        }
+                        print_named_vector(cx, v, names, data.quote, title.as_deref(), data, &mut out, &mut warnings)
                     }
-                    None => print_vector(cx, v, true, data.quote, data, &mut out),
+                    None => {
+                        if outdec_streams(cx, v, data) {
+                            return print_vector_streaming(cx, s, true, data);
+                        }
+                        print_vector(cx, v, true, data.quote, data, &mut out, &mut warnings)
+                    }
                 }
             }
             Some(2) => {
@@ -473,31 +521,92 @@ fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
                             &labels,
                             data,
                             &mut out,
+                            &mut warnings,
                         )
                     });
                 if let Err(m) = printed {
                     // (GNU R has printed what came before the error)
-                    cx.rprintf(&out);
+                    flush_with_warnings(cx, &out, &warnings)?;
                     return Err(cx.error(&m));
                 }
             }
             _ => {
                 let d = dim.as_ints().unwrap().to_vec();
                 let dn = attrib::get_value(v, b"dimnames");
-                if let Err(m) =
-                    crate::printarray::print_array(cx, v, &d, data.quote, adj(data.right), dn, data, &mut out)
-                {
-                    cx.rprintf(&out);
+                if let Err(m) = crate::printarray::print_array(
+                    cx,
+                    v,
+                    &d,
+                    data.quote,
+                    adj(data.right),
+                    dn,
+                    data,
+                    &mut out,
+                    &mut warnings,
+                ) {
+                    flush_with_warnings(cx, &out, &warnings)?;
                     return Err(cx.error(&m));
                 }
             }
         }
     } else if let Some(names) = attrib::get_value(v, b"names").filter(|n| n.sexptype() != NILSXP) {
-        print_named_vector(cx, v, names, data.quote, None, data, &mut out);
+        if outdec_streams(cx, v, data) {
+            return print_named_vector_streaming(cx, s, false, None, data);
+        }
+        print_named_vector(cx, v, names, data.quote, None, data, &mut out, &mut warnings);
+    } else if outdec_streams(cx, v, data) {
+        return print_vector_streaming(cx, s, true, data);
     } else {
-        print_vector(cx, v, true, data.quote, data, &mut out);
+        print_vector(cx, v, true, data.quote, data, &mut out, &mut warnings);
     }
-    cx.rprintf(&out);
+    flush_with_warnings(cx, &out, &warnings)?;
+    Ok(())
+}
+
+/// Whether `print_atomic` should take the streaming path for `v` so calling
+/// handlers on `OutDec` warnings can mutate `options(OutDec = ...)` mid-vector.
+fn outdec_streams(cx: &Cx, v: Ref<'_>, data: &PrintData) -> bool {
+    matches!(v.sexptype(), REALSXP | CPLXSXP)
+        && v.len().unwrap_or(0) > 0
+        && robigo_text::num::decimal_mark_warning(&cx.out_dec(), &data.params(cx)).is_some()
+}
+
+/// Encode a single complex element, emitting `OutDec` warnings before each
+/// non-NA part and re-reading `cx.out_dec()` after each warning so calling
+/// handlers that mutate `options(OutDec = ...)` take effect immediately.
+fn encode_complex_streaming(
+    cx: &mut Cx,
+    out: &mut Vec<u8>,
+    z: (f64, f64),
+    fr: RealFormat,
+    fi: RealFormat,
+    na_width: i32,
+    pp: &PrintParams,
+) -> RResult<()> {
+    if is_na(z.0) || is_na(z.1) {
+        let dec = cx.out_dec();
+        if let Some(m) = robigo_text::num::decimal_mark_warning(&dec, pp) {
+            cx.warning(m)?;
+        }
+        let dec = cx.out_dec();
+        encode_real0(out, robigo_text::NA_REAL, RealFormat { w: na_width, d: 0, e: 0 }, &dec, pp);
+        return Ok(());
+    }
+    let dec = cx.out_dec();
+    if let Some(m) = robigo_text::num::decimal_mark_warning(&dec, pp) {
+        cx.warning(m)?;
+    }
+    let dec_r = cx.out_dec();
+    let dec_i = if z.1.is_nan() {
+        dec_r
+    } else {
+        let dec = cx.out_dec();
+        if let Some(m) = robigo_text::num::decimal_mark_warning(&dec, pp) {
+            cx.warning(m)?;
+        }
+        cx.out_dec()
+    };
+    robigo_text::num::encode_complex_parts(out, z, fr, fi, &dec_r, &dec_i, pp);
     Ok(())
 }
 
@@ -912,24 +1021,18 @@ fn list_element_summary(cx: &mut Cx, e: Root<'_>, data: &PrintData) -> RResult<V
             View::Int(_) => out.extend_from_slice(format!("integer,{n}").as_bytes()),
             View::Real(a) if n == 1 => {
                 let x = [a.get(0)];
-                encode_real0(&mut out, x[0], format_real(&x, 0, &pp), b".", &pp);
+                let dec = cx.out_dec();
+                if let Some(w) = robigo_text::num::decimal_mark_warning(&dec, &pp) {
+                    cx.warning(w)?;
+                }
+                let dec = cx.out_dec();
+                encode_real0(&mut out, x[0], format_real(&x, 0, &pp), &dec, &pp);
             }
             View::Real(_) => out.extend_from_slice(format!("numeric,{n}").as_bytes()),
             View::Cplx(a) if n == 1 => {
                 let z = a.get(0);
-                if is_na(z.r) || is_na(z.i) {
-                    // formatReal(NA): w = na_width, d = 0, e = 0
-                    encode_real0(
-                        &mut out,
-                        robigo_text::NA_REAL,
-                        RealFormat { w: data.na_width, d: 0, e: 0 },
-                        b".",
-                        &pp,
-                    );
-                } else {
-                    let (fr, fi) = format_complex(&[(z.r, z.i)], 0, &pp);
-                    encode_complex(&mut out, (z.r, z.i), fr, fi, b".", &pp);
-                }
+                let (fr, fi) = format_complex(&[(z.r, z.i)], 0, &pp);
+                encode_complex_streaming(cx, &mut out, (z.r, z.i), fr, fi, data.na_width, &pp)?;
             }
             View::Cplx(_) => out.extend_from_slice(format!("complex,{n}").as_bytes()),
             View::Str(a) if n == 1 => {
@@ -1009,10 +1112,21 @@ fn print_summaries(
         // as from 1.5.0: don't quote here as didn't in array case
         crate::printarray::matrix_labels(cx, dimnames).and_then(|labels| {
             let rc = (dims[0].max(0) as usize, dims[1].max(0) as usize);
-            crate::printarray::print_matrix_of(cx, &elts, rc, quote, right, &labels, data, &mut out)
+            crate::printarray::print_matrix_of(cx, &elts, rc, quote, right, &labels, data, &mut out, &mut Vec::new())
         })
     } else {
-        crate::printarray::print_array_of(cx, &elts, STRSXP, &dims, false, Justify::Left, dimnames, data, &mut out)
+        crate::printarray::print_array_of(
+            cx,
+            &elts,
+            STRSXP,
+            &dims,
+            false,
+            Justify::Left,
+            dimnames,
+            data,
+            &mut out,
+            &mut Vec::new(),
+        )
     };
     // (on an error, GNU R has printed what came before it)
     cx.rprintf(&out);
@@ -1091,14 +1205,18 @@ fn print_attributes(cx: &mut Cx, s: Root<'_>, data: &PrintData, use_slots: bool)
             let mut line = tagbuf(cx).clone();
             line.push(b'\n');
             cx.rprintf(&line);
-            if tag.bytes() == b"row.names" {
-                return Err(
-                    cx.error("robigo: printing a 'row.names' attribute (getAttrib's expansion) is not implemented yet")
-                );
-            }
+            let is_row_names = tag.bytes() == b"row.names";
             cx.scope(|cx, sc| {
-                let val = attrib::attrs(s.bind(cx)).nth(k).unwrap().value;
-                let val = sc.root(cx, val);
+                let val = if is_row_names {
+                    sc.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            Ok(attrib::get_attrib(cx, s.bind(cx), b"row.names")?.unwrap_or_else(|| cx.nil()))
+                        })
+                    })?
+                } else {
+                    let val = attrib::attrs(s.bind(cx)).nth(k).unwrap().value;
+                    sc.root(cx, val)
+                };
                 print_dispatch(cx, val, data)
             })?;
             tagbuf(cx).truncate(ptag);
@@ -1155,10 +1273,97 @@ fn strs<'g>(cx: &'g Cx, a: robigo_rtcore::Vector<'g, Char<'g>>, n: usize) -> Vec
         .collect()
 }
 
+/// Streaming variant of [`print_vector`] used only when `OutDec` triggers
+/// `decimal_mark_warning`, so calling handlers that mutate `options(OutDec = ...)`
+/// take effect immediately on the current and subsequent elements.
+// R: printvector.c:printRealVectorS, printComplexVectorS
+fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData) -> RResult<()> {
+    let v = s.bind(cx);
+    let n = v.len().unwrap();
+    let pp = data.params(cx);
+    let n_pr = if n <= data.max + 1 { n } else { data.max };
+    let gap = data.gap;
+    let labwidth = if indx { index_width(n_pr as i64) + 2 } else { 0 };
+    let mut buf = Vec::new();
+    let mut width = if indx {
+        vector_index(&mut buf, 1, labwidth);
+        cx.rprintf(&buf);
+        buf.clear();
+        labwidth
+    } else {
+        0
+    };
+    match Elts::of(cx, v, n_pr) {
+        Elts::Real(vals) => {
+            let mut f = format_real(&vals, 0, &pp);
+            f.w += gap;
+            for (i, &val) in vals.iter().enumerate() {
+                if i > 0 && width + f.w > data.width {
+                    buf.push(b'\n');
+                    if indx {
+                        vector_index(&mut buf, i + 1, labwidth);
+                        width = labwidth;
+                    } else {
+                        width = 0;
+                    }
+                    cx.rprintf(&buf);
+                    buf.clear();
+                }
+                let dec = cx.out_dec();
+                if let Some(m) = robigo_text::num::decimal_mark_warning(&dec, &pp) {
+                    cx.warning(m)?;
+                }
+                let dec = cx.out_dec();
+                encode_real0(&mut buf, val, f, &dec, &pp);
+                cx.rprintf(&buf);
+                buf.clear();
+                width += f.w;
+            }
+        }
+        Elts::Cplx(vals) => {
+            let (fr, fi) = format_complex(&vals, 0, &pp);
+            let w = fr.w + fi.w + 2 + gap;
+            let frg = RealFormat { w: fr.w + gap, ..fr };
+            for (i, &z) in vals.iter().enumerate() {
+                if i > 0 && width + w > data.width {
+                    buf.push(b'\n');
+                    if indx {
+                        vector_index(&mut buf, i + 1, labwidth);
+                        width = labwidth;
+                    } else {
+                        width = 0;
+                    }
+                    cx.rprintf(&buf);
+                    buf.clear();
+                }
+                encode_complex_streaming(cx, &mut buf, z, frg, fi, w, &pp)?;
+                cx.rprintf(&buf);
+                buf.clear();
+                width += w;
+            }
+        }
+        _ => unreachable!(),
+    }
+    cx.rprintf(b"\n");
+    if n_pr < n {
+        let tail = format!(" [ reached 'max' / getOption(\"max.print\") -- omitted {} entries ]\n", n - n_pr);
+        cx.rprintf(tail.as_bytes());
+    }
+    Ok(())
+}
+
 /// `printVector(x, indx, quote)`: the elements of an atomic vector, as
 /// many per line as `width` holds, each line led by `[i]` when `indx`.
 // R: printvector.c:printVector, print*VectorS
-pub fn print_vector(cx: &Cx, x: Ref<'_>, indx: bool, quote: bool, data: &PrintData, out: &mut Vec<u8>) {
+pub fn print_vector(
+    cx: &Cx,
+    x: Ref<'_>,
+    indx: bool,
+    quote: bool,
+    data: &PrintData,
+    out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
+) {
     let n = x.len().unwrap();
     let pp = data.params(cx);
     if n == 0 {
@@ -1204,11 +1409,20 @@ pub fn print_vector(cx: &Cx, x: Ref<'_>, indx: bool, quote: bool, data: &PrintDa
             num(out, w, &mut |o, i| encode_integer(o, v[i], w, &pp));
         }
         Elts::Real(v) => {
+            let dec = cx.out_dec();
+            let dec_warn = robigo_text::num::decimal_mark_warning(&dec, &pp);
             let mut f = format_real(&v, 0, &pp);
             f.w += gap;
-            num(out, f.w, &mut |o, i| encode_real0(o, v[i], f, b".", &pp));
+            num(out, f.w, &mut |o, i| {
+                if let Some(m) = dec_warn {
+                    warnings.push((o.len(), m));
+                }
+                encode_real0(o, v[i], f, &dec, &pp);
+            });
         }
         Elts::Cplx(v) => {
+            let dec = cx.out_dec();
+            let dec_warn = robigo_text::num::decimal_mark_warning(&dec, &pp);
             let (fr, fi) = format_complex(&v, 0, &pp);
             // +2 for "+" and "i"
             let w = fr.w + fi.w + 2 + gap;
@@ -1216,9 +1430,16 @@ pub fn print_vector(cx: &Cx, x: Ref<'_>, indx: bool, quote: bool, data: &PrintDa
             num(out, w, &mut |o, i| {
                 let z = v[i];
                 if is_na(z.0) || is_na(z.1) {
-                    encode_real0(o, robigo_text::NA_REAL, RealFormat { w, d: 0, e: 0 }, b".", &pp);
+                    if let Some(m) = dec_warn {
+                        warnings.push((o.len(), m));
+                    }
+                    encode_real0(o, robigo_text::NA_REAL, RealFormat { w, d: 0, e: 0 }, &dec, &pp);
                 } else {
-                    encode_complex(o, z, frg, fi, b".", &pp);
+                    if let Some(m) = dec_warn {
+                        warnings.push((o.len(), m));
+                        warnings.push((o.len(), m));
+                    }
+                    encode_complex(o, z, frg, fi, &dec, &pp);
                 }
             });
         }
@@ -1268,10 +1489,121 @@ fn empty_vector(t: u8) -> &'static [u8] {
     }
 }
 
+/// Streaming variant of [`print_named_vector`] used only when `OutDec` triggers
+/// `decimal_mark_warning`, so calling handlers that mutate `options(OutDec = ...)`
+/// take effect immediately on the current and subsequent elements.
+// R: printvector.c:printNamedVector
+fn print_named_vector_streaming(
+    cx: &mut Cx,
+    s: Root<'_>,
+    from_dimnames: bool,
+    title: Option<&[u8]>,
+    data: &PrintData,
+) -> RResult<()> {
+    if let Some(t) = title {
+        cx.rprintf(t);
+        cx.rprintf(b"\n");
+    }
+    let v = s.bind(cx);
+    let n = v.len().unwrap();
+    let pp = data.params(cx);
+    let n_pr = if n <= data.max + 1 { n } else { data.max };
+    let gap = data.gap;
+    let names = if from_dimnames {
+        attrib::get_value(v, b"dimnames")
+            .and_then(|d| match d.view() {
+                View::List(l) if !l.is_empty() => Some(l.get(0)),
+                _ => None,
+            })
+            .unwrap()
+    } else {
+        attrib::get_value(v, b"names").unwrap()
+    };
+    let nms_owned: Vec<Option<(Vec<u8>, robigo_text::Enc)>> =
+        strs(cx, names.as_vector::<Char<'_>>().expect("robigo: character names"), n_pr)
+            .into_iter()
+            .map(|o| o.map(|st| (st.bytes().to_vec(), st.enc())))
+            .collect();
+    enum NumElts {
+        Real(Vec<f64>),
+        Cplx(Vec<(f64, f64)>),
+    }
+    let elts = match Elts::of(cx, v, n_pr) {
+        Elts::Real(vals) => NumElts::Real(vals),
+        Elts::Cplx(vals) => NumElts::Cplx(vals),
+        _ => unreachable!(),
+    };
+    let (mut w, real, cplx) = match &elts {
+        NumElts::Real(vals) => {
+            let f = format_real(vals, 0, &pp);
+            (f.w, f, None)
+        }
+        NumElts::Cplx(vals) => {
+            let (fr, fi) = format_complex(vals, 0, &pp);
+            (fr.w + fi.w + 2, RealFormat::default(), Some((fr, fi)))
+        }
+    };
+    let wn = format_string(nms_owned.iter().map(|o| o.as_ref().map(|(b, e)| Str::new(b, *e))), 0, &pp);
+    if w < wn {
+        w = wn;
+    }
+    let nperline = (data.width / (w + gap)).max(1) as usize;
+    let nlines = n_pr.div_ceil(nperline);
+    let mut buf = Vec::new();
+    for i in 0..nlines {
+        if i > 0 {
+            buf.push(b'\n');
+        }
+        let ks = (i * nperline)..(((i + 1) * nperline).min(n_pr));
+        for k in ks.clone() {
+            let nm = nms_owned[k].as_ref().map(|(b, e)| Str::new(b, *e));
+            encode_string(&mut buf, nm, w, 0, Justify::Right, false, &pp);
+            spaces(&mut buf, gap);
+        }
+        buf.push(b'\n');
+        cx.rprintf(&buf);
+        buf.clear();
+        for (j, k) in ks.enumerate() {
+            match &elts {
+                NumElts::Real(vals) => {
+                    let dec = cx.out_dec();
+                    if let Some(m) = robigo_text::num::decimal_mark_warning(&dec, &pp) {
+                        cx.warning(m)?;
+                    }
+                    let dec = cx.out_dec();
+                    encode_real0(&mut buf, vals[k], RealFormat { w, ..real }, &dec, &pp);
+                    spaces(&mut buf, gap);
+                    cx.rprintf(&buf);
+                    buf.clear();
+                }
+                NumElts::Cplx(vals) => {
+                    let (fr, fi) = cplx.unwrap();
+                    let z = vals[k];
+                    if j > 0 {
+                        spaces(&mut buf, gap);
+                        cx.rprintf(&buf);
+                        buf.clear();
+                    }
+                    encode_complex_streaming(cx, &mut buf, z, fr, fi, w, &pp)?;
+                    cx.rprintf(&buf);
+                    buf.clear();
+                }
+            }
+        }
+    }
+    cx.rprintf(b"\n");
+    if n_pr < n {
+        let tail = format!(" [ reached 'max' / getOption(\"max.print\") -- omitted {} entries ]\n", n - n_pr);
+        cx.rprintf(tail.as_bytes());
+    }
+    Ok(())
+}
+
 /// `printNamedVector(x, names, quote, title)`: a vector with every
 /// element named, the names right-justified above the values, as many
 /// columns as `width` holds.
 // R: printvector.c:printNamedVector, PRINT_N_VECTOR_SEXP
+#[allow(clippy::too_many_arguments)]
 pub fn print_named_vector(
     cx: &Cx,
     x: Ref<'_>,
@@ -1280,6 +1612,7 @@ pub fn print_named_vector(
     title: Option<&[u8]>,
     data: &PrintData,
     out: &mut Vec<u8>,
+    warnings: &mut Vec<(usize, &'static str)>,
 ) {
     if let Some(t) = title {
         out.extend_from_slice(t);
@@ -1328,11 +1661,18 @@ pub fn print_named_vector(
             spaces(out, gap);
         }
         out.push(b'\n');
+        let dec = cx.out_dec();
+        let dec_warn = robigo_text::num::decimal_mark_warning(&dec, &pp);
         for (j, k) in ks.enumerate() {
             match &elts {
                 Elts::Lgl(v) => encode_logical(out, v[k], w, &pp),
                 Elts::Int(v) => encode_integer(out, v[k], w, &pp),
-                Elts::Real(v) => encode_real0(out, v[k], RealFormat { w, ..real }, b".", &pp),
+                Elts::Real(v) => {
+                    if let Some(m) = dec_warn {
+                        warnings.push((out.len(), m));
+                    }
+                    encode_real0(out, v[k], RealFormat { w, ..real }, &dec, &pp);
+                }
                 Elts::Cplx(v) => {
                     let (fr, fi) = cplx.unwrap();
                     let z = v[k];
@@ -1340,18 +1680,30 @@ pub fn print_named_vector(
                         spaces(out, gap);
                     }
                     if is_na(z.0) || is_na(z.1) {
-                        encode_real0(out, robigo_text::NA_REAL, RealFormat { w, d: 0, e: 0 }, b".", &pp);
+                        if let Some(m) = dec_warn {
+                            warnings.push((out.len(), m));
+                        }
+                        encode_real0(out, robigo_text::NA_REAL, RealFormat { w, d: 0, e: 0 }, &dec, &pp);
                     } else {
-                        encode_real0(out, z.0, fr, b".", &pp);
+                        if let Some(m) = dec_warn {
+                            warnings.push((out.len(), m));
+                        }
+                        encode_real0(out, z.0, fr, &dec, &pp);
                         if z.1.is_nan() {
                             out.extend_from_slice(b"+NaNi");
                         } else if z.1 >= 0.0 {
+                            if let Some(m) = dec_warn {
+                                warnings.push((out.len(), m));
+                            }
                             out.push(b'+');
-                            encode_real0(out, z.1, fi, b".", &pp);
+                            encode_real0(out, z.1, fi, &dec, &pp);
                             out.push(b'i');
                         } else {
+                            if let Some(m) = dec_warn {
+                                warnings.push((out.len(), m));
+                            }
                             out.push(b'-');
-                            encode_real0(out, -z.1, fi, b".", &pp);
+                            encode_real0(out, -z.1, fi, &dec, &pp);
                             out.push(b'i');
                         }
                     }
@@ -1497,8 +1849,8 @@ pub fn do_prmatrix(
         let rl = lab(rowlab.bind(cx));
         let cl = lab(collab.bind(cx));
         match (rl, cl) {
-            (Err(()), _) => Err(("invalid row labels".to_owned(), Vec::new())),
-            (_, Err(())) => Err(("invalid column labels".to_owned(), Vec::new())),
+            (Err(()), _) => Err(("invalid row labels".to_owned(), Vec::new(), Vec::new())),
+            (_, Err(())) => Err(("invalid column labels".to_owned(), Vec::new(), Vec::new())),
             (Ok(rl), Ok(cl)) => {
                 let labels =
                     crate::printarray::Labels { rl: label_strs(cx, rl), cl: label_strs(cx, cl), rn: None, cn: None };
@@ -1506,14 +1858,26 @@ pub fn do_prmatrix(
                     None => Err((
                         "robigo: prmatrix() of an object without two extents is not implemented yet".to_owned(),
                         Vec::new(),
+                        Vec::new(),
                     )),
                     Some(d) => {
                         let mut o = Vec::new();
+                        let mut warnings = Vec::new();
                         let rc = (d[0].max(0) as usize, d[1].max(0) as usize);
                         // (on an error, what came before it is printed too)
-                        crate::printarray::print_matrix(cx, xv, rc, quote != 0, just, &labels, &data, &mut o)
-                            .map(|()| o.clone())
-                            .map_err(|m| (m, o))
+                        crate::printarray::print_matrix(
+                            cx,
+                            xv,
+                            rc,
+                            quote != 0,
+                            just,
+                            &labels,
+                            &data,
+                            &mut o,
+                            &mut warnings,
+                        )
+                        .map(|()| (o.clone(), warnings.clone()))
+                        .map_err(|m| (m, o, warnings))
                     }
                 }
             }
@@ -1521,12 +1885,12 @@ pub fn do_prmatrix(
     };
     data.release(cx);
     match printed {
-        Err((m, o)) => {
-            cx.rprintf(&o);
+        Err((m, o, warnings)) => {
+            flush_with_warnings(cx, &o, &warnings)?;
             Err(cx.error(&m))
         }
-        Ok(o) => {
-            cx.rprintf(&o);
+        Ok((o, warnings)) => {
+            flush_with_warnings(cx, &o, &warnings)?;
             out.set(cx, x.bind(cx));
             Ok(())
         }

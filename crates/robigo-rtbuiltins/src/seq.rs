@@ -21,7 +21,7 @@ pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     crate::row!(":").check_arity(cx, call, args)?;
     let (s1, s2) = (args.get(cx, 0), args.get(cx, 1));
     if inherits(s1, b"factor") && inherits(s2, b"factor") {
-        return Err(crate::util::not_yet(cx, Some(call), "':' of two factors (cross_colon)"));
+        return cross_colon(cx, call, args.root(0), args.root(1), out);
     }
     let (Some(n1), Some(n2)) = (length(s1), length(s2)) else {
         return Err(crate::util::not_yet(cx, Some(call), "':' of an environment (envlength)"));
@@ -30,18 +30,115 @@ pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         if n1 == 0 || n2 == 0 {
             return Err(cx.error_call(Some(call), "argument of length 0"));
         }
-        // _R_CHECK_LENGTH_COLON_ unset: warn
+        let check = std::env::var("_R_CHECK_LENGTH_COLON_")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "t" | "T" | "TRUE" | "True" | "true"));
+        if check {
+            return Err(cx.error_call(Some(call), "numerical expression has length > 1"));
+        }
         let n = if n1 > 1 { n1 } else { n2 };
         let msg = format!("numerical expression has {} elements: only the first used", n as i32);
         cx.warning_call(Some(call), &msg)?;
     }
-    let (Some(a), Some(b)) = (as_real(args.get(cx, 0)), as_real(args.get(cx, 1))) else {
-        return Err(crate::util::not_yet(cx, Some(call), "':' of a character, complex or raw operand (asReal)"));
-    };
+    let a = as_real_colon(cx, args.root(0))?;
+    let b = as_real_colon(cx, args.root(1))?;
     if a.is_nan() || b.is_nan() {
         return Err(cx.error_call(Some(call), "NA/NaN argument"));
     }
     seq_colon(cx, a, b, call, out)
+}
+
+// R: seq.c:cross_colon
+fn cross_colon(cx: &mut Cx, call: Root<'_>, s: Root<'_>, t: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let ns = length(s.bind(cx)).unwrap_or(0);
+    let nt = length(t.bind(cx)).unwrap_or(0);
+    if ns != nt {
+        return Err(cx.error_call(Some(call), "unequal factor lengths"));
+    }
+    cx.scope(|cx, sc| {
+        let ls = sc.root(
+            cx,
+            crate::attrib::attrs(s.bind(cx))
+                .find(|a| a.tag.name_bytes() == b"levels")
+                .map_or_else(|| cx.nil(), |a| a.value),
+        );
+        let lt = sc.root(
+            cx,
+            crate::attrib::attrs(t.bind(cx))
+                .find(|a| a.tag.name_bytes() == b"levels")
+                .map_or_else(|| cx.nil(), |a| a.value),
+        );
+        let nls = ls.bind(cx).len().unwrap_or(0);
+        let nlt = lt.bind(cx).len().unwrap_or(0);
+        let rs = sc.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, s, INTSXP, o))?;
+        let rt = sc.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, t, INTSXP, o))?;
+        let ans = sc.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut a = cx.alloc_vector::<i32>(ns)?;
+                let dst = a.as_mut_slice();
+                let rsv = rs.bind(cx).as_vector::<i32>().unwrap();
+                let rtv = rt.bind(cx).as_vector::<i32>().unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let vs = rsv.get(i);
+                    let vt = rtv.get(i);
+                    *slot = if vs == i32::MIN || vt == i32::MIN {
+                        i32::MIN
+                    } else {
+                        vt.wrapping_add(vs.wrapping_sub(1).wrapping_mul(nlt as i32))
+                    };
+                }
+                Ok(a.finish().into())
+            })
+        })?;
+        if ls.bind(cx).sexptype() != NILSXP && lt.bind(cx).sexptype() != NILSXP {
+            let mut pairs = Vec::with_capacity(nls * nlt);
+            {
+                let lsv = ls.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                let ltv = lt.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                for i in 0..nls {
+                    let vi = crate::text::to_native(crate::coerce::text(lsv.get(i)), cx.locale())
+                        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(lsv.get(i).bytes()))
+                        .into_owned();
+                    for j in 0..nlt {
+                        let vj = crate::text::to_native(crate::coerce::text(ltv.get(j)), cx.locale())
+                            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(ltv.get(j).bytes()));
+                        let mut buf = Vec::with_capacity(vi.len() + 1 + vj.len());
+                        buf.extend_from_slice(&vi);
+                        buf.push(b':');
+                        buf.extend_from_slice(&vj);
+                        pairs.push(buf);
+                    }
+                }
+            }
+            let la = sc.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(pairs.len())?;
+                    for (k, bytes) in pairs.iter().enumerate() {
+                        let ch = cx.mk_char(bytes, robigo_rtcore::Encoding::Native)?;
+                        v.set(k, ch);
+                    }
+                    Ok(v.finish().into())
+                })
+            })?;
+            let levels_sym = sc.root(cx, cx.sym(RSym::Levels));
+            cx.install_attrib(ans, levels_sym, la)?;
+        }
+        let cls = sc.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"factor", robigo_rtcore::Encoding::Native)))?;
+        let class_sym = sc.root(cx, cx.sym(RSym::Class));
+        cx.install_attrib(ans, class_sym, cls)?;
+        cx.set_object_bit(ans, true);
+        out.set(cx, ans.bind(cx));
+        Ok(())
+    })
+}
+
+/// `asReal(x)` for `do_colon`, including character/complex/raw with warnings.
+fn as_real_colon(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
+    let xv = x.bind(cx);
+    if xv.sexptype() == RAWSXP && xv.len().unwrap_or(0) > 0 {
+        return Err(cx.error("unimplemented type 'raw' in 'asReal'\n"));
+    }
+    crate::coerce::vector::as_real_warn(cx, x)
 }
 
 // R: seq.c:seq_colon
@@ -121,34 +218,6 @@ fn length(x: Ref<'_>) -> Option<usize> {
         }
         _ => 1,
     })
-}
-
-/// `asReal(x)` for logical, integer and double operands (no coercion
-/// warning is possible from these); `Some(NA)` for what is not an atomic
-/// vector; `None` for the character, complex and raw cases.
-// R: coerce.c:asReal
-fn as_real(x: Ref<'_>) -> Option<f64> {
-    let na = robigo_numerics::NA_REAL;
-    let n = match x.sexptype() {
-        LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => x.len().unwrap_or(0),
-        _ => return Some(na),
-    };
-    if n == 0 {
-        return Some(na);
-    }
-    match x.sexptype() {
-        LGLSXP => {
-            let v = x.as_vector::<Lgl>()?.get(0);
-            Some(if v == Lgl::NA { na } else { v.0 as f64 })
-        }
-        INTSXP => {
-            let v = x.as_vector::<i32>()?.get(0);
-            Some(if v == i32::MIN { na } else { v as f64 })
-        }
-        REALSXP => Some(x.as_vector::<f64>()?.get(0)),
-        // a raw vector is UNIMPLEMENTED_TYPE("asReal") in GNU R
-        _ => None,
-    }
 }
 
 // ---- rep, rep_len, seq_len, seq_along (B2b) ---------------------------------
@@ -295,12 +364,29 @@ const REP: Generic = Generic { name: "rep", group: None, drop_missing: false, ar
 /// `rep(x, ...)`: a special that evaluates its arguments, dispatches on
 /// the first, and matches `(x, times, length.out, each, ...)` itself.
 // R: seq.c:do_rep
-pub fn do_rep(cx: &mut Cx, call: Root<'_>, _args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
-        // DispatchOrEval(..., argsevald = 0): the arguments evaluated
-        // (missing ones kept, each linked while the later ones run), then a
-        // method for an object
-        let args = cx.eval_args_keep_missing(s, call, env)?;
+        // DispatchOrEval(..., argsevald = 0): when invoked through NextMethod,
+        // `raw_args` holds the method's promises (applyMethod), so evaluate
+        // those instead of re-evaluating `call`'s unevaluated expressions.
+        let eval_call = if (0..raw_args.len()).any(|i| raw_args.get(cx, i).sexptype() == PROMSXP) {
+            s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut list = cx.nil();
+                    for i in (0..raw_args.len()).rev() {
+                        list = match raw_args.name(cx, i) {
+                            Some(sym) => cx.cons_tagged(raw_args.get(cx, i), list, sym)?,
+                            None => cx.cons(raw_args.get(cx, i), list)?,
+                        };
+                    }
+                    let head = call.bind(cx).as_cons().map_or_else(|| cx.nil(), |c| c.car());
+                    cx.lcons(head, list)
+                })
+            })?
+        } else {
+            call
+        };
+        let args = cx.eval_args_keep_missing(s, eval_call, env)?;
         let Dispatched::Default(out) = crate::coerce::dispatch_or_eval(cx, &REP, call, args, env, out)? else {
             return Ok(());
         };
@@ -627,9 +713,37 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         return Ok(());
     };
     let s = args.root(0);
-    if s.bind(cx).is_object() && !inherits(s.bind(cx), b"factor") {
-        return Err(crate::util::not_yet(cx, Some(call), "rep_len() of an object (dispatch to rep)"));
-    }
+    let out = if s.bind(cx).is_object() && !inherits(s.bind(cx), b"factor") {
+        let len_arg = args.root(1);
+        let dispatched = cx.scope(|cx, sc| {
+            let rep_sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"rep")?.into())))?;
+            let lo_sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"length.out")?.into())))?;
+            let rep_call = sc.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let c = call.bind(cx).as_cons();
+                    let a1 = c.and_then(|c| c.cdr().as_cons());
+                    let a2 = a1.and_then(|c| c.cdr().as_cons());
+                    let e1 = a1.map_or_else(|| s.bind(cx), |c| c.car());
+                    let e2 = a2.map_or_else(|| len_arg.bind(cx), |c| c.car());
+                    let tail = cx.cons_tagged(e2, cx.nil(), lo_sym.bind(cx).as_sym().unwrap())?;
+                    let mid = cx.cons(e1, tail)?;
+                    cx.lcons(rep_sym.bind(cx), mid)
+                })
+            })?;
+            let lo_s = lo_sym.bind(cx).as_sym();
+            let args2 = sc.args(cx, &[s.bind(cx), len_arg.bind(cx)], Some(&[None, lo_s]));
+            match crate::coerce::dispatch_or_eval(cx, &REP, rep_call, args2, env, out)? {
+                Dispatched::Done => Ok(None),
+                Dispatched::Default(o) => Ok(Some(o)),
+            }
+        })?;
+        match dispatched {
+            None => return Ok(()),
+            Some(o) => o,
+        }
+    } else {
+        out
+    };
     let sv = s.bind(cx);
     if !attr::is_vector(sv) && sv.sexptype() != NILSXP {
         return Err(cx.error("attempt to replicate non-vector"));

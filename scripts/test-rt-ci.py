@@ -1304,10 +1304,10 @@ class RtCi(unittest.TestCase):
     # them: keep the two in step). r-home-tools and bytecode-fidelity depend
     # on the build, not the environment, so a step neither keeps nor turns
     # them off.
-    KNOWN = {"bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity", "inplace-speed",
-             "promise-identity", "r-home-tools", "volume"}
-    BY_ENVIRONMENT = {"collection-schedule", "default-vsize", "inplace-identity", "inplace-speed", "promise-identity",
-                      "volume"}
+    KNOWN = {"address-identity", "bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity",
+             "inplace-speed", "promise-identity", "r-home-tools", "volume"}
+    BY_ENVIRONMENT = {"address-identity", "collection-schedule", "default-vsize", "inplace-identity", "inplace-speed",
+                      "promise-identity", "volume"}
 
     @staticmethod
     def kept_features(env):
@@ -1321,6 +1321,8 @@ class RtCi(unittest.TestCase):
             kept |= {"volume", "collection-schedule"}
         if "R_VSIZE" not in env and "R_MAX_VSIZE" not in env:
             kept.add("default-vsize")
+        if not env.get("ROBIGO_GC_MOVE") or env.get("ROBIGO_GC_MOVE") == "0":
+            kept.add("address-identity")
         return kept
 
     def list_name_problems(self, plans, root):
