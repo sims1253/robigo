@@ -1300,7 +1300,9 @@ impl<'g> Comp<'g> {
     /// a RETURN that ends this code (its own or a part's inside it,
     /// [`Comp::part_returns`]) is returned instead, for the step to hold
     /// (`S_PARTS`): another compile of the same expression (a promise's,
-    /// whose RETURN is RETURNJMP) would replace it on the expression.
+    /// whose RETURN is RETURNJMP) would replace it on the expression. A
+    /// RETURN counts whether or not it is reachable, as V2 counts each
+    /// `return` it compiles (`{ repeat stop(); return(1) }`).
     ///
     /// # Safety
     /// `t`'s constants are live; `arg` is a live call.
@@ -1309,6 +1311,9 @@ impl<'g> Comp<'g> {
             return Err(mismatch());
         }
         let mut dec = t.code[from..to].to_vec();
+        // (the slice's RETURNs: each a part's, the end of code this is part
+        // of, reachable or not; nested parts' included)
+        let returns = dec.iter().filter(|c| c.op == RETURN).count() as u32;
         // the value left: the code's, at the position after it
         dec.push(BcIns { at: t.code[to].at, op: RETURN, a: [0; 4] });
         let cenv = self.bc.take().expect("robigo: byte code outside the Bc profile");
@@ -1331,7 +1336,8 @@ impl<'g> Comp<'g> {
             Ok(sub.finish())
         });
         self.bc = sub.bc.take();
-        self.part_returns += sub.part_returns;
+        debug_assert!(sub.part_returns <= returns, "robigo: a part RETURN outside its slice");
+        self.part_returns += returns;
         if res.is_err() && sub.bc_untranslated.is_some() {
             self.bc_untranslated = sub.bc_untranslated.take();
         }
@@ -1347,7 +1353,7 @@ impl<'g> Comp<'g> {
         };
         // SAFETY: as above.
         unsafe {
-            if sub.part_returns > 0 {
+            if returns > 0 {
                 // (the step's own: neither on the expression nor in the
                 // translation cache, whose plans hold no code; a check's
                 // parts inside it are checked)

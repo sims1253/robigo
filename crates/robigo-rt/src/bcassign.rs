@@ -815,9 +815,12 @@ fn default_args<'s, const LOAD_CONST: bool>(
     let args = args_of(cx, s, call, value.is_some());
     let mut ev = Evaluated::new(cx, s, args.len() + 1 + value.is_some() as usize);
     ev.next(nil).set(cx, x.bind(cx));
+    // (read once: almost no step holds a code)
+    // SAFETY: a field of the rooted step.
+    let parts = unsafe { field(cx, step, S_PARTS).sexp().typ() } != NILSXP;
     for (j, (a, tag)) in args.into_iter().enumerate() {
         let o = ev.next(tag);
-        let part = step_part(cx, step, j);
+        let part = if parts { step_part(cx, step, j) } else { Sexp::NULL };
         if !part.is_null() {
             cx.scope(|cx, s| {
                 // SAFETY: a constant of the step, live with the plan.

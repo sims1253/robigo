@@ -237,6 +237,7 @@ def run(binary, jobs, tmp):
     output = {"always": {}, "auto": {}, "plain": {}}
     counts = set()
     deadline = time.monotonic() + RUN_TIMEOUT
+    timed_out = False
     for mode, i, p, out, err in procs:
         try:
             code = p.wait(timeout=max(1.0, deadline - time.monotonic()))
@@ -244,21 +245,16 @@ def run(binary, jobs, tmp):
         except subprocess.TimeoutExpired:
             p.kill()
             code = p.wait()
-            late = True
+            late = timed_out = True
         out.seek(0)
         err.seek(0)
         count, got = parse_rows(out.read())
         text = err.read()
         if late:
-            # (the forms are marked in the witnessed run's report alone)
-            try:
-                with open(os.path.join(tmp, f"h{i}.txt"), errors="replace") as h:
-                    marks = [line.rstrip("\n").split("\t")[1:] for line in h if line.startswith("#form\t")]
-            except OSError:
-                marks = []
-            last = " ".join(marks[-1]) if marks else "none"
+            # (the shard's own stderr marks each form it starts)
+            marks = [line[len("#form\t"):] for line in text.splitlines() if line.startswith("#form\t")]
             problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) did not finish in {RUN_TIMEOUT} s; "
-                            f"the shard's witnessed run was last at the form {last}")
+                            f"its last form started: {marks[-1] if marks else 'none'}")
         elif code:
             problems.append(f"robigo-rt ({mode}, shard {i}/{shards}) exited {code}: {text[-2000:]}")
         counts.add(count)
@@ -266,6 +262,11 @@ def run(binary, jobs, tmp):
         output[mode].update(form_output(text))
         out.close()
         err.close()
+    if timed_out:
+        # (a killed shard's rows are partial: judging them would add a
+        # problem for each form it did not reach)
+        return problems, {"forms": rec["count"], "stops": len(rec["stops"]), "kept": 0, "watched": 0,
+                          "reasons": {}, "shards": shards}
     ho, bad, watched = {}, [], 0
     for i in range(shards):
         ho.update(handoffs(os.path.join(tmp, f"h{i}.txt")))

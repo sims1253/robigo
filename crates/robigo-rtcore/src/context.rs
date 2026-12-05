@@ -2050,8 +2050,8 @@ impl Cx {
     /// it, as [`CtxRef::next`] does; its end restores nothing) that an exit
     /// can target ([`Cx::jump_to`] to the id `body` gets): the end of code
     /// that robigo-rt runs apart from the code bcEval runs it inline in (a
-    /// complex assignment's plan, whose index's RETURN ends the code with
-    /// no formals it is part of), `cloenv` the environment the code runs
+    /// complex assignment's plan, whose index's RETURN ends the code it is
+    /// part of, whatever runs that code), `cloenv` the environment the code runs
     /// in. An exit that targets the
     /// record lands, as [`Cx::with_context`]'s does: GNU R's globals
     /// restored, its value written to `value` (if given), its mask reported

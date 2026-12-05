@@ -1870,8 +1870,10 @@ struct Comp<'g> {
     /// V2's: the code (or the code it is a part of) is a loop compiled at
     /// top level ([`compile_top_loop`]), whose parts' RETURNs V2 hands off.
     top_loop: bool,
-    /// The RETURNs of argument codes ([`Self::part`]) with `g` 1 emitted so
-    /// far, its parts' counted (V2's and the translation's): a complex
+    /// The RETURNs of argument codes ([`Self::part`]) with `g` 1 so far,
+    /// its parts' counted: V2's each `return` it compiles, the
+    /// translation's each RETURN in a part's byte code, reachable or not
+    /// (as V2's, which compiles dead code too): a complex
     /// assignment whose parts add some is an [`Op::BcAssignTop`], and such
     /// a part's code is its step's own (`bcassign::S_PARTS`), whatever the
     /// code's formals.

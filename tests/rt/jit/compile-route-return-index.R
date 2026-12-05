@@ -79,3 +79,16 @@ for (k in 1:2) {
   for (x in c("a", "b", "c")) r(print(d1(x)))
   r(print(d2())); r(print(d3()))
 }
+# the index's only RETURN dead in cmp.R's byte code (after a loop that
+# only an error leaves), and RETURNs that constant folding drops: the
+# step owns the code or not as V2 does, which compiles each `return`
+e1 <- function() { y <- list(1, 2); n <- 0; y[[{ repeat { n <- n + 1; if (n > 2) stop("out") }; return(99) }]] <- 1; 7 }
+e2 <- function(c) { y <- list(1, 2); n <- 0; y[[if (c) 1 else { repeat { n <- n + 1; if (n > 2) stop("out") }; return(99) }]] <- 5; y }
+e3 <- function(c) { y <- list(1, 2); y[[{ repeat { for (i in 1:2) break; if (c) stop("s") }; return(5) }]] <- 3; y }
+e4 <- function(c) { y <- list(1, 2); y[[{ while (TRUE) { if (c) stop("s") }; return(7) }]] <- 3; y }
+e5 <- function() { y <- list(1, 2); y[[if (FALSE) return(5) else 1]] <- 2; y }
+e6 <- function() { y <- list(1, 2); y[[if (TRUE) 2 else return(5)]] <- 3; y }
+for (k in 1:2) {
+  r(print(e1())); r(print(e2(TRUE))); r(print(e2(FALSE))); r(print(e3(TRUE))); r(print(e4(TRUE)))
+  r(print(e5())); r(print(e6()))
+}
