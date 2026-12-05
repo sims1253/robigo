@@ -627,16 +627,17 @@ entry! {
     }
 
     [4] fn Rf_pnorm_both(x: f64, cum: *mut f64, ccum: *mut f64, i_tail: c_int, log_p: c_int) -> () => |cx, _s| {
-        let mut dummy_c = 0.0;
-        let mut dummy_cc = 0.0;
-        // SAFETY: caller's contract per Rmath.h; null pointers fall back to local scratch.
+        let dummy_c = std::cell::Cell::new(0.0);
+        let dummy_cc = std::cell::Cell::new(0.0);
+        // SAFETY: `Cell<f64>` is `#[repr(transparent)]` over `f64`, and shared `&Cell<f64>`
+        // references may legally alias when `cum == ccum`. Null pointers fall back to local scratch.
         let (c_ref, cc_ref) = unsafe {
             (
-                if cum.is_null() { &mut dummy_c } else { &mut *cum },
-                if ccum.is_null() { &mut dummy_cc } else { &mut *ccum },
+                if cum.is_null() { &dummy_c } else { &*cum.cast::<std::cell::Cell<f64>>() },
+                if ccum.is_null() { &dummy_cc } else { &*ccum.cast::<std::cell::Cell<f64>>() },
             )
         };
-        norm::pnorm_both_mut(x, c_ref, cc_ref, i_tail, log_p != 0);
+        norm::pnorm_both_cell(x, c_ref, cc_ref, i_tail, log_p != 0);
         flush_nmath(cx)
     }
 

@@ -66,15 +66,15 @@ pub fn pnorm(x: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool) -> f64 
 /// R: nmath/pnorm.c:pnorm_both. Returns (cum, ccum); `i_tail` in
 /// {0, 1, 2} = lower, upper, both. Unrequested parts are unspecified.
 pub fn pnorm_both(x: f64, i_tail: i32, log_p: bool) -> (f64, f64) {
-    let mut cum = 0.0;
-    let mut ccum = 0.0;
-    pnorm_both_mut(x, &mut cum, &mut ccum, i_tail, log_p);
-    (cum, ccum)
+    let cum = std::cell::Cell::new(0.0);
+    let ccum = std::cell::Cell::new(0.0);
+    pnorm_both_cell(x, &cum, &ccum, i_tail, log_p);
+    (cum.get(), ccum.get())
 }
 
-/// R: nmath/pnorm.c:pnorm_both — mutates `*cum` and `*ccum` in place with the
-/// exact write pattern of GNU R's `Rf_pnorm_both`.
-pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p: bool) {
+/// R: nmath/pnorm.c:pnorm_both — writes through `&Cell<f64>` so callers may pass
+/// aliased `cum` and `ccum` pointers without UB while preserving GNU R's exact write order.
+pub fn pnorm_both_cell(x: f64, cum: &std::cell::Cell<f64>, ccum: &std::cell::Cell<f64>, i_tail: i32, log_p: bool) {
     const A: [f64; 5] = [
         2.2352520354606839287,
         161.02823106855587881,
@@ -121,8 +121,8 @@ pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p:
     ];
 
     if x.is_nan() {
-        *cum = x;
-        *ccum = x;
+        cum.set(x);
+        ccum.set(x);
         return;
     }
     let eps = DBL_EPSILON * 0.5;
@@ -131,24 +131,24 @@ pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p:
 
     let d_2 = |v: f64| ldexp(v, -1);
     // do_del(X) followed by swap_tail
-    let do_del = |xv: f64, temp: f64, cum: &mut f64, ccum: &mut f64| {
+    let do_del = |xv: f64, temp: f64| {
         let xsq = ldexp(ldexp(xv, 4).trunc(), -4);
         let del = (xv - xsq) * (xv + xsq);
         if log_p {
-            *cum = (-xsq * d_2(xsq)) - d_2(del) + temp.ln();
+            cum.set((-xsq * d_2(xsq)) - d_2(del) + temp.ln());
             if (lower && x > 0.0) || (upper && x <= 0.0) {
-                *ccum = log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp);
+                ccum.set(log1p(-(-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp));
             }
         } else {
-            *cum = (-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp;
-            *ccum = 1.0 - *cum;
+            cum.set((-xsq * d_2(xsq)).exp() * (-d_2(del)).exp() * temp);
+            ccum.set(1.0 - cum.get());
         }
         if x > 0.0 {
-            let t = *cum;
+            let t = cum.get();
             if lower {
-                *cum = *ccum;
+                cum.set(ccum.get());
             }
-            *ccum = t;
+            ccum.set(t);
         }
     };
 
@@ -171,17 +171,17 @@ pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p:
         }
         let temp = x * (xnum + A[3]) / (xden + B[3]);
         if lower {
-            *cum = 0.5 + temp;
+            cum.set(0.5 + temp);
         }
         if upper {
-            *ccum = 0.5 - temp;
+            ccum.set(0.5 - temp);
         }
         if log_p {
             if lower {
-                *cum = (*cum).ln();
+                cum.set(cum.get().ln());
             }
             if upper {
-                *ccum = (*ccum).ln();
+                ccum.set(ccum.get().ln());
             }
         }
     } else if y <= M_SQRT_32 {
@@ -192,7 +192,7 @@ pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p:
             xden = (xden + D[i]) * y;
         }
         let temp = (xnum + C[7]) / (xden + D[7]);
-        do_del(y, temp, cum, ccum);
+        do_del(y, temp);
     } else if (log_p && y < 1e170) || (lower && -38.4674 < x && x < 8.2924) || (upper && -8.2924 < x && x < 38.4674) {
         let xsq = 1.0 / (x * x);
         let mut xnum = P[5] * xsq;
@@ -203,13 +203,13 @@ pub fn pnorm_both_mut(x: f64, cum: &mut f64, ccum: &mut f64, i_tail: i32, log_p:
         }
         let mut temp = xsq * (xnum + P[4]) / (xden + Q[4]);
         temp = (M_1_SQRT_2PI - temp) / y;
-        do_del(x, temp, cum, ccum);
+        do_del(x, temp);
     } else if x > 0.0 {
-        *cum = r_d__1(log_p);
-        *ccum = r_d__0(log_p);
+        cum.set(r_d__1(log_p));
+        ccum.set(r_d__0(log_p));
     } else {
-        *cum = r_d__0(log_p);
-        *ccum = r_d__1(log_p);
+        cum.set(r_d__0(log_p));
+        ccum.set(r_d__1(log_p));
     }
 }
 

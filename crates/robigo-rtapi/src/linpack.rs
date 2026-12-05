@@ -581,13 +581,10 @@ pub unsafe extern "C" fn dqrsl_(
         if cqty && n > 0 {
             std::ptr::copy_nonoverlapping(qty_buf.as_ptr(), qty, n);
         }
-        if cb && k > 0 {
-            // R: appl/dqrsl.f — back-substitution runs j = k down to 1 and breaks
-            // with info = j when x[j,j] == 0, leaving b[0..j] untouched.
-            let start = if ret > 0 { (ret as usize).min(k) } else { 0 };
-            if start < k {
-                std::ptr::copy_nonoverlapping(b_buf.as_ptr().add(start), b.add(start), k - start);
-            }
+        if cb && k > 0 && !(n == 1 && ret != 0) {
+            // R: appl/dqrsl.f — copies Q^T y into b and back-substitutes on the general
+            // path, leaving b untouched only on the singular n == 1 early return.
+            std::ptr::copy_nonoverlapping(b_buf.as_ptr(), b, k);
         }
         if cr && n > 0 {
             std::ptr::copy_nonoverlapping(rsd_buf.as_ptr(), rsd, n);
