@@ -208,8 +208,8 @@ crate::entry! {
         if has_prev {
             Ok(r.bind(cx).sexp())
         } else {
-            // SAFETY: GNU R returns C NULL when prim_generics[offset] was unset.
-            Ok(unsafe { Sexp::from_ptr(std::ptr::null_mut()) })
+            // GNU R returns C NULL when prim_generics[offset] was unset.
+            Ok(Sexp::NULL)
         }
     }
 

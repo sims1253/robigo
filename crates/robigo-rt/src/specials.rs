@@ -1662,34 +1662,27 @@ pub fn do_substitute(
 }
 
 /// Unwrap `PREXPR(p)` (including compiled `BCODESXP` promises) (`eval.c:PREXPR`).
-fn unwrap_prexpr<'g>(cx: &'g Cx, mut s: Sexp) -> Ref<'g> {
-    let nil = cx.nil().sexp();
-    loop {
-        // SAFETY: `s` is a live object of this isolate; cdr of PROMSXP is PRCODE.
-        if unsafe { s.typ() } == PROMSXP {
-            // SAFETY: `s` is a live PROMSXP; cdr holds PRCODE.
-            let code = unsafe { s.cdr() };
-            // SAFETY: `code` is a live PRCODE (BCODESXP or source expression) of this isolate.
-            s = unsafe { robigo_rtcore::bytecode_expr(code, nil) };
-        } else {
-            // SAFETY: live object of this isolate.
-            return unsafe { Ref::from_sexp(s, cx) };
-        }
+fn unwrap_prexpr<'g>(cx: &'g Cx, s: Sexp) -> Ref<'g> {
+    // SAFETY: `s` is a live object of this isolate.
+    let mut r = unsafe { Ref::from_sexp(s, cx) };
+    while r.sexptype() == PROMSXP {
+        r = prexpr(cx, r);
     }
+    r
 }
 
 /// Recursive `substituteList(el, rho)` (`coerce.c:substituteList`), looking up
 /// each symbol occurrence on demand so repeated active bindings are invoked each time.
 // R: coerce.c:substituteList
-fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_global: bool, out: Out<'_>) -> RResult<()> {
+fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         if el.bind(cx).sexptype() == NILSXP {
             out.set(cx, cx.nil());
             return Ok(());
         }
         let dots = prims::state(cx).syms.dots;
-        // Walk the list cells, building substituted elements in `items: Vec<(Option<Root>, Root, bool)>`.
-        let mut items: Vec<(Option<Root<'_>>, Root<'_>, bool)> = Vec::new();
+        // Walk the list cells, building substituted elements in `items: Vec<(Option<Root>, Root)>`.
+        let mut items: Vec<(Option<Root<'_>>, Root<'_>)> = Vec::new();
         let mut cur = Some(el);
         let is_lang = el.bind(cx).sexptype() == LANGSXP;
         while let Some(cell_r) = cur {
@@ -1709,7 +1702,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
                     let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(env_r, car_r, true, o))?;
                     let vt = v.bind(cx).sexptype();
                     if v.bind(cx) == cx.unbound() {
-                        items.push((tag_r, car_r, false));
+                        items.push((tag_r, car_r));
                     } else if vt == DOTSXP {
                         let mut dcur = Some(v);
                         while let Some(dc_r) = dcur {
@@ -1729,7 +1722,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
                                     (dc.cdr().sexptype() != NILSXP).then(|| s.root(cx, dc.cdr())),
                                 )
                             };
-                            items.push((dtag, dcar, false));
+                            items.push((dtag, dcar));
                             dcur = dnext;
                         }
                     } else if vt == NILSXP || v.bind(cx) == cx.missing_arg() {
@@ -1738,17 +1731,17 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
                         return Err(cx.error("'...' used in an incorrect context"));
                     }
                 } else {
-                    items.push((tag_r, car_r, false));
+                    items.push((tag_r, car_r));
                 }
             } else {
-                let sub = s.capture(cx, |cx, o| substitute_sexp_inner(cx, car_r, env, is_global, o))?;
-                items.push((tag_r, sub, false));
+                let sub = s.capture(cx, |cx, o| substitute_sexp_inner(cx, car_r, env, o))?;
+                items.push((tag_r, sub));
             }
             cur = next_r;
         }
         cx.build(out, |cx| {
             let mut acc = cx.nil();
-            for (idx, (tag, val, _)) in items.iter().enumerate().rev() {
+            for (idx, (tag, val)) in items.iter().enumerate().rev() {
                 let cell = if idx == 0 && is_lang { cx.lcons(val.bind(cx), acc)? } else { cx.cons(val.bind(cx), acc)? };
                 if let Some(t) = tag {
                     // SAFETY: fresh cons cell and live tag of this isolate.
@@ -1761,13 +1754,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, is_glob
     })
 }
 
-fn substitute_sexp_inner(
-    cx: &mut Cx,
-    lang: Root<'_>,
-    env: Option<Root<'_>>,
-    is_global: bool,
-    out: Out<'_>,
-) -> RResult<()> {
+fn substitute_sexp_inner(cx: &mut Cx, lang: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let cur = if lang.bind(cx).sexptype() == PROMSXP {
             let unwrapped = unwrap_prexpr(cx, lang.bind(cx).sexp());
@@ -1779,6 +1766,7 @@ fn substitute_sexp_inner(
         match ty {
             SYMSXP => {
                 if let Some(env_r) = env {
+                    let dots = prims::state(cx).syms.dots;
                     let o = s.out(cx);
                     let r = o.root();
                     cx.find_var_in_frame3(env_r, cur, true, o)?;
@@ -1788,19 +1776,17 @@ fn substitute_sexp_inner(
                             let unwrapped = unwrap_prexpr(cx, v.sexp());
                             out.set(cx, unwrapped);
                             return Ok(());
-                        } else if v.sexptype() == DOTSXP {
+                        } else if v.sexptype() == DOTSXP && cur.bind(cx).sexp() != dots {
                             return Err(cx.error("'...' used in an incorrect context"));
                         }
-                        if !is_global {
-                            out.set(cx, v);
-                            return Ok(());
-                        }
+                        out.set(cx, v);
+                        return Ok(());
                     }
                 }
                 out.set(cx, cur.bind(cx));
                 Ok(())
             }
-            LANGSXP => substitute_list_env(cx, cur, env, is_global, out),
+            LANGSXP => substitute_list_env(cx, cur, env, out),
             _ => {
                 out.set(cx, cur.bind(cx));
                 Ok(())
@@ -1814,14 +1800,17 @@ fn substitute_sexp_inner(
 pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let ev = rho.bind(cx);
-        let is_global = ev == cx.global_env();
-        let env = match ev.sexptype() {
-            NILSXP => None,
-            ENVSXP => Some(rho),
-            VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
-            _ => return Err(cx.error("invalid environment specified")),
+        let env = if ev == cx.global_env() {
+            None
+        } else {
+            match ev.sexptype() {
+                NILSXP => None,
+                ENVSXP => Some(rho),
+                VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
+                _ => return Err(cx.error("invalid environment specified")),
+            }
         };
-        substitute_sexp_inner(cx, lang, env, is_global, out)
+        substitute_sexp_inner(cx, lang, env, out)
     })
 }
 

@@ -24,7 +24,7 @@ use robigo_rtcore::Sexp;
 use std::ffi::{c_char, c_int, c_void};
 
 pub type OptimFn = unsafe extern "C" fn(c_int, *mut f64, *mut c_void) -> f64;
-pub type OptimGr = unsafe extern "C" fn(c_int, *mut f64, *mut f64, *mut c_void);
+pub use uncmin::FcnP as OptimGr;
 pub type IntegrFn = unsafe extern "C" fn(*mut f64, c_int, *mut c_void);
 
 unsafe extern "C" {
@@ -57,6 +57,7 @@ unsafe fn r_alloc_f64(n: usize) -> *mut f64 {
 
 #[inline]
 unsafe fn s_alloc_f64(n: usize) -> *mut f64 {
+    debug_assert!(n <= libc::c_long::MAX as usize, "S_alloc length exceeds c_long");
     // SAFETY: called inside an active isolate during an appl routine; S_alloc returns zeroed 8-byte aligned memory.
     unsafe { S_alloc(n as libc::c_long, std::mem::size_of::<f64>() as c_int).cast::<f64>() }
 }
