@@ -759,12 +759,10 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
 
 [uncovered]
 "External, the session's or random by design: its records differ per run (tests/rt covers it)" = [
-  "Cstack_info", "tempdir", "tempfile"
-  "Sys.localeconv", "Sys.readlink", "Sys.sleep", "Sys.umask", "capabilities",
-  "capabilitiesX11", "commandArgs", "date", "eSoftVersion", "file.access",
-  "file.copy", "file.show", "file.symlink", "list.dirs", "proc.time",
-  "readRenviron", "setFileTime", "setSessionTimeLimit", "setTimeLimit",
-  "system", "tempdir", "tempfile", "unlink"
+  "Cstack_info", "Sys.localeconv", "Sys.readlink", "Sys.sleep", "Sys.umask", "capabilities",
+  "capabilitiesX11", "commandArgs", "date", "eSoftVersion", "file.access", "file.copy",
+  "file.show", "file.symlink", "list.dirs", "proc.time", "readRenviron", "setFileTime",
+  "setSessionTimeLimit", "setTimeLimit", "system", "tempdir", "tempfile", "unlink"
 ]
 "special: a VM op or a special (tests/rt covers it)" = [
   "rep"
