@@ -2159,7 +2159,10 @@ impl<'g> Comp<'g> {
                 // index before it): `y[[{ repeat { break; return(1) }; 2 }]]`,
                 // whose index's code begins at the loop
                 // R: cmp.R:cmpBreak
-                if to > i.at && t.open.get(t.stack.len()) == Some(&t.cur) && unsafe { self.goto_breaks(t, i.at) } {
+                if to > i.at && t.open.get(t.stack.len()) == Some(&t.cur) && {
+                    // SAFETY: `t`'s constants are live.
+                    unsafe { self.goto_breaks(t, i.at) }
+                } {
                     let at = self.emit(Ins::new(op));
                     t.patches.push((at, to));
                     let st = t.stack.clone();
