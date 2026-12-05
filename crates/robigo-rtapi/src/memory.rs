@@ -329,6 +329,40 @@ entry! {
         alloc_list(cx, s, n.max(0) as usize, false)
     }
 
+    /// `allocLang(n)`.
+    // R: memory.c:allocLang
+    [1] fn Rf_allocLang(n: c_int) -> Sexp => |cx, s| {
+        alloc_list(cx, s, n.max(0) as usize, true)
+    }
+
+    /// `allocS4Object()`.
+    // R: memory.c:allocS4Object
+    [0] fn Rf_allocS4Object() -> Sexp => |cx, s| {
+        alloc(cx, s, |cx| {
+            let nil = cx.nil().sexp();
+            // SAFETY: fresh OBJSXP node with nil fields and S4 flag set.
+            let x = unsafe { cx.alloc_node_raw(OBJSXP, nil, nil, nil) }?;
+            // SAFETY: fresh S4SXP node of this isolate.
+            unsafe { x.set_gp(x.gp() | robigo_heap::gp::S4) };
+            // SAFETY: fresh S4SXP node of this isolate.
+            Ok(unsafe { Ref::from_sexp(x, cx) })
+        })
+    }
+
+    /// `R_MakeExternalPtrFn(p, tag, prot)`.
+    // R: memory.c:R_MakeExternalPtrFn
+    [3] fn R_MakeExternalPtrFn(p: *mut c_void, tag: Sexp, prot: Sexp) -> Sexp => |cx, s| {
+        alloc(cx, s, |cx| {
+            let (nil, t, pr) = (cx.nil().sexp(), tag.bind(cx).sexp(), prot.bind(cx).sexp());
+            // SAFETY: rooted objects of this isolate.
+            unsafe {
+                let x = cx.alloc_node_raw(EXTPTRSXP, nil, pr, t)?;
+                x.set_extptr_addr(p.cast());
+                Ok(Ref::from_sexp(x, cx))
+            }
+        })
+    }
+
     /// `cons(car, cdr)` (`CONS`).
     // R: memory.c:cons
     [2] fn Rf_cons(car: Sexp, cdr: Sexp) -> Sexp => |cx, s| {

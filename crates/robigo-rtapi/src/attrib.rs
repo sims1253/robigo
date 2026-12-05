@@ -212,8 +212,8 @@ fn install_attrib(cx: &mut Cx, s: Scope<'_>, vec: Root<'_>, tag: Root<'_>, val: 
 /// `copyMostAttrib(inp, ans)`: copy attributes except `names`, `dim`, `dimnames`
 /// using GNU R's in-place `installAttrib` semantics (no setter validation,
 /// preserves existing cell identities, roots each cell across safepoints).
-// R: attrib.c:copyMostAttrib, installAttrib
-fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>) -> RResult<()> {
+// R: attrib.c:copyMostAttrib, copyMostAttribNoTs, installAttrib
+fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, skip_tsp: bool) -> RResult<()> {
     if ans.bind(cx).sexptype() == NILSXP {
         return Err(cx.error("attempt to set an attribute on NULL"));
     }
@@ -231,7 +231,8 @@ fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>) -> 
         };
         if let Some(tag_r) = tag_r {
             let name = tag_r.bind(cx).as_sym().unwrap().name_bytes();
-            if !matches!(name, b"names" | b"dim" | b"dimnames") {
+            let skip = matches!(name, b"names" | b"dim" | b"dimnames") || (skip_tsp && name == b"tsp");
+            if !skip {
                 install_attrib(cx, s, ans, tag_r, val_r)?;
             }
         }
@@ -508,7 +509,22 @@ entry! {
     /// `copyMostAttrib(inp, ans)`.
     // R: attrib.c:copyMostAttrib
     [2] fn Rf_copyMostAttrib(inp: Sexp, ans: Sexp) -> () => |cx, s| {
-        copy_most_attrib(cx, s, inp, ans)
+        copy_most_attrib(cx, s, inp, ans, false)
+    }
+
+    /// `copyMostAttribNoTs(inp, ans)`.
+    // R: attrib.c:copyMostAttribNoTs
+    [2] fn Rf_copyMostAttribNoTs(inp: Sexp, ans: Sexp) -> () => |cx, s| {
+        copy_most_attrib(cx, s, inp, ans, true)
+    }
+
+    /// `Rf_duplicated(x, from_last)`.
+    // R: unique.c:duplicated
+    [2] fn Rf_duplicated(x: Sexp, from_last: c_int) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::unique::duplicated(cx, x, from_last != 0, o)?;
+        Ok(r.bind(cx).sexp())
     }
 
     /// `SHALLOW_DUPLICATE_ATTRIB(to, from)`.

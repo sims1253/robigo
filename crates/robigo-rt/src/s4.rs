@@ -864,6 +864,127 @@ pub fn do_new_object(cx: &mut Cx, class_def: Root<'_>, out: Out<'_>) -> RResult<
     })
 }
 
+/// `R_execMethod(op, rho)`: execute an S4 method closure `op` with bindings
+/// copied from the generic's frame `rho` (`eval.c:R_execMethod`).
+// R: eval.c:R_execMethod
+pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        if op.bind(cx).sexptype() != CLOSXP {
+            return Err(cx.error("attempt to apply non-function"));
+        }
+        let (cloenv, formals, body) = {
+            let p = op.bind(cx).sexp();
+            // SAFETY: live CLOSXP of this isolate (car=formals, cdr=body, tag=cloenv).
+            unsafe {
+                (
+                    s.root(cx, Ref::from_sexp(p.tag(), cx)),
+                    s.root(cx, Ref::from_sexp(p.car(), cx)),
+                    s.root(cx, Ref::from_sexp(p.cdr(), cx)),
+                )
+            }
+        };
+        let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cloenv.bind(cx), false, 0)))?;
+
+        // Copy formal bindings from `rho` to `newrho`, preserving missingness
+        // and re-binding default promises to `newrho`.
+        let mut cur = (formals.bind(cx).sexptype() != NILSXP).then_some(formals);
+        while let Some(cell_r) = cur {
+            let (sym_r, deflt_r, next_r) = {
+                let c = cell_r.bind(cx).as_cons().unwrap();
+                let t = c.tag();
+                let d = c.car();
+                let n = c.cdr();
+                (s.root(cx, t), s.root(cx, d), (n.sexptype() != NILSXP).then(|| s.root(cx, n)))
+            };
+            let loc = s.out(cx);
+            let loc_r = loc.root();
+            let found = cx.find_var_loc_in_frame(rho, sym_r, loc)?;
+            if !found {
+                let name = sym_r
+                    .bind(cx)
+                    .as_sym()
+                    .map(|sym| String::from_utf8_lossy(sym.name_bytes()).into_owned())
+                    .unwrap_or_default();
+                return Err(
+                    cx.error(&format!("could not find symbol \"{name}\" in environment of the generic function"))
+                );
+            }
+            let loc_cell = loc_r.bind(cx).sexp();
+            // SAFETY: `loc_cell` is a live binding cell in `rho`.
+            let missing = unsafe { loc_cell.gp() & robigo_heap::gp::cell::MISSING };
+            let val = s.capture(cx, |cx, o| cx.find_var_in_frame3(rho, sym_r, false, o))?;
+            if missing != 0 && val.bind(cx).sexptype() == PROMSXP {
+                let p = val.bind(cx).sexp();
+                // SAFETY: `p` is a live PROMSXP of this isolate (tag=PRENV, cdr=PRCODE).
+                let prenv = unsafe { p.tag() };
+                if prenv == rho.bind(cx).sexp() {
+                    let nr_sexp = newrho.bind(cx).sexp();
+                    let df_sexp = deflt_r.bind(cx).sexp();
+                    // SAFETY: live PROMSXP, updating PRENV and PRCODE with barrier as in R_execMethod.
+                    unsafe {
+                        p.set_tag(nr_sexp);
+                        p.set_cdr(df_sexp);
+                    }
+                }
+            }
+            cx.define_var(sym_r, val, newrho)?;
+            if missing != 0 {
+                let nloc = s.out(cx);
+                let nloc_r = nloc.root();
+                if cx.find_var_loc_in_frame(newrho, sym_r, nloc)? {
+                    let nc = nloc_r.bind(cx).sexp();
+                    // SAFETY: live binding cell in `newrho`.
+                    unsafe { nc.set_gp((nc.gp() & !robigo_heap::gp::cell::MISSING) | missing) };
+                }
+            }
+            cur = next_r;
+        }
+
+        // Copy special dispatch variables (.defined, .Method, .target from frame; .Generic, .Methods via findVar).
+        for sym_name in [b".defined".as_slice(), b".Method", b".target"] {
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(sym_name)?.into())))?;
+            let val = s.capture(cx, |cx, o| cx.find_var_in_frame3(rho, sym, false, o))?;
+            cx.define_var(sym, val, newrho)?;
+        }
+        for sym_name in [b".Generic".as_slice(), b".Methods"] {
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(sym_name)?.into())))?;
+            let val = s.capture(cx, |cx, o| cx.find_var(sym, rho, o))?;
+            cx.define_var(sym, val, newrho)?;
+        }
+
+        // Evaluate the method body in a function context with `newrho`.
+        let (call_r, sysparent_r, promargs_r) = {
+            let mut cptr = cx.global_context();
+            if cptr.callflag() & robigo_rtcore::ctxt::BUILTIN != 0
+                && let Some(next) = cptr.next()
+            {
+                cptr = next;
+            }
+            let call_s = cptr.call();
+            let sys_s = cptr.sysparent();
+            let pa_s = cptr.promargs().unwrap_or_else(|| cx.nil());
+            (s.root(cx, call_s), s.root(cx, sys_s), s.root(cx, pa_s))
+        };
+        let spec = robigo_rtcore::FunctionContext {
+            callflag: robigo_rtcore::ctxt::RETURN,
+            call: call_r,
+            cloenv: newrho,
+            sysparent: sysparent_r,
+            callfun: op,
+            promargs: robigo_rtcore::Promargs::Filled(promargs_r),
+        };
+        let mut on_exit = |cx: &mut Cx, expr: Root<'_>, env: Root<'_>| -> RResult<()> {
+            cx.scope(|cx, s| {
+                let o = s.out(cx);
+                crate::eval::eval(cx, expr, env, o)
+            })
+        };
+        let r = cx.function_context(&spec, out, &mut on_exit, |cx, _id, out| crate::eval::eval(cx, body, newrho, out));
+        cx.cleanup_envir(newrho, None);
+        r
+    })
+}
+
 /// `R_set_prim_method` / `do_set_prim_method`.
 // R: objects.c:R_set_prim_method, do_set_prim_method
 pub fn set_prim_method(

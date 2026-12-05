@@ -1661,6 +1661,61 @@ pub fn do_substitute(
     })
 }
 
+/// C API `Rf_substitute(lang, rho)` (`coerce.c:substitute`).
+// R: coerce.c:substitute
+pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let ev = rho.bind(cx);
+        let env = if ev == cx.global_env() || ev.sexptype() == NILSXP {
+            None
+        } else {
+            match ev.sexptype() {
+                ENVSXP => Some(rho),
+                VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
+                _ => return Err(cx.error("invalid environment specified")),
+            }
+        };
+        let o = s.out(cx);
+        let expr = o.root();
+        cx.duplicate(lang, o)?;
+        let syms = {
+            let mut v = Vec::new();
+            symbols_of(cx, expr.bind(cx), &mut v);
+            v
+        };
+        let dots = prims::state(cx).syms.dots;
+        let mut found: Vec<(Sexp, Option<Root<'_>>)> = Vec::new();
+        if let Some(env) = env {
+            for sym in syms {
+                // SAFETY: an immortal symbol.
+                let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
+                let o = s.out(cx);
+                let r = o.root();
+                cx.find_var_in_frame3(env, sr, true, o)?;
+                let v = r.bind(cx);
+                if v == cx.unbound() {
+                    found.push((sym, None));
+                    continue;
+                }
+                if v.sexptype() == DOTSXP && sym != dots {
+                    return Err(cx.error("'...' used in an incorrect context"));
+                }
+                if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
+                    return Err(cx.error("'...' used in an incorrect context"));
+                }
+                found.push((sym, Some(r)));
+            }
+        }
+        let has_env = env.is_some();
+        cx.build(out, |cx| {
+            let f: Found<'_> = has_env.then(|| found.iter().map(|&(s, r)| (s, r.map(|r| r.bind(cx)))).collect());
+            let lst = cx.cons(expr.bind(cx), cx.nil())?;
+            let r = substitute_list(cx, lst, &f)?;
+            Ok(r.as_cons().map_or(cx.nil(), |c| c.car()))
+        })
+    })
+}
+
 /// [`do_substitute`] with its arguments read from `ac` ([`arg_call`]).
 fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {

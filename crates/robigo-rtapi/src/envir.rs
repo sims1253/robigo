@@ -524,6 +524,96 @@ entry! {
             Ok(unsafe { Ref::from_sexp(x, cx) })
         })
     }
+
+    /// `Rf_findVarInFrame(rho, symbol)` (`envir.c:findVarInFrame`).
+    // R: envir.c:findVarInFrame
+    [2] fn Rf_findVarInFrame(rho: Sexp, symbol: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        cx.find_var_in_frame3(rho, symbol, true, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `Rf_NewEnvironment(namelist, valuelist, rho)` (`dstruct.c:NewEnvironment`).
+    // R: dstruct.c:NewEnvironment
+    [3] fn Rf_NewEnvironment(namelist: Sexp, valuelist: Sexp, rho: Sexp) -> Sexp => |cx, s| {
+        let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0)))?;
+        let mut ncur = (namelist.bind(cx).sexptype() != NILSXP).then_some(namelist);
+        let mut vcur = (valuelist.bind(cx).sexptype() != NILSXP).then_some(valuelist);
+        while let Some(v_r) = vcur {
+            let (v_val, v_tag, v_next) = {
+                let Some(c) = v_r.bind(cx).as_cons() else {
+                    return Err(cx.error("invalid value list in NewEnvironment"));
+                };
+                (
+                    s.root(cx, c.car()),
+                    (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag())),
+                    (c.cdr().sexptype() != NILSXP).then(|| s.root(cx, c.cdr())),
+                )
+            };
+            let sym = if let Some(n_r) = ncur {
+                let (n_tag, n_next) = {
+                    let Some(c) = n_r.bind(cx).as_cons() else {
+                        return Err(cx.error("invalid name list in NewEnvironment"));
+                    };
+                    (
+                        (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag())),
+                        (c.cdr().sexptype() != NILSXP).then(|| s.root(cx, c.cdr())),
+                    )
+                };
+                ncur = n_next;
+                n_tag.or(v_tag)
+            } else {
+                v_tag
+            };
+            if let Some(sym) = sym {
+                cx.define_var(sym, v_val, env)?;
+            }
+            vcur = v_next;
+        }
+        Ok(env.bind(cx).sexp())
+    }
+
+    /// `R_ParentEnv(env)` (`memory.c:R_ParentEnv`).
+    // R: memory.c:R_ParentEnv
+    [1] fn R_ParentEnv(env: Sexp) -> Sexp => |cx, _s| {
+        let r = env.bind(cx);
+        if r.sexptype() != ENVSXP {
+            return Err(cx.error("not an environment"));
+        }
+        // SAFETY: `r` is a live ENVSXP.
+        Ok(unsafe { robigo_heap::env::enclos(r.sexp()) })
+    }
+
+    /// `R_findVarLocInFrame(rho, symbol)` (`envir.c:R_findVarLocInFrame`).
+    /// Returns `R_varloc_t` (`struct { SEXP cell; }`, ABI-identical to `Sexp`:
+    /// null pointer when not found).
+    // R: envir.c:R_findVarLocInFrame
+    [2] fn R_findVarLocInFrame(rho: Sexp, symbol: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        let found = cx.find_var_loc_in_frame(rho, symbol, o)?;
+        if found {
+            Ok(r.bind(cx).sexp())
+        } else {
+            // SAFETY: null pointer sentinel for R_VARLOC_IS_NULL.
+            Ok(unsafe { Sexp::from_ptr(std::ptr::null_mut()) })
+        }
+    }
+}
+
+/// `R_GetVarLocMISSING(vl)` (`envir.c:R_GetVarLocMISSING`).
+///
+/// # Safety
+/// `cell` is a live binding cell returned by `R_findVarLocInFrame` (or null).
+// R: envir.c:R_GetVarLocMISSING
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn R_GetVarLocMISSING(cell: Sexp) -> c_int {
+    if cell.is_null() {
+        return 0;
+    }
+    // SAFETY: live binding cell from R_findVarLocInFrame.
+    unsafe { (cell.gp() & robigo_heap::gp::cell::MISSING) as c_int }
 }
 
 /// `R_isResizable(x)`.

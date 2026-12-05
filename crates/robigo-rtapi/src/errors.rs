@@ -97,6 +97,15 @@ entry! {
         Err(cx.error(&format!("attempt to set index {i}/{n} in {fun}")))
     }
 
+    /// `UNIMPLEMENTED_TYPE(s, x)` (`util.c:UNIMPLEMENTED_TYPE`).
+    // R: util.c:UNIMPLEMENTED_TYPE
+    [2] fn UNIMPLEMENTED_TYPE(s: *const c_char, x: Sexp) -> () => |cx, _s| {
+        // SAFETY: C's contract: NUL-terminated string.
+        let s = unsafe { text(s) };
+        let t = r_type_to_char(x.bind(cx));
+        Err(cx.error(&format!("unimplemented type '{t}' in '{s}'\n")))
+    }
+
     /// `SET_STRING_ELT` of a value that is not a CHARSXP.
     // R: memory.c:SET_STRING_ELT
     [1] fn robigo_rtapi_charsxp_error(v: Sexp) -> () => |cx, _s| {
@@ -253,6 +262,45 @@ pub unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: Sexp) {
     }
     // SAFETY: the caller's contract.
     unsafe { x.store(slot, v) }
+}
+
+/// `R_typeToChar(x)` (`util.c:R_typeToChar`): leaf returning a static C string.
+///
+/// # Safety
+/// `x` is a live object of the current isolate.
+// R: util.c:R_typeToChar
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn R_typeToChar(x: Sexp) -> *const c_char {
+    // SAFETY: caller's contract: `x` is a live SEXP of this isolate.
+    let ty = unsafe { robigo_rtcore::enter_leaf(|cx| Ref::from_sexp(x, cx).sexptype()) };
+    let s: &'static std::ffi::CStr = match ty {
+        NILSXP => c"NULL",
+        SYMSXP => c"symbol",
+        LISTSXP => c"pairlist",
+        CLOSXP => c"closure",
+        ENVSXP => c"environment",
+        PROMSXP => c"promise",
+        LANGSXP => c"language",
+        SPECIALSXP => c"special",
+        BUILTINSXP => c"builtin",
+        CHARSXP => c"char",
+        LGLSXP => c"logical",
+        INTSXP => c"integer",
+        REALSXP => c"double",
+        CPLXSXP => c"complex",
+        STRSXP => c"character",
+        DOTSXP => c"...",
+        ANYSXP => c"any",
+        VECSXP => c"list",
+        EXPRSXP => c"expression",
+        BCODESXP => c"bytecode",
+        EXTPTRSXP => c"externalptr",
+        WEAKREFSXP => c"weakref",
+        RAWSXP => c"raw",
+        OBJSXP => c"S4",
+        _ => c"<unknown>",
+    };
+    s.as_ptr()
 }
 
 /// `PRINTNAME(x)` of a symbol, which `api.c`'s `PRINTNAME` and `CAR` call:

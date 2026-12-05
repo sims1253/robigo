@@ -375,6 +375,33 @@ entry! {
     [2] fn R_NewHashedEnv(enclos: Sexp, size: c_int) -> Sexp => |cx, s| {
         alloc(cx, s, |cx| cx.new_env(enclos.bind(cx), true, size))
     }
+
+    /// `Rf_substitute(lang, rho)` (`coerce.c:substitute`).
+    // R: coerce.c:substitute
+    [2] fn Rf_substitute(lang: Sexp, rho: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::specials::substitute_sexp(cx, lang, rho, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_subassign3_dflt(call, x, nlist, val)` (`subassign.c:R_subassign3_dflt`).
+    // R: subassign.c:R_subassign3_dflt
+    [4] fn R_subassign3_dflt(call: Sexp, x: Sexp, nlist: Sexp, val: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::subassign::subassign3_dflt(cx, call, x, nlist, val, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_execMethod(op, rho)` (`eval.c:R_execMethod`).
+    // R: eval.c:R_execMethod
+    [2] fn R_execMethod(op: Sexp, rho: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::s4::exec_method(cx, op, rho, o)?;
+        Ok(r.bind(cx).sexp())
+    }
 }
 
 /// `isInteger(s)`: an integer vector that is not a factor.

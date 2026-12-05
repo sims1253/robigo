@@ -71,4 +71,29 @@ size_t Mbrtowc(wchar_t *wc, const char *s, size_t n, mbstate_t *ps);
 char *Rf_strchr(char *s, int c);
 const char *Rf_strchr_const(const char *s, int c);
 
+/* stats / methods internals */
+extern int R_num_math_threads;
+SEXP robigo_rtapi_methods_namespace(void);
+#define R_MethodsNamespace (robigo_rtapi_methods_namespace())
+NORET void UNIMPLEMENTED_TYPE(const char *s, SEXP x);
+SEXP do_set_prim_method(SEXP op, const char *code_string, SEXP fundef, SEXP mlist);
+SEXP R_execMethod(SEXP op, SEXP rho);
+SEXP R_subassign3_dflt(SEXP call, SEXP x, SEXP nlist, SEXP val);
+const char *getPRIMNAME(SEXP object);
+void Rf_copyMostAttribNoTs(SEXP inp, SEXP ans);
+SEXP Rf_deparse1(SEXP call, Rboolean abbrev, int opts);
+SEXP Rf_deparse1line(SEXP call, Rboolean abbrev);
+const char *Rf_EncodeChar(SEXP x);
+SEXP Rf_NewEnvironment(SEXP namelist, SEXP valuelist, SEXP rho);
+SEXP Rf_allocLang(int n);
+SEXP Rf_mkFalse(void);
+int IS_LONG_VEC(SEXP x);
+SEXP SETCADDDR(SEXP x, SEXP y);
+void SET_ATTRIB(SEXP x, SEXP v);
+SEXP R_ParentEnv(SEXP env);
+typedef struct { SEXP cell; } R_varloc_t;
+#define R_VARLOC_IS_NULL(loc) ((loc).cell == NULL)
+R_varloc_t R_findVarLocInFrame(SEXP rho, SEXP symbol);
+Rboolean R_GetVarLocMISSING(R_varloc_t vl);
+
 #endif /* ROBIGO_NATIVES_DEFN_H_ */

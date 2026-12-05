@@ -231,6 +231,11 @@ int (LENGTH)(SEXP x)
     return (int) RB_LEN(x);
 }
 
+int (IS_LONG_VEC)(SEXP x)
+{
+    return XLENGTH(x) > INT_MAX;
+}
+
 R_xlen_t Rf_XLENGTH(SEXP x)
 {
     return XLENGTH(x);
@@ -329,6 +334,18 @@ void (MARK_NOT_MUTABLE)(SEXP x)
 int (ANY_ATTRIB)(SEXP x)
 {
     return RB_TYPE(x) != CHARSXP && RB_WORD(x, RB_OFF_ATTRIB) != R_NilValue;
+}
+
+/* R: memory.c:SET_ATTRIB */
+void (SET_ATTRIB)(SEXP x, SEXP v)
+{
+    if (v != R_NilValue && RB_TYPE(v) != LISTSXP)
+        robigo_rtapi_error("value of 'SET_ATTRIB' must be a pairlist or NULL");
+    if (RB_TYPE(x) == CHARSXP)
+        robigo_rtapi_error("cannot set attribute on a 'CHARSXP'");
+    if (x == R_NilValue)
+        robigo_rtapi_error("attempt to set an attribute on NULL");
+    robigo_rtapi_store(x, &RB_WORD(x, RB_OFF_ATTRIB), v);
 }
 
 /* R: memory.c:CLEAR_ATTRIB */
@@ -827,6 +844,24 @@ SEXP (SETCADDR)(SEXP x, SEXP y)
     check_car_object(cell);
     robigo_rtapi_store(cell, &CAR_(cell), y);
     return y;
+}
+
+SEXP (SETCADDDR)(SEXP x, SEXP y)
+{
+    if (x == NULL || x == R_NilValue || CDR_(x) == NULL || CDR_(x) == R_NilValue ||
+        CDDR(x) == NULL || CDDR(x) == R_NilValue || CDDDR(x) == NULL || CDDDR(x) == R_NilValue)
+        robigo_rtapi_error("bad value");
+    SEXP cell = CDR_(CDR_(CDR_(x)));
+    check_car_object(cell);
+    robigo_rtapi_store(cell, &CAR_(cell), y);
+    return y;
+}
+
+/* R: memory.c:Rf_mkFalse */
+extern SEXP Rf_ScalarLogical(int x);
+SEXP Rf_mkFalse(void)
+{
+    return Rf_ScalarLogical(0);
 }
 
 /* ---- symbols -------------------------------------------------------- */

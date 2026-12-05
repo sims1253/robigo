@@ -46,6 +46,16 @@ pub unsafe extern "C" fn R_primitive_generic(op: Sexp) -> Sexp {
     unsafe { robigo_rtcore::enter_leaf(|cx| robigo_rt::s4::primitive_generic(cx, op)) }
 }
 
+/// `R_MethodsNamespace` getter (per-isolate, for `internal/Defn.h`).
+// R: objects.c:R_MethodsNamespace
+#[unsafe(no_mangle)]
+pub extern "C" fn robigo_rtapi_methods_namespace() -> Sexp {
+    // SAFETY: called from C on this isolate's thread.
+    unsafe {
+        robigo_rtcore::enter_leaf_mut(|cx| cx.scope(|cx, s| robigo_rt::s4::methods_namespace(cx, s).bind(cx).sexp()))
+    }
+}
+
 /// `R_deferred_default_method()`: leaf accessor (immortal symbol).
 // R: objects.c:R_deferred_default_method
 #[unsafe(no_mangle)]
@@ -165,6 +175,9 @@ crate::entry! {
     /// `R_getS4DataSlot(obj, type)`.
     // R: attrib.c:R_getS4DataSlot
     [2] fn R_getS4DataSlot(obj: Sexp, ty: c_uint) -> Sexp => |cx, s| {
+        if ty > u8::MAX as c_uint {
+            return Ok(cx.nil().sexp());
+        }
         let o = s.out(cx);
         let r = o.root();
         robigo_rt::s4::get_s4_data_slot(cx, obj, ty as u8, o)?;
@@ -178,5 +191,43 @@ crate::entry! {
         let r = o.root();
         robigo_rt::s4::set_prim_method(cx, fname, op, code_vec, fundef, mlist, o)?;
         Ok(r.bind(cx).sexp())
+    }
+
+    /// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
+    // R: objects.c:do_set_prim_method
+    [4] fn do_set_prim_method(op: Sexp, code_string: *const c_char, fundef: Sexp, mlist: Sexp) -> Sexp => |cx, s| {
+        let code_bytes = if code_string.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: C string argument.
+            unsafe { CStr::from_ptr(code_string) }.to_bytes()
+        };
+        let code_vec = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+                v.set(0, cx.mk_char(code_bytes, robigo_rtcore::Encoding::Native)?);
+                Ok(v.finish().into())
+            })
+        })?;
+        let fname = s.root(cx, cx.nil());
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::s4::set_prim_method(cx, fname, op, code_vec, fundef, mlist, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `getPRIMNAME(object)` (`names.c:getPRIMNAME`).
+    // R: names.c:getPRIMNAME
+    [1] fn getPRIMNAME(object: Sexp) -> *const c_char => |cx, s| {
+        let Some(name) = robigo_rt::prims::prim_name(cx, object.bind(cx)) else {
+            return Err(cx.error("invalid object: must be a primitive function"));
+        };
+        let mut buf = Vec::with_capacity(name.len() + 1);
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        let p = crate::memory::r_alloc(cx, s, buf.len(), 1)?;
+        // SAFETY: `p` is freshly allocated with `buf.len()` bytes on R_VStack.
+        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), p.cast::<u8>(), buf.len()) };
+        Ok(p.cast::<c_char>())
     }
 }

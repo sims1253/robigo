@@ -40,6 +40,7 @@ pub mod entry;
 pub mod renviron;
 
 mod altrep;
+mod appl;
 mod attrib;
 mod connections;
 mod dotcode;
@@ -48,9 +49,12 @@ mod errors;
 mod eval;
 mod gram;
 mod internet;
+mod linpack;
 mod memory;
+mod nmath;
 mod rdynload;
 mod s4;
+mod sort;
 mod sysutils;
 mod trycatch;
 mod unwind;
@@ -109,6 +113,7 @@ macro_rules! exports {
 }
 
 use altrep::*;
+use appl::*;
 use attrib::*;
 use connections::*;
 use envir::*;
@@ -116,18 +121,23 @@ use errors::*;
 use eval::*;
 use gram::*;
 use internet::*;
+use linpack::*;
 use memory::*;
+use nmath::*;
 use rdynload::*;
 use s4::*;
+use sort::*;
 use sysutils::*;
 use trycatch::*;
 use unwind::*;
 
+#[allow(clashing_extern_declarations)]
 unsafe extern "C" {
     // api.c
     fn TYPEOF();
     fn XLENGTH();
     fn LENGTH();
+    fn IS_LONG_VEC();
     fn Rf_XLENGTH();
     fn Rf_length();
     fn Rf_xlength();
@@ -141,6 +151,7 @@ unsafe extern "C" {
     fn MAYBE_SHARED();
     fn MARK_NOT_MUTABLE();
     fn ANY_ATTRIB();
+    fn SET_ATTRIB();
     fn CLEAR_ATTRIB();
     fn LOGICAL();
     fn LOGICAL_RO();
@@ -204,6 +215,8 @@ unsafe extern "C" {
     fn SET_TAG();
     fn SETCADR();
     fn SETCADDR();
+    fn SETCADDDR();
+    fn Rf_mkFalse();
     fn PRINTNAME();
     fn R_ExternalPtrAddr();
     fn R_ExternalPtrTag();
@@ -295,11 +308,11 @@ unsafe extern "C" {
 exports! {
     // the hot accessors, C over the layout (errors through entries)
     (c), false =>
-        TYPEOF XLENGTH LENGTH Rf_XLENGTH Rf_length Rf_xlength ATTRIB OBJECT SET_OBJECT IS_S4_OBJECT SET_S4_OBJECT
-        UNSET_S4_OBJECT NO_REFERENCES MAYBE_SHARED MARK_NOT_MUTABLE ANY_ATTRIB CLEAR_ATTRIB LOGICAL LOGICAL_RO INTEGER
+        TYPEOF XLENGTH LENGTH IS_LONG_VEC Rf_XLENGTH Rf_length Rf_xlength ATTRIB OBJECT SET_OBJECT IS_S4_OBJECT SET_S4_OBJECT
+        UNSET_S4_OBJECT NO_REFERENCES MAYBE_SHARED MARK_NOT_MUTABLE ANY_ATTRIB SET_ATTRIB CLEAR_ATTRIB LOGICAL LOGICAL_RO INTEGER
         INTEGER_RO REAL REAL_RO COMPLEX COMPLEX_RO RAW RAW_RO R_CHAR STRING_ELT VECTOR_ELT SET_STRING_ELT
         SET_VECTOR_ELT CAR CDR TAG CAAR CDAR CADR CDDR CDDDR CADDR CADDDR CAD4R CAD5R SETCAR SETCDR SET_TAG
-        SETCADR SETCADDR PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
+        SETCADR SETCADDR SETCADDDR Rf_mkFalse PRINTNAME R_ExternalPtrAddr R_ExternalPtrTag R_ExternalPtrProtected R_ClearExternalPtr
         R_SetExternalPtrAddr R_SetExternalPtrTag R_SetExternalPtrProtected R_ExternalPtrAddrFn R_WeakRefKey
         R_WeakRefValue Rf_protect Rf_unprotect R_ProtectWithIndex R_Reprotect Rf_unprotect_ptr Rprintf REprintf
         Rvprintf REvprintf R_ClosureFormals R_ClosureBody R_ClosureEnv R_ClosureExpr ALTREP ALTREP_CLASS
@@ -340,7 +353,8 @@ exports! {
         robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
         robigo_rtapi_charsxp_error;
     (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_warningcall_immediate
-        robigo_rtapi_extptr_error;
+        robigo_rtapi_extptr_error UNIMPLEMENTED_TYPE;
+    (leaf), false => R_typeToChar;
     (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
     (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr
         robigo_rtapi_altvec_dataptr_or_null;
@@ -349,33 +363,35 @@ exports! {
     // memory.c
     (entry 2), true => Rf_allocVector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
         Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc Rf_allocArray Rf_mkNamed;
-    (entry 1), true => Rf_allocList Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString Rf_ScalarInteger
+    (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString Rf_ScalarInteger
         Rf_ScalarLogical Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
         Rf_PairToVectorList Rf_VectorToPairList R_PreserveObject;
-    (entry 0), true => Rf_ScalarReal robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
-    (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_RegisterCFinalizerEx
-        R_RegisterFinalizerEx Rf_allocMatrix;
+    (entry 0), true => Rf_allocS4Object Rf_ScalarReal robigo_rtapi_scalar_complex R_gc R_RunPendingFinalizers;
+    (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
+        R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
     (entry 5), true => Rf_list5 Rf_lang5;
     // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c)
     (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
         Rf_nrows Rf_ncols Rf_nlevels;
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
-        SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc;
+        Rf_copyMostAttribNoTs Rf_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc;
     (entry 3), true => R_compute_identical;
     (leaf), false => Rf_str2type Rf_inherits Rf_isFactor Rf_isOrdered Rf_isUnordered Rf_isNumeric Rf_isNumber
         Rf_isMatrix Rf_isArray Rf_isDataFrame R_pow R_pow_di;
     // envir.rs (envir.c, dstruct.c, R 4.6 resizable vectors & bindings & dots)
-    (leaf), false => R_isResizable R_maxLength;
+    (leaf), false => R_isResizable R_maxLength R_GetVarLocMISSING;
     (entry 1), true => R_duplicateAsResizable R_EnvironmentIsLocked Rf_envlength R_DotsExist R_DotsLength
-        R_DotsNames R_IsNamespaceEnv R_NamespaceEnvSpec R_getRegisteredNamespace R_FindNamespace;
+        R_DotsNames R_IsNamespaceEnv R_NamespaceEnvSpec R_getRegisteredNamespace R_FindNamespace R_ParentEnv;
     (entry 2), true => R_allocResizableVector R_resizeVector R_GetBindingType R_MakeMissingBinding
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
-        R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt;
-    (entry 3), true => R_MakeActiveBinding R_mkClosure;
+        R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt Rf_findVarInFrame R_findVarLocInFrame;
+    (entry 3), true => R_MakeActiveBinding R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
-    (entry 2), true => Rf_eval Rf_nthcdr Rf_getAttrib Rf_coerceVector Rf_findVar R_NewHashedEnv;
+    (entry 2), true => Rf_eval Rf_nthcdr Rf_getAttrib Rf_coerceVector Rf_findVar R_NewHashedEnv
+        Rf_substitute R_execMethod;
+    (entry 4), true => R_subassign3_dflt;
     (entry 1), true => Rf_asBool;
     (leaf), false => Rf_isInteger;
     (entry 3), true => R_tryEval R_NewEnv Rf_defineVar Rf_setAttrib R_getVar;
@@ -405,8 +421,9 @@ exports! {
     (leaf), false => Rf_PrintDefaults R_FlushConsole R_ProcessEvents R_Busy;
     (entry 0), true => R_CheckStack;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_getCharCE Rf_installTrChar Rf_installChar
-        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists;
-    (entry 3), true => RC_fopen;
+        Rf_charIsASCII Rstrdup Rf_PrintValue R_ExpandFileName R_CheckStack2 R_FileExists Rf_EncodeChar;
+    (entry 2), true => Rf_deparse1line;
+    (entry 3), true => RC_fopen Rf_deparse1;
     (entry 4), true => Rf_mbrtowc;
     // connections.c's C view (connections.rs): getConnection and the
     // methods every connection's struct Rconn points at
@@ -434,11 +451,42 @@ exports! {
         base_fortran_dqrrsd base_fortran_dqrxb base_fortran_dtrco;
     // objects.c, attrib.c: S4 C API (s4.rs)
     (leaf), false => isMethodsDispatchOn R_set_quick_method_check R_primitive_methods
-        R_primitive_generic R_deferred_default_method;
-    (entry 1), true => R_getClassDef_R R_getClassDef R_do_MAKE_CLASS R_do_new_object;
+        R_primitive_generic R_deferred_default_method robigo_rtapi_methods_namespace;
+    (entry 1), true => R_getClassDef_R R_getClassDef R_do_MAKE_CLASS R_do_new_object getPRIMNAME;
     (entry 2), true => R_set_standardGeneric_ptr R_has_slot R_do_slot R_isVirtualClass R_S4_extends R_getS4DataSlot;
     (entry 3), true => Rf_asS4 R_do_slot_assign R_extends;
+    (entry 4), true => do_set_prim_method;
     (entry 5), true => R_set_prim_method;
+    // nmath.rs (Rmath.h + RNG.c)
+    (leaf), false => unif_rand norm_rand exp_rand R_unif_index Rf_sign Rf_fsign Rf_fround Rf_fprec Rf_ftrunc
+        Rf_pythag R_log1pexp Rf_log1pexp R_log1pmx Rf_log1pmx R_lgamma1p Rf_lgamma1p signrank_free wilcox_free;
+    (entry 0), true => GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
+        Rf_digamma Rf_trigamma Rf_tetragamma Rf_pentagamma Rf_psigamma Rf_bessel_i Rf_bessel_j Rf_bessel_k Rf_bessel_y
+        Rf_rbeta Rf_rbinom Rf_rcauchy Rf_rchisq Rf_rexp Rf_rf Rf_rgamma Rf_rgeom Rf_rhyper Rf_rlnorm Rf_rlogis
+        Rf_rnbinom Rf_rnbinom_mu Rf_rnchisq Rf_rnorm Rf_rpois Rf_rsignrank Rf_rt Rf_runif Rf_rweibull Rf_rwilcox;
+    (entry 1), true => Rf_lgammafn_sign Rf_bessel_i_ex Rf_bessel_j_ex Rf_bessel_k_ex Rf_bessel_y_ex
+        Rf_dbeta Rf_dbinom Rf_dbinom_raw Rf_dcauchy Rf_dchisq Rf_dexp Rf_df Rf_dgamma Rf_dgeom Rf_dhyper
+        Rf_dlnorm Rf_dlogis Rf_dnbeta Rf_dnbinom Rf_dnbinom_mu Rf_dnchisq Rf_dnf Rf_dnorm4 Rf_dnt Rf_dpois
+        Rf_dsignrank Rf_dt Rf_dunif Rf_dweibull Rf_dwilcox;
+    (entry 2), true => Rf_pbeta Rf_pbinom Rf_pcauchy Rf_pchisq Rf_pexp Rf_pf Rf_pgamma Rf_pgeom Rf_phyper
+        Rf_plnorm Rf_plogis Rf_pnbeta Rf_pnbinom Rf_pnbinom_mu Rf_pnchisq Rf_pnf Rf_pnorm5 Rf_pnt Rf_ppois
+        Rf_psignrank Rf_pt Rf_ptukey Rf_punif Rf_pweibull Rf_pwilcox
+        Rf_qbeta Rf_qbinom Rf_qcauchy Rf_qchisq Rf_qexp Rf_qf Rf_qgamma Rf_qgeom Rf_qhyper Rf_qlnorm Rf_qlogis
+        Rf_qnbeta Rf_qnbinom Rf_qnbinom_mu Rf_qnchisq Rf_qnf Rf_qnorm5 Rf_qnt Rf_qpois Rf_qsignrank Rf_qt
+        Rf_qtukey Rf_qunif Rf_qweibull Rf_qwilcox;
+    (entry 4), true => Rf_pnorm_both Rf_rmultinom;
+    // linpack.rs (LINPACK, d1mach, interv, Fortran helpers)
+    (leaf), false => dqrdc2_ dqrsl_ dqrls_ dqrcf_ dqrqty_ dqrqy_ dqrrsd_ dqrxb_ dqrdc_ dpofa_ dtrsl_ dpbfa_
+        dpbsl_ dsvdc_ Rf_d1mach d1mach_ findInterval2 findInterval interv_;
+    (entry 0), true => rchkusr_;
+    (entry 2), true => rexit_ rwarn_;
+    (entry 3), true => rexitc_ rwarnc_;
+    (entry 5), true => intpr_ dblepr_ realpr_;
+    // appl/ (optim.c, lbfgsb.c, uncmin.c, integrate.c): pure-Rust in C mode (calling entries for alloc/errors/callbacks)
+    (c), true => vmmin nmmin cgmin lbfgsb samin optif9 fdhess Rdqagi Rdqags;
+    // sort.rs (sort.c, qsort.c)
+    (leaf), false => R_isort R_rsort R_csort rsort_with_index revsort Rf_revsort iPsort Rf_iPsort rPsort
+        Rf_rPsort cPsort Rf_cPsort R_qsort R_qsort_int R_qsort_I R_qsort_int_I;
 }
 
 /// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,
@@ -473,6 +521,7 @@ pub fn install(cx: &mut Cx) {
         // GNU R's locale globals as data (robigo-rtcore's capi.rs)
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
+        &nmath::R_num_math_threads as *const _ as usize,
     ]);
     attrib::install(cx);
     envir::install(cx);
@@ -488,6 +537,7 @@ pub fn install(cx: &mut Cx) {
 /// table, so a difference is a stale build. [`install`] checks it once per
 /// process start.
 pub fn check_layout() {
+    #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
         static robigo_rtapi_layout: [u64; 0];
         static robigo_rtapi_layout_len: usize;

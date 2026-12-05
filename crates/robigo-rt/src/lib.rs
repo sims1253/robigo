@@ -85,7 +85,7 @@ pub mod s4;
 pub mod search;
 pub mod serialize;
 pub mod source;
-mod specials;
+pub mod specials;
 pub(crate) mod srcref;
 mod tailcall;
 mod tcache;
