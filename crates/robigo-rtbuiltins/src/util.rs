@@ -894,7 +894,7 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     cx.set_locale(loc);
                 }
                 b"C" | b"POSIX" | b"default" | b"root" | b"C.UTF-8" | b"C.utf8" => {
-                    cx.set_icu_collate(robigo_rtcore::IcuCollate::Root);
+                    cx.set_icu_collate(robigo_rtcore::IcuCollate::Default);
                     loc.collate_c = false;
                     loc.icu_override = true;
                     cx.set_locale(loc);
@@ -918,7 +918,7 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     crate::row!("icuGetCollate", true).check_arity(cx, call, args)?;
     let ans: &[u8] = match cx.icu_collate() {
         robigo_rtcore::IcuCollate::Ascii => b"ASCII",
-        robigo_rtcore::IcuCollate::Root => {
+        robigo_rtcore::IcuCollate::Default => {
             let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
             crate::coerce::vector::coercion_warning(cx, w)?;
             if !(1..=2).contains(&ty) {

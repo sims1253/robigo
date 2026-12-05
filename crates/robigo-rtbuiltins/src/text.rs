@@ -339,7 +339,7 @@ fn collation(loc: Locale) -> Collation {
 /// GNU R's `util.c:Scollate`.
 pub(crate) fn mark_icu_used(cx: &Cx) {
     if cx.icu_collate() == IcuCollate::NotInUse && collation(cx.locale()) == Collation::Root {
-        cx.mark_icu_root();
+        cx.mark_icu_default();
     }
 }
 

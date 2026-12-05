@@ -70,7 +70,7 @@ pub enum IcuCollate {
     /// ICU collation has not been activated yet.
     NotInUse,
     /// ICU root (default) collator.
-    Root,
+    Default,
     /// ICU ASCII collator (`icuSetCollate(locale = "ASCII")`).
     Ascii,
     /// Collation turned off (`icuSetCollate(locale = "none")`).
@@ -137,7 +137,7 @@ pub struct Isolate {
     pub(crate) locale: Cell<Locale>,
     /// The locale's names per category (`Sys.getlocale`).
     pub(crate) locale_names: std::cell::RefCell<crate::clib::LocaleNames>,
-    /// Per-isolate ICU collation state (`NotInUse`, `Root`, `Ascii`, `None`).
+    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`).
     pub(crate) icu_collate: Cell<IcuCollate>,
     /// Whether `sequence()`'s once-per-session `recycle = TRUE` future-default warning has been issued.
     pub(crate) seq_recycle_warned: Cell<bool>,
@@ -719,11 +719,11 @@ impl Cx {
         self.iso().icu_collate.set(mode);
     }
 
-    /// Lazily transition ICU collation from `NotInUse` to `Root` when
+    /// Lazily transition ICU collation from `NotInUse` to `Default` when
     /// `Scollate` selects the ICU root collator.
-    pub fn mark_icu_root(&self) {
+    pub fn mark_icu_default(&self) {
         if self.iso().icu_collate.get() == IcuCollate::NotInUse {
-            self.iso().icu_collate.set(IcuCollate::Root);
+            self.iso().icu_collate.set(IcuCollate::Default);
         }
     }
 
