@@ -70,6 +70,7 @@ pub mod links;
 pub mod lower;
 pub mod memory;
 mod missing;
+pub mod native_jit;
 mod ns;
 pub mod ops;
 pub mod parse_cond;
@@ -183,6 +184,8 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // (a later name for the same symbol replaces the earlier)
     let mut by_sym = prims::BySym::default();
     let (objs, names) = prims::make_prims(cx, &defs, 0, &mut by_sym, prims::Policy::Replace);
+    let native_jit_cfg = native_jit::Config::from_env();
+    cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(prims::RtState {
         forced,
         ref_eval,
@@ -217,6 +220,8 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         witness: witness::Witness::from_env(),
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
+        native_hot: Default::default(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
@@ -405,6 +410,8 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        native_jit_cfg: st.native_jit_cfg.clone(),
+        native_hot: Default::default(),
     }
 }
 

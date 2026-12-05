@@ -581,6 +581,10 @@ pub(crate) struct Contexts {
     /// two polls of GNU R's unit, per isolate (docs/g3.md §3 item 7).
     pub(crate) evalcount: Cell<i32>,
     pub(crate) bc_evalcount: Cell<i32>,
+    /// Bitmask for Tier 1 native loop back-edge probing (`127` default, `0`
+    /// eager, `1023` loops disabled; always `(1 << k) - 1` with `k <= 10` so
+    /// `bc_evalcount == 1024` always probes).
+    pub(crate) native_loop_mask: Cell<i32>,
     /// The frame whose delayed slots hold early values (docs/g3.md §6.2's
     /// precomputed arguments; [`Cx::set_early_frame`]), R_NilValue when
     /// none does, and how many of its slots still hold one. At most one
@@ -643,6 +647,7 @@ impl Contexts {
             record_mode: Cell::new(0),
             evalcount: Cell::new(0),
             bc_evalcount: Cell::new(0),
+            native_loop_mask: Cell::new(127),
             early_frame: Cell::new(nil),
             early_left: Cell::new(0),
             early_wasted: Cell::new(nil),

@@ -64,6 +64,20 @@ impl Cx {
         self.iso().poll.load(Ordering::Relaxed) != 0
     }
 
+    /// Raw pointer to the isolate's poll word (`AtomicU32`): nonzero when a
+    /// safepoint (such as `GC_DUE`) is pending. Valid for the isolate's
+    /// lifetime; native JIT code loads this word on back-edges and calls.
+    ///
+    /// Access contract: the word is read and written atomically everywhere in
+    /// Rust (`Ordering::Relaxed`), while native JIT code loads it with a plain
+    /// 32-bit load; sound only because the isolate is single-threaded and only
+    /// this thread touches the word. Native code must only ever read it: never
+    /// write through this pointer.
+    #[inline(always)]
+    pub fn poll_word_ptr(&self) -> *const u32 {
+        self.iso().poll.as_ptr()
+    }
+
     /// A safepoint of kind `kind` (docs/g3.md §3 item 2: R entries, VM
     /// back-edges and calls, builtin return, ...): one load of the poll
     /// word, and when a bit is set, the collection that is due, with the

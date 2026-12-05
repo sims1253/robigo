@@ -1,0 +1,1521 @@
+//! Tier 1 Cranelift Hot Closure & Self-Recursive Compiler.
+//!
+//! Compiles hot, pure `Profile::Bc` closures (including self-recursive scalar
+//! closures such as `fib`) into direct native Cranelift functions that bypass
+//! frame allocation, promise creation, and VM dispatch.
+//!
+//! # Safety & exact semantics (`docs/g3.md` §9.2–§9.3)
+//!
+//! - Native closures are strictly pure: they perform zero heap allocations,
+//!   zero heap mutations, zero warnings, and zero callbacks.
+//! - On any guard failure (NA/NaN condition, integer overflow, recursion depth
+//!   limit, `Isolate::poll != 0`, pending finalizer, or user interrupt), the
+//!   native function sets `JitCtx::status = STATUS_BAIL` and returns
+//!   immediately. Because nothing observable occurred, the caller simply falls
+//!   back to the VM's `args::call_closure` from scratch.
+//! - Invalidated automatically when `body<-`, `formals<-`, `environment<-`,
+//!   `debug()`, `trace()`, or a rebinding of the self-recursive symbol occurs.
+//! - Bypassed completely when `ROBIGO_JIT=0`, `ROBIGO_JIT_OPT=-closures`, or
+//!   `ROBIGO_MATERIALIZE=1` is active.
+
+#![allow(unsafe_code)]
+
+use super::abi::{
+    JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEPTH_BUDGET, OFF_CTX_POLL_PTR, OFF_CTX_STATUS,
+    OFF_CTX_VISIBLE, STATUS_BAIL, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE,
+};
+use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_relop, emit_to_lgl};
+use super::{CLOSURE_THRESHOLD, ensure_engine};
+use crate::code::View;
+use crate::ir::{F_CLR_B, F_CLR_C, F_VIS, Op, Profile, Reg};
+use crate::vm::Act;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature, Type, Value as CValue, types,
+};
+use cranelift_frontend::{FunctionBuilder, Variable};
+use cranelift_module::{FuncId, Linkage, Module};
+use robigo_heap::types::*;
+use robigo_heap::{Sexp, extra};
+use robigo_rtbuiltins::kernel::arith::{DIVOP, IDIVOP, MINUSOP, MODOP, NA_INTEGER, PLUSOP, POWOP, TIMESOP};
+use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NA_LOGICAL, NEOP};
+use robigo_rtcore::{Cx, RResult, Slot, Tag};
+use std::collections::HashMap;
+
+/// Maximum formals supported by Tier 1 native closures.
+const MAX_ARGS: usize = 4;
+/// Maximum recursion depth allowed inside a single native closure invocation
+/// (keeps C stack usage strictly bounded well below `R_CStackLimit`).
+const MAX_NATIVE_DEPTH: i32 = 2000;
+
+/// Cache key: code stamp (never bare pointer, §9.3) + specialized argument types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClosureKey {
+    pub stamp: u64,
+    pub nargs: u8,
+    pub arg_types: [JType; MAX_ARGS],
+}
+
+/// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
+/// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
+type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
+
+pub(crate) struct CompiledClosure {
+    code_ptr: ClosureFn,
+    ret_ty: JType,
+    /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
+    self_sym: Option<Sexp>,
+    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
+    /// that must still resolve to base's bindings in `fun`'s enclosure.
+    guard_syms: Vec<Sexp>,
+    /// `Cx::watched_changes()` at compile time.
+    watched: u64,
+}
+
+pub(crate) enum ClosureEntry {
+    Compiled(CompiledClosure),
+    Rejected,
+}
+
+/// Ultra-cheap 1-load pre-filter inlined into `args::apply` so non-bytecode,
+/// debugged, or statically rejected closures (like `plain`, `defaults`,
+/// `named`, `guard-dots`, `unlist`, `paste`, `binarytrees`) pay a single
+/// 16-bit header load and never call `try_call` or chase `aux()`.
+///
+/// # Safety
+/// `fun` is a live `CLOSXP`.
+#[inline(always)]
+pub(crate) unsafe fn may_be_native(fun: Sexp) -> bool {
+    const BITS: u16 = extra::closure::DEBUG_BITS | extra::closure::NO_NATIVE | extra::closure::BYTECODE;
+    // SAFETY: `fun` is a live closure.
+    unsafe { fun.extra() & BITS == extra::closure::BYTECODE }
+}
+
+/// Fast-path hook called from `crate::args::apply` for a `CLOSXP`.
+///
+/// Returns `Ok(true)` if the closure ran natively and wrote its unboxed result
+/// into `out_slot`; returns `Ok(false)` to fall through to `args::apply_with`.
+///
+/// # Safety
+/// `fun` is a live `CLOSXP`, `call` is a live `LANGSXP` call, and `out_slot` is
+/// a live empty value-stack slot of this isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn try_call(
+    cx: &mut Cx,
+    act: &Act,
+    out_slot: std::ptr::NonNull<Slot>,
+    fun: Sexp,
+    call: Sexp,
+) -> RResult<bool> {
+    let st = crate::prims::state(cx);
+    let cfg = st.native_jit_cfg.get();
+    if !cfg.closures || st.materialize.get() || st.forced == Some(Profile::Eval) {
+        return Ok(false);
+    }
+    // Respect `debug()`, `trace()`, `step()`, and `R_DISABLE_BYTECODE`.
+    // Note: we intentionally check `DEBUG_BITS`, NOT `NO_INLINE`, because
+    // `inline::site` sets `NO_INLINE` when we set `hdr.inline = 2` to bypass
+    // the 12-deep recursive interpreter in favor of native Cranelift code.
+    // SAFETY: `fun` is a live closure.
+    if unsafe { fun.extra() & extra::closure::DEBUG_BITS != 0 } || st.jit.get().disable_bytecode {
+        return Ok(false);
+    }
+    // Only compile closures that GNU R's JIT has already compiled to `Bc` (or forced `Bc`).
+    // SAFETY: `fun` is a live closure; its 4th word is R_NilValue or its code object.
+    let code = unsafe {
+        if !crate::jit::compiled(fun) && st.forced != Some(Profile::Bc) {
+            return Ok(false);
+        }
+        let c = fun.aux();
+        if !crate::code::is_closure_code(cx, c, Profile::Bc, fun.car()) {
+            return Ok(false);
+        }
+        c
+    };
+
+    // Fast 1-bit rejection check on `Header::marks` (keeps non-native closures
+    // at ~0 overhead on `plain`, `defaults`, `named`, `env-fn`, `binarytrees`).
+    // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
+    let hdr = unsafe { (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header };
+    // SAFETY: `code` is a live code object.
+    let marks = unsafe { (*hdr).marks };
+    if marks & crate::ir::MARK_NATIVE_REJECT != 0 {
+        return Ok(false);
+    }
+
+    // SAFETY: `code` is a live code object; `hdr` points into its pinned blob.
+    let stamp = unsafe { (*hdr).stamp };
+    let hot_key = stamp ^ 0x517c_c1b7_2722_0a95;
+    if marks & crate::ir::MARK_NATIVE_READY == 0 {
+        if st.native_hot.is_rejected(hot_key) {
+            return Ok(false);
+        }
+        let threshold = if cfg.eager { 1 } else { CLOSURE_THRESHOLD };
+        if st.native_hot.bump(hot_key) < threshold {
+            return Ok(false);
+        }
+    }
+
+    // Out-of-line: evaluate scalar args, compile if needed, and run natively.
+    // SAFETY: `fun`, `code`, and `call` are live; nothing has collected.
+    Ok(unsafe { try_call_hot(cx, act, out_slot, fun, code, call, stamp, hot_key, cfg) })
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_call_hot(
+    cx: &mut Cx,
+    act: &Act,
+    out_slot: std::ptr::NonNull<Slot>,
+    fun: Sexp,
+    code: Sexp,
+    call: Sexp,
+    stamp: u64,
+    hot_key: u64,
+    cfg: super::Config,
+) -> bool {
+    // Bail if a safepoint, finalizer, or interrupt is already pending.
+    if cx.safepoint_pending() || cx.has_pending_interrupt() || cx.finalizers_pending() {
+        return false;
+    }
+    let depth_avail = cx.expressions() - cx.eval_depth();
+    if depth_avail <= 2 {
+        return false;
+    }
+
+    // 0. Check static formals & body eligibility BEFORE checking call-site
+    // arguments or initializing `Engine`: if the closure has `...`, > MAX_ARGS
+    // formals, any unsupported op, or neither `Op::Call` nor `Op::BackJmp`,
+    // mark `MARK_NATIVE_REJECT` immediately so future calls skip in 3 instructions
+    // and never allocate a Cranelift `JITModule`!
+    // SAFETY: `fun` and `code` are live objects.
+    if !unsafe { code_can_ever_be_native(cx, fun, code) } {
+        // SAFETY: `fun` and `code` are live; set static reject marks on both.
+        unsafe {
+            fun.set_extra(fun.extra() | extra::closure::NO_NATIVE);
+            let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+            (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+        }
+        crate::prims::state(cx).native_hot.reject(hot_key);
+        return false;
+    }
+
+    // 1. Check positional argument count matches formals (1..=MAX_ARGS, no named/missing args).
+    let nil = cx.nil().sexp();
+    let mut nargs = 0usize;
+    let mut arg_exprs = [Sexp::NULL; MAX_ARGS];
+    // SAFETY: `fun.car()` is formals pairlist; `call.cdr()` is actuals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        let mut a = call.cdr();
+        while f != nil && a != nil {
+            if nargs == MAX_ARGS || f.typ() != LISTSXP || a.typ() != LISTSXP || a.tag() != nil {
+                return false;
+            }
+            if f.tag() == crate::prims::state(cx).syms.dots {
+                return false;
+            }
+            arg_exprs[nargs] = a.car();
+            nargs += 1;
+            f = f.cdr();
+            a = a.cdr();
+        }
+        if f != nil || a != nil || nargs == 0 {
+            return false;
+        }
+    }
+
+    // 2. Purely evaluate each actual argument in `act.rho()` without allocating.
+    let mut arg_types = [JType::Real; MAX_ARGS];
+    let mut arg_vals = [0u64; MAX_ARGS];
+    let rho = act.rho();
+    for k in 0..nargs {
+        // SAFETY: `arg_exprs[k]` is a live expression in `call`, `rho` is rooted.
+        let Some((ty, raw)) = (unsafe { eval_pure_scalar_arg(cx, arg_exprs[k], rho) }) else {
+            return false;
+        };
+        arg_types[k] = ty;
+        arg_vals[k] = raw;
+    }
+
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types };
+    // Check existing engine cache (if `Engine` is already initialized) BEFORE
+    // lazily allocating `JITModule`!
+    let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
+        let inner = eng.inner.borrow();
+        match inner.closures.get(&key) {
+            Some(ClosureEntry::Rejected) => return false,
+            Some(ClosureEntry::Compiled(cc)) => cc.watched != cx.watched_changes(),
+            None => true,
+        }
+    } else {
+        true
+    };
+
+    if need_compile {
+        // Analyze BEFORE calling `ensure_engine(cx)` so rejected closures
+        // NEVER allocate a Cranelift `JITModule` (keeps `binarytrees.R` RSS flat!).
+        // SAFETY: `code` and `fun` are live objects.
+        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types) };
+        let Some(plan) = plan else {
+            if let Some(eng) = cx.ext::<super::Engine>() {
+                let mut inner = eng.inner.borrow_mut();
+                inner.stats.closures_rejected += 1;
+                inner.closures.insert(key, ClosureEntry::Rejected);
+            }
+            crate::prims::state(cx).native_hot.reject(hot_key);
+            // SAFETY: `code` is a live code object; mark statically rejected in `Header::marks`.
+            unsafe {
+                let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                (*hdr).marks |= crate::ir::MARK_NATIVE_REJECT;
+            }
+            if cfg.trace {
+                eprintln!("robigo-jit: reject closure stamp={stamp}");
+            }
+            return false;
+        };
+        // S9: Dynamic enclosure operator shadow is a retryable fallback (do not
+        // permanently mark `MARK_NATIVE_REJECT` or `ClosureEntry::Rejected`).
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
+        let cloenv = unsafe { fun.tag() };
+        if !plan.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv)) {
+            return false;
+        }
+        ensure_engine(cx);
+        let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+        let mut inner = eng.inner.borrow_mut();
+        // SAFETY: `code` is a live code object.
+        let compiled = unsafe { compile_closure(&mut inner, cx, code, &plan, cfg) };
+        match compiled {
+            Some(cc) => {
+                inner.stats.closures_compiled += 1;
+                // Mark `Header::inline = 2 (NO)` and `MARK_NATIVE_READY` so future
+                // calls skip `inline::site` and `HotTable` and enter native code directly!
+                // SAFETY: `code` is a live code object; element 0 is its blob with `Header`.
+                unsafe {
+                    let hdr = (*(code.inline_data() as *const Sexp)).inline_data() as *mut crate::ir::Header;
+                    (*hdr).inline = 2;
+                    (*hdr).marks |= crate::ir::MARK_NATIVE_READY;
+                }
+                if cfg.trace {
+                    eprintln!(
+                        "robigo-jit: compiled closure stamp={stamp} nargs={nargs} args={:?} ret={:?} self_rec={}",
+                        &arg_types[..nargs],
+                        cc.ret_ty,
+                        cc.self_sym.is_some()
+                    );
+                }
+                inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+            }
+            None => {
+                inner.stats.closures_rejected += 1;
+                inner.closures.insert(key, ClosureEntry::Rejected);
+                crate::prims::state(cx).native_hot.reject(hot_key);
+                if cfg.trace {
+                    eprintln!("robigo-jit: codegen rejected closure stamp={stamp}");
+                }
+                return false;
+            }
+        }
+    }
+
+    // 3. Validate self-recursion & operator bindings and invoke native closure!
+    let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+    let (code_ptr, ret_ty, self_sym, guards_ok) = {
+        let inner = eng.inner.borrow();
+        let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
+            return false;
+        };
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
+        let cloenv = unsafe { fun.tag() };
+        let ok = cc.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv));
+        (cc.code_ptr, cc.ret_ty, cc.self_sym, ok)
+    };
+    if !guards_ok {
+        return false;
+    }
+
+    if let Some(sym) = self_sym {
+        // Verify `sym` in `fun`'s enclosure (`fun.tag()`) still resolves to `fun`!
+        // SAFETY: `sym` is immortal, `fun.tag()` is the closure's live CLOENV.
+        if unsafe { cx.fun_lookup_raw(sym, fun.tag()) } != Some(fun) {
+            return false;
+        }
+    }
+
+    let cx_ref: &Cx = cx;
+    let mut jctx = JitCtx {
+        cx: std::ptr::from_ref(&cx_ref).cast(),
+        poll_ptr: cx.poll_word_ptr(),
+        bc_evalcount: cx.bc_evalcount().get(),
+        depth_budget: depth_avail.min(MAX_NATIVE_DEPTH),
+        deopt_pc: u32::MAX,
+        status: STATUS_OK,
+        visible: VIS_KEEP,
+        no_inplace: u8::from(cx.no_inplace()),
+        op_lost: 0,
+    };
+
+    // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
+    let raw_res = unsafe { code_ptr(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+
+    if let Some(eng) = cx.ext::<super::Engine>() {
+        let mut inner = eng.inner.borrow_mut();
+        inner.stats.closure_entries += 1;
+        if jctx.status != STATUS_OK {
+            inner.stats.closure_bails += 1;
+            if cfg.trace {
+                eprintln!("robigo-jit: bail closure stamp={stamp}");
+            }
+            return false;
+        }
+    } else if jctx.status != STATUS_OK {
+        return false;
+    }
+
+    // Commit `bc_evalcount`, `R_Visible`, and unboxed return value.
+    cx.bc_evalcount().set(jctx.bc_evalcount);
+    match jctx.visible {
+        VIS_TRUE => cx.set_visible(true),
+        VIS_FALSE => cx.set_visible(false),
+        _ => {}
+    }
+    let slot = match ret_ty {
+        JType::Real => Slot::real(f64::from_bits(raw_res)),
+        JType::Int => Slot::int(raw_res as u32 as i32),
+        JType::Lgl => Slot::logical(raw_res as u32 as i32),
+        _ => return false,
+    };
+    // SAFETY: unboxed scalar slot into caller's empty `out_slot`.
+    unsafe { out_slot.write(slot) };
+    true
+}
+
+/// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
+/// non-dots formals, only ops Tier 1 closures support, and at least one
+/// `Op::Call` or `Op::BackJmp`. Runs BEFORE `ensure_engine` so ineligible
+/// closures (`unlist`, `paste`, `paste0`, `area`, `make`, `check`, ...) are
+/// permanently marked `MARK_NATIVE_REJECT` without allocating a `JITModule`.
+///
+/// # Safety
+/// `fun` is a live closure and `code` is its live code object.
+unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    // SAFETY: `fun.car()` is the formals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        let mut nf = 0usize;
+        while f != nil {
+            if nf == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                return false;
+            }
+            nf += 1;
+            f = f.cdr();
+        }
+        if nf == 0 {
+            return false;
+        }
+    }
+    // SAFETY: `code` is a live code object.
+    let v = unsafe { View::of(code) };
+    if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
+        return false;
+    }
+    let mut has_call_or_loop = false;
+    for pc in 0..v.nins {
+        // SAFETY: `pc < v.nins`.
+        let op = unsafe { v.at(pc).op };
+        match op {
+            Op::Call | Op::BackJmp => has_call_or_loop = true,
+            Op::LdScalar
+            | Op::LdConst
+            | Op::GetVar
+            | Op::SetVar
+            | Op::GetFun
+            | Op::Arith
+            | Op::Arith1
+            | Op::Relop
+            | Op::Not
+            | Op::Logic
+            | Op::AndOr1
+            | Op::AndOr2
+            | Op::BrFalse
+            | Op::Jmp
+            | Op::Move
+            | Op::Clear
+            | Op::ClearRange
+            | Op::SetVis
+            | Op::Nop
+            | Op::Ret
+            | Op::Return => {}
+            _ => return false,
+        }
+    }
+    has_call_or_loop
+}
+
+/// Evaluate a plain scalar constant, symbol, or early-pure call argument without allocating.
+unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
+    // SAFETY: `expr` and `rho` are live; nothing collects.
+    unsafe {
+        if crate::code::plain_scalar(expr) {
+            let d = expr.inline_data();
+            return match expr.typ() {
+                REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits())),
+                INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64)),
+                LGLSXP => Some((JType::Lgl, (*(d as *const i32)) as u32 as u64)),
+                _ => None,
+            };
+        }
+        let slot = match expr.typ() {
+            SYMSXP => crate::early::symbol(cx, expr, rho)?,
+            LANGSXP => crate::code::cached(cx, expr.aux(), Profile::Bc).and_then(|c| crate::early::run(cx, c, rho))?,
+            _ => return None,
+        };
+        slot_to_jtype_raw(cx, slot)
+    }
+}
+
+unsafe fn slot_to_jtype_raw(_cx: &Cx, s: Slot) -> Option<(JType, u64)> {
+    match s.tag() {
+        Tag::Real => Some((JType::Real, s.as_real()?.to_bits())),
+        Tag::Int => Some((JType::Int, s.as_int()? as u32 as u64)),
+        Tag::Logical => Some((JType::Lgl, s.as_int()? as u32 as u64)),
+        Tag::Object => {
+            let x = s.as_object()?;
+            // SAFETY: live object of this isolate.
+            unsafe {
+                if !crate::code::plain_scalar(x) {
+                    return None;
+                }
+                let d = x.inline_data();
+                match x.typ() {
+                    REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits())),
+                    INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64)),
+                    LGLSXP => Some((JType::Lgl, (*(d as *const i32)) as u32 as u64)),
+                    _ => None,
+                }
+            }
+        }
+        Tag::Empty => None,
+    }
+}
+
+/// Simple pure AST expression for self-recursive call arguments (e.g. `n - 1`).
+#[derive(Clone, Debug)]
+enum SelfArgExpr {
+    ConstReal(f64),
+    ConstInt(i32),
+    ConstLgl(i32),
+    Slot(usize, JType),
+    Unary(u8, Box<SelfArgExpr>),
+    Binary(u8, Box<SelfArgExpr>, Box<SelfArgExpr>),
+}
+
+impl SelfArgExpr {
+    fn ty(&self) -> JType {
+        match self {
+            SelfArgExpr::ConstReal(_) => JType::Real,
+            SelfArgExpr::ConstInt(_) => JType::Int,
+            SelfArgExpr::ConstLgl(_) => JType::Lgl,
+            SelfArgExpr::Slot(_, t) => *t,
+            SelfArgExpr::Unary(_, e) => {
+                if e.ty() == JType::Real {
+                    JType::Real
+                } else {
+                    JType::Int
+                }
+            }
+            SelfArgExpr::Binary(op, a, b) => {
+                if a.ty() == JType::Real || b.ty() == JType::Real || *op == DIVOP || *op == POWOP {
+                    JType::Real
+                } else {
+                    JType::Int
+                }
+            }
+        }
+    }
+}
+
+struct ClosurePlan {
+    nargs: usize,
+    nslots: usize,
+    slot_types: Vec<Option<JType>>,
+    ret_ty: JType,
+    self_sym: Option<Sexp>,
+    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`).
+    guard_syms: Vec<Sexp>,
+    /// For each self-recursive `Op::Call` PC: compiled argument expressions.
+    self_calls: HashMap<usize, Vec<SelfArgExpr>>,
+    reg_types_before: Vec<Vec<Option<JType>>>,
+}
+
+/// Analyze a `Profile::Bc` closure body for Tier 1 native compilation.
+unsafe fn analyze_closure(
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<ClosurePlan> {
+    // SAFETY: `code` and `fun` are live objects.
+    let v = unsafe { View::of(code) };
+    if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
+        return None;
+    }
+    let shape = v.shape;
+    // SAFETY: `shape` is a live VECSXP of symbols.
+    if unsafe { shape.typ() } != VECSXP {
+        return None;
+    }
+    // SAFETY: `shape` was verified to be a live `VECSXP`.
+    let nslots = unsafe { shape.std_len() as usize };
+    if nslots < nargs || nslots > 16 {
+        return None;
+    }
+    // SAFETY: `shape` is a live `VECSXP` of length `nslots`.
+    let shape_syms: Vec<Sexp> = unsafe {
+        let p = shape.std_data() as *const Sexp;
+        (0..nslots).map(|k| *p.add(k)).collect()
+    };
+
+    let mut slot_types: Vec<Option<JType>> = vec![None; nslots];
+    for k in 0..nargs {
+        slot_types[k] = Some(arg_types[k]);
+    }
+
+    // Track which `GetFun` registers hold a self-recursive reference, and whether
+    // the body contains a loop (`BackJmp`). Small non-recursive, loop-free closures
+    // are already handled faster by `crate::inline::site` with zero FFI crossing.
+    let mut self_sym: Option<Sexp> = None;
+    let mut guard_syms: Vec<Sexp> = Vec::new();
+    let mut has_loop = false;
+    let mut fun_reg_is_self: Vec<bool> = vec![false; v.nregs];
+    let mut self_calls: HashMap<usize, Vec<SelfArgExpr>> = HashMap::new();
+
+    // First pass: check ops, discover self-recursion and local variable types.
+    for pc in 0..v.nins {
+        // SAFETY: `pc < v.nins`.
+        let ins = unsafe { v.at(pc) };
+        match ins.op {
+            Op::LdScalar => {}
+            Op::LdConst => {
+                // SAFETY: constant.
+                let k = unsafe { v.k(ins.e) };
+                // SAFETY: `k` is a live constant in the code pool.
+                if !unsafe { crate::code::plain_scalar(k) } {
+                    return None;
+                }
+            }
+            Op::GetVar => {
+                // Only local/formal slots (`i.f != 0`).
+                if ins.f == 0 || (ins.f as usize) > nslots {
+                    return None;
+                }
+            }
+            Op::SetVar => {
+                // Only local slots (not formals, to keep semantics simple & exact).
+                if (ins.f as usize) <= nargs || (ins.f as usize) > nslots {
+                    return None;
+                }
+            }
+            Op::GetFun => {
+                // SAFETY: symbol constant.
+                let sym = unsafe { v.k(ins.e) };
+                // Only allow self-recursion: `sym` in `fun.tag()` resolves to `fun`.
+                // SAFETY: `sym` is a live symbol and `fun.tag()` is `fun`'s live enclosure.
+                if unsafe { cx.fun_lookup_raw(sym, fun.tag()) } != Some(fun) {
+                    return None;
+                }
+                if let Some(prev) = self_sym {
+                    if prev != sym {
+                        return None;
+                    }
+                } else {
+                    self_sym = Some(sym);
+                }
+                fun_reg_is_self[ins.a as usize] = true;
+            }
+            Op::Call => {
+                if !fun_reg_is_self[ins.b as usize] {
+                    return None;
+                }
+                // Parse call arguments as pure scalar AST expressions over formals/locals.
+                // SAFETY: call constant.
+                let call = unsafe { v.k(ins.e) };
+                let nil = cx.nil().sexp();
+                // SAFETY: `call` is a live `LANGSXP` constant; walk its argument pairlist.
+                let mut a = unsafe { call.cdr() };
+                let mut exprs = Vec::with_capacity(nargs);
+                while a != nil {
+                    // SAFETY: `a` is a live pairlist node in `call`.
+                    if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
+                        return None;
+                    }
+                    // SAFETY: `a.car()` is a live argument expression in `call`.
+                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types, &mut guard_syms) }?;
+                    exprs.push(e);
+                    // SAFETY: `a` is a live pairlist node.
+                    a = unsafe { a.cdr() };
+                }
+                if exprs.len() != nargs {
+                    return None;
+                }
+                // Self-recursive calls must pass the same specialized argument types!
+                for k in 0..nargs {
+                    if exprs[k].ty() != arg_types[k] {
+                        return None;
+                    }
+                }
+                self_calls.insert(pc, exprs);
+            }
+            Op::Arith => {
+                if !matches!(ins.g as u8, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP | MODOP | IDIVOP) {
+                    return None;
+                }
+            }
+            Op::Arith1 => {
+                if !matches!(ins.g as u8, PLUSOP | MINUSOP) {
+                    return None;
+                }
+            }
+            Op::Relop => {
+                if !matches!(ins.g as u8, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP) {
+                    return None;
+                }
+            }
+            Op::Not | Op::Logic | Op::AndOr1 | Op::AndOr2 => {}
+            Op::BrFalse | Op::Jmp => {}
+            Op::BackJmp => {
+                has_loop = true;
+            }
+            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop => {}
+            Op::Ret | Op::Return => {}
+            _ => return None,
+        }
+    }
+
+    if self_sym.is_none() && !has_loop {
+        return None;
+    }
+
+    // Second pass: fixed-point type inference over registers, locals, and return type.
+    // For self-recursive calls, iterate assuming `ret_ty` starts as `arg_types[0]` (or inferred from base case).
+    let mut ret_ty: Option<JType> = None;
+    for _pass in 0..2 {
+        let mut reg_in: Vec<Option<Vec<Option<JType>>>> = vec![None; v.nins];
+        reg_in[0] = Some(vec![None; v.nregs]);
+        let mut work = vec![0usize];
+        let mut in_work = vec![false; v.nins];
+        in_work[0] = true;
+        let mut found_ret: Option<JType> = None;
+
+        while let Some(pc) = work.pop() {
+            in_work[pc] = false;
+            let mut state = reg_in[pc].clone().unwrap();
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+
+            let push = |tgt: usize,
+                        st: &Vec<Option<JType>>,
+                        work: &mut Vec<usize>,
+                        in_work: &mut Vec<bool>,
+                        reg_in: &mut Vec<Option<Vec<Option<JType>>>>|
+             -> Option<()> {
+                if tgt >= v.nins {
+                    return None;
+                }
+                match &mut reg_in[tgt] {
+                    None => {
+                        reg_in[tgt] = Some(st.clone());
+                        if !in_work[tgt] {
+                            in_work[tgt] = true;
+                            work.push(tgt);
+                        }
+                    }
+                    Some(ex) => {
+                        let mut changed = false;
+                        for k in 0..ex.len() {
+                            if ex[k] != st[k] {
+                                if ex[k].is_some() && st[k].is_some() {
+                                    return None;
+                                }
+                                if ex[k].is_some() && st[k].is_none() {
+                                    ex[k] = None;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed && !in_work[tgt] {
+                            in_work[tgt] = true;
+                            work.push(tgt);
+                        }
+                    }
+                }
+                Some(())
+            };
+
+            let clear_bc = |st: &mut Vec<Option<JType>>| {
+                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                    st[ins.b as usize] = None;
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                    st[ins.c as usize] = None;
+                }
+            };
+
+            match ins.op {
+                Op::LdScalar | Op::LdConst => {
+                    // SAFETY: `ins.e` is a valid constant pool index in `v`.
+                    let k = unsafe { v.k(ins.e) };
+                    // SAFETY: `k` is a live constant in `v`.
+                    let ty = match unsafe { k.typ() } {
+                        REALSXP => JType::Real,
+                        INTSXP => JType::Int,
+                        LGLSXP => JType::Lgl,
+                        _ => return None,
+                    };
+                    state[ins.a as usize] = Some(ty);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::GetVar => {
+                    let ty = slot_types[ins.f as usize - 1]?;
+                    state[ins.a as usize] = Some(ty);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::SetVar => {
+                    let ty = state[ins.a as usize]?;
+                    let slot = ins.f as usize - 1;
+                    if let Some(prev) = slot_types[slot] {
+                        if prev != ty {
+                            return None;
+                        }
+                    } else {
+                        slot_types[slot] = Some(ty);
+                    }
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::GetFun => {
+                    state[ins.a as usize] = None;
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Call => {
+                    // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
+                    let ct = ret_ty.or(found_ret).unwrap_or(arg_types[0]);
+                    state[ins.a as usize] = Some(ct);
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        state[ins.b as usize] = None;
+                    }
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Arith => {
+                    let tb = state[ins.b as usize]?;
+                    let tc = state[ins.c as usize]?;
+                    let r = if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
+                        JType::Real
+                    } else {
+                        JType::Int
+                    };
+                    state[ins.a as usize] = Some(r);
+                    clear_bc(&mut state);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Arith1 => {
+                    let tb = state[ins.b as usize]?;
+                    state[ins.a as usize] = Some(if tb == JType::Real { JType::Real } else { JType::Int });
+                    clear_bc(&mut state);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Relop | Op::Logic => {
+                    let _ = state[ins.b as usize]?;
+                    let _ = state[ins.c as usize]?;
+                    state[ins.a as usize] = Some(JType::Lgl);
+                    clear_bc(&mut state);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Not => {
+                    let _ = state[ins.b as usize]?;
+                    state[ins.a as usize] = Some(JType::Lgl);
+                    clear_bc(&mut state);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::AndOr1 => {
+                    let _ = state[ins.b as usize]?;
+                    state[ins.a as usize] = Some(JType::Lgl);
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::AndOr2 => {
+                    let _ = state[ins.b as usize]?;
+                    state[ins.a as usize] = Some(JType::Lgl);
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        state[ins.b as usize] = None;
+                    }
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::BrFalse => {
+                    let _ = state[ins.b as usize]?;
+                    if ins.fl & F_CLR_B != 0 {
+                        state[ins.b as usize] = None;
+                    }
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Jmp | Op::BackJmp => {
+                    push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Move => {
+                    state[ins.a as usize] = state[ins.b as usize];
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Clear => {
+                    state[ins.a as usize] = None;
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::ClearRange => {
+                    for r in ins.a..ins.b {
+                        state[r as usize] = None;
+                    }
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::SetVis | Op::Nop => {
+                    push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                }
+                Op::Ret | Op::Return => {
+                    let rt = state[ins.b as usize]?;
+                    if let Some(prev) = found_ret {
+                        if prev != rt {
+                            return None;
+                        }
+                    } else {
+                        found_ret = Some(rt);
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        let rt = found_ret?;
+        if ret_ty == Some(rt) || self_sym.is_none() {
+            let reg_types_before: Vec<Vec<Option<JType>>> =
+                reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
+            return Some(ClosurePlan {
+                nargs,
+                nslots,
+                slot_types,
+                ret_ty: rt,
+                self_sym,
+                guard_syms,
+                self_calls,
+                reg_types_before,
+            });
+        }
+        ret_ty = Some(rt);
+    }
+
+    None
+}
+
+/// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
+/// recording every lowered operator symbol in `guard_syms` for dynamic base-binding checks.
+unsafe fn parse_self_arg_expr(
+    cx: &Cx,
+    expr: Sexp,
+    shape_syms: &[Sexp],
+    slot_types: &[Option<JType>],
+    guard_syms: &mut Vec<Sexp>,
+) -> Option<SelfArgExpr> {
+    let nil = cx.nil().sexp();
+    // SAFETY: `expr` is a live AST node of the call constant.
+    unsafe {
+        if crate::code::plain_scalar(expr) {
+            let d = expr.inline_data();
+            return match expr.typ() {
+                REALSXP => Some(SelfArgExpr::ConstReal(*(d as *const f64))),
+                INTSXP => Some(SelfArgExpr::ConstInt(*(d as *const i32))),
+                LGLSXP => Some(SelfArgExpr::ConstLgl(*(d as *const i32))),
+                _ => None,
+            };
+        }
+        match expr.typ() {
+            SYMSXP => {
+                let idx = shape_syms.iter().position(|&s| s == expr)?;
+                let ty = slot_types[idx]?;
+                Some(SelfArgExpr::Slot(idx, ty))
+            }
+            LANGSXP => {
+                let head = expr.car();
+                if head.typ() != SYMSXP {
+                    return None;
+                }
+                // Static reject if the operator is shadowed by a formal/local.
+                // Dynamic enclosure shadowing is checked as a retryable guard in `try_call_hot`.
+                if shape_syms.contains(&head) {
+                    return None;
+                }
+                let st = crate::prims::state(cx);
+                let off = st.by_sym.get(head)?;
+                let def = &st.defs[off];
+                let a1 = expr.cdr();
+                if a1 == nil || a1.typ() != LISTSXP || a1.tag() != nil {
+                    return None;
+                }
+                if !guard_syms.contains(&head) {
+                    guard_syms.push(head);
+                }
+                if def.name == "(" {
+                    if a1.cdr() != nil {
+                        return None;
+                    }
+                    return parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms);
+                }
+                let op = match def.name {
+                    "+" => PLUSOP,
+                    "-" => MINUSOP,
+                    "*" => TIMESOP,
+                    "/" => DIVOP,
+                    _ => return None,
+                };
+                let e1 = parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms)?;
+                let a2 = a1.cdr();
+                if a2 == nil {
+                    if op == PLUSOP || op == MINUSOP {
+                        return Some(SelfArgExpr::Unary(op, Box::new(e1)));
+                    }
+                    return None;
+                }
+                if a2.typ() != LISTSXP || a2.tag() != nil || a2.cdr() != nil {
+                    return None;
+                }
+                let e2 = parse_self_arg_expr(cx, a2.car(), shape_syms, slot_types, guard_syms)?;
+                Some(SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn cl_type(ty: JType) -> Type {
+    match ty {
+        JType::Real => types::F64,
+        _ => types::I32,
+    }
+}
+
+/// Compile `plan` into a native Cranelift function.
+unsafe fn compile_closure(
+    inner: &mut super::EngineInner,
+    cx: &Cx,
+    code: Sexp,
+    plan: &ClosurePlan,
+    cfg: super::Config,
+) -> Option<CompiledClosure> {
+    // SAFETY: `code` is a live code object.
+    let v = unsafe { View::of(code) };
+    let ptr_ty = inner.module_mut().target_config().pointer_type();
+
+    // Uniform 5-param signature: `(ctx, a0, a1, a2, a3) -> u64`.
+    let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
+    sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..MAX_ARGS {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+
+    let fn_id = inner.next_fn;
+    inner.next_fn += 1;
+    let name = format!("robigo_clos_{fn_id}");
+    let func_id: FuncId = inner.module_mut().declare_function(&name, Linkage::Local, &sig).ok()?;
+
+    inner.cl_ctx.clear();
+    inner.cl_ctx.func.signature = sig;
+
+    let self_ref: FuncRef = inner.module.as_mut().unwrap().declare_func_in_func(func_id, &mut inner.cl_ctx.func);
+    let poll_ref =
+        inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
+    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
+    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+
+    {
+        let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
+
+        let entry_blk = fb.create_block();
+        fb.append_block_params_for_function_params(entry_blk);
+        fb.switch_to_block(entry_blk);
+
+        let ctx_ptr = fb.block_params(entry_blk)[0];
+        let raw_args = [
+            fb.block_params(entry_blk)[1],
+            fb.block_params(entry_blk)[2],
+            fb.block_params(entry_blk)[3],
+            fb.block_params(entry_blk)[4],
+        ];
+
+        let bail_blk = fb.create_block();
+
+        // 1. Entry depth-budget, poll-word, and `bc_evalcount` checks.
+        let budget = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_DEPTH_BUDGET);
+        let no_budget = fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, budget, 0);
+        let b_depth_ok = fb.create_block();
+        fb.ins().brif(no_budget, bail_blk, &[], b_depth_ok, &[]);
+        fb.switch_to_block(b_depth_ok);
+
+        let p_ptr = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_POLL_PTR);
+        let poll_val = fb.ins().load(types::I32, MemFlagsData::trusted(), p_ptr, 0);
+        let poll_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, poll_val, 0);
+        let b_poll_ok = fb.create_block();
+        fb.ins().brif(poll_nz, bail_blk, &[], b_poll_ok, &[]);
+        fb.switch_to_block(b_poll_ok);
+
+        let cnt = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+        let cnt1 = fb.ins().iadd_imm_s(cnt, 1);
+        fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+        let over = fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cnt1, 1023);
+        let b_slow_poll = fb.create_block();
+        let b_body_init = fb.create_block();
+        fb.ins().brif(over, b_slow_poll, &[], b_body_init, &[]);
+
+        fb.switch_to_block(b_slow_poll);
+        let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
+        let pcall = fb.ins().call(poll_ref, &[cx_p]);
+        let need_vm = fb.inst_results(pcall)[0];
+        let need_b = fb.ins().icmp_imm_s(IntCC::NotEqual, need_vm, 0);
+        let b_reset_cnt = fb.create_block();
+        fb.ins().brif(need_b, bail_blk, &[], b_reset_cnt, &[]);
+        fb.switch_to_block(b_reset_cnt);
+        let z32 = fb.ins().iconst(types::I32, 0);
+        fb.ins().store(MemFlagsData::trusted(), z32, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+        fb.ins().jump(b_body_init, &[]);
+
+        fb.switch_to_block(b_body_init);
+
+        // 2. Declare Cranelift variables for formals, locals, and VM registers.
+        let mut slot_vars: Vec<Option<Variable>> = vec![None; plan.nslots];
+        let zero_f64 = fb.ins().f64const(0.0);
+        let zero_i32 = fb.ins().iconst(types::I32, 0);
+        for k in 0..plan.nslots {
+            if let Some(ty) = plan.slot_types[k] {
+                let cv = fb.declare_var(cl_type(ty));
+                if k < plan.nargs {
+                    let v_init = match ty {
+                        JType::Real => fb.ins().bitcast(types::F64, MemFlagsData::new(), raw_args[k]),
+                        _ => fb.ins().ireduce(types::I32, raw_args[k]),
+                    };
+                    fb.def_var(cv, v_init);
+                } else {
+                    let z = if ty == JType::Real { zero_f64 } else { zero_i32 };
+                    fb.def_var(cv, z);
+                }
+                slot_vars[k] = Some(cv);
+            }
+        }
+
+        let mut reg_f64: Vec<Variable> = Vec::with_capacity(v.nregs);
+        let mut reg_i32: Vec<Variable> = Vec::with_capacity(v.nregs);
+        for _ in 0..v.nregs {
+            let vf = fb.declare_var(types::F64);
+            fb.def_var(vf, zero_f64);
+            reg_f64.push(vf);
+            let vi = fb.declare_var(types::I32);
+            fb.def_var(vi, zero_i32);
+            reg_i32.push(vi);
+        }
+
+        let vis_var = fb.declare_var(types::I8);
+        let vis_init = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+        fb.def_var(vis_var, vis_init);
+
+        let ins_blks: Vec<Block> = (0..v.nins).map(|_| fb.create_block()).collect();
+        fb.ins().jump(ins_blks[0], &[]);
+
+        let read_reg = |fb: &mut FunctionBuilder, r: Reg, ty: JType| -> CValue {
+            match ty {
+                JType::Real => fb.use_var(reg_f64[r as usize]),
+                _ => fb.use_var(reg_i32[r as usize]),
+            }
+        };
+        let write_reg = |fb: &mut FunctionBuilder, r: Reg, ty: JType, val: CValue| match ty {
+            JType::Real => fb.def_var(reg_f64[r as usize], val),
+            _ => fb.def_var(reg_i32[r as usize], val),
+        };
+
+        // 3. Emit each instruction of the closure body.
+        for pc in 0..v.nins {
+            fb.switch_to_block(ins_blks[pc]);
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let rtypes = &plan.reg_types_before[pc];
+
+            match ins.op {
+                Op::LdScalar | Op::LdConst => {
+                    // SAFETY: plain scalar constant.
+                    unsafe {
+                        let k = v.k(ins.e);
+                        let d = k.inline_data();
+                        match k.typ() {
+                            REALSXP => {
+                                let c = fb.ins().f64const(*(d as *const f64));
+                                write_reg(&mut fb, ins.a, JType::Real, c);
+                            }
+                            INTSXP => {
+                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                write_reg(&mut fb, ins.a, JType::Int, c);
+                            }
+                            LGLSXP => {
+                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                write_reg(&mut fb, ins.a, JType::Lgl, c);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ins.fl & F_VIS != 0 {
+                        let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                        fb.def_var(vis_var, vt);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::GetVar => {
+                    let sidx = ins.f as usize - 1;
+                    let ty = plan.slot_types[sidx].unwrap();
+                    let val = fb.use_var(slot_vars[sidx].unwrap());
+                    write_reg(&mut fb, ins.a, ty, val);
+                    if ins.fl & F_VIS != 0 {
+                        let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                        fb.def_var(vis_var, vt);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::SetVar => {
+                    let sidx = ins.f as usize - 1;
+                    let ty = plan.slot_types[sidx].unwrap();
+                    let val = read_reg(&mut fb, ins.a, ty);
+                    fb.def_var(slot_vars[sidx].unwrap(), val);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::GetFun => {
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Call => {
+                    // Self-recursive direct native call!
+                    let exprs = &plan.self_calls[&pc];
+                    let mut call_args = [fb.ins().iconst(types::I64, 0); MAX_ARGS];
+                    for (k, ex) in exprs.iter().enumerate() {
+                        let val =
+                            emit_self_arg(&mut fb, ctx_ptr, ex, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
+                        call_args[k] = match ex.ty() {
+                            JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), val),
+                            _ => fb.ins().uextend(types::I64, val),
+                        };
+                    }
+                    // Decrement depth_budget around recursive call.
+                    let cur_b = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_DEPTH_BUDGET);
+                    let dec_b = fb.ins().iadd_imm_s(cur_b, -1);
+                    fb.ins().store(MemFlagsData::trusted(), dec_b, ctx_ptr, OFF_CTX_DEPTH_BUDGET);
+                    let call =
+                        fb.ins().call(self_ref, &[ctx_ptr, call_args[0], call_args[1], call_args[2], call_args[3]]);
+                    let res_raw = fb.inst_results(call)[0];
+                    fb.ins().store(MemFlagsData::trusted(), cur_b, ctx_ptr, OFF_CTX_DEPTH_BUDGET);
+
+                    // Propagate bail if recursive call bailed.
+                    let st = fb.ins().load(types::I8, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_STATUS);
+                    let bailed = fb.ins().icmp_imm_s(IntCC::NotEqual, st, STATUS_OK as i64);
+                    let ok_blk = fb.create_block();
+                    fb.ins().brif(bailed, bail_blk, &[], ok_blk, &[]);
+                    fb.switch_to_block(ok_blk);
+
+                    let res_val = match plan.ret_ty {
+                        JType::Real => fb.ins().bitcast(types::F64, MemFlagsData::new(), res_raw),
+                        _ => fb.ins().ireduce(types::I32, res_raw),
+                    };
+                    write_reg(&mut fb, ins.a, plan.ret_ty, res_val);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Arith => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let tc = rtypes[ins.c as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let vc = read_reg(&mut fb, ins.c, tc);
+                    let res_ty =
+                        if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
+                            JType::Real
+                        } else {
+                            JType::Int
+                        };
+                    let res = emit_arith(
+                        &mut fb,
+                        ctx_ptr,
+                        ins.g as u8,
+                        vb,
+                        tb,
+                        vc,
+                        tc,
+                        bail_blk,
+                        pow_ref,
+                        fmod_ref,
+                        floor_ref,
+                    );
+                    write_reg(&mut fb, ins.a, res_ty, res);
+                    if ins.fl & F_VIS != 0 {
+                        let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                        fb.def_var(vis_var, vt);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Arith1 => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let res_ty = if tb == JType::Real { JType::Real } else { JType::Int };
+                    let res = if ins.g as u8 == PLUSOP {
+                        vb
+                    } else if tb == JType::Real {
+                        fb.ins().fneg(vb)
+                    } else {
+                        let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                        let is_na = fb.ins().icmp(IntCC::Equal, vb, na);
+                        let neg = fb.ins().ineg(vb);
+                        fb.ins().select(is_na, na, neg)
+                    };
+                    write_reg(&mut fb, ins.a, res_ty, res);
+                    if ins.fl & F_VIS != 0 {
+                        let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                        fb.def_var(vis_var, vt);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Relop => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let tc = rtypes[ins.c as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let vc = read_reg(&mut fb, ins.c, tc);
+                    let res = emit_relop(&mut fb, ins.g as u8, vb, tb, vc, tc);
+                    write_reg(&mut fb, ins.a, JType::Lgl, res);
+                    if ins.fl & F_VIS != 0 {
+                        let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                        fb.def_var(vis_var, vt);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Not => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let lgl = emit_to_lgl(&mut fb, vb, tb);
+                    let na = fb.ins().iconst(types::I32, NA_LOGICAL as i64);
+                    let is_na = fb.ins().icmp(IntCC::Equal, lgl, na);
+                    let is_z = fb.ins().icmp_imm_s(IntCC::Equal, lgl, 0);
+                    let inv = fb.ins().uextend(types::I32, is_z);
+                    let res = fb.ins().select(is_na, na, inv);
+                    write_reg(&mut fb, ins.a, JType::Lgl, res);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Logic => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let tc = rtypes[ins.c as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let lb = emit_to_lgl(&mut fb, vb, tb);
+                    let vc = read_reg(&mut fb, ins.c, tc);
+                    let lc = emit_to_lgl(&mut fb, vc, tc);
+                    let res = emit_logic(&mut fb, ins.g == 1, lb, lc);
+                    write_reg(&mut fb, ins.a, JType::Lgl, res);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::AndOr1 => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let lb = emit_to_lgl(&mut fb, vb, tb);
+                    write_reg(&mut fb, ins.a, JType::Lgl, lb);
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(vis_var, vt);
+                    let dec_val = if ins.c == 1 { 0 } else { 1 };
+                    let dec = fb.ins().icmp_imm_s(IntCC::Equal, lb, dec_val);
+                    fb.ins().brif(dec, ins_blks[ins.target()], &[], ins_blks[pc + 1], &[]);
+                }
+                Op::AndOr2 => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let lb = emit_to_lgl(&mut fb, vb, tb);
+                    let prev = read_reg(&mut fb, ins.a, JType::Lgl);
+                    let decides = if ins.c == 1 {
+                        let is_z = fb.ins().icmp_imm_s(IntCC::Equal, lb, 0);
+                        let is_na = fb.ins().icmp_imm_s(IntCC::Equal, lb, NA_LOGICAL as i64);
+                        fb.ins().bor(is_z, is_na)
+                    } else {
+                        fb.ins().icmp_imm_s(IntCC::NotEqual, lb, 0)
+                    };
+                    let res = fb.ins().select(decides, lb, prev);
+                    write_reg(&mut fb, ins.a, JType::Lgl, res);
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(vis_var, vt);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::BrFalse => {
+                    let tb = rtypes[ins.b as usize].unwrap();
+                    let vb = read_reg(&mut fb, ins.b, tb);
+                    let false_blk = ins_blks[ins.target()];
+                    let cont_blk = ins_blks[pc + 1];
+                    match tb {
+                        JType::Lgl | JType::Int => {
+                            let is_na = fb.ins().icmp_imm_s(IntCC::Equal, vb, NA_LOGICAL as i64);
+                            let check_blk = fb.create_block();
+                            fb.ins().brif(is_na, bail_blk, &[], check_blk, &[]);
+                            fb.switch_to_block(check_blk);
+                            let is_false = fb.ins().icmp_imm_s(IntCC::Equal, vb, 0);
+                            fb.ins().brif(is_false, false_blk, &[], cont_blk, &[]);
+                        }
+                        JType::Real => {
+                            let is_nan = fb.ins().fcmp(FloatCC::Unordered, vb, vb);
+                            let check_blk = fb.create_block();
+                            fb.ins().brif(is_nan, bail_blk, &[], check_blk, &[]);
+                            fb.switch_to_block(check_blk);
+                            let z = fb.ins().f64const(0.0);
+                            let is_false = fb.ins().fcmp(FloatCC::Equal, vb, z);
+                            fb.ins().brif(is_false, false_blk, &[], cont_blk, &[]);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Op::Jmp => {
+                    fb.ins().jump(ins_blks[ins.target()], &[]);
+                }
+                Op::BackJmp => {
+                    let p_ptr = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_POLL_PTR);
+                    let poll_val = fb.ins().load(types::I32, MemFlagsData::trusted(), p_ptr, 0);
+                    let poll_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, poll_val, 0);
+                    let after_poll = fb.create_block();
+                    fb.ins().brif(poll_nz, bail_blk, &[], after_poll, &[]);
+                    fb.switch_to_block(after_poll);
+                    let cnt = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    let cnt1 = fb.ins().iadd_imm_s(cnt, 1);
+                    fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    let over = fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cnt1, 1023);
+                    let slow_poll = fb.create_block();
+                    let tgt_blk = ins_blks[ins.target()];
+                    fb.ins().brif(over, slow_poll, &[], tgt_blk, &[]);
+                    fb.switch_to_block(slow_poll);
+                    let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
+                    let call = fb.ins().call(poll_ref, &[cx_p]);
+                    let need_vm = fb.inst_results(call)[0];
+                    let need_b = fb.ins().icmp_imm_s(IntCC::NotEqual, need_vm, 0);
+                    let reset_blk = fb.create_block();
+                    fb.ins().brif(need_b, bail_blk, &[], reset_blk, &[]);
+                    fb.switch_to_block(reset_blk);
+                    let z = fb.ins().iconst(types::I32, 0);
+                    fb.ins().store(MemFlagsData::trusted(), z, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.ins().jump(tgt_blk, &[]);
+                }
+                Op::Move => {
+                    if let Some(t) = rtypes[ins.b as usize] {
+                        let val = read_reg(&mut fb, ins.b, t);
+                        write_reg(&mut fb, ins.a, t, val);
+                    }
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::SetVis => {
+                    let vv = fb.ins().iconst(types::I8, if ins.g != 0 { VIS_TRUE } else { VIS_FALSE } as i64);
+                    fb.def_var(vis_var, vv);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Clear | Op::ClearRange | Op::Nop => {
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
+                Op::Ret | Op::Return => {
+                    let val = read_reg(&mut fb, ins.b, plan.ret_ty);
+                    let raw = match plan.ret_ty {
+                        JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), val),
+                        _ => fb.ins().uextend(types::I64, val),
+                    };
+                    let vis = if ins.op == Op::Ret && ins.g == 1 {
+                        fb.ins().iconst(types::I8, VIS_TRUE as i64)
+                    } else if ins.op == Op::Ret && ins.g == 2 {
+                        fb.ins().iconst(types::I8, VIS_FALSE as i64)
+                    } else {
+                        fb.use_var(vis_var)
+                    };
+                    fb.ins().store(MemFlagsData::trusted(), vis, ctx_ptr, OFF_CTX_VISIBLE);
+                    fb.ins().return_(&[raw]);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Bail block: set `status = STATUS_BAIL` and return 0.
+        fb.switch_to_block(bail_blk);
+        let st_bail = fb.ins().iconst(types::I8, STATUS_BAIL as i64);
+        fb.ins().store(MemFlagsData::trusted(), st_bail, ctx_ptr, OFF_CTX_STATUS);
+        let z64 = fb.ins().iconst(types::I64, 0);
+        fb.ins().return_(&[z64]);
+
+        fb.seal_all_blocks();
+        fb.finalize(inner.module.as_ref().unwrap().target_config());
+    }
+
+    if cfg.dump {
+        eprintln!("=== Cranelift IR for {name} ===\n{}", inner.cl_ctx.func.display());
+    }
+
+    if let Err(e) = inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx) {
+        if cfg.verify {
+            panic!("robigo-jit: Cranelift verify/define failed for {name}: {e:?}");
+        }
+        return None;
+    }
+    if inner.module_mut().finalize_definitions().is_err() {
+        return None;
+    }
+    let raw_ptr = inner.module_mut().get_finalized_function(func_id);
+    // SAFETY: `raw_ptr` is finalized Cranelift code matching `ClosureFn`.
+    let code_ptr: ClosureFn = unsafe { std::mem::transmute(raw_ptr) };
+
+    Some(CompiledClosure {
+        code_ptr,
+        ret_ty: plan.ret_ty,
+        self_sym: plan.self_sym,
+        guard_syms: plan.guard_syms.clone(),
+        watched: cx.watched_changes(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_self_arg(
+    fb: &mut FunctionBuilder,
+    ctx_ptr: CValue,
+    ex: &SelfArgExpr,
+    slot_vars: &[Option<Variable>],
+    bail: Block,
+    pow_ref: FuncRef,
+    fmod_ref: FuncRef,
+    floor_ref: FuncRef,
+) -> CValue {
+    match ex {
+        SelfArgExpr::ConstReal(d) => fb.ins().f64const(*d),
+        SelfArgExpr::ConstInt(i) => fb.ins().iconst(types::I32, *i as i64),
+        SelfArgExpr::ConstLgl(l) => fb.ins().iconst(types::I32, *l as i64),
+        SelfArgExpr::Slot(idx, _) => fb.use_var(slot_vars[*idx].unwrap()),
+        SelfArgExpr::Unary(op, inner) => {
+            let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let t = inner.ty();
+            if *op == PLUSOP {
+                v
+            } else if t == JType::Real {
+                fb.ins().fneg(v)
+            } else {
+                let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                let is_na = fb.ins().icmp(IntCC::Equal, v, na);
+                let neg = fb.ins().ineg(v);
+                fb.ins().select(is_na, na, neg)
+            }
+        }
+        SelfArgExpr::Binary(op, a, b) => {
+            let va = emit_self_arg(fb, ctx_ptr, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let vb = emit_self_arg(fb, ctx_ptr, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let ta = a.ty();
+            let tb = b.ty();
+            // Promote to real if needed by emit_arith.
+            let _ = emit_int_to_real;
+            emit_arith(fb, ctx_ptr, *op, va, ta, vb, tb, bail, pow_ref, fmod_ref, floor_ref)
+        }
+    }
+}

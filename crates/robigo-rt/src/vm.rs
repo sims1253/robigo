@@ -961,10 +961,11 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 // a VM back-edge: a safepoint (docs/g3.md §3 item 2), and
                 // bcEval's back-branch poll in the `Bc` profile
                 cx.safepoint(Safepoint::Loop)?;
-                if v.profile == Profile::Bc {
-                    crate::eval::bc_tick(cx)?;
-                }
-                pc = i.target();
+                pc = if v.profile == Profile::Bc {
+                    crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1)?
+                } else {
+                    i.target()
+                };
                 reload!();
             }
             Op::Resume | Op::LoopResume => {

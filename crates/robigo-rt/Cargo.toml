@@ -22,6 +22,12 @@ zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-
 bzip2 = "0.6"
 liblzma = "0.4"
 libc = "0.2"
+# Tier 1 native JIT on the IR (docs/g3.md §9.2, M6).
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
 
 [build-dependencies]
 # libdeflate's decompressor (vendor/libdeflate), build.rs

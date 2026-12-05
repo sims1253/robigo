@@ -453,6 +453,16 @@ pub const MARK_SINGLE_READ: u8 = 1;
 /// early ([`crate::code::early_pure`]); without the mark it never is, and
 /// nothing is read to find that out.
 pub const MARK_EARLY_PURE: u8 = 2;
+/// [`Header::marks`]: statically rejected by Tier 1 native closure JIT
+/// (`crate::native_jit::closures`); future calls skip native lookup in one bit test.
+pub const MARK_NATIVE_REJECT: u8 = 4;
+/// [`Header::marks`]: all loops in this code object were rejected by Tier 1
+/// native loop JIT (`crate::native_jit::loops`); future back-edges skip in one bit test.
+pub const MARK_LOOP_REJECT: u8 = 8;
+/// [`Header::marks`]: closure has a compiled Tier 1 native entry in
+/// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
+/// copies the code under a new stamp (the copy has no entry yet).
+pub const MARK_NATIVE_READY: u8 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

@@ -3492,6 +3492,37 @@ impl Cx {
         }
     }
 
+    /// True if slot `index` of `rho`'s own frame takes a deferred scalar write
+    /// (a slot-backed, non-object frame matching `shape` or keying `index` by
+    /// the same symbol, whose slot is a plain unlocked/non-pending/non-aliased
+    /// binding, an unlocked cell-backed binding, or — when `allow_unbound` is
+    /// true — unbound in an unlocked frame). The write itself is committed
+    /// through `define_scalar`/`define_var` (cell-backed bindings included),
+    /// not [`Cx::frame_store_scalar_raw`], which refuses `CELL` slots.
+    ///
+    /// # Safety
+    /// As for [`Cx::frame_slot_raw`].
+    #[inline]
+    pub unsafe fn frame_slot_writable_raw(&self, rho: Sexp, shape: Sexp, index: usize, allow_unbound: bool) -> bool {
+        // SAFETY: the caller's contract: `rho` and `shape` are live.
+        unsafe {
+            if !layout::is_slots(rho) || rho.is_object() {
+                return false;
+            }
+            if layout::get(rho, layout::OFF_SHAPE) != shape && !keyed_as(rho, shape, index) {
+                return false;
+            }
+            debug_assert!(index < shape.std_len() as usize, "robigo: a slot index past its shape");
+            let sl = SlotRef { owner: rho, index };
+            match sl.kind() {
+                VALUE | REAL | INT | LGL => sl.meta() & (META_LOCKED | META_PENDING | META_ALIASED) == 0,
+                CELL => sl.val().gp() & (BINDING_LOCK | ACTIVE_BINDING | ASSIGNMENT_PENDING) == 0,
+                UNBOUND => allow_unbound && (rho.gp() & FRAME_LOCK == 0),
+                _ => false,
+            }
+        }
+    }
+
     /// [`Cx::define_var`] of the object `value` into slot `index` of `rho`'s
     /// own frame, done directly when the slot takes it, by
     /// [`Cx::frame_store_scalar_raw`]'s rule (a slot frame of shape `shape`

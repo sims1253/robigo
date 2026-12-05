@@ -29,20 +29,32 @@ fn main() {
         .flag_if_supported("-fno-asynchronous-unwind-tables")
         .compile("robigo_rtapi_c");
     // The API's symbols in the executables' dynamic symbol table, which a
-    // package dlopen'ed later resolves them against. Without it every
-    // package fails to load with undefined symbols, so a target this does
-    // not know says so at build time.
-    let export = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("linux") => Some("-rdynamic"),
-        Ok("macos") => Some("-Wl,-export_dynamic"),
-        _ => None,
-    };
-    match export {
-        Some(flag) => {
-            println!("cargo:rustc-link-arg-bins={flag}");
-            println!("cargo:rustc-link-arg-tests={flag}");
+    // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
+    // with an anonymous version script hiding Rust-mangled internal symbols
+    // (`_ZN*`, `_R*`, ...) so large Rust dependencies like Cranelift do not
+    // bloat `.dynsym`/`.dynstr`/startup RSS while every unmangled C API export
+    // stays visible to dlopen'd packages.
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => {
+            let out_dir = std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR");
+            let ver = std::path::Path::new(&out_dir).join("rtapi-exports.ver");
+            std::fs::write(
+                &ver,
+                "{\n  local:\n    _ZN*;\n    _R*;\n    __rustc*;\n    __rdl_*;\n    __rg_*;\n    rust_*;\n  global:\n    *;\n};\n",
+            )
+            .expect("robigo-rtapi: write rtapi-exports.ver");
+            println!("cargo:rustc-link-arg-bins=-rdynamic");
+            println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+            println!("cargo:rustc-link-arg-tests=-rdynamic");
+            println!("cargo:rustc-link-arg-tests=-Wl,--version-script={}", ver.display());
+            println!("cargo:rustc-link-arg-tests=-Wl,-z,pack-relative-relocs");
         }
-        None => println!(
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
+            println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
+        }
+        _ => println!(
             "cargo:warning=robigo-rtapi: no flag to export the C API from executables on this target; packages will not load"
         ),
     }

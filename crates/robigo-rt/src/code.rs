@@ -616,8 +616,10 @@ unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixs
         (*(nb.std_data() as *mut Header)).stamp = cx.next_code_stamp();
         // the inline verdict (and its formal count) was the old formals':
         // the copy is judged again for its own (crate::inline; a fresh
-        // header's 0)
+        // header's 0). Also clear `MARK_NATIVE_READY`: `Engine::closures` is
+        // keyed by stamp, so the new stamp has no compiled native entry yet.
         (*(nb.std_data() as *mut Header)).inline = 0;
+        (*(nb.std_data() as *mut Header)).marks &= !crate::ir::MARK_NATIVE_READY;
         // the slot indices are the old shape's: index them for the new one
         let nins = (*(nb.std_data() as *const Header)).nins as usize;
         index_slots(cx, nb.std_data().add(INS_OFFSET) as *mut Ins, nins, ixshape, |e| el(code, e));

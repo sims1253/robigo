@@ -247,7 +247,7 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
 // (inlined into `value` and into `bytecode_value`: called from two places
 // it was not, +0.49% on binarytrees, step 1a)
 #[inline(always)]
-unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
+pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
     // SAFETY: the caller's contract.
     let v = unsafe { View::of(code) };
     if v.nregs > MAX_REGS || v.profile != Profile::Bc {

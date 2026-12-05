@@ -44,6 +44,19 @@ impl Cx {
         &self.ctxs().bc_evalcount
     }
 
+    /// Bitmask for Tier 1 native loop back-edge probing (`127` default, `0`
+    /// eager, `1023` loops disabled; see `native_jit::loop_mask`).
+    #[inline(always)]
+    pub fn native_loop_mask(&self) -> i32 {
+        self.ctxs().native_loop_mask.get()
+    }
+
+    /// Set the Tier 1 native loop back-edge probing mask.
+    #[inline(always)]
+    pub fn set_native_loop_mask(&self, mask: i32) {
+        self.ctxs().native_loop_mask.set(mask);
+    }
+
     /// A node (`LISTSXP`, `LANGSXP`, `PROMSXP`, `CLOSXP`, `DOTSXP`, ...)
     /// with the given fields, under `&Cx`: never collects. The 4th word is
     /// R_NilValue.

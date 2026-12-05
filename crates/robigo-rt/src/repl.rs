@@ -1011,6 +1011,7 @@ fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
     if let Some(r) = crate::jit::stats_report(cx) {
         eprint!("{r}");
     }
+    crate::native_jit::report_at_exit(cx);
     crate::witness::at_exit(cx);
     // (the isolate is not dropped: robigo's ROBIGO_GC_STATS report, which
     // the heap prints when it is, printed here, last, as it would be)
