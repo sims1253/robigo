@@ -49,12 +49,19 @@ fn summary_dispatch<'o>(
     out: Out<'o>,
 ) -> RResult<Dispatched<'o>> {
     // R: summary.c:fixup_NaRm runs before DispatchGroup checks CAR(args), so
-    // `sum(na.rm = TRUE, x)` still dispatches on `x`.
-    let (rest, narm_i) = split_na_rm(cx, args)?;
-    let obj = rest.first().is_some_and(|&i| args.get(cx, i).is_object());
-    if !obj {
+    // `sum(na.rm = TRUE, x)` still dispatches on `x`. Avoid allocating a `Vec`
+    // unless the first non-`na.rm` argument is actually an object.
+    let mut first = None;
+    for i in 0..args.len() {
+        if !args.name(cx, i).is_some_and(|t| t.name_bytes() == b"na.rm") {
+            first = Some(i);
+            break;
+        }
+    }
+    if !first.is_some_and(|i| args.get(cx, i).is_object()) {
         return Ok(Dispatched::Default(out));
     }
+    let (rest, narm_i) = split_na_rm(cx, args)?;
     let dispatched = cx.scope(|cx, s| {
         let narm_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"na.rm")?.into())))?;
         let narm_val = match narm_i {
