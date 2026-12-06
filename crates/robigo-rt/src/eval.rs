@@ -1509,13 +1509,13 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                                         eval(cx, e, env, o)
                                     })?;
                                 } else {
-                                    cx.scope(|cx, s| {
+                                    return cx.scope(|cx, s| {
                                         let e = match expr.bind(cx).view() {
                                             View::Expr(v) => s.root(cx, v.get(i)),
                                             _ => unreachable!("robigo: an expression vector"),
                                         };
                                         eval(cx, e, env, out)
-                                    })?;
+                                    });
                                 }
                             }
                             Ok(())
