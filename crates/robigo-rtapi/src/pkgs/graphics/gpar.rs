@@ -3,7 +3,9 @@
 //! Ported from GNU R 4.6.2 `src/include/Graphics.h`, `src/include/GraphicsBase.h`,
 //! `src/include/Rgraphics.h`, and `src/library/graphics/src/{base.c, graphics.c}`.
 
-use crate::graphics::abi::{GE_ROUND_CAP, GE_ROUND_JOIN, GEDevDesc, LTY_SOLID, RGeGcontext, Rboolean};
+use crate::graphics::abi::{
+    GE_ROUND_CAP, GE_ROUND_JOIN, GEDevDesc, LTY_SOLID, MAX_GRAPHICS_SYSTEMS, RGeGcontext, Rboolean,
+};
 use crate::graphics::state::graphics_state;
 use robigo_rtcore::{Cx, RResult};
 use std::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_ushort};
@@ -77,7 +79,9 @@ pub struct GTrans {
     pub by: c_double,
 }
 
-/// `Graphics.h:GPar` — exact C layout for `recordPlot()`/`replayPlot()` RAWSXP snapshots.
+/// `Graphics.h:GPar` — C-compatible field ordering; snapshot bytes are produced and
+/// consumed only by `to_snapshot_bytes`/`from_snapshot_bytes` (self-consistent with
+/// this runtime, not byte-compatible with GNU R's C `GPar` RAWSXP snapshots).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GPar {
@@ -254,6 +258,10 @@ impl SnapshotField for c_ushort {
         Some(Self::from_ne_bytes(src.get(..2)?.try_into().ok()?))
     }
 }
+
+// The snapshot codec stores each `GUnit` field as a 4-byte `c_int` at its
+// `repr(C)` offset; pin the size so a repr change cannot corrupt `GPar` snapshots.
+const _: () = assert!(std::mem::size_of::<GUnit>() == std::mem::size_of::<c_int>());
 
 impl SnapshotField for GUnit {
     fn encode(&self, dst: &mut [u8]) {
@@ -441,11 +449,16 @@ impl GPar {
             };
         }
         let gp = gpar_snapshot_fields!(decode_all);
+        // `family` is read as a C string via `CStr::from_ptr(dp.family.as_ptr())`
+        // when querying `par("family")`, so restored snapshots must be NUL-terminated.
+        if !gp.family.contains(&0) {
+            return None;
+        }
         if gp.numrows < 1
             || gp.numcols < 1
             || gp.last_figure < 1
             || gp.last_figure == i32::MAX
-            || gp.current_figure < 0
+            || gp.current_figure < 1
             || gp.current_figure > gp.last_figure + 1
         {
             return None;
@@ -578,13 +591,13 @@ pub fn copy_gpar(src: &GPar, dst: &mut GPar) {
 /// Access `BaseSystemState` on `dd`.
 pub fn bss_ptr(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<*mut BaseSystemState> {
     let idx = graphics_state(cx).base_register_index.get();
-    if idx == -1 {
+    if idx < 0 || (idx as usize) >= MAX_GRAPHICS_SYSTEMS {
         return Err(cx.error("the base graphics system is not registered"));
     }
     if dd.is_null() {
         return Err(cx.error("no graphics device is active"));
     }
-    // SAFETY: `dd` is a live `GEDevDesc` and `idx` is a valid registered system slot.
+    // SAFETY: `dd` is a live `GEDevDesc` and `0 <= idx < MAX_GRAPHICS_SYSTEMS`.
     let sd = unsafe { (*dd).gesd[idx as usize] };
     if sd.is_null() {
         return Err(cx.error("the base graphics system is not registered"));
@@ -613,10 +626,6 @@ pub fn dpptr(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<*mut GPar> {
 
 #[inline]
 pub fn dp_saved_ptr(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<*mut GPar> {
-    let idx = graphics_state(cx).base_register_index.get();
-    if idx == -1 {
-        return Err(cx.error("no base graphics system is registered"));
-    }
     let bss = bss_ptr(cx, dd)?;
     // SAFETY: `bss` is non-null.
     Ok(unsafe { &raw mut (*bss).dp_saved })
