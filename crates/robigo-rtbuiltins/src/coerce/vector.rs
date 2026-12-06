@@ -606,6 +606,9 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
         return Ok(());
     }
     let res = out.root();
+    if r.is_package_altrep() {
+        return coerce_package_altrep(cx, v, ty, keep_attrs, out);
+    }
     let traced = r.rtrace();
     // R: coerce.c:461, 514, 567, 620, 674, 752, 811, 860, 1074
     // Only these exact source/target pairs report and propagate RTRACE in GNU R.
@@ -659,6 +662,42 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
         w.signal(cx)?;
     }
     Ok(())
+}
+
+/// Coerce a package ALTREP vector: try `ALTREP_COERCE(v, ty)` first (copying
+/// attributes shallowly on success, matching `coerce.c:1182-1190`); if NULL,
+/// materialize into a temporary standard vector via `Elt` and coerce that.
+// R: coerce.c:coerceVector (ALTREP_COERCE)
+#[cold]
+#[inline(never)]
+fn coerce_package_altrep(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let co = s.out(cx);
+        let ans = co.root();
+        if cx.altrep_coerce(v, ty, co)? {
+            if keep_attrs {
+                let (has_attr, is_obj, is_s4) = {
+                    let vv = v.bind(cx);
+                    (vv.attrib().is_some(), vv.is_object(), vv.is_s4())
+                };
+                if has_attr {
+                    let attr = s.root(cx, v.bind(cx).attrib().unwrap());
+                    let dup = s.capture(cx, |cx, o| cx.shallow_duplicate(attr, o))?;
+                    cx.set_attrib_list(ans, dup);
+                    cx.set_object_bit(ans, is_obj);
+                    cx.set_s4_bit(ans, is_s4);
+                }
+            }
+            out.set(cx, ans.bind(cx));
+            return Ok(());
+        }
+        let tmp = s.capture(cx, |cx, o| cx.altrep_to_std_vec(v, false, o))?;
+        if keep_attrs && let Some(attr) = v.bind(cx).attrib() {
+            let ar = s.root(cx, attr);
+            cx.set_attrib_list(tmp, ar);
+        }
+        coerce_vector_with(cx, tmp, ty, keep_attrs, out)
+    })
 }
 
 /// Attach `names` from `src` (if any) as the sole attribute of the freshly

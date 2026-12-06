@@ -411,43 +411,86 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     if !crate::connections::flags(cx, ifile)?.canwrite {
         return Err(cx.error("cannot write to this connection"));
     }
-    // a package class's elements are its C methods' (M5): `sep` and `labels`
-    // are read as standard storage
-    if args.get(cx, 2).is_package_altrep() || args.get(cx, 4).is_package_altrep() {
-        return Err(cx.error("robigo: cat() of a package ALTREP vector is not implemented yet"));
-    }
-    let sepr = args.get(cx, 2);
-    let Some(seps) = sepr.as_vector::<Char<'_>>() else {
-        return Err(cx.error("invalid 'sep' specification"));
-    };
-    let nlsep = (0..seps.len()).any(|i| seps.get(i).bytes().contains(&b'\n'));
-    let fill = args.get(cx, 3);
-    if (!is_numeric(fill) && fill.sexptype() != LGLSXP) || fill.len() != Some(1) {
-        return Err(cx.error("invalid 'fill' argument"));
-    }
-    let fill_int = as_integer(fill);
-    let pwidth = if fill.sexptype() == LGLSXP {
-        if as_logical(cx, fill) == 1 { data.width as usize } else { usize::MAX }
-    } else if fill_int <= 0 {
-        cx.warning("non-positive 'fill' argument will be ignored")?;
-        usize::MAX
-    } else {
-        fill_int as usize
-    };
-    let labs = args.get(cx, 4);
-    if labs.sexptype() != STRSXP && labs.sexptype() != NILSXP {
-        return Err(cx.error("invalid 'labels' argument"));
-    }
-    if as_logical(cx, args.get(cx, 5)) == i32::MIN {
-        return Err(cx.error("invalid 'append' specification"));
-    }
-    crate::connections::with_output_to(cx, ifile, |cx| cat(cx, args, &data, pwidth, fill_int, nlsep))?;
-    out.set(cx, cx.nil());
-    Ok(())
+    cx.scope(|cx, s| {
+        let sepr_root = if args.get(cx, 2).is_package_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(2), false, o))?
+        } else {
+            args.root(2)
+        };
+        let sepr = sepr_root.bind(cx);
+        let Some(seps) = sepr.as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'sep' specification"));
+        };
+        let nlsep = (0..seps.len()).any(|i| seps.get(i).bytes().contains(&b'\n'));
+        let fill = args.get(cx, 3);
+        if (!is_numeric(fill) && fill.sexptype() != LGLSXP) || fill.len() != Some(1) {
+            return Err(cx.error("invalid 'fill' argument"));
+        }
+        let fill_int = as_integer(fill);
+        let pwidth = if fill.sexptype() == LGLSXP {
+            if as_logical(cx, fill) == 1 { data.width as usize } else { usize::MAX }
+        } else if fill_int <= 0 {
+            cx.warning("non-positive 'fill' argument will be ignored")?;
+            usize::MAX
+        } else {
+            fill_int as usize
+        };
+        let labs_root = if args.get(cx, 4).is_package_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(4), false, o))?
+        } else {
+            args.root(4)
+        };
+        let labs = labs_root.bind(cx);
+        if labs.sexptype() != STRSXP && labs.sexptype() != NILSXP {
+            return Err(cx.error("invalid 'labels' argument"));
+        }
+        if as_logical(cx, args.get(cx, 5)) == i32::MIN {
+            return Err(cx.error("invalid 'append' specification"));
+        }
+        let objs_root = if args
+            .get(cx, 0)
+            .as_vector::<Ref<'_>>()
+            .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
+        {
+            let orig = args.root(0);
+            let n = orig.bind(cx).len().unwrap_or(0);
+            let copy = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))?;
+            for i in 0..n {
+                cx.scope(|cx, t| {
+                    let el = t.root(cx, orig.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                    let mel = if el.bind(cx).is_package_altrep() {
+                        t.capture(cx, |cx, o| cx.altrep_to_std_vec(el, false, o))?
+                    } else {
+                        el
+                    };
+                    cx.owned_list(copy)?.set(i, mel);
+                    Ok(())
+                })?;
+            }
+            copy
+        } else {
+            args.root(0)
+        };
+        crate::connections::with_output_to(cx, ifile, |cx| {
+            cat(cx, objs_root, sepr_root, labs_root, &data, pwidth, fill_int, nlsep)
+        })?;
+        out.set(cx, cx.nil());
+        Ok(())
+    })
 }
 
 /// What `do_cat` writes, element by element.
-fn cat(cx: &mut Cx, args: Args<'_>, data: &PrintData, pwidth: usize, fill_int: i32, nlsep: bool) -> RResult<()> {
+#[allow(clippy::too_many_arguments)]
+fn cat(
+    cx: &mut Cx,
+    objs_root: Root<'_>,
+    sepr_root: Root<'_>,
+    labs_root: Root<'_>,
+    data: &PrintData,
+    pwidth: usize,
+    fill_int: i32,
+    nlsep: bool,
+) -> RResult<()> {
     // The elements' text is computed under `&Cx`; an error found on the
     // way is raised after what was written so far (GNU R writes as it goes).
     let failure: Option<String> = {
@@ -455,9 +498,9 @@ fn cat(cx: &mut Cx, args: Args<'_>, data: &PrintData, pwidth: usize, fill_int: i
         let pp = data.params(cx);
         let loc = pp.locale;
         let na = cx.na_string();
-        let objs = args.get(cx, 0);
-        let sepr = args.get(cx, 2).as_vector::<Char<'_>>().unwrap();
-        let labs = args.get(cx, 4).as_vector::<Char<'_>>();
+        let objs = objs_root.bind(cx);
+        let sepr = sepr_root.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let labs = labs_root.bind(cx).as_vector::<Char<'_>>();
         let lablen = labs.map_or(0, |l| l.len());
         let native = |c: Char<'_>| -> Result<Vec<u8>, String> {
             if c == na {

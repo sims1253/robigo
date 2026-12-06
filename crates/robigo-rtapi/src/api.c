@@ -165,9 +165,17 @@ R_xlen_t robigo_rtapi_length_slow(SEXP x);
 /* an ALTREP vector's Dataptr, Dataptr_or_null and Elt methods (altrep.rs) */
 void *ALTVEC_DATAPTR(SEXP x);
 const void *ALTVEC_DATAPTR_RO(SEXP x);
+R_xlen_t ALTREP_LENGTH(SEXP x);
+SEXP ALTSTRING_ELT(SEXP x, R_xlen_t i);
 void *robigo_rtapi_altvec_dataptr_or_null(SEXP x);
 int robigo_rtapi_altinteger_elt(SEXP x, R_xlen_t i);
 double robigo_rtapi_altreal_elt(SEXP x, R_xlen_t i);
+int robigo_rtapi_altlogical_elt(SEXP x, R_xlen_t i);
+int robigo_rtapi_altraw_elt(SEXP x, R_xlen_t i);
+int robigo_rtapi_altcomplex_elt(SEXP x, R_xlen_t i, void *out);
+int robigo_rtapi_altstring_set_elt(SEXP x, R_xlen_t i, SEXP v);
+SEXP robigo_rtapi_altlist_elt(SEXP x, R_xlen_t i);
+int robigo_rtapi_altlist_set_elt(SEXP x, R_xlen_t i, SEXP v);
 int robigo_rtapi_unwind_protect(SEXP (*fun)(void *), void *data, SEXP cont, SEXP *result);
 #ifndef R_INTERNALS_H_
 /* never returns: the exit `cont` owns continues (unwind.rs) */
@@ -485,7 +493,7 @@ int (LOGICAL_ELT)(SEXP x, R_xlen_t i)
         robigo_rtapi_error("bad LGLSXP vector");
     check_bounds_elt(x, i);
     if (RB_IS_ALTREP(x))
-        return ((const int *) DATAPTR_RO(x))[i];
+        return robigo_rtapi_altlogical_elt(x, i);
     return ((int *) RB_DATA(x))[i];
 }
 
@@ -495,7 +503,7 @@ Rbyte (RAW_ELT)(SEXP x, R_xlen_t i)
         robigo_rtapi_error("bad RAWSXP vector");
     check_bounds_elt(x, i);
     if (RB_IS_ALTREP(x))
-        return ((const Rbyte *) DATAPTR_RO(x))[i];
+        return (Rbyte) robigo_rtapi_altraw_elt(x, i);
     return ((Rbyte *) RB_DATA(x))[i];
 }
 
@@ -504,8 +512,11 @@ Rcomplex (COMPLEX_ELT)(SEXP x, R_xlen_t i)
     if (RB_TYPE(x) != CPLXSXP)
         robigo_rtapi_error("bad CPLXSXP vector");
     check_bounds_elt(x, i);
-    if (RB_IS_ALTREP(x))
-        return ((const Rcomplex *) DATAPTR_RO(x))[i];
+    if (RB_IS_ALTREP(x)) {
+        Rcomplex out;
+        robigo_rtapi_altcomplex_elt(x, i, &out);
+        return out;
+    }
     return ((Rcomplex *) RB_DATA(x))[i];
 }
 
@@ -683,10 +694,14 @@ SEXP (STRING_ELT)(SEXP x, R_xlen_t i)
 {
     if (RB_TYPE(x) != STRSXP)
         robigo_rtapi_type_error("STRING_ELT", "character vector", x);
+    if (RB_IS_ALTREP(x)) {
+        R_xlen_t len = ALTREP_LENGTH(x);
+        if (i < 0 || i >= len)
+            robigo_rtapi_index_error("STRING_ELT", i, len);
+        return seen(ALTSTRING_ELT(x, i));
+    }
     if (i < 0 || i >= RB_LEN(x))
         robigo_rtapi_index_error("STRING_ELT", i, RB_LEN(x));
-    if (RB_IS_ALTREP(x))
-        robigo_rtapi_not_yet("STRING_ELT of an ALTREP object");
     return seen(((SEXP *) RB_DATA(x))[i]);
 }
 
@@ -695,10 +710,14 @@ SEXP (VECTOR_ELT)(SEXP x, R_xlen_t i)
     int t = RB_TYPE(x);
     if (t != VECSXP && t != EXPRSXP && t != WEAKREFSXP)
         robigo_rtapi_type_error("VECTOR_ELT", "list", x);
+    if (RB_IS_ALTREP(x)) {
+        R_xlen_t len = ALTREP_LENGTH(x);
+        if (i < 0 || i >= len)
+            robigo_rtapi_index_error("VECTOR_ELT", i, len);
+        return seen(robigo_rtapi_altlist_elt(x, i));
+    }
     if (i < 0 || i >= RB_LEN(x))
         robigo_rtapi_index_error("VECTOR_ELT", i, RB_LEN(x));
-    if (RB_IS_ALTREP(x))
-        robigo_rtapi_not_yet("VECTOR_ELT of an ALTREP object");
     return seen(((SEXP *) RB_DATA(x))[i]);
 }
 
@@ -708,10 +727,15 @@ void (SET_STRING_ELT)(SEXP x, R_xlen_t i, SEXP v)
         robigo_rtapi_type_error("SET_STRING_ELT", "character vector", x);
     if (RB_TYPE(v) != CHARSXP)
         robigo_rtapi_charsxp_error(v);
+    if (RB_IS_ALTREP(x)) {
+        R_xlen_t len = ALTREP_LENGTH(x);
+        if (i < 0 || i >= len)
+            robigo_rtapi_set_index_error("SET_STRING_ELT", i, len);
+        robigo_rtapi_altstring_set_elt(x, i, v);
+        return;
+    }
     if (i < 0 || i >= RB_LEN(x))
         robigo_rtapi_set_index_error("SET_STRING_ELT", i, RB_LEN(x));
-    if (RB_IS_ALTREP(x))
-        robigo_rtapi_not_yet("SET_STRING_ELT of an ALTREP object");
     robigo_rtapi_store(x, (SEXP *) RB_DATA(x) + i, v);
 }
 
@@ -720,10 +744,15 @@ SEXP (SET_VECTOR_ELT)(SEXP x, R_xlen_t i, SEXP v)
     int t = RB_TYPE(x);
     if (t != VECSXP && t != EXPRSXP && t != WEAKREFSXP)
         robigo_rtapi_type_error("SET_VECTOR_ELT", "list", x);
+    if (RB_IS_ALTREP(x)) {
+        R_xlen_t len = ALTREP_LENGTH(x);
+        if (i < 0 || i >= len)
+            robigo_rtapi_set_index_error("SET_VECTOR_ELT", i, len);
+        robigo_rtapi_altlist_set_elt(x, i, v);
+        return v;
+    }
     if (i < 0 || i >= RB_LEN(x))
         robigo_rtapi_set_index_error("SET_VECTOR_ELT", i, RB_LEN(x));
-    if (RB_IS_ALTREP(x))
-        robigo_rtapi_not_yet("SET_VECTOR_ELT of an ALTREP object");
     robigo_rtapi_store(x, (SEXP *) RB_DATA(x) + i, v);
     return v;
 }

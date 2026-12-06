@@ -300,9 +300,7 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let xx = s.capture(cx, |cx, o| cx.eval(x, rho, o))?;
         let n = match xx.bind(cx).std_vector() {
             Some(v) => v.len(),
-            None if xx.bind(cx).is_package_altrep() => {
-                return Err(not_yet(cx, Some(call), "lapply() over a package ALTREP vector"));
-            }
+            None if xx.bind(cx).is_package_altrep() => cx.altrep_length(xx)?,
             None => coerce::xlength(xx.bind(cx)),
         };
         let fun = args.root(1);
@@ -357,14 +355,16 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             return Err(cx.error("invalid 'USE.NAMES' value"));
         }
         let use_names = use_names != 0;
-        if xx.bind(cx).is_package_altrep() {
-            return Err(not_yet(cx, Some(call), "vapply() over a package ALTREP vector"));
-        }
-        let n = coerce::xlength(xx.bind(cx));
-        let (common_len, common_type, dim_v) = {
+        let n = if xx.bind(cx).is_package_altrep() { cx.altrep_length(xx)? } else { coerce::xlength(xx.bind(cx)) };
+        let common_len = if value.bind(cx).is_package_altrep() {
+            cx.altrep_length(value)?
+        } else {
+            value.bind(cx).len().unwrap_or(0)
+        };
+        let (common_type, dim_v) = {
             let v = value.bind(cx);
             let dim = attrib::dims(v).map(|d| d.to_vec()).filter(|d| !d.is_empty());
-            (v.len().unwrap_or(0), v.sexptype(), dim)
+            (v.sexptype(), dim)
         };
         if !matches!(common_type, CPLXSXP | REALSXP | INTSXP | LGLSXP | RAWSXP | STRSXP | VECSXP) {
             let msg = format!("type '{}' is not supported", type_to_char(value.bind(cx)));
@@ -414,14 +414,11 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         for i in 0..n {
             cx.scope(|cx, t| {
                 let val = t.capture(cx, |cx, o| lp.call(cx, i, o))?;
-                // (GNU R reads a package ALTREP value through its methods,
-                // materializing it: docs/ledger/g3/2026-11-16-c1-link-walk.md,
-                // DEFERRED; one of robigo's is read below, as INTEGER(val)
-                // and REAL(val) read it)
-                if val.bind(cx).is_package_altrep() {
-                    return Err(not_yet(cx, Some(call), "vapply() of a package ALTREP result of FUN"));
-                }
-                let len = coerce::xlength(val.bind(cx));
+                let len = if val.bind(cx).is_package_altrep() {
+                    cx.altrep_length(val)?
+                } else {
+                    coerce::xlength(val.bind(cx))
+                };
                 if len != common_len {
                     let msg =
                         format!("values must be length {common_len},\n but FUN(X[[{}]]) result is length {len}", i + 1);
@@ -485,8 +482,19 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                         _ => {}
                     }
                 }
-                // INTEGER(val), REAL(val), LOGICAL(val): DATAPTR
-                cx.materialize(val)?;
+                let val = if val.bind(cx).is_package_altrep() {
+                    if common_len == 0 {
+                        return Ok(());
+                    }
+                    // R: apply.c:200-237: INTEGER(val)/REAL(val)/LOGICAL(val)/
+                    // RAW(val)/COMPLEX(val) (writable DATAPTR) for atomics,
+                    // STRING_ELT / VECTOR_ELT for STRSXP / VECSXP.
+                    t.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(val, true, o))?
+                } else {
+                    // INTEGER(val), REAL(val), LOGICAL(val): DATAPTR
+                    cx.materialize(val)?;
+                    val
+                };
                 match common_type {
                     CPLXSXP => buf.cplx.copy(cx, ans, off, val),
                     REALSXP => buf.real.copy(cx, ans, off, val),

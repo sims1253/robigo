@@ -169,66 +169,68 @@ fn nested_native_reentry_keeps_every_levels_objects() {
     });
 }
 
-/// `vapply` copies each value FUN returns into its answer as it comes; a
-/// package ALTREP value (which GNU R reads through its methods, and
-/// robigo-rt does not materialize yet) is robigo's error, not a panic, in
-/// both profiles, through the closure and the `.Internal`.
+/// `vapply` copies each value FUN returns into its answer using GNU R's
+/// accessors (`DATAPTR` for atomics, `ALTSTRING_ELT`/`ALTLIST_ELT` for
+/// character/list vectors), in both profiles, through the closure and the
+/// `.Internal`.
 #[test]
-fn vapply_of_a_package_altrep_result_is_not_implemented_yet() {
+fn vapply_of_a_package_altrep_result_dispatches_as_gnu_r_does() {
     booted(|| {
         for p in PROFILES {
             let mut s = Session::new(p);
             s.val("f <- function(i) .Call(\"rt_altrep_one\"); g <- function(...) .Internal(vapply(1:2, f, 0L, FALSE))");
             for src in ["vapply(1:2, f, 0L)", "g()"] {
                 let m = s.err(src);
-                assert!(m.contains("vapply() of a package ALTREP result of FUN"), "{p:?} {src}: {m}");
+                assert!(
+                    m.contains("cannot access data pointer for this ALTVEC object [class: rt_one, pkg: rtcapi]"),
+                    "{p:?} {src}: {m}"
+                );
             }
+            s.val("fs <- function(i) .Call(\"rt_altrep_str\", as.character(i)); gs <- function(...) .Internal(vapply(1:2, fs, \"\", FALSE))");
+            assert_eq!(s.val("vapply(1:2, fs, \"\")"), Val::Str(vec!["1".into(), "2".into()]), "{p:?}");
+            assert_eq!(s.val("gs()"), Val::Str(vec!["1".into(), "2".into()]), "{p:?}");
         }
     });
 }
 
-/// Printing or deparsing a package ALTREP vector (its length and elements
-/// are its C methods', M5's) is robigo's refusal, raised before the
-/// printers read standard storage: not a panic, in both profiles, at the
-/// top and inside a list.
+/// Printing, deparsing, `cat`, and `encodeString` of a package ALTREP vector
+/// read its length and elements through its C methods, in both profiles and
+/// under `gctorture`, at top level, inside lists, and in attributes/srcref.
 #[test]
-fn printing_a_package_altrep_vector_is_not_implemented_yet() {
+fn printing_deparsing_and_cat_of_a_package_altrep_vector_match_gnu_r() {
     booted(|| {
         for p in PROFILES {
             let mut s = Session::new(p);
             s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
-            for (src, want) in [
-                ("print(z)", "printing a package ALTREP vector (the object) is not implemented yet"),
-                ("print(list(a = z))", "printing a package ALTREP vector (the object) is not implemented yet"),
-                ("deparse(z)", "deparse of a package ALTREP vector (the object) is not implemented yet"),
-                ("cat(z)", "cat() of a package ALTREP vector is not implemented yet"),
-                ("cat(\"x\", fill = 20, labels = z)", "cat() of a package ALTREP vector is not implemented yet"),
-                ("cat(\"x\", \"y\", sep = z)", "cat() of a package ALTREP vector is not implemented yet"),
-                (
-                    ".Internal(encodeString(z, 0L, \"\", 0L, TRUE))",
-                    "encodeString() of a package ALTREP vector is not implemented yet",
-                ),
-                // as an attribute's value (names and dimnames go through the same
-                // check, print_value_rec's and deparse2buff's attribute walk)
-                (
-                    "x <- c(1, 2); attr(x, \"w\") <- z; print(x)",
-                    "printing a package ALTREP vector (its attribute 'w') is not implemented yet",
-                ),
-                (
-                    "x <- c(1, 2); attr(x, \"w\") <- z; deparse(x)",
-                    "deparse of a package ALTREP vector (its attribute 'w') is not implemented yet",
-                ),
-                // an S4 object's slots are not read: GNU R prints its line
-                // (below, not an error)
-                // a function's source text (useSource)
-                (
-                    "f <- quote(function(x) x); f[[4]] <- z; deparse(f, control = \"useSource\")",
-                    "deparse of a package ALTREP vector is not implemented yet",
-                ),
-            ] {
-                let m = s.err(src);
-                assert!(m.contains(want), "{p:?} {src}: {m}");
-            }
+            s.stdout();
+            s.val("print(z)");
+            assert_eq!(s.stdout(), "[1] \"ff\" \"10\"\n", "{p:?} print(z)");
+            s.val("print(list(a = z))");
+            assert_eq!(s.stdout(), "$a\n[1] \"ff\" \"10\"\n\n", "{p:?} print(list(a = z))");
+            assert_eq!(s.val("deparse(z)"), Val::Str(vec!["c(\"ff\", \"10\")".into()]), "{p:?} deparse(z)");
+            s.val("cat(z)");
+            assert_eq!(s.stdout(), "ff 10", "{p:?} cat(z)");
+            s.val("cat(\"x\", fill = 20, labels = z)");
+            assert_eq!(s.stdout(), "ff x\n", "{p:?} cat labels");
+            s.val("cat(\"x\", \"y\", sep = z)");
+            assert_eq!(s.stdout(), "xffy", "{p:?} cat sep");
+            assert_eq!(
+                s.val(".Internal(encodeString(z, 0L, \"\", 0L, TRUE))"),
+                Val::Str(vec!["ff".into(), "10".into()]),
+                "{p:?} encodeString"
+            );
+            s.val("x <- c(1, 2); attr(x, \"w\") <- z; print(x)");
+            assert_eq!(s.stdout(), "[1] 1 2\nattr(,\"w\")\n[1] \"ff\" \"10\"\n", "{p:?} print attr");
+            assert_eq!(
+                s.val("x <- c(1, 2); attr(x, \"w\") <- z; deparse(x)"),
+                Val::Str(vec!["structure(c(1, 2), w = c(\"ff\", \"10\"))".into()]),
+                "{p:?} deparse attr"
+            );
+            assert_eq!(
+                s.val("f <- quote(function(x) x); f[[4]] <- z; deparse(f, control = \"useSource\")"),
+                Val::Str(vec!["ff".into(), "10".into(), "".into()]),
+                "{p:?} deparse useSource"
+            );
             // an S4 object holding a package ALTREP vector in a slot prints as
             // GNU R prints it, without reading the slot
             // (robigo-rt has no asS4 yet: the bit is set from here)
@@ -243,7 +245,35 @@ fn printing_a_package_altrep_vector_is_not_implemented_yet() {
                 })
                 .unwrap();
             s.val("print(o)");
+            // Printing an environment with an ALTREP-valued attribute must not recurse.
+            s.val("e <- new.env(parent = emptyenv()); attr(e, \"w\") <- z; print(e)");
+            assert!(s.stdout().contains("attr(,\"w\")\n[1] \"ff\" \"10\"\n"), "{p:?} print env attr");
+            // identical(z, z) short-circuits on pointer equality without calling Length/Elt.
+            s.val(".Call(\"rt_altrep_length_calls\", z)");
+            assert_eq!(s.val("identical(z, z)"), Val::Lgl(vec![1]), "{p:?} identical(z, z)");
+            assert_eq!(s.val(".Call(\"rt_altrep_length_calls\", z)"), int(0), "{p:?} identical(z, z) calls");
         }
+    });
+}
+
+/// Serializing a list containing a package ALTREP whose `Serialized_state`
+/// allocates under moving GC + gctorture must restart cleanly without stale
+/// parent pointers and invoke `Serialized_state` only once per object.
+#[test]
+fn serialize_list_with_allocating_altrep_state_survives_moving_gc() {
+    booted(|| {
+        // SAFETY: isolated child process, single test thread, before isolate start.
+        unsafe {
+            std::env::set_var("ROBIGO_GC_MOVE", "1");
+            std::env::set_var("ROBIGO_GC_FREEZE", "0");
+        }
+        let mut s = Session::new(Profile::Eval);
+        s.val("a <- .Call(\"rt_altrep_ser_alloc\"); b <- list(a, c(3L, 4L))");
+        s.cx().gc_torture(1, 0);
+        assert_eq!(s.val("r <- serialize(b, NULL, version = 3L); u <- unserialize(r); u[[1]]"), Val::Int(vec![11, 22]));
+        assert_eq!(s.val("u[[2]]"), Val::Int(vec![3, 4]));
+        s.cx().gc_torture(0, 0);
+        assert_eq!(s.val(".Call(\"rt_altrep_length_calls\", a)"), int(1), "Serialized_state called once");
     });
 }
 
@@ -276,37 +306,37 @@ fn the_attribute_setters_read_a_package_altrep_length() {
                     int(2),
                 ),
                 ("y <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\")); dim(y) <- 2L; dim(y)", int(2)),
+                ("x <- c(1, 2); attr(x, \"names\") <- zi; names(x)", Val::Str(vec!["5".into(), "6".into()])),
+                (
+                    "m <- matrix(1:4, 2); dimnames(m) <- list(zi, NULL); dimnames(m)[[1]]",
+                    Val::Str(vec!["5".into(), "6".into()]),
+                ),
+                ("y <- z; names(y) <- c(\"a\", \"b\"); names(y)", Val::Str(vec!["a".into(), "b".into()])),
+                ("x <- c(1, 2); names(x) <- z; deparse(x)", Val::Str(vec!["c(ff = 1, \"10\" = 2)".into()])),
             ] {
                 assert_eq!(s.val(src), want, "{p:?} {src}");
             }
-            for (src, want) in [
-                // the case the print refusal could not reach before
-                (
-                    "dn <- list(c(\"a\", \"b\")); names(dn) <- .Call(\"rt_altrep_str\", \"axis\"); \
+            s.stdout();
+            s.val(
+                "dn <- list(c(\"a\", \"b\")); names(dn) <- .Call(\"rt_altrep_str\", \"axis\"); \
                  x <- 1:2; dim(x) <- 2L; dimnames(x) <- dn; print(x)",
-                    "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
-                ),
-                (
-                    "dn <- list(c(\"a\", \"b\"), NULL); names(dn) <- z; \
+            );
+            assert_eq!(s.stdout(), "axis\na b \n1 2 \n", "{p:?} 1d dimnames with altrep names");
+            s.val(
+                "dn <- list(c(\"a\", \"b\"), NULL); names(dn) <- z; \
                  m <- matrix(1:4, 2); dimnames(m) <- dn; print(m)",
-                    "printing a package ALTREP vector (the attribute 'names' of its attribute 'dimnames') is not implemented yet",
-                ),
+            );
+            assert_eq!(
+                s.stdout(),
+                "   10\nff  [,1] [,2]\n  a    1    3\n  b    2    4\n",
+                "{p:?} 2d dimnames with altrep names"
+            );
+            s.val("x <- c(1, 2); names(x) <- z; print(x)");
+            assert_eq!(s.stdout(), "ff 10 \n 1  2 \n", "{p:?} print with altrep names");
+            s.val("m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); print(m)");
+            assert_eq!(s.stdout(), "   [,1] [,2]\nff    1    3\n10    2    4\n", "{p:?} print with altrep dimnames");
+            for (src, want) in [
                 ("x <- c(1, 2); attr(x, \"names\") <- pairlist(z)", "incompatible 'names' argument"),
-                (
-                    "x <- c(1, 2); names(x) <- z; print(x)",
-                    "printing a package ALTREP vector (its attribute 'names') is not implemented yet",
-                ),
-                (
-                    "x <- c(1, 2); names(x) <- z; deparse(x)",
-                    "deparse of a package ALTREP vector (its attribute 'names') is not implemented yet",
-                ),
-                (
-                    "m <- matrix(1:4, 2); dimnames(m) <- list(z, NULL); print(m)",
-                    "printing a package ALTREP vector (an element of its attribute 'dimnames') is not implemented yet",
-                ),
-                // GNU R reads the elements
-                ("x <- c(1, 2); attr(x, \"names\") <- zi", "coercing a package ALTREP vector"),
-                ("m <- matrix(1:4, 2); dimnames(m) <- list(zi, NULL)", "coercing a package ALTREP vector"),
                 ("x <- c(1, 2, 3); names(x) <- z", "recycling package ALTREP names is not implemented yet"),
                 ("x <- pairlist(a = 1, b = 2); names(x) <- z", "package ALTREP names of a pairlist or call"),
                 ("x <- c(1, 2); class(x) <- z", "a package ALTREP class attribute is not implemented yet"),
@@ -316,8 +346,6 @@ fn the_attribute_setters_read_a_package_altrep_length() {
                     "d <- list(1:2); attr(d, \"row.names\") <- .Call(\"rt_altrep_real\", c(NA, -2))",
                     "row names from a package ALTREP double vector is not implemented yet",
                 ),
-                // a shared one is copied first (its Duplicate method)
-                ("y <- z; names(y) <- c(\"a\", \"b\")", "'duplicate' of an ALTREP object is not implemented yet"),
                 // the length GNU R reads, not 1
                 ("x <- 1; names(x) <- z", "'names' attribute [2] must be the same length as the vector [1]"),
                 (

@@ -409,7 +409,10 @@ exports! {
     (leaf), false => R_typeToChar;
     (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
     (entry 1), true => robigo_rtapi_dataptr_type_error robigo_rtapi_altvec_dataptr_or_null;
-    (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt;
+    (entry 2), true => robigo_rtapi_altinteger_elt robigo_rtapi_altreal_elt robigo_rtapi_altlogical_elt
+        robigo_rtapi_altraw_elt robigo_rtapi_altlist_elt;
+    (entry 3), true => robigo_rtapi_altcomplex_elt robigo_rtapi_altstring_set_elt robigo_rtapi_altlist_set_elt;
+    (entry 4), true => robigo_rtapi_inspect_subtree;
     (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error Rf_onintr;
     // memory.c
     (entry 2), true => Rf_allocVector Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE

@@ -294,7 +294,7 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     let xv = x.bind(cx);
     if crate::util::is_vector_atomic(xv) {
         if xv.is_package_altrep() {
-            return Err(not_yet(cx, Some(call), "is.unsorted() of a package ALTREP vector"));
+            return is_unsorted_package_altrep(cx, call, x, strictly != 0, out);
         }
         let r = if crate::coerce::xlength(xv) < 2 {
             Ok(false)
@@ -318,6 +318,62 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         });
     }
     cx.build_scalar(out, Lgl::NA)
+}
+
+/// `do_isunsorted` for a package ALTREP atomic vector: for `INTSXP` and
+/// `REALSXP`, consult `Is_sorted` (returning immediately on `KNOWN_UNSORTED`
+/// or `SORTED_INCR*`, and checking only endpoints for `SORTED_DECR*`, matching
+/// `sort.c:do_isunsorted`); otherwise materialize via `Elt` and check.
+// R: sort.c:do_isunsorted
+#[cold]
+#[inline(never)]
+fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly: bool, out: Out<'_>) -> RResult<()> {
+    let t = x.bind(cx).sexptype();
+    // R: sort.c:do_isunsorted: consult `Is_sorted` for INTSXP/REALSXP before
+    // checking `strictly` or `len < 2`.
+    if matches!(t, INTSXP | REALSXP) {
+        let sorted = cx.altrep_is_sorted(x)?;
+        if !strictly {
+            match sorted {
+                robigo_rtcore::altrep::KNOWN_UNSORTED => return cx.build_scalar(out, Lgl(1)),
+                robigo_rtcore::altrep::SORTED_INCR | robigo_rtcore::altrep::SORTED_INCR_NA_1ST => {
+                    return cx.build_scalar(out, Lgl(0));
+                }
+                robigo_rtcore::altrep::SORTED_DECR | robigo_rtcore::altrep::SORTED_DECR_NA_1ST => {
+                    let len = cx.altrep_length(x)?;
+                    if len < 2 {
+                        return cx.build_scalar(out, Lgl(0));
+                    }
+                    let all_eq = if t == INTSXP {
+                        let first = cx.altinteger_elt(x, 0)?;
+                        let last = cx.altinteger_elt(x, len - 1)?;
+                        first != i32::MIN && first == last
+                    } else {
+                        let first = cx.altreal_elt(x, 0)?;
+                        let last = cx.altreal_elt(x, len - 1)?;
+                        !first.is_nan() && first == last
+                    };
+                    return cx.build_scalar(out, Lgl((!all_eq) as i32));
+                }
+                _ => {}
+            }
+        }
+    }
+    let len = cx.altrep_length(x)?;
+    if len < 2 {
+        return cx.build_scalar(out, Lgl(0));
+    }
+    cx.scope(|cx, s| {
+        let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, false, o))?;
+        let mv = mat.bind(cx);
+        if mv.sexptype() == STRSXP && len > 1 {
+            crate::text::mark_icu_used(cx);
+        }
+        match is_unsorted(mv, strictly, cx.na_string(), cx.locale(), cx.icu_override()) {
+            Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
+            Err(e) => Err(e.raise(cx, call)),
+        }
+    })
 }
 
 static IS_UNSORTED: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("is.unsorted");

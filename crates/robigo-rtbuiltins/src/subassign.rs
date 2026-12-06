@@ -511,15 +511,16 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
 fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, None)?;
     let n = idx.len();
-    if rlength(cx, y.bind(cx)) > 1 && idx.iter().any(|ii| ii == NA_IDX) {
+    let y_len = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
+    if y_len > 1 && idx.iter().any(|ii| ii == NA_IDX) {
         return Err(cx.error("NAs are not allowed in subscripted assignments"));
     }
     let which = subassign_type_fix(cx, x, y, idx.stretch, 1, call, env)?;
     if n == 0 {
         return Ok(());
     }
-    let ny = rlength(cx, y.bind(cx));
-    let nx = x.bind(cx).len().unwrap_or(0);
+    let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
+    let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
     let xt = x.bind(cx).sexptype();
     if !matches!(xt, VECSXP | EXPRSXP) || y.bind(cx).sexptype() != NILSXP {
         if ny == 0 {
@@ -592,6 +593,9 @@ fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Ro
 /// skipped). `which` is one of the cases all three handle.
 // R: subassign.c:VectorAssign, MatrixAssign, ArrayAssign
 fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subscript, ny: usize) -> RResult<()> {
+    if x.bind(cx).is_package_altrep() || y.bind(cx).is_package_altrep() {
+        return assign_elements_package_altrep(cx, which, x, y, idx, ny);
+    }
     match which {
         1010 => cx.edit_pair::<Lgl, Lgl, _>(x, y, |px, py| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?,
         1310 => cx.edit_pair::<i32, Lgl, _>(x, y, |px, py| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy].0))?,
@@ -630,6 +634,126 @@ fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subs
         _ => unreachable!("robigo: assign_elements of case {which}"),
     }
     Ok(())
+}
+
+/// Package ALTREP slow path for [`assign_elements`]: writes through
+/// `ALTSTRING_SET_ELT` / `ALTLIST_SET_ELT` / writable `DATAPTR` (after
+/// duplicating `x` if shared) and materializes a package ALTREP RHS.
+// R: subassign.c:VectorAssign
+#[cold]
+#[inline(never)]
+fn assign_elements_package_altrep(
+    cx: &mut Cx,
+    which: i32,
+    x: Root<'_>,
+    y: Root<'_>,
+    idx: &Subscript,
+    ny: usize,
+) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let y =
+            if y.bind(cx).is_package_altrep() { s.capture(cx, |cx, o| cx.altrep_to_std_vec(y, false, o))? } else { y };
+        if !x.bind(cx).is_package_altrep() {
+            return assign_elements(cx, which, x, y, idx, ny);
+        }
+        if cx.shared(x.bind(cx)) {
+            let dup = s.capture(cx, |cx, o| cx.shallow_duplicate(x, o))?;
+            x.replace_from(cx, dup);
+            if !x.bind(cx).is_package_altrep() {
+                return assign_elements(cx, which, x, y, idx, ny);
+            }
+        }
+        match which {
+            1610 | 1613 | 1614 | 1615 | 1616 => {
+                // `subassign_type_fix` has already coerced `y` to STRSXP.
+                let mut pairs = Vec::new();
+                assign_loop(idx, ny, |ii, iy| pairs.push((ii, iy)));
+                for (ii, iy) in pairs {
+                    cx.scope(|cx, t| {
+                        let ch = t.root(cx, y.bind(cx).as_vector::<Char<'_>>().unwrap().get(iy).as_ref());
+                        cx.altstring_set_elt(x, ii, ch)
+                    })?;
+                }
+            }
+            1919 => {
+                let mut pairs = Vec::new();
+                assign_loop(idx, ny, |ii, iy| pairs.push((ii, iy)));
+                for (ii, iy) in pairs {
+                    cx.scope(|cx, t| {
+                        let el = t.root(cx, y.bind(cx).as_vector::<Ref<'_>>().unwrap().get(iy));
+                        cx.altlist_set_elt(x, ii, el)
+                    })?;
+                }
+            }
+            1010 => {
+                let py: Vec<Lgl> = y.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<Lgl>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?;
+            }
+            1310 => {
+                let py: Vec<Lgl> = y.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<i32>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy].0))?;
+            }
+            1313 => {
+                let py: Vec<i32> = y.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<i32>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?;
+            }
+            1410 => {
+                let py: Vec<Lgl> = y.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<f64>(x, |px| {
+                    assign_loop(idx, ny, |ii, iy| {
+                        px[ii] = if py[iy].0 == NA_INTEGER { NA_REAL } else { py[iy].0 as f64 }
+                    })
+                })?;
+            }
+            1413 => {
+                let py: Vec<i32> = y.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<f64>(x, |px| {
+                    assign_loop(idx, ny, |ii, iy| px[ii] = if py[iy] == NA_INTEGER { NA_REAL } else { py[iy] as f64 })
+                })?;
+            }
+            1414 => {
+                let py: Vec<f64> = y.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<f64>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?;
+            }
+            1510 => {
+                let py: Vec<Lgl> = y.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<Rcomplex>(x, |px| {
+                    assign_loop(idx, ny, |ii, iy| {
+                        let v = py[iy].0;
+                        px[ii] = Rcomplex { r: if v == NA_INTEGER { NA_REAL } else { v as f64 }, i: 0.0 }
+                    })
+                })?;
+            }
+            1513 => {
+                let py: Vec<i32> = y.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<Rcomplex>(x, |px| {
+                    assign_loop(idx, ny, |ii, iy| {
+                        let v = py[iy];
+                        px[ii] = Rcomplex { r: if v == NA_INTEGER { NA_REAL } else { v as f64 }, i: 0.0 }
+                    })
+                })?;
+            }
+            1514 => {
+                let py: Vec<f64> = y.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<Rcomplex>(x, |px| {
+                    assign_loop(idx, ny, |ii, iy| {
+                        let v = py[iy];
+                        px[ii] = Rcomplex { r: if robigo_text::is_na(v) { NA_REAL } else { v }, i: 0.0 }
+                    })
+                })?;
+            }
+            1515 => {
+                let py: Vec<Rcomplex> = y.bind(cx).as_vector::<Rcomplex>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<Rcomplex>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?;
+            }
+            2424 => {
+                let py: Vec<u8> = y.bind(cx).as_vector::<u8>().unwrap().as_slice().unwrap().to_vec();
+                cx.altvec_edit_atomic::<u8>(x, |px| assign_loop(idx, ny, |ii, iy| px[ii] = py[iy]))?;
+            }
+            _ => unreachable!("robigo: assign_elements_package_altrep of case {which}"),
+        }
+        Ok(())
+    })
 }
 
 /// `XLENGTH(y)` as `MatrixAssign` and `ArrayAssign` read it, with no type

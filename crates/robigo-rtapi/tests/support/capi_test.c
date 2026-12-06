@@ -605,6 +605,37 @@ SEXP rt_altrep_list(SEXP v)
     return new_counted(c, v);
 }
 
+/* Package ALTREP whose Serialized_state allocates a fresh vector (triggers GC
+   under gctorture/ROBIGO_GC_MOVE=1) and counts calls in data2. */
+static SEXP ser_alloc_state(SEXP x)
+{
+    SEXP n = R_altrep_data2(x);
+    INTEGER(n)[0]++;
+    SEXP st = PROTECT(allocVector(INTSXP, 2));
+    INTEGER(st)[0] = 11;
+    INTEGER(st)[1] = 22;
+    UNPROTECT(1);
+    return st;
+}
+static SEXP ser_alloc_unserialize(SEXP cls, SEXP state)
+{
+    return state;
+}
+
+SEXP rt_altrep_ser_alloc(void)
+{
+    R_altrep_class_t c = R_make_altinteger_class("rt_ser_alloc", "rtcapi", NULL);
+    R_set_altrep_Length_method(c, data1_length);
+    R_set_altrep_Serialized_state_method(c, ser_alloc_state);
+    R_set_altrep_Unserialize_method(c, ser_alloc_unserialize);
+    SEXP d1 = PROTECT(allocVector(INTSXP, 2));
+    INTEGER(d1)[0] = 11;
+    INTEGER(d1)[1] = 22;
+    SEXP r = new_counted(c, d1);
+    UNPROTECT(1);
+    return r;
+}
+
 /* ---- printing external pointers and weak references ------------------- */
 
 /* an external pointer to the address `addr` (a double), its tag and

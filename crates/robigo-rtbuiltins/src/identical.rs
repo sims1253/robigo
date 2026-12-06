@@ -291,6 +291,229 @@ fn as_flag(cx: &mut Cx, args: Args<'_>, i: usize, name: &str) -> RResult<bool> {
     Ok(v != 0)
 }
 
+const ALT_NOT_YET: &str = "identical() of a package ALTREP vector";
+
+/// Slow path for [`do_identical`] when [`compute_identical`] hits a package
+/// ALTREP vector (at top level, in a list/pairlist, or in attributes).
+/// Preserves GNU R's early exits (`x == y`, type mismatch, length mismatch)
+/// and uses read-only `DATAPTR` for atomic vectors (`identical.c`).
+// R: identical.c:R_compute_identical
+#[cold]
+#[inline(never)]
+fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
+    match compute_identical(cx, x.bind(cx), y.bind(cx), flags) {
+        Ok(b) => return Ok(b),
+        Err(NotYet(what)) if what == ALT_NOT_YET => {}
+        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
+    }
+    let (xv, yv) = (x.bind(cx), y.bind(cx));
+    if xv == yv {
+        return Ok(true);
+    }
+    let t = xv.sexptype();
+    if t != yv.sexptype() || xv.is_object() != yv.is_object() || xv.is_s4() != yv.is_s4() {
+        return Ok(false);
+    }
+    // Check attributes first (matching `compute_identical`).
+    let ignore_srcref = flags & IDENT_USE_SRCREF == 0;
+    let attr_as_set = flags & IDENT_ATTR_BY_ORDER == 0;
+    let same_attrs = cx.scope(|cx, s| {
+        let collect_attrs = |v: Ref<'_>| -> Vec<(Root<'_>, Root<'_>)> {
+            crate::attrib::attrs(v)
+                .filter(|a| !(ignore_srcref && t == CLOSXP && a.tag.name_bytes() == b"srcref"))
+                .map(|a| (s.root(cx, a.tag.as_ref()), s.root(cx, a.value)))
+                .collect()
+        };
+        let ax = collect_attrs(x.bind(cx));
+        let ay = collect_attrs(y.bind(cx));
+        if ax.len() != ay.len() {
+            return Ok(false);
+        }
+        if !attr_as_set {
+            for ((tx, vx), (ty, vy)) in ax.iter().zip(&ay) {
+                if !seql(cx, tx.bind(cx).as_sym().unwrap().name(cx), ty.bind(cx).as_sym().unwrap().name(cx)) {
+                    return Ok(false);
+                }
+                if !compute_identical_altrep(cx, *vx, *vy, flags)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for (tx, vx) in &ax {
+                let tname = tx.bind(cx).as_sym().unwrap().name_bytes();
+                let Some((_, vy)) = ay.iter().find(|(ty, _)| ty.bind(cx).as_sym().unwrap().name_bytes() == tname)
+                else {
+                    return Ok(false);
+                };
+                if !compute_identical_altrep(cx, *vx, *vy, flags)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    if !same_attrs {
+        return Ok(false);
+    }
+    match t {
+        VECSXP | EXPRSXP => {
+            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+            let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
+            if nx != ny {
+                return Ok(false);
+            }
+            for i in 0..nx {
+                let eq = cx.scope(|cx, s| {
+                    let ex = if x.bind(cx).is_package_altrep() {
+                        s.capture(cx, |cx, o| cx.altlist_elt(x, i, o))?
+                    } else {
+                        s.root(cx, x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i))
+                    };
+                    let ey = if y.bind(cx).is_package_altrep() {
+                        s.capture(cx, |cx, o| cx.altlist_elt(y, i, o))?
+                    } else {
+                        s.root(cx, y.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i))
+                    };
+                    compute_identical_altrep(cx, ex, ey, flags)
+                })?;
+                if !eq {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        LISTSXP | LANGSXP | DOTSXP => cx.scope(|cx, s| {
+            let p = s.root(cx, x.bind(cx));
+            let q = s.root(cx, y.bind(cx));
+            loop {
+                let pc = p.bind(cx).as_cons().is_some();
+                let qc = q.bind(cx).as_cons().is_some();
+                if !pc || !qc {
+                    return Ok(pc == qc);
+                }
+                let (pcar, pcdr, ptag, qcar, qcdr, qtag) = {
+                    let c = p.bind(cx).as_cons().unwrap();
+                    let d = q.bind(cx).as_cons().unwrap();
+                    (
+                        s.root(cx, c.car()),
+                        s.root(cx, c.cdr()),
+                        s.root(cx, c.tag()),
+                        s.root(cx, d.car()),
+                        s.root(cx, d.cdr()),
+                        s.root(cx, d.tag()),
+                    )
+                };
+                if !compute_identical_altrep(cx, pcar, qcar, flags)? {
+                    return Ok(false);
+                }
+                let tags_eq = match (ptag.bind(cx).as_sym(), qtag.bind(cx).as_sym()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => seql(cx, a.name(cx), b.name(cx)),
+                    _ => false,
+                };
+                if !tags_eq {
+                    return Ok(false);
+                }
+                p.replace_from(cx, pcdr);
+                q.replace_from(cx, qcdr);
+            }
+        }),
+        LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP => {
+            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+            let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
+            if nx != ny {
+                return Ok(false);
+            }
+            // Compare elements via read-only DATAPTR (atomics) or ALTSTRING_ELT (STRSXP),
+            // without attributes (already compared above).
+            cx.scope(|cx, s| {
+                let mx = if x.bind(cx).is_package_altrep() {
+                    s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(x, false, o))?
+                } else {
+                    x
+                };
+                let my = if y.bind(cx).is_package_altrep() {
+                    s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(y, false, o))?
+                } else {
+                    y
+                };
+                // Strip attributes on a temporary view? No: `mx`/`my` from `altrep_to_std_vec_dataptr`
+                // have no attributes, while a non-ALTREP `x`/`y` might. Compare elements directly.
+                let (a, b) = (mx.bind(cx), my.bind(cx));
+                let num_eq = flags & IDENT_NUM_AS_BITS == 0;
+                let single_na = flags & IDENT_NA_AS_BITS == 0;
+                Ok(match (a.view(), b.view()) {
+                    (View::Lgl(a), View::Lgl(b)) => a.elements() == b.elements(),
+                    (View::Int(a), View::Int(b)) => a.elements() == b.elements(),
+                    (View::Raw(a), View::Raw(b)) => a.as_slice() == b.as_slice() && a.as_slice().is_some(),
+                    (View::Real(a), View::Real(b)) => {
+                        let (a, b) = (a.elements(), b.elements());
+                        !a.iter().zip(b.iter()).any(|(&p, &q)| ne_with_nan(p, q, num_eq, single_na))
+                    }
+                    (View::Cplx(a), View::Cplx(b)) => {
+                        let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+                        !a.iter().zip(b).any(|(p, q)| {
+                            ne_with_nan(p.r, q.r, num_eq, single_na) || ne_with_nan(p.i, q.i, num_eq, single_na)
+                        })
+                    }
+                    (View::Str(a), View::Str(b)) => {
+                        let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+                        let na = cx.na_string();
+                        a.iter().zip(b).all(|(&p, &q)| {
+                            let (n1, n2) = (p == na, q == na);
+                            !(n1 ^ n2) && (n1 && n2 || seql(cx, p, q))
+                        })
+                    }
+                    _ => false,
+                })
+            })
+        }
+        CLOSXP => cx.scope(|cx, s| {
+            let (View::Closure(a), View::Closure(b)) = (x.bind(cx).view(), y.bind(cx).view()) else {
+                return Ok(false);
+            };
+            let (fa, fb) = (s.root(cx, a.formals()), s.root(cx, b.formals()));
+            let (ba, bb) = if flags & IDENT_USE_BYTECODE == 0 {
+                (s.root(cx, crate::bytecode::expr(cx, a.body())), s.root(cx, crate::bytecode::expr(cx, b.body())))
+            } else {
+                let a_bc = a.body().sexptype() == BCODESXP || a.is_bytecode();
+                let b_bc = b.body().sexptype() == BCODESXP || b.is_bytecode();
+                if a_bc != b_bc {
+                    return Ok(false);
+                }
+                if a_bc && (a.body().sexptype() != BCODESXP || b.body().sexptype() != BCODESXP) {
+                    (s.root(cx, crate::bytecode::expr(cx, a.body())), s.root(cx, crate::bytecode::expr(cx, b.body())))
+                } else {
+                    (s.root(cx, a.body()), s.root(cx, b.body()))
+                }
+            };
+            let env_eq = flags & IDENT_USE_CLOENV == 0 || a.env() == b.env();
+            Ok(compute_identical_altrep(cx, fa, fb, flags)? && compute_identical_altrep(cx, ba, bb, flags)? && env_eq)
+        }),
+        BCODESXP => cx.scope(|cx, s| {
+            let (View::Bytecode(a), View::Bytecode(b)) = (x.bind(cx).view(), y.bind(cx).view()) else {
+                return Ok(false);
+            };
+            let (ca, cb) = (s.root(cx, a.code()), s.root(cx, b.code()));
+            let (ea, eb) = (s.root(cx, a.expr()), s.root(cx, b.expr()));
+            let (ka, kb) = (s.root(cx, a.consts()), s.root(cx, b.consts()));
+            Ok(compute_identical_altrep(cx, ca, cb, flags)?
+                && compute_identical_altrep(cx, ea, eb, flags)?
+                && compute_identical_altrep(cx, ka, kb, flags)?)
+        }),
+        BUILTINSXP | SPECIALSXP => Ok(false),
+        ENVSXP | SYMSXP | WEAKREFSXP => Ok(x.bind(cx) == y.bind(cx)),
+        EXTPTRSXP => {
+            let (View::ExtPtr(a), View::ExtPtr(b)) = (x.bind(cx).view(), y.bind(cx).view()) else {
+                return Ok(false);
+            };
+            Ok(if flags & IDENT_EXTPTR_AS_REF != 0 { x.bind(cx) == y.bind(cx) } else { a.addr() == b.addr() })
+        }
+        PROMSXP => Err(crate::util::not_yet(cx, None, "identical() of promises (substitute)")),
+        _ => Ok(true),
+    }
+}
+
 /// `.Internal(identical(x, y, num.eq, single.NA, attrib.as.set,
 /// ignore.bytecode, ignore.environment, ignore.srcref, extptr.as.ref))`.
 // R: identical.c:do_identical
@@ -327,6 +550,7 @@ pub fn do_identical(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>
     let r = compute_identical(cx, args.get(cx, 0), args.get(cx, 1), flags);
     let ans = match r {
         Ok(b) => b,
+        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, args.root(0), args.root(1), flags)?,
         Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
     };
     cx.build_scalar(out, Lgl(ans as i32))

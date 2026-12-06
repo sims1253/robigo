@@ -231,6 +231,7 @@ pub(crate) fn install(cx: &mut Cx) {
         found: Default::default(),
         ccallables: Default::default(),
     });
+    cx.set_ext(robigo_rt::inspect::InspectSubtreeHook(crate::altrep::robigo_rtapi_inspect_subtree));
     let mut h = cx.hooks();
     h.has_native_symbol = has_symbol;
     cx.install_hooks(h);

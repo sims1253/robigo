@@ -142,9 +142,7 @@ pub(super) fn compcases(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Se
             if nt > 0 {
                 for it in 0..nt {
                     let elt = if item.bind(cx).is_altrep() {
-                        let raw = cx.altlist_elt(item, it)?;
-                        // SAFETY: `altlist_elt` returns a live SEXP of this isolate.
-                        s.root(cx, unsafe { Ref::from_sexp(raw, cx) })
+                        s.capture(cx, |cx, o| cx.altlist_elt(item, it, o))?
                     } else {
                         let lv = item.bind(cx).as_vector::<Ref<'_>>().unwrap();
                         s.root(cx, lv.get(it))
@@ -197,9 +195,7 @@ pub(super) fn compcases(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Se
             let nt = xlength(cx, item)?;
             for it in 0..nt {
                 let elt = if item.bind(cx).is_altrep() {
-                    let raw = cx.altlist_elt(item, it)?;
-                    // SAFETY: `altlist_elt` returns a live SEXP of this isolate.
-                    s.root(cx, unsafe { Ref::from_sexp(raw, cx) })
+                    s.capture(cx, |cx, o| cx.altlist_elt(item, it, o))?
                 } else {
                     let lv = item.bind(cx).as_vector::<Ref<'_>>().unwrap();
                     s.root(cx, lv.get(it))

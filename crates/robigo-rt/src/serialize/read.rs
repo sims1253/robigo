@@ -1702,12 +1702,84 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 return Ok(res.bind(cx).sexp());
             }
             let Some(class) = robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t) else {
-                let msg = format!(
-                    "robigo: unserializing an ALTREP object of class '{}' from package '{}' is not implemented yet",
-                    String::from_utf8_lossy(&cls),
-                    String::from_utf8_lossy(&pkg)
-                );
-                return Err(self.inp.error(cx, &msg));
+                // Package ALTREP: R: altrep.c:ALTREP_UNSERIALIZE_EX
+                let (csym, psym) = {
+                    let i = info.bind(cx).as_cons().unwrap();
+                    let rest = i.cdr().as_cons().unwrap();
+                    (s.root(cx, i.car()), s.root(cx, rest.car()))
+                };
+                let mut found = cx.lookup_altrep_class(csym.bind(cx), psym.bind(cx)).map(|c| s.root(cx, c));
+                if found.is_none() {
+                    // R: altrep.c:ALTREP_UNSERIALIZE_CLASS: call getNamespace(pname)
+                    // inside tryCatch(..., error = function(e) NULL), propagating any
+                    // non-error exit (interrupt/restart), then retry the registry lookup.
+                    cx.scope(|cx, ns_s| {
+                        let pname = ns_s.capture(cx, |cx, o| {
+                            cx.build(o, |cx| {
+                                let ch = psym.bind(cx).as_sym().unwrap().name(cx);
+                                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                                v.set(0, ch);
+                                Ok(v.finish().into())
+                            })
+                        })?;
+                        let try_catch =
+                            ns_s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"tryCatch")?.into())))?;
+                        let get_ns =
+                            ns_s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"getNamespace")?.into())))?;
+                        let err_sym = ns_s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"error")?.into())))?;
+                        let fn_sym =
+                            ns_s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"function")?.into())))?;
+                        let e_sym = ns_s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"e")?.into())))?;
+                        let call = ns_s.capture(cx, |cx, o| {
+                            cx.build(o, |cx| {
+                                let nil = cx.nil();
+                                let miss = cx.missing_arg();
+                                let formals = cx.cons_tagged(miss, nil, e_sym.bind(cx).as_sym().unwrap())?;
+                                let fn_args = cx.cons(formals, cx.cons(nil, nil)?)?;
+                                let handler = cx.lcons(fn_sym.bind(cx), fn_args)?;
+                                let ns_call = cx.lcons(get_ns.bind(cx), cx.cons(pname.bind(cx), nil)?)?;
+                                let tc_args = cx.cons(
+                                    ns_call,
+                                    cx.cons_tagged(handler, nil, err_sym.bind(cx).as_sym().unwrap())?,
+                                )?;
+                                cx.lcons(try_catch.bind(cx), tc_args)
+                            })
+                        })?;
+                        let base = ns_s.root(cx, cx.base_env());
+                        let out = ns_s.out(cx);
+                        crate::eval(cx, call, base, out)
+                    })?;
+                    found = cx.lookup_altrep_class(csym.bind(cx), psym.bind(cx)).map(|c| s.root(cx, c));
+                }
+                let Some(class_root) = found else {
+                    match t {
+                        LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP => {
+                            let msg = format!(
+                                "cannot unserialize ALTVEC object of class '{}' from package '{}'; returning length zero vector",
+                                String::from_utf8_lossy(&cls),
+                                String::from_utf8_lossy(&pkg)
+                            );
+                            cx.warning(&msg)?;
+                            // SAFETY: allocating an empty standard vector of type `t`.
+                            return cx.retry_alloc(|cx| cx.alloc_vector_raw(t, 0));
+                        }
+                        _ => return Err(self.inp.error(cx, "cannot unserialize this ALTREP object")),
+                    }
+                };
+                // SAFETY: `class_root` is a registered ALTREP class object.
+                let rtype = unsafe { robigo_rtcore::altrep::class_base_type(class_root.bind(cx).sexp()) };
+                if t != rtype {
+                    let msg = format!(
+                        "serialized class '{}' from package '{}' has type {}; registered class has type {}",
+                        String::from_utf8_lossy(&cls),
+                        String::from_utf8_lossy(&pkg),
+                        robigo_rtbuiltins::util::sexptype2char(t),
+                        robigo_rtbuiltins::util::sexptype2char(rtype),
+                    );
+                    cx.warning(&msg)?;
+                }
+                let res = s.capture(cx, |cx, o| cx.altrep_unserialize_ex(class_root, state, attr, objf, levs, o))?;
+                return Ok(res.bind(cx).sexp());
             };
             // COMPACT_INTSEQ_SERIALIZED_STATE_*: an INTSXP or REALSXP of three
             let seq = |cx: &Cx| -> Option<(f64, f64, f64)> {

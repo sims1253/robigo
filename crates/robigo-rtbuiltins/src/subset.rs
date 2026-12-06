@@ -186,6 +186,9 @@ fn vector_subset(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out
 /// [`vector_subset`] by the subscript `s` (after the matrix-index case).
 fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, Some(call))?;
+    if x.bind(cx).is_package_altrep() {
+        return vector_subset_package_altrep(cx, x, &idx, call, out);
+    }
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let r = extract_subset(cx, xv, &idx)?;
@@ -209,6 +212,167 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
             a.install(Attr { tag: sr.tag, value: extract_subset(cx, sr.value, &idx)? });
         }
         set_attrs(cx, r, &a)
+    })
+}
+
+/// Subsetting a package ALTREP vector: try `ALTVEC_EXTRACT_SUBSET(x, indx, call)`
+/// first; if NULL, allocate the result vector and fill via `Elt` for each
+/// in-bounds non-NA index (`EXTRACT_SUBSET_LOOP`).
+// R: subset.c:ExtractSubset (ALTVEC_EXTRACT_SUBSET)
+#[cold]
+#[inline(never)]
+fn vector_subset_package_altrep(
+    cx: &mut Cx,
+    x: Root<'_>,
+    idx: &Subscript,
+    call: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let nx = cx.altrep_length(x)?;
+    let n = idx.len();
+    cx.scope(|cx, s| {
+        let indx = s.capture(cx, |cx, o| {
+            let need_real = (0..n).any(|i| {
+                let p = idx.get(i);
+                p != subscript::NA_IDX && p > i32::MAX as i64
+            });
+            if need_real {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    let p = idx.get(i);
+                    v.push(if p == subscript::NA_IDX { robigo_text::NA_REAL } else { p as f64 });
+                }
+                cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into()))
+            } else {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    let p = idx.get(i);
+                    v.push(if p == subscript::NA_IDX { i32::MIN } else { p as i32 });
+                }
+                cx.build(o, |cx| Ok(cx.alloc_copy(&v)?.finish().into()))
+            }
+        })?;
+        let ex = s.out(cx);
+        let exr = ex.root();
+        let ansr = if cx.altvec_extract_subset(x, indx, call, ex)? {
+            exr
+        } else {
+            let ans = s.out(cx);
+            let ansr = ans.root();
+            let mode = x.bind(cx).sexptype();
+            match mode {
+                INTSXP => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            vals.push(cx.altinteger_elt(x, p as usize - 1)?);
+                        } else {
+                            vals.push(i32::MIN);
+                        }
+                    }
+                    cx.build(ans, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))?;
+                }
+                LGLSXP => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            vals.push(Lgl(cx.altlogical_elt(x, p as usize - 1)?));
+                        } else {
+                            vals.push(Lgl(i32::MIN));
+                        }
+                    }
+                    cx.build(ans, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))?;
+                }
+                REALSXP => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            vals.push(cx.altreal_elt(x, p as usize - 1)?);
+                        } else {
+                            vals.push(robigo_text::NA_REAL);
+                        }
+                    }
+                    cx.build(ans, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))?;
+                }
+                RAWSXP => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            vals.push(cx.altraw_elt(x, p as usize - 1)?);
+                        } else {
+                            vals.push(0);
+                        }
+                    }
+                    cx.build(ans, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))?;
+                }
+                CPLXSXP => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            vals.push(cx.altcomplex_elt(x, p as usize - 1)?);
+                        } else {
+                            vals.push(Rcomplex { r: robigo_text::NA_REAL, i: robigo_text::NA_REAL });
+                        }
+                    }
+                    cx.build(ans, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))?;
+                }
+                STRSXP => {
+                    cx.build(ans, |cx| Ok(cx.alloc_vector::<Char<'_>>(n)?.finish().into()))?;
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            cx.scope(|cx, t| {
+                                let ch = t.capture(cx, |cx, o| cx.altstring_elt_root(x, p as usize - 1, o))?;
+                                cx.owned_list(ansr)?.set(i, ch);
+                                Ok(())
+                            })?;
+                        } else {
+                            cx.scope(|cx, t| {
+                                let na = t.root(cx, cx.na_string().as_ref());
+                                cx.owned_list(ansr)?.set(i, na);
+                                Ok(())
+                            })?;
+                        }
+                    }
+                }
+                VECSXP => {
+                    cx.build(ans, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into()))?;
+                    for i in 0..n {
+                        let p = idx.get(i);
+                        if p != subscript::NA_IDX && p >= 1 && (p as usize) <= nx {
+                            cx.scope(|cx, t| {
+                                let el = t.capture(cx, |cx, o| cx.altlist_elt(x, p as usize - 1, o))?;
+                                cx.owned_list(ansr)?.set(i, el);
+                                Ok(())
+                            })?;
+                        }
+                    }
+                }
+                _ => return Err(util::not_yet(cx, Some(call), "'[' of this ALTREP type")),
+            }
+            ansr
+        };
+        // Attach subsetted names / srcref if present on `x`.
+        if ansr.bind(cx).sexptype() != NILSXP {
+            let names = attrib::names(x.bind(cx)).map(|nm| s.root(cx, nm));
+            if let Some(nm) = names {
+                let sub_nm = s.capture(cx, |cx, o| {
+                    if nm.bind(cx).is_package_altrep() {
+                        vector_subset_package_altrep(cx, nm, idx, call, o)
+                    } else {
+                        cx.build(o, |cx| extract_subset(cx, nm.bind(cx), idx))
+                    }
+                })?;
+                set_attrib(cx, ansr, b"names", sub_nm)?;
+            }
+        }
+        out.set(cx, ansr.bind(cx));
+        Ok(())
     })
 }
 
@@ -363,16 +527,13 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         return Err(util::not_yet(cx, Some(call), "'[' without an object"));
     };
     let xr = args.root(xpos);
-    let (t, is_vec, altrep) = {
+    let (t, is_vec) = {
         let x = xr.bind(cx);
-        (x.sexptype(), attrib::is_vector(x), x.is_package_altrep())
+        (x.sexptype(), attrib::is_vector(x))
     };
     if t == NILSXP {
         out.set(cx, cx.nil());
         return Ok(());
-    }
-    if altrep {
-        return Err(util::not_yet(cx, Some(call), "'[' of an ALTREP vector"));
     }
     let nsubs = subs.len();
     cx.scope(|cx, s| {
@@ -762,9 +923,6 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         if !(attrib::is_vector(x) || matches!(x.sexptype(), LISTSXP | LANGSXP)) {
             return Err(subscript::not_subsettable(cx, Some(call), xr));
         }
-        if x.is_package_altrep() {
-            return Err(util::not_yet(cx, Some(call), "'[[' of an ALTREP vector"));
-        }
         let offset = if nsubs == 1 {
             let thesub = args.root(subs[0]);
             let len = thesub.bind(cx).len().unwrap_or(0);
@@ -780,10 +938,11 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             // R: subset.c:1062-1065: xlength(x) (1 for non-vectors such as closures
             // reached by recursive indexing).
-            if xr.bind(cx).is_package_altrep() {
-                return Err(util::not_yet(cx, Some(call), "'[[' of an ALTREP vector"));
-            }
-            let nx = crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0);
+            let nx = if xr.bind(cx).is_package_altrep() {
+                cx.altrep_length(xr)?
+            } else {
+                crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0)
+            };
             let (off, warnings) = {
                 let cx = &*cx;
                 let xv = xr.bind(cx);
@@ -862,6 +1021,9 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             return Err(
                 cx.error(&format!("invalid type/length ({}/1) in vector allocation", crate::util::type2char(ty)))
             );
+        }
+        if xr.bind(cx).is_package_altrep() {
+            return cx.altrep_elt_scalar(xr, offset, out);
         }
         cx.build(out, |cx| {
             let xv = xr.bind(cx);

@@ -809,6 +809,18 @@ pub fn make_subscript(
         /// a name `x` lacks: its index in the subscript
         BoundsName(usize),
     }
+    let (nx, s_eff_owned) = if x.bind(cx).is_package_altrep() || s.bind(cx).is_package_altrep() {
+        let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+        (nx, s.bind(cx).is_package_altrep())
+    } else {
+        (x.bind(cx).len().unwrap_or(0), false)
+    };
+    if s_eff_owned {
+        return cx.scope(|cx, sc| {
+            let smat = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))?;
+            make_subscript(cx, x, smat, can_stretch, call)
+        });
+    }
     let r = {
         let cx = &*cx;
         let (xv, sv) = (x.bind(cx), s.bind(cx));
@@ -816,10 +828,7 @@ pub fn make_subscript(
         let ok = attrib::is_vector(xv) || matches!(xt, NILSXP | LISTSXP | LANGSXP);
         if !ok {
             Err(E::Msg("subscripting on non-vector".into()))
-        } else if sv.is_package_altrep() || xv.is_package_altrep() {
-            Err(E::Msg("robigo: subscripting with an ALTREP object is not implemented yet".into()))
         } else {
-            let nx = xv.len().unwrap_or(0);
             match sv.view() {
                 // the simple index: no copy (an attribute does not matter here)
                 View::Int(v) if v.len() == 1 && v.get(0) > 0 && v.get(0) as usize <= nx => {
