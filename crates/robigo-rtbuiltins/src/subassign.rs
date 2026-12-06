@@ -507,20 +507,31 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
     vector_assign_by(cx, call, x, s, y, env)
 }
 
+#[cold]
+#[inline(never)]
+fn rlength_altrep(cx: &mut Cx, r: Root<'_>) -> RResult<usize> {
+    let v = r.bind(cx);
+    if v.is_package_altrep() { cx.altrep_length(r) } else { Ok(rlength(cx, v)) }
+}
+
+#[inline(always)]
+fn rlength_fast(cx: &mut Cx, r: Root<'_>) -> RResult<usize> {
+    let v = r.bind(cx);
+    if !v.is_altrep() { Ok(rlength(cx, v)) } else { rlength_altrep(cx, r) }
+}
+
 /// [`vector_assign`] by the subscript `s` (after the matrix-index case).
 fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, None)?;
     let n = idx.len();
-    let y_len = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
-    if y_len > 1 && idx.iter().any(|ii| ii == NA_IDX) {
+    if rlength_fast(cx, y)? > 1 && idx.iter().any(|ii| ii == NA_IDX) {
         return Err(cx.error("NAs are not allowed in subscripted assignments"));
     }
     let which = subassign_type_fix(cx, x, y, idx.stretch, 1, call, env)?;
     if n == 0 {
         return Ok(());
     }
-    let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
-    let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+    let ny = rlength_fast(cx, y)?;
     let xt = x.bind(cx).sexptype();
     if !matches!(xt, VECSXP | EXPRSXP) || y.bind(cx).sexptype() != NILSXP {
         if ny == 0 {
@@ -564,6 +575,7 @@ fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Ro
         }
         // the names of the new elements (makeSubscript's use.names)
         if let Some(newnames) = &idx.use_names {
+            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
             let has = attrib::names(x.bind(cx)).is_some();
             let names = if has {
                 sc.root(cx, attrib::names(x.bind(cx)).unwrap())

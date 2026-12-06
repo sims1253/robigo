@@ -1566,50 +1566,63 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
         Tag::Logical => (s.as_int().unwrap(), 1, true),
         Tag::Int => (s.as_int().unwrap(), 1, false),
         Tag::Real => (ops::as_lgl(Num::Real(s.as_real().unwrap())), 1, false),
-        _ => {
-            // SAFETY: a register's object is live.
-            let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
-            let len = match x.len() {
-                Some(n) => n,
-                None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
-                None => match x.sexptype() {
-                    NILSXP => 0,
-                    LISTSXP | LANGSXP | DOTSXP => {
-                        let mut n = 0usize;
-                        let mut c = x;
-                        while let Some(cell) = c.as_cons() {
-                            n += 1;
-                            c = cell.cdr();
-                        }
-                        n
-                    }
-                    ENVSXP => match x.view() {
-                        robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
-                        _ => 1,
-                    },
-                    _ => 1,
-                },
-            };
-            if len > 1 {
-                // SAFETY: a live constant.
-                let c = unsafe { act.scratch(R_SCRATCH, call) };
-                return Err(cx.error_call(Some(c), "the condition has length > 1"));
-            }
-            let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
-            (cond, len, x.sexptype() == LGLSXP)
-        }
+        _ => return as_logical_no_na_boxed(cx, act, r, call),
     };
     if cond == ops::NA_LOGICAL {
-        let msg = if len == 0 {
-            "argument is of length zero"
-        } else if is_lgl {
-            "missing value where TRUE/FALSE needed"
-        } else {
-            "argument is not interpretable as logical"
-        };
+        return as_logical_no_na_err(cx, act, call, len, is_lgl);
+    }
+    Ok(cond != 0)
+}
+
+#[cold]
+#[inline(never)]
+fn as_logical_no_na_err(cx: &mut Cx, act: &Act, call: Sexp, len: usize, is_lgl: bool) -> RResult<bool> {
+    let msg = if len == 0 {
+        "argument is of length zero"
+    } else if is_lgl {
+        "missing value where TRUE/FALSE needed"
+    } else {
+        "argument is not interpretable as logical"
+    };
+    // SAFETY: a live constant.
+    let c = unsafe { act.scratch(R_SCRATCH, call) };
+    Err(cx.error_call(Some(c), msg))
+}
+
+#[cold]
+#[inline(never)]
+fn as_logical_no_na_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
+    // SAFETY: a register's object is live.
+    let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
+    let len = match x.len() {
+        Some(n) => n,
+        None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
+        None => match x.sexptype() {
+            NILSXP => 0,
+            LISTSXP | LANGSXP | DOTSXP => {
+                let mut n = 0usize;
+                let mut c = x;
+                while let Some(cell) = c.as_cons() {
+                    n += 1;
+                    c = cell.cdr();
+                }
+                n
+            }
+            ENVSXP => match x.view() {
+                robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
+                _ => 1,
+            },
+            _ => 1,
+        },
+    };
+    if len > 1 {
         // SAFETY: a live constant.
         let c = unsafe { act.scratch(R_SCRATCH, call) };
-        return Err(cx.error_call(Some(c), msg));
+        return Err(cx.error_call(Some(c), "the condition has length > 1"));
+    }
+    let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
+    if cond == ops::NA_LOGICAL {
+        return as_logical_no_na_err(cx, act, call, len, x.sexptype() == LGLSXP);
     }
     Ok(cond != 0)
 }
@@ -2321,6 +2334,7 @@ fn for_prep_factor(cx: &mut Cx, act: &Act, a: Reg) -> RResult<()> {
 /// become (sequence or pairlist node, index, length, loop value, binding
 /// cell).
 // R: eval.c:do_for
+#[inline(never)]
 fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
     let val = boxed(cx, act, a)?;
     // SAFETY: a register's object is live.

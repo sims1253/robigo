@@ -449,12 +449,18 @@ entry! {
     /// `ALTLOGICAL_ELT(x, i)`.
     // R: altrep.c:ALTLOGICAL_ELT
     [2] fn robigo_rtapi_altlogical_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlogical_elt: negative index"));
+        }
         cx.altlogical_elt(x, i as usize)
     }
 
     /// `ALTRAW_ELT(x, i)`.
     // R: altrep.c:ALTRAW_ELT
     [2] fn robigo_rtapi_altraw_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altraw_elt: negative index"));
+        }
         Ok(cx.altraw_elt(x, i as usize)? as c_int)
     }
 
@@ -476,6 +482,9 @@ entry! {
     /// `ALTSTRING_SET_ELT(x, i, v)`.
     // R: altrep.c:ALTSTRING_SET_ELT
     [3] fn robigo_rtapi_altstring_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altstring_set_elt: negative index"));
+        }
         cx.altstring_set_elt(x, i as usize, v)?;
         Ok(0)
     }
@@ -483,6 +492,9 @@ entry! {
     /// `ALTLIST_ELT(x, i)`.
     // R: altrep.c:ALTLIST_ELT
     [2] fn robigo_rtapi_altlist_elt(x: Sexp, i: isize) -> Sexp => |cx, s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlist_elt: negative index"));
+        }
         let el = s.capture(cx, |cx, o| cx.altlist_elt(x, i as usize, o))?;
         Ok(el.bind(cx).sexp())
     }
@@ -490,6 +502,9 @@ entry! {
     /// `ALTLIST_SET_ELT(x, i, v)`.
     // R: altrep.c:ALTLIST_SET_ELT
     [3] fn robigo_rtapi_altlist_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlist_set_elt: negative index"));
+        }
         cx.altlist_set_elt(x, i as usize, v)?;
         Ok(0)
     }

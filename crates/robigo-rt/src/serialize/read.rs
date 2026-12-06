@@ -1703,8 +1703,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             // R: altclasses.c:deferred_string_Unserialize (base::deferred_string)
             if pkg == b"base" && cls.as_slice() == b"deferred_string" && t == STRSXP {
-                let Some(arg) = state.bind(cx).as_cons().map(|c| s.root(cx, c.car())) else {
-                    return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
+                let arg = match state.bind(cx).as_cons() {
+                    Some(c) => s.root(cx, c.car()),
+                    // R <= 4.4 serialized the data vector itself as the state.
+                    None => s.root(cx, state.bind(cx)),
                 };
                 if !matches!(arg.bind(cx).sexptype(), INTSXP | REALSXP) {
                     return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));

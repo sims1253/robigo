@@ -668,6 +668,29 @@ impl Cx {
         Ok(true)
     }
 
+    /// Validate `x` is a package ALTREP of one of `expected` types and (when
+    /// `check_bounds` is true) that `i < altrep_length(x)`.
+    fn check_package_altrep_elt(
+        &mut self,
+        x: Root<'_>,
+        expected: &[u8],
+        i: usize,
+        check_bounds: bool,
+        name: &str,
+    ) -> RResult<()> {
+        let xv = x.bind(self);
+        if !xv.is_package_altrep() || !expected.contains(&xv.sexptype()) {
+            return Err(self.error(&format!("{name}: expected a package ALTREP vector of matching type")));
+        }
+        if check_bounds {
+            let len = self.altrep_length(x)?;
+            if i >= len {
+                return Err(self.error(&format!("{name}: index {i} out of bounds (length {len})")));
+            }
+        }
+        Ok(())
+    }
+
     /// GNU R's `ALTINTEGER_ELT(x, i)` / `ALTLOGICAL_ELT(x, i)` for a package
     /// ALTREP object (INTSXP or LGLSXP).
     // R: altrep.c:ALTINTEGER_ELT, ALTLOGICAL_ELT
@@ -676,8 +699,9 @@ impl Cx {
     pub fn altinteger_elt(&mut self, x: Root<'_>, i: usize) -> RResult<i32> {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
+            self.check_package_altrep_elt(x, &[INTSXP, LGLSXP], i, true, "altinteger_elt")?;
             let p = self.altvec_dataptr(x, false)? as *const i32;
-            // SAFETY: `p` is the materialized INTSXP/LGLSXP data pointer; `i` is in bounds.
+            // SAFETY: `p` is the materialized INTSXP/LGLSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
@@ -704,8 +728,9 @@ impl Cx {
     pub fn altreal_elt(&mut self, x: Root<'_>, i: usize) -> RResult<f64> {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
+            self.check_package_altrep_elt(x, &[REALSXP], i, true, "altreal_elt")?;
             let p = self.altvec_dataptr(x, false)? as *const f64;
-            // SAFETY: `p` is the materialized REALSXP data pointer; `i` is in bounds.
+            // SAFETY: `p` is the materialized REALSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
@@ -722,10 +747,11 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altraw_elt(&mut self, x: Root<'_>, i: usize) -> RResult<u8> {
+        self.check_package_altrep_elt(x, &[RAWSXP], i, true, "altraw_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             let p = self.altvec_dataptr(x, false)? as *const u8;
-            // SAFETY: `p` is the materialized RAWSXP data pointer; `i` is in bounds.
+            // SAFETY: `p` is the materialized RAWSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
@@ -742,10 +768,11 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altcomplex_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Rcomplex> {
+        self.check_package_altrep_elt(x, &[CPLXSXP], i, true, "altcomplex_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             let p = self.altvec_dataptr(x, false)? as *const Rcomplex;
-            // SAFETY: `p` is the materialized CPLXSXP data pointer; `i` is in bounds.
+            // SAFETY: `p` is the materialized CPLXSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
@@ -783,7 +810,14 @@ impl Cx {
             return Err(self.error(&msg));
         }
         // SAFETY: `Elt` returned a non-null live SEXP pointer of this isolate.
-        Ok(unsafe { Sexp::from_ptr(p as *mut u8) })
+        let s = unsafe { Sexp::from_ptr(p as *mut u8) };
+        // R: altrep.c:ALTSTRING_ELT — the Elt method must return a CHARSXP.
+        // SAFETY: `s` is a live object of this isolate.
+        if unsafe { s.typ() } != CHARSXP {
+            let msg = error_in_class("Elt method must return a CHARSXP", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        Ok(s)
     }
 
     /// Safe wrapper over [`Self::altstring_elt`] writing the CHARSXP into `out`.
@@ -824,6 +858,7 @@ impl Cx {
     #[cold]
     #[inline(never)]
     pub fn altlist_elt(&mut self, x: Root<'_>, i: usize, out: Out<'_>) -> RResult<()> {
+        self.check_package_altrep_elt(x, &[VECSXP, EXPRSXP], i, true, "altlist_elt")?;
         let f = x.bind(self).altlist_methods().elt;
         if f.is_null() {
             let msg = error_in_class("ALTLIST classes must provide an Elt method", x.bind(self));
@@ -909,6 +944,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_is_sorted(&mut self, x: Root<'_>) -> RResult<i32> {
         let xv = x.bind(self);
+        assert!(xv.is_package_altrep(), "altrep_is_sorted: expected a package ALTREP vector");
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().is_sorted,
             LGLSXP => xv.altlogical_methods().is_sorted,
@@ -934,6 +970,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_no_na(&mut self, x: Root<'_>) -> RResult<bool> {
         let xv = x.bind(self);
+        assert!(xv.is_package_altrep(), "altrep_no_na: expected a package ALTREP vector");
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().no_na,
             LGLSXP => xv.altlogical_methods().no_na,
@@ -960,6 +997,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_sum(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
+        assert!(xv.is_package_altrep(), "altrep_sum: expected a package ALTREP vector");
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().sum,
             LGLSXP => xv.altlogical_methods().sum,
@@ -989,6 +1027,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_min(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
+        assert!(xv.is_package_altrep(), "altrep_min: expected a package ALTREP vector");
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().min,
             _ => return Ok(false),
@@ -1017,6 +1056,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_max(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
+        assert!(xv.is_package_altrep(), "altrep_max: expected a package ALTREP vector");
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().max,
             _ => return Ok(false),
