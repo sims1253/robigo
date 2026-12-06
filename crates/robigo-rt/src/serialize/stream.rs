@@ -215,8 +215,10 @@ impl OutStream {
 /// Where the input comes from.
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
-    /// Everything is in the buffer.
+    /// Everything is in the buffer (memory stream: EOF is "read error").
     Memory,
+    /// Everything is in the buffer (file stream: `InBytesFile` EOF is "read failed").
+    File,
     /// A connection, read as needed: its number, and whether it is in text
     /// mode (`con->text`: `Rconn_fgetc` per byte, here a read of each).
     Conn(i32, bool),
@@ -267,6 +269,10 @@ impl InStream {
         InStream { fmt: Format::Any, data, pos: 0, src: Source::Memory, marks: 0, conn: None }
     }
 
+    pub fn file(data: Vec<u8>) -> InStream {
+        InStream { fmt: Format::Any, data, pos: 0, src: Source::File, marks: 0, conn: None }
+    }
+
     pub fn conn(n: i32, text: bool) -> InStream {
         InStream {
             fmt: Format::Any,
@@ -285,6 +291,7 @@ impl InStream {
         }
         match self.src {
             Source::Memory => Err("read error".into()),
+            Source::File => Err("read failed".into()),
             Source::Conn(c, _) => {
                 let st = self.conn.as_mut().expect("a connection's stream");
                 if let Some(m) = &st.error {
@@ -406,8 +413,9 @@ impl InStream {
                 Ok(Some(self.data[self.pos - 1]))
             }
             Err(e) => match self.src {
-                // InCharMem: "read error" past the end
+                // InCharMem: "read error" past the end; InCharFile: EOF -> None
                 Source::Memory => Err(e),
+                Source::File => Ok(None),
                 Source::Conn(..) => Err(e),
             },
         }

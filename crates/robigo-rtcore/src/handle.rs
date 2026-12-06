@@ -902,6 +902,16 @@ node_view!(
         env: tag
     }
 );
+impl<'g> Clo<'g> {
+    /// Whether this closure was JIT-compiled by robigo-rt (keeping its AST
+    /// body with `extra::closure::BYTECODE` set, where GNU R replaces BODY
+    /// with a BCODESXP).
+    #[inline]
+    pub fn is_bytecode(self) -> bool {
+        // SAFETY: `self.0` is a live CLOSXP bound to the capability.
+        unsafe { self.0.sexp().extra() & robigo_heap::extra::closure::BYTECODE != 0 }
+    }
+}
 node_view!(
     /// A promise.
     Prom {

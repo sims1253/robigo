@@ -125,6 +125,23 @@ pub enum Sindex<'a> {
     Value(Root<'a>),
 }
 
+/// Signal `cond` with `call`, or with GNU R's `R_CurrentExpression` sentinel
+/// (`<current-expression>`) when `call` is `None` (matching subassign.c's
+/// `errorMissingSubscript`, `errorNotSubsettable`, `errorOutOfBoundsSEXP`).
+fn signal_sub_cond(cx: &mut Cx, call: Option<Root<'_>>, cond: &robigo_rtcore::ErrorCond<'_>) -> RError {
+    match call {
+        Some(c) => cx.error_condition_call(Some(c), cond),
+        None => cx.scope(|cx, s| {
+            let o = s.out(cx);
+            let sym = o.root();
+            match cx.build(o, |cx| cx.install(b"<current-expression>").map(Ref::from)) {
+                Ok(()) => cx.error_condition_call(Some(sym), cond),
+                Err(e) => e,
+            }
+        }),
+    }
+}
+
 /// `R_makeOutOfBoundsError(x, subscript, sindex, call, prefix)` signalled
 /// against `call` (None: the current call, as `ECALL_OutOfBounds` makes
 /// `R_CurrentExpression` of a NULL call): a `subscriptOutOfBoundsError`
@@ -184,10 +201,7 @@ pub fn out_of_bounds(
             fields: &fields,
             exit_only: false,
         };
-        match call {
-            Some(c) => cx.error_condition_call(Some(c), &cond),
-            None => cx.error_condition(&cond),
-        }
+        signal_sub_cond(cx, call, &cond)
     })
 }
 
@@ -205,10 +219,7 @@ pub fn missing_subscript(cx: &mut Cx, call: Option<Root<'_>>, x: Option<Root<'_>
         fields: &fields,
         exit_only: false,
     };
-    match call {
-        Some(c) => cx.error_condition_call(Some(c), &cond),
-        None => cx.error_condition(&cond),
-    }
+    signal_sub_cond(cx, call, &cond)
 }
 
 /// `R_makeNotSubsettableError(x, call)`: "object of type '...' is not
@@ -226,10 +237,7 @@ pub fn not_subsettable(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>) -> RErr
         fields: &fields,
         exit_only: false,
     };
-    match call {
-        Some(c) => cx.error_condition_call(Some(c), &cond),
-        None => cx.error_condition(&cond),
-    }
+    signal_sub_cond(cx, call, &cond)
 }
 
 /// A [`get1index`] error raised: `ECALL_MissingSubs` for a missing

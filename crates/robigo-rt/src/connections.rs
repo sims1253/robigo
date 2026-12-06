@@ -593,14 +593,10 @@ impl Conn {
     /// Whether reading the connection may warn, print, or wait on an
     /// interruptible stream: its reads are made outside the connection table's
     /// borrow.
-    pub(crate) fn is_gz(&self) -> bool {
-        matches!(self.imp, Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_))
-    }
-
     pub(crate) fn needs_cx_read(&self) -> bool {
         matches!(
             self.imp,
-            Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom
+            Imp::Std | Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom
         )
     }
 
@@ -2054,11 +2050,13 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
 pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
     // Rconn_fgetc's CR is on its stack in GNU R: a read in a handler does
     // not see it, and an error or a jump out of the read loses it
-    let (id, buffered, cr, custom) = with_conn(cx, n, |c| {
+    let (id, buffered, is_std_read, cr, custom) = with_conn(cx, n, |c| {
         let custom = if c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.fgetc, c.c.fgetc_internal)) } else { None };
-        (c.id, !c.c.buff.is_null(), std::mem::take(&mut c.cr_pending), custom)
+        (c.id, !c.c.buff.is_null(), matches!(c.imp, Imp::Std) && c.canread(), std::mem::take(&mut c.cr_pending), custom)
     })?;
-    let ready = if let Some((con_ptr, fgetc_fn, fgetc_int_fn)) = custom {
+    let ready = if is_std_read {
+        Some(crate::repl::stdin_fgetc(cx)?)
+    } else if let Some((con_ptr, fgetc_fn, fgetc_int_fn)) = custom {
         let ours = our_fgetc(cx);
         let call_f = if fgetc_fn.map(|f| f as usize) != ours && fgetc_fn.is_some() {
             fgetc_fn.map(|f| f as *const c_void)

@@ -800,9 +800,10 @@ pub(crate) fn dispatch(
     out: &Out<'_>,
 ) -> RResult<bool> {
     let c = call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap();
+    let first_tag = (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag()));
     let (first_expr, rest) = (s.root(cx, c.car()), s.root(cx, c.cdr()));
     let first = ev_promise(cx, s, first_expr, x)?;
-    crate::dispatch::dispatch_special(cx, generic, call, first, rest, rho, out, None)
+    crate::dispatch::dispatch_special_tagged(cx, generic, call, first, first_tag, rest, false, rho, out, None)
 }
 
 /// `duplicate(call)` with its last argument a promise of the value

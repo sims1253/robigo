@@ -654,8 +654,11 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
                 Ok(r.finish().into())
             }
             View::Cplx(v) => {
-                let v = v.as_slice().unwrap();
-                let mut r = cx.alloc_with(v.len(), |i| v[i].r.hypot(v[i].i))?;
+                let na = crate::kernel::arith::NA_REAL;
+                let mut r = cx.alloc_with(v.len(), |i| {
+                    let z = v.get(i);
+                    if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { na } else { z.r.hypot(z.i) }
+                })?;
                 a.apply(cx, &mut r)?;
                 Ok(r.finish().into())
             }

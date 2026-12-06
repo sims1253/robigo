@@ -353,34 +353,7 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
             cx.rprintf(&line);
         }
         SPECIALSXP | BUILTINSXP => {
-            let name = crate::prims::prim_name(cx, v).unwrap_or("").to_owned();
-            // R: print.c:PrintSpecial
-            let line = cx.scope(|cx, sc| -> RResult<Option<Vec<u8>>> {
-                let base = sc.root(cx, cx.base_env());
-                let sym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name.as_bytes())?.into())))?;
-                for env_name in [b".ArgsEnv".as_slice(), b".GenericArgsEnv".as_slice()] {
-                    let esym = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(env_name)?.into())))?;
-                    let mut env_val = sc.capture(cx, |cx, o| cx.find_var_in_frame3(base, esym, true, o))?;
-                    if env_val.bind(cx).sexptype() == PROMSXP {
-                        env_val = sc.capture(cx, |cx, o| cx.eval(env_val, base, o))?;
-                    }
-                    if env_val.bind(cx).sexptype() == ENVSXP {
-                        let s2 = sc.capture(cx, |cx, o| cx.find_var_in_frame3(env_val, sym, true, o))?;
-                        if s2.bind(cx) != cx.unbound() {
-                            let d =
-                                deparse::deparse1(cx, s2.bind(cx), false, DEFAULTDEPARSE).map_err(|m| cx.error(&m))?;
-                            return Ok(d.lines.into_iter().next());
-                        }
-                    }
-                }
-                Ok(None)
-            })?;
-            if let Some(mut first) = line {
-                first.extend_from_slice(format!(" .Primitive(\"{name}\")\n").as_bytes());
-                cx.rprintf(&first);
-            } else {
-                cx.rprintf(format!(".Primitive(\"{name}\")\n").as_bytes());
-            }
+            print_special(cx, s)?;
         }
         CHARSXP => {
             let pp = data.params(cx);
@@ -607,6 +580,76 @@ fn encode_complex_streaming(
         cx.out_dec()
     };
     robigo_text::num::encode_complex_parts(out, z, fr, fi, &dec_r, &dec_i, pp);
+    Ok(())
+}
+
+/// `PrintSpecial(s, data)`: look up the primitive's signature in `.ArgsEnv`
+/// or `.GenericArgsEnv` in `base`, print its deparsed header followed by
+/// `.Primitive("<name>")\n`.
+// R: print.c:PrintSpecial
+fn print_special(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
+    let name = crate::prims::prim_name(cx, x.bind(cx)).unwrap_or("").to_owned();
+    let header: Option<Vec<u8>> = cx.scope(|cx, s| -> RResult<Option<Vec<u8>>> {
+        let base = s.root(cx, cx.base_env());
+        let nm_o = s.out(cx);
+        let nm_sym = nm_o.root();
+        cx.build(nm_o, |cx| cx.install(name.as_bytes()).map(Ref::from))?;
+        for env_name in [b".ArgsEnv".as_slice(), b".GenericArgsEnv".as_slice()] {
+            let eo = s.out(cx);
+            let esym = eo.root();
+            cx.build(eo, |cx| cx.install(env_name).map(Ref::from))?;
+            let env_out = s.out(cx);
+            let env_root = env_out.root();
+            let found_env = match cx
+                .frame_binding(crate::dispatch::env_ref(base.bind(cx)).unwrap(), esym.bind(cx).as_sym().unwrap())
+            {
+                robigo_rtcore::Lookup::Bound(b) => match b.get(cx) {
+                    robigo_rtcore::BindingValue::Value(v) => {
+                        env_out.set(cx, v);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !found_env {
+                continue;
+            }
+            let env_val = if env_root.bind(cx).sexptype() == PROMSXP {
+                let fo = s.out(cx);
+                let fr = fo.root();
+                crate::eval(cx, env_root, base, fo)?;
+                fr
+            } else {
+                env_root
+            };
+            let Some(env_ref) = crate::dispatch::env_ref(env_val.bind(cx)) else {
+                continue;
+            };
+            let s2_out = s.out(cx);
+            let s2_root = s2_out.root();
+            let found_s2 = match cx.frame_binding(env_ref, nm_sym.bind(cx).as_sym().unwrap()) {
+                robigo_rtcore::Lookup::Bound(b) => match b.get(cx) {
+                    robigo_rtcore::BindingValue::Value(v) => {
+                        s2_out.set(cx, v);
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if found_s2 && s2_root.bind(cx) != cx.unbound() && s2_root.bind(cx).sexptype() != NILSXP {
+                let d = deparse::deparse1(cx, s2_root.bind(cx), false, DEFAULTDEPARSE).map_err(|m| cx.error(&m))?;
+                return Ok(d.lines.into_iter().next());
+            }
+        }
+        Ok(None)
+    })?;
+    if let Some(mut line) = header {
+        line.push(b' ');
+        cx.rprintf(&line);
+    }
+    cx.rprintf(format!(".Primitive(\"{name}\")\n").as_bytes());
     Ok(())
 }
 

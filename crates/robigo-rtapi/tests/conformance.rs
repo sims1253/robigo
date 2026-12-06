@@ -60,6 +60,8 @@ fn rt_conformance() {
     // loaded; this process's environment is left alone)
     // the cases that load tools' native code from the binary's R_HOME tree
     // run where scripts/rt-home.sh built it (CI's rt job does)
+    // robigo-rt always retains BCODESXP bytecode natively (no feature gate).
+    o.features.push("bytecode-fidelity");
     if has_rt_home_tools(&o.bin, &checkout).unwrap_or_else(|e| panic!("{e}")) {
         o.features.push("r-home-tools");
     }

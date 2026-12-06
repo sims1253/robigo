@@ -57,8 +57,24 @@ impl StdinBuf {
         StdinBuf::default()
     }
 
+    /// A pre-populated buffer (e.g. a script file or `-e` expression) that
+    /// returns EOF once drained without reading fd 0.
+    fn from_bytes(bytes: &[u8]) -> StdinBuf {
+        StdinBuf { buf: bytes.to_vec(), pos: 0, eof: true }
+    }
+
     fn buffered(&self) -> bool {
         self.pos < self.buf.len()
+    }
+
+    /// Read one byte from the buffer, refilling from fd 0 if needed.
+    fn getc(&mut self) -> Option<u8> {
+        if !self.buffered() && !self.refill() {
+            return None;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
     }
 
     /// Read one line (up to `len - 1` bytes, through `\n`).
@@ -159,6 +175,20 @@ enum Read {
 /// FILE`). The end of the input is the caller's (`end_Rmainloop`).
 // R: main.c:R_ReplConsole, Rf_ReplIteration; unix/sys-std.c:Rstd_ReadConsole
 pub fn run_console(cx: &mut Cx, input: &mut Input<'_>) -> bool {
+    if let Input::Bytes(src) = input {
+        let prev = cx.ext::<ConsoleStdin>().map(|shared| shared.0.replace(StdinBuf::from_bytes(src)));
+        let mut stdin_input =
+            if prev.is_some() { Input::Stdin(StdinBuf::new()) } else { Input::Stdin(StdinBuf::from_bytes(src)) };
+        let ok = run_console_inner(cx, &mut stdin_input);
+        if let (Some(shared), Some(prev)) = (cx.ext::<ConsoleStdin>(), prev) {
+            shared.0.replace(prev);
+        }
+        return ok;
+    }
+    run_console_inner(cx, input)
+}
+
+fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>) -> bool {
     // setup_Rmainloop: `.Last.value` is NULL before the first statement
     let ok = cx.scope(|cx, s| {
         let nil = s.root(cx, cx.nil());
@@ -546,6 +576,37 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
     };
     let line = shared.0.borrow_mut().fgets(len);
     Ok(line)
+}
+
+/// Read one byte from the isolate's shared `ConsoleStdin` buffer for the
+/// `stdin()` terminal connection (`stdin_fgetc` -> `ConsoleGetchar`).
+// R: connections.c:stdin_fgetc
+pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
+    let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
+    if interactive {
+        let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+            Some(shared) => {
+                let b = shared.0.borrow();
+                (b.buffered(), b.eof)
+            }
+            None => (false, true),
+        };
+        if !buffered && !eof {
+            match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+                Ok(robigo_rtcore::clib::Ready::Interrupt) => {
+                    return Err(crate::conditions::onintr_no_resume(cx));
+                }
+                Ok(robigo_rtcore::clib::Ready::Input) | Err(_) => {}
+            }
+        } else if cx.take_user_interrupt() {
+            return Err(crate::conditions::onintr_no_resume(cx));
+        }
+    }
+    let Some(shared) = cx.ext::<ConsoleStdin>() else {
+        return Ok(-1);
+    };
+    let byte = shared.0.borrow_mut().getc();
+    Ok(byte.map_or(-1, i32::from))
 }
 
 /// `readline()`), draining the full line through `\n` or EOF while retaining

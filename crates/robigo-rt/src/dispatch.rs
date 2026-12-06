@@ -3049,6 +3049,9 @@ fn choose_ops_method(
         let cl_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"cl")?.into())))?;
         let rev_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"rev")?.into())))?;
         let rev_v = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_rtcore::Lgl(rev as i32)))?;
+        cx.mark_not_mutable(x);
+        cx.mark_not_mutable(y);
+        cx.mark_not_mutable(call);
         cx.define_var(x_sym, x, newrho)?;
         cx.define_var(y_sym, y, newrho)?;
         cx.define_var(mx_sym, mx, newrho)?;
@@ -3434,6 +3437,22 @@ pub fn dispatch_special(
     out: &Out<'_>,
     rest_out: Option<(Out<'_>, &mut bool)>,
 ) -> RResult<bool> {
+    dispatch_special_tagged(cx, generic, call, first, None, rest, false, rho, out, rest_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_special_tagged(
+    cx: &mut Cx,
+    generic: &'static str,
+    call: Root<'_>,
+    first: Root<'_>,
+    first_tag: Option<Root<'_>>,
+    rest: Root<'_>,
+    rest_promised: bool,
+    rho: Root<'_>,
+    out: &Out<'_>,
+    rest_out: Option<(Out<'_>, &mut bool)>,
+) -> RResult<bool> {
     // the value of the promise (eval(CAR(args), rho))
     let hit = cx.scope(|cx, s| {
         let x = s.out(cx).root();
@@ -3454,10 +3473,24 @@ pub fn dispatch_special(
         if x.bind(cx).is_s4() && crate::s4::is_methods_dispatch_on(cx) {
             let op = s.root(cx, primitive_named(cx, generic));
             if crate::s4::has_methods(cx, op.bind(cx)) {
-                let rest_p = s.out(cx).root();
-                let o = rest_p.reset(cx);
-                promise_args(cx, rest, rho, o)?;
-                let pargs = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(first.bind(cx), rest_p.bind(cx))))?;
+                let rest_p = if rest_promised {
+                    rest
+                } else {
+                    let rp = s.out(cx).root();
+                    let o = rp.reset(cx);
+                    promise_args(cx, rest, rho, o)?;
+                    rp
+                };
+                let pargs = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let c = cx.cons(first.bind(cx), rest_p.bind(cx))?;
+                        if let Some(tag) = first_tag {
+                            // SAFETY: freshly allocated cons cell and rooted tag.
+                            unsafe { c.sexp().set_tag(tag.bind(cx).sexp()) };
+                        }
+                        Ok(c)
+                    })
+                })?;
                 let o = s.out(cx);
                 let r = o.root();
                 if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {
@@ -3483,7 +3516,7 @@ pub fn dispatch_special(
         // reads the caller's `...` (and may fail), so such a call takes the
         // whole way
         let mut pre = None;
-        if !has_dots(cx, rest.bind(cx)) {
+        if rest_promised || !has_dots(cx, rest.bind(cx)) {
             let found = search_methods(cx, s, SearchKind::Internal, generic.as_bytes(), x, rho, b)?;
             if found.misses() {
                 return Ok(None);
@@ -3501,6 +3534,7 @@ pub fn dispatch_special(
                 promise_args(cx, evaled, rho, o)?;
                 rp
             }
+            S4Rest::None if rest_promised => rest,
             S4Rest::None => {
                 let rp = s.out(cx).root();
                 let o = rp.reset(cx);
@@ -3519,7 +3553,14 @@ pub fn dispatch_special(
         cx.set_promise_value(p0, x);
         let pargs = s.out(cx).root();
         let o = pargs.reset(cx);
-        cx.build(o, |cx| cx.cons(p0.bind(cx), rest_p.bind(cx)))?;
+        cx.build(o, |cx| {
+            let c = cx.cons(p0.bind(cx), rest_p.bind(cx))?;
+            if let Some(tag) = first_tag {
+                // SAFETY: freshly allocated cons cell and rooted tag.
+                unsafe { c.sexp().set_tag(tag.bind(cx).sexp()) };
+            }
+            Ok(c)
+        })?;
         let rho1 = s.out(cx).root();
         let o = rho1.reset(cx);
         cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0))?;
@@ -3550,6 +3591,15 @@ pub fn dispatch_special(
             })
         })?;
         cx.cleanup_envir(rho1, Some(resr));
+        if rest_promised && matches!(s4_rest, S4Rest::None | S4Rest::Lazy(_)) {
+            // `rest` is caller-owned (`dispatch_or_eval_sp`); detach it before
+            // unpromising `pargs` so only the fresh head cell `p0` is cleared.
+            if pargs.bind(cx).as_cons().is_some() {
+                // SAFETY: `pargs` is a freshly allocated cons cell owned here;
+                // `nil` is immortal so no write barrier is needed.
+                unsafe { pargs.bind(cx).sexp().set_cdr(cx.nil().sexp()) };
+            }
+        }
         cx.unpromise_args(pargs);
         Ok(hit.then(|| resr.bind(cx).sexp()))
     })?;
