@@ -54,6 +54,7 @@ mod internet;
 mod linpack;
 mod memory;
 mod nmath;
+mod pkgs;
 mod rdynload;
 mod s4;
 mod sort;

@@ -1,0 +1,3 @@
+//! Pure-Rust replacements for base-package native shared libraries (`docs/g3.md` §10, §14.2 M8 L4).
+
+pub(crate) mod tools;
