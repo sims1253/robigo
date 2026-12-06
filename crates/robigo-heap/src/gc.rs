@@ -3477,7 +3477,7 @@ impl Core {
                 || self.next_major
                 || self.minor_since_major >= MINOR_MAX
                 || self.boot_boundary.is_some()
-                || self.freeze_check != 0
+                || (self.freeze_check != 0 && (!self.frozen.is_empty() || self.freeze_enabled()))
                 || self.heap.refuse_chunks
                 || self.has_frozen_pass_work(roots);
 
