@@ -630,14 +630,16 @@ fn negative_subscript_cx(cx: &mut Cx, s: Root<'_>, nx: usize) -> RResult<Vec<i64
             let mask_slice = v.as_mut_slice();
             match s.bind(cx).view() {
                 View::Int(ps) => {
-                    for &ix in ps.as_slice().unwrap() {
+                    for i in 0..ps.len() {
+                        let ix = ps.get(i);
                         if ix != 0 && ix != NA_INTEGER && (-ix) as usize <= nx {
                             mask_slice[(-ix) as usize - 1] = Lgl(0);
                         }
                     }
                 }
                 View::Real(ps) => {
-                    for &dx in ps.as_slice().unwrap() {
+                    for i in 0..ps.len() {
+                        let dx = ps.get(i);
                         if dx.is_finite() && dx <= -1.0 && -dx < nx as f64 + 1.0 {
                             mask_slice[(-dx - 1.0) as usize] = Lgl(0);
                         }

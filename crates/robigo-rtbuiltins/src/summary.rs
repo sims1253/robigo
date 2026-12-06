@@ -1118,6 +1118,7 @@ pub fn do_pmin<const CODE: i32>(
                 let na = cx.na_string();
                 let first = parts[0].as_vector::<Char<'_>>().unwrap();
                 let mut ra: Vec<Char<'_>> = (0..len).map(|i| first.get(i % first.len())).collect();
+                let custom = cx.icu_collator();
                 for p in &parts[1..] {
                     let r = p.as_vector::<Char<'_>>().unwrap();
                     for (i, slot) in ra.iter_mut().enumerate() {
@@ -1129,7 +1130,7 @@ pub fn do_pmin<const CODE: i32>(
                                 crate::coerce::text(t2),
                                 loc,
                                 cx.icu_override(),
-                                cx.icu_collator().as_deref(),
+                                custom.as_deref(),
                             ) {
                                 Ok(o) => {
                                     o == if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
