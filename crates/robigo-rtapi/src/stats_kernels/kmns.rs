@@ -54,12 +54,12 @@ pub fn kmns<Cb: KmnsCallbacks>(
     wss: &mut [f64],
     ifault: &mut i32,
     cb: &mut Cb,
-) {
+) -> Result<(), &'static str> {
     let itrace = *ifault;
     let mut imax_qtr = itran[0];
     *ifault = 3;
     if k <= 1 || k >= m {
-        return;
+        return Ok(());
     }
     *ifault = 0;
 
@@ -121,7 +121,7 @@ pub fn kmns<Cb: KmnsCallbacks>(
     for l in 0..k {
         if nc[l] == 0 {
             *ifault = 1;
-            return;
+            return Ok(());
         }
         let aa = nc[l] as f64;
         for j in 0..n {
@@ -142,6 +142,9 @@ pub fn kmns<Cb: KmnsCallbacks>(
     let mut converged = false;
 
     for ij in 1..=max_iter {
+        if cb.check_interrupt() {
+            return Err("interrupted");
+        }
         optra(a, m, n, c, k, ic1, ic2, nc, an1, an2, ncp, d, itran, live, &mut indx);
         if itrace > 0 {
             cb.trace_optra(k as i32, ij, indx);
@@ -152,7 +155,7 @@ pub fn kmns<Cb: KmnsCallbacks>(
             break;
         }
 
-        qtran(a, m, n, c, k, ic1, ic2, nc, an1, an2, ncp, d, itran, &mut indx, itrace, &mut imax_qtr, cb);
+        qtran(a, m, n, c, k, ic1, ic2, nc, an1, an2, ncp, d, itran, &mut indx, itrace, &mut imax_qtr, cb)?;
         if imax_qtr < 0 {
             *ifault = 4;
             ij_final = ij;
@@ -197,10 +200,12 @@ pub fn kmns<Cb: KmnsCallbacks>(
             wss[ii] += da * da;
         }
     }
+    Ok(())
 }
 
 /// Optimal-transfer stage (`kmns.f:OPTRA`).
 // R: kmns.f:OPTRA
+#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn optra(
     a: &[f64],
@@ -311,6 +316,7 @@ pub fn optra(
 
 /// Quick-transfer stage (`kmns.f:QTRAN`).
 // R: kmns.f:QTRAN
+#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn qtran<Cb: KmnsCallbacks>(
     a: &[f64],
@@ -330,7 +336,7 @@ pub fn qtran<Cb: KmnsCallbacks>(
     itrace: i32,
     imax_qtr: &mut i32,
     cb: &mut Cb,
-) {
+) -> Result<(), &'static str> {
     let m_i32 = m as i32;
     let mut icoun: i32 = 0;
     let mut istep: i32 = 0;
@@ -345,7 +351,7 @@ pub fn qtran<Cb: KmnsCallbacks>(
             istep += 1;
             if istep >= *imax_qtr {
                 *imax_qtr = -1;
-                return;
+                return Ok(());
             }
             let l1 = (ic1[i0] - 1) as usize;
             let l2 = (ic2[i0] - 1) as usize;
@@ -403,12 +409,12 @@ pub fn qtran<Cb: KmnsCallbacks>(
             }
 
             if icoun == m_i32 {
-                return;
+                return Ok(());
             }
         }
 
         if cb.check_interrupt() {
-            return;
+            return Err("interrupted");
         }
     }
 }

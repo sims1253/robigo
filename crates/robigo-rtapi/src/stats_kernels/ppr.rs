@@ -376,7 +376,7 @@ fn subfit<Cb: PprCallbacks>(
     *lm = 0;
     for _l in 1..=m {
         if cb.check_interrupt() {
-            return Ok(());
+            return Err("interrupted");
         }
         *lm += 1;
         let asrold = asr[0];
@@ -902,8 +902,8 @@ fn pprder(
         d[..n].fill(0.0);
         return Ok(());
     }
-    let mut i = n / 4;
-    let mut j = 3 * i;
+    let mut i = (n / 4).max(1);
+    let mut j = (3 * i).min(n);
     let mut scale = x[j - 1] - x[i - 1];
     while scale <= 0.0 {
         if j < n {
@@ -1199,8 +1199,8 @@ pub fn supsmu<Cb: PprCallbacks>(
         return;
     }
 
-    let mut i = n / 4;
-    let mut j = 3 * i;
+    let mut i = (n / 4).max(1);
+    let mut j = (3 * i).min(n);
     let mut scale = x[j - 1] - x[i - 1];
     while scale <= 0.0 {
         if j < n {
@@ -1311,8 +1311,14 @@ fn smooth<Cb: PprCallbacks>(
         let (j_idx, xti) = if j >= 1 {
             ((j - 1) as usize, x[(j - 1) as usize])
         } else {
-            let jj = (n as isize + j) as usize;
-            (jj - 1, x[jj - 1] - 1.0)
+            let mut jj = j;
+            let mut shift = 0.0;
+            while jj < 1 {
+                jj += n as isize;
+                shift -= 1.0;
+            }
+            let idx = (jj - 1) as usize;
+            (idx, x[idx] + shift)
         };
         let wt = w[j_idx];
         let fbo = fbw;
@@ -1330,18 +1336,31 @@ fn smooth<Cb: PprCallbacks>(
         let out_raw = j as isize - ibw - 1;
         let in_raw = j as isize + ibw;
         if !(jper != 2 && (out_raw < 1 || in_raw > n as isize)) {
-            let (out_idx, xto, in_idx, xti) = if out_raw < 1 {
-                let o = (n as isize + out_raw - 1) as usize;
-                let ii = (in_raw - 1) as usize;
-                (o, x[o] - 1.0, ii, x[ii])
-            } else if in_raw > n as isize {
-                let ii = (in_raw - n as isize - 1) as usize;
-                let o = (out_raw - 1) as usize;
-                (o, x[o], ii, x[ii] + 1.0)
+            let (out_idx, xto) = if out_raw < 1 {
+                let mut o = out_raw;
+                let mut shift = 0.0;
+                while o < 1 {
+                    o += n as isize;
+                    shift -= 1.0;
+                }
+                let idx = (o - 1) as usize;
+                (idx, x[idx] + shift)
             } else {
-                let o = (out_raw - 1) as usize;
-                let ii = (in_raw - 1) as usize;
-                (o, x[o], ii, x[ii])
+                let idx = (out_raw - 1) as usize;
+                (idx, x[idx])
+            };
+            let (in_idx, xti) = if in_raw > n as isize {
+                let mut ii = in_raw;
+                let mut shift = 0.0;
+                while ii > n as isize {
+                    ii -= n as isize;
+                    shift += 1.0;
+                }
+                let idx = (ii - 1) as usize;
+                (idx, x[idx] + shift)
+            } else {
+                let idx = (in_raw - 1) as usize;
+                (idx, x[idx])
             };
             let wt_out = w[out_idx];
             let fbo = fbw;

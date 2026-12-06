@@ -775,6 +775,55 @@ fn fsign(x: f64, y: f64) -> f64 {
     if y >= 0.0 { x.abs() } else { -x.abs() }
 }
 
+/// Format a float like C `printf("%<width>.<prec>e", val)` (2-digit signed exponent).
+fn fmt_c_e(val: f64, width: usize, prec: usize) -> String {
+    if !val.is_finite() {
+        let s = if val.is_nan() {
+            "nan"
+        } else if val.is_sign_negative() {
+            "-inf"
+        } else {
+            "inf"
+        };
+        return format!("{s:>width$}");
+    }
+    let raw = format!("{val:.prec$e}");
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let sign = if exp < 0 { '-' } else { '+' };
+    let body = format!("{mant}e{sign}{:02}", exp.abs());
+    format!("{body:>width$}")
+}
+
+/// Format a float like C `printf("%<width>.<prec>g", val)`.
+fn fmt_c_g(val: f64, width: usize, prec: usize) -> String {
+    if !val.is_finite() {
+        let s = if val.is_nan() {
+            "nan"
+        } else if val.is_sign_negative() {
+            "-inf"
+        } else {
+            "inf"
+        };
+        return format!("{s:>width$}");
+    }
+    let p = prec.max(1);
+    let prec_e = p - 1;
+    let raw = format!("{val:.prec_e$e}");
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let body = if exp < -4 || exp >= p as i32 {
+        let trimmed = if mant.contains('.') { mant.trim_end_matches('0').trim_end_matches('.') } else { mant };
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{trimmed}e{sign}{:02}", exp.abs())
+    } else {
+        let frac = (p as i32 - 1 - exp).max(0) as usize;
+        let fixed = format!("{val:.frac$}");
+        if fixed.contains('.') { fixed.trim_end_matches('0').trim_end_matches('.').to_string() } else { fixed }
+    };
+    format!("{body:>width$}")
+}
+
 /// Cubic B-spline smoother with Brent golden-section/parabolic search
 /// (`sbart.c:sbart`).
 // R: sbart.c:sbart
@@ -913,13 +962,25 @@ pub fn sbart<Cb: SplinesCallbacks>(
                     _ => "?f?",
                 };
                 cb.printf(&format!(
-                    "sbart (ratio = {ratio:15.8}) iterations; initial tol1 = {tol1:12.6e} :\n\
+                    "sbart (ratio = {}) iterations; initial tol1 = {} :\n\
                      {:>11} {:>14}  {:>9} {:>11}  Kind {:>11} {:>12}\n\
-                      -------------------------------------------------------------------------------\n",
-                    "spar", kind, "b - a", "e", "NEW lspar", "crit"
+                     \x20-------------------------------------------------------------------------------\n",
+                    fmt_c_g(ratio, 15, 8),
+                    fmt_c_e(tol1, 12, 6),
+                    "spar",
+                    kind,
+                    "b - a",
+                    "e",
+                    "NEW lspar",
+                    "crit"
                 ));
             }
-            cb.printf(&format!("{x:11.8} {:14.9} {:9.4e} {e:11.5}", crit_disp(fx), b - a));
+            cb.printf(&format!(
+                "{x:11.8} {} {} {}",
+                fmt_c_g(crit_disp(fx), 14, 9),
+                fmt_c_e(b - a, 9, 4),
+                fmt_c_g(e, 11, 5)
+            ));
         }
 
         if (x - xm).abs() <= tol2 - (b - a) * 0.5 || *iter > maxit {
@@ -973,7 +1034,7 @@ pub fn sbart<Cb: SplinesCallbacks>(
         sspline_comp(u, lspar, coef, sz, lev, crit, abd, p1ip, p2ip, ier, cb);
         let mut fu = *crit;
         if tracing {
-            cb.printf(&format!("{:11} {:12}\n", *lspar, crit_disp(fu)));
+            cb.printf(&format!("{} {}\n", fmt_c_g(*lspar, 11, 6), fmt_c_g(crit_disp(fu), 12, 6)));
         }
         if !fu.is_finite() {
             cb.eprintf(&format!("spar-finding: non-finite value {fu}; using BIG value\n"));
@@ -1011,7 +1072,7 @@ pub fn sbart<Cb: SplinesCallbacks>(
     }
 
     if tracing {
-        cb.printf(&format!("  >>> {:12} {:12}\n", *lspar, crit_disp(fx)));
+        cb.printf(&format!("  >>> {} {}\n", fmt_c_g(*lspar, 12, 6), fmt_c_g(crit_disp(fx), 12, 6)));
     }
     *ratio_out = ratio;
     *spar = x;

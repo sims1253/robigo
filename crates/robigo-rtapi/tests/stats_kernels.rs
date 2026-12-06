@@ -148,7 +148,8 @@ fn test_kmns_matches_r462() {
         &mut wss,
         &mut ifault,
         &mut cb,
-    );
+    )
+    .expect("kmns");
 
     assert_eq!(ifault, 0);
     assert_eq!(iter, 1);
@@ -560,7 +561,9 @@ fn test_loess_interpolate_se_and_direct_robust_match_r462() {
     let mut d1_ex = 0.0;
     let mut d2_ex = 0.0;
     lowesc(n, &mut l_mat, &mut ll, &mut trl_ex, &mut d1_ex, &mut d2_ex);
-    assert!((trl_ex - trl_approx).abs() < 1e-10);
+    assert_close(trl_ex, 5.0285268552169047, 1e-10, "loess.lo1.trl_ex");
+    assert_close(d1_ex, 9.5470305989952653, 1e-10, "loess.lo1.delta1_ex");
+    assert_close(d2_ex, 9.1570788890949864, 1e-10, "loess.lo1.delta2_ex");
 
     // Predict + SE at [0.15, 0.5, 0.85]
     let z = [0.15, 0.5, 0.85];
@@ -689,19 +692,19 @@ fn test_port_nlminb_all_6_modes_match_r462() {
 
     // Unconstrained: drmnf, drmng, drmnh
     let (par_f, obj_f, code_f, iter_f) = run_nlminb(false, false, None);
-    assert!((3..=6).contains(&code_f), "drmnf code={code_f}");
+    assert_eq!(code_f, 3, "drmnf code");
     assert_eq!(iter_f, 35);
     assert_slice_close(&par_f, &[1.0, 1.0], 1e-8, "drmnf.par");
     assert_close(obj_f, 0.0, 1e-16, "drmnf.obj");
 
     let (par_g, obj_g, code_g, iter_g) = run_nlminb(true, false, None);
-    assert!((3..=6).contains(&code_g), "drmng code={code_g}");
+    assert_eq!(code_g, 3, "drmng code");
     assert_eq!(iter_g, 35);
     assert_slice_close(&par_g, &[1.0, 1.0], 1e-9, "drmng.par");
     assert_close(obj_g, 0.0, 1e-18, "drmng.obj");
 
     let (par_h, obj_h, code_h, iter_h) = run_nlminb(true, true, None);
-    assert!((3..=6).contains(&code_h), "drmnh code={code_h}");
+    assert_eq!(code_h, 3, "drmnh code");
     assert_eq!(iter_h, 25);
     assert_slice_close(&par_h, &[1.0, 1.0], 1e-12, "drmnh.par");
     assert_close(obj_h, 0.0, 1e-24, "drmnh.obj");
@@ -709,19 +712,19 @@ fn test_port_nlminb_all_6_modes_match_r462() {
     // Box-constrained [-2, 0.5] x [-2, 0.5]: drmnfb, drmngb, drmnhb
     let b = Some([-2.0, 0.5, -2.0, 0.5]);
     let (par_fb, obj_fb, code_fb, iter_fb) = run_nlminb(false, false, b);
-    assert!((3..=6).contains(&code_fb), "drmnfb code={code_fb}");
+    assert_eq!(code_fb, 4, "drmnfb code");
     assert_eq!(iter_fb, 14);
     assert_slice_close(&par_fb, &[0.5, 0.25], 1e-9, "drmnfb.par");
     assert_close(obj_fb, 0.25, 1e-12, "drmnfb.obj");
 
     let (par_gb, obj_gb, code_gb, iter_gb) = run_nlminb(true, false, b);
-    assert!((3..=6).contains(&code_gb), "drmngb code={code_gb}");
+    assert_eq!(code_gb, 5, "drmngb code");
     assert_eq!(iter_gb, 14);
     assert_slice_close(&par_gb, &[0.5, 0.25], 1e-12, "drmngb.par");
     assert_close(obj_gb, 0.25, 1e-12, "drmngb.obj");
 
     let (par_hb, obj_hb, code_hb, iter_hb) = run_nlminb(true, true, b);
-    assert!((3..=6).contains(&code_hb), "drmnhb code={code_hb}");
+    assert_eq!(code_hb, 5, "drmnhb code");
     assert_eq!(iter_hb, 16);
     assert_slice_close(&par_hb, &[0.5, 0.25], 1e-12, "drmnhb.par");
     assert_close(obj_hb, 0.25, 1e-12, "drmnhb.obj");
@@ -790,13 +793,13 @@ fn test_port_nls_unconstrained_and_bounded_match_r462() {
 
     // Unconstrained (drn2g)
     let (coef_u, rss_u, code_u) = run_nls(None);
-    assert!((3..=6).contains(&code_u), "drn2g code={code_u}");
+    assert_eq!(code_u, 5, "drn2g code");
     assert_slice_close(&coef_u, &[2.51364516151529, 0.804055449899591], 1e-9, "drn2g.coef");
     assert_close(rss_u, 0.0026896248478422585, 1e-12, "drn2g.rss");
 
     // Bounded [0.1, 2.0] x [0.1, 0.5] (drn2gb)
     let (coef_b, rss_b, code_b) = run_nls(Some([0.1, 2.0, 0.1, 0.5]));
-    assert!((3..=6).contains(&code_b), "drn2gb code={code_b}");
+    assert_eq!(code_b, 5, "drn2gb code");
     assert_slice_close(&coef_b, &[2.0, 0.5], 1e-10, "drn2gb.coef");
     assert_close(rss_b, 0.70449962053074555, 1e-12, "drn2gb.rss");
 }
@@ -844,4 +847,241 @@ fn test_port_numeric_helpers() {
     let mut v = vec![0.0; 60];
     dv7dfl(2, 60, &mut v);
     assert!(v[34] > 0.0);
+}
+
+#[test]
+fn test_loess_narrow_span_nf_lt_kk_matches_r() {
+    use robigo_rtapi::stats_kernels::loess::LoessCallbacks;
+
+    struct RecLoessCb {
+        codes: Vec<i32>,
+        reals: Vec<String>,
+    }
+    impl LoessCallbacks for RecLoessCb {
+        fn warn_code(&mut self, code: i32) {
+            self.codes.push(code);
+        }
+        fn warn_reals(&mut self, msg: &str, _vals: &[f64]) {
+            self.reals.push(msg.to_string());
+        }
+    }
+
+    let x = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let y = [1.0, 4.0, 9.0, 16.0, 25.0];
+    let w = [1.0; 5];
+    let n = 5usize;
+    let d = 1usize;
+    let span = 0.4;
+    let degree = 2i32;
+    let nf = ((n as f64 * span).floor() as usize).min(n); // 2 < kk = 3
+    let nvmax = 200usize;
+    let ncmax = nvmax;
+    let vc = 1usize << d;
+    let liv = 50 + (vc + 4) * ncmax + 2 * n + nf * nvmax;
+    let lv = 50 + (3 * d + 3) * nvmax + n + (d + 2 + 1) * nf * nvmax;
+
+    // Interpolate surface + exact hat matrix
+    let mut iv = vec![0i32; liv];
+    let mut v = vec![0.0; lv];
+    let mut cb = RecLoessCb { codes: Vec::new(), reals: Vec::new() };
+    lowesd(&mut iv, liv, lv, &mut v, d, n, span, degree, nf, nvmax, true, &mut cb);
+    v[1] = span * 0.2;
+    let mut diagl = vec![0.0; n];
+    lowesb(&x, &y, &w, &mut diagl, true, &mut iv, &mut v, &mut cb);
+    let mut fitted = vec![0.0; n];
+    lowese(&iv, &v, n, &x, &mut fitted, &mut cb);
+    assert_slice_close(&fitted, &y, 1e-10, "loess.narrow.fitted");
+    assert!(cb.reals.iter().any(|m| m.contains("pseudoinverse used at")));
+
+    let mut l_mat = vec![0.0; n * n];
+    lowesl(&mut iv, &mut v, n, &x, &mut l_mat, &mut cb);
+    let mut ll = vec![0.0; n * n];
+    let mut trl = 0.0;
+    let mut d1 = 0.0;
+    let mut d2 = 0.0;
+    lowesc(n, &mut l_mat, &mut ll, &mut trl, &mut d1, &mut d2);
+    assert_close(trl, 5.0, 1e-10, "loess.narrow.trl");
+
+    // Direct surface with ihat = 1 and ihat = 2
+    let mut iv2 = vec![0i32; liv];
+    let mut v2 = vec![0.0; lv];
+    lowesd(&mut iv2, liv, lv, &mut v2, d, n, span, degree, nf, nvmax, false, &mut cb);
+    let mut fit_dir = vec![0.0; n];
+    let mut l_diag = vec![0.0; n];
+    lowesf(&x, &y, &w, &mut iv2, &mut v2, n, &x, &mut l_diag, 1, &mut fit_dir, &mut cb);
+    assert_slice_close(&fit_dir, &y, 1e-10, "loess.narrow.direct.ihat1");
+
+    let mut l_full = vec![0.0; n * n];
+    lowesf(&x, &y, &w, &mut iv2, &mut v2, n, &x, &mut l_full, 2, &mut fit_dir, &mut cb);
+    assert_slice_close(&fit_dir, &y, 1e-10, "loess.narrow.direct.ihat2");
+}
+
+#[test]
+fn test_supsmu_small_samples_no_panic() {
+    let mut sm_params = SupsmuParams::default();
+    setsmu(&mut sm_params, 0);
+    let mut cb = NoopPprCallbacks;
+
+    // n = 3 distinct points
+    let x3 = [1.0, 2.0, 3.0];
+    let y3 = [1.0, 2.0, 1.0];
+    let w3 = [1.0; 3];
+    let mut smo3 = [0.0; 3];
+    let mut sc3 = [0.0; 21];
+    let mut edf = 0.0;
+    supsmu(3, &x3, &y3, &w3, 1, 0.0, 0.0, &mut smo3, &mut sc3, &mut edf, &sm_params, &mut cb);
+    let third = 4.0 / 3.0;
+    assert_slice_close(&smo3, &[third, third, third], 1e-12, "supsmu.n3");
+
+    // n = 4 periodic smooth (both ends wrap simultaneously when j = 3)
+    let x4 = [0.1, 0.4, 0.6, 0.8];
+    let y4 = [1.0, 2.0, 3.0, 4.0];
+    let w4 = [1.0; 4];
+    let mut smo4 = [0.0; 4];
+    let mut sc4 = [0.0; 28];
+    supsmu(4, &x4, &y4, &w4, 2, 0.5, 0.0, &mut smo4, &mut sc4, &mut edf, &sm_params, &mut cb);
+    assert!(smo4.iter().all(|v| v.is_finite()), "supsmu.n4.periodic non-finite: {smo4:?}");
+}
+
+#[test]
+fn test_interrupt_propagation_in_smart_and_kmns() {
+    use robigo_rtapi::stats_kernels::{kmns::KmnsCallbacks, ppr::PprCallbacks, splines::SplinesCallbacks};
+
+    struct IntrPprCb;
+    impl SplinesCallbacks for IntrPprCb {}
+    impl PprCallbacks for IntrPprCb {
+        fn check_interrupt(&mut self) -> bool {
+            true
+        }
+    }
+
+    let np = 10usize;
+    let p = 2usize;
+    let q = 1usize;
+    let x_mat: Vec<f64> = (0..(p * np)).map(|i| (i as f64) * 0.1).collect();
+    let yp: Vec<f64> = (0..np).map(|i| (i as f64).sin()).collect();
+    let wp = vec![1.0; np];
+    let ww = [1.0];
+    let mut smod = vec![0.0; (p + q + 2 * np) + q + 9];
+    let mut sp = vec![0.0; np * (q + 15) + q + 3 * p];
+    let mut dp = vec![0.0; p * (p + 1) / 2 + 6 * p];
+    let mut edf_v = vec![0.0; 1];
+    let mut ppr_params = PprParams::default();
+    setppr(&mut ppr_params, 0.0, 0.0, 2, 0, 5.0, 1.0);
+    let mut cb = IntrPprCb;
+    let res =
+        smart(1, 1, p, q, np, &wp, &x_mat, &yp, &ww, &mut smod, &mut sp, &mut dp, &mut edf_v, &mut ppr_params, &mut cb);
+    assert_eq!(res, Err("interrupted"));
+
+    struct IntrKmnsCb;
+    impl KmnsCallbacks for IntrKmnsCb {
+        fn check_interrupt(&mut self) -> bool {
+            true
+        }
+    }
+
+    // 9 points in 1D with 3 clusters so optra leaves indx < m and qtran makes a transfer
+    let a = [0.0, 0.4, 0.9, 1.1, 1.5, 2.0, 2.4, 2.9, 3.3];
+    let mut c = [0.1, 0.2, 3.0];
+    let mut ic1 = vec![0i32; 9];
+    let mut ic2 = vec![0i32; 9];
+    let mut nc = vec![0i32; 3];
+    let mut an1 = vec![0.0; 3];
+    let mut an2 = vec![0.0; 3];
+    let mut ncp = vec![0i32; 3];
+    let mut d = vec![0.0; 9];
+    let mut itran = vec![1000i32; 3];
+    let mut live = vec![0i32; 3];
+    let mut iter = 10i32;
+    let mut wss = vec![0.0; 3];
+    let mut ifault = 0i32;
+    let mut kcb = IntrKmnsCb;
+    let kres = kmns(
+        &a,
+        9,
+        1,
+        &mut c,
+        3,
+        &mut ic1,
+        &mut ic2,
+        &mut nc,
+        &mut an1,
+        &mut an2,
+        &mut ncp,
+        &mut d,
+        &mut itran,
+        &mut live,
+        &mut iter,
+        &mut wss,
+        &mut ifault,
+        &mut kcb,
+    );
+    assert_eq!(kres, Err("interrupted"));
+}
+
+#[test]
+fn test_splines_sbart_trace_format_matches_r() {
+    use robigo_rtapi::stats_kernels::splines::SplinesCallbacks;
+
+    struct BufSplinesCb(String);
+    impl SplinesCallbacks for BufSplinesCb {
+        fn printf(&mut self, s: &str) {
+            self.0.push_str(s);
+        }
+    }
+
+    let n = 20usize;
+    let x: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+    let y: Vec<f64> = x.iter().map(|&xi| (2.0 * std::f64::consts::PI * xi).sin()).collect();
+    let mut knot = vec![0.0; n + 6];
+    for i in 0..3 {
+        knot[i] = x[0];
+    }
+    knot[3..(n + 3)].copy_from_slice(&x[..n]);
+    for i in 0..3 {
+        knot[3 + n + i] = x[n - 1];
+    }
+    let nk = n + 2;
+    let mut ws = vec![1.0; n];
+    let mut coef = vec![0.0; nk];
+    let mut sz = vec![0.0; n];
+    let mut lev = vec![0.0; n];
+    let mut crit = 0.0;
+    let mut iparms = [1, -1, 500, 0]; // ispar = -1 enables tracing
+    let mut spar = 0.0;
+    let mut parms = [-1.5, 1.5, 1e-4, 2e-8, 0.0];
+    let mut scrtch = vec![0.0; 17 * nk + 1];
+    let mut ier = 0i32;
+    let mut cb = BufSplinesCb(String::new());
+
+    rbart(
+        1.0,
+        0.0,
+        &x,
+        &y,
+        &mut ws,
+        0.0,
+        n,
+        &knot,
+        nk,
+        &mut coef,
+        &mut sz,
+        &mut lev,
+        &mut crit,
+        &mut iparms,
+        &mut spar,
+        &mut parms,
+        &mut scrtch,
+        4,
+        1,
+        &mut ier,
+        &mut cb,
+    );
+    assert_eq!(ier, 0);
+    let lines: Vec<&str> = cb.0.lines().collect();
+    assert_eq!(lines[0], "sbart (ratio =   2.5932576e-05) iterations; initial tol1 = 3.334042e-05 :");
+    assert_eq!(lines[1], "       spar            GCV      b - a           e  Kind   NEW lspar         crit");
+    assert_eq!(lines[2], " -------------------------------------------------------------------------------");
+    assert_eq!(lines[3], "-0.35410197 1.24456746e-06 3.0000e+00           0 GS -- 3.66347e-05   4.9203e-05");
+    assert!(lines.last().unwrap().contains("  >>> "), "last trace line: {:?}", lines.last());
 }

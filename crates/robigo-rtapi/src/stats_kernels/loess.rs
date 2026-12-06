@@ -824,8 +824,10 @@ fn ehg127<Cb: LoessCallbacks>(
     }
 
     // Solve least squares problem
+    let m_eta = kk.min(nf);
     for j in 0..kk {
-        dgamma[j] = if *tol < sigma[j] { ddot(kk, &u[j * 15..j * 15 + kk], &eta[..kk]) / sigma[j] } else { 0.0 };
+        dgamma[j] =
+            if *tol < sigma[j] { ddot(m_eta, &u[j * 15..j * 15 + m_eta], &eta[..m_eta]) / sigma[j] } else { 0.0 };
     }
     for j in 0..=od {
         if j < kk {
@@ -1621,7 +1623,7 @@ fn ehg136<Cb: LoessCallbacks>(
                 let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
             }
             dgamma[..kk].fill(0.0);
-            for j in 0..kk {
+            for j in 0..kk.min(nf) {
                 let i2 = eta[j];
                 for i1 in 0..kk {
                     dgamma[i1] += i2 * e_mat[i1 * 15 + j];
@@ -1641,7 +1643,7 @@ fn ehg136<Cb: LoessCallbacks>(
             }
             for j in 0..kk {
                 eta_in.fill(0.0);
-                for i1 in 0..kk {
+                for i1 in 0..kk.min(nf) {
                     eta_in[i1] = e_mat[j * 15 + i1];
                 }
                 {
@@ -1796,9 +1798,10 @@ fn ehg139<Cb: LoessCallbacks>(
                             let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
                             let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
                         }
+                        let m_eta = kk.min(nf);
                         for j in 0..kk {
                             dgamma[j] = if tol < sigma[j] {
-                                ddot(kk, &u_mat[j * 15..j * 15 + kk], &eta[..kk]) / sigma[j]
+                                ddot(m_eta, &u_mat[j * 15..j * 15 + m_eta], &eta[..m_eta]) / sigma[j]
                             } else {
                                 0.0
                             };
@@ -1835,7 +1838,7 @@ fn ehg139<Cb: LoessCallbacks>(
             }
             for j in 0..kk {
                 eta_in.fill(0.0);
-                for i5 in 0..kk {
+                for i5 in 0..kk.min(nf) {
                     eta_in[i5] = u_mat[j * 15 + i5];
                 }
                 {
@@ -2386,7 +2389,7 @@ fn ehg124<Cb: LoessCallbacks>(
         diam = diam.sqrt();
 
         let mut leaf =
-            (u - l) < fc || diam <= fd || ncmax < *nc + 2 || (nvmax as f64) < (*nv as f64) + (vc as f64) / 2.0;
+            u < l || (u - l) < fc || diam <= fd || ncmax < *nc + 2 || (nvmax as f64) < (*nv as f64) + (vc as f64) / 2.0;
 
         let mut k = 0usize;
         let mut m = 0usize;

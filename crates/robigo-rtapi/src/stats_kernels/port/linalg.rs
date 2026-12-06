@@ -23,51 +23,6 @@ pub fn dl7sqr(n: usize, a: &mut [f64], l: &[f64]) {
     }
 }
 
-/// In-place `l = lower_triangle(l * l^T)` (`portsrc.f:DL7SQR`).
-// R: portsrc.f:DL7SQR
-pub fn dl7sqr_inplace(n: usize, l: &mut [f64]) {
-    let mut i0 = n * (n + 1) / 2;
-    for ii in 1..=n {
-        let i = n + 1 - ii;
-        i0 -= i;
-        let mut j0 = i * (i + 1) / 2;
-        for jj in 1..=i {
-            let j = i + 1 - jj;
-            j0 -= j;
-            let mut t = 0.0;
-            for k in 1..=j {
-                t += l[i0 + k - 1] * l[j0 + k - 1];
-            }
-            l[i0 + j - 1] = t;
-        }
-    }
-}
-
-/// Compute `a = lower_triangle(l^T * l)` in packed row-wise storage (`portsrc.f:DL7TSQ`).
-// R: portsrc.f:DL7TSQ
-pub fn dl7tsq(n: usize, a: &mut [f64], l: &[f64]) {
-    let mut ii = 0usize;
-    for i in 1..=n {
-        let i1 = ii + 1;
-        ii += i;
-        let mut m = 1usize;
-        if i > 1 {
-            let iim1 = ii - 1;
-            for j in i1..=iim1 {
-                let lj = l[j - 1];
-                for k in i1..=j {
-                    a[m - 1] += lj * l[k - 1];
-                    m += 1;
-                }
-            }
-        }
-        let lii = l[ii - 1];
-        for j in i1..=ii {
-            a[j - 1] = lii * l[j - 1];
-        }
-    }
-}
-
 /// In-place `l = lower_triangle(l^T * l)` (`portsrc.f:DL7TSQ`).
 // R: portsrc.f:DL7TSQ
 pub fn dl7tsq_inplace(n: usize, l: &mut [f64]) {
@@ -256,32 +211,6 @@ pub fn dl7nvr(n: usize, lin: &mut [f64], l: &[f64]) {
     }
 }
 
-/// In-place `l = l^-1` (`portsrc.f:DL7NVR`).
-// R: portsrc.f:DL7NVR
-pub fn dl7nvr_inplace(n: usize, l: &mut [f64]) {
-    let mut j0 = n * (n + 1) / 2;
-    for ii in 1..=n {
-        let i = n + 1 - ii;
-        l[j0 - 1] = 1.0 / l[j0 - 1];
-        if i <= 1 {
-            return;
-        }
-        let j1 = j0;
-        for jj in 1..i {
-            let mut t = 0.0;
-            j0 = j1;
-            let mut k0 = j1 - jj;
-            for k in 1..=jj {
-                t -= l[k0 - 1] * l[j0 - 1];
-                j0 -= 1;
-                k0 = k0 + k - i;
-            }
-            l[j0 - 1] = t / l[k0 - 1];
-        }
-        j0 -= 1;
-    }
-}
-
 /// Rows `n1..=n` of Cholesky factor `l` of `a = l * l^T` (`portsrc.f:DL7SRT`).
 /// Returns `0` on success or `j` (1-based) if leading `j x j` submatrix is not PD.
 // R: portsrc.f:DL7SRT
@@ -305,37 +234,6 @@ pub fn dl7srt(n1: usize, n: usize, l: &mut [f64], a: &[f64]) -> i32 {
         }
         i0 += i;
         let t = a[i0 - 1] - td;
-        if t <= 0.0 {
-            l[i0 - 1] = t;
-            return i as i32;
-        }
-        l[i0 - 1] = t.sqrt();
-    }
-    0
-}
-
-/// In-place Cholesky `l = chol(l)` for rows `n1..=n` (`portsrc.f:DL7SRT`).
-// R: portsrc.f:DL7SRT
-pub fn dl7srt_inplace(n1: usize, n: usize, l: &mut [f64]) -> i32 {
-    let mut i0 = n1 * (n1 - 1) / 2;
-    for i in n1..=n {
-        let mut td = 0.0;
-        if i > 1 {
-            let mut j0 = 0usize;
-            for j in 1..i {
-                let mut t = 0.0;
-                for k in 1..j {
-                    t += l[i0 + k - 1] * l[j0 + k - 1];
-                }
-                let ij = i0 + j;
-                j0 += j;
-                let lij = (l[ij - 1] - t) / l[j0 - 1];
-                l[ij - 1] = lij;
-                td += lij * lij;
-            }
-        }
-        i0 += i;
-        let t = l[i0 - 1] - td;
         if t <= 0.0 {
             l[i0 - 1] = t;
             return i as i32;
@@ -530,18 +428,7 @@ pub fn dh2rfg(a: f64, b: f64, x: &mut f64, y: &mut f64, z: &mut f64) -> f64 {
     t * c
 }
 
-/// Apply 2x2 Householder reflection to vectors `a`, `b` (`portsrc.f:DH2RFA`).
-// R: portsrc.f:DH2RFA
-#[inline]
-pub fn dh2rfa(n: usize, a: &mut [f64], b: &mut [f64], x: f64, y: f64, z: f64) {
-    for i in 0..n {
-        let t = a[i] * x + b[i] * y;
-        a[i] += t;
-        b[i] += t * z;
-    }
-}
-
-/// Apply 2x2 Householder reflection to two scalars `a`, `b`.
+/// Apply 2x2 Householder reflection to two scalars `a`, `b` (`portsrc.f:DH2RFA`).
 #[inline]
 pub fn dh2rfa1(a: &mut f64, b: &mut f64, x: f64, y: f64, z: f64) {
     let t = *a * x + *b * y;
@@ -715,29 +602,6 @@ pub fn ds7lup(
     }
 }
 
-/// `x = diag(z)^k * y * diag(z)^k` for packed lower-triangular `x, y` (`portsrc.f:DS7DMP`).
-// R: portsrc.f:DS7DMP
-pub fn ds7dmp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
-    let mut l = 0usize;
-    if k < 0 {
-        for i in 0..n {
-            let t = 1.0 / z[i];
-            for j in 0..=i {
-                x[l] = t * y[l] / z[j];
-                l += 1;
-            }
-        }
-    } else {
-        for i in 0..n {
-            let t = z[i];
-            for j in 0..=i {
-                x[l] = t * y[l] * z[j];
-                l += 1;
-            }
-        }
-    }
-}
-
 /// In-place `x = diag(z)^k * x * diag(z)^k` (`portsrc.f:DS7DMP`).
 pub fn ds7dmp_inplace(n: usize, x: &mut [f64], z: &[f64], k: i32) {
     let mut l = 0usize;
@@ -777,28 +641,6 @@ pub fn dd7mlp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
             let t = y[i];
             for _j in 0..=i {
                 x[l] = t * z[l];
-                l += 1;
-            }
-        }
-    }
-}
-
-/// In-place `x = diag(y)^k * x` (`portsrc.f:DD7MLP`).
-pub fn dd7mlp_inplace(n: usize, x: &mut [f64], y: &[f64], k: i32) {
-    let mut l = 0usize;
-    if k < 0 {
-        for i in 0..n {
-            let t = 1.0 / y[i];
-            for _j in 0..=i {
-                x[l] *= t;
-                l += 1;
-            }
-        }
-    } else {
-        for i in 0..n {
-            let t = y[i];
-            for _j in 0..=i {
-                x[l] *= t;
                 l += 1;
             }
         }
