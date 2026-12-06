@@ -1912,7 +1912,7 @@ fn pdf_device_driver(
         (*dd).can_h_adj = 2;
         (*dd).can_change_gamma = 0;
         (*dd).have_transparency = 2;
-        (*dd).have_transparent_bg = 2;
+        (*dd).have_transparent_bg = 3;
         (*dd).have_raster = 2;
         (*dd).display_list_on = 0;
         (*dd).device_version = R_GE_GLYPHS;

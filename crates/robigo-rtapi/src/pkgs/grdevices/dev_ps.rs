@@ -928,7 +928,7 @@ fn ps_device_driver(
         (*dd).can_change_gamma = 0;
         (*dd).have_transparency = 1;
         (*dd).have_transparent_bg = 2;
-        (*dd).have_raster = 2;
+        (*dd).have_raster = 3;
         (*dd).display_list_on = 0;
         (*dd).device_version = R_GE_GROUP;
         (*dd).device_specific = Box::into_raw(pd).cast::<c_void>();
