@@ -1566,63 +1566,50 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
         Tag::Logical => (s.as_int().unwrap(), 1, true),
         Tag::Int => (s.as_int().unwrap(), 1, false),
         Tag::Real => (ops::as_lgl(Num::Real(s.as_real().unwrap())), 1, false),
-        _ => return as_logical_no_na_boxed(cx, act, r, call),
+        _ => {
+            // SAFETY: a register's object is live.
+            let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
+            let len = match x.len() {
+                Some(n) => n,
+                None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
+                None => match x.sexptype() {
+                    NILSXP => 0,
+                    LISTSXP | LANGSXP | DOTSXP => {
+                        let mut n = 0usize;
+                        let mut c = x;
+                        while let Some(cell) = c.as_cons() {
+                            n += 1;
+                            c = cell.cdr();
+                        }
+                        n
+                    }
+                    ENVSXP => match x.view() {
+                        robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
+                        _ => 1,
+                    },
+                    _ => 1,
+                },
+            };
+            if len > 1 {
+                // SAFETY: a live constant.
+                let c = unsafe { act.scratch(R_SCRATCH, call) };
+                return Err(cx.error_call(Some(c), "the condition has length > 1"));
+            }
+            let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
+            (cond, len, x.sexptype() == LGLSXP)
+        }
     };
     if cond == ops::NA_LOGICAL {
-        return as_logical_no_na_err(cx, act, call, len, is_lgl);
-    }
-    Ok(cond != 0)
-}
-
-#[cold]
-#[inline(never)]
-fn as_logical_no_na_err(cx: &mut Cx, act: &Act, call: Sexp, len: usize, is_lgl: bool) -> RResult<bool> {
-    let msg = if len == 0 {
-        "argument is of length zero"
-    } else if is_lgl {
-        "missing value where TRUE/FALSE needed"
-    } else {
-        "argument is not interpretable as logical"
-    };
-    // SAFETY: a live constant.
-    let c = unsafe { act.scratch(R_SCRATCH, call) };
-    Err(cx.error_call(Some(c), msg))
-}
-
-#[cold]
-#[inline(never)]
-fn as_logical_no_na_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
-    // SAFETY: a register's object is live.
-    let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
-    let len = match x.len() {
-        Some(n) => n,
-        None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
-        None => match x.sexptype() {
-            NILSXP => 0,
-            LISTSXP | LANGSXP | DOTSXP => {
-                let mut n = 0usize;
-                let mut c = x;
-                while let Some(cell) = c.as_cons() {
-                    n += 1;
-                    c = cell.cdr();
-                }
-                n
-            }
-            ENVSXP => match x.view() {
-                robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
-                _ => 1,
-            },
-            _ => 1,
-        },
-    };
-    if len > 1 {
+        let msg = if len == 0 {
+            "argument is of length zero"
+        } else if is_lgl {
+            "missing value where TRUE/FALSE needed"
+        } else {
+            "argument is not interpretable as logical"
+        };
         // SAFETY: a live constant.
         let c = unsafe { act.scratch(R_SCRATCH, call) };
-        return Err(cx.error_call(Some(c), "the condition has length > 1"));
-    }
-    let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
-    if cond == ops::NA_LOGICAL {
-        return as_logical_no_na_err(cx, act, call, len, x.sexptype() == LGLSXP);
+        return Err(cx.error_call(Some(c), msg));
     }
     Ok(cond != 0)
 }
@@ -1739,6 +1726,19 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         Tag::Real => return Ok(ops::as_lgl(Num::Real(s.as_real().unwrap()))),
         _ => {}
     }
+    // Fast path for a standard length-1 LGLSXP (e.g. boxed TRUE/FALSE defaults).
+    let o = act.obj(r);
+    // SAFETY: live object header; standard length-1 LGLSXP has an i32 at std_data.
+    if unsafe { o.typ() == LGLSXP && !o.is_altrep() && o.std_len() == 1 } {
+        // SAFETY: `o` is a live standard LGLSXP of length 1.
+        return Ok(unsafe { *(o.std_data() as *const i32) });
+    }
+    and_or_operand_boxed(cx, act, r, call, op, first)
+}
+
+#[cold]
+#[inline(never)]
+fn and_or_operand_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bool) -> RResult<i32> {
     // SAFETY: a register's object is live.
     let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
     let opname = if op == 1 { "&&" } else { "||" };

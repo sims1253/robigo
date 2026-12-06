@@ -541,65 +541,112 @@ fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Ro
             cx.warning("number of items to replace is not a multiple of replacement length")?;
         }
     }
+    if x.bind(cx) == y.bind(cx) {
+        return vector_assign_same_xy(cx, call, which, x, s, y, &idx, ny);
+    }
+    vector_assign_dispatch(cx, call, which, x, s, y, &idx, ny)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn vector_assign_same_xy(
+    cx: &mut Cx,
+    call: Root<'_>,
+    which: i32,
+    x: Root<'_>,
+    s: Root<'_>,
+    y: Root<'_>,
+    idx: &Subscript,
+    ny: usize,
+) -> RResult<()> {
     cx.scope(|cx, sc| {
         // when array elements are permuted the RHS must be a copy
-        let y = if x.bind(cx) == y.bind(cx) {
-            let o = sc.out(cx);
-            let d = o.root();
-            cx.shallow_duplicate(y, o)?;
-            d
-        } else {
-            y
-        };
-        match which {
-            1010 | 1310 | 1313 | 1410 | 1413 | 1414 | 1510 | 1513 | 1514 | 1515 | 2424 | 1610 | 1613 | 1614 | 1615
-            | 1616 | 1919 => assign_elements(cx, which, x, y, &idx, ny)?,
-            2019 | 2020 => {
-                let mut u = cx.unique_list(x)?;
-                assign_loop(&idx, ny, |ii, iy| u.copy_from(ii, y, iy));
-            }
-            1900 | 2000 => {
-                if x.bind(cx).is_package_altrep() {
-                    let o = sc.out(cx);
-                    let r = o.root();
-                    cx.altrep_to_std_vec(x, true, o)?;
-                    x.replace_from(cx, r);
-                }
-                let o = sc.out(cx);
-                let r = o.root();
-                delete_list_elements(cx, x, &idx, o)?;
-                x.replace_from(cx, r);
-                return Ok(());
-            }
-            _ => cx.warning_call(Some(call), "sub assignment (*[*] <- *) not done; __bug?__")?,
+        let o = sc.out(cx);
+        let d = o.root();
+        cx.shallow_duplicate(y, o)?;
+        vector_assign_dispatch(cx, call, which, x, s, d, idx, ny)
+    })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn vector_assign_dispatch(
+    cx: &mut Cx,
+    call: Root<'_>,
+    which: i32,
+    x: Root<'_>,
+    s: Root<'_>,
+    y: Root<'_>,
+    idx: &Subscript,
+    ny: usize,
+) -> RResult<()> {
+    match which {
+        1010 | 1310 | 1313 | 1410 | 1413 | 1414 | 1510 | 1513 | 1514 | 1515 | 2424 | 1610 | 1613 | 1614 | 1615
+        | 1616 | 1919 => assign_elements(cx, which, x, y, idx, ny)?,
+        2019 | 2020 => {
+            let mut u = cx.unique_list(x)?;
+            assign_loop(idx, ny, |ii, iy| u.copy_from(ii, y, iy));
         }
-        // the names of the new elements (makeSubscript's use.names)
-        if let Some(newnames) = &idx.use_names {
-            let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
-            let has = attrib::names(x.bind(cx)).is_some();
-            let names = if has {
-                sc.root(cx, attrib::names(x.bind(cx)).unwrap())
-            } else {
-                let o = sc.out(cx);
-                let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(nx)?.finish().into()))?;
-                r
-            };
-            {
-                let mut u = cx.unique_list(names)?;
-                for (i, nn) in newnames.iter().enumerate() {
-                    let Some(j) = *nn else { continue };
-                    let ii = idx.get(i);
-                    if ii == NA_IDX {
-                        continue;
-                    }
-                    u.copy_from(ii as usize - 1, s, j);
+        1900 | 2000 => {
+            delete_list_elements_assign(cx, x, idx)?;
+            return Ok(());
+        }
+        _ => cx.warning_call(Some(call), "sub assignment (*[*] <- *) not done; __bug?__")?,
+    }
+    // the names of the new elements (makeSubscript's use.names)
+    if let Some(newnames) = &idx.use_names {
+        assign_use_names(cx, x, s, idx, newnames)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn delete_list_elements_assign(cx: &mut Cx, x: Root<'_>, idx: &Subscript) -> RResult<()> {
+    cx.scope(|cx, sc| {
+        if x.bind(cx).is_package_altrep() {
+            let o = sc.out(cx);
+            let r = o.root();
+            cx.altrep_to_std_vec(x, true, o)?;
+            x.replace_from(cx, r);
+        }
+        let o = sc.out(cx);
+        let r = o.root();
+        delete_list_elements(cx, x, idx, o)?;
+        x.replace_from(cx, r);
+        Ok(())
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newnames: &[Option<usize>]) -> RResult<()> {
+    cx.scope(|cx, sc| {
+        let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+        let has = attrib::names(x.bind(cx)).is_some();
+        let names = if has {
+            sc.root(cx, attrib::names(x.bind(cx)).unwrap())
+        } else {
+            let o = sc.out(cx);
+            let r = o.root();
+            cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(nx)?.finish().into()))?;
+            r
+        };
+        {
+            let mut u = cx.unique_list(names)?;
+            for (i, nn) in newnames.iter().enumerate() {
+                let Some(j) = *nn else { continue };
+                let ii = idx.get(i);
+                if ii == NA_IDX {
+                    continue;
                 }
+                u.copy_from(ii as usize - 1, s, j);
             }
-            if !has || attrib::names(x.bind(cx)) != Some(names.bind(cx)) {
-                let sym = install_sym(cx, sc, b"names")?;
-                cx.install_attrib(x, sym, names)?;
-            }
+        }
+        if !has || attrib::names(x.bind(cx)) != Some(names.bind(cx)) {
+            let sym = install_sym(cx, sc, b"names")?;
+            cx.install_attrib(x, sym, names)?;
         }
         Ok(())
     })
