@@ -504,8 +504,14 @@ pub struct Core {
     /// Minor collections completed since the last major collection.
     minor_since_major: u32,
     /// Schedule the next collection as major (set when a minor collection
-    /// leaves less than `min_free_frac` free space, or hits `MINOR_MAX`).
+    /// leaves less than `min_free_frac` free space, hits `MINOR_MAX`, or
+    /// when a major collection ran without keeping sticky marks).
     next_major: bool,
+    /// True when block `marks` bitmaps retain sticky mark bits from the
+    /// previous collection and must be cleared before the next major mark.
+    has_sticky_marks: bool,
+    /// Cached per-collection flag: `gen_gc_enabled && !gc_move && !torture()`.
+    arm_barriers: bool,
     /// Cached CHARSXPs newly inserted into `self.chars` since the last
     /// collection, so minor collections prune only young strings in O(young).
     young_chars: Vec<Sexp>,
@@ -1223,6 +1229,8 @@ impl Core {
             gen_gc_enabled: !matches!(std::env::var("ROBIGO_GC_GEN").as_deref(), Ok("0")),
             minor_since_major: 0,
             next_major: false,
+            has_sticky_marks: false,
+            arm_barriers: false,
             young_chars: Vec::new(),
             unprotected_old: Vec::new(),
             in_minor_mark: false,
@@ -3023,7 +3031,7 @@ impl Core {
                     }
                 }
             }
-            if promote_barrier && self.gen_gc_enabled && !self.gc_move && p.typ() != CHARSXP {
+            if promote_barrier && self.arm_barriers && p.typ() != CHARSXP {
                 if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(p.typ(), VECSXP | STRSXP | EXPRSXP) {
                     if p.flags() & flags::BARRIER != 0 {
                         p.set_flag_raw(flags::BARRIER, false);
@@ -3473,6 +3481,7 @@ impl Core {
                 || self.heap.refuse_chunks
                 || self.has_frozen_pass_work(roots);
 
+            self.arm_barriers = self.gen_gc_enabled && !self.gc_move && !self.torture();
             if !is_major {
                 self.in_minor_mark = true;
                 self.keep_dirty.clear();
@@ -3789,22 +3798,26 @@ impl Core {
             self.keep_dirty.clear();
             self.in_minor_mark = false;
             let old_dirty = &mut *self.remembered.4.get();
+            let rearm = self.arm_barriers;
             for x in old_dirty.drain(..) {
-                if x.flags() & flags::IMMORTAL == 0 && !crate::shared::is_shared(x) {
+                if rearm && x.flags() & flags::IMMORTAL == 0 && !crate::shared::is_shared(x) {
                     x.set_flag_raw(flags::BARRIER, true);
                 }
             }
-            for c in &self.heap.chunks {
-                if c.large {
-                    continue;
-                }
-                for bi in 0..c.claimed as usize {
-                    let b = (c.base + bi * BLOCK) as *mut Block;
-                    if (*b).class != CLASS_NONE {
-                        (*b).marked = 0;
-                        (*b).marks = [0; START_WORDS];
+            if self.has_sticky_marks {
+                for c in &self.heap.chunks {
+                    if c.large {
+                        continue;
+                    }
+                    for bi in 0..c.claimed as usize {
+                        let b = (c.base + bi * BLOCK) as *mut Block;
+                        if (*b).class != CLASS_NONE {
+                            (*b).marked = 0;
+                            (*b).marks = [0; START_WORDS];
+                        }
                     }
                 }
+                self.has_sticky_marks = false;
             }
         }
     }
@@ -3940,7 +3953,7 @@ impl Core {
             self.sweep();
             self.sizes.adjust(size_needed);
             self.minor_since_major = 0;
-            self.next_major = false;
+            self.next_major = !self.has_sticky_marks;
         }
         // this collection serves the one due: the overshoot ends here
         if self.due {
@@ -4355,7 +4368,7 @@ impl Core {
     /// go back to their block's free list, empty blocks to the pool,
     /// dead chunks to the OS.
     fn sweep(&mut self) {
-        let keep_sticky = self.gen_gc_enabled && !self.gc_move;
+        let keep_sticky = self.gen_gc_enabled && !self.gc_move && !self.torture();
         let mut live_bytes = 0u64;
         let mut live_objects = 0u64;
         let mut freed = 0u64;
@@ -4612,6 +4625,7 @@ impl Core {
         // holds them, as if it had allocated them: the shared constants and
         // the arena's symbols this heap installed. (`stats.live_*` count
         // this heap's memory only.)
+        self.has_sticky_marks = keep_sticky;
         self.sizes.nodes_in_use = live_objects as usize + crate::shared::OBJECTS + self.arena_nodes;
     }
 }

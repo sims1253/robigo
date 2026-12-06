@@ -3838,3 +3838,45 @@ fn generational_transient_large_vector_is_reclaimed_on_second_minor_gc() {
     assert_eq!(c.stats.major_collections, 1);
     assert_eq!(c.stats.live_objects, base_live, "transient large chunk freed on second minor GC");
 }
+
+/// Torture collections run major without keeping sticky marks or arming
+/// generational barriers; once `gctorture` is turned off, the next collection
+/// runs major to re-arm barriers/sticky marks and subsequent collections resume
+/// generational minor collection cleanly (preserving old->young writes).
+#[test]
+fn generational_resumes_cleanly_after_gctorture() {
+    let mut c = core();
+    c.set_torture(true);
+    let nil = c.nil();
+    let holder = c.alloc_vector(VECSXP, 1).unwrap();
+    let mut roots = vec![holder];
+    for _ in 0..4 {
+        let _ = c.alloc_vector(INTSXP, 4).unwrap();
+        assert!(safepoint(&mut c, &mut roots));
+    }
+    let majors_under_torture = c.stats.major_collections;
+    assert_eq!(c.stats.minor_collections, 0);
+    assert!(majors_under_torture >= 4);
+
+    // Turning torture off schedules one major collection to re-establish
+    // sticky marks and mortal write barriers before minor collections resume.
+    c.set_torture(false);
+    for _ in 0..20 {
+        let _ = c.alloc_vector(REALSXP, 500_000).unwrap();
+    }
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.major_collections, majors_under_torture + 1);
+    assert_eq!(c.stats.minor_collections, 0);
+
+    // Mutate the promoted `holder` to point at a fresh young object, then
+    // trigger a minor collection and verify the young child survives.
+    let child = node(&mut c, nil, nil);
+    unsafe { holder.set_elt(0, child) };
+    for _ in 0..20 {
+        let _ = c.alloc_vector(REALSXP, 500_000).unwrap();
+    }
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 1);
+    assert_eq!(c.stats.major_collections, majors_under_torture + 1);
+    assert!(c.resolve(child.addr()).is_some(), "young child reachable from old holder after torture");
+}
