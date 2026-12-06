@@ -126,6 +126,7 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
     unsafe {
         (*dd).record_graphics = 0;
     }
+    let prev_replaying = graphics_state(cx).replaying.replace(true);
     let result = (|| -> RResult<()> {
         let nil = cx.nil().sexp();
         for i in 0..MAX_GRAPHICS_SYSTEMS {
@@ -215,6 +216,7 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
             Ok(())
         })
     })();
+    graphics_state(cx).replaying.set(prev_replaying);
     if super::state::find_device_index(graphics_state(cx), dd) != 0 {
         // SAFETY: verified `dd` is still in the live device table.
         unsafe {
@@ -1042,97 +1044,370 @@ pub struct XsplineArgs {
 }
 
 /// Blanc-Schlick X-spline basis blending function `f(u, p)` (R: `engine.c:f_blend`).
-fn xspline_f(u: f64, p: f64) -> f64 {
-    u * u * u * (10.0 - p + (2.0 * p - 15.0) * u + (6.0 - p) * u * u)
+const XSPLINE_MAXNUMPTS: usize = 25000;
+const XSPLINE_LOW_PRECISION: f64 = 1.0;
+const XSPLINE_MAX_STEP: f64 = 0.2;
+
+fn xspline_f_blend(numerator: f64, denominator: f64) -> f64 {
+    let p = 2.0 * denominator * denominator;
+    let u = numerator / denominator;
+    let u2 = u * u;
+    u * u2 * (10.0 - p + (2.0 * p - 15.0) * u + (6.0 - p) * u2)
+}
+
+fn xspline_g_blend(u: f64, q: f64) -> f64 {
+    u * (q + u * (2.0 * q + u * (8.0 - 12.0 * q + u * (14.0 * q - 11.0 + u * (4.0 - 5.0 * q)))))
+}
+
+fn xspline_h_blend(u: f64, q: f64) -> f64 {
+    let u2 = u * u;
+    u * (q + u * (2.0 * q + u2 * (-2.0 * q - u * q)))
+}
+
+fn xspline_neg_s1(t: f64, s1: f64) -> (f64, f64) {
+    (xspline_h_blend(-t, -s1), xspline_g_blend(t, -s1))
+}
+
+fn xspline_neg_s2(t: f64, s2: f64) -> (f64, f64) {
+    (xspline_g_blend(1.0 - t, -s2), xspline_h_blend(t - 1.0, -s2))
+}
+
+fn xspline_pos_s1(k: f64, t: f64, s1: f64) -> (f64, f64) {
+    let tk0 = k + 1.0 + s1;
+    let a0 = if t + k + 1.0 < tk0 { xspline_f_blend(t + k + 1.0 - tk0, k - tk0) } else { 0.0 };
+    let tk2 = k + 1.0 - s1;
+    let a2 = xspline_f_blend(t + k + 1.0 - tk2, k + 2.0 - tk2);
+    (a0, a2)
+}
+
+fn xspline_pos_s2(k: f64, t: f64, s2: f64) -> (f64, f64) {
+    let tk1 = k + 2.0 + s2;
+    let a1 = xspline_f_blend(t + k + 1.0 - tk1, k + 1.0 - tk1);
+    let tk3 = k + 2.0 - s2;
+    let a3 = if t + k + 1.0 > tk3 { xspline_f_blend(t + k + 1.0 - tk3, k + 3.0 - tk3) } else { 0.0 };
+    (a1, a3)
+}
+
+fn xspline_point_computing(a: &[f64; 4], px: &[f64; 4], py: &[f64; 4]) -> (f64, f64) {
+    let w = a[0] + a[1] + a[2] + a[3];
+    (
+        (a[0] * px[0] + a[1] * px[1] + a[2] * px[2] + a[3] * px[3]) / w,
+        (a[0] * py[0] + a[1] * py[1] + a[2] * py[2] + a[3] * py[3]) / w,
+    )
+}
+
+struct XsplineDevGeom {
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    ipr: [f64; 2],
+}
+
+impl XsplineDevGeom {
+    fn from_dd(dd: *mut GEDevDesc) -> Self {
+        if dd.is_null() {
+            return Self { left: 0.0, right: 1.0, bottom: 0.0, top: 1.0, ipr: [1.0, 1.0] };
+        }
+        // SAFETY: `dd` is a live `GEDevDesc`.
+        let dev = unsafe { (*dd).dev };
+        if dev.is_null() {
+            return Self { left: 0.0, right: 1.0, bottom: 0.0, top: 1.0, ipr: [1.0, 1.0] };
+        }
+        // SAFETY: `dev` is a live `DevDesc`.
+        unsafe {
+            Self { left: (*dev).left, right: (*dev).right, bottom: (*dev).bottom, top: (*dev).top, ipr: (*dev).ipr }
+        }
+    }
+
+    fn from_dev_x_inches(&self, v: f64) -> f64 {
+        (v - self.left) / (self.right - self.left) * (self.right - self.left).abs() * self.ipr[0]
+    }
+
+    fn from_dev_y_inches(&self, v: f64) -> f64 {
+        (v - self.bottom) / (self.top - self.bottom) * (self.top - self.bottom).abs() * self.ipr[1]
+    }
+
+    fn to_dev_x_inches(&self, v: f64) -> f64 {
+        let ndc = (v / self.ipr[0]) / (self.right - self.left).abs();
+        self.left + ndc * (self.right - self.left)
+    }
+
+    fn to_dev_y_inches(&self, v: f64) -> f64 {
+        let ndc = (v / self.ipr[1]) / (self.top - self.bottom).abs();
+        self.bottom + ndc * (self.top - self.bottom)
+    }
+
+    fn dev_diag_1200(&self) -> f64 {
+        let w = (self.right - self.left) * self.ipr[0] * 1200.0;
+        let h = (self.top - self.bottom) * self.ipr[1] * 1200.0;
+        (w * w + h * h).sqrt()
+    }
+}
+
+fn xspline_add_point(
+    cx: &mut Cx,
+    x: f64,
+    y: f64,
+    geom: &XsplineDevGeom,
+    xpoints: &mut Vec<f64>,
+    ypoints: &mut Vec<f64>,
+) -> RResult<()> {
+    if xpoints.len() >= XSPLINE_MAXNUMPTS {
+        let tmp_n = xpoints.len() + 200;
+        return Err(cx.error(&format!("add_point - reached MAXNUMPTS ({tmp_n})")));
+    }
+    if let (Some(&lx), Some(&ly)) = (xpoints.last(), ypoints.last())
+        && lx == x
+        && ly == y
+    {
+        return Ok(());
+    }
+    xpoints.push(geom.to_dev_x_inches(x / 1200.0));
+    ypoints.push(geom.to_dev_y_inches(y / 1200.0));
+    Ok(())
+}
+
+fn xspline_step_computing(
+    k: i32,
+    px: &[f64; 4],
+    py: &[f64; 4],
+    s1: f64,
+    s2: f64,
+    precision: f64,
+    geom: &XsplineDevGeom,
+) -> f64 {
+    if s1 == 0.0 && s2 == 0.0 {
+        return 1.0;
+    }
+    let kf = k as f64;
+    let (xstart, ystart) = if s1 > 0.0 {
+        let (a0, a2) = xspline_pos_s1(kf, 0.0, s1);
+        let (a1, a3) = if s2 < 0.0 { xspline_neg_s2(0.0, s2) } else { xspline_pos_s2(kf, 0.0, s2) };
+        xspline_point_computing(&[a0, a1, a2, a3], px, py)
+    } else {
+        (px[1], py[1])
+    };
+    let (xend, yend) = if s2 > 0.0 {
+        let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(1.0, s1) } else { xspline_pos_s1(kf, 1.0, s1) };
+        let (a1, a3) = xspline_pos_s2(kf, 1.0, s2);
+        xspline_point_computing(&[a0, a1, a2, a3], px, py)
+    } else {
+        (px[2], py[2])
+    };
+    let (a0, a2, a1, a3) = if s2 > 0.0 {
+        let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(0.5, s1) } else { xspline_pos_s1(kf, 0.5, s1) };
+        let (a1, a3) = xspline_pos_s2(kf, 0.5, s2);
+        (a0, a2, a1, a3)
+    } else if s1 < 0.0 {
+        let (a0, a2) = xspline_neg_s1(0.5, s1);
+        let (a1, a3) = xspline_neg_s2(0.5, s2);
+        (a0, a2, a1, a3)
+    } else {
+        let (a0, a2) = xspline_pos_s1(kf, 0.5, s1);
+        let (a1, a3) = xspline_neg_s2(0.5, s2);
+        (a0, a2, a1, a3)
+    };
+    let (xmid, ymid) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
+
+    let xv1 = xstart - xmid;
+    let yv1 = ystart - ymid;
+    let xv2 = xend - xmid;
+    let yv2 = yend - ymid;
+    let scal_prod = xv1 * xv2 + yv1 * yv2;
+    let sides_length_prod = ((xv1 * xv1 + yv1 * yv1) * (xv2 * xv2 + yv2 * yv2)).sqrt();
+    let angle_cos = if sides_length_prod == 0.0 { 0.0 } else { scal_prod / sides_length_prod };
+
+    let xlength = xend - xstart;
+    let ylength = yend - ystart;
+    let mut start_to_end_dist = (xlength * xlength + ylength * ylength).sqrt();
+    let dev_diag = geom.dev_diag_1200();
+    if start_to_end_dist > dev_diag {
+        start_to_end_dist = dev_diag;
+    }
+    let mut number_of_steps = start_to_end_dist.sqrt() / 2.0;
+    number_of_steps += ((1.0 + angle_cos) * 10.0) as i32 as f64;
+    let mut step = if number_of_steps == 0.0 { 1.0 } else { precision / number_of_steps };
+    if step > XSPLINE_MAX_STEP || step == 0.0 {
+        step = XSPLINE_MAX_STEP;
+    }
+    step
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xspline_segment_computing(
+    cx: &mut Cx,
+    step: f64,
+    k: i32,
+    px: &[f64; 4],
+    py: &[f64; 4],
+    s1: f64,
+    s2: f64,
+    geom: &XsplineDevGeom,
+    xpoints: &mut Vec<f64>,
+    ypoints: &mut Vec<f64>,
+) -> RResult<()> {
+    let kf = k as f64;
+    let mut t = 0.0;
+    while t < 1.0 {
+        let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(t, s1) } else { xspline_pos_s1(kf, t, s1) };
+        let (a1, a3) = if s2 < 0.0 { xspline_neg_s2(t, s2) } else { xspline_pos_s2(kf, t, s2) };
+        let (nx, ny) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
+        xspline_add_point(cx, nx, ny, geom, xpoints, ypoints)?;
+        t += step;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xspline_last_segment_computing(
+    cx: &mut Cx,
+    k: i32,
+    px: &[f64; 4],
+    py: &[f64; 4],
+    s1: f64,
+    s2: f64,
+    geom: &XsplineDevGeom,
+    xpoints: &mut Vec<f64>,
+    ypoints: &mut Vec<f64>,
+) -> RResult<()> {
+    let kf = k as f64;
+    let t = 1.0;
+    let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(t, s1) } else { xspline_pos_s1(kf, t, s1) };
+    let (a1, a3) = if s2 < 0.0 { xspline_neg_s2(t, s2) } else { xspline_pos_s2(kf, t, s2) };
+    let (nx, ny) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
+    xspline_add_point(cx, nx, ny, geom, xpoints, ypoints)
 }
 
 /// Evaluate Blanc-Schlick X-spline curve through control points `(x, y)` with
-/// shape parameters `s`, `open`, and `rep_ends` (R: `engine.c:compute_open_spline` /
-/// `compute_closed_spline`).
-fn compute_xspline(x: &[f64], y: &[f64], s: &[f64], open: bool, rep_ends: bool) -> (Vec<f64>, Vec<f64>) {
+/// shape parameters `s`, `open`, and `rep_ends` (R: `engine.c:GEXspline` + `xspline.c`).
+// R: engine.c:GEXspline, xspline.c:compute_open_spline, xspline.c:compute_closed_spline
+fn compute_xspline(
+    cx: &mut Cx,
+    x: &[f64],
+    y: &[f64],
+    s: &[f64],
+    open: bool,
+    rep_ends: bool,
+    dd: *mut GEDevDesc,
+) -> RResult<(Vec<f64>, Vec<f64>)> {
     let n = x.len();
-    if n < 2 {
-        return (x.to_vec(), y.to_vec());
-    }
-    let mut cx = Vec::with_capacity(n + 4);
-    let mut cy = Vec::with_capacity(n + 4);
-    let mut cs = Vec::with_capacity(n + 4);
+    let geom = XsplineDevGeom::from_dd(dd);
+    let asp = if geom.ipr[1] != 0.0 { geom.ipr[0] / geom.ipr[1] } else { 1.0 };
+    let ys: Vec<f64> = y.iter().map(|&v| v * asp).collect();
+
+    let copy_cp = |pi: usize, idx: usize, px: &mut [f64; 4], py: &mut [f64; 4], ps: &mut [f64; 4]| {
+        let j = idx % n;
+        px[pi] = geom.from_dev_x_inches(x[j]) * 1200.0;
+        py[pi] = geom.from_dev_y_inches(ys[j]) * 1200.0;
+        ps[pi] = s[j];
+    };
+
+    let mut xpoints = Vec::new();
+    let mut ypoints = Vec::new();
+    let mut px = [0.0f64; 4];
+    let mut py = [0.0f64; 4];
+    let mut ps = [0.0f64; 4];
+
     if open {
-        if rep_ends {
-            cx.push(x[0]);
-            cy.push(y[0]);
-            cs.push(0.0);
+        if rep_ends && n < 2 {
+            return Err(cx.error("there must be at least two control points"));
         }
-        cx.extend_from_slice(x);
-        cy.extend_from_slice(y);
-        cs.extend_from_slice(s);
+        if !rep_ends && n < 4 {
+            return Err(cx.error("there must be at least four control points"));
+        }
         if rep_ends {
-            cx.push(x[n - 1]);
-            cy.push(y[n - 1]);
-            cs.push(0.0);
+            copy_cp(0, 0, &mut px, &mut py, &mut ps);
+            copy_cp(1, 0, &mut px, &mut py, &mut ps);
+            copy_cp(2, 1, &mut px, &mut py, &mut ps);
+            if n == 2 {
+                copy_cp(3, 1, &mut px, &mut py, &mut ps);
+            } else {
+                copy_cp(3, 2, &mut px, &mut py, &mut ps);
+            }
+            let mut k = 0i32;
+            loop {
+                let step = xspline_step_computing(k, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
+                xspline_segment_computing(cx, step, k, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
+                if (k as usize) + 3 >= n {
+                    break;
+                }
+                let ku = k as usize;
+                copy_cp(0, ku, &mut px, &mut py, &mut ps);
+                copy_cp(1, ku + 1, &mut px, &mut py, &mut ps);
+                copy_cp(2, ku + 2, &mut px, &mut py, &mut ps);
+                copy_cp(3, ku + 3, &mut px, &mut py, &mut ps);
+                k += 1;
+            }
+            if n == 2 {
+                copy_cp(0, n - 2, &mut px, &mut py, &mut ps);
+            } else {
+                copy_cp(0, n - 3, &mut px, &mut py, &mut ps);
+            }
+            copy_cp(1, n - 2, &mut px, &mut py, &mut ps);
+            copy_cp(2, n - 1, &mut px, &mut py, &mut ps);
+            copy_cp(3, n - 1, &mut px, &mut py, &mut ps);
+            let step = xspline_step_computing(k, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
+            xspline_segment_computing(cx, step, k, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
+            xspline_add_point(cx, px[3], py[3], &geom, &mut xpoints, &mut ypoints)?;
+        } else {
+            let mut k = 0usize;
+            while k + 3 < n {
+                copy_cp(0, k, &mut px, &mut py, &mut ps);
+                copy_cp(1, k + 1, &mut px, &mut py, &mut ps);
+                copy_cp(2, k + 2, &mut px, &mut py, &mut ps);
+                copy_cp(3, k + 3, &mut px, &mut py, &mut ps);
+                let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
+                xspline_segment_computing(
+                    cx,
+                    step,
+                    k as i32,
+                    &px,
+                    &py,
+                    ps[1],
+                    ps[2],
+                    &geom,
+                    &mut xpoints,
+                    &mut ypoints,
+                )?;
+                k += 1;
+            }
+            xspline_last_segment_computing(
+                cx,
+                (n - 4) as i32,
+                &px,
+                &py,
+                ps[1],
+                ps[2],
+                &geom,
+                &mut xpoints,
+                &mut ypoints,
+            )?;
         }
     } else {
-        cx.push(x[n - 1]);
-        cy.push(y[n - 1]);
-        cs.push(s[n - 1]);
-        cx.extend_from_slice(x);
-        cy.extend_from_slice(y);
-        cs.extend_from_slice(s);
-        cx.push(x[0]);
-        cy.push(y[0]);
-        cs.push(s[0]);
-        cx.push(x[1]);
-        cy.push(y[1]);
-        cs.push(s[1]);
-    }
-    let m = cx.len();
-    if m < 4 {
-        return (x.to_vec(), y.to_vec());
-    }
-    let mut ox = Vec::new();
-    let mut oy = Vec::new();
-    const STEPS: usize = 16;
-    for i in 0..(m - 3) {
-        let s1 = cs[i + 1].clamp(-1.0, 1.0);
-        let s2 = cs[i + 2].clamp(-1.0, 1.0);
-        if s1 == 0.0 && s2 == 0.0 {
-            // Exact straight segment: emit start control point only (matches GNU R `xspline.c`).
-            ox.push(cx[i + 1]);
-            oy.push(cy[i + 1]);
-            continue;
+        if n < 3 {
+            return Err(cx.error("There must be at least three control points"));
         }
-        for step in 0..STEPS {
-            let t = (step as f64) / (STEPS as f64);
-            // Approximate vs interpolate weights on segment [i+1, i+2]
-            let (a0, a1, a2, a3) = if s1 >= 0.0 && s2 >= 0.0 {
-                let p1 = 2.0 * s1 * s1;
-                let p2 = 2.0 * s2 * s2;
-                let w0 = if s1 > 0.0 { xspline_f(1.0 - t, p1) * s1 * 0.25 } else { 0.0 };
-                let w3 = if s2 > 0.0 { xspline_f(t, p2) * s2 * 0.25 } else { 0.0 };
-                let w1 = (1.0 - t) * (1.0 - w0 - w3) + w0 * 0.5;
-                let w2 = t * (1.0 - w0 - w3) + w3 * 0.5;
-                let sum = w0 + w1 + w2 + w3;
-                (w0 / sum, w1 / sum, w2 / sum, w3 / sum)
-            } else {
-                // Catmull-Rom interpolation for negative shape parameters
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let tension = 0.5 * ((-s1).max(-s2));
-                let w0 = tension * (-t3 + 2.0 * t2 - t);
-                let w1 = (2.0 - tension) * t3 + (tension - 3.0) * t2 + 1.0;
-                let w2 = (tension - 2.0) * t3 + (3.0 - 2.0 * tension) * t2 + tension * t;
-                let w3 = tension * (t3 - t2);
-                (w0, w1, w2, w3)
-            };
-            ox.push(a0 * cx[i] + a1 * cx[i + 1] + a2 * cx[i + 2] + a3 * cx[i + 3]);
-            oy.push(a0 * cy[i] + a1 * cy[i + 1] + a2 * cy[i + 2] + a3 * cy[i + 3]);
+        copy_cp(0, n - 1, &mut px, &mut py, &mut ps);
+        copy_cp(1, 0, &mut px, &mut py, &mut ps);
+        copy_cp(2, 1, &mut px, &mut py, &mut ps);
+        copy_cp(3, 2, &mut px, &mut py, &mut ps);
+        for k in 0..n {
+            let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
+            xspline_segment_computing(cx, step, k as i32, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
+            copy_cp(0, k, &mut px, &mut py, &mut ps);
+            copy_cp(1, k + 1, &mut px, &mut py, &mut ps);
+            copy_cp(2, k + 2, &mut px, &mut py, &mut ps);
+            copy_cp(3, k + 3, &mut px, &mut py, &mut ps);
         }
     }
-    if open {
-        ox.push(cx[m - 2]);
-        oy.push(cy[m - 2]);
+
+    if asp != 0.0 && asp != 1.0 {
+        for v in &mut ypoints {
+            *v /= asp;
+        }
     }
-    (ox, oy)
+    Ok((xpoints, ypoints))
 }
 
 /// `R_GE_rasterInterpolate(sraster, swidth, sheight, draster, dwidth, dheight)`:
@@ -1190,92 +1465,302 @@ pub unsafe extern "C" fn R_GE_rasterInterpolate(
 
 // ---- Entry exports (allocate, evaluate R, or signal R errors) ---------------
 
+pub(crate) fn register_system_impl(cx: &mut Cx, cb: GEcallback, system_register_index: *mut c_int) -> RResult<()> {
+    let idx = {
+        let gs = graphics_state(cx);
+        let mut systems = gs.systems.borrow_mut();
+        let slot = (0..MAX_GRAPHICS_SYSTEMS).find(|&i| systems[i].is_none());
+        if let Some(i) = slot {
+            systems[i] = Some(cb);
+            gs.num_systems.set(gs.num_systems.get() + 1);
+        }
+        slot
+    };
+    let Some(idx) = idx else {
+        return Err(cx.error("too many graphics systems registered"));
+    };
+    if !system_register_index.is_null() {
+        // SAFETY: caller's output pointer.
+        unsafe { *system_register_index = idx as c_int };
+    }
+    // Initialise the newly registered system on every open device.
+    let open_dds: Vec<*mut GEDevDesc> = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+    };
+    let nil = cx.nil().sexp();
+    for dd in open_dds {
+        if dd.is_null() {
+            continue;
+        }
+        // SAFETY: calloc'd GESystemDesc, freed on unregister or device kill.
+        let sd = unsafe { libc::calloc(1, std::mem::size_of::<GESystemDesc>()).cast::<GESystemDesc>() };
+        if sd.is_null() {
+            let _ = unregister_system_impl(cx, idx as c_int);
+            if !system_register_index.is_null() {
+                // SAFETY: caller's output pointer.
+                unsafe { *system_register_index = -1 };
+            }
+            return Err(cx.error("unable to allocate memory (in GEregisterSystem)"));
+        }
+        // SAFETY: live GEDevDesc.
+        unsafe {
+            (*sd).callback = Some(cb);
+            (*dd).gesd[idx] = sd;
+        }
+        if let Err(err) = call_sys_cb(cx, cb, GE_INIT_STATE, dd, nil) {
+            let _ = unregister_system_impl(cx, idx as c_int);
+            if !system_register_index.is_null() {
+                // SAFETY: caller's output pointer.
+                unsafe { *system_register_index = -1 };
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unregister_system_impl(cx: &mut Cx, register_index: c_int) -> RResult<()> {
+    if register_index < 0 || (register_index as usize) >= MAX_GRAPHICS_SYSTEMS {
+        return Ok(());
+    }
+    let idx = register_index as usize;
+    let open_dds: Vec<*mut GEDevDesc> = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+    };
+    let nil = cx.nil().sexp();
+    for dd in open_dds {
+        if dd.is_null() {
+            continue;
+        }
+        // SAFETY: live GEDevDesc.
+        let sd = unsafe { (*dd).gesd[idx] };
+        if !sd.is_null() {
+            // SAFETY: valid GESystemDesc.
+            if let Some(cb) = unsafe { (*sd).callback } {
+                let _ = call_sys_cb(cx, cb, GE_FINALISE_STATE, dd, nil);
+            }
+            // SAFETY: `sd` was calloc'd.
+            unsafe {
+                libc::free(sd.cast());
+                (*dd).gesd[idx] = std::ptr::null_mut();
+            }
+        }
+    }
+    let gs = graphics_state(cx);
+    let mut systems = gs.systems.borrow_mut();
+    if systems[idx].take().is_some() {
+        gs.num_systems.set((gs.num_systems.get() - 1).max(0));
+    }
+    Ok(())
+}
+
+pub(crate) fn ge_lend_par_impl(cx: &mut Cx, value: Root<'_>, ind: c_int) -> RResult<c_int> {
+    let v = value.bind(cx);
+    let idx = ind as usize;
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(idx).bytes();
+        for &(name, code) in LINE_ENDS {
+            if s == name.as_bytes() {
+                return Ok(code);
+            }
+        }
+        return Err(cx.error("invalid line end"));
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(idx);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line end"));
+        }
+        let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
+        return Ok(LINE_ENDS[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(idx);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line end"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
+        return Ok(LINE_ENDS[c].1);
+    }
+    Err(cx.error("invalid line end"))
+}
+
+pub(crate) fn ge_lend_get_impl(cx: &mut Cx, lend: c_int) -> RResult<Sexp> {
+    for &(name, code) in LINE_ENDS {
+        if code == lend {
+            return cx.scope(|cx, s| {
+                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
+                Ok(res.bind(cx).sexp())
+            });
+        }
+    }
+    Err(cx.error("invalid line end"))
+}
+
+pub(crate) fn ge_ljoin_par_impl(cx: &mut Cx, value: Root<'_>, ind: c_int) -> RResult<c_int> {
+    let v = value.bind(cx);
+    let idx = ind as usize;
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(idx).bytes();
+        for &(name, code) in LINE_JOINS {
+            if s == name.as_bytes() {
+                return Ok(code);
+            }
+        }
+        return Err(cx.error("invalid line join"));
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(idx);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line join"));
+        }
+        let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
+        return Ok(LINE_JOINS[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(idx);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line join"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
+        return Ok(LINE_JOINS[c].1);
+    }
+    Err(cx.error("invalid line join"))
+}
+
+pub(crate) fn ge_ljoin_get_impl(cx: &mut Cx, ljoin: c_int) -> RResult<Sexp> {
+    for &(name, code) in LINE_JOINS {
+        if code == ljoin {
+            return cx.scope(|cx, s| {
+                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
+                Ok(res.bind(cx).sexp())
+            });
+        }
+    }
+    Err(cx.error("invalid line join"))
+}
+
+pub(crate) fn ge_lty_par_impl(cx: &mut Cx, value: Root<'_>, ind: c_int) -> RResult<c_int> {
+    let v = value.bind(cx);
+    let idx = ind as usize;
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(idx).bytes();
+        for &(name, pat) in LINE_TYPES {
+            if s == name.as_bytes() {
+                return Ok(pat);
+            }
+        }
+        if s.len() < 2 || s.len() > 8 || s.len() % 2 == 1 {
+            return Err(cx.error("invalid line type: must be length 2, 4, 6 or 8"));
+        }
+        let mut code = 0i32;
+        for (i, &b) in s.iter().enumerate() {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as i32,
+                b'a'..=b'f' => (b - b'a' + 10) as i32,
+                b'A'..=b'F' => (b - b'A' + 10) as i32,
+                _ => return Err(cx.error("invalid hex digit in 'color' or 'lty'")),
+            };
+            if digit == 0 {
+                return Err(cx.error("invalid line type: zeroes are not allowed"));
+            }
+            code |= digit << (i * 4);
+        }
+        return Ok(code);
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(idx);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line type"));
+        }
+        let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
+        return Ok(LINE_TYPES[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(idx);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line type"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
+        return Ok(LINE_TYPES[c].1);
+    }
+    Err(cx.error("invalid line type"))
+}
+
+pub(crate) fn ge_lty_get_impl(cx: &mut Cx, lty: c_int) -> RResult<Sexp> {
+    for &(name, pat) in LINE_TYPES {
+        if pat == lty {
+            return cx.scope(|cx, s| {
+                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
+                Ok(res.bind(cx).sexp())
+            });
+        }
+    }
+    let mut hex = String::new();
+    let mut x = lty as u32;
+    while x != 0 {
+        let d = x & 0xf;
+        hex.push(char::from_digit(d, 16).unwrap_or('1'));
+        x >>= 4;
+    }
+    cx.scope(|cx, s| {
+        let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(hex.as_bytes(), Encoding::Native)))?;
+        Ok(res.bind(cx).sexp())
+    })
+}
+
+pub(crate) fn ge_string_to_pch_impl(cx: &mut Cx, pch: Root<'_>) -> RResult<c_int> {
+    let r = pch.bind(cx);
+    let Some(c) = r.as_char() else {
+        return Ok(robigo_heap::NA_INTEGER);
+    };
+    if c == cx.na_string() || c.bytes().is_empty() {
+        return Ok(robigo_heap::NA_INTEGER);
+    }
+    let bytes = c.bytes();
+    if bytes[0] < 128 {
+        return Ok(bytes[0] as c_int);
+    }
+    if let Ok(st) = std::str::from_utf8(bytes)
+        && let Some(ch) = st.chars().next()
+    {
+        return Ok(-(ch as c_int));
+    }
+    Err(cx.error("invalid multibyte char in pch=\"c\""))
+}
+
+pub(crate) fn compute_xspline_points(
+    cx: &mut Cx,
+    x: &[f64],
+    y: &[f64],
+    s: &[f64],
+    open: bool,
+    rep_ends: bool,
+    dd: *mut GEDevDesc,
+) -> RResult<(Vec<f64>, Vec<f64>)> {
+    compute_xspline(cx, x, y, s, open, rep_ends, dd)
+}
+
 entry! {
     /// `GEregisterSystem(callback, systemRegisterIndex)`.
     // R: engine.c:GEregisterSystem
     [2] fn GEregisterSystem(callback: *mut c_void, system_register_index: *mut c_int) -> () => |cx, _s| {
         // SAFETY: `callback` is a valid C `GEcallback` function pointer.
         let cb: GEcallback = unsafe { std::mem::transmute(callback) };
-        let idx = {
-            let gs = graphics_state(cx);
-            let mut systems = gs.systems.borrow_mut();
-            let slot = (0..MAX_GRAPHICS_SYSTEMS).find(|&i| systems[i].is_none());
-            if let Some(i) = slot {
-                systems[i] = Some(cb);
-                gs.num_systems.set(gs.num_systems.get() + 1);
-            }
-            slot
-        };
-        let Some(idx) = idx else {
-            return Err(cx.error("too many graphics systems registered"));
-        };
-        if !system_register_index.is_null() {
-            // SAFETY: caller's output pointer.
-            unsafe { *system_register_index = idx as c_int };
-        }
-        // Initialise the newly registered system on every open device.
-        let open_dds: Vec<*mut GEDevDesc> = {
-            let gs = graphics_state(cx);
-            let devs = gs.devices.borrow();
-            devs.iter().skip(1).flatten().map(|s| s.dd).collect()
-        };
-        let nil = cx.nil().sexp();
-        for dd in open_dds {
-            if dd.is_null() {
-                continue;
-            }
-            // SAFETY: calloc'd GESystemDesc, freed on unregister or device kill.
-            let sd = unsafe { libc::calloc(1, std::mem::size_of::<GESystemDesc>()).cast::<GESystemDesc>() };
-            if sd.is_null() {
-                return Err(cx.error("unable to allocate memory (in GEregisterSystem)"));
-            }
-            // SAFETY: live GEDevDesc.
-            unsafe {
-                (*sd).callback = Some(cb);
-                (*dd).gesd[idx] = sd;
-            }
-            let _ = call_sys_cb(cx, cb, GE_INIT_STATE, dd, nil)?;
-        }
-        Ok(())
+        register_system_impl(cx, cb, system_register_index)
     }
 
     /// `GEunregisterSystem(registerIndex)`.
     // R: engine.c:GEunregisterSystem
     [1] fn GEunregisterSystem(register_index: c_int) -> () => |cx, _s| {
-        if register_index < 0 || (register_index as usize) >= MAX_GRAPHICS_SYSTEMS {
-            return Ok(());
-        }
-        let idx = register_index as usize;
-        let open_dds: Vec<*mut GEDevDesc> = {
-            let gs = graphics_state(cx);
-            let devs = gs.devices.borrow();
-            devs.iter().skip(1).flatten().map(|s| s.dd).collect()
-        };
-        let nil = cx.nil().sexp();
-        for dd in open_dds {
-            if dd.is_null() {
-                continue;
-            }
-            // SAFETY: live GEDevDesc.
-            let sd = unsafe { (*dd).gesd[idx] };
-            if !sd.is_null() {
-                // SAFETY: valid GESystemDesc.
-                if let Some(cb) = unsafe { (*sd).callback } {
-                    let _ = call_sys_cb(cx, cb, GE_FINALISE_STATE, dd, nil);
-                }
-                // SAFETY: `sd` was calloc'd.
-                unsafe {
-                    libc::free(sd.cast());
-                    (*dd).gesd[idx] = std::ptr::null_mut();
-                }
-            }
-        }
-        let gs = graphics_state(cx);
-        let mut systems = gs.systems.borrow_mut();
-        if systems[idx].take().is_some() {
-            gs.num_systems.set((gs.num_systems.get() - 1).max(0));
-        }
-        Ok(())
+        unregister_system_impl(cx, register_index)
     }
 
     /// `GEinitDisplayList(dd)`.
@@ -1381,7 +1866,7 @@ entry! {
                 std::slice::from_raw_parts(a.s, n),
             )
         };
-        let (mut ox, mut oy) = compute_xspline(xs, ys, ss, a.open != 0, a.rep_ends != 0);
+        let (mut ox, mut oy) = compute_xspline(cx, xs, ys, ss, a.open != 0, a.rep_ends != 0, a.dd)?;
         if a.draw != 0 {
             if ox.len() >= 2 && !a.dd.is_null() {
                 // SAFETY: live GEDevDesc.
@@ -1480,184 +1965,42 @@ entry! {
     /// `GE_LENDpar(value, ind)`.
     // R: engine.c:GE_LENDpar
     [2] fn GE_LENDpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
-        let v = value.bind(cx);
-        let idx = ind as usize;
-        if let Some(sv) = v.as_vector::<Char<'_>>() {
-            let s = sv.get(idx).bytes();
-            for &(name, code) in LINE_ENDS {
-                if s == name.as_bytes() {
-                    return Ok(code);
-                }
-            }
-            return Err(cx.error("invalid line end"));
-        }
-        if let Some(iv) = v.as_vector::<i32>() {
-            let code = iv.get(idx);
-            if code == robigo_heap::NA_INTEGER || code < 0 {
-                return Err(cx.error("invalid line end"));
-            }
-            let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
-            return Ok(LINE_ENDS[c].1);
-        }
-        if let Some(rv) = v.as_vector::<f64>() {
-            let r = rv.get(idx);
-            if !r.is_finite() || r < 0.0 {
-                return Err(cx.error("invalid line end"));
-            }
-            let code = r as i32;
-            let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
-            return Ok(LINE_ENDS[c].1);
-        }
-        Err(cx.error("invalid line end"))
+        ge_lend_par_impl(cx, value, ind)
     }
 
     /// `GE_LENDget(lend)`.
     // R: engine.c:GE_LENDget
-    [1] fn GE_LENDget(lend: c_int) -> Sexp => |cx, s| {
-        for &(name, code) in LINE_ENDS {
-            if code == lend {
-                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
-                return Ok(res.bind(cx).sexp());
-            }
-        }
-        Err(cx.error("invalid line end"))
+    [1] fn GE_LENDget(lend: c_int) -> Sexp => |cx, _s| {
+        ge_lend_get_impl(cx, lend)
     }
 
     /// `GE_LJOINpar(value, ind)`.
     // R: engine.c:GE_LJOINpar
     [2] fn GE_LJOINpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
-        let v = value.bind(cx);
-        let idx = ind as usize;
-        if let Some(sv) = v.as_vector::<Char<'_>>() {
-            let s = sv.get(idx).bytes();
-            for &(name, code) in LINE_JOINS {
-                if s == name.as_bytes() {
-                    return Ok(code);
-                }
-            }
-            return Err(cx.error("invalid line join"));
-        }
-        if let Some(iv) = v.as_vector::<i32>() {
-            let code = iv.get(idx);
-            if code == robigo_heap::NA_INTEGER || code < 0 {
-                return Err(cx.error("invalid line join"));
-            }
-            let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
-            return Ok(LINE_JOINS[c].1);
-        }
-        if let Some(rv) = v.as_vector::<f64>() {
-            let r = rv.get(idx);
-            if !r.is_finite() || r < 0.0 {
-                return Err(cx.error("invalid line join"));
-            }
-            let code = r as i32;
-            let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
-            return Ok(LINE_JOINS[c].1);
-        }
-        Err(cx.error("invalid line join"))
+        ge_ljoin_par_impl(cx, value, ind)
     }
 
     /// `GE_LJOINget(ljoin)`.
     // R: engine.c:GE_LJOINget
-    [1] fn GE_LJOINget(ljoin: c_int) -> Sexp => |cx, s| {
-        for &(name, code) in LINE_JOINS {
-            if code == ljoin {
-                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
-                return Ok(res.bind(cx).sexp());
-            }
-        }
-        Err(cx.error("invalid line join"))
+    [1] fn GE_LJOINget(ljoin: c_int) -> Sexp => |cx, _s| {
+        ge_ljoin_get_impl(cx, ljoin)
     }
 
     /// `GE_LTYpar(value, ind)`.
     // R: engine.c:GE_LTYpar
     [2] fn GE_LTYpar(value: Sexp, ind: c_int) -> c_int => |cx, _s| {
-        let v = value.bind(cx);
-        let idx = ind as usize;
-        if let Some(sv) = v.as_vector::<Char<'_>>() {
-            let s = sv.get(idx).bytes();
-            for &(name, pat) in LINE_TYPES {
-                if s == name.as_bytes() {
-                    return Ok(pat);
-                }
-            }
-            if s.len() < 2 || s.len() > 8 || s.len() % 2 == 1 {
-                return Err(cx.error("invalid line type: must be length 2, 4, 6 or 8"));
-            }
-            let mut code = 0i32;
-            for (i, &b) in s.iter().enumerate() {
-                let digit = match b {
-                    b'0'..=b'9' => (b - b'0') as i32,
-                    b'a'..=b'f' => (b - b'a' + 10) as i32,
-                    b'A'..=b'F' => (b - b'A' + 10) as i32,
-                    _ => return Err(cx.error("invalid hex digit in 'color' or 'lty'")),
-                };
-                if digit == 0 {
-                    return Err(cx.error("invalid line type: zeroes are not allowed"));
-                }
-                code |= digit << (i * 4);
-            }
-            return Ok(code);
-        }
-        if let Some(iv) = v.as_vector::<i32>() {
-            let code = iv.get(idx);
-            if code == robigo_heap::NA_INTEGER || code < 0 {
-                return Err(cx.error("invalid line type"));
-            }
-            let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
-            return Ok(LINE_TYPES[c].1);
-        }
-        if let Some(rv) = v.as_vector::<f64>() {
-            let r = rv.get(idx);
-            if !r.is_finite() || r < 0.0 {
-                return Err(cx.error("invalid line type"));
-            }
-            let code = r as i32;
-            let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
-            return Ok(LINE_TYPES[c].1);
-        }
-        Err(cx.error("invalid line type"))
+        ge_lty_par_impl(cx, value, ind)
     }
 
     /// `GE_LTYget(lty)`.
     // R: engine.c:GE_LTYget
-    [1] fn GE_LTYget(lty: c_int) -> Sexp => |cx, s| {
-        for &(name, pat) in LINE_TYPES {
-            if pat == lty {
-                let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(name.as_bytes(), Encoding::Native)))?;
-                return Ok(res.bind(cx).sexp());
-            }
-        }
-        let mut hex = String::new();
-        let mut x = lty as u32;
-        while x != 0 {
-            let d = x & 0xf;
-            hex.push(char::from_digit(d, 16).unwrap_or('1'));
-            x >>= 4;
-        }
-        let res = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(hex.as_bytes(), Encoding::Native)))?;
-        Ok(res.bind(cx).sexp())
+    [1] fn GE_LTYget(lty: c_int) -> Sexp => |cx, _s| {
+        ge_lty_get_impl(cx, lty)
     }
 
     /// `GEstring_to_pch(pch)`: convert a `CHARSXP` to an integer `pch` code.
     // R: engine.c:GEstring_to_pch
     [1] fn GEstring_to_pch(pch: Sexp) -> c_int => |cx, _s| {
-        let r = pch.bind(cx);
-        let Some(c) = r.as_char() else {
-            return Ok(robigo_heap::NA_INTEGER);
-        };
-        if c == cx.na_string() || c.bytes().is_empty() {
-            return Ok(robigo_heap::NA_INTEGER);
-        }
-        let bytes = c.bytes();
-        if bytes[0] < 128 {
-            return Ok(bytes[0] as c_int);
-        }
-        if let Ok(st) = std::str::from_utf8(bytes)
-            && let Some(ch) = st.chars().next()
-        {
-            return Ok(-(ch as c_int));
-        }
-        Err(cx.error("invalid multibyte char in pch=\"c\""))
+        ge_string_to_pch_impl(cx, pch)
     }
 }
