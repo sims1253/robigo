@@ -4725,10 +4725,16 @@ fn con_destroy(cx: &mut Cx, i: usize) -> RResult<i32> {
     if let Some(g) = c.ex_ptr.take() {
         cx.release_global(g);
     }
-    if let Imp::Gzcon(g) = &mut c.imp
-        && let Some(p) = g.inner.ex_ptr.take()
-    {
-        cx.release_global(p);
+    if let Some(g) = c.ex_ptr_weak.take() {
+        cx.release_global(g);
+    }
+    if let Imp::Gzcon(g) = &mut c.imp {
+        if let Some(p) = g.inner.ex_ptr.take() {
+            cx.release_global(p);
+        }
+        if let Some(p) = g.inner.ex_ptr_weak.take() {
+            cx.release_global(p);
+        }
     }
     Ok(status)
 }
@@ -4819,7 +4825,11 @@ fn publish(cx: &mut Cx, ncon: usize, mut con: Conn, class: &str, out: Out<'_>) -
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
-        if let Some(hook) = table(cx).conn_finalizer.get() {
+        // R: connections.c:do_gzcon — finalizer is intentionally disabled for
+        // gzcon ("as e.g. load() leaves no reference to the new connection").
+        if class != "gzcon"
+            && let Some(hook) = table(cx).conn_finalizer.get()
+        {
             hook(cx, ncon as i32, ptr)?;
         } else {
             let g = cx.global(ptr.bind(cx));
@@ -6003,7 +6013,15 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             cx.error("cannot create a 'gzcon' connection from a writable textConnection; maybe use rawConnection")
         );
     }
-    let inner = table(cx).slots.borrow_mut()[icon as usize].take().expect("checked above");
+    // R: connections.c:do_gzcon — R_PreserveObject(incon->ex_ptr) so the wrapped
+    // connection's pointer stays alive while owned by the gzcon.
+    let inner_pin = preserve_conn_ex_ptr(cx, icon);
+    let mut inner = table(cx).slots.borrow_mut()[icon as usize].take().expect("checked above");
+    if inner.ex_ptr.is_none() {
+        inner.ex_ptr = inner_pin;
+    } else if let Some(g) = inner_pin {
+        cx.release_global(g);
+    }
     let mut desc = b"gzcon(".to_vec();
     desc.extend_from_slice(&inner.description);
     desc.push(b')');
