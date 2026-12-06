@@ -2074,19 +2074,14 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
             let missing = cx.missing_arg().sexp();
             // (read after the list's allocation: nothing below collects)
             let codes = codes_now();
-            // SAFETY: the code's shape, a rooted part of the code object.
-            let shape_syms = unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) }
-                .as_vector::<Ref<'_>>()
-                .expect("robigo: a shape is a list of symbols");
-            let mut slot = 0usize;
-            for i in 0..ftags.len() {
+            let ftags_s = ftags.as_slice();
+            for i in 0..ftags_s.len() {
                 // R: duplicate formal names are shadowed by the first formal
-                // of that name; `make_shape` deduplicates them in order into
-                // the prefix of `shape`, so each first-occurrence formal
-                // matches `shape_syms[slot]` in O(1).
-                if slot < shape_syms.len() && ftags[i] == shape_syms.get(slot).sexp() {
-                    slot += 1;
-                } else {
+                // of that name (`code::make_shape` deduplicates them in order
+                // into the prefix of `shape`). Avoid touching `code::shape` on
+                // the hot path so common 0..2-formal calls pay almost nothing.
+                if i > 0 && ftags_s[..i].contains(&ftags_s[i]) {
+                    std::hint::cold_path();
                     continue;
                 }
                 let default = fdefs[i];
