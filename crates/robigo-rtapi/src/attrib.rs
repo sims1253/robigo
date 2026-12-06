@@ -213,7 +213,7 @@ fn install_attrib(cx: &mut Cx, s: Scope<'_>, vec: Root<'_>, tag: Root<'_>, val: 
 /// using GNU R's in-place `installAttrib` semantics (no setter validation,
 /// preserves existing cell identities, roots each cell across safepoints).
 // R: attrib.c:copyMostAttrib, copyMostAttribNoTs, installAttrib
-fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, skip_tsp: bool) -> RResult<()> {
+pub(crate) fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, skip_tsp: bool) -> RResult<()> {
     if ans.bind(cx).sexptype() == NILSXP {
         return Err(cx.error("attempt to set an attribute on NULL"));
     }

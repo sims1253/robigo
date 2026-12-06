@@ -17,17 +17,17 @@ const BIG: f64 = 1.0e+35;
 const E1: f64 = 1.7182818;
 
 #[repr(C)]
-struct OptStruct {
-    r_fcall: Sexp,
-    r_gcall: Sexp,
-    r_env: Sexp,
-    ndeps: *mut f64,
-    fnscale: f64,
-    parscale: *mut f64,
-    usebounds: c_int,
-    lower: *mut f64,
-    upper: *mut f64,
-    names: Sexp,
+pub(crate) struct OptStruct {
+    pub(crate) r_fcall: Sexp,
+    pub(crate) r_gcall: Sexp,
+    pub(crate) r_env: Sexp,
+    pub(crate) ndeps: *mut f64,
+    pub(crate) fnscale: f64,
+    pub(crate) parscale: *mut f64,
+    pub(crate) usebounds: c_int,
+    pub(crate) lower: *mut f64,
+    pub(crate) upper: *mut f64,
+    pub(crate) names: Sexp,
 }
 
 // R: appl/optim.c:genptry
