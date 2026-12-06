@@ -21,6 +21,7 @@
 //! differs only for code that holds the old list itself.
 
 use crate::attrib::{Attr, Attrs};
+use crate::coerce::vector::{NA_INTEGER, as_integer, as_logical};
 use crate::util::not_yet;
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
@@ -786,12 +787,66 @@ fn check_option<'s>(
             }
             s.root(cx, argi.bind(cx))
         }
-        b"max.contour.segments"
-        | b"rl_word_breaks"
-        | b"PCRE_study"
-        | b"PCRE_use_JIT"
-        | b"PCRE_limit_recursion"
-        | b"stringsAsFactors" => {
+        b"stringsAsFactors" => {
+            // R: options.c:do_options (stringsAsFactors)
+            let x = argi.bind(cx);
+            let v = if x.sexptype() == LGLSXP && x.as_vector::<Lgl>().is_some_and(|lv| lv.len() == 1) {
+                x.as_vector::<Lgl>().unwrap().get(0).0
+            } else {
+                NA_INTEGER
+            };
+            if v == NA_INTEGER {
+                return Err(invalid(cx));
+            }
+            if v != 0 {
+                cx.warning("'options(stringsAsFactors = TRUE)' is deprecated and will be disabled")?;
+            }
+            s.root(cx, cx.logical_value(v))
+        }
+        b"PCRE_use_JIT" => {
+            // R: options.c:do_options (PCRE_use_JIT)
+            let v = as_logical(cx, argi.bind(cx));
+            let flag = i32::from(v > 0);
+            s.root(cx, cx.logical_value(flag))
+        }
+        b"PCRE_limit_recursion" => {
+            // R: options.c:do_options (PCRE_limit_recursion)
+            let v = as_logical(cx, argi.bind(cx));
+            s.root(cx, cx.logical_value(v))
+        }
+        b"PCRE_study" => {
+            // R: options.c:do_options (PCRE_study)
+            let x = argi.bind(cx);
+            if x.sexptype() == LGLSXP {
+                let v = as_logical(cx, x);
+                if v != 0 {
+                    cx.warning("'PCRE_study' has no effect with PCRE2")?;
+                }
+                s.root(cx, cx.logical_value(v))
+            } else {
+                let (v, _) = as_integer(cx, x);
+                if v == NA_INTEGER || v < 0 {
+                    return Err(invalid(cx));
+                }
+                cx.warning("'PCRE_study' has no effect with PCRE2")?;
+                let o = s.out(cx);
+                let r = o.root();
+                cx.build(o, |cx| Ok(cx.alloc_copy(&[v])?.finish().into()))?;
+                r
+            }
+        }
+        b"max.contour.segments" => {
+            // R: options.c:do_options (max.contour.segments)
+            let (v, _) = as_integer(cx, argi.bind(cx));
+            if v == NA_INTEGER || v < 0 {
+                return Err(invalid(cx));
+            }
+            let o = s.out(cx);
+            let r = o.root();
+            cx.build(o, |cx| Ok(cx.alloc_copy(&[v])?.finish().into()))?;
+            r
+        }
+        b"rl_word_breaks" => {
             return Err(not_yet(cx, Some(call), &format!("options({nm} = ) (its checks and C state)")));
         }
         // anything else: duplicate(argi)

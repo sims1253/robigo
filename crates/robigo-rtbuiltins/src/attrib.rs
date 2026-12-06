@@ -519,8 +519,11 @@ pub fn do_oldclass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     crate::row!("oldClass").check_arity(cx, call, args)?;
     crate::util::check1arg(cx, args, call, "x")?;
     let x = args.get(cx, 0);
-    if x.is_s4() {
-        return Err(crate::util::not_yet(cx, Some(call), "oldClass() of an S4 object (S3Class)"));
+    if x.is_s4()
+        && let Some(s3) = get_value(x, b".S3Class")
+    {
+        out.set(cx, s3);
+        return Ok(());
     }
     let v = get_value(x, b"class").unwrap_or(cx.nil());
     out.set(cx, v);

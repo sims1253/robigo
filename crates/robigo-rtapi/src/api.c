@@ -1780,6 +1780,14 @@ SEXP Rf_listAppend(SEXP s, SEXP t)
     return s;
 }
 
+/* R: util.c:StringBlank */
+Rboolean Rf_StringBlank(SEXP x)
+{
+    if (x == R_NilValue)
+        return 1;
+    return R_CHAR(x)[0] == '\0';
+}
+
 /* R: util.c:isBlankString */
 int Ri18n_iswctype(unsigned int wc, unsigned long desc);
 unsigned long Ri18n_wctype(const char *name);

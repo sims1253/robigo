@@ -1698,7 +1698,12 @@ struct Registration(());
 
 impl Registration {
     fn new() -> Registration {
-        *live_isolates() += 1;
+        let mut live = live_isolates();
+        if *live == 0 {
+            crate::limits::R_interrupts_suspended.store(0, std::sync::atomic::Ordering::Relaxed);
+            crate::limits::R_interrupts_pending.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        *live += 1;
         Registration(())
     }
 }

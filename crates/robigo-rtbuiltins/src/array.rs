@@ -1364,21 +1364,78 @@ fn csimple(
     }
 }
 
+/// `matprod` option mode (`R_Matprod` in GNU R `array.c`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatprodMode {
+    Default,
+    Internal,
+    Blas,
+}
+
+fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode> {
+    let opt = crate::options::get_option(cx, s, b"matprod")?;
+    Ok(match crate::options::matprod_name(cx, opt.bind(cx)) {
+        Some(b"internal") => MatprodMode::Internal,
+        Some(b"blas") => MatprodMode::Blas,
+        _ => MatprodMode::Default,
+    })
+}
+
+/// Internal long-double matrix product loop (`array.c`: `LDOUBLE` accumulator).
+// R: array.c:matprod, crossprod, tcrossprod (MATPROD_INTERNAL)
+fn simple_ldouble(
+    x: &[f64],
+    y: &[f64],
+    z: &mut [f64],
+    (ni, nk, nj, ldz): (usize, usize, usize, usize),
+    xi: impl Fn(usize, usize) -> usize,
+    yi: impl Fn(usize, usize) -> usize,
+) {
+    use robigo_numerics::ldouble::LDouble;
+    for i in 0..ni {
+        for k in 0..nk {
+            let mut sum = LDouble::from_f64(0.0);
+            for j in 0..nj {
+                sum += LDouble::from_f64(x[xi(i, j)] * y[yi(j, k)]);
+            }
+            z[i + k * ldz] = sum.to_f64();
+        }
+    }
+}
+
+/// Internal long-double complex matrix product loop (`array.c`: `LDOUBLE` accumulators).
+// R: array.c:cmatprod, ccrossprod, tccrossprod (MATPROD_INTERNAL)
+fn csimple_ldouble(
+    x: &[Rcomplex],
+    y: &[Rcomplex],
+    z: &mut [Rcomplex],
+    (ni, nk, nj, ldz): (usize, usize, usize, usize),
+    xi: impl Fn(usize, usize) -> usize,
+    yi: impl Fn(usize, usize) -> usize,
+) {
+    use robigo_numerics::ldouble::LDouble;
+    for i in 0..ni {
+        for k in 0..nk {
+            let mut sr = LDouble::from_f64(0.0);
+            let mut si = LDouble::from_f64(0.0);
+            for j in 0..nj {
+                let p = cmul(x[xi(i, j)], y[yi(j, k)]);
+                sr += LDouble::from_f64(p.r);
+                si += LDouble::from_f64(p.i);
+            }
+            z[i + k * ldz] = Rcomplex { r: sr.to_f64(), i: si.to_f64() };
+        }
+    }
+}
+
 /// `matprod`, `crossprod`, `tcrossprod` (and `symcrossprod`,
 /// `symtcrossprod` when `sym`) of double matrices into `z`.
 // R: array.c:matprod, crossprod, tcrossprod, symcrossprod, symtcrossprod
 #[allow(clippy::too_many_arguments)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MatprodMode {
-    Default,
-    Blas,
-    Internal,
-}
-
 fn real_product(
+    mode: MatprodMode,
     op: i32,
     sym: bool,
-    mode: MatprodMode,
     x: &[f64],
     nrx: usize,
     ncx: usize,
@@ -1392,8 +1449,17 @@ fn real_product(
         z.fill(0.0);
         return;
     }
-    let nonfinite = mode == MatprodMode::Internal
-        || (mode != MatprodMode::Blas && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y))));
+    if mode == MatprodMode::Internal {
+        match (op, sym) {
+            (0, _) => simple_ldouble(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+            (1, true) => simple_ldouble(x, x, z, (ncx, ncx, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nrx),
+            (1, false) => simple_ldouble(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+            (_, true) => simple_ldouble(x, x, z, (nrx, nrx, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nrx),
+            (_, false) => simple_ldouble(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+        }
+        return;
+    }
+    let nonfinite = mode != MatprodMode::Blas && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
     match (op, sym) {
         (0, _) => {
             if nonfinite {
@@ -1466,8 +1532,8 @@ fn real_product(
 // R: array.c:cmatprod, ccrossprod, tccrossprod
 #[allow(clippy::too_many_arguments)]
 fn complex_product(
-    op: i32,
     mode: MatprodMode,
+    op: i32,
     x: &[Rcomplex],
     nrx: usize,
     ncx: usize,
@@ -1480,8 +1546,15 @@ fn complex_product(
         z.fill(Rcomplex { r: 0.0, i: 0.0 });
         return;
     }
-    let nonfinite = mode == MatprodMode::Internal
-        || (mode != MatprodMode::Blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y)));
+    if mode == MatprodMode::Internal {
+        match op {
+            0 => csimple_ldouble(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+            1 => csimple_ldouble(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+            _ => csimple_ldouble(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+        }
+        return;
+    }
+    let nonfinite = mode != MatprodMode::Blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y));
     match op {
         0 if nonfinite => csimple(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
         0 => blas::zgemm(Trans::NN, (nrx, ncy, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
@@ -1555,12 +1628,6 @@ pub fn do_matprod<const OP: i32>(
     let complex = args.get(cx, 0).sexptype() == CPLXSXP || (args.len() > 1 && args.get(cx, 1).sexptype() == CPLXSXP);
     let mode = if complex { CPLXSXP } else { REALSXP };
     cx.scope(|cx, s| {
-        let opt = crate::options::get_option(cx, s, b"matprod")?;
-        let matprod_mode = match crate::options::matprod_name(cx, opt.bind(cx)) {
-            Some(b"blas") => MatprodMode::Blas,
-            Some(b"internal") => MatprodMode::Internal,
-            _ => MatprodMode::Default,
-        };
         let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, xr, mode, o))?;
         let y = if sym { x } else { s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, yr, mode, o))? };
         cx.materialize(x)?;
@@ -1570,6 +1637,7 @@ pub fn do_matprod<const OP: i32>(
             1 => (ncx, ncy),
             _ => (nrx, nry),
         };
+        let mode = matprod_mode(cx, s)?;
         cx.build(out, |cx| {
             let (xv, yv) = (x.bind(cx), y.bind(cx));
             let mut a = Attrs::new();
@@ -1582,14 +1650,14 @@ pub fn do_matprod<const OP: i32>(
                 (View::Real(xs), View::Real(ys)) => {
                     let mut r = cx.alloc_vector::<f64>(ar * ac)?;
                     let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    real_product(OP, sym && OP != 0, matprod_mode, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
+                    real_product(mode, OP, sym && OP != 0, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
                     a.apply(cx, &mut r)?;
                     Ok(r.finish().into())
                 }
                 (View::Cplx(xs), View::Cplx(ys)) => {
                     let mut r = cx.alloc_vector::<Rcomplex>(ar * ac)?;
                     let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    complex_product(OP, matprod_mode, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
+                    complex_product(mode, OP, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
                     a.apply(cx, &mut r)?;
                     Ok(r.finish().into())
                 }

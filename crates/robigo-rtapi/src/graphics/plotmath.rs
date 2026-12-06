@@ -21,64 +21,66 @@ fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// Map R plotmath Greek / symbol names to Unicode characters.
-fn plotmath_symbol(name: &str) -> Option<&'static str> {
+/// Map R plotmath Greek / symbol names to Adobe Symbol font byte codes
+/// (GNU R `plotmath.c`: `SymbolTable`, rendered with `fontface = 5`).
+// R: plotmath.c:SymbolTable
+fn plotmath_symbol(name: &str) -> Option<u8> {
     Some(match name {
-        "Alpha" => "\u{0391}",
-        "Beta" => "\u{0392}",
-        "Gamma" => "\u{0393}",
-        "Delta" => "\u{0394}",
-        "Epsilon" => "\u{0395}",
-        "Zeta" => "\u{0396}",
-        "Eta" => "\u{0397}",
-        "Theta" => "\u{0398}",
-        "Iota" => "\u{0399}",
-        "Kappa" => "\u{039A}",
-        "Lambda" => "\u{039B}",
-        "Mu" => "\u{039C}",
-        "Nu" => "\u{039D}",
-        "Xi" => "\u{039E}",
-        "Omicron" => "\u{039F}",
-        "Pi" => "\u{03A0}",
-        "Rho" => "\u{03A1}",
-        "Sigma" => "\u{03A3}",
-        "Tau" => "\u{03A4}",
-        "Upsilon" => "\u{03A5}",
-        "Phi" => "\u{03A6}",
-        "Chi" => "\u{03A7}",
-        "Psi" => "\u{03A8}",
-        "Omega" => "\u{03A9}",
-        "alpha" => "\u{03B1}",
-        "beta" => "\u{03B2}",
-        "gamma" => "\u{03B3}",
-        "delta" => "\u{03B4}",
-        "epsilon" => "\u{03B5}",
-        "zeta" => "\u{03B6}",
-        "eta" => "\u{03B7}",
-        "theta" => "\u{03B8}",
-        "iota" => "\u{03B9}",
-        "kappa" => "\u{03BA}",
-        "lambda" => "\u{03BB}",
-        "mu" => "\u{03BC}",
-        "nu" => "\u{03BD}",
-        "xi" => "\u{03BE}",
-        "omicron" => "\u{03BF}",
-        "pi" => "\u{03C0}",
-        "rho" => "\u{03C1}",
-        "sigma" => "\u{03C3}",
-        "tau" => "\u{03C4}",
-        "upsilon" => "\u{03C5}",
-        "phi" => "\u{03C6}",
-        "chi" => "\u{03C7}",
-        "psi" => "\u{03C8}",
-        "omega" => "\u{03C9}",
-        "infinity" => "\u{221E}",
-        "partialdiff" => "\u{2202}",
-        "degree" => "\u{00B0}",
-        "minute" => "\u{2032}",
-        "second" => "\u{2033}",
-        "ldots" => "\u{2026}",
-        "cdots" => "\u{22EF}",
+        "Alpha" => 0x41,
+        "Beta" => 0x42,
+        "Chi" => 0x43,
+        "Delta" => 0x44,
+        "Epsilon" => 0x45,
+        "Phi" => 0x46,
+        "Gamma" => 0x47,
+        "Eta" => 0x48,
+        "Iota" => 0x49,
+        "Kappa" => 0x4B,
+        "Lambda" => 0x4C,
+        "Mu" => 0x4D,
+        "Nu" => 0x4E,
+        "Omicron" => 0x4F,
+        "Pi" => 0x50,
+        "Theta" => 0x51,
+        "Rho" => 0x52,
+        "Sigma" => 0x53,
+        "Tau" => 0x54,
+        "Upsilon" => 0x55,
+        "Omega" => 0x57,
+        "Xi" => 0x58,
+        "Psi" => 0x59,
+        "Zeta" => 0x5A,
+        "alpha" => 0x61,
+        "beta" => 0x62,
+        "chi" => 0x63,
+        "delta" => 0x64,
+        "epsilon" => 0x65,
+        "phi" => 0x66,
+        "gamma" => 0x67,
+        "eta" => 0x68,
+        "iota" => 0x69,
+        "kappa" => 0x6B,
+        "lambda" => 0x6C,
+        "mu" => 0x6D,
+        "nu" => 0x6E,
+        "omicron" => 0x6F,
+        "pi" => 0x70,
+        "theta" => 0x71,
+        "rho" => 0x72,
+        "sigma" => 0x73,
+        "tau" => 0x74,
+        "upsilon" => 0x75,
+        "omega" => 0x77,
+        "xi" => 0x78,
+        "psi" => 0x79,
+        "zeta" => 0x7A,
+        "infinity" => 0xA5,
+        "partialdiff" => 0xB6,
+        "degree" => 0xB0,
+        "minute" => 0xA2,
+        "second" => 0xB2,
+        "ldots" => 0xBC,
+        "cdots" => 0xBC,
         _ => return None,
     })
 }
@@ -86,6 +88,8 @@ fn plotmath_symbol(name: &str) -> Option<&'static str> {
 /// Pure-Rust AST extracted from an R plotmath `SEXP` inside `enter_leaf`.
 enum MathNode {
     Text(String),
+    /// Single byte in Adobe Symbol encoding (`fontface = 5`, `CE_NATIVE`).
+    Symbol(u8),
     Frac(Box<MathNode>, Box<MathNode>, bool), // (num, den, draw_bar)
     Sup(Box<MathNode>, Box<MathNode>),
     Sub(Box<MathNode>, Box<MathNode>),
@@ -101,7 +105,11 @@ fn parse_math(expr: Ref<'_>, depth: usize) -> MathNode {
         SYMSXP => {
             if let Some(sym) = expr.as_sym() {
                 let name = std::str::from_utf8(sym.name_bytes()).unwrap_or("");
-                MathNode::Text(plotmath_symbol(name).unwrap_or(name).to_string())
+                if let Some(code) = plotmath_symbol(name) {
+                    MathNode::Symbol(code)
+                } else {
+                    MathNode::Text(name.to_string())
+                }
             } else {
                 MathNode::Text(String::new())
             }
@@ -217,27 +225,37 @@ fn parse_math(expr: Ref<'_>, depth: usize) -> MathNode {
                 ]),
                 ("!=", 2) => MathNode::Seq(vec![
                     parse_math(args[0], depth + 1),
-                    MathNode::Text(" \u{2260} ".to_string()),
+                    MathNode::Text(" ".to_string()),
+                    MathNode::Symbol(0xB9),
+                    MathNode::Text(" ".to_string()),
                     parse_math(args[1], depth + 1),
                 ]),
                 ("<=", 2) => MathNode::Seq(vec![
                     parse_math(args[0], depth + 1),
-                    MathNode::Text(" \u{2264} ".to_string()),
+                    MathNode::Text(" ".to_string()),
+                    MathNode::Symbol(0xA3),
+                    MathNode::Text(" ".to_string()),
                     parse_math(args[1], depth + 1),
                 ]),
                 (">=", 2) => MathNode::Seq(vec![
                     parse_math(args[0], depth + 1),
-                    MathNode::Text(" \u{2265} ".to_string()),
+                    MathNode::Text(" ".to_string()),
+                    MathNode::Symbol(0xB3),
+                    MathNode::Text(" ".to_string()),
                     parse_math(args[1], depth + 1),
                 ]),
                 ("%+-%", 2) => MathNode::Seq(vec![
                     parse_math(args[0], depth + 1),
-                    MathNode::Text(" \u{00B1} ".to_string()),
+                    MathNode::Text(" ".to_string()),
+                    MathNode::Symbol(0xB1),
+                    MathNode::Text(" ".to_string()),
                     parse_math(args[1], depth + 1),
                 ]),
                 ("%*%", 2) => MathNode::Seq(vec![
                     parse_math(args[0], depth + 1),
-                    MathNode::Text(" \u{00D7} ".to_string()),
+                    MathNode::Text(" ".to_string()),
+                    MathNode::Symbol(0xB4),
+                    MathNode::Text(" ".to_string()),
                     parse_math(args[1], depth + 1),
                 ]),
                 (
@@ -292,11 +310,33 @@ fn measure_text(s: &str, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
     MathBox { width: w, ascent: h * 0.8, descent: h * 0.2 }
 }
 
+/// R `cetype_t::CE_SYMBOL` (`R_ext/GraphicsEngine.h`, `plotmath.c:1085`).
+const CE_SYMBOL: i32 = 5;
+/// Adobe Symbol (`fontface = 5`) byte code for the square-root radical.
+const SYM_RADICAL: u8 = 0xD6;
+
+fn symbol_gc(gc: &RGeGcontext) -> RGeGcontext {
+    let mut sym_gc = *gc;
+    sym_gc.fontface = 5;
+    sym_gc
+}
+
+fn measure_symbol(code: u8, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
+    let sym_gc = symbol_gc(gc);
+    let buf = [code, 0u8];
+    // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
+    let w = unsafe { GEStrWidth(buf.as_ptr().cast(), CE_SYMBOL, &sym_gc, dd) };
+    // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
+    let h = unsafe { GEStrHeight(buf.as_ptr().cast(), CE_SYMBOL, &sym_gc, dd) };
+    MathBox { width: w, ascent: h * 0.8, descent: h * 0.2 }
+}
+
 fn measure_node(node: &MathNode, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
     let mut sub_gc = *gc;
     sub_gc.cex *= 0.7;
     match node {
         MathNode::Text(s) => measure_text(s, gc, dd),
+        MathNode::Symbol(code) => measure_symbol(*code, gc, dd),
         MathNode::Frac(num, den, _) => {
             let nb = measure_node(num, &sub_gc, dd);
             let db = measure_node(den, &sub_gc, dd);
@@ -321,7 +361,7 @@ fn measure_node(node: &MathNode, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBo
         }
         MathNode::Sqrt(body) => {
             let bb = measure_node(body, gc, dd);
-            let rad = measure_text("\u{221A}", gc, dd);
+            let rad = measure_symbol(SYM_RADICAL, gc, dd);
             MathBox { width: rad.width + bb.width, ascent: bb.ascent * 1.15, descent: bb.descent }
         }
         MathNode::Seq(items) => {
@@ -367,6 +407,14 @@ fn draw_node(
             unsafe { GEText(ox, oy, buf.as_ptr().cast(), 1, 0.0, 0.0, rot, gc, dd) };
             b
         }
+        MathNode::Symbol(code) => {
+            let sym_gc = symbol_gc(gc);
+            let b = measure_symbol(*code, gc, dd);
+            let buf = [*code, 0u8];
+            // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
+            unsafe { GEText(ox, oy, buf.as_ptr().cast(), CE_SYMBOL, 0.0, 0.0, rot, &sym_gc, dd) };
+            b
+        }
         MathNode::Frac(num, den, draw_bar) => {
             let nb = measure_node(num, &sub_gc, dd);
             let db = measure_node(den, &sub_gc, dd);
@@ -399,7 +447,7 @@ fn draw_node(
             MathBox { width: bb.width + sb.width, ascent: bb.ascent, descent: bb.descent.max(shift + sb.descent) }
         }
         MathNode::Sqrt(body) => {
-            let rad = draw_node(&MathNode::Text("\u{221A}".to_string()), ox, oy, cos_r, sin_r, rot, gc, dd);
+            let rad = draw_node(&MathNode::Symbol(SYM_RADICAL), ox, oy, cos_r, sin_r, rot, gc, dd);
             let (bx, by) = pt(rad.width, 0.0);
             let bb = draw_node(body, bx, by, cos_r, sin_r, rot, gc, dd);
             let (lx0, ly0) = pt(rad.width, bb.ascent * 1.1);

@@ -2379,7 +2379,7 @@ pub fn do_balance_posixlt<const OP: u8>(
                     let mut cl = cx.alloc_vector::<Char<'_>>(2)?;
                     cl.set(0, cx.mk_char(b"POSIXlt", Encoding::Native)?);
                     cl.set(1, cx.mk_char(b"POSIXt", Encoding::Native)?);
-                    a.install(Attr { tag: cx.sym(RSym::Class), value: cl.finish().into() });
+                    a.set_class(cx.sym(RSym::Class), Some(cl.finish().into()));
                 }
                 if let Some(tzr) = tz {
                     a.install(Attr { tag: cx.install(b"tzone")?, value: tzr.bind(cx) });

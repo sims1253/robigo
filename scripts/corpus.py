@@ -310,15 +310,7 @@ def run_case(name, conf, case_id, src, runtime, robigo=None, tier=None):
     `runtime` is "gnur", "robigo" or "rt" (robigo-rt, run as robigo is)."""
     mode = MODES[conf.get("mode", "script")]
     env = dict(os.environ, **BASE_ENV)
-    if runtime == "rt":
-        # INTERIM(L5): robigo-rt is asked for the default packages its tree
-        # has, which its etc/Renviron names when R_DEFAULT_PACKAGES is unset
-        # (scripts/rt-home-db.sh: none today). The corpus's list, GNU R's
-        # recording's, would warn once per package the tree lacks ("During
-        # startup - "). When the tree has a package, the corpus asks for it
-        env.pop("R_DEFAULT_PACKAGES", None)
-    else:
-        env["R_DEFAULT_PACKAGES"] = conf.get("default_packages", "NULL")
+    env["R_DEFAULT_PACKAGES"] = conf.get("default_packages", "NULL")
     env["R_LIBS_USER"] = os.path.join(STATE, "empty-lib")
     os.makedirs(env["R_LIBS_USER"], exist_ok=True)
     for k, v in conf.get("env", {}).items():

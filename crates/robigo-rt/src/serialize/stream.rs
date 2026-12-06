@@ -23,6 +23,9 @@ pub struct OutStream {
     pub fmt: Format,
     pub version: i32,
     pub buf: Vec<u8>,
+    /// Optional per-write chunk lengths recorded for `R_Serialize` `OutBytes`
+    /// callback fidelity (e.g. `digest`'s `OutBytesSpooky`).
+    pub chunks: Option<Vec<usize>>,
 }
 
 /// `%.16g` as C's printf writes it.
@@ -68,12 +71,21 @@ pub fn fmt_a(d: f64) -> String {
 
 impl OutStream {
     pub fn new(fmt: Format, version: i32) -> OutStream {
-        OutStream { fmt, version, buf: Vec::with_capacity(256) }
+        OutStream { fmt, version, buf: Vec::with_capacity(256), chunks: None }
+    }
+
+    pub fn new_chunked(fmt: Format, version: i32) -> OutStream {
+        OutStream { fmt, version, buf: Vec::with_capacity(256), chunks: Some(Vec::with_capacity(32)) }
     }
 
     #[inline]
     pub fn bytes(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
+        if !b.is_empty() {
+            self.buf.extend_from_slice(b);
+            if let Some(c) = &mut self.chunks {
+                c.push(b.len());
+            }
+        }
     }
 
     // R: serialize.c:OutInteger
@@ -114,16 +126,16 @@ impl OutStream {
         match self.fmt {
             Format::Ascii => {
                 if !self.ascii_nonfinite(d) {
-                    let s = fmt_g(d, 16);
+                    let mut s = fmt_g(d, 16);
+                    s.push('\n');
                     self.bytes(s.as_bytes());
-                    self.bytes(b"\n");
                 }
             }
             Format::AsciiHex => {
                 if !self.ascii_nonfinite(d) {
-                    let s = fmt_a(d);
+                    let mut s = fmt_a(d);
+                    s.push('\n');
                     self.bytes(s.as_bytes());
-                    self.bytes(b"\n");
                 }
             }
             Format::Binary => self.bytes(&d.to_ne_bytes()),
@@ -158,27 +170,39 @@ impl OutStream {
                     b'"' => self.bytes(b"\\\""),
                     // (a signed char: bytes past 126 are negative, so <= 32)
                     _ if c <= 32 || c > 126 => self.bytes(format!("\\{c:03o}").as_bytes()),
-                    _ => self.buf.push(c),
+                    _ => self.bytes(&[c]),
                 }
             }
-            self.buf.push(b'\n');
+            self.bytes(b"\n");
         } else {
             self.bytes(s);
         }
     }
 
     pub fn ints(&mut self, xs: &[i32]) {
+        // R: serialize.c:OutIntegerVec — MAXELTSIZE = 8192 (blocks of 8096)
+        const BLOCK: usize = 8096;
         match self.fmt {
             Format::Binary => {
                 self.buf.reserve(xs.len() * 4);
-                for &x in xs {
-                    self.buf.extend_from_slice(&x.to_ne_bytes());
+                for block in xs.chunks(BLOCK) {
+                    for &x in block {
+                        self.buf.extend_from_slice(&x.to_ne_bytes());
+                    }
+                    if let Some(c) = &mut self.chunks {
+                        c.push(block.len() * 4);
+                    }
                 }
             }
             Format::Xdr => {
                 self.buf.reserve(xs.len() * 4);
-                for &x in xs {
-                    self.buf.extend_from_slice(&x.to_be_bytes());
+                for block in xs.chunks(BLOCK) {
+                    for &x in block {
+                        self.buf.extend_from_slice(&x.to_be_bytes());
+                    }
+                    if let Some(c) = &mut self.chunks {
+                        c.push(block.len() * 4);
+                    }
                 }
             }
             _ => {
@@ -190,17 +214,36 @@ impl OutStream {
     }
 
     pub fn reals(&mut self, xs: &[f64]) {
+        self.reals_blocked(xs, 8096);
+    }
+
+    pub fn complexes(&mut self, xs: &[f64]) {
+        // R: serialize.c:OutComplexVec — 8096 complex elements (16192 doubles) per block
+        self.reals_blocked(xs, 8096 * 2);
+    }
+
+    fn reals_blocked(&mut self, xs: &[f64], block: usize) {
         match self.fmt {
             Format::Binary => {
                 self.buf.reserve(xs.len() * 8);
-                for &x in xs {
-                    self.buf.extend_from_slice(&x.to_ne_bytes());
+                for chunk in xs.chunks(block) {
+                    for &x in chunk {
+                        self.buf.extend_from_slice(&x.to_ne_bytes());
+                    }
+                    if let Some(c) = &mut self.chunks {
+                        c.push(chunk.len() * 8);
+                    }
                 }
             }
             Format::Xdr => {
                 self.buf.reserve(xs.len() * 8);
-                for &x in xs {
-                    self.buf.extend_from_slice(&x.to_be_bytes());
+                for chunk in xs.chunks(block) {
+                    for &x in chunk {
+                        self.buf.extend_from_slice(&x.to_be_bytes());
+                    }
+                    if let Some(c) = &mut self.chunks {
+                        c.push(chunk.len() * 8);
+                    }
                 }
             }
             _ => {

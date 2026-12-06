@@ -98,7 +98,7 @@ pub(super) struct Writer<'h> {
 
 /// `R_Serialize(s, stream)`: the header and the object, into `out`.
 // R: serialize.c:R_Serialize
-pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<Vec<u8>> {
+pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<OutStream> {
     let mut w = Writer {
         out,
         refs: HashMap::new(),
@@ -115,6 +115,9 @@ pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<R
     let r = loop {
         crate::prims::state(cx).compile_pkgs.set(compile_pkgs);
         w.out.buf.clear();
+        if let Some(c) = &mut w.out.chunks {
+            c.clear();
+        }
         w.refs.clear();
         w.jit.clear();
         w.count = 0;
@@ -134,7 +137,11 @@ pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<R
     for g in w.effects.drain(..) {
         cx.release_global(g);
     }
-    r.map(|()| w.out.buf)
+    r.map(|()| w.out)
+}
+
+pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<Vec<u8>> {
+    serialize_stream(cx, s, out, hook).map(|o| o.buf)
 }
 
 impl Writer<'_> {
@@ -642,7 +649,7 @@ impl Writer<'_> {
                             let n = s.std_len() as usize;
                             self.write_length(n);
                             let xs = std::slice::from_raw_parts(s.std_data() as *const f64, 2 * n);
-                            self.out.reals(xs);
+                            self.out.complexes(xs);
                         }
                         STRSXP | VECSXP | EXPRSXP => {
                             let n = s.std_len() as usize;

@@ -919,12 +919,6 @@ fn match5(
     if crate::coerce::xlength(itable.bind(cx)) == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
     }
-    let is_date_str = |a: Ref<'_>, b: Ref<'_>| a.is_object() && attrib::inherits(a, b"Date") && is_valid_string(b);
-    if is_date_str(ix.bind(cx), itable.bind(cx)) || is_date_str(itable.bind(cx), ix.bind(cx)) {
-        return Err(
-            cx.error("robigo: match() of a Date and a character vector (as.Date.character) is not implemented yet")
-        );
-    }
     // Hot path: non-objects already of the same non-coerced type (`<= STRSXP`)
     // and no incomparables — skip scope/coercion overhead completely.
     let (ix_obj, it_obj, ix_ty, it_ty) = {
@@ -934,9 +928,44 @@ fn match5(
     if !ix_obj && !it_obj && ix_ty == it_ty && ix_ty <= STRSXP && incomp.is_none() {
         return match5_lookup(cx, itable, ix, ix_ty, n, nmatch, None, out);
     }
+    let date_x_char_t = ix_obj && attrib::inherits(ix.bind(cx), b"Date") && is_valid_string(itable.bind(cx));
+    let char_x_date_t = it_obj && attrib::inherits(itable.bind(cx), b"Date") && is_valid_string(ix.bind(cx));
     cx.scope(|cx, s| {
-        let x = if ix_obj { s.capture(cx, |cx, o| match_transform(cx, ix, env, o))? } else { ix };
-        let table = if it_obj { s.capture(cx, |cx, o| match_transform(cx, itable, env, o))? } else { itable };
+        let (x, table) = if date_x_char_t {
+            let t_date = s.capture(cx, |cx, o| {
+                let c = s.capture(cx, |cx, co| {
+                    cx.build(co, |cx| {
+                        let f = cx.install(b"as.Date.character")?;
+                        let mut fmt = cx.alloc_vector::<Char<'_>>(1)?;
+                        fmt.set(0, cx.mk_char(b"%Y-%m-%d", Encoding::Native)?);
+                        cx.lang3(f.as_ref(), itable.bind(cx), fmt.finish().into())
+                    })
+                })?;
+                cx.eval(c, env, o)
+            })?;
+            let t = s.capture(cx, |cx, o| match_transform(cx, t_date, env, o))?;
+            let x = s.capture(cx, |cx, o| match_transform(cx, ix, env, o))?;
+            (x, t)
+        } else if char_x_date_t {
+            let x_date = s.capture(cx, |cx, o| {
+                let c = s.capture(cx, |cx, co| {
+                    cx.build(co, |cx| {
+                        let f = cx.install(b"as.Date.character")?;
+                        let mut fmt = cx.alloc_vector::<Char<'_>>(1)?;
+                        fmt.set(0, cx.mk_char(b"%Y-%m-%d", Encoding::Native)?);
+                        cx.lang3(f.as_ref(), ix.bind(cx), fmt.finish().into())
+                    })
+                })?;
+                cx.eval(c, env, o)
+            })?;
+            let x = s.capture(cx, |cx, o| match_transform(cx, x_date, env, o))?;
+            let t = s.capture(cx, |cx, o| match_transform(cx, itable, env, o))?;
+            (x, t)
+        } else {
+            let x = if ix_obj { s.capture(cx, |cx, o| match_transform(cx, ix, env, o))? } else { ix };
+            let table = if it_obj { s.capture(cx, |cx, o| match_transform(cx, itable, env, o))? } else { itable };
+            (x, table)
+        };
         let (tx, tt) = (x.bind(cx).sexptype(), table.bind(cx).sexptype());
         let ty = if tx >= STRSXP || tt >= STRSXP { STRSXP } else { tx.max(tt) };
         let x = if tx == ty { x } else { s.capture(cx, |cx, o| coerce_vector(cx, x, ty, o))? };
@@ -947,10 +976,7 @@ fn match5(
         if n == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
         }
-        if crate::coerce::xlength(table.bind(cx)) == 0 {
-            return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
-        }
-        if x.bind(cx).sexptype() == NILSXP {
+        if x.bind(cx).sexptype() == NILSXP || crate::coerce::xlength(table.bind(cx)) == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
         }
         if n == 1 && incomp.is_none() {
