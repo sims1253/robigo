@@ -649,8 +649,6 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::ClearRange
             | Op::SetVis
             | Op::Nop
-            | Op::Loop
-            | Op::LoopEnd
             | Op::Ret
             | Op::Return => {}
             // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
@@ -1027,7 +1025,7 @@ unsafe fn analyze_closure(
             Op::BackJmp => {
                 has_loop = true;
             }
-            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {}
+            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop => {}
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::Ret | Op::Return => {}
             _ => return None,
@@ -1236,7 +1234,7 @@ unsafe fn analyze_closure(
                     }
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {
+                Op::SetVis | Op::Nop => {
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -1837,7 +1835,7 @@ unsafe fn compile_closure(
                     fb.def_var(vis_var, vv);
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
-                Op::Clear | Op::ClearRange | Op::Nop | Op::Loop | Op::LoopEnd => {
+                Op::Clear | Op::ClearRange | Op::Nop => {
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {

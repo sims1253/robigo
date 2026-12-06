@@ -761,3 +761,63 @@ fn expanded_altrep_slice_deopt_and_mixed_for_var() {
     "#;
     assert_eq!(jit.val(s2), vm.val(s2));
 }
+
+#[test]
+fn nested_loop_context_break_next_not_elided() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Inner `for` emits `Op::Loop` / `Op::LoopEnd` (`STARTLOOPCNTXT` / `ENDLOOPCNTXT`)
+    // because `next()` / `break()` appear inside a call argument (`x[next()]`).
+    // Native JIT must reject enclosing loops containing `Op::Loop` / `Op::LoopEnd`
+    // so cold exits / deopts never resume without the inner `CTXT_LOOP` context.
+    let next_in_idx = r#"
+        f <- function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) {
+                n <- 0L
+                for (j in 1:2) {
+                    for (i in 1:4) {
+                        n <- n + 1L
+                        if (i == 2L) return(x[next()])
+                        n <- n + 10L
+                    }
+                    n <- n + 100L
+                }
+                n
+            } else {
+                x + 1L
+            }
+        }
+        f(1L); f(1L)
+        f(1000L)
+    "#;
+    let r_next = jit.val(next_in_idx);
+    assert_eq!(r_next, int(268));
+    assert_eq!(r_next, vm.val(next_in_idx));
+
+    let break_in_idx = r#"
+        g <- function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) {
+                n <- 0L
+                for (j in 1:2) {
+                    for (i in 1:4) {
+                        n <- n + 1L
+                        if (i == 2L) return(x[break()])
+                        n <- n + 10L
+                    }
+                    n <- n + 100L
+                }
+                n
+            } else {
+                x + 1L
+            }
+        }
+        g(1L); g(1L)
+        g(1000L)
+    "#;
+    let r_break = jit.val(break_in_idx);
+    assert_eq!(r_break, int(224));
+    assert_eq!(r_break, vm.val(break_in_idx));
+}
