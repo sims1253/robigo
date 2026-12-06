@@ -271,7 +271,7 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # G3's runtime crates: scripts/rt-ci.py's steps in six jobs, one shard
+  # G3's runtime crates: scripts/rt-ci.py's steps in seven jobs, one shard
   # each (rt-ci.py's SHARDS, which says what each runs), built in each job
   # and run in parallel. One job ran them all until 2026-11-21, in 29-38
   # minutes against a 40-minute limit (docs/ledger/g3/2026-11-21-a1-rt-shards.md).
@@ -279,9 +279,9 @@ jobs:
   # (rt-ci.py's BUDGETS and TIMEOUT_FLOOR, pinned by scripts/test-rt-ci.py); each prints its steps' times at the
   # end of its log, with a warning at 90% of the budget. `Check` needs all.
   #
-  # rt: the crates' tests (quick profile) and every mode they run under, the
-  # conformance and its short modes, stress, overshoot, E9, the byte-code
-  # crosscheck; then L1's rdb round trip.
+  # rt: the crates' tests (quick profile) and every mode they run under,
+  # boot_db, the conformance and its short modes, tcache mutation, stress,
+  # overshoot, E9; then L1's rdb round trip.
   rt:
     needs: [select, rdb-data]
     if: ${{ needs.select.outputs.rt == 'true' }}
@@ -291,7 +291,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 52
+    timeout-minutes: 54
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -372,6 +372,50 @@ jobs:
         with:
           name: bc-crosscheck-base
           path: ${{ runner.temp }}/bc-crosscheck-base.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # the tortured start (ROBIGO_GC_MOVE=1 + gctorture from creation with
+  # R_ENABLE_JIT=3), hostile byte code, the byte-code crosscheck, and the
+  # JIT compiler/routing checks (always, cmp-dispatch, jit-sweep, witness)
+  rt-jit:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt
+          # (rt saves this cache; two jobs saving one key would race)
+          save-if: false
+      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
+      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
+      # scripts/r-src.sh checks its sha256 and extracts it.
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: rt-ci.py, shard jit
+        env:
+          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+        run: python3 scripts/rt-ci.py --shard jit
+      # each conformance case's wall time (rt-ci.py's TIMES_DIR), for the
+      # slow-case rule and the shards' balance; failed runs too
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rt-case-times-jit
+          path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
 
@@ -515,7 +559,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 34
+    timeout-minutes: 56
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -1622,7 +1666,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, bytecode-fidelity, counters, corpora, fuzz, cran, smoke, package-gate, perf, perf-rt-build, perf-rt, rt-corpora]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, bytecode-fidelity, counters, corpora, fuzz, cran, smoke, package-gate, perf, perf-rt-build, perf-rt, rt-corpora]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
