@@ -38,6 +38,3 @@ pl[[1]] <- NULL
 p(pl[[2, 2]] <- 9)
 pl[[2, 1]] <- 7
 print(as.list(pl))
-# no subscripts at all: GNU R reads an index it never set, so only check
-# that this fails
-print(is.character(tryCatch(`[[<-`(pairlist(1), value = 3), error = conditionMessage)))

@@ -37,6 +37,7 @@ fn features() -> Vec<&'static str> {
         "address-identity",
         "inplace-identity",
         "inplace-speed",
+        "pcre2-pre-10-49",
         "promise-identity",
         "collection-schedule",
         "volume",
