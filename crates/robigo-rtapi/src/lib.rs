@@ -38,6 +38,8 @@
 pub mod boot;
 pub mod entry;
 pub mod renviron;
+#[forbid(unsafe_code)]
+pub mod stats_kernels;
 
 mod altrep;
 mod appl;
