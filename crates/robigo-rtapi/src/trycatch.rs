@@ -69,6 +69,44 @@ entry! {
     }
 }
 
+/// Rust-level calling `"error"` handler payload for [`with_calling_error_handler`].
+struct RustErrorHandler<'a> {
+    f: &'a mut dyn FnMut(&mut Cx, Root<'_>) -> RResult<()>,
+}
+
+/// Tag symbol distinguishing a Rust error handler from C's `TryCatchData`.
+const RUST_HANDLER_TAG: &[u8] = b"robigo_rust_error_handler";
+
+/// Run `body(cx, out)` with a calling `"error"` handler `on_error(cx, cond)`,
+/// matching GNU R's `R_withCallingErrorHandler` without C FFI.
+/// Always restores `R_HandlerStack` on exit (both normal and error).
+// R: errors.c:R_withCallingErrorHandler
+#[cold]
+pub(crate) fn with_calling_error_handler(
+    cx: &mut Cx,
+    body: impl FnOnce(&mut Cx, Out<'_>) -> RResult<()>,
+    mut on_error: impl FnMut(&mut Cx, Root<'_>) -> RResult<()>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let mut handler = RustErrorHandler { f: &mut on_error };
+    let ptr = (&raw mut handler) as usize;
+    cx.scope(|cx, s| {
+        let addr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let tag = cx.install(RUST_HANDLER_TAG)?.as_ref();
+                cx.extptr(ptr, tag, cx.nil())
+            })
+        })?;
+        let old = robigo_rt::conditions::push_calling_error_handler(cx, s, addr)?;
+        let res = body(cx, out);
+        cx.set_handler_stack(old);
+        // SAFETY: `addr` is the live EXTPTRSXP created above; clear its address
+        // before `handler` leaves the stack so no stale pointer can survive.
+        unsafe { addr.bind(cx).sexp().set_extptr_addr(std::ptr::null_mut()) };
+        res
+    })
+}
+
 /// `.Internal(C_tryCatchHelper(addr, sw, cond))`: 0 calls the body (with
 /// interrupts enabled for it if they were at `R_tryCatch`), 1 the handler
 /// with `cond`, 2 the finally function. Its arity is not checked (-1), and
@@ -81,11 +119,26 @@ fn do_try_catch_helper(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<
     let View::ExtPtr(p) = eptr.view() else {
         return Err(cx.error("not an external pointer"));
     };
-    // SAFETY: R_tryCatch's data in its frame, which stays while the R code
-    // it called runs (the external pointer is that call's).
-    let t = unsafe { &*(p.addr() as *const TryCatchData) };
+    let is_rust_handler = p.tag().as_sym().is_some_and(|sym| sym.name_bytes() == RUST_HANDLER_TAG);
+    let addr_ptr = p.addr();
     // asInteger(R_NilValue) is NA_INTEGER
     let sw = if n > 1 { robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(1))? } else { i32::MIN };
+    if is_rust_handler {
+        if sw == 1 && !addr_ptr.is_null() {
+            cx.scope(|cx, s| {
+                let cond = if n > 2 { args.root(2) } else { s.root(cx, cx.nil()) };
+                // SAFETY: `addr_ptr` points to the live `RustErrorHandler` on
+                // `with_calling_error_handler`'s stack frame, cleared on return.
+                let h = unsafe { &mut *addr_ptr.cast::<RustErrorHandler<'_>>() };
+                (h.f)(cx, cond)
+            })?;
+        }
+        out.set(cx, cx.nil());
+        return Ok(());
+    }
+    // SAFETY: R_tryCatch's data in its frame, which stays while the R code
+    // it called runs (the external pointer is that call's).
+    let t = unsafe { &*(addr_ptr as *const TryCatchData) };
     let word = match sw {
         0 => {
             // SAFETY: C's contract for the body: SEXP (*)(void *).

@@ -420,6 +420,29 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         return Err(cx.error_call(Some(call), "too many arguments in foreign function call"));
     }
     check_num_args(cx, call, &r, nargs)?;
+    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::Call) {
+        crate::rdynload::RustDispatch::Call(rust_fn, want, rname) => {
+            if want > -1 && want as usize != nargs {
+                return Err(cx.error_call(
+                    Some(call),
+                    &format!(
+                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                        String::from_utf8_lossy(&rname)
+                    ),
+                ));
+            }
+            let mut roots = [args.root(0); MAX_ARGS];
+            for (k, slot) in roots.iter_mut().enumerate().take(nargs) {
+                let i = r.keep.as_ref().map_or(k + 1, |v| v[k]);
+                *slot = args.root(i);
+            }
+            return rust_fn(cx, call, &roots[..nargs], env, out);
+        }
+        crate::rdynload::RustDispatch::WrongInterface => {
+            return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
+        }
+        crate::rdynload::RustDispatch::Foreign => {}
+    }
     let nil = cx.nil().sexp();
     let mut a = [nil.as_ptr().cast::<c_void>(); MAX_ARGS];
     for k in 0..nargs {
@@ -457,6 +480,36 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         None => (0..args.len()).collect(),
     };
     check_num_args(cx, call, &r, keep.len() - 1)?;
+    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::External) {
+        crate::rdynload::RustDispatch::Call(rust_fn, want, rname) => {
+            let nargs = keep.len() - 1;
+            if want > -1 && want as usize != nargs {
+                return Err(cx.error_call(
+                    Some(call),
+                    &format!(
+                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                        String::from_utf8_lossy(&rname)
+                    ),
+                ));
+            }
+            if two {
+                cx.set_visible(true);
+            }
+            if nargs <= MAX_ARGS {
+                let mut roots = [args.root(0); MAX_ARGS];
+                for (slot, &i) in roots.iter_mut().zip(keep.iter().skip(1)) {
+                    *slot = args.root(i);
+                }
+                return rust_fn(cx, call, &roots[..nargs], env, out);
+            }
+            let roots: Vec<Root<'_>> = keep.iter().skip(1).map(|&i| args.root(i)).collect();
+            return rust_fn(cx, call, &roots, env, out);
+        }
+        crate::rdynload::RustDispatch::WrongInterface => {
+            return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
+        }
+        crate::rdynload::RustDispatch::Foreign => {}
+    }
     cx.scope(|cx, s| {
         // the evaluated arguments as GNU R's builtin gets them: a pairlist,
         // tagged by the names given, `.NAME` first (PACKAGE dropped)
@@ -980,6 +1033,9 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     let keep = r.keep.clone().unwrap_or_default();
     let nargs = keep.len();
     check_num_args(cx, call, &r, nargs)?;
+    if !matches!(crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, ty), crate::rdynload::RustDispatch::Foreign) {
+        return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
+    }
     let check_types: Option<Vec<u32>> = if !r.symbol.routine.is_null() {
         // SAFETY: routine of a loaded record.
         unsafe { &*r.symbol.routine }.types.as_ref().map(|t| t.to_vec())

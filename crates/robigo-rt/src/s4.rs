@@ -15,8 +15,16 @@ use robigo_rtcore::{Args, Char, Cx, Encoding, Global, Lgl, Out, RResult, Ref, Ro
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 
+/// Rust callback signature for `R_standardGeneric` / `R_dispatchGeneric`.
+pub type StdGenRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<()>;
+
+/// Rust callback signature for `R_quick_dispatch` / `R_quick_method_check`.
+/// Writes the matched method (or `R_NilValue`) to `out` and returns `Ok(true)`
+/// if a non-null method was returned, `Ok(false)` otherwise.
+pub type QuickMethodRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<bool>;
+
 /// What `R_standardGeneric_ptr` currently points to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum StdGenPtr {
     /// Initial state before `methods` loads or `standardGeneric` is called.
     Unset,
@@ -26,6 +34,16 @@ pub enum StdGenPtr {
     /// Native C dispatch function registered by `methods` via
     /// `R_set_standardGeneric_ptr(val, envir)`: `SEXP (*)(SEXP, SEXP, SEXP)`.
     Native(*const c_void),
+    /// Pure-Rust dispatch function registered by built-in `methods`.
+    Rust(StdGenRustFn),
+}
+
+/// What `quick_method_check` currently points to.
+#[derive(Clone, Copy, Debug)]
+pub enum QuickMethodCheck {
+    Unset,
+    Native(*const c_void),
+    Rust(QuickMethodRustFn),
 }
 
 /// `objects.c`'s `prim_methods_t`.
@@ -117,7 +135,7 @@ pub struct S4State {
     std_gen_ptr: Cell<StdGenPtr>,
     methods_ns: RefCell<Option<Global>>,
     extends_table: RefCell<Option<Global>>,
-    quick_method_check: Cell<*const c_void>,
+    quick_method_check: Cell<QuickMethodCheck>,
     allow_prim_methods: Cell<bool>,
     prim_methods: RefCell<Vec<PrimMethodEntry>>,
 }
@@ -129,7 +147,7 @@ impl Default for S4State {
             std_gen_ptr: Cell::new(StdGenPtr::Unset),
             methods_ns: RefCell::new(None),
             extends_table: RefCell::new(None),
-            quick_method_check: Cell::new(std::ptr::null()),
+            quick_method_check: Cell::new(QuickMethodCheck::Unset),
             allow_prim_methods: Cell::new(true),
             prim_methods: RefCell::new(Vec::new()),
         }
@@ -154,7 +172,7 @@ fn symref(cx: &Cx, s: Sexp) -> Ref<'_> {
 /// real `methods` dispatch function (neither unset nor `dispatchNonGeneric`).
 // R: objects.c:isMethodsDispatchOn
 pub fn is_methods_dispatch_on(cx: &Cx) -> bool {
-    matches!(s4(cx).std_gen_ptr.get(), StdGenPtr::Native(_))
+    matches!(s4(cx).std_gen_ptr.get(), StdGenPtr::Native(_) | StdGenPtr::Rust(_))
 }
 
 /// `R_MethodsNamespace`: the `methods` namespace if registered, otherwise
@@ -176,7 +194,7 @@ pub fn methods_namespace<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
 pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<Root<'_>>) -> *const c_void {
     let old = match s4(cx).std_gen_ptr.get() {
         StdGenPtr::Native(p) => p,
-        StdGenPtr::Unset | StdGenPtr::NonGeneric => std::ptr::null(),
+        StdGenPtr::Unset | StdGenPtr::NonGeneric | StdGenPtr::Rust(_) => std::ptr::null(),
     };
     s4(cx).std_gen_ptr.set(if val.is_null() { StdGenPtr::Unset } else { StdGenPtr::Native(val) });
     if let Some(env) = envir
@@ -191,10 +209,30 @@ pub fn set_standard_generic_ptr(cx: &mut Cx, val: *const c_void, envir: Option<R
     old
 }
 
+/// Register a pure-Rust `standardGeneric` dispatch callback and optionally
+/// update `R_MethodsNamespace`.
+pub fn set_standard_generic_rust(cx: &mut Cx, f: StdGenRustFn, envir: Option<Root<'_>>) {
+    s4(cx).std_gen_ptr.set(StdGenPtr::Rust(f));
+    if let Some(env) = envir
+        && env.bind(cx).sexptype() != NILSXP
+    {
+        let g = cx.global(env.bind(cx));
+        let prev = s4(cx).methods_ns.borrow_mut().replace(g);
+        if let Some(old_g) = prev {
+            cx.release_global(old_g);
+        }
+    }
+}
+
 /// `R_set_quick_method_check(value)`.
 // R: objects.c:R_set_quick_method_check
 pub fn set_quick_method_check(cx: &Cx, val: *const c_void) {
-    s4(cx).quick_method_check.set(val);
+    s4(cx).quick_method_check.set(if val.is_null() { QuickMethodCheck::Unset } else { QuickMethodCheck::Native(val) });
+}
+
+/// Register a pure-Rust `quick_method_check` callback.
+pub fn set_quick_method_check_rust(cx: &Cx, f: QuickMethodRustFn) {
+    s4(cx).quick_method_check.set(QuickMethodCheck::Rust(f));
 }
 
 /// `R_deferred_default_method()`.
@@ -711,7 +749,7 @@ fn dispatch_non_generic(cx: &mut Cx, name: Root<'_>, env: Root<'_>, out: Out<'_>
 // R: objects.c:do_standardGeneric
 pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rtbuiltins::util::check1arg(cx, args, call, "f")?;
-    if s4(cx).std_gen_ptr.get() == StdGenPtr::Unset {
+    if matches!(s4(cx).std_gen_ptr.get(), StdGenPtr::Unset) {
         cx.warning_call(Some(call), "'standardGeneric' called without 'methods' dispatch enabled (will be ignored)")?;
         s4(cx).std_gen_ptr.set(StdGenPtr::NonGeneric);
     }
@@ -739,6 +777,7 @@ pub fn do_standard_generic(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Roo
         }
         match ptr {
             StdGenPtr::Unset | StdGenPtr::NonGeneric => dispatch_non_generic(cx, arg, env, out),
+            StdGenPtr::Rust(f) => f(cx, arg, env, fdef, out),
             StdGenPtr::Native(f) => {
                 let a = [
                     arg.bind(cx).sexp().as_ptr() as usize,
@@ -1294,27 +1333,41 @@ pub fn possible_dispatch(
         };
         let qmc = s4(cx).quick_method_check.get();
         if let Some(ml) = mlist_root
-            && !qmc.is_null()
+            && !matches!(qmc, QuickMethodCheck::Unset)
         {
-            let a = [
-                pargs.bind(cx).sexp().as_ptr() as usize,
-                ml.bind(cx).sexp().as_ptr() as usize,
-                op.bind(cx).sexp().as_ptr() as usize,
-                0,
-                0,
-                0,
-            ];
-            // SAFETY: `qmc` is `R_stdGen_ptr_t` registered via `R_set_quick_method_check`.
-            let res = unsafe { cx.call_native6(qmc, a, 0b111, robigo_rtcore::Ret6::Word) }?;
-            let w = match res {
-                robigo_rtcore::Native6::Word(w) => w,
-                _ => unreachable!(),
+            let val_opt: Option<Root<'_>> = match qmc {
+                QuickMethodCheck::Unset => None,
+                QuickMethodCheck::Rust(f) => {
+                    let o = s.out(cx);
+                    let r = o.root();
+                    if f(cx, pargs, ml, op, o)? { Some(r) } else { None }
+                }
+                QuickMethodCheck::Native(qmc_ptr) => {
+                    let a = [
+                        pargs.bind(cx).sexp().as_ptr() as usize,
+                        ml.bind(cx).sexp().as_ptr() as usize,
+                        op.bind(cx).sexp().as_ptr() as usize,
+                        0,
+                        0,
+                        0,
+                    ];
+                    // SAFETY: `qmc_ptr` is `R_stdGen_ptr_t` registered via `R_set_quick_method_check`.
+                    let res = unsafe { cx.call_native6(qmc_ptr, a, 0b111, robigo_rtcore::Ret6::Word) }?;
+                    let w = match res {
+                        robigo_rtcore::Native6::Word(w) => w,
+                        _ => unreachable!(),
+                    };
+                    // SAFETY: returned SEXP from `quick_method_check`.
+                    let sexp = unsafe { Sexp::from_ptr(w as *mut u8) };
+                    if sexp.is_null() {
+                        None
+                    } else {
+                        // SAFETY: live SEXP of this isolate.
+                        Some(s.root(cx, unsafe { Ref::from_sexp(sexp, cx) }))
+                    }
+                }
             };
-            // SAFETY: returned SEXP from `quick_method_check`.
-            let sexp = unsafe { Sexp::from_ptr(w as *mut u8) };
-            if !sexp.is_null() {
-                // SAFETY: live SEXP of this isolate.
-                let val = s.root(cx, unsafe { Ref::from_sexp(sexp, cx) });
+            if let Some(val) = val_opt {
                 let vt = val.bind(cx).sexptype();
                 if matches!(vt, BUILTINSXP | SPECIALSXP) {
                     return Ok(false);
