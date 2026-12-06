@@ -76,6 +76,12 @@ fn run_in_checkout(bin: &Path, checkout: &Path, script: &str) -> String {
     for v in db_tree::USER_VARS {
         cmd.env_remove(v);
     }
+    // Loading `utils` + `methods` twice (with `unloadNamespace`) allocates
+    // heavily; skip inherited gctorture/moving-GC mode vars just like
+    // `tools_pkg.rs` and `grdevices_graphics.rs` so CI's `modes` shard does
+    // not time out (in-process `multi_isolate_methods_and_utils_safety` still
+    // exercises every GC mode).
+    db_tree::without_modes(&mut cmd);
     cmd.env("ROBIGO_RT_CHECKOUT", checkout).env("R_DEFAULT_PACKAGES", "NULL").arg("--vanilla").arg("-e").arg(script);
     let out = cmd.output().expect("spawning robigo-rt");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
