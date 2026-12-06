@@ -2001,7 +2001,7 @@ pub fn g_raster(
 
 pub fn g_str_width(cx: &mut Cx, s: &str, enc: c_int, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
     let gc = gcontext_from_gp(cx, dd)?;
-    let cs = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    let cs = CString::new(s).map_err(|_| cx.error("invalid text: string contains an embedded nul byte"))?;
     let use_enc = if gc.fontface == 5 { CE_SYMBOL } else { enc };
     // SAFETY: `cs` stays alive across `call_c_with`.
     let mut w = unsafe { call_c_with(cx, StrDimArgs { s: cs.as_ptr(), enc: use_enc, gc, dd }, tramp_str_width)? };
@@ -2013,7 +2013,7 @@ pub fn g_str_width(cx: &mut Cx, s: &str, enc: c_int, units: GUnit, dd: *mut GEDe
 
 pub fn g_str_height(cx: &mut Cx, s: &str, enc: c_int, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
     let gc = gcontext_from_gp(cx, dd)?;
-    let cs = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    let cs = CString::new(s).map_err(|_| cx.error("invalid text: string contains an embedded nul byte"))?;
     let use_enc = if gc.fontface == 5 { CE_SYMBOL } else { enc };
     // SAFETY: `cs` stays alive across `call_c_with`.
     let mut h = unsafe { call_c_with(cx, StrDimArgs { s: cs.as_ptr(), enc: use_enc, gc, dd }, tramp_str_height)? };
@@ -2039,7 +2039,7 @@ pub fn g_text(
     let gc = gcontext_from_gp(cx, dd)?;
     g_convert(cx, &mut x, &mut y, coords, GUnit::Device, dd)?;
     g_clip(cx, dd)?;
-    let cs = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    let cs = CString::new(s).map_err(|_| cx.error("invalid text: string contains an embedded nul byte"))?;
     let use_enc = if gc.fontface == 5 { CE_SYMBOL } else { enc };
     // SAFETY: `cs` stays alive across `call_c_with`.
     unsafe {
@@ -2268,17 +2268,19 @@ pub fn g_mtext(
     g_text(cx, at, line, coords, s, enc, xadj, yadj, angle, dd)
 }
 
-pub fn g_expression_width(cx: &mut Cx, expr: Sexp, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
+pub fn g_expression_width(cx: &mut Cx, expr: Root<'_>, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
     let gc = gcontext_from_gp(cx, dd)?;
-    // SAFETY: `expr` is rooted by caller.
-    let w = unsafe { call_c_with(cx, ExprDimArgs { expr, gc, dd }, tramp_expr_width)? };
+    let expr_sexp = expr.bind(cx).sexp();
+    // SAFETY: `expr` is rooted for the duration of this call.
+    let w = unsafe { call_c_with(cx, ExprDimArgs { expr: expr_sexp, gc, dd }, tramp_expr_width)? };
     if units == GUnit::Device { Ok(w) } else { g_convert_x_units(cx, w, GUnit::Device, units, dd) }
 }
 
-pub fn g_expression_height(cx: &mut Cx, expr: Sexp, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
+pub fn g_expression_height(cx: &mut Cx, expr: Root<'_>, units: GUnit, dd: *mut GEDevDesc) -> RResult<f64> {
     let gc = gcontext_from_gp(cx, dd)?;
-    // SAFETY: `expr` is rooted by caller.
-    let h = unsafe { call_c_with(cx, ExprDimArgs { expr, gc, dd }, tramp_expr_height)? };
+    let expr_sexp = expr.bind(cx).sexp();
+    // SAFETY: `expr` is rooted for the duration of this call.
+    let h = unsafe { call_c_with(cx, ExprDimArgs { expr: expr_sexp, gc, dd }, tramp_expr_height)? };
     if units == GUnit::Device { Ok(h) } else { g_convert_y_units(cx, h, GUnit::Device, units, dd) }
 }
 
@@ -2288,7 +2290,7 @@ pub fn g_math_text(
     mut x: f64,
     mut y: f64,
     coords: GUnit,
-    expr: Sexp,
+    expr: Root<'_>,
     xc: f64,
     yc: f64,
     rot: f64,
@@ -2297,15 +2299,16 @@ pub fn g_math_text(
     let gc = gcontext_from_gp(cx, dd)?;
     g_convert(cx, &mut x, &mut y, coords, GUnit::Device, dd)?;
     g_clip(cx, dd)?;
-    // SAFETY: `expr` is rooted by caller.
-    unsafe { call_c_with(cx, MathTextArgs { x, y, expr, xc, yc, rot, gc, dd }, tramp_math_text)? };
+    let expr_sexp = expr.bind(cx).sexp();
+    // SAFETY: `expr` is rooted for the duration of this call.
+    unsafe { call_c_with(cx, MathTextArgs { x, y, expr: expr_sexp, xc, yc, rot, gc, dd }, tramp_math_text)? };
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn g_mmath_text(
     cx: &mut Cx,
-    expr: Sexp,
+    expr: Root<'_>,
     side: c_int,
     mut line: f64,
     outer: bool,

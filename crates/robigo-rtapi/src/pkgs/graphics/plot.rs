@@ -785,8 +785,10 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
                     let padjval = compute_padj_value(padj_vals[i % padj_vals.len()], side, las);
                     if low < x && x < high {
                         if sexp_type(lab.bind(cx)) == EXPRSXP {
-                            let expr = lab.bind(cx).as_vector::<Ref<'_>>().unwrap().get(orig_idx).sexp();
-                            g_mmath_text(cx, expr, side, axis_lab, false, x, las, padjval, dd)?;
+                            cx.scope(|cx, es| {
+                                let expr = es.root(cx, lab.bind(cx).as_vector::<Ref<'_>>().unwrap().get(orig_idx));
+                                g_mmath_text(cx, expr, side, axis_lab, false, x, las, padjval, dd)
+                            })?;
                         } else if let Some(sv) = lab.bind(cx).as_vector::<Char<'_>>() {
                             let ch = sv.get(orig_idx);
                             if ch != cx.na_string() {
@@ -926,8 +928,10 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
                     let padjval = compute_padj_value(padj_vals[i % padj_vals.len()], side, las);
                     if low < y && y < high {
                         if sexp_type(lab.bind(cx)) == EXPRSXP {
-                            let expr = lab.bind(cx).as_vector::<Ref<'_>>().unwrap().get(orig_idx).sexp();
-                            g_mmath_text(cx, expr, side, axis_lab, false, y, las, padjval, dd)?;
+                            cx.scope(|cx, es| {
+                                let expr = es.root(cx, lab.bind(cx).as_vector::<Ref<'_>>().unwrap().get(orig_idx));
+                                g_mmath_text(cx, expr, side, axis_lab, false, y, las, padjval, dd)
+                            })?;
                         } else if let Some(sv) = lab.bind(cx).as_vector::<Char<'_>>() {
                             let ch = sv.get(orig_idx);
                             if ch != cx.na_string() {
@@ -1725,8 +1729,10 @@ pub fn c_text(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
                 // SAFETY: `dd` is a live `GEDevDesc` with registered base graphics state.
                 let srt = unsafe { (*gpptr(cx, dd)?).srt };
                 if sexp_type(txt.bind(cx)) == EXPRSXP {
-                    let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i % ntxt).sexp();
-                    g_math_text(cx, xx, yy, GUnit::Inches, expr, adjx, adjy, srt, dd)?;
+                    cx.scope(|cx, es| {
+                        let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i % ntxt));
+                        g_math_text(cx, xx, yy, GUnit::Inches, expr, adjx, adjy, srt, dd)
+                    })?;
                 } else if let Some(sv) = txt.bind(cx).as_vector::<Char<'_>>() {
                     let ch = sv.get(i % ntxt);
                     if ch != cx.na_string() {
@@ -1872,8 +1878,10 @@ pub fn c_mtext(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             }
             let comp_at = compute_at_value(atval, comp_adj, sideval, las, outerval > 0, dd, cx)?;
             if sexp_type(text.bind(cx)) == EXPRSXP {
-                let expr = text.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i % ntext).sexp();
-                g_mmath_text(cx, expr, sideval, lineval, outerval != 0, comp_at, las, comp_padj, dd)?;
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, text.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i % ntext));
+                    g_mmath_text(cx, expr, sideval, lineval, outerval != 0, comp_at, las, comp_padj, dd)
+                })?;
             } else if let Some(sv) = text.bind(cx).as_vector::<Char<'_>>() {
                 let ch = sv.get(i % ntext);
                 if ch != cx.na_string() {
@@ -1963,8 +1971,10 @@ pub fn c_title(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
                 (vp, ay, g_convert_x(cx, adj, GUnit::Npc, GUnit::User, dd)?, GUnit::Mar3)
             };
             if sexp_type(txt.bind(cx)) == EXPRSXP {
-                let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0).sexp();
-                g_math_text(cx, hpos, vpos, coords, expr, adj, 0.5, 0.0, dd)?;
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                    g_math_text(cx, hpos, vpos, coords, expr, adj, 0.5, 0.0, dd)
+                })?;
             } else {
                 let strs = read_opt_strings(cx, txt);
                 let n = strs.len();
@@ -1994,8 +2004,10 @@ pub fn c_title(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             let vpos = if line.is_finite() { line } else { mgp0 + 1.0 };
             let hpos = if outer { adj } else { g_convert_x(cx, adj, GUnit::Npc, GUnit::User, dd)? };
             if sexp_type(txt.bind(cx)) == EXPRSXP {
-                let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0).sexp();
-                g_mmath_text(cx, expr, 1, vpos, outer, hpos, 0, 0.0, dd)?;
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                    g_mmath_text(cx, expr, 1, vpos, outer, hpos, 0, 0.0, dd)
+                })?;
             } else {
                 for ss in read_opt_strings(cx, txt).into_iter().flatten() {
                     g_mtext(cx, &ss, 0, 1, vpos, outer, hpos, 0, 0.0, dd)?;
@@ -2020,8 +2032,10 @@ pub fn c_title(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             let vpos = if line.is_finite() { line } else { mgp0 };
             let hpos = if outer { adj } else { g_convert_x(cx, adj, GUnit::Npc, GUnit::User, dd)? };
             if sexp_type(txt.bind(cx)) == EXPRSXP {
-                let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0).sexp();
-                g_mmath_text(cx, expr, 1, vpos, outer, hpos, 0, 0.0, dd)?;
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                    g_mmath_text(cx, expr, 1, vpos, outer, hpos, 0, 0.0, dd)
+                })?;
             } else {
                 for (i, st) in read_opt_strings(cx, txt).into_iter().enumerate() {
                     if let Some(ss) = st {
@@ -2048,8 +2062,10 @@ pub fn c_title(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             let vpos = if line.is_finite() { line } else { mgp0 };
             let hpos = if outer { adj } else { g_convert_y(cx, adj, GUnit::Npc, GUnit::User, dd)? };
             if sexp_type(txt.bind(cx)) == EXPRSXP {
-                let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0).sexp();
-                g_mmath_text(cx, expr, 2, vpos, outer, hpos, 0, 0.0, dd)?;
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                    g_mmath_text(cx, expr, 2, vpos, outer, hpos, 0, 0.0, dd)
+                })?;
             } else {
                 for (i, st) in read_opt_strings(cx, txt).into_iter().enumerate() {
                     if let Some(ss) = st {
@@ -2651,12 +2667,14 @@ fn str_dim(cx: &mut Cx, args: Root<'_>, is_width: bool) -> RResult<Sexp> {
                 }
             }
             out[i] = if sexp_type(txt.bind(cx)) == EXPRSXP {
-                let expr = txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i).sexp();
-                if is_width {
-                    g_expression_width(cx, expr, units, dd)?
-                } else {
-                    g_expression_height(cx, expr, units, dd)?
-                }
+                cx.scope(|cx, es| {
+                    let expr = es.root(cx, txt.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                    if is_width {
+                        g_expression_width(cx, expr, units, dd)
+                    } else {
+                        g_expression_height(cx, expr, units, dd)
+                    }
+                })?
             } else if let Some(sv) = txt.bind(cx).as_vector::<Char<'_>>() {
                 let ch = sv.get(i);
                 if ch == cx.na_string() {

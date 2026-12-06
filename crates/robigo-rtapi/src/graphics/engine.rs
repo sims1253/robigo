@@ -127,7 +127,7 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
         (*dd).record_graphics = 0;
     }
     let prev_replaying = graphics_state(cx).replaying.replace(true);
-    let result = (|| -> RResult<()> {
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> RResult<()> {
         let nil = cx.nil().sexp();
         for i in 0..MAX_GRAPHICS_SYSTEMS {
             // SAFETY: live GEDevDesc.
@@ -215,7 +215,7 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
             }
             Ok(())
         })
-    })();
+    }));
     graphics_state(cx).replaying.set(prev_replaying);
     if super::state::find_device_index(graphics_state(cx), dd) != 0 {
         // SAFETY: verified `dd` is still in the live device table.
@@ -223,7 +223,10 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
             (*dd).record_graphics = saved_rec;
         }
     }
-    result
+    match unwind {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// `GEcreateSnapshot(dd)`.
