@@ -357,6 +357,7 @@ fn materialize_for_print_limit(
     materialize_all_attrs: bool,
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<Option<usize>> {
+    cx.check_c_stack()?;
     let (is_alt, has_attr, is_obj, is_s4) = {
         let v = x.bind(cx);
         (v.is_package_altrep(), v.attrib().is_some(), v.is_object(), v.is_s4())
@@ -405,7 +406,7 @@ fn materialize_for_print_limit(
                         .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
                         || has_package_altrep(val.bind(cx)))
                 {
-                    let n = val.bind(cx).len().unwrap_or(0);
+                    let n = val.bind(cx).as_vector::<Ref<'_>>().expect("VECSXP attribute is a list").len();
                     let list_copy =
                         s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))?;
                     for i in 0..n {
@@ -473,7 +474,10 @@ fn build_attrib_pairlist<'s>(
     let mut head = s.root(cx, cx.nil());
     for (tag, val) in pairs.iter().rev() {
         head = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| cx.cons_tagged(val.bind(cx), head.bind(cx), tag.bind(cx).as_sym().unwrap()))
+            cx.build(o, |cx| {
+                let tag = tag.bind(cx).as_sym().expect("attribute tag is a symbol");
+                cx.cons_tagged(val.bind(cx), head.bind(cx), tag)
+            })
         })?;
     }
     Ok(head)
@@ -504,7 +508,7 @@ fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
             if limit == Some(0) {
                 // Nonempty vector with max.print == 0 prints newline + omission footer,
                 // never the empty-vector header (e.g. `integer(0)`).
-                let msg = format!("\n [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n");
+                let msg = max_print_footer(rem, true);
                 cx.rprintf(msg.as_bytes());
                 if has_other_attrs {
                     print_attributes(cx, mat, data, false)?;
@@ -520,13 +524,13 @@ fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
                 let saved_attrs = sc.root(cx, mat.bind(cx).attrib().unwrap());
                 cx.set_attrib_list(mat, names_only);
                 print_value_rec(cx, mat, data)?;
-                let msg = format!(" [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n");
+                let msg = max_print_footer(rem, false);
                 cx.rprintf(msg.as_bytes());
                 cx.set_attrib_list(mat, saved_attrs);
                 print_attributes(cx, mat, data, false)?;
             } else {
                 print_value_rec(cx, mat, data)?;
-                let msg = format!(" [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n");
+                let msg = max_print_footer(rem, false);
                 cx.rprintf(msg.as_bytes());
             }
         } else {
@@ -534,6 +538,11 @@ fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
         }
         Ok(())
     })
+}
+
+fn max_print_footer(rem: usize, leading_newline: bool) -> String {
+    let prefix = if leading_newline { "\n" } else { "" };
+    format!("{prefix} [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n")
 }
 
 /// `PrintValueRec(s, data)`: print `s` by its type, then its attributes.

@@ -179,7 +179,19 @@ pub fn deparse1_with_cutoff_forcing(
         let r = {
             let alt_refs: Vec<(usize, Ref<'_>)> =
                 altreps.iter().map(|(orig, mat)| (orig.bind(cx).sexp().as_ptr() as usize, mat.bind(cx))).collect();
-            deparse_run(cx, call.bind(cx), abbrev, cutoff, backtick, opts, nlines, true, &sources, &s4_entries, &alt_refs)
+            deparse_run(
+                cx,
+                call.bind(cx),
+                abbrev,
+                cutoff,
+                backtick,
+                opts,
+                nlines,
+                true,
+                &sources,
+                &s4_entries,
+                &alt_refs,
+            )
         };
         match r {
             Ok(d) => break Ok(Ok(d)),

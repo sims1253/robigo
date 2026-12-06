@@ -105,11 +105,11 @@ pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::Sexp, i32, i
 // R: inspect.c:inspect_subtree
 pub fn inspect_subtree_entry(cx: &mut Cx, x: Root<'_>, pre: i32, deep: i32, pvec: i32) -> RResult<()> {
     let mut buf = String::new();
-    inspect_tree(cx, (pre + 2).max(0) as usize, x, deep - 1, pvec as u32 as usize, &mut buf)?;
+    let res = inspect_tree(cx, (pre + 2).max(0) as usize, x, deep.saturating_sub(1), pvec as u32 as usize, &mut buf);
     if !buf.is_empty() {
         cx.rprintf(buf.as_bytes());
     }
-    Ok(())
+    res
 }
 
 /// Fallback C callback when `robigo-rtapi` is not installed (no package ALTREP
@@ -516,13 +516,14 @@ pub fn do_inspect(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         5
     };
     let mut buf = String::new();
-    cx.scope(|cx, s| {
+    let res = cx.scope(|cx, s| {
         let obj = if args.is_empty() { s.root(cx, cx.nil()) } else { args.root(0) };
         inspect_tree(cx, 0, obj, deep, pvec, &mut buf)
-    })?;
+    });
     if !buf.is_empty() {
         cx.rprintf(buf.as_bytes());
     }
+    res?;
     out.set(cx, if args.is_empty() { cx.nil() } else { args.get(cx, 0) });
     Ok(())
 }
