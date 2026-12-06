@@ -1654,7 +1654,9 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             };
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
-            if robigo_rtbuiltins::attrib::has_attrib(a.op.bind(cx)) || cx.srcref().sexptype() != NILSXP {
+            // Fast pointer checks against `nil` reuse `f` already loaded above.
+            let nil = cx.nil().sexp();
+            if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
                 set_closure_srcref(cx, a.op);
             }
             // (a scalar may come back unboxed when compiled code made

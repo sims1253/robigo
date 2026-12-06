@@ -81,12 +81,17 @@ pub(crate) unsafe fn find_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef>
 #[inline]
 pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
     // SAFETY: the caller's contract. Duplicate keys only exist in unhashed
-    // overflow-only frames created by `define_eval_bindings` (`capacity == 0`).
+    // overflow-only frames created by `define_eval_bindings` (`capacity == 0`),
+    // and only matter after an earlier duplicate was removed (`UNBOUND`).
     unsafe {
-        if capacity(f) != 0 {
-            return find_slot(f, sym, nil).filter(|s| s.kind() != UNBOUND);
+        let s = find_slot(f, sym, nil)?;
+        if s.kind() != UNBOUND {
+            return Some(s);
         }
-        find_bound_overflow_dup(f, sym, nil)
+        if capacity(f) == 0 {
+            return find_bound_overflow_dup(f, sym, nil);
+        }
+        None
     }
 }
 
