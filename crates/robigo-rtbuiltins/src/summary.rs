@@ -144,10 +144,10 @@ pub fn do_summary<const CODE: i32>(
         Some(i) => crate::util::as_bool2(cx, call, args.root(i))?,
         None => false,
     };
-    if args.any_package_altrep() {
-        return summary_package_altrep::<CODE>(cx, call, args, &rest, narm, out);
-    }
     if args.any_altrep() {
+        if args.any_package_altrep() {
+            return summary_package_altrep::<CODE>(cx, call, args, &rest, narm, out);
+        }
         // an ALTREP first argument alone (na.rm the only other one): its
         // class's Sum (a compact sequence has no Min or Max method, so those
         // read it as GNU R's region iteration does: here, materialized)
@@ -165,28 +165,41 @@ pub fn do_summary<const CODE: i32>(
         // method): not expanded
     }
     let iop = CODE;
-    summary_items(cx, call, iop, SummaryItems::Args(args, &rest), narm, out)
+    summary_items(cx, call, iop, ArgsItems(args, &rest), narm, out)
+}
+
+trait SummarySource: Copy {
+    fn len(self) -> usize;
+    fn get<'g>(self, cx: &'g Cx, i: usize) -> Ref<'g>;
 }
 
 #[derive(Clone, Copy)]
-enum SummaryItems<'a> {
-    Args(Args<'a>, &'a [usize]),
-    Roots(&'a [Root<'a>]),
-}
+struct ArgsItems<'a>(Args<'a>, &'a [usize]);
 
-impl<'a> SummaryItems<'a> {
+impl SummarySource for ArgsItems<'_> {
+    #[inline(always)]
     fn len(self) -> usize {
-        match self {
-            SummaryItems::Args(_, rest) => rest.len(),
-            SummaryItems::Roots(roots) => roots.len(),
-        }
+        self.1.len()
     }
 
+    #[inline(always)]
     fn get<'g>(self, cx: &'g Cx, i: usize) -> Ref<'g> {
-        match self {
-            SummaryItems::Args(args, rest) => args.get(cx, rest[i]),
-            SummaryItems::Roots(roots) => roots[i].bind(cx),
-        }
+        self.0.get(cx, self.1[i])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RootsItems<'a>(&'a [Root<'a>]);
+
+impl SummarySource for RootsItems<'_> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn get<'g>(self, cx: &'g Cx, i: usize) -> Ref<'g> {
+        self.0[i].bind(cx)
     }
 }
 
@@ -227,15 +240,15 @@ fn summary_package_altrep<const CODE: i32>(
                 items.push(r);
             }
         }
-        summary_items(cx, call, CODE, SummaryItems::Roots(&items), narm, out)
+        summary_items(cx, call, CODE, RootsItems(&items), narm, out)
     })
 }
 
-fn summary_items(
+fn summary_items<S: SummarySource>(
     cx: &mut Cx,
     call: Root<'_>,
     iop: i32,
-    items: SummaryItems<'_>,
+    items: S,
     narm: bool,
     out: Out<'_>,
 ) -> RResult<()> {
@@ -402,7 +415,7 @@ pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
 
 /// `sum`'s accumulation: an integer sum in 64 bits while it fits (`isum`),
 /// doubles (`rsum`) and complex numbers (`csum`) in long double.
-fn sum(cx: &mut Cx, items: SummaryItems<'_>, narm: bool, out: Out<'_>) -> RResult<()> {
+fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut complex_a, mut real_a) = (false, false);
     for i in 0..items.len() {
         match items.get(cx, i).sexptype() {
@@ -637,7 +650,7 @@ fn csum(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
 /// `prod`: the product of the arguments' products (`iprod`, `rprod`,
 /// `cprod`), a double unless an argument is complex (an empty one too).
 // R: summary.c:do_summary (prod), iprod, rprod, cprod
-fn prod(cx: &mut Cx, items: SummaryItems<'_>, narm: bool, out: Out<'_>) -> RResult<()> {
+fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut zr, mut zi) = (1.0f64, 0.0f64);
     let mut cplx = false;
     for i in 0..items.len() {
@@ -727,7 +740,7 @@ fn cprod(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
 
 /// `min` and `max` over the arguments (`imin`/`imax`, `rmin`/`rmax`,
 /// `smin`/`smax` and the merge across arguments).
-fn minmax(cx: &mut Cx, call: Root<'_>, items: SummaryItems<'_>, narm: bool, max: bool, out: Out<'_>) -> RResult<()> {
+fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, max: bool, out: Out<'_>) -> RResult<()> {
     let mut ans_type = INTSXP;
     let mut icum: i32 = if max { i32::MIN + 1 } else { i32::MAX };
     let mut zr: f64 = if max { f64::NEG_INFINITY } else { f64::INFINITY };

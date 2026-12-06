@@ -1569,11 +1569,9 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
         _ => {
             // SAFETY: a register's object is live.
             let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
-            if x.is_package_altrep() {
-                return as_logical_no_na_package_altrep(cx, act, r, call);
-            }
             let len = match x.len() {
                 Some(n) => n,
+                None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
                 None => match x.sexptype() {
                     NILSXP => 0,
                     LISTSXP | LANGSXP | DOTSXP => {
@@ -1744,10 +1742,11 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         let c = unsafe { act.scratch(R_SCRATCH, call) };
         return Err(cx.error_call(Some(c), &msg));
     }
-    if x.is_package_altrep() {
-        return and_or_operand_package_altrep(cx, act, r, call);
-    }
-    let len = x.len().unwrap_or(0);
+    let len = match x.len() {
+        Some(n) => n,
+        None if x.is_package_altrep() => return and_or_operand_package_altrep(cx, act, r, call),
+        None => 0,
+    };
     if len < 1 {
         return Ok(ops::NA_LOGICAL);
     }
@@ -2383,11 +2382,22 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
         act.set(a + 5, Slot::object(nil));
         act.set(a + 6, Slot::real(0.0));
     }
-    // one of robigo's compact sequences: read by region (package ALTREP
-    // stays in `act[a]` and steps via `Elt` in `for_step_package_altrep`)
+    // one of robigo's compact sequences: read by region; a package ALTREP
+    // stays in `act[a]` with fast-path chunk end `act[a + 2] = 0` and real
+    // length in `act[a + 6]` so `for_step_in` routes every step into
+    // `#[cold] for_next_chunk` without any ALTREP check on the hot loop path.
     // SAFETY: a live object.
-    if unsafe { act.obj(a).is_altrep() && robigo_rtcore::altrep::own::own_class(act.obj(a)).is_some() } {
-        compact_prep(cx, act, a)?;
+    if unsafe { act.obj(a).is_altrep() } {
+        // SAFETY: a live ALTREP object.
+        if unsafe { robigo_rtcore::altrep::own::own_class(act.obj(a)).is_some() } {
+            compact_prep(cx, act, a)?;
+        } else {
+            // SAFETY: unboxed f64 loop state slots.
+            unsafe {
+                act.set(a + 2, Slot::real(0.0));
+                act.set(a + 6, Slot::real(n as f64));
+            }
+        }
     }
     Ok(())
 }
@@ -2512,6 +2522,22 @@ fn for_step(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Prof
 #[cold]
 #[inline(never)]
 fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Profile) -> RResult<bool> {
+    // SAFETY: `act.obj(a)` is the live rooted loop sequence.
+    if unsafe { act.obj(a).is_altrep() } {
+        let i = act.get(a + 1).as_real().unwrap();
+        let total = act.get(a + 6).as_real().unwrap();
+        if i >= total {
+            return Ok(false);
+        }
+        let idx = i as usize;
+        // SAFETY: unboxed f64 slot.
+        unsafe { act.set(a + 1, Slot::real(i + 1.0)) };
+        if profile == Profile::Bc {
+            // R: eval.c:BC_CHECK_SIGINT_LOOP(i)
+            crate::eval::bc_tick_loop(cx, idx)?;
+        }
+        return for_step_package_altrep(cx, act, a, idx, sym, call);
+    }
     if !for_refill(act, a) {
         return Ok(false);
     }
@@ -2552,10 +2578,6 @@ fn for_step_in<const FIRST: bool>(
         crate::eval::bc_tick_loop(cx, idx)?;
     }
     let val = act.obj(a);
-    // SAFETY: the sequence is live and rooted.
-    if unsafe { val.is_altrep() } {
-        return for_step_package_altrep(cx, act, a, idx, sym, call);
-    }
     // SAFETY: the sequence is live and rooted.
     let t = unsafe { val.typ() };
     match t {
