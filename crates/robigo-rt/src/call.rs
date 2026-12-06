@@ -26,6 +26,20 @@ use robigo_rtcore::{Args, Cx, Left, Out, RResult, Ref, Root, Slot, ctxt};
 /// `sym` is a live symbol and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
 pub unsafe fn find_fun(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
+    // SAFETY: caller's contract.
+    unsafe { find_fun_inner(cx, act, a, sym, call, true) }
+}
+
+/// Like [`find_fun`] without `GETFUN` tracing (for `Op::BaseGuard`).
+///
+/// # Safety
+/// Same as [`find_fun`].
+pub unsafe fn find_fun_notrace(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
+    // SAFETY: caller's contract.
+    unsafe { find_fun_inner(cx, act, a, sym, call, false) }
+}
+
+unsafe fn find_fun_inner(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, trace: bool) -> RResult<()> {
     // R: eval.c:eval, "This picks the correct/better error expression for
     // replacement calls running in the AST interpreter."
     let g = cx.global_context();
@@ -36,7 +50,92 @@ pub unsafe fn find_fun(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) ->
     let r = cx.find_fun3(s, act.root(R_ENV), Some(c), act.out(a));
     act.kill(R_SCRATCH, u32::MAX);
     act.kill(R_SCRATCH2, u32::MAX);
-    r
+    r?;
+    // R: eval.c:7907 (bcEval GETFUN traces RTRACE(val) using the symbol;
+    // DO_BASEGUARD does not trace).
+    if trace {
+        // SAFETY: `act.obj(R_CODE)` is the running code; `act.obj(a)` is the found function.
+        let do_trace = unsafe {
+            crate::code::View::of(act.obj(crate::ir::R_CODE)).profile == Profile::Bc
+                && act.obj(a).extra() & robigo_heap::extra::closure::TRACE != 0
+        };
+        if do_trace {
+            // SAFETY: `sym` is an immortal symbol.
+            unsafe { trace_call_raw(cx, act, sym, true) }?;
+        }
+    }
+    Ok(())
+}
+
+/// Print `trace: ...` for a traced function (`RTRACE(op)`), preserving `call`
+/// across any collection.
+///
+/// # Safety
+/// `call` is a live call of `cx`'s isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn trace_call_raw(cx: &mut Cx, act: &Act, call: Sexp, bc: bool) -> RResult<Sexp> {
+    // SAFETY: `call` is live; root it in `R_SCRATCH` across `trace_call`.
+    let cr = unsafe { act.scratch(R_SCRATCH, call) };
+    let res = crate::debug::trace_call(cx, cr, act.root(R_ENV), bc);
+    let updated = act.obj(R_SCRATCH);
+    act.kill(R_SCRATCH, u32::MAX);
+    res?;
+    Ok(updated)
+}
+
+#[inline(never)]
+unsafe fn call_special_traced<const BC: bool>(
+    cx: &mut Cx,
+    act: &Act,
+    dst: Reg,
+    rf: Reg,
+    mut call: Sexp,
+) -> RResult<()> {
+    let mut fun = act.obj(rf);
+    // R: eval.c:1223 (Eval traces specials at call; Bc traces at GETFUN, not CALL)
+    // SAFETY: `fun` is a live primitive (the caller's contract).
+    if !BC && unsafe { fun.extra() } & robigo_heap::extra::prim::TRACE != 0 {
+        // SAFETY: `call` is live (the caller's contract).
+        call = unsafe { trace_call_raw(cx, act, call, false) }?;
+        fun = act.obj(rf);
+    }
+    // SAFETY: `fun` and `call` are live (the caller's contract).
+    unsafe { call_special(cx, act, dst, fun, call) }
+}
+
+/// [`Op::SpecialFn`] for a primitive special (`i.g == 0`): checks live
+/// `RTRACE(fun)` (`eval.c:1223, 8028`) before calling [`call_special`].
+///
+/// # Safety
+/// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn call_special_fn(cx: &mut Cx, act: &Act, dst: Reg, mut fun: Sexp, mut call: Sexp) -> RResult<()> {
+    // R: eval.c:1223, 7952 (pre-argument primitive trace check when dst == NO_REG)
+    if dst == crate::ir::NO_REG {
+        // SAFETY: `fun` is a live primitive (the caller's contract).
+        if unsafe { fun.extra() } & robigo_heap::extra::prim::TRACE != 0 {
+            // SAFETY: `act.obj(R_CODE)` is the running code.
+            let bc = unsafe { crate::code::View::of(act.obj(crate::ir::R_CODE)).profile == Profile::Bc };
+            // SAFETY: `call` is live (the caller's contract).
+            unsafe { trace_call_raw(cx, act, call, bc) }?;
+        }
+        return Ok(());
+    }
+    // SAFETY: `fun` is a live primitive (the caller's contract).
+    if unsafe { fun.extra() } & robigo_heap::extra::prim::TRACE != 0 {
+        // SAFETY: `act.obj(R_CODE)` is the running code.
+        let bc = unsafe { crate::code::View::of(act.obj(crate::ir::R_CODE)).profile == Profile::Bc };
+        // SAFETY: `fun` is live; keep it rooted in `R_SCRATCH2` across trace.
+        unsafe { act.scratch(R_SCRATCH2, fun) };
+        // SAFETY: `call` is live (the caller's contract).
+        call = unsafe { trace_call_raw(cx, act, call, bc) }?;
+        fun = act.obj(R_SCRATCH2);
+        act.kill(R_SCRATCH2, u32::MAX);
+    }
+    // SAFETY: `fun` and `call` are live (the caller's contract).
+    unsafe { call_special(cx, act, dst, fun, call) }
 }
 
 /// The generic call: the function in register `rf`, the call `call`
@@ -57,9 +156,12 @@ pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: 
             // nothing the call would make can be observed (crate::inline),
             // its byte code or, for a closure GNU R does not compile, its
             // `Eval` code
+            const INLINE_BLOCK: u16 = robigo_heap::extra::closure::NO_INLINE
+                | robigo_heap::extra::closure::DEBUG_BITS
+                | robigo_heap::extra::closure::TRACE;
             if bc
                 // SAFETY: a register's live closure.
-                && unsafe { fun.extra() } & robigo_heap::extra::closure::NO_INLINE == 0
+                && unsafe { fun.extra() } & INLINE_BLOCK == 0
                 // SAFETY: the call is a constant of the caller's rooted code.
                 && unsafe { crate::inline::site(cx, act, dst, fun, call, site) }?
             {
@@ -73,7 +175,7 @@ pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: 
         BUILTINSXP if bc => unsafe { call_builtin_list(cx, act, dst, fun, call, bc) },
         // SAFETY: `fun` is register `rf`'s object, live while the activation
         // runs; `call` is live (the caller's contract).
-        SPECIALSXP if bc => unsafe { call_special(cx, act, dst, fun, call) },
+        SPECIALSXP if bc => unsafe { call_special_traced::<true>(cx, act, dst, rf, call) },
         BUILTINSXP | SPECIALSXP => {
             // eval's check_stack_balance (bcEval's CALL checks nothing):
             // `save` after PROTECT(op), the primitive's entry one more
@@ -89,7 +191,7 @@ pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: 
             } else {
                 // SAFETY: `fun` is register `rf`'s object, live while the activation
                 // runs; `call` is live (the caller's contract).
-                unsafe { call_special(cx, act, dst, fun, call) }?;
+                unsafe { call_special_traced::<false>(cx, act, dst, rf, call) }?;
             }
             cx.check_stack_balance(name.as_bytes(), save);
             Ok(())
@@ -634,6 +736,11 @@ pub fn builtin_evallist(
     bc: bool,
     codes: Option<Root<'_>>,
 ) -> RResult<()> {
+    // R: eval.c:1223 (Eval traces builtins at call; Bc traces at GETFUN/GETBUILTIN)
+    // SAFETY: `funr` is a live rooted BUILTINSXP.
+    if !bc && unsafe { funr.bind(cx).sexp().extra() } & robigo_heap::extra::prim::TRACE != 0 {
+        crate::debug::trace_call(cx, callr, rho, false)?;
+    }
     evallist_for::<false>(cx, callr, funr, rho, out, bc, codes)
 }
 
@@ -1011,24 +1118,31 @@ pub(crate) unsafe fn call_special(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, c
 /// its safepoint, and bcEval's poll in the `Bc` profile). Either way the
 /// region's temporaries, registers `regs..nregs`, are dead (D9).
 pub fn loop_region(cx: &mut Cx, act: &mut Act, start: usize, regs: Reg, nregs: Reg, profile: Profile) -> RResult<Flow> {
-    loop {
+    // R: eval.c:do_for, do_while, do_repeat: save RDEBUG(rho) on entry and
+    // restore on exit (normal or break) in the Eval profile.
+    let saved_dbg = if profile == Profile::Eval { act.root(R_ENV).bind(cx).rdebug() } else { false };
+    let res = loop {
         let r = loop_context(cx, act, start);
         let landed = match r {
-            Ok(f) => return Ok(f),
-            Err(Left::Exit(e)) => return Err(e),
+            Ok(f) => break Ok(f),
+            Err(Left::Exit(e)) => break Err(e),
             Err(Left::Landed(info)) => info,
         };
         for r in regs..nregs {
             act.kill(r, u32::MAX);
         }
         if landed.mask != ctxt::NEXT {
-            return Ok(Flow::RegionEnd);
+            break Ok(Flow::RegionEnd);
         }
         cx.safepoint(Safepoint::Loop)?;
         if profile == Profile::Bc {
             crate::eval::bc_tick(cx)?;
         }
+    };
+    if profile == Profile::Eval && res.is_ok() {
+        cx.set_rdebug(act.root(R_ENV).bind(cx), saved_dbg);
     }
+    res
 }
 
 /// GNU R's builtins read an argument's data through `INTEGER`, `REAL` and

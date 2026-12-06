@@ -1,0 +1,17 @@
+trace: add1(10)
+[1] 11
+[1] 11
+trace: add1(20)
+[1] 21
+[1] 21
+[1] TRUE
+[1] 31
+[1] FALSE
+trace: add1(40)
+[1] 41
+trace: sum(1, 2, 3)
+[1] 6
+[1] 6
+[1] "argument must be a function"
+[1] "argument must be a function"
+[1] "Value for 'tracingState' must be TRUE or FALSE"

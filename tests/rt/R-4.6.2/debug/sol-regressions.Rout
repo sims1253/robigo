@@ -1,0 +1,156 @@
+trace: x + 1
+[1] 6
+[1] 6
+trace: (function (x) 
+x * 2)(2)
+[1] 4
+debugging in: f_paren_if()
+debug: {
+    (if (TRUE) 
+        cat("yes\n"))
+    cat("after_paren_if\n")
+}
+debug: (if (TRUE) cat("yes\n"))
+debug: cat("yes\n")
+yes
+debug: cat("after_paren_if\n")
+after_paren_if
+exiting from: f_paren_if()
+Called from: f_cond_br()
+debug: [1] TRUE
+debug: cat("branch\n")
+branch
+after_cond_br
+Called from: f_loop_restore()
+after_loop_no_prompt
+next_top_level
+debugging in: f_factor()
+debug: {
+    out <- character()
+    for (v in factor(c("b", "a"))) out <- c(out, v)
+    out
+}
+exiting from: f_factor()
+[1] "b" "a"
+debugging in: f_bad_seq()
+debug: {
+    for (i in quote(x)) i
+}
+[1] "invalid for() loop sequence"
+null_not_traced: TRUE 
+gc_id_stable: TRUE 
+debugging in: f_shadow_if()
+debug: {
+    `if` <- .Primitive("quote")
+    tryCatch(if (TRUE) 
+        42, error = function(e) conditionMessage(e))
+}
+exiting from: f_shadow_if()
+[1] "2 arguments passed to 'quote' which requires 1"
+trace: if (x) 1L else 2L
+[1] 1
+trace: stop("arg") + 1
+[1] "arg"
+Called from: f_for_seq_br()
+debug: 1:2
+debug: cat(i, "\n")
+1 
+debug: cat(i, "\n")
+top_after_for_seq_br
+2 
+after_for_seq_br
+debugging in: f_ab()
+debug: tryCatch(if (TRUE) 42, error = function(e) conditionMessage(e))
+exiting from: f_ab()
+[1] "2 arguments passed to 'quote' which requires 1"
+ab_count: 1 
+trace: sum
+[1] "arg"
+as_list_pl_untraced: TRUE 
+as_int_list_untraced: TRUE 
+Called from: f_while_cond_br()
+debug: k < 1L
+debug: k <- k + 1L
+debug: (while) {
+    if (k == 0L) 
+        browser()
+    k < 1L
+}
+debug: if (k == 0L) browser()
+Called from: f_repeat_br()
+debug: k <- k + 1L
+debug: if (k >= 2L) break
+debug: if (k == 0L) browser()
+debug: k <- k + 1L
+[1] 2
+debug: k < 1L
+debugging in: f_bad_if()
+debug: {
+    tryCatch(if ("bad") 
+        1, error = function(e) conditionMessage(e))
+}
+debug: tryCatch(if ("bad") 1, error = function(e) conditionMessage(e))
+exiting from: f_bad_if()
+[1] "argument is not interpretable as logical"
+[1] 1
+Called from: top level 
+Called from: f_srcref()
+debug at named.R#3: x <- 1L
+debug at named.R#4: x + 1L
+[1] 2
+debugging in: f_depth()
+debug: if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) if (TRUE) 1
+depth_caught: evaluation nested too deeply: infinite recursion / options(expressions=)? 
+trace: 1 + 2
+[1] 3
+trace: sum
+[1] 3
+trace: quote
+abc
+[1] 123
+foo
+Called from: f_nested_sr()
+debug at nested.R#2: [1] TRUE
+debug at nested.R#2: cat("ok\n")
+ok
+debug at nested.R#3: cat("after\n")
+after
+[1] "tracemem[0xADDR -> 0xADDR]: as.expression.default as.expression eval eval eval.parent capture_tm "
+as_expression_traced: TRUE 
+[1] "tracemem[0xADDR -> 0xADDR]: sprintf eval eval eval.parent capture_tm "
+[1] "1" "2"
+debugging in: f_skip_dbg()
+debug: browser(skipCalls = "bad")
+in_browser_ok
+exiting from: f_skip_dbg()
+trace: is.array
+[1] FALSE
+copy_clo_tm_lines: 0 
+[1] 1
+[1] 2
+[[1]]
+[1] 2
+
+[[2]]
+[1] 3
+
+[1] 99
+Called from: f_prom_cond()
+debug: [1] TRUE
+debug: cat("branch\n")
+branch
+latin1_debugged: TRUE 
+ts_fun: Value for 'tracingState' must be TRUE or FALSE 
+ts_sym: Value for 'tracingState' must be TRUE or FALSE 
+ds_fun: Value for 'debuggingState' must be TRUE or FALSE 
+trace: is.array
+trace: is.array
+Called from: f_r5_cond()
+debug: [1] TRUE
+debug: cat("branch_r5\n")
+branch_r5
+ts_env: TRUE 
+ds_emptyenv: TRUE 
+retracemem_lat1: tracemem[é -> 0xADDRR]: eval eval eval.parent capture_tm  
+retracemem_bytes_err: translating strings with "bytes" encoding is not allowed 
+retracemem_bytes_marked: FALSE 

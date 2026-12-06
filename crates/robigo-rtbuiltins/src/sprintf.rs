@@ -1,7 +1,6 @@
 //! sprintf.c: `.Internal(sprintf(fmt, ...))`, with each conversion done as
 //! glibc's `snprintf` does it ([`robigo_text::printf`]).
 
-use crate::coerce::vector::coerce;
 use crate::util::{mk_char_checked, not_yet, not_yet_diag, type2char};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Diag, Encoding, Out, RResult, Ref, Root, Scope, View};
@@ -658,8 +657,7 @@ fn invalid_format_diag<'r>(fmt: &[u8], hint: &str) -> Diag<'r> {
 fn coerced<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
-    let w = cx.build_with(o, |cx| coerce(cx, x.bind(cx), ty, true))?;
-    w.signal(cx)?;
+    crate::coerce::vector::coerce_vector(cx, x, ty, o)?;
     Ok(r)
 }
 

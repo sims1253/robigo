@@ -17,6 +17,8 @@ tests/rt/capi/suspended-body-write.R	browser	10
 tests/rt/conditions/partial-match-attr.R	warning	2
 tests/rt/conditions/promise-setup-overflow.R	depth	2
 tests/rt/conditions/promise-setup-overflow-volume.R	depth	2
+tests/rt/debug/browser-commands.R	browser	1
+tests/rt/debug/sol-regressions.R	browser	3
 tests/rt/eval/deep-nesting.R	depth	2
 tests/rt/jit/cache.R	browser	1
 tests/rt/jit/compile-cache-bytecode.R	options	1

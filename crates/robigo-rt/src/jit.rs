@@ -912,6 +912,7 @@ pub fn compiles_top_loop(cx: &Cx, rho: Ref<'_>) -> bool {
     st.forced.is_none()
         && st.jit.get().level > 2
         && !st.jit.get().disable_bytecode
+        && !rho.rdebug()
         && rho.sexp() == cx.global_env().sexp()
 }
 

@@ -104,6 +104,11 @@ use robigo_heap::gp::env::{FRAME_LOCK, GLOBAL_FRAME, NO_SPECIAL_SYMBOLS};
 #[derive(Trace)]
 pub(crate) struct EnvState {
     global: Sexp,
+    /// Mirrors `global` while no function (`CLOSXP`/`BUILTINSXP`/`SPECIALSXP`)
+    /// has `RTRACE` set, and `Sexp::null()` while any function is traced.
+    /// Lets `fun_lookup_cached_raw` and `fun_lookup_raw` skip per-lookup
+    /// `extra() & TRACE` checks with zero overhead on the untraced hot path.
+    global_untraced: Cell<Sexp>,
     base: Sexp,
     empty: Sexp,
     base_ns: Sexp,
@@ -139,6 +144,31 @@ impl EnvState {
     /// The global environment, raw: the freeze leaves it out.
     pub(crate) fn global_raw(&self) -> Sexp {
         self.global
+    }
+
+    /// Update the untraced fast-path mirror of `global`. When function tracing
+    /// becomes active, also flush symbol global caches so `fun_lookup_raw`'s
+    /// cache-hit fast path pays zero instructions when no function is traced.
+    #[inline(always)]
+    pub(crate) fn set_fun_trace_active(&self, active: bool) {
+        let was_active = self.global_untraced.get().is_null();
+        self.global_untraced.set(if active { Sexp::NULL } else { self.global });
+        if active && !was_active {
+            self.flush_all_caches();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_all_caches(&self) {
+        // SAFETY: `&self` on the isolate's single thread; no other reference
+        // to `cells` exists during this call.
+        unsafe {
+            let cells = &mut *self.cells.get();
+            for i in 0..cells.len() {
+                cells.get_mut(sym::SymId(i as u32)).cache = Sexp::NULL;
+            }
+        }
     }
 
     /// The base environment, raw.
@@ -247,6 +277,7 @@ impl EnvState {
             base_ns.incref();
             EnvState {
                 global,
+                global_untraced: Cell::new(global),
                 base,
                 empty,
                 base_ns,
@@ -1401,14 +1432,14 @@ unsafe fn global_walk(iso: &Isolate, s: Sexp) -> Result<Option<Loc>, Special> {
                 // slot of an attached slot frame is not cached (the cache
                 // holds objects): the walk finds it again.
                 if let Some(l) = loc_in_frame(iso, rho, s)? {
-                    if !matches!(l.at(), At::FrameSlot(_)) {
+                    if !matches!(l.at(), At::FrameSlot(_)) && iso.fun_trace_count.get() == 0 {
                         // (not a slot: the location's object, a live cell)
                         e.cell_mut(s, |c| c.cache = l.object());
                     }
                     return Ok(Some(l));
                 }
             } else {
-                if !e.cell(s).value.is_null() {
+                if !e.cell(s).value.is_null() && iso.fun_trace_count.get() == 0 {
                     e.cell_mut(s, |c| c.cache = s);
                 }
                 return Ok(Some(Loc::base(s)));
@@ -3686,7 +3717,7 @@ impl Cx {
             let e = iso.envs();
             // (a special symbol's walk skips frames by their mark: the full
             // lookup)
-            if rho == e.global && !sym::is_special(sym) {
+            if rho == e.global_untraced.get() && !sym::is_special(sym) {
                 let c = e.cell(sym).cache;
                 if !c.is_null() {
                     let l = Loc(NonNull::new_unchecked(c.as_ptr()));
@@ -3767,7 +3798,13 @@ impl Cx {
             }
             while r != e.empty {
                 let l = if r == e.global {
-                    if e.cell(sym).cache == sym { Ok(Some(Loc::base(sym))) } else { global_loc(iso, sym) }
+                    if e.cell(sym).cache == sym {
+                        Ok(Some(Loc::base(sym)))
+                    } else if iso.fun_trace_count.get() != 0 {
+                        return None;
+                    } else {
+                        global_loc(iso, sym)
+                    }
                 } else {
                     loc_in_frame(iso, r, sym)
                 };
@@ -3788,6 +3825,9 @@ impl Cx {
                 if v != iso.unbound {
                     let v = if v.typ() == PROMSXP { promise_value(iso, v)? } else { v };
                     if matches!(v.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) {
+                        if r != e.global && iso.fun_trace_count.get() != 0 {
+                            return None;
+                        }
                         return Some(v);
                     }
                     if v == iso.missing_arg {

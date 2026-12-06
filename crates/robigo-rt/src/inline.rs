@@ -278,6 +278,7 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 // behind its guard (whose symbol must not be a formal), and
                 // the guard's fallback (a give-up)
                 Op::BaseGuard => !eval && !in_shape(v.k(i.e).car()),
+                Op::SpecialFn => !eval && i.a == crate::ir::NO_REG,
                 Op::EvalConst => !eval,
                 Op::CallBuiltin => {
                     !eval && i.c == 1 && i.fl & F_NAMES == 0 && {
@@ -590,6 +591,7 @@ unsafe fn pure<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option<Slot
             // local array).
             Op::Arith1 => num_slot(ops::arith1(i.g as u8, unsafe { num(cx, r(i.b)?) }?)),
             Op::Clear | Op::ClearRange | Op::Nop => continue,
+            Op::SpecialFn if i.a == crate::ir::NO_REG => continue,
             // `x[[i]]` (`[[` behind its base guard): as in [`body_loop`]
             Op::BaseGuard => {
                 // SAFETY: a call constant of the live code object.
@@ -681,13 +683,20 @@ impl Saved {
 ///
 /// # Safety
 /// `call` is a constant of `act`'s live code; `f` is live.
+#[cold]
+#[inline(never)]
+unsafe fn inline_blocked_by_debug_or_trace(cx: &Cx, rho: Sexp) -> bool {
+    // SAFETY: `rho` is the caller's live environment.
+    cx.any_fun_trace() || (unsafe { rho.extra() } & robigo_heap::extra::env::DEBUG != 0 && cx.step_in())
+}
+
 #[inline(never)]
 pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp, site: u16) -> RResult<bool> {
     // SAFETY: the caller's contract; the isolate's state outlives the call
     // (one fetch for the whole call: read through the pointer).
     unsafe {
         let st: *const crate::prims::RtState = crate::prims::state(cx);
-        let Some(code) = inline_code(cx, &*st, f) else {
+        let Some(code) = inline_code_site(cx, &*st, f) else {
             // a closure whose attached byte code is judged not inlinable
             // (code the JIT has not compiled yet is not judged)
             if is_judged_no(cx, f) {
@@ -697,12 +706,16 @@ pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp,
         };
         let caller = act.obj(R_CODE);
         let stamp = crate::code::stamp(code);
-        if cx.safepoint_pending() || crate::args::no_inline_at(caller, site, stamp) {
+        let rho = act.rho();
+        if cx.safepoint_pending()
+            || (cx.any_debug_or_fun_trace() && inline_blocked_by_debug_or_trace(cx, rho))
+            || crate::args::no_inline_at(caller, site, stamp)
+        {
             return Ok(false);
         }
         let log: *const WriteLog = &(*st).inline_writes;
         debug_assert!((*log).is_empty(), "robigo: an inline run's writes outlived it");
-        let r = self::call(cx, code, f, call, act.rho(), st);
+        let r = self::call(cx, code, f, call, rho, st);
         match r {
             Ok(x) => {
                 // the run's `<<-` writes, in order, as `setVar` makes them;
@@ -1343,7 +1356,7 @@ unsafe fn body_loop<const FUSED: bool>(
             (s != Slot::EMPTY).then_some(s)
         };
         let w = match i.op {
-            Op::Nop => continue,
+            Op::Nop | Op::SpecialFn => continue,
             // SAFETY: constants of the live code object.
             Op::LdConst => unsafe { Slot::object(v.k(i.e)) },
             // SAFETY: as above; the compiler loads plain scalar constants
@@ -1649,7 +1662,23 @@ unsafe fn body_loop<const FUSED: bool>(
 ///
 /// # Safety
 /// `f` is a live closure.
+/// Same as [`inline_code`] when the caller (`call::call`) already checked
+/// `f.extra() & INLINE_BLOCK == 0` (so `DEBUG_BITS` are known clear).
 #[inline(always)]
+unsafe fn inline_code_site(cx: &Cx, st: &crate::prims::RtState, f: Sexp) -> Option<Sexp> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        debug_assert_eq!(f.extra() & extra::closure::DEBUG_BITS, 0);
+        let c = f.aux();
+        (st.inline.get()
+            && st.forced.is_none()
+            && !st.jit.get().disable_bytecode
+            && attached_profile(st, f).is_some_and(|p| crate::code::is_closure_code(cx, c, p, f.car()))
+            && candidate(cx, c, f))
+        .then_some(c)
+    }
+}
+
 pub(crate) unsafe fn inline_code(cx: &Cx, st: &crate::prims::RtState, f: Sexp) -> Option<Sexp> {
     // SAFETY: the caller's contract: its 4th word is R_NilValue or a code
     // object.
@@ -2223,8 +2252,13 @@ unsafe fn shape_of(v: &View) -> ArgShape {
         if v.profile != Profile::Bc || v.nregs > MAX_ARG_REGS || robigo_rtcore::poison_dead() {
             return none;
         }
-        let ins: Vec<Ins> =
-            (0..v.nins).map(|pc| v.at(pc)).filter(|i| !matches!(i.op, Op::Clear | Op::ClearRange | Op::Nop)).collect();
+        let ins: Vec<Ins> = (0..v.nins)
+            .map(|pc| v.at(pc))
+            .filter(|i| {
+                !(matches!(i.op, Op::Clear | Op::ClearRange | Op::Nop)
+                    || (i.op == Op::SpecialFn && i.a == crate::ir::NO_REG))
+            })
+            .collect();
         if ins.iter().any(|i| i.fl & (F_TICK | F_DEPTH) != 0) {
             return none;
         }
@@ -2242,9 +2276,9 @@ unsafe fn shape_of(v: &View) -> ArgShape {
                         ArgShape {
                             kind: A_VAR_IMM,
                             op: a.g as u8,
+                            tag: k.tag() as u8,
                             e1,
                             f1,
-                            tag: k.tag() as u8,
                             imm: slot_bits(k),
                             ..ArgShape::default()
                         }
@@ -2254,9 +2288,9 @@ unsafe fn shape_of(v: &View) -> ArgShape {
                         ArgShape {
                             kind: A_IMM_VAR,
                             op: a.g as u8,
+                            tag: k.tag() as u8,
                             e1,
                             f1,
-                            tag: k.tag() as u8,
                             imm: slot_bits(k),
                             ..ArgShape::default()
                         }
