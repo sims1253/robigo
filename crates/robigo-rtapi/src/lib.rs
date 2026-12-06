@@ -317,6 +317,7 @@ unsafe extern "C" {
     fn DDVAL();
     fn SET_TYPEOF();
     fn Rf_listAppend();
+    fn Rf_StringBlank();
     fn Rf_isBlankString();
     fn Rf_acopy_string();
     fn R_AllocStringBuffer();
@@ -452,6 +453,7 @@ exports! {
         Rf_isValidStringF Rf_isScalarString R_IsNA R_IsNaN R_finite R_isnancpp Rf_imax2 Rf_imin2 Rf_fmin2 Rf_fmax2
         Rf_strchr Rf_strchr_const R_opendir R_readdir R_closedir R_chk_free R_chk_memcpy R_chk_memset
         IS_ASCII IS_UTF8 ENC_KNOWN IS_CACHED DDVAL SET_TYPEOF Rf_listAppend R_FreeStringBuffer;
+    (leaf), false => Rf_StringBlank;
     (c), true => R_chk_calloc R_chk_realloc R_NewPreciousMSet R_PreserveInMSet R_ReleaseFromMSet
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf robigo_rtapi_conn_vfprintf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
@@ -595,10 +597,12 @@ pub fn install(cx: &mut Cx) {
         &R_NaN as *const f64 as usize,
         &R_PosInf as *const f64 as usize,
         &R_NegInf as *const f64 as usize,
-        // GNU R's locale globals as data (robigo-rtcore's capi.rs)
+        // GNU R's locale and interrupt globals as data (robigo-rtcore)
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,
         &robigo_rtcore::utf8locale as *const _ as usize,
+        &robigo_rtcore::R_interrupts_suspended as *const _ as usize,
+        &robigo_rtcore::R_interrupts_pending as *const _ as usize,
         // Rinterface.h function pointers (api.c)
         (&raw const ptr_do_dataentry) as usize,
         (&raw const ptr_do_dataviewer) as usize,

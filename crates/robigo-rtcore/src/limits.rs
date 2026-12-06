@@ -302,15 +302,26 @@ impl Cx {
         if self.stack_headroom() >= slots { Ok(()) } else { Err(self.error_condition(&NODE_SO)) }
     }
 
+    /// Per-isolate lvalue pointer for `Defn.h`'s `R_interrupts_suspended`.
+    pub fn intr_suspended_ptr(&self) -> *mut std::ffi::c_int {
+        self.ctxs().intr_suspended.as_ptr()
+    }
+
+    /// Per-isolate lvalue pointer for `Defn.h`'s `R_interrupts_pending`.
+    pub fn intr_pending_ptr(&self) -> *mut std::ffi::c_int {
+        self.ctxs().intr_pending_c.as_ptr()
+    }
+
     /// `R_interrupts_suspended`.
     pub fn interrupts_suspended(&self) -> bool {
-        self.ctxs().intr_suspended.get()
+        self.ctxs().intr_suspended.get() != 0
     }
 
     /// Suspend or resume interrupts (`BEGIN_SUSPEND_INTERRUPTS`); a record
     /// saves the state when it is pushed and an exit's stop restores it.
     pub fn set_interrupts_suspended(&mut self, on: bool) {
-        self.ctxs().intr_suspended.set(on);
+        self.ctxs().intr_suspended.set(std::ffi::c_int::from(on));
+        R_interrupts_suspended.store(i32::from(on), Ordering::Relaxed);
     }
 
     /// Mark a user interrupt pending (`R_interrupts_pending = 1`, what the
@@ -318,6 +329,7 @@ impl Cx {
     pub fn set_interrupt_pending(&mut self) {
         let st = self.ctxs();
         st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+        st.intr_pending_c.set(1);
     }
 
     /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
@@ -330,14 +342,22 @@ impl Cx {
     pub fn check_user_interrupt(&mut self) -> RResult<()> {
         self.check_c_stack()?;
         let st = self.ctxs();
-        // handleInterrupt's R_interrupts_pending = 1, from the signal
+        // handleInterrupt's R_interrupts_pending = 1, from the signal or C code
         if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+            st.intr_pending_c.set(1);
+        }
+        if R_interrupts_pending.load(Ordering::Relaxed) != 0 && R_interrupts_pending.swap(0, Ordering::Relaxed) != 0 {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+            st.intr_pending_c.set(1);
+        }
+        if st.intr_pending_c.get() != 0 {
             st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
         }
         let flags = st.intr_flags.get();
         // Fast path: 1-byte load on `Contexts`, never touching `TimeLimits`
         // unless a time limit or interrupt is actually active.
-        if flags == 0 || st.intr_suspended.get() {
+        if flags == 0 || st.intr_suspended.get() != 0 {
             return Ok(());
         }
         self.check_user_interrupt_slow()
@@ -353,10 +373,11 @@ impl Cx {
         }
         let st = self.ctxs();
         let flags = st.intr_flags.get();
-        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() != 0 {
             return Ok(());
         }
         st.intr_flags.set(flags & !INTR_PENDING);
+        st.intr_pending_c.set(0);
         let hook = self.iso().hooks.get().interrupt;
         hook(self)
     }
@@ -510,15 +531,24 @@ impl Cx {
     #[inline]
     pub fn take_user_interrupt(&mut self) -> bool {
         let st = self.ctxs();
-        // handleInterrupt's R_interrupts_pending = 1, from the signal
+        // handleInterrupt's R_interrupts_pending = 1, from the signal or C code
         if SIGINT.load(Ordering::Relaxed) && SIGINT.swap(false, Ordering::Relaxed) {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+            st.intr_pending_c.set(1);
+        }
+        if R_interrupts_pending.load(Ordering::Relaxed) != 0 && R_interrupts_pending.swap(0, Ordering::Relaxed) != 0 {
+            st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
+            st.intr_pending_c.set(1);
+        }
+        if st.intr_pending_c.get() != 0 {
             st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
         }
         let flags = st.intr_flags.get();
-        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() {
+        if (flags & INTR_PENDING) == 0 || st.intr_suspended.get() != 0 {
             return false;
         }
         st.intr_flags.set(flags & !INTR_PENDING);
+        st.intr_pending_c.set(0);
         true
     }
 
@@ -528,7 +558,11 @@ impl Cx {
     #[inline(always)]
     pub fn has_pending_interrupt(&self) -> bool {
         let st = self.ctxs();
-        !st.intr_suspended.get() && (st.intr_flags.get() != 0 || SIGINT.load(Ordering::Relaxed))
+        st.intr_suspended.get() == 0
+            && (st.intr_flags.get() != 0
+                || st.intr_pending_c.get() != 0
+                || SIGINT.load(Ordering::Relaxed)
+                || R_interrupts_pending.load(Ordering::Relaxed) != 0)
     }
 
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
@@ -541,6 +575,22 @@ impl Cx {
 
 const INTR_PENDING: u8 = 1 << 0;
 const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
+
+/// GNU R's `R_interrupts_suspended` (`extern Rboolean R_interrupts_suspended`):
+/// mirrored from the active isolate's `intr_suspended` for C packages that read
+/// the symbol directly (e.g. `rlang`).
+// SAFETY: unique C API data symbol exported for native R packages (R_ext/Error.h / Defn.h).
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_interrupts_suspended: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// GNU R's `R_interrupts_pending` (`extern int R_interrupts_pending`):
+/// C packages (e.g. `rlang`'s `r_interrupt()`) set this to 1 before calling
+/// `R_CheckUserInterrupt()`.
+// SAFETY: unique C API data symbol exported for native R packages (R_ext/Error.h / Defn.h).
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_interrupts_pending: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// A SIGINT arrived and no poll has taken it yet: process state, as a
 /// signal is the process's ([`note_sigint`]).

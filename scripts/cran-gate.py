@@ -29,6 +29,8 @@ seconds). A step over its limit has its whole process group killed and the
 package's outcome is `timeout`.
 """
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -48,6 +50,23 @@ CACHE = os.environ.get("ROBIGO_CRAN_CACHE", os.path.expanduser("~/.cache/robigo-
 REPO = os.environ.get("ROBIGO_CRAN_REPO", "https://cran.r-project.org/src/contrib")
 ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.5.0")
 ROBIGO = os.environ.get("ROBIGO", os.path.join(ROOT, ".robigo", "bin", "robigo"))
+USE_RT = False
+_RT_BIN = None
+
+
+def robigo_bin():
+    global _RT_BIN
+    if not USE_RT:
+        return ROBIGO
+    if _RT_BIN is None:
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import corpus
+        _RT_BIN = corpus.robigo_rt_path(None)
+    return _RT_BIN
+
+
+def cache_lib():
+    return os.path.join(CACHE, "lib-rt" if USE_RT else "lib")
 # The oracle's environment, as scripts/regen-expected.sh uses it.
 ENV = dict(os.environ, LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC")
 ENV.pop("R_HOME", None)
@@ -138,42 +157,54 @@ def entry(name):
 
 def fetch(name, version):
     src = os.path.join(CACHE, "src", f"{name}_{version}.tar.gz")
-    build = os.path.join(CACHE, "build", name)
-    if not os.path.exists(src):
-        os.makedirs(os.path.dirname(src), exist_ok=True)
-        url = f"{REPO}/{name}_{version}.tar.gz"
-        print(f"fetching {url}", flush=True)
-        # CRAN now and then drops a connection; retry a few times before giving up.
-        for attempt in range(1, 4):
-            try:
-                with urllib.request.urlopen(url, timeout=120) as r, open(src, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                break
-            except OSError:
-                if os.path.exists(src):
-                    os.remove(src)
-                if attempt == 3:
-                    raise
-                time.sleep(5 * attempt)
-    stamp = os.path.join(build, ".version")
-    have = open(stamp).read().strip() if os.path.exists(stamp) else None
-    if have != version:
-        shutil.rmtree(build, ignore_errors=True)
-        os.makedirs(build, exist_ok=True)
-        with tarfile.open(src) as t:
-            t.extractall(build)
-        open(stamp, "w").write(version)
+    build = os.path.join(CACHE, "build", f"{name}-{version}" if USE_RT else name)
+    os.makedirs(os.path.dirname(src), exist_ok=True)
+    os.makedirs(os.path.dirname(build), exist_ok=True)
+    with open(build + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not os.path.exists(src):
+            url = f"{REPO}/{name}_{version}.tar.gz"
+            print(f"fetching {url}", flush=True)
+            tmp_src = f"{src}.tmp.{os.getpid()}"
+            # CRAN now and then drops a connection; retry a few times before giving up.
+            for attempt in range(1, 4):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as r, open(tmp_src, "wb") as f:
+                        shutil.copyfileobj(r, f)
+                    os.replace(tmp_src, src)
+                    break
+                except OSError:
+                    if os.path.exists(tmp_src):
+                        os.remove(tmp_src)
+                    if attempt == 3:
+                        raise
+                    time.sleep(5 * attempt)
+        stamp = os.path.join(build, ".version")
+        have = open(stamp).read().strip() if os.path.exists(stamp) else None
+        if have != version:
+            shutil.rmtree(build, ignore_errors=True)
+            os.makedirs(build, exist_ok=True)
+            with tarfile.open(src) as t:
+                t.extractall(build)
+            open(stamp, "w").write(version)
     return src, os.path.join(build, name)
 
 
 def robigo_install(src, lib):
     os.makedirs(lib, exist_ok=True)
+    bin_path = robigo_bin()
     env = dict(ENV, MAKEFLAGS=os.environ.get("MAKEFLAGS", "-j2"))
-    p = run_step("install", [ROBIGO, "CMD", "INSTALL", f"--library={lib}", src],
-                 INSTALL_TIMEOUT, env=env)
+    if USE_RT:
+        env["ROBIGO"] = os.path.abspath(bin_path)
+        cmd = [bin_path, "--vanilla", "--no-echo",
+               "-e", "tools:::.install_packages(commandArgs(TRUE))",
+               "--args", f"--library={lib}", src]
+    else:
+        cmd = [bin_path, "CMD", "INSTALL", f"--library={lib}", src]
+    p = run_step("install", cmd, INSTALL_TIMEOUT, env=env)
     if p.returncode != 0:
         tail = "\n".join((p.stdout + p.stderr).strip().splitlines()[-25:])
-        die(f"robigo CMD INSTALL {os.path.basename(src)} failed:\n{tail}")
+        die(f"{os.path.basename(bin_path)} CMD INSTALL {os.path.basename(src)} failed:\n{tail}")
     return p.stdout + p.stderr
 
 
@@ -192,7 +223,7 @@ def oracle_install(src, lib):
 
 
 def shim_cmd(pkg, tests, lib):
-    return [ROBIGO, "--vanilla", "--quiet", "-f", SHIM, "--args", pkg, tests, lib]
+    return [robigo_bin(), "--vanilla", "--quiet", "-f", SHIM, "--args", pkg, tests, lib]
 
 
 def report(out):
@@ -210,11 +241,32 @@ def report(out):
     return m, fails
 
 
+def rt_lib_dir(name, version):
+    """Per-(package, version, runtime-build) library directory so concurrent
+    runs and runtime rebuilds never collide or reuse a stale install."""
+    bin_path = os.path.realpath(robigo_bin())
+    try:
+        st = os.stat(bin_path)
+        sig = f"{version}\t{bin_path}\t{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        sig = f"{version}\t{bin_path}\tmissing"
+    key = hashlib.sha256(sig.encode()).hexdigest()[:12]
+    return os.path.join(CACHE, "lib-rt", f"{name}-{version}-{key}")
+
+
 def robigo_test(name, version, tests, quiet=False):
-    lib = os.path.join(CACHE, "lib")
     src, tree = fetch(name, version)
-    if not os.path.isdir(os.path.join(lib, name)):
-        robigo_install(src, lib)
+    if USE_RT:
+        lib = rt_lib_dir(name, version)
+        os.makedirs(os.path.dirname(lib), exist_ok=True)
+        with open(lib + ".lock", "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            if not os.path.isfile(os.path.join(lib, name, "Meta", "package.rds")):
+                robigo_install(src, lib)
+    else:
+        lib = cache_lib()
+        if not os.path.isdir(os.path.join(lib, name)):
+            robigo_install(src, lib)
     tdir = os.path.join(tree, tests)
     if not os.path.isdir(tdir):
         die(f"{name}: no tests directory {tests} in {tree}")
@@ -230,7 +282,7 @@ def cmd_list(_):
 
 
 def cmd_install(a):
-    lib = os.path.join(CACHE, "lib")
+    lib = cache_lib()
     for spec in a.pkgs:
         name, version = split_spec(spec)
         src, _ = fetch(name, version)
@@ -263,7 +315,7 @@ def cmd_try(a):
     name, version = split_spec(a.pkg)
     e = entry(name)
     tests = a.tests or (e[2] if e else None)
-    lib = os.path.join(CACHE, "lib")
+    lib = cache_lib()
     src, tree = fetch(name, version)
     try:
         robigo_install(src, lib)
@@ -350,7 +402,7 @@ def cmd_run(a):
             print(f"{name} {got_version}: {passed} passed, {failed} failed  (not recorded)")
             bad.append((name, "not recorded"))
             continue
-        same = (passed, failed) == (want["passed"], want["failed"])
+        same = (got_version, passed, failed) == (want["version"], want["passed"], want["failed"])
         if same and failed:
             # the same expectations fail, but not necessarily the same ones
             same = fails == want["failures"]
@@ -377,21 +429,26 @@ def cmd_run(a):
 
 
 def main():
+    global USE_RT
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--rt", action="store_true", help="use robigo-rt (via scripts/corpus.py)")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list").set_defaults(fn=cmd_list)
-    q = sub.add_parser("install"); q.add_argument("pkgs", nargs="+"); q.set_defaults(fn=cmd_install)
+    q = sub.add_parser("install"); q.add_argument("pkgs", nargs="+")
+    q.add_argument("--rt", action="store_true", dest="sub_rt"); q.set_defaults(fn=cmd_install)
     q = sub.add_parser("test"); q.add_argument("pkgs", nargs="+")
-    q.add_argument("--tests", default="tests/testthat"); q.set_defaults(fn=cmd_test)
+    q.add_argument("--tests", default="tests/testthat")
+    q.add_argument("--rt", action="store_true", dest="sub_rt"); q.set_defaults(fn=cmd_test)
     q = sub.add_parser("try"); q.add_argument("pkg")
     q.add_argument("--tests"); q.add_argument("--show", type=int, default=20)
-    q.set_defaults(fn=cmd_try)
+    q.add_argument("--rt", action="store_true", dest="sub_rt"); q.set_defaults(fn=cmd_try)
     q = sub.add_parser("record"); q.add_argument("pkgs", nargs="*")
     q.add_argument("--tests"); q.set_defaults(fn=cmd_record)
     q = sub.add_parser("run"); q.add_argument("pkgs", nargs="*")
     q.add_argument("--tests"); q.add_argument("--diff", action="store_true")
-    q.set_defaults(fn=cmd_run)
+    q.add_argument("--rt", action="store_true", dest="sub_rt"); q.set_defaults(fn=cmd_run)
     a = p.parse_args()
+    USE_RT = bool(a.rt or getattr(a, "sub_rt", False))
     try:
         a.fn(a)
     except StepTimeout as ex:

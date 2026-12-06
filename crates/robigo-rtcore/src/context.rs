@@ -569,9 +569,12 @@ pub(crate) struct Contexts {
     pub(crate) cstack_limit: Cell<usize>,
     pub(crate) cstack_dir: isize,
     pub(crate) old_cstack_limit: Cell<usize>,
-    /// R_interrupts_suspended; and bitflags (`INTR_PENDING`, `TIME_LIMIT_ACTIVE`)
+    /// R_interrupts_suspended (`c_int` so `Defn.h`'s `BEGIN_SUSPEND_INTERRUPTS`
+    /// can address it per isolate); `intr_pending_c` (`Defn.h`'s
+    /// `R_interrupts_pending`); and bitflags (`INTR_PENDING`, `TIME_LIMIT_ACTIVE`)
     /// checked together in `check_user_interrupt`'s fast path.
-    pub(crate) intr_suspended: Cell<bool>,
+    pub(crate) intr_suspended: Cell<c_int>,
+    pub(crate) intr_pending_c: Cell<c_int>,
     pub(crate) intr_flags: Cell<u8>,
     /// What a function record does when it is pushed, beyond the record
     /// ([`record_mode`]): one byte, read once per record, so that the modes
@@ -642,7 +645,8 @@ impl Contexts {
             cstack_limit: Cell::new(limit),
             cstack_dir: 1,
             old_cstack_limit: Cell::new(0),
-            intr_suspended: Cell::new(false),
+            intr_suspended: Cell::new(0),
+            intr_pending_c: Cell::new(0),
             intr_flags: Cell::new(0),
             record_mode: Cell::new(0),
             evalcount: Cell::new(0),
@@ -1197,7 +1201,7 @@ impl Cx {
                 cend = None;
                 cenddata = null_mut();
                 vmax = vstack.as_ptr().cast();
-                intsusp = st.intr_suspended.get() as c_int;
+                intsusp = st.intr_suspended.get();
                 gcenabled = 1;
                 bcintactive = 0;
                 bcbody = init.nil;
@@ -1244,7 +1248,8 @@ impl Cx {
         let st = self.ctxs();
         // R: context.c:R_restore_globals
         st.eval_depth.set(c.evaldepth());
-        st.intr_suspended.set(c.intsusp() != 0);
+        st.intr_suspended.set(c.intsusp());
+        crate::limits::R_interrupts_suspended.store(i32::from(c.intsusp() != 0), std::sync::atomic::Ordering::Relaxed);
         st.handler_stack.set(c.handlerstack());
         st.restart_stack.set(c.restartstack());
         st.expressions.set(st.expressions_keep.get());

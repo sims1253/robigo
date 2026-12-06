@@ -26,8 +26,6 @@ pub(crate) struct SupportState {
     out_dec: RefCell<CString>,
     locale_charset: RefCell<CString>,
     r_visible: Box<Cell<c_int>>,
-    interrupts_suspended: Box<Cell<c_int>>,
-    interrupts_pending: Box<Cell<c_int>>,
     encode_buf: RefCell<Vec<u8>>,
 }
 
@@ -39,8 +37,6 @@ impl SupportState {
             out_dec: RefCell::new(CString::new(".").unwrap()),
             locale_charset: RefCell::new(CString::new("UTF-8").unwrap()),
             r_visible: Box::new(Cell::new(1)),
-            interrupts_suspended: Box::new(Cell::new(0)),
-            interrupts_pending: Box::new(Cell::new(0)),
             encode_buf: RefCell::new(Vec::with_capacity(256)),
         }
     }
@@ -165,18 +161,18 @@ pub unsafe extern "C" fn robigo_rtapi_OutDec() -> *const c_char {
     }
 }
 
-/// `R_interrupts_suspended`: lvalue pointer.
+/// `R_interrupts_suspended`: per-isolate lvalue pointer for `Defn.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_interrupts_suspended() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| state(cx).interrupts_suspended.as_ptr()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.intr_suspended_ptr()) }
 }
 
-/// `R_interrupts_pending`: lvalue pointer.
+/// `R_interrupts_pending`: per-isolate lvalue pointer for `Defn.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_interrupts_pending() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
-    unsafe { robigo_rtcore::enter_leaf(|cx| state(cx).interrupts_pending.as_ptr()) }
+    unsafe { robigo_rtcore::enter_leaf(|cx| cx.intr_pending_ptr()) }
 }
 
 /// `max_contour_segments`: default 25000 (updated via `options(max.contour.segments = ...)`).

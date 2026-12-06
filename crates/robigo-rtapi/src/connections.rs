@@ -304,22 +304,28 @@ entry! {
             _ => return Err(cx.error("unsupported serialization format")),
         };
         let version = if st.version == 0 { 3 } else { st.version };
-        let bytes = robigo_rt::serialize::serialize_bytes(cx, object, fmt, version, None)?;
+        let (bytes, chunks) = robigo_rt::serialize::serialize_chunked(cx, object, fmt, version, None)?;
         if let Some(out_bytes) = st.out_bytes {
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                let chunk = (bytes.len() - offset).min(c_int::MAX as usize);
-                let ptr = bytes[offset..].as_ptr() as usize;
-                // SAFETY: `out_bytes` is `void (*)(R_outpstream_t, void *, int)`.
-                unsafe {
-                    cx.call_native6(
-                        out_bytes as *const c_void,
-                        [stream as usize, ptr, chunk, 0, 0, 0],
-                        0,
-                        robigo_rtcore::Ret6::Word,
-                    )?;
+            let mut pos = 0usize;
+            for len in chunks {
+                let end = (pos + len).min(bytes.len());
+                let slice = &bytes[pos..end];
+                pos = end;
+                let mut offset = 0usize;
+                while offset < slice.len() {
+                    let chunk = (slice.len() - offset).min(c_int::MAX as usize);
+                    let ptr = slice[offset..].as_ptr() as usize;
+                    // SAFETY: `out_bytes` is `void (*)(R_outpstream_t, void *, int)`.
+                    unsafe {
+                        cx.call_native6(
+                            out_bytes as *const c_void,
+                            [stream as usize, ptr, chunk, 0, 0, 0],
+                            0,
+                            robigo_rtcore::Ret6::Word,
+                        )?;
+                    }
+                    offset += chunk;
                 }
-                offset += chunk;
             }
         } else if let Some(out_char) = st.out_char {
             for &b in &bytes {

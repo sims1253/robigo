@@ -250,6 +250,115 @@ for f in do_substitute_direct.c init.c methods_list_dispatch.c \
 done
 "$cc" -shared -o "$tmp/library/methods/libs/methods.so" "$tmp/build/methods"/*.o
 rm -rf "$tmp/build"
+# Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers
+# (robigo's Rinternals.h/Rconfig.h/Rversion.h/robigo_capi.h + GNU R 4.6.2's
+# under include/gnur/ for #include_next).
+mkdir -p "$tmp/include/gnur/R_ext"
+cp -p "$src/src/include/"*.h "$tmp/include/gnur/"
+cp -p "$src/src/include/R_ext/"*.h "$tmp/include/gnur/R_ext/"
+cp -p "$tmp/include/Rmath.h" "$tmp/include/gnur/Rmath.h"
+cp -p crates/robigo-rtapi/include/*.h "$tmp/include/"
+cp -p crates/robigo-rtcore/include/robigo_capi.h "$tmp/include/"
+cat > "$tmp/etc/Makeconf" <<'MAKECONF'
+include $(R_SHARE_DIR)/make/vars.mk
+AR = ar
+BLAS_LIBS = -lblas
+CC = gcc
+CFLAGS = -g -O2
+CC17 = gcc -std=gnu17
+C17FLAGS = -g -O2
+CC23 = gcc
+C23FLAGS = -g -O2
+CC90 = gcc -std=gnu90
+C90FLAGS = -g -O2
+CC99 = gcc -std=gnu99
+C99FLAGS = -g -O2
+CPICFLAGS = -fPIC
+CPPFLAGS = -I/usr/local/include
+C_VISIBILITY = -fvisibility=hidden
+CXX = g++ -std=gnu++17
+CXXFLAGS = -g -O2
+CXXPICFLAGS = -fPIC
+CXX11 = g++
+CXX11FLAGS = -g -O2
+CXX11PICFLAGS = -fPIC
+CXX11STD = -std=gnu++11
+CXX14 = g++
+CXX14FLAGS = -g -O2
+CXX14PICFLAGS = -fPIC
+CXX14STD = -std=gnu++14
+CXX17 = g++
+CXX17FLAGS = -g -O2
+CXX17PICFLAGS = -fPIC
+CXX17STD = -std=gnu++17
+CXX20 = g++
+CXX20FLAGS = -g -O2
+CXX20PICFLAGS = -fPIC
+CXX20STD = -std=gnu++20
+CXX_VISIBILITY = -fvisibility=hidden
+DYLIB_EXT = .so
+DYLIB_LD = $(CC)
+DYLIB_LDFLAGS = -shared
+DYLIB_LINK = $(DYLIB_LD) $(DYLIB_LDFLAGS) $(LDFLAGS)
+ECHO = echo
+ECHO_C =
+ECHO_N = -n
+ECHO_T =
+FC = gfortran
+FCFLAGS = -g -O2
+FPICFLAGS = -fPIC
+FLIBS = -lgfortran -lm
+LAPACK_LIBS = -llapack
+LDFLAGS =
+LIBM = -lm
+LIBR = 
+LIBR0 = 
+LIBR1 = 
+LIBS = -lm
+MAIN_LD = $(CC)
+MAIN_LDFLAGS = -Wl,--export-dynamic
+MAIN_LINK = $(MAIN_LD) $(MAIN_LDFLAGS) $(LDFLAGS)
+MKINSTALLDIRS = $(R_HOME)/bin/mkinstalldirs
+RANLIB = ranlib
+R_XTRA_CFLAGS =
+R_XTRA_CPPFLAGS = -I"$(R_INCLUDE_DIR)" -I"$(R_INCLUDE_DIR)/gnur" -DNDEBUG
+R_XTRA_CXXFLAGS =
+R_XTRA_FFLAGS =
+SHLIB_CFLAGS =
+SHLIB_CXXFLAGS =
+SHLIB_CXXLD = $(CXX)
+SHLIB_CXXLDFLAGS = -shared
+SHLIB_CXX11LD = $(CXX11) $(CXX11STD)
+SHLIB_CXX11LDFLAGS = -shared
+SHLIB_CXX14LD = $(CXX14) $(CXX14STD)
+SHLIB_CXX14LDFLAGS = -shared
+SHLIB_CXX17LD = $(CXX17) $(CXX17STD)
+SHLIB_CXX17LDFLAGS = -shared
+SHLIB_CXX20LD = $(CXX20) $(CXX20STD)
+SHLIB_CXX20LDFLAGS = -shared
+SHLIB_EXT = .so
+SHLIB_FFLAGS =
+SHLIB_LD = $(CC)
+SHLIB_LDFLAGS = -shared
+SHLIB_LIBADD = 
+SHLIB_LINK = $(SHLIB_LD) $(SHLIB_LDFLAGS) $(LIBR0) $(LDFLAGS)
+STRIP_SHARED_LIB = strip --strip-unneeded
+STRIP_STATIC_LIB = strip --strip-debug
+ALL_CFLAGS = $(PKG_CFLAGS) $(CPICFLAGS) $(SHLIB_CFLAGS) $(CFLAGS)
+ALL_CPPFLAGS = -I"$(R_INCLUDE_DIR)" -I"$(R_INCLUDE_DIR)/gnur" -DNDEBUG $(PKG_CPPFLAGS) $(CLINK_CPPFLAGS) $(CPPFLAGS)
+ALL_CXXFLAGS = $(PKG_CXXFLAGS) $(CXXPICFLAGS) $(SHLIB_CXXFLAGS) $(CXXFLAGS)
+ALL_FFLAGS = $(PKG_FFLAGS) $(FPICFLAGS) $(SHLIB_FFLAGS) $(FFLAGS)
+ALL_LIBS = $(PKG_LIBS) $(SHLIB_LIBADD) $(LIBR) $(LIBINTL)
+.SUFFIXES: .c .cc .cpp .d .f .f90 .f95 .m .mm .M .o
+.c.o:
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -c $< -o $@
+.cc.o:
+	$(CXX) $(ALL_CPPFLAGS) $(ALL_CXXFLAGS) -c $< -o $@
+.cpp.o:
+	$(CXX) $(ALL_CPPFLAGS) $(ALL_CXXFLAGS) -c $< -o $@
+.f.o:
+	$(FC) $(ALL_FFLAGS) -c $< -o $@
+MAKECONF
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"
 mv "$tmp" "$out"

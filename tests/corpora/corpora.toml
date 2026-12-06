@@ -109,6 +109,7 @@ default_packages = "datasets,utils,grDevices,graphics,stats"
 timeout = 120
 support = "support"
 build = "build.sh"
+rt_build = true
 importer = "corpus-scripts"
 url = "https://cloud.r-project.org"
 

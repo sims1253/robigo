@@ -423,11 +423,10 @@ class TierTests(unittest.TestCase):
         self.assertEqual((captured["ROBIGO_COMPILE"], captured["ROBIGO_JIT"]), ("0", "0"))
 
 
-    def test_rt_gets_the_default_packages_its_tree_has(self):
-        # robigo-rt's start reads its tree's etc/Renviron, which names the
-        # default packages the tree has when R_DEFAULT_PACKAGES is unset: the
-        # rt run leaves it unset (an inherited value too), where GNU R and
-        # robigo get the corpus's list (INTERIM(L5))
+    def test_rt_gets_the_corpus_default_packages(self):
+        # All 6 default packages are now in robigo-rt's tree, so rt runs get
+        # the corpus's R_DEFAULT_PACKAGES just like GNU R and robigo (e.g.
+        # "NULL" for capi, or the 6 default packages for gnur-*).
         captured = {}
 
         def fake(cmd, cwd, env, capture_output, timeout):
@@ -439,7 +438,7 @@ class TierTests(unittest.TestCase):
         with patch.object(corpus.subprocess, "run", side_effect=fake), \
              patch.dict(os.environ, {"R_DEFAULT_PACKAGES": "utils"}):
             corpus.run_case("fixture", conf, "case", b"1", "rt", "/bin/robigo-rt")
-            self.assertNotIn("R_DEFAULT_PACKAGES", captured)
+            self.assertEqual(captured["R_DEFAULT_PACKAGES"], conf["default_packages"])
             self.assertEqual(captured["cmd"][:2], ["/bin/robigo-rt", "--vanilla"])
             for runtime in ("robigo", "gnur"):
                 corpus.run_case("fixture", conf, "case", b"1", runtime, "/bin/robigo")
