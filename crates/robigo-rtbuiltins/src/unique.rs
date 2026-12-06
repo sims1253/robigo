@@ -2073,14 +2073,14 @@ pub fn do_rowsum<const IS_DF: bool>(
     let ng = crate::coerce::xlength(uniqueg.bind(cx));
 
     cx.scope(|cx, s| {
+        // R: unique.c:rowsum — calls HashTableSetup(uniqueg) directly before DoHashing/HashLookup
+        let ty = uniqueg.bind(cx).sexptype();
+        if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP) {
+            let tname = crate::util::type2char(ty);
+            return Err(cx.error(&format!("unimplemented type '{tname}' in 'HashTableSetup'")));
+        }
         let matches = s.capture(cx, |cx, o| {
-            let (gv, uv) = (g.bind(cx), uniqueg.bind(cx));
-            let ty = uv.sexptype();
-            if gv.sexptype() == ty && !gv.is_object() && !uv.is_object() {
-                if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP) {
-                    let tname = crate::util::type2char(ty);
-                    return Err(cx.error(&format!("unimplemented type '{tname}' in 'HashTableSetup'")));
-                }
+            if g.bind(cx).sexptype() == ty {
                 match5_lookup(cx, uniqueg, g, ty, n, 0, None, o)
             } else {
                 match5(cx, uniqueg, g, 0, None, env, o)
