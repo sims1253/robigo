@@ -3465,6 +3465,7 @@ impl Core {
                 || self.stats.collections == 0
                 || !self.gen_gc_enabled
                 || self.gc_move
+                || self.torture()
                 || self.next_major
                 || self.minor_since_major >= MINOR_MAX
                 || self.boot_boundary.is_some()
