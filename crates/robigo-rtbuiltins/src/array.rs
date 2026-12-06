@@ -1471,6 +1471,7 @@ fn csimple_ldouble(
     xi: impl Fn(usize, usize) -> usize,
     yi: impl Fn(usize, usize) -> usize,
 ) {
+    use crate::kernel::complex::cmul;
     use robigo_numerics::ldouble::LDouble;
     for i in 0..ni {
         for k in 0..nk {
