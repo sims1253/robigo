@@ -153,14 +153,33 @@ pub fn install_tr_char<'s>(
                 crate::util::type_to_char(x)
             ))),
             Some(v) if i >= v.len() => Err(Diag::error(format!("attempt access index {i}/{} in STRING_ELT", v.len()))),
-            Some(v) => match install_tr_name(crate::coerce::text(v.get(i)), cx.locale()) {
-                Ok((n, None)) => match cx.find_symbol(&n) {
-                    Some(y) => return Ok(s.root(cx, y.as_ref())),
-                    None => Ok((n.into_owned(), None)),
-                },
-                Ok((n, w)) => Ok((n.into_owned(), w)),
-                Err(d) => Err(d),
-            },
+            Some(v) => {
+                let ch = v.get(i);
+                let b = ch.bytes();
+                if ch.as_ref() != cx.na_string().as_ref()
+                    && !b.is_empty()
+                    && b.len() <= MAXIDSIZE
+                    && ch.enc() != robigo_rtcore::Encoding::Bytes
+                    && b.is_ascii()
+                {
+                    if let Some(y) = cx.find_symbol(b) {
+                        return Ok(s.root(cx, y.as_ref()));
+                    }
+                    Ok((None, None))
+                } else {
+                    match install_tr_name(crate::coerce::text(ch), cx.locale()) {
+                        Ok((n, None)) => match cx.find_symbol(&n) {
+                            Some(y) => return Ok(s.root(cx, y.as_ref())),
+                            None => match n {
+                                Cow::Borrowed(_) => Ok((None, None)),
+                                Cow::Owned(owned) => Ok((Some(owned), None)),
+                            },
+                        },
+                        Ok((n, w)) => Ok((Some(n.into_owned()), w)),
+                        Err(d) => Err(d),
+                    }
+                }
+            }
         }
     };
     let (name, w) = r.map_err(|d| cx.raise(d))?;
@@ -173,7 +192,8 @@ pub fn install_tr_char<'s>(
     let r = o.root();
     cx.build(o, |cx| {
         let ch = c.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap().get(i);
-        Ok(cx.install_tr(ch, &name)?.into())
+        let bytes = name.as_deref().unwrap_or_else(|| ch.bytes());
+        Ok(cx.install_tr(ch, bytes)?.into())
     })?;
     Ok(r)
 }

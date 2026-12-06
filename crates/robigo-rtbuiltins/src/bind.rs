@@ -403,8 +403,46 @@ fn plain_answer<'g>(cx: &'g Cx, input: BindInput<'_>, ty: u8, n: usize) -> Resul
 
 /// `StringAnswer`: coerce every atomic leaf element to a CHARSXP through
 /// [`Cx::fill_strings`], skipping leaves before `fill.start()`.
+/// When `all_str` is true (every leaf is already a `STRSXP`), bulk-copy the
+/// `Char` elements directly in a single allocation without per-element
+/// coercion.
 // R: bind.c:StringAnswer
-fn string_answer(cx: &mut Cx, call: Root<'_>, input: BindInput<'_>, n: usize, out: Out<'_>) -> RResult<()> {
+fn string_answer(
+    cx: &mut Cx,
+    call: Root<'_>,
+    input: BindInput<'_>,
+    n: usize,
+    all_str: bool,
+    out: Out<'_>,
+) -> RResult<()> {
+    if all_str {
+        return cx.build_with(out, |cx| {
+            let mut r: FreshVec<'_, Char<'_>> = cx.alloc_vector(n)?;
+            let mut k = 0usize;
+            let res = visit_top::<Fill>(cx, input, &mut |it| {
+                leaves(cx, it.value, &mut |leaf| {
+                    match leaf.view() {
+                        View::Str(sv) => {
+                            r.copy_from(k, sv);
+                            k += sv.len();
+                        }
+                        // `all_str` only checks SEXPTYPE (STRSXP); a nested
+                        // package ALTREP string has `View::Alt` and must not
+                        // be silently skipped.
+                        _ => return Err(Fill::Type(type_to_char(leaf), "StringAnswer")),
+                    }
+                    Ok(())
+                })
+            });
+            match res {
+                Ok(()) => Ok(Built::done(r.finish())),
+                Err(Fill::Gc(e)) => Err(e),
+                Err(Fill::Type(t, who)) => {
+                    Ok(Built::fail(Diag::error_call(Some(call), format!("type '{t}' is unimplemented in '{who}'"))))
+                }
+            }
+        });
+    }
     cx.fill_strings(out, n, |cx, fill| {
         let start = fill.start();
         let mut k = 0usize;
@@ -825,7 +863,7 @@ fn bind_result(
             out.set(cx, cx.nil());
             return Ok(());
         }
-        STRSXP => string_answer(cx, call, input, n, out)?,
+        STRSXP => string_answer(cx, call, input, n, d.flags == 128, out)?,
         VECSXP => list_answer(cx, input, ListKind::List, recurse, n, out)?,
         EXPRSXP => list_answer(cx, input, ListKind::Expr, recurse, n, out)?,
         _ => cx.build_with(out, |cx| match plain_answer(cx, input, ty, n) {

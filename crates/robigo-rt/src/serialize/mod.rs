@@ -164,6 +164,20 @@ pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<conn
     connections::read_raw(cx, n, buf, held)
 }
 
+pub(crate) fn conn_read_raw_buffered(
+    cx: &Cx,
+    n: i32,
+    need: usize,
+    dst: &mut Vec<u8>,
+    held: &mut Vec<connections::Held>,
+) -> Result<usize, String> {
+    connections::read_raw_buffered(cx, n, need, dst, held)
+}
+
+pub(crate) fn conn_unread_gz(cx: &Cx, n: i32, count: usize) {
+    connections::unread_gz(cx, n, count)
+}
+
 /// Give R what the connection stream's reads held
 /// ([`connections::raise_pending`]).
 pub(crate) fn conn_raise_pending(cx: &mut Cx, n: i32, held: Vec<connections::Held>) -> RResult<()> {

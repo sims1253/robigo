@@ -162,13 +162,12 @@ struct Db {
 }
 
 impl Db {
-    /// Entry `i`, checked against its checksum and decoded; None on any
-    /// failure (an entry outside the file among them).
-    fn read(&self, i: u32) -> Option<Entry> {
+    /// Entry `i`'s checksummed raw bytes without decoding an intermediate `Entry`.
+    fn checked_bytes(&self, i: u32) -> Option<&'static [u8]> {
         let (k, at, len, sum) = self.header.place(self.bytes, i)?;
         let at = usize::try_from(at).ok()?;
         let data = self.bytes.get(at..at.checked_add(len)?)?;
-        format::decode_checked(k, data, sum)
+        (format::keyed_checksum(k, data) == sum).then_some(data)
     }
 }
 
@@ -474,8 +473,8 @@ pub fn report() {
 pub(crate) struct Hit {
     pub built: Built,
     pub args: Vec<(Sexp, Built)>,
-    /// The entry decoded, for a verification ([`verify_end`]).
-    pub entry: Entry,
+    /// The entry decoded, for a verification ([`verify_end`]); `None` when not verifying.
+    pub entry: Option<Entry>,
 }
 
 /// The cached translation of BCODESXP `bc` for frames of `index`, if `bc`
@@ -497,22 +496,401 @@ pub(crate) unsafe fn lookup(cx: &Cx, bc: Sexp, index: Option<Sexp>) -> Result<Op
         let Some(d) = db(stub.db) else { return miss(Outcome::NoDb) };
         let key = Key { offset: stub.offset, ordinal: stub.ordinal, shape: shape_key(index) };
         let Some(i) = d.header.find(d.bytes, key) else { return miss(Outcome::NoEntry) };
-        let Some(e) = d.read(i) else { return miss(Outcome::Undecodable) };
-        // written for other byte code: the database changed under its stamp
+        let Some(data) = d.checked_bytes(i) else { return miss(Outcome::Undecodable) };
+        let mut r = format::Rd::new(data);
+        let (built, args) = match decode_resolve_root(cx, bc, &mut r, stub.source)? {
+            StreamRes::Ok(built, args) if r.at == data.len() => (built, args),
+            StreamRes::Stale => return miss(Outcome::StaleRecord),
+            StreamRes::Unresolved => return miss(Outcome::Unresolved),
+            StreamRes::Ok(..) | StreamRes::Undecodable => return miss(Outcome::Undecodable),
+        };
+        if !verify_enabled() {
+            return Ok(Some(Hit { built, args, entry: None }));
+        }
+        // In verify mode, also decode through the reference `Entry` decoder and
+        // confirm the streaming decoder produced identical instructions,
+        // metadata, locals, and arg count (while returning `Entry` for
+        // `verify_end`).
+        let Some(e) = format::decode_entry(data) else { return miss(Outcome::Undecodable) };
         if e.source != stub.source {
             return miss(Outcome::StaleRecord);
         }
-        let Some(built) = resolve_entry(cx, bc, &e)? else { return miss(Outcome::Unresolved) };
-        let mut args = Vec::with_capacity(e.args.len());
-        for (k, a) in &e.args {
-            let Some(call) = resolve(cx, bc, k, 0)? else { return miss(Outcome::Unresolved) };
-            if call.typ() != LANGSXP {
-                return miss(Outcome::Unresolved);
-            }
-            let Some(b) = resolve_entry(cx, bc, a)? else { return miss(Outcome::Unresolved) };
-            args.push((call, b));
+        let Some(ref_built) = resolve_entry(cx, bc, &e)? else { return miss(Outcome::Unresolved) };
+        if !built_eq(&built, &ref_built) || args.len() != e.args.len() {
+            return miss(Outcome::Mismatch);
         }
-        Ok(Some(Hit { built, args, entry: e }))
+        for ((sc, sb), (rk, ra)) in args.iter().zip(&e.args) {
+            let Some(rc) = resolve(cx, bc, rk, 0)? else { return miss(Outcome::Unresolved) };
+            let Some(rb) = resolve_entry(cx, bc, ra)? else { return miss(Outcome::Unresolved) };
+            if *sc != rc || !built_eq(sb, &rb) {
+                return miss(Outcome::Mismatch);
+            }
+        }
+        Ok(Some(Hit { built, args, entry: Some(e) }))
+    }
+}
+
+/// Structural equality of two `Built` translations produced from the same
+/// entry (used in verify mode to cross-check the streaming decoder against
+/// the reference `Entry` decoder).
+///
+/// # Safety
+/// Every `Sexp` in `a` and `b` is live.
+unsafe fn built_eq(a: &Built, b: &Built) -> bool {
+    if a.ins != b.ins
+        || a.nregs != b.nregs
+        || a.max_depth != b.max_depth
+        || a.nsites != b.nsites
+        || a.locals != b.locals
+        || a.ppk != b.ppk
+        || a.consts.len() != b.consts.len()
+    {
+        return false;
+    }
+    // SAFETY: caller's contract.
+    a.consts.iter().zip(&b.consts).all(|(&x, &y)| unsafe { const_eq(x, y, 0) })
+}
+
+/// Structural equality of two resolved constant `Sexp`s (pool/sym/imm/prim/char
+/// are pointer-equal; freshly allocated plain vectors/lists/cells compare by value).
+///
+/// # Safety
+/// `a` and `b` are live `Sexp`s.
+unsafe fn const_eq(a: Sexp, b: Sexp, depth: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if depth > format::MAX_DEPTH {
+        return false;
+    }
+    // SAFETY: caller's contract; types and lengths are checked before payload reads.
+    unsafe {
+        let t = a.typ();
+        if t != b.typ() {
+            return false;
+        }
+        match t {
+            INTSXP | LGLSXP => {
+                let n = a.std_len();
+                if n != b.std_len() {
+                    return false;
+                }
+                let n = n as usize;
+                std::slice::from_raw_parts(a.std_data() as *const i32, n)
+                    == std::slice::from_raw_parts(b.std_data() as *const i32, n)
+            }
+            REALSXP => {
+                let n = a.std_len();
+                if n != b.std_len() {
+                    return false;
+                }
+                let n = n as usize;
+                let sa = std::slice::from_raw_parts(a.std_data() as *const u64, n);
+                let sb = std::slice::from_raw_parts(b.std_data() as *const u64, n);
+                sa == sb
+            }
+            VECSXP => {
+                let n = a.std_len();
+                if n != b.std_len() {
+                    return false;
+                }
+                let n = n as usize;
+                let sa = std::slice::from_raw_parts(a.std_data() as *const Sexp, n);
+                let sb = std::slice::from_raw_parts(b.std_data() as *const Sexp, n);
+                sa.iter().zip(sb).all(|(&x, &y)| const_eq(x, y, depth + 1))
+            }
+            LISTSXP | LANGSXP => {
+                let (mut ca, mut cb) = (a, b);
+                loop {
+                    if !const_eq(ca.car(), cb.car(), depth + 1) || !const_eq(ca.tag(), cb.tag(), depth + 1) {
+                        return false;
+                    }
+                    ca = ca.cdr();
+                    cb = cb.cdr();
+                    if ca == cb {
+                        return true;
+                    }
+                    if ca.typ() != cb.typ() || !matches!(ca.typ(), LISTSXP | LANGSXP) {
+                        return const_eq(ca, cb, depth + 1);
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+enum StreamRes<T> {
+    Ok(T, Vec<(Sexp, Built)>),
+    Stale,
+    Undecodable,
+    Unresolved,
+}
+
+/// Stream-decode and resolve a root entry directly from `r` without allocating
+/// an intermediate [`Entry`] or [`KRef`] tree.
+///
+/// # Safety
+/// As [`lookup`]'s.
+unsafe fn decode_resolve_root(
+    cx: &Cx,
+    bc: Sexp,
+    r: &mut format::Rd<'_>,
+    want_source: u64,
+) -> Result<StreamRes<Built>, NeedGc> {
+    let Some(source) = r.u64() else { return Ok(StreamRes::Undecodable) };
+    if source != want_source {
+        return Ok(StreamRes::Stale);
+    }
+    // SAFETY: the caller's contract (`bc` live, nothing collects).
+    let Some((built, n_args)) = (unsafe { decode_resolve_body(cx, bc, r, 0)? }) else {
+        return Ok(StreamRes::Unresolved);
+    };
+    let mut args = Vec::with_capacity(n_args);
+    for _ in 0..n_args {
+        // SAFETY: as above.
+        let Some(call) = (unsafe { decode_resolve_kref(cx, bc, r, 0)? }) else {
+            return Ok(StreamRes::Unresolved);
+        };
+        // SAFETY: `call` was just resolved from live `bc` and nothing collected.
+        if unsafe { call.typ() } != LANGSXP {
+            return Ok(StreamRes::Unresolved);
+        }
+        let Some(_arg_source) = r.u64() else { return Ok(StreamRes::Undecodable) };
+        // SAFETY: as above.
+        let Some((ab, sub_args)) = (unsafe { decode_resolve_body(cx, bc, r, 1)? }) else {
+            return Ok(StreamRes::Unresolved);
+        };
+        if sub_args != 0 {
+            // Skip nested arg entries if any (none expected in practice; fail cleanly).
+            return Ok(StreamRes::Undecodable);
+        }
+        args.push((call, ab));
+    }
+    Ok(StreamRes::Ok(built, args))
+}
+
+/// Decode and resolve an entry body (after `source`) from `r`, returning the
+/// resolved [`Built`] and the number of trailing `args` entries.
+///
+/// # Safety
+/// As [`lookup`]'s.
+unsafe fn decode_resolve_body(
+    cx: &Cx,
+    bc: Sexp,
+    r: &mut format::Rd<'_>,
+    depth: usize,
+) -> Result<Option<(Built, usize)>, NeedGc> {
+    if depth > format::MAX_DEPTH {
+        return Ok(None);
+    }
+    let (Some(nregs), Some(max_depth), Some(nsites)) = (r.u16(), r.u16(), r.u16()) else {
+        return Ok(None);
+    };
+    let Some(n_ins) = r.count(16) else { return Ok(None) };
+    let mut ins = Vec::with_capacity(n_ins);
+    let Some(ins_bytes) = r.take(n_ins * 16) else { return Ok(None) };
+    for chunk in ins_bytes.chunks_exact(16) {
+        let Some(op) = Op::from_u8(chunk[0]) else { return Ok(None) };
+        ins.push(Ins {
+            op,
+            fl: chunk[1],
+            d: u16::from_le_bytes([chunk[2], chunk[3]]),
+            a: u16::from_le_bytes([chunk[4], chunk[5]]),
+            b: u16::from_le_bytes([chunk[6], chunk[7]]),
+            c: u16::from_le_bytes([chunk[8], chunk[9]]),
+            e: u16::from_le_bytes([chunk[10], chunk[11]]),
+            f: u16::from_le_bytes([chunk[12], chunk[13]]),
+            g: u16::from_le_bytes([chunk[14], chunk[15]]),
+        });
+    }
+    let Some(n_consts) = r.count(2) else { return Ok(None) };
+    let mut consts = Vec::with_capacity(n_consts);
+    for _ in 0..n_consts {
+        // SAFETY: the caller's contract (`bc` live, nothing collects).
+        match unsafe { decode_resolve_kref(cx, bc, r, depth)? } {
+            Some(x) => consts.push(x),
+            None => return Ok(None),
+        }
+    }
+    let Some(n_locals) = r.count(2) else { return Ok(None) };
+    let mut locals = Vec::with_capacity(n_locals);
+    for _ in 0..n_locals {
+        if r.u8() != Some(1) {
+            return Ok(None);
+        }
+        let Some(n) = r.count(1) else { return Ok(None) };
+        let Some(name) = r.take(n) else { return Ok(None) };
+        match sym(cx, name)? {
+            Some(s) => locals.push(s),
+            None => return Ok(None),
+        }
+    }
+    let Some(n_ppk) = r.count(4) else { return Ok(None) };
+    if n_ppk != 0 {
+        return Ok(None);
+    }
+    let Some(n_args) = r.count(2) else { return Ok(None) };
+    let b = Built { ins, consts, nregs, max_depth, profile: crate::ir::Profile::Bc, locals, nsites, ppk: Vec::new() };
+    // SAFETY: the constants just resolved are live.
+    if !unsafe { typed_ok(&b) } {
+        return Ok(None);
+    }
+    Ok(Some((b, n_args)))
+}
+
+/// Decode and resolve a single `KRef` directly from `r` without allocating
+/// intermediate `Vec<Step>` or `KRef` values.
+///
+/// # Safety
+/// As [`lookup`]'s.
+unsafe fn decode_resolve_kref(cx: &Cx, bc: Sexp, r: &mut format::Rd<'_>, depth: usize) -> Result<Option<Sexp>, NeedGc> {
+    if depth > format::MAX_DEPTH {
+        return Ok(None);
+    }
+    let Some(tag) = r.u8() else { return Ok(None) };
+    // SAFETY: caller's contract; every word read is of the type tested.
+    unsafe {
+        Ok(match tag {
+            0 => {
+                // KRef::Pool(path)
+                let Some(n) = r.count(1) else { return Ok(None) };
+                if n == 0 {
+                    return Ok(None);
+                }
+                let mut x = bc;
+                for idx in 0..n {
+                    let Some(st) = r.u8() else { return Ok(None) };
+                    if idx == 0 && st != 0 {
+                        return Ok(None);
+                    }
+                    x = match (st, x.typ()) {
+                        (0, BCODESXP) => {
+                            let Some(i) = r.u32() else { return Ok(None) };
+                            match elt(x.cdr(), i) {
+                                Some(y) => y,
+                                None => return Ok(None),
+                            }
+                        }
+                        (0, VECSXP | EXPRSXP) => {
+                            let Some(i) = r.u32() else { return Ok(None) };
+                            match elt(x, i) {
+                                Some(y) => y,
+                                None => return Ok(None),
+                            }
+                        }
+                        (1, LISTSXP | LANGSXP) => x.car(),
+                        (2, LISTSXP | LANGSXP) => x.cdr(),
+                        (3, LISTSXP | LANGSXP) => x.tag(),
+                        _ => return Ok(None),
+                    };
+                }
+                Some(x)
+            }
+            1 => {
+                let Some(n) = r.count(1) else { return Ok(None) };
+                let Some(name) = r.take(n) else { return Ok(None) };
+                sym(cx, name)?
+            }
+            2 => match r.u8() {
+                Some(0) => Some(cx.nil().sexp()),
+                Some(1) => Some(cx.missing_arg().sexp()),
+                Some(2) => Some(cx.unbound().sexp()),
+                _ => None,
+            },
+            3 => {
+                let Some(n) = r.count(2) else { return Ok(None) };
+                let mut elts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match decode_resolve_kref(cx, bc, r, depth + 1)? {
+                        Some(y) => elts.push(y),
+                        None => return Ok(None),
+                    }
+                }
+                let x = cx.alloc_vector_raw(VECSXP, elts.len())?;
+                for (i, y) in elts.into_iter().enumerate() {
+                    x.set_elt(i, y);
+                }
+                Some(x)
+            }
+            4 => {
+                let Some(i) = r.u32() else { return Ok(None) };
+                crate::prims::state(cx).objs.get(i as usize).map(|g| g.bind(cx).sexp())
+            }
+            5 => {
+                let Some(enc) = r.u8() else { return Ok(None) };
+                if enc > 3 {
+                    return Ok(None);
+                }
+                let Some(n) = r.count(1) else { return Ok(None) };
+                let Some(b) = r.take(n) else { return Ok(None) };
+                if b.contains(&0) {
+                    return Ok(None);
+                }
+                let enc = match enc {
+                    0 => robigo_rtcore::Encoding::Native,
+                    1 => robigo_rtcore::Encoding::Utf8,
+                    2 => robigo_rtcore::Encoding::Latin1,
+                    _ => robigo_rtcore::Encoding::Bytes,
+                };
+                Some(cx.mk_char(b, enc)?.as_ref().sexp())
+            }
+            6 | 8 => {
+                let Some(n) = r.count(4) else { return Ok(None) };
+                let Some(bytes) = r.take(n * 4) else { return Ok(None) };
+                let t = if tag == 6 { INTSXP } else { LGLSXP };
+                let x = cx.alloc_vector_raw(t, n)?;
+                let dst = x.std_data() as *mut i32;
+                for (i, c) in bytes.chunks_exact(4).enumerate() {
+                    let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if t == LGLSXP && v != 0 && v != 1 && v != i32::MIN {
+                        return Ok(None);
+                    }
+                    *dst.add(i) = v;
+                }
+                Some(x)
+            }
+            7 => {
+                let Some(n) = r.count(8) else { return Ok(None) };
+                let Some(bytes) = r.take(n * 8) else { return Ok(None) };
+                let x = cx.alloc_vector_raw(REALSXP, n)?;
+                let dst = x.std_data() as *mut f64;
+                for (i, c) in bytes.chunks_exact(8).enumerate() {
+                    *dst.add(i) = f64::from_bits(u64::from_le_bytes(c.try_into().unwrap()));
+                }
+                Some(x)
+            }
+            9 => {
+                let lang = match r.u8() {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => return Ok(None),
+                };
+                let Some(n) = r.count(4) else { return Ok(None) };
+                if n == 0 {
+                    return Ok(None);
+                }
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (Some(a), Some(t)) =
+                        (decode_resolve_kref(cx, bc, r, depth + 1)?, decode_resolve_kref(cx, bc, r, depth + 1)?)
+                    else {
+                        return Ok(None);
+                    };
+                    if !matches!(t.typ(), NILSXP | SYMSXP) {
+                        return Ok(None);
+                    }
+                    parts.push((a, t));
+                }
+                let mut tail = cx.nil().sexp();
+                for (i, (a, t)) in parts.into_iter().enumerate().rev() {
+                    let typ = if i == 0 && lang { LANGSXP } else { LISTSXP };
+                    tail = cx.alloc_node_raw(typ, a, tail, t)?;
+                }
+                Some(tail)
+            }
+            _ => None,
+        })
     }
 }
 

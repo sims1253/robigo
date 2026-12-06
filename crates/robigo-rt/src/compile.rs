@@ -1129,6 +1129,9 @@ unsafe fn translate_code(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index: Option
                     return Err(e);
                 }
             };
+            let Some(entry) = entry else {
+                unreachable!("robigo: tcache::lookup returns Entry when verifying");
+            };
             let same = crate::tcache::verify_end(cx, &entry);
             return Ok(if same { code } else { fresh });
         }
@@ -1229,7 +1232,7 @@ unsafe fn cached_translation(
     bc: Sexp,
     formals: Option<Sexp>,
     index: Option<Sexp>,
-) -> Result<Option<(Sexp, crate::tcache::format::Entry)>, Need> {
+) -> Result<Option<(Sexp, Option<crate::tcache::format::Entry>)>, Need> {
     // SAFETY: the caller's contract.
     let Some(hit) = (unsafe { crate::tcache::lookup(cx, bc, index)? }) else { return Ok(None) };
     // (the entry passed every check of the file: a refusal is the writer's,
