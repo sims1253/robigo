@@ -67,6 +67,23 @@ mod unwind;
 
 pub use rdynload::{DllInfo, loaded_dlls};
 
+/// Entry-point tables for `pkgs::stats_part2` (used by integration tests before
+/// the follow-up wiring PR connects them to `rdynload.rs`).
+#[doc(hidden)]
+pub fn stats_part2_tables() -> (
+    &'static [(&'static [u8], *const std::ffi::c_void, i32)],
+    &'static [(&'static [u8], *const std::ffi::c_void, i32)],
+    &'static [(&'static [u8], *const std::ffi::c_void, i32)],
+    &'static [(&'static [u8], *const std::ffi::c_void, i32)],
+) {
+    (
+        pkgs::stats_part2::PART2_C_ENTRIES,
+        pkgs::stats_part2::PART2_CALL_ENTRIES,
+        pkgs::stats_part2::PART2_FORTRAN_ENTRIES,
+        pkgs::stats_part2::PART2_EXT_ENTRIES,
+    )
+}
+
 use robigo_rtcore::Cx;
 
 /// How an export is entered.
