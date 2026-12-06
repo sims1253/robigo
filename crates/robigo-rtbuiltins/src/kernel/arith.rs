@@ -354,7 +354,7 @@ impl RealArg<'_> {
 /// payload semantics (`nan::add`/`sub`/`mul`/`div`).
 #[cold]
 #[inline(never)]
-fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
+pub fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
     for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
         if o.is_nan() {
             *o = real_op(op, a, b, x_dest);
@@ -364,7 +364,7 @@ fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x
 
 #[cold]
 #[inline(never)]
-fn repair_real_binary_scalar_r(op: ArithOp, xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) {
+pub fn repair_real_binary_scalar_r(op: ArithOp, xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) {
     for (o, &a) in out.iter_mut().zip(xs) {
         if o.is_nan() {
             *o = real_op(op, a, s, x_dest);
@@ -374,7 +374,7 @@ fn repair_real_binary_scalar_r(op: ArithOp, xs: &[f64], s: f64, out: &mut [f64],
 
 #[cold]
 #[inline(never)]
-fn repair_real_binary_scalar_l(op: ArithOp, s: f64, ys: &[f64], out: &mut [f64], x_dest: bool) {
+pub fn repair_real_binary_scalar_l(op: ArithOp, s: f64, ys: &[f64], out: &mut [f64], x_dest: bool) {
     for (o, &b) in out.iter_mut().zip(ys) {
         if o.is_nan() {
             *o = real_op(op, s, b, x_dest);
@@ -404,7 +404,7 @@ fn repair_real_inplace_eq(op: ArithOp, orig: &[f64], other: &[f64], dst: &mut [f
 /// can never produce a fresh NaN or have two NaN operands, so plain IEEE
 /// arithmetic is bit-for-bit identical to [`nan`] without any repair pass.
 #[inline(always)]
-fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
+pub fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
     match op {
         ArithOp::Plus | ArithOp::Minus => s.is_finite(),
         ArithOp::Times | ArithOp::Div => s.is_finite() && s != 0.0,
@@ -646,6 +646,36 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
         return;
     }
     debug_assert_eq!(dst.len(), other.len());
+    // On x86-64, `-` and `/` are non-commutative: subpd/divpd always keep the
+    // left operand's NaN payload and produce QNaN indefinite for invalid ops.
+    #[cfg(target_arch = "x86_64")]
+    match (op, dst_is_x) {
+        (ArithOp::Minus, true) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d -= o;
+            }
+            return;
+        }
+        (ArithOp::Minus, false) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d = o - *d;
+            }
+            return;
+        }
+        (ArithOp::Div, true) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d /= o;
+            }
+            return;
+        }
+        (ArithOp::Div, false) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d = o / *d;
+            }
+            return;
+        }
+        _ => {}
+    }
     const CHUNK: usize = 128;
     let mut orig = [0.0f64; CHUNK];
     for (dc, oc) in dst.chunks_mut(CHUNK).zip(other.chunks(CHUNK)) {
