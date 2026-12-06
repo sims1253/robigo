@@ -831,14 +831,17 @@ fn nested_loop_context_break_next_not_elided() {
     assert!(st_break.loops_rejected > st_next.loops_rejected, "st_next={st_next:?} st_break={st_break:?}");
     assert_eq!(st_break.closures_compiled, st_next.closures_compiled, "st_next={st_next:?} st_break={st_break:?}");
 
-    // Also pin the closure-tier rejection: every opcode in `h` except
-    // `Op::Loop` / `Op::LoopEnd` is supported by `closures.rs`, so under
-    // `eager_verify_cfg()` `h` would compile as a native closure unless the
-    // closure pre-filter rejects `Op::Loop` / `Op::LoopEnd`.
+    // Also pin the closure-tier rejection: `while` emits no `Op::ForPrep`/
+    // `Op::ForStep` and (under `Profile::Bc`) no `Op::TopLoop`, so every opcode
+    // in `h` except `Op::Loop` / `Op::LoopEnd` is supported by `closures.rs`;
+    // under `eager_verify_cfg()` `h` would compile as a native closure unless
+    // the closure pre-filter rejects `Op::Loop` / `Op::LoopEnd`.
     let closure_loop_ctx = r#"
         h <- function(x) {
             n <- 0L
-            for (i in 1:4) {
+            i <- 0L
+            while (i < 4L) {
+                i <- i + 1L
                 n <- n + 1L
                 if (i == 2L) return(x + next())
                 n <- n + 10L
