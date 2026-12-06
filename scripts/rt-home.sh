@@ -96,13 +96,17 @@ mkdir -p "$tmp/library/base/R"
   sed -e "s:@WHICH@:$which_path:" > "$tmp/library/base/R/base"
 cat "$lib/profile/Common.R" "$lib/profile/Rprofile.unix" > "$tmp/library/base/R/Rprofile"
 desc base
-for pkg in compiler tools graphics; do
+for pkg in compiler tools graphics grid; do
   mkdir -p "$tmp/library/$pkg/R"
   desc "$pkg"
   cp "$lib/$pkg/NAMESPACE" "$tmp/library/$pkg/NAMESPACE"
   # shellcheck disable=SC2046
   (cd "$lib/$pkg" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R)) > "$tmp/library/$pkg/R/$pkg"
 done
+# R: src/library/grid/Makefile.in (INSTDIRS = doc; native code is pure Rust in robigo-rtapi,
+# libs/ exists so base::library.dynam's normalizePath(DLLpath, "/", TRUE) succeeds)
+mkdir -p "$tmp/library/grid/doc" "$tmp/library/grid/libs"
+cp -p "$lib/grid/inst/doc"/* "$tmp/library/grid/doc/"
 # R: src/library/datasets/Makefile.in
 mkdir -p "$tmp/library/datasets/data"
 desc datasets

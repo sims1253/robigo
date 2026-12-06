@@ -290,7 +290,11 @@ fn do_fileexists_with_builtins(
         }
         let native = {
             let c = file.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
-            if c == cx.na_string() || !(c.bytes().ends_with(b"/tools.so") || c.bytes().ends_with(b"/graphics.so")) {
+            if c == cx.na_string()
+                || !(c.bytes().ends_with(b"/tools.so")
+                    || c.bytes().ends_with(b"/graphics.so")
+                    || c.bytes().ends_with(b"/grid.so"))
+            {
                 continue;
             }
             let Ok(nat) = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) else {
@@ -299,7 +303,10 @@ fn do_fileexists_with_builtins(
             nat.into_owned()
         };
         let expanded = robigo_rt::connections::r_expand_file_name(cx, &native)?;
-        if crate::pkgs::tools::is_tools_dll(&expanded) || crate::pkgs::graphics::is_graphics_dll(&expanded) {
+        if crate::pkgs::tools::is_tools_dll(&expanded)
+            || crate::pkgs::graphics::is_graphics_dll(&expanded)
+            || crate::pkgs::grid::is_grid_dll(&expanded)
+        {
             patch.push(i);
         }
     }
@@ -1225,6 +1232,9 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else if crate::pkgs::graphics::is_graphics_dll(path.as_bytes()) {
             list.push(Box::new(DllInfo::new("graphics".to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
             Ok(usize::MAX)
+        } else if crate::pkgs::grid::is_grid_dll(path.as_bytes()) {
+            list.push(Box::new(crate::pkgs::grid::register(path.clone())));
+            Ok(list.len() - 1)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
