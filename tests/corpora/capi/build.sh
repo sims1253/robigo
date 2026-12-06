@@ -64,11 +64,16 @@ if [ "${ROBIGO_RUNTIME:-}" = "rt" ]; then
       continue
     fi
     if [ -n "$rt_inc" ]; then
+      # Put $rsrc/src/include before $rt_inc so #include_next <Rinternals.h>
+      # from crates/robigo-rtapi/include/Rinternals.h reaches GNU R's header
+      # rather than the copy in $rt_inc (which shares ROBIGO_RINTERNALS_H_),
+      # while generated headers absent from $rsrc/src/include (Rmath.h) still
+      # resolve from $rt_inc.
       "$cc" -fPIC -shared -O2 -g \
         -I"$root/crates/robigo-rtapi/include" \
         -I"$root/crates/robigo-rtcore/include" \
-        -I"$rt_inc" \
         -I"$rsrc/src/include" \
+        -I"$rt_inc" \
         -o "$so.tmp.$$" "$c"
     else
       if [ "$(basename "$c")" = "math.c" ] && [ ! -f "$rsrc/src/include/Rmath.h" ]; then
