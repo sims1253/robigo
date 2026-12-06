@@ -196,6 +196,26 @@ fn insert_sock(cx: &mut Cx, sock: RawSock) -> i32 {
     id
 }
 
+fn take_sock(cx: &Cx, id: i32) -> Option<RawSock> {
+    cx.ext::<SockExt>().and_then(|ext| ext.0.borrow_mut().socks.remove(&id))
+}
+
+fn restore_sock(cx: &Cx, id: i32, sock: RawSock) {
+    if let Some(ext) = cx.ext::<SockExt>() {
+        ext.0.borrow_mut().socks.insert(id, sock);
+    }
+}
+
+fn translate_first_str(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<u8>> {
+    let translated = {
+        let Some(c) = x.bind(cx).as_vector::<Char<'_>>().filter(|v| !v.is_empty()).map(|v| v.get(0)) else {
+            return Ok(Vec::new());
+        };
+        robigo_rtbuiltins::text::to_native_fp(robigo_rtbuiltins::coerce::text(c), cx.locale()).map(|b| b.into_owned())
+    };
+    translated.map_err(|e| cx.error(&e))
+}
+
 entry! {
     /// `extR_HTTPDCreate(ip, port)`: the help server started.
     // R: internet.c:extR_HTTPDCreate
@@ -217,15 +237,24 @@ entry! {
     }
 
     /// `Rsockopen(port)` (utils/src/sock.c).
-    // R: internet.c:Rsockopen
+    // R: internet.c:Rsockopen, modules/internet/Rsock.c:in_Rsockopen
     [1] fn Rsockopen(port: Sexp) -> Sexp => |cx, s| {
         if port.bind(cx).len().unwrap_or(0) != 1 {
             return Err(cx.error("invalid 'port' argument"));
         }
         let p = as_integer_warn(cx, port)?;
-        let id = match u16::try_from(p).ok().and_then(|u| TcpListener::bind(("0.0.0.0", u)).ok()) {
-            Some(listener) => insert_sock(cx, RawSock::Listener(listener)),
-            None => -1,
+        let id = match u16::try_from(p) {
+            Ok(u) => match TcpListener::bind(("0.0.0.0", u)) {
+                Ok(listener) => insert_sock(cx, RawSock::Listener(listener)),
+                Err(e) => {
+                    cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                    0
+                }
+            },
+            Err(_) => {
+                cx.reprintf(b"socket error: Invalid argument\n");
+                0
+            }
         };
         let o = s.out(cx);
         let r = o.root();
@@ -234,25 +263,36 @@ entry! {
     }
 
     /// `Rsocklisten(sock)` (utils/src/sock.c).
-    // R: internet.c:Rsocklisten
+    // R: internet.c:Rsocklisten, modules/internet/Rsock.c:in_Rsocklisten
     [1] fn Rsocklisten(sock: Sexp) -> Sexp => |cx, s| {
         if sock.bind(cx).len().unwrap_or(0) != 1 {
             return Err(cx.error("invalid 'socket' argument"));
         }
         let id = as_integer_warn(cx, sock)?;
-        let accepted = cx.ext::<SockExt>().and_then(|ext| {
-            let t = ext.0.borrow();
-            match t.socks.get(&id) {
-                Some(RawSock::Listener(l)) => l.accept().ok(),
-                _ => None,
+        let (new_id, peer_host) = match take_sock(cx, id) {
+            Some(RawSock::Listener(l)) => {
+                let res = l.accept();
+                restore_sock(cx, id, RawSock::Listener(l));
+                match res {
+                    Ok((stream, addr)) => (
+                        insert_sock(cx, RawSock::Stream(stream)),
+                        robigo_rt::connections::sock::peer_hostname(addr),
+                    ),
+                    Err(e) => {
+                        cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                        (0, String::new())
+                    }
+                }
             }
-        });
-        let (new_id, peer_host) = match accepted {
-            Some((stream, addr)) => (
-                insert_sock(cx, RawSock::Stream(stream)),
-                robigo_rt::connections::sock::peer_hostname(addr),
-            ),
-            None => (-1, String::new()),
+            Some(other) => {
+                restore_sock(cx, id, other);
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                (0, String::new())
+            }
+            None => {
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                (0, String::new())
+            }
         };
         let host_sym = cx.install_rooted(s, b"host")?;
         let o = s.out(cx);
@@ -270,22 +310,26 @@ entry! {
     }
 
     /// `Rsockconnect(port, host)` (utils/src/sock.c).
-    // R: internet.c:Rsockconnect
+    // R: internet.c:Rsockconnect, modules/internet/Rsock.c:in_Rsockconnect
     [2] fn Rsockconnect(port: Sexp, host: Sexp) -> Sexp => |cx, s| {
         if port.bind(cx).len().unwrap_or(0) != 1 {
             return Err(cx.error("invalid 'socket' argument"));
         }
         let p = as_integer_warn(cx, port)?;
-        let h_bytes = host
-            .bind(cx)
-            .as_vector::<Char<'_>>()
-            .filter(|v| !v.is_empty())
-            .map(|v| v.get(0).bytes().to_vec())
-            .unwrap_or_default();
+        let h_bytes = translate_first_str(cx, host)?;
         let h_str = String::from_utf8_lossy(&h_bytes);
-        let id = match u16::try_from(p).ok().and_then(|u| TcpStream::connect((h_str.as_ref(), u)).ok()) {
-            Some(stream) => insert_sock(cx, RawSock::Stream(stream)),
-            None => -1,
+        let id = match u16::try_from(p) {
+            Ok(u) => match TcpStream::connect((h_str.as_ref(), u)) {
+                Ok(stream) => insert_sock(cx, RawSock::Stream(stream)),
+                Err(e) => {
+                    cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                    0
+                }
+            },
+            Err(_) => {
+                cx.reprintf(b"socket error: Invalid argument\n");
+                0
+            }
         };
         let o = s.out(cx);
         let r = o.root();
@@ -330,18 +374,27 @@ entry! {
             return Err(cx.error("maxlen must be non-negative"));
         }
         let mut buf = vec![0u8; ml as usize];
-        let n = match cx.ext::<SockExt>() {
-            Some(ext) => {
-                let mut t = ext.0.borrow_mut();
-                match t.socks.get_mut(&id) {
-                    Some(RawSock::Stream(stream)) => match stream.read(&mut buf) {
-                        Ok(n) => n as isize,
-                        Err(_) => -1,
-                    },
-                    _ => -1,
+        let n = match take_sock(cx, id) {
+            Some(RawSock::Stream(mut stream)) => {
+                let res = stream.read(&mut buf);
+                restore_sock(cx, id, RawSock::Stream(stream));
+                match res {
+                    Ok(n) => n as isize,
+                    Err(e) => {
+                        cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                        -1
+                    }
                 }
             }
-            None => -1,
+            Some(other) => {
+                restore_sock(cx, id, other);
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                -1
+            }
+            None => {
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                -1
+            }
         };
         if n < 0 {
             return Err(cx.error("Error reading data in Rsockread"));
@@ -364,24 +417,28 @@ entry! {
             return Err(cx.error("invalid 'socket' argument"));
         }
         let id = as_integer_warn(cx, sock)?;
-        let data = string
-            .bind(cx)
-            .as_vector::<Char<'_>>()
-            .filter(|v| !v.is_empty())
-            .map(|v| v.get(0).bytes().to_vec())
-            .unwrap_or_default();
-        let written = match cx.ext::<SockExt>() {
-            Some(ext) => {
-                let mut t = ext.0.borrow_mut();
-                match t.socks.get_mut(&id) {
-                    Some(RawSock::Stream(stream)) => match stream.write_all(&data) {
-                        Ok(()) => data.len() as i32,
-                        Err(_) => -1,
-                    },
-                    _ => -1,
+        let data = translate_first_str(cx, string)?;
+        let written = match take_sock(cx, id) {
+            Some(RawSock::Stream(mut stream)) => {
+                let res = stream.write_all(&data);
+                restore_sock(cx, id, RawSock::Stream(stream));
+                match res {
+                    Ok(()) => data.len() as i32,
+                    Err(e) => {
+                        cx.reprintf(format!("socket error: {e}\n").as_bytes());
+                        -1
+                    }
                 }
             }
-            None => -1,
+            Some(other) => {
+                restore_sock(cx, id, other);
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                -1
+            }
+            None => {
+                cx.reprintf(b"socket error: Bad file descriptor\n");
+                -1
+            }
         };
         let o = s.out(cx);
         let r = o.root();

@@ -850,6 +850,25 @@ fn list_to_lang_root(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
             }
             Ok(tail)
         })?;
+        // R: coerce.c:VectorToPairList — copyMostAttrib(x, xnew)
+        if n > 0 {
+            let obj = x.bind(cx).is_object();
+            let s4 = x.bind(cx).is_s4();
+            let plist = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut a = Attrs::new();
+                    a.copy_most(x.bind(cx));
+                    a.pairlist(cx)
+                })
+            })?;
+            if plist.bind(cx).sexptype() != NILSXP {
+                cx.set_attrib_list(r, plist);
+            }
+            if obj {
+                cx.set_object_bit(r, true);
+            }
+            cx.set_s4_bit(r, s4);
+        }
         x.replace_from(cx, r);
         Ok(())
     })
