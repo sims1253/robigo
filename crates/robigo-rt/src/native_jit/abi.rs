@@ -9,6 +9,8 @@
 
 #![allow(unsafe_code)]
 
+use robigo_heap::Sexp;
+use robigo_heap::types::{INTSXP, LGLSXP, REALSXP};
 use robigo_rtcore::Cx;
 use std::mem::offset_of;
 
@@ -50,6 +52,8 @@ pub enum JType {
     MatInt = 9,
     /// Plain 2D `LGLSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
     MatLgl = 10,
+    /// Plain `VECSXP` list (`VecDesc.start = truelen capacity`, `VecDesc.step = Sexp ptr`).
+    VecList = 11,
 }
 
 impl JType {
@@ -70,6 +74,7 @@ impl JType {
                 | JType::MatReal
                 | JType::MatInt
                 | JType::MatLgl
+                | JType::VecList
         )
     }
 }
@@ -283,4 +288,113 @@ pub(crate) unsafe extern "C" fn jit_logbase(ctx: *mut JitCtx, a: f64, b: f64) ->
     // SAFETY: caller's contract: `ctx` is a live `JitCtx`.
     unsafe { (*ctx).op_lost = u8::from(lost) };
     res
+}
+
+/// Non-collecting fast path for `VECSXP` list element subassignment `l[[idx1]] <- scalar`.
+///
+/// Allocates a length-1 atomic vector via `Cx::alloc_vector_raw` (which NEVER triggers GC;
+/// it returns `Err(NeedGc)` if the nursery is full or GC is due), optionally grows `l` in
+/// place within its `truelen` capacity (`vd.start`), and writes the element via
+/// `Sexp::set_elt` (maintaining GC write barriers and refcnts).
+///
+/// Returns `0` on success; returns `1` (with zero observable mutation) when deopt to the
+/// VM is required (`!writable`, `idx1 < 1`, `idx1 > capacity`, or `NeedGc`).
+///
+/// # Safety
+/// `ctx` and `vd` must point to live, valid structs for the duration of the call; `vd.step`
+/// must hold a live plain unshared `VECSXP` `Sexp` pointer of this isolate when `vd.writable != 0`.
+pub(crate) unsafe extern "C" fn jit_list_set_scalar(
+    ctx: *mut JitCtx,
+    vd: *mut VecDesc,
+    idx1: i64,
+    raw: u64,
+    ty: u32,
+) -> i32 {
+    // SAFETY: caller's contract.
+    let desc = unsafe { &mut *vd };
+    if desc.writable == 0 || idx1 < 1 || idx1 > desc.start {
+        return 1;
+    }
+    let stype = match ty {
+        0 => REALSXP,
+        1 => INTSXP,
+        2 => LGLSXP,
+        _ => return 1,
+    };
+    // SAFETY: `ctx.cx` points to the live `&Cx` on the caller's stack.
+    let cx: &Cx = unsafe { *((*ctx).cx as *const &Cx) };
+    // Allocate BEFORE mutating `sx` so `Err(NeedGc)` leaves zero observable effect.
+    let Ok(val_sexp) = cx.alloc_vector_raw(stype, 1) else {
+        return 1;
+    };
+    // SAFETY: `val_sexp` is a freshly allocated length-1 standard atomic vector.
+    unsafe {
+        match stype {
+            REALSXP => *(val_sexp.std_data() as *mut f64) = f64::from_bits(raw),
+            INTSXP | LGLSXP => *(val_sexp.std_data() as *mut i32) = raw as u32 as i32,
+            _ => unreachable!(),
+        }
+    }
+    // SAFETY: `desc.step` is a live unshared `VECSXP` of this isolate, and
+    // `alloc_vector_raw` never triggers GC so the pointer cannot have moved.
+    let sx = unsafe { Sexp::from_ptr(desc.step as usize as *mut u8) };
+    let cur_len = desc.len;
+    if idx1 > cur_len {
+        let nil = cx.nil().sexp();
+        // SAFETY: `cur_len < idx1 <= sx.truelen()`, `sx` is growable & unshared;
+        // `nil` is immortal so writing it requires neither barrier nor refcnt.
+        unsafe {
+            let d = desc.data as *mut Sexp;
+            for k in cur_len..idx1 {
+                d.offset(k as isize).write(nil);
+            }
+            sx.set_std_len(idx1 as isize);
+        }
+        desc.len = idx1;
+    }
+    // SAFETY: `idx1 - 1 < sx.std_len()`, `sx` and `val_sexp` are live objects
+    // of this isolate; `set_elt` maintains the GC write barrier and refcnts.
+    unsafe { sx.set_elt((idx1 - 1) as usize, val_sexp) };
+    0
+}
+
+/// Read-only fast path for `VECSXP` list element indexing `l[[idx1]]` expecting a plain
+/// length-1 scalar of `JType` `expected_ty` (`0=Real`, `1=Int`, `2=Lgl`).
+///
+/// Writes the raw 64-bit scalar bits to `*out_raw` and returns `0` on success; returns `1`
+/// to deopt on OOB, ALTREP, attributes/class, wrong `SEXPTYPE`, or length != 1.
+///
+/// # Safety
+/// `vd` and `out_raw` must point to live, valid storage for the duration of the call.
+pub(crate) unsafe extern "C" fn jit_list_get_scalar(
+    vd: *const VecDesc,
+    idx1: i64,
+    expected_ty: u32,
+    out_raw: *mut u64,
+) -> i32 {
+    // SAFETY: caller's contract.
+    let desc = unsafe { &*vd };
+    if idx1 < 1 || idx1 > desc.len {
+        return 1;
+    }
+    let expected_stype = match expected_ty {
+        0 => REALSXP,
+        1 => INTSXP,
+        2 => LGLSXP,
+        _ => return 1,
+    };
+    // SAFETY: `1 <= idx1 <= desc.len` and `desc.data` is a live standard `VECSXP` payload.
+    unsafe {
+        let elt = *(desc.data as *const Sexp).add((idx1 - 1) as usize);
+        if elt.typ() != expected_stype || !crate::code::plain_scalar(elt) {
+            return 1;
+        }
+        let raw = match expected_stype {
+            REALSXP => (*(elt.std_data() as *const f64)).to_bits(),
+            INTSXP | LGLSXP => (*(elt.std_data() as *const i32)) as u32 as u64,
+            _ => unreachable!(),
+        };
+        *out_raw = raw;
+    }
+    0
 }

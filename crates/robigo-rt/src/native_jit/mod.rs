@@ -124,6 +124,8 @@ pub(crate) struct Helpers {
     pub myfloor: FuncId,
     pub math1: FuncId,
     pub logbase: FuncId,
+    pub list_set_scalar: FuncId,
+    pub list_get_scalar: FuncId,
 }
 
 /// Per-isolate Cranelift Tier 1 JIT engine, lazily installed via `Cx::ext`.
@@ -189,6 +191,8 @@ impl Engine {
         jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
         jb.symbol("robigo_jit_math1", abi::jit_math1 as *const u8);
         jb.symbol("robigo_jit_logbase", abi::jit_logbase as *const u8);
+        jb.symbol("robigo_jit_list_set_scalar", abi::jit_list_set_scalar as *const u8);
+        jb.symbol("robigo_jit_list_get_scalar", abi::jit_list_get_scalar as *const u8);
         let mut module = JITModule::new(jb);
 
         let ptr_ty = module.target_config().pointer_type();
@@ -225,13 +229,43 @@ impl Engine {
         let myfloor =
             module.declare_function("robigo_jit_myfloor", Linkage::Import, &sig_f64_2).expect("declare myfloor");
 
+        let mut sig_list_set = Signature::new(module.target_config().default_call_conv);
+        sig_list_set.params.push(AbiParam::new(ptr_ty));
+        sig_list_set.params.push(AbiParam::new(ptr_ty));
+        sig_list_set.params.push(AbiParam::new(types::I64));
+        sig_list_set.params.push(AbiParam::new(types::I64));
+        sig_list_set.params.push(AbiParam::new(types::I32));
+        sig_list_set.returns.push(AbiParam::new(types::I32));
+        let list_set_scalar = module
+            .declare_function("robigo_jit_list_set_scalar", Linkage::Import, &sig_list_set)
+            .expect("declare list_set_scalar");
+
+        let mut sig_list_get = Signature::new(module.target_config().default_call_conv);
+        sig_list_get.params.push(AbiParam::new(ptr_ty));
+        sig_list_get.params.push(AbiParam::new(types::I64));
+        sig_list_get.params.push(AbiParam::new(types::I32));
+        sig_list_get.params.push(AbiParam::new(ptr_ty));
+        sig_list_get.returns.push(AbiParam::new(types::I32));
+        let list_get_scalar = module
+            .declare_function("robigo_jit_list_get_scalar", Linkage::Import, &sig_list_get)
+            .expect("declare list_get_scalar");
+
         let cl_ctx = module.make_context();
         Engine {
             inner: RefCell::new(EngineInner {
                 module: Some(module),
                 builder_ctx: FunctionBuilderContext::new(),
                 cl_ctx,
-                helpers: Helpers { poll_check, r_pow, myfmod, myfloor, math1, logbase },
+                helpers: Helpers {
+                    poll_check,
+                    r_pow,
+                    myfmod,
+                    myfloor,
+                    math1,
+                    logbase,
+                    list_set_scalar,
+                    list_get_scalar,
+                },
                 next_fn: 0,
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),

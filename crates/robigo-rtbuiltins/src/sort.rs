@@ -605,16 +605,22 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     match t {
         INTSXP => {
             return cx.build(out, |cx| {
-                let src = args.get(cx, 0).as_ints().unwrap_or(&[]);
-                let mut v = cx.alloc_copy(src)?;
+                let xv = args.get(cx, 0).as_vector::<i32>().unwrap();
+                let mut v = match xv.dataptr_or_null() {
+                    Some(src) => cx.alloc_copy(src)?,
+                    None => cx.alloc_with(xv.len(), |i| xv.get(i))?,
+                };
                 sort_i32_slice(v.as_mut_slice(), decreasing);
                 Ok(v.finish().into())
             });
         }
         LGLSXP => {
             return cx.build(out, |cx| {
-                let src = args.get(cx, 0).as_ints().unwrap_or(&[]);
-                let mut buf = src.to_vec();
+                let xv = args.get(cx, 0).as_vector::<Lgl>().unwrap();
+                let mut buf: Vec<i32> = match xv.dataptr_or_null() {
+                    Some(src) => src.iter().map(|l| l.0).collect(),
+                    None => (0..xv.len()).map(|i| xv.get(i).0).collect(),
+                };
                 sort_i32_slice(&mut buf, decreasing);
                 let mut v = cx.alloc_vector::<Lgl>(buf.len())?;
                 for (d, &i) in v.as_mut_slice().iter_mut().zip(&buf) {
@@ -625,8 +631,11 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         }
         REALSXP => {
             return cx.build(out, |cx| {
-                let src = args.get(cx, 0).as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[]);
-                let mut v = cx.alloc_copy(src)?;
+                let xv = args.get(cx, 0).as_vector::<f64>().unwrap();
+                let mut v = match xv.dataptr_or_null() {
+                    Some(src) => cx.alloc_copy(src)?,
+                    None => cx.alloc_with(xv.len(), |i| xv.get(i))?,
+                };
                 sort_f64_slice(v.as_mut_slice(), decreasing);
                 Ok(v.finish().into())
             });

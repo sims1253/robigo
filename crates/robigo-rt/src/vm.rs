@@ -2438,6 +2438,15 @@ fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile
     if !for_refill(act, a) {
         return Ok(false);
     }
+    // Nudge `bc_evalcount` by +1 on each 1024-element compact chunk boundary so
+    // a loop whose body executes an even number of `bc_tick`s per iteration
+    // cannot stay permanently phase-locked away from `(c & native_loop_mask) == 0`.
+    if profile == Profile::Bc {
+        let c = cx.bc_evalcount().get();
+        if c < 1023 {
+            cx.bc_evalcount().set(c + 1);
+        }
+    }
     for_step_in::<false>(cx, act, a, sym, call, profile)
 }
 

@@ -39,7 +39,7 @@ use robigo_heap::types::*;
 use robigo_heap::{Sexp, extra};
 use robigo_rtbuiltins::kernel::arith::{DIVOP, IDIVOP, MINUSOP, MODOP, NA_INTEGER, PLUSOP, POWOP, TIMESOP};
 use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NA_LOGICAL, NEOP};
-use robigo_rtcore::{Cx, RResult, Slot, Tag};
+use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
 use std::collections::HashMap;
 
 /// Maximum formals supported by Tier 1 native closures.
@@ -60,6 +60,106 @@ pub(crate) struct ClosureKey {
 /// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
 type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
+/// A guarded free scalar variable read inside a pure closure (e.g. `F`/`T` from `base`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreeScalarGuard {
+    pub sym: Sexp,
+    pub ty: JType,
+    pub raw: u64,
+}
+
+/// Guard metadata for a non-self pure scalar closure called from a compiled closure.
+#[derive(Clone, Debug)]
+pub(crate) struct SubCalleeGuard {
+    pub sym: Sexp,
+    pub code_stamp: u64,
+    pub self_sym: Option<Sexp>,
+    pub guard_syms: Vec<Sexp>,
+    pub free_scalars: Vec<FreeScalarGuard>,
+    pub sub_callees: Vec<SubCalleeGuard>,
+}
+
+/// Probe a free scalar binding of `sym` in `cloenv` (no allocation, no promise forcing).
+unsafe fn probe_free_scalar(cx: &Cx, sym: Sexp, cloenv: Sexp) -> Option<(JType, u64)> {
+    // SAFETY: `sym` is immortal, `cloenv` is a live environment.
+    unsafe {
+        match cx.var_lookup_raw(sym, cloenv) {
+            RawBinding::Scalar(Scalar::Real(d)) => Some((JType::Real, d.to_bits())),
+            RawBinding::Scalar(Scalar::Int(i)) => Some((JType::Int, i as u32 as u64)),
+            RawBinding::Scalar(Scalar::Lgl(l)) => Some((JType::Lgl, l.0 as u32 as u64)),
+            RawBinding::Value(x) | RawBinding::Forced(x) => {
+                let x = if x.typ() == PROMSXP && x.promise_tag() == 0 { x.car() } else { x };
+                if !crate::code::plain_scalar(x) {
+                    return None;
+                }
+                let d = x.inline_data();
+                match x.typ() {
+                    REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits())),
+                    INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64)),
+                    LGLSXP => Some((JType::Lgl, (*(d as *const i32)) as u32 as u64)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Verify all transitive guards (operator bindings, free scalar bindings, and
+/// sub-callees) for a compiled pure closure whose enclosure is `cloenv`.
+///
+/// # Safety
+/// `cloenv` is a live environment of this isolate.
+pub(crate) unsafe fn closure_guards_ok(
+    cx: &Cx,
+    cloenv: Sexp,
+    guard_syms: &[Sexp],
+    free_scalars: &[FreeScalarGuard],
+    sub_callees: &[SubCalleeGuard],
+) -> bool {
+    if !guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv)) {
+        return false;
+    }
+    for fg in free_scalars {
+        // SAFETY: `fg.sym` is immortal, `cloenv` is live.
+        let Some((ty, raw)) = (unsafe { probe_free_scalar(cx, fg.sym, cloenv) }) else {
+            return false;
+        };
+        if ty != fg.ty || raw != fg.raw {
+            return false;
+        }
+    }
+    for sc in sub_callees {
+        // SAFETY: `sc.sym` is immortal, `cloenv` is live.
+        let Some(cfun) = (unsafe { cx.fun_lookup_raw(sc.sym, cloenv) }) else {
+            return false;
+        };
+        // SAFETY: `cfun` is a live function object.
+        let ok = unsafe {
+            cfun.typ() == CLOSXP
+                && cfun.extra() & extra::closure::DEBUG_BITS == 0
+                && crate::code::is_closure_code(cx, cfun.aux(), Profile::Bc, cfun.car())
+                && crate::code::stamp(cfun.aux()) == sc.code_stamp
+        };
+        if !ok {
+            return false;
+        }
+        // SAFETY: `cfun.tag()` is `cfun`'s live enclosure.
+        let sub_env = unsafe { cfun.tag() };
+        if let Some(ss) = sc.self_sym
+            // SAFETY: `ss` is immortal, `sub_env` is live.
+            && unsafe { cx.fun_lookup_raw(ss, sub_env) } != Some(cfun)
+        {
+            return false;
+        }
+        // SAFETY: `sub_env` is live.
+        if !unsafe { closure_guards_ok(cx, sub_env, &sc.guard_syms, &sc.free_scalars, &sc.sub_callees) } {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) struct CompiledClosure {
     pub(crate) func_id: FuncId,
     code_ptr: ClosureFn,
@@ -69,16 +169,31 @@ pub(crate) struct CompiledClosure {
     /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
     /// that must still resolve to base's bindings in `fun`'s enclosure.
     pub(crate) guard_syms: Vec<Sexp>,
+    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
+    pub(crate) free_scalars: Vec<FreeScalarGuard>,
+    /// Non-self pure scalar closures called directly from `fun`.
+    pub(crate) sub_callees: Vec<SubCalleeGuard>,
     /// `Cx::watched_changes()` at compile time.
     watched: u64,
 }
 
 /// Metadata for a pure scalar closure compiled to be called directly from a
-/// native loop (`loops.rs`).
+/// native loop (`loops.rs`) or another native closure.
 pub(crate) struct PureCallee {
     pub(crate) func_id: FuncId,
     pub(crate) self_sym: Option<Sexp>,
     pub(crate) guard_syms: Vec<Sexp>,
+    pub(crate) free_scalars: Vec<FreeScalarGuard>,
+    pub(crate) sub_callees: Vec<SubCalleeGuard>,
+}
+
+/// Summary returned by [`probe_pure_callee`].
+pub(crate) struct PureCalleeProbe {
+    pub(crate) ret_ty: JType,
+    pub(crate) self_sym: Option<Sexp>,
+    pub(crate) guard_syms: Vec<Sexp>,
+    pub(crate) free_scalars: Vec<FreeScalarGuard>,
+    pub(crate) sub_callees: Vec<SubCalleeGuard>,
 }
 
 /// Analyze a closure as a pure scalar callee for a compiled loop (does NOT
@@ -92,14 +207,20 @@ pub(crate) unsafe fn probe_pure_callee(
     code: Sexp,
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
-) -> Option<(JType, Option<Sexp>, Vec<Sexp>)> {
+) -> Option<PureCalleeProbe> {
     // SAFETY: caller guarantees `fun` and `code` are live.
-    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false) }?;
-    Some((plan.ret_ty, plan.self_sym, plan.guard_syms))
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }?;
+    Some(PureCalleeProbe {
+        ret_ty: plan.ret_ty,
+        self_sym: plan.self_sym,
+        guard_syms: plan.guard_syms,
+        free_scalars: plan.free_scalars,
+        sub_callees: plan.sub_callee_guards,
+    })
 }
 
 /// Compile (or reuse from `inner.closures`) a pure scalar closure so a native
-/// loop can call its Cranelift `FuncId` directly without crossing FFI.
+/// loop or closure can call its Cranelift `FuncId` directly without crossing FFI.
 ///
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
@@ -116,14 +237,28 @@ pub(crate) unsafe fn compile_pure_callee(
     let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types };
     if let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key)
         && cc.watched == cx.watched_changes()
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+        && unsafe { closure_guards_ok(cx, fun.tag(), &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) }
     {
-        return Some(PureCallee { func_id: cc.func_id, self_sym: cc.self_sym, guard_syms: cc.guard_syms.clone() });
+        return Some(PureCallee {
+            func_id: cc.func_id,
+            self_sym: cc.self_sym,
+            guard_syms: cc.guard_syms.clone(),
+            free_scalars: cc.free_scalars.clone(),
+            sub_callees: cc.sub_callees.clone(),
+        });
     }
     // SAFETY: caller guarantees `fun` and `code` are live.
-    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false) }?;
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }?;
     // SAFETY: `code` is live.
     let cc = unsafe { compile_closure(inner, cx, code, &plan, cfg) }?;
-    let out = PureCallee { func_id: cc.func_id, self_sym: cc.self_sym, guard_syms: cc.guard_syms.clone() };
+    let out = PureCallee {
+        func_id: cc.func_id,
+        self_sym: cc.self_sym,
+        guard_syms: cc.guard_syms.clone(),
+        free_scalars: cc.free_scalars.clone(),
+        sub_callees: cc.sub_callees.clone(),
+    };
     inner.stats.closures_compiled += 1;
     inner.closures.insert(key, ClosureEntry::Compiled(cc));
     Some(out)
@@ -319,7 +454,7 @@ unsafe fn try_call_hot(
         // Analyze BEFORE calling `ensure_engine(cx)` so rejected closures
         // NEVER allocate a Cranelift `JITModule` (keeps `binarytrees.R` RSS flat!).
         // SAFETY: `code` and `fun` are live objects.
-        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true) };
+        let plan = unsafe { analyze_closure(cx, fun, code, nargs, &arg_types, true, 0) };
         let Some(plan) = plan else {
             if let Some(eng) = cx.ext::<super::Engine>() {
                 let mut inner = eng.inner.borrow_mut();
@@ -341,7 +476,8 @@ unsafe fn try_call_hot(
         // permanently mark `MARK_NATIVE_REJECT` or `ClosureEntry::Rejected`).
         // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
         let cloenv = unsafe { fun.tag() };
-        if !plan.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv)) {
+        // SAFETY: `cloenv` is live.
+        if !unsafe { closure_guards_ok(cx, cloenv, &plan.guard_syms, &plan.free_scalars, &plan.sub_callee_guards) } {
             return false;
         }
         ensure_engine(cx);
@@ -391,7 +527,8 @@ unsafe fn try_call_hot(
         };
         // SAFETY: `fun.tag()` is `fun`'s live enclosure; `guard_syms` are immortal symbols.
         let cloenv = unsafe { fun.tag() };
-        let ok = cc.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv));
+        // SAFETY: `cloenv` is live.
+        let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
         (cc.code_ptr, cc.ret_ty, cc.self_sym, ok)
     };
     if !guards_ok {
@@ -512,6 +649,8 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::ClearRange
             | Op::SetVis
             | Op::Nop
+            | Op::Loop
+            | Op::LoopEnd
             | Op::Ret
             | Op::Return => {}
             // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
@@ -606,6 +745,18 @@ impl SelfArgExpr {
     }
 }
 
+/// Call target for a non-self pure scalar closure invoked inside a compiled closure.
+struct SubCallPlan {
+    sym: Sexp,
+    fun: Sexp,
+    code: Sexp,
+    code_stamp: u64,
+    nargs: usize,
+    arg_types: [JType; MAX_ARGS],
+    ret_ty: JType,
+    args: Vec<SelfArgExpr>,
+}
+
 struct ClosurePlan {
     nargs: usize,
     nslots: usize,
@@ -614,8 +765,16 @@ struct ClosurePlan {
     self_sym: Option<Sexp>,
     /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`).
     guard_syms: Vec<Sexp>,
+    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
+    free_scalars: Vec<FreeScalarGuard>,
+    /// Map `Op::GetVar` PC (with `ins.f == 0`) -> `(JType, raw_bits)`.
+    free_var_reads: HashMap<usize, (JType, u64)>,
     /// For each self-recursive `Op::Call` PC: compiled argument expressions.
     self_calls: HashMap<usize, Vec<SelfArgExpr>>,
+    /// For each non-self pure closure `Op::Call` PC: callee info and argument expressions.
+    sub_calls: HashMap<usize, SubCallPlan>,
+    /// Guard entries for all non-self sub-callees discovered during analysis.
+    sub_callee_guards: Vec<SubCalleeGuard>,
     reg_types_before: Vec<Vec<Option<JType>>>,
 }
 
@@ -627,6 +786,7 @@ unsafe fn analyze_closure(
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
     require_loop_or_rec: bool,
+    depth: u8,
 ) -> Option<ClosurePlan> {
     // SAFETY: `code` and `fun` are live objects.
     let v = unsafe { View::of(code) };
@@ -678,11 +838,16 @@ unsafe fn analyze_closure(
     // are already handled faster by `crate::inline::site` with zero FFI crossing.
     let mut self_sym: Option<Sexp> = None;
     let mut guard_syms: Vec<Sexp> = Vec::new();
+    let mut free_scalars: Vec<FreeScalarGuard> = Vec::new();
+    let mut free_var_reads: HashMap<usize, (JType, u64)> = HashMap::new();
     let mut has_loop = false;
     let mut fun_reg_is_self: Vec<bool> = vec![false; v.nregs];
+    let mut fun_reg_sub: Vec<Option<(Sexp, Sexp, Sexp, u64)>> = vec![None; v.nregs];
     let mut self_calls: HashMap<usize, Vec<SelfArgExpr>> = HashMap::new();
+    let mut sub_calls: HashMap<usize, SubCallPlan> = HashMap::new();
+    let mut sub_callee_guards: Vec<SubCalleeGuard> = Vec::new();
 
-    // First pass: check ops, discover self-recursion and local variable types.
+    // First pass: check ops, discover self-recursion, sub-callees, and free scalars.
     for pc in 0..v.nins {
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
@@ -691,14 +856,26 @@ unsafe fn analyze_closure(
             Op::LdConst => {
                 // SAFETY: constant.
                 let k = unsafe { v.k(ins.e) };
+                // Allow plain scalars or `R_NilValue` (e.g. dead `while` loop result).
                 // SAFETY: `k` is a live constant in the code pool.
-                if !unsafe { crate::code::plain_scalar(k) } {
+                if k != nil && !unsafe { crate::code::plain_scalar(k) } {
                     return None;
                 }
             }
             Op::GetVar => {
-                // Only local/formal slots (`i.f != 0`).
-                if ins.f == 0 || (ins.f as usize) > nslots {
+                if ins.f == 0 {
+                    // Guarded free scalar in `fun`'s enclosure (e.g. `F` / `T` in `base`).
+                    // SAFETY: symbol constant.
+                    let sym = unsafe { v.k(ins.e) };
+                    // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+                    let cloenv = unsafe { fun.tag() };
+                    // SAFETY: `sym` is immortal and `cloenv` is live.
+                    let (ty, raw) = unsafe { probe_free_scalar(cx, sym, cloenv) }?;
+                    if !free_scalars.iter().any(|fg| fg.sym == sym) {
+                        free_scalars.push(FreeScalarGuard { sym, ty, raw });
+                    }
+                    free_var_reads.insert(pc, (ty, raw));
+                } else if (ins.f as usize) > nslots {
                     return None;
                 }
             }
@@ -711,31 +888,46 @@ unsafe fn analyze_closure(
             Op::GetFun => {
                 // SAFETY: symbol constant.
                 let sym = unsafe { v.k(ins.e) };
-                // Only allow self-recursion: `sym` in `fun.tag()` resolves to `fun`.
                 // SAFETY: `sym` is a live symbol and `fun.tag()` is `fun`'s live enclosure.
-                if unsafe { cx.fun_lookup_raw(sym, fun.tag()) } != Some(fun) {
+                let target_fun = unsafe { cx.fun_lookup_raw(sym, fun.tag()) }?;
+                if target_fun == fun {
+                    if let Some(prev) = self_sym {
+                        if prev != sym {
+                            return None;
+                        }
+                    } else {
+                        self_sym = Some(sym);
+                    }
+                    fun_reg_is_self[ins.a as usize] = true;
+                    fun_reg_sub[ins.a as usize] = None;
+                } else if depth < 3 {
+                    let st = crate::prims::state(cx);
+                    // SAFETY: `target_fun` is a live function object.
+                    let (ccode, cstamp) = unsafe {
+                        if target_fun.typ() != CLOSXP || target_fun.extra() & extra::closure::DEBUG_BITS != 0 {
+                            return None;
+                        }
+                        if !crate::jit::compiled(target_fun) && st.forced != Some(Profile::Bc) {
+                            return None;
+                        }
+                        let c = target_fun.aux();
+                        if !crate::code::is_closure_code(cx, c, Profile::Bc, target_fun.car()) {
+                            return None;
+                        }
+                        (c, crate::code::stamp(c))
+                    };
+                    fun_reg_is_self[ins.a as usize] = false;
+                    fun_reg_sub[ins.a as usize] = Some((sym, target_fun, ccode, cstamp));
+                } else {
                     return None;
                 }
-                if let Some(prev) = self_sym {
-                    if prev != sym {
-                        return None;
-                    }
-                } else {
-                    self_sym = Some(sym);
-                }
-                fun_reg_is_self[ins.a as usize] = true;
             }
             Op::Call => {
-                if !fun_reg_is_self[ins.b as usize] {
-                    return None;
-                }
-                // Parse call arguments as pure scalar AST expressions over formals/locals.
                 // SAFETY: call constant.
                 let call = unsafe { v.k(ins.e) };
-                let nil = cx.nil().sexp();
-                // SAFETY: `call` is a live `LANGSXP` constant; walk its argument pairlist.
+                // SAFETY: `call` is a live `LANGSXP` constant.
                 let mut a = unsafe { call.cdr() };
-                let mut exprs = Vec::with_capacity(nargs);
+                let mut exprs = Vec::with_capacity(MAX_ARGS);
                 while a != nil {
                     // SAFETY: `a` is a live pairlist node in `call`.
                     if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
@@ -747,16 +939,68 @@ unsafe fn analyze_closure(
                     // SAFETY: `a` is a live pairlist node.
                     a = unsafe { a.cdr() };
                 }
-                if exprs.len() != nargs {
-                    return None;
-                }
-                // Self-recursive calls must pass the same specialized argument types!
-                for k in 0..nargs {
-                    if exprs[k].ty() != arg_types[k] {
+                if fun_reg_is_self[ins.b as usize] {
+                    if exprs.len() != nargs {
                         return None;
                     }
+                    // Self-recursive calls must pass the same specialized argument types!
+                    for k in 0..nargs {
+                        if exprs[k].ty() != arg_types[k] {
+                            return None;
+                        }
+                    }
+                    self_calls.insert(pc, exprs);
+                } else if let Some((csym, cfun, ccode, cstamp)) = fun_reg_sub[ins.b as usize] {
+                    let cnargs = exprs.len();
+                    if cnargs == 0 || cnargs > MAX_ARGS {
+                        return None;
+                    }
+                    let mut c_arg_types = [JType::Real; MAX_ARGS];
+                    for k in 0..cnargs {
+                        c_arg_types[k] = exprs[k].ty();
+                    }
+                    // SAFETY: `cfun` and `ccode` are live objects of this isolate.
+                    let cplan = unsafe { analyze_closure(cx, cfun, ccode, cnargs, &c_arg_types, false, depth + 1) }?;
+                    // SAFETY: `cfun.tag()` is `cfun`'s live enclosure.
+                    let c_cloenv = unsafe { cfun.tag() };
+                    // SAFETY: `c_cloenv` is live.
+                    if !unsafe {
+                        closure_guards_ok(
+                            cx,
+                            c_cloenv,
+                            &cplan.guard_syms,
+                            &cplan.free_scalars,
+                            &cplan.sub_callee_guards,
+                        )
+                    } {
+                        return None;
+                    }
+                    if !sub_callee_guards.iter().any(|g| g.sym == csym && g.code_stamp == cstamp) {
+                        sub_callee_guards.push(SubCalleeGuard {
+                            sym: csym,
+                            code_stamp: cstamp,
+                            self_sym: cplan.self_sym,
+                            guard_syms: cplan.guard_syms,
+                            free_scalars: cplan.free_scalars,
+                            sub_callees: cplan.sub_callee_guards,
+                        });
+                    }
+                    sub_calls.insert(
+                        pc,
+                        SubCallPlan {
+                            sym: csym,
+                            fun: cfun,
+                            code: ccode,
+                            code_stamp: cstamp,
+                            nargs: cnargs,
+                            arg_types: c_arg_types,
+                            ret_ty: cplan.ret_ty,
+                            args: exprs,
+                        },
+                    );
+                } else {
+                    return None;
                 }
-                self_calls.insert(pc, exprs);
             }
             Op::Arith => {
                 if !matches!(ins.g as u8, PLUSOP | MINUSOP | TIMESOP | DIVOP | POWOP | MODOP | IDIVOP) {
@@ -783,7 +1027,7 @@ unsafe fn analyze_closure(
             Op::BackJmp => {
                 has_loop = true;
             }
-            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop => {}
+            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {}
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::Ret | Op::Return => {}
             _ => return None,
@@ -863,18 +1107,22 @@ unsafe fn analyze_closure(
                 Op::LdScalar | Op::LdConst => {
                     // SAFETY: `ins.e` is a valid constant pool index in `v`.
                     let k = unsafe { v.k(ins.e) };
-                    // SAFETY: `k` is a live constant in `v`.
-                    let ty = match unsafe { k.typ() } {
-                        REALSXP => JType::Real,
-                        INTSXP => JType::Int,
-                        LGLSXP => JType::Lgl,
-                        _ => return None,
-                    };
-                    state[ins.a as usize] = Some(ty);
+                    if k == nil {
+                        state[ins.a as usize] = None;
+                    } else {
+                        // SAFETY: `k` is a live constant in `v`.
+                        let ty = match unsafe { k.typ() } {
+                            REALSXP => JType::Real,
+                            INTSXP => JType::Int,
+                            LGLSXP => JType::Lgl,
+                            _ => return None,
+                        };
+                        state[ins.a as usize] = Some(ty);
+                    }
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::GetVar => {
-                    let ty = slot_types[ins.f as usize - 1]?;
+                    let ty = if ins.f == 0 { free_var_reads.get(&pc)?.0 } else { slot_types[ins.f as usize - 1]? };
                     state[ins.a as usize] = Some(ty);
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
@@ -895,8 +1143,12 @@ unsafe fn analyze_closure(
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::Call => {
-                    // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
-                    let ct = ret_ty.or(found_ret).unwrap_or(arg_types[0]);
+                    let ct = if let Some(sc) = sub_calls.get(&pc) {
+                        sc.ret_ty
+                    } else {
+                        // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
+                        ret_ty.or(found_ret).unwrap_or(arg_types[0])
+                    };
                     state[ins.a as usize] = Some(ct);
                     if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                         state[ins.b as usize] = None;
@@ -984,7 +1236,7 @@ unsafe fn analyze_closure(
                     }
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                Op::SetVis | Op::Nop => {
+                Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -1015,7 +1267,11 @@ unsafe fn analyze_closure(
                 ret_ty: rt,
                 self_sym,
                 guard_syms,
+                free_scalars,
+                free_var_reads,
                 self_calls,
+                sub_calls,
+                sub_callee_guards,
                 reg_types_before,
             });
         }
@@ -1119,6 +1375,26 @@ unsafe fn compile_closure(
     plan: &ClosurePlan,
     cfg: super::Config,
 ) -> Option<CompiledClosure> {
+    // Compile any non-self pure sub-callees BEFORE touching `inner.cl_ctx`, and
+    // derive `sub_callees` guards directly from the emitted children so cached
+    // children can never drift from parent guards.
+    let mut sub_func_ids: HashMap<usize, FuncId> = HashMap::with_capacity(plan.sub_calls.len());
+    let mut emitted_sub_callees: Vec<SubCalleeGuard> = Vec::with_capacity(plan.sub_calls.len());
+    for (&pc, sc) in &plan.sub_calls {
+        // SAFETY: `sc.fun` and `sc.code` are live objects of this isolate.
+        let pc_compiled =
+            unsafe { compile_pure_callee(inner, cx, sc.fun, sc.code, sc.code_stamp, sc.nargs, &sc.arg_types, cfg) }?;
+        sub_func_ids.insert(pc, pc_compiled.func_id);
+        emitted_sub_callees.push(SubCalleeGuard {
+            sym: sc.sym,
+            code_stamp: sc.code_stamp,
+            self_sym: pc_compiled.self_sym,
+            guard_syms: pc_compiled.guard_syms,
+            free_scalars: pc_compiled.free_scalars,
+            sub_callees: pc_compiled.sub_callees,
+        });
+    }
+
     // SAFETY: `code` is a live code object.
     let v = unsafe { View::of(code) };
     let ptr_ty = inner.module_mut().target_config().pointer_type();
@@ -1140,6 +1416,10 @@ unsafe fn compile_closure(
     inner.cl_ctx.func.signature = sig;
 
     let self_ref: FuncRef = inner.module.as_mut().unwrap().declare_func_in_func(func_id, &mut inner.cl_ctx.func);
+    let sub_refs: HashMap<usize, FuncRef> = sub_func_ids
+        .into_iter()
+        .map(|(pc, fid)| (pc, inner.module.as_mut().unwrap().declare_func_in_func(fid, &mut inner.cl_ctx.func)))
+        .collect();
     let poll_ref =
         inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.poll_check, &mut inner.cl_ctx.func);
     let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
@@ -1261,24 +1541,26 @@ unsafe fn compile_closure(
 
             match ins.op {
                 Op::LdScalar | Op::LdConst => {
-                    // SAFETY: plain scalar constant.
+                    // SAFETY: plain scalar constant or `R_NilValue`.
                     unsafe {
                         let k = v.k(ins.e);
-                        let d = k.inline_data();
-                        match k.typ() {
-                            REALSXP => {
-                                let c = fb.ins().f64const(*(d as *const f64));
-                                write_reg(&mut fb, ins.a, JType::Real, c);
+                        if k != cx.nil().sexp() {
+                            let d = k.inline_data();
+                            match k.typ() {
+                                REALSXP => {
+                                    let c = fb.ins().f64const(*(d as *const f64));
+                                    write_reg(&mut fb, ins.a, JType::Real, c);
+                                }
+                                INTSXP => {
+                                    let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                    write_reg(&mut fb, ins.a, JType::Int, c);
+                                }
+                                LGLSXP => {
+                                    let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                    write_reg(&mut fb, ins.a, JType::Lgl, c);
+                                }
+                                _ => {}
                             }
-                            INTSXP => {
-                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
-                                write_reg(&mut fb, ins.a, JType::Int, c);
-                            }
-                            LGLSXP => {
-                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
-                                write_reg(&mut fb, ins.a, JType::Lgl, c);
-                            }
-                            _ => {}
                         }
                     }
                     if ins.fl & F_VIS != 0 {
@@ -1288,10 +1570,19 @@ unsafe fn compile_closure(
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::GetVar => {
-                    let sidx = ins.f as usize - 1;
-                    let ty = plan.slot_types[sidx].unwrap();
-                    let val = fb.use_var(slot_vars[sidx].unwrap());
-                    write_reg(&mut fb, ins.a, ty, val);
+                    if ins.f == 0 {
+                        let (ty, raw) = plan.free_var_reads[&pc];
+                        let val = match ty {
+                            JType::Real => fb.ins().f64const(f64::from_bits(raw)),
+                            _ => fb.ins().iconst(types::I32, raw as u32 as i32 as i64),
+                        };
+                        write_reg(&mut fb, ins.a, ty, val);
+                    } else {
+                        let sidx = ins.f as usize - 1;
+                        let ty = plan.slot_types[sidx].unwrap();
+                        let val = fb.use_var(slot_vars[sidx].unwrap());
+                        write_reg(&mut fb, ins.a, ty, val);
+                    }
                     if ins.fl & F_VIS != 0 {
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
@@ -1309,8 +1600,12 @@ unsafe fn compile_closure(
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::Call => {
-                    // Self-recursive direct native call!
-                    let exprs = &plan.self_calls[&pc];
+                    // Direct native call (either self-recursive or to another pure scalar closure).
+                    let (target_ref, exprs, call_ret_ty) = if let Some(sc) = plan.sub_calls.get(&pc) {
+                        (sub_refs[&pc], &sc.args, sc.ret_ty)
+                    } else {
+                        (self_ref, &plan.self_calls[&pc], plan.ret_ty)
+                    };
                     let mut call_args = [fb.ins().iconst(types::I64, 0); MAX_ARGS];
                     for (k, ex) in exprs.iter().enumerate() {
                         let val =
@@ -1320,27 +1615,27 @@ unsafe fn compile_closure(
                             _ => fb.ins().uextend(types::I64, val),
                         };
                     }
-                    // Decrement depth_budget around recursive call.
+                    // Decrement depth_budget around native call.
                     let cur_b = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_DEPTH_BUDGET);
                     let dec_b = fb.ins().iadd_imm_s(cur_b, -1);
                     fb.ins().store(MemFlagsData::trusted(), dec_b, ctx_ptr, OFF_CTX_DEPTH_BUDGET);
                     let call =
-                        fb.ins().call(self_ref, &[ctx_ptr, call_args[0], call_args[1], call_args[2], call_args[3]]);
+                        fb.ins().call(target_ref, &[ctx_ptr, call_args[0], call_args[1], call_args[2], call_args[3]]);
                     let res_raw = fb.inst_results(call)[0];
                     fb.ins().store(MemFlagsData::trusted(), cur_b, ctx_ptr, OFF_CTX_DEPTH_BUDGET);
 
-                    // Propagate bail if recursive call bailed.
+                    // Propagate bail if callee bailed.
                     let st = fb.ins().load(types::I8, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_STATUS);
                     let bailed = fb.ins().icmp_imm_s(IntCC::NotEqual, st, STATUS_OK as i64);
                     let ok_blk = fb.create_block();
                     fb.ins().brif(bailed, bail_blk, &[], ok_blk, &[]);
                     fb.switch_to_block(ok_blk);
 
-                    let res_val = match plan.ret_ty {
+                    let res_val = match call_ret_ty {
                         JType::Real => fb.ins().bitcast(types::F64, MemFlagsData::new(), res_raw),
                         _ => fb.ins().ireduce(types::I32, res_raw),
                     };
-                    write_reg(&mut fb, ins.a, plan.ret_ty, res_val);
+                    write_reg(&mut fb, ins.a, call_ret_ty, res_val);
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::Arith => {
@@ -1542,7 +1837,7 @@ unsafe fn compile_closure(
                     fb.def_var(vis_var, vv);
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
-                Op::Clear | Op::ClearRange | Op::Nop => {
+                Op::Clear | Op::ClearRange | Op::Nop | Op::Loop | Op::LoopEnd => {
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -1602,6 +1897,8 @@ unsafe fn compile_closure(
         ret_ty: plan.ret_ty,
         self_sym: plan.self_sym,
         guard_syms: plan.guard_syms.clone(),
+        free_scalars: plan.free_scalars.clone(),
+        sub_callees: emitted_sub_callees,
         watched: cx.watched_changes(),
     })
 }
