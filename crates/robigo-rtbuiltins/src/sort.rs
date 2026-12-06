@@ -71,7 +71,15 @@ fn ccmp(x: Rcomplex, y: Rcomplex, nalast: bool) -> i32 {
 
 /// `scmp`: NA, the same CHARSXP, then `Scollate`.
 // R: sort.c:scmp
-fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, loc: Locale, icu_ov: bool) -> Result<i32, CollateError> {
+fn scmp(
+    x: Char<'_>,
+    y: Char<'_>,
+    nalast: bool,
+    na: Char<'_>,
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<i32, CollateError> {
     if x == na && y == na {
         return Ok(0);
     }
@@ -84,7 +92,7 @@ fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, loc: Locale, icu_o
     if x == y {
         return Ok(0);
     }
-    collate(x, y, loc, icu_ov)
+    collate(x, y, loc, icu_ov, custom)
 }
 
 /// `ssort(x, n)` of native strings given as bytes (platform.c's
@@ -94,17 +102,27 @@ fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, loc: Locale, icu_o
 /// partially permuted with one element emptied: the caller discards it.
 // R: sort.c:ssort, sort_body
 pub fn ssort_native(x: &mut [Vec<u8>], loc: Locale) -> Result<(), CollateError> {
-    ssort_native_with(x, loc, false)
+    ssort_native_custom(x, loc, false, None)
 }
 
 /// `ssort_native` honoring an explicit `icuSetCollate(locale = ...)` override.
 pub fn ssort_native_with(x: &mut [Vec<u8>], loc: Locale, icu_ov: bool) -> Result<(), CollateError> {
+    ssort_native_custom(x, loc, icu_ov, None)
+}
+
+/// `ssort_native` honoring an explicit `icuSetCollate` override and optional custom ICU collator.
+pub fn ssort_native_custom(
+    x: &mut [Vec<u8>],
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<(), CollateError> {
     let cmp = |a: &[u8], b: &[u8]| -> Result<i32, CollateError> {
         if a == b {
             return Ok(0);
         }
         let e = robigo_text::Enc::Native;
-        Ok(text::scollate_with(robigo_text::Str::new(a, e), robigo_text::Str::new(b, e), loc, icu_ov)? as i32)
+        Ok(text::scollate_custom(robigo_text::Str::new(a, e), robigo_text::Str::new(b, e), loc, icu_ov, custom)? as i32)
     };
     let n = x.len();
     let mut h = 1;
@@ -127,8 +145,14 @@ pub fn ssort_native_with(x: &mut [Vec<u8>], loc: Locale, icu_ov: bool) -> Result
 }
 
 /// `Scollate(x, y)` as -1, 0 or 1.
-fn collate(x: Char<'_>, y: Char<'_>, loc: Locale, icu_ov: bool) -> Result<i32, CollateError> {
-    Ok(text::scollate_with(crate::coerce::text(x), crate::coerce::text(y), loc, icu_ov)? as i32)
+fn collate(
+    x: Char<'_>,
+    y: Char<'_>,
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<i32, CollateError> {
+    Ok(text::scollate_custom(crate::coerce::text(x), crate::coerce::text(y), loc, icu_ov, custom)? as i32)
 }
 
 /// A key's data as the comparisons read it (a logical's as its ints).
@@ -155,6 +179,7 @@ impl<'g> Key<'g> {
 
     /// `x[i]` against `x[j]` with `icmp`, `rcmp`, `ccmp` or `scmp`;
     /// `UNIMPLEMENTED_TYPE(func)` for another type.
+    #[allow(clippy::too_many_arguments)]
     fn cmp(
         &self,
         i: usize,
@@ -163,13 +188,14 @@ impl<'g> Key<'g> {
         na: Char<'_>,
         loc: Locale,
         icu_ov: bool,
+        custom: Option<&robigo_rtcore::icu::Collator>,
         func: &'static str,
     ) -> Result<i32, CmpErr> {
         Ok(match self {
             Key::Int(x) => icmp(x[i], x[j], nalast),
             Key::Real(x) => rcmp(x[i], x[j], nalast),
             Key::Cplx(x) => ccmp(x[i], x[j], nalast),
-            Key::Str(x) => scmp(x[i], x[j], nalast, na, loc, icu_ov)?,
+            Key::Str(x) => scmp(x[i], x[j], nalast, na, loc, icu_ov, custom)?,
             Key::Other(t) => return Err(CmpErr::Type(t, func)),
         })
     }
@@ -210,7 +236,14 @@ fn unimplemented_type(cx: &mut Cx, t: &str, func: &str) -> RError {
 /// removes them): GNU R's loops over one region, its `INT_MIN` and `-Inf`
 /// barrier values included.
 // R: sort.c:isUnsorted
-fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, loc: Locale, icu_ov: bool) -> Result<bool, CmpErr> {
+fn is_unsorted(
+    x: Ref<'_>,
+    strictly: bool,
+    na: Char<'_>,
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<bool, CmpErr> {
     let n = crate::coerce::xlength(x);
     if n < 2 {
         return Ok(false);
@@ -243,7 +276,7 @@ fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, loc: Locale, icu_ov: bo
             let v = v.as_slice().unwrap_or(&[]);
             let c = if strictly { 0 } else { 1 };
             for w in v.windows(2) {
-                if scmp(w[0], w[1], true, na, loc, icu_ov)? >= c {
+                if scmp(w[0], w[1], true, na, loc, icu_ov, custom)? >= c {
                     return Ok(true);
                 }
             }
@@ -302,7 +335,8 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             if xv.sexptype() == STRSXP && xv.len().unwrap_or(0) > 1 {
                 crate::text::mark_icu_used(cx);
             }
-            is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale(), cx.icu_override())
+            let custom = cx.icu_collator();
+            is_unsorted(xv, strictly != 0, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref())
         };
         return match r {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
@@ -445,9 +479,16 @@ enum Vals {
 /// `sortVector(s, decreasing)`: nothing for fewer than two values or,
 /// increasing, when `isUnsorted(s, FALSE)` says it is sorted.
 // R: sort.c:sortVector, R_isort2, R_rsort2, R_csort2, ssort2
-fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, loc: Locale, icu_ov: bool) -> Result<Vals, CmpErr> {
+fn sort_vector(
+    x: Ref<'_>,
+    decreasing: bool,
+    na: Char<'_>,
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<Vals, CmpErr> {
     let n = crate::coerce::xlength(x);
-    let sort = n >= 2 && (decreasing || is_unsorted(x, false, na, loc, icu_ov)?);
+    let sort = n >= 2 && (decreasing || is_unsorted(x, false, na, loc, icu_ov, custom)?);
     Ok(match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let Key::Int(v) = Key::of(x) else { unreachable!() };
@@ -482,7 +523,7 @@ fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, loc: Locale, icu_ov: 
             let mut p: Vec<usize> = (0..n).collect();
             if sort {
                 sort2(&mut p, |&a, &b| {
-                    let c = scmp(v[a], v[b], true, na, loc, icu_ov)?;
+                    let c = scmp(v[a], v[b], true, na, loc, icu_ov, custom)?;
                     Ok::<_, CmpErr>(if decreasing { c < 0 } else { c > 0 })
                 })?;
             }
@@ -701,7 +742,8 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if t == STRSXP && x.len().unwrap_or(0) > 1 {
         crate::text::mark_icu_used(cx);
     }
-    let vals = match sort_vector(x, decreasing, cx.na_string(), cx.locale(), cx.icu_override()) {
+    let custom = cx.icu_collator();
+    let vals = match sort_vector(x, decreasing, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref()) {
         Ok(v) => v,
         Err(e) => return Err(e.raise(cx, call)),
     };
@@ -909,6 +951,7 @@ fn rank_strings(x: &[Char<'_>], na: Char<'_>, loc: Locale, icu_ov: bool) -> Resu
 /// `orderVector(indx, n, key, nalast, decreasing, listgreater)`: the
 /// keys in turn (`nalast ^ decreasing` placing NAs), the index last.
 // R: sort.c:orderVector, listgreater
+#[allow(clippy::too_many_arguments)]
 fn order_vector(
     indx: &mut [usize],
     keys: &[Key<'_>],
@@ -917,6 +960,7 @@ fn order_vector(
     na: Char<'_>,
     loc: Locale,
     icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
 ) -> Result<(), CmpErr> {
     let n = indx.len();
     if n < 2 {
@@ -969,7 +1013,7 @@ fn order_vector(
     let greater = |i: usize, j: usize| -> Result<bool, CmpErr> {
         let mut c = -1;
         for k in keys {
-            c = k.cmp(i, j, nl, na, loc, icu_ov, "listgreater")?;
+            c = k.cmp(i, j, nl, na, loc, icu_ov, custom, "listgreater")?;
             if decreasing {
                 c = -c;
             }
@@ -1003,6 +1047,7 @@ fn order_vector(
 /// atomic `key`: the NAs to one end first, then the rest by value, the
 /// index breaking ties.
 // R: sort.c:orderVector1
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn order_vector1(
     indx: &mut [usize],
     key: Ref<'_>,
@@ -1011,6 +1056,7 @@ pub(crate) fn order_vector1(
     na: Char<'_>,
     loc: Locale,
     icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
 ) -> Result<(), CmpErr> {
     let n = indx.len();
     if n < 2 {
@@ -1040,13 +1086,14 @@ pub(crate) fn order_vector1(
             lo += numna;
         }
     }
-    order_values(indx, lo, hi, &k, decreasing, loc, icu_ov)
+    order_values(indx, lo, hi, &k, decreasing, loc, icu_ov, custom)
 }
 
 /// `orderVector1`'s sort of `indx[lo..=hi]` by the values of an atomic key
 /// (its typed `less` macros: plain `<`/`>` on numbers, `ccmp(, , 0)`,
 /// `Scollate` with no NA check: under `rank` NAs are not moved first).
 // R: sort.c:orderVector1
+#[allow(clippy::too_many_arguments)]
 fn order_values(
     indx: &mut [usize],
     lo: usize,
@@ -1055,6 +1102,7 @@ fn order_values(
     decreasing: bool,
     loc: Locale,
     icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
 ) -> Result<(), CmpErr> {
     let t = first_inc(hi - lo + 1);
     match k {
@@ -1070,7 +1118,7 @@ fn order_values(
             Ok(if decreasing { c < 0 || eq } else { c > 0 || eq })
         }),
         Key::Str(x) => sort2_with_index(indx, lo, hi, t, |a, b| {
-            let c = collate(x[a], x[b], loc, icu_ov)?;
+            let c = collate(x[a], x[b], loc, icu_ov, custom)?;
             Ok(if decreasing { c < 0 || (c == 0 && a > b) } else { c > 0 || (c == 0 && a > b) })
         }),
         Key::Other(t) => Err(CmpErr::Type(t, "greater")),
@@ -1111,12 +1159,12 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let n = n.unwrap_or(0);
     let mut indx: Vec<usize> = (0..n).collect();
     if n != 0 {
-        let (na, loc, icu_ov) = (cx.na_string(), cx.locale(), cx.icu_override());
+        let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
         let r = if nkeys == 1 {
-            order_vector1(&mut indx, args.get(cx, 2), nalast, decreasing, na, loc, icu_ov)
+            order_vector1(&mut indx, args.get(cx, 2), nalast, decreasing, na, loc, icu_ov, custom.as_deref())
         } else {
             let keys: Vec<Key<'_>> = (0..nkeys).map(|k| Key::of(args.get(cx, 2 + k))).collect();
-            order_vector(&mut indx, &keys, nalast, decreasing, na, loc, icu_ov)
+            order_vector(&mut indx, &keys, nalast, decreasing, na, loc, icu_ov, custom.as_deref())
         };
         if let Err(e) = r {
             return Err(e.raise(cx, call));
@@ -1218,11 +1266,11 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                 eq.push(gt_call(cx, x, indx[w], indx[w + 1], env)? == 0);
             }
         } else {
-            let (na, loc, icu_ov) = (cx.na_string(), cx.locale(), cx.icu_override());
+            let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
             let k = Key::of(x.bind(cx));
-            let r = order_values(&mut indx, 0, n - 1, &k, false, loc, icu_ov).and_then(|()| {
+            let r = order_values(&mut indx, 0, n - 1, &k, false, loc, icu_ov, custom.as_deref()).and_then(|()| {
                 (0..n - 1)
-                    .map(|w| Ok(k.cmp(indx[w], indx[w + 1], true, na, loc, icu_ov, "equal")? == 0))
+                    .map(|w| Ok(k.cmp(indx[w], indx[w + 1], true, na, loc, icu_ov, custom.as_deref(), "equal")? == 0))
                     .collect::<Result<Vec<bool>, CmpErr>>()
             });
             match r {
@@ -1288,7 +1336,7 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     }
     let x = args.get(cx, 0);
     let t = x.sexptype();
-    let (na, loc, icu_ov) = (cx.na_string(), cx.locale(), cx.icu_override());
+    let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
     let mut vals = match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let Key::Int(v) = Key::of(x) else { unreachable!() };
@@ -1303,8 +1351,9 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         View::Str(v) => v.as_slice().unwrap_or(&[]),
         _ => &[],
     };
-    let mut cmp_str =
-        |a: usize, b: usize| -> Result<i32, CmpErr> { Ok(scmp(strs[a], strs[b], true, na, loc, icu_ov)?) };
+    let mut cmp_str = |a: usize, b: usize| -> Result<i32, CmpErr> {
+        Ok(scmp(strs[a], strs[b], true, na, loc, icu_ov, custom.as_deref())?)
+    };
     if let Err(e) = psort0(&mut vals, &mut cmp_str, 0, n as isize - 1, &ind) {
         return Err(e.raise(cx, call));
     }

@@ -426,12 +426,26 @@ fn relop_int_vec(op: RelOp, p: &[i32], q: &[i32], out: &mut [Lgl]) {
 fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     enum N<'a> {
         I(std::borrow::Cow<'a, [i32]>),
-        R(&'a [f64]),
+        R(std::borrow::Cow<'a, [f64]>),
     }
     fn num<'a>(r: Ref<'a>) -> N<'a> {
+        let alt = r.is_altrep();
         match r.view() {
-            View::Real(v) => N::R(v.as_slice().unwrap()),
-            View::Raw(v) => N::I(v.as_slice().unwrap().iter().map(|&b| b as i32).collect::<Vec<_>>().into()),
+            View::Real(v) => {
+                if !alt && let Some(s) = v.as_slice() {
+                    N::R(s.into())
+                } else {
+                    N::R((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>().into())
+                }
+            }
+            View::Raw(v) => N::I((0..v.len()).map(|i| v.get(i) as i32).collect::<Vec<_>>().into()),
+            View::Int(v) => {
+                if !alt && let Some(s) = v.as_slice() {
+                    N::I(s.into())
+                } else {
+                    N::I((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>().into())
+                }
+            }
             _ => N::I(r.as_ints().unwrap_or(&[]).into()),
         }
     }
@@ -460,9 +474,19 @@ fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
 fn cplx_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
     let cplx = |r: Ref<'_>| -> Vec<Rcomplex> {
         match r.view() {
-            View::Cplx(v) => v.as_slice().unwrap().to_vec(),
-            View::Real(v) => v.as_slice().unwrap().iter().map(|&re| Rcomplex { r: re, i: 0.0 }).collect(),
-            View::Raw(v) => v.as_slice().unwrap().iter().map(|&b| Rcomplex { r: b as f64, i: 0.0 }).collect(),
+            View::Cplx(v) => (0..v.len()).map(|i| v.get(i)).collect(),
+            View::Real(v) => (0..v.len()).map(|i| Rcomplex { r: v.get(i), i: 0.0 }).collect(),
+            View::Raw(v) => (0..v.len()).map(|i| Rcomplex { r: v.get(i) as f64, i: 0.0 }).collect(),
+            View::Int(v) => (0..v.len())
+                .map(|i| {
+                    let x = v.get(i);
+                    if x == NA_LOGICAL {
+                        Rcomplex { r: robigo_numerics::NA_REAL, i: 0.0 }
+                    } else {
+                        Rcomplex { r: x as f64, i: 0.0 }
+                    }
+                })
+                .collect(),
             _ => r
                 .as_ints()
                 .unwrap_or(&[])
@@ -505,6 +529,8 @@ fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, 
     let a = Strings::of(cx, x).map_err(|e| StrErr::Coerce(e.message()))?;
     let b = Strings::of(cx, y).map_err(|e| StrErr::Coerce(e.message()))?;
     let loc = cx.locale();
+    let icu_ov = cx.icu_override();
+    let custom = cx.icu_collator();
     let n = result_len(a.len(), b.len());
     let mut out = vec![0; n];
     let (n1, n2) = (a.len(), b.len());
@@ -518,7 +544,7 @@ fn string_relop(cx: &Cx, op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Result<Vec<i32>, 
                 _ if a.same_char(i1, &b, i2) => op.on_equal() as i32,
                 _ => {
                     crate::text::mark_icu_used(cx);
-                    op.on_order(text::scollate_with(s, t, loc, cx.icu_override())?) as i32
+                    op.on_order(text::scollate_custom(s, t, loc, icu_ov, custom.as_deref())?) as i32
                 }
             },
         };

@@ -1652,6 +1652,15 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             } else {
                 code.bind(cx).sexp()
             };
+            // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
+            // (context entry already saved the caller's srcref and pops restore it).
+            let op_ref = a.op.bind(cx);
+            let op_sr = if robigo_rtbuiltins::attrib::has_attrib(op_ref) {
+                robigo_rtbuiltins::attrib::get_value(op_ref, b"srcref").unwrap_or_else(|| cx.nil())
+            } else {
+                cx.nil()
+            };
+            cx.set_srcref(op_sr);
             // (a scalar may come back unboxed when compiled code made
             // the call: its register takes it so)
             vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
@@ -1713,7 +1722,7 @@ fn call_left<const EXEC: bool>(
     res: Root<'_>,
 ) -> RResult<()> {
     if cx.exit_info(&e).kind == robigo_rtcore::ExitKind::Exec {
-        return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise, res);
+        return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise, res, None);
     }
     // a jump past the call: GNU R's cleanup does not run
     cx.end_call(newrho, false);
@@ -2943,7 +2952,11 @@ fn apply_in_debug<const GENERIC: bool, const EXEC: bool>(
         st.end_early(cx, newrho);
         if let Err(e) = r {
             let l = if a.unpromise && matches!(src, Source::List) { arglist } else { None };
-            return call_left::<EXEC>(cx, e, newrho, l, res);
+            if cx.exit_info(&e).kind == robigo_rtcore::ExitKind::Exec {
+                return crate::tailcall::landed::<EXEC>(cx, e, newrho, l, res, Some((a.call, a.rho)));
+            }
+            cx.end_call(newrho, false);
+            return Err(e);
         }
         crate::debug::debug_exit_closure(cx, a.call, a.rho)?;
         let nil = cx.nil().sexp();

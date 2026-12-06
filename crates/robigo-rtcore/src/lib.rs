@@ -243,6 +243,7 @@ mod frames;
 mod fresh;
 mod handle;
 mod hooks;
+pub mod icu;
 mod index_cache;
 mod isolate;
 pub mod lapack;

@@ -697,7 +697,8 @@ pub fn do_listfiles(
         let len = pb.len();
         lf.list(cx, &mut pb, if fullnames != 0 { 0 } else { len }, len, &mut ans, dir)?;
     }
-    if let Err(e) = robigo_rtbuiltins::sort::ssort_native_with(&mut ans, loc, cx.icu_override()) {
+    let custom = cx.icu_collator();
+    if let Err(e) = robigo_rtbuiltins::sort::ssort_native_custom(&mut ans, loc, cx.icu_override(), custom.as_deref()) {
         let d = e.diag(Some(call));
         return Err(cx.raise(d));
     }
@@ -1192,10 +1193,21 @@ pub fn do_capabilities(
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "capabilities", 0, true)?;
-    const CAPS: &[(&[u8], bool)] = &[
-        (b"jpeg", false),
-        (b"png", false),
-        (b"tiff", false),
+    let (has_cairo, has_jpeg, has_png, has_tiff) = std::env::var_os("R_HOME")
+        .map(|h| {
+            let dir = std::path::Path::new(&h).join("library/grDevices/libs");
+            if !dir.join("cairo.so").exists() {
+                return (false, false, false, false);
+            }
+            let caps = std::fs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
+            let has = |name: &str| caps.lines().any(|l| l == name);
+            (true, has("jpeg"), has("png"), has("tiff"))
+        })
+        .unwrap_or((false, false, false, false));
+    let caps: [(&[u8], bool); 19] = [
+        (b"jpeg", has_jpeg),
+        (b"png", has_png),
+        (b"tiff", has_tiff),
         (b"tcltk", false),
         (b"X11", false),
         (b"aqua", false),
@@ -1208,16 +1220,16 @@ pub fn do_capabilities(
         (b"NLS", false),
         (b"Rprof", false),
         (b"profmem", false),
-        (b"cairo", false),
+        (b"cairo", has_cairo),
         (b"ICU", true),
         (b"long.double", cfg!(target_arch = "x86_64")),
         (b"libcurl", true),
     ];
-    let vals: Vec<robigo_rtcore::Lgl> = CAPS.iter().map(|&(_, v)| robigo_rtcore::Lgl(v as i32)).collect();
+    let vals: Vec<robigo_rtcore::Lgl> = caps.iter().map(|&(_, v)| robigo_rtcore::Lgl(v as i32)).collect();
     cx.build(out, |cx| {
         let mut ans = cx.alloc_copy(&vals)?;
-        let mut nms = cx.alloc_vector::<Char<'_>>(CAPS.len())?;
-        for (i, &(name, _)) in CAPS.iter().enumerate() {
+        let mut nms = cx.alloc_vector::<Char<'_>>(caps.len())?;
+        for (i, &(name, _)) in caps.iter().enumerate() {
             nms.set(i, cx.mk_char(name, Encoding::Native)?);
         }
         let attr = cx.cons_tagged(nms.finish().into(), cx.nil(), cx.sym(robigo_rtcore::RSym::Names))?;

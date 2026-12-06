@@ -4131,6 +4131,16 @@ impl<'g> Comp<'g> {
                     let prev_srcref = self.cur_srcref;
                     // (at the start too: the guard's evaluation tick before
                     // it may run R code, a finalizer)
+                    let sr_save = if block_srcrefs.is_some() {
+                        let r = self.alloc();
+                        let mut ins = Ins::new(Op::SetSrcref);
+                        ins.a = r;
+                        ins.g = 0;
+                        self.emit(ins);
+                        Some(r)
+                    } else {
+                        None
+                    };
                     if live {
                         resumes.push(self.resume(e, NO_REG, dst, d + 1, block_sr, block_k)?);
                     }
@@ -4147,6 +4157,10 @@ impl<'g> Comp<'g> {
                                 .as_vector::<robigo_rtcore::Ref<'_>>()
                                 .and_then(|v| (i + 1 < v.len()).then(|| v.get(i + 1).sexp()));
                             self.cur_srcref = sref;
+                            let mut ins = Ins::new(Op::SetSrcref);
+                            ins.g = 1;
+                            ins.e = sref.map_or(0, |sr| self.k(sr) + 1);
+                            self.emit(ins);
                         }
                         if i + 1 == n {
                             self.expr_at(st, dst, d + 1, p, tail)?;
@@ -4183,6 +4197,14 @@ impl<'g> Comp<'g> {
                     let end = self.pc();
                     for at in resumes {
                         self.patch(at, end);
+                    }
+                    if let Some(r) = sr_save {
+                        let mut ins = Ins::new(Op::SetSrcref);
+                        ins.b = r;
+                        ins.g = 2;
+                        self.emit(ins);
+                        self.clear(r);
+                        self.free_to(r);
                     }
                 }
                 Special::If => {

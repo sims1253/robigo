@@ -289,8 +289,7 @@ fn replicate<'g>(
 ) -> Result<Ref<'g>, NeedGc> {
     macro_rules! plain {
         ($t:ty, $v:expr) => {{
-            let v = $v.as_slice().unwrap();
-            let mut r = cx.alloc_with::<$t>(len, |k| v[src(k)])?;
+            let mut r = cx.alloc_with::<$t>(len, |k| $v.get(src(k)))?;
             a.apply(cx, &mut r)?;
             r.finish().into()
         }};
@@ -440,10 +439,8 @@ fn rep_count(cx: &mut Cx, v: Option<Root<'_>>) -> RResult<Option<f64>> {
 }
 
 fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<'_>) -> RResult<()> {
-    // rep3 and rep4 read `x` and `times` through INTEGER and REAL, which
-    // expand one of robigo's compact sequences
-    // R: seq.c:rep3, seq.c:rep4
-    cx.materialize_args(args)?;
+    // R: seq.c:rep3, seq.c:rep4 — read `x` by element so huge compact sequences
+    // fail on the output vector's allocation size rather than expanding `x`.
     let m = crate::util::match_args(cx, call, &["x", "times", "length.out", "each", "..."], args)?;
     fn arg<'g>(cx: &'g Cx, m: &crate::util::Matched, args: Args<'_>, k: usize) -> Option<Ref<'g>> {
         m.formals[k].map(|i| args.get(cx, i)).filter(|v| *v != cx.missing_arg())
@@ -545,10 +542,13 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
             };
             let vals: Vec<f64> = match tv.bind(cx).view() {
                 View::Null => vec![1.0],
-                View::Real(v) => v.as_slice().unwrap().to_vec(),
-                View::Int(v) => {
-                    v.as_slice().unwrap().iter().map(|&i| if i == i32::MIN { f64::NAN } else { i as f64 }).collect()
-                }
+                View::Real(v) => (0..v.len()).map(|i| v.get(i)).collect(),
+                View::Int(v) => (0..v.len())
+                    .map(|i| {
+                        let x = v.get(i);
+                        if x == i32::MIN { f64::NAN } else { x as f64 }
+                    })
+                    .collect(),
                 _ => unreachable!("robigo: coerced to a number"),
             };
             let bad = |t: f64| t.is_nan() || t <= -1.0 || t >= XMAX + 1.0;
@@ -711,7 +711,11 @@ fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
         // coerceVector(ncopy, REALSXP), with its warnings
         let t = cx.scope(|cx, s| {
             let t = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, ncopy, REALSXP, o))?;
-            Ok(t.bind(cx).as_vector::<f64>().and_then(|t| t.as_slice().map(|s| s.to_vec())))
+            let r = t.bind(cx);
+            if r.is_package_altrep() {
+                return Ok(None);
+            }
+            Ok(r.as_vector::<f64>().map(|v| (0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>()))
         })?;
         let Some(t) = t else {
             return Err(crate::util::not_yet(cx, None, "rep.int() with a package ALTREP 'times'"));
@@ -727,7 +731,10 @@ fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
         }
         (times, sna)
     } else {
-        let t = ncopy.bind(cx).as_ints().unwrap().to_vec();
+        let t: Vec<i32> = match ncopy.bind(cx).view() {
+            View::Int(v) => (0..v.len()).map(|i| v.get(i)).collect(),
+            _ => unreachable!("INTSXP"),
+        };
         let mut times = Vec::with_capacity(t.len());
         let mut sna = 0.0f64;
         for x in t {

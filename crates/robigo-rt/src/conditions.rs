@@ -1108,9 +1108,8 @@ fn jump_to_top_ex(
 /// records have none yet (`keep.source` is not honored), and one that has
 /// is refused rather than dropped.
 // R: errors.c:R_GetTracebackOnly
-fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Vec<Root<'s>>> {
+fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Vec<(Root<'s>, Root<'s>)>> {
     let mut v = Vec::new();
-    let mut has_srcref = false;
     let mut c = Some(cx.global_context());
     while let Some(r) = c {
         if r.callflag() == ctxt::TOPLEVEL {
@@ -1120,17 +1119,12 @@ fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Ve
             if skip > 0 {
                 skip -= 1;
             } else {
-                has_srcref |= r.srcref().sexptype() != NILSXP;
-                v.push(r.call());
+                v.push((r.call(), r.srcref()));
             }
         }
         c = r.next();
     }
-    let v: Vec<Root<'s>> = v.into_iter().map(|c| s.root(cx, c)).collect();
-    if has_srcref {
-        return Err(robigo_rtbuiltins::util::not_yet(cx, None, "a traceback of calls with srcrefs"));
-    }
-    Ok(v)
+    Ok(v.into_iter().map(|(c, sr)| (s.root(cx, c), s.root(cx, sr))).collect())
 }
 
 /// `.Traceback`: the calls of the function and builtin records, each
@@ -1140,12 +1134,18 @@ fn save_traceback(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
         let calls = traceback_calls(cx, s, 0)?;
         let mut dups = Vec::with_capacity(calls.len());
-        for c in &calls {
+        for (c, sr) in &calls {
             let o = s.out(cx);
             let r = o.root();
             // (GNU R duplicates deeply; a shallow copy shares the
             // arguments, which nothing here writes)
             cx.shallow_duplicate(*c, o)?;
+            if sr.bind(cx).sexptype() != NILSXP {
+                let sro = s.out(cx);
+                let srr = sro.root();
+                cx.shallow_duplicate(*sr, sro)?;
+                robigo_rtbuiltins::attrib::set_attrib(cx, r, b"srcref", srr)?;
+            }
             dups.push(r);
         }
         let o = s.out(cx);
@@ -1176,21 +1176,32 @@ pub fn do_traceback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     }
     cx.scope(|cx, s| {
         let calls = traceback_calls(cx, s, skip as usize)?;
-        let mut lines = Vec::with_capacity(calls.len());
-        for c in &calls {
+        let mut items = Vec::with_capacity(calls.len());
+        for (c, sr) in &calls {
             // deparse1m(CAR(t), 0, DEFAULTDEPARSE)
             let d = crate::deparse::deparse1(cx, c.bind(cx), false, crate::deparse::DEFAULTDEPARSE)
                 .map_err(|m| cx.error(&m))?;
-            lines.push(d.lines);
+            let o = s.out(cx);
+            let elem = o.root();
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<Char<'_>>(d.lines.len())?;
+                for (i, line) in d.lines.iter().enumerate() {
+                    v.set(i, cx.mk_char(line, Encoding::Native)?);
+                }
+                Ok(v.finish().as_ref())
+            })?;
+            if sr.bind(cx).sexptype() != NILSXP {
+                let sro = s.out(cx);
+                let srr = sro.root();
+                cx.shallow_duplicate(*sr, sro)?;
+                robigo_rtbuiltins::attrib::set_attrib(cx, elem, b"srcref", srr)?;
+            }
+            items.push(elem);
         }
         cx.build(out, |cx| {
             let mut l = cx.nil();
-            for d in lines.iter().rev() {
-                let mut v = cx.alloc_vector::<Char<'_>>(d.len())?;
-                for (i, line) in d.iter().enumerate() {
-                    v.set(i, cx.mk_char(line, Encoding::Native)?);
-                }
-                l = cx.cons(v.finish().as_ref(), l)?;
+            for elem in items.iter().rev() {
+                l = cx.cons(elem.bind(cx), l)?;
             }
             Ok(l)
         })

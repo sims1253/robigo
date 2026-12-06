@@ -314,9 +314,12 @@ entry! {
 
     /// `do_edit(call, op, args, rho)` (src/main/edit.c; called by utils/src/stubs.c).
     // R: edit.c:do_edit
-    [4] fn do_edit(call: Sexp, op: Sexp, args: Sexp, rho: Sexp) -> Sexp => |cx, _s| {
-        let _ = (call, op, args, rho);
-        Err(not_yet(cx, "edit"))
+    [4] fn do_edit(call: Sexp, op: Sexp, args: Sexp, rho: Sexp) -> Sexp => |cx, s| {
+        let _ = (op, rho);
+        let out = s.out(cx);
+        let res = out.root();
+        robigo_rt::source::do_edit(cx, call, args, out)?;
+        Ok(res.bind(cx).sexp())
     }
 
     /// `R_EditFiles(nfile, file, title, editor)` (src/unix/sys-unix.c; called by utils/src/stubs.c).

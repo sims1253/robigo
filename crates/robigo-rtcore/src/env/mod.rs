@@ -2077,14 +2077,49 @@ impl Cx {
         Ok(())
     }
 
+    /// Append a binding to an unhashed `eval(expr, list(...))` frame, keeping
+    /// duplicate tags in order as GNU R's `NewEnvironment` does so `rm()` of
+    /// the first exposes the next.
+    // R: eval.c:do_eval -> memory.c:NewEnvironment
+    #[cold]
+    #[inline(never)]
+    pub fn append_eval_binding(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
+        let s = expect_sym(sym.bind(self));
+        let v = value.bind(self).sexp();
+        let r = expect_env(rho.bind(self));
+        self.iso().check_owns(s);
+        self.iso().check_owns(v);
+        self.iso().check_owns(r);
+        self.slot_insert_inner(sym, value, rho, false)?;
+        let iso = self.iso();
+        let (s, v, r) = (sym.bind(self).sexp(), value.bind(self).sexp(), rho.bind(self).sexp());
+        // SAFETY: rooted, live.
+        unsafe {
+            if fn_like(iso, v) {
+                bump(iso, r, s);
+            }
+        }
+        Ok(())
+    }
+
     /// A new binding in a slot frame: its shape's slot if it has one for
     /// `sym`, else an overflow slot (the block is made, or replaced by a
     /// larger one, first). Stamped as the newest binding.
     fn slot_insert(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
+        self.slot_insert_inner(sym, value, rho, true)
+    }
+
+    fn slot_insert_inner(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>, reuse: bool) -> RResult<()> {
         let iso = self.iso();
         let (s, r) = (sym.bind(self).sexp(), rho.bind(self).sexp());
-        // SAFETY: rooted, live; `r` does not bind `s` (the caller looked).
-        let free = unsafe { frame::find_slot(r, s, iso.nil).or_else(|| frame::overflow_slot(r, s, iso.nil)) };
+        // SAFETY: rooted, live.
+        let free = unsafe {
+            if reuse {
+                frame::find_slot(r, s, iso.nil).or_else(|| frame::overflow_slot(r, s, iso.nil))
+            } else {
+                frame::overflow_slot(r, s, iso.nil)
+            }
+        };
         let slot = match free {
             Some(sl) => sl,
             None => {
@@ -2603,7 +2638,11 @@ impl Cx {
                 if r.gp() & GLOBAL_FRAME != 0 {
                     flush_global_cache(iso, s);
                 }
-                if fun {
+                let exposed_fn = match loc_in_frame(iso, r, s) {
+                    Ok(Some(l)) => l.holds_fn_like(iso),
+                    _ => false,
+                };
+                if fun || exposed_fn {
                     bump(iso, r, s);
                 }
                 if write_watched(r) {

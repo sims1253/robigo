@@ -230,6 +230,12 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::ForDone | Op::Clear | Op::PpSave => reg(i.a),
             Op::ClearRange => i.a <= i.b && i.b as usize <= nregs,
             Op::Move => reg(i.a) && reg(i.b),
+            Op::SetSrcref => match i.g {
+                0 => reg(i.a),
+                1 => i.e == 0 || k(i.e - 1),
+                2 => reg(i.b),
+                _ => false,
+            },
             Op::ErrorCall => k(i.e) && k(i.f) && (i.c == 0 || k(i.c)),
             Op::SpecialFn => (i.a == NO_REG || reg(i.a)) && k(i.e) && k(i.c),
             Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => reg(i.a) && reg(i.b) && k(i.e),

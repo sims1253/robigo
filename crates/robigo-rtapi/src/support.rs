@@ -572,6 +572,39 @@ pub unsafe extern "C" fn Rf_mbcsValid(s: *const c_char) -> c_int {
     std::str::from_utf8(unsafe { CStr::from_ptr(s) }.to_bytes()).is_ok() as c_int
 }
 
+/// `Rf_utf8Valid(str)`: whether `str` is valid UTF-8.
+// R: util.c:utf8Valid
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_utf8Valid(s: *const c_char) -> c_int {
+    // SAFETY: same contract as Rf_mbcsValid.
+    unsafe { Rf_mbcsValid(s) }
+}
+
+/// `Rf_ucstoutf8(s, wc)`: encode Unicode code point `wc` as UTF-8 + NUL into `s`.
+// R: util.c:ucstoutf8
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_ucstoutf8(s: *mut c_char, wc: libc::c_uint) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let ch = char::from_u32(wc).unwrap_or('\u{FFFD}');
+    let mut buf = [0u8; 4];
+    let bytes = ch.encode_utf8(&mut buf).as_bytes();
+    // SAFETY: caller provides a buffer of at least 7 bytes (GNU R's contract).
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), s, bytes.len());
+        *s.add(bytes.len()) = 0;
+    }
+    bytes.len()
+}
+
+/// `Rf_utf8Toutf8NoPUA(s)`: pass-through UTF-8 string (no PUA remapping needed for ASCII/standard text).
+// R: util.c:utf8Toutf8NoPUA
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_utf8Toutf8NoPUA(s: *const c_char) -> *const c_char {
+    s
+}
+
 /// `Ri18n_wcwidth(c)`: column width of Unicode codepoint `c`.
 // R: main/rlocale.c:Ri18n_wcwidth
 #[unsafe(no_mangle)]
@@ -735,14 +768,35 @@ pub unsafe extern "C" fn Rf_EncodeComplex(
 
 // ---- Headless Cairo / X11 stubs ---------------------------------------------
 
-/// `R_cairoCdynload(local, now)`: Cairo module is not built in headless mode.
-// R: unix/dynload.c:R_cairoCdynload
-#[unsafe(no_mangle)]
-pub extern "C" fn R_cairoCdynload(_local: c_int, _now: c_int) -> c_int {
-    0
-}
-
 entry! {
+    /// `R_cairoCdynload(local, now)`: load `R_HOME/library/grDevices/libs/cairo.so`.
+    // R: Rdynload.c:R_cairoCdynload
+    [2] fn R_cairoCdynload(local: c_int, now: c_int) -> c_int => |cx, _s| {
+        let Some(r_home) = std::env::var("R_HOME").ok() else {
+            return Ok(0);
+        };
+        let dllpath = format!("{r_home}/library/grDevices/libs/cairo.so");
+        match crate::rdynload::add_dll(cx, &dllpath, local != 0, now != 0)? {
+            Ok(_) => Ok(1),
+            Err(m) => {
+                cx.warning(&format!("unable to load shared object '{dllpath}':\n  {m}"))?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// `R_ShowMessage(s)`: print a message line to stderr (`unix/sys-std.c:Rstd_ShowMessage`).
+    // R: unix/sys-std.c:Rstd_ShowMessage
+    [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
+        if !s.is_null() {
+            // SAFETY: non-null NUL-terminated C string.
+            let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+            cx.reprintf(bytes);
+            cx.reprintf(b"\n");
+        }
+        Ok(())
+    }
+
     /// `Rf_asRboolean(x)`: identical to `Rf_asBool(x)`, returning `Rboolean` (`c_int`).
     // R: coerce.c:asRboolean
     [1] fn Rf_asRboolean(x: Sexp) -> c_int => |cx, _s| {

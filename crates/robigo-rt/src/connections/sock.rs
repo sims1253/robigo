@@ -480,7 +480,6 @@ fn sock_common(
     );
     con.set_blocking(blocking);
     con.set_encname(&enc);
-    con.reencode = !enc.is_empty() && enc != "native.enc";
     // GNU R keeps sockets duplex regardless of mode ("rb"/"wb" only select text vs binary).
     con.set_canread(true);
     con.set_canwrite(true);

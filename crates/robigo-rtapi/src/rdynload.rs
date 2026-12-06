@@ -1279,15 +1279,12 @@ fn unload_builtin_pkg(cx: &mut Cx, name: &str) -> RResult<()> {
 
 /// `.Internal(dyn.load(x, local, now, DLLpath))`.
 // R: Rdynload.c:do_dynload, AddDLL, R_RegisterDLL
-fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    robigo_rt::prims::check_arity(cx, call, args.len(), "dyn.load", 4, true)?;
-    let Some(x) = string1(cx, args.get(cx, 0)) else {
-        return Err(cx.error("character argument expected"));
-    };
-    let local = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 1));
-    let now = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 2));
-    let path = full_dll_path(cx, call, &String::from_utf8_lossy(&x))?;
-    let builtin_pkg = crate::pkgs::is_builtin_dll_path(cx, &path);
+/// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
+// R: Rdynload.c:AddDLL
+#[cold]
+#[inline(never)]
+pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResult<Result<*const DllInfo, String>> {
+    let builtin_pkg = crate::pkgs::is_builtin_dll_path(cx, path);
     let loaded = {
         let d = dlls(cx);
         d.found.borrow_mut().clear();
@@ -1300,16 +1297,22 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else if list.len() == MAX_NUM_DLLS {
             Err("`maximal number of DLLs reached...".to_owned())
         } else if crate::pkgs::tools::is_tools_dll(path.as_bytes()) {
-            list.push(Box::new(crate::pkgs::tools::register(path.clone())));
+            list.push(Box::new(crate::pkgs::tools::register(path.to_owned())));
             Ok(list.len() - 1)
         } else if crate::pkgs::graphics::is_graphics_dll(path.as_bytes()) {
-            list.push(Box::new(DllInfo::new("graphics".to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
+            list.push(Box::new(DllInfo::new(
+                "graphics".to_owned(),
+                path.to_owned(),
+                std::ptr::null_mut(),
+                false,
+                true,
+            )));
             Ok(usize::MAX)
         } else if crate::pkgs::grid::is_grid_dll(path.as_bytes()) {
-            list.push(Box::new(crate::pkgs::grid::register(path.clone())));
+            list.push(Box::new(crate::pkgs::grid::register(path.to_owned())));
             Ok(list.len() - 1)
         } else if let Some(pkg) = builtin_pkg {
-            list.push(Box::new(DllInfo::new(pkg.to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
+            list.push(Box::new(DllInfo::new(pkg.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true)));
             Ok(usize::MAX)
         } else if let Some(pkg) = crate::pkgs::lookup_builtin_package(&path) {
             let to_routines = |entries: &[crate::pkgs::BuiltinEntry]| -> Routines {
@@ -1342,9 +1345,9 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             Ok(list.len() - 1)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
-            let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
-            flags |= if now != 0 { libc::RTLD_NOW } else { libc::RTLD_LAZY };
-            let cpath = CString::new(path.clone()).map_err(|_| "embedded nul in the path".to_owned());
+            let mut flags = if local { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
+            flags |= if now { libc::RTLD_NOW } else { libc::RTLD_LAZY };
+            let cpath = CString::new(path).map_err(|_| "embedded nul in the path".to_owned());
             match cpath {
                 Err(m) => Err(m),
                 Ok(cpath) => {
@@ -1365,11 +1368,11 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
                         })
                     } else {
                         // R_RegisterDLL: the basename without SHLIB_EXT
-                        let base = path.rsplit('/').next().unwrap_or(&path);
+                        let base = path.rsplit('/').next().unwrap_or(path);
                         let name = base.strip_suffix(".so").filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
                         // R_RegisterDLL: old-style dynamic lookup until the
                         // object's R_init_<name> says otherwise
-                        list.push(Box::new(DllInfo::new(name, path.clone(), h, true, false)));
+                        list.push(Box::new(DllInfo::new(name, path.to_owned(), h, true, false)));
                         Ok(usize::MAX)
                     }
                 }
@@ -1378,7 +1381,7 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     };
     let k = match loaded {
         Ok(k) => k,
-        Err(m) => return Err(cx.error(&format!("unable to load shared object '{path}':\n  {m}"))),
+        Err(m) => return Ok(Err(m)),
     };
     // the record AddDLL returns: boxed, so its address stays while loaded
     let rec: *const DllInfo = {
@@ -1418,6 +1421,21 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             }
         }
     }
+    Ok(Ok(rec))
+}
+
+fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::prims::check_arity(cx, call, args.len(), "dyn.load", 4, true)?;
+    let Some(x) = string1(cx, args.get(cx, 0)) else {
+        return Err(cx.error("character argument expected"));
+    };
+    let local = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 1));
+    let now = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 2));
+    let path = full_dll_path(cx, call, &String::from_utf8_lossy(&x))?;
+    let rec = match add_dll(cx, &path, local != 0, now != 0)? {
+        Ok(rec) => rec,
+        Err(m) => return Err(cx.error(&format!("unable to load shared object '{path}':\n  {m}"))),
+    };
     // SAFETY: loaded: R_init_<name> runs C that may load or unload others,
     // not this one (GNU R reads `info` the same way after the call).
     build_made(cx, out, |cx, made| dll_info(cx, unsafe { &*rec }, made))

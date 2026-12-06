@@ -1015,6 +1015,25 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     unsafe { act.set(i.a, act.get(i.b)) };
                 }
                 Op::SetVis => cx.set_visible(i.g != 0),
+                Op::SetSrcref => match i.g {
+                    // SAFETY: register `i.a`/`i.b` is a live slot of this activation;
+                    // `v.k(i.e - 1)` is a constant of the rooted code object.
+                    0 => unsafe { act.set(i.a, Slot::object(cx.srcref().sexp())) },
+                    1 => {
+                        let sr = if i.e == 0 {
+                            cx.nil()
+                        } else {
+                            // SAFETY: constant of the rooted code object.
+                            unsafe { Ref::from_sexp(v.k(i.e - 1), cx) }
+                        };
+                        cx.set_srcref(sr);
+                    }
+                    _ => {
+                        // SAFETY: register `i.b` holds the saved srcref object.
+                        let sr = unsafe { Ref::from_sexp(act.obj(i.b), cx) };
+                        cx.set_srcref(sr);
+                    }
+                },
                 Op::EvalConst => {
                     // SAFETY: a constant of the rooted code.
                     let e = unsafe { act.scratch(R_SCRATCH, v.k(i.e)) };

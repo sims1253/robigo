@@ -33,6 +33,20 @@ pub(crate) fn install(cx: &mut Cx) {
             write: robigo_rtapi_conn_write,
         },
     );
+    robigo_rt::connections::set_conn_finalizer(cx, register_builtin_conn_finalizer);
+}
+
+fn register_builtin_conn_finalizer(
+    cx: &mut Cx,
+    ncon: i32,
+    ex_ptr: robigo_rtcore::Root<'_>,
+) -> robigo_rtcore::RResult<()> {
+    cx.scope(|cx, s| {
+        let weak =
+            crate::memory::register_c_finalizer_ex(cx, s, ex_ptr, robigo_rtapi_conn_finalizer as *const c_void, false)?;
+        robigo_rt::connections::set_custom_ex_ptr_weak(cx, ncon, weak);
+        Ok(())
+    })
 }
 
 entry! {

@@ -370,8 +370,25 @@ pub fn scollate(a: Str<'_>, b: Str<'_>, loc: Locale) -> Result<Ordering, Collate
     scollate_with(a, b, loc, false)
 }
 
-/// `scollate` honoring an explicit `icuSetCollate(locale = ...)` override.
+/// `scollate` honoring an explicit `icuSetCollate(locale = ...)` override
+/// and an optional custom system ICU collator.
 pub fn scollate_with(a: Str<'_>, b: Str<'_>, loc: Locale, icu_override: bool) -> Result<Ordering, CollateError> {
+    scollate_custom(a, b, loc, icu_override, None)
+}
+
+/// `scollate` honoring an explicit `icuSetCollate` override and optional custom ICU collator.
+pub fn scollate_custom(
+    a: Str<'_>,
+    b: Str<'_>,
+    loc: Locale,
+    icu_override: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<Ordering, CollateError> {
+    if let Some(coll) = custom {
+        let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
+        let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
+        return Ok(coll.cmp(&p, &q));
+    }
     match collation(loc, icu_override) {
         Collation::C => {
             let p = to_native(a, loc).map_err(|_| CollateError::Bytes)?;

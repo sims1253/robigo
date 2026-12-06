@@ -521,12 +521,19 @@ fn sort_vector_str(cx: &mut Cx, call: Root<'_>, x: &mut [(Vec<u8>, Encoding)]) -
     }
     let mut err = None;
     let icu_ov = cx.icu_override();
+    let custom = cx.icu_collator();
     let mut cmp = |a: &(Vec<u8>, Encoding), b: &(Vec<u8>, Encoding)| {
         // (`x == y`: the same CHARSXP in the cache)
         if a == b {
             return std::cmp::Ordering::Equal;
         }
-        match crate::text::scollate_with(crate::coerce::text_held(a), crate::coerce::text_held(b), loc, icu_ov) {
+        match crate::text::scollate_custom(
+            crate::coerce::text_held(a),
+            crate::coerce::text_held(b),
+            loc,
+            icu_ov,
+            custom.as_deref(),
+        ) {
             Ok(o) => o,
             Err(e) => {
                 err.get_or_insert(e);
@@ -635,12 +642,13 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             }
             let mut err = None;
             let icu_ov = cx.icu_override();
+            let custom = cx.icu_collator();
             order.sort_by(|&i, &j| {
                 let o = if names[i] == names[j] {
                     std::cmp::Ordering::Equal
                 } else {
                     let (a, b) = (crate::coerce::text_held(&names[i]), crate::coerce::text_held(&names[j]));
-                    crate::text::scollate_with(a, b, loc, icu_ov).unwrap_or_else(|e| {
+                    crate::text::scollate_custom(a, b, loc, icu_ov, custom.as_deref()).unwrap_or_else(|e| {
                         err.get_or_insert(e);
                         std::cmp::Ordering::Equal
                     })
@@ -1477,10 +1485,11 @@ pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             crate::text::mark_icu_used(cx);
         }
         let icu_ov = cx.icu_override();
+        let custom = cx.icu_collator();
         let mut err = None;
         order.sort_by(|&i, &j| {
             let (a, b) = (crate::coerce::text_held(&names[i]), crate::coerce::text_held(&names[j]));
-            crate::text::scollate_with(b, a, loc, icu_ov).unwrap_or_else(|e| {
+            crate::text::scollate_custom(b, a, loc, icu_ov, custom.as_deref()).unwrap_or_else(|e| {
                 err.get_or_insert(e);
                 std::cmp::Ordering::Equal
             })

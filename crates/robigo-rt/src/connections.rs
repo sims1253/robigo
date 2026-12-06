@@ -63,6 +63,10 @@ struct SinkEntry {
     pin: Option<Global>,
 }
 
+/// Hook installed by `robigo-rtapi` to register `conFinalizer` on a
+/// connection's `conn_id` external pointer and store its weak ref in slot `ncon`.
+pub type RegisterConnFinalizer = fn(&mut Cx, i32, Root<'_>) -> RResult<()>;
+
 /// The isolate's connection table.
 pub struct Connections {
     slots: RefCell<Vec<Option<Box<Conn>>>>,
@@ -71,6 +75,8 @@ pub struct Connections {
     /// The C API's methods (robigo-rtapi's entries), once installed: every
     /// connection's `struct Rconn` points at them.
     c_methods: Cell<Option<CMethods>>,
+    /// Hook registering `conFinalizer` on built-in connections' `conn_id`.
+    conn_finalizer: Cell<Option<RegisterConnFinalizer>>,
     /// Active output sinks (`SinkCons[1..=R_SinkNumber]`, `R_SinkSplit`, `SinkConsClose`).
     sinks: RefCell<Vec<SinkEntry>>,
     /// `R_ErrorCon`: connection index receiving `REprintf` (default `2` = stderr).
@@ -99,6 +105,7 @@ impl Connections {
             slots: RefCell::new(slots),
             current_id: Cell::new(3),
             c_methods: Cell::new(None),
+            conn_finalizer: Cell::new(None),
             sinks: RefCell::new(Vec::new()),
             error_con: Cell::new(2),
             error_con_pin: RefCell::new(None),
@@ -125,6 +132,11 @@ fn attach_c(b: &mut Box<Conn>, m: Option<CMethods>) {
     }
 }
 
+/// Install the `conFinalizer` registration hook (from `robigo-rtapi`).
+pub fn set_conn_finalizer(cx: &Cx, hook: RegisterConnFinalizer) {
+    table(cx).conn_finalizer.set(Some(hook));
+}
+
 /// Install the C API's connection methods (robigo-rtapi's install): every
 /// connection's `struct Rconn`, now and later, points at them.
 pub fn set_c_methods(cx: &Cx, m: CMethods) {
@@ -137,6 +149,20 @@ pub fn set_c_methods(cx: &Cx, m: CMethods) {
 
 fn table(cx: &Cx) -> &Connections {
     cx.ext::<Connections>().expect("robigo: the connection table is not installed (robigo_rt::install)")
+}
+
+/// Input iconv state (`R: connections.c:set_iconv, dummy_fgetc`).
+struct InConv {
+    cd: robigo_rtcore::clib::Iconv,
+    inbuf: [u8; 25],
+    /// Negative values encode pending BOM checks (`-2`, `-3`, `-21`, `-31`, `-32`).
+    inavail: i16,
+    outbuf: [u8; 50],
+    outpos: usize,
+    navail: usize,
+    eof_signalled: bool,
+    /// True when bytes were appended to `inbuf` before returning `FgetcErr::Need`.
+    pending_new: bool,
 }
 
 /// One connection (GNU R's `struct Rconn`, the fields robigo uses).
@@ -164,9 +190,15 @@ pub struct Conn {
     /// reads `con->PushBack` as GNU R lays it out ([`Conn::sync_push_back`]).
     push_back: Vec<CString>,
     push_back_ptrs: Vec<*mut c_char>,
-    /// `set_iconv` would have set up `inconv` or `outconv` (an `encoding`
-    /// robigo does not re-encode from yet): reads and writes refuse.
-    reencode: bool,
+    /// Input iconv converter (`con->inconv`).
+    inconv: Option<InConv>,
+    /// Output iconv converter (`con->outconv`).
+    outconv: Option<robigo_rtcore::clib::Iconv>,
+    /// Error from `set_iconv` (`set_iconv_error`), handled by `finish_open`/`checked_open`.
+    iconv_err: Option<String>,
+    /// Unread bytes left by on-demand `parse(con, n = )` on non-file / encoded connections
+    /// (internal to the connection, distinct from `pushBack`).
+    unread_buf: std::collections::VecDeque<u8>,
     /// What the gzip read an fgetc asked for gave ([`FgetcErr::Need`],
     /// [`drive_need`]): the character, or `R_EOF`, the next fgetc returns.
     ready: Option<c_int>,
@@ -596,10 +628,18 @@ impl Conn {
     /// interruptible stream: its reads are made outside the connection table's
     /// borrow.
     pub(crate) fn needs_cx_read(&self) -> bool {
-        matches!(
-            self.imp,
-            Imp::Std | Imp::Gz(_) | Imp::Bz(_) | Imp::Xz(_) | Imp::Gzcon(_) | Imp::Sock(_) | Imp::Url(_) | Imp::Custom
-        )
+        self.inconv.is_some()
+            || matches!(
+                self.imp,
+                Imp::Std
+                    | Imp::Gz(_)
+                    | Imp::Bz(_)
+                    | Imp::Xz(_)
+                    | Imp::Gzcon(_)
+                    | Imp::Sock(_)
+                    | Imp::Url(_)
+                    | Imp::Custom
+            )
     }
 
     pub(crate) fn is_custom(&self) -> bool {
@@ -689,7 +729,10 @@ impl Conn {
             imp,
             push_back: Vec::new(),
             push_back_ptrs: Vec::new(),
-            reencode: false,
+            inconv: None,
+            outconv: None,
+            iconv_err: None,
+            unread_buf: std::collections::VecDeque::new(),
             ready: None,
             cr_pending: false,
         };
@@ -952,26 +995,65 @@ fn file_open(c: &mut Conn, temp_dir: Option<&[u8]>) -> OpenResult {
         f.wpos = wpos;
         f.last_was_write = !canread;
     }
-    set_iconv(c);
     Ok(())
 }
 
-/// `set_iconv(con)`: no conversion for a binary connection or the native
-/// encoding, and `UTF8out` (readLines' and scan's request) dropped; any
-/// other encoding is one robigo cannot convert yet ([`Conn::reencode`]).
+/// `set_iconv(con)`: set up input/output iconv converters on a text connection
+/// (`R: connections.c:set_iconv`).
 // R: connections.c:set_iconv
-fn set_iconv(c: &mut Conn) {
+#[cold]
+#[inline(never)]
+fn set_iconv(c: &mut Conn, utf8locale: bool) {
+    c.inconv = None;
+    c.outconv = None;
+    c.iconv_err = None;
     let enc = c.encname();
-    c.reencode = false;
     if !c.text() || enc.is_empty() || enc == "native.enc" {
         c.c.utf8out = 0;
         return;
     }
-    if enc.eq_ignore_ascii_case("UTF-8") || enc.eq_ignore_ascii_case("UTF8") {
-        // UTF-8 pass-through: keep utf8out as requested by caller (e.g. parse/readLines).
-        return;
+    if c.canread() {
+        let use_utf8 = !utf8locale && c.c.utf8out != 0;
+        let to = if use_utf8 { "UTF-8" } else { "" };
+        let from = if enc == "UTF-8-BOM" { "UTF-8" } else { enc.as_str() };
+        match robigo_rtcore::clib::Iconv::open(to.as_bytes(), from.as_bytes(), utf8locale) {
+            Ok(mut cd) => {
+                let mut outbuf = [0u8; 50];
+                let (_, written, _) = cd.iconv(None, &mut outbuf);
+                let inavail = match enc.as_str() {
+                    "UCS-2LE" | "UTF-16LE" => -2,
+                    "UTF-8-BOM" => -3,
+                    _ => 0,
+                };
+                c.inconv = Some(InConv {
+                    cd,
+                    inbuf: [0; 25],
+                    inavail,
+                    outbuf,
+                    outpos: 0,
+                    navail: written,
+                    eof_signalled: false,
+                    pending_new: false,
+                });
+            }
+            Err(_) => {
+                c.iconv_err = Some(format!("unsupported conversion from '{enc}' to '{to}'"));
+                return;
+            }
+        }
     }
-    c.reencode = c.canread() || c.canwrite();
+    if c.canwrite() {
+        match robigo_rtcore::clib::Iconv::open(enc.as_bytes(), b"", utf8locale) {
+            Ok(mut cd) => {
+                let mut init = [0u8; 25];
+                let _ = cd.iconv(None, &mut init);
+                c.outconv = Some(cd);
+            }
+            Err(_) => {
+                c.iconv_err = Some(format!("unsupported conversion from '{enc}' to ''"));
+            }
+        }
+    }
 }
 
 /// What `comp_type_from_file` finds: 0 not compressed (or unreadable),
@@ -1035,7 +1117,6 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
     if c.canread() && c.text() {
         buff_init(c);
     }
-    set_iconv(c);
     Ok(())
 }
 
@@ -1072,7 +1153,6 @@ fn bzfile_open(c: &mut Conn) -> OpenResult {
     if c.canread() && c.text() {
         buff_init(c);
     }
-    set_iconv(c);
     Ok(())
 }
 
@@ -1131,15 +1211,14 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
     if c.canread() && c.text() {
         buff_init(c);
     }
-    set_iconv(c);
     Ok(())
 }
 
 // R: connections.c:gzcon_open
-fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> Result<(), (String, bool)> {
+fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> Result<(), (String, bool)> {
     let Imp::Gzcon(g) = &mut c.imp else { unreachable!() };
     if !g.inner.isopen() {
-        open_conn(&mut g.inner, allow_intr, temp_dir).map_err(|m| (m, false))?;
+        open_conn(&mut g.inner, allow_intr, temp_dir, utf8locale).map_err(|m| (m, false))?;
     }
     // (c.c's fields: the gzcon's private part stays borrowed)
     c.c.isopen = 1;
@@ -1183,40 +1262,48 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> Result
 }
 
 /// `con->open(con)`: false with the warning GNU R gives.
-fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> OpenResult {
-    match c.imp {
+fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> OpenResult {
+    let r = match c.imp {
         Imp::Std => Ok(()),
         // text_open: nothing saved
         Imp::Text(_) => {
             c.c.save = crate::rconn::NO_SAVE;
-            Ok(())
+            return Ok(());
         }
         Imp::OutText(_) => {
             c.c.save = crate::rconn::NO_SAVE;
-            Ok(())
+            return Ok(());
         }
-        Imp::Raw(_) => Ok(()),
+        Imp::Raw(_) => return Ok(()),
         Imp::File(_) => file_open(c, temp_dir),
         Imp::Fifo(_) => fifo_open(c),
         Imp::Pipe(_) => pipe_open(c),
         Imp::Sock(_) => sock::sock_open(c, allow_intr),
-        Imp::ServSock(_) => Ok(()),
+        Imp::ServSock(_) => return Ok(()),
         Imp::Url(_) => internet::url_open(c, allow_intr),
         Imp::Gz(_) => gzfile_open(c),
         Imp::Bz(_) => bzfile_open(c),
         Imp::Xz(_) => xzfile_open(c),
-        Imp::Gzcon(_) => match gzcon_open(c, allow_intr, temp_dir) {
-            Ok(()) => Ok(()),
+        Imp::Gzcon(_) => match gzcon_open(c, allow_intr, temp_dir, utf8locale) {
+            Ok(()) => return Ok(()),
             Err((m, _)) => Err(m),
         },
         Imp::Custom => Err("robigo: custom connection open must run via Cx".to_owned()),
+    };
+    if r.is_ok() {
+        set_iconv(c, utf8locale);
     }
+    r
 }
 
 /// `con->close(con)`, and `con_close1`'s release of the buffer: the
 /// warning `checkClose` gives, if any.
 fn close_conn(c: &mut Conn) -> Option<String> {
     let mut err = None;
+    c.inconv = None;
+    c.outconv = None;
+    c.iconv_err = None;
+    c.unread_buf.clear();
     buff_free(c);
     match &mut c.imp {
         Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) | Imp::Custom => {}
@@ -1831,9 +1918,6 @@ pub(crate) enum WriteRes {
 
 /// `con->write(buf, 1, n, con)`.
 fn conn_write(c: &mut Conn, buf: &[u8], allow_intr: bool) -> std::io::Result<WriteRes> {
-    if c.reencode {
-        return Err(std::io::Error::other("robigo: re-encoding a connection is not implemented yet"));
-    }
     let canwrite = c.canwrite();
     match &mut c.imp {
         Imp::Std => Err(std::io::Error::other("robigo: writing the standard connections is not implemented yet")),
@@ -1993,6 +2077,7 @@ fn buff_fill_cx(cx: &mut Cx, n: i32) -> RResult<Result<usize, String>> {
 pub(crate) enum FgetcErr {
     Msg(String),
     Need,
+    Warn(String),
 }
 
 impl From<String> for FgetcErr {
@@ -2149,10 +2234,159 @@ fn dummy_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
     if let Imp::OutText(_) = &c.imp {
         return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
     }
-    if !c.c.inconv.is_null() || c.reencode {
-        return Err(FgetcErr::Msg("robigo: re-encoding a connection is not implemented yet".to_owned()));
+    if !c.c.inconv.is_null() {
+        return Err(FgetcErr::Msg("robigo: re-encoding a custom C connection is not implemented yet".to_owned()));
+    }
+    if c.inconv.is_some() {
+        return dummy_fgetc_iconv(c);
     }
     if !c.c.buff.is_null() { buff_fgetc(c) } else { fgetc_internal(c) }
+}
+
+/// `dummy_fgetc` when `con->inconv` is active (`R: connections.c:548-668`).
+// R: connections.c:dummy_fgetc
+#[cold]
+#[inline(never)]
+fn dummy_fgetc_iconv(c: &mut Conn) -> Result<c_int, FgetcErr> {
+    use robigo_rtcore::clib::IconvStop;
+    loop {
+        if let Some(ic) = c.inconv.as_mut() {
+            if ic.navail > 0 {
+                let b = ic.outbuf[ic.outpos];
+                ic.outpos += 1;
+                ic.navail -= 1;
+                return Ok(b as c_int);
+            }
+            if ic.eof_signalled {
+                return Ok(R_EOF);
+            }
+        }
+        // Take inconv out temporarily so we can call buff_fgetc / fgetc_internal on `c`.
+        let mut ic = c.inconv.take().unwrap();
+        let (mut check_bom, mut check_bom8) = (false, false);
+        let saved_inavail = ic.inavail;
+        if ic.inavail < 0 {
+            match ic.inavail {
+                -2 => {
+                    ic.inavail = 0;
+                    check_bom = true;
+                }
+                -3 => {
+                    ic.inavail = 0;
+                    check_bom8 = true;
+                }
+                -21 => {
+                    ic.inavail = 1;
+                    check_bom = true;
+                }
+                -31 => {
+                    ic.inavail = 1;
+                    check_bom8 = true;
+                }
+                -32 => {
+                    ic.inavail = 2;
+                    check_bom8 = true;
+                }
+                _ => ic.inavail = 0,
+            }
+        }
+        let mut inew = 0usize;
+        let unbuffered = c.c.buff.is_null();
+        while (ic.inavail as usize) < 25 {
+            let ch = if !unbuffered { buff_fgetc(c) } else { fgetc_internal(c) };
+            match ch {
+                Ok(R_EOF) => break,
+                Ok(v) => {
+                    let b = v as u8;
+                    ic.inbuf[ic.inavail as usize] = b;
+                    ic.inavail += 1;
+                    inew += 1;
+                    if unbuffered && (b == b'\n' || b == b'\r') {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    // Restore pending BOM marker if we haven't read anything yet
+                    if inew == 0 && saved_inavail < 0 {
+                        ic.inavail = saved_inavail;
+                    }
+                    if inew > 0 {
+                        ic.pending_new = true;
+                    }
+                    c.inconv = Some(ic);
+                    return Err(e);
+                }
+            }
+        }
+        if check_bom || check_bom8 {
+            if ic.inavail == 0 {
+                ic.inavail = if check_bom { -2 } else { -3 };
+                c.inconv = Some(ic);
+                return Ok(R_EOF);
+            }
+            if ic.inavail == 1 {
+                if check_bom && ic.inbuf[0] == 0xFF {
+                    ic.inavail = -21;
+                    c.inconv = Some(ic);
+                    return Ok(R_EOF);
+                }
+                if check_bom8 && ic.inbuf[0] == 0xEF {
+                    ic.inavail = -31;
+                    c.inconv = Some(ic);
+                    return Ok(R_EOF);
+                }
+            }
+            if ic.inavail == 2 && check_bom8 && ic.inbuf[1] == 0xBB {
+                ic.inavail = -32;
+                c.inconv = Some(ic);
+                return Ok(R_EOF);
+            }
+        }
+        if inew == 0 && !ic.pending_new {
+            c.inconv = Some(ic);
+            return Ok(R_EOF);
+        }
+        ic.pending_new = false;
+        if check_bom && ic.inavail >= 2 && ic.inbuf[0] == 0xFF && ic.inbuf[1] == 0xFE {
+            let n = (ic.inavail - 2) as usize;
+            ic.inbuf.copy_within(2..2 + n, 0);
+            ic.inavail -= 2;
+        }
+        if check_bom8 && ic.inavail >= 3 && &ic.inbuf[..3] == b"\xef\xbb\xbf" {
+            let n = (ic.inavail - 3) as usize;
+            ic.inbuf.copy_within(3..3 + n, 0);
+            ic.inavail -= 3;
+        }
+        let inlen = ic.inavail as usize;
+        let (read, written, stop) = ic.cd.iconv(Some(&ic.inbuf[..inlen]), &mut ic.outbuf);
+        let rem = inlen - read;
+        ic.outpos = 0;
+        ic.navail = written;
+        let mut warn = None;
+        match stop {
+            None => {
+                ic.inavail = rem as i16;
+            }
+            Some(IconvStop::Incomplete | IconvStop::TooBig) => {
+                if rem > 0 && read > 0 {
+                    ic.inbuf.copy_within(read..inlen, 0);
+                }
+                ic.inavail = rem as i16;
+            }
+            Some(IconvStop::Illegal) => {
+                let mut dummy = [0u8; 0];
+                let _ = ic.cd.iconv(None, &mut dummy);
+                ic.inavail = 0;
+                ic.eof_signalled = true;
+                let desc = String::from_utf8_lossy(&c.description);
+                warn = Some(format!("invalid input found on input connection '{desc}'"));
+            }
+        }
+        c.inconv = Some(ic);
+        if let Some(msg) = warn {
+            return Err(FgetcErr::Warn(msg));
+        }
+    }
 }
 
 /// An error of a read of a connection's characters: GNU R's message (for
@@ -2195,6 +2429,7 @@ impl Getc for Direct<'_> {
         match conn_fgetc(self.c, self.ours) {
             Ok(v) => Ok(v),
             Err(FgetcErr::Msg(m)) => Err(IoErr::Msg(m)),
+            Err(FgetcErr::Warn(_)) => self.getc(),
             Err(FgetcErr::Need) => {
                 Err(IoErr::Msg("robigo: a gzip connection read with the connection borrowed".to_owned()))
             }
@@ -2233,6 +2468,11 @@ fn fgetc_cx(cx: &mut Cx, n: i32, mut f: impl FnMut(&mut Conn) -> Result<c_int, F
             Err(e) => return Err(IoErr::R(e)),
             Ok(Ok(v)) => return Ok(v),
             Ok(Err(FgetcErr::Msg(m))) => return Err(IoErr::Msg(m)),
+            Ok(Err(FgetcErr::Warn(m))) => {
+                if let Err(e) = cx.warning(&m) {
+                    return Err(IoErr::R(e));
+                }
+            }
             Ok(Err(FgetcErr::Need)) => match drive_need(cx, n) {
                 Err(e) => return Err(IoErr::R(e)),
                 Ok(Err(m)) => return Err(IoErr::Msg(m)),
@@ -2312,6 +2552,9 @@ fn file_seek(c: &mut Conn, where_: f64, origin: c_int, rw: c_int) -> Result<f64,
 /// it from the current position).
 // R: connections.c:Rconn_seek, buff_seek
 pub(crate) fn rconn_seek(c: &mut Conn, mut where_: f64, origin: c_int, rw: c_int) -> Result<f64, String> {
+    if !r_is_na(where_) {
+        c.unread_buf.clear();
+    }
     if c.c.buff.is_null() || rw == 2 {
         return file_seek(c, where_, origin, rw);
     }
@@ -2322,8 +2565,8 @@ pub(crate) fn rconn_seek(c: &mut Conn, mut where_: f64, origin: c_int, rw: c_int
     }
     if origin == 2 {
         // current
-        if where_ < unread_len {
-            c.c.buff_pos = (c.c.buff_pos as f64 + where_) as usize;
+        if where_ < unread_len && (c.c.buff_pos as f64 + where_) >= 0.0 {
+            c.c.buff_pos = ((c.c.buff_pos as isize) + (where_ as isize)) as usize;
             return file_seek(c, robigo_heap::NA_REAL, origin, rw);
         }
         where_ -= unread_len;
@@ -2432,13 +2675,18 @@ pub fn finalize_connection_by_id(cx: &mut Cx, id_ptr: *mut c_void) -> RResult<()
         let slots = table(cx).slots.borrow();
         (3..NCONNECTIONS).find_map(|i| {
             let c = slots[i].as_deref()?;
-            if c.c.id == id_ptr { Some((i, c.isopen(), c.description.clone())) } else { None }
+            if c.c.id == id_ptr || (c.id as *mut c_void) == id_ptr {
+                let is_text = c.class_bytes() == b"textConnection";
+                Some((i, c.isopen(), is_text, c.description.clone()))
+            } else {
+                None
+            }
         })
     };
-    if let Some((i, isopen, desc)) = found {
+    if let Some((i, isopen, is_text, desc)) = found {
         // Destroy first, then warn (GNU R's order: options(warn = 2) must not skip cleanup).
         let _ = con_destroy(cx, i)?;
-        if isopen {
+        if isopen && !is_text {
             let d = String::from_utf8_lossy(&desc);
             cx.warning(&format!("closing unused connection {i} ({d})"))?;
         }
@@ -2454,7 +2702,8 @@ pub fn c_open(cx: &mut Cx, con: *mut RconnC) -> RResult<bool> {
     };
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
-    match run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))? {
+    let utf8locale = cx.locale().utf8;
+    match run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))? {
         Ok(()) => Ok(true),
         Err(w) => {
             if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
@@ -2614,8 +2863,11 @@ pub fn c_push_back(cx: &mut Cx, con: *mut RconnC, new_line: bool, line: &[u8]) -
 /// via `buff_seek`, then delegates to `conn_seek_inner`.
 // R: connections.c:Rconn_seek, buff_seek
 fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) -> RResult<f64> {
-    let (buffered, unread_len) =
-        with_conn(cx, n, |c| (!c.c.buff.is_null(), (c.c.buff_stored_len - c.c.buff_pos) as f64))?;
+    if !robigo_text::is_na(where_pos) {
+        with_conn(cx, n, |c| c.unread_buf.clear())?;
+    }
+    let (buffered, buff_pos, unread_len) =
+        with_conn(cx, n, |c| (!c.c.buff.is_null(), c.c.buff_pos, (c.c.buff_stored_len - c.c.buff_pos) as f64))?;
     if !buffered || rw == 2 {
         return conn_seek_inner(cx, n, where_pos, origin, rw);
     }
@@ -2625,9 +2877,13 @@ fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) 
         return Ok(conn_seek_inner(cx, n, where_pos, origin, rw)? - unread_len);
     }
     if origin == 2 {
-        if where_pos >= 0.0 && where_pos < unread_len {
-            with_conn(cx, n, |c| c.c.buff_pos += where_pos as usize)?;
-            return conn_seek_inner(cx, n, f64::NAN, origin, rw);
+        if where_pos < unread_len && (buff_pos as f64 + where_pos) >= 0.0 {
+            with_conn(cx, n, |c| {
+                // R: connections.c:buff_seek `con->buff_pos += (size_t) where;`
+                let next = (c.c.buff_pos as isize) + (where_pos as isize);
+                c.c.buff_pos = next as usize;
+            })?;
+            return conn_seek_inner(cx, n, robigo_heap::NA_REAL, origin, rw);
         } else {
             where_pos -= unread_len;
         }
@@ -2927,6 +3183,9 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
     }
     let n = c.push_back_len();
     if n == 0 {
+        if let Some(b) = c.unread_buf.pop_front() {
+            return Ok(b as c_int);
+        }
         // map CR or CRLF to LF
         if c.c.save != crate::rconn::NO_SAVE {
             let v = c.c.save;
@@ -2965,6 +3224,10 @@ fn after_cr(c: &mut Conn) -> Result<c_int, FgetcErr> {
         Err(FgetcErr::Need) => {
             c.cr_pending = true;
             return Err(FgetcErr::Need);
+        }
+        Err(FgetcErr::Warn(m)) => {
+            c.cr_pending = true;
+            return Err(FgetcErr::Warn(m));
         }
         r => r?,
     };
@@ -3867,6 +4130,7 @@ fn next_connection(cx: &mut Cx) -> RResult<usize> {
         Some(i) => Ok(i),
         None => {
             cx.collect();
+            crate::fin::run_pending_finalizers(cx);
             let free = table(cx).slots.borrow().iter().skip(3).position(|c| c.is_none()).map(|i| i + 3);
             free.ok_or_else(|| cx.error(&format!("all {NCONNECTIONS} connections are in use")))
         }
@@ -4148,10 +4412,44 @@ enum WriteErr {
 /// classes write at once (`dummy_vfprintf`'s `con->write`).
 // R: connections.c:Rconn_printf, file_vfprintf
 fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), WriteErr> {
-    if c.reencode {
-        // (con->outconv: dummy_vfprintf's re-encoding)
-        return Err(WriteErr::Msg("robigo: re-encoding a connection is not implemented yet".into()));
-    }
+    let converted;
+    let parts_slice: &[&[u8]] = if let Some(cd) = c.outconv.as_mut() {
+        // R: connections.c:dummy_vfprintf (con->outconv)
+        let raw = parts.concat();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut pos = 0usize;
+        let mut buf = [0u8; 4096];
+        loop {
+            let (consumed, written, err) = cd.iconv(Some(&raw[pos..]), &mut buf);
+            out.extend_from_slice(&buf[..written]);
+            pos += consumed;
+            if let Some(stop) = err {
+                if stop == robigo_rtcore::clib::IconvStop::TooBig && pos < raw.len() {
+                    continue;
+                }
+                let _ = cd.iconv(None, &mut []);
+            }
+            break;
+        }
+        converted = [out];
+        // For files with outconv, GNU R's file_vfprintf delegates to dummy_vfprintf (con->write).
+        if matches!(c.imp, Imp::File(_)) {
+            robigo_rtcore::clib::set_errno(0);
+            return match conn_write(c, &converted[0], allow_intr) {
+                Ok(WriteRes::Done(_)) => Ok(()),
+                Ok(WriteRes::Interrupted(_)) => Err(WriteErr::Interrupted),
+                Err(e) => match e.raw_os_error() {
+                    Some(0) => Err(WriteErr::Msg("Error writing to connection".to_string())),
+                    Some(errno) => Err(WriteErr::Msg(format!("Error writing to connection:  {}", errno_text(errno)))),
+                    None => Err(WriteErr::Msg(e.to_string())),
+                },
+            };
+        }
+        &[converted[0].as_slice()]
+    } else {
+        parts
+    };
+    let parts = parts_slice;
     // errno = 0, then con->vfprintf: file_vfprintf's move to the write
     // position is inside the call, and its errno is the message's
     robigo_rtcore::clib::set_errno(0);
@@ -4287,8 +4585,13 @@ fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RRe
 /// `gzcon_open` reads the header through the connection it wraps, whose
 /// reads may warn ([`ConnReader`]) or fail ([`GzconConn::open_err`]).
 fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
-    let (id, held, err) = with_conn(cx, n, |c| (c.id, c.take_held(), c.take_open_err()))?;
+    let (id, held, err, iconv_err) =
+        with_conn(cx, n, |c| (c.id, c.take_held(), c.take_open_err(), c.iconv_err.take()))?;
     raise_held(cx, n, id, held)?;
+    if let Some(m) = iconv_err {
+        let _ = con_destroy(cx, n as usize);
+        return Err(cx.error(&m));
+    }
     match err {
         Some(m) => Err(cx.error(&m)),
         None => Ok(()),
@@ -4301,13 +4604,14 @@ fn finish_open(cx: &mut Cx, n: i32) -> RResult<()> {
 pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
+    let utf8locale = cx.locale().utf8;
     let (old, id) = with_conn(cx, n, |c| {
         let old = c.mode();
         let id = c.id;
         c.set_mode(mode);
         (old, id)
     })?;
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
         // refused leaves `mode` set; one whose handler closed the
@@ -4448,7 +4752,8 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
         loop {
             let allow_intr = !cx.interrupts_suspended();
             let temp_dir = cx.temp_dir();
-            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
+            let utf8locale = cx.locale().utf8;
+            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
             if res.is_err() && allow_intr && robigo_rtcore::sigint_pending() {
                 if let Err(e) = cx.check_user_interrupt() {
                     let _ = con_destroy(cx, ncon);
@@ -4462,6 +4767,12 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
     } else {
         Ok(())
     };
+    if warned.is_ok() && with_conn(cx, ncon as i32, |c| c.iconv_err.take().is_some())? {
+        // R: connections.c:set_iconv_error destroys ncon, then checked_open's
+        // cend_con_destroy calls con_destroy(ncon) -> "invalid connection".
+        let _ = con_destroy(cx, ncon);
+        return Err(cx.error("invalid connection"));
+    }
     if warned.is_ok() {
         warned = finish_open(cx, ncon as i32);
     }
@@ -4508,8 +4819,12 @@ fn publish(cx: &mut Cx, ncon: usize, mut con: Conn, class: &str, out: Out<'_>) -
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
-        let g = cx.global(ptr.bind(cx));
-        with_conn(cx, ncon as i32, |c| c.ex_ptr = Some(g))?;
+        if let Some(hook) = table(cx).conn_finalizer.get() {
+            hook(cx, ncon as i32, ptr)?;
+        } else {
+            let g = cx.global(ptr.bind(cx));
+            with_conn(cx, ncon as i32, |c| c.ex_ptr = Some(g))?;
+        }
         cx.build(out, |cx| {
             let mut v = cx.alloc_copy(&[ncon as i32])?;
             let mut cl = cx.alloc_vector::<Char<'_>>(2)?;
@@ -4666,7 +4981,19 @@ fn write_err_sink(cx: &Cx, b: &[u8]) -> bool {
 fn preserve_conn_ex_ptr(cx: &Cx, icon: i32) -> Option<Global> {
     let slots = table(cx).slots.borrow();
     let slot = slots.get(icon as usize).and_then(|s| s.as_deref())?;
-    slot.ex_ptr.as_ref().map(|g| cx.global(g.bind(cx)))
+    if let Some(g) = slot.ex_ptr.as_ref() {
+        return Some(cx.global(g.bind(cx)));
+    }
+    let wr = slot.ex_ptr_weak.as_ref()?.bind(cx).sexp();
+    // SAFETY: `wr` is a live WEAKREFSXP; payload element 0 is its key (`R_WeakRefKey`).
+    #[allow(unsafe_code)]
+    let key = unsafe { *(wr.std_data() as *const robigo_rtcore::Sexp) };
+    if key == cx.nil().sexp() {
+        return None;
+    }
+    // SAFETY: `key` is a live EXTPTRSXP in this isolate.
+    #[allow(unsafe_code)]
+    Some(cx.global(unsafe { Ref::from_sexp(key, cx) }))
 }
 
 /// `switch_or_tee_stdout(icon, closeOnExit, tee)`.
@@ -4690,17 +5017,23 @@ fn switch_or_tee_stdout(cx: &mut Cx, icon: i32, close_on_exit: bool, tee: bool) 
         if !isopen {
             let allow_intr = !cx.interrupts_suspended();
             let temp_dir = cx.temp_dir();
-            let (open_res, canwrite_after) = with_conn(cx, icon, |c| {
+            let utf8locale = cx.locale().utf8;
+            let (open_res, canwrite_after, iconv_err) = with_conn(cx, icon, |c| {
                 let saved_mode = c.mode();
                 c.set_mode("wt");
-                let r = open_conn(c, allow_intr, temp_dir.as_deref());
+                let r = open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale);
                 c.set_mode(&saved_mode);
                 let cw = c.canwrite();
-                if r.is_ok() && !cw {
+                let ie = c.iconv_err.take();
+                if r.is_ok() && (!cw || ie.is_some()) {
                     let _ = close_conn(c);
                 }
-                (r, cw)
+                (r, cw, ie)
             })?;
+            if let Some(m) = iconv_err {
+                let _ = con_destroy(cx, icon as usize);
+                return Err(cx.error(&m));
+            }
             if let Err(w) = open_res {
                 cx.warning(&w)?;
                 return Err(cx.error("cannot open the connection"));
@@ -4760,12 +5093,7 @@ pub fn class(cx: &mut Cx, n: i32) -> RResult<&'static str> {
 /// switch opened it.
 // R: builtin.c:do_cat, cat_cleanup; connections.c:switch_stdout
 pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<T> {
-    let (wasopen, reencode, enc) = with_conn(cx, icon, |c| (c.isopen(), c.reencode, c.encname()))?;
-    // a sink drops what it cannot write: refuse a re-encoding before the
-    // switch opens (and truncates) the file
-    if !wasopen || reencode {
-        check_encoding(cx, &enc)?;
-    }
+    let wasopen = with_conn(cx, icon, |c| c.isopen())?;
     let changed = switch_or_tee_stdout(cx, icon, false, false)?;
     let r = f(cx);
     // con->fflush(con)
@@ -4872,14 +5200,6 @@ fn encoding_arg(cx: &mut Cx, x: Root<'_>) -> RResult<String> {
     }
 }
 
-fn check_encoding(cx: &mut Cx, enc: &str) -> RResult<()> {
-    if enc.is_empty() || enc == "native.enc" || enc.eq_ignore_ascii_case("UTF-8") || enc.eq_ignore_ascii_case("UTF8") {
-        Ok(())
-    } else {
-        Err(cx.error(&format!("robigo: connections with encoding '{enc}' are not implemented yet")))
-    }
-}
-
 /// `file(description, open, blocking, encoding, method, raw)`.
 // R: connections.c:do_url (PRIMVAL 1)
 pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -4960,7 +5280,6 @@ pub fn do_file(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
     publish(cx, ncon, con, class, out)?;
     if !open.is_empty() {
-        check_encoding(cx, &enc)?;
         checked_open(cx, ncon)?;
     }
     Ok(())
@@ -5059,9 +5378,6 @@ pub fn do_gzfile<const CODE: i32>(
     }
     publish(cx, ncon, con, cls, out)?;
     if !open.is_empty() {
-        if !open.contains('b') {
-            check_encoding(cx, &enc)?;
-        }
         checked_open(cx, ncon)?;
     }
     Ok(())
@@ -5133,7 +5449,8 @@ pub fn do_open(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })?;
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
-    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref()))? {
+    let utf8locale = cx.locale().utf8;
+    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))? {
         if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
             cx.reprintf(msg.as_bytes());
         } else if !w.is_empty() {
@@ -5547,7 +5864,6 @@ pub fn do_fifo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let mut con = Conn::new("fifo", &desc, mode, Imp::Fifo(FifoConn { file: None }));
     con.set_blocking(block);
     con.set_encname(&enc);
-    con.reencode = !enc.is_empty() && enc != "native.enc";
     publish(cx, ncon, con, "fifo", out)?;
     if !open.is_empty() {
         checked_open(cx, ncon)?;
@@ -5582,7 +5898,6 @@ pub fn do_pipe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let mode = if open.is_empty() { "r" } else { &open };
     let mut con = Conn::new("pipe", &desc, mode, Imp::Pipe(PipeConn { child: None, stdout: None, stdin: None }));
     con.set_encname(&enc);
-    con.reencode = !enc.is_empty() && enc != "native.enc";
     publish(cx, ncon, con, "pipe", out)?;
     if !open.is_empty() {
         checked_open(cx, ncon)?;
@@ -5719,7 +6034,8 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         }
         let allow_intr = !cx.interrupts_suspended();
         let temp_dir = cx.temp_dir();
-        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr, temp_dir.as_deref()))?;
+        let utf8locale = cx.locale().utf8;
+        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
         finish_open(cx, icon)?;
         if let Err((w, true)) = r {
             cx.warning(&w)?;
@@ -5766,7 +6082,8 @@ pub fn do_sumconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
 pub fn open(cx: &mut Cx, n: i32) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref()))?;
+    let utf8locale = cx.locale().utf8;
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
     match r {
         Ok(()) => Ok(true),
         Err(w) => {
@@ -5799,9 +6116,11 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
     let before = |c: &mut Conn| {
         c.c.save2 != crate::rconn::NO_SAVE
             || c.push_back_len() > 0
+            || !c.unread_buf.is_empty()
             || c.c.save != crate::rconn::NO_SAVE
             || c.ready.is_some()
             || c.cr_pending
+            || c.inconv.is_some()
             || matches!(c.imp, Imp::Text(_))
     };
     // (with the connection borrowed throughout, unless a gzip stream's
@@ -5824,6 +6143,7 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
         Some(Ok(true)) => return Ok((all, Vec::new())),
         Some(Ok(false)) => {}
         Some(Err(FgetcErr::Msg(m))) => return Err(cx.error(&m)),
+        Some(Err(FgetcErr::Warn(_))) => return Err(cx.error("robigo: an iconv warning with the connection borrowed")),
         Some(Err(FgetcErr::Need)) => return Err(cx.error("robigo: a gzip read with the connection borrowed")),
         None => {
             while with_conn(cx, n, before)? {
@@ -6004,6 +6324,25 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     Ok(())
 }
 
+/// Snapshot of a buffered file connection's read-ahead buffer before `read_to_end`.
+pub struct FileBuffSnap {
+    pos: usize,
+    stored: usize,
+    saved: Vec<u8>,
+}
+
+/// Snapshot the read-ahead buffer of a buffered file connection.
+pub fn snapshot_buff(cx: &mut Cx, n: i32) -> RResult<Option<FileBuffSnap>> {
+    with_conn(cx, n, |c| {
+        if matches!(c.imp, Imp::File(_)) && !c.c.buff.is_null() {
+            let stored = c.c.buff_stored_len;
+            Some(FileBuffSnap { pos: c.c.buff_pos, stored, saved: c.buff[..stored].to_vec() })
+        } else {
+            None
+        }
+    })
+}
+
 /// Give the last `k` bytes read from a file connection back, so the next
 /// read starts there (what `R_ParseConn` leaves unread when it stops after
 /// the `n`-th expression), and with `held` the character Rconn_fgetc holds
@@ -6011,16 +6350,62 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 /// second CR stands for, or [`R_EOF`]). `held` replaces only that one
 /// character: input pushed back before it is not given back here. False
 /// for any other connection.
-pub fn unread(cx: &mut Cx, n: i32, k: usize, held: Option<c_int>) -> RResult<bool> {
+///
+/// When `snap` is `Some` (a buffered text file), restores the 4096-byte
+/// read-ahead buffer to the exact chunk `buff_fgetc` would hold after
+/// reading `raw.len() - k` bytes, matching GNU R's `seek()` positions.
+pub fn unread(
+    cx: &mut Cx,
+    n: i32,
+    k: usize,
+    held: Option<c_int>,
+    raw: &[u8],
+    snap: Option<&FileBuffSnap>,
+) -> RResult<bool> {
     with_conn(cx, n, |c| {
         let back = match &mut c.imp {
-            Imp::File(f) => match f.fp.as_mut() {
-                // nothing to give back but the held character: no seek (a
-                // fifo cannot)
-                Some(_) if k == 0 && !f.last_was_write => true,
-                Some(fp) if !f.last_was_write => fp.fseeko(-(k as i64), stdio::Whence::Cur) == 0,
-                _ => false,
-            },
+            Imp::File(f) => {
+                if let Some(snap) = snap
+                    && !c.c.buff.is_null()
+                    && !f.last_was_write
+                    && let Some(fp) = f.fp.as_mut()
+                {
+                    let behind = raw.len().saturating_sub(k);
+                    let init_unread = snap.stored.saturating_sub(snap.pos);
+                    if behind <= init_unread {
+                        let seek_back = raw.len().saturating_sub(init_unread);
+                        let ok = seek_back == 0 || fp.fseeko(-(seek_back as i64), stdio::Whence::Cur) == 0;
+                        if ok {
+                            c.buff[..snap.stored].copy_from_slice(&snap.saved);
+                            c.c.buff_stored_len = snap.stored;
+                            c.c.buff_pos = snap.pos + behind;
+                        }
+                        ok
+                    } else {
+                        let extra = behind - init_unread;
+                        let chunk_start = ((extra - 1) / RBUFFCON_LEN_DEFAULT) * RBUFFCON_LEN_DEFAULT;
+                        let raw_start = init_unread + chunk_start;
+                        let raw_end = (raw_start + RBUFFCON_LEN_DEFAULT).min(raw.len());
+                        let chunk_len = raw_end - raw_start;
+                        let seek_back = raw.len() - raw_end;
+                        let ok = seek_back == 0 || fp.fseeko(-(seek_back as i64), stdio::Whence::Cur) == 0;
+                        if ok {
+                            c.buff[..chunk_len].copy_from_slice(&raw[raw_start..raw_end]);
+                            c.c.buff_stored_len = chunk_len;
+                            c.c.buff_pos = extra - chunk_start;
+                        }
+                        ok
+                    }
+                } else {
+                    match f.fp.as_mut() {
+                        // nothing to give back but the held character: no seek (a
+                        // fifo cannot)
+                        Some(_) if k == 0 && !f.last_was_write => true,
+                        Some(fp) if !f.last_was_write => fp.fseeko(-(k as i64), stdio::Whence::Cur) == 0,
+                        _ => false,
+                    }
+                }
+            }
             _ => false,
         };
         if back && let Some(h) = held {
@@ -6028,6 +6413,60 @@ pub fn unread(cx: &mut Cx, n: i32, k: usize, held: Option<c_int>) -> RResult<boo
         }
         back
     })
+}
+
+/// Whether connection `n` has an active input iconv converter.
+pub fn has_inconv(cx: &mut Cx, n: i32) -> RResult<bool> {
+    with_conn(cx, n, |c| c.inconv.is_some())
+}
+
+/// Read one statement chunk (up to `\n`, or `;` when `stop_semi` is true) on
+/// demand through `conn_fgetc`. Returns `Ok(None)` on immediate EOF.
+#[cold]
+#[inline(never)]
+pub fn read_line_demand(cx: &mut Cx, n: i32, stop_semi: bool) -> RResult<Option<Vec<u8>>> {
+    let ours = our_fgetc(cx);
+    let mut line = Vec::new();
+    loop {
+        let ch = fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))?;
+        if ch == R_EOF {
+            return Ok(if line.is_empty() { None } else { Some(line) });
+        }
+        line.push(ch as u8);
+        if ch == b'\n' as c_int || (stop_semi && ch == b';' as c_int) {
+            return Ok(Some(line));
+        }
+    }
+}
+
+/// Push unread bytes from on-demand `parse(con, n = )` back onto the connection.
+/// If `push_back` still has lines queued, pushes onto `push_back` so they are
+/// read before the remaining pushed-back lines; otherwise prepends to `unread_buf`
+/// (internal to the connection, invisible to `pushBackLength`/`clearPushBack`).
+#[cold]
+#[inline(never)]
+pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8]) -> RResult<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let err = with_conn(cx, n, |c| {
+        if c.push_back_len() > 0 {
+            let (body, nl) = match bytes.strip_suffix(b"\n") {
+                Some(b) => (b, true),
+                None => (bytes, false),
+            };
+            c.push_back_line(body, nl).err()
+        } else {
+            for &b in bytes.iter().rev() {
+                c.unread_buf.push_front(b);
+            }
+            None
+        }
+    })?;
+    if let Some(m) = err {
+        return Err(cx.error(&m));
+    }
+    Ok(())
 }
 
 /// Whether connection `n` has pushed-back input, which Rconn_fgetc gives

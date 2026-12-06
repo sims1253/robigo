@@ -563,11 +563,13 @@ exports! {
         robigo_rtapi_known_to_be_latin1 robigo_rtapi_OutDec robigo_rtapi_R_interrupts_suspended
         robigo_rtapi_R_interrupts_pending robigo_rtapi_max_contour_segments
         R_fopen R_popen R_system R_tmpnam R_gzopen R_gzgets R_gzclose Riconv_open Riconv Riconv_close
-        locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid
+        locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid Rf_utf8Valid
+        Rf_ucstoutf8 Rf_utf8Toutf8NoPUA
         Ri18n_wcwidth Rf_formatReal Rf_formatComplex Rf_EncodeLogical Rf_EncodeInteger
-        Rf_EncodeReal0 Rf_EncodeComplex R_cairoCdynload;
+        Rf_EncodeReal0 Rf_EncodeComplex;
     (entry 0), true => do_bmVersion;
-    (entry 1), true => Rf_asRboolean Rf_translateCharFP;
+    (entry 1), true => Rf_asRboolean Rf_translateCharFP R_ShowMessage;
+    (entry 2), true => R_cairoCdynload;
     (entry 4), true => do_X11 do_saveplot;
     // graphics/: pure-Rust GNU R 4.6.2 Graphics Engine
     (leaf), false => robigo_rtapi_baseRegisterIndex Rg_set_col_ptrs Rf_NoDevices Rf_NumDevices Rf_curDevice
@@ -584,9 +586,12 @@ exports! {
         R_GE_radialGradientCX1 R_GE_radialGradientCY1 R_GE_radialGradientR1 R_GE_radialGradientCX2
         R_GE_radialGradientCY2 R_GE_radialGradientR2 R_GE_radialGradientNumStops R_GE_radialGradientExtend
         R_GE_tilingPatternFunction R_GE_tilingPatternX R_GE_tilingPatternY R_GE_tilingPatternWidth
-        R_GE_tilingPatternHeight R_GE_clipPathFillRule R_GE_maskType R_GE_glyphFontPSname;
+        R_GE_tilingPatternHeight R_GE_tilingPatternExtend R_GE_clipPathFillRule R_GE_maskType
+        R_GE_glyphFontFile R_GE_glyphFontIndex R_GE_glyphFontFamily R_GE_glyphFontWeight
+        R_GE_glyphFontStyle R_GE_glyphFontPSname R_GE_glyphFontNumVar;
     (entry 2), true => GEregisterSystem GE_LENDpar GE_LJOINpar GE_LTYpar R_GE_linearGradientStop
-        R_GE_linearGradientColour R_GE_radialGradientStop R_GE_radialGradientColour;
+        R_GE_linearGradientColour R_GE_radialGradientStop R_GE_radialGradientColour
+        Rf_RGBpar R_GE_glyphFontVarFormatted;
     (entry 3), true => GEaddDevice2f GErecordGraphicOperation Rf_eval_with_gd Rf_RGBpar3 Rf_GPretty;
     (entry 4), true => do_getGraphicsEvent do_getGraphicsEventEnv do_setGraphicsEventEnv
         do_getSnapshot do_playSnapshot Rf_CreateAtVector do_contourLines;
