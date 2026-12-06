@@ -649,8 +649,7 @@ fn ehg127<Cb: LoessCallbacks>(
     kernel: i32,
     k: &mut usize,
     dist: &mut [f64],
-    eta: &mut [f64],
-    b: &mut [f64],
+    eb: &mut [f64],
     od: usize,
     w: &mut [f64],
     rcond: &mut f64,
@@ -709,96 +708,98 @@ fn ehg127<Cb: LoessCallbacks>(
     }
 
     // Fill design matrix b(nf, k)
-    let mut column = 1usize;
-    b[..nf].copy_from_slice(&w[..nf]);
-    if tdeg >= 1 {
-        for j in 0..d {
-            if cdeg[j] >= 1 {
-                column += 1;
-                let col_off = (column - 1) * nf;
-                let i5 = q[j];
-                for i3 in 0..nf {
-                    let idx = (psi[i3] - 1) as usize;
-                    b[col_off + i3] = w[i3] * (x[j * n + idx] - i5);
+    {
+        let (eta, b) = eb.split_at_mut(nf);
+        let mut column = 1usize;
+        b[..nf].copy_from_slice(&w[..nf]);
+        if tdeg >= 1 {
+            for j in 0..d {
+                if cdeg[j] >= 1 {
+                    column += 1;
+                    let col_off = (column - 1) * nf;
+                    let i5 = q[j];
+                    for i3 in 0..nf {
+                        let idx = (psi[i3] - 1) as usize;
+                        b[col_off + i3] = w[i3] * (x[j * n + idx] - i5);
+                    }
                 }
             }
         }
-    }
-    if tdeg >= 2 {
-        for j in 0..d {
-            if cdeg[j] >= 1 {
-                if cdeg[j] >= 2 {
-                    column += 1;
-                    let col_off = (column - 1) * nf;
-                    let i6 = q[j];
-                    for i3 in 0..nf {
-                        let idx = (psi[i3] - 1) as usize;
-                        let dx = x[j * n + idx] - i6;
-                        b[col_off + i3] = w[i3] * dx * dx;
-                    }
-                }
-                for jj in (j + 1)..d {
-                    if cdeg[jj] >= 1 {
+        if tdeg >= 2 {
+            for j in 0..d {
+                if cdeg[j] >= 1 {
+                    if cdeg[j] >= 2 {
                         column += 1;
                         let col_off = (column - 1) * nf;
-                        let i7 = q[j];
-                        let i8 = q[jj];
+                        let i6 = q[j];
                         for i3 in 0..nf {
                             let idx = (psi[i3] - 1) as usize;
-                            b[col_off + i3] = w[i3] * (x[j * n + idx] - i7) * (x[jj * n + idx] - i8);
+                            let dx = x[j * n + idx] - i6;
+                            b[col_off + i3] = w[i3] * dx * dx;
+                        }
+                    }
+                    for jj in (j + 1)..d {
+                        if cdeg[jj] >= 1 {
+                            column += 1;
+                            let col_off = (column - 1) * nf;
+                            let i7 = q[j];
+                            let i8 = q[jj];
+                            for i3 in 0..nf {
+                                let idx = (psi[i3] - 1) as usize;
+                                b[col_off + i3] = w[i3] * (x[j * n + idx] - i7) * (x[jj * n + idx] - i8);
+                            }
                         }
                     }
                 }
             }
+            *k = column;
         }
-        *k = column;
+        let kk = *k;
+        for i3 in 0..nf {
+            let idx = (psi[i3] - 1) as usize;
+            eta[i3] = w[i3] * y[idx];
+        }
+
+        // Equilibrate columns
+        for j in 0..kk {
+            let col_off = j * nf;
+            let mut scal = 0.0;
+            for inorm2 in 0..nf {
+                scal += b[col_off + inorm2] * b[col_off + inorm2];
+            }
+            scal = scal.sqrt();
+            if scal > 0.0 {
+                for inorm2 in 0..nf {
+                    b[col_off + inorm2] /= scal;
+                }
+                colnor[j] = scal;
+            } else {
+                colnor[j] = 1.0;
+            }
+        }
+
+        // QR + SVD
+        dqrdc_nopivot(b, nf, nf, kk, qraux);
+        let eta_in: Vec<f64> = eta[..nf].to_vec();
+        {
+            let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
+            let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
+        }
     }
     let kk = *k;
-    for i3 in 0..nf {
-        let idx = (psi[i3] - 1) as usize;
-        eta[i3] = w[i3] * y[idx];
-    }
-
-    // Equilibrate columns
-    for j in 0..kk {
-        let col_off = j * nf;
-        let mut scal = 0.0;
-        for inorm2 in 0..nf {
-            scal += b[col_off + inorm2] * b[col_off + inorm2];
-        }
-        scal = scal.sqrt();
-        if scal > 0.0 {
-            for inorm2 in 0..nf {
-                b[col_off + inorm2] /= scal;
-            }
-            colnor[j] = scal;
-        } else {
-            colnor[j] = 1.0;
-        }
-    }
-
-    // QR + SVD
-    dqrdc_nopivot(b, nf, nf, kk, qraux);
-    let eta_in: Vec<f64> = eta[..nf].to_vec();
-    {
-        let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
-        let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
-    }
 
     for i9 in 0..kk {
         for i3 in 0..kk {
             u[i9 * 15 + i3] = 0.0;
         }
     }
-    // Note: when nf < kk, GNU R's loessf.f:377 reads past b(nf, k) and eta(nf)
-    // (marked FIXME in upstream R). Under #[forbid(unsafe_code)], we zero-fill
-    // rows i >= nf and clamp eta accesses to kk.min(nf) to compute the exact
-    // memory-safe minimum-norm pseudoinverse.
+    // Note: when nf < kk, GNU R's loessf.f:377 accesses b(i, j) and eta(i)
+    // across the contiguous (eta, b, ...) workspace in wv. We model those
+    // offsets safely with checked indexing into `eb` (defaulting to 0.0 past
+    // the slice end) under #[forbid(unsafe_code)].
     for i in 0..kk {
         for j in i..kk {
-            if i < nf {
-                u[j * 15 + i] = b[j * nf + i];
-            }
+            u[j * 15 + i] = eb.get(nf + j * nf + i).copied().unwrap_or(0.0);
         }
     }
     let svd_info = dsvdc_sq15(u, kk, sigma, &mut g, e, work);
@@ -828,10 +829,16 @@ fn ehg127<Cb: LoessCallbacks>(
     }
 
     // Solve least squares problem
-    let m_eta = kk.min(nf);
     for j in 0..kk {
-        dgamma[j] =
-            if *tol < sigma[j] { ddot(m_eta, &u[j * 15..j * 15 + m_eta], &eta[..m_eta]) / sigma[j] } else { 0.0 };
+        dgamma[j] = if *tol < sigma[j] {
+            let mut dot = 0.0;
+            for i in 0..kk {
+                dot += u[j * 15 + i] * eb.get(i).copied().unwrap_or(0.0);
+            }
+            dot / sigma[j]
+        } else {
+            0.0
+        };
     }
     for j in 0..=od {
         if j < kk {
@@ -872,8 +879,7 @@ fn ehg131<Cb: LoessCallbacks>(
     vval: &mut [f64],
     xi: &mut [f64],
     dist: &mut [f64],
-    eta: &mut [f64],
-    b: &mut [f64],
+    eb: &mut [f64],
     ntol: usize,
     fd: &mut f64,
     w: &mut [f64],
@@ -913,8 +919,8 @@ fn ehg131<Cb: LoessCallbacks>(
         }
     }
     ehg139(
-        v, nvmax, *nv, n, d, nf, f, x, pi, psi, y, rw, trl, kernel, k, dist, eta, b, d, w, diagl, vval2, *nc, vc, a,
-        xi, lo, hi, c, rcond, sing, dd, tdeg, cdeg, lq, lf, setlf, vval, cb,
+        v, nvmax, *nv, n, d, nf, f, x, pi, psi, y, rw, trl, kernel, k, dist, eb, d, w, diagl, vval2, *nc, vc, a, xi,
+        lo, hi, c, rcond, sing, dd, tdeg, cdeg, lq, lf, setlf, vval, cb,
     );
 }
 
@@ -1537,8 +1543,7 @@ fn ehg136<Cb: LoessCallbacks>(
     kernel: i32,
     k: &mut usize,
     dist: &mut [f64],
-    eta: &mut [f64],
-    b: &mut [f64],
+    eb: &mut [f64],
     od: usize,
     o: &mut [f64],
     ihat: i32,
@@ -1588,8 +1593,7 @@ fn ehg136<Cb: LoessCallbacks>(
             kernel,
             k,
             dist,
-            eta,
-            b,
+            eb,
             od,
             w,
             rcond,
@@ -1625,12 +1629,13 @@ fn ehg136<Cb: LoessCallbacks>(
                 eta_in[i - 1] = w[i - 1];
             }
             {
+                let (eta, b) = eb.split_at_mut(nf);
                 let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
                 let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
             }
             dgamma[..kk].fill(0.0);
-            for j in 0..kk.min(nf) {
-                let i2 = eta[j];
+            for j in 0..kk {
+                let i2 = eb.get(j).copied().unwrap_or(0.0);
                 for i1 in 0..kk {
                     dgamma[i1] += i2 * e_mat[i1 * 15 + j];
                 }
@@ -1648,22 +1653,26 @@ fn ehg136<Cb: LoessCallbacks>(
                 o[i1 * m + (l - 1)] = 0.0;
             }
             for j in 0..kk {
-                eta_in.fill(0.0);
-                for i1 in 0..kk.min(nf) {
-                    eta_in[i1] = e_mat[j * 15 + i1];
+                eb[..nf].fill(0.0);
+                for i1 in 0..kk {
+                    if let Some(slot) = eb.get_mut(i1) {
+                        *slot = e_mat[j * 15 + i1];
+                    }
                 }
+                eta_in.copy_from_slice(&eb[..nf]);
                 {
+                    let (eta, b) = eb.split_at_mut(nf);
                     let mut out = Qrsl { qy: Some(&mut eta[..nf]), qty: None, b: None, rsd: None, xb: None };
                     let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 10000);
                 }
                 let scale = if tol < sigma[j] { 1.0 / sigma[j] } else { 0.0 };
                 for i1 in 0..nf {
-                    eta[i1] *= scale * w[i1];
+                    eb[i1] *= scale * w[i1];
                 }
                 let g1j = g_mat[j * 15];
                 for i in 0..nf {
                     let col = (psi[i] - 1) as usize;
-                    o[col * m + (l - 1)] += g1j * eta[i];
+                    o[col * m + (l - 1)] += g1j * eb[i];
                 }
             }
         }
@@ -1689,8 +1698,7 @@ fn ehg139<Cb: LoessCallbacks>(
     kernel: i32,
     k: &mut usize,
     dist: &mut [f64],
-    eta: &mut [f64],
-    b: &mut [f64],
+    eb: &mut [f64],
     od: usize,
     w: &mut [f64],
     diagl: &mut [f64],
@@ -1759,8 +1767,7 @@ fn ehg139<Cb: LoessCallbacks>(
             kernel,
             k,
             dist,
-            eta,
-            b,
+            eb,
             od,
             w,
             rcond,
@@ -1801,13 +1808,17 @@ fn ehg139<Cb: LoessCallbacks>(
                         eta_in.fill(0.0);
                         eta_in[i - 1] = w[i - 1];
                         {
+                            let (eta, b) = eb.split_at_mut(nf);
                             let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
                             let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);
                         }
-                        let m_eta = kk.min(nf);
                         for j in 0..kk {
                             dgamma[j] = if tol < sigma[j] {
-                                ddot(m_eta, &u_mat[j * 15..j * 15 + m_eta], &eta[..m_eta]) / sigma[j]
+                                let mut dot = 0.0;
+                                for i5 in 0..kk {
+                                    dot += u_mat[j * 15 + i5] * eb.get(i5).copied().unwrap_or(0.0);
+                                }
+                                dot / sigma[j]
                             } else {
                                 0.0
                             };
@@ -1843,20 +1854,24 @@ fn ehg139<Cb: LoessCallbacks>(
                 }
             }
             for j in 0..kk {
-                eta_in.fill(0.0);
-                for i5 in 0..kk.min(nf) {
-                    eta_in[i5] = u_mat[j * 15 + i5];
+                eb[..nf].fill(0.0);
+                for i5 in 0..kk {
+                    if let Some(slot) = eb.get_mut(i5) {
+                        *slot = u_mat[j * 15 + i5];
+                    }
                 }
+                eta_in.copy_from_slice(&eb[..nf]);
                 {
+                    let (eta, b) = eb.split_at_mut(nf);
                     let mut out = Qrsl { qy: Some(&mut eta[..nf]), qty: None, b: None, rsd: None, xb: None };
                     let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 10000);
                 }
                 let scale = if tol < sigma[j] { 1.0 / sigma[j] } else { 0.0 };
                 for i5 in 0..nf {
-                    eta[i5] *= scale * w[i5];
+                    eb[i5] *= scale * w[i5];
                 }
                 for i in 0..nf {
-                    let i7 = eta[i];
+                    let i7 = eb[i];
                     let lf_off = i * (dp1 * nvmax) + l * dp1;
                     for i5 in 0..dp1 {
                         if i5 < kk {
@@ -2026,7 +2041,6 @@ pub fn lowesb<Cb: LoessCallbacks>(
     let o_xi = (iv[11] - 1) as usize;
     let o_dist = (iv[14] - 1) as usize;
     let o_eta = (iv[15] - 1) as usize;
-    let o_b = (iv[17] - 1) as usize;
     let o_vval2 = (iv[23] - 1) as usize;
     let o_lf = (iv[33] - 1) as usize;
     let o_w = (iv[25] - 1) as usize;
@@ -2047,14 +2061,13 @@ pub fn lowesb<Cb: LoessCallbacks>(
     let (vval, wv_rest) = wv_rest.split_at_mut(o_xi - o_vval);
     let (xi, wv_rest) = wv_rest.split_at_mut(o_dist - o_xi);
     let (dist, wv_rest) = wv_rest.split_at_mut(o_eta - o_dist);
-    let (eta, wv_rest) = wv_rest.split_at_mut(o_b - o_eta);
-    let (b, wv_rest) = wv_rest.split_at_mut(o_vval2 - o_b);
+    let (eb, wv_rest) = wv_rest.split_at_mut(o_vval2 - o_eta);
     let (vval2, wv_rest) = wv_rest.split_at_mut(o_lf - o_vval2);
     let (lf, w) = wv_rest.split_at_mut(o_w - o_lf);
 
     ehg131(
         xx, yy, ww, &mut trl, diagl, kernel, &mut k, n, d, &mut nc, ncmax, vc, &mut nv, nvmax, nf, f, a, c, hi, lo, pi,
-        psi, v, vhit, vval, xi, dist, eta, b, ntol, &mut fd, w, vval2, &mut rcond, &mut sing, dd, tdeg, &cdeg, lq, lf,
+        psi, v, vhit, vval, xi, dist, eb, ntol, &mut fd, w, vval2, &mut rcond, &mut sing, dd, tdeg, &cdeg, lq, lf,
         setlf, cb,
     );
 
@@ -2147,13 +2160,11 @@ pub fn lowesf<Cb: LoessCallbacks>(
     let o_psi = (iv[21] - 1) as usize;
     let o_dist = (iv[14] - 1) as usize;
     let o_eta = (iv[15] - 1) as usize;
-    let o_b = (iv[17] - 1) as usize;
     let o_w = (iv[25] - 1) as usize;
 
     let (_, wv_rest) = wv.split_at_mut(o_dist);
     let (dist, wv_rest) = wv_rest.split_at_mut(o_eta - o_dist);
-    let (eta, wv_rest) = wv_rest.split_at_mut(o_b - o_eta);
-    let (b, w) = wv_rest.split_at_mut(o_w - o_b);
+    let (eb, w) = wv_rest.split_at_mut(o_w - o_eta);
 
     ehg136(
         z,
@@ -2170,8 +2181,7 @@ pub fn lowesf<Cb: LoessCallbacks>(
         kernel,
         &mut k,
         dist,
-        eta,
-        b,
+        eb,
         0,
         l,
         ihat,

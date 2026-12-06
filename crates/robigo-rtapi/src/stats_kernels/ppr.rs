@@ -1302,11 +1302,15 @@ fn smooth<Cb: PprCallbacks>(
         ibw = 2;
     }
     let it = ((2 * ibw + 1) as usize).min(n);
+    // When jper == 2 and 2 * ibw + 1 > n (so it == n), center the n-point
+    // periodic window at left_bw = (n / 2) as isize and advance by (out, out + it)
+    // so initialization and sliding cover the exact same gap-free periodic window.
+    let left_bw = if jper == 2 && it < (2 * ibw + 1) as usize { (n / 2) as isize } else { ibw };
 
     for i in 1..=it {
         let mut j = i as isize;
         if jper == 2 {
-            j = i as isize - ibw - 1;
+            j = i as isize - left_bw - 1;
         }
         let (j_idx, xti) = if j >= 1 {
             ((j - 1) as usize, x[(j - 1) as usize])
@@ -1333,8 +1337,8 @@ fn smooth<Cb: PprCallbacks>(
     }
 
     for j in 1..=n {
-        let out_raw = j as isize - ibw - 1;
-        let in_raw = j as isize + ibw;
+        let out_raw = j as isize - left_bw - 1;
+        let in_raw = if jper == 2 && it < (2 * ibw + 1) as usize { out_raw + it as isize } else { j as isize + ibw };
         if !(jper != 2 && (out_raw < 1 || in_raw > n as isize)) {
             // Note: when jper == 2 and n <= 4, out_raw < 1 and in_raw > n can
             // hold simultaneously; upstream ppr.f:1182 uses `else if` and reads

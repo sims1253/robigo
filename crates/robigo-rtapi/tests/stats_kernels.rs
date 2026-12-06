@@ -930,6 +930,33 @@ fn test_loess_narrow_span_nf_lt_kk_matches_r() {
     lowesf(&xr, &yr, &w, &mut iv_r, &mut v_r, n, &xr, &mut l_diag_r, 1, &mut fit_r, &mut cb_r);
     assert_slice_close(&fit_r, &[0.0; 5], 1e-15, "loess.repeated_x.fitted");
     assert!(cb_r.codes.contains(&123), "expected warning 123, got {:?}", cb_r.codes);
+
+    // 2D narrow-span direct exact statistics (nf = 3 < kk = 6) matching GNU R workspace behavior
+    let n2 = 6usize;
+    let d2 = 2usize;
+    let x2 = [0.0, 0.1, 0.4, 0.7, 0.8, 1.0, 0.2, 0.2, 0.1, 0.7, 0.5, 0.9]; // column-major 6x2
+    let y2 = [2.0, 1.0, 4.0, 5.0, 1.5, 0.5];
+    let w2 = [1.0; 6];
+    let nf2 = 3usize;
+    let vc2 = 1usize << d2;
+    let liv2 = 50 + (vc2 + 4) * ncmax + 2 * n2 + nf2 * nvmax;
+    let lv2 = 50 + (3 * d2 + 3) * nvmax + n2 + (d2 + 2 + 1) * nf2 * nvmax;
+    let mut iv_2d = vec![0i32; liv2];
+    let mut v_2d = vec![0.0; lv2];
+    let mut cb_2d = RecLoessCb { codes: Vec::new(), reals: Vec::new() };
+    lowesd(&mut iv_2d, liv2, lv2, &mut v_2d, d2, n2, 0.5, 2, nf2, nvmax, false, &mut cb_2d);
+    let mut fit_2d = vec![0.0; n2];
+    let mut l_2d = vec![0.0; n2 * n2];
+    lowesf(&x2, &y2, &w2, &mut iv_2d, &mut v_2d, n2, &x2, &mut l_2d, 2, &mut fit_2d, &mut cb_2d);
+    let mut ll_2d = vec![0.0; n2 * n2];
+    let mut trl_2d = 0.0;
+    let mut d1_2d = 0.0;
+    let mut d2_2d = 0.0;
+    lowesc(n2, &mut l_2d, &mut ll_2d, &mut trl_2d, &mut d1_2d, &mut d2_2d);
+    assert_slice_close(&fit_2d, &y2, 1e-10, "loess.2d_narrow.fitted");
+    assert_close(trl_2d, 3.5542913820465154, 1e-10, "loess.2d_narrow.trl");
+    assert_close(d1_2d, 2.2822962301198881, 1e-10, "loess.2d_narrow.delta1");
+    assert_close(d2_2d, 1.2677907816153431, 1e-10, "loess.2d_narrow.delta2");
 }
 
 #[test]
@@ -959,6 +986,17 @@ fn test_supsmu_small_samples_no_panic() {
     let mut sc4 = [0.0; 28];
     supsmu(4, &x4, &y4, &w4, 2, 0.5, 0.0, &mut smo4, &mut sc4, &mut edf, &sm_params, &mut cb);
     assert!(smo4.iter().all(|v| v.is_finite()), "supsmu.n4.periodic non-finite: {smo4:?}");
+
+    // n = 4 periodic smooth on an evenly spaced grid: shifting y by one quarter-period
+    // must rotate the fitted values identically (gap-free periodic window)
+    let xg = [0.125, 0.375, 0.625, 0.875];
+    let yg = [1.0, 2.0, 4.0, 3.0];
+    let yg_rot = [2.0, 4.0, 3.0, 1.0];
+    let mut smo_g = [0.0; 4];
+    let mut smo_g_rot = [0.0; 4];
+    supsmu(4, &xg, &yg, &w4, 2, 0.5, 0.0, &mut smo_g, &mut sc4, &mut edf, &sm_params, &mut cb);
+    supsmu(4, &xg, &yg_rot, &w4, 2, 0.5, 0.0, &mut smo_g_rot, &mut sc4, &mut edf, &sm_params, &mut cb);
+    assert_slice_close(&smo_g_rot, &[smo_g[1], smo_g[2], smo_g[3], smo_g[0]], 1e-12, "supsmu.n4.periodic.rotation");
 
     // n = 10 periodic smooth (in-bounds in GNU R; matches oracle to machine precision)
     let n10 = 10usize;
