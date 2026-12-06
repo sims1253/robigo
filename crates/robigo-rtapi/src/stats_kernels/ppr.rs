@@ -1336,6 +1336,10 @@ fn smooth<Cb: PprCallbacks>(
         let out_raw = j as isize - ibw - 1;
         let in_raw = j as isize + ibw;
         if !(jper != 2 && (out_raw < 1 || in_raw > n as isize)) {
+            // Note: when jper == 2 and n <= 4, out_raw < 1 and in_raw > n can
+            // hold simultaneously; upstream ppr.f:1182 uses `else if` and reads
+            // x(in)/y(in) out of bounds. Under #[forbid(unsafe_code)], we wrap
+            // both endpoints independently into 1..=n with periodic +/-1 shifts.
             let (out_idx, xto) = if out_raw < 1 {
                 let mut o = out_raw;
                 let mut shift = 0.0;

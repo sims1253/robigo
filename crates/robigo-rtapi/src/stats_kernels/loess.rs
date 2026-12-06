@@ -790,6 +790,10 @@ fn ehg127<Cb: LoessCallbacks>(
             u[i9 * 15 + i3] = 0.0;
         }
     }
+    // Note: when nf < kk, GNU R's loessf.f:377 reads past b(nf, k) and eta(nf)
+    // (marked FIXME in upstream R). Under #[forbid(unsafe_code)], we zero-fill
+    // rows i >= nf and clamp eta accesses to kk.min(nf) to compute the exact
+    // memory-safe minimum-norm pseudoinverse.
     for i in 0..kk {
         for j in i..kk {
             if i < nf {
@@ -1617,7 +1621,9 @@ fn ehg136<Cb: LoessCallbacks>(
                 }
             }
             eta_in.fill(0.0);
-            eta_in[i - 1] = w[i - 1];
+            if i <= nf {
+                eta_in[i - 1] = w[i - 1];
+            }
             {
                 let mut out = Qrsl { qy: None, qty: Some(&mut eta[..nf]), b: None, rsd: None, xb: None };
                 let _info = dqrsl(b, nf, nf, kk, &qraux[..kk], &eta_in, &mut out, 1000);

@@ -914,6 +914,22 @@ fn test_loess_narrow_span_nf_lt_kk_matches_r() {
     let mut l_full = vec![0.0; n * n];
     lowesf(&x, &y, &w, &mut iv2, &mut v2, n, &x, &mut l_full, 2, &mut fit_dir, &mut cb);
     assert_slice_close(&fit_dir, &y, 1e-10, "loess.narrow.direct.ihat2");
+
+    // Repeated predictors with nf = 1 (x = c(1,1,1,2,3), y = 1:5, span = 0.2, direct, ihat = 1)
+    let xr = [1.0, 1.0, 1.0, 2.0, 3.0];
+    let yr = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let nf_r = 1usize;
+    let liv_r = 50 + (vc + 4) * ncmax + 2 * n + nf_r * nvmax;
+    let lv_r = 50 + (3 * d + 3) * nvmax + n + (d + 2 + 1) * nf_r * nvmax;
+    let mut iv_r = vec![0i32; liv_r];
+    let mut v_r = vec![0.0; lv_r];
+    let mut cb_r = RecLoessCb { codes: Vec::new(), reals: Vec::new() };
+    lowesd(&mut iv_r, liv_r, lv_r, &mut v_r, d, n, 0.2, degree, nf_r, nvmax, false, &mut cb_r);
+    let mut fit_r = vec![-1.0; n];
+    let mut l_diag_r = vec![0.0; n];
+    lowesf(&xr, &yr, &w, &mut iv_r, &mut v_r, n, &xr, &mut l_diag_r, 1, &mut fit_r, &mut cb_r);
+    assert_slice_close(&fit_r, &[0.0; 5], 1e-15, "loess.repeated_x.fitted");
+    assert!(cb_r.codes.contains(&123), "expected warning 123, got {:?}", cb_r.codes);
 }
 
 #[test]
@@ -933,7 +949,9 @@ fn test_supsmu_small_samples_no_panic() {
     let third = 4.0 / 3.0;
     assert_slice_close(&smo3, &[third, third, third], 1e-12, "supsmu.n3");
 
-    // n = 4 periodic smooth (both ends wrap simultaneously when j = 3)
+    // n = 4 periodic smooth (both ends wrap simultaneously when j = 3;
+    // upstream ppr.f:1182 reads x(5)/y(5) out of bounds, so safe Rust
+    // intentionally wraps both endpoints independently instead of replicating UB)
     let x4 = [0.1, 0.4, 0.6, 0.8];
     let y4 = [1.0, 2.0, 3.0, 4.0];
     let w4 = [1.0; 4];
@@ -941,6 +959,28 @@ fn test_supsmu_small_samples_no_panic() {
     let mut sc4 = [0.0; 28];
     supsmu(4, &x4, &y4, &w4, 2, 0.5, 0.0, &mut smo4, &mut sc4, &mut edf, &sm_params, &mut cb);
     assert!(smo4.iter().all(|v| v.is_finite()), "supsmu.n4.periodic non-finite: {smo4:?}");
+
+    // n = 10 periodic smooth (in-bounds in GNU R; matches oracle to machine precision)
+    let n10 = 10usize;
+    let x10: Vec<f64> = (0..n10).map(|i| i as f64 / 10.0 + 0.05).collect();
+    let y10: Vec<f64> = x10.iter().map(|&xi| (2.0 * std::f64::consts::PI * xi).sin()).collect();
+    let w10 = vec![1.0; n10];
+    let mut smo10 = vec![0.0; n10];
+    let mut sc10 = vec![0.0; 7 * n10];
+    supsmu(n10, &x10, &y10, &w10, 2, 0.5, 0.0, &mut smo10, &mut sc10, &mut edf, &sm_params, &mut cb);
+    let expected_p10 = [
+        0.115573856339278,
+        0.302576284107128,
+        0.374004855535699,
+        0.302576284107128,
+        0.115573856339278,
+        -0.115573856339278,
+        -0.302576284107127,
+        -0.374004855535699,
+        -0.302576284107128,
+        -0.115573856339279,
+    ];
+    assert_slice_close(&smo10, &expected_p10, 1e-12, "supsmu.n10.periodic");
 }
 
 #[test]
@@ -1017,6 +1057,42 @@ fn test_interrupt_propagation_in_smart_and_kmns() {
         &mut kcb,
     );
     assert_eq!(kres, Err("interrupted"));
+
+    // Directly exercise qtran's check_interrupt() path by forcing a transfer inside qtran
+    use robigo_rtapi::stats_kernels::kmns::qtran;
+    let qa = [0.0, 0.1, 10.0, 10.1];
+    let mut qc = [10.0, 0.0];
+    let mut qic1 = [1, 1, 2, 2]; // swapped assignments so qtran transfers points
+    let mut qic2 = [2, 2, 1, 1];
+    let mut qnc = [2, 2];
+    let mut qan1 = [2.0, 2.0];
+    let mut qan2 = [2.0 / 3.0, 2.0 / 3.0];
+    let mut qncp = [10, 10];
+    let mut qd = [200.0; 4];
+    let mut qitran = [1, 1];
+    let mut qindx = 0i32;
+    let mut qimax = 1000i32;
+    let mut qcb = IntrKmnsCb;
+    let qres = qtran(
+        &qa,
+        4,
+        1,
+        &mut qc,
+        2,
+        &mut qic1,
+        &mut qic2,
+        &mut qnc,
+        &mut qan1,
+        &mut qan2,
+        &mut qncp,
+        &mut qd,
+        &mut qitran,
+        &mut qindx,
+        0,
+        &mut qimax,
+        &mut qcb,
+    );
+    assert_eq!(qres, Err("interrupted"));
 }
 
 #[test]
@@ -1030,9 +1106,11 @@ fn test_splines_sbart_trace_format_matches_r() {
         }
     }
 
-    let n = 20usize;
+    let n = 15usize;
     let x: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
-    let y: Vec<f64> = x.iter().map(|&xi| (2.0 * std::f64::consts::PI * xi).sin()).collect();
+    let noise = [0.1, -0.05, 0.08, -0.1, 0.03, 0.07, -0.06, 0.02, -0.08, 0.09, -0.04, 0.05, -0.03, 0.06, -0.02];
+    let y: Vec<f64> =
+        x.iter().zip(noise.iter()).map(|(&xi, &ni)| (2.0 * std::f64::consts::PI * xi).sin() + ni).collect();
     let mut knot = vec![0.0; n + 6];
     for i in 0..3 {
         knot[i] = x[0];
@@ -1078,10 +1156,25 @@ fn test_splines_sbart_trace_format_matches_r() {
         &mut cb,
     );
     assert_eq!(ier, 0);
+    let expected = [
+        "sbart (ratio =   6.3371537e-05) iterations; initial tol1 = 3.334042e-05 :",
+        "       spar            GCV      b - a           e  Kind   NEW lspar         crit",
+        " -------------------------------------------------------------------------------",
+        "-0.35410197   0.0306321333 3.0000e+00           0 GS -- 8.95245e-05    0.0135638",
+        " 0.35410197   0.0135637508 1.8541e+00      1.8541 FP GS    0.130065     0.305159",
+        " 0.35410197   0.0135637508 1.1459e+00      1.1459 FP PI 3.45282e-07    0.0301904",
+        " 0.35410197   0.0135637508 7.7179e-01     0.43769 FP GS  0.00144478    0.0343981",
+        " 0.35410197   0.0135637508 5.0128e-01     0.43769 FP GS 1.07143e-05     0.022698",
+        " 0.35410197   0.0135637508 2.9480e-01     -0.3341 FP GS 0.000259002    0.0121984",
+        " 0.41796068   0.0121983884 1.6718e-01     0.16718 FP PI  0.00030008    0.0124049",
+        " 0.41796068   0.0121983884 7.2708e-02    0.063859 FP PI 0.000203336    0.0121309",
+        " 0.40341481   0.0121308647 6.3859e-02   0.0088493 FP PI  0.00021866    0.0121199",
+        " 0.40778249   0.0121199307 1.4546e-02   -0.014546 FP PI 0.000217206    0.0121199",
+        " 0.40738158   0.0121198931 4.3677e-03   0.0043677 FP PI 0.000217672    0.0121199",
+        " 0.40751048   0.0121198816 4.0090e-04  -0.0004009 FP PI 0.000217793    0.0121199",
+        " 0.40751048   0.0121198816 1.6224e-04   0.0001289 FP PI 0.000217552    0.0121199",
+        " 0.40751048   0.0121198816 6.6683e-05  1.8189e-06  >>>  0.000217552    0.0121199",
+    ];
     let lines: Vec<&str> = cb.0.lines().collect();
-    assert_eq!(lines[0], "sbart (ratio =   2.5932576e-05) iterations; initial tol1 = 3.334042e-05 :");
-    assert_eq!(lines[1], "       spar            GCV      b - a           e  Kind   NEW lspar         crit");
-    assert_eq!(lines[2], " -------------------------------------------------------------------------------");
-    assert_eq!(lines[3], "-0.35410197 1.24456746e-06 3.0000e+00           0 GS -- 3.66347e-05   4.9203e-05");
-    assert!(lines.last().unwrap().contains("  >>> "), "last trace line: {:?}", lines.last());
+    assert_eq!(lines, expected);
 }
