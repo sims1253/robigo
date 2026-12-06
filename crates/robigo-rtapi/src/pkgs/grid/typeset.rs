@@ -64,17 +64,49 @@ fn render_glyphs(
     let has_rot = r_len(cx, glyphs) > 6;
     let glyph_rot_vec = if has_rot { Some(vec_elt(cx, s, glyphs, 6)) } else { None };
 
+    let n_fonts = r_len(cx, fonts);
     let mut offset = 0usize;
     for i in 0..nruns {
-        let run_length = runs.bind(cx).as_vector::<i32>().map_or(0, |v| v.get(i)) as usize;
-        let font_idx = (glyph_font_vec.bind(cx).as_vector::<i32>().map_or(1, |v| v.get(offset)) - 1).max(0) as usize;
+        let run_raw = runs
+            .bind(cx)
+            .as_vector::<i32>()
+            .and_then(|v| (i < v.len()).then(|| v.get(i)))
+            .ok_or_else(|| cx.error("invalid glyph run length"))?;
+        if run_raw < 0 || run_raw == robigo_heap::NA_INTEGER {
+            return Err(cx.error("invalid glyph run length"));
+        }
+        let run_length = run_raw as usize;
+        if offset.checked_add(run_length).is_none_or(|end| end > ids.len() || end > n) {
+            return Err(cx.error("invalid glyph run length"));
+        }
+        if run_length == 0 {
+            continue;
+        }
+        let font_raw = glyph_font_vec
+            .bind(cx)
+            .as_vector::<i32>()
+            .and_then(|v| (offset < v.len()).then(|| v.get(offset)))
+            .ok_or_else(|| cx.error("invalid glyph font index"))?;
+        if font_raw < 1 || font_raw == robigo_heap::NA_INTEGER || (font_raw as usize) > n_fonts {
+            return Err(cx.error("invalid glyph font index"));
+        }
+        let font_idx = (font_raw - 1) as usize;
         let font_r = vec_elt(cx, s, fonts, font_idx);
         let font = font_r.bind(cx).sexp();
-        let size = glyph_size_vec.bind(cx).as_vector::<f64>().map_or(12.0, |v| v.get(offset));
-        let glyph_rot =
-            glyph_rot_vec.and_then(|rv| rv.bind(cx).as_vector::<f64>().map(|v| v.get(offset))).unwrap_or(0.0);
+        let size = glyph_size_vec
+            .bind(cx)
+            .as_vector::<f64>()
+            .and_then(|v| (offset < v.len()).then(|| v.get(offset)))
+            .unwrap_or(12.0);
+        let glyph_rot = glyph_rot_vec
+            .and_then(|rv| rv.bind(cx).as_vector::<f64>().and_then(|v| (offset < v.len()).then(|| v.get(offset))))
+            .unwrap_or(0.0);
         let final_rot = rotation_angle + glyph_rot;
-        let col_bytes = glyph_col_vec.bind(cx).as_vector::<Char<'_>>().map_or(&b"black"[..], |v| v.get(offset).bytes());
+        let col_bytes = glyph_col_vec
+            .bind(cx)
+            .as_vector::<Char<'_>>()
+            .and_then(|v| (offset < v.len()).then(|| v.get(offset).bytes()))
+            .unwrap_or(b"black");
         let trunc = &col_bytes[..col_bytes.len().min(50)];
         let cstr = CString::new(trunc).unwrap_or_else(|_| CString::new("black").unwrap());
         let colour = call_str2col(cx, cstr.as_ptr())? as c_int;
@@ -82,7 +114,8 @@ fn render_glyphs(
         let gx_ptr = gx.as_mut_ptr();
         let gy_ptr = gy.as_mut_ptr();
         super::util::with_c_device_roots(cx, &[font_r], move || {
-            // SAFETY: live GEDevDesc, valid slices, and pinned font Sexp.
+            // SAFETY: live GEDevDesc, `offset + run_length <= ids.len() == gx.len() == gy.len()`,
+            // and pinned font Sexp.
             unsafe {
                 GEGlyph(
                     run_length as c_int,

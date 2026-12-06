@@ -177,9 +177,13 @@ fn hull_edge(cx: &mut Cx, s: Scope<'_>, x: &[f64], y: &[f64], theta: f64) -> RRe
     let mut hy = Vec::with_capacity(nh);
     if let Some(iv) = hull.bind(cx).as_vector::<i32>() {
         for i in 0..nh {
-            let idx = (iv.get(i) - 1) as usize;
-            hx.push(x[idx]);
-            hy.push(y[idx]);
+            let raw = iv.get(i);
+            if raw < 1 || (raw as usize) > n {
+                return Err(cx.error("invalid convex hull index"));
+            }
+            let idx = (raw - 1) as usize;
+            hx.push(xkeep[idx]);
+            hy.push(ykeep[idx]);
         }
     }
     polygon_edge(cx, &hx, &hy, theta)
@@ -197,6 +201,9 @@ fn draw_arrow(
     dd: *mut GEDevDesc,
 ) -> RResult<()> {
     let nt = r_len(cx, arrow_type);
+    if nt == 0 {
+        return Err(cx.error("zero-length arrow 'type'"));
+    }
     let t = arrow_type.bind(cx).as_vector::<i32>().map_or(1, |v| v.get(i % nt));
     match t {
         1 => ge_polyline(cx, x, y, gc, dd)?,
@@ -225,10 +232,13 @@ fn calc_arrow(
 ) -> RResult<([f64; 3], [f64; 3])> {
     let na = r_len(cx, angle);
     let nl = unit_length(cx, s, length)?;
+    if na == 0 || nl == 0 {
+        return Err(cx.error("zero-length arrow 'angle' or 'length'"));
+    }
     let l1 = transform_width_to_inches(cx, s, length, i % nl, vpc, gc, vp_w_cm, vp_h_cm, dd)?;
     let l2 = transform_height_to_inches(cx, s, length, i % nl, vpc, gc, vp_w_cm, vp_h_cm, dd)?;
     let l = l1.min(l2);
-    let a = DEG2RAD * angle.bind(cx).as_vector::<f64>().map_or(30.0, |v| v.get(i % na));
+    let a = DEG2RAD * numeric(cx, angle, (i % na) as isize);
     let rot = (y2 - y1).atan2(x2 - x1);
     // SAFETY: live GEDevDesc.
     unsafe {
@@ -268,6 +278,9 @@ fn draw_arrows(
     }
     let ends = vec_elt(cx, s, arrow, GRID_ARROWENDS);
     let ne = r_len(cx, ends);
+    if ne == 0 {
+        return Err(cx.error("zero-length arrow 'ends'"));
+    }
     let ends_v = ends.bind(cx).as_vector::<i32>().map_or(3, |v| v.get(i % ne));
     let first = ends_v != 2;
     let last = ends_v != 1;
@@ -539,6 +552,9 @@ fn grid_xspline(
         let indices = vec_elt(cx, s, index, i);
         update_gcontext(cx, s, currentgp, i, &mut gc, dd, &gp_is_scalar, &mut gc_cache)?;
         let nx = r_len(cx, indices);
+        if nx > 0 && shape_len == 0 {
+            return Err(cx.error("zero-length xspline 'shape'"));
+        }
         if draw {
             // SAFETY: live GEDevDesc.
             ge_mode(cx, 1, dd)?;
@@ -548,7 +564,7 @@ fn grid_xspline(
         let mut ss = vec![0.0f64; nx];
         for j in 0..nx {
             let idx = (indices.bind(cx).as_vector::<i32>().unwrap().get(j) - 1) as usize;
-            ss[j] = shape.bind(cx).as_vector::<f64>().unwrap().get(idx % shape_len);
+            ss[j] = numeric(cx, shape, (idx % shape_len) as isize);
             let (tx, ty) = if draw {
                 transform_locn(cx, s, x, y, idx, &vpc, &gc, vp_w_cm, vp_h_cm, dd, &transform)?
             } else {
@@ -827,6 +843,9 @@ pub(crate) fn l_arrows(
     maxn = maxn.max(unit_length(cx, s, yn)?);
 
     let ne = r_len(cx, ends);
+    if maxn > 0 && ne == 0 {
+        return Err(cx.error("zero-length arrow 'ends'"));
+    }
     let _ = resolve_gpar(cx, s, currentgp, false)?;
     let mut gp_is_scalar = [-1i32; 15];
     let mut gc = RGeGcontext::zeroed();
@@ -990,6 +1009,9 @@ fn grid_circle(
     let mut last_yy = 0.0;
     let mut last_rr = 0.0;
 
+    if nx > 0 && nr == 0 {
+        return Err(cx.error("zero-length circle radius"));
+    }
     for i in 0..nx {
         update_gcontext(cx, s, currentgp, i, &mut gc, dd, &gp_is_scalar, &mut gc_cache)?;
         let (xx, yy) = if draw {
@@ -1108,6 +1130,9 @@ fn grid_rect(
     let mut edgex = 0.0;
     let mut edgey = 0.0;
 
+    if maxn > 0 && (nhj == 0 || nvj == 0) {
+        return Err(cx.error("zero-length justification"));
+    }
     for i in 0..maxn {
         update_gcontext(cx, s, currentgp, i, &mut gc, dd, &gp_is_scalar, &mut gc_cache)?;
         let (xx, yy) = if draw {
@@ -1120,8 +1145,8 @@ fn grid_rect(
         };
         let ww = transform_width_to_inches(cx, s, w, i, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?;
         let hh = transform_height_to_inches(cx, s, h, i, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?;
-        let hj = hjust.bind(cx).as_vector::<f64>().unwrap().get(i % nhj);
-        let vj = vjust.bind(cx).as_vector::<f64>().unwrap().get(i % nvj);
+        let hj = numeric(cx, hjust, (i % nhj) as isize);
+        let vj = numeric(cx, vjust, (i % nvj) as isize);
 
         if draw {
             if rot_angle == 0.0 {
@@ -1347,7 +1372,7 @@ pub(crate) fn l_raster(
         return Err(cx.error("Empty raster"));
     }
     let mut image: Vec<u32> = if inherits(cx, raster, b"nativeRaster") && raster.bind(cx).sexptype() == INTSXP {
-        raster.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap_or(&[]).iter().map(|&v| v as u32).collect()
+        raster.bind(cx).as_vector::<i32>().unwrap().elements().iter().map(|&v| v as u32).collect()
     } else {
         let mut img = Vec::with_capacity(n);
         for i in 0..n {
@@ -1359,6 +1384,7 @@ pub(crate) fn l_raster(
 
     let (dim0, dim1) = robigo_rtbuiltins::attrib::get_value(raster.bind(cx), b"dim")
         .and_then(|d| d.as_vector::<i32>())
+        .filter(|iv| iv.len() >= 2)
         .map_or((1, n as i32), |iv| (iv.get(0), iv.get(1)));
 
     let maxn =
@@ -1366,6 +1392,9 @@ pub(crate) fn l_raster(
     let nhj = r_len(cx, hjust);
     let nvj = r_len(cx, vjust);
     let ninterp = r_len(cx, interpolate);
+    if maxn > 0 && (nhj == 0 || nvj == 0 || ninterp == 0) {
+        return Err(cx.error("zero-length raster justification or interpolate"));
+    }
 
     // SAFETY: live GEDevDesc.
     ge_mode(cx, 1, dd)?;
@@ -1374,8 +1403,8 @@ pub(crate) fn l_raster(
         let (xx, yy) = transform_locn(cx, s, x, y, i, &vpc, &gc, vp_w_cm, vp_h_cm, dd, &transform)?;
         let ww = transform_width_to_inches(cx, s, w, i, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?;
         let hh = transform_height_to_inches(cx, s, h, i, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?;
-        let hj = hjust.bind(cx).as_vector::<f64>().unwrap().get(i % nhj);
-        let vj = vjust.bind(cx).as_vector::<f64>().unwrap().get(i % nvj);
+        let hj = numeric(cx, hjust, (i % nhj) as isize);
+        let vj = numeric(cx, vjust, (i % nvj) as isize);
         let interp = interpolate.bind(cx).as_vector::<robigo_rtcore::Lgl>().map_or(0, |v| v.get(i % ninterp).0);
 
         if rot_angle == 0.0 {
@@ -1525,6 +1554,9 @@ fn grid_text(
     let mut ymax = -f64::MAX;
 
     if ntxt_len > 0 {
+        if nx > 0 && (nhj == 0 || nvj == 0 || nrot == 0) {
+            return Err(cx.error("zero-length text justification or rotation"));
+        }
         let mut ntxt = 0usize;
         if draw {
             // SAFETY: live GEDevDesc.
@@ -1533,8 +1565,8 @@ fn grid_text(
         for i in 0..nx {
             let mut do_drawing = true;
             update_gcontext(cx, s, currentgp, i, &mut gc, dd, &gp_is_scalar, &mut gc_cache)?;
-            let hj = hjust.bind(cx).as_vector::<f64>().unwrap().get(i % nhj);
-            let vj = vjust.bind(cx).as_vector::<f64>().unwrap().get(i % nvj);
+            let hj = numeric(cx, hjust, (i % nhj) as isize);
+            let vj = numeric(cx, vjust, (i % nvj) as isize);
             let r_val = numeric(cx, rot, (i % nrot) as isize);
             let mut trect = LRect::default();
             if overlap_checking || !draw {

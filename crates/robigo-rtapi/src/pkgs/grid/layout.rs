@@ -412,16 +412,34 @@ pub(crate) fn calc_viewport_location_from_layout<'s>(
     let nrow = layout_nrow(cx, s, layout);
     let ncol = layout_ncol(cx, s, layout);
     let (minrow, maxrow) = if is_null(cx, layout_pos_row) {
+        if nrow == 0 {
+            return Err(cx.error("invalid 'layout.pos.row'"));
+        }
         (0, nrow - 1)
     } else {
-        let iv = layout_pos_row.bind(cx).as_vector::<i32>().unwrap();
-        ((iv.get(0) - 1) as usize, (iv.get(1) - 1) as usize)
+        let Some(iv) = layout_pos_row.bind(cx).as_vector::<i32>().filter(|v| v.len() >= 2) else {
+            return Err(cx.error("invalid 'layout.pos.row'"));
+        };
+        let (r0, r1) = (iv.get(0), iv.get(1));
+        if r0 < 1 || r1 < r0 || (r1 as usize) > nrow {
+            return Err(cx.error("invalid 'layout.pos.row'"));
+        }
+        ((r0 - 1) as usize, (r1 - 1) as usize)
     };
     let (mincol, maxcol) = if is_null(cx, layout_pos_col) {
+        if ncol == 0 {
+            return Err(cx.error("invalid 'layout.pos.col'"));
+        }
         (0, ncol - 1)
     } else {
-        let iv = layout_pos_col.bind(cx).as_vector::<i32>().unwrap();
-        ((iv.get(0) - 1) as usize, (iv.get(1) - 1) as usize)
+        let Some(iv) = layout_pos_col.bind(cx).as_vector::<i32>().filter(|v| v.len() >= 2) else {
+            return Err(cx.error("invalid 'layout.pos.col'"));
+        };
+        let (c0, c1) = (iv.get(0), iv.get(1));
+        if c0 < 1 || c1 < c0 || (c1 as usize) > ncol {
+            return Err(cx.error("invalid 'layout.pos.col'"));
+        }
+        ((c0 - 1) as usize, (c1 - 1) as usize)
     };
     let lw = viewport_layout_widths(cx, s, parent);
     let lh = viewport_layout_heights(cx, s, parent);

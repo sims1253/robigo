@@ -2614,7 +2614,7 @@ pub(crate) fn ge_ljoin_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<
 pub(crate) fn ge_register_system(
     cx: &mut Cx,
     cb: GEcallback,
-    publish_index: impl FnOnce(&mut Cx, c_int),
+    mut publish_index: impl FnMut(&mut Cx, c_int),
 ) -> RResult<c_int> {
     let idx = {
         let gs = graphics_state(cx);
@@ -2636,13 +2636,36 @@ pub(crate) fn ge_register_system(
         devs.iter().skip(1).flatten().map(|s| s.dd).collect()
     };
     let nil = cx.nil().sexp();
+    let mut initialized: Vec<*mut GEDevDesc> = Vec::with_capacity(open_dds.len());
+    let rollback = |cx: &mut Cx, initialized: &[*mut GEDevDesc], publish_index: &mut dyn FnMut(&mut Cx, c_int)| {
+        for &dd in initialized {
+            // SAFETY: live GEDevDesc with slot `idx` allocated by this call.
+            unsafe {
+                let sd = (*dd).gesd[idx];
+                (*dd).gesd[idx] = std::ptr::null_mut();
+                if !sd.is_null() {
+                    libc::free(sd.cast());
+                }
+            }
+        }
+        {
+            let gs = graphics_state(cx);
+            let mut systems = gs.systems.borrow_mut();
+            if systems[idx].is_some() {
+                systems[idx] = None;
+                gs.num_systems.set(gs.num_systems.get().saturating_sub(1));
+            }
+        }
+        publish_index(cx, -1);
+    };
     for dd in open_dds {
         if dd.is_null() {
             continue;
         }
-        // SAFETY: calloc'd GESystemDesc, freed on unregister or device kill.
+        // SAFETY: calloc'd GESystemDesc, freed on unregister, rollback, or device kill.
         let sd = unsafe { libc::calloc(1, std::mem::size_of::<GESystemDesc>()).cast::<GESystemDesc>() };
         if sd.is_null() {
+            rollback(cx, &initialized, &mut publish_index);
             return Err(cx.error("unable to allocate memory (in GEregisterSystem)"));
         }
         // SAFETY: live GEDevDesc.
@@ -2650,7 +2673,11 @@ pub(crate) fn ge_register_system(
             (*sd).callback = Some(cb);
             (*dd).gesd[idx] = sd;
         }
-        let _ = call_sys_cb(cx, cb, GE_INIT_STATE, dd, nil)?;
+        initialized.push(dd);
+        if let Err(e) = call_sys_cb(cx, cb, GE_INIT_STATE, dd, nil) {
+            rollback(cx, &initialized, &mut publish_index);
+            return Err(e);
+        }
     }
     Ok(idx as c_int)
 }

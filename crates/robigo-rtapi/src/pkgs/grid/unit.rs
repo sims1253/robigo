@@ -17,7 +17,6 @@ use crate::graphics::{
 };
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Ref, Root, Scope, Sexp};
-use std::ffi::CString;
 
 // LNullArithmeticMode
 pub(crate) const L_ADDING: i32 = 1;
@@ -470,7 +469,7 @@ fn transform_val(
                 let (cstr, enc) = {
                     let ch = data.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
                     let enc = char_ce(ch.enc());
-                    let cstr = CString::new(ch.bytes()).unwrap_or_else(|_| CString::new("").unwrap());
+                    let cstr = super::util::cstr_trunc_nul(ch.bytes());
                     (cstr, enc)
                 };
                 let cptr = cstr.as_ptr();
@@ -493,14 +492,16 @@ fn transform_val(
                 })?;
                 value * h
             } else {
-                let cstr = {
+                let (cstr, enc) = {
                     let ch = data.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
-                    CString::new(ch.bytes()).unwrap_or_else(|_| CString::new("").unwrap())
+                    let enc = char_ce(ch.enc());
+                    let cstr = super::util::cstr_trunc_nul(ch.bytes());
+                    (cstr, enc)
                 };
                 let cptr = cstr.as_ptr();
                 let h = super::util::with_c_device(cx, move || {
                     // SAFETY: live GEDevDesc, RGeGcontext, and NUL-terminated string.
-                    unsafe { fromDeviceHeight(GEStrHeight(cptr, -1, gc_ptr, dd), GE_INCHES, dd) }
+                    unsafe { fromDeviceHeight(GEStrHeight(cptr, enc, gc_ptr, dd), GE_INCHES, dd) }
                 })?;
                 value * h
             }
@@ -521,7 +522,7 @@ fn transform_val(
                 let (cstr, enc) = {
                     let ch = data.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
                     let enc = char_ce(ch.enc());
-                    let cstr = CString::new(ch.bytes()).unwrap_or_else(|_| CString::new("").unwrap());
+                    let cstr = super::util::cstr_trunc_nul(ch.bytes());
                     (cstr, enc)
                 };
                 let cptr = cstr.as_ptr();
@@ -1264,10 +1265,13 @@ pub(crate) fn construct_units(
         }
     }
     let n = n_amount.max(n_unit);
+    if n > 0 && (n_amount == 0 || n_unit == 0 || n_data == 0) {
+        return Err(cx.error("zero-length 'amount', 'unit', or 'data'"));
+    }
     let units = alloc_list_vec(cx, s, n)?;
     let data = valid_data(cx, s, s.root(cx, data.bind(cx)), val_units, n)?;
     for i in 0..n {
-        let amt = amount.bind(cx).as_vector::<f64>().unwrap().get(i % n_amount);
+        let amt = super::util::numeric(cx, amount, (i % n_amount) as isize);
         let ucode = val_units.bind(cx).as_vector::<i32>().unwrap().get(i % n_unit);
         let d_elt = vec_elt(cx, s, data, i % n_data);
         let u_elt = alloc_list_vec(cx, s, 3)?;
@@ -1469,6 +1473,9 @@ fn mult_unit<'s>(cx: &mut Cx, s: Scope<'s>, u: Root<'_>, value: f64) -> RResult<
 pub(crate) fn mult_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>, values: Root<'_>) -> RResult<Sexp> {
     let n_values = r_len(cx, values);
     let n = r_len(cx, units).max(n_values);
+    if n > 0 && n_values == 0 {
+        return Err(cx.error("zero-length multiplier in multUnits"));
+    }
     let multiplied = alloc_list_vec(cx, s, n)?;
     let t = values.bind(cx).sexptype();
     if t == REALSXP {

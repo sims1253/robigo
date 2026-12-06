@@ -627,6 +627,9 @@ fn grid_points(
         .saturating_mul(r_len(cx, vec_elt(cx, s, currentgp, GP_CEX)))
         .saturating_mul(r_len(cx, vec_elt(cx, s, currentgp, GP_LINEHEIGHT)));
     let nss = nss_raw.min(nx);
+    if nx > 0 && (nss == 0 || npch == 0) {
+        return Err(cx.error("zero-length pch or size"));
+    }
 
     let saved_fill = if draw {
         let f = duplicate_root(cx, s, vec_elt(cx, s, currentgp, GP_FILL))?;

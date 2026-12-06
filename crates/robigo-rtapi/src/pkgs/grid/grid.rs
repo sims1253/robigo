@@ -138,7 +138,11 @@ pub(crate) fn l_current_viewport(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
 }
 
 fn install_first_str<'s>(cx: &mut Cx, s: Scope<'s>, str_vec: Root<'_>) -> RResult<Root<'s>> {
-    let bytes = str_vec.bind(cx).as_vector::<Char<'_>>().map_or_else(Vec::new, |v| v.get(0).bytes().to_vec());
+    let bytes = str_vec
+        .bind(cx)
+        .as_vector::<Char<'_>>()
+        .filter(|v| !v.is_empty())
+        .map_or_else(Vec::new, |v| v.get(0).bytes().to_vec());
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&bytes)?.into())))
 }
 
@@ -894,6 +898,9 @@ pub(crate) fn l_convert(
 
     let nx = unit_length(cx, s, x)?;
     let n_unitto = r_len(cx, unitto);
+    if nx > 0 && (n_unitto == 0 || unitto.bind(cx).as_vector::<i32>().is_none()) {
+        return Err(cx.error("invalid 'unitTo' argument"));
+    }
     let from_axis = int0(cx, whatfrom);
     let to_axis = int0(cx, whatto);
     let answer = alloc_real(cx, s, nx)?;

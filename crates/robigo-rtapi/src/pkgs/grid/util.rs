@@ -226,7 +226,20 @@ pub(crate) fn numeric(cx: &Cx, x: Root<'_>, index: isize) -> f64 {
         let v = iv.get(idx);
         return if v == robigo_heap::NA_INTEGER { robigo_heap::NA_REAL } else { v as f64 };
     }
+    if let Some(lv) = r.as_vector::<Lgl>()
+        && lv.len() > idx
+    {
+        let v = lv.get(idx).0;
+        return if v == robigo_heap::NA_LOGICAL { robigo_heap::NA_REAL } else { v as f64 };
+    }
     robigo_heap::NA_REAL
+}
+
+/// Convert `bytes` to a `CString`, truncating at the first embedded NUL byte to
+/// match GNU R's C string semantics.
+pub(crate) fn cstr_trunc_nul(bytes: &[u8]) -> CString {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    CString::new(&bytes[..end]).unwrap_or_else(|_| CString::new("").unwrap())
 }
 
 /// Read `VECTOR_ELT(v, idx)` rooted in `s`.

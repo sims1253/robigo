@@ -388,8 +388,18 @@ mod entries {
 
         // Dispatcher for `.Call` routines with >= 6 Sexp arguments (roots all args before any allocation).
         [3] fn robigo_rtapi_grid_call_many(op: c_int, args_ptr: *const c_void, nargs: c_int) -> Sexp => |cx, s| {
+            let expected = match op {
+                OP_ARROWS => 12,
+                OP_XSPLINE | OP_TEXT | OP_RECT_BOUNDS | OP_TEXT_BOUNDS => 7,
+                OP_RECT | OP_CLIP => 6,
+                OP_RASTER | OP_XSPLINE_BOUNDS | OP_XSPLINE_POINTS => 8,
+                _ => return Err(cx.error("invalid grid call opcode")),
+            };
+            if args_ptr.is_null() || nargs < expected {
+                return Err(cx.error("invalid grid call arguments"));
+            }
             let n = nargs as usize;
-            // SAFETY: caller's stack array of `n` live `Sexp`s from `.Call`.
+            // SAFETY: `args_ptr` is non-null and points to `n` live `Sexp`s from `.Call`.
             let raw = unsafe { std::slice::from_raw_parts(args_ptr.cast::<Sexp>(), n) };
             let mut roots = Vec::with_capacity(n);
             for &x in raw {
