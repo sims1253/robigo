@@ -300,6 +300,10 @@ struct ConnState {
     /// A read's held things before they go to `pending` (kept, so that a
     /// read that holds nothing makes and drops no list).
     scratch: Vec<Held>,
+    /// Extra bytes borrowed from a `gzfile` connection's already-inflated
+    /// block at the tail of `InStream::data` (to be rewound via
+    /// [`InStream::return_buffered`] when the stream finishes or before R hooks).
+    gz_borrowed: usize,
 }
 
 #[inline]
@@ -328,20 +332,32 @@ impl InStream {
     }
 
     /// Make `n` more bytes available from `pos` on.
+    #[inline(always)]
     fn fill(&mut self, cx: &Cx, n: usize) -> InResult<()> {
         if self.pos + n <= self.data.len() {
             return Ok(());
         }
+        self.fill_slow(cx, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_slow(&mut self, cx: &Cx, n: usize) -> InResult<()> {
         match self.src {
             Source::Memory => Err("read error".into()),
             Source::File => Err("read failed".into()),
-            Source::Conn(c, _) => {
+            Source::Conn(c, text) => {
                 let st = self.conn.as_mut().expect("a connection's stream");
                 if let Some(m) = &st.error {
                     return Err(m.clone());
                 }
+                st.gz_borrowed = 0;
                 if self.marks == 0 && self.pos > 0 {
-                    self.data.drain(..self.pos);
+                    if self.pos == self.data.len() {
+                        self.data.clear();
+                    } else {
+                        self.data.drain(..self.pos);
+                    }
                     for (at, _) in &mut st.pending {
                         *at = at.saturating_sub(self.pos);
                     }
@@ -349,6 +365,24 @@ impl InStream {
                 }
                 let need = self.pos + n - self.data.len();
                 let start = self.data.len();
+                if !text && self.marks == 0 && st.pending.is_empty() {
+                    let r = super::conn_read_raw_buffered(cx, c, need, &mut self.data, &mut st.scratch);
+                    if !st.scratch.is_empty() {
+                        let ConnState { pending, scratch, .. } = &mut **st;
+                        pending.extend(scratch.drain(..).map(|h| (start, h)));
+                    }
+                    return match r {
+                        Ok(extra) => {
+                            st.gz_borrowed = extra;
+                            Ok(())
+                        }
+                        Err(m) => {
+                            self.data.truncate(start);
+                            st.error = Some(m.clone());
+                            Err(m)
+                        }
+                    };
+                }
                 self.data.resize(start + need, 0);
                 let r = super::conn_read_raw(cx, c, &mut self.data[start..], &mut st.scratch);
                 if !st.scratch.is_empty() {
@@ -364,6 +398,23 @@ impl InStream {
                     }
                 }
             }
+        }
+    }
+
+    /// Return any unconsumed extra bytes borrowed from a `gzfile` connection's
+    /// inflated block so the connection's position stays exact.
+    #[inline]
+    pub fn return_buffered(&mut self, cx: &Cx) {
+        if let Source::Conn(c, _) = self.src
+            && let Some(st) = self.conn.as_mut()
+            && st.gz_borrowed > 0
+        {
+            let rem = (self.data.len() - self.pos).min(st.gz_borrowed);
+            if rem > 0 {
+                super::conn_unread_gz(cx, c, rem);
+                self.data.truncate(self.data.len() - rem);
+            }
+            st.gz_borrowed = 0;
         }
     }
 
@@ -410,11 +461,12 @@ impl InStream {
         self.raise(cx, true)
     }
 
-    /// The stream's error `m` (`error(m)`), after what its reads held
-    /// ([`InStream::raise_pending`]).
+    /// The stream's error `m` (`error(m)`), after returning any buffered
+    /// read-ahead and giving what its reads held ([`InStream::raise_pending`]).
     #[cold]
     #[inline(never)]
     pub fn error(&mut self, cx: &mut Cx, m: &str) -> RError {
+        self.return_buffered(cx);
         match self.raise_pending(cx) {
             Ok(()) => cx.error(m),
             Err(e) => e,
@@ -438,11 +490,11 @@ impl InStream {
     }
 
     /// `stream->InBytes(stream, buf, n)`.
-    #[inline]
+    #[inline(always)]
     pub fn in_bytes(&mut self, cx: &Cx, n: usize) -> InResult<&[u8]> {
         self.fill(cx, n)?;
         let p = self.pos;
-        self.pos += n;
+        self.pos = p + n;
         Ok(&self.data[p..p + n])
     }
 
@@ -488,8 +540,20 @@ impl InStream {
     }
 
     // R: serialize.c:InInteger
-    #[inline]
+    #[inline(always)]
     pub fn integer(&mut self, cx: &Cx) -> InResult<i32> {
+        if self.fmt == Format::Xdr && self.pos + 4 <= self.data.len() {
+            let p = self.pos;
+            self.pos = p + 4;
+            let b = &self.data[p..p + 4];
+            return Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        }
+        self.integer_slow(cx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn integer_slow(&mut self, cx: &Cx) -> InResult<i32> {
         match self.fmt {
             Format::Ascii | Format::AsciiHex => {
                 let w = self.in_word(cx)?;
@@ -538,64 +602,93 @@ impl InStream {
     // R: serialize.c:InString
     pub fn string(&mut self, cx: &Cx, length: usize) -> InResult<Vec<u8>> {
         if self.fmt == Format::Ascii || self.fmt == Format::AsciiHex {
-            let mut buf = Vec::with_capacity(length);
-            if length > 0 {
-                // GetChar/UngetChar over one pending character
-                let mut last: Option<u8> = None;
-                fn get(s: &mut InStream, cx: &Cx, last: &mut Option<u8>) -> InResult<u8> {
-                    if let Some(c) = last.take() {
-                        return Ok(c);
-                    }
-                    // (EOF is GNU R's -1, which no escape matches)
-                    Ok(s.in_char(cx)?.unwrap_or(0xff))
-                }
-                let mut c;
-                loop {
-                    c = get(self, cx, &mut last)?;
-                    if !is_space(c) {
-                        break;
-                    }
-                }
-                last = Some(c);
-                for _ in 0..length {
-                    c = get(self, cx, &mut last)?;
-                    if c == b'\\' {
-                        c = get(self, cx, &mut last)?;
-                        let b = match c {
-                            b'n' => b'\n',
-                            b't' => b'\t',
-                            b'v' => 0x0b,
-                            b'b' => 0x08,
-                            b'r' => b'\r',
-                            b'f' => 0x0c,
-                            b'a' => 0x07,
-                            b'\\' => b'\\',
-                            b'?' => b'?',
-                            b'\'' => b'\'',
-                            b'"' => b'"',
-                            b'0'..=b'7' => {
-                                let mut d: u32 = 0;
-                                let mut j = 0;
-                                while (b'0'..b'8').contains(&c) && j < 3 {
-                                    d = d * 8 + (c - b'0') as u32;
-                                    c = get(self, cx, &mut last)?;
-                                    j += 1;
-                                }
-                                last = Some(c);
-                                d as u8
-                            }
-                            _ => c,
-                        };
-                        buf.push(b);
-                    } else {
-                        buf.push(c);
-                    }
-                }
-            }
-            Ok(buf)
+            self.string_ascii(cx, length)
         } else {
             Ok(self.in_bytes(cx, length)?.to_vec())
         }
+    }
+
+    /// Read a string of `length` bytes without allocating for binary/XDR streams.
+    /// Also returns whether the connection stream has pending held warnings/prints.
+    #[inline]
+    pub fn string_cow(&mut self, cx: &Cx, length: usize) -> InResult<(std::borrow::Cow<'_, [u8]>, bool)> {
+        if self.fmt == Format::Ascii || self.fmt == Format::AsciiHex {
+            let v = self.string_ascii(cx, length)?;
+            let pending = self.has_pending();
+            Ok((std::borrow::Cow::Owned(v), pending))
+        } else {
+            self.fill(cx, length)?;
+            let p = self.pos;
+            self.pos = p + length;
+            let pending = self.conn.as_ref().is_some_and(|st| !st.pending.is_empty());
+            Ok((std::borrow::Cow::Borrowed(&self.data[p..p + length]), pending))
+        }
+    }
+
+    /// Whether the connection stream has held warnings/prints waiting for `sync`.
+    #[inline(always)]
+    pub fn has_pending(&self) -> bool {
+        self.conn.as_ref().is_some_and(|st| !st.pending.is_empty())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn string_ascii(&mut self, cx: &Cx, length: usize) -> InResult<Vec<u8>> {
+        let mut buf = Vec::with_capacity(length);
+        if length > 0 {
+            // GetChar/UngetChar over one pending character
+            let mut last: Option<u8> = None;
+            fn get(s: &mut InStream, cx: &Cx, last: &mut Option<u8>) -> InResult<u8> {
+                if let Some(c) = last.take() {
+                    return Ok(c);
+                }
+                // (EOF is GNU R's -1, which no escape matches)
+                Ok(s.in_char(cx)?.unwrap_or(0xff))
+            }
+            let mut c;
+            loop {
+                c = get(self, cx, &mut last)?;
+                if !is_space(c) {
+                    break;
+                }
+            }
+            last = Some(c);
+            for _ in 0..length {
+                c = get(self, cx, &mut last)?;
+                if c == b'\\' {
+                    c = get(self, cx, &mut last)?;
+                    let b = match c {
+                        b'n' => b'\n',
+                        b't' => b'\t',
+                        b'v' => 0x0b,
+                        b'b' => 0x08,
+                        b'r' => b'\r',
+                        b'f' => 0x0c,
+                        b'a' => 0x07,
+                        b'\\' => b'\\',
+                        b'?' => b'?',
+                        b'\'' => b'\'',
+                        b'"' => b'"',
+                        b'0'..=b'7' => {
+                            let mut d: u32 = 0;
+                            let mut j = 0;
+                            while (b'0'..b'8').contains(&c) && j < 3 {
+                                d = d * 8 + (c - b'0') as u32;
+                                c = get(self, cx, &mut last)?;
+                                j += 1;
+                            }
+                            last = Some(c);
+                            d as u8
+                        }
+                        _ => c,
+                    };
+                    buf.push(b);
+                } else {
+                    buf.push(c);
+                }
+            }
+        }
+        Ok(buf)
     }
 
     /// A raw vector's bytes in the ascii format: one `%2x` word each.

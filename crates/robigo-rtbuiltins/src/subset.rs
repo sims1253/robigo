@@ -542,7 +542,10 @@ fn subset_dimnames(
 /// dimnames, then `DropDims` if `drop`.
 // R: subset.c:MatrixSubset
 fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop: bool, out: Out<'_>) -> RResult<()> {
-    let dims: Vec<i32> = attrib::dims(x.bind(cx)).unwrap().to_vec();
+    let dims = {
+        let d = attrib::dims(x.bind(cx)).unwrap();
+        [d[0], d[1]]
+    };
     let sr = subscript::array_subscript(cx, 0, si[0], &dims, x, Some(call))?;
     let sc = subscript::array_subscript(cx, 1, si[1], &dims, x, Some(call))?;
     let (nr, nrs, ncs) = (dims[0].max(0) as i64, sr.len(), sc.len());
@@ -568,6 +571,48 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
             }
         }
         let r = extract_rooted(cx, s, x, flat)?;
+        // When `drop` is true, at least one extent is 1, and the result is
+        // non-empty, `drop_dims` always removes `dim` and `dimnames` and leaves
+        // a 1D vector with at most a `names` attribute. Compute `names` directly
+        // instead of setting `dim`, setting `dimnames`, and tearing them down in
+        // `drop_dims`. Zero-length results fall through to `drop_dims`.
+        if drop && (nrs == 1 || ncs == 1) && nrs * ncs > 0 {
+            if let Some(dn) = attrib::get_value(x.bind(cx), b"dimnames")
+                && dn.sexptype() != NILSXP
+            {
+                let d0 = dimnames_elt(cx, dn, 0);
+                let d1 = dimnames_elt(cx, dn, 1);
+                let chosen: Option<(usize, &[i64])> = if nrs * ncs != 1 {
+                    if nrs != 1 {
+                        (d0.sexptype() != NILSXP).then_some((0, sr.as_slice()))
+                    } else if ncs != 1 {
+                        (d1.sexptype() != NILSXP).then_some((1, sc.as_slice()))
+                    } else {
+                        None
+                    }
+                } else {
+                    match (d0.sexptype() != NILSXP, d1.sexptype() != NILSXP) {
+                        (true, false) => Some((0, sr.as_slice())),
+                        (false, true) => Some((1, sc.as_slice())),
+                        _ => None,
+                    }
+                };
+                if let Some((dim_idx, sub)) = chosen {
+                    let ix = Subscript::of(sub.to_vec());
+                    let newnames = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
+                            extract_subset(cx, dimnames_elt(cx, dn, dim_idx), &ix)
+                        })
+                    })?;
+                    if newnames.bind(cx).sexptype() != NILSXP {
+                        set_attrib(cx, r, b"names", newnames)?;
+                    }
+                }
+            }
+            out.set(cx, r.bind(cx));
+            return Ok(());
+        }
         let d = new_dim(cx, s, x, &[nrs, ncs])?;
         set_attrib(cx, r, b"dim", d)?;
         subset_dimnames(cx, x, r, &[sr, sc], |_| true)?;

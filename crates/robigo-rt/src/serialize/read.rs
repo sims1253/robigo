@@ -334,38 +334,44 @@ fn unserialize_with<const V: bool, const C: bool>(
             scan_materialized: 0.0,
             scan_foreign: None,
         };
-        rd.in_format(cx)?;
-        let version = rd.int(cx)?;
-        let writer_version = rd.int(cx)?;
-        let min_reader_version = rd.int(cx)?;
-        match version {
-            2 => {}
-            3 => {
-                let nelen = rd.int(cx)?;
-                if !(0..=R_CODESET_MAX).contains(&nelen) {
-                    return Err(rd.inp.error(cx, "invalid length of encoding name"));
+        let res = (|| -> RResult<bool> {
+            rd.in_format(cx)?;
+            let version = rd.int(cx)?;
+            let writer_version = rd.int(cx)?;
+            let min_reader_version = rd.int(cx)?;
+            match version {
+                2 => {}
+                3 => {
+                    let nelen = rd.int(cx)?;
+                    if !(0..=R_CODESET_MAX).contains(&nelen) {
+                        return Err(rd.inp.error(cx, "invalid length of encoding name"));
+                    }
+                    rd.native = rd.string(cx, nelen as usize)?;
                 }
-                rd.native = rd.string(cx, nelen as usize)?;
-            }
-            _ => {
-                let (vw, pw, sw) = decode_version(writer_version);
-                if min_reader_version < 0 {
+                _ => {
+                    let (vw, pw, sw) = decode_version(writer_version);
+                    if min_reader_version < 0 {
+                        return Err(rd.inp.error(cx, &format!(
+                            "cannot read unreleased workspace version {version} written by experimental R {vw}.{pw}.{sw}"
+                        )));
+                    }
+                    let (vm, pm, sm) = decode_version(min_reader_version);
                     return Err(rd.inp.error(cx, &format!(
-                        "cannot read unreleased workspace version {version} written by experimental R {vw}.{pw}.{sw}"
+                        "cannot read workspace version {version} written by R {vw}.{pw}.{sw}; need R {vm}.{pm}.{sm} or newer"
                     )));
                 }
-                let (vm, pm, sm) = decode_version(min_reader_version);
-                return Err(rd.inp.error(cx, &format!(
-                    "cannot read workspace version {version} written by R {vw}.{pw}.{sw}; need R {vm}.{pm}.{sm} or newer"
-                )));
             }
+            let v = rd.read_item(cx)?;
+            // SAFETY: fresh or reachable from the reference table, and nothing
+            // has collected since it was returned.
+            out.set(cx, unsafe { r(cx, v) });
+            rd.inp.raise_pending(cx)?;
+            Ok(rd.foreign)
+        })();
+        if C {
+            rd.inp.return_buffered(cx);
         }
-        let v = rd.read_item(cx)?;
-        // SAFETY: fresh or reachable from the reference table, and nothing
-        // has collected since it was returned.
-        out.set(cx, unsafe { r(cx, v) });
-        rd.inp.raise_pending(cx)?;
-        Ok(rd.foreign)
+        res
     })
 }
 
@@ -425,32 +431,37 @@ pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
 /// `R_SerializeInfo(stream)`: the header as a named list.
 // R: serialize.c:R_SerializeInfo
 pub(super) fn serialize_info(cx: &mut Cx, mut inp: InStream, out: Out<'_>) -> RResult<()> {
-    in_format(cx, &mut inp)?;
-    let e = |cx: &mut Cx, inp: &mut InStream, m: String| inp.error(cx, &m);
-    let version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
-    inp.sync(cx)?;
-    let writer_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
-    inp.sync(cx)?;
-    let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
-    inp.sync(cx)?;
-    let fmt = match inp.fmt {
-        Format::Ascii | Format::AsciiHex => "ascii",
-        Format::Binary => "binary",
-        Format::Xdr => "xdr",
-        Format::Any => return Err(cx.error("unknown input format")),
-    };
-    let native = if version == 3 {
-        let nelen = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+    let header = (|| -> RResult<(i32, i32, i32, &'static str, Option<Vec<u8>>)> {
+        in_format(cx, &mut inp)?;
+        let e = |cx: &mut Cx, inp: &mut InStream, m: String| inp.error(cx, &m);
+        let version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
         inp.sync(cx)?;
-        if !(0..=R_CODESET_MAX).contains(&nelen) {
-            return Err(cx.error("invalid length of encoding name"));
-        }
-        let v = inp.string(cx, nelen as usize).map_err(|m| e(cx, &mut inp, m))?;
+        let writer_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
         inp.sync(cx)?;
-        Some(v)
-    } else {
-        None
-    };
+        let min_reader_version = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+        inp.sync(cx)?;
+        let fmt = match inp.fmt {
+            Format::Ascii | Format::AsciiHex => "ascii",
+            Format::Binary => "binary",
+            Format::Xdr => "xdr",
+            Format::Any => return Err(inp.error(cx, "unknown input format")),
+        };
+        let native = if version == 3 {
+            let nelen = inp.integer(cx).map_err(|m| e(cx, &mut inp, m))?;
+            inp.sync(cx)?;
+            if !(0..=R_CODESET_MAX).contains(&nelen) {
+                return Err(inp.error(cx, "invalid length of encoding name"));
+            }
+            let v = inp.string(cx, nelen as usize).map_err(|m| e(cx, &mut inp, m))?;
+            inp.sync(cx)?;
+            Some(v)
+        } else {
+            None
+        };
+        Ok((version, writer_version, min_reader_version, fmt, native))
+    })();
+    inp.return_buffered(cx);
+    let (version, writer_version, min_reader_version, fmt, native) = header?;
     let (vv, vp, vs) = decode_version(writer_version);
     let wv = format!("{vv}.{vp}.{vs}");
     let mv = (min_reader_version >= 0).then(|| {
@@ -521,7 +532,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
         Err(m) => return Err(inp.error(cx, &m)),
     };
     inp.sync(cx)?;
-    let Some(ty) = header_format(b) else { return Err(cx.error("unknown input format")) };
+    let Some(ty) = header_format(b) else { return Err(inp.error(cx, "unknown input format")) };
     if b[0] == b'\n' {
         if let Err(m) = inp.in_bytes(cx, 1) {
             return Err(inp.error(cx, &m));
@@ -531,7 +542,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     if inp.fmt == Format::Any {
         inp.fmt = ty;
     } else if !(ty == inp.fmt || (ty == Format::Ascii && inp.fmt == Format::AsciiHex)) {
-        return Err(cx.error("input format does not match specified format"));
+        return Err(inp.error(cx, "input format does not match specified format"));
     }
     Ok(())
 }
@@ -580,7 +591,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         in_format(cx, &mut self.inp)
     }
 
-    #[inline]
+    #[inline(always)]
     fn int(&mut self, cx: &mut Cx) -> RResult<i32> {
         match self.inp.integer(cx) {
             Ok(v) => Ok(v),
@@ -602,15 +613,23 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
 
     /// `ReadItem`: the next object, raw (rooted by nothing: the caller
     /// stores or roots it before anything else may collect).
+    #[inline]
     pub(super) fn read_item(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         // what the reads held, given before anything an item does after
         // its reads (errors raise it themselves: InStream::error)
         self.sync(cx)?;
         let flags = self.int(cx)?;
+        if flags == NILVALUE_SXP {
+            return Ok(cx.nil().sexp());
+        }
+        if (flags & 0xff) == REFSXP && (flags >> 8) != 0 {
+            return self.get_read_ref(cx, flags >> 8);
+        }
         self.read_item_recursive(cx, flags)
     }
 
     /// `ReadItem` one level down (`R_ReadItemDepth++` around it).
+    #[inline]
     fn read_deeper(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         self.depth += 1;
         let v = self.read_item(cx);
@@ -717,6 +736,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// environment.
     // R: serialize.c:CallHook
     fn call_fn<'s>(&mut self, cx: &mut Cx, s: Scope<'s>, fun: Root<'_>, x: Root<'_>) -> RResult<Root<'s>> {
+        if C {
+            self.inp.return_buffered(cx);
+        }
         self.sync(cx)?;
         let c = s.out(cx);
         let call = c.root();
@@ -737,6 +759,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         args: &[Root<'_>],
         base: bool,
     ) -> RResult<Root<'s>> {
+        if C {
+            self.inp.return_buffered(cx);
+        }
         self.sync(cx)?;
         let f = cx.install_rooted(s, name)?;
         let c = s.out(cx);
@@ -846,9 +871,17 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         let (name, w) = match robigo_rtbuiltins::text::install_tr_name(robigo_rtbuiltins::coerce::text(ch), cx.locale())
         {
             Ok((n, w)) => (n.into_owned(), w),
-            Err(d) => return Err(cx.raise(d)),
+            Err(d) => {
+                if C {
+                    self.inp.return_buffered(cx);
+                }
+                return Err(cx.raise(d));
+            }
         };
         if let Some(w) = w {
+            if C {
+                self.inp.return_buffered(cx);
+            }
             cx.warning(&w)?;
         }
         let o = s.out(cx);
@@ -1710,6 +1743,46 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// LEVELS, OBJECT and ATTRIB.
     // R: serialize.c:ReadItem_Recursive (default)
     fn read_other(&mut self, cx: &mut Cx, t: u8, levs: u16, objf: bool, hasattr: bool) -> RResult<Sexp> {
+        if t == CHARSXP && !hasattr {
+            let length = self.int(cx)?;
+            if length < -1 {
+                return Err(self.inp.error(cx, "invalid length"));
+            }
+            let c = if length == -1 {
+                cx.na_string().as_ref().sexp()
+            } else if C && self.inp.has_pending() {
+                let buf = self.string(cx, length as usize)?;
+                self.read_char(cx, &buf, levs)?
+            } else {
+                let res = match self.inp.string_cow(cx, length as usize) {
+                    Ok((cow, pending)) => {
+                        if C && pending {
+                            let buf = cow.into_owned();
+                            self.sync(cx)?;
+                            Ok(self.read_char(cx, &buf, levs)?)
+                        } else if let Some(c) =
+                            read_char_bytes_fast(cx, &cow, levs, &self.native, &mut self.nat2nat, &mut self.nat2utf8)?
+                        {
+                            Ok(c)
+                        } else {
+                            let buf = cow.into_owned();
+                            if C {
+                                self.inp.return_buffered(cx);
+                            }
+                            read_char_bytes_convert(cx, &buf, &self.native, &mut self.nat2nat, &mut self.nat2utf8)
+                        }
+                    }
+                    Err(m) => Err(CharErr::Stream(m)),
+                };
+                match res {
+                    Ok(c) => c,
+                    Err(CharErr::R(e)) => return Err(e),
+                    Err(CharErr::Stream(m)) => return Err(self.inp.error(cx, &m)),
+                }
+            };
+            let _ = objf;
+            return Ok(c);
+        }
         cx.scope(|cx, s| {
             let nil = cx.nil().sexp();
             let x: Root<'_> = match t {
@@ -1782,16 +1855,55 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     let c = if length == -1 {
                         cx.na_string().as_ref().sexp()
-                    } else {
+                    } else if C && self.inp.has_pending() {
                         let buf = self.string(cx, length as usize)?;
-                        self.read_char(cx, buf, levs)?
+                        self.read_char(cx, &buf, levs)?
+                    } else {
+                        let res = match self.inp.string_cow(cx, length as usize) {
+                            Ok((cow, pending)) => {
+                                if C && pending {
+                                    let buf = cow.into_owned();
+                                    self.sync(cx)?;
+                                    Ok(self.read_char(cx, &buf, levs)?)
+                                } else if let Some(c) = read_char_bytes_fast(
+                                    cx,
+                                    &cow,
+                                    levs,
+                                    &self.native,
+                                    &mut self.nat2nat,
+                                    &mut self.nat2utf8,
+                                )? {
+                                    Ok(c)
+                                } else {
+                                    let buf = cow.into_owned();
+                                    if C {
+                                        self.inp.return_buffered(cx);
+                                    }
+                                    read_char_bytes_convert(
+                                        cx,
+                                        &buf,
+                                        &self.native,
+                                        &mut self.nat2nat,
+                                        &mut self.nat2utf8,
+                                    )
+                                }
+                            }
+                            Err(m) => Err(CharErr::Stream(m)),
+                        };
+                        match res {
+                            Ok(c) => c,
+                            Err(CharErr::R(e)) => return Err(e),
+                            Err(CharErr::Stream(m)) => return Err(self.inp.error(cx, &m)),
+                        }
                     };
+                    if !hasattr {
+                        let _ = objf;
+                        return Ok(c);
+                    }
                     // SAFETY: a CHARSXP just made or found (the cache keeps it
                     // until a collection, and none has run).
                     let x = s.root(cx, unsafe { r(cx, c) });
-                    if hasattr {
-                        self.read_deeper(cx)?;
-                    }
+                    self.read_deeper(cx)?;
                     let _ = objf;
                     return Ok(x.bind(cx).sexp());
                 }
@@ -2027,58 +2139,111 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 || t == ATTRLANGSXP
                 || t == ATTRLISTSXP =>
             {
-                let mut t = t;
-                let mut pos = None;
-                if t == BCREPDEF {
-                    let p = self.int(cx)?;
-                    pos =
-                        Some(rep_index(cx, &mut self.inp, reps, p, "attempt to set index {i}/{n} in SET_VECTOR_ELT")?);
-                    t = self.int(cx)?;
-                }
-                let (t, hasattr) = match t {
-                    ATTRLANGSXP => (LANGSXP, true),
-                    ATTRLISTSXP => (LISTSXP, true),
-                    x if x == LANGSXP as i32 || x == LISTSXP as i32 => (x as u8, false),
-                    _ => {
-                        return Err(self.inp.error(cx, &format!(
-                            "robigo: a shared cell of byte code of type {t} (not a language or pairlist cell) is not \
-                             implemented yet"
-                        )));
-                    }
-                };
+                // Walk the CDR spine iteratively inside a single `cx.scope` to
+                // avoid opening a new scope and recursing for every cons cell
+                // of a bytecode language call.
                 cx.scope(|cx, s| {
                     let nil = cx.nil().sexp();
-                    // SAFETY: nil is immortal.
-                    let c = cx.retry_alloc(|cx| unsafe { cx.alloc_node_raw(t, nil, nil, nil) })?;
-                    // SAFETY: fresh.
-                    let ans = s.root(cx, unsafe { r(cx, c) });
-                    if let Some(i) = pos {
-                        // SAFETY: the rooted list, `i` in range, the rooted cell.
-                        unsafe { reps.bind(cx).sexp().set_elt(i, ans.bind(cx).sexp()) };
-                    }
-                    self.depth += 1;
-                    let parts = (|| -> RResult<()> {
-                        if hasattr {
-                            let a = self.read_item(cx)?;
-                            // SAFETY: the rooted cell, `a` just read.
-                            unsafe { ans.bind(cx).sexp().set_attrib(a) };
+                    let mut head_root: Option<Root<'_>> = None;
+                    let mut prev_root: Option<Root<'_>> = None;
+                    let mut cur_t = t;
+                    loop {
+                        let mut pos = None;
+                        if cur_t == BCREPDEF {
+                            let p = self.int(cx)?;
+                            pos = Some(rep_index(
+                                cx,
+                                &mut self.inp,
+                                reps,
+                                p,
+                                "attempt to set index {i}/{n} in SET_VECTOR_ELT",
+                            )?);
+                            cur_t = self.int(cx)?;
                         }
-                        let tag = self.read_item(cx)?;
-                        // SAFETY: as above.
-                        unsafe { ans.bind(cx).sexp().set_tag(tag) };
-                        Ok(())
-                    })();
-                    self.depth -= 1;
-                    parts?;
-                    let a = self.int(cx)?;
-                    let car = self.read_bc_lang(cx, a, reps)?;
-                    // SAFETY: the rooted cell, `car` just read.
-                    unsafe { ans.bind(cx).sexp().set_car(car) };
-                    let d = self.int(cx)?;
-                    let cdr = self.read_bc_lang(cx, d, reps)?;
-                    // SAFETY: the rooted cell, `cdr` just read.
-                    unsafe { ans.bind(cx).sexp().set_cdr(cdr) };
-                    Ok(ans.bind(cx).sexp())
+                        let (ct, hasattr) = match cur_t {
+                            ATTRLANGSXP => (LANGSXP, true),
+                            ATTRLISTSXP => (LISTSXP, true),
+                            x if x == LANGSXP as i32 || x == LISTSXP as i32 => (x as u8, false),
+                            _ => {
+                                return Err(self.inp.error(cx, &format!(
+                                    "robigo: a shared cell of byte code of type {cur_t} (not a language or pairlist \
+                                     cell) is not implemented yet"
+                                )));
+                            }
+                        };
+                        // SAFETY: nil is immortal.
+                        let c = cx.retry_alloc(|cx| unsafe { cx.alloc_node_raw(ct, nil, nil, nil) })?;
+                        // SAFETY: fresh.
+                        let cur_root = s.root(cx, unsafe { r(cx, c) });
+                        if let Some(prev) = prev_root {
+                            // SAFETY: `prev` is the previous rooted cell; `cur_root` is fresh.
+                            unsafe { prev.bind(cx).sexp().set_cdr(cur_root.bind(cx).sexp()) };
+                        } else {
+                            head_root = Some(cur_root);
+                        }
+                        prev_root = Some(cur_root);
+                        if let Some(i) = pos {
+                            // SAFETY: the rooted list, `i` in range, the rooted cell.
+                            unsafe { reps.bind(cx).sexp().set_elt(i, cur_root.bind(cx).sexp()) };
+                        }
+                        if hasattr {
+                            self.depth += 1;
+                            let a = self.read_item(cx);
+                            self.depth -= 1;
+                            let a = a?;
+                            // SAFETY: the rooted cell, `a` just read.
+                            unsafe { cur_root.bind(cx).sexp().set_attrib(a) };
+                        }
+                        self.sync(cx)?;
+                        let tag_flags = self.int(cx)?;
+                        if tag_flags != NILVALUE_SXP {
+                            self.depth += 1;
+                            let tag = if (tag_flags & 0xff) == REFSXP && (tag_flags >> 8) != 0 {
+                                self.get_read_ref(cx, tag_flags >> 8)
+                            } else {
+                                self.read_item_recursive(cx, tag_flags)
+                            };
+                            self.depth -= 1;
+                            let tag = tag?;
+                            // SAFETY: as above.
+                            unsafe { cur_root.bind(cx).sexp().set_tag(tag) };
+                        }
+                        let a = self.int(cx)?;
+                        let car = if a == 0 { self.read_deeper(cx)? } else { self.read_bc_lang(cx, a, reps)? };
+                        // SAFETY: the rooted cell, `car` just read.
+                        unsafe { cur_root.bind(cx).sexp().set_car(car) };
+                        let d = self.int(cx)?;
+                        if d == 0 {
+                            self.sync(cx)?;
+                            let d_flags = self.int(cx)?;
+                            if d_flags != NILVALUE_SXP {
+                                self.depth += 1;
+                                let cdr = if (d_flags & 0xff) == REFSXP && (d_flags >> 8) != 0 {
+                                    self.get_read_ref(cx, d_flags >> 8)
+                                } else {
+                                    self.read_item_recursive(cx, d_flags)
+                                };
+                                self.depth -= 1;
+                                let cdr = cdr?;
+                                // SAFETY: the rooted cell, `cdr` just read.
+                                unsafe { cur_root.bind(cx).sexp().set_cdr(cdr) };
+                            }
+                            break;
+                        } else if d == BCREPDEF
+                            || d == LANGSXP as i32
+                            || d == LISTSXP as i32
+                            || d == ATTRLANGSXP
+                            || d == ATTRLISTSXP
+                        {
+                            cur_t = d;
+                        } else {
+                            let cdr = self.read_bc_lang(cx, d, reps)?;
+                            // SAFETY: the rooted cell, `cdr` just read.
+                            unsafe { cur_root.bind(cx).sexp().set_cdr(cdr) };
+                            break;
+                        }
+                    }
+                    Ok(head_root.unwrap().bind(cx).sexp())
                 })
             }
             _ => self.read_deeper(cx),
@@ -2088,69 +2253,118 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// `ReadChar(stream, buf, length, levs)`: the CHARSXP, converted from
     /// the writer's native encoding as GNU R's version 3 does.
     // R: serialize.c:ReadChar, invalid_utf8_warning
-    fn read_char(&mut self, cx: &mut Cx, buf: Vec<u8>, levs: u16) -> RResult<Sexp> {
-        let mk = |cx: &mut Cx, b: &[u8], e: Encoding| -> RResult<Sexp> {
-            cx.retry_alloc(|cx| cx.mk_char(b, e).map(|c| c.as_ref().sexp()))
-        };
-        if let Some(e) = marked_encoding(levs) {
-            return mk(cx, &buf, e);
+    fn read_char(&mut self, cx: &mut Cx, buf: &[u8], levs: u16) -> RResult<Sexp> {
+        if let Some(c) = read_char_bytes_fast(cx, buf, levs, &self.native, &mut self.nat2nat, &mut self.nat2utf8)? {
+            return Ok(c);
         }
-        if self.native.is_empty() || (self.nat2nat == Conv::Off && self.nat2utf8 == Conv::Off) {
-            return mk(cx, &buf, Encoding::Native);
+        if C {
+            self.inp.return_buffered(cx);
         }
-        let ours = native_encoding(cx).as_bytes();
-        if self.nat2nat == Conv::Unopened && self.native == ours {
-            self.nat2nat = Conv::Off;
-            self.nat2utf8 = Conv::Off;
-            return mk(cx, &buf, Encoding::Native);
+        match read_char_bytes_convert(cx, buf, &self.native, &mut self.nat2nat, &mut self.nat2utf8) {
+            Ok(c) => Ok(c),
+            Err(CharErr::R(e)) => Err(e),
+            Err(CharErr::Stream(m)) => Err(self.inp.error(cx, &m)),
         }
-        let from_name = String::from_utf8_lossy(&self.native).into_owned();
-        let Some(from) = codeset(&self.native) else {
-            return Err(self.inp.error(
-                cx,
-                &format!("robigo: strings serialized in the native encoding '{from_name}' are not implemented yet"),
-            ));
-        };
-        let to = if cx.locale().utf8 { Codeset::Utf8 } else { Codeset::Ascii };
-        if self.nat2nat == Conv::Unopened {
-            self.nat2nat = Conv::Open(from, to);
-        }
-        let utf8 = cx.locale().utf8;
-        if let Conv::Open(f, t) = self.nat2nat {
-            let enc = if utf8 { Encoding::Utf8 } else { Encoding::Native };
-            if let Some(v) = convert(f, t, &buf) {
-                return mk(cx, &v, enc);
-            }
-            if utf8 {
-                self.nat2utf8 = Conv::Off;
-                self.invalid_utf8_warning(cx, &buf, from, &from_name)?;
-            }
-        }
-        if self.nat2utf8 == Conv::Unopened {
-            self.nat2utf8 = Conv::Open(from, Codeset::Utf8);
-            cx.warning("strings not representable in native encoding will be translated to UTF-8")?;
-        }
-        if let Conv::Open(f, t) = self.nat2utf8 {
-            if let Some(v) = convert(f, t, &buf) {
-                return mk(cx, &v, Encoding::Utf8);
-            }
-            self.invalid_utf8_warning(cx, &buf, from, &from_name)?;
-        }
-        mk(cx, &buf, Encoding::Native)
     }
+}
 
-    fn invalid_utf8_warning(&mut self, cx: &mut Cx, buf: &[u8], from: Codeset, from_name: &str) -> RResult<()> {
-        let ours = if cx.locale().utf8 { Codeset::Utf8 } else { Codeset::Ascii };
-        if std::str::from_utf8(buf).is_ok() {
-            let shown = String::from_utf8_lossy(&re_enc3(buf, Codeset::Utf8, ours)).into_owned();
-            cx.warning(&format!(
-                "input string '{shown}' cannot be translated from '{from_name}' to UTF-8, but is valid UTF-8"
-            ))
-        } else {
-            let shown =
-                String::from_utf8_lossy(&re_enc3(&re_enc3(buf, from, Codeset::Utf8), Codeset::Utf8, ours)).into_owned();
-            cx.warning(&format!("input string '{shown}' cannot be translated to UTF-8, is it valid in '{from_name}'?"))
+enum CharErr {
+    R(robigo_rtcore::RError),
+    Stream(String),
+}
+
+impl From<robigo_rtcore::RError> for CharErr {
+    fn from(e: robigo_rtcore::RError) -> CharErr {
+        CharErr::R(e)
+    }
+}
+
+/// Fast path for `ReadChar` when no encoding conversion (and therefore no
+/// R warning handler) can run. Returns `Ok(None)` when conversion is needed.
+#[inline]
+fn read_char_bytes_fast(
+    cx: &mut Cx,
+    buf: &[u8],
+    levs: u16,
+    native: &[u8],
+    nat2nat: &mut Conv,
+    nat2utf8: &mut Conv,
+) -> RResult<Option<Sexp>> {
+    let mk = |cx: &mut Cx, b: &[u8], e: Encoding| -> RResult<Option<Sexp>> {
+        Ok(Some(cx.retry_alloc(|cx| cx.mk_char(b, e).map(|c| c.as_ref().sexp()))?))
+    };
+    if let Some(e) = marked_encoding(levs) {
+        return mk(cx, buf, e);
+    }
+    if native.is_empty() || (*nat2nat == Conv::Off && *nat2utf8 == Conv::Off) {
+        return mk(cx, buf, Encoding::Native);
+    }
+    let ours = native_encoding(cx).as_bytes();
+    if *nat2nat == Conv::Unopened && native == ours {
+        *nat2nat = Conv::Off;
+        *nat2utf8 = Conv::Off;
+        return mk(cx, buf, Encoding::Native);
+    }
+    Ok(None)
+}
+
+#[cold]
+#[inline(never)]
+fn read_char_bytes_convert(
+    cx: &mut Cx,
+    buf: &[u8],
+    native: &[u8],
+    nat2nat: &mut Conv,
+    nat2utf8: &mut Conv,
+) -> Result<Sexp, CharErr> {
+    let mk = |cx: &mut Cx, b: &[u8], e: Encoding| -> Result<Sexp, CharErr> {
+        Ok(cx.retry_alloc(|cx| cx.mk_char(b, e).map(|c| c.as_ref().sexp()))?)
+    };
+    let from_name = String::from_utf8_lossy(native).into_owned();
+    let Some(from) = codeset(native) else {
+        return Err(CharErr::Stream(format!(
+            "robigo: strings serialized in the native encoding '{from_name}' are not implemented yet"
+        )));
+    };
+    let to = if cx.locale().utf8 { Codeset::Utf8 } else { Codeset::Ascii };
+    if *nat2nat == Conv::Unopened {
+        *nat2nat = Conv::Open(from, to);
+    }
+    let utf8 = cx.locale().utf8;
+    if let Conv::Open(f, t) = *nat2nat {
+        let enc = if utf8 { Encoding::Utf8 } else { Encoding::Native };
+        if let Some(v) = convert(f, t, buf) {
+            return mk(cx, &v, enc);
         }
+        if utf8 {
+            *nat2utf8 = Conv::Off;
+            invalid_utf8_warning_cx(cx, buf, from, &from_name)?;
+        }
+    }
+    if *nat2utf8 == Conv::Unopened {
+        *nat2utf8 = Conv::Open(from, Codeset::Utf8);
+        cx.warning("strings not representable in native encoding will be translated to UTF-8")?;
+    }
+    if let Conv::Open(f, t) = *nat2utf8 {
+        if let Some(v) = convert(f, t, buf) {
+            return mk(cx, &v, Encoding::Utf8);
+        }
+        invalid_utf8_warning_cx(cx, buf, from, &from_name)?;
+    }
+    mk(cx, buf, Encoding::Native)
+}
+
+fn invalid_utf8_warning_cx(cx: &mut Cx, buf: &[u8], from: Codeset, from_name: &str) -> RResult<()> {
+    let ours = if cx.locale().utf8 { Codeset::Utf8 } else { Codeset::Ascii };
+    if std::str::from_utf8(buf).is_ok() {
+        let shown = String::from_utf8_lossy(&re_enc3(buf, Codeset::Utf8, ours)).into_owned();
+        cx.warning(&format!(
+            "input string '{shown}' cannot be translated from '{from_name}' to UTF-8, but is valid UTF-8"
+        ))
+    } else {
+        let shown =
+            String::from_utf8_lossy(&re_enc3(&re_enc3(buf, from, Codeset::Utf8), Codeset::Utf8, ours)).into_owned();
+        cx.warning(&format!("input string '{shown}' cannot be translated to UTF-8, is it valid in '{from_name}'?"))
     }
 }
 

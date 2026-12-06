@@ -3620,10 +3620,10 @@ impl<R: GzSrc> GzReader<R> {
     /// read.
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
-        let step = match self.read_fast(out) {
-            Some(k) => Ok(GzStep::Done(k)),
-            None => self.read_slow(out),
-        }?;
+        if let Some(k) = self.read_fast(out) {
+            return Ok(GzStep::Done(k));
+        }
+        let step = self.read_slow(out)?;
         if let GzStep::Done(k) = step
             && k != GZ_NEG
         {
@@ -3641,6 +3641,7 @@ impl<R: GzSrc> GzReader<R> {
         if out.len() < left {
             out.copy_from_slice(&self.obuf[self.opos..self.opos + out.len()]);
             self.opos += out.len();
+            self.out_pos = self.out_pos.saturating_add(out.len() as u64);
             return Some(out.len());
         }
         None
@@ -3950,6 +3951,110 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         Ok(k) if k == buf.len() => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::Other => Err(e.to_string()),
         _ => Err("error reading from connection".into()),
+    }
+}
+
+/// Like [`read_raw`], appending at least `need` bytes into `dst`, and for an
+/// unbuffered binary `gzfile` connection also appending any additional
+/// already-inflated bytes available in its `obuf` (short of the block boundary,
+/// so guaranteed error/warning-free). Returns the number of extra bytes
+/// appended beyond `need`; the caller must return any unconsumed suffix via
+/// [`unread_gz`] before leaving the connection.
+pub(crate) fn read_raw_buffered(
+    cx: &Cx,
+    n: i32,
+    need: usize,
+    dst: &mut Vec<u8>,
+    held: &mut Vec<Held>,
+) -> Result<usize, String> {
+    let allow_intr = !cx.interrupts_suspended();
+    let mut t = table(cx).slots.borrow_mut();
+    let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()) else {
+        return Err("invalid connection".into());
+    };
+    if !c.isopen() {
+        return Err("connection is not open".into());
+    }
+    if !c.canread() {
+        return Err("cannot read from this connection".into());
+    }
+    if c.c.buff.is_null()
+        && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
+    {
+        let left = r.oend - r.opos;
+        if left > need {
+            let take = left - 1;
+            dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
+            r.opos += take;
+            r.out_pos = r.out_pos.saturating_add(take as u64);
+            return Ok(take - need);
+        }
+    }
+    let start = dst.len();
+    dst.resize(start + need, 0);
+    if !c.c.buff.is_null() {
+        let mut k = 0;
+        while k < need {
+            k += from_buffer(c, &mut dst[start + k..]);
+            if k == need {
+                break;
+            }
+            match buff_fill_held(c, held, allow_intr) {
+                Ok(0) => {
+                    dst.truncate(start);
+                    return Err("error reading from connection".into());
+                }
+                Ok(_) => {}
+                Err(e) if e.raw_os_error().is_none() => {
+                    dst.truncate(start);
+                    return Err(e.to_string());
+                }
+                Err(_) => {
+                    dst.truncate(start);
+                    return Err("error reading from the connection".into());
+                }
+            }
+        }
+        return Ok(0);
+    }
+    match conn_read_raw_held(c, &mut dst[start..], 0, held, allow_intr) {
+        Ok(k) if k == need => {
+            if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp {
+                let left = r.oend - r.opos;
+                if left > 1 {
+                    let extra = left - 1;
+                    dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
+                    r.opos += extra;
+                    r.out_pos = r.out_pos.saturating_add(extra as u64);
+                    return Ok(extra);
+                }
+            }
+            Ok(0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Other => {
+            dst.truncate(start);
+            Err(e.to_string())
+        }
+        _ => {
+            dst.truncate(start);
+            Err("error reading from connection".into())
+        }
+    }
+}
+
+/// Rewind `count` unconsumed bytes borrowed from a `gzfile` connection's
+/// inflated output block by [`read_raw_buffered`].
+pub(crate) fn unread_gz(cx: &Cx, n: i32, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut t = table(cx).slots.borrow_mut();
+    if let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut())
+        && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
+        && r.opos >= count
+    {
+        r.opos -= count;
+        r.out_pos = r.out_pos.saturating_sub(count as u64);
     }
 }
 

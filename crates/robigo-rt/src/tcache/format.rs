@@ -36,7 +36,7 @@ pub const STAMP_MAX: usize = 4096;
 /// checksum.
 const ROW: usize = 8 + 4 + 8 + 4 + 4 + 8;
 /// How deep references and argument codes may nest.
-const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// An entry's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -305,13 +305,39 @@ pub fn checksum(b: &[u8]) -> u64 {
 /// An entry's checksum over its key and data, so that damage to its
 /// table row (another ordinal, say) is a miss too, not another
 /// BCODESXP's well-formed entry.
+/// Computes the exact same hash as `checksum(&[key_bytes, data].concat())`
+/// without allocating a temporary `Vec<u8>`.
 pub fn keyed_checksum(k: Key, data: &[u8]) -> u64 {
-    let mut b = Vec::with_capacity(20 + data.len());
-    b.extend_from_slice(&k.offset.to_le_bytes());
-    b.extend_from_slice(&k.ordinal.to_le_bytes());
-    b.extend_from_slice(&k.shape.to_le_bytes());
-    b.extend_from_slice(data);
-    checksum(&b)
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let total_len = 20usize + data.len();
+    let mut h = (total_len as u64).wrapping_mul(K);
+    let mut header = [0u8; 20];
+    header[0..8].copy_from_slice(&k.offset.to_le_bytes());
+    header[8..12].copy_from_slice(&k.ordinal.to_le_bytes());
+    header[12..20].copy_from_slice(&k.shape.to_le_bytes());
+    // Word 0: header[0..8], Word 1: header[8..16]
+    h = (h ^ u64::from_le_bytes(header[0..8].try_into().unwrap())).wrapping_mul(K).rotate_left(29);
+    h = (h ^ u64::from_le_bytes(header[8..16].try_into().unwrap())).wrapping_mul(K).rotate_left(29);
+    // Word 2: header[16..20] + up to 4 bytes of data
+    if data.len() < 4 {
+        let mut last = [0u8; 8];
+        last[0..4].copy_from_slice(&header[16..20]);
+        last[4..4 + data.len()].copy_from_slice(data);
+        h = (h ^ u64::from_le_bytes(last)).wrapping_mul(K);
+        return h ^ (h >> 32);
+    }
+    let mut w2 = [0u8; 8];
+    w2[0..4].copy_from_slice(&header[16..20]);
+    w2[4..8].copy_from_slice(&data[0..4]);
+    h = (h ^ u64::from_le_bytes(w2)).wrapping_mul(K).rotate_left(29);
+    let mut words = data[4..].chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(K).rotate_left(29);
+    }
+    let mut last = [0u8; 8];
+    last[..words.remainder().len()].copy_from_slice(words.remainder());
+    h = (h ^ u64::from_le_bytes(last)).wrapping_mul(K);
+    h ^ (h >> 32)
 }
 
 /// Entry `i`'s data (`data`, read for key `k`), checked against its row's
@@ -324,35 +350,46 @@ pub fn decode_checked(k: Key, data: &[u8], sum: u64) -> Option<Entry> {
 // ---- reading ----------------------------------------------------------------
 
 /// A bounds-checked reader over bytes.
-struct Rd<'a> {
-    b: &'a [u8],
-    at: usize,
+pub(crate) struct Rd<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) at: usize,
 }
 
 impl<'a> Rd<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    #[inline(always)]
+    pub(crate) fn new(b: &'a [u8]) -> Self {
+        Self { b, at: 0 }
+    }
+    #[inline(always)]
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.at.checked_add(n)?;
         let s = self.b.get(self.at..end)?;
         self.at = end;
         Some(s)
     }
-    fn u8(&mut self) -> Option<u8> {
+    #[inline(always)]
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|s| s[0])
     }
-    fn u16(&mut self) -> Option<u16> {
+    #[inline(always)]
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         self.take(2).map(|s| u16::from_le_bytes([s[0], s[1]]))
     }
-    fn u32(&mut self) -> Option<u32> {
+    #[inline(always)]
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         self.take(4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Option<u64> {
+    #[inline(always)]
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         self.take(8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
     }
-    fn i32(&mut self) -> Option<i32> {
+    #[inline(always)]
+    pub(crate) fn i32(&mut self) -> Option<i32> {
         self.take(4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
     }
     /// A count of items each at least `min` bytes: none past what is left.
-    fn count(&mut self, min: usize) -> Option<usize> {
+    #[inline(always)]
+    pub(crate) fn count(&mut self, min: usize) -> Option<usize> {
         let n = self.u32()? as usize;
         (n.checked_mul(min.max(1))? <= self.b.len() - self.at).then_some(n)
     }

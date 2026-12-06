@@ -607,6 +607,37 @@ impl<'g> FreshVec<'g, Char<'g>> {
         unsafe { self.put(i, v.as_ref().sexp()) }
     }
 
+    /// Copy all elements of `src` into `self[offset..offset + src.len()]`.
+    #[inline]
+    pub fn copy_from(&mut self, offset: usize, src: crate::Vector<'g, Char<'g>>) {
+        let len = src.len();
+        assert!(offset.checked_add(len).is_some_and(|e| e <= self.n), "robigo: copy_from out of bounds");
+        let sx = src.as_ref().sexp();
+        self.cx.iso().check_owns(sx);
+        // SAFETY: `sx` is a live STRSXP of `self.cx`.
+        if !unsafe { sx.is_altrep() } {
+            // SAFETY: `self` is a fresh STRSXP of `self.n` elements, `sx` is a
+            // standard STRSXP of `len` live CHARSXP elements owned by `self.cx`.
+            unsafe {
+                let sp = sx.std_data() as *const Sexp;
+                let dp = (self.x.std_data() as *mut Sexp).add(offset);
+                for i in 0..len {
+                    let v = *sp.add(i);
+                    let old = *dp.add(i);
+                    if old != v {
+                        old.decref();
+                        v.incref();
+                        *dp.add(i) = v;
+                    }
+                }
+            }
+        } else {
+            for i in 0..len {
+                self.set(offset + i, src.get(i));
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, i: usize) -> Char<'g> {
         // SAFETY: element `i` is a live CHARSXP.

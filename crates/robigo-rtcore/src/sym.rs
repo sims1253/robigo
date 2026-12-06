@@ -288,13 +288,14 @@ pub(crate) unsafe fn is_special(s: Sexp) -> bool {
 /// R's order whenever the symbols were installed in GNU R's order.
 /// (`R_UnboundValue` and `R_MissingArg` are not installed, as in GNU R.)
 pub(crate) fn for_each_installed(core: &Core, mut f: impl FnMut(Sexp)) {
-    let mut syms: Vec<(u32, u32, Sexp)> = core
+    let mut syms: Vec<(u64, Sexp)> = core
         .symbols()
         // SAFETY: the heap's symbol table holds live (immortal) symbols.
-        .map(|s| unsafe { (hash_of(s) % HSIZE, id_of(s).0, s) })
+        // Pack `(hash % HSIZE)` ascending and `id` descending into a single u64 key.
+        .map(|s| unsafe { ((((hash_of(s) % HSIZE) as u64) << 32) | (!id_of(s).0 as u64), s) })
         .collect();
-    syms.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    for (_, _, s) in syms {
+    syms.sort_unstable_by_key(|&(k, _)| k);
+    for (_, s) in syms {
         f(s);
     }
 }

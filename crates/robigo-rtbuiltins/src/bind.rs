@@ -403,8 +403,35 @@ fn plain_answer<'g>(cx: &'g Cx, input: BindInput<'_>, ty: u8, n: usize) -> Resul
 
 /// `StringAnswer`: coerce every atomic leaf element to a CHARSXP through
 /// [`Cx::fill_strings`], skipping leaves before `fill.start()`.
+/// When `all_str` is true (every leaf is already a `STRSXP`), bulk-copy the
+/// `Char` elements directly in a single allocation without per-element
+/// coercion.
 // R: bind.c:StringAnswer
-fn string_answer(cx: &mut Cx, call: Root<'_>, input: BindInput<'_>, n: usize, out: Out<'_>) -> RResult<()> {
+fn string_answer(
+    cx: &mut Cx,
+    call: Root<'_>,
+    input: BindInput<'_>,
+    n: usize,
+    all_str: bool,
+    out: Out<'_>,
+) -> RResult<()> {
+    if all_str {
+        return cx.build(out, |cx| {
+            let mut r: FreshVec<'_, Char<'_>> = cx.alloc_vector(n)?;
+            let mut k = 0usize;
+            let _ = visit_top::<()>(cx, input, &mut |it| {
+                let _ = leaves(cx, it.value, &mut |leaf| {
+                    if let View::Str(sv) = leaf.view() {
+                        r.copy_from(k, sv);
+                        k += sv.len();
+                    }
+                    Ok(())
+                });
+                Ok(())
+            });
+            Ok(r.finish().into())
+        });
+    }
     cx.fill_strings(out, n, |cx, fill| {
         let start = fill.start();
         let mut k = 0usize;
@@ -825,7 +852,7 @@ fn bind_result(
             out.set(cx, cx.nil());
             return Ok(());
         }
-        STRSXP => string_answer(cx, call, input, n, out)?,
+        STRSXP => string_answer(cx, call, input, n, d.flags == 128, out)?,
         VECSXP => list_answer(cx, input, ListKind::List, recurse, n, out)?,
         EXPRSXP => list_answer(cx, input, ListKind::Expr, recurse, n, out)?,
         _ => cx.build_with(out, |cx| match plain_answer(cx, input, ty, n) {

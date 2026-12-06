@@ -2060,6 +2060,21 @@ impl Core {
             }
             return Ok(x);
         }
+        if n <= 256 && matches!(t, STRSXP | VECSXP) {
+            let x = self.alloc_object(t, n, granule_round(data_off(t) + n * esz), vec_cells(t, n))?;
+            // SAFETY: at least the vector header was requested, and a fresh
+            // STRSXP/VECSXP has room for `n` pointer elements.
+            unsafe {
+                x.set_std_len(n as isize);
+                x.set_truelen(0);
+                let fill = if t == STRSXP { self.blank_string } else { self.nil };
+                let d = x.0.add(data_off(t)) as *mut Sexp;
+                for i in 0..n {
+                    *d.add(i) = fill;
+                }
+            }
+            return Ok(x);
+        }
         self.alloc_vector_slow(t, n)
     }
 

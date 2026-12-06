@@ -28,6 +28,12 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("invalid 'assign.env' argument"));
     }
     let n = names.bind(cx).len().unwrap_or(0);
+    // Fast-path: when `expr` is a plain attribute-free LANGSXP call with >= 2
+    // cells whose elements are all symbols/NULL (e.g.
+    // `lazyLoadDBfetch(key, datafile, compressed, envhook)`), we can clone its
+    // shallow cons spine directly in `cx.build` instead of running full
+    // recursive `cx.duplicate` on every binding.
+    let mut plain_call_len = plain_sym_call_len(cx, expr.bind(cx));
     for i in 0..n {
         cx.scope(|cx, s| {
             let name = robigo_rtbuiltins::text::install_tr_char(cx, s, names, i)?;
@@ -45,6 +51,31 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             let vo = s.out(cx);
             let val = vo.root();
             crate::eval::eval(cx, e, eenv, vo)?;
+            if !matches!(e.bind(cx).sexptype(), NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP) {
+                plain_call_len = plain_sym_call_len(cx, expr.bind(cx));
+            }
+            let p = s.out(cx);
+            let prom = p.root();
+            if !cx.any_rtrace()
+                && let Some(call_len) = plain_call_len
+            {
+                cx.build(p, |cx| {
+                    let mut cars: [Ref<'_>; 16] = [cx.nil(); 16];
+                    let mut cur = expr.bind(cx);
+                    for j in 0..call_len {
+                        let cell = cur.as_cons().unwrap();
+                        cars[j] = if j == 1 { val.bind(cx) } else { cell.car() };
+                        cur = cell.cdr();
+                    }
+                    let mut tail = cx.nil();
+                    for j in (1..call_len).rev() {
+                        tail = cx.cons(cars[j], tail)?;
+                    }
+                    let head = cx.lcons(cars[0], tail)?;
+                    cx.mk_promise(head, eenv.bind(cx))
+                })?;
+                return cx.define_var(name, prom, aenv);
+            }
             let d = s.out(cx);
             let expr0 = d.root();
             cx.duplicate(expr, d)?;
@@ -58,8 +89,6 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             };
             let cell = s.root(cx, cell);
             cx.set_car(cell, val);
-            let p = s.out(cx);
-            let prom = p.root();
             cx.build(p, |cx| cx.mk_promise(expr0.bind(cx), eenv.bind(cx)))?;
             cx.define_var(name, prom, aenv)
         })?;
@@ -74,6 +103,32 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     }
     out.set(cx, cx.nil());
     Ok(())
+}
+
+/// If `expr` is an attribute-free `LANGSXP` call of 2..=16 cells whose cars
+/// (other than position 1, which `do_makelazy` replaces) and tags are all
+/// symbols or `NULL`, return its length.
+fn plain_sym_call_len(cx: &Cx, expr: Ref<'_>) -> Option<usize> {
+    if cx.any_rtrace() || expr.sexptype() != LANGSXP || expr.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+        return None;
+    }
+    let mut cur = expr;
+    let mut len = 0usize;
+    while cur.sexptype() != NILSXP {
+        if len >= 16 || cur.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+            return None;
+        }
+        let cell = cur.as_cons()?;
+        if len != 1 && !matches!(cell.car().sexptype(), SYMSXP | NILSXP) {
+            return None;
+        }
+        if cell.tag().sexptype() != NILSXP {
+            return None;
+        }
+        len += 1;
+        cur = cell.cdr();
+    }
+    (len >= 2).then_some(len)
 }
 
 /// The magic numbers a version 2 or 3 file starts with.

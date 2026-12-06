@@ -792,13 +792,80 @@ fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> 
     // the routines' addresses first: building runs no C, but holds no
     // borrow of the table while it allocates
     let routines: Vec<*const Routine> = info.routines(t).iter().map(|r| r as *const Routine).collect();
-    let mut elts = Vec::new();
-    for r in routines {
-        let symbol = Found { ty: t, routine: r, dll: info };
-        // SAFETY: an element of the loaded record's table.
-        let fun = unsafe { &*r }.fun;
-        let copy = made.next(symbol);
-        elts.push(symbol_object(cx, None, fun, &symbol, Some(copy), made)?);
+    let mut elts = Vec::with_capacity(routines.len());
+    if !routines.is_empty() {
+        // Hoist immutable strings, tags, and the shared DLLInfoReference out of
+        // the per-routine loop while keeping a fresh DLLHandle + DLLInfo per
+        // routine so mutating one routine's handle attributes cannot alias
+        // another's.
+        let einfo = match info.eref.get() {
+            Some(g) => g.bind(cx),
+            None => {
+                let e = extptr(cx, (info as *const DllInfo).cast_mut().cast(), b"DLLInfo", b"DLLInfoReference")?;
+                let _ = info.eref.set(cx.global(e));
+                e
+            }
+        };
+        let dll_name = str1(cx, info.name.as_bytes())?;
+        let dll_path = str1(cx, info.path.as_bytes())?;
+        let dll_dyn = cx.logical_value(info.dynamic_lookup() as i32);
+        let dll_force = cx.logical_value(info.force_symbols() as i32);
+        let dll_names = strs(cx, &[b"name", b"path", b"dynamicLookup", b"handle", b"info", b"forceSymbols"])?;
+        let dll_class = str1(cx, b"DLLInfo")?;
+        let handle_tag = cx.install(b"DLLHandle")?.as_ref().sexp();
+        let handle_class = str1(cx, b"DLLHandle")?;
+        let reg_tag = cx.install(b"registered native symbol")?.as_ref().sexp();
+        let reg_class = str1(cx, b"RegisteredNativeSymbol")?;
+        let class_name: &[u8] = match t {
+            SymType::C => b"CRoutine",
+            SymType::Call => b"CallRoutine",
+            SymType::Fortran => b"FortranRoutine",
+            SymType::External => b"ExternalRoutine",
+            SymType::Any => unreachable!(),
+        };
+        let sym_class = strs(cx, &[class_name, b"NativeSymbolInfo"])?;
+        let sym_names = strs(cx, &[b"name", b"address", b"dll", b"numParameters"])?;
+        let nil = cx.nil().sexp();
+        let class_sym = cx.sym(RSym::Class);
+        for r in routines {
+            let symbol = Found { ty: t, routine: r, dll: info };
+            let copy = made.next(symbol);
+            // SAFETY: an element of the loaded record's table.
+            let rref = unsafe { &*r };
+            let sname = str1(cx, &rref.name)?;
+            let e_attrs = cx.cons_tagged(reg_class, cx.nil(), class_sym)?;
+            // SAFETY: live objects of this heap; fresh EXTPTRSXP takes its attrs without a barrier.
+            let address = unsafe {
+                let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, reg_tag)?;
+                x.set_extptr_addr(copy.cast());
+                x.set_attrib(e_attrs.sexp());
+                x.set_object(true);
+                Ref::from_sexp(x, cx)
+            };
+            made.regs.push(address.sexp());
+            made.eptrs.push((address.sexp(), einfo.sexp()));
+            let h_attrs = cx.cons_tagged(handle_class, cx.nil(), class_sym)?;
+            // SAFETY: as above; each routine gets its own DLLHandle EXTPTRSXP.
+            let ehandle = unsafe {
+                let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, handle_tag)?;
+                x.set_extptr_addr(info.handle.cast());
+                x.set_attrib(h_attrs.sexp());
+                x.set_object(true);
+                Ref::from_sexp(x, cx)
+            };
+            made.eptrs.push((ehandle.sexp(), einfo.sexp()));
+            let rinfo = list_with(
+                cx,
+                &[dll_name, dll_path, dll_dyn, ehandle, einfo, dll_force],
+                &[(RSym::Names, dll_names), (RSym::Class, dll_class)],
+            )?;
+            let n_params: Ref<'_> = cx.alloc_copy(&[rref.num_args])?.finish().into();
+            elts.push(list_with(
+                cx,
+                &[sname, address, rinfo, n_params],
+                &[(RSym::Class, sym_class), (RSym::Names, sym_names)],
+            )?);
+        }
     }
     let class = str1(cx, b"NativeRoutineList")?;
     list_with(cx, &elts, &[(RSym::Class, class)])
