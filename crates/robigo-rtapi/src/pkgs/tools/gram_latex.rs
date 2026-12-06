@@ -106,6 +106,8 @@ enum LatexNode {
     Env { name: Vec<u8>, body: Option<Vec<LatexNode>>, loc: Loc },
 }
 
+const MAX_NEST_DEPTH: usize = 1000;
+
 struct LatexParser {
     input: Vec<u8>,
     pos: usize,
@@ -131,6 +133,7 @@ struct LatexParser {
     peeked: Option<Token>,
     cur_loc: Loc,
     error_msg: Option<String>,
+    depth: usize,
 }
 
 impl LatexParser {
@@ -167,6 +170,7 @@ impl LatexParser {
             peeked: None,
             cur_loc: Loc::default(),
             error_msg: None,
+            depth: 0,
         }
     }
 
@@ -220,9 +224,9 @@ impl LatexParser {
         self.byteno = self.prevbytes[self.prevpos];
         self.colno = self.prevcols[self.prevpos];
         self.prevpos = (self.prevpos + PUSHBACK_BUFSIZE - 1) % PUSHBACK_BUFSIZE;
-        if self.pushback.len() < PUSHBACK_BUFSIZE - 2 {
-            self.pushback.push(c);
-        }
+        // `pushback` is a growable `Vec<i32>`, so long `\end{<verbatim-env>}`
+        // pushbacks never silently drop bytes.
+        self.pushback.push(c);
     }
 
     #[cold]
@@ -403,24 +407,32 @@ impl LatexParser {
             buf.push(c as u8);
             if (c as u8) == target[matched] {
                 matched += 1;
+            } else if (c as u8) == target[0] {
+                matched = 1;
             } else {
                 matched = 0;
             }
         }
-        if matched == target.len() {
-            if c != R_EOF {
-                // Note: GNU R's mkVerbEnv reads one extra char only in the loop guard when target[matched] == 0;
-                // Wait: in C: `while ((c = xxgetc()) != R_EOF && target[matched])` reads an extra char AFTER matched == len!
-                let extra = self.xxgetc();
-                self.xxungetc(extra);
-            }
-            for _ in 0..matched {
-                if let Some(b) = buf.pop() {
-                    self.xxungetc(b as i32);
-                }
-            }
+        if matched != target.len() {
+            let m = String::from_utf8_lossy(&target);
+            let loc = self.cur_loc;
+            self.set_error(loc, format!("unexpected END_OF_INPUT\n'{m}' is still open"));
             self.in_verb_env = None;
+            return (TokKind::Error, buf);
         }
+        if c != R_EOF {
+            // Mirror `gramLatex.c:mkVerbEnv`'s loop guard, which reads one byte
+            // past the matched target and pushes it back before un-reading the
+            // matched `\end{name}` bytes so the lexer re-emits them as tokens.
+            let extra = self.xxgetc();
+            self.xxungetc(extra);
+        }
+        for _ in 0..matched {
+            if let Some(b) = buf.pop() {
+                self.xxungetc(b as i32);
+            }
+        }
+        self.in_verb_env = None;
         (TokKind::Verb, buf)
     }
 
@@ -609,30 +621,50 @@ impl LatexParser {
 
     #[cold]
     fn parse_items(&mut self, cx: &Cx) -> Result<(Vec<LatexNode>, Loc), ()> {
-        let mut items = Vec::new();
-        let (first, first_loc) = self.parse_one_items_elt(cx)?;
-        let mut last_loc = first_loc;
-        items.push(first);
-        while Self::can_start_items(&self.peek(cx).kind) {
-            let (node, loc) = self.parse_one_items_elt(cx)?;
-            last_loc = loc;
-            items.push(node);
+        self.depth += 1;
+        if self.depth > MAX_NEST_DEPTH {
+            self.set_error(self.cur_loc, format!("LaTeX nesting exceeds {MAX_NEST_DEPTH} levels"));
+            self.depth -= 1;
+            return Err(());
         }
-        Ok((items, Loc::span(first_loc, last_loc)))
+        let res = (|| {
+            let mut items = Vec::new();
+            let (first, first_loc) = self.parse_one_items_elt(cx)?;
+            let mut last_loc = first_loc;
+            items.push(first);
+            while Self::can_start_items(&self.peek(cx).kind) {
+                let (node, loc) = self.parse_one_items_elt(cx)?;
+                last_loc = loc;
+                items.push(node);
+            }
+            Ok((items, Loc::span(first_loc, last_loc)))
+        })();
+        self.depth -= 1;
+        res
     }
 
     #[cold]
     fn parse_non_math(&mut self, cx: &Cx) -> Result<(Vec<LatexNode>, Loc), ()> {
-        let mut items = Vec::new();
-        let (first, first_loc) = self.parse_item(cx)?;
-        let mut last_loc = first_loc;
-        items.push(first);
-        while Self::can_start_item(&self.peek(cx).kind) {
-            let (node, loc) = self.parse_item(cx)?;
-            last_loc = loc;
-            items.push(node);
+        self.depth += 1;
+        if self.depth > MAX_NEST_DEPTH {
+            self.set_error(self.cur_loc, format!("LaTeX nesting exceeds {MAX_NEST_DEPTH} levels"));
+            self.depth -= 1;
+            return Err(());
         }
-        Ok((items, Loc::span(first_loc, last_loc)))
+        let res = (|| {
+            let mut items = Vec::new();
+            let (first, first_loc) = self.parse_item(cx)?;
+            let mut last_loc = first_loc;
+            items.push(first);
+            while Self::can_start_item(&self.peek(cx).kind) {
+                let (node, loc) = self.parse_item(cx)?;
+                last_loc = loc;
+                items.push(node);
+            }
+            Ok((items, Loc::span(first_loc, last_loc)))
+        })();
+        self.depth -= 1;
+        res
     }
 
     #[cold]

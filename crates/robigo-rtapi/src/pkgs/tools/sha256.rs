@@ -225,17 +225,14 @@ pub(crate) fn r_sha256(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Se
     crate::memory::safepoint(cx)?;
     if files.bind(cx).sexptype() == RAWSXP {
         let mut ctx = Sha256Ctx::new();
-        if let Some(v) = files.bind(cx).as_vector::<u8>() {
-            let mut chunk = Vec::with_capacity(v.len().min(4096));
-            let mut i = 0;
-            while i < v.len() {
-                chunk.clear();
-                let end = (i + 4096).min(v.len());
-                for j in i..end {
-                    chunk.push(v.get(j));
-                }
-                ctx.update(&chunk);
-                i = end;
+        {
+            let Some(v) = files.bind(cx).as_vector::<u8>() else {
+                return Err(cx.error("unsupported ALTREP raw vector"));
+            };
+            if let Some(bytes) = v.as_slice() {
+                ctx.update(bytes);
+            } else {
+                return Err(cx.error("unsupported ALTREP raw vector"));
             }
         }
         let hex = format_hex32(&ctx.finish());
@@ -249,11 +246,16 @@ pub(crate) fn r_sha256(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Se
     if files.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("argument 'files' must be character"));
     }
-    let nfiles = files.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
+    let nfiles = match files.bind(cx).as_vector::<Char<'_>>() {
+        Some(v) => v.len(),
+        None => return Err(cx.error("unsupported ALTREP character vector")),
+    };
     let mut results: Vec<Option<[u8; 64]>> = Vec::with_capacity(nfiles);
     for i in 0..nfiles {
         let path_res = {
-            let v = files.bind(cx).as_vector::<Char<'_>>().unwrap();
+            let Some(v) = files.bind(cx).as_vector::<Char<'_>>() else {
+                return Err(cx.error("unsupported ALTREP character vector"));
+            };
             let c = v.get(i);
             if c == cx.na_string() {
                 Ok(None)

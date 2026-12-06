@@ -84,6 +84,27 @@ fn tools_md5_and_sha256() {
             sha256sum(bytes = charToRaw("abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         ))
+        # SHA-256 block-padding & multi-chunk boundaries (55, 56, 63, 64, 5000 bytes)
+        stopifnot(identical(
+            sha256sum(bytes = charToRaw(strrep("a", 55L))),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        ))
+        stopifnot(identical(
+            sha256sum(bytes = charToRaw(strrep("a", 56L))),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        ))
+        stopifnot(identical(
+            sha256sum(bytes = charToRaw(strrep("a", 63L))),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        ))
+        stopifnot(identical(
+            sha256sum(bytes = charToRaw(strrep("a", 64L))),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        ))
+        stopifnot(identical(
+            sha256sum(bytes = charToRaw(strrep("a", 5000L))),
+            "c526c6222044dab5674de9c4ac7f4566ebb5e4d8bf9d8ea34c9cc8a7cc3c869c"
+        ))
 
         # Files + missing file -> NA
         f1 <- tempfile()
@@ -235,6 +256,14 @@ fn tools_parse_rd_deparse_rd_and_parse_latex() {
         # Mismatched env error
         err_msg <- tryCatch(parseLatex("\\begin{foo}hi\\end{bar}"), error = conditionMessage)
         stopifnot(grepl("ended by", err_msg))
+        # Verbatim environment (including overlapping prefix and unterminated EOF error)
+        lx_verb <- parseLatex("\\begin{verbatim}x \\en y\\end{verbatim}")
+        stopifnot(inherits(lx_verb, "LaTeX"), identical(attr(lx_verb[[1]], "latex_tag"), "ENVIRONMENT"))
+        err_eof <- tryCatch(parseLatex("\\begin{verbatim}unterminated"), error = conditionMessage)
+        stopifnot(grepl("still open", err_eof))
+        # Deeply nested braces fail with an R parse error rather than overflowing the stack
+        err_depth <- tryCatch(parseLatex(strrep("{", 1200L)), error = conditionMessage)
+        stopifnot(grepl("nesting exceeds", err_depth))
 
         cat("OK\n")
     "##;

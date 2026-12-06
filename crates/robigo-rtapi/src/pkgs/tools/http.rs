@@ -33,12 +33,13 @@ pub(crate) fn stop_httpd(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
 // R: tools/src/http.c:remove_dot_segments
 #[cold]
 fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
-    let mut buf = input.to_vec();
+    let buf = input;
     let mut pos = 0usize;
+    let mut end = buf.len();
     let mut out = Vec::with_capacity(input.len());
 
-    while pos < buf.len() {
-        let rest = &buf[pos..];
+    while pos < end {
+        let rest = &buf[pos..end];
         // A. prefix "../" or "./"
         if rest.starts_with(b"../") {
             pos += 3;
@@ -54,7 +55,7 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
             continue;
         }
         if rest == b"/." {
-            buf.truncate(pos + 1);
+            end = pos + 1;
             continue;
         }
         // C. prefix "/../" or "/.." at end
@@ -69,7 +70,7 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
             continue;
         }
         if rest == b"/.." {
-            buf.truncate(pos + 1);
+            end = pos + 1;
             while let Some(&last) = out.last() {
                 out.pop();
                 if last == b'/' {
@@ -80,7 +81,7 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
         }
         // D. entire remaining input is "." or ".."
         if rest == b"." || rest == b".." {
-            pos = buf.len();
+            pos = end;
             continue;
         }
         // E. move first path segment (including initial '/' if any) to out
@@ -88,7 +89,7 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
             out.push(b'/');
             pos += 1;
         }
-        while pos < buf.len() && buf[pos] != b'/' {
+        while pos < end && buf[pos] != b'/' {
             out.push(buf[pos]);
             pos += 1;
         }
@@ -104,17 +105,19 @@ pub(crate) fn remove_dot_segments_wrapper(cx: &mut Cx, s: Scope<'_>, x: Root<'_>
     if x.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
-    let n = x.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
-    let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
+    let Some(v) = x.bind(cx).as_vector::<Char<'_>>() else {
+        return Err(cx.error("unsupported ALTREP character vector"));
+    };
+    let n = v.len();
+    let mut results: Vec<Option<(Vec<u8>, Encoding)>> = Vec::with_capacity(n);
     {
-        let v = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         let na = cx.na_string();
         for i in 0..n {
             let c = v.get(i);
             if c == na {
                 results.push(None);
             } else {
-                results.push(Some(remove_dot_segments(c.bytes())));
+                results.push(Some((remove_dot_segments(c.bytes()), c.enc())));
             }
         }
     }
@@ -122,8 +125,8 @@ pub(crate) fn remove_dot_segments_wrapper(cx: &mut Cx, s: Scope<'_>, x: Root<'_>
         let mut out = cx.alloc_vector::<Char<'_>>(n)?;
         for (i, item) in results.iter().enumerate() {
             match item {
-                Some(bytes) => {
-                    let ch = cx.mk_char(bytes, Encoding::Native)?;
+                Some((bytes, enc)) => {
+                    let ch = cx.mk_char(bytes, *enc)?;
                     out.set(i, ch);
                 }
                 None => out.set(i, cx.na_string()),
