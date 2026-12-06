@@ -105,7 +105,10 @@ fn strip_attrib_in_place(cx: &mut Cx, res: Root<'_>) -> RResult<()> {
 pub fn copy_with<'g>(cx: &'g Cx, x: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, NeedGc> {
     macro_rules! plain {
         ($t:ty, $v:expr) => {{
-            let mut c = cx.alloc_copy::<$t>($v.as_slice().unwrap())?;
+            let mut c = match $v.dataptr_or_null() {
+                Some(s) => cx.alloc_copy::<$t>(s)?,
+                None => cx.alloc_with::<$t>($v.len(), |i| $v.get(i))?,
+            };
             a.apply(cx, &mut c)?;
             c.finish().into()
         }};

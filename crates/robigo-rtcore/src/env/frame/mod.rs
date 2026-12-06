@@ -80,29 +80,36 @@ pub(crate) unsafe fn find_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef>
 /// As for [`find_slot`].
 #[inline]
 pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
-    let want = sym.addr() as u64;
-    let scan = |o: Sexp, n: usize| {
-        // SAFETY: `o` is a live slot frame or overflow block with `n` slots
-        // (the caller's contract), so every key read is inside it.
-        unsafe {
-            let mut k = o.as_ptr().add(OFF_SLOTS + SLOT_KEY) as *const u64;
-            for index in 0..n {
-                let w = *k;
-                if w & !KIND_MASK == want && (w & KIND_MASK) != UNBOUND {
-                    return Some(SlotRef { owner: o, index });
-                }
-                k = k.add(SLOT_SIZE / 8);
+    // SAFETY: the caller's contract. Duplicate keys only exist in unhashed
+    // overflow-only frames created by `define_eval_bindings` (`capacity == 0`).
+    unsafe {
+        if capacity(f) != 0 {
+            return find_slot(f, sym, nil).filter(|s| s.kind() != UNBOUND);
+        }
+        find_bound_overflow_dup(f, sym, nil)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn find_bound_overflow_dup(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
+    // SAFETY: `f` is a live slot frame; `b` is either `nil` or a live overflow block.
+    unsafe {
+        let b = get(f, OFF_OVERFLOW);
+        if b == nil {
+            return None;
+        }
+        let want = sym.addr() as u64;
+        let n = counter(b) as usize;
+        let mut k = b.as_ptr().add(OFF_SLOTS + SLOT_KEY) as *const u64;
+        for index in 0..n {
+            let w = *k;
+            if w & !KIND_MASK == want && (w & KIND_MASK) != UNBOUND {
+                return Some(SlotRef { owner: b, index });
             }
+            k = k.add(SLOT_SIZE / 8);
         }
         None
-    };
-    // SAFETY: the caller's contract.
-    unsafe {
-        if let Some(s) = scan(f, capacity(f)) {
-            return Some(s);
-        }
-        let b = get(f, OFF_OVERFLOW);
-        if b != nil { scan(b, counter(b) as usize) } else { None }
     }
 }
 

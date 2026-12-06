@@ -429,23 +429,10 @@ fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
         R(std::borrow::Cow<'a, [f64]>),
     }
     fn num<'a>(r: Ref<'a>) -> N<'a> {
-        let alt = r.is_altrep();
         match r.view() {
-            View::Real(v) => {
-                if !alt && let Some(s) = v.as_slice() {
-                    N::R(s.into())
-                } else {
-                    N::R((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>().into())
-                }
-            }
+            View::Real(v) => N::R(v.elements()),
             View::Raw(v) => N::I((0..v.len()).map(|i| v.get(i) as i32).collect::<Vec<_>>().into()),
-            View::Int(v) => {
-                if !alt && let Some(s) = v.as_slice() {
-                    N::I(s.into())
-                } else {
-                    N::I((0..v.len()).map(|i| v.get(i)).collect::<Vec<_>>().into())
-                }
-            }
+            View::Int(v) => N::I(v.elements()),
             _ => N::I(r.as_ints().unwrap_or(&[]).into()),
         }
     }

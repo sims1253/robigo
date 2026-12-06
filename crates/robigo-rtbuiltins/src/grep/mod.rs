@@ -668,6 +668,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
     let mut in_quote = false;
     let mut in_class = false;
     let mut class_start = false;
+    let mut negation_seen = false;
     let mut in_line_comment = false;
     let mut in_paren_comment = false;
     let mut extended = false;
@@ -750,9 +751,28 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
             continue;
         }
         if in_class {
+            // POSIX bracket class `[:name:]`: consume verbatim so its closing
+            // `]` is not mistaken for the end of the outer class.
+            if b == b'[' && pattern.get(i + 1) == Some(&b':') {
+                let mut j = i + 2;
+                while j + 1 < pattern.len() && !(pattern[j] == b':' && pattern[j + 1] == b']') {
+                    j += 1;
+                }
+                if j + 1 < pattern.len() {
+                    for k in i..=j + 1 {
+                        out.push(pattern[k] as char);
+                        map.push(k);
+                    }
+                    class_start = false;
+                    i = j + 2;
+                    continue;
+                }
+            }
             if b == b']' && !class_start {
                 in_class = false;
-            } else if !(b == b'^' && class_start) {
+            } else if b == b'^' && class_start && !negation_seen {
+                negation_seen = true;
+            } else {
                 class_start = false;
             }
         } else {
@@ -763,6 +783,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                 b'[' => {
                     in_class = true;
                     class_start = true;
+                    negation_seen = false;
                 }
                 b'(' => {
                     if i + 2 < pattern.len() && pattern[i + 1] == b'?' && pattern[i + 2] == b'#' {

@@ -192,6 +192,7 @@ fn lib() -> Option<&'static Lib> {
 }
 
 /// Failure opening a system ICU collator.
+#[derive(Debug)]
 pub enum OpenError {
     Locale(i32),
     Collator(i32),
@@ -271,13 +272,15 @@ impl Collator {
 
     #[cold]
     #[inline(never)]
-    pub fn cmp(&self, a: &[u8], b: &[u8]) -> Ordering {
-        let la = i32::try_from(a.len()).expect("could not collate using ICU");
-        let lb = i32::try_from(b.len()).expect("could not collate using ICU");
+    pub fn cmp(&self, a: &[u8], b: &[u8]) -> Result<Ordering, i32> {
+        let Ok(la) = i32::try_from(a.len()) else { return Err(1) };
+        let Ok(lb) = i32::try_from(b.len()) else { return Err(1) };
         let mut status: UErrorCode = 0;
         // SAFETY: `self.ptr` is an open collator and `a`/`b` are UTF-8 byte slices.
         let r = unsafe { (self.lib.strcoll_utf8)(self.ptr, a.as_ptr().cast(), la, b.as_ptr().cast(), lb, &mut status) };
-        assert!(status <= 0, "could not collate using ICU");
-        r.cmp(&0)
+        if status > 0 {
+            return Err(status);
+        }
+        Ok(r.cmp(&0))
     }
 }

@@ -1654,13 +1654,9 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             };
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
-            let op_ref = a.op.bind(cx);
-            let op_sr = if robigo_rtbuiltins::attrib::has_attrib(op_ref) {
-                robigo_rtbuiltins::attrib::get_value(op_ref, b"srcref").unwrap_or_else(|| cx.nil())
-            } else {
-                cx.nil()
-            };
-            cx.set_srcref(op_sr);
+            if robigo_rtbuiltins::attrib::has_attrib(a.op.bind(cx)) || cx.srcref().sexptype() != NILSXP {
+                set_closure_srcref(cx, a.op);
+            }
             // (a scalar may come back unboxed when compiled code made
             // the call: its register takes it so)
             vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
@@ -1704,6 +1700,21 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
     // D5: the frame to the pool, if nothing can reach it (env::recycle)
     cx.recycle_frame(newrho, if unboxed { None } else { Some(res) });
     Ok(())
+}
+
+/// Cold path for setting `R_Srcref` on closure entry when either the closure
+/// has attributes (possibly `srcref`) or the caller's `R_Srcref` is non-NULL.
+// R: eval.c:2355
+#[cold]
+#[inline(never)]
+fn set_closure_srcref(cx: &mut Cx, op: Root<'_>) {
+    let op_ref = op.bind(cx);
+    let op_sr = if robigo_rtbuiltins::attrib::has_attrib(op_ref) {
+        robigo_rtbuiltins::attrib::get_value(op_ref, b"srcref").unwrap_or_else(|| cx.nil())
+    } else {
+        cx.nil()
+    };
+    cx.set_srcref(op_sr);
 }
 
 /// The exit `e` left the call's record: an `Exec` or `Tailcall` that

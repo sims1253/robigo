@@ -564,12 +564,12 @@ exports! {
         robigo_rtapi_R_interrupts_pending robigo_rtapi_max_contour_segments
         R_fopen R_popen R_system R_tmpnam R_gzopen R_gzgets R_gzclose Riconv_open Riconv Riconv_close
         locale2charset Rf_strIsASCII Rf_utf8clen Rf_utf8toucs Rf_utf8towcs Rf_mbcsToUcs2 Rf_mbcsValid Rf_utf8Valid
-        Rf_ucstoutf8 Rf_utf8Toutf8NoPUA
+        Rf_utf8Toutf8NoPUA
         Ri18n_wcwidth Rf_formatReal Rf_formatComplex Rf_EncodeLogical Rf_EncodeInteger
         Rf_EncodeReal0 Rf_EncodeComplex;
     (entry 0), true => do_bmVersion;
     (entry 1), true => Rf_asRboolean Rf_translateCharFP R_ShowMessage;
-    (entry 2), true => R_cairoCdynload;
+    (entry 2), true => Rf_ucstoutf8 R_cairoCdynload;
     (entry 4), true => do_X11 do_saveplot;
     // graphics/: pure-Rust GNU R 4.6.2 Graphics Engine
     (leaf), false => robigo_rtapi_baseRegisterIndex Rg_set_col_ptrs Rf_NoDevices Rf_NumDevices Rf_curDevice

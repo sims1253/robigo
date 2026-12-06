@@ -272,15 +272,19 @@ pub enum CollateError {
     /// The environment's `LC_COLLATE` is a locale whose ICU collation may
     /// tailor the root one (not C, `C.UTF-8` or English).
     EnvLocale,
+    /// `ucol_strcollUTF8` returned an ICU error status (e.g. invalid UTF-8).
+    IcuFailed,
 }
 
 impl CollateError {
-    /// The error GNU R raises (`Bytes`), or what robigo has not implemented
-    /// (reported against `call`, as `not_yet`).
+    /// The error GNU R raises (`Bytes`, `IcuFailed`), or what robigo has not
+    /// implemented (reported against `call`, as `not_yet`).
     pub fn diag<'r>(self, call: Option<Root<'r>>) -> Diag<'r> {
         let what = match self {
             // translateChar's error(), against the context
             CollateError::Bytes => return Diag::error("translating strings with \"bytes\" encoding is not allowed"),
+            // R: util.c:Scollate: if (U_FAILURE(status)) error("could not collate using ICU")
+            CollateError::IcuFailed => return Diag::error("could not collate using ICU"),
             CollateError::NotFcd => {
                 "ordering strings not in FCD form (ICU collates them unnormalized, ICU4X only normalized)"
             }
@@ -387,7 +391,7 @@ pub fn scollate_custom(
     if let Some(coll) = custom {
         let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
         let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
-        return Ok(coll.cmp(&p, &q));
+        return coll.cmp(&p, &q).map_err(|_| CollateError::IcuFailed);
     }
     match collation(loc, icu_override) {
         Collation::C => {

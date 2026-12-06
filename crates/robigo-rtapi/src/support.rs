@@ -580,24 +580,6 @@ pub unsafe extern "C" fn Rf_utf8Valid(s: *const c_char) -> c_int {
     unsafe { Rf_mbcsValid(s) }
 }
 
-/// `Rf_ucstoutf8(s, wc)`: encode Unicode code point `wc` as UTF-8 + NUL into `s`.
-// R: util.c:ucstoutf8
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Rf_ucstoutf8(s: *mut c_char, wc: libc::c_uint) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    let ch = char::from_u32(wc).unwrap_or('\u{FFFD}');
-    let mut buf = [0u8; 4];
-    let bytes = ch.encode_utf8(&mut buf).as_bytes();
-    // SAFETY: caller provides a buffer of at least 7 bytes (GNU R's contract).
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), s, bytes.len());
-        *s.add(bytes.len()) = 0;
-    }
-    bytes.len()
-}
-
 /// `Rf_utf8Toutf8NoPUA(s)`: pass-through UTF-8 string (no PUA remapping needed for ASCII/standard text).
 // R: util.c:utf8Toutf8NoPUA
 #[unsafe(no_mangle)]
@@ -769,12 +751,37 @@ pub unsafe extern "C" fn Rf_EncodeComplex(
 // ---- Headless Cairo / X11 stubs ---------------------------------------------
 
 entry! {
+    /// `Rf_ucstoutf8(s, wc)`: encode Unicode code point `wc` as UTF-8 + NUL into `s`.
+    // R: sysutils.c:ucstoutf8
+    [2] fn Rf_ucstoutf8(s: *mut c_char, wc: libc::c_uint) -> usize => |cx, _s| {
+        if s.is_null() {
+            return Ok(0);
+        }
+        if wc == 0 {
+            // SAFETY: caller provides a buffer of at least 7 bytes (GNU R's contract).
+            unsafe { *s = 0 };
+            return Ok(1);
+        }
+        let Some(ch) = char::from_u32(wc) else {
+            return Err(cx.error(&format!("invalid Unicode point {wc}")));
+        };
+        let mut buf = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut buf).as_bytes();
+        // SAFETY: caller provides a buffer of at least 7 bytes (GNU R's contract).
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), s, bytes.len());
+            *s.add(bytes.len()) = 0;
+        }
+        Ok(bytes.len())
+    }
+
     /// `R_cairoCdynload(local, now)`: load `R_HOME/library/grDevices/libs/cairo.so`.
     // R: Rdynload.c:R_cairoCdynload
     [2] fn R_cairoCdynload(local: c_int, now: c_int) -> c_int => |cx, _s| {
-        let Some(r_home) = std::env::var("R_HOME").ok() else {
+        let Some(r_home) = std::env::var_os("R_HOME") else {
             return Ok(0);
         };
+        let r_home = r_home.to_string_lossy();
         let dllpath = format!("{r_home}/library/grDevices/libs/cairo.so");
         match crate::rdynload::add_dll(cx, &dllpath, local != 0, now != 0)? {
             Ok(_) => Ok(1),
