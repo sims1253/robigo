@@ -138,6 +138,7 @@ pub(crate) struct EngineInner {
     pub(crate) helpers: Helpers,
     pub(crate) next_fn: u64,
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
+    pub(crate) loop_sites: HashMap<(u64, usize, usize), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) stats: Stats,
 }
@@ -155,6 +156,7 @@ impl Drop for Engine {
         let inner = self.inner.get_mut();
         // Drop all compiled function-pointer tables before unmapping their code.
         inner.loops.clear();
+        inner.loop_sites.clear();
         inner.closures.clear();
         if let Some(module) = inner.module.take() {
             // SAFETY: `Engine` is dropped only during isolate teardown after
@@ -232,6 +234,7 @@ impl Engine {
                 helpers: Helpers { poll_check, r_pow, myfmod, myfloor, math1, logbase },
                 next_fn: 0,
                 loops: HashMap::new(),
+                loop_sites: HashMap::new(),
                 closures: HashMap::new(),
                 stats: Stats::default(),
             }),

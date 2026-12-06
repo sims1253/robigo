@@ -417,6 +417,7 @@ unsafe fn try_call_hot(
         visible: VIS_KEEP,
         no_inplace: u8::from(cx.no_inplace()),
         op_lost: 0,
+        slice_out: [0; 3],
     };
 
     // SAFETY: `code_ptr` is finalized Cranelift code matching `ClosureFn`.
