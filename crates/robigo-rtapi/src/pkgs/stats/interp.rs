@@ -53,6 +53,16 @@ fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
     }
 }
 
+/// Matches GNU R's `REAL(x)` accessor contract: requires `REALSXP` rather
+/// than silently returning an empty vector on non-numeric inputs.
+fn require_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
+    if x.bind(cx).sexptype() != REALSXP {
+        let ty = crate::errors::r_type_to_char(x.bind(cx));
+        return Err(cx.error(&format!("REAL() can only be applied to a 'numeric', not a '{ty}'")));
+    }
+    read_real_vec(cx, x)
+}
+
 /// `.Call(C_ApproxTest, x, y, method, f, na_rm)`
 // R: stats/src/approx.c:ApproxTest
 #[cold]
@@ -67,6 +77,8 @@ pub(super) fn approx_test(
     na_rm: Root<'_>,
 ) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
+    let xv = require_real_vec(cx, x)?;
+    let yv = require_real_vec(cx, y)?;
     let m = as_integer(cx, method)?;
     let fv = as_real(cx, f)?;
     let narm = as_logical(cx, na_rm)? != 0;
@@ -79,8 +91,6 @@ pub(super) fn approx_test(
         }
         _ => return Err(cx.error("approx(): invalid interpolation method")),
     }
-    let xv = read_real_vec(cx, x)?;
-    let yv = read_real_vec(cx, y)?;
     if xv.len() != yv.len() {
         return Err(cx.error("approx(): invalid x / y lengths"));
     }
@@ -118,8 +128,8 @@ pub(super) fn approx(
 ) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
     let xout = coerce_vec(cx, s, v, REALSXP)?;
-    let xv = read_real_vec(cx, x)?;
-    let yv = read_real_vec(cx, y)?;
+    let xv = require_real_vec(cx, x)?;
+    let yv = require_real_vec(cx, y)?;
     if xv.len() != yv.len() {
         return Err(cx.error("approx(): invalid x / y lengths"));
     }
@@ -554,7 +564,7 @@ pub(super) fn isoreg(cx: &mut Cx, s: Scope<'_>, y: Root<'_>) -> RResult<Sexp> {
         return Ok(sexp(cx, ans));
     }
 
-    let yv = read_real_vec(cx, y)?;
+    let yv = require_real_vec(cx, y)?;
     let mut yc = vec![0.0f64; n + 1];
     let mut tmp = 0.0;
     for i in 0..n {

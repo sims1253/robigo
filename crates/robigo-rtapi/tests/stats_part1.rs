@@ -535,3 +535,93 @@ fn stats_part1_edge_cases_and_parity() {
         assert_eq!(mat[4] + mat[5], 4);
     });
 }
+
+#[test]
+fn stats_part1_interp() {
+    booted(|| {
+        let mut s = stats_session();
+        let code = r##"
+            # ApproxTest: valid linear & constant, error messages, REAL() type check, na.rm=NA matches approx.c:114
+            stopifnot(is.null(.Call(P1_ApproxTest, c(1.0, 2.0, 3.0), c(2.0, 4.0, 6.0), 1L, 0.0, TRUE)))
+            stopifnot(is.null(.Call(P1_ApproxTest, c(1.0, 2.0, 3.0), c(2.0, NA_real_, 6.0), 2L, 0.5, FALSE)))
+            stopifnot(identical(
+                tryCatch(.Call(P1_ApproxTest, c(1.0, 2.0), c(2.0, 4.0), 3L, 0.0, TRUE), error = conditionMessage),
+                "approx(): invalid interpolation method"
+            ))
+            stopifnot(identical(
+                tryCatch(.Call(P1_ApproxTest, c(1.0, 2.0), c(2.0, 4.0), 2L, 1.5, TRUE), error = conditionMessage),
+                "approx(): invalid f value"
+            ))
+            stopifnot(identical(
+                tryCatch(.Call(P1_ApproxTest, c(1.0, NA_real_), c(2.0, 4.0), 1L, 0.0, FALSE), error = conditionMessage),
+                "approx(x,y, .., na.rm=FALSE): NA values in x are not allowed"
+            ))
+            stopifnot(identical(
+                tryCatch(.Call(P1_ApproxTest, c(1.0, 2.0), c(2.0, NA_real_), 1L, 0.0, NA), error = conditionMessage),
+                "approx(): attempted to interpolate NA values"
+            ))
+            stopifnot(identical(
+                tryCatch(.Call(P1_ApproxTest, 1:3, c(2.0, 4.0, 6.0), 1L, 0.0, TRUE), error = conditionMessage),
+                "REAL() can only be applied to a 'numeric', not a 'integer'"
+            ))
+
+            # Approx: linear, constant, out-of-domain yleft/yright, integer v coercion, REAL() check on x/y
+            al <- .Call(P1_Approx, c(1.0, 2.0, 4.0), c(10.0, 20.0, 40.0), c(0.0, 1.5, 3.0, 5.0, NA_real_), 1L, -1.0, -2.0, 0.0, TRUE)
+            stopifnot(all(abs(al[1:4] - c(-1.0, 15.0, 30.0, -2.0)) < 1e-12) && is.na(al[5L]))
+            ac <- .Call(P1_Approx, c(1.0, 2.0, 4.0), c(10.0, 20.0, 40.0), c(1.5, 3.0), 2L, NA_real_, NA_real_, 0.25, TRUE)
+            stopifnot(all(abs(ac - c(12.5, 25.0)) < 1e-12))
+            ai <- .Call(P1_Approx, c(1.0, 3.0), c(10.0, 30.0), 2L, 1L, NA_real_, NA_real_, 0.0, TRUE)
+            stopifnot(abs(ai - 20.0) < 1e-12)
+            stopifnot(identical(
+                tryCatch(.Call(P1_Approx, 1:3, c(2.0, 4.0, 6.0), 1.5, 1L, NA_real_, NA_real_, 0.0, TRUE), error = conditionMessage),
+                "REAL() can only be applied to a 'numeric', not a 'integer'"
+            ))
+
+            # SplineCoef & SplineEval: GNU R codes 1=periodic, 2=natural, 3=fmm
+            # 1 = periodic (wraps modulo x[n]-x[1])
+            zp <- .Call(P1_SplineCoef, 1L, c(0.0, 1.0, 2.0, 3.0), c(0.0, 1.0, 0.0, 0.0))
+            stopifnot(identical(zp$method, 1L) && identical(zp$n, 4L))
+            vp1 <- .Call(P1_SplineEval, c(0.5, 3.5), zp)
+            stopifnot(abs(vp1[1L] - vp1[2L]) < 1e-12)
+
+            # 2 = natural (linear left extrapolation: d=0 for x < x[1])
+            zn <- .Call(P1_SplineCoef, 2L, 1:4, c(1.0, 4.0, 9.0, 16.0))
+            stopifnot(identical(zn$method, 2L) && abs(zn$c[1L]) < 1e-12 && abs(zn$c[4L]) < 1e-12)
+            vn <- .Call(P1_SplineEval, c(0.0, 1.0, 2.5, 4.0), zn)
+            stopifnot(abs(vn[2L] - 1.0) < 1e-12 && abs(vn[4L] - 16.0) < 1e-12)
+            stopifnot(abs(vn[1L] - (zn$y[1L] + (0.0 - zn$x[1L]) * zn$b[1L])) < 1e-12)
+
+            # 3 = fmm (reproduces cubic polynomial y = x^3 exactly)
+            zf <- .Call(P1_SplineCoef, 3L, c(0.0, 1.0, 2.0, 3.0, 4.0), c(0.0, 1.0, 8.0, 27.0, 64.0))
+            vf <- .Call(P1_SplineEval, c(0.5, 1.5, 2.5, 3.5), zf)
+            stopifnot(all(abs(vf - c(0.125, 3.375, 15.625, 42.875)) < 1e-11))
+
+            # n < 2 returns zero coefficients silently per splines.c:67,147,236
+            z1 <- .Call(P1_SplineCoef, 3L, c(1.0), c(2.0))
+            stopifnot(identical(z1$b, 0.0) && identical(z1$c, 0.0) && identical(z1$d, 0.0))
+
+            # monoFC_m
+            mm <- .Call(P1_monoFC_m, c(5.0, 5.0, 5.0), c(1.0, 1.0))
+            stopifnot(length(mm) == 3L && all(mm <= 3.0 + 1e-12))
+            mm0 <- .Call(P1_monoFC_m, c(2L, 3L), c(0.0))
+            stopifnot(identical(mm0, c(0.0, 0.0)))
+
+            # isoreg: numeric input, empty input, non-finite sum error, and REAL() check (no panic on integer!)
+            ir <- .Call(P1_isoreg, c(3.0, 1.0, 2.0, 5.0, 4.0))
+            stopifnot(all(abs(ir$yf - c(2.0, 2.0, 2.0, 4.5, 4.5)) < 1e-12))
+            stopifnot(identical(ir$iKnots, c(2L, 3L, 5L)))
+            ir0 <- .Call(P1_isoreg, numeric(0))
+            stopifnot(identical(ir0$yc, 0.0) && length(ir0$yf) == 0L)
+            stopifnot(identical(
+                tryCatch(.Call(P1_isoreg, 1:5), error = conditionMessage),
+                "REAL() can only be applied to a 'numeric', not a 'integer'"
+            ))
+            stopifnot(identical(
+                tryCatch(.Call(P1_isoreg, c(1.0, Inf)), error = conditionMessage),
+                "non-finite sum(y) == inf is not allowed"
+            ))
+            TRUE
+        "##;
+        assert_eq!(s.val(code), Val::Lgl(vec![1]));
+    });
+}
