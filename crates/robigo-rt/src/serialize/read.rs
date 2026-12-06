@@ -1701,6 +1701,37 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 let _ = levs;
                 return Ok(res.bind(cx).sexp());
             }
+            // R: altclasses.c:deferred_string_Unserialize (base::deferred_string)
+            if pkg == b"base" && cls.as_slice() == b"deferred_string" && t == STRSXP {
+                let Some(arg) = state.bind(cx).as_cons().map(|c| s.root(cx, c.car())) else {
+                    return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
+                };
+                if !matches!(arg.bind(cx).sexptype(), INTSXP | REALSXP) {
+                    return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
+                }
+                let res = s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::vector::coerce_vector(cx, arg, STRSXP, o))?;
+                if attr.bind(cx).sexptype() != NILSXP {
+                    let pairs: Vec<_> = {
+                        let mut v = Vec::new();
+                        let mut c = attr.bind(cx).as_cons();
+                        while let Some(cell) = c {
+                            if let Some(sym) = cell.tag().as_sym() {
+                                v.push((s.root(cx, sym.as_ref()), s.root(cx, cell.car())));
+                            }
+                            c = cell.cdr().as_cons();
+                        }
+                        v
+                    };
+                    for (tag, val) in pairs {
+                        cx.install_attrib(res, tag, val)?;
+                    }
+                }
+                if objf {
+                    cx.set_object_bit(res, true);
+                }
+                let _ = levs;
+                return Ok(res.bind(cx).sexp());
+            }
             let Some(class) = robigo_rtcore::altrep::own::OwnClass::from_names(&cls, &pkg, t) else {
                 // Package ALTREP: R: altrep.c:ALTREP_UNSERIALIZE_EX
                 let (csym, psym) = {
