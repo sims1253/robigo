@@ -1368,10 +1368,17 @@ fn csimple(
 /// `symtcrossprod` when `sym`) of double matrices into `z`.
 // R: array.c:matprod, crossprod, tcrossprod, symcrossprod, symtcrossprod
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatprodMode {
+    Default,
+    Blas,
+    Internal,
+}
+
 fn real_product(
     op: i32,
     sym: bool,
-    force_blas: bool,
+    mode: MatprodMode,
     x: &[f64],
     nrx: usize,
     ncx: usize,
@@ -1385,7 +1392,8 @@ fn real_product(
         z.fill(0.0);
         return;
     }
-    let nonfinite = !force_blas && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
+    let nonfinite = mode == MatprodMode::Internal
+        || (mode != MatprodMode::Blas && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y))));
     match (op, sym) {
         (0, _) => {
             if nonfinite {
@@ -1459,7 +1467,7 @@ fn real_product(
 #[allow(clippy::too_many_arguments)]
 fn complex_product(
     op: i32,
-    force_blas: bool,
+    mode: MatprodMode,
     x: &[Rcomplex],
     nrx: usize,
     ncx: usize,
@@ -1472,7 +1480,8 @@ fn complex_product(
         z.fill(Rcomplex { r: 0.0, i: 0.0 });
         return;
     }
-    let nonfinite = !force_blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y));
+    let nonfinite = mode == MatprodMode::Internal
+        || (mode != MatprodMode::Blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y)));
     match op {
         0 if nonfinite => csimple(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
         0 => blas::zgemm(Trans::NN, (nrx, ncy, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
@@ -1547,7 +1556,11 @@ pub fn do_matprod<const OP: i32>(
     let mode = if complex { CPLXSXP } else { REALSXP };
     cx.scope(|cx, s| {
         let opt = crate::options::get_option(cx, s, b"matprod")?;
-        let force_blas = crate::options::matprod_name(cx, opt.bind(cx)) == Some(b"blas");
+        let matprod_mode = match crate::options::matprod_name(cx, opt.bind(cx)) {
+            Some(b"blas") => MatprodMode::Blas,
+            Some(b"internal") => MatprodMode::Internal,
+            _ => MatprodMode::Default,
+        };
         let x = s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, xr, mode, o))?;
         let y = if sym { x } else { s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, yr, mode, o))? };
         cx.materialize(x)?;
@@ -1569,14 +1582,14 @@ pub fn do_matprod<const OP: i32>(
                 (View::Real(xs), View::Real(ys)) => {
                     let mut r = cx.alloc_vector::<f64>(ar * ac)?;
                     let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    real_product(OP, sym && OP != 0, force_blas, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
+                    real_product(OP, sym && OP != 0, matprod_mode, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
                     a.apply(cx, &mut r)?;
                     Ok(r.finish().into())
                 }
                 (View::Cplx(xs), View::Cplx(ys)) => {
                     let mut r = cx.alloc_vector::<Rcomplex>(ar * ac)?;
                     let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    complex_product(OP, force_blas, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
+                    complex_product(OP, matprod_mode, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
                     a.apply(cx, &mut r)?;
                     Ok(r.finish().into())
                 }

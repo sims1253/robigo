@@ -494,7 +494,7 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
     }
     if v.is_s4() && t == OBJSXP {
         // R: coerce.c:coerceVector — R_getS4DataSlot(v, ANYSXP)
-        let data = crate::attrib::get_value(v, b".Data").or_else(|| crate::attrib::get_value(v, b".xData"));
+        let data = crate::attrib::get_s4_data_slot_readonly(v, ANYSXP);
         return match data {
             Some(d) => coerce(cx, d, ty, keep_attrs),
             None => fail("no method for coercing this S4 class to a vector".into()),

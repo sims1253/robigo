@@ -296,7 +296,10 @@ fn eval_s4_deparse(
         {
             let mut vals: Vec<robigo_rtcore::Root<'_>> = Vec::with_capacity(n);
             for i in 0..n {
-                let sname_bytes = sn.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).bytes().to_vec();
+                let Some(sv) = sn.bind(cx).as_vector::<Char<'_>>() else {
+                    return Err(cx.error("the 'slots' of an S4 class definition lack character names"));
+                };
+                let sname_bytes = sv.get(i).bytes().to_vec();
                 if !has_s4_t && !has_data && sname_bytes == b".Data" {
                     has_data = true;
                 }
