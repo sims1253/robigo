@@ -239,12 +239,6 @@ const AS_VECTOR: Generic = Generic::builtin("as.vector");
 pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Dispatched::Default(out) = dispatch_or_eval(cx, &AS_VECTOR, call, args, env, out)? else { return Ok(()) };
     crate::row!("as.vector", true).check_arity(cx, call, args)?;
-    let mode = {
-        let m = args.get(cx, 1);
-        m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
-    };
-    let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
-    let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
     cx.scope(|cx, s| {
         let mut x = args.root(0);
         {
@@ -260,6 +254,12 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 }
             }
         }
+        let mode = {
+            let m = args.get(cx, 1);
+            m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
+        };
+        let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
+        let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
         let Some(ty) = ty.filter(|&t| {
             matches!(
                 t,
