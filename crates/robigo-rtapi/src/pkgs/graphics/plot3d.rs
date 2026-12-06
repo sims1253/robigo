@@ -368,6 +368,9 @@ pub fn c_contour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         if nx < 2 || ny < 2 {
             return Err(cx.error("insufficient 'x' or 'y' values"));
         }
+        if z.len() != nx.saturating_mul(ny) {
+            return Err(cx.error("x, y, z are not conformable"));
+        }
 
         g_save_pars(cx, dd)?;
         process_inline_pars(cx, a, dd)?;

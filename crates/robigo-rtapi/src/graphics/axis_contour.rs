@@ -258,12 +258,18 @@ pub(crate) fn create_at_vector_vals(
     logflag: bool,
 ) -> RResult<Vec<f64>> {
     if !logflag || ax[2] < 0.0 {
+        if !ax[2].is_finite() || ax[2].abs() > 1_000_000.0 {
+            return Err(cx.error(&format!("invalid 'axp[2]' = {} in CreateAtVector", ax[2])));
+        }
         let n = (ax[2].abs() + 0.25) as usize;
         let dn = (n.max(1)) as f64;
         let rng = ax[1] - ax[0];
         let mut v = Vec::with_capacity(n + 1);
         if !rng.is_finite() {
             let r_step = ax[1] / dn - ax[0] / dn;
+            if !r_step.is_finite() {
+                return Err(cx.error("invalid 'axp[0]' or 'axp[1]'"));
+            }
             let small = r_step.abs() / 100.0;
             for i in 0..=n {
                 let a_i = ax[0] + (i as f64) * r_step;
@@ -286,6 +292,8 @@ pub(crate) fn create_at_vector_vals(
             if reversed {
                 std::mem::swap(&mut umin, &mut umax);
                 std::mem::swap(&mut a0, &mut a1);
+            } else {
+                return Err(cx.error("protocol error CreateAtVector"));
             }
         }
         if (umin * (1.0 - 1e-12)).abs() > 0.0 {
