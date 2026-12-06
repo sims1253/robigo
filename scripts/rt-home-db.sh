@@ -85,10 +85,15 @@ whole() {
            "$out/library/grid/R/grid.rdb" "$out/library/grid/R/grid.rdx" \
            "$out/library/stats/R/stats.rdb" "$out/library/stats/R/stats.rdx" \
            "$out/library/methods/R/methods.rdb" "$out/library/methods/R/methods.rdx" \
+           "$out/library/splines/R/splines.rdb" "$out/library/splines/R/splines.rdx" \
+           "$out/library/stats4/R/stats4.rdb" "$out/library/stats4/R/stats4.rdx" \
+           "$out/library/parallel/R/parallel.rdb" "$out/library/parallel/R/parallel.rdx" \
            "$out/library/datasets/data/Rdata.rdb" "$out/library/datasets/data/Rdata.rdx" \
-           "$out/library/datasets/Meta/data.rds"; do
+           "$out/library/datasets/Meta/data.rds" \
+           "$out/bin/Rscript"; do
     [ -f "$f" ] && [ -s "$f" ] || return 1
   done
+  [ -x "$out/bin/Rscript" ] || return 1
 }
 if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole; then
   echo "$out"
@@ -113,7 +118,7 @@ lib=$tmp/lib/robigo/library
 version=4.6.2
 # each package's configured DESCRIPTION (DESCRIPTION.in, config.status's),
 # the build directory's that mkdesc reads
-for p in base tools compiler datasets utils grDevices graphics grid stats methods; do
+for p in base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel; do
   mkdir -p "$tmp/src/$p"
   cp "$lib/$p/DESCRIPTION" "$tmp/src/$p/DESCRIPTION"
 done
@@ -230,15 +235,33 @@ install -m 644 "$rsrc/share/R/nspackloader.R" "$lib/methods/R/methods"
 for f in methods.rdb methods.rdx; do
   [ -s "$lib/methods/R/$f" ] || { echo "rt-home-db.sh: loadNamespace(\"methods\") wrote no $f" >&2; exit 1; }
 done
+# R: src/library/splines/Makefile.in, src/library/parallel/Makefile.in (DEFPKGS = NULL)
+for pkg in splines parallel; do
+  (cd "$tmp/src/$pkg" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+    rexe rdb RT_OUT="$lib/$pkg" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+  echo "tools:::makeLazyLoading(\"$pkg\")" |
+    rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
+  for f in "$pkg.rdb" "$pkg.rdx"; do
+    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+  done
+done
+# R: src/library/stats4/Makefile.in (DEFPKGS = "methods,graphics,stats")
+(cd "$tmp/src/stats4" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+  rexe rdb RT_OUT="$lib/stats4" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+echo 'tools:::makeLazyLoading("stats4")' |
+  rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES="methods,graphics,stats" LC_ALL=C TZ=UTC
+for f in stats4.rdb stats4.rdx; do
+  [ -s "$lib/stats4/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+done
 # R: src/library/Makefile.in R: base's mkdesc (base's R_EXE, `TZ=UTC
 # bin/R --vanilla --no-echo`), then the descriptions and parsed NAMESPACE
 # files as RDS
 (cd "$tmp/src/base" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
   rexe rdb RT_OUT="$lib/base" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods")' |
+echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel")' |
   rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
 rm -f "$lib/tools/Meta/nsInfo.rds"
-echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods")' |
+echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel")' |
   rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
 # where the tree was built, which its databases record (.Library, the
 # namespaces' path) as GNU R's record its build tree: for

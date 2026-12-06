@@ -112,7 +112,12 @@ fn init_r_home() -> RHome {
     // to read the environment.
     #[allow(unsafe_code)]
     unsafe {
-        robigo_rtapi::boot::export_r_home(home.path())
+        robigo_rtapi::boot::export_r_home(home.path());
+        if std::env::var_os("ROBIGO_RT_BIN").is_none()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            std::env::set_var("ROBIGO_RT_BIN", exe);
+        }
     };
     home
 }

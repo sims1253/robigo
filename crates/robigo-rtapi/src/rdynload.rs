@@ -199,6 +199,9 @@ struct Dlls {
     /// Per-isolate `R_RegisterCCallable` / `R_GetCCallable` registry:
     /// `(package, name) -> DL_FUNC`.
     ccallables: RefCell<std::collections::HashMap<(String, String), *const c_void>>,
+    /// Canonical `<R_HOME>/library` path captured at isolate boot so built-in
+    /// DLL resolution continues to work even if user code calls `Sys.unsetenv("R_HOME")`.
+    r_home_library: Option<std::path::PathBuf>,
 }
 
 /// `R_registerSymbolEptr`'s `MAXCOUNT`.
@@ -255,14 +258,19 @@ pub(crate) fn install(cx: &mut Cx) {
         cx.build(o, |cx| cx.cons(cx.nil(), cx.nil())).expect("robigo-rtapi: allocating the DLL table's symbol list");
         cx.global(r.bind(cx))
     });
+    let r_home_library = std::env::var_os("R_HOME")
+        .filter(|h| !h.is_empty())
+        .and_then(|h| std::fs::canonicalize(std::path::PathBuf::from(h).join("library")).ok());
     cx.set_ext(Dlls {
         list: RefCell::new(vec![Box::new(base)]),
         symbol_eptrs,
         clean_count: Cell::new(MAX_COUNT),
         found: Default::default(),
         ccallables: Default::default(),
+        r_home_library,
     });
     cx.set_ext(robigo_rt::inspect::InspectSubtreeHook(crate::altrep::robigo_rtapi_inspect_subtree));
+    crate::pkgs::install(cx);
     let mut h = cx.hooks();
     h.has_native_symbol = has_symbol;
     h.is_builtin_dll = is_builtin_dll;
@@ -559,15 +567,34 @@ fn has_symbol(cx: &Cx, name: &[u8]) -> bool {
     !find_symbol_in(&d.list.borrow(), name, "", &mut symbol).is_null()
 }
 
+/// Whether `path` names a built-in native package's virtual `.so`
+/// (`<R_HOME>/library/<pkg>/libs/<pkg>.so`).
+#[cold]
+fn builtin_pkg_for_path(cx: &Cx, path: &std::path::Path) -> Option<&'static str> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".so")?;
+    let pkg = crate::pkgs::find_builtin_pkg(stem)?;
+    let parent = path.parent()?;
+    let expected = if let Some(ref lib) = cx.ext::<Dlls>().and_then(|d| d.r_home_library.clone()) {
+        lib.join(pkg).join("libs")
+    } else {
+        let r_home = std::env::var_os("R_HOME").filter(|h| !h.is_empty())?;
+        std::path::PathBuf::from(r_home).join("library").join(pkg).join("libs")
+    };
+    (std::fs::canonicalize(parent).ok()? == std::fs::canonicalize(expected).ok()?).then_some(pkg)
+}
+
 /// Whether `path` names a built-in pure-Rust base package DLL (`pkgs/`), so
 /// `file.exists()` in `library.dynam()` succeeds even when the `.so` file is
 /// absent from `R_HOME/library/<pkg>/libs/`.
 #[cold]
-fn is_builtin_dll(_cx: &Cx, path: &[u8]) -> bool {
+fn is_builtin_dll(cx: &Cx, path: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     crate::pkgs::tools::is_tools_dll(path)
         || crate::pkgs::graphics::is_graphics_dll(path)
         || crate::pkgs::grid::is_grid_dll(path)
         || std::str::from_utf8(path).ok().and_then(crate::pkgs::lookup_builtin_package).is_some()
+        || builtin_pkg_for_path(cx, std::path::Path::new(std::ffi::OsStr::from_bytes(path))).is_some()
 }
 
 /// Result of checking whether a resolved native symbol targets an in-process
@@ -1306,6 +1333,11 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
                 fortran: Box::default(),
                 external: to_routines(pkg.ext_entries),
             };
+            list.push(Box::new(info));
+            Ok(list.len() - 1)
+        } else if let Some(pkg) = builtin_pkg_for_path(cx, std::path::Path::new(&path)) {
+            let info = DllInfo::new(pkg.to_owned(), path.clone(), std::ptr::null_mut(), false, true);
+            info.tables.borrow_mut().call = crate::pkgs::builtin_call_routines(pkg);
             list.push(Box::new(info));
             Ok(list.len() - 1)
         } else {

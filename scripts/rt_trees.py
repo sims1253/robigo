@@ -61,8 +61,12 @@ def fresh(binary, root=ROOT):
         [os.path.join(db, "library", "grid", "R", f) for f in ("grid.rdb", "grid.rdx")] + \
         [os.path.join(db, "library", "stats", "R", f) for f in ("stats.rdb", "stats.rdx")] + \
         [os.path.join(db, "library", "methods", "R", f) for f in ("methods.rdb", "methods.rdx")] + \
+        [os.path.join(db, "library", "splines", "R", f) for f in ("splines.rdb", "splines.rdx")] + \
+        [os.path.join(db, "library", "stats4", "R", f) for f in ("stats4.rdb", "stats4.rdx")] + \
+        [os.path.join(db, "library", "parallel", "R", f) for f in ("parallel.rdb", "parallel.rdx")] + \
         [os.path.join(db, "library", "datasets", "data", f) for f in ("Rdata.rdb", "Rdata.rdx")] + \
-        [os.path.join(db, "library", "datasets", "Meta", "data.rds")] + [
+        [os.path.join(db, "library", "datasets", "Meta", "data.rds"),
+         os.path.join(db, "bin", "Rscript")] + [
             # (rt-home-db.sh's own freshness check requires the same files,
             # under its lock: a miss here only sends the scripts to decide)
             os.path.join(root, ".robigo", "rt-home-db-cache", "base.rtc"),
@@ -73,7 +77,8 @@ def fresh(binary, root=ROOT):
             os.path.join(root, ".robigo", "rt-home-db-cache", "grid.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "stats.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "methods.rtc")]
-    return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need)
+    rscript = os.path.join(db, "bin", "Rscript")
+    return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need) and os.access(rscript, os.X_OK)
 
 
 def ensure(binary, root=ROOT):
