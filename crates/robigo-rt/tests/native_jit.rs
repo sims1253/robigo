@@ -861,4 +861,26 @@ fn nested_loop_context_break_next_not_elided() {
     let st_closure = native_jit::stats(jit.cx());
     assert_eq!(st_closure.closures_compiled, st_break.closures_compiled, "st_closure={st_closure:?}");
     assert_eq!(st_closure.closure_entries, st_break.closure_entries, "st_closure={st_closure:?}");
+
+    // Cold-exit branch containing `Op::Loop`/`Op::LoopEnd` (`!can_reach_end`) must
+    // reject cleanly during analysis rather than reaching `_ => unreachable!()` in codegen.
+    let cold_exit_loop_ctx = r#"
+        m <- function(flag) {
+            s <- 0L
+            for (i in 1:4) {
+                if (flag) {
+                    for (j in 1:2) s <- s + c(1L, 2L)[next()]
+                    return(s)
+                }
+                s <- s + i
+            }
+            s
+        }
+        m(FALSE)
+    "#;
+    let r_cold = jit.val(cold_exit_loop_ctx);
+    assert_eq!(r_cold, int(10));
+    assert_eq!(r_cold, vm.val(cold_exit_loop_ctx));
+    let st_cold = native_jit::stats(jit.cx());
+    assert!(st_cold.loops_rejected > st_closure.loops_rejected, "st_cold={st_cold:?}");
 }

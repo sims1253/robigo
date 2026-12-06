@@ -1030,11 +1030,19 @@ fn analyze_loop(
 
     // Pass 1: validate every loop-body instruction in `head..=end` and collect vars, fors, guards.
     for pc in head..=end {
-        if !can_reach_end[pc - head] {
+        if !reachable[pc - head] {
             continue;
         }
         // SAFETY: `pc <= end < v.nins`.
         let ins = unsafe { v.at(pc) };
+        if matches!(ins.op, Op::Loop | Op::LoopEnd) {
+            // Even under a cold-exit branch (`!can_reach_end`), never lower
+            // or elide `STARTLOOPCNTXT`/`ENDLOOPCNTXT` regions in native loops.
+            return None;
+        }
+        if !can_reach_end[pc - head] {
+            continue;
+        }
         match ins.op {
             Op::LdScalar => {
                 reg_getfun[ins.a as usize] = None;
@@ -3549,6 +3557,8 @@ fn compile_loop(
                 Op::Clear | Op::ClearRange | Op::BaseGuard | Op::Nop => {
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
+                // Defense-in-depth: rejected in `analyze_loop` Pass 1 above.
+                Op::Loop | Op::LoopEnd => return None,
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
