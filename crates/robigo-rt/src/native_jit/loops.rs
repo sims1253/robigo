@@ -993,7 +993,11 @@ fn analyze_loop(
                     // Always guarded at loop entry; fallthrough only!
                     add(pc + 1);
                 }
-                Op::Return | Op::Ret => {}
+                Op::Return | Op::Ret | Op::LoopEnd => {}
+                Op::Loop => {
+                    add(pc + 1);
+                    add(ins.target() + 1);
+                }
                 _ => add(pc + 1),
             }
         }
@@ -1026,11 +1030,19 @@ fn analyze_loop(
 
     // Pass 1: validate every loop-body instruction in `head..=end` and collect vars, fors, guards.
     for pc in head..=end {
-        if !can_reach_end[pc - head] {
+        if !reachable[pc - head] {
             continue;
         }
         // SAFETY: `pc <= end < v.nins`.
         let ins = unsafe { v.at(pc) };
+        if matches!(ins.op, Op::Loop | Op::LoopEnd) {
+            // Even under a cold-exit branch (`!can_reach_end`), never lower
+            // or elide `STARTLOOPCNTXT`/`ENDLOOPCNTXT` regions in native loops.
+            return None;
+        }
+        if !can_reach_end[pc - head] {
+            continue;
+        }
         match ins.op {
             Op::LdScalar => {
                 reg_getfun[ins.a as usize] = None;
@@ -1181,7 +1193,9 @@ fn analyze_loop(
                     reg_getfun[r as usize] = None;
                 }
             }
-            Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {}
+            // `Op::Loop` / `Op::LoopEnd` push/pop a `CTXT_LOOP` frame via
+            // `call::loop_region` and cannot be elided across deopts or cold exits.
+            Op::SetVis | Op::Nop => {}
             // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
             // because `on_backjmp` guards `!cx.any_fun_trace()` on entry.
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
@@ -2045,7 +2059,7 @@ fn analyze_loop(
                 }
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
-            Op::BaseGuard | Op::SetVis | Op::Nop | Op::Loop | Op::LoopEnd => {
+            Op::BaseGuard | Op::SetVis | Op::Nop => {
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -3540,9 +3554,11 @@ fn compile_loop(
                     fb.def_var(vis_var, v);
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
-                Op::Clear | Op::ClearRange | Op::BaseGuard | Op::Nop | Op::Loop | Op::LoopEnd => {
+                Op::Clear | Op::ClearRange | Op::BaseGuard | Op::Nop => {
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
+                // Defense-in-depth: rejected in `analyze_loop` Pass 1 above.
+                Op::Loop | Op::LoopEnd => return None,
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }

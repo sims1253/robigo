@@ -761,3 +761,126 @@ fn expanded_altrep_slice_deopt_and_mixed_for_var() {
     "#;
     assert_eq!(jit.val(s2), vm.val(s2));
 }
+
+#[test]
+fn nested_loop_context_break_next_not_elided() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Inner `for` emits `Op::Loop` / `Op::LoopEnd` (`STARTLOOPCNTXT` / `ENDLOOPCNTXT`)
+    // because `next()` / `break()` appear inside a call argument (`x[next()]`).
+    // Native JIT must reject enclosing loops containing `Op::Loop` / `Op::LoopEnd`
+    // so cold exits / deopts never resume without the inner `CTXT_LOOP` context.
+    let next_in_idx = r#"
+        f <- function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) {
+                n <- 0L
+                for (j in 1:2) {
+                    for (i in 1:4) {
+                        n <- n + 1L
+                        if (i == 2L) return(x[next()])
+                        n <- n + 10L
+                    }
+                    n <- n + 100L
+                }
+                n
+            } else {
+                x + 1L
+            }
+        }
+        f(1L); f(1L)
+        f(1000L)
+    "#;
+    let st0 = native_jit::stats(jit.cx());
+    let r_next = jit.val(next_in_idx);
+    assert_eq!(r_next, int(268));
+    assert_eq!(r_next, vm.val(next_in_idx));
+    // Pin the loop-tier rejection itself: under `eager_verify_cfg()` the outer
+    // `for (j in 1:2)` contains `Op::Loop`/`Op::LoopEnd` and must be rejected
+    // rather than compiled with elided loop contexts.
+    let st_next = native_jit::stats(jit.cx());
+    assert!(st_next.loops_rejected > st0.loops_rejected, "st0={st0:?} st_next={st_next:?}");
+    assert_eq!(st_next.closures_compiled, st0.closures_compiled, "st0={st0:?} st_next={st_next:?}");
+
+    let break_in_idx = r#"
+        g <- function(x) {
+            for (i in 1L) NULL
+            if (x > 100L) {
+                n <- 0L
+                for (j in 1:2) {
+                    for (i in 1:4) {
+                        n <- n + 1L
+                        if (i == 2L) return(x[break()])
+                        n <- n + 10L
+                    }
+                    n <- n + 100L
+                }
+                n
+            } else {
+                x + 1L
+            }
+        }
+        g(1L); g(1L)
+        g(1000L)
+    "#;
+    let r_break = jit.val(break_in_idx);
+    assert_eq!(r_break, int(224));
+    assert_eq!(r_break, vm.val(break_in_idx));
+    let st_break = native_jit::stats(jit.cx());
+    assert!(st_break.loops_rejected > st_next.loops_rejected, "st_next={st_next:?} st_break={st_break:?}");
+    assert_eq!(st_break.closures_compiled, st_next.closures_compiled, "st_next={st_next:?} st_break={st_break:?}");
+
+    // Also pin the closure-tier rejection: `while` emits no `Op::ForPrep`/
+    // `Op::ForStep` and (under `Profile::Bc`) no `Op::TopLoop`, so every opcode
+    // in `h` except `Op::Loop` / `Op::LoopEnd` is supported by `closures.rs`;
+    // under `eager_verify_cfg()` `h` would compile as a native closure unless
+    // the closure pre-filter rejects `Op::Loop` / `Op::LoopEnd`.
+    let closure_loop_ctx = r#"
+        h <- function(x) {
+            n <- 0L
+            i <- 0L
+            while (i < 4L) {
+                i <- i + 1L
+                n <- n + 1L
+                if (i == 2L) return(x + next())
+                n <- n + 10L
+            }
+            n
+        }
+        caller <- function() {
+            s <- 0L
+            for (k in 1:5) s <- s + h(10L)
+            s
+        }
+        caller()
+    "#;
+    let r_closure = jit.val(closure_loop_ctx);
+    assert_eq!(r_closure, int(170));
+    assert_eq!(r_closure, vm.val(closure_loop_ctx));
+    let st_closure = native_jit::stats(jit.cx());
+    assert_eq!(st_closure.closures_compiled, st_break.closures_compiled, "st_closure={st_closure:?}");
+    assert_eq!(st_closure.closure_entries, st_break.closure_entries, "st_closure={st_closure:?}");
+
+    // Cold-exit branch containing `Op::Loop`/`Op::LoopEnd` (`!can_reach_end`) must
+    // reject cleanly during analysis rather than reaching `_ => unreachable!()` in codegen.
+    let cold_exit_loop_ctx = r#"
+        m <- function(flag) {
+            s <- 0L
+            for (i in 1:4) {
+                if (flag) {
+                    for (j in 1:2) s <- s + c(1L, 2L)[next()]
+                    return(s)
+                }
+                s <- s + i
+            }
+            s
+        }
+        m(FALSE)
+    "#;
+    let r_cold = jit.val(cold_exit_loop_ctx);
+    assert_eq!(r_cold, int(10));
+    assert_eq!(r_cold, vm.val(cold_exit_loop_ctx));
+    let st_cold = native_jit::stats(jit.cx());
+    assert!(st_cold.loops_rejected > st_closure.loops_rejected, "st_cold={st_cold:?}");
+}
