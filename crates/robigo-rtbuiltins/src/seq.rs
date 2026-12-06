@@ -339,7 +339,7 @@ fn rep4<'g>(
         if lx == 1 {
             return replicate(cx, x, len, |_| 0, a);
         }
-        if each == 1 && lx > 0 {
+        if each == 1 && lx > 0 && !x.is_altrep() {
             macro_rules! plain_cycle {
                 ($t:ty, $v:expr) => {{
                     let src = $v.as_slice().unwrap();
