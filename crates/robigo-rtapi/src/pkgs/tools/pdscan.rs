@@ -37,7 +37,9 @@ pub(crate) fn package_dependencies_scan(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) 
     }
     let mut items: Vec<(Vec<u8>, Encoding)> = Vec::new();
     {
-        let v = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let Some(v) = x.bind(cx).as_vector::<Char<'_>>() else {
+            return Err(cx.error("unsupported ALTREP character vector"));
+        };
         let na = cx.na_string();
         for i in 0..v.len() {
             let c = v.get(i);

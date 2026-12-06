@@ -12,8 +12,10 @@ pub(crate) fn ps_kill(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, ssignal: Root<'
     crate::memory::safepoint(cx)?;
     let signal = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, ssignal)?;
     let sspid = s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::vector::coerce_vector(cx, spid, INTSXP, o))?;
-    let pids: Vec<i32> =
-        sspid.bind(cx).as_vector::<i32>().map_or_else(Vec::new, |v| (0..v.len()).map(|i| v.get(i)).collect());
+    let Some(v) = sspid.bind(cx).as_vector::<i32>() else {
+        return Err(cx.error("unsupported ALTREP integer vector"));
+    };
+    let pids: Vec<i32> = (0..v.len()).map(|i| v.get(i)).collect();
     let mut res = Vec::with_capacity(pids.len());
     for pid in pids {
         let mut ok = 0i32;
@@ -35,26 +37,27 @@ pub(crate) fn ps_priority(cx: &mut Cx, s: Scope<'_>, spid: Root<'_>, svalue: Roo
     crate::memory::safepoint(cx)?;
     let val = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, svalue)?;
     let sspid = s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::vector::coerce_vector(cx, spid, INTSXP, o))?;
-    let pids: Vec<i32> =
-        sspid.bind(cx).as_vector::<i32>().map_or_else(Vec::new, |v| (0..v.len()).map(|i| v.get(i)).collect());
+    let Some(v) = sspid.bind(cx).as_vector::<i32>() else {
+        return Err(cx.error("unsupported ALTREP integer vector"));
+    };
+    let pids: Vec<i32> = (0..v.len()).map(|i| v.get(i)).collect();
     let mut res = Vec::with_capacity(pids.len());
     for pid in pids {
-        if pid <= 0 || pid == NA_INTEGER {
+        if pid <= 0 {
             res.push(NA_INTEGER);
             continue;
         }
+        robigo_rtcore::clib::set_errno(0);
         // SAFETY: POSIX getpriority/setpriority; clear errno first because -1 is a valid niceness.
-        let prio = unsafe {
-            *libc::__errno_location() = 0;
-            let p = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
-            if *libc::__errno_location() != 0 {
-                NA_INTEGER
-            } else {
-                if val != NA_INTEGER {
-                    libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, val);
-                }
-                p
+        let p = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        let prio = if robigo_rtcore::clib::errno() != 0 {
+            NA_INTEGER
+        } else {
+            if val != NA_INTEGER {
+                // SAFETY: POSIX setpriority with validated positive pid.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, val) };
             }
+            p
         };
         res.push(prio);
     }

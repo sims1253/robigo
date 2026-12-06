@@ -22,7 +22,6 @@ impl Md5Ctx {
         Self { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], total: 0, buf: [0u8; 64], buflen: 0 }
     }
 
-    #[cold]
     fn process_block(&mut self, block: &[u8; 64]) {
         let mut x = [0u32; 16];
         for i in 0..16 {
@@ -137,7 +136,6 @@ impl Md5Ctx {
         self.state[3] = self.state[3].wrapping_add(d);
     }
 
-    #[cold]
     fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         if self.buflen > 0 {
@@ -162,7 +160,6 @@ impl Md5Ctx {
         }
     }
 
-    #[cold]
     fn finish(mut self) -> [u8; 16] {
         let bit_len = self.total.wrapping_mul(8);
         self.buf[self.buflen] = 0x80;
@@ -186,7 +183,6 @@ impl Md5Ctx {
     }
 }
 
-#[cold]
 fn format_hex16(digest: &[u8; 16]) -> [u8; 32] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0u8; 32];
@@ -197,7 +193,6 @@ fn format_hex16(digest: &[u8; 16]) -> [u8; 32] {
     out
 }
 
-#[cold]
 fn md5_reader(mut f: File) -> std::io::Result<[u8; 16]> {
     let mut ctx = Md5Ctx::new();
     let mut buf = [0u8; 4096];

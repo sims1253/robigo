@@ -144,6 +144,11 @@ fn tools_text_and_misc_helpers() {
 
         # doTabExpand
         stopifnot(identical(.Call(tools:::C_doTabExpand, c("a\tb", "ab\tc"), c(0L, 0L)), c("a       b", "ab      c")))
+        stopifnot(identical(.Call(tools:::C_doTabExpand, character(0), 1.0), character(0)))
+        e_tab1 <- tryCatch(.Call(tools:::C_doTabExpand, c(1, 2), c(0L, 1L)), error = conditionMessage)
+        stopifnot(identical(e_tab1, "STRING_ELT() can only be applied to a 'character vector', not a 'double'"))
+        e_tab2 <- tryCatch(.Call(tools:::C_doTabExpand, "a", 1.0), error = conditionMessage)
+        stopifnot(identical(e_tab2, "INTEGER() can only be applied to a 'integer', not a 'double'"))
 
         # splitString
         stopifnot(identical(.Call(tools:::C_splitString, "a,b;c", ",;"), c("a", ",", "b", ";", "c")))

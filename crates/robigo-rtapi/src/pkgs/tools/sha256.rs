@@ -103,7 +103,6 @@ impl Sha256Ctx {
         }
     }
 
-    #[cold]
     fn process_block(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -144,7 +143,6 @@ impl Sha256Ctx {
         self.state[7] = self.state[7].wrapping_add(h);
     }
 
-    #[cold]
     fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         if self.buflen > 0 {
@@ -169,7 +167,6 @@ impl Sha256Ctx {
         }
     }
 
-    #[cold]
     fn finish(mut self) -> [u8; 32] {
         let bit_len = self.total.wrapping_mul(8);
         self.buf[self.buflen] = 0x80;
@@ -193,7 +190,6 @@ impl Sha256Ctx {
     }
 }
 
-#[cold]
 fn format_hex32(digest: &[u8; 32]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0u8; 64];
@@ -204,7 +200,6 @@ fn format_hex32(digest: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-#[cold]
 fn sha256_reader(mut f: File) -> std::io::Result<[u8; 32]> {
     let mut ctx = Sha256Ctx::new();
     let mut buf = [0u8; 4096];

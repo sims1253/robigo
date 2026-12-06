@@ -204,26 +204,62 @@ pub(crate) fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RRe
 #[cold]
 pub(crate) fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<'_>) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
-    let n = strings.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
+    let n = {
+        let sr = strings.bind(cx);
+        match sr.sexptype() {
+            NILSXP => 0,
+            LISTSXP | LANGSXP | DOTSXP => {
+                let mut count = 0usize;
+                let mut cur = sr;
+                while let Some(c) = cur.as_cons() {
+                    count += 1;
+                    cur = c.cdr();
+                }
+                count
+            }
+            _ => sr.len().unwrap_or(1),
+        }
+    };
+    if n == 0 {
+        return crate::memory::build(cx, s, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()));
+    }
+    if strings.bind(cx).sexptype() != STRSXP {
+        let msg = format!(
+            "STRING_ELT() can only be applied to a 'character vector', not a '{}'",
+            crate::errors::r_type_to_char(strings.bind(cx))
+        );
+        return Err(cx.error(&msg));
+    }
+    if starts.bind(cx).sexptype() != INTSXP {
+        let msg = format!(
+            "INTEGER() can only be applied to a 'integer', not a '{}'",
+            crate::errors::r_type_to_char(starts.bind(cx))
+        );
+        return Err(cx.error(&msg));
+    }
     let mut results: Vec<(Vec<u8>, Encoding)> = Vec::with_capacity(n);
     {
-        let sv = strings.bind(cx).as_vector::<Char<'_>>().unwrap();
-        let iv = starts.bind(cx).as_vector::<i32>().unwrap();
+        let Some(sv) = strings.bind(cx).as_vector::<Char<'_>>() else {
+            return Err(cx.error("unsupported ALTREP character vector"));
+        };
+        let Some(iv) = starts.bind(cx).as_vector::<i32>() else {
+            return Err(cx.error("unsupported ALTREP integer vector"));
+        };
         let mut buf = Vec::with_capacity(1024);
         for i in 0..n {
             buf.clear();
             let c = sv.get(i);
-            let mut start = iv.get(i);
+            let mut start = if i < iv.len() { iv.get(i) } else { 0 };
             for &b in c.bytes() {
                 if (0x80..=0xBF).contains(&b) {
-                    start -= 1;
+                    start = start.wrapping_sub(1);
                 } else if b == b'\n' {
                     start = -(buf.len() as i32) - 1;
                 }
                 if b == b'\t' {
                     loop {
                         buf.push(b' ');
-                        if ((buf.len() as i32 + start) & 7) == 0 {
+                        if ((buf.len() as i32).wrapping_add(start) & 7) == 0 {
                             break;
                         }
                     }

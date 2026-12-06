@@ -57,14 +57,18 @@ fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
 #[cold]
 pub(crate) fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
+    if dr.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'dir' argument"));
+    }
     let dir_res = match dr.bind(cx).as_vector::<Char<'_>>() {
+        None => Err("unsupported ALTREP character vector".to_owned()),
         Some(v) if v.len() == 1 => {
             let c = v.get(0);
             robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
                 .map(|b| b.into_owned())
                 .map_err(|m| m.to_string())
         }
-        _ => Err("invalid 'dir' argument".to_owned()),
+        Some(_) => Err("invalid 'dir' argument".to_owned()),
     };
     let dir_bytes = match dir_res {
         Ok(b) => b,
@@ -80,20 +84,16 @@ pub(crate) fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>
 #[cold]
 pub(crate) fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Root<'_>) -> RResult<Sexp> {
     crate::memory::safepoint(cx)?;
-    if f1.bind(cx).sexptype() != STRSXP || f1.bind(cx).len() != Some(1) {
+    if f1.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid 'file1' argument"));
     }
-    if f2.bind(cx).sexptype() != STRSXP {
-        return Err(cx.error("invalid 'file2' argument"));
-    }
-    let n2 = f2.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
-    if n2 < 1 {
-        return crate::memory::build(cx, s, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
-    }
-
-    let mut ans = vec![Lgl(0); n2];
     let f1_res = {
-        let v = f1.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let Some(v) = f1.bind(cx).as_vector::<Char<'_>>() else {
+            return Err(cx.error("unsupported ALTREP character vector"));
+        };
+        if v.len() != 1 {
+            return Err(cx.error("invalid 'file1' argument"));
+        }
         let c = v.get(0);
         if c == cx.na_string() {
             Ok(None)
@@ -103,6 +103,20 @@ pub(crate) fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Roo
                 .map_err(|m| m.to_string())
         }
     };
+    if f2.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("invalid 'file2' argument"));
+    }
+    let n2 = {
+        let Some(v) = f2.bind(cx).as_vector::<Char<'_>>() else {
+            return Err(cx.error("unsupported ALTREP character vector"));
+        };
+        v.len()
+    };
+    if n2 < 1 {
+        return crate::memory::build(cx, s, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
+    }
+
+    let mut ans = vec![Lgl(0); n2];
     let f1_path = match f1_res {
         Ok(p) => p,
         Err(m) => return Err(cx.error(&m)),

@@ -53,7 +53,10 @@ fn is_tools_dll_slow(path: &[u8]) -> bool {
         }
         // Sub-arch layout: /<arch>/tools.so (single non-dot component, no '/')
         if let Some(mid) = rest.strip_prefix(b"/").and_then(|r| r.strip_suffix(b"/tools.so")) {
-            return !mid.is_empty() && mid != b"." && mid != b".." && !mid.contains(&b'/');
+            if mid.is_empty() || mid == b"." || mid == b".." || mid.contains(&b'/') {
+                return false;
+            }
+            return libs.join(<std::ffi::OsStr as OsStrExt>::from_bytes(mid)).is_dir();
         }
         false
     };
