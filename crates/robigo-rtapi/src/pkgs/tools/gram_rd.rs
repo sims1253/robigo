@@ -1832,7 +1832,7 @@ pub(crate) fn parse_rd(
         return Err(cx.error("cannot read from this connection"));
     }
 
-    let result = (|| -> RResult<Sexp> {
+    let result = (|| -> RResult<Option<Sexp>> {
         let keepmacros = macros_arg.bind(cx).sexptype() != LGLSXP
             || robigo_rtbuiltins::util::as_logical(cx, macros_arg.bind(cx)) != 0;
 
@@ -1907,11 +1907,12 @@ pub(crate) fn parse_rd(
             last_byte: eof.loc.last_byte,
         };
 
-        if parser.had_error && nodes.is_empty() {
-            return Err(cx.error_call(Some(call), "parse error"));
+        let parse_failed = parser.had_error && nodes.is_empty();
+        if parse_failed {
+            return Ok(None);
         }
 
-        crate::memory::build(cx, s, |cx| {
+        let val = crate::memory::build(cx, s, |cx| {
             let src = source.bind(cx);
             let mut built = Vec::with_capacity(nodes.len());
             for n in &nodes {
@@ -1931,13 +1932,24 @@ pub(crate) fn parse_rd(
             res.set_attrib(a);
             res.set_object(true);
             Ok(res.finish().into())
-        })
+        })?;
+        Ok(Some(val))
     })();
 
-    if !wasopen {
-        let _ = robigo_rt::connections::c_close(cx, con);
+    // R: tools/src/gramRd.c:4556-4568 — `con_cleanup` is registered as a
+    // `CTXT_CCODE` `cend` handler, so it closes the connection ONLY when an
+    // error unwinds out of `R_ParseRd` (not on normal return or `parseError`
+    // after `endcontext`).
+    match result {
+        Err(e) => {
+            if !wasopen {
+                let _ = robigo_rt::connections::c_close(cx, con);
+            }
+            Err(e)
+        }
+        Ok(None) => Err(cx.error_call(Some(call), "parse error")),
+        Ok(Some(val)) => Ok(val),
     }
-    result
 }
 
 /// `.Call(C_deparseRd, e, state)`
