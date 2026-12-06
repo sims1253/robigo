@@ -275,6 +275,9 @@ impl EnvState {
             // SET_SYMVALUE(install(".BaseNamespaceEnv"), R_BaseNamespace)
             cells.get_mut(sym::id_of(base_ns_env)).value = base_ns;
             base_ns.incref();
+            // R: names.c:mkSymMarker — SET_SYMVALUE(R_MissingArg, R_MissingArg)
+            let missing = core.missing_arg();
+            cells.get_mut(sym::id_of(missing)).value = missing;
             EnvState {
                 global,
                 global_untraced: Cell::new(global),

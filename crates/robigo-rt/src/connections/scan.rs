@@ -25,6 +25,7 @@ enum Ty {
     Real,
     Int,
     Lgl,
+    Cplx,
     Nil,
 }
 
@@ -33,6 +34,7 @@ enum ColData {
     Real(Vec<f64>),
     Int(Vec<i32>),
     Lgl(Vec<robigo_rtcore::Lgl>),
+    Cplx(Vec<robigo_rtcore::Rcomplex>),
     Nil,
 }
 
@@ -43,6 +45,7 @@ impl ColData {
             Ty::Real => ColData::Real(Vec::new()),
             Ty::Int => ColData::Int(Vec::new()),
             Ty::Lgl => ColData::Lgl(Vec::new()),
+            Ty::Cplx => ColData::Cplx(Vec::new()),
             Ty::Nil => ColData::Nil,
         }
     }
@@ -53,6 +56,7 @@ impl ColData {
             ColData::Real(v) => v.len(),
             ColData::Int(v) => v.len(),
             ColData::Lgl(v) => v.len(),
+            ColData::Cplx(v) => v.len(),
             ColData::Nil => 0,
         }
     }
@@ -112,6 +116,35 @@ impl ColData {
                     }
                 };
                 v.push(robigo_rtcore::Lgl(l));
+                Ok(())
+            }
+            ColData::Cplx(v) => {
+                // R: scan.c:strtoc + extractItem(CPLXSXP)
+                if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
+                    v.push(robigo_rtcore::Rcomplex { r: robigo_text::NA_REAL, i: robigo_text::NA_REAL });
+                    return Ok(());
+                }
+                let (x, used) = robigo_text::strtod::r_strtod5(b, d.dec, false, 0);
+                let rest = &b[used..];
+                let (z, tail) = if robigo_text::strtod::is_blank(rest) {
+                    (robigo_rtcore::Rcomplex { r: x, i: 0.0 }, rest)
+                } else if rest.first() == Some(&b'i') {
+                    (robigo_rtcore::Rcomplex { r: 0.0, i: x }, &rest[1..])
+                } else {
+                    let (y, used2) = robigo_text::strtod::r_strtod5(rest, d.dec, false, 0);
+                    let rest2 = &rest[used2..];
+                    if rest2.first() == Some(&b'i') {
+                        (robigo_rtcore::Rcomplex { r: x, i: y }, &rest2[1..])
+                    } else {
+                        let s = String::from_utf8_lossy(b);
+                        return Err(format!("scan() expected 'a complex', got '{s}'").into());
+                    }
+                };
+                if !robigo_text::strtod::is_blank(tail) {
+                    let s = String::from_utf8_lossy(b);
+                    return Err(format!("scan() expected 'a complex', got '{s}'").into());
+                }
+                v.push(z);
                 Ok(())
             }
             ColData::Nil => Ok(()),
@@ -795,6 +828,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         robigo_heap::types::REALSXP => (Ty::Real, None),
         robigo_heap::types::INTSXP => (Ty::Int, None),
         LGLSXP => (Ty::Lgl, None),
+        robigo_heap::types::CPLXSXP => (Ty::Cplx, None),
         VECSXP => {
             let v = what.as_vector::<Ref<'_>>().unwrap();
             if v.is_empty() {
@@ -809,13 +843,14 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
                     robigo_heap::types::REALSXP => cols.push(Ty::Real),
                     robigo_heap::types::INTSXP => cols.push(Ty::Int),
                     LGLSXP => cols.push(Ty::Lgl),
+                    robigo_heap::types::CPLXSXP => cols.push(Ty::Cplx),
                     t if robigo_rtbuiltins::attrib::is_vector(w) => return Err(not_yet(cx, t)),
                     _ => return Err(cx.error("invalid 'what' argument")),
                 }
             }
             (Ty::Str, Some(cols))
         }
-        t @ (robigo_heap::types::CPLXSXP | robigo_heap::types::RAWSXP) => return Err(not_yet(cx, t)),
+        t @ robigo_heap::types::RAWSXP => return Err(not_yet(cx, t)),
         _ => return Err(cx.error("invalid 'what' argument")),
     };
     let na_strings = strings(args.get(cx, 8));
@@ -969,6 +1004,7 @@ fn colvec<'g>(cx: &'g Cx, col: &ColData, enc: Encoding) -> Result<Ref<'g>, robig
         ColData::Real(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Int(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Lgl(v) => Ok(cx.alloc_copy(v)?.finish().into()),
+        ColData::Cplx(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Nil => Ok(cx.nil()),
     }
 }

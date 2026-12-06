@@ -706,6 +706,7 @@ pub(crate) fn repl_eval_toplevel(
         let env = s.root(cx, rho(cx));
         let o = s.out(cx);
         let or = o.root();
+        let mut was_displayed = false;
         // R_Toplevel, the session's record: the handler and restart stacks
         // kept (the global calling handlers last from one expression to the
         // next), and an error's jump lands on it
@@ -723,7 +724,8 @@ pub(crate) fn repl_eval_toplevel(
                 cx.set_visible(false);
                 cx.with_pp_excess(pp.0, |cx| crate::eval(cx, er, env, o))?;
                 cx.set_last_value(or)?;
-                if cx.visible() {
+                was_displayed = cx.visible();
+                if was_displayed {
                     cx.with_pp_excess(pp.1, |cx| crate::print::print_value_env(cx, or, env))?;
                 }
                 Ok(())
@@ -735,6 +737,8 @@ pub(crate) fn repl_eval_toplevel(
             return false;
         }
         crate::repl::print_warnings(cx);
+        // R: main.c:410 — Rf_callToplevelHandlers(lastExpr, R_CurrentExpr, TRUE, wasDisplayed)
+        crate::task_callbacks::call_toplevel_handlers(cx, er, or, true, was_displayed);
         true
     })
 }

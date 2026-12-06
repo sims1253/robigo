@@ -319,22 +319,29 @@ crate::entry! {
     /// main.c's `R_addTaskCallback(f, data, useData, name)`, as base
     /// registers it for `.Call`.
     // R: main.c:R_addTaskCallback
-    [4] fn robigo_rtapi_base_R_addTaskCallback(f: Sexp, data: Sexp, use_data: Sexp, name: Sexp) -> Sexp => |cx, _s| {
-        let _ = (f, data, use_data, name);
-        Err(not_yet(cx, "R_addTaskCallback"))
+    [4] fn robigo_rtapi_base_R_addTaskCallback(f: Sexp, data: Sexp, use_data: Sexp, name: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::task_callbacks::add_task_callback(cx, f, data, use_data, name, o)?;
+        Ok(r.bind(cx).sexp())
     }
 
     /// main.c's `R_getTaskCallbackNames()`.
     // R: main.c:R_getTaskCallbackNames
-    [0] fn robigo_rtapi_base_R_getTaskCallbackNames() -> Sexp => |cx, _s| {
-        Err(not_yet(cx, "R_getTaskCallbackNames"))
+    [0] fn robigo_rtapi_base_R_getTaskCallbackNames() -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::task_callbacks::get_task_callback_names(cx, o)?;
+        Ok(r.bind(cx).sexp())
     }
 
     /// main.c's `R_removeTaskCallback(which)`.
     // R: main.c:R_removeTaskCallback
-    [1] fn robigo_rtapi_base_R_removeTaskCallback(which: Sexp) -> Sexp => |cx, _s| {
-        let _ = which;
-        Err(not_yet(cx, "R_removeTaskCallback"))
+    [1] fn robigo_rtapi_base_R_removeTaskCallback(which: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rt::task_callbacks::remove_task_callback(cx, which, o)?;
+        Ok(r.bind(cx).sexp())
     }
 
     /// `R_RegisterCCallable(package, name, fptr)`.

@@ -511,7 +511,8 @@ unsafe fn read_console_raw(
     let echo = !interactive && !cx.no_echo();
     if !cx.no_echo() {
         let prompt = prompt_string(cx, browselevel, prompt_type)?;
-        cx.rprintf(&prompt);
+        // R: unix/sys-std.c:Rstd_ReadConsole writes prompts to the console, bypassing sink()
+        cx.write_console_out(&prompt);
         // fflush(stdout): the prompt shows before the read waits
         cx.flush_console();
     }
@@ -576,7 +577,8 @@ unsafe fn read_console_raw(
         buf.push(b'\n');
     }
     if echo {
-        cx.rprintf(&buf);
+        // R: unix/sys-std.c:Rstd_ReadConsole echoes non-interactive input to the console, bypassing sink()
+        cx.write_console_out(&buf);
     }
     Ok(Read::Line(buf))
 }
