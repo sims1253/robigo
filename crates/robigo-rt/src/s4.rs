@@ -1007,8 +1007,18 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
         };
         let res_r = out.root();
         let r = cx.function_context(&spec, out, &mut on_exit, |cx, _id, out| crate::eval::eval(cx, body, newrho, out));
-        cx.cleanup_envir(newrho, r.is_ok().then_some(res_r));
-        r
+        if let Err(e) = r {
+            if cx.exit_info(&e).kind == robigo_rtcore::ExitKind::Exec {
+                cx.resolve_exit(e, None);
+                cx.cleanup_envir(newrho, None);
+                // R: eval.c:R_execMethod
+                return Err(cx.error("'Exec' and 'Tailcall' are not supported in methods yet"));
+            }
+            cx.cleanup_envir(newrho, None);
+            return Err(e);
+        }
+        cx.cleanup_envir(newrho, Some(res_r));
+        Ok(())
     })
 }
 
@@ -1140,7 +1150,33 @@ pub fn set_prim_method(
         }
         return cx.build_scalar(out, Lgl(prev as i32));
     }
-    cx.scope(|cx, s| do_set_prim_method(cx, op, &code_bytes, Some(fundef), Some(mlist), s.out(cx)))?;
+    cx.scope(|cx, s| {
+        // R: objects.c:R_set_prim_method (lines 1386-1393): for non-primitive
+        // (.Internal) generics, resolve `op@internal` in the internal table.
+        let op = if !matches!(op.bind(cx).sexptype(), BUILTINSXP | SPECIALSXP) {
+            let slot_sym = cx.install_rooted(s, b"internal")?;
+            let internal = s.capture(cx, |cx, o| do_slot(cx, op, slot_sym, o))?;
+            let name_bytes: Vec<u8> = {
+                let iv = internal.bind(cx);
+                let Some(sv) = iv.as_vector::<Char<'_>>().filter(|v| !v.is_empty()) else {
+                    return Err(cx.error("invalid object: must be a primitive function"));
+                };
+                robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
+                    .map(|b| b.into_owned())
+                    .unwrap_or_else(|_| sv.get(0).bytes().to_vec())
+            };
+            let name_str = String::from_utf8_lossy(&name_bytes);
+            match prims::internal(cx, &name_str) {
+                Some(iop) => s.root(cx, iop),
+                None => {
+                    return Err(cx.error(&format!("'internal' slot does not name an internal function: {name_str}")));
+                }
+            }
+        } else {
+            op
+        };
+        do_set_prim_method(cx, op, &code_bytes, Some(fundef), Some(mlist), s.out(cx))
+    })?;
     out.set(cx, fname.bind(cx));
     Ok(())
 }

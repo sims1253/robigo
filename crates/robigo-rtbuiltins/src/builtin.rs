@@ -394,30 +394,40 @@ pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
         Ok(match xv.view() {
             View::Null => cx.nil(),
             View::Lgl(v) => {
-                let mut a = vec![Lgl::NA; len];
-                a[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
-                fin!(cx.alloc_copy(&a)?)
+                let mut a = cx.alloc_vector::<Lgl>(len)?;
+                let dst = a.as_mut_slice();
+                dst[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
+                dst[k..].fill(Lgl::NA);
+                fin!(a)
             }
             View::Int(v) => {
-                let mut a = vec![i32::MIN; len];
-                a[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
-                fin!(cx.alloc_copy(&a)?)
+                let mut a = cx.alloc_vector::<i32>(len)?;
+                let dst = a.as_mut_slice();
+                dst[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
+                dst[k..].fill(i32::MIN);
+                fin!(a)
             }
             View::Real(v) => {
-                let mut a = vec![robigo_numerics::NA_REAL; len];
-                a[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
-                fin!(cx.alloc_copy(&a)?)
+                let mut a = cx.alloc_vector::<f64>(len)?;
+                let dst = a.as_mut_slice();
+                dst[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
+                dst[k..].fill(robigo_numerics::NA_REAL);
+                fin!(a)
             }
             View::Cplx(v) => {
                 let na = Rcomplex { r: robigo_numerics::NA_REAL, i: robigo_numerics::NA_REAL };
-                let mut a = vec![na; len];
-                a[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
-                fin!(cx.alloc_copy(&a)?)
+                let mut a = cx.alloc_vector::<Rcomplex>(len)?;
+                let dst = a.as_mut_slice();
+                dst[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
+                dst[k..].fill(na);
+                fin!(a)
             }
             View::Raw(v) => {
-                let mut a = vec![0u8; len];
-                a[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
-                fin!(cx.alloc_copy(&a)?)
+                let mut a = cx.alloc_vector::<u8>(len)?;
+                let dst = a.as_mut_slice();
+                dst[..k].copy_from_slice(&v.as_slice().unwrap()[..k]);
+                dst[k..].fill(0u8);
+                fin!(a)
             }
             View::Str(v) => {
                 let mut a = cx.alloc_vector::<Char<'_>>(len)?;

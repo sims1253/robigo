@@ -409,7 +409,7 @@ fn sum(cx: &mut Cx, args: Args<'_>, rest: &[usize], narm: bool, out: Out<'_>) ->
                 let (up, t) = rsum(&v.elements(), narm);
                 updated = up;
                 if up {
-                    zr += t;
+                    zr = add_sse(zr, t);
                 }
             }
             View::Cplx(v) => {
@@ -503,6 +503,31 @@ fn ld_to_double(s: LD) -> f64 {
     }
 }
 
+/// Double addition with SSE NaN propagation (first NaN operand wins),
+/// matching GNU R's compiled C code on x86_64.
+#[inline]
+fn add_sse(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        f64::from_bits(a.to_bits() | (1u64 << 51))
+    } else if b.is_nan() {
+        f64::from_bits(b.to_bits() | (1u64 << 51))
+    } else {
+        a + b
+    }
+}
+
+/// Double multiplication with SSE NaN propagation (first NaN operand wins).
+#[inline]
+fn mul_sse(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        f64::from_bits(a.to_bits() | (1u64 << 51))
+    } else if b.is_nan() {
+        f64::from_bits(b.to_bits() | (1u64 << 51))
+    } else {
+        a * b
+    }
+}
+
 /// `rsum`: a double vector's sum in long double.
 // R: summary.c:rsum
 fn rsum(xs: &[f64], narm: bool) -> (bool, f64) {
@@ -511,10 +536,10 @@ fn rsum(xs: &[f64], narm: bool) -> (bool, f64) {
     }
     let mut s = LD::ZERO;
     let mut updated = false;
-    for &x in xs {
-        if !x.is_nan() {
+    for run in xs.split(|v| v.is_nan()) {
+        if !run.is_empty() {
             updated = true;
-            s += x;
+            s = s.sum_from(run);
         }
     }
     (updated, ld_to_double(s))
@@ -564,8 +589,8 @@ fn prod(cx: &mut Cx, args: Args<'_>, rest: &[usize], narm: bool, out: Out<'_>) -
             _ => unreachable!("robigo: checked"),
         };
         if updated {
-            zr *= tmp;
-            zi *= tmp;
+            zr = mul_sse(zr, tmp);
+            zi = mul_sse(zi, tmp);
         }
     }
     if cplx { cx.build_scalar(out, Rcomplex { r: zr, i: zi }) } else { cx.build_scalar(out, zr) }
@@ -594,14 +619,19 @@ fn iprod(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
 /// `rprod`.
 // R: summary.c:rprod
 fn rprod(xs: &[f64], narm: bool) -> (bool, f64) {
-    let mut s = LD::ONE;
-    let mut updated = false;
-    for &x in xs {
-        if !narm || !x.is_nan() {
-            updated = true;
-            s *= x;
+    let (s, updated) = if !narm {
+        (LD::ONE.prod_from(xs), !xs.is_empty())
+    } else {
+        let mut s = LD::ONE;
+        let mut updated = false;
+        for run in xs.split(|v| v.is_nan()) {
+            if !run.is_empty() {
+                updated = true;
+                s = s.prod_from(run);
+            }
         }
-    }
+        (s, updated)
+    };
     (updated, ld_to_double(s))
 }
 

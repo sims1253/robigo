@@ -1332,13 +1332,14 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
         let env: Root<'_> = match envarg.sexptype() {
             NILSXP => encl,
             ENVSXP => s.root(cx, envarg),
-            OBJSXP if envarg.is_s4() => {
-                return Err(robigo_rtbuiltins::util::not_yet(
-                    cx,
-                    None,
-                    "eval() in an S4 environment (R_getS4DataSlot)",
-                ));
-            }
+            OBJSXP if envarg.is_s4() => match robigo_rtbuiltins::attrib::simple_as_environment(envarg) {
+                Some(e) => s.root(cx, e),
+                None => {
+                    let msg =
+                        format!("invalid 'envir' argument of type '{}'", robigo_rtbuiltins::util::type_to_char(envarg));
+                    return Err(cx.error(&msg));
+                }
+            },
             LISTSXP | VECSXP => {
                 // NewEnvironment(R_NilValue, <the named elements>, encl)
                 let e = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(encl.bind(cx), false, 0)))?;
@@ -1383,7 +1384,7 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                     }
                     out
                 };
-                for (sym, val) in items {
+                for (sym, val) in items.into_iter().rev() {
                     cx.define_var(sym, val, e)?;
                 }
                 e
@@ -1487,19 +1488,27 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                         out.set(cx, cx.nil());
                         return Ok(());
                     }
-                    cx.scope(|cx, s| {
-                        let last = s.out(cx).root();
-                        for i in 0..n {
-                            let e = match expr.bind(cx).view() {
-                                View::Expr(v) => s.root(cx, v.get(i)),
-                                _ => unreachable!("robigo: an expression vector"),
-                            };
-                            let r = s.capture(cx, |cx, o| eval(cx, e, env, o))?;
-                            last.replace_from(cx, r);
+                    for i in 0..n {
+                        if i + 1 < n {
+                            cx.scope(|cx, s| {
+                                let e = match expr.bind(cx).view() {
+                                    View::Expr(v) => s.root(cx, v.get(i)),
+                                    _ => unreachable!("robigo: an expression vector"),
+                                };
+                                let o = s.out(cx);
+                                eval(cx, e, env, o)
+                            })?;
+                        } else {
+                            return cx.scope(|cx, s| {
+                                let e = match expr.bind(cx).view() {
+                                    View::Expr(v) => s.root(cx, v.get(i)),
+                                    _ => unreachable!("robigo: an expression vector"),
+                                };
+                                eval(cx, e, env, out)
+                            });
                         }
-                        out.set(cx, last.bind(cx));
-                        Ok(())
-                    })
+                    }
+                    Ok(())
                 } else {
                     eval(cx, expr, env, out)
                 }

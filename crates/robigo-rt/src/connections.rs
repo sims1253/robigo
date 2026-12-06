@@ -337,12 +337,13 @@ struct XzReader {
     pos: usize,
     len: usize,
     eof: bool,
+    done: bool,
 }
 
 impl XzReader {
     // R: connections.c:xzfile_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
-        if out.is_empty() {
+        if out.is_empty() || self.done {
             return Ok(GzStep::Done(0));
         }
         let mut given = 0usize;
@@ -374,6 +375,7 @@ impl XzReader {
                     }
                 }
                 Ok(liblzma::stream::Status::StreamEnd) => {
+                    self.done = true;
                     return Ok(GzStep::Done(given));
                 }
                 Ok(liblzma::stream::Status::MemNeeded) => {
@@ -1108,7 +1110,15 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
                     liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
                 }
                 .map_err(|e| format!("cannot initialize xz decoder: {e}"))?;
-                XzIo::Read(Box::new(XzReader { file: f, stream, buf: [0u8; 8192], pos: 0, len: 0, eof: false }))
+                XzIo::Read(Box::new(XzReader {
+                    file: f,
+                    stream,
+                    buf: [0u8; 8192],
+                    pos: 0,
+                    len: 0,
+                    eof: false,
+                    done: false,
+                }))
             }
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
         }
@@ -1145,7 +1155,7 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> Result
         for e in &mut g.held {
             e.undo_at_gzcon(Undo::GzconOpen);
         }
-        let fail = match h {
+        let (fail, drop_io) = match h {
             // gzcon_check_header's error("error reading from the
             // connection"), raised by the caller after what was held: the
             // open stops before inflateInit2
@@ -1154,11 +1164,15 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>) -> Result
                 g.reading(|r| r.inflate_init = false);
                 return Err((String::new(), false));
             }
-            Ok(Header::Transparent) if !g.allow => "file stream does not have gzip magic number",
-            Ok(Header::Bad) => "file stream does not have valid gzip header",
+            // R: connections.c:gzcon_open leaves transparent reader intact so
+            // subsequent reads still see the plain stream if the conn stays open.
+            Ok(Header::Transparent) if !g.allow => ("file stream does not have gzip magic number", false),
+            Ok(Header::Bad) => ("file stream does not have valid gzip header", true),
             Ok(_) => return Ok(()),
         };
-        g.io = None;
+        if drop_io {
+            g.io = None;
+        }
         return Err((fail.into(), true));
     }
     let w = GzWriter::without_header(ConnWriter(std::ptr::null_mut()), g.level);

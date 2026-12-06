@@ -3111,16 +3111,65 @@ fn dispatch_group<'o>(
         return Ok(Dispatched::Default(out));
     }
     let is_ops = group == "Ops" || group == "matrixOps";
-    if (0..n.min(2)).any(|i| args.get(cx, i).is_s4()) && crate::s4::is_methods_dispatch_on(cx) {
-        // R: objects.c:DispatchGroup — try R_possible_dispatch first
+    // R: objects.c:DispatchGroup — try S4 dispatch first
+    let try_s4 = if n == 0 {
+        false
+    } else if n == 1 {
+        args.get(cx, 0).is_s4()
+    } else if n == 2 {
+        args.get(cx, 0).is_s4() || args.get(cx, 1).is_s4()
+    } else {
+        true
+    };
+    if try_s4 && crate::s4::is_methods_dispatch_on(cx) {
         let hit = cx.scope(|cx, s| {
             let op = s.root(cx, primitive_named(cx, generic));
             if !crate::s4::has_methods(cx, op.bind(cx)) {
                 return Ok(None);
             }
-            // R: objects.c:DispatchGroup — Ops/matrixOps clear argument tags
-            // before R_possible_dispatch so formal dispatch matches positionally.
-            let pargs = promise_values(cx, s, args, rho, true, !is_ops)?;
+            // Preserve the call's original argument expressions (so `substitute()`
+            // in an S4 group method sees them) when the call arity matches `args`,
+            // seeding each promise with its evaluated operand and stripping tags
+            // for `Ops`/`matrixOps` (R: objects.c:DispatchGroup).
+            let pargs = {
+                let p = s.out(cx).root();
+                let po = p.reset(cx);
+                let ok_call = call.bind(cx).as_cons().is_some() && promise_call_args(cx, call, rho, po).is_ok();
+                let plen = if ok_call {
+                    let mut k = 0;
+                    let mut l = p.bind(cx);
+                    while let Some(c) = l.as_cons() {
+                        k += 1;
+                        l = c.cdr();
+                    }
+                    k
+                } else {
+                    usize::MAX
+                };
+                if ok_call && plen == n {
+                    let cells: Vec<(Root<'_>, Root<'_>)> = {
+                        let mut v = Vec::with_capacity(n);
+                        let mut l = p.bind(cx);
+                        while let Some(c) = l.as_cons() {
+                            v.push((l, c.car()));
+                            l = c.cdr();
+                        }
+                        v.into_iter().map(|(c, pr)| (s.root(cx, c), s.root(cx, pr))).collect()
+                    };
+                    let nil = s.root(cx, cx.nil());
+                    for (i, (cell, pr)) in cells.iter().enumerate() {
+                        if is_ops {
+                            cx.set_tag(*cell, nil);
+                        }
+                        if pr.bind(cx).sexptype() == PROMSXP {
+                            cx.set_promise_value(*pr, args.root(i));
+                        }
+                    }
+                    p
+                } else {
+                    promise_values(cx, s, args, rho, true, !is_ops)?
+                }
+            };
             let o = s.out(cx);
             let r = o.root();
             if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {

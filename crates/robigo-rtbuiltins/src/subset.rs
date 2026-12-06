@@ -694,23 +694,32 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         out.set(cx, x);
         return Ok(());
     }
-    let ndims = attrib::dims(x).map_or(0, |d| d.len());
-    if nsubs > 1 && nsubs != ndims {
-        return Err(cx.error_call(Some(call), "incorrect number of subscripts"));
-    }
-    match x.sexptype() {
-        OBJSXP => return Err(util::not_yet(cx, Some(call), "'[[' of an S4 object")),
-        ENVSXP => return subset_env(cx, call, args.root(sa.pos[0]), args.root(subs[0]), nsubs, out),
-        _ => {}
-    }
-    if !(attrib::is_vector(x) || matches!(x.sexptype(), LISTSXP | LANGSXP)) {
-        return Err(subscript::not_subsettable(cx, Some(call), args.root(sa.pos[0])));
-    }
-    if x.is_package_altrep() {
-        return Err(util::not_yet(cx, Some(call), "'[[' of an ALTREP vector"));
-    }
     cx.scope(|cx, s| {
-        let xr = s.root(cx, args.get(cx, sa.pos[0]));
+        let mut xr = s.root(cx, args.get(cx, sa.pos[0]));
+        if xr.bind(cx).sexptype() == OBJSXP {
+            // R: subset.c:do_subset2_dflt: R_getS4DataSlot(x, ANYSXP)
+            match attrib::get_s4_data_slot_readonly(xr.bind(cx), ANYSXP) {
+                Some(slot) => xr = s.root(cx, slot),
+                None => {
+                    let kind = if xr.bind(cx).is_s4() { "S4" } else { "object" };
+                    return Err(cx.error_call(Some(call), &format!("this {kind} class is not subsettable")));
+                }
+            }
+        }
+        let x = xr.bind(cx);
+        let ndims = attrib::dims(x).map_or(0, |d| d.len());
+        if nsubs > 1 && nsubs != ndims {
+            return Err(cx.error_call(Some(call), "incorrect number of subscripts"));
+        }
+        if x.sexptype() == ENVSXP {
+            return subset_env(cx, call, xr, args.root(subs[0]), nsubs, out);
+        }
+        if !(attrib::is_vector(x) || matches!(x.sexptype(), LISTSXP | LANGSXP)) {
+            return Err(subscript::not_subsettable(cx, Some(call), xr));
+        }
+        if x.is_package_altrep() {
+            return Err(util::not_yet(cx, Some(call), "'[[' of an ALTREP vector"));
+        }
         let offset = if nsubs == 1 {
             let thesub = args.root(subs[0]);
             let len = thesub.bind(cx).len().unwrap_or(0);

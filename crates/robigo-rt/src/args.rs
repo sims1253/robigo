@@ -2074,7 +2074,16 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
             let missing = cx.missing_arg().sexp();
             // (read after the list's allocation: nothing below collects)
             let codes = codes_now();
-            for i in 0..ftags.len() {
+            let ftags_s = ftags.as_slice();
+            for i in 0..ftags_s.len() {
+                // R: duplicate formal names are shadowed by the first formal
+                // of that name (`code::make_shape` deduplicates them in order
+                // into the prefix of `shape`). Avoid touching `code::shape` on
+                // the hot path so common 0..2-formal calls pay almost nothing.
+                if i > 0 && ftags_s[..i].contains(&ftags_s[i]) {
+                    std::hint::cold_path();
+                    continue;
+                }
                 let default = fdefs[i];
                 // the default for a formal with no value (match MISSING 1 → 2)
                 let no_value = |cx: &Cx| {

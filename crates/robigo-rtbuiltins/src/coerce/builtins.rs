@@ -239,72 +239,78 @@ const AS_VECTOR: Generic = Generic::builtin("as.vector");
 pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Dispatched::Default(out) = dispatch_or_eval(cx, &AS_VECTOR, call, args, env, out)? else { return Ok(()) };
     crate::row!("as.vector", true).check_arity(cx, call, args)?;
-    let mode = {
-        let m = args.get(cx, 1);
-        m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
-    };
-    let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
-    let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
-    let x = args.root(0);
-    {
-        let xv = x.bind(cx);
-        if xv.is_package_altrep() {
-            return Err(not_yet(cx, Some(call), "as.vector() of a package ALTREP vector"));
-        }
-        if xv.is_s4() && xv.sexptype() == OBJSXP {
-            return Err(not_yet(cx, Some(call), "as.vector() of an S4 object (R_getS4DataSlot)"));
-        }
-    }
-    let Some(ty) = ty.filter(|&t| {
-        matches!(
-            t,
-            SYMSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | EXPRSXP | VECSXP | LISTSXP | CLOSXP | RAWSXP
-        ) || t == ANYSXP
-    }) else {
-        // "any" and the type itself are taken before this check in GNU R;
-        // an unknown mode reaches it
-        let same = ty.is_some_and(|t| t == x.bind(cx).sexptype());
-        if same {
-            out.set(cx, x.bind(cx));
-            return Ok(());
-        }
-        return Err(cx.error("invalid 'mode' argument"));
-    };
-    if ty == CLOSXP && x.bind(cx).sexptype() != CLOSXP {
-        let f = x.bind(cx).sexptype();
-        if !matches!(f, BUILTINSXP | SPECIALSXP) {
-            return Err(not_yet(cx, Some(call), "as.vector(x, \"function\") (asFunction)"));
-        }
-    }
-    let xt = x.bind(cx).sexptype();
-    if ty == ANYSXP || xt == ty {
-        match xt {
-            LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => {
-                return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
+    cx.scope(|cx, s| {
+        let mut x = args.root(0);
+        {
+            let xv = x.bind(cx);
+            if xv.is_package_altrep() {
+                return Err(not_yet(cx, Some(call), "as.vector() of a package ALTREP vector"));
             }
-            // _R_IS_AS_VECTOR_EXPERIMENTS_ is unset: a list stays as
-            // it is
-            EXPRSXP | VECSXP => {
+            if xv.is_s4() && xv.sexptype() == OBJSXP {
+                // R: coerce.c:do_asvector: R_getS4DataSlot(x, ANYSXP)
+                match crate::attrib::get_s4_data_slot_readonly(xv, ANYSXP) {
+                    Some(slot) => x = s.root(cx, slot),
+                    None => return Err(cx.error("no method for coercing this S4 class to a vector")),
+                }
+            }
+        }
+        let mode = {
+            let m = args.get(cx, 1);
+            m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
+        };
+        let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
+        let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
+        let Some(ty) = ty.filter(|&t| {
+            matches!(
+                t,
+                SYMSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | EXPRSXP | VECSXP | LISTSXP | CLOSXP | RAWSXP
+            ) || t == ANYSXP
+        }) else {
+            // "any" and the type itself are taken before this check in GNU R;
+            // an unknown mode reaches it
+            let same = ty.is_some_and(|t| t == x.bind(cx).sexptype());
+            if same {
                 out.set(cx, x.bind(cx));
                 return Ok(());
             }
-            _ => {}
+            return Err(cx.error("invalid 'mode' argument"));
+        };
+        if ty == CLOSXP && x.bind(cx).sexptype() != CLOSXP {
+            let f = x.bind(cx).sexptype();
+            if !matches!(f, BUILTINSXP | SPECIALSXP) {
+                return Err(not_yet(cx, Some(call), "as.vector(x, \"function\") (asFunction)"));
+            }
         }
-    }
-    if ty == CLOSXP {
-        // isFunction(x): a builtin or special is returned as it is
-        out.set(cx, x.bind(cx));
-        return Ok(());
-    }
-    // CLEAR_ATTRIB unless the result is NULL, a pairlist, a call or a list
-    let clear = !matches!(ty, NILSXP | LISTSXP | LANGSXP | VECSXP | EXPRSXP);
-    let res = out.root();
-    ascommon(cx, call, x, ty, clear, out)?;
-    let rv = res.bind(cx);
-    if !matches!(rv.sexptype(), NILSXP | LISTSXP | LANGSXP | VECSXP | EXPRSXP) && attrib::has_attrib(rv) {
-        strip_attrib_in_place(cx, res)?;
-    }
-    Ok(())
+        let xt = x.bind(cx).sexptype();
+        if ty == ANYSXP || xt == ty {
+            match xt {
+                LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => {
+                    return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
+                }
+                // _R_IS_AS_VECTOR_EXPERIMENTS_ is unset: a list stays as
+                // it is
+                EXPRSXP | VECSXP => {
+                    out.set(cx, x.bind(cx));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if ty == CLOSXP {
+            // isFunction(x): a builtin or special is returned as it is
+            out.set(cx, x.bind(cx));
+            return Ok(());
+        }
+        // CLEAR_ATTRIB unless the result is NULL, a pairlist, a call or a list
+        let clear = !matches!(ty, NILSXP | LISTSXP | LANGSXP | VECSXP | EXPRSXP);
+        let res = out.root();
+        ascommon(cx, call, x, ty, clear, out)?;
+        let rv = res.bind(cx);
+        if !matches!(rv.sexptype(), NILSXP | LISTSXP | LANGSXP | VECSXP | EXPRSXP) && attrib::has_attrib(rv) {
+            strip_attrib_in_place(cx, res)?;
+        }
+        Ok(())
+    })
 }
 
 /// `.Internal(typeof(x))`.

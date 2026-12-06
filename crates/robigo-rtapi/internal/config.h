@@ -25,4 +25,7 @@
 #define HAVE_ERRNO_H 1
 #define Unix 1
 
+/* stats */
+#define HAVE_LONG_DOUBLE 1
+
 #endif /* ROBIGO_CONFIG_H_ */

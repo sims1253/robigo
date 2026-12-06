@@ -1545,15 +1545,12 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
     let dots = prims::state(cx).syms.dots;
     let mut items: Vec<(Ref<'g>, Ref<'g>, bool)> = Vec::new(); // (value, tag, lang cell)
     let mut c = el.as_cons();
-    let is_lang = el.sexptype() == LANGSXP;
-    let mut first = true;
     while let Some(cell) = c {
-        let lang_cell = is_lang && first;
-        first = false;
         if cell.car().sexp() == dots {
             let h = found.as_ref().and_then(|f| f.iter().find(|(s, _)| *s == dots).map(|&(_, v)| v));
             match h {
-                None | Some(None) => items.push((cell.car(), cx.nil(), lang_cell)),
+                // R: coerce.c:substituteList: unbound `...` becomes LCONS(R_DotsSymbol, R_NilValue)
+                None | Some(None) => items.push((cell.car(), cx.nil(), true)),
                 Some(Some(h)) if h.sexptype() == NILSXP || h == cx.missing_arg() => {}
                 Some(Some(h)) => {
                     // a DOTSXP: its elements substituted with no environment,
@@ -1567,7 +1564,7 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
                 }
             }
         } else {
-            items.push((substitute(cx, cell.car(), found)?, cell.tag(), lang_cell));
+            items.push((substitute(cx, cell.car(), found)?, cell.tag(), cell.as_ref().sexptype() == LANGSXP));
         }
         c = cell.cdr().as_cons();
     }

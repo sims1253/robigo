@@ -1355,7 +1355,13 @@ impl<'g> State<'g> {
                             .filter(|v| !v.is_empty())
                             .map(|v| v.get(0));
                         if let Some(c) = str0
-                            && is_valid_name(c.bytes())
+                            && is_valid_name(
+                                &robigo_rtbuiltins::text::to_native(
+                                    robigo_rtbuiltins::coerce::text(c),
+                                    self.cx.locale(),
+                                )
+                                .unwrap_or_else(|_| std::borrow::Cow::Borrowed(c.bytes())),
+                            )
                         {
                             self.deparse2buff(c.as_ref())?;
                         } else {

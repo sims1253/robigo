@@ -385,7 +385,7 @@ entry! {
     }
 
     [1] fn Rf_dbinom_raw(x: f64, n: f64, p: f64, q: f64, give_log: c_int) -> f64 => |cx, _s| {
-        let r = binom::dbinom_raw(x, n, p, q, give_log != 0);
+        let r = binom::dbinom_raw_462(x, n, p, q, give_log != 0);
         flush_nmath(cx)?;
         Ok(r)
     }
@@ -409,7 +409,7 @@ entry! {
     }
 
     [1] fn Rf_df(x: f64, m: f64, n: f64, give_log: c_int) -> f64 => |cx, _s| {
-        let r = fdist::df(x, m, n, give_log != 0);
+        let r = fdist::df_462(x, m, n, give_log != 0);
         flush_nmath(cx)?;
         Ok(r)
     }
@@ -427,7 +427,7 @@ entry! {
     }
 
     [1] fn Rf_dhyper(x: f64, r: f64, b: f64, n: f64, give_log: c_int) -> f64 => |cx, _s| {
-        let res = hyper::dhyper(x, r, b, n, give_log != 0);
+        let res = hyper::dhyper_462(x, r, b, n, give_log != 0);
         flush_nmath(cx)?;
         Ok(res)
     }
@@ -592,7 +592,7 @@ entry! {
     }
 
     [2] fn Rf_phyper(x: f64, nr_in: f64, nb_in: f64, n: f64, lower_tail: c_int, log_p: c_int) -> f64 => |cx, _s| {
-        let r = hyper::phyper(x, nr_in, nb_in, n, lower_tail != 0, log_p != 0);
+        let r = hyper::phyper_462(x, nr_in, nb_in, n, lower_tail != 0, log_p != 0);
         flush_nmath(cx)?;
         Ok(r)
     }
@@ -998,12 +998,17 @@ entry! {
     }
 
     [0] fn Rf_rwilcox(m: f64, n: f64) -> f64 => |cx, _s| {
-        // R 4.6.2: nmath/wilcox.c:rwilcox checks `m + n > INT_MAX`.
-        if !(m.is_nan() || n.is_nan()) {
+        // R 4.6.2: nmath/wilcox.c:rwilcox: NaN -> negative -> zero -> overflow (incl. Inf)
+        if !m.is_nan() && !n.is_nan() {
             let mf = robigo_numerics::r_forceint(m);
             let nf = robigo_numerics::r_forceint(n);
-            if mf > 0.0 && nf > 0.0 && mf + nf > i32::MAX as f64 {
-                return Err(cx.error(&format!("m+n({}) > INT_MAX", robigo_numerics::fmt_g(mf + nf))));
+            if mf >= 0.0 && nf >= 0.0 {
+                if mf == 0.0 || nf == 0.0 {
+                    return Ok(0.0);
+                }
+                if mf + nf > i32::MAX as f64 {
+                    return Err(cx.error(&format!("m+n({}) > INT_MAX", robigo_numerics::fmt_g(mf + nf))));
+                }
             }
         }
         let r = with_rng(cx, |rng| nr::rwilcox(rng, m, n));

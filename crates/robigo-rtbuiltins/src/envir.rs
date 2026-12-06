@@ -164,7 +164,12 @@ fn find_var1_mode(
                 break;
             }
             let o = vl.reset(cx);
-            if !do_get && mode == Mode::ANY {
+            let is_base = at.bind(cx) == cx.base_env() || at.bind(cx) == cx.base_namespace();
+            if is_base && sym.bind(cx) == cx.missing_arg() {
+                // R: envir.c:findVarInFrame3(R_BaseEnv, R_MissingArg) returns
+                // SYMBOL_BINDING_VALUE(R_MissingArg) == R_MissingArg.
+                o.set(cx, if !do_get && mode == Mode::ANY { cx.nil() } else { cx.missing_arg() });
+            } else if !do_get && mode == Mode::ANY {
                 let found = cx.exists_var_in_frame(at, sym)?;
                 o.set(cx, if found { cx.nil() } else { cx.unbound() });
             } else {
