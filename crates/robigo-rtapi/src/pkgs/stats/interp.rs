@@ -32,7 +32,7 @@ fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
     if v > x[j] {
         return meth.yhigh;
     }
-    while i < j - 1 {
+    while i + 1 < j {
         let ij = (i + j) / 2;
         if v < x[ij] {
             j = ij;
@@ -81,6 +81,9 @@ pub(super) fn approx_test(
     }
     let xv = read_real_vec(cx, x)?;
     let yv = read_real_vec(cx, y)?;
+    if xv.len() != yv.len() {
+        return Err(cx.error("approx(): invalid x / y lengths"));
+    }
     if narm {
         for i in 0..xv.len() {
             if xv[i].is_nan() || yv[i].is_nan() {
@@ -117,6 +120,9 @@ pub(super) fn approx(
     let xout = coerce_vec(cx, s, v, REALSXP)?;
     let xv = read_real_vec(cx, x)?;
     let yv = read_real_vec(cx, y)?;
+    if xv.len() != yv.len() {
+        return Err(cx.error("approx(): invalid x / y lengths"));
+    }
     let xout_v = read_real_vec(cx, xout)?;
     let fv = as_real(cx, f)?;
     let meth = ApprMeth {
@@ -378,8 +384,12 @@ fn get_list_elt<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, key: &[u8]) -> RR
     if names.bind(cx).sexptype() != STRSXP {
         return Ok(s.root(cx, cx.nil()));
     }
-    let nv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
-    let lv = list.bind(cx).as_vector::<Ref<'_>>().unwrap();
+    let Some(nv) = names.bind(cx).as_vector::<Char<'_>>() else {
+        return Err(cx.error("invalid argument type"));
+    };
+    let Some(lv) = list.bind(cx).as_vector::<Ref<'_>>() else {
+        return Err(cx.error("invalid argument type"));
+    };
     for i in 0..lv.len().min(nv.len()) {
         if nv.get(i).bytes() == key {
             return Ok(s.root(cx, lv.get(i)));
@@ -398,8 +408,20 @@ pub(super) fn spline_eval(cx: &mut Cx, s: Scope<'_>, xout: Root<'_>, z: Root<'_>
     let nu = u.len();
     let zn = get_list_elt(cx, s, z, b"n")?;
     let nx = match zn.bind(cx).sexptype() {
-        INTSXP => read_int_vec(cx, zn)?[0] as usize,
-        REALSXP => read_real_vec(cx, zn)?[0] as usize,
+        INTSXP => {
+            let v = read_int_vec(cx, zn)?;
+            if v.is_empty() || v[0] < 0 {
+                return Err(cx.error("invalid or missing 'n' component in spline object"));
+            }
+            v[0] as usize
+        }
+        REALSXP => {
+            let v = read_real_vec(cx, zn)?;
+            if v.is_empty() || !(v[0].is_finite() && v[0] >= 0.0 && v[0].fract() == 0.0) {
+                return Err(cx.error("invalid or missing 'n' component in spline object"));
+            }
+            v[0] as usize
+        }
         _ => return Err(cx.error("unimplemented type in 'asXlen'")),
     };
     let zmethod = get_list_elt(cx, s, z, b"method")?;
@@ -414,6 +436,9 @@ pub(super) fn spline_eval(cx: &mut Cx, s: Scope<'_>, xout: Root<'_>, z: Root<'_>
     let b = read_real_vec(cx, rb_r)?;
     let c = read_real_vec(cx, rc_r)?;
     let d = read_real_vec(cx, rd_r)?;
+    if nx == 0 || x.len() < nx || y.len() < nx || b.len() < nx || c.len() < nx || d.len() < nx {
+        return Err(cx.error("invalid spline object"));
+    }
 
     let mut v = vec![0.0f64; nu];
     let n_1 = nx.saturating_sub(1);
