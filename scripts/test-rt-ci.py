@@ -1310,11 +1310,11 @@ class RtCi(unittest.TestCase):
 
     # The runner's KNOWN_FEATURES, and those of them the environment decides
     # (crates/robigo-conformance/src/lib.rs, identity_features; this mirrors
-    # them: keep the two in step). r-home-tools and bytecode-fidelity depend
-    # on the build, not the environment, so a step neither keeps nor turns
-    # them off.
+    # them: keep the two in step). r-home-tools, bytecode-fidelity, and
+    # pcre2-pre-10-49 depend on the build, not the environment, so a step
+    # neither keeps nor turns them off.
     KNOWN = {"address-identity", "bytecode-fidelity", "collection-schedule", "default-vsize", "inplace-identity",
-             "inplace-speed", "promise-identity", "r-home-tools", "volume"}
+             "inplace-speed", "pcre2-pre-10-49", "promise-identity", "r-home-tools", "volume"}
     BY_ENVIRONMENT = {"address-identity", "collection-schedule", "default-vsize", "inplace-identity", "inplace-speed",
                       "promise-identity", "volume"}
 

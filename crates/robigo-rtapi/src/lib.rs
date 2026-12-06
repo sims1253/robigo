@@ -602,6 +602,12 @@ pub static R_NaN: f64 = f64::NAN;
 pub static R_PosInf: f64 = f64::INFINITY;
 #[unsafe(no_mangle)]
 pub static R_NegInf: f64 = f64::NEG_INFINITY;
+/// GNU R's shared immutable sentinel `R_NilValue` (`Rinternals.h`):
+/// identical in every isolate (`robigo-heap`'s `shared.rs`), written once
+/// during `install()` before any C code runs (L6-compliant).
+#[unsafe(no_mangle)]
+pub static R_NilValue: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Make `cx`'s isolate one that runs package C code: `.Call` and
 /// `dyn.load` bound (run after [`robigo_rt::install`], before base boots,
@@ -612,6 +618,10 @@ pub fn install(cx: &mut Cx) {
     // archive of another checkout's, a reused OUT_DIR) fails here, before
     // api.c reads a word of any object
     check_layout();
+    static INIT_NIL_VALUE: std::sync::Once = std::sync::Once::new();
+    INIT_NIL_VALUE.call_once(|| {
+        R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
+    });
     std::hint::black_box(EXPORTS.as_ptr());
     std::hint::black_box([
         &R_NaReal as *const f64 as usize,
@@ -619,6 +629,7 @@ pub fn install(cx: &mut Cx) {
         &R_NaN as *const f64 as usize,
         &R_PosInf as *const f64 as usize,
         &R_NegInf as *const f64 as usize,
+        &R_NilValue as *const _ as usize,
         // GNU R's locale and interrupt globals as data (robigo-rtcore)
         &robigo_rtcore::mbcslocale as *const _ as usize,
         &robigo_rtcore::R_MB_CUR_MAX as *const _ as usize,

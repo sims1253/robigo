@@ -401,6 +401,9 @@ pub const RT: Column = Column {
 /// `address-identity`: the recording compares raw object addresses printed
 /// by `.Internal(inspect())` across allocations, so the case does not run
 /// under a moving collector (`ROBIGO_GC_MOVE`).
+/// `pcre2-pre-10-49`: the recording checks PCRE2 compile `erroffset` slices
+/// recorded on PCRE2 10.42 (Ubuntu 24.04); PCRE2 10.49 (`pcre2#549`)
+/// shifted `ERR9`/`ERR22` offsets from `FAILED_BACK` to `FAILED`.
 pub const KNOWN_FEATURES: &[&str] = &[
     "address-identity",
     "bytecode-fidelity",
@@ -408,6 +411,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "default-vsize",
     "inplace-identity",
     "inplace-speed",
+    "pcre2-pre-10-49",
     "promise-identity",
     "r-home-tools",
     "volume",
