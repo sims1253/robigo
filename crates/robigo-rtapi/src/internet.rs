@@ -5,8 +5,157 @@
 
 use crate::entry;
 use crate::errors::not_yet;
-use robigo_rtcore::Sexp;
-use std::ffi::{c_char, c_int, c_void};
+use robigo_rtcore::types::{NILSXP, STRSXP};
+use robigo_rtcore::{Char, Cx, RResult, Root, Scope, Sexp};
+use std::ffi::{OsStr, c_char, c_int, c_void};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+
+/// Open `path` with a C `fopen`-style `mode` string (for `Rdownload`'s
+/// `file://` copy).
+fn open_dest_with_mode(path: &[u8], mode: &[u8]) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    let plus = mode.contains(&b'+');
+    match mode.first().copied() {
+        Some(b'w') => {
+            opts.write(true).read(plus);
+            if mode.contains(&b'x') {
+                opts.create_new(true);
+            } else {
+                opts.create(true).truncate(true);
+            }
+        }
+        Some(b'a') => {
+            opts.append(true).read(plus);
+            if mode.contains(&b'x') {
+                opts.create_new(true);
+            } else {
+                opts.create(true);
+            }
+        }
+        Some(b'r') => {
+            opts.read(true).write(plus);
+        }
+        _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+    }
+    opts.open(OsStr::from_bytes(path))
+}
+
+/// GNU R's `in_do_download` (`src/modules/internet/internet.c:312`).
+// R: modules/internet/internet.c:in_do_download
+fn do_rdownload(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
+    // Walk the pairlist up front and root each argument before any allocation
+    // or warning (in C, CAR(R_NilValue) == CDR(R_NilValue) == R_NilValue).
+    let (scmd, sfile, squiet, smode, scache_ok, sheaders) = {
+        let mut cur = args.bind(cx);
+        let mut next_arg = || -> Root<'_> {
+            if let Some(c) = cur.as_cons() {
+                let car = c.car();
+                cur = c.cdr();
+                s.root(cx, car)
+            } else {
+                s.root(cx, cx.nil())
+            }
+        };
+        (next_arg(), next_arg(), next_arg(), next_arg(), next_arg(), next_arg())
+    };
+
+    let (url, url_len) = {
+        let v = scmd.bind(cx);
+        let Some(sv) = v.as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'url' argument"));
+        };
+        if sv.is_empty() {
+            return Err(cx.error("invalid 'url' argument"));
+        }
+        (sv.get(0).bytes().to_vec(), sv.len())
+    };
+    if url_len > 1 {
+        cx.warning("only first element of 'url' argument used")?;
+    }
+
+    let file_len = {
+        let v = sfile.bind(cx);
+        let Some(sv) = v.as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'destfile' argument"));
+        };
+        if sv.is_empty() {
+            return Err(cx.error("invalid 'destfile' argument"));
+        }
+        sv.len()
+    };
+    if file_len > 1 {
+        cx.warning("only first element of 'destfile' argument used")?;
+    }
+    let file = robigo_rtbuiltins::text::native_elt(cx, sfile, 0)?;
+
+    // R: internet.c:334: asRbool(CAR(args), R_NilValue) -> asBool2(x, R_NilValue)
+    let quiet = robigo_rtbuiltins::util::as_logical_checked(cx, None, squiet)?;
+    if quiet == i32::MIN {
+        return Err(cx.error_call(None, "NA in coercion to boolean"));
+    }
+
+    let mode = {
+        let v = smode.bind(cx);
+        let Some(sv) = v.as_vector::<Char<'_>>() else {
+            return Err(cx.error("invalid 'mode' argument"));
+        };
+        if sv.len() != 1 {
+            return Err(cx.error("invalid 'mode' argument"));
+        }
+        sv.get(0).bytes().to_vec()
+    };
+
+    let cache_ok = robigo_rtbuiltins::util::as_logical(cx, scache_ok.bind(cx));
+    if cache_ok == i32::MIN {
+        return Err(cx.error("invalid 'cacheOK' argument"));
+    }
+
+    let hty = sheaders.bind(cx).sexptype();
+    if hty != NILSXP && hty != STRSXP {
+        return Err(cx.error("invalid 'headers' argument"));
+    }
+
+    if let Some(rest) = url.strip_prefix(b"file://") {
+        let src_path = robigo_rt::connections::r_expand_file_name(cx, rest)?;
+        let mut in_file = std::fs::File::open(OsStr::from_bytes(&src_path)).map_err(|e| {
+            cx.error(&format!(
+                "cannot open URL '{}', reason '{}'",
+                String::from_utf8_lossy(&url),
+                robigo_rt::connections::strerror(&e)
+            ))
+        })?;
+        let dst_path = robigo_rt::connections::r_expand_file_name(cx, &file)?;
+        let mut out_file = open_dest_with_mode(&dst_path, &mode).map_err(|e| {
+            cx.error(&format!(
+                "cannot open destfile '{}', reason '{}'",
+                String::from_utf8_lossy(&file),
+                robigo_rt::connections::strerror(&e)
+            ))
+        })?;
+        let mut buf = [0u8; 8192];
+        loop {
+            match in_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out_file.write_all(&buf[..n]).is_err() {
+                        return Err(cx.error("write failed"));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let r = s.capture(cx, |cx, o| cx.build_scalar(o, 0i32))?;
+        Ok(r.bind(cx).sexp())
+    } else if url.starts_with(b"http://") {
+        Err(cx.error("the 'internal' method for http:// URLs is defunct"))
+    } else if url.starts_with(b"ftp://") {
+        Err(cx.error("the 'internal' method for ftp:// URLs is defunct"))
+    } else {
+        Err(cx.error(&format!("scheme not supported in URL '{}'", String::from_utf8_lossy(&url))))
+    }
+}
 
 entry! {
     /// `extR_HTTPDCreate(ip, port)`: the help server started.
@@ -23,10 +172,9 @@ entry! {
     }
 
     /// `Rdownload(args)` (utils/src/sock.c).
-    // R: internet.c:Rdownload
-    [1] fn Rdownload(args: Sexp) -> Sexp => |cx, _s| {
-        let _ = args;
-        Err(not_yet(cx, "download.file"))
+    // R: internet.c:Rdownload, modules/internet/internet.c:in_do_download
+    [1] fn Rdownload(args: Sexp) -> Sexp => |cx, s| {
+        do_rdownload(cx, s, args)
     }
 
     /// `Rsockopen(port)` (utils/src/sock.c).

@@ -778,19 +778,24 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                 }
                 vector_index(cx, xr, thesub, 0, len - 1, pok, call, getter)?;
             }
+            // R: subset.c:1062-1065: xlength(x) (1 for non-vectors such as closures
+            // reached by recursive indexing).
+            if xr.bind(cx).is_package_altrep() {
+                return Err(util::not_yet(cx, Some(call), "'[[' of an ALTREP vector"));
+            }
+            let nx = crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0);
             let (off, warnings) = {
                 let cx = &*cx;
                 let xv = xr.bind(cx);
                 let names = Names::of(cx, xv);
-                get1index(cx, thesub.bind(cx), &names, xv.len().unwrap_or(0), pok, (len > 1).then(|| len - 1))
+                get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1))
             }
             .map_err(|m| subscript::raise_get1(cx, Some(call), m))?;
             for (m, with_call) in warnings {
                 cx.warning_call(if with_call { Some(call) } else { None }, &m)?;
             }
             let xv = xr.bind(cx);
-            let nx = xv.len().unwrap_or(0) as i64;
-            if off < 0 || off >= nx {
+            if off < 0 || off >= nx as i64 {
                 if off < 0 && matches!(xv.sexptype(), VECSXP | EXPRSXP | NILSXP | LISTSXP | LANGSXP) {
                     out.set(cx, cx.nil());
                     return Ok(());
@@ -835,6 +840,29 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             }
             (off + pos[0]) as usize
         };
+        // R: subset.c:1122: non-list/pairlist reaches `allocVector(TYPEOF(x), 1)`,
+        // which fails with `invalid type/length` for non-vector types (e.g. a
+        // closure reached via recursive indexing).
+        let ty = xr.bind(cx).sexptype();
+        if !matches!(
+            ty,
+            LGLSXP
+                | INTSXP
+                | REALSXP
+                | CPLXSXP
+                | STRSXP
+                | RAWSXP
+                | VECSXP
+                | EXPRSXP
+                | LISTSXP
+                | LANGSXP
+                | DOTSXP
+                | NILSXP
+        ) {
+            return Err(
+                cx.error(&format!("invalid type/length ({}/1) in vector allocation", crate::util::type2char(ty)))
+            );
+        }
         cx.build(out, |cx| {
             let xv = xr.bind(cx);
             Ok(match found(cx, xv, offset) {

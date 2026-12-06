@@ -1553,12 +1553,14 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
                 None | Some(None) => items.push((cell.car(), cx.nil(), true)),
                 Some(Some(h)) if h.sexptype() == NILSXP || h == cx.missing_arg() => {}
                 Some(Some(h)) => {
-                    // a DOTSXP: its elements substituted with no environment,
-                    // always as plain CONS cells (never LCONS), matching
-                    // coerce.c:substituteList(h, R_NilValue)
+                    // R: coerce.c:2866: h = substituteList(h, R_NilValue)
                     let mut d = h.as_cons();
                     while let Some(dc) = d {
-                        items.push((substitute(cx, dc.car(), &None)?, dc.tag(), false));
+                        if dc.car().sexp() == dots {
+                            items.push((dc.car(), cx.nil(), true));
+                        } else {
+                            items.push((substitute(cx, dc.car(), &None)?, dc.tag(), false));
+                        }
                         d = dc.cdr().as_cons();
                     }
                 }
@@ -1732,11 +1734,8 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
         // Walk the list cells, building substituted elements in `items: Vec<(Option<Root>, Root)>`.
         let mut items: Vec<(Option<Root<'_>>, Root<'_>, bool)> = Vec::new();
         let mut cur = Some(el);
-        let is_lang = el.bind(cx).sexptype() == LANGSXP;
-        let mut first = true;
         while let Some(cell_r) = cur {
-            let lang_cell = is_lang && first;
-            first = false;
+            let lang_cell = cell_r.bind(cx).sexptype() == LANGSXP;
             let (car_r, tag_r, next_r) = {
                 let Some(c) = cell_r.bind(cx).as_cons() else {
                     break;
@@ -1753,28 +1752,25 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                     let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(env_r, car_r, true, o))?;
                     let vt = v.bind(cx).sexptype();
                     if v.bind(cx) == cx.unbound() {
-                        items.push((tag_r, car_r, lang_cell));
+                        // R: coerce.c:2861: unbound `...` becomes `LCONS(R_DotsSymbol, R_NilValue)`.
+                        items.push((None, car_r, true));
                     } else if vt == DOTSXP {
-                        let mut dcur = Some(v);
+                        // R: coerce.c:2866: h = substituteList(h, R_NilValue)
+                        let spliced = s.capture(cx, |cx, o| substitute_list_env(cx, v, None, o))?;
+                        let mut dcur = Some(spliced);
                         while let Some(dc_r) = dcur {
-                            let (dcar, dtag, dnext) = {
+                            let (dcar, dtag, dlang, dnext) = {
                                 let Some(dc) = dc_r.bind(cx).as_cons() else {
                                     break;
                                 };
-                                let raw_car = dc.car();
-                                let unwrapped = if raw_car.sexptype() == PROMSXP {
-                                    unwrap_prexpr(cx, raw_car.sexp())
-                                } else {
-                                    raw_car
-                                };
                                 (
-                                    s.root(cx, unwrapped),
+                                    s.root(cx, dc.car()),
                                     (dc.tag().sexptype() != NILSXP).then(|| s.root(cx, dc.tag())),
+                                    dc.as_ref().sexptype() == LANGSXP,
                                     (dc.cdr().sexptype() != NILSXP).then(|| s.root(cx, dc.cdr())),
                                 )
                             };
-                            // R: coerce.c:substituteList(h, R_NilValue) builds CONS cells, not LCONS
-                            items.push((dtag, dcar, false));
+                            items.push((dtag, dcar, dlang));
                             dcur = dnext;
                         }
                     } else if vt == NILSXP || v.bind(cx) == cx.missing_arg() {
@@ -1783,7 +1779,8 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                         return Err(cx.error("'...' used in an incorrect context"));
                     }
                 } else {
-                    items.push((tag_r, car_r, lang_cell));
+                    // R: coerce.c:2856-2861: rho == R_NilValue -> LCONS(R_DotsSymbol, R_NilValue).
+                    items.push((None, car_r, true));
                 }
             } else {
                 let sub = s.capture(cx, |cx, o| substitute_sexp_inner(cx, car_r, env, o))?;
