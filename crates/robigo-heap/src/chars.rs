@@ -140,6 +140,50 @@ impl CharTable {
         self.slots.iter().all(|c| c.is_null() || f(*c))
     }
 
+    /// Remove `c` from the table in place using backward-shift deletion (no
+    /// tombstones), preserving linear-probing invariants. Used by minor
+    /// collections to prune only dead young CHARSXPs in O(dead) instead of
+    /// rebuilding the whole table.
+    ///
+    /// # Safety
+    /// `c` and every entry in the table must be live CHARSXPs (called after
+    /// marking and before the sweep frees dead ones).
+    pub unsafe fn remove(&mut self, c: Sexp) {
+        debug_assert!(self.slots.len().is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
+        let mask = self.slots.len() - 1;
+        // SAFETY: `c` is a live CHARSXP whose header carries its hash.
+        let mut i = unsafe { c.char_hash() } as usize & mask;
+        loop {
+            let cur = self.slots[i];
+            if cur.is_null() {
+                return;
+            }
+            if cur == c {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        let mut hole = i;
+        let mut j = (hole + 1) & mask;
+        loop {
+            let next = self.slots[j];
+            if next.is_null() {
+                break;
+            }
+            // SAFETY: every non-null entry in the table is a live CHARSXP.
+            let ideal = unsafe { next.char_hash() } as usize & mask;
+            let dist_j = j.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_j {
+                self.slots[hole] = next;
+                hole = j;
+            }
+            j = (j + 1) & mask;
+        }
+        self.slots[hole] = Sexp::NULL;
+        self.len -= 1;
+    }
+
     /// Drop the entries `live` rejects (after marking, before any memory
     /// is reused); the table shrinks to fit the survivors.
     pub fn prune(&mut self, live: impl Fn(Sexp) -> bool) {

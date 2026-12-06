@@ -69,8 +69,10 @@ pub struct Block {
     pub magic: u64,
     pub class: u8,
     pub owner: u8,
-    /// ever been on a class block list; guards chunk deallocation (a stale
-    /// list entry must never point at returned memory).
+    /// Bit 0 (`FLAG_STICKY_LISTED`): ever been on a class block list; guards
+    /// chunk deallocation (a stale list entry must never point at returned
+    /// memory). Bit 1 (`FLAG_YOUNG_TRACKED`): currently queued in
+    /// `Heap::young_blocks` for the next minor sweep.
     pub sticky_listed: u8,
     /// 1: a boot block ([`Heap::mark_boot_blocks`]), until the lazy freeze
     /// ends the boundary: its objects below [`Block::boot_bump`] are boot
@@ -173,12 +175,14 @@ pub unsafe fn large_cells(base: usize) -> *mut u64 {
 /// `Core::freeze_boundary`), each with the number of frozen promises whose
 /// PRENV it is: a frozen promise's PRENV cleared over one of them needs no
 /// note until the last (`gc::store_slow`). Its fourth, the late freeze's
-/// queue ([`LateQueue`]).
+/// queue ([`LateQueue`]). Its fifth, the generational collector's dirty-old
+/// log: mortal old objects written since the last collection.
 pub struct Remembered(
     pub std::cell::UnsafeCell<Vec<crate::Sexp>>,
     pub std::cell::Cell<u8>,
     pub std::cell::UnsafeCell<Vec<(crate::Sexp, u32)>>,
     pub LateQueue,
+    pub std::cell::UnsafeCell<Vec<crate::Sexp>>,
 );
 
 /// The late freeze's queue (`gc/freeze.rs`, `Core::freeze_late`): the
@@ -239,6 +243,34 @@ pub unsafe fn remembered_of(p: *const u8) -> *mut Remembered {
 }
 
 impl Block {
+    pub const FLAG_STICKY_LISTED: u8 = 1;
+    pub const FLAG_YOUNG_TRACKED: u8 = 2;
+
+    #[inline(always)]
+    pub fn is_sticky_listed(&self) -> bool {
+        self.sticky_listed & Self::FLAG_STICKY_LISTED != 0
+    }
+    #[inline(always)]
+    pub fn set_sticky_listed(&mut self, on: bool) {
+        if on {
+            self.sticky_listed |= Self::FLAG_STICKY_LISTED;
+        } else {
+            self.sticky_listed &= !Self::FLAG_STICKY_LISTED;
+        }
+    }
+    #[inline(always)]
+    pub fn is_young_tracked(&self) -> bool {
+        self.sticky_listed & Self::FLAG_YOUNG_TRACKED != 0
+    }
+    #[inline(always)]
+    pub fn set_young_tracked(&mut self, on: bool) {
+        if on {
+            self.sticky_listed |= Self::FLAG_YOUNG_TRACKED;
+        } else {
+            self.sticky_listed &= !Self::FLAG_YOUNG_TRACKED;
+        }
+    }
+
     /// The first object of block `b`. Address arithmetic: nothing is read.
     #[inline(always)]
     pub fn data_ptr(b: *mut Block) -> *mut u8 {
@@ -310,7 +342,27 @@ pub struct Heap {
     /// test knob for the refusal paths (`Core::alloc_object`'s "memory
     /// exhausted").
     pub refuse_chunks: bool,
+    /// Small/medium blocks that received allocations since the last
+    /// collection (each has [`Block::FLAG_YOUNG_TRACKED`] set). Minor sweeps
+    /// walk only these blocks instead of the entire heap.
+    pub young_blocks: Vec<*mut Block>,
+    /// Base addresses of large chunks allocated since the last collection.
+    /// Minor sweeps check only these chunks instead of all chunks.
+    pub young_large: Vec<usize>,
+    /// Bounded cache of recently-freed young large chunks (up to
+    /// `LARGE_CACHE_MAX_BYTES`) reused by `try_alloc_large` to avoid
+    /// repeated `mmap`/`munmap` + page-fault churn on steady-state large
+    /// temporaries. Flushed on every major collection and on `Heap::drop`.
+    pub large_cache: Vec<Chunk>,
+    pub large_cache_bytes: usize,
 }
+
+/// Maximum total bytes kept in `Heap::large_cache` between minor collections
+/// (bounded by the current vector-heap headroom, capped at 512 MiB, and
+/// flushed completely on every major collection and on `Heap::drop`).
+pub const LARGE_CACHE_MAX_BYTES: usize = 512 << 20;
+/// Maximum single chunk size eligible for `Heap::large_cache`.
+pub const LARGE_CACHE_MAX_CHUNK: usize = 32 << 20;
 
 impl Default for Heap {
     fn default() -> Self {
@@ -331,6 +383,11 @@ impl Drop for Heap {
             // may refer to it any more.
             unsafe { dealloc(c.base as *mut u8, c.layout()) }
         }
+        for c in self.large_cache.drain(..) {
+            // SAFETY: as above; cached chunks came from `try_new_chunk` and
+            // are not in `self.chunks`.
+            unsafe { dealloc(c.base as *mut u8, c.layout()) }
+        }
     }
 }
 
@@ -345,6 +402,35 @@ impl Heap {
             reserved: 0,
             refuse_chunks: false,
             remembered: std::ptr::null_mut(),
+            young_blocks: Vec::new(),
+            young_large: Vec::new(),
+            large_cache: Vec::new(),
+            large_cache_bytes: 0,
+        }
+    }
+
+    /// Release all chunks held in `large_cache` back to the OS.
+    pub fn flush_large_cache(&mut self) {
+        for c in self.large_cache.drain(..) {
+            // SAFETY: each cached chunk came from `try_new_chunk` and was
+            // removed from `self.chunks`.
+            unsafe { dealloc(c.base as *mut u8, c.layout()) }
+        }
+        self.large_cache_bytes = 0;
+    }
+
+    /// Record `b` in `young_blocks` once per collection cycle so minor sweeps
+    /// only visit blocks that received young allocations.
+    ///
+    /// # Safety
+    /// `b` must be an initialized block of this heap.
+    #[inline]
+    unsafe fn track_young_block(&mut self, b: *mut Block) {
+        // SAFETY: the caller's contract: `b` is an initialized block header.
+        let bb = unsafe { &mut *b };
+        if !bb.is_young_tracked() {
+            bb.set_young_tracked(true);
+            self.young_blocks.push(b);
         }
     }
 
@@ -359,6 +445,19 @@ impl Heap {
             return None;
         }
         let total = if large { min_payload.div_ceil(BLOCK).checked_mul(BLOCK)? } else { CHUNK_BYTES };
+        if large && !self.large_cache.is_empty() {
+            if let Some(pos) = self.large_cache.iter().position(|c| c.end - c.base == total) {
+                let c = self.large_cache.swap_remove(pos);
+                self.large_cache_bytes -= total;
+                let base = c.base;
+                let idx = self.chunks.partition_point(|ch| ch.base < base);
+                self.chunks.insert(idx, c);
+                self.min_addr = self.min_addr.min(base);
+                self.max_addr = self.max_addr.max(c.end);
+                self.reserved += total;
+                return Some((base as *mut u8, idx));
+            }
+        }
         let layout = chunk_layout(total)?;
         // SAFETY: `total` is not zero: a block, or a positive number of them
         // (`min_payload` includes the header area).
@@ -545,6 +644,8 @@ impl Heap {
             }
             if !found.is_null() {
                 cs.cur = found;
+                // SAFETY: `found` is an initialized block popped from `cs.blocks`.
+                unsafe { self.track_young_block(found) };
                 continue;
             }
             if let Some(b) = self.empty_pool.pop() {
@@ -554,13 +655,18 @@ impl Heap {
                 bb.owner = OWNER_NONE;
                 bb.class = ci as u8;
                 cs.cur = b;
+                // SAFETY: `b` is an initialized block from `empty_pool`.
+                unsafe { self.track_young_block(b) };
                 continue;
             }
             let Some(b) = self.fresh_block() else {
                 return std::ptr::null_mut();
             };
             // SAFETY: `fresh_block` returns an initialized, unclaimed block.
-            unsafe { (*b).class = ci as u8 };
+            unsafe {
+                (*b).class = ci as u8;
+                self.track_young_block(b);
+            }
             self.classes[ci].cur = b;
         }
     }
@@ -650,9 +756,12 @@ impl Heap {
         unsafe {
             *(base as *mut u64) = 0;
             *(base as *mut u64).add(1) = 0;
+            // +16: generational age for large chunks (0 = fresh, 1 = survived 1 minor GC, 2 = tenured).
+            *(base as *mut u64).add(2) = 0;
             *((base + REMEMBERED_OFF) as *mut *mut Remembered) = self.remembered;
             *((base + LARGE_CELLS_OFF) as *mut u64) = cells as u64;
         }
+        self.young_large.push(base);
         Some((base + DATA_OFF) as *mut u8)
     }
 
@@ -681,7 +790,7 @@ impl Heap {
             (*b).live_objects -= 1;
             if (*b).owner == OWNER_NONE && self.classes[ci].cur != b {
                 (*b).owner = OWNER_LIST;
-                (*b).sticky_listed = 1;
+                (*b).set_sticky_listed(true);
                 self.classes[ci].blocks.push(b);
             }
         }
