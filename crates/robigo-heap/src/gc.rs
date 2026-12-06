@@ -2457,8 +2457,10 @@ impl Core {
         unsafe { self.chars.insert(c) };
         // The first collection is always major (prunes the whole table), so
         // deferring young_chars tracking until after collection 0 avoids a
-        // 32 KiB allocation on startup (`--vanilla -e 1`).
-        if self.stats.collections > 0 {
+        // 32 KiB allocation on startup (`--vanilla -e 1`), and skipping it
+        // under torture/gc_move/ROBIGO_GC_GEN=0 avoids dead work when minor
+        // collections are disabled.
+        if self.stats.collections > 0 && self.gen_gc_enabled && !self.gc_move && !self.torture() {
             self.young_chars.push(c);
         }
         Ok(c)
@@ -2996,7 +2998,6 @@ impl Core {
             }
             // marks live beside the objects (the block's mark bitmap, a
             // large chunk's header word): marking never writes an object
-            let mut promote_barrier = true;
             let b = (p.0 as usize & !(BLOCK - 1)) as *mut Block;
             if (*b).magic == 0x524f4249474f4241 {
                 let g = (p.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
@@ -3007,32 +3008,67 @@ impl Core {
                 }
                 *w |= bit;
                 (*b).marked = (*b).marked.wrapping_add(1);
-            } else {
-                let m = (b as *mut u64).add(1);
-                let age = (b as *mut u64).add(2);
-                if self.in_minor_mark && *age < 2 {
-                    self.saw_young_large = true;
-                    if *m == self.epoch {
-                        return;
-                    }
-                    *m = self.epoch;
-                    // Still young (not yet tenured): do not arm BARRIER yet
-                    // so it cannot enter `old_dirty` and become dangling if it
-                    // dies in the next minor GC; `sweep_minor` arms BARRIER
-                    // when `age` reaches 2.
-                    promote_barrier = false;
-                } else {
-                    if *m >= self.full_epoch {
-                        return;
-                    }
-                    *m = self.epoch;
-                    if !self.in_minor_mark {
-                        *age = 2;
-                    }
+                if self.arm_barriers {
+                    self.promote_obj_barrier(p);
                 }
+                self.mark_stack.push(p);
+            } else {
+                self.mark_large_obj(p, b);
             }
-            if promote_barrier && self.arm_barriers && p.typ() != CHARSXP {
-                if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(p.typ(), VECSXP | STRSXP | EXPRSXP) {
+        }
+    }
+
+    /// Cold path of [`Core::mark_obj`] for large-chunk objects.
+    ///
+    /// # Safety
+    /// As for [`Core::mark_obj`]; `b` is the large chunk base for `p`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn mark_large_obj(&mut self, p: Sexp, b: *mut Block) {
+        // SAFETY: `b` is a live large chunk header (`+8` epoch, `+16` age).
+        unsafe {
+            let m = (b as *mut u64).add(1);
+            let age = (b as *mut u64).add(2);
+            let promote_barrier = if self.in_minor_mark && *age < 2 {
+                self.saw_young_large = true;
+                if *m == self.epoch {
+                    return;
+                }
+                *m = self.epoch;
+                // Still young (not yet tenured): do not arm BARRIER yet
+                // so it cannot enter `old_dirty` and become dangling if it
+                // dies in the next minor GC; `sweep_minor` arms BARRIER
+                // when `age` reaches 2.
+                false
+            } else {
+                if *m >= self.full_epoch {
+                    return;
+                }
+                *m = self.epoch;
+                if !self.in_minor_mark {
+                    *age = 2;
+                }
+                true
+            };
+            if promote_barrier && self.arm_barriers {
+                self.promote_obj_barrier(p);
+            }
+            self.mark_stack.push(p);
+        }
+    }
+
+    /// Arm the generational write barrier (or register in `unprotected_old` if
+    /// C may hold a writable payload pointer) when an object is newly marked.
+    ///
+    /// # Safety
+    /// `p` is a live mortal object of this heap during marking.
+    #[inline(never)]
+    unsafe fn promote_obj_barrier(&mut self, p: Sexp) {
+        // SAFETY: `p` is a live mortal object of this heap.
+        unsafe {
+            let ty = p.typ();
+            if ty != CHARSXP {
+                if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(ty, VECSXP | STRSXP | EXPRSXP) {
                     if p.flags() & flags::BARRIER != 0 {
                         p.set_flag_raw(flags::BARRIER, false);
                     }
@@ -3041,7 +3077,6 @@ impl Core {
                     p.set_flag_raw(flags::BARRIER, true);
                 }
             }
-            self.mark_stack.push(p);
         }
     }
 
@@ -3147,7 +3182,11 @@ impl Core {
     /// Only during a collection, on a mark stack of live objects whose
     /// fields contain live objects (the rules of the raw setters).
     unsafe fn trace(&mut self) {
-        let minor = self.in_minor_mark;
+        if self.in_minor_mark {
+            // SAFETY: the caller's contract.
+            unsafe { self.trace_minor() };
+            return;
+        }
         while let Some(p) = self.mark_stack.pop() {
             // SAFETY: the caller's contract: `p` is live, its fields are null
             // or live, and the marker reaches objects only through the edges
@@ -3158,11 +3197,27 @@ impl Core {
                     self.marked_chars += (p.gp() & gp::charsxp::CACHED != 0) as usize;
                     continue;
                 }
-                if minor {
-                    self.saw_young_large = false;
-                }
                 p.trace_fields(&mut Mark(self));
-                if minor && self.saw_young_large && p.flags() & flags::IMMORTAL == 0 {
+            }
+        }
+    }
+
+    /// Minor-collection trace loop: tracks parents pointing at non-tenured
+    /// (`age < 2`) large chunks so they stay in `old_dirty`.
+    ///
+    /// # Safety
+    /// As for [`Core::trace`], during a minor collection.
+    unsafe fn trace_minor(&mut self) {
+        while let Some(p) = self.mark_stack.pop() {
+            // SAFETY: as in `trace`.
+            unsafe {
+                if p.typ() == CHARSXP {
+                    self.marked_chars += (p.gp() & gp::charsxp::CACHED != 0) as usize;
+                    continue;
+                }
+                self.saw_young_large = false;
+                p.trace_fields(&mut Mark(self));
+                if self.saw_young_large && p.flags() & flags::IMMORTAL == 0 {
                     self.keep_dirty.push(p);
                 }
             }
