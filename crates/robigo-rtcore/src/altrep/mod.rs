@@ -175,6 +175,13 @@ impl Ref<'_> {
         // SAFETY: STRSXP ALTREP class method tables are AltstringMethods.
         unsafe { (c.sexp().std_data() as *const AltstringMethods).read() }
     }
+
+    fn altlist_methods(self) -> AltlistMethods {
+        let c = self.altrep_class();
+        assert!(c.sexptype() == RAWSXP);
+        // SAFETY: VECSXP ALTREP class method tables are AltlistMethods.
+        unsafe { (c.sexp().std_data() as *const AltlistMethods).read() }
+    }
 }
 
 /// `ALTREP_ERROR_IN_CLASS(msg, x)`'s message: `msg` with the class's and
@@ -311,6 +318,92 @@ impl Cx {
             _ => unreachable!(),
         };
         Ok(r)
+    }
+
+    /// GNU R's `ALTLIST_ELT(x, i)` for a package ALTREP list object.
+    // R: altrep.c:ALTLIST_ELT
+    pub fn altlist_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
+        let r = x.bind(self);
+        if !r.is_altrep() || r.sexptype() != VECSXP {
+            return Err(self.error("object is not an ALTLIST"));
+        }
+        let len = self.altrep_length(x)?;
+        if i >= len {
+            return Err(self.error(&format!("attempt access index {i}/{len} in VECTOR_ELT")));
+        }
+        let f = x.bind(self).altlist_methods().elt;
+        if f.is_null() {
+            let msg = error_in_class("no ALTLIST Elt method defined", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: single-threaded isolate capability `&mut Cx`; inhibit GC for
+        // the `ALTLIST_ELT` callback (matching GNU R `altrep.c:559`) and restore unconditionally.
+        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is a rooted ALTLIST and `i < len`; result is a live SEXP.
+        let res = unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) };
+        // SAFETY: matches the increment above.
+        unsafe { self.iso().core().gc_inhibit -= 1 };
+        let r = match res? {
+            crate::Native6::Word(p) => {
+                // SAFETY: `Elt` returned a live SEXP pointer of this isolate.
+                unsafe { Sexp::from_ptr(p as *mut u8) }
+            }
+            _ => unreachable!(),
+        };
+        Ok(r)
+    }
+
+    /// GNU R's `ALTRAW_ELT(x, i)` for a package ALTREP raw object.
+    // R: altrep.c:ALTRAW_ELT
+    pub fn altraw_elt(&mut self, x: Root<'_>, i: usize) -> RResult<u8> {
+        let r = x.bind(self);
+        if !r.is_altrep() || r.sexptype() != RAWSXP {
+            return Err(self.error("object is not an ALTRAW"));
+        }
+        let len = self.altrep_length(x)?;
+        if i >= len {
+            return Err(self.error(&format!("attempt access index {i}/{len} in ALTRAW_ELT")));
+        }
+        let f = x.bind(self).altvec_elt_method();
+        if f.is_null() {
+            let p = self.altvec_dataptr(x, false)? as *const u8;
+            // SAFETY: `p` is the materialized RAWSXP data pointer; `i < len`.
+            return Ok(unsafe { *p.add(i) });
+        }
+        let w = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `Rbyte (*)(SEXP, R_xlen_t)`; `x` is a rooted ALTRAW and `i < len`.
+        let v = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(v) => v as u8,
+            _ => unreachable!(),
+        };
+        Ok(v)
+    }
+
+    /// GNU R's `ALTCOMPLEX_ELT(x, i)` for a package ALTREP complex object.
+    // R: altrep.c:ALTCOMPLEX_ELT
+    pub fn altcomplex_elt(&mut self, x: Root<'_>, i: usize) -> RResult<robigo_heap::Rcomplex> {
+        let r = x.bind(self);
+        if !r.is_altrep() || r.sexptype() != CPLXSXP {
+            return Err(self.error("object is not an ALTCOMPLEX"));
+        }
+        let len = self.altrep_length(x)?;
+        if i >= len {
+            return Err(self.error(&format!("attempt access index {i}/{len} in ALTCOMPLEX_ELT")));
+        }
+        let f = x.bind(self).altvec_elt_method();
+        if f.is_null() {
+            let p = self.altvec_dataptr(x, false)? as *const robigo_heap::Rcomplex;
+            // SAFETY: `p` is the materialized CPLXSXP data pointer; `i < len`.
+            return Ok(unsafe { *p.add(i) });
+        }
+        let wx = x.bind(self).sexp().as_ptr() as usize;
+        // SAFETY: `f` is `Rcomplex (*)(SEXP, R_xlen_t)`; `x` is a rooted ALTCOMPLEX and `i < len`.
+        let [re, im] = match unsafe { self.call_native6(f, [wx, i, 0, 0, 0, 0], 1, Ret6::Complex) }? {
+            crate::Native6::Complex(c) => c,
+            _ => unreachable!(),
+        };
+        Ok(robigo_heap::Rcomplex { r: re, i: im })
     }
 
     /// GNU R's `ALTSTRING_SET_ELT(x, i, v)` for a package ALTREP object.

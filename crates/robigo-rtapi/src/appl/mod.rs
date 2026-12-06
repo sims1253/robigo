@@ -17,6 +17,7 @@ mod optim;
 mod uncmin;
 
 pub use integrate::{Rdqagi, Rdqags};
+pub(crate) use optim::OptStruct;
 pub use optim::{cgmin, lbfgsb, nmmin, samin, vmmin};
 pub use uncmin::{fdhess, optif9};
 
