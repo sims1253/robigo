@@ -1374,12 +1374,9 @@ enum MatprodMode {
 
 fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode> {
     let opt = crate::options::get_option(cx, s, b"matprod")?;
-    let Some(sv) = opt.bind(cx).as_vector::<Char<'_>>().filter(|v| !v.is_empty()) else {
-        return Ok(MatprodMode::Default);
-    };
-    Ok(match sv.get(0).bytes() {
-        b"internal" => MatprodMode::Internal,
-        b"blas" => MatprodMode::Blas,
+    Ok(match crate::options::matprod_name(cx, opt.bind(cx)) {
+        Some(b"internal") => MatprodMode::Internal,
+        Some(b"blas") => MatprodMode::Blas,
         _ => MatprodMode::Default,
     })
 }
@@ -1435,13 +1432,6 @@ fn csimple_ldouble(
 /// `symtcrossprod` when `sym`) of double matrices into `z`.
 // R: array.c:matprod, crossprod, tcrossprod, symcrossprod, symtcrossprod
 #[allow(clippy::too_many_arguments)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MatprodMode {
-    Default,
-    Blas,
-    Internal,
-}
-
 fn real_product(
     mode: MatprodMode,
     op: i32,

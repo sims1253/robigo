@@ -310,14 +310,24 @@ fn measure_text(s: &str, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
     MathBox { width: w, ascent: h * 0.8, descent: h * 0.2 }
 }
 
-fn measure_symbol(code: u8, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
+/// R `cetype_t::CE_SYMBOL` (`R_ext/GraphicsEngine.h`, `plotmath.c:1085`).
+const CE_SYMBOL: i32 = 5;
+/// Adobe Symbol (`fontface = 5`) byte code for the square-root radical.
+const SYM_RADICAL: u8 = 0xD6;
+
+fn symbol_gc(gc: &RGeGcontext) -> RGeGcontext {
     let mut sym_gc = *gc;
     sym_gc.fontface = 5;
+    sym_gc
+}
+
+fn measure_symbol(code: u8, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBox {
+    let sym_gc = symbol_gc(gc);
     let buf = [code, 0u8];
     // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
-    let w = unsafe { GEStrWidth(buf.as_ptr().cast(), 0, &sym_gc, dd) };
+    let w = unsafe { GEStrWidth(buf.as_ptr().cast(), CE_SYMBOL, &sym_gc, dd) };
     // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
-    let h = unsafe { GEStrHeight(buf.as_ptr().cast(), 0, &sym_gc, dd) };
+    let h = unsafe { GEStrHeight(buf.as_ptr().cast(), CE_SYMBOL, &sym_gc, dd) };
     MathBox { width: w, ascent: h * 0.8, descent: h * 0.2 }
 }
 
@@ -351,7 +361,7 @@ fn measure_node(node: &MathNode, gc: &RGeGcontext, dd: *mut GEDevDesc) -> MathBo
         }
         MathNode::Sqrt(body) => {
             let bb = measure_node(body, gc, dd);
-            let rad = measure_symbol(0xD6, gc, dd);
+            let rad = measure_symbol(SYM_RADICAL, gc, dd);
             MathBox { width: rad.width + bb.width, ascent: bb.ascent * 1.15, descent: bb.descent }
         }
         MathNode::Seq(items) => {
@@ -398,12 +408,11 @@ fn draw_node(
             b
         }
         MathNode::Symbol(code) => {
-            let mut sym_gc = *gc;
-            sym_gc.fontface = 5;
+            let sym_gc = symbol_gc(gc);
             let b = measure_symbol(*code, gc, dd);
             let buf = [*code, 0u8];
             // SAFETY: called outside `enter_leaf` with NUL-terminated Adobe Symbol byte.
-            unsafe { GEText(ox, oy, buf.as_ptr().cast(), 0, 0.0, 0.0, rot, &sym_gc, dd) };
+            unsafe { GEText(ox, oy, buf.as_ptr().cast(), CE_SYMBOL, 0.0, 0.0, rot, &sym_gc, dd) };
             b
         }
         MathNode::Frac(num, den, draw_bar) => {
@@ -438,7 +447,7 @@ fn draw_node(
             MathBox { width: bb.width + sb.width, ascent: bb.ascent, descent: bb.descent.max(shift + sb.descent) }
         }
         MathNode::Sqrt(body) => {
-            let rad = draw_node(&MathNode::Symbol(0xD6), ox, oy, cos_r, sin_r, rot, gc, dd);
+            let rad = draw_node(&MathNode::Symbol(SYM_RADICAL), ox, oy, cos_r, sin_r, rot, gc, dd);
             let (bx, by) = pt(rad.width, 0.0);
             let bb = draw_node(body, bx, by, cos_r, sin_r, rot, gc, dd);
             let (lx0, ly0) = pt(rad.width, bb.ascent * 1.1);
