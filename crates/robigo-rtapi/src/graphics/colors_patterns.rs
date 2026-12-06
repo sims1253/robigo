@@ -109,6 +109,32 @@ pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResu
     }
 }
 
+/// Call `ptr_col2name(col)` via `call_native6`.
+pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> {
+    let Some(f) = graphics_state(cx).ptr_col2name.get() else {
+        return Err(cx.error("package grDevices must be loaded"));
+    };
+    // SAFETY: `f` is `incol2name` registered by `grDevices`.
+    let res = unsafe { cx.call_native6(f as *const c_void, [col as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+    match res {
+        Native6::Word(w) => Ok(w as *const c_char),
+        _ => unreachable!(),
+    }
+}
+
+/// Call `ptr_str2col(s)` via `call_native6`.
+pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
+    let Some(f) = graphics_state(cx).ptr_str2col.get() else {
+        return Err(cx.error("package grDevices must be loaded"));
+    };
+    // SAFETY: `f` is `inR_GE_str2col` registered by `grDevices`.
+    let res = unsafe { cx.call_native6(f as *const c_void, [s as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)? };
+    match res {
+        Native6::Word(w) => Ok(w as c_uint),
+        _ => unreachable!(),
+    }
+}
+
 entry! {
     /// `Rf_RGBpar3(x, i, bg)`.
     // R: colors.c:RGBpar3
@@ -120,33 +146,13 @@ entry! {
     /// `Rf_col2name(col)`.
     // R: colors.c:col2name
     [1] fn Rf_col2name(col: c_uint) -> *const c_char => |cx, _s| {
-        let Some(f) = graphics_state(cx).ptr_col2name.get() else {
-            return Err(cx.error("package grDevices must be loaded"));
-        };
-        // SAFETY: `f` is `incol2name` registered by `grDevices`.
-        let res = unsafe {
-            cx.call_native6(f as *const c_void, [col as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)?
-        };
-        match res {
-            Native6::Word(w) => Ok(w as *const c_char),
-            _ => unreachable!(),
-        }
+        call_col2name(cx, col)
     }
 
     /// `R_GE_str2col(s)`.
     // R: colors.c:R_GE_str2col
     [1] fn R_GE_str2col(s: *const c_char) -> c_uint => |cx, _s| {
-        let Some(f) = graphics_state(cx).ptr_str2col.get() else {
-            return Err(cx.error("package grDevices must be loaded"));
-        };
-        // SAFETY: `f` is `inR_GE_str2col` registered by `grDevices`.
-        let res = unsafe {
-            cx.call_native6(f as *const c_void, [s as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)?
-        };
-        match res {
-            Native6::Word(w) => Ok(w as c_uint),
-            _ => unreachable!(),
-        }
+        call_str2col(cx, s)
     }
 
     // ---- patterns.c ---------------------------------------------------------

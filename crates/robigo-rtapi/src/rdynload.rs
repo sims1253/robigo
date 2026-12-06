@@ -109,6 +109,28 @@ impl DllInfo {
     pub fn force_symbols(&self) -> bool {
         self.force_symbols.get()
     }
+    /// Populate routines for a built-in pure-Rust base package (`R_registerRoutines`,
+    /// `R_useDynamicSymbols(dll, FALSE)`, `R_forceSymbols(dll, TRUE)`).
+    pub(crate) fn set_builtin_routines(&self, call: Routines, external: Routines) {
+        self.dynamic_lookup.set(false);
+        self.force_symbols.set(true);
+        let mut t = self.tables.borrow_mut();
+        t.call = call;
+        t.external = external;
+    }
+
+    /// The routines registered for interface `t` (none for `Any`). The
+    /// elements stay where they are while the record is loaded: a lookup
+    /// keeps their addresses.
+    fn routines(&self, t: SymType) -> std::cell::Ref<'_, [Routine]> {
+        std::cell::Ref::map(self.tables.borrow(), |tb| match t {
+            SymType::C => &*tb.c,
+            SymType::Call => &*tb.call,
+            SymType::Fortran => &*tb.fortran,
+            SymType::External => &*tb.external,
+            SymType::Any => &[],
+        })
+    }
 }
 
 /// Construct an in-process built-in [`DllInfo`] (`useDynamicSymbols = FALSE`,
@@ -127,21 +149,6 @@ pub(crate) fn builtin_dll(
     let dll = DllInfo::new(name.to_owned(), path, std::ptr::null_mut(), false, true);
     *dll.tables.borrow_mut() = Tables { c: mk(c), call: mk(call), fortran: Box::default(), external: mk(external) };
     dll
-}
-
-impl DllInfo {
-    /// The routines registered for interface `t` (none for `Any`). The
-    /// elements stay where they are while the record is loaded: a lookup
-    /// keeps their addresses.
-    fn routines(&self, t: SymType) -> std::cell::Ref<'_, [Routine]> {
-        std::cell::Ref::map(self.tables.borrow(), |tb| match t {
-            SymType::C => &*tb.c,
-            SymType::Call => &*tb.call,
-            SymType::Fortran => &*tb.fortran,
-            SymType::External => &*tb.external,
-            SymType::Any => &[],
-        })
-    }
 }
 
 /// An isolate's loaded objects (`LoadedDLL`, `CountDLL`), in load order,
@@ -283,7 +290,7 @@ fn do_fileexists_with_builtins(
         }
         let native = {
             let c = file.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
-            if c == cx.na_string() || !c.bytes().ends_with(b"/tools.so") {
+            if c == cx.na_string() || !(c.bytes().ends_with(b"/tools.so") || c.bytes().ends_with(b"/graphics.so")) {
                 continue;
             }
             let Ok(nat) = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) else {
@@ -292,7 +299,7 @@ fn do_fileexists_with_builtins(
             nat.into_owned()
         };
         let expanded = robigo_rt::connections::r_expand_file_name(cx, &native)?;
-        if crate::pkgs::tools::is_tools_dll(&expanded) {
+        if crate::pkgs::tools::is_tools_dll(&expanded) || crate::pkgs::graphics::is_graphics_dll(&expanded) {
             patch.push(i);
         }
     }
@@ -1177,6 +1184,20 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     }
 }
 
+fn init_builtin_pkg(cx: &mut Cx, name: &str, dll: &DllInfo) -> RResult<()> {
+    match name {
+        "graphics" => crate::pkgs::graphics::init(cx, dll),
+        _ => Err(cx.error(&format!("unknown built-in package '{name}'"))),
+    }
+}
+
+fn unload_builtin_pkg(cx: &mut Cx, name: &str) -> RResult<()> {
+    match name {
+        "graphics" => crate::pkgs::graphics::unload(cx),
+        _ => Ok(()),
+    }
+}
+
 /// `.Internal(dyn.load(x, local, now, DLLpath))`.
 // R: Rdynload.c:do_dynload, AddDLL, R_RegisterDLL
 fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -1201,6 +1222,9 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else if crate::pkgs::tools::is_tools_dll(path.as_bytes()) {
             list.push(Box::new(crate::pkgs::tools::register(path.clone())));
             Ok(list.len() - 1)
+        } else if crate::pkgs::graphics::is_graphics_dll(path.as_bytes()) {
+            list.push(Box::new(DllInfo::new("graphics".to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
+            Ok(usize::MAX)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
@@ -1251,21 +1275,32 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         // name's `.` is not valid in a symbol), called with the record
         // SAFETY: the record just pushed, loaded.
         let (name, h) = unsafe { ((*rec).name.clone(), (*rec).handle) };
-        let init = |n: &str| -> *mut c_void {
-            let Ok(s) = CString::new(format!("R_init_{n}")) else { return std::ptr::null_mut() };
-            // SAFETY: a live handle and a symbol name.
-            unsafe { libc::dlsym(h, s.as_ptr()) }
-        };
-        let mut f = init(&name);
-        if f.is_null() {
-            f = init(&name.replace('.', "_"));
-        }
-        if !f.is_null() {
-            // SAFETY: GNU R's contract for R_init_<name>: `void f(DllInfo *)`,
-            // a word argument returning nothing (Ret6::Word reads a register
-            // the callee may leave anything in, and the value is dropped).
-            // GNU R calls it directly, with no context: a hidden record.
-            unsafe { cx.call_native6(f, [rec as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word) }?;
+        if h.is_null() {
+            // SAFETY: built-in pure-Rust package record just pushed, loaded.
+            if let Err(err) = init_builtin_pkg(cx, &name, unsafe { &*rec }) {
+                let mut l = dlls(cx).list.borrow_mut();
+                if let Some(pos) = l.iter().position(|i| std::ptr::eq(&**i, rec)) {
+                    l.remove(pos);
+                }
+                return Err(err);
+            }
+        } else {
+            let init = |n: &str| -> *mut c_void {
+                let Ok(s) = CString::new(format!("R_init_{n}")) else { return std::ptr::null_mut() };
+                // SAFETY: a live handle and a symbol name.
+                unsafe { libc::dlsym(h, s.as_ptr()) }
+            };
+            let mut f = init(&name);
+            if f.is_null() {
+                f = init(&name.replace('.', "_"));
+            }
+            if !f.is_null() {
+                // SAFETY: GNU R's contract for R_init_<name>: `void f(DllInfo *)`,
+                // a word argument returning nothing (Ret6::Word reads a register
+                // the callee may leave anything in, and the value is dropped).
+                // GNU R calls it directly, with no context: a hidden record.
+                unsafe { cx.call_native6(f, [rec as usize, 0, 0, 0, 0, 0], 0, robigo_rtcore::Ret6::Word) }?;
+            }
         }
     }
     // SAFETY: loaded: R_init_<name> runs C that may load or unload others,
@@ -1280,6 +1315,10 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
 fn call_dll_unload(cx: &mut Cx, rec: *const DllInfo) -> RResult<()> {
     // SAFETY: a loaded record (the caller's).
     let info = unsafe { &*rec };
+    if info.handle.is_null() {
+        let name = info.name.clone();
+        return unload_builtin_pkg(cx, &name);
+    }
     let mut symbol = Found::of(SymType::Any);
     let f = dlsym(info, format!("R_unload_{}", info.name).as_bytes(), &mut symbol);
     if !f.is_null() {

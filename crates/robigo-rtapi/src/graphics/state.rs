@@ -50,6 +50,8 @@ pub struct GraphicsState {
     pub num_systems: Cell<c_int>,
     /// Stable address for `baseRegisterIndex` (initialized to -1).
     pub base_register_index: Box<Cell<c_int>>,
+    /// True while `replay_display_list` is replaying recorded operations.
+    pub replaying: Cell<bool>,
     /// Color callbacks registered by `grDevices::initPalette` via `Rg_set_col_ptrs`.
     pub ptr_rgb_par3: Cell<Option<FnRgbPar3>>,
     pub ptr_col2name: Cell<Option<FnCol2Name>>,
@@ -70,6 +72,7 @@ impl GraphicsState {
             systems: RefCell::new([None; MAX_GRAPHICS_SYSTEMS]),
             num_systems: Cell::new(0),
             base_register_index: Box::new(Cell::new(-1)),
+            replaying: Cell::new(false),
             ptr_rgb_par3: Cell::new(None),
             ptr_col2name: Cell::new(None),
             ptr_str2col: Cell::new(None),

@@ -267,3 +267,180 @@ fn sol_regression_tests_cover_all_fixes() {
     let tail = &bytes[bytes.len().saturating_sub(32)..];
     assert!(tail.windows(5).any(|w| w == b"%%EOF"), "PDF missing %%EOF trailer at end of file");
 }
+
+#[test]
+fn pure_rust_graphics_parity_and_gctorture() {
+    let expr = r#"
+        # 1. Registered routines & DLL metadata (pure-Rust graphics built-in, no dlopen)
+        rr <- getDLLRegisteredRoutines("graphics")
+        stopifnot(length(rr$.Call) == 4L, length(rr$.External) == 33L)
+        dll <- getLoadedDLLs()[["graphics"]]
+        stopifnot(!is.null(dll), identical(dll[["dynamicLookup"]], FALSE))
+
+        f <- tempfile(fileext = ".pdf")
+        pdf(f, encoding = "ISOLatin1")
+
+        # 2. par() defaults, mutations, and restoration
+        stopifnot(identical(par("mar"), c(5.1, 4.1, 4.1, 2.1)))
+        stopifnot(identical(par("oma"), c(0, 0, 0, 0)))
+        stopifnot(identical(par("mfrow"), c(1L, 1L)))
+        stopifnot(identical(par("pty"), "m"), identical(par("bty"), "o"))
+        stopifnot(identical(par("page"), TRUE))
+        op <- par(mar = c(4, 3, 2, 1), mfrow = c(2, 2), lty = "dashed", lend = "butt", ljoin = "bevel")
+        stopifnot(identical(par("mar"), c(4, 3, 2, 1)), identical(par("mfrow"), c(2L, 2L)))
+        stopifnot(identical(par("lty"), "dashed"), identical(par("lend"), "butt"), identical(par("ljoin"), "bevel"))
+        par(op)
+        stopifnot(identical(par("mar"), c(5.1, 4.1, 4.1, 2.1)))
+
+        # 3. plot, grconvertX/Y, strwidth/strheight match GNU R 4.6.2
+        plot(1:10, (1:10)^2, main = "Title", sub = "Sub", xlab = "X", ylab = "Y")
+        stopifnot(max(abs(par("usr") - c(0.64, 10.36, -2.96, 103.96))) < 1e-12)
+        cx <- grconvertX(c(1, 5, 10), "user", "ndc")
+        stopifnot(max(abs(cx - c(0.147619047619, 0.486243386243, 0.909523809524))) < 1e-9)
+        cy <- grconvertY(c(1, 50, 100), "user", "inches")
+        stopifnot(max(abs(cy - c(1.211111111111, 3.575869809203, 5.988888888889))) < 1e-9)
+        stopifnot(abs(strwidth("hello", "inches") - 0.352) < 1e-6)
+        stopifnot(abs(strheight("hello", "inches") - 0.119666666667) < 1e-6)
+
+        # 4. hist / C_BinCount
+        h <- hist(c(1, 1.5, 2, 2.5, 3, 5, 7, 8, 9, 10), plot = FALSE)
+        stopifnot(identical(h$counts, c(3L, 2L, 1L, 2L, 2L)))
+        stopifnot(identical(h$breaks, c(0, 2, 4, 6, 8, 10)))
+
+        # 5. persp 4x4 VT matrix matches GNU R 4.6.2
+        x <- seq(-1, 1, length.out = 5)
+        y <- seq(-1, 1, length.out = 5)
+        z <- outer(x, y, function(a, b) a^2 + b^2)
+        vt <- persp(x, y, z, theta = 30, phi = 25, expand = 0.6, col = "lightblue", shade = 0.5)
+        expected_vt <- c(
+            0.866025403784, 0.500000000000, 0.000000000000, 0.000000000000,
+            -0.211309130870, 0.365998150771, 0.543784672222, -0.543784672222,
+            0.453153893518, -0.784885567221, 0.253570957044, -2.985621764613,
+            -0.453153893518, 0.784885567221, -0.253570957044, 3.985621764613
+        )
+        stopifnot(identical(dim(vt), c(4L, 4L)))
+        stopifnot(max(abs(as.numeric(vt) - expected_vt)) < 1e-9)
+
+        # 6. filled.contour, image, contour, symbols, arrows, segments, polypath, rasterImage, clip, dendrogram
+        filled.contour(x, y, z)
+        image(x, y, z)
+        contour(x, y, z)
+        plot(1:5, 1:5)
+        symbols(1:3, 1:3, circles = c(0.2, 0.3, 0.4), inches = 0.3, add = TRUE)
+        symbols(1:2, 1:2, squares = c(0.2, 0.3), inches = 0.2, add = TRUE)
+        symbols(1:2, 1:2, rectangles = matrix(c(0.2, 0.3, 0.4, 0.5), 2, 2), inches = 0.2, add = TRUE)
+        arrows(1, 1, 4, 4)
+        segments(1, 5, 5, 1)
+        polypath(c(1, 2, 2, 1), c(1, 1, 2, 2), col = "pink")
+        rasterImage(as.raster(matrix(c("red", "blue", "green", "yellow"), 2, 2)), 2, 2, 3, 3)
+        clip(1.5, 4.5, 1.5, 4.5)
+        plot(stats::hclust(stats::dist(1:5)))
+
+        # 7. xspline exact point count and coordinates matching GNU R 4.6.2 (48 points on [0,4]x[0,4])
+        plot(c(0, 4), c(0, 4), type = "n")
+        xs <- xspline(c(1, 2, 3), c(1, 3, 2), shape = 1, draw = FALSE)
+        stopifnot(identical(length(xs$x), 48L), identical(length(xs$y), 48L))
+        stopifnot(abs(xs$x[2] - 1.000467) < 1e-5, abs(xs$x[47] - 2.999282) < 1e-5)
+
+        # 8. locator() on non-interactive PDF returns NULL; identify() validates args
+        stopifnot(is.null(locator(1)))
+        err_id <- tryCatch(identify(1:4, 1:4, n = NA_integer_), error = conditionMessage)
+        stopifnot(grepl("invalid number of points in identify", err_id, fixed = TRUE))
+
+        # 9. filled.contour rejects non-increasing levels
+        err_fc <- tryCatch(
+            .External(graphics:::C_filledcontour, x, y, z, c(1, 3, 2), c("red", "blue")),
+            error = conditionMessage
+        )
+        stopifnot(grepl("strictly increasing", err_fc, fixed = TRUE))
+
+        # 10. C_BinCount rejects empty breaks
+        err_bc <- tryCatch(
+            .Call(graphics:::C_BinCount, 1:3, numeric(0), TRUE, TRUE),
+            error = conditionMessage
+        )
+        stopifnot(grepl("negative length vectors are not allowed", err_bc, fixed = TRUE))
+
+        # 11. options(warn = 2) propagates warning errors from par()
+        old_w <- options(warn = 2)
+        err_w <- tryCatch(par(foobar = 1), error = conditionMessage)
+        options(old_w)
+        stopifnot(grepl("foobar", err_w, fixed = TRUE))
+
+        # 12. Corrupted GPar snapshots (invalid GUnit or zeroed numrows/numcols) are rejected cleanly
+        bad_snap <- recordPlot()
+        for (k in seq_along(bad_snap)) {
+            if (is.raw(bad_snap[[k]]) && identical(attr(bad_snap[[k]], "pkgName"), "graphics")) {
+                bad_snap[[k]][] <- as.raw(0xff)
+            }
+        }
+        err_snap <- tryCatch(replayPlot(bad_snap), error = conditionMessage)
+        stopifnot(grepl("Incompatible graphics state", err_snap, fixed = TRUE))
+
+        zero_snap <- recordPlot()
+        for (k in seq_along(zero_snap)) {
+            if (is.raw(zero_snap[[k]]) && identical(attr(zero_snap[[k]], "pkgName"), "graphics")) {
+                zero_snap[[k]][] <- as.raw(0x00)
+            }
+        }
+        err_zsnap <- tryCatch(replayPlot(zero_snap), error = conditionMessage)
+        stopifnot(grepl("Incompatible graphics state", err_zsnap, fixed = TRUE))
+
+        # 12b. replayPlot() after recorded locator() and identify() with display list enabled
+        dev.control(displaylist = "enable")
+        plot(1:4, 1:4)
+        invisible(locator(1))
+        invisible(identify(1:4, 1:4, plot = TRUE))
+        loc_snap <- recordPlot()
+        replayPlot(loc_snap)
+
+        # 12c. replayPlot() succeeds for mfrow > 200 (layout == 0)
+        op_mf <- par(mar = c(0, 0, 0, 0), mfrow = c(201, 1))
+        plot.new()
+        mf_snap <- recordPlot()
+        replayPlot(mf_snap)
+        par(op_mf)
+
+        # 13. gctorture(TRUE) safety across par, plot, recordPlot, replayPlot, persp, xspline
+        gctorture(TRUE)
+        op2 <- par(col = "red", lwd = 2)
+        plot(1:4, 4:1)
+        snap <- recordPlot()
+        replayPlot(snap)
+        invisible(persp(x, y, z))
+        invisible(xspline(c(1, 2, 3), c(1, 3, 2), shape = 1, draw = FALSE))
+        par(op2)
+        gctorture(FALSE)
+
+        dev.off()
+        stopifnot(file.info(f)$size > 5000)
+
+        # 14. plot.new() on too-small PDF raises "figure margins too large"
+        f_small <- tempfile(fileext = ".pdf")
+        pdf(f_small, width = 1, height = 1)
+        err_mar <- tryCatch(plot.new(), error = conditionMessage)
+        dev.off()
+        stopifnot(grepl("figure margins too large", err_mar, fixed = TRUE))
+
+        # 15. stem() negative & decimal parity
+        stem(c(-12.3, -1.5, -0.2, 0.1, 1.2, 1.8, 2.5, 15.4))
+
+        # 16. Repeated unload/reload of built-in graphics.so cleans up system registration
+        f_rel <- tempfile(fileext = ".pdf")
+        pdf(f_rel)
+        gpath <- getLoadedDLLs()[["graphics"]][["path"]]
+        for (iter in seq_len(30L)) {
+            dyn.unload(gpath)
+            dyn.load(gpath)
+        }
+        dev.off()
+        cat("OK\n")
+    "#;
+    let (out, err, status) = run_rt(expr);
+    assert_eq!(status, Some(0), "stderr:\n{err}\nstdout:\n{out}");
+    assert!(out.contains("-1 | 2"), "stdout:\n{out}");
+    assert!(out.contains("-0 | 20"), "stdout:\n{out}");
+    assert!(out.contains(" 0 | 0123"), "stdout:\n{out}");
+    assert!(out.contains(" 1 | 5"), "stdout:\n{out}");
+    assert!(out.ends_with("OK\n"), "stderr:\n{err}\nstdout:\n{out}");
+}

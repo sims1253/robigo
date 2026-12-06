@@ -216,6 +216,177 @@ fn trace_contour_level(x: &[f64], y: &[f64], z: &[f64], nx: usize, ny: usize, le
     paths
 }
 
+pub(crate) fn g_pretty_impl(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32) -> RResult<()> {
+    ge_pretty(cx, lo, up, ndiv)
+}
+
+pub(crate) fn g_axis_pars_impl(cx: &mut Cx, min: &mut f64, max: &mut f64, n: &mut i32, log: bool) -> RResult<()> {
+    let swap = *min > *max;
+    if swap {
+        std::mem::swap(min, max);
+    }
+    if log {
+        if *max > 308.0 {
+            *max = 308.0;
+            if *min > *max {
+                *min = *max;
+            }
+        }
+        if *min < -307.0 {
+            *min = -307.0;
+            if *max < *min {
+                *max = *min;
+            }
+        }
+        *min = 10.0f64.powf(*min);
+        *max = 10.0f64.powf(*max);
+        gl_pretty(cx, min, max, n)?;
+    } else {
+        ge_pretty(cx, min, max, n)?;
+    }
+    if swap {
+        std::mem::swap(min, max);
+    }
+    Ok(())
+}
+
+pub(crate) fn create_at_vector_vals(
+    cx: &mut Cx,
+    ax: &[f64; 3],
+    usr: Option<[f64; 2]>,
+    nint: i32,
+    logflag: bool,
+) -> RResult<Vec<f64>> {
+    if !logflag || ax[2] < 0.0 {
+        if !ax[2].is_finite() || ax[2].abs() > 1_000_000.0 {
+            return Err(cx.error(&format!("invalid 'axp[2]' = {} in CreateAtVector", ax[2])));
+        }
+        let n = (ax[2].abs() + 0.25) as usize;
+        let dn = (n.max(1)) as f64;
+        let rng = ax[1] - ax[0];
+        let mut v = Vec::with_capacity(n + 1);
+        if !rng.is_finite() {
+            let r_step = ax[1] / dn - ax[0] / dn;
+            if !r_step.is_finite() {
+                return Err(cx.error("invalid 'axp[0]' or 'axp[1]'"));
+            }
+            let small = r_step.abs() / 100.0;
+            for i in 0..=n {
+                let a_i = ax[0] + (i as f64) * r_step;
+                v.push(if a_i.abs() < small { 0.0 } else { a_i });
+            }
+        } else {
+            let small = rng.abs() / 100.0 / dn;
+            for i in 0..=n {
+                let a_i = ax[0] + (i as f64 / dn) * rng;
+                v.push(if a_i.abs() < small { 0.0 } else { a_i });
+            }
+        }
+        Ok(v)
+    } else {
+        let (mut a0, mut a1) = (ax[0], ax[1]);
+        let [mut umin, mut umax] = usr.unwrap_or([a0, a1]);
+        let mut reversed = false;
+        if umin > umax {
+            reversed = a0 > a1;
+            if reversed {
+                std::mem::swap(&mut umin, &mut umax);
+                std::mem::swap(&mut a0, &mut a1);
+            } else {
+                return Err(cx.error("protocol error CreateAtVector"));
+            }
+        }
+        if (umin * (1.0 - 1e-12)).abs() > 0.0 {
+            umin *= 1.0 - 1e-12;
+        }
+        if (umax * (1.0 + 1e-12)).abs() <= f64::MAX {
+            umax *= 1.0 + 1e-12;
+        }
+        if a0 <= 0.0 {
+            return Err(cx.error(&format!("CreateAtVector [log-axis()]: axp[0] = {a0} < 0!")));
+        }
+        let mode = (ax[2] + 0.5) as i32;
+        let mut v = Vec::new();
+        match mode {
+            1 => {
+                let i_exp = (a1.log10().floor() - a0.log10().ceil() + 0.25) as i32;
+                let mut ne = i_exp / nint.max(1);
+                let d0_span = umax.log10() - a0.log10();
+                if ne < 1 {
+                    ne = 1;
+                } else {
+                    while ne > 1 && (nint * ne) as f64 > d0_span {
+                        ne -= 1;
+                    }
+                }
+                let k = 1 + ne / 308;
+                if k > 1 {
+                    ne = k * (ne / k);
+                }
+                let d1 = d0_span - (nint * ne) as f64;
+                let mut dn = if d1 > 5.0 { a0 * 10.0f64.powf((d1 / 2.0).floor()) } else { a0 };
+                let step = 10.0f64.powf((ne as f64) / (k as f64));
+                while dn < umax && dn.is_finite() && v.len() < 10000 {
+                    v.push(dn);
+                    for _ in 0..k {
+                        dn *= step;
+                    }
+                }
+            }
+            2 => {
+                let mut dn = a0;
+                if 0.5 * dn >= umin {
+                    v.push(0.5 * dn);
+                }
+                while dn <= umax && dn.is_finite() && v.len() < 10000 {
+                    v.push(dn);
+                    if 5.0 * dn <= umax {
+                        v.push(5.0 * dn);
+                    }
+                    dn *= 10.0;
+                }
+            }
+            3 => {
+                let mut dn = a0;
+                if 0.2 * dn >= umin {
+                    v.push(0.2 * dn);
+                }
+                if 0.5 * dn >= umin {
+                    v.push(0.5 * dn);
+                }
+                while dn <= umax && dn.is_finite() && v.len() < 10000 {
+                    v.push(dn);
+                    if 2.0 * dn <= umax {
+                        v.push(2.0 * dn);
+                    }
+                    if 5.0 * dn <= umax {
+                        v.push(5.0 * dn);
+                    }
+                    dn *= 10.0;
+                }
+            }
+            _ => {
+                return Err(cx.error(&format!("invalid 'axp[3]' = {} in CreateAtVector", ax[2])));
+            }
+        }
+        if reversed {
+            v.reverse();
+        }
+        Ok(v)
+    }
+}
+
+pub(crate) fn trace_contour_level_pub(
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    nx: usize,
+    ny: usize,
+    level: f64,
+) -> Vec<(Vec<f64>, Vec<f64>)> {
+    trace_contour_level(x, y, z, nx, ny, level)
+}
+
 entry! {
     /// `Rf_GPretty(lo, up, ndiv)`.
     // R: graphics.c:GPretty
@@ -225,7 +396,7 @@ entry! {
         }
         // SAFETY: caller's output pointers.
         let (mut l, mut u, mut n) = unsafe { (*lo, *up, *ndiv) };
-        ge_pretty(cx, &mut l, &mut u, &mut n)?;
+        g_pretty_impl(cx, &mut l, &mut u, &mut n)?;
         // SAFETY: caller's output pointers.
         unsafe {
             *lo = l;
@@ -249,32 +420,7 @@ entry! {
         }
         // SAFETY: caller's pointers.
         let (mut mn, mut mx, mut nd) = unsafe { (*min, *max, *n) };
-        let swap = mn > mx;
-        if swap {
-            std::mem::swap(&mut mn, &mut mx);
-        }
-        if log != 0 {
-            if mx > 308.0 {
-                mx = 308.0;
-                if mn > mx {
-                    mn = mx;
-                }
-            }
-            if mn < -307.0 {
-                mn = -307.0;
-                if mx < mn {
-                    mx = mn;
-                }
-            }
-            mn = 10.0f64.powf(mn);
-            mx = 10.0f64.powf(mx);
-            gl_pretty(cx, &mut mn, &mut mx, &mut nd)?;
-        } else {
-            ge_pretty(cx, &mut mn, &mut mx, &mut nd)?;
-        }
-        if swap {
-            std::mem::swap(&mut mn, &mut mx);
-        }
+        g_axis_pars_impl(cx, &mut mn, &mut mx, &mut nd, log != 0)?;
         // SAFETY: caller's pointers.
         unsafe {
             *min = mn;

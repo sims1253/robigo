@@ -211,12 +211,8 @@ for f in axis_scales.c chull.c devices.c init.c stubs.c colors.c clippath.c patt
     -I"$tmp/include" -I"$lib/grDevices/src" -c "$lib/grDevices/src/$f" -o "$tmp/build/grDevices/${f%.c}.o"
 done
 "$cc" -shared -o "$tmp/library/grDevices/libs/grDevices.so" "$tmp/build/grDevices"/*.o -lz -lm
-mkdir -p "$tmp/build/graphics" "$tmp/library/graphics/libs"
-for f in init.c base.c graphics.c par.c plot.c plot3d.c stem.c; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$src/src/main" -I"$lib/graphics/src" -c "$lib/graphics/src/$f" -o "$tmp/build/graphics/${f%.c}.o"
-done
-"$cc" -shared -o "$tmp/library/graphics/libs/graphics.so" "$tmp/build/graphics"/*.o -lm
+# graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
+mkdir -p "$tmp/library/graphics/libs"
 # R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)
 mkdir -p "$tmp/build/stats" "$tmp/library/stats/libs"
 for f in init.c kmeans.c \

@@ -19,6 +19,8 @@ pub const GE_COPY_STATE: c_int = 3;
 pub const GE_SAVE_SNAPSHOT_STATE: c_int = 4;
 pub const GE_RESTORE_SNAPSHOT_STATE: c_int = 5;
 pub const GE_RESTORE_STATE: c_int = 6;
+pub const GE_CHECK_PLOT: c_int = 7;
+pub const GE_SCALE_PS: c_int = 8;
 
 // R_GE_lineend
 pub const GE_ROUND_CAP: c_int = 1;
