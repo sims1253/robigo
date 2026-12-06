@@ -347,11 +347,14 @@ impl InStream {
             Source::Memory => Err("read error".into()),
             Source::File => Err("read failed".into()),
             Source::Conn(c, text) => {
-                let st = self.conn.as_mut().expect("a connection's stream");
-                if let Some(m) = &st.error {
+                if let Some(m) = &self.conn.as_ref().expect("a connection's stream").error {
                     return Err(m.clone());
                 }
-                st.gz_borrowed = 0;
+                // Return any unconsumed gz read-ahead tail before draining or
+                // reading further so `need` re-reads it cleanly and an error or
+                // active mark never strands untracked borrowed bytes.
+                self.return_buffered(cx);
+                let st = self.conn.as_mut().expect("a connection's stream");
                 if self.marks == 0 && self.pos > 0 {
                     if self.pos == self.data.len() {
                         self.data.clear();
@@ -444,6 +447,9 @@ impl InStream {
     #[cold]
     #[inline(never)]
     fn raise(&mut self, cx: &mut Cx, all: bool) -> RResult<()> {
+        // R warning/message handlers may run below and inspect the connection,
+        // so rewind any borrowed gz read-ahead first.
+        self.return_buffered(cx);
         let Source::Conn(n, _) = self.src else { return Ok(()) };
         let pos = self.pos;
         let Some(st) = self.conn.as_mut() else { return Ok(()) };

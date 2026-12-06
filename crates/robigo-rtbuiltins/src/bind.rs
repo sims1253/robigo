@@ -416,20 +416,31 @@ fn string_answer(
     out: Out<'_>,
 ) -> RResult<()> {
     if all_str {
-        return cx.build(out, |cx| {
+        return cx.build_with(out, |cx| {
             let mut r: FreshVec<'_, Char<'_>> = cx.alloc_vector(n)?;
             let mut k = 0usize;
-            let _ = visit_top::<()>(cx, input, &mut |it| {
-                let _ = leaves(cx, it.value, &mut |leaf| {
-                    if let View::Str(sv) = leaf.view() {
-                        r.copy_from(k, sv);
-                        k += sv.len();
+            let res = visit_top::<Fill>(cx, input, &mut |it| {
+                leaves(cx, it.value, &mut |leaf| {
+                    match leaf.view() {
+                        View::Str(sv) => {
+                            r.copy_from(k, sv);
+                            k += sv.len();
+                        }
+                        // `all_str` only checks SEXPTYPE (STRSXP); a nested
+                        // package ALTREP string has `View::Alt` and must not
+                        // be silently skipped.
+                        _ => return Err(Fill::Type(type_to_char(leaf), "StringAnswer")),
                     }
                     Ok(())
-                });
-                Ok(())
+                })
             });
-            Ok(r.finish().into())
+            match res {
+                Ok(()) => Ok(Built::done(r.finish())),
+                Err(Fill::Gc(e)) => Err(e),
+                Err(Fill::Type(t, who)) => {
+                    Ok(Built::fail(Diag::error_call(Some(call), format!("type '{t}' is unimplemented in '{who}'"))))
+                }
+            }
         });
     }
     cx.fill_strings(out, n, |cx, fill| {
