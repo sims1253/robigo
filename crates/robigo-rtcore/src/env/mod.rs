@@ -2077,27 +2077,57 @@ impl Cx {
         Ok(())
     }
 
-    /// Append a binding to an unhashed `eval(expr, list(...))` frame, keeping
-    /// duplicate tags in order as GNU R's `NewEnvironment` does so `rm()` of
-    /// the first exposes the next.
+    /// Populate a fresh unhashed `eval(expr, list(...))` environment with
+    /// `items` in pairlist order:
+    /// - slots are allocated in forward order so duplicate tags keep their
+    ///   first-wins lookup order and `rm()` of the first exposes the next;
+    /// - definition stamps are assigned descending (`n, n-1, ..., 1`) with
+    ///   the frame counter advanced to `n + 1` so `ls(sorted = FALSE)` and
+    ///   `names()` list in pairlist order and later `defineVar` calls prepend
+    ///   ahead of the initial list.
     // R: eval.c:do_eval -> memory.c:NewEnvironment
     #[cold]
     #[inline(never)]
-    pub fn append_eval_binding(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
-        let s = expect_sym(sym.bind(self));
-        let v = value.bind(self).sexp();
+    pub fn define_eval_bindings(&mut self, items: &[(Root<'_>, Root<'_>)], rho: Root<'_>) -> RResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let n = items.len();
+        if n > MAX_SLOTS {
+            return Err(self.error(&format!(
+                "robigo: an environment of more than {MAX_SLOTS} variables beyond its frame's shape is not implemented \
+                 yet"
+            )));
+        }
         let r = expect_env(rho.bind(self));
-        self.iso().check_owns(s);
-        self.iso().check_owns(v);
         self.iso().check_owns(r);
-        self.slot_insert_inner(sym, value, rho, false)?;
-        let iso = self.iso();
-        let (s, v, r) = (sym.bind(self).sexp(), value.bind(self).sexp(), rho.bind(self).sexp());
-        // SAFETY: rooted, live.
+        // SAFETY: `r` is a live ENVSXP rooted in `rho`.
         unsafe {
-            if fn_like(iso, v) {
-                bump(iso, r, s);
+            assert!(
+                layout::is_slots(r) && layout::capacity(r) == 0 && frame::overflow_live(r, self.iso().nil) == 0,
+                "robigo: define_eval_bindings requires a fresh empty unhashed frame"
+            );
+        }
+        for (i, &(sym, value)) in items.iter().enumerate() {
+            let s = expect_sym(sym.bind(self));
+            let v = value.bind(self).sexp();
+            self.iso().check_owns(s);
+            self.iso().check_owns(v);
+            let stamp = (n - i) as u32;
+            self.slot_insert_inner(sym, value, rho, false, Some(stamp))?;
+            let iso = self.iso();
+            let (s, v, r) = (sym.bind(self).sexp(), value.bind(self).sexp(), rho.bind(self).sexp());
+            // SAFETY: rooted, live.
+            unsafe {
+                if fn_like(iso, v) {
+                    bump(iso, r, s);
+                }
             }
+        }
+        let r = rho.bind(self).sexp();
+        // SAFETY: `r` is a live unhashed slot frame rooted in `rho`; `n <= MAX_SLOTS < u32::MAX`.
+        unsafe {
+            layout::set_counter(r, n as u32 + 1);
         }
         Ok(())
     }
@@ -2106,10 +2136,17 @@ impl Cx {
     /// `sym`, else an overflow slot (the block is made, or replaced by a
     /// larger one, first). Stamped as the newest binding.
     fn slot_insert(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>) -> RResult<()> {
-        self.slot_insert_inner(sym, value, rho, true)
+        self.slot_insert_inner(sym, value, rho, true, None)
     }
 
-    fn slot_insert_inner(&mut self, sym: Root<'_>, value: Root<'_>, rho: Root<'_>, reuse: bool) -> RResult<()> {
+    fn slot_insert_inner(
+        &mut self,
+        sym: Root<'_>,
+        value: Root<'_>,
+        rho: Root<'_>,
+        reuse: bool,
+        stamp: Option<u32>,
+    ) -> RResult<()> {
         let iso = self.iso();
         let (s, r) = (sym.bind(self).sexp(), rho.bind(self).sexp());
         // SAFETY: rooted, live.
@@ -2156,7 +2193,12 @@ impl Cx {
         let iso = self.iso();
         let (s, v, r) = (sym.bind(self).sexp(), value.bind(self).sexp(), rho.bind(self).sexp());
         // SAFETY: an unbound slot of the rooted frame `r`, keyed by `s`.
-        unsafe { frame::bind(r, slot, s, v, iso.nil) };
+        unsafe {
+            match stamp {
+                Some(st) => frame::bind_with_stamp(slot, s, v, st),
+                None => frame::bind(r, slot, s, v, iso.nil),
+            }
+        };
         Ok(())
     }
 

@@ -1381,9 +1381,7 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                     }
                     out
                 };
-                for (sym, val) in items {
-                    cx.append_eval_binding(sym, val, e)?;
-                }
+                cx.define_eval_bindings(&items, e)?;
                 e
             }
             INTSXP | REALSXP => {
