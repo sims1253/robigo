@@ -520,7 +520,7 @@ pub fn do_oldclass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     crate::util::check1arg(cx, args, call, "x")?;
     let x = args.get(cx, 0);
     if x.is_s4()
-        && let Some(s3) = get_value(x, b".S3Class")
+        && let Some(s3) = get_value(x, b".S3Class").filter(|v| v.sexptype() != NILSXP)
     {
         out.set(cx, s3);
         return Ok(());

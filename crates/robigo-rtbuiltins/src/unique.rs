@@ -2102,8 +2102,10 @@ pub fn do_rowsum<const IS_DF: bool>(
         // R: unique.c:rowsum — calls HashTableSetup(uniqueg) directly before DoHashing/HashLookup
         let ty = uniqueg.bind(cx).sexptype();
         if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP) {
-            let tname = crate::util::type2char(ty);
-            return Err(cx.error(&format!("unimplemented type '{tname}' in 'HashTableSetup'")));
+            return Err(cx.error(&format!(
+                "unimplemented type '{}' in 'HashTableSetup'\n",
+                crate::util::type_to_char(uniqueg.bind(cx))
+            )));
         }
         let matches = s.capture(cx, |cx, o| {
             if g.bind(cx).sexptype() == ty {

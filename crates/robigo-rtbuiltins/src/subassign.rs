@@ -305,6 +305,7 @@ pub fn subassign_type_fix(
     stretch: usize,
     level: u8,
     call: Root<'_>,
+    env: Root<'_>,
 ) -> RResult<i32> {
     let (tx, ty) = (x.bind(cx).sexptype() as i32, y.bind(cx).sexptype() as i32);
     let which = 100 * tx + ty;
@@ -343,7 +344,47 @@ pub fn subassign_type_fix(
             }
         }
         1025 | 1325 | 1425 | 1525 | 1625 | 2425 => {
-            return Err(util::not_yet(cx, Some(call), "'as.vector' dispatch on an object in subassignment"));
+            // R: subassign.c:SubassignTypeFix: dispatch_asvector on an object RHS
+            const AS_VECTOR: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("as.vector");
+            if y.bind(cx).is_object() {
+                let dispatched = cx.scope(|cx, s| {
+                    // R: subassign.c:dispatch_asvector passes list2(y, mkString("any"))
+                    let mode = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let c = cx.mk_char(b"any", robigo_rtcore::Encoding::Native)?;
+                            let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                            v.set(0, c);
+                            Ok(v.finish().into())
+                        })
+                    })?;
+                    let a = s.args(cx, &[y.bind(cx), mode.bind(cx)], None);
+                    let o = s.out(cx);
+                    let r = o.root();
+                    match crate::coerce::dispatch_or_eval(cx, &AS_VECTOR, call, a, env, o)? {
+                        robigo_rtcore::Dispatched::Done => {
+                            y.replace_from(cx, r);
+                            Ok(true)
+                        }
+                        robigo_rtcore::Dispatched::Default(_) => Ok(false),
+                    }
+                })?;
+                if dispatched {
+                    return subassign_type_fix(cx, x, y, stretch, level, call, env);
+                }
+                // R: subassign.c:dispatch_asvector leaves `y` as the DispatchOrEval
+                // argument pairlist (`LISTSXP`) when no method is found.
+                let msg = format!(
+                    "incompatible types (from {} to pairlist) in subassignment type fix",
+                    type_to_char(x.bind(cx)),
+                );
+                return Err(cx.error(&msg));
+            }
+            let msg = format!(
+                "incompatible types (from {} to {}) in subassignment type fix",
+                type_to_char(x.bind(cx)),
+                type_to_char(y.bind(cx))
+            );
+            return Err(cx.error(&msg));
         }
         _ => {
             let msg = format!(
@@ -428,7 +469,7 @@ fn assign_loop(idx: &Subscript, ny: usize, mut f: impl FnMut(usize, usize)) {
 /// by the caller) assigned `y` at the positions of the subscript `s`; the
 /// root then holds the result.
 // R: subassign.c:VectorAssign
-fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>) -> RResult<()> {
+fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     // the simple scalar case
     {
         let (xv, sv, yv) = (x.bind(cx), s.bind(cx), y.bind(cx));
@@ -460,20 +501,20 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
     if subscript::is_matrix_index(x.bind(cx), s.bind(cx)) {
         return cx.scope(|cx, sc| {
             let m = sc.capture(cx, |cx, o| subscript::matrix_index(cx, x, s, Some(call), None, o))?;
-            vector_assign_by(cx, call, x, m, y)
+            vector_assign_by(cx, call, x, m, y, env)
         });
     }
-    vector_assign_by(cx, call, x, s, y)
+    vector_assign_by(cx, call, x, s, y, env)
 }
 
 /// [`vector_assign`] by the subscript `s` (after the matrix-index case).
-fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>) -> RResult<()> {
+fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, None)?;
     let n = idx.len();
     if rlength(cx, y.bind(cx)) > 1 && idx.iter().any(|ii| ii == NA_IDX) {
         return Err(cx.error("NAs are not allowed in subscripted assignments"));
     }
-    let which = subassign_type_fix(cx, x, y, idx.stretch, 1, call)?;
+    let which = subassign_type_fix(cx, x, y, idx.stretch, 1, call, env)?;
     if n == 0 {
         return Ok(());
     }
@@ -662,8 +703,9 @@ fn array_assign_elements(
     y: Root<'_>,
     flat: Vec<i64>,
     what: &str,
+    env: Root<'_>,
 ) -> RResult<()> {
-    let which = subassign_type_fix(cx, x, y, 0, 1, call)?;
+    let which = subassign_type_fix(cx, x, y, 0, 1, call, env)?;
     if flat.is_empty() {
         return Ok(());
     }
@@ -689,7 +731,14 @@ fn array_assign_elements(
 /// `MatrixAssign(call, rho, x, s, y)`: `x[i, j] <- y` of the matrix in root
 /// `x` (made unique by the caller), each subscript along its extent.
 // R: subassign.c:MatrixAssign
-fn matrix_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, subs: &[Root<'_>], y: Root<'_>) -> RResult<()> {
+fn matrix_assign(
+    cx: &mut Cx,
+    call: Root<'_>,
+    x: Root<'_>,
+    subs: &[Root<'_>],
+    y: Root<'_>,
+    env: Root<'_>,
+) -> RResult<()> {
     if !is_matrix(x.bind(cx)) {
         return Err(cx.error("incorrect number of subscripts on matrix"));
     }
@@ -707,14 +756,21 @@ fn matrix_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, subs: &[Root<'_>], y:
             flat.push(if ii == NA_IDX || jj == NA_IDX { NA_IDX } else { ii + (jj - 1) * nr });
         }
     }
-    array_assign_elements(cx, call, x, y, flat, "matrix")
+    array_assign_elements(cx, call, x, y, flat, "matrix", env)
 }
 
 /// `ArrayAssign(call, rho, x, s, y)`: `x[i, j, k, ...] <- y` of the array
 /// in root `x` (made unique by the caller), the first subscript varying
 /// fastest.
 // R: subassign.c:ArrayAssign
-fn array_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, subs: &[Root<'_>], y: Root<'_>) -> RResult<()> {
+fn array_assign(
+    cx: &mut Cx,
+    call: Root<'_>,
+    x: Root<'_>,
+    subs: &[Root<'_>],
+    y: Root<'_>,
+    env: Root<'_>,
+) -> RResult<()> {
     let Some(dims) = attrib::dims(x.bind(cx)).map(<[i32]>::to_vec).filter(|d| d.len() == subs.len()) else {
         return Err(cx.error("incorrect number of subscripts"));
     };
@@ -757,7 +813,7 @@ fn array_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, subs: &[Root<'_>], y: 
             }
         }
     }
-    array_assign_elements(cx, call, x, y, flat, "array")
+    array_assign_elements(cx, call, x, y, flat, "array", env)
 }
 
 /// `PairToVectorList(x)` into root `x`.
@@ -822,7 +878,7 @@ fn make_local(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, x: Root<'_>) -> RResult
 /// `do_subassign_dflt`: `[<-`'s default method. The window holds `x`, the
 /// subscripts and the value (last).
 // R: subassign.c:do_subassign_dflt, SubAssignArgs
-pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
     if n < 2 {
         return Err(cx.error("SubAssignArgs: invalid number of arguments"));
@@ -859,13 +915,13 @@ pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | EXPRSXP | VECSXP | RAWSXP => match nsubs {
                 0 => {
                     let m = s.root(cx, cx.missing_arg());
-                    vector_assign(cx, call, x, m, y)?
+                    vector_assign(cx, call, x, m, y, env)?
                 }
-                1 => vector_assign(cx, call, x, args.root(1), y)?,
-                2 => matrix_assign(cx, call, x, &[args.root(1), args.root(2)], y)?,
+                1 => vector_assign(cx, call, x, args.root(1), y, env)?,
+                2 => matrix_assign(cx, call, x, &[args.root(1), args.root(2)], y, env)?,
                 _ => {
                     let subs: Vec<Root<'_>> = (1..n - 1).map(|i| args.root(i)).collect();
-                    array_assign(cx, call, x, &subs, y)?
+                    array_assign(cx, call, x, &subs, y, env)?
                 }
             },
             // errorNotSubsettable(x)
@@ -900,7 +956,7 @@ fn delete_one(cx: &mut Cx, x: Root<'_>, which: i64, out: Out<'_>) -> RResult<()>
 /// `do_subassign2_dflt`: `[[<-`'s default method. The window holds `x`,
 /// the subscripts and the value (last).
 // R: subassign.c:do_subassign2_dflt
-pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
     if n < 2 {
         return Err(cx.error("SubAssignArgs: invalid number of arguments"));
@@ -1069,7 +1125,7 @@ pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
                 (o + pos[0]) as usize
             };
             let old_x = s.root(cx, x.bind(cx));
-            let which = subassign_type_fix(cx, x, y, stretch, 2, call)?;
+            let which = subassign_type_fix(cx, x, y, stretch, 2, call, env)?;
             match which {
                 1010 => cx.edit_pair::<Lgl, Lgl, _>(x, y, |px, py| px[offset] = py[0])?,
                 1310 => cx.edit_pair::<i32, Lgl, _>(x, y, |px, py| px[offset] = py[0].0)?,

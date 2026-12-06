@@ -861,6 +861,10 @@ pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 *p = (n - 1 - i) as i64;
             }
         } else {
+            // R: array.c:1738: LENGTH(perm) on a non-vector hits R_BadLongVector.
+            if !crate::attrib::is_vector(perm.bind(cx)) {
+                return Err(cx.error("long vectors not supported yet: array.c:1738"));
+            }
             let plen = crate::coerce::xlength(perm.bind(cx));
             if plen != n {
                 return Err(cx.error(&format!("'perm' is of wrong length {plen} (!= {n})")));
@@ -1310,11 +1314,64 @@ fn cmay_have_nan_or_inf(x: &[Rcomplex]) -> bool {
     false
 }
 
-/// The C99 `xij * yjk` of the simple complex loops (libgcc's
-/// `__muldc3`).
-#[inline(always)]
-fn cmul(a: Rcomplex, b: Rcomplex) -> Rcomplex {
-    crate::kernel::complex::ctimes(a, b)
+/// The C99 `xij * yjk` of the simple complex loops (`CMATPROD_BODY` /
+/// `CCROSSPROD_BODY` / `CTCROSSPROD_BODY`), preserving GNU R's NaN payload
+/// selection and `__muldc3` infinity recovery.
+// R: array.c:simple_cmatprod, simple_ccrossprod, simple_tccrossprod
+#[inline]
+fn cmul_matprod(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
+    let re = a.r * b.r - a.i * b.i;
+    let im = a.r * b.i + a.i * b.r;
+    if re.is_nan() && im.is_nan() { cmul_matprod_nonfinite(a, b, reverse) } else { Rcomplex { r: re, i: im } }
+}
+
+#[cold]
+#[inline(never)]
+fn cmul_matprod_nonfinite(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
+    let (mut ar, mut ai, mut br, mut bi) = (a.r, a.i, b.r, b.i);
+    let products = [ar * br, ai * bi, ar * bi, ai * br];
+    let mut result = Rcomplex { r: products[0] - products[1], i: products[2] + products[3] };
+    if result.r.is_nan() && result.i.is_nan() {
+        if reverse {
+            std::mem::swap(&mut ar, &mut br);
+            std::mem::swap(&mut ai, &mut bi);
+        }
+        let mul_b = |x: f64, y: f64| {
+            if y.is_nan() { f64::from_bits(y.to_bits() | (1_u64 << 51)) } else { x * y }
+        };
+        let ac = mul_b(ar, br);
+        let bc = mul_b(ai, br);
+        result.r = if ac.is_nan() { ac } else { ac - mul_b(ai, bi) };
+        result.i = if bc.is_nan() { bc } else { bc + mul_b(bi, ar) };
+        let mut recover = false;
+        let normalize = |v: f64| (if v.is_infinite() { 1.0_f64 } else { 0.0_f64 }).copysign(v);
+        let zero_nan = |v: f64| if v.is_nan() { 0.0_f64.copysign(v) } else { v };
+        if ar.is_infinite() || ai.is_infinite() {
+            ar = normalize(ar);
+            ai = normalize(ai);
+            br = zero_nan(br);
+            bi = zero_nan(bi);
+            recover = true;
+        }
+        if br.is_infinite() || bi.is_infinite() {
+            br = normalize(br);
+            bi = normalize(bi);
+            ar = zero_nan(ar);
+            ai = zero_nan(ai);
+            recover = true;
+        }
+        if !recover && products.iter().any(|v| v.is_infinite()) {
+            ar = zero_nan(ar);
+            ai = zero_nan(ai);
+            br = zero_nan(br);
+            bi = zero_nan(bi);
+            recover = true;
+        }
+        if recover {
+            result = Rcomplex { r: f64::INFINITY * (ar * br - ai * bi), i: f64::INFINITY * (ar * bi + ai * br) };
+        }
+    }
+    result
 }
 
 /// One of the three products' simple loops (array.c's `MATPROD_BODY`,
@@ -1348,6 +1405,7 @@ fn csimple(
     y: &[Rcomplex],
     z: &mut [Rcomplex],
     (ni, nk, nj, ldz): (usize, usize, usize, usize),
+    reverse: bool,
     xi: impl Fn(usize, usize) -> usize,
     yi: impl Fn(usize, usize) -> usize,
 ) {
@@ -1355,7 +1413,7 @@ fn csimple(
         for k in 0..nk {
             let (mut sr, mut si) = (0.0, 0.0);
             for j in 0..nj {
-                let p = cmul(x[xi(i, j)], y[yi(j, k)]);
+                let p = cmul_matprod(x[xi(i, j)], y[yi(j, k)], reverse);
                 sr = add(sr, p.r);
                 si = add(si, p.i);
             }
@@ -1556,11 +1614,11 @@ fn complex_product(
     }
     let nonfinite = mode != MatprodMode::Blas && (cmay_have_nan_or_inf(x) || cmay_have_nan_or_inf(y));
     match op {
-        0 if nonfinite => csimple(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+        0 if nonfinite => csimple(x, y, z, (nrx, ncy, ncx, nrx), false, |i, j| i + j * nrx, |j, k| j + k * nry),
         0 => blas::zgemm(Trans::NN, (nrx, ncy, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
-        1 if nonfinite => csimple(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+        1 if nonfinite => csimple(x, y, z, (ncx, ncy, nrx, ncx), false, |i, j| j + i * nrx, |j, k| j + k * nry),
         1 => blas::zgemm(Trans::TN, (ncx, ncy, nrx), x, nrx, y, nry, z, ncx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
-        _ if nonfinite => csimple(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+        _ if nonfinite => csimple(x, y, z, (nrx, nry, ncx, nrx), true, |i, j| i + j * nrx, |j, k| k + j * nry),
         _ => blas::zgemm(Trans::NT, (nrx, nry, ncx), x, nrx, y, nry, z, nrx, |c| (c.r, c.i), |r, i| Rcomplex { r, i }),
     }
 }
@@ -1637,6 +1695,9 @@ pub fn do_matprod<const OP: i32>(
             1 => (ncx, ncy),
             _ => (nrx, nry),
         };
+        if (ar as f64) * (ac as f64) > R_XLEN_T_MAX {
+            return Err(cx.error("allocMatrix: too many elements specified"));
+        }
         let mode = matprod_mode(cx, s)?;
         cx.build(out, |cx| {
             let (xv, yv) = (x.bind(cx), y.bind(cx));

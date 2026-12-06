@@ -1,7 +1,7 @@
 //! The hypergeometric distribution: dhyper.c, phyper.c, qhyper.c and
 //! rhyper.c.
 
-use super::binom::dbinom_raw;
+use super::binom::{dbinom_raw, dbinom_raw_462};
 use super::gamma::lfastchoose;
 use super::rand::rbinom;
 use super::rng::Rng;
@@ -9,6 +9,15 @@ use super::*;
 
 /// R: nmath/dhyper.c:dhyper
 pub fn dhyper(x: f64, r: f64, b: f64, n: f64, give_log: bool) -> f64 {
+    dhyper_with::<false>(x, r, b, n, give_log)
+}
+
+/// R 4.6.2: nmath/dhyper.c:dhyper (uses R 4.6.2 `dbinom_raw` / `bd0`).
+pub fn dhyper_462(x: f64, r: f64, b: f64, n: f64, give_log: bool) -> f64 {
+    dhyper_with::<true>(x, r, b, n, give_log)
+}
+
+fn dhyper_with<const R462: bool>(x: f64, r: f64, b: f64, n: f64, give_log: bool) -> f64 {
     if x.is_nan() || r.is_nan() || b.is_nan() || n.is_nan() {
         return x + r + b + n;
     }
@@ -34,9 +43,10 @@ pub fn dhyper(x: f64, r: f64, b: f64, n: f64, give_log: bool) -> f64 {
     }
     let p = n / (r + b);
     let q = (r + b - n) / (r + b);
-    let p1 = dbinom_raw(x, r, p, q, give_log);
-    let p2 = dbinom_raw(n - x, b, p, q, give_log);
-    let p3 = dbinom_raw(n, r + b, p, q, give_log);
+    let dbinom = if R462 { dbinom_raw_462 } else { dbinom_raw };
+    let p1 = dbinom(x, r, p, q, give_log);
+    let p2 = dbinom(n - x, b, p, q, give_log);
+    let p3 = dbinom(n, r + b, p, q, give_log);
     if give_log { p1 + p2 - p3 } else { p1 * p2 / p3 }
 }
 
@@ -59,6 +69,15 @@ fn pdhyper(mut x: f64, nr: f64, nb: f64, n: f64, log_p: bool) -> f64 {
 
 /// R: nmath/phyper.c:phyper
 pub fn phyper(x: f64, nr: f64, nb: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+    phyper_with::<false>(x, nr, nb, n, lower_tail, log_p)
+}
+
+/// R 4.6.2: nmath/phyper.c:phyper (uses R 4.6.2 `dhyper`).
+pub fn phyper_462(x: f64, nr: f64, nb: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+    phyper_with::<true>(x, nr, nb, n, lower_tail, log_p)
+}
+
+fn phyper_with<const R462: bool>(x: f64, nr: f64, nb: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     if x.is_nan() || nr.is_nan() || nb.is_nan() || n.is_nan() {
         return x + nr + nb + n;
     }
@@ -82,7 +101,7 @@ pub fn phyper(x: f64, nr: f64, nb: f64, n: f64, lower_tail: bool, log_p: bool) -
     if x >= nr || x >= n {
         return r_dt_1(lower_tail, log_p);
     }
-    let d = dhyper(x, nr, nb, n, log_p);
+    let d = dhyper_with::<R462>(x, nr, nb, n, log_p);
     if (!log_p && d == 0.0) || (log_p && d == ML_NEGINF) {
         return r_dt_0(lower_tail, log_p);
     }

@@ -1055,7 +1055,7 @@ pub fn do_math3<const CODE: i32>(
         7 => math3_1(cx, sa, sb, sc, args.root(3), nd::dcauchy, out),
         8 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nd::pcauchy, out),
         9 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nd::qcauchy, out),
-        10 => math3_1(cx, sa, sb, sc, args.root(3), fdist::df, out),
+        10 => math3_1(cx, sa, sb, sc, args.root(3), fdist::df_462, out),
         11 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), fdist::pf, out),
         12 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), fdist::qf, out),
         13 => math3_1(cx, sa, sb, sc, args.root(3), pgamma::dgamma, out),
@@ -1287,8 +1287,8 @@ pub fn do_math4<const CODE: i32>(
     }
     let (sa, sb, sc, sd) = (args.root(0), args.root(1), args.root(2), args.root(3));
     match CODE {
-        1 => math4_1(cx, sa, sb, sc, sd, args.root(4), hyper::dhyper, out),
-        2 => math4_2(cx, sa, sb, sc, sd, args.root(4), args.root(5), hyper::phyper, out),
+        1 => math4_1(cx, sa, sb, sc, sd, args.root(4), hyper::dhyper_462, out),
+        2 => math4_2(cx, sa, sb, sc, sd, args.root(4), args.root(5), hyper::phyper_462, out),
         3 => math4_2(cx, sa, sb, sc, sd, args.root(4), args.root(5), hyper::qhyper, out),
         4 => math4_1(cx, sa, sb, sc, sd, args.root(4), nbeta::dnbeta, out),
         5 => math4_2(cx, sa, sb, sc, sd, args.root(4), args.root(5), nbeta::pnbeta, out),

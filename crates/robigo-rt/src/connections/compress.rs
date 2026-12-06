@@ -341,20 +341,64 @@ pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                 })
             }
             4 => {
-                // xz / legacy lzma
-                let mut buf = Vec::new();
-                let stream = if subtype == 1 {
-                    liblzma::stream::Stream::new_lzma_decoder(536_870_912)
-                } else {
-                    liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
+                // R: connections.c:do_memDecompress (case 4: xz / legacy lzma)
+                let mut outlen = from.len().saturating_mul(3).max(64);
+                loop {
+                    let mut stream = match if subtype == 1 {
+                        liblzma::stream::Stream::new_lzma_decoder(536_870_912)
+                    } else {
+                        liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
+                    } {
+                        Ok(s) => s,
+                        Err(e) => break Err(format!("cannot initialize lzma decoder, error {}", e as i32)),
+                    };
+                    let mut buf = vec![0u8; outlen];
+                    let res = stream.process(from, &mut buf, liblzma::stream::Action::Finish);
+                    let consumed = stream.total_in() as usize;
+                    let produced = stream.total_out() as usize;
+                    if consumed < from.len() {
+                        match res {
+                            // R: connections.c:7382: grow output buffer on LZMA_OK or
+                            // LZMA_BUF_ERROR (mapped to Status::MemNeeded by liblzma-rs).
+                            Ok(liblzma::stream::Status::Ok | liblzma::stream::Status::MemNeeded) => {
+                                outlen = outlen.saturating_mul(2);
+                                continue;
+                            }
+                            Ok(liblzma::stream::Status::StreamEnd) => {
+                                // LZMA_STREAM_END = 1
+                                break Err(format!(
+                                    "internal error 1 in memDecompress(type = \"xz\") at {}",
+                                    from.len() - consumed
+                                ));
+                            }
+                            Ok(liblzma::stream::Status::GetCheck) => {
+                                // LZMA_GET_CHECK = 3
+                                break Err(format!(
+                                    "internal error 3 in memDecompress(type = \"xz\") at {}",
+                                    from.len() - consumed
+                                ));
+                            }
+                            Err(e) => {
+                                let code = match e {
+                                    liblzma::stream::Error::Mem => 5,
+                                    liblzma::stream::Error::MemLimit => 6,
+                                    liblzma::stream::Error::Format => 7,
+                                    liblzma::stream::Error::Options => 8,
+                                    liblzma::stream::Error::Data => 9,
+                                    liblzma::stream::Error::Program => 11,
+                                    _ => 9,
+                                };
+                                break Err(format!(
+                                    "internal error {code} in memDecompress(type = \"xz\") at {}",
+                                    from.len() - consumed
+                                ));
+                            }
+                        }
+                    } else {
+                        buf.truncate(produced);
+                        break Ok(buf);
+                    }
                 }
-                .map_err(|e| format!("cannot initialize lzma decoder, error {}", e as i32));
-                stream.and_then(|stream| {
-                    let mut dec = liblzma::read::XzDecoder::new_stream(from, stream);
-                    dec.read_to_end(&mut buf)
-                        .map(|_| buf)
-                        .map_err(|_| "internal error in memDecompress(type = \"xz\")".to_string())
-                })
             }
             6 => {
                 // zstd

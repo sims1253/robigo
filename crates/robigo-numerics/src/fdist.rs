@@ -1,12 +1,21 @@
 //! The F distribution: df.c, pf.c, qf.c.
 
 use super::beta::{pbeta, qbeta};
-use super::binom::dbinom_raw;
+use super::binom::{dbinom_raw, dbinom_raw_462};
 use super::pgamma::{dgamma, pchisq, qchisq};
 use super::*;
 
 /// R: nmath/df.c:df
 pub fn df(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
+    df_with::<false>(x, m, n, give_log)
+}
+
+/// R 4.6.2: nmath/df.c:df (uses R 4.6.2 `dbinom_raw` / `bd0`).
+pub fn df_462(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
+    df_with::<true>(x, m, n, give_log)
+}
+
+fn df_with<const R462: bool>(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
     if x.is_nan() || m.is_nan() || n.is_nan() {
         return x + m + n;
     }
@@ -38,13 +47,14 @@ pub fn df(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
     let mut f = 1.0 / (n + x * m);
     let q = n * f;
     let p = x * m * f;
+    let dbinom = if R462 { dbinom_raw_462 } else { dbinom_raw };
     let dens;
     if m >= 2.0 {
         f = m * q / 2.0;
-        dens = dbinom_raw((m - 2.0) / 2.0, (m + n - 2.0) / 2.0, p, q, give_log);
+        dens = dbinom((m - 2.0) / 2.0, (m + n - 2.0) / 2.0, p, q, give_log);
     } else {
         f = m * m * q / (2.0 * p * (m + n));
-        dens = dbinom_raw(m / 2.0, (m + n) / 2.0, p, q, give_log);
+        dens = dbinom(m / 2.0, (m + n) / 2.0, p, q, give_log);
     }
     if give_log { f.ln() + dens } else { f * dens }
 }

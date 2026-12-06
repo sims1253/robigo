@@ -1903,7 +1903,10 @@ pub fn do_dflt_warn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if m.sexptype() != STRSXP || m.len() != Some(1) {
         return Err(cx.error("bad error message"));
     }
-    let msg = robigo_rtbuiltins::coerce::text(m.as_vector::<Char<'_>>().unwrap().get(0)).bytes().to_vec();
+    let c = m.as_vector::<Char<'_>>().unwrap().get(0);
+    let msg = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(c.bytes()))
+        .into_owned();
     let ecall = args.root(1);
     let ec = (ecall.bind(cx).sexptype() != NILSXP).then_some(ecall);
     vwarningcall_dflt(cx, ec, &msg)?;
@@ -1919,7 +1922,10 @@ pub fn do_dflt_stop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     if m.sexptype() != STRSXP || m.len() != Some(1) {
         return Err(cx.error("bad error message"));
     }
-    let msg = robigo_rtbuiltins::coerce::text(m.as_vector::<Char<'_>>().unwrap().get(0)).bytes().to_vec();
+    let c = m.as_vector::<Char<'_>>().unwrap().get(0);
+    let msg = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(c.bytes()))
+        .into_owned();
     let ecall = args.root(1);
     let ec = (ecall.bind(cx).sexptype() != NILSXP).then_some(ecall);
     Err(verrorcall_dflt(cx, ec, &msg))

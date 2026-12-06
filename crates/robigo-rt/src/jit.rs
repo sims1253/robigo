@@ -926,11 +926,13 @@ pub fn do_envirgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let res = out.root();
     out.set(cx, args.get(cx, 0));
     cx.scope(|cx, sc| {
-        let env = sc.root(cx, args.get(cx, 1));
-        let et = env.bind(cx).sexptype();
-        if et == OBJSXP && env.bind(cx).is_s4() {
-            return Err(cx.error("robigo: 'environment<-' with an S4 object (R_getS4DataSlot) is not implemented yet"));
+        let mut env = sc.root(cx, args.get(cx, 1));
+        if env.bind(cx).sexptype() == OBJSXP && env.bind(cx).is_s4() {
+            if let Some(e) = robigo_rtbuiltins::attrib::simple_as_environment(env.bind(cx)) {
+                env = sc.root(cx, e);
+            }
         }
+        let et = env.bind(cx).sexptype();
         let (is_env, is_null) = (et == ENVSXP, et == NILSXP);
         let st = res.bind(cx).sexptype();
         if st == CLOSXP && (is_env || is_null) {
