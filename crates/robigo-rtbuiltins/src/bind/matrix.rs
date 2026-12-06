@@ -36,8 +36,8 @@ fn dim2(u: Ref<'_>) -> Option<(usize, usize)> {
 }
 
 /// `length(u)`.
-fn length(u: Ref<'_>) -> usize {
-    crate::coerce::xlength(u)
+fn length(cx: &Cx, u: Ref<'_>) -> usize {
+    crate::builtin::length(cx, u).unwrap_or_else(|| crate::coerce::xlength(u))
 }
 
 /// `getAttrib(u, R_DimNamesSymbol)` when it is a list of two (GNU R's
@@ -134,7 +134,7 @@ fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
                 let (r, c) = dim2(u).unwrap();
                 if cbind { r } else { c }
             } else {
-                length(u)
+                length(cx, u)
             };
             n > 0
         })
@@ -159,12 +159,12 @@ fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
                 _ => {}
             }
             if cbind { cols += other } else { rows += other }
-        } else if length(u) >= lenmin {
+        } else if length(cx, u) >= lenmin {
             if cbind {
-                rows = rows.max(length(u));
+                rows = rows.max(length(cx, u));
                 cols += 1;
             } else {
-                cols = cols.max(length(u));
+                cols = cols.max(length(cx, u));
                 rows += 1;
             }
         }
@@ -191,7 +191,7 @@ fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
                 }
             }
         } else {
-            let k = length(u);
+            let k = length(cx, u);
             if !warned && k > 0 && (k > ext || ext % k != 0) {
                 warned = true;
                 let msg = if cbind {
@@ -205,7 +205,7 @@ fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
                 have_this = true;
             }
             let u = a.value.bind(cx);
-            nnames = nnames.max(attrib::names(u).map_or(0, length));
+            nnames = nnames.max(attrib::names(u).map_or(0, |nm| length(cx, nm)));
         }
     }
     if mnames != 0 || nnames == ext {
@@ -232,7 +232,7 @@ fn coerced<'s>(
     for a in args {
         let u = a.value.bind(cx);
         let mat = is_matrix(u);
-        if !(mat || length(u) >= lenmin) {
+        if !(mat || length(cx, u) >= lenmin) {
             v.push(None);
             continue;
         }
@@ -415,12 +415,12 @@ fn do_cbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
                                     j += 1;
                                 }
                             }
-                        } else if length(u) >= p.lenmin {
+                        } else if length(cx, u) >= p.lenmin {
                             let un = attrib::names(u);
                             if p.have_rnames
                                 && rn.is_none()
                                 && let Some(un) = un
-                                && length(un) == p.rows
+                                && length(cx, un) == p.rows
                             {
                                 rn = Some(un);
                             }
@@ -514,12 +514,12 @@ fn do_rbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
                                     }
                                 }
                             }
-                        } else if length(u) >= p.lenmin {
+                        } else if length(cx, u) >= p.lenmin {
                             let un = attrib::names(u);
                             if p.have_cnames
                                 && cn.is_none()
                                 && let Some(un) = un
-                                && length(un) == p.cols
+                                && length(cx, un) == p.cols
                             {
                                 cn = Some(un);
                             }

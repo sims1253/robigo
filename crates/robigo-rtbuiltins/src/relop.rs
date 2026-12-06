@@ -6,7 +6,7 @@
 //! oracle's `C.UTF-8`), comparing a call (GNU R deparses it), and
 //! `_R_COMPARE_LANG_OBJECTS` other than its default.
 
-use crate::arith::{MISMATCH, Shape, Side, binary_shape, set_ts, ts_late_error};
+use crate::arith::{MISMATCH, Shape, Side, binary_shape, dim_late_error, set_ts, ts_late_error};
 use crate::attrib::{self, Attrs};
 use crate::coerce::{Strings, coerce_vector};
 use crate::kernel::relop::{self as k, NA_LOGICAL, RelOp};
@@ -67,7 +67,28 @@ pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'
             return Err(cx.error_call(Some(call), &msg));
         }
         if x.bind(cx).sexptype() == LANGSXP || y.bind(cx).sexptype() == LANGSXP {
-            return Err(not_yet(cx, Some(call), "comparing a call (it deparses the call)"));
+            // R: relop.c:do_relop_dflt — deparses LANGSXP with DEFAULTDEPARSE | DIGITS17 (1089 | 512)
+            return cx.scope(|cx, s| {
+                let deparse_lang = |cx: &mut Cx, r: Root<'_>, o: Out<'_>| -> RResult<()> {
+                    let bytes = match cx.deparse1line(r.bind(cx), 1089 | 512) {
+                        Ok(b) => b,
+                        Err(m) => return Err(cx.error_call(Some(call), &m)),
+                    };
+                    cx.build(o, |cx| {
+                        let enc = if bytes.is_ascii() {
+                            robigo_rtcore::Encoding::Native
+                        } else {
+                            robigo_rtcore::Encoding::Utf8
+                        };
+                        cx.mk_string(&bytes, enc)
+                    })
+                };
+                let x =
+                    if x.bind(cx).sexptype() == LANGSXP { s.capture(cx, |cx, o| deparse_lang(cx, x, o))? } else { x };
+                let y =
+                    if y.bind(cx).sexptype() == LANGSXP { s.capture(cx, |cx, o| deparse_lang(cx, y, o))? } else { y };
+                relop_dflt(cx, op, call, x, y, out)
+            });
         }
     }
     let vec_ok = |r: Ref<'_>| matches!(r.sexptype(), NILSXP | SYMSXP) || attrib::is_vector(r);
@@ -192,7 +213,11 @@ fn finish_relop(
         }
     }
     let (xattr, yattr) = (attrib::has_attrib(x.bind(cx)), attrib::has_attrib(y.bind(cx)));
-    let late = ts_late_error(shape, None, ts, x.bind(cx), y.bind(cx), n, false);
+    let late = dim_late_error(shape, None, x.bind(cx), y.bind(cx), n)
+        .or_else(|| ts_late_error(shape, None, ts, x.bind(cx), y.bind(cx), n, false).map(str::to_owned));
+    if let Some(msg) = late {
+        return Err(cx.error(&msg));
+    }
     cx.build(out, |cx| {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
         let (cxv, cyv) = (cx_x.bind(cx), cx_y.bind(cx));
@@ -211,17 +236,13 @@ fn finish_relop(
         if xattr || yattr {
             let mut a = Attrs::new();
             binary_shape(cx, &mut a, shape, None, (true, true), true, xv, yv, n)?;
-            if let (Some(side), None) = (ts, late) {
+            if let Some(side) = ts {
                 set_ts(cx, &mut a, if side == Side::X { xv } else { yv })?;
             }
             a.apply(cx, &mut v)?;
         }
         Ok(v.finish().into())
-    })?;
-    match late {
-        Some(msg) => Err(cx.error(msg)),
-        None => Ok(()),
-    }
+    })
 }
 
 /// relop.c's `IS_SIMPLE_SCALAR` cases: two attribute-free integer or

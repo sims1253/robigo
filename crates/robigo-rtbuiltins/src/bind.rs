@@ -763,7 +763,7 @@ fn names_count<'g>(cx: &'g Cx, v: Ref<'g>, recurse: bool, nd: &mut NameData) {
             }
         }
         LISTSXP | VECSXP | EXPRSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => {
-            let n = crate::coerce::xlength(v);
+            let n = crate::builtin::length(cx, v).unwrap_or_else(|| crate::coerce::xlength(v));
             let mut i = 0;
             while i < n && nd.count <= 1 {
                 nd.count += 1;

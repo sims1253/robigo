@@ -499,7 +499,7 @@ pub fn one_index<'g>(
     nx: usize,
     pos: Option<usize>,
 ) -> Result<(i64, NewName<'g>), SubErr> {
-    let ns = if s.sexptype() == SYMSXP { 1 } else { s.len().unwrap_or(0) };
+    let ns = crate::coerce::xlength(s);
     if pos.is_none() && ns > 1 {
         return Err("attempt to select more than one element in OneIndex".into());
     }

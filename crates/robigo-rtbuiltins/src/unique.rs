@@ -873,22 +873,33 @@ fn keep_unique<'g>(cx: &'g Cx, x: Ref<'g>, dup: &[Lgl]) -> Result<Ref<'g>, NeedG
     })
 }
 
-/// `match_transform(s, env)`: a factor as its labels
-/// (`asCharacterFactor`); another object through R's `mtfrm` (not
-/// ported); else the value itself (GNU R duplicates it; nothing writes
-/// it here).
+/// `match_transform(s, env)`: a factor as its labels (`asCharacterFactor`),
+/// another object through R's `mtfrm(s)` in `env`, else `s` itself.
 // R: unique.c:match_transform
-fn match_transform<'g>(cx: &'g Cx, s: Ref<'g>) -> Result<Result<Ref<'g>, String>, NeedGc> {
-    if !s.is_object() {
-        return Ok(Ok(s));
+fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let sv = s.bind(cx);
+    if !sv.is_object() {
+        out.set(cx, sv);
+        return Ok(());
     }
-    if !attrib::inherits(s, b"factor") {
-        return Ok(Err("robigo: match() of an object other than a factor (mtfrm) is not implemented yet".into()));
+    if attrib::inherits(sv, b"factor") {
+        return cx.build_with(out, |cx| match crate::coerce::vector::as_character_factor(cx, s.bind(cx))? {
+            Ok(v) => Ok(Built::done(v)),
+            Err(m) => Ok(Built::fail(Diag::error(m))),
+        });
     }
-    crate::coerce::vector::as_character_factor(cx, s)
+    cx.scope(|cx, sc| {
+        let call = sc.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let sym = cx.install(b"mtfrm")?;
+                cx.lang2(sym.into(), s.bind(cx))
+            })
+        })?;
+        cx.eval(call, env, out)
+    })
 }
 
-/// `match5(itable, ix, nmatch, incomp, env)`: transforms factors and coerces
+/// `match5(itable, ix, nmatch, incomp, env)`: transforms factors/objects and coerces
 /// `x`, `table`, and `incomp` to their common type via [`coerce_vector`] (so
 /// character/list coercions collect between elements), then runs the lookup.
 // R: unique.c:match5
@@ -898,6 +909,7 @@ fn match5(
     ix: Root<'_>,
     nmatch: i32,
     incomp: Option<Root<'_>>,
+    env: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
     let n = crate::coerce::xlength(ix.bind(cx));
@@ -923,30 +935,21 @@ fn match5(
         return match5_lookup(cx, itable, ix, ix_ty, n, nmatch, None, out);
     }
     cx.scope(|cx, s| {
-        let x = if ix_obj {
-            s.capture(cx, |cx, o| {
-                cx.build_with(o, |cx| match match_transform(cx, ix.bind(cx))? {
-                    Ok(v) => Ok(Built::done(v)),
-                    Err(m) => Ok(Built::fail(Diag::error(m))),
-                })
-            })?
-        } else {
-            ix
-        };
-        let table = if it_obj {
-            s.capture(cx, |cx, o| {
-                cx.build_with(o, |cx| match match_transform(cx, itable.bind(cx))? {
-                    Ok(v) => Ok(Built::done(v)),
-                    Err(m) => Ok(Built::fail(Diag::error(m))),
-                })
-            })?
-        } else {
-            itable
-        };
+        let x = if ix_obj { s.capture(cx, |cx, o| match_transform(cx, ix, env, o))? } else { ix };
+        let table = if it_obj { s.capture(cx, |cx, o| match_transform(cx, itable, env, o))? } else { itable };
         let (tx, tt) = (x.bind(cx).sexptype(), table.bind(cx).sexptype());
         let ty = if tx >= STRSXP || tt >= STRSXP { STRSXP } else { tx.max(tt) };
         let x = if tx == ty { x } else { s.capture(cx, |cx, o| coerce_vector(cx, x, ty, o))? };
         let table = if tt == ty { table } else { s.capture(cx, |cx, o| coerce_vector(cx, table, ty, o))? };
+        // Recompute lengths after `match_transform` / `coerce_vector` (e.g. a
+        // POSIXlt list has 11 fields before `mtfrm()` transforms it to N keys).
+        let n = crate::coerce::xlength(x.bind(cx));
+        if n == 0 {
+            return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
+        }
+        if crate::coerce::xlength(table.bind(cx)) == 0 {
+            return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
+        }
         if x.bind(cx).sexptype() == NILSXP {
             return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
         }
@@ -1099,7 +1102,7 @@ fn scalar_match(cx: &Cx, table: Ref<'_>, x: Ref<'_>, nmatch: i32) -> Result<i32,
 
 /// `.Internal(match(x, table, nomatch, incomparables))`.
 // R: unique.c:do_match
-pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("match", true).check_arity(cx, call, args)?;
     let ok = |x: Ref<'_>| x.is_object() || attrib::is_vector(x) || x.sexptype() == NILSXP;
     if !ok(args.get(cx, 0)) || !ok(args.get(cx, 1)) {
@@ -1119,7 +1122,7 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0)))
     };
     let (x, table) = (args.root(0), args.root(1));
-    match5(cx, table, x, nomatch, use_incomp.then_some(incomp), out)
+    match5(cx, table, x, nomatch, use_incomp.then_some(incomp), env, out)
 }
 
 /// `.Internal(pmatch(x, table, nomatch, duplicates.ok))`: exact matches,
@@ -2052,7 +2055,7 @@ pub fn do_rowsum<const IS_DF: bool>(
     cx: &mut Cx,
     call: Root<'_>,
     args: Args<'_>,
-    _env: Root<'_>,
+    env: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
     let row = if IS_DF { crate::row!("rowsum_df", true) } else { crate::row!("rowsum_matrix", true) };
@@ -2071,11 +2074,15 @@ pub fn do_rowsum<const IS_DF: bool>(
 
     cx.scope(|cx, s| {
         let ty = uniqueg.bind(cx).sexptype();
+        if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP) {
+            let tname = crate::util::type2char(ty);
+            return Err(cx.error(&format!("unimplemented type '{tname}' in 'HashTableSetup'")));
+        }
         let matches = s.capture(cx, |cx, o| {
             if g.bind(cx).sexptype() == ty {
                 match5_lookup(cx, uniqueg, g, ty, n, 0, None, o)
             } else {
-                match5(cx, uniqueg, g, 0, None, o)
+                match5(cx, uniqueg, g, 0, None, env, o)
             }
         })?;
         let pmatches: Vec<i32> = {

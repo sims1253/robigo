@@ -169,10 +169,18 @@ impl Cx {
                 }
             }
         }
-        let mut init = Init::plain(self, ctxt::BUILTIN, rflags::LANDING);
-        init.call = call.bind(self).sexp();
-        init.cloenv = base_env.bind(self).sexp();
-        init.sysparent = init.cloenv;
+        // R: eval.c:OP(CALLBUILTIN) & DO_DOTCALL — bytecode calls to
+        // .Call/.External/.External2 do not push a CTXT_BUILTIN record (only
+        // the AST interpreter's PP_FOREIGN path does, when !bc_active).
+        let init = if self.iso().contexts().bc_active.get() {
+            Init::plain(self, ctxt::CCODE, rflags::LANDING | rflags::HIDDEN)
+        } else {
+            let mut init = Init::plain(self, ctxt::BUILTIN, rflags::LANDING);
+            init.call = call.bind(self).sexp();
+            init.cloenv = base_env.bind(self).sexp();
+            init.sysparent = init.cloenv;
+            init
+        };
         self.with_record(&init, |cx, c| {
             let mut out = std::ptr::null_mut();
             let a = args.as_mut_ptr();

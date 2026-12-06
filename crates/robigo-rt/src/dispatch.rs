@@ -2823,7 +2823,14 @@ fn has_dots(cx: &Cx, mut args: Ref<'_>) -> bool {
 /// The promise list `promiseArgs(args, rho)` makes of evaluated arguments:
 /// one promise per value (code the value, environment `rho`), tagged by
 /// the argument names; the first promise's value is the first argument.
-fn promise_values<'s>(cx: &mut Cx, s: Scope<'s>, args: Args<'_>, rho: Root<'_>, set_all: bool) -> RResult<Root<'s>> {
+fn promise_values<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    args: Args<'_>,
+    rho: Root<'_>,
+    set_all: bool,
+    keep_tags: bool,
+) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
     let n = args.len();
@@ -2835,7 +2842,7 @@ fn promise_values<'s>(cx: &mut Cx, s: Scope<'s>, args: Args<'_>, rho: Root<'_>, 
             let p = unsafe { crate::args::mk_promise(cx, v.sexp(), rho.bind(cx).sexp())? };
             // SAFETY: fresh.
             let p = unsafe { Ref::from_sexp(p, cx) };
-            l = match args.name(cx, i) {
+            l = match if keep_tags { args.name(cx, i) } else { None } {
                 Some(t) => cx.cons_tagged(p, l, t)?,
                 None => cx.cons(p, l)?,
             };
@@ -2884,7 +2891,7 @@ fn dispatch_or_eval<'o>(
             if !crate::s4::has_methods(cx, op.bind(cx)) {
                 return Ok(None);
             }
-            let pargs = promise_values(cx, s, args, rho, true)?;
+            let pargs = promise_values(cx, s, args, rho, true, true)?;
             let o = s.out(cx);
             let r = o.root();
             if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {
@@ -2913,7 +2920,7 @@ fn dispatch_or_eval<'o>(
             return Ok(None);
         }
         let mut pre = Some(found);
-        let pargs = promise_values(cx, s, args, rho, false)?;
+        let pargs = promise_values(cx, s, args, rho, false, true)?;
         let rho1 = s.out(cx).root();
         let o = rho1.reset(cx);
         cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0))?;
@@ -3100,8 +3107,29 @@ fn dispatch_group<'o>(
         return Ok(Dispatched::Default(out));
     }
     let is_ops = group == "Ops" || group == "matrixOps";
-    if (0..n.min(2)).any(|i| args.get(cx, i).is_s4()) {
-        return Err(cx.error("robigo: S4 group dispatch is not implemented yet"));
+    if (0..n.min(2)).any(|i| args.get(cx, i).is_s4()) && crate::s4::is_methods_dispatch_on(cx) {
+        // R: objects.c:DispatchGroup — try R_possible_dispatch first
+        let hit = cx.scope(|cx, s| {
+            let op = s.root(cx, primitive_named(cx, generic));
+            if !crate::s4::has_methods(cx, op.bind(cx)) {
+                return Ok(None);
+            }
+            // R: objects.c:DispatchGroup — Ops/matrixOps clear argument tags
+            // before R_possible_dispatch so formal dispatch matches positionally.
+            let pargs = promise_values(cx, s, args, rho, true, !is_ops)?;
+            let o = s.out(cx);
+            let r = o.root();
+            if crate::s4::possible_dispatch(cx, call, op, pargs, rho, o)? {
+                Ok(Some(r.bind(cx).sexp()))
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(v) = hit {
+            // SAFETY: returned live SEXP from `possible_dispatch`.
+            out.set(cx, unsafe { Ref::from_sexp(v, cx) });
+            return Ok(Dispatched::Done);
+        }
     }
     // check whether we are processing the default method
     if call_is_default(cx, call, false) {

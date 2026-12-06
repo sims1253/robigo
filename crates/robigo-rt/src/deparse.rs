@@ -85,6 +85,10 @@ enum Stop {
     /// A srcref whose text the deparse needs (`as.character(srcref)`, R
     /// code): the forcing caller evaluates it and deparses again.
     Source(robigo_rtcore::Global),
+    /// An S4 object whose class definition / slots / `asS3()` the deparse
+    /// needs to evaluate via R code: the forcing caller evaluates them and
+    /// deparses again.
+    S4(robigo_rtcore::Global),
 }
 
 impl From<String> for Stop {
@@ -109,8 +113,8 @@ impl Stop {
     fn message(self) -> Fail {
         match self {
             Stop::Msg(m) => m,
-            Stop::Unforced(_) | Stop::Source(_) => {
-                unreachable!("robigo: an Unforced or Source stop of a deparse that does not force")
+            Stop::Unforced(_) | Stop::Source(_) | Stop::S4(_) => {
+                unreachable!("robigo: an Unforced, Source, or S4 stop of a deparse that does not force")
             }
         }
     }
@@ -131,7 +135,7 @@ pub fn deparse1_with_cutoff(
     opts: i32,
     nlines: i32,
 ) -> Result<Deparsed, Fail> {
-    deparse_run(cx, call, abbrev, cutoff, backtick, opts, nlines, false, &[]).map_err(Stop::message)
+    deparse_run(cx, call, abbrev, cutoff, backtick, opts, nlines, false, &[], &[]).map_err(Stop::message)
 }
 
 /// [`deparse1_with_cutoff`] forcing the promises it meets, as GNU R's
@@ -156,6 +160,8 @@ pub fn deparse1_with_cutoff_forcing(
     // lines), each srcref held by the Global of the same index in `held`
     let mut sources: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
     let mut held: Vec<robigo_rtcore::Global> = Vec::new();
+    let mut s4_entries: Vec<(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)> = Vec::new();
+    let mut s4_held: Vec<robigo_rtcore::Global> = Vec::new();
     let r = loop {
         // the addresses now: a collection since the text was evaluated may
         // have moved its srcref (and put another object where it was); a
@@ -163,7 +169,10 @@ pub fn deparse1_with_cutoff_forcing(
         for ((k, _), g) in sources.iter_mut().zip(&held) {
             *k = g.bind(cx).sexp().as_ptr() as usize;
         }
-        let r = deparse_run(cx, call.bind(cx), abbrev, cutoff, backtick, opts, nlines, true, &sources);
+        for ((k, _, _), g) in s4_entries.iter_mut().zip(&s4_held) {
+            *k = g.bind(cx).sexp().as_ptr() as usize;
+        }
+        let r = deparse_run(cx, call.bind(cx), abbrev, cutoff, backtick, opts, nlines, true, &sources, &s4_entries);
         match r {
             Ok(d) => break Ok(Ok(d)),
             Err(Stop::Msg(m)) => break Ok(Err(m)),
@@ -209,6 +218,20 @@ pub fn deparse1_with_cutoff_forcing(
                     }
                 }
             }
+            Err(Stop::S4(g)) => {
+                // R: deparse.c:deparse2buff (IS_S4_OBJECT)
+                let entry = eval_s4_deparse(cx, &g);
+                match entry {
+                    Ok((slotlist, s3_s)) => {
+                        s4_entries.push((g.bind(cx).sexp().as_ptr() as usize, slotlist, s3_s));
+                        s4_held.push(g);
+                    }
+                    Err(e) => {
+                        cx.release_global(g);
+                        break Err(e);
+                    }
+                }
+            }
             Err(Stop::Unforced(g)) => {
                 let forced = cx.scope(|cx, s| {
                     let p = s.root(cx, g.bind(cx));
@@ -227,10 +250,100 @@ pub fn deparse1_with_cutoff_forcing(
     for g in held {
         cx.release_global(g);
     }
+    for (_, sl, s3) in s4_entries {
+        if let Some(g) = sl {
+            cx.release_global(g);
+        }
+        if let Some(g) = s3 {
+            cx.release_global(g);
+        }
+    }
+    for g in s4_held {
+        cx.release_global(g);
+    }
     r
 }
 
+/// Evaluate the R expressions `deparse.c:deparse2buff` needs for an S4 object:
+/// `methods::getClassDef(class)@slots`, each slot via `R_do_slot`, and `asS3(s)`
+/// when `s` is not an `OBJSXP` and has no `.Data` slot.
+// R: deparse.c:deparse2buff (IS_S4_OBJECT)
+fn eval_s4_deparse(
+    cx: &mut Cx,
+    g: &robigo_rtcore::Global,
+) -> robigo_rtcore::RResult<(Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)> {
+    cx.scope(|cx, sc| {
+        let obj = sc.root(cx, g.bind(cx));
+        let cls = match robigo_rtbuiltins::attrib::get_value(obj.bind(cx), b"class") {
+            Some(c) => sc.root(cx, c),
+            None => return Ok((None, None)),
+        };
+        let ns = crate::s4::methods_namespace(cx, sc);
+        let base_ns = sc.root(cx, cx.base_namespace());
+        let get_cd_sym = cx.install_rooted(sc, b"getClassDef")?;
+        let get_cd_fn = sc.capture(cx, |cx, o| crate::dispatch::lookup_method(cx, get_cd_sym, ns, ns, base_ns, o))?;
+        let cd_call = sc.capture(cx, |cx, o| cx.build(o, |cx| cx.lang2(get_cd_fn.bind(cx), cls.bind(cx))))?;
+        let base_env = sc.root(cx, cx.base_env());
+        let cl_def = sc.capture(cx, |cx, o| crate::eval(cx, cd_call, base_env, o))?;
+        let slots_sym = cx.install_rooted(sc, b"slots")?;
+        let slots_val = sc.capture(cx, |cx, o| crate::s4::do_slot(cx, cl_def, slots_sym, o))?;
+        let slot_nms = robigo_rtbuiltins::attrib::get_value(slots_val.bind(cx), b"names").map(|n| sc.root(cx, n));
+        let has_s4_t = obj.bind(cx).sexptype() == OBJSXP;
+        let mut has_data = false;
+        let slotlist_global = if let Some(sn) = slot_nms
+            && let Some(n) = sn.bind(cx).as_vector::<Char<'_>>().map(|v| v.len())
+            && n > 0
+        {
+            let mut vals: Vec<robigo_rtcore::Root<'_>> = Vec::with_capacity(n);
+            for i in 0..n {
+                let sname_bytes = sn.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).bytes().to_vec();
+                if !has_s4_t && !has_data && sname_bytes == b".Data" {
+                    has_data = true;
+                }
+                let sym = cx.install_rooted(sc, &sname_bytes)?;
+                let sv = sc.capture(cx, |cx, o| crate::s4::do_slot(cx, obj, sym, o))?;
+                vals.push(sv);
+            }
+            let sl = sc.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<Ref<'_>>(n)?;
+                    for (i, r) in vals.iter().enumerate() {
+                        v.set(i, r.bind(cx));
+                    }
+                    let mut a = robigo_rtbuiltins::attrib::Attrs::new();
+                    a.install(robigo_rtbuiltins::attrib::Attr {
+                        tag: cx.sym(robigo_rtcore::RSym::Names),
+                        value: sn.bind(cx),
+                    });
+                    a.apply(cx, &mut v)?;
+                    Ok(v.finish().into())
+                })
+            })?;
+            Some(cx.global(sl.bind(cx)))
+        } else {
+            None
+        };
+        let s3_global = if !has_s4_t && !has_data {
+            let as_s3_sym = cx.install_rooted(sc, b"asS3")?;
+            let e = sc.capture(cx, |cx, o| cx.build(o, |cx| cx.lang2(as_s3_sym.bind(cx), obj.bind(cx))))?;
+            match sc.capture(cx, |cx, o| crate::eval(cx, e, base_env, o)) {
+                Ok(s3) => Some(cx.global(s3.bind(cx))),
+                Err(err) => {
+                    if let Some(sl_g) = slotlist_global {
+                        cx.release_global(sl_g);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok((slotlist_global, s3_global))
+    })
+}
+
 /// The deparse itself ([`deparse1_with_cutoff`]).
+#[allow(clippy::too_many_arguments)]
 fn deparse_run(
     cx: &Cx,
     call: Ref<'_>,
@@ -241,6 +354,7 @@ fn deparse_run(
     nlines: i32,
     forcing: bool,
     sources: &[(usize, Vec<Vec<u8>>)],
+    s4_entries: &[(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
 ) -> Result<Deparsed, Stop> {
     let maxlines = if nlines > 0 { nlines as usize } else { usize::MAX };
     let mut d = State {
@@ -263,6 +377,7 @@ fn deparse_run(
         fnarg: false,
         forcing,
         sources,
+        s4_entries,
         // PrintDefaults(), then R_print.digits = DBL_DIG
         pp: PrintParams { digits: 15, locale: robigo_rtbuiltins::text::ctype(cx.locale()), ..PrintParams::DEFAULT },
     };
@@ -332,6 +447,8 @@ struct State<'g> {
     forcing: bool,
     /// The srcrefs' texts the forcing caller has evaluated (by address).
     sources: &'g [(usize, Vec<Vec<u8>>)],
+    /// Pre-evaluated S4 `(slotlist, asS3)` objects (by address).
+    s4_entries: &'g [(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
     lines: Vec<Vec<u8>>,
     linenumber: usize,
     len: usize,
@@ -761,7 +878,41 @@ impl<'g> State<'g> {
             return Ok(());
         }
         if s.is_s4() {
-            return Err("robigo: deparse of an S4 object is not implemented yet".into());
+            // R: deparse.c:deparse2buff (IS_S4_OBJECT)
+            let class = robigo_rtbuiltins::attrib::get_value(s, b"class");
+            let cl_def = class.and_then(|c| c.as_vector::<Char<'_>>()).filter(|v| !v.is_empty()).map(|v| v.get(0));
+            if let Some(cl_ch) = cl_def {
+                let addr = s.sexp().as_ptr() as usize;
+                let Some((_, sl, s3)) = self.s4_entries.iter().find(|(k, _, _)| *k == addr) else {
+                    if self.forcing {
+                        return Err(Stop::S4(self.cx.global(s)));
+                    }
+                    return Err("robigo: deparse of an S4 object is not implemented yet".into());
+                };
+                self.print(b"new(\"");
+                let st = robigo_rtbuiltins::coerce::text(cl_ch);
+                match robigo_rtbuiltins::text::to_native(st, self.cx.locale()) {
+                    Ok(b) => self.print(&b),
+                    Err(_) => self.print(cl_ch.bytes()),
+                }
+                self.print(b"\", ");
+                if let Some(sl_g) = sl {
+                    self.vec2buff(sl_g.bind(self.cx), true)?;
+                }
+                if let Some(s3_g) = s3 {
+                    self.print(b", ");
+                    self.deparse2buff(s3_g.bind(self.cx))?;
+                }
+                self.print(b")");
+            } else if class.is_none() && !robigo_rtbuiltins::attrib::has_attrib(s) {
+                self.print(b"getClass(\"S4\")@prototype");
+            } else {
+                self.sourceable = false;
+                self.print(b"<S4 object of class ");
+                self.deparse2buff(class.unwrap_or_else(|| self.cx.nil()))?;
+                self.print(b">");
+            }
+            return Ok(());
         }
         // a package class's length and elements are its C methods' (M5), and
         // so are its names' or dimnames' when they are one

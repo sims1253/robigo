@@ -2784,7 +2784,7 @@ fn conn_seek_inner(cx: &mut Cx, n: i32, where_pos: f64, origin: i32, rw: i32) ->
                 r.pos = newpos as usize;
                 SeekOut::Pos(oldpos as f64)
             }
-            Imp::Text(_) | Imp::OutText(_) => SeekOut::Err("'seek' is not useful for a text connection".into()),
+            Imp::Text(_) | Imp::OutText(_) => SeekOut::Err("seek is not relevant for text connection".into()),
             _ => SeekOut::Err("'seek' not enabled for this connection".into()),
         }
     })?;

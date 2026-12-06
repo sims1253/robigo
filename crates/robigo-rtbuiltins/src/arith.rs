@@ -308,18 +308,27 @@ impl Plan {
 /// attributes: `tspgets` (a time series of the wrong length) and
 /// `classgets` (a factor class on a non-integer). With `error()`, so they
 /// come after the computation's warnings.
-fn late_error(cx: &Cx, plan: &Plan, op: ArithOp, x: Root<'_>, y: Root<'_>, n: usize) -> Option<String> {
-    if let Shape::Array(Some(side)) = plan.shape
-        && plan.strip != Some(side)
+/// `dimgets` product-vs-length check for a binary array result of length `n`.
+// R: attrib.c:dimgets
+pub(crate) fn dim_late_error(shape: Shape, strip: Option<Side>, x: Ref<'_>, y: Ref<'_>, n: usize) -> Option<String> {
+    if let Shape::Array(Some(side)) = shape
+        && strip != Some(side)
         && n > 0
     {
-        let src = if side == Side::X { x.bind(cx) } else { y.bind(cx) };
+        let src = if side == Side::X { x } else { y };
         if let Some(dims) = attrib::dims(src) {
             let prod: i64 = dims.iter().map(|&d| d as i64).product();
             if prod != n as i64 {
                 return Some(format!("dims [product {prod}] do not match the length of object [{n}]"));
             }
         }
+    }
+    None
+}
+
+fn late_error(cx: &Cx, plan: &Plan, op: ArithOp, x: Root<'_>, y: Root<'_>, n: usize) -> Option<String> {
+    if let Some(msg) = dim_late_error(plan.shape, plan.strip, x.bind(cx), y.bind(cx), n) {
+        return Some(msg);
     }
     let int_result = plan.ty == Ty::Int && !op.int_gives_real();
     ts_late_error(plan.shape, plan.strip, plan.ts, x.bind(cx), y.bind(cx), n, int_result).map(str::to_owned)

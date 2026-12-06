@@ -1556,12 +1556,12 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
                 None | Some(None) => items.push((cell.car(), cx.nil(), lang_cell)),
                 Some(Some(h)) if h.sexptype() == NILSXP || h == cx.missing_arg() => {}
                 Some(Some(h)) => {
-                    // a DOTSXP: its elements substituted with no environment
+                    // a DOTSXP: its elements substituted with no environment,
+                    // always as plain CONS cells (never LCONS), matching
+                    // coerce.c:substituteList(h, R_NilValue)
                     let mut d = h.as_cons();
-                    let mut lc = lang_cell;
                     while let Some(dc) = d {
-                        items.push((substitute(cx, dc.car(), &None)?, dc.tag(), lc));
-                        lc = false;
+                        items.push((substitute(cx, dc.car(), &None)?, dc.tag(), false));
                         d = dc.cdr().as_cons();
                     }
                 }
@@ -1733,10 +1733,13 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
         }
         let dots = prims::state(cx).syms.dots;
         // Walk the list cells, building substituted elements in `items: Vec<(Option<Root>, Root)>`.
-        let mut items: Vec<(Option<Root<'_>>, Root<'_>)> = Vec::new();
+        let mut items: Vec<(Option<Root<'_>>, Root<'_>, bool)> = Vec::new();
         let mut cur = Some(el);
         let is_lang = el.bind(cx).sexptype() == LANGSXP;
+        let mut first = true;
         while let Some(cell_r) = cur {
+            let lang_cell = is_lang && first;
+            first = false;
             let (car_r, tag_r, next_r) = {
                 let Some(c) = cell_r.bind(cx).as_cons() else {
                     break;
@@ -1753,7 +1756,7 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                     let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(env_r, car_r, true, o))?;
                     let vt = v.bind(cx).sexptype();
                     if v.bind(cx) == cx.unbound() {
-                        items.push((tag_r, car_r));
+                        items.push((tag_r, car_r, lang_cell));
                     } else if vt == DOTSXP {
                         let mut dcur = Some(v);
                         while let Some(dc_r) = dcur {
@@ -1773,7 +1776,8 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                                     (dc.cdr().sexptype() != NILSXP).then(|| s.root(cx, dc.cdr())),
                                 )
                             };
-                            items.push((dtag, dcar));
+                            // R: coerce.c:substituteList(h, R_NilValue) builds CONS cells, not LCONS
+                            items.push((dtag, dcar, false));
                             dcur = dnext;
                         }
                     } else if vt == NILSXP || v.bind(cx) == cx.missing_arg() {
@@ -1782,18 +1786,18 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                         return Err(cx.error("'...' used in an incorrect context"));
                     }
                 } else {
-                    items.push((tag_r, car_r));
+                    items.push((tag_r, car_r, lang_cell));
                 }
             } else {
                 let sub = s.capture(cx, |cx, o| substitute_sexp_inner(cx, car_r, env, o))?;
-                items.push((tag_r, sub));
+                items.push((tag_r, sub, lang_cell));
             }
             cur = next_r;
         }
         cx.build(out, |cx| {
             let mut acc = cx.nil();
-            for (idx, (tag, val)) in items.iter().enumerate().rev() {
-                let cell = if idx == 0 && is_lang { cx.lcons(val.bind(cx), acc)? } else { cx.cons(val.bind(cx), acc)? };
+            for (tag, val, lang) in items.iter().rev() {
+                let cell = if *lang { cx.lcons(val.bind(cx), acc)? } else { cx.cons(val.bind(cx), acc)? };
                 if let Some(t) = tag {
                     // SAFETY: fresh cons cell and live tag of this isolate.
                     unsafe { cell.sexp().set_tag(t.bind(cx).sexp()) };
