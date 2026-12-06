@@ -1222,18 +1222,21 @@ fn r_get_class_from_cache(
     let table = args[1];
     let ty = class.bind(cx).sexptype();
     if ty == STRSXP {
-        let sv = class.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let Some(sv) = class.bind(cx).as_vector::<Char<'_>>() else {
+            return Err(cx.error("unsupported ALTREP character vector"));
+        };
         if sv.is_empty() {
             out.set(cx, cx.nil());
             return Ok(());
         }
-        let first = sv.get(0);
-        let name_bytes = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(first), cx.locale())
-            .map(|b| b.into_owned())
-            .unwrap_or_else(|_| first.bytes().to_vec());
+        let first_sexp = sv.get(0).as_ref().sexp();
         cx.scope(|cx, s| {
             let pkg_root = robigo_rtbuiltins::attrib::get_value(class.bind(cx), b"package").map(|p| s.root(cx, p));
-            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&name_bytes)?.into())))?;
+            // SAFETY: `first_sexp` is a live CHARSXP element of rooted `class`.
+            let first_root = s.root(cx, unsafe { Ref::from_sexp(first_sexp, cx) });
+            let sym_sexp = crate::sysutils::install_tr_char(cx, s, first_root)?;
+            // SAFETY: `sym_sexp` is a live SYMSXP returned by `install_tr_char`.
+            let sym = s.root(cx, unsafe { Ref::from_sexp(sym_sexp, cx) });
             let val_out = s.out(cx);
             let value = val_out.root();
             if !find_var_in_frame(cx, table, sym, val_out)? {

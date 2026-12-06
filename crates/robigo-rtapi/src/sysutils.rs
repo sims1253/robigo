@@ -589,7 +589,7 @@ struct EncodeCharBuf(std::cell::RefCell<Vec<u8>>);
 
 /// Shared body of `Rf_installTrChar` and `Rf_installChar`.
 // R: sysutils.c:installTrChar
-fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
+pub(crate) fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     check_charsxp(cx, x, "installTrChar")?;
     let r = {
         let c = x.bind(cx).as_char().unwrap();

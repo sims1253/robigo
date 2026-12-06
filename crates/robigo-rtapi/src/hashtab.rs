@@ -206,35 +206,49 @@ fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     Ok(())
 }
 
-/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h) != NULL`.
+/// Encode a GC-move epoch as a non-null pointer sentinel for `EXTPTRSXP.car`
+/// (deserialized hash tables have `car == NULL`, which never matches).
+#[inline]
+fn epoch_ptr(epoch: u64) -> *mut u8 {
+    (((epoch as usize) << 1) | 1) as *mut u8
+}
+
+/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h)` matches the current GC-move epoch
+/// (false after `unserialize()`, when `car == NULL`, and false after any
+/// moving GC relocated objects since the table was last hashed).
 fn ht_is_valid(cx: &Cx, h: Root<'_>) -> bool {
     let r = h.bind(cx);
-    // SAFETY: `h` is a live EXTPTRSXP; its car holds the raw pointer.
-    unsafe { !r.sexp().car().is_null() }
+    // SAFETY: `h` is a live EXTPTRSXP; its car holds the raw epoch sentinel.
+    unsafe { r.sexp().car().as_ptr() == epoch_ptr(cx.gc_move_epoch()) }
 }
 
-/// `HT_VALIDATE(h)`: `R_SetExternalPtrAddr(h, h)`.
+/// `HT_VALIDATE(h)`: record the current GC-move epoch in `R_ExternalPtrAddr(h)`.
 fn ht_validate(cx: &Cx, h: Root<'_>) {
     let r = h.bind(cx);
+    let ep = epoch_ptr(cx.gc_move_epoch());
     // SAFETY: `h` is a live EXTPTRSXP.
-    unsafe { r.sexp().set_extptr_addr(r.sexp().as_ptr().cast()) };
+    unsafe { r.sexp().set_extptr_addr(ep) };
 }
 
-fn ht_hash(cx: &mut Cx, ht_type: c_int, k: c_int, key: Root<'_>) -> RResult<usize> {
+fn ht_hash_ref(cx: &Cx, ht_type: c_int, k: c_int, key: Ref<'_>) -> Result<usize, &'static str> {
     let mask = bucket_mask(k);
     match ht_type {
         HT_TYPE_IDENTICAL => {
             let mut hasher = FnvHasher::new();
-            hash_ref(cx, key.bind(cx), &mut hasher, 16);
+            hash_ref(cx, key, &mut hasher, 16);
             Ok((hasher.finish() as usize) & mask)
         }
         HT_TYPE_ADDRESS => {
             let mut hasher = FnvHasher::new();
-            (key.bind(cx).sexp().as_ptr() as usize).hash(&mut hasher);
+            (key.sexp().as_ptr() as usize).hash(&mut hasher);
             Ok((hasher.finish() as usize) & mask)
         }
-        _ => Err(cx.error("bad hash table type")),
+        _ => Err("bad hash table type"),
     }
+}
+
+fn ht_hash(cx: &mut Cx, ht_type: c_int, k: c_int, key: Root<'_>) -> RResult<usize> {
+    ht_hash_ref(cx, ht_type, k, key.bind(cx)).map_err(|m| cx.error(m))
 }
 
 fn ht_equal(cx: &mut Cx, ht_type: c_int, x: Sexp, y: Root<'_>) -> RResult<bool> {
@@ -253,7 +267,10 @@ fn ht_equal(cx: &mut Cx, ht_type: c_int, x: Sexp, y: Root<'_>) -> RResult<bool> 
 
 // R: unique.c:rehash
 fn rehash(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, resize: bool) -> RResult<()> {
-    let (_count, _ht_type, k) = read_meta(cx, h)?;
+    let (_count, ht_type, k) = read_meta(cx, h)?;
+    if ht_type != HT_TYPE_IDENTICAL && ht_type != HT_TYPE_ADDRESS {
+        return Err(cx.error("bad hash table type"));
+    }
     let (old_table_sexp, old_size) = ht_table_checked(cx, h)?;
     // SAFETY: validated live VECSXP of this isolate.
     let old_table = s.root(cx, unsafe { Ref::from_sexp(old_table_sexp, cx) });
@@ -261,39 +278,51 @@ fn rehash(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, resize: bool) -> RResult<()> {
     if new_size > c_int::MAX as usize {
         return Err(cx.error("hash size would exceed limit"));
     }
-    write_meta(cx, h, HT_META_COUNT, 0);
-    ht_validate(cx, h);
+    let new_k = if resize { k + 1 } else { k };
+    let nil = cx.nil().sexp();
+    for i in 0..old_size {
+        // SAFETY: `i < old_size` on validated standard VECSXP.
+        let mut cell = unsafe { old_table.bind(cx).sexp().std_data().cast::<Sexp>().add(i).read() };
+        while cell != nil {
+            check_cell(cx, cell)?;
+            // SAFETY: `cell` is a validated LISTSXP cell.
+            cell = unsafe { cell.cdr() };
+        }
+    }
+    // Single allocation (may trigger a moving GC); `old_table` and `h` are rooted.
     let new_table_sexp = alloc_vector(cx, s, VECSXP as u32, new_size as isize)?;
+    // Record the post-GC move epoch and relink existing LISTSXP cells with
+    // zero further R-heap allocations so no GC can invalidate buckets mid-rehash.
+    ht_validate(cx, h);
     // SAFETY: `h` and `new_table_sexp` are live objects of this isolate.
     unsafe { h.bind(cx).sexp().set_cdr(new_table_sexp) };
     if resize {
-        write_meta(cx, h, HT_META_K, k + 1);
+        write_meta(cx, h, HT_META_K, new_k);
     }
+    let mut new_count: c_int = 0;
+    let ot_sexp = old_table.bind(cx).sexp();
     for i in 0..old_size {
-        let mut cell = {
-            let ot = old_table.bind(cx);
-            // SAFETY: `i < old_size` on live VECSXP; element is live in this isolate.
-            let c = unsafe { ot.sexp().std_data().cast::<Sexp>().add(i).read() };
-            // SAFETY: `c` is a live LISTSXP or R_NilValue of this isolate.
-            s.root(cx, unsafe { Ref::from_sexp(c, cx) })
-        };
-        while cell.bind(cx).sexptype() != NILSXP {
-            check_cell(cx, cell.bind(cx).sexp())?;
-            let (key, val, next) = {
-                let c = cell.bind(cx).sexp();
-                // SAFETY: `c` is a live LISTSXP cell.
-                unsafe {
-                    (
-                        s.root(cx, Ref::from_sexp(c.tag(), cx)),
-                        s.root(cx, Ref::from_sexp(c.car(), cx)),
-                        s.root(cx, Ref::from_sexp(c.cdr(), cx)),
-                    )
-                }
-            };
-            sethash_inner(cx, s, h, key, val)?;
+        // SAFETY: `i < old_size` on live standard VECSXP; no GC runs in this loop.
+        let mut cell = unsafe { ot_sexp.std_data().cast::<Sexp>().add(i).read() };
+        while cell != nil {
+            // SAFETY: `cell` is a validated LISTSXP cell; no GC runs here.
+            let (key_sexp, next) = unsafe { (cell.tag(), cell.cdr()) };
+            // SAFETY: `key_sexp` is a live object of this isolate.
+            let key_ref = unsafe { Ref::from_sexp(key_sexp, cx) };
+            let idx = ht_hash_ref(cx, ht_type, new_k, key_ref).map_err(|m| cx.error(m))? % new_size;
+            // SAFETY: `idx < new_size` on live standard VECSXP; write barriers
+            // maintained by `set_cdr` and `store`.
+            unsafe {
+                let slot = new_table_sexp.std_data().cast::<Sexp>().add(idx);
+                let head = slot.read();
+                cell.set_cdr(head);
+                new_table_sexp.store(slot, cell);
+            }
+            new_count += 1;
             cell = next;
         }
     }
+    write_meta(cx, h, HT_META_COUNT, new_count);
     Ok(())
 }
 
@@ -383,7 +412,7 @@ pub(crate) fn mkhashtab_impl(cx: &mut Cx, s: Scope<'_>, ht_type: c_int, k: c_int
         // SAFETY: rooted objects of this isolate.
         unsafe {
             let x = cx.alloc_node_raw(EXTPTRSXP, nil, p, t)?;
-            x.set_extptr_addr(x.as_ptr().cast());
+            x.set_extptr_addr(epoch_ptr(cx.gc_move_epoch()));
             Ok(Ref::from_sexp(x, cx))
         }
     })?;
