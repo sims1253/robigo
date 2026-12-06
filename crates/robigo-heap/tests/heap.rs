@@ -3662,3 +3662,217 @@ fn a_fork_child_interns_while_another_thread_interns() {
     stop.store(true, Ordering::Relaxed);
     assert!(bg.join().unwrap() > 0, "the other thread interned");
 }
+
+/// Allocate dead young vectors until `c.gc_due()` becomes true, stopping
+/// immediately so no `>= LARGE` `&Cx` allocation runs while a collection is
+/// already due (`ROBIGO_GC_STATS=1` checks that contract).
+fn allocate_until_due(c: &mut Core) {
+    while !c.gc_due() {
+        let _ = c.alloc_vector(REALSXP, 500_000).unwrap();
+    }
+}
+
+/// Generational minor collection: after an initial major collection promotes
+/// old objects, a safepoint collection runs as a minor (young-only) collection,
+/// reclaims dead young objects, preserves old-to-young references logged by
+/// the write barrier (`flags::BARRIER`), and re-arms the barrier afterward.
+#[test]
+fn generational_minor_collects_young_and_keeps_old_to_young_barrier_edges() {
+    let mut c = core();
+    c.set_torture(false);
+    c.set_freeze_enabled(false);
+    let nil = c.nil();
+    let old_pair = node(&mut c, nil, nil);
+    let mut roots = vec![old_pair];
+    // Collection 1: explicit major promotes `old_pair` and arms BARRIER.
+    gc(&mut c, &mut roots);
+    assert_eq!(c.stats.major_collections, 1);
+    assert_eq!(c.stats.minor_collections, 0);
+    // SAFETY: `old_pair` is rooted and live.
+    unsafe {
+        assert!(old_pair.has_flag(flags::BARRIER), "promoted mortal object has BARRIER armed");
+    }
+
+    // Allocate a young child and store it into `old_pair` via `Sexp::store`,
+    // plus unrooted young garbage that must be reclaimed by a minor GC.
+    let young_live = c.alloc_vector(INTSXP, 4).unwrap();
+    // SAFETY: `young_live` is live and has 4 i32 slots.
+    unsafe {
+        let p = young_live.std_data() as *mut i32;
+        for i in 0..4 {
+            *p.add(i) = (i as i32 + 1) * 11;
+        }
+        old_pair.set_car(young_live);
+        assert!(!old_pair.has_flag(flags::BARRIER), "store into old object cleared BARRIER and logged it");
+    }
+    let before_garbage = c.stats.frees;
+    // Allocate enough dead young vectors to cross the trigger and make a safepoint due.
+    allocate_until_due(&mut c);
+    assert!(c.gc_due(), "allocations crossed the GC trigger");
+    assert!(safepoint(&mut c, &mut roots), "safepoint served the due collection");
+    assert_eq!(c.stats.minor_collections, 1, "safepoint ran a minor collection");
+    assert_eq!(c.stats.major_collections, 1, "no major collection needed");
+    assert!(c.stats.frees > before_garbage, "minor collection freed dead young objects");
+
+    // `young_live` must survive intact and `old_pair` must have BARRIER re-armed.
+    // SAFETY: `old_pair` is rooted and its car was kept alive by the barrier.
+    unsafe {
+        assert!(old_pair.has_flag(flags::BARRIER), "BARRIER re-armed on old object after minor GC");
+        let got = old_pair.car();
+        assert_eq!(got, young_live);
+        let p = got.std_data() as *const i32;
+        assert_eq!([*p, *p.add(1), *p.add(2), *p.add(3)], [11, 22, 33, 44]);
+    }
+}
+
+/// Write-barrier-unprotected old vectors (Ruby RGenGC rule, docs/core.md §11):
+/// an old VECSXP handed to C via writable DATAPTR (`Core::remember` + raw
+/// payload writes bypassing `Sexp::store`) stays traced on every minor GC
+/// until collected by a major GC.
+#[test]
+fn generational_unprotected_old_vec_keeps_raw_written_young_children() {
+    let mut c = core();
+    c.set_torture(false);
+    c.set_freeze_enabled(false);
+    let old_vec = c.alloc_vector(VECSXP, 4).unwrap();
+    let mut roots = vec![old_vec];
+    gc(&mut c, &mut roots);
+    // Simulate C calling writable DATAPTR(old_vec).
+    // SAFETY: `old_vec` is a live VECSXP of this heap.
+    unsafe {
+        c.remember(old_vec);
+        assert!(!old_vec.has_flag(flags::BARRIER), "unprotected old vec cleared BARRIER");
+        assert_ne!(old_vec.extra() & robigo_heap::extra::SEEN_BY_C, 0, "marked SEEN_BY_C");
+    }
+
+    // Write a fresh young child directly into the payload WITHOUT Sexp::store.
+    let young_child = c.alloc_vector(INTSXP, 2).unwrap();
+    // SAFETY: `old_vec` and `young_child` are live; raw write simulates C DATAPTR.
+    unsafe {
+        *(young_child.std_data() as *mut i32) = 12345;
+        *(old_vec.std_data() as *mut Sexp) = young_child;
+    }
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 1);
+
+    // SAFETY: `young_child` was kept alive by `unprotected_old` during the minor GC.
+    unsafe {
+        let got = *(old_vec.std_data() as *const Sexp);
+        assert_eq!(got, young_child);
+        assert_eq!(*(got.std_data() as *const i32), 12345);
+    }
+}
+
+/// Minor collection prunes dead newly-interned (young) CHARSXPs from the
+/// cache while preserving live old and live young CHARSXPs.
+#[test]
+fn generational_minor_prunes_dead_young_chars_and_keeps_old_chars() {
+    let mut c = core();
+    c.set_torture(false);
+    c.set_freeze_enabled(false);
+    let old_s = c.mk_char(b"old_cached_string", 0).unwrap();
+    let mut roots = vec![old_s];
+    gc(&mut c, &mut roots);
+    assert_eq!(c.stats.major_collections, 1);
+
+    let young_live = c.mk_char(b"young_live_string", 0).unwrap();
+    roots.push(young_live);
+    let _young_dead = c.mk_char(b"young_dead_string", 0).unwrap();
+    let enc = robigo_heap::gp::charsxp::ASCII;
+    assert!(c.find_char(b"young_dead_string", enc).is_some());
+
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 1);
+
+    assert_eq!(c.find_char(b"old_cached_string", enc), Some(old_s));
+    assert_eq!(c.find_char(b"young_live_string", enc), Some(young_live));
+    assert_eq!(c.find_char(b"young_dead_string", enc), None, "dead young CHARSXP pruned in minor GC");
+
+    // S1 regression test: a large (> MAX_MEDIUM) cached CHARSXP stays young
+    // after minor GC #1 (age == 1) and must be pruned from the cache if it
+    // dies on minor GC #2.
+    let big_bytes = vec![b'x'; 80_000];
+    let big_char = c.mk_char(&big_bytes, 0).unwrap();
+    roots.push(big_char);
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 2);
+    assert_eq!(c.find_char(&big_bytes, enc), Some(big_char));
+
+    // Drop `big_char` before minor GC #3; it dies and must leave the cache.
+    roots.pop();
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 3);
+    assert_eq!(c.find_char(&big_bytes, enc), None, "dead age-1 large CHARSXP pruned on minor GC #2");
+}
+
+/// Transient large chunks survive 1 minor GC without being prematurely
+/// tenured, so they are reclaimed on the next minor GC once dropped.
+#[test]
+fn generational_transient_large_vector_is_reclaimed_on_second_minor_gc() {
+    let mut c = core();
+    c.set_torture(false);
+    c.set_freeze_enabled(false);
+    let mut roots: Vec<Sexp> = Vec::new();
+    // Initial major GC.
+    gc(&mut c, &mut roots);
+    let base_live = c.stats.live_objects;
+
+    // Allocate a transient large vector, keep it rooted across minor GC #1.
+    let transient = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+    roots.push(transient);
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 1);
+
+    // Drop `transient` before minor GC #2; because it has age == 1 (< 2),
+    // minor GC #2 reclaims it without needing a major GC.
+    roots.clear();
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 2);
+    assert_eq!(c.stats.major_collections, 1);
+    assert_eq!(c.stats.live_objects, base_live, "transient large chunk freed on second minor GC");
+}
+
+/// Torture collections run major without keeping sticky marks or arming
+/// generational barriers; once `gctorture` is turned off, the next collection
+/// runs major to re-arm barriers/sticky marks and subsequent collections resume
+/// generational minor collection cleanly (preserving old->young writes).
+#[test]
+fn generational_resumes_cleanly_after_gctorture() {
+    let mut c = core();
+    c.set_freeze_enabled(false);
+    c.set_torture(true);
+    let nil = c.nil();
+    let holder = c.alloc_vector(VECSXP, 1).unwrap();
+    let mut roots = vec![holder];
+    for _ in 0..4 {
+        let _ = c.alloc_vector(INTSXP, 4).unwrap();
+        assert!(safepoint(&mut c, &mut roots));
+    }
+    let majors_under_torture = c.stats.major_collections;
+    assert_eq!(c.stats.minor_collections, 0);
+    assert!(majors_under_torture >= 4);
+
+    // Turning torture off schedules one major collection to re-establish
+    // sticky marks and mortal write barriers before minor collections resume.
+    c.set_torture(false);
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.major_collections, majors_under_torture + 1);
+    assert_eq!(c.stats.minor_collections, 0);
+
+    // Mutate the promoted `holder` to point at a fresh young object, then
+    // trigger a minor collection and verify the young child survives.
+    let child = node(&mut c, nil, nil);
+    unsafe { holder.set_elt(0, child) };
+    allocate_until_due(&mut c);
+    assert!(safepoint(&mut c, &mut roots));
+    assert_eq!(c.stats.minor_collections, 1);
+    assert_eq!(c.stats.major_collections, majors_under_torture + 1);
+    assert!(c.resolve(child.addr()).is_some(), "young child reachable from old holder after torture");
+}

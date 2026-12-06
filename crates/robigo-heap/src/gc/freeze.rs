@@ -671,6 +671,11 @@ impl Core {
         // flagged and a partial frozen list: the heap is poisoned until it
         // ends, as a collection's marking leaves it (Sol step 2 r1 S1)
         self.poisoned = true;
+        // SAFETY: the caller's contract; `freeze_from` borrows block `marks`
+        // as a scratch visited bitmap, so clear any sticky marks first and
+        // schedule the next collection as major.
+        unsafe { self.clear_all_marks() };
+        self.next_major = true;
         // SAFETY: the caller's contract.
         let n = unsafe { self.freeze_from(roots, exclude, None) };
         self.poisoned = false;
@@ -780,10 +785,18 @@ impl Core {
     pub unsafe fn remember(&mut self, x: Sexp) {
         // SAFETY: the caller's contract (`barrier_only`'s).
         unsafe {
-            if x.flags() & (flags::IMMORTAL | flags::BARRIER) == flags::IMMORTAL | flags::BARRIER
-                && !crate::shared::is_shared(x)
-            {
-                super::log_once(x);
+            if x.flags() & flags::BARRIER != 0 && !crate::shared::is_shared(x) {
+                if x.flags() & flags::IMMORTAL != 0 {
+                    super::log_once(x);
+                } else {
+                    // Mortal old object exposed to C via writable DATAPTR:
+                    // clear BARRIER and keep it in `unprotected_old` so every
+                    // minor GC rescans its elements without relying on a store
+                    // barrier (Ruby RGenGC rule, docs/core.md §11).
+                    x.set_flag_raw(flags::BARRIER, false);
+                    x.mark_seen_by_c();
+                    self.unprotected_old.push(x);
+                }
             }
         }
     }
@@ -881,6 +894,44 @@ impl Core {
     /// Marking then runs as before: an object made ordinary that is still
     /// reachable is traced from now on, and one that is not is swept.
     ///
+    /// Check whether `frozen_pass` actually needs to run a full reachability
+    /// walk (and therefore requires a major collection with clean `marks`).
+    /// Clears benign `PATH_WRITTEN` notes when the frozen search-path members
+    /// are unchanged (or `self.frozen` is empty) without touching `marks`.
+    ///
+    /// # Safety
+    /// As for [`Core::frozen_pass`].
+    pub(super) unsafe fn has_frozen_pass_work<R: Trace + ?Sized>(&mut self, roots: &mut R) -> bool {
+        let notes = self.remembered.1.get();
+        if self.frozen.is_empty() {
+            if notes != 0 || !self.pending_unfreeze.is_empty() {
+                self.pending_unfreeze.clear();
+                self.remembered.1.set(0);
+            }
+            return false;
+        }
+        if notes & Remembered::DIRTY != 0 || !self.pending_unfreeze.is_empty() {
+            return true;
+        }
+        if notes & Remembered::PATH_WRITTEN != 0 {
+            let mut envs = Vec::new();
+            if !roots.trace_search_path(&mut Edges(&mut envs)) {
+                return false;
+            }
+            // SAFETY: the caller's contract.
+            let now: Vec<usize> =
+                envs.into_iter().filter(|e| unsafe { self.is_frozen(*e) }).map(|e| e.addr()).collect();
+            let dirty = self.path_snapshot.as_ref().is_none_or(|old| old.iter().any(|a| !now.contains(a)));
+            if !dirty {
+                self.path_snapshot = Some(now);
+                self.remembered.1.set(notes & !Remembered::PATH_WRITTEN);
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
     /// # Safety
     /// As for [`Core::collect`]: every edge `roots` shows is null or live;
     /// outside marking.

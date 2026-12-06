@@ -427,8 +427,11 @@ void *(DATAPTR)(SEXP x)
     if ((RB_TYPE(x) == STRSXP || RB_TYPE(x) == VECSXP || RB_TYPE(x) == EXPRSXP
          || RB_TYPE(x) == WEAKREFSXP)
         && (RB_IS_ALTREP(x) || RB_LEN(x) != 0)) {
-        if (!(RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL))
+        if (!(RB_FLAGS(x) & ROBIGO_FLAG_IMMORTAL)) {
             RB_EXTRA(x) |= RB_SEEN_BY_C;
+            if ((RB_FLAGS(x) & ROBIGO_FLAG_BARRIER) && RB_TYPE(x) != WEAKREFSXP)
+                robigo_rtapi_remember(x);
+        }
         /* (not a weak reference: a root traced at every collection would
          * hold its key strongly) */
         else if ((RB_FLAGS(x) & (ROBIGO_FLAG_BARRIER | ROBIGO_FLAG_FROZEN)) && RB_TYPE(x) != WEAKREFSXP)

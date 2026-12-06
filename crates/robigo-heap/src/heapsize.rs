@@ -397,6 +397,13 @@ impl HeapSizes {
         self.nodes_in_use < self.max_n_size && self.valloc.saturating_add(cells) <= self.max_v_size
     }
 
+    /// `R_MinFreeFrac`: the minimum free fraction after a minor collection
+    /// before escalating to a major collection (memory.c:RunGenCollect).
+    #[inline]
+    pub fn min_free_frac(&self) -> f64 {
+        self.min_free_frac
+    }
+
     /// `R_MinVFree`: the vector heap a collection keeps free, a fraction
     /// of its initial size.
     // R: memory.c:AdjustHeapSize (R_MinVFree)

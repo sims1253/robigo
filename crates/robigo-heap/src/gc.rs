@@ -351,6 +351,12 @@ pub struct GcStats {
     /// a collection releases first is not counted).
     pub collect_total_ns: u64,
     pub collect_max_pause_ns: u64,
+    /// Minor (young-only) and major (full) collection counts.
+    pub minor_collections: u64,
+    pub major_collections: u64,
+    /// Per-collection pause durations in nanoseconds (recorded only when
+    /// `ROBIGO_GC_STATS` is enabled, for p50/p99/max reporting).
+    pub pauses_ns: Vec<u64>,
     /// Collections by where they were entered ([`Safepoint`] as index).
     pub collections_by_kind: [u64; Safepoint::COUNT],
     /// The largest overshoot: bytes allocated from the allocation that set
@@ -487,6 +493,42 @@ pub struct Core {
     /// the collection's number: large objects are marked by storing it in
     /// their chunk's header (no clearing between collections)
     epoch: u64,
+    /// the epoch of the most recent major (full) collection (starts at 1 so
+    /// freshly allocated large chunks with epoch 0 are young): a large chunk
+    /// with stored epoch >= `full_epoch` is marked (old or marked in this
+    /// collection).
+    full_epoch: u64,
+    /// Generational (sticky-mark-bits) minor collection enabled
+    /// (`ROBIGO_GC_GEN=0` disables it for A/B comparison; on by default).
+    gen_gc_enabled: bool,
+    /// Minor collections completed since the last major collection.
+    minor_since_major: u32,
+    /// Schedule the next collection as major (set when a minor collection
+    /// leaves less than `min_free_frac` free space, hits `MINOR_MAX`, or
+    /// when a major collection ran without keeping sticky marks).
+    next_major: bool,
+    /// True when block `marks` bitmaps retain sticky mark bits from the
+    /// previous collection and must be cleared before the next major mark.
+    has_sticky_marks: bool,
+    /// Cached per-collection flag: `gen_gc_enabled && !gc_move && !torture()`.
+    arm_barriers: bool,
+    /// Cached CHARSXPs newly inserted into `self.chars` since the last
+    /// collection, so minor collections prune only young strings in O(young).
+    young_chars: Vec<Sexp>,
+    /// Mortal old pointer-bearing vectors (`VECSXP`/`STRSXP`/`EXPRSXP`) whose
+    /// writable payload C may hold (`extra::SEEN_BY_C`), rescanned on every
+    /// minor collection and rebuilt on every major collection (Ruby RGenGC
+    /// write-barrier-unprotected rule, docs/core.md §11).
+    unprotected_old: Vec<Sexp>,
+    /// True while inside a minor collection's mark/trace phase.
+    in_minor_mark: bool,
+    /// Set by `mark_obj` during minor tracing when it touches a non-tenured
+    /// (`age < 2`) large chunk, so the parent stays in `old_dirty` until the
+    /// large chunk is either freed or tenured.
+    saw_young_large: bool,
+    /// Mortal parents that pointed to an `age < 2` large chunk during a minor
+    /// collection, kept in `old_dirty` for the next minor collection.
+    keep_dirty: Vec<Sexp>,
     /// bytes allocated since the last collection (for `stats`)
     alloc_since_gc: usize,
     /// when to collect: GNU R's heap sizes and what is in use (heapsize.rs)
@@ -896,7 +938,11 @@ unsafe fn barrier_slow(x: Sexp) {
             return;
         }
         let r = remembered_of(x.0);
-        (*(*r).0.get()).push(x);
+        if x.flags() & flags::IMMORTAL != 0 {
+            (*(*r).0.get()).push(x);
+        } else {
+            (*(*r).4.get()).push(x);
+        }
     }
 }
 
@@ -1179,6 +1225,17 @@ impl Core {
             heap: Heap::new(),
             mark_stack: Vec::new(),
             epoch: 0,
+            full_epoch: 1,
+            gen_gc_enabled: !matches!(std::env::var("ROBIGO_GC_GEN").as_deref(), Ok("0")),
+            minor_since_major: 0,
+            next_major: false,
+            has_sticky_marks: false,
+            arm_barriers: false,
+            young_chars: Vec::new(),
+            unprotected_old: Vec::new(),
+            in_minor_mark: false,
+            saw_young_large: false,
+            keep_dirty: Vec::new(),
             alloc_since_gc: 0,
             sizes: HeapSizes::new(),
             marked_chars: 0,
@@ -1254,6 +1311,7 @@ impl Core {
             finalizers_pending: false,
             releases: Vec::new(),
             remembered: Box::new(Remembered(
+                Default::default(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -1417,6 +1475,13 @@ impl Core {
             }
             let b = self.heap.block_of(x.0);
             if (*b).magic == 0x524f4249474f4241 {
+                let g = (x.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
+                let w = &mut (*b).marks[g >> 6];
+                let bit = 1u64 << (g & 63);
+                if *w & bit != 0 {
+                    *w &= !bit;
+                    (*b).marked = (*b).marked.wrapping_sub(1);
+                }
                 (*b).immortals += 1;
             }
             // large objects: the sweeper keeps them by the flag
@@ -2203,18 +2268,20 @@ impl Core {
             self.note_alloc(t, bytes);
         }
         let forced = !self.due && self.force_wait > 0 && self.force_gc();
-        let mut collected = false;
+        let majors_before = self.stats.major_collections;
         if forced || self.due || self.sizes.due(cells) {
             // SAFETY: the caller's contract.
-            collected = unsafe { self.room_for(cells, Safepoint::Rooted, roots)? };
+            unsafe { self.room_for(cells, Safepoint::Rooted, roots)? };
         }
         // Within the limits here: below the trigger, or checked after the
         // collection (or, with collections inhibited, the vector limit, as
         // GNU R's postponed collection checks).
         let mut p = self.alloc_raw(bytes, cells);
-        if p.is_none() && !collected && self.gc_inhibit == 0 {
-            // R: memory.c:allocVector3, a refused malloc: collect
-            // (R_gc_no_finalizers) and try once more
+        if p.is_none() && self.gc_inhibit == 0 && self.stats.major_collections == majors_before {
+            // R: memory.c:allocVector3, a refused malloc: force a major
+            // collection (reclaiming dead old objects and flushing cached
+            // large chunks) and try once more.
+            self.next_major = true;
             // SAFETY: the caller's contract.
             unsafe { self.collect_needing(cells, Safepoint::Rooted, roots) };
             p = self.alloc_raw(bytes, cells);
@@ -2264,6 +2331,10 @@ impl Core {
         // a refusal after this one is told apart afresh
         self.refusal = None;
         let cells = request_cells(req)?;
+        // A poll-only refusal may be due to a hard limit or an OS allocator
+        // refusal: force a major collection so dead old objects and cached
+        // large chunks are reclaimed before giving up.
+        self.next_major = true;
         // SAFETY: the caller's contract.
         unsafe { self.room_for(cells, Safepoint::Retry, roots)? };
         Ok(())
@@ -2384,6 +2455,14 @@ impl Core {
         let c = self.alloc_char(bytes, bits, h)?;
         // SAFETY: `c` is a new CHARSXP of this heap, and this table is its.
         unsafe { self.chars.insert(c) };
+        // The first collection is always major (prunes the whole table), so
+        // deferring young_chars tracking until after collection 0 avoids a
+        // 32 KiB allocation on startup (`--vanilla -e 1`), and skipping it
+        // under torture/gc_move/ROBIGO_GC_GEN=0 avoids dead work when minor
+        // collections are disabled.
+        if self.stats.collections > 0 && self.gen_gc_enabled && !self.gc_move && !self.torture() {
+            self.young_chars.push(c);
+        }
         Ok(c)
     }
 
@@ -2868,7 +2947,7 @@ impl Core {
 
     /// Bytes reserved from the OS.
     pub fn heap_reserved(&self) -> usize {
-        self.heap.reserved
+        self.heap.reserved + self.heap.large_cache_bytes
     }
 
     /// Whether `x` points into an object of this heap (start or interior).
@@ -2929,14 +3008,75 @@ impl Core {
                 }
                 *w |= bit;
                 (*b).marked = (*b).marked.wrapping_add(1);
+                if self.arm_barriers {
+                    self.promote_obj_barrier(p);
+                }
+                self.mark_stack.push(p);
             } else {
-                let m = (b as *mut u64).add(1);
+                self.mark_large_obj(p, b);
+            }
+        }
+    }
+
+    /// Cold path of [`Core::mark_obj`] for large-chunk objects.
+    ///
+    /// # Safety
+    /// As for [`Core::mark_obj`]; `b` is the large chunk base for `p`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn mark_large_obj(&mut self, p: Sexp, b: *mut Block) {
+        // SAFETY: `b` is a live large chunk header (`+8` epoch, `+16` age).
+        unsafe {
+            let m = (b as *mut u64).add(1);
+            let age = (b as *mut u64).add(2);
+            let promote_barrier = if self.in_minor_mark && *age < 2 {
+                self.saw_young_large = true;
                 if *m == self.epoch {
                     return;
                 }
                 *m = self.epoch;
+                // Still young (not yet tenured): do not arm BARRIER yet
+                // so it cannot enter `old_dirty` and become dangling if it
+                // dies in the next minor GC; `sweep_minor` arms BARRIER
+                // when `age` reaches 2.
+                false
+            } else {
+                if *m >= self.full_epoch {
+                    return;
+                }
+                *m = self.epoch;
+                if !self.in_minor_mark {
+                    *age = 2;
+                }
+                true
+            };
+            if promote_barrier && self.arm_barriers {
+                self.promote_obj_barrier(p);
             }
             self.mark_stack.push(p);
+        }
+    }
+
+    /// Arm the generational write barrier (or register in `unprotected_old` if
+    /// C may hold a writable payload pointer) when an object is newly marked.
+    ///
+    /// # Safety
+    /// `p` is a live mortal object of this heap during marking.
+    #[inline(never)]
+    unsafe fn promote_obj_barrier(&mut self, p: Sexp) {
+        // SAFETY: `p` is a live mortal object of this heap.
+        unsafe {
+            let ty = p.typ();
+            if ty != CHARSXP {
+                if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(ty, VECSXP | STRSXP | EXPRSXP) {
+                    if p.flags() & flags::BARRIER != 0 {
+                        p.set_flag_raw(flags::BARRIER, false);
+                    }
+                    self.unprotected_old.push(p);
+                } else if p.flags() & flags::BARRIER == 0 {
+                    p.set_flag_raw(flags::BARRIER, true);
+                }
+            }
         }
     }
 
@@ -2953,8 +3093,10 @@ impl Core {
             if (*b).magic == 0x524f4249474f4241 {
                 let g = (p.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
                 (*b).marks[g >> 6] & (1u64 << (g & 63)) != 0
-            } else {
+            } else if self.in_minor_mark && *(b as *const u64).add(2) < 2 {
                 *(b as *const u64).add(1) == self.epoch
+            } else {
+                *(b as *const u64).add(1) >= self.full_epoch
             }
         }
     }
@@ -3040,6 +3182,11 @@ impl Core {
     /// Only during a collection, on a mark stack of live objects whose
     /// fields contain live objects (the rules of the raw setters).
     unsafe fn trace(&mut self) {
+        if self.in_minor_mark {
+            // SAFETY: the caller's contract.
+            unsafe { self.trace_minor() };
+            return;
+        }
         while let Some(p) = self.mark_stack.pop() {
             // SAFETY: the caller's contract: `p` is live, its fields are null
             // or live, and the marker reaches objects only through the edges
@@ -3051,6 +3198,28 @@ impl Core {
                     continue;
                 }
                 p.trace_fields(&mut Mark(self));
+            }
+        }
+    }
+
+    /// Minor-collection trace loop: tracks parents pointing at non-tenured
+    /// (`age < 2`) large chunks so they stay in `old_dirty`.
+    ///
+    /// # Safety
+    /// As for [`Core::trace`], during a minor collection.
+    unsafe fn trace_minor(&mut self) {
+        while let Some(p) = self.mark_stack.pop() {
+            // SAFETY: as in `trace`.
+            unsafe {
+                if p.typ() == CHARSXP {
+                    self.marked_chars += (p.gp() & gp::charsxp::CACHED != 0) as usize;
+                    continue;
+                }
+                self.saw_young_large = false;
+                p.trace_fields(&mut Mark(self));
+                if self.saw_young_large && p.flags() & flags::IMMORTAL == 0 {
+                    self.keep_dirty.push(p);
+                }
             }
         }
     }
@@ -3347,6 +3516,66 @@ impl Core {
             // (poisoned first: a panic inside the freeze leaves headers
             // flagged and a partial frozen list, Sol step 2 r1 S1)
             self.poisoned = true;
+            // Decide whether this collection runs as a minor (young-only) or
+            // major (full-heap) collection. Explicit `gc()`, debug modes
+            // (`gc_move`, `freeze_check`), freeze passes with pending work,
+            // OOM refusal tests, and scheduled major collections run full.
+            // Late-freeze batches are deferred to the next natural major
+            // collection so first-time base function calls on a large live
+            // heap do not force a full-heap scan.
+            const MINOR_MAX: u32 = 100;
+            let is_major = kind == Safepoint::Explicit
+                || self.stats.collections == 0
+                || !self.gen_gc_enabled
+                || self.gc_move
+                || self.torture()
+                || self.next_major
+                || self.minor_since_major >= MINOR_MAX
+                || self.boot_boundary.is_some()
+                || (self.freeze_check != 0 && (!self.frozen.is_empty() || self.freeze_enabled()))
+                || self.heap.refuse_chunks
+                || self.has_frozen_pass_work(roots);
+
+            self.arm_barriers = self.gen_gc_enabled && !self.gc_move && !self.torture();
+            if !is_major {
+                self.in_minor_mark = true;
+                self.keep_dirty.clear();
+                self.mark_heap_roots_minor();
+                roots.trace(&mut Mark(self));
+                self.mark_rest_minor();
+                self.sweep_minor();
+                self.rearm_old_dirty();
+                self.in_minor_mark = false;
+                // R: memory.c:RunGenCollect (lines 1983-1992): escalate to a
+                // major collection immediately if free space is still below
+                // what this allocation needs, or schedule the next collection
+                // as major if free space is below R_MinFreeFrac.
+                let free_nodes = self.sizes.n_size.saturating_sub(self.sizes.nodes_in_use);
+                let vheap_free = self.sizes.vheap_free();
+                if free_nodes == 0 || vheap_free < size_needed {
+                    self.epoch += 1;
+                    self.marked_chars = 0;
+                } else {
+                    let min_free = self.sizes.min_free_frac();
+                    if (free_nodes as f64) < min_free * self.sizes.n_size as f64
+                        || (vheap_free as f64) < size_needed as f64 + min_free * self.sizes.v_size as f64
+                    {
+                        self.next_major = true;
+                    } else {
+                        self.minor_since_major += 1;
+                        if self.minor_since_major >= MINOR_MAX {
+                            self.next_major = true;
+                        }
+                    }
+                    self.poisoned = false;
+                    return self.finish_collection(size_needed, kind, t0, false);
+                }
+            }
+
+            // Major (full) collection: clear all sticky marks before any
+            // freeze pass or full mark runs.
+            self.clear_all_marks();
+
             if self.boundary_drawn() {
                 self.collections_after_boundary += 1;
             }
@@ -3448,7 +3677,7 @@ impl Core {
                 }
             }
             self.poisoned = false;
-            self.finish_collection(size_needed, kind, t0)
+            self.finish_collection(size_needed, kind, t0, true)
         }
     }
 
@@ -3605,8 +3834,165 @@ impl Core {
         unsafe { self.mark_rest_as::<true>() }
     }
 
-    /// The end of a collection: the sweep, then the heap sizes, the due bit
-    /// and the statistics.
+    /// Clear all sticky mark bits and young tracking before a major (full)
+    /// collection so freeze passes and full marking start from a clean slate.
+    ///
+    /// # Safety
+    /// At the start of a major collection, before any marking or freeze pass.
+    unsafe fn clear_all_marks(&mut self) {
+        // SAFETY: `self.heap.chunks` holds live chunks and claimed blocks have
+        // initialized headers; `old_dirty` contains live mortal old objects.
+        unsafe {
+            self.full_epoch = self.epoch;
+            for b in self.heap.young_blocks.drain(..) {
+                (*b).set_young_tracked(false);
+            }
+            self.heap.young_large.clear();
+            self.young_chars.clear();
+            self.unprotected_old.clear();
+            self.keep_dirty.clear();
+            self.in_minor_mark = false;
+            let old_dirty = &mut *self.remembered.4.get();
+            let rearm = self.arm_barriers;
+            for x in old_dirty.drain(..) {
+                if rearm && x.flags() & flags::IMMORTAL == 0 && !crate::shared::is_shared(x) {
+                    x.set_flag_raw(flags::BARRIER, true);
+                }
+            }
+            if self.has_sticky_marks {
+                for c in &self.heap.chunks {
+                    if c.large {
+                        continue;
+                    }
+                    for bi in 0..c.claimed as usize {
+                        let b = (c.base + bi * BLOCK) as *mut Block;
+                        if (*b).class != CLASS_NONE {
+                            (*b).marked = 0;
+                            (*b).marks = [0; START_WORDS];
+                        }
+                    }
+                }
+                self.has_sticky_marks = false;
+            }
+        }
+    }
+
+    /// Re-arm `flags::BARRIER` on mortal old objects logged in `old_dirty`
+    /// after a minor collection has promoted all of their young children.
+    ///
+    /// # Safety
+    /// During a minor collection, after marking and before sweeping.
+    unsafe fn rearm_old_dirty(&mut self) {
+        // SAFETY: every entry in `old_dirty` is a live old object (minor GC
+        // never frees old objects) and nothing else borrows `remembered.4`.
+        unsafe {
+            let old_dirty = &mut *self.remembered.4.get();
+            for x in old_dirty.drain(..) {
+                if x.flags() & flags::IMMORTAL != 0 || crate::shared::is_shared(x) {
+                    continue;
+                }
+                if x.extra() & crate::extra::SEEN_BY_C != 0 && matches!(x.typ(), VECSXP | STRSXP | EXPRSXP) {
+                    if x.flags() & flags::BARRIER != 0 {
+                        x.set_flag_raw(flags::BARRIER, false);
+                    }
+                    if !self.unprotected_old.contains(&x) {
+                        self.unprotected_old.push(x);
+                    }
+                } else if x.flags() & flags::BARRIER == 0 {
+                    x.set_flag_raw(flags::BARRIER, true);
+                }
+            }
+            // Keep parents that still reference a non-tenured (`age < 2`)
+            // large chunk in `old_dirty` for the next minor collection.
+            for x in self.keep_dirty.drain(..) {
+                if x.flags() & flags::IMMORTAL != 0 || crate::shared::is_shared(x) {
+                    continue;
+                }
+                if x.extra() & crate::extra::SEEN_BY_C != 0 && matches!(x.typ(), VECSXP | STRSXP | EXPRSXP) {
+                    continue;
+                }
+                if x.flags() & flags::BARRIER != 0 {
+                    x.set_flag_raw(flags::BARRIER, false);
+                    old_dirty.push(x);
+                }
+            }
+        }
+    }
+
+    /// Mark the heap's own roots for a minor (young-only) collection:
+    /// precious, weak_refs, immortal log, dirty old objects, and
+    /// write-barrier-unprotected old vectors.
+    ///
+    /// # Safety
+    /// During a minor collection, before sweeping.
+    unsafe fn mark_heap_roots_minor(&mut self) {
+        // SAFETY: as in `mark_heap_roots_as`; `old_dirty` and `unprotected_old`
+        // contain live old objects whose fields are null or live.
+        unsafe {
+            for i in 0..self.precious.len() {
+                self.mark_obj(self.precious[i]);
+            }
+            for i in 0..self.weak_refs.len() {
+                self.mark_obj(self.weak_refs[i]);
+            }
+            let log = &*self.remembered.0.get();
+            self.mark_stack.extend_from_slice(log);
+            let old_dirty = &*self.remembered.4.get();
+            self.mark_stack.extend_from_slice(old_dirty);
+            self.mark_stack.extend_from_slice(&self.unprotected_old);
+        }
+    }
+
+    /// Finish marking in a minor collection: trace young subgraph, process
+    /// weak refs, scan C segments, and prune only dead young CHARSXPs.
+    ///
+    /// # Safety
+    /// During a minor collection, after precise roots are marked.
+    unsafe fn mark_rest_minor(&mut self) {
+        // SAFETY: as in `mark_rest_as`.
+        unsafe {
+            self.trace();
+            if self.diag.is_some() {
+                self.weak_and_segments_diag();
+            } else {
+                self.process_weak_refs::<false>();
+                crate::unwind::robigo_heap_spill(Self::scan_segments::<false>, self as *mut Core as *mut c_void);
+            }
+            self.prune_chars_minor();
+        }
+    }
+
+    /// Prune only newly interned (young) CHARSXPs that were not marked by a
+    /// minor collection, in O(young_chars) instead of walking the full table.
+    /// Large CHARSXPs stay in `young_chars` until they either die or tenure
+    /// (`age >= 2` after `sweep_minor`).
+    fn prune_chars_minor(&mut self) {
+        if self.young_chars.is_empty() {
+            return;
+        }
+        let young = std::mem::take(&mut self.young_chars);
+        let mut keep_young = Vec::new();
+        for c in young {
+            // SAFETY: nothing has been swept yet, so `c` is still a valid
+            // CHARSXP header and every table entry is live.
+            unsafe {
+                if !self.is_marked(c) {
+                    self.chars.remove(c);
+                } else if c.flags() & flags::IMMORTAL == 0 {
+                    // Large CHARSXPs with age == 0 become age == 1 in
+                    // `sweep_minor` and stay young for one more minor GC.
+                    let b = (c.0 as usize & !(BLOCK - 1)) as *const Block;
+                    if (*b).magic != 0x524f4249474f4241 && *(b as *const u64).add(2) < 1 {
+                        keep_young.push(c);
+                    }
+                }
+            }
+        }
+        self.young_chars = keep_young;
+    }
+
+    /// The end of a collection: the sweep (if major; minor already swept),
+    /// then the heap sizes (if major), the due bit and the statistics.
     ///
     /// # Safety
     /// During a collection, after the marking (and a moving collection's
@@ -3616,9 +4002,14 @@ impl Core {
         size_needed: usize,
         kind: Safepoint,
         (t0, allocated): (Instant, usize),
+        major: bool,
     ) -> u64 {
-        self.sweep();
-        self.sizes.adjust(size_needed);
+        if major {
+            self.sweep();
+            self.sizes.adjust(size_needed);
+            self.minor_since_major = 0;
+            self.next_major = !self.has_sticky_marks;
+        }
         // this collection serves the one due: the overshoot ends here
         if self.due {
             let over = allocated.saturating_sub(self.due_at) as u64;
@@ -3638,9 +4029,17 @@ impl Core {
         self.collecting = false;
         let dt = t0.elapsed().as_nanos() as u64;
         self.stats.collections += 1;
+        if major {
+            self.stats.major_collections += 1;
+        } else {
+            self.stats.minor_collections += 1;
+        }
         self.stats.collections_by_kind[kind as usize] += 1;
         self.stats.collect_total_ns += dt;
         self.stats.collect_max_pause_ns = self.stats.collect_max_pause_ns.max(dt);
+        if self.stats_mode != StatsMode::Off {
+            self.stats.pauses_ns.push(dt);
+        }
         // R: memory.c:gc_end_timing (delta 0, as GNU R's #else)
         if self.gctime_enabled {
             let t = proc_times();
@@ -3649,23 +4048,26 @@ impl Core {
             }
         }
         if self.gc_reporting {
-            self.report_collection();
+            self.report_collection(major);
         }
         dt
     }
 
     /// GNU R's report of a collection while `gc_reporting` is on, appended
-    /// to the pending report. Every robigo collection is of every
-    /// generation: GNU R's level 2, counted in its third generation count.
+    /// to the pending report. Minor collections report level 0; major
+    /// collections report level 2.
     // R: memory.c:R_gc_internal (the two `if (gc_reporting)` blocks)
     #[cold]
     #[inline(never)]
-    fn report_collection(&mut self) {
+    fn report_collection(&mut self, major: bool) {
         use std::fmt::Write;
         const SEXPREC: f64 = 56.0;
         const VSFAC: f64 = 8.0;
         const MEGA: f64 = 1048576.0;
         let n = self.stats.collections;
+        let minor_n = self.stats.minor_collections;
+        let major_n = self.stats.major_collections;
+        let level = if major { 2 } else { 0 };
         let s = &self.sizes;
         let ncells = s.nodes_in_use as f64;
         let nfrac = 100.0 * ncells / s.n_size as f64;
@@ -3674,7 +4076,7 @@ impl Core {
         let vfrac = 100.0 * vcells / s.v_size as f64;
         let vcells = 0.1 * (10.0 * vcells * VSFAC / MEGA).ceil();
         let mut r = String::new();
-        let _ = write!(r, "Garbage collection {n} = 0+0+{n} (level 2) ... ");
+        let _ = write!(r, "Garbage collection {n} = {minor_n}+0+{major_n} (level {level}) ... ");
         let _ = write!(r, "\n{ncells:.1} Mbytes of cons cells used ({}%)\n", (nfrac + 0.5) as i32);
         let _ = writeln!(r, "{vcells:.1} Mbytes of vectors used ({}%)", (vfrac + 0.5) as i32);
         self.gc_report.extend_from_slice(r.as_bytes());
@@ -3818,10 +4220,210 @@ impl Core {
         tests::death(self, true);
     }
 
+    /// Minor (young-only) sweep: visits ONLY `heap.young_blocks` and
+    /// `heap.young_large`, leaving all old blocks untouched and keeping sticky
+    /// `marks` intact on every survivor.
+    fn sweep_minor(&mut self) {
+        let young_blocks = std::mem::take(&mut self.heap.young_blocks);
+        let young_large = std::mem::take(&mut self.heap.young_large);
+        let mut freed = 0u64;
+        let mut freed_bytes = 0u64;
+        let mut to_list: Vec<(usize, *mut Block)> = Vec::new();
+        let mut to_pool: Vec<*mut Block> = Vec::new();
+
+        for b in young_blocks {
+            // SAFETY: `b` was tracked when it became `cs.cur` of a live chunk;
+            // no chunk was released since.
+            unsafe {
+                (*b).set_young_tracked(false);
+                if (*b).class == CLASS_NONE {
+                    continue;
+                }
+                if (*b).live_objects > 0 && (*b).marked + (*b).immortals == (*b).live_objects {
+                    // Nothing died in this block; sticky marks stay intact.
+                    if (*b).owner == OWNER_NONE && block_has_room(b) {
+                        to_list.push(((*b).class as usize, b));
+                    }
+                    continue;
+                }
+                let csize = SIZES[(*b).class as usize] as u64;
+                let sum = (*b).cells != 0;
+                let mut dead_cells = 0usize;
+                let mut freed_in_block = 0u32;
+                for w in 0..START_WORDS {
+                    // Only unmarked granules (starts & !marks) can be dead young
+                    // objects (or immortals); all old survivors are skipped in
+                    // one bitwise operation.
+                    let mut cand = (*b).starts[w] & !(*b).marks[w];
+                    while cand != 0 {
+                        let bit_idx = cand.trailing_zeros() as usize;
+                        let bit = 1u64 << bit_idx;
+                        let g = w * 64 + bit_idx;
+                        let p = Block::data_ptr(b).add(g * GRANULE);
+                        let f = *p.add(header::OFF_FLAGS);
+                        if f & flags::IMMORTAL == 0 {
+                            if sum {
+                                dead_cells += crate::heapsize::object_cells(Sexp(p));
+                            }
+                            self.on_death(p);
+                            if self.force_gap > 0 {
+                                std::ptr::write_bytes(p.add(header::SIZE), 0xDB, csize as usize - header::SIZE);
+                                *p.add(header::OFF_TYPE) = 0xDB;
+                            }
+                            *(p.add(header::OFF_LINK) as *mut *mut u8) = (*b).freelist;
+                            (*b).freelist = p;
+                            *p.add(header::OFF_FLAGS) = 0;
+                            (*b).starts[w] &= !bit;
+                            freed_in_block += 1;
+                        }
+                        cand &= cand - 1;
+                    }
+                }
+                (*b).live_objects -= freed_in_block;
+                freed += freed_in_block as u64;
+                freed_bytes += freed_in_block as u64 * csize;
+                if dead_cells != 0 {
+                    debug_assert!(
+                        self.sizes.valloc >= dead_cells,
+                        "robigo: a minor-swept block's dead cells exceed the vector heap's use"
+                    );
+                    self.sizes.valloc = self.sizes.valloc.saturating_sub(dead_cells);
+                    (*b).cells = (*b).cells.saturating_sub(dead_cells as u32);
+                }
+                if (*b).live_objects == 0 {
+                    (*b).owner = OWNER_EMPTY;
+                    (*b).class = CLASS_NONE;
+                    (*b).bump_next = 0;
+                    (*b).set_sticky_listed(false);
+                    (*b).starts = [0; START_WORDS];
+                    (*b).marks = [0; START_WORDS];
+                    (*b).marked = 0;
+                    (*b).cells = 0;
+                    (*b).freelist = std::ptr::null_mut();
+                    to_pool.push(b);
+                } else if (*b).owner == OWNER_NONE && block_has_room(b) {
+                    to_list.push(((*b).class as usize, b));
+                }
+            }
+        }
+
+        let mut released_large = false;
+        let epoch = self.epoch;
+        let mut surviving_young_large = Vec::new();
+        for base in young_large {
+            let obj = (base + DATA_OFF) as *mut u8;
+            // SAFETY: `base` is a live large chunk tracked in `young_large`.
+            let (f, mark_ep, age) =
+                unsafe { (*obj.add(header::OFF_FLAGS), *(base as *const u64).add(1), *(base as *const u64).add(2)) };
+            if f & flags::IMMORTAL != 0 {
+                continue;
+            }
+            if mark_ep == epoch {
+                // Survived this minor GC: increment age; keep in `young_large`
+                // until it survives 2 minor GCs (prevents premature promotion
+                // of transient large vectors held across a single safepoint).
+                let next_age = age + 1;
+                // SAFETY: `base` is a live large chunk.
+                unsafe {
+                    *(base as *mut u64).add(2) = next_age;
+                    if next_age >= 2 {
+                        let p = Sexp(obj);
+                        if self.gen_gc_enabled && !self.gc_move && p.typ() != CHARSXP {
+                            if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(p.typ(), VECSXP | STRSXP | EXPRSXP)
+                            {
+                                if p.flags() & flags::BARRIER != 0 {
+                                    p.set_flag_raw(flags::BARRIER, false);
+                                }
+                                if !self.unprotected_old.contains(&p) {
+                                    self.unprotected_old.push(p);
+                                }
+                            } else if p.flags() & flags::BARRIER == 0 {
+                                p.set_flag_raw(flags::BARRIER, true);
+                            }
+                        }
+                    } else {
+                        surviving_young_large.push(base);
+                    }
+                }
+                continue;
+            }
+            if let Ok(idx) = self.heap.chunks.binary_search_by_key(&base, |c| c.base) {
+                let c = self.heap.chunks[idx];
+                let total = c.end - c.base;
+                // SAFETY: dead large chunk; release its cells and EXTDATA hook,
+                // then either cache the backing chunk for reuse (avoiding
+                // mmap/munmap page-fault churn on steady-state temporaries) or
+                // return it to the OS.
+                unsafe {
+                    let charged = *crate::heap::large_cells(base) as usize;
+                    debug_assert!(
+                        self.sizes.valloc >= charged,
+                        "robigo: a dead young large object's cells exceed the vector heap's use"
+                    );
+                    self.sizes.valloc = self.sizes.valloc.saturating_sub(charged);
+                    self.on_death(obj);
+                    let cache_cap = self
+                        .sizes
+                        .v_size
+                        .saturating_sub(self.sizes.valloc)
+                        .saturating_mul(8)
+                        .min(crate::heap::LARGE_CACHE_MAX_BYTES);
+                    if self.force_gap == 0
+                        && total <= crate::heap::LARGE_CACHE_MAX_CHUNK
+                        && self.heap.large_cache_bytes + total <= cache_cap
+                    {
+                        self.heap.large_cache.push(c);
+                        self.heap.large_cache_bytes += total;
+                    } else {
+                        std::alloc::dealloc(c.base as *mut u8, c.layout());
+                    }
+                }
+                self.heap.reserved -= total;
+                self.heap.chunks.remove(idx);
+                freed += 1;
+                freed_bytes += total as u64;
+                released_large = true;
+            }
+        }
+        self.heap.young_large = surviving_young_large;
+        if released_large {
+            if let (Some(first), Some(last)) = (self.heap.chunks.first(), self.heap.chunks.last()) {
+                self.heap.min_addr = first.base;
+                self.heap.max_addr = last.end;
+            } else {
+                self.heap.min_addr = usize::MAX;
+                self.heap.max_addr = 0;
+            }
+        }
+
+        for (ci, b) in to_list {
+            // SAFETY: `b` is a live block not released above.
+            unsafe {
+                (*b).owner = crate::heap::OWNER_LIST;
+                (*b).set_sticky_listed(true);
+            }
+            self.heap.classes[ci].blocks.push(b);
+        }
+        for b in to_pool {
+            self.heap.empty_pool.push(b);
+        }
+        for cs in &mut self.heap.classes {
+            cs.cur = std::ptr::null_mut();
+        }
+        self.stats.frees += freed;
+        self.sizes.nodes_in_use = self.sizes.nodes_in_use.saturating_sub(freed as usize);
+        self.stats.live_objects =
+            self.sizes.nodes_in_use.saturating_sub(crate::shared::OBJECTS + self.arena_nodes) as u64;
+        self.stats.live_bytes =
+            self.stats.live_bytes.saturating_add(self.alloc_since_gc as u64).saturating_sub(freed_bytes);
+        self.alloc_since_gc = 0;
+    }
+
     /// Mark-region sweep (mm-gc's, with skip-clean blocks): dead objects
     /// go back to their block's free list, empty blocks to the pool,
     /// dead chunks to the OS.
     fn sweep(&mut self) {
+        let keep_sticky = self.gen_gc_enabled && !self.gc_move && !self.torture();
         let mut live_bytes = 0u64;
         let mut live_objects = 0u64;
         let mut freed = 0u64;
@@ -3830,7 +4432,6 @@ impl Core {
         let mut dead_chunks: Vec<usize> = Vec::new();
         let mut dead_small_chunks: Vec<(usize, usize, usize)> = Vec::new();
         let chunks = self.heap.chunks.clone();
-        let epoch = self.epoch;
         // a moving collection leaves its old copies poisoned (no type, no
         // length) among the dead: their cells are read from the charge, as
         // the block's count less its survivors'
@@ -3842,7 +4443,7 @@ impl Core {
                 // has a header once allocated: the chunk is made for it.
                 let f = unsafe { *obj.add(header::OFF_FLAGS) };
                 // SAFETY: +8 of a chunk at least a block long.
-                if f & flags::IMMORTAL != 0 || unsafe { *(c.base as *const u64).add(1) } == epoch {
+                if f & flags::IMMORTAL != 0 || unsafe { *(c.base as *const u64).add(1) } >= self.full_epoch {
                     live_bytes += (c.end - c.base) as u64;
                     live_objects += 1;
                 } else {
@@ -3887,8 +4488,10 @@ impl Core {
                         }
                         live_bytes += (*b).live_objects as u64 * SIZES[(*b).class as usize] as u64;
                         live_objects += (*b).live_objects as u64;
-                        (*b).marked = 0;
-                        (*b).marks = [0; START_WORDS];
+                        if !keep_sticky {
+                            (*b).marked = 0;
+                            (*b).marks = [0; START_WORDS];
+                        }
                         chunk_dead = false;
                         // the allocation cursors are reset below: a block
                         // with room left must be findable again
@@ -3898,7 +4501,9 @@ impl Core {
                         continue;
                     }
                     let marks = (*b).marks;
-                    (*b).marks = [0; START_WORDS];
+                    if !keep_sticky {
+                        (*b).marks = [0; START_WORDS];
+                    }
                     // the walk adds to the free list rather than rebuilding
                     // it: slots already there have no start bit, so it could
                     // not find them again, and for the same reason it cannot
@@ -3961,7 +4566,9 @@ impl Core {
                         }
                     }
                     (*b).starts = new_starts;
-                    (*b).marked = 0;
+                    if !keep_sticky {
+                        (*b).marked = 0;
+                    }
                     (*b).live_objects = live;
                     let charged = (*b).cells as usize;
                     if check && !moved {
@@ -3995,14 +4602,16 @@ impl Core {
                             chunk_touched = true;
                             continue;
                         }
-                        if (*b).bump_next == 0 && (*b).sticky_listed == 0 && (*b).owner == OWNER_NONE {
+                        if (*b).bump_next == 0 && !(*b).is_sticky_listed() && (*b).owner == OWNER_NONE {
                             continue;
                         }
                         (*b).owner = OWNER_EMPTY;
                         (*b).class = CLASS_NONE;
                         (*b).bump_next = 0;
-                        (*b).sticky_listed = 0;
+                        (*b).set_sticky_listed(false);
                         (*b).starts = [0; START_WORDS];
+                        (*b).marks = [0; START_WORDS];
+                        (*b).marked = 0;
                         (*b).freelist = std::ptr::null_mut();
                         to_pool.push(b);
                         chunk_touched = true;
@@ -4024,7 +4633,7 @@ impl Core {
             // not released until later in this function.
             unsafe {
                 (*b).owner = crate::heap::OWNER_LIST;
-                (*b).sticky_listed = 1;
+                (*b).set_sticky_listed(true);
             }
             self.heap.classes[ci].blocks.push(b);
         }
@@ -4060,6 +4669,7 @@ impl Core {
         for cs in &mut self.heap.classes {
             cs.cur = std::ptr::null_mut();
         }
+        self.heap.flush_large_cache();
         self.stats.frees += freed;
         self.stats.live_bytes = live_bytes;
         self.stats.live_objects = live_objects;
@@ -4070,6 +4680,7 @@ impl Core {
         // holds them, as if it had allocated them: the shared constants and
         // the arena's symbols this heap installed. (`stats.live_*` count
         // this heap's memory only.)
+        self.has_sticky_marks = keep_sticky;
         self.sizes.nodes_in_use = live_objects as usize + crate::shared::OBJECTS + self.arena_nodes;
     }
 }
@@ -4196,6 +4807,7 @@ impl Core {
                 claimed += c.claimed as u64;
             }
         }
+        mapped += self.heap.large_cache_bytes as u64;
         let objects = self.stats.live_bytes + self.alloc_since_gc as u64;
         let block_overhead = claimed * crate::heap::DATA_OFF as u64;
         let mut p = self.peaks;
@@ -4233,6 +4845,22 @@ impl Core {
             r,
             "robigo gc: collection time {} ns, max pause {} ns, heap bytes allocated {heap_bytes}, {per_mib} ns per MiB",
             st.collect_total_ns, st.collect_max_pause_ns
+        );
+        let (p50_ns, p99_ns) = if st.pauses_ns.is_empty() {
+            (0, 0)
+        } else {
+            let mut sorted = st.pauses_ns.clone();
+            sorted.sort_unstable();
+            let q = |num: usize, den: usize| -> u64 {
+                let idx = (sorted.len() * num).div_ceil(den).saturating_sub(1).min(sorted.len() - 1);
+                sorted[idx]
+            };
+            (q(50, 100), q(99, 100))
+        };
+        let _ = writeln!(
+            r,
+            "robigo gc: generational: minor {} major {}, pause p50 {} ns, p99 {} ns",
+            st.minor_collections, st.major_collections, p50_ns, p99_ns
         );
         let _ = writeln!(
             r,
