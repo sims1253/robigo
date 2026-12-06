@@ -974,7 +974,20 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
         }
     };
     match xt {
-        OBJSXP if s4 => Err(util::not_yet(cx, Some(call), "'$' of an S4 object")),
+        OBJSXP if s4 => {
+            // R: subset.c:R_subset3_dflt — R_getS4DataSlot(x, ANYSXP)
+            cx.scope(|cx, s| {
+                let xv = x.bind(cx);
+                let data = attrib::get_value(xv, b".Data").or_else(|| attrib::get_value(xv, b".xData"));
+                match data {
+                    Some(d) => {
+                        let d = s.root(cx, d);
+                        subset3_dflt(cx, d, input, call, out)
+                    }
+                    None => Err(cx.error_call(Some(call), "$ operator not defined for this S4 class")),
+                }
+            })
+        }
         LISTSXP | LANGSXP | NILSXP => {
             let getter = is_getter_call(cx, call);
             let warn_msg = cx.scope(|cx, s| {

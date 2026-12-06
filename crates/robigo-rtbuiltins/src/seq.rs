@@ -23,7 +23,7 @@ pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if inherits(s1, b"factor") && inherits(s2, b"factor") {
         return cross_colon(cx, call, args.root(0), args.root(1), out);
     }
-    let (Some(n1), Some(n2)) = (length(s1), length(s2)) else {
+    let (Some(n1), Some(n2)) = (crate::builtin::length(cx, s1), crate::builtin::length(cx, s2)) else {
         return Err(crate::util::not_yet(cx, Some(call), "':' of an environment (envlength)"));
     };
     if n1 != 1 || n2 != 1 {

@@ -1571,9 +1571,23 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
             let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
             let len = match x.len() {
                 Some(n) => n,
-                None => {
-                    return Err(cx.error("robigo: 'if' on an object without a plain length is not implemented yet"));
-                }
+                None => match x.sexptype() {
+                    NILSXP => 0,
+                    LISTSXP | LANGSXP | DOTSXP => {
+                        let mut n = 0usize;
+                        let mut c = x;
+                        while let Some(cell) = c.as_cons() {
+                            n += 1;
+                            c = cell.cdr();
+                        }
+                        n
+                    }
+                    ENVSXP => match x.view() {
+                        robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
+                        _ => 1,
+                    },
+                    _ => 1,
+                },
             };
             if len > 1 {
                 // SAFETY: a live constant.

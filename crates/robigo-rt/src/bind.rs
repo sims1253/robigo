@@ -111,9 +111,13 @@ pub fn do_bind<const CBIND: bool>(
             }
         }
         if any_s4 && method.is_none() {
-            // methods:::cbind / rbind
-            let what = if CBIND { "cbind() of an S4 object" } else { "rbind() of an S4 object" };
-            return Err(robigo_rtbuiltins::util::not_yet(cx, Some(call), what));
+            // R: bind.c:do_bind — use methods:::cbind / rbind
+            let ns = crate::s4::methods_namespace(cx, s);
+            let sym = cx.install_rooted(s, generic)?;
+            let m = s.capture(cx, |cx, o| crate::dispatch::lookup_method(cx, sym, ns, ns, base_ns, o))?;
+            if m.bind(cx) != cx.unbound() {
+                method = Some(m);
+            }
         }
         if let Some(m) = method {
             // found an S3 method

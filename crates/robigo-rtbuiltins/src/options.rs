@@ -777,9 +777,17 @@ fn check_option<'s>(
             })?;
             r
         }
+        b"matprod" => {
+            // R: options.c:SetOption — validate via asChar (STRSXP[0] or SYMSXP printname)
+            let ok = matprod_name(cx, argi.bind(cx))
+                .is_some_and(|b| matches!(b, b"default" | b"internal" | b"blas" | b"default.simd"));
+            if !ok {
+                return Err(cx.error_call(Some(call), "invalid value for 'matprod'"));
+            }
+            s.root(cx, argi.bind(cx))
+        }
         b"max.contour.segments"
         | b"rl_word_breaks"
-        | b"matprod"
         | b"PCRE_study"
         | b"PCRE_use_JIT"
         | b"PCRE_limit_recursion"
@@ -789,4 +797,18 @@ fn check_option<'s>(
         // anything else: duplicate(argi)
         _ => s.root(cx, argi.bind(cx)),
     }))
+}
+
+/// Extract the option string as GNU R's `asChar()` does for `options(matprod = )`:
+/// element 0 of a non-empty character vector (non-NA) or a symbol's printname.
+// R: util.c:asChar, options.c:SetOption
+pub(crate) fn matprod_name<'g>(cx: &'g Cx, v: Ref<'g>) -> Option<&'g [u8]> {
+    if let Some(sv) = v.as_vector::<Char<'g>>() {
+        if sv.is_empty() {
+            return None;
+        }
+        let c = sv.get(0);
+        return (c != cx.na_string()).then_some(c.bytes());
+    }
+    v.as_sym().map(|sym| sym.name_bytes())
 }

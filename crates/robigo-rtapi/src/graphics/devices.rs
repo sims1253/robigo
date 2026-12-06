@@ -255,13 +255,17 @@ pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> 
         }
         graphics_state(cx).current_device.set(dev_num);
         sync_current_device_var(cx, dev_num)?;
-        let gdd = current_device_impl(cx)?;
-        if !gdd.is_null() {
-            // SAFETY: live GEDevDesc.
-            let dev = unsafe { (*gdd).dev };
-            if !dev.is_null() {
-                // SAFETY: live DevDesc.
-                call_dev_void(cx, unsafe { (*dev).activate }, dev)?;
+        // R: devices.c:selectDevice — only activate real devices (devNum > 0);
+        // calling current_device_impl when dev_num == 0 would auto-open a default device.
+        if dev_num > 0 {
+            let gdd = current_device_impl(cx)?;
+            if !gdd.is_null() {
+                // SAFETY: live GEDevDesc.
+                let dev = unsafe { (*gdd).dev };
+                if !dev.is_null() {
+                    // SAFETY: live DevDesc.
+                    call_dev_void(cx, unsafe { (*dev).activate }, dev)?;
+                }
             }
         }
         Ok(graphics_state(cx).current_device.get())

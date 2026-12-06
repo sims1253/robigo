@@ -468,6 +468,9 @@ fn slot_name_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: Root<'_>, allow_charsxp: b
                 .map(|b| b.into_owned())
                 .map_err(|e| e.to_string());
             let b = b.map_err(|e| cx.error(&e))?;
+            if b.is_empty() {
+                return Err(cx.error("attempt to use zero-length variable name"));
+            }
             s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&b)?.into())))
         }
         CHARSXP if allow_charsxp => {
@@ -476,6 +479,9 @@ fn slot_name_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: Root<'_>, allow_charsxp: b
                 .map(|b| b.into_owned())
                 .map_err(|e| e.to_string());
             let b = b.map_err(|e| cx.error(&e))?;
+            if b.is_empty() {
+                return Err(cx.error("attempt to use zero-length variable name"));
+            }
             s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&b)?.into())))
         }
         _ => Err(cx.error("invalid type or length for slot name")),

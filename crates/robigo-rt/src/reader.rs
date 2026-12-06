@@ -186,8 +186,70 @@ pub fn lower_all_src(
                 ctx.attach(cx, v.sexp(), refs, pos.end(), last)?;
                 Ok(v)
             }
-        })
+        })?;
+        attach_parse_data(cx, s, src, srcfile)
     })
+}
+
+/// R: gram.y:finalizeData — attach `parseData` matrix to `srcfile` when
+/// `getOption("keep.parse.data")` is TRUE so `utils::getParseData` works.
+fn attach_parse_data(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, src: &[u8], srcfile: Root<'_>) -> RResult<()> {
+    if srcfile.bind(cx).sexptype() != ENVSXP {
+        return Ok(());
+    }
+    let opt = robigo_rtbuiltins::options::get_option(cx, s, b"keep.parse.data")?;
+    if robigo_rtbuiltins::util::as_logical(cx, opt.bind(cx)) != 1 {
+        return Ok(());
+    }
+    let Ok(src_str) = std::str::from_utf8(src) else {
+        return Ok(());
+    };
+    let Ok(records) = robigo_syntax::parse_data::record_parse_data(src_str) else {
+        return Ok(());
+    };
+    let n = records.len();
+    let mut vals = Vec::with_capacity(n * 8);
+    for rec in &records {
+        vals.extend([
+            rec.line1 as i32,
+            rec.col1 as i32,
+            rec.line2 as i32,
+            rec.col2 as i32,
+            i32::from(rec.terminal()),
+            rec.token as i32,
+            rec.id as i32,
+            rec.parent,
+        ]);
+    }
+    let data = s.capture(cx, |cx, o| {
+        cx.build(o, |cx| {
+            let mut v = cx.alloc_copy(&vals)?;
+            let dim = cx.alloc_copy(&[8i32, n as i32])?.finish();
+            let mut tokens = cx.alloc_vector::<Char<'_>>(n)?;
+            let mut text = cx.alloc_vector::<Char<'_>>(n)?;
+            for (i, rec) in records.iter().enumerate() {
+                let tn = rec.token_name().as_bytes();
+                let enc_tn = if tn.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
+                tokens.set(i, cx.mk_char(tn, enc_tn)?);
+                let tb = rec.text.as_bytes();
+                let enc_tb = if tb.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
+                text.set(i, cx.mk_char(tb, enc_tb)?);
+            }
+            let tokens = tokens.finish();
+            let text = text.finish();
+            let cls = cx.mk_string(b"parseData", Encoding::Native)?;
+            let mut attrs = robigo_rtbuiltins::attrib::Attrs::new();
+            attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Dim), value: dim.into() });
+            attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"tokens")?, value: tokens.into() });
+            attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"text")?, value: text.into() });
+            attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Class), value: cls });
+            attrs.apply(cx, &mut v)?;
+            Ok(v.finish().into())
+        })
+    })?;
+    let sym = cx.install_rooted(s, b"parseData")?;
+    cx.define_var(sym, data, srcfile)?;
+    Ok(())
 }
 
 /// The srcfile in effect from each offset of a parse with source

@@ -493,7 +493,12 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
         return done(r, Warns::new());
     }
     if v.is_s4() && t == OBJSXP {
-        return fail("robigo: coercing an S4 object (R_getS4DataSlot) is not implemented yet".into());
+        // R: coerce.c:coerceVector — R_getS4DataSlot(v, ANYSXP)
+        let data = crate::attrib::get_s4_data_slot_readonly(v, ANYSXP);
+        return match data {
+            Some(d) => coerce(cx, d, ty, keep_attrs),
+            None => fail("no method for coercing this S4 class to a vector".into()),
+        };
     }
     match t {
         SYMSXP => coerce_symbol(cx, v, ty),

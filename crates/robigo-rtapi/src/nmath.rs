@@ -517,6 +517,25 @@ entry! {
     }
 
     [1] fn Rf_dwilcox(x: f64, m: f64, n: f64, give_log: c_int) -> f64 => |cx, _s| {
+        // R 4.6.2: nmath/wilcox.c:dwilcox checks m, n, x > INT_MAX before narrowing.
+        if !(x.is_nan() || m.is_nan() || n.is_nan()) {
+            let mf = robigo_numerics::r_forceint(m);
+            let nf = robigo_numerics::r_forceint(n);
+            if mf > 0.0 && nf > 0.0 && !robigo_numerics::r_nonint(x) {
+                let xf = robigo_numerics::r_forceint(x);
+                if xf >= 0.0 && xf <= mf * nf {
+                    if mf > i32::MAX as f64 {
+                        return Err(cx.error(&format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf))));
+                    }
+                    if nf > i32::MAX as f64 {
+                        return Err(cx.error(&format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf))));
+                    }
+                    if xf > i32::MAX as f64 {
+                        return Err(cx.error(&format!("x({}) > INT_MAX", robigo_numerics::fmt_g(xf))));
+                    }
+                }
+            }
+        }
         let r = wilcox::dwilcox(x, m, n, give_log != 0);
         flush_nmath(cx)?;
         Ok(r)
@@ -667,6 +686,8 @@ entry! {
     }
 
     [2] fn Rf_psignrank(x: f64, n: f64, lower_tail: c_int, log_p: c_int) -> f64 => |cx, _s| {
+        // R 4.6.2: nmath/signrank.c:psignrank floors `x + 1e-7`.
+        let x = if x.is_finite() { (x + 1e-7).floor() } else { x };
         let r = signrank::psignrank(x, n, lower_tail != 0, log_p != 0);
         flush_nmath(cx)?;
         Ok(r)
@@ -977,6 +998,14 @@ entry! {
     }
 
     [0] fn Rf_rwilcox(m: f64, n: f64) -> f64 => |cx, _s| {
+        // R 4.6.2: nmath/wilcox.c:rwilcox checks `m + n > INT_MAX`.
+        if !(m.is_nan() || n.is_nan()) {
+            let mf = robigo_numerics::r_forceint(m);
+            let nf = robigo_numerics::r_forceint(n);
+            if mf > 0.0 && nf > 0.0 && mf + nf > i32::MAX as f64 {
+                return Err(cx.error(&format!("m+n({}) > INT_MAX", robigo_numerics::fmt_g(mf + nf))));
+            }
+        }
         let r = with_rng(cx, |rng| nr::rwilcox(rng, m, n));
         flush_nmath(cx)?;
         Ok(r)
