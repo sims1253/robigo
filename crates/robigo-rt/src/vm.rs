@@ -1569,46 +1569,36 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
         _ => {
             // SAFETY: a register's object is live.
             let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
-            let is_lgl = x.sexptype() == LGLSXP;
-            let (cond, len) = if x.is_package_altrep() {
-                let len = cx.altrep_length(act.root(r))?;
-                if len > 1 {
-                    // SAFETY: a live constant.
-                    let c = unsafe { act.scratch(R_SCRATCH, call) };
-                    return Err(cx.error_call(Some(c), "the condition has length > 1"));
-                }
-                let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical_package_altrep(cx, act.root(r))? };
-                (cond, len)
-            } else {
-                let len = match x.len() {
-                    Some(n) => n,
-                    None => match x.sexptype() {
-                        NILSXP => 0,
-                        LISTSXP | LANGSXP | DOTSXP => {
-                            let mut n = 0usize;
-                            let mut c = x;
-                            while let Some(cell) = c.as_cons() {
-                                n += 1;
-                                c = cell.cdr();
-                            }
-                            n
+            if x.is_package_altrep() {
+                return as_logical_no_na_package_altrep(cx, act, r, call);
+            }
+            let len = match x.len() {
+                Some(n) => n,
+                None => match x.sexptype() {
+                    NILSXP => 0,
+                    LISTSXP | LANGSXP | DOTSXP => {
+                        let mut n = 0usize;
+                        let mut c = x;
+                        while let Some(cell) = c.as_cons() {
+                            n += 1;
+                            c = cell.cdr();
                         }
-                        ENVSXP => match x.view() {
-                            robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
-                            _ => 1,
-                        },
+                        n
+                    }
+                    ENVSXP => match x.view() {
+                        robigo_rtcore::View::Env(e) => cx.frame_bindings(e, true).map_or(1, |b| b.len()),
                         _ => 1,
                     },
-                };
-                if len > 1 {
-                    // SAFETY: a live constant.
-                    let c = unsafe { act.scratch(R_SCRATCH, call) };
-                    return Err(cx.error_call(Some(c), "the condition has length > 1"));
-                }
-                let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
-                (cond, len)
+                    _ => 1,
+                },
             };
-            (cond, len, is_lgl)
+            if len > 1 {
+                // SAFETY: a live constant.
+                let c = unsafe { act.scratch(R_SCRATCH, call) };
+                return Err(cx.error_call(Some(c), "the condition has length > 1"));
+            }
+            let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical(cx, x) };
+            (cond, len, x.sexptype() == LGLSXP)
         }
     };
     if cond == ops::NA_LOGICAL {
@@ -1645,6 +1635,50 @@ pub(crate) fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     }
 }
 
+/// Package-ALTREP slow path for [`as_logical_no_na`].
+#[cold]
+#[inline(never)]
+fn as_logical_no_na_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
+    let is_lgl = act.root(r).bind(cx).sexptype() == LGLSXP;
+    let len = cx.altrep_length(act.root(r))?;
+    if len > 1 {
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), "the condition has length > 1"));
+    }
+    let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical_package_altrep(cx, act.root(r))? };
+    if cond == ops::NA_LOGICAL {
+        let msg = if len == 0 {
+            "argument is of length zero"
+        } else if is_lgl {
+            "missing value where TRUE/FALSE needed"
+        } else {
+            "argument is not interpretable as logical"
+        };
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), msg));
+    }
+    Ok(cond != 0)
+}
+
+/// Package-ALTREP slow path for [`and_or_operand`].
+#[cold]
+#[inline(never)]
+fn and_or_operand_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<i32> {
+    let len = cx.altrep_length(act.root(r))?;
+    if len < 1 {
+        return Ok(ops::NA_LOGICAL);
+    }
+    if len > 1 {
+        let msg = format!("'length = {len}' in coercion to 'logical(1)'");
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), &msg));
+    }
+    as_logical_package_altrep(cx, act.root(r))
+}
+
 /// `asLogical(x)` for a package ALTREP vector of length >= 1, reading element
 /// 0 through its `Elt` method.
 // R: coerce.c:asLogical2
@@ -1662,7 +1696,10 @@ fn as_logical_package_altrep(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
         RAWSXP => Ok((cx.altraw_elt(x, 0)? != 0) as i32),
         STRSXP => cx.scope(|cx, s| {
             let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(x, 0, o))?;
-            Ok(logical_from_string(cx, ch.bind(cx).as_char().unwrap()))
+            let Some(c) = ch.bind(cx).as_char() else {
+                return Err(cx.error("robigo: an ALTSTRING's Elt method returned a non-CHARSXP"));
+            };
+            Ok(logical_from_string(cx, c))
         }),
         _ => Ok(ops::NA_LOGICAL),
     }
@@ -1708,17 +1745,7 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         return Err(cx.error_call(Some(c), &msg));
     }
     if x.is_package_altrep() {
-        let len = cx.altrep_length(act.root(r))?;
-        if len < 1 {
-            return Ok(ops::NA_LOGICAL);
-        }
-        if len > 1 {
-            let msg = format!("'length = {len}' in coercion to 'logical(1)'");
-            // SAFETY: a live constant.
-            let c = unsafe { act.scratch(R_SCRATCH, call) };
-            return Err(cx.error_call(Some(c), &msg));
-        }
-        return as_logical_package_altrep(cx, act.root(r));
+        return and_or_operand_package_altrep(cx, act, r, call);
     }
     let len = x.len().unwrap_or(0);
     if len < 1 {
@@ -2527,7 +2554,7 @@ fn for_step_in<const FIRST: bool>(
     let val = act.obj(a);
     // SAFETY: the sequence is live and rooted.
     if unsafe { val.is_altrep() } {
-        return for_step_package_altrep(cx, act, a, idx, sym);
+        return for_step_package_altrep(cx, act, a, idx, sym, call);
     }
     // SAFETY: the sequence is live and rooted.
     let t = unsafe { val.typ() };
@@ -2612,10 +2639,10 @@ fn for_step_in<const FIRST: bool>(
 // R: eval.c:do_for, bcEval (STEPFOR)
 #[cold]
 #[inline(never)]
-fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp) -> RResult<bool> {
+fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp, call: Sexp) -> RResult<bool> {
     // SAFETY: `act.obj(a)` is a live rooted package ALTREP vector.
     let t = unsafe { act.obj(a).typ() };
-    if t == VECSXP {
+    if t == VECSXP || t == EXPRSXP {
         return cx.scope(|cx, s| {
             let el = s.capture(cx, |cx, o| cx.altlist_elt(act.root(a), idx, o))?;
             let e = el.bind(cx).sexp();
@@ -2640,8 +2667,19 @@ fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp
         REALSXP => EltVal::Real(cx.altreal_elt(act.root(a), idx)?),
         CPLXSXP => EltVal::Cplx(cx.altcomplex_elt(act.root(a), idx)?),
         RAWSXP => EltVal::Raw(cx.altraw_elt(act.root(a), idx)?),
-        STRSXP => EltVal::Str(cx.altstring_elt(act.root(a), idx)?),
-        _ => return Err(cx.error("invalid for() loop sequence")),
+        STRSXP => {
+            let ch = cx.altstring_elt(act.root(a), idx)?;
+            // SAFETY: `ch` is a non-null SEXP returned by `ALTSTRING_ELT`.
+            if unsafe { ch.typ() } != CHARSXP {
+                return Err(cx.error("robigo: an ALTSTRING's Elt method returned a non-CHARSXP"));
+            }
+            EltVal::Str(ch)
+        }
+        _ => {
+            // SAFETY: a live constant.
+            let c = unsafe { act.scratch(R_SCRATCH, call) };
+            return Err(cx.error_call(Some(c), "invalid for() loop sequence"));
+        }
     };
     let nil = cx.nil().sexp();
     let vv = act.obj(a + 3);

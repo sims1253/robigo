@@ -422,7 +422,12 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             return Err(cx.error("invalid 'sep' specification"));
         };
         let nlsep = (0..seps.len()).any(|i| seps.get(i).bytes().contains(&b'\n'));
-        let fill = args.get(cx, 3);
+        let fill_root = if args.get(cx, 3).is_package_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(3), false, o))?
+        } else {
+            args.root(3)
+        };
+        let fill = fill_root.bind(cx);
         if (!is_numeric(fill) && fill.sexptype() != LGLSXP) || fill.len() != Some(1) {
             return Err(cx.error("invalid 'fill' argument"));
         }
@@ -444,20 +449,29 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         if labs.sexptype() != STRSXP && labs.sexptype() != NILSXP {
             return Err(cx.error("invalid 'labels' argument"));
         }
-        if as_logical(cx, args.get(cx, 5)) == i32::MIN {
+        let append_root = if args.get(cx, 5).is_package_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(5), false, o))?
+        } else {
+            args.root(5)
+        };
+        if as_logical(cx, append_root.bind(cx)) == i32::MIN {
             return Err(cx.error("invalid 'append' specification"));
         }
-        let objs_root = if args
-            .get(cx, 0)
+        let base_objs = if args.get(cx, 0).is_package_altrep() {
+            s.capture(cx, |cx, o| cx.altrep_to_std_vec(args.root(0), false, o))?
+        } else {
+            args.root(0)
+        };
+        let objs_root = if base_objs
+            .bind(cx)
             .as_vector::<Ref<'_>>()
             .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
         {
-            let orig = args.root(0);
-            let n = orig.bind(cx).len().unwrap_or(0);
+            let n = base_objs.bind(cx).len().unwrap_or(0);
             let copy = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))?;
             for i in 0..n {
                 cx.scope(|cx, t| {
-                    let el = t.root(cx, orig.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                    let el = t.root(cx, base_objs.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
                     let mel = if el.bind(cx).is_package_altrep() {
                         t.capture(cx, |cx, o| cx.altrep_to_std_vec(el, false, o))?
                     } else {
@@ -469,7 +483,7 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             }
             copy
         } else {
-            args.root(0)
+            base_objs
         };
         crate::connections::with_output_to(cx, ifile, |cx| {
             cat(cx, objs_root, sepr_root, labs_root, &data, pwidth, fill_int, nlsep)

@@ -259,6 +259,18 @@ fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, b
                 }
                 return Ok(());
             }
+            if !robigo_heap::is_vector_type(typ) {
+                let _ = writeln!(buf, "(ALTREP)");
+                if vr.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) && typ != CHARSXP {
+                    push_indent(buf, pre);
+                    buf.push_str("ATTRIB:\n");
+                    cx.scope(|cx, s| {
+                        let ar = s.root(cx, vr.bind(cx).attrib().unwrap());
+                        inspect_tree(cx, pre + 2, ar, deep, pvec, buf)
+                    })?;
+                }
+                return Ok(());
+            }
             // Inspect returned FALSE: fall through to default vector inspection on a
             // materialized copy (length + elements), preserving `vr`'s attributes.
             return cx.scope(|cx, s| {

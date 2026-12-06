@@ -347,11 +347,11 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
                     let all_eq = if t == INTSXP {
                         let first = cx.altinteger_elt(x, 0)?;
                         let last = cx.altinteger_elt(x, len - 1)?;
-                        first != i32::MIN && first == last
+                        first == last
                     } else {
                         let first = cx.altreal_elt(x, 0)?;
                         let last = cx.altreal_elt(x, len - 1)?;
-                        !first.is_nan() && first == last
+                        first == last
                     };
                     return cx.build_scalar(out, Lgl((!all_eq) as i32));
                 }

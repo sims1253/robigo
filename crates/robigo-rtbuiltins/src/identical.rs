@@ -266,7 +266,7 @@ pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<
         }
         (View::Obj(_), _) => true,
         // package ALTREP vectors: compared through their elements
-        (View::Alt(_), _) | (_, View::Alt(_)) => return Err(NotYet("identical() of a package ALTREP vector")),
+        (View::Alt(_), _) | (_, View::Alt(_)) => return Err(NotYet(ALT_NOT_YET)),
         _ => true,
     })
 }
@@ -334,7 +334,16 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
                 if !seql(cx, tx.bind(cx).as_sym().unwrap().name(cx), ty.bind(cx).as_sym().unwrap().name(cx)) {
                     return Ok(false);
                 }
-                if !compute_identical_altrep(cx, *vx, *vy, flags)? {
+                let same = if tx.bind(cx).as_sym().unwrap().name_bytes() == b"row.names" {
+                    match row_names_identical(cx, vx.bind(cx), vy.bind(cx), flags) {
+                        Ok(b) => b,
+                        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, *vx, *vy, flags)?,
+                        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
+                    }
+                } else {
+                    compute_identical_altrep(cx, *vx, *vy, flags)?
+                };
+                if !same {
                     return Ok(false);
                 }
             }
@@ -345,7 +354,16 @@ fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -
                 else {
                     return Ok(false);
                 };
-                if !compute_identical_altrep(cx, *vx, *vy, flags)? {
+                let same = if tname == b"row.names" {
+                    match row_names_identical(cx, vx.bind(cx), vy.bind(cx), flags) {
+                        Ok(b) => b,
+                        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, *vx, *vy, flags)?,
+                        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
+                    }
+                } else {
+                    compute_identical_altrep(cx, *vx, *vy, flags)?
+                };
+                if !same {
                     return Ok(false);
                 }
             }

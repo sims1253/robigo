@@ -461,8 +461,14 @@ entry! {
     /// `ALTCOMPLEX_ELT(x, i)` (returned via out-pointer for C ABI simplicity).
     // R: altrep.c:ALTCOMPLEX_ELT
     [3] fn robigo_rtapi_altcomplex_elt(x: Sexp, i: isize, out: *mut c_void) -> c_int => |cx, _s| {
+        if out.is_null() {
+            return Err(cx.error("robigo_rtapi_altcomplex_elt: output pointer is NULL"));
+        }
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altcomplex_elt: negative index"));
+        }
         let v = cx.altcomplex_elt(x, i as usize)?;
-        // SAFETY: `out` is a valid pointer to `Rcomplex` on the C stack.
+        // SAFETY: `out` is non-null and points to `Rcomplex` storage supplied by the caller.
         unsafe { out.cast::<robigo_rtcore::Rcomplex>().write(v) };
         Ok(0)
     }

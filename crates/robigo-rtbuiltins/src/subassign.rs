@@ -548,6 +548,12 @@ fn vector_assign_by(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Ro
                 assign_loop(&idx, ny, |ii, iy| u.copy_from(ii, y, iy));
             }
             1900 | 2000 => {
+                if x.bind(cx).is_package_altrep() {
+                    let o = sc.out(cx);
+                    let r = o.root();
+                    cx.altrep_to_std_vec(x, true, o)?;
+                    x.replace_from(cx, r);
+                }
                 let o = sc.out(cx);
                 let r = o.root();
                 delete_list_elements(cx, x, &idx, o)?;
@@ -774,7 +780,13 @@ fn array_value_length(cx: &mut Cx, y: Root<'_>) -> RResult<usize> {
         }
         View::ExtPtr(p) => p.addr() as usize,
         View::WeakRef(_) => 4,
-        _ if attrib::is_vector(yv) || yv.sexptype() == CHARSXP => rlength(cx, yv),
+        _ if attrib::is_vector(yv) || yv.sexptype() == CHARSXP => {
+            if yv.is_package_altrep() {
+                cx.altrep_length(y)?
+            } else {
+                rlength(cx, yv)
+            }
+        }
         _ if matches!(
             yv.sexptype(),
             NILSXP | SYMSXP | LISTSXP | LANGSXP | DOTSXP | CLOSXP | ENVSXP | PROMSXP | BCODESXP
@@ -833,7 +845,7 @@ fn array_assign_elements(
     if flat.is_empty() {
         return Ok(());
     }
-    let ny = rlength(cx, y.bind(cx));
+    let ny = if y.bind(cx).is_package_altrep() { cx.altrep_length(y)? } else { rlength(cx, y.bind(cx)) };
     cx.scope(|cx, sc| {
         // when array elements are permuted the RHS must be a copy
         let y = if x.bind(cx) == y.bind(cx) { sc.capture(cx, |cx, o| cx.shallow_duplicate(y, o))? } else { y };

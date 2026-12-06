@@ -292,7 +292,7 @@ fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
     }
     for a in attrib::attrs(x) {
         let name = a.tag.name_bytes();
-        if name != b"names" && name != b"dimnames" {
+        if name != b"names" && name != b"dimnames" && name != b"dim" {
             continue;
         }
         let v = a.value;
@@ -386,10 +386,11 @@ fn materialize_for_print_limit(
                 let tag_bytes = tag.bind(cx).as_sym().map(|sym| sym.name_bytes());
                 let is_names = tag_bytes == Some(b"names");
                 let is_dimnames = tag_bytes == Some(b"dimnames");
-                // When printing (vs deparsing), only pre-materialize `names` and
-                // `dimnames`; arbitrary attributes are printed lazily by
+                let is_dim = tag_bytes == Some(b"dim");
+                // When printing (vs deparsing), only pre-materialize `names`,
+                // `dimnames`, and `dim`; arbitrary attributes are printed lazily by
                 // `print_attributes` -> `print_value_rec` after the vector/footer.
-                if !materialize_all_attrs && !is_names && !is_dimnames {
+                if !materialize_all_attrs && !is_names && !is_dimnames && !is_dim {
                     mat_pairs.push((tag, val));
                     continue;
                 }

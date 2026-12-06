@@ -578,8 +578,9 @@ impl Cx {
         // altrep_UnserializeEX_default: SET_ATTRIB(val, attr); SET_OBJECT(val, objf); SETLEVELS(val, levs);
         self.set_attrib_list(val, attr);
         self.set_object_bit(val, objf);
-        // SAFETY: `val` is a live rooted object of this isolate.
-        unsafe { val.bind(self).sexp().set_gp(levs) };
+        // SAFETY: `val` is a live rooted object of this isolate; `set_levels`
+        // updates the heap charge when `levs` changes the GROWABLE bit.
+        unsafe { self.set_levels(val.bind(self).sexp(), levs) };
         Ok(())
     }
 
