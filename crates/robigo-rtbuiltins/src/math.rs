@@ -121,43 +121,82 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
         a.copy_all(xv);
         let (mut r, naflag) = match xv.view() {
             View::Real(v) => {
-                let src = v.as_slice().unwrap();
-                let mut r = cx.alloc_vector::<f64>(src.len())?;
-                let naflag = apply_math1_slice(src, r.as_mut_slice(), &f);
-                (r, naflag)
+                if let Some(src) = v.dataptr_or_null() {
+                    let mut r = cx.alloc_vector::<f64>(src.len())?;
+                    let naflag = apply_math1_slice(src, r.as_mut_slice(), &f);
+                    (r, naflag)
+                } else {
+                    let mut naflag = false;
+                    let r = cx.alloc_with(v.len(), |i| {
+                        let x = v.get(i);
+                        let y = f(x);
+                        if y.is_nan() {
+                            if x.is_nan() {
+                                return x;
+                            }
+                            naflag = true;
+                        }
+                        y
+                    })?;
+                    (r, naflag)
+                }
             }
             View::Int(v) => {
-                let src = v.as_slice().unwrap();
                 let mut naflag = false;
-                let r = cx.alloc_with(src.len(), |i| {
-                    let iv = src[i];
-                    if iv == i32::MIN {
-                        return robigo_text::NA_REAL;
-                    }
-                    let x = iv as f64;
-                    let y = f(x);
-                    if y.is_nan() {
-                        naflag = true;
-                    }
-                    y
-                })?;
+                let r = if let Some(src) = v.dataptr_or_null() {
+                    cx.alloc_with(src.len(), |i| {
+                        let iv = src[i];
+                        if iv == i32::MIN {
+                            return robigo_text::NA_REAL;
+                        }
+                        let y = f(iv as f64);
+                        if y.is_nan() {
+                            naflag = true;
+                        }
+                        y
+                    })?
+                } else {
+                    cx.alloc_with(v.len(), |i| {
+                        let iv = v.get(i);
+                        if iv == i32::MIN {
+                            return robigo_text::NA_REAL;
+                        }
+                        let y = f(iv as f64);
+                        if y.is_nan() {
+                            naflag = true;
+                        }
+                        y
+                    })?
+                };
                 (r, naflag)
             }
             View::Lgl(v) => {
-                let src = v.as_slice().unwrap();
                 let mut naflag = false;
-                let r = cx.alloc_with(src.len(), |i| {
-                    let iv = src[i].0;
-                    if iv == i32::MIN {
-                        return robigo_text::NA_REAL;
-                    }
-                    let x = iv as f64;
-                    let y = f(x);
-                    if y.is_nan() {
-                        naflag = true;
-                    }
-                    y
-                })?;
+                let r = if let Some(src) = v.dataptr_or_null() {
+                    cx.alloc_with(src.len(), |i| {
+                        let iv = src[i].0;
+                        if iv == i32::MIN {
+                            return robigo_text::NA_REAL;
+                        }
+                        let y = f(iv as f64);
+                        if y.is_nan() {
+                            naflag = true;
+                        }
+                        y
+                    })?
+                } else {
+                    cx.alloc_with(v.len(), |i| {
+                        let iv = v.get(i).0;
+                        if iv == i32::MIN {
+                            return robigo_text::NA_REAL;
+                        }
+                        let y = f(iv as f64);
+                        if y.is_nan() {
+                            naflag = true;
+                        }
+                        y
+                    })?
+                };
                 (r, naflag)
             }
             _ => return Ok(Built::fail(Diag::error_call(Some(call), NONNUM))),
