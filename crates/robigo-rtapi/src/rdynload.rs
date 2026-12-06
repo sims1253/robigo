@@ -109,7 +109,27 @@ impl DllInfo {
     pub fn force_symbols(&self) -> bool {
         self.force_symbols.get()
     }
+}
 
+/// Construct an in-process built-in [`DllInfo`] (`useDynamicSymbols = FALSE`,
+/// `forceSymbols = TRUE`, null `dlopen` handle) for a pure-Rust base package.
+#[cold]
+pub(crate) fn builtin_dll(
+    name: &str,
+    path: String,
+    c: &[(&[u8], *const c_void, i32)],
+    call: &[(&[u8], *const c_void, i32)],
+    external: &[(&[u8], *const c_void, i32)],
+) -> DllInfo {
+    let mk = |entries: &[(&[u8], *const c_void, i32)]| -> Routines {
+        entries.iter().map(|&(n, fun, num_args)| Routine { name: n.to_vec(), fun, num_args, types: None }).collect()
+    };
+    let dll = DllInfo::new(name.to_owned(), path, std::ptr::null_mut(), false, true);
+    *dll.tables.borrow_mut() = Tables { c: mk(c), call: mk(call), fortran: Box::default(), external: mk(external) };
+    dll
+}
+
+impl DllInfo {
     /// The routines registered for interface `t` (none for `Any`). The
     /// elements stay where they are while the record is loaded: a lookup
     /// keeps their addresses.
@@ -230,8 +250,61 @@ pub(crate) fn install(cx: &mut Cx) {
                 eval: 11,
                 arity: 3,
             },
+            // names.c: {"file.exists", do_fileexists, 0, 11, 1, ...}
+            // Wraps robigo_rt::platform::do_fileexists so in-process built-in
+            // base-package DLLs (e.g. tools.so) report as present to
+            // library.dynam even when the C .so is absent on disk.
+            PrimDef {
+                name: "file.exists",
+                kind: Kind::Builtin(do_fileexists_with_builtins, Inline::None),
+                eval: 11,
+                arity: 1,
+            },
         ],
     );
+}
+
+fn do_fileexists_with_builtins(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let res = out.root();
+    robigo_rt::platform::do_fileexists(cx, call, args, env, out)?;
+    let file = args.root(0);
+    let n = file.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
+    let mut patch = Vec::new();
+    for i in 0..n {
+        let missing = res.bind(cx).as_vector::<robigo_rtcore::Lgl>().is_some_and(|v| v.get(i).0 == 0);
+        if !missing {
+            continue;
+        }
+        let native = {
+            let c = file.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+            if c == cx.na_string() || !c.bytes().ends_with(b"/tools.so") {
+                continue;
+            }
+            let Ok(nat) = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) else {
+                continue;
+            };
+            nat.into_owned()
+        };
+        let expanded = robigo_rt::connections::r_expand_file_name(cx, &native)?;
+        if crate::pkgs::tools::is_tools_dll(&expanded) {
+            patch.push(i);
+        }
+    }
+    if !patch.is_empty() {
+        // SAFETY: `res` is the freshly allocated, unshared LGLSXP vector just built by `do_fileexists`.
+        let ptr = unsafe { res.bind(cx).sexp().std_data() }.cast::<robigo_rtcore::Lgl>();
+        for i in patch {
+            // SAFETY: `i < n` and `res` has length `n`.
+            unsafe { *ptr.add(i) = robigo_rtcore::Lgl(1) };
+        }
+    }
+    Ok(())
 }
 
 // --- base's routines ----------------------------------------------------
@@ -1058,6 +1131,9 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             Ok(list.len() - 1)
         } else if list.len() == MAX_NUM_DLLS {
             Err("`maximal number of DLLs reached...".to_owned())
+        } else if crate::pkgs::tools::is_tools_dll(path.as_bytes()) {
+            list.push(Box::new(crate::pkgs::tools::register(path.clone())));
+            Ok(list.len() - 1)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
