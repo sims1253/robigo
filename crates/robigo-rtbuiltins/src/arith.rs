@@ -227,6 +227,38 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         return Err(cx.error("unimplemented complex operation"));
     }
     let late = late_error(cx, &plan, op, x, y, n);
+    // R_allocOrReuseVector fast path for attribute-free REALSXP + - * /
+    if plan.ty == Ty::Real
+        && late.is_none()
+        && !plan.xattr
+        && !plan.yattr
+        && n > 0
+        && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
+    {
+        let x_dest = k::x_is_dest(false, plan.nx, plan.ny);
+        if plan.nx == n
+            && (plan.ny == n || plan.ny == 1)
+            && cx
+                .with_reused_pair::<f64, f64, ()>(x, y, |dst, other| {
+                    k::real_binary_inplace(op, dst, other, true, x_dest);
+                })
+                .is_some()
+        {
+            out.set(cx, x.bind(cx));
+            return Ok(());
+        }
+        if plan.ny == n
+            && (plan.nx == n || plan.nx == 1)
+            && cx
+                .with_reused_pair::<f64, f64, ()>(y, x, |dst, other| {
+                    k::real_binary_inplace(op, dst, other, false, x_dest);
+                })
+                .is_some()
+        {
+            out.set(cx, y.bind(cx));
+            return Ok(());
+        }
+    }
     // the integer overflow flag and the count of accuracy losses come back
     // from the attempt that succeeded: its warnings follow, in GNU R's order
     let (naflag, lost) = cx.build_with(out, |cx| {
@@ -533,7 +565,33 @@ fn r_unary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, out: Out<'_>) 
             out.set(cx, x.bind(cx));
             Ok(())
         }
-        (INTSXP | REALSXP | CPLXSXP, ArithOp::Minus) => cx.build(out, |cx| negate(cx, x.bind(cx))),
+        (INTSXP | REALSXP | CPLXSXP, ArithOp::Minus) => {
+            if t == REALSXP
+                && cx
+                    .with_reused::<f64, ()>(x, true, |s| {
+                        for v in s.iter_mut() {
+                            *v = -*v;
+                        }
+                    })
+                    .is_some()
+            {
+                out.set(cx, x.bind(cx));
+                return Ok(());
+            }
+            if t == INTSXP
+                && cx
+                    .with_reused::<i32, ()>(x, true, |s| {
+                        for v in s.iter_mut() {
+                            *v = k::int_neg(*v);
+                        }
+                    })
+                    .is_some()
+            {
+                out.set(cx, x.bind(cx));
+                return Ok(());
+            }
+            cx.build(out, |cx| negate(cx, x.bind(cx)))
+        }
         (CPLXSXP, _) => Err(cx.error_call(Some(call), "invalid complex unary operator")),
         (LGLSXP | INTSXP | REALSXP, _) => Err(cx.error_call(Some(call), "invalid unary operator")),
         _ => Err(cx.error_call(Some(call), "invalid argument to unary operator")),

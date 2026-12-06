@@ -2,9 +2,9 @@
 //! useBytes))` and `gsub`.
 
 use super::{
-    Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, mark_bytes_old, mark_known, mbcs_valid,
-    only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec, tre_fail, utf8_valid,
-    utf8clen, wide_utf8, wtrans,
+    Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old, mark_known,
+    mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec, tre_fail,
+    utf8_valid, utf8clen, wide_utf8, wtrans,
 };
 use crate::attrib::{self, Attrs};
 use crate::text::ctype;
@@ -61,6 +61,9 @@ pub fn do_gsub<const CODE: u8>(
     let Some(n) = str_len(cx, text) else {
         return Err(cx.error("invalid 'text' argument"));
     };
+    if perl_opt {
+        Pcre::ensure_cache(cx);
+    }
     let loc = cx.locale();
     // This contradicts the code below that has NA matching NA
     let elts: Option<Vec<Elt>> = if strings(pat.bind(cx)).get(0) == cx.na_string() {
@@ -72,9 +75,9 @@ pub fn do_gsub<const CODE: u8>(
             let p0 = strings(pat.bind(cx)).get(0);
             let r0 = strings(rep.bind(cx)).get(0);
             let tv = strings(text.bind(cx));
-            let xs: Vec<Char<'_>> = (0..n).map(|i| tv.get(i)).collect();
+            let xs = tv.as_slice().unwrap_or(&[]);
             let o = Opts { igcase: igcase_opt, perl: perl_opt, fixed: fixed_opt, use_bytes, global, loc };
-            substitute(cx, p0, r0, &xs, o, &mut report)
+            substitute(cx, p0, r0, xs, o, &mut report)
         };
         Some(report.finish(cx, call, r)?)
     };
@@ -145,7 +148,7 @@ struct Opts {
 /// How the pattern matches, and the replacement in the same units.
 enum Matcher {
     Fixed(Vec<u8>, Vec<u8>),
-    Perl(Pcre, Vec<u8>),
+    Perl(std::rc::Rc<Pcre>, Vec<u8>),
     TreBytes(Regex, Vec<u8>),
     TreWide(Regex, Vec<i32>, bool),
 }
@@ -225,8 +228,10 @@ fn substitute(
                 return Err(Fail::Error("zero-length pattern".into()));
             }
             Matcher::Fixed(spat.into_owned(), srep.into_owned())
+        } else if !perl && !igcase && use_bytes && is_posix_ere_literal(&spat) && !srep.contains(&b'\\') {
+            Matcher::Fixed(spat.into_owned(), srep.into_owned())
         } else if perl {
-            Matcher::Perl(Pcre::prepare(&spat, use_utf8, igcase, loc, rep)?, srep.into_owned())
+            Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?, srep.into_owned())
         } else {
             let re = Regex::new_bytes(&spat, cflags, ctype(loc))
                 .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?;
@@ -453,7 +458,7 @@ fn tre_sub<T: Unit>(
 ) -> Result<Option<(Vec<T>, usize)>, Fail> {
     let ns = s.len();
     let maxrep = buffer_init(srep.len(), ns, count_subs(srep), global)?;
-    let mut u: Vec<T> = Vec::with_capacity(ns + srep.len());
+    let mut u: Vec<T> = Vec::new();
     let (mut offset, mut nmatch, mut eflags, mut last_end) = (0usize, 0usize, 0, -1i64);
     let mut regmatch = [Match::UNSET; 10];
     let rc = loop {
@@ -463,6 +468,9 @@ fn tre_sub<T: Unit>(
             Err(st) => break Err(st),
         }
         nmatch += 1;
+        if nmatch == 1 {
+            u.reserve(ns + srep.len());
+        }
         let (so, eo) = (regmatch[0].so as usize, regmatch[0].eo as usize);
         u.extend_from_slice(&s[offset..offset + so]);
         if (offset + eo) as i64 > last_end {
@@ -514,7 +522,7 @@ fn perl_sub(
 ) -> Result<Option<(Vec<u8>, usize)>, Fail> {
     let ns = s.len();
     let maxrep = buffer_init(srep.len(), ns, count_subs(srep), global)?;
-    let mut u = Vec::with_capacity(ns + srep.len());
+    let mut u = Vec::new();
     let (mut offset, mut nmatch, mut notbol, mut last_end) = (0usize, 0usize, false, None::<usize>);
     let mut locs = re.locations();
     let rc = loop {
@@ -530,6 +538,9 @@ fn perl_sub(
         }
         let (so, eo) = locs.get(0).expect("robigo: a match");
         nmatch += 1;
+        if nmatch == 1 {
+            u.reserve(ns + srep.len());
+        }
         if offset < so {
             u.extend_from_slice(&s[offset..so]);
         }

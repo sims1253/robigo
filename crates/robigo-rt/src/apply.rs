@@ -305,20 +305,71 @@ fn force_x_i(
     }
     // the four evaluations' ticks, none of which polls
     cx.evalcount().set(cx.evalcount().get() + 4);
-    let tmp = s.root(cx, call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().car());
     let v = s.out(cx);
     let vr = v.root();
-    let args = s.args(cx, &[x.bind(cx), ind.bind(cx)], None);
     // R: subset.c:do_subset2 (the special's default, as specials.rs calls
     // it), at the depth GNU R runs it: eval(p) and eval(X[[i]]) active, so
-    // a calling handler of an error signalled there (an allocation that
-    // fails, e.g. expanding an unserialized compact sequence with names
-    // under a lowered mem.maxVSize) sees GNU R's depth
+    // a calling handler of an error signalled there (e.g. an allocation that
+    // fails under a lowered mem.maxVSize) sees GNU R's depth on both the
+    // direct path and the fallback.
     let depth = cx.eval_depth();
     cx.set_eval_depth(depth + 2);
-    let r = cx
-        .materialize_subset_args(args)
-        .and_then(|()| robigo_rtbuiltins::subset::do_subset2_dflt(cx, tmp, args, rho, v));
+    let r: RResult<()> = (|| {
+        // Fast path: direct element extraction for plain unclassed vectors
+        // (standard storage or robigo's compact_intseq) with in-bounds scalar
+        // integer `ind`, bypassing `do_subset2_dflt` and `materialize_subset_args`.
+        let mut v = Some(v);
+        {
+            let (xv, iv) = (x.bind(cx), ind.bind(cx));
+            let idx = iv.as_std_ints().filter(|s| s.len() == 1).map(|s| s[0]);
+            let simple_x = !xv.is_package_altrep()
+                && (!xv.is_altrep() || (xv.own_class().is_some() && xv.attrib().is_none_or(|a| a == cx.nil())));
+            if simple_x
+                && let Some(idx) = idx
+                && idx >= 1
+            {
+                let idx0 = (idx - 1) as usize;
+                match xv.view() {
+                    robigo_rtcore::View::Int(vec) if idx0 < vec.len() => {
+                        let elem = vec.get(idx0);
+                        cx.build_scalar(v.take().unwrap(), elem)?;
+                    }
+                    robigo_rtcore::View::Real(vec) if idx0 < vec.len() => {
+                        let elem = vec.get(idx0);
+                        cx.build_scalar(v.take().unwrap(), elem)?;
+                    }
+                    robigo_rtcore::View::Lgl(vec) if idx0 < vec.len() => {
+                        let elem = vec.get(idx0);
+                        cx.build_scalar(v.take().unwrap(), elem)?;
+                    }
+                    robigo_rtcore::View::Raw(vec) if idx0 < vec.len() => {
+                        let elem = vec.get(idx0);
+                        cx.build_scalar(v.take().unwrap(), elem)?;
+                    }
+                    robigo_rtcore::View::List(vec) if idx0 < vec.len() => {
+                        let elem = vec.get(idx0);
+                        v.take().unwrap().set(cx, elem);
+                    }
+                    robigo_rtcore::View::Str(vec) if idx0 < vec.len() => {
+                        let elem = s.root(cx, vec.get(idx0));
+                        cx.build(v.take().unwrap(), |cx| {
+                            let mut u = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+                            u.set(0, elem.bind(cx).as_char().unwrap());
+                            Ok(u.finish().into())
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(v) = v {
+            let tmp = s.root(cx, call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().car());
+            let args = s.args(cx, &[x.bind(cx), ind.bind(cx)], None);
+            cx.materialize_subset_args(args)
+                .and_then(|()| robigo_rtbuiltins::subset::do_subset2_dflt(cx, tmp, args, rho, v))?;
+        }
+        Ok(())
+    })();
     cx.set_eval_depth(depth);
     r?;
     cx.set_promise_forced(p, vr);

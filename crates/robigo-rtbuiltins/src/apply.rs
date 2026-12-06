@@ -459,6 +459,32 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                     }
                 }
                 let off = i * common_len;
+                // Fast path for length-1 plain scalar results (no materialize, no intermediate Vec copy).
+                if common_len == 1 && !val.bind(cx).is_altrep() {
+                    match common_type {
+                        REALSXP => {
+                            let v = val.bind(cx).as_vector::<f64>().unwrap().get(0);
+                            cx.owned_mut::<f64>(ans)?.as_mut_slice()[off] = v;
+                            return Ok(());
+                        }
+                        INTSXP => {
+                            let v = val.bind(cx).as_vector::<i32>().unwrap().get(0);
+                            cx.owned_mut::<i32>(ans)?.as_mut_slice()[off] = v;
+                            return Ok(());
+                        }
+                        LGLSXP => {
+                            let v = val.bind(cx).as_vector::<Lgl>().unwrap().get(0);
+                            cx.owned_mut::<Lgl>(ans)?.as_mut_slice()[off] = v;
+                            return Ok(());
+                        }
+                        RAWSXP => {
+                            let v = val.bind(cx).as_vector::<u8>().unwrap().get(0);
+                            cx.owned_mut::<u8>(ans)?.as_mut_slice()[off] = v;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 // INTEGER(val), REAL(val), LOGICAL(val): DATAPTR
                 cx.materialize(val)?;
                 match common_type {

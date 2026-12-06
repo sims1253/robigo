@@ -436,6 +436,148 @@ fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, loc: Locale, icu_ov: 
     })
 }
 
+/// Fast exact sort of `i32` values (all equal values are bit-identical):
+/// O(n) sorted/reversed shortcut, counting sort for narrow ranges,
+/// `sort_unstable` for small inputs, 11-bit LSD radix sort otherwise.
+fn sort_i32_slice(v: &mut [i32], decreasing: bool) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let (mut asc, mut desc) = (true, true);
+    let (mut lo, mut hi) = (v[0], v[0]);
+    for w in v.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        asc &= a <= b;
+        desc &= a >= b;
+        lo = lo.min(b);
+        hi = hi.max(b);
+    }
+    if (!decreasing && asc) || (decreasing && desc) {
+        return;
+    }
+    if (!decreasing && desc) || (decreasing && asc) {
+        v.reverse();
+        return;
+    }
+    let range = (hi as i64 - lo as i64) as u64;
+    if n <= u32::MAX as usize && range < 100_000 && range as usize <= n {
+        let mut counts = vec![0u32; range as usize + 1];
+        for &x in v.iter() {
+            counts[(x as i64 - lo as i64) as usize] += 1;
+        }
+        let mut pos = 0;
+        if decreasing {
+            for (d, &c) in counts.iter().enumerate().rev() {
+                if c > 0 {
+                    let val = (lo as i64 + d as i64) as i32;
+                    v[pos..pos + c as usize].fill(val);
+                    pos += c as usize;
+                }
+            }
+        } else {
+            for (d, &c) in counts.iter().enumerate() {
+                if c > 0 {
+                    let val = (lo as i64 + d as i64) as i32;
+                    v[pos..pos + c as usize].fill(val);
+                    pos += c as usize;
+                }
+            }
+        }
+        return;
+    }
+    if n <= 256 || n > u32::MAX as usize {
+        v.sort_unstable();
+        if decreasing {
+            v.reverse();
+        }
+        return;
+    }
+    // 11-bit LSD radix sort on order-preserving u32 keys (3 passes).
+    const W: u32 = 11;
+    const B: usize = 1 << W;
+    let key = |x: i32| {
+        let k = (x as u32) ^ 0x8000_0000;
+        if decreasing { !k } else { k }
+    };
+    let mut hist = vec![0u32; 3 * B];
+    for &x in v.iter() {
+        let k = key(x);
+        hist[(k as usize) & (B - 1)] += 1;
+        hist[B + (((k >> W) as usize) & (B - 1))] += 1;
+        hist[2 * B + ((k >> (2 * W)) as usize)] += 1;
+    }
+    let mut tmp = vec![0i32; n];
+    let mut in_tmp = false;
+    for p in 0..3 {
+        let shift = p as u32 * W;
+        let h = &mut hist[p * B..(p + 1) * B];
+        let first_d = ((key(if in_tmp { tmp[0] } else { v[0] }) >> shift) as usize) & (B - 1);
+        if h[first_d] as usize == n {
+            continue;
+        }
+        let mut sum = 0u32;
+        for c in h.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        if !in_tmp {
+            for &x in v.iter() {
+                let d = ((key(x) >> shift) as usize) & (B - 1);
+                tmp[h[d] as usize] = x;
+                h[d] += 1;
+            }
+        } else {
+            for &x in tmp.iter() {
+                let d = ((key(x) >> shift) as usize) & (B - 1);
+                v[h[d] as usize] = x;
+                h[d] += 1;
+            }
+        }
+        in_tmp = !in_tmp;
+    }
+    if in_tmp {
+        v.copy_from_slice(&tmp);
+    }
+}
+
+/// Fast exact sort of `f64` values when no NaN or `-0.0` is present
+/// (otherwise falls back to GNU R's Shell sort so `-0.0`/`0.0` and NaN
+/// placement match bit for bit).
+fn sort_f64_slice(v: &mut [f64], decreasing: bool) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    const NEG_ZERO: u64 = (-0.0f64).to_bits();
+    let has_special = v.iter().any(|&x| x.is_nan() || x.to_bits() == NEG_ZERO);
+    if has_special {
+        let _ = sort2(v, |a, b| Ok::<_, ()>(if decreasing { a < b } else { a > b }));
+        return;
+    }
+    let (mut asc, mut desc) = (true, true);
+    for w in v.windows(2) {
+        asc &= w[0] <= w[1];
+        desc &= w[0] >= w[1];
+        if !(asc || desc) {
+            break;
+        }
+    }
+    if (!decreasing && asc) || (decreasing && desc) {
+        return;
+    }
+    if (!decreasing && desc) || (decreasing && asc) {
+        v.reverse();
+        return;
+    }
+    if decreasing {
+        v.sort_unstable_by(|a, b| b.total_cmp(a));
+    } else {
+        v.sort_unstable_by(f64::total_cmp);
+    }
+}
+
 /// `.Internal(sort(x, decreasing))`: a copy of `x` without attributes,
 /// sorted.
 // R: sort.c:do_sort
@@ -445,6 +587,7 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if decreasing == NA_INTEGER {
         return Err(cx.error("'decreasing' must be TRUE or FALSE"));
     }
+    let decreasing = decreasing != 0;
     let x = args.get(cx, 0);
     if x.sexptype() == NILSXP {
         return cx.build(out, |cx| Ok(cx.nil()));
@@ -459,10 +602,41 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         return Err(not_yet(cx, Some(call), "sort() of a package ALTREP vector"));
     }
     let t = x.sexptype();
-    if x.sexptype() == STRSXP && x.len().unwrap_or(0) > 1 {
+    match t {
+        INTSXP => {
+            return cx.build(out, |cx| {
+                let src = args.get(cx, 0).as_ints().unwrap_or(&[]);
+                let mut v = cx.alloc_copy(src)?;
+                sort_i32_slice(v.as_mut_slice(), decreasing);
+                Ok(v.finish().into())
+            });
+        }
+        LGLSXP => {
+            return cx.build(out, |cx| {
+                let src = args.get(cx, 0).as_ints().unwrap_or(&[]);
+                let mut buf = src.to_vec();
+                sort_i32_slice(&mut buf, decreasing);
+                let mut v = cx.alloc_vector::<Lgl>(buf.len())?;
+                for (d, &i) in v.as_mut_slice().iter_mut().zip(&buf) {
+                    *d = Lgl(i);
+                }
+                Ok(v.finish().into())
+            });
+        }
+        REALSXP => {
+            return cx.build(out, |cx| {
+                let src = args.get(cx, 0).as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[]);
+                let mut v = cx.alloc_copy(src)?;
+                sort_f64_slice(v.as_mut_slice(), decreasing);
+                Ok(v.finish().into())
+            });
+        }
+        _ => {}
+    }
+    if t == STRSXP && x.len().unwrap_or(0) > 1 {
         crate::text::mark_icu_used(cx);
     }
-    let vals = match sort_vector(x, decreasing != 0, cx.na_string(), cx.locale(), cx.icu_override()) {
+    let vals = match sort_vector(x, decreasing, cx.na_string(), cx.locale(), cx.icu_override()) {
         Ok(v) => v,
         Err(e) => return Err(e.raise(cx, call)),
     };

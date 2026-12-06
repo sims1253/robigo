@@ -336,6 +336,34 @@ fn rep4<'g>(
     let lx = x.len().unwrap_or(0);
     let nt = times.len();
     if nt == 1 {
+        if lx == 1 {
+            return replicate(cx, x, len, |_| 0, a);
+        }
+        if each == 1 && lx > 0 {
+            macro_rules! plain_cycle {
+                ($t:ty, $v:expr) => {{
+                    let src = $v.as_slice().unwrap();
+                    let mut r = cx.alloc_vector::<$t>(len)?;
+                    let dst = r.as_mut_slice();
+                    let mut pos = 0;
+                    while pos < len {
+                        let take = (len - pos).min(lx);
+                        dst[pos..pos + take].copy_from_slice(&src[..take]);
+                        pos += take;
+                    }
+                    a.apply(cx, &mut r)?;
+                    return Ok(r.finish().into());
+                }};
+            }
+            match x.view() {
+                View::Lgl(v) => plain_cycle!(Lgl, v),
+                View::Int(v) => plain_cycle!(i32, v),
+                View::Real(v) => plain_cycle!(f64, v),
+                View::Cplx(v) => plain_cycle!(Rcomplex, v),
+                View::Raw(v) => plain_cycle!(u8, v),
+                _ => {}
+            }
+        }
         return replicate(cx, x, len, |k| (k / each) % lx, a);
     }
     // the source index of each output element, stopping at len

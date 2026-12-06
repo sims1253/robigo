@@ -248,6 +248,42 @@ fn raw<'g>(x: Ref<'g>) -> &'g [u8] {
     x.as_vector::<u8>().and_then(|v| v.as_slice()).unwrap_or(&[])
 }
 
+/// Specialize `zip2` by `RelOp` outside the loop so LLVM hoists the operator
+/// dispatch and auto-vectorizes tight comparison loops (`x > 0`, `x < -0.9`).
+fn relop_real_vec(op: RelOp, p: &[f64], q: &[f64], out: &mut [Lgl]) {
+    match op {
+        RelOp::Eq => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s == t) as i32 })),
+        RelOp::Ne => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s != t) as i32 })),
+        RelOp::Lt => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s < t) as i32 })),
+        RelOp::Le => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s <= t) as i32 })),
+        RelOp::Ge => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s >= t) as i32 })),
+        RelOp::Gt => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s > t) as i32 })),
+    }
+}
+
+fn relop_int_vec(op: RelOp, p: &[i32], q: &[i32], out: &mut [Lgl]) {
+    match op {
+        RelOp::Eq => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s == t) as i32 }))
+        }
+        RelOp::Ne => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s != t) as i32 }))
+        }
+        RelOp::Lt => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s < t) as i32 }))
+        }
+        RelOp::Le => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s <= t) as i32 }))
+        }
+        RelOp::Ge => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s >= t) as i32 }))
+        }
+        RelOp::Gt => {
+            zip2(p, q, out, |s, t| Lgl(if s == NA_LOGICAL || t == NA_LOGICAL { NA_LOGICAL } else { (s > t) as i32 }))
+        }
+    }
+}
+
 /// `numeric_relop` over logical, integer, double and raw operands (raw
 /// against a number is coerced to that number's type first: the same
 /// values).
@@ -277,10 +313,10 @@ fn numeric_relop(op: RelOp, x: Ref<'_>, y: Ref<'_>, out: &mut [Lgl]) {
         other => other,
     };
     match (&a, &b) {
-        (N::I(p), N::I(q)) => zip2(p, q, out, |s, t| Lgl(k::int(op, s, t))),
+        (N::I(p), N::I(q)) => relop_int_vec(op, p, q, out),
         (N::I(p), N::R(q)) => zip2(p, q, out, |s, t| Lgl(k::int_real(op, s, t))),
         (N::R(p), N::I(q)) => zip2(p, q, out, |s, t| Lgl(k::real_int(op, s, t))),
-        (N::R(p), N::R(q)) => zip2(p, q, out, |s, t| Lgl(k::real(op, s, t))),
+        (N::R(p), N::R(q)) => relop_real_vec(op, p, q, out),
     }
 }
 

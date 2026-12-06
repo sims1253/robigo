@@ -3,8 +3,8 @@
 //! ignore.case, fixed, useBytes))`.
 
 use super::{
-    Fail, Pcre, Report, Subj, Text, fgrep_one, have, input, only_ascii, pattern, pcre_exec_error, strings,
-    tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
+    Fail, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern, pcre_exec_error,
+    strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
 };
 use crate::attrib::{Attr, Attrs};
 use crate::util::{as_bool2, as_logical};
@@ -19,7 +19,7 @@ const NA_INTEGER: i32 = i32::MIN;
 /// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
-    Perl(Pcre),
+    Perl(std::rc::Rc<Pcre>),
     Tre(Regex),
 }
 
@@ -97,14 +97,17 @@ pub fn do_regexpr<const CODE: u8>(
         return Err(cx.error("invalid 'text' argument"));
     }
     let loc = cx.locale();
+    if perl_opt {
+        Pcre::ensure_cache(cx);
+    }
     let mut rep = Report::default();
     let r = {
         let cx: &Cx = cx;
         let tv = strings(text.bind(cx));
-        let xs: Vec<Char<'_>> = (0..tv.len()).map(|i| tv.get(i)).collect();
+        let xs = tv.as_slice().unwrap_or(&[]);
         let p0 = strings(pat.bind(cx)).get(0);
         let o = Opts { igcase: igcase_opt, perl: perl_opt, fixed: fixed_opt, use_bytes, loc, global };
-        regexpr(cx, p0, &xs, o, &mut rep)
+        regexpr(cx, p0, xs, o, &mut rep)
     };
     let res = rep.finish(cx, call, r)?;
     match &res.found {
@@ -427,10 +430,10 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         Matcher::Tre(Regex::new(&wpat, cflags, crate::text::ctype(loc)).map_err(|e| tre_fail(e, None, rep))?)
     } else {
         spat = pattern(p0, || "regular expression".to_string(), use_bytes, use_utf8, loc, rep)?.into_owned();
-        if fixed {
+        if fixed || (!perl && !igcase && use_bytes && is_posix_ere_literal(&spat)) {
             Matcher::Fixed(spat.clone())
         } else if perl {
-            Matcher::Perl(Pcre::prepare(&spat, use_utf8, igcase, loc, rep)?)
+            Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?)
         } else {
             let cflags = tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(

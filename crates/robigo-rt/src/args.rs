@@ -420,6 +420,23 @@ unsafe fn match_args(fs: &[Sexp], acts: &[Actual], nil: Sexp, dots: Sexp, m: &mu
     if acts.len() > NO as usize {
         return Err(MatchError::TooManyActuals);
     }
+    // Fast path for untagged positional-only calls (e.g. lapply/vapply/Map
+    // calling `function(i) ...` or `function(a, b) ...` via `Source::List`):
+    // when every actual is untagged, fits within `fs`, and no `...` or nil
+    // formal precedes them, actual `k` binds directly to formal `k`.
+    if acts.len() <= nf && acts.iter().all(|a| a.tag == nil) && fs[..acts.len()].iter().all(|&f| f != dots && f != nil)
+    {
+        for bi in 0..acts.len() {
+            m.src[bi] = bi as u16;
+        }
+        for (fi, &ftag) in fs.iter().enumerate().skip(acts.len()) {
+            if ftag == dots {
+                m.dots_formal = fi as u16;
+                break;
+            }
+        }
+        return Ok(());
+    }
     // the value of each formal so far is missing (R_MissingArg)
     let mut fmissing: Buf<bool> = Buf::filled(true, nf);
     let mut fargused: Buf<u8> = Buf::filled(0, nf);
