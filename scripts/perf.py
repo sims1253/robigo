@@ -102,11 +102,15 @@ from perf_suite import (  # noqa: E402,F401  (perf.<name> stays the API)
     command,
     conf,
     gnur_inputs,
+    is_rt_binary,
     measure_env,
     program_digests,
     programs,
     r_home,
+    rt_oracle_rscript,
+    run_env,
     run_one,
+    run_rt_oracle,
     suite_files,
     suite_src,
     tools_fingerprint,
@@ -300,10 +304,34 @@ def report_identity(label, ident, out=sys.stderr):
               f"this checkout's sources", file=out)
 
 
+def rt_robigo_path(explicit=None):
+    """Locate a robigo-rt binary: explicit path, .robigo/bin/robigo-rt, or cargo release target."""
+    if explicit:
+        return os.path.abspath(explicit)
+    cands = [os.path.join(STATE, "bin", "robigo-rt")]
+    tdir = os.environ.get("CARGO_TARGET_DIR")
+    if tdir:
+        cands.append(os.path.join(tdir, "release", "robigo-rt"))
+    try:
+        md = json.loads(
+            subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT,
+                           capture_output=True, check=True).stdout
+        )
+        cands.append(os.path.join(md["target_directory"], "release", "robigo-rt"))
+    except Exception:
+        pass
+    cands.append(os.path.join(ROOT, "target", "release", "robigo-rt"))
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.abspath(c)
+    raise SystemExit("perf.py: no robigo-rt binary found (pass --robigo PATH or build robigo-rtapi)")
+
+
 def cmd_run(a):
     c = conf()
     progs = programs(c, a.suite, a.filter)
-    robigo = robigo_path(a.robigo)
+    use_rt = bool(getattr(a, "rt", False)) or is_rt_binary(a.robigo)
+    robigo = rt_robigo_path(a.robigo) if getattr(a, "rt", False) else robigo_path(a.robigo)
     runtimes = ["robigo", "gnur"] if a.runtime == "both" else [a.runtime]
     valgrind = valgrind_path()
     if not os.path.exists(valgrind):
@@ -314,6 +342,8 @@ def cmd_run(a):
 
     def go(t):
         p, rt = t
+        if use_rt:
+            return p[0], rt, run_one(p, rt, robigo, a.metric, a.runs, valgrind, a.timeout, rt=True)
         return p[0], rt, run_one(p, rt, robigo, a.metric, a.runs, valgrind, a.timeout)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -352,6 +382,11 @@ def cmd_run(a):
                     gn["out"] = r_gn.get("out")
                     gn["status"] = r_gn.get("status")
                     wrong = (r["robigo"]["out"], r["robigo"]["status"]) != (gn.get("out"), gn.get("status"))
+            if wrong and use_rt:
+                prog = next((p for p in progs if p[0] == name), None)
+                oracle_462 = run_rt_oracle(prog, a.timeout) if prog else None
+                if oracle_462 is not None:
+                    wrong = (r["robigo"]["out"], r["robigo"]["status"]) != oracle_462
             r["wrong"] = wrong
         if "gnur" in r and isinstance(r["gnur"], dict):
             r["gnur"].pop("_fallback", None)
@@ -534,13 +569,18 @@ def cmd_recheck(a):
 
     slow = {name for name in new if slower(name)}
     if slow:
-        robigo = robigo_path(a.robigo)
+        use_rt = bool(getattr(a, "rt", False)) or is_rt_binary(a.robigo)
+        robigo = rt_robigo_path(a.robigo) if getattr(a, "rt", False) else robigo_path(a.robigo)
         valgrind = valgrind_path()
         if not os.path.exists(valgrind):
             valgrind = "valgrind"
         progs = [p for p in programs(conf()) if p[0] in slow]
         with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
-            again = list(ex.map(lambda p: (p[0], run_one(p, "robigo", robigo, "instr", 1, valgrind, a.timeout)), progs))
+            again = list(ex.map(
+                lambda p: (p[0], run_one(p, "robigo", robigo, "instr", 1, valgrind, a.timeout, rt=True)
+                           if use_rt else run_one(p, "robigo", robigo, "instr", 1, valgrind, a.timeout)),
+                progs,
+            ))
         for name, r in again:
             if "instr" not in r:
                 continue
@@ -1127,6 +1167,8 @@ def main():
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--timeout", type=int, default=120, help="seconds per run (x60 under callgrind)")
     p.add_argument("--robigo")
+    p.add_argument("--rt", action="store_true",
+                   help="benchmark robigo-rt (uses .robigo/rt-home-db without setting R_HOME)")
     p.add_argument("--oracle", help="path to baseline perf.json providing GNU R oracle outputs and counts")
     p.add_argument("--out")
     p.add_argument("--merge", action="store_true", help="keep results of other runtimes from --out")
@@ -1140,6 +1182,8 @@ def main():
     p.add_argument("new")
     p.add_argument("--threshold", type=float, default=THRESHOLD)
     p.add_argument("--robigo")
+    p.add_argument("--rt", action="store_true",
+                   help="benchmark robigo-rt (uses .robigo/rt-home-db without setting R_HOME)")
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--timeout", type=int, default=120, help="seconds per run (x60 under callgrind)")
     p = sub.add_parser("report")

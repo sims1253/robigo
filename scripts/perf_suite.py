@@ -181,15 +181,48 @@ def _digest(parts):
 
 
 def r_home():
+    if os.environ.get("R_HOME_DIR"):
+        return os.environ["R_HOME_DIR"]
     return subprocess.run(["R", "RHOME"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def is_rt_binary(robigo):
+    """True when `robigo` names a robigo-rt binary."""
+    return bool(robigo) and os.path.basename(robigo).startswith("robigo-rt")
+
+
+def rt_oracle_rscript():
+    """Executable GNU R 4.6.2 Rscript oracle when installed locally, else None."""
+    cand = os.environ.get("ROBIGO_RT_ORACLE_RSCRIPT") or os.path.expanduser("~/.cache/robigo-oracle/4.6.2/bin/Rscript")
+    return cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else None
+
+
+def run_env(runtime, robigo, pk, rt=False):
+    """Process environment for one benchmark run.
+
+    robigo-rt resolves its own `.robigo/rt-home-db` via `ROBIGO_RT_CHECKOUT`
+    and warns on stdout if `R_HOME` points at GNU R's tree, so `R_HOME` is
+    omitted for robigo-rt runs.
+    """
+    if runtime == "robigo" and (rt or is_rt_binary(robigo)):
+        env = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk)
+        env.pop("R_HOME", None)
+        env.setdefault("ROBIGO_RT_CHECKOUT", ROOT)
+        return env
+    return dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk, R_HOME=r_home())
 
 
 def command(runtime, robigo, file, instr):
     if runtime == "robigo":
         return [robigo, "--vanilla", file]
     if instr:
+        r_bin = os.environ.get("RSCRIPT_BIN") or os.path.join(r_home(), "bin", "exec", "R")
         # Under valgrind run R's executable directly (Rscript would exec it).
-        return [os.path.join(r_home(), "bin", "exec", "R"), "--vanilla", "--no-echo", "--no-restore", "-f", file]
+        return [r_bin, "--vanilla", "--no-echo", "--no-restore", "-f", file]
+    if os.environ.get("RSCRIPT_BIN"):
+        return [os.environ["RSCRIPT_BIN"], "--vanilla", "--no-echo", "--no-restore", "-f", file]
+    if os.environ.get("R_HOME_DIR"):
+        return [os.path.join(os.environ["R_HOME_DIR"], "bin", "Rscript"), "--vanilla", file]
     return ["Rscript", "--vanilla", file]
 
 
@@ -226,9 +259,35 @@ def cache_counters(cgfile):
              "Bc", "Bcm", "Bi", "Bim")} | {"est_cycles": est}
 
 
-def run_one(prog, runtime, robigo, metric, runs, valgrind, timeout, profile=None):
+def run_rt_oracle(prog, timeout, rscript=None):
+    """Run one program under GNU R 4.6.2 to obtain its oracle (out, status).
+
+    Uses a temp directory under `$HOME/.cache/robigo-bench/tmp` so the local
+    Docker oracle wrapper (`-v "$HOME:$HOME"`) can always read the script even
+    if the checkout itself is outside `$HOME`.
+    """
+    rscript = rscript or rt_oracle_rscript()
+    if not rscript:
+        return None
+    _, _, text, pk = prog
+    env = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk)
+    env.pop("R_HOME", None)
+    tmp_base = os.path.join(os.path.expanduser("~"), ".cache", "robigo-bench", "tmp")
+    os.makedirs(tmp_base, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="robigo-oracle-", dir=tmp_base) as tmp:
+        file = os.path.join(tmp, "bench.R")
+        with open(file, "w") as f:
+            f.write(text)
+        try:
+            p = subprocess.run([rscript, "--vanilla", file], cwd=tmp, env=env, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return p.stdout.decode("utf-8", "replace"), p.returncode
+
+
+def run_one(prog, runtime, robigo, metric, runs, valgrind, timeout, profile=None, rt=False):
     name, _, text, pk = prog
-    env = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk, R_HOME=r_home())
+    env = run_env(runtime, robigo, pk, rt=rt)
     res = {}
     with tempfile.TemporaryDirectory(prefix="robigo-bench-") as tmp:
         file = os.path.join(tmp, "bench.R")

@@ -347,5 +347,57 @@ class ReExports(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+class RtSupport(unittest.TestCase):
+    """perf.py and perf_suite.py support running robigo-rt without R_HOME
+    warnings and verifying output against GNU R 4.6.2."""
+
+    def test_is_rt_binary(self):
+        self.assertTrue(pg.perf.is_rt_binary("/tmp/robigo-rt"))
+        self.assertTrue(pg.perf.is_rt_binary("robigo-rt"))
+        self.assertFalse(pg.perf.is_rt_binary("/tmp/robigo"))
+        self.assertFalse(pg.perf.is_rt_binary(None))
+
+    def test_run_env_omits_r_home_for_rt_and_sets_checkout(self):
+        with mock.patch.dict(os.environ, {"R_HOME": "/usr/lib64/R"}, clear=False):
+            os.environ.pop("ROBIGO_RT_CHECKOUT", None)
+            env = pg.perf.run_env("robigo", "/tmp/robigo-rt", "utils,stats")
+            self.assertNotIn("R_HOME", env)
+            self.assertEqual(env["ROBIGO_RT_CHECKOUT"], pg.perf.ROOT)
+            self.assertEqual(env["R_DEFAULT_PACKAGES"], "utils,stats")
+
+            env_flag = pg.perf.run_env("robigo", "/tmp/custom-bin", "NULL", rt=True)
+            self.assertNotIn("R_HOME", env_flag)
+            self.assertEqual(env_flag["ROBIGO_RT_CHECKOUT"], pg.perf.ROOT)
+
+        with mock.patch.object(sys.modules["perf_suite"], "r_home", return_value="/fake/R"):
+            env_old = pg.perf.run_env("robigo", "/tmp/robigo", "utils,stats")
+            self.assertEqual(env_old["R_HOME"], "/fake/R")
+            env_gnur = pg.perf.run_env("gnur", "/tmp/robigo-rt", "utils,stats", rt=True)
+            self.assertEqual(env_gnur["R_HOME"], "/fake/R")
+
+    def test_r_home_and_command_respect_env_overrides(self):
+        with mock.patch.dict(os.environ, {"R_HOME_DIR": "/opt/R-4.6.2", "RSCRIPT_BIN": "/opt/R-4.6.2/bin/exec/R"}):
+            self.assertEqual(pg.perf.r_home(), "/opt/R-4.6.2")
+            self.assertEqual(pg.perf.command("gnur", "/tmp/robigo-rt", "a.R", True)[0], "/opt/R-4.6.2/bin/exec/R")
+            self.assertEqual(pg.perf.command("gnur", "/tmp/robigo-rt", "a.R", False)[0], "/opt/R-4.6.2/bin/exec/R")
+
+    def test_run_rt_oracle_uses_home_visible_temp_dir(self):
+        captured = {}
+
+        sp = sys.modules["perf_suite"].subprocess
+
+        def fake_run(cmd, cwd, env, capture_output, timeout):
+            captured["cwd"] = cwd
+            captured["file"] = cmd[-1]
+            return sp.CompletedProcess(cmd, 0, b"[1] 42\n", b"")
+
+        with mock.patch.object(sp, "run", side_effect=fake_run):
+            out = pg.perf.run_rt_oracle(("t", "s", "print(42)\n", "NULL"), 30, rscript="/fake/Rscript")
+        self.assertEqual(out, ("[1] 42\n", 0))
+        expected_base = os.path.join(os.path.expanduser("~"), ".cache", "robigo-bench", "tmp")
+        self.assertTrue(captured["file"].startswith(expected_base))
+        self.assertEqual(captured["cwd"], os.path.dirname(captured["file"]))
+
+
 if __name__ == "__main__":
     unittest.main()

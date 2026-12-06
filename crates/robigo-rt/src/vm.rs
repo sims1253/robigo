@@ -980,7 +980,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         moved = true;
                     }
                     pc = if v.profile == Profile::Bc {
-                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1)?;
+                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.fl)?;
                         moved |= ticked;
                         next_pc
                     } else {

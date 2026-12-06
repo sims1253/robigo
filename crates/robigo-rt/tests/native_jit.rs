@@ -705,3 +705,41 @@ fn sol_review_soundness_regressions() {
     "#;
     assert_eq!(jit.val(s8b), vm.val(s8b));
 }
+
+#[test]
+fn expanded_altrep_slice_deopt_and_mixed_for_var() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // S1: expanded OWN_ALTREP vector sliced into a recycling subassignment deopts
+    // and must materialize elements from the expanded backing vector, not the ALTREP wrapper.
+    let s1 = r#"
+        f_slice <- function() {
+            x <- as.double(1001:1010)
+            y <- .Internal(vector("double", 5L))
+            for (k in 1:3) {
+                y[1:4] <- x[1:2]
+            }
+            y
+        }
+        f_slice()
+    "#;
+    assert_eq!(jit.val(s1), vm.val(s1));
+
+    // S2: shared induction variable with mixed element types (Real outer + Int inner)
+    // must reject cleanly instead of panicking in Cranelift codegen.
+    let s2 = r#"
+        f_mixed <- function() {
+            xs <- .Internal(vector("double", 40L))
+            for (k in 1:40) xs[k] <- k + 0.5
+            s <- 0
+            for (i in xs) {
+                s <- s + i
+                for (i in 1:3) s <- s + i
+            }
+            c(s, i)
+        }
+        f_mixed()
+    "#;
+    assert_eq!(jit.val(s2), vm.val(s2));
+}

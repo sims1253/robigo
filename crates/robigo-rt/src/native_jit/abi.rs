@@ -40,6 +40,16 @@ pub enum JType {
     VecInt = 4,
     /// Plain `LGLSXP` vector descriptor (`VecDesc`).
     VecLgl = 5,
+    /// Read-only `OWN_ALTREP` compact `INTSXP` sequence (`VecDesc` start/step).
+    CompactInt = 6,
+    /// Read-only `OWN_ALTREP` compact `REALSXP` sequence (`VecDesc` start/step as `f64::to_bits`).
+    CompactReal = 7,
+    /// Plain 2D `REALSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
+    MatReal = 8,
+    /// Plain 2D `INTSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
+    MatInt = 9,
+    /// Plain 2D `LGLSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
+    MatLgl = 10,
 }
 
 impl JType {
@@ -50,7 +60,17 @@ impl JType {
 
     #[inline(always)]
     pub const fn is_vector(self) -> bool {
-        matches!(self, JType::VecReal | JType::VecInt | JType::VecLgl)
+        matches!(
+            self,
+            JType::VecReal
+                | JType::VecInt
+                | JType::VecLgl
+                | JType::CompactInt
+                | JType::CompactReal
+                | JType::MatReal
+                | JType::MatInt
+                | JType::MatLgl
+        )
     }
 }
 
@@ -80,6 +100,9 @@ pub struct JitCtx {
     /// Set to `1` by `jit_r_pow` / `jit_myfmod` when `arith::real_op_lost`
     /// indicates a precision-loss warning must be emitted by the VM.
     pub op_lost: u8,
+    /// `(start, len, step)` spilled by a deopt point that has a live virtual
+    /// `Seq` or `Slice` register so `run_compiled_loop` can materialize it.
+    pub slice_out: [i64; 3],
 }
 
 pub const OFF_CTX_CX: i32 = offset_of!(JitCtx, cx) as i32;
@@ -91,24 +114,31 @@ pub const OFF_CTX_STATUS: i32 = offset_of!(JitCtx, status) as i32;
 pub const OFF_CTX_VISIBLE: i32 = offset_of!(JitCtx, visible) as i32;
 pub const OFF_CTX_NO_INPLACE: i32 = offset_of!(JitCtx, no_inplace) as i32;
 pub const OFF_CTX_OP_LOST: i32 = offset_of!(JitCtx, op_lost) as i32;
+pub const OFF_CTX_SLICE_OUT: i32 = offset_of!(JitCtx, slice_out) as i32;
 
-/// Descriptor for a plain standard-storage vector (`REALSXP` or `INTSXP`)
-/// passed into a compiled loop.
+/// Descriptor for a plain standard-storage vector (`REALSXP`, `INTSXP`, `LGLSXP`)
+/// or read-only `OWN_ALTREP` compact sequence passed into a compiled loop.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VecDesc {
-    /// Pointer to inline element data (`*mut f64` or `*mut i32`).
+    /// Pointer to inline element data (`*mut f64` or `*mut i32`), or null for compact sequences.
     pub data: *mut u8,
     /// Number of elements (`XLENGTH`).
     pub len: i64,
     /// `1` if the vector is unshared (`refcnt <= 1`), not traced, and
     /// `!cx.no_inplace()`, so in-place element writes are legal; `0` otherwise.
     pub writable: u64,
+    /// Compact sequence start (`i64` for `CompactInt`, `f64::to_bits() as i64` for `CompactReal`).
+    pub start: i64,
+    /// Compact sequence step (`i64` for `CompactInt`, `f64::to_bits() as i64` for `CompactReal`).
+    pub step: i64,
 }
 
 pub const OFF_VEC_DATA: i32 = offset_of!(VecDesc, data) as i32;
 pub const OFF_VEC_LEN: i32 = offset_of!(VecDesc, len) as i32;
 pub const OFF_VEC_WRITABLE: i32 = offset_of!(VecDesc, writable) as i32;
+pub const OFF_VEC_START: i32 = offset_of!(VecDesc, start) as i32;
+pub const OFF_VEC_STEP: i32 = offset_of!(VecDesc, step) as i32;
 pub const VEC_DESC_SIZE: i32 = size_of::<VecDesc>() as i32;
 
 /// Descriptor for a `for` loop's integer/double sequence state passed into a

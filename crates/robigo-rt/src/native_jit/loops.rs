@@ -18,9 +18,9 @@
 
 use super::abi::{
     FOR_DESC_SIZE, ForDesc, JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEOPT_PC, OFF_CTX_OP_LOST,
-    OFF_CTX_POLL_PTR, OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_ACTIVE, OFF_FOR_CUR_VAL, OFF_FOR_DATA, OFF_FOR_IDX,
-    OFF_FOR_LEN, OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_WRITABLE,
-    STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
+    OFF_CTX_SLICE_OUT, OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_ACTIVE, OFF_FOR_DATA, OFF_FOR_IDX, OFF_FOR_LEN,
+    OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_START, OFF_VEC_STEP,
+    OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
 };
 use super::closures::{MAX_ARGS, MAX_NATIVE_DEPTH};
 use super::{LOOP_THRESHOLD, ensure_engine};
@@ -110,6 +110,10 @@ enum DeoptReg {
     Callee(usize),
     /// `R_NilValue` (`Op::LdConst NULL`).
     Nil,
+    /// Virtual compact integer sequence `(start, len, step)` spilled in `JitCtx::slice_out`.
+    Seq,
+    /// Virtual 1D vector slice of `vars[vi]` with `(start, len, step)` spilled in `JitCtx::slice_out`.
+    Slice(usize),
 }
 
 /// A compiled native loop and its entry/deopt metadata.
@@ -183,6 +187,19 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     Ok(enter_loop(cx, act, &v, stamp, target, backjmp_pc, hot_key, cfg)?.unwrap_or(target))
 }
 
+/// Set or clear the `jit_hot` flag (`fl = 1` / `0`) on an `Op::BackJmp` in
+/// the isolate-private code blob so compiled hot loops re-enter immediately.
+fn patch_backjmp_hot(v: &View, backjmp_pc: usize, hot: bool) {
+    // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
+    // and no other reference to this instruction is live while `&mut Cx` is held.
+    unsafe {
+        let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
+        if (*p).op == Op::BackJmp {
+            (*p).fl = u8::from(hot);
+        }
+    }
+}
+
 /// Mark `MARK_LOOP_REJECT` on `act.obj(R_CODE)`'s header if `backjmp_pc` is the
 /// only `Op::BackJmp` in the code object, so future iterations skip `on_backjmp`
 /// in one bit test.
@@ -237,6 +254,29 @@ fn enter_loop(
         return Ok(None);
     }
 
+    // Fast path: if this `(stamp, head, end)` already has a compiled loop for
+    // its most recent type specialization, try `run_compiled_loop` directly
+    // WITHOUT re-running `analyze_loop` (which allocates HashMaps/Vecs).
+    // `run_compiled_loop` validates every runtime variable type and guard,
+    // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
+    let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
+        let inner = eng.inner.borrow();
+        let key = inner.loop_sites.get(&(stamp, head, end))?;
+        match inner.loops.get(key) {
+            Some(LoopEntry::Compiled(cl))
+                if cl.watched == cx.watched_changes() && !(cl.deopts > 16 && cl.deopts > cl.entries / 2) =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
+        }
+    });
+    if let Some(ref key) = fast_key
+        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, cfg)?
+    {
+        return Ok(Some(next_pc));
+    }
+
     // Analyze the loop's variables and probe their current runtime types.
     let plan = match analyze_loop(cx, act, v, head, end, is_slot_frame, cfg.closures, cfg.trace) {
         Some(p) => p,
@@ -269,6 +309,7 @@ fn enter_loop(
             Some(LoopEntry::Compiled(cl)) => {
                 // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
                 if cl.deopts > 16 && cl.deopts > cl.entries / 2 {
+                    patch_backjmp_hot(v, end, false);
                     crate::prims::state(cx).native_hot.reject(hot_key);
                     mark_single_loop_rejected(act, v, end);
                     return Ok(None);
@@ -288,6 +329,7 @@ fn enter_loop(
                     eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
                 }
                 inner.loops.insert(key.clone(), LoopEntry::Compiled(compiled));
+                inner.loop_sites.insert((stamp, head, end), key.clone());
             }
             None => {
                 inner.stats.loops_rejected += 1;
@@ -301,7 +343,7 @@ fn enter_loop(
     }
 
     // Execute the compiled native loop!
-    run_compiled_loop(cx, act, v, &key, cfg)
+    run_compiled_loop(cx, act, v, &key, end, cfg)
 }
 
 /// Pure scalar AST expression over loop variables and constants (used for
@@ -407,8 +449,10 @@ struct LoopPlan {
 enum RegValKind {
     Scalar(JType),
     VecVar(usize),
-    /// Virtual compact integer sequence produced by `:` or `seq_len` for an inner `ForPrep`.
+    /// Virtual compact integer sequence produced by `:` or `seq_len` for an inner `ForPrep` or `DfltSubset`.
     Seq,
+    /// Virtual 1D slice `vars[vi][start:end]` produced by `DfltSubset` with a `Seq` index for `BcAssign`.
+    Slice(usize),
     /// Pure scalar closure loaded by `Op::GetFun` (index into `LoopPlan::callees`).
     Callee(usize),
     /// `R_NilValue` (`Op::LdConst NULL`).
@@ -416,9 +460,19 @@ enum RegValKind {
 }
 
 #[derive(Clone, Debug)]
+enum SubassignIdx {
+    /// 1D scalar index: `x[i] <- v` / `x[[i]] <- v`.
+    Scalar(ScalarExpr),
+    /// 1D colon range index: `x[a:b] <- y[c:d]`.
+    Colon(ScalarExpr, ScalarExpr),
+    /// 2D matrix index: `m[i, j] <- v` / `m[[i, j]] <- v`.
+    Mat2(ScalarExpr, ScalarExpr),
+}
+
+#[derive(Clone, Debug)]
 struct SubassignInfo {
     target_var: usize,
-    idx: ScalarExpr,
+    idx: SubassignIdx,
 }
 
 /// Check whether `sym` in `rho` (either a slot frame or a non-slot env like
@@ -540,18 +594,58 @@ unsafe fn compact_intseq_const(k: Sexp) -> Option<(i64, i64, i64)> {
     }
 }
 
-/// Infer `JType` of a live `Sexp` (plain scalar or plain `REALSXP`/`INTSXP`/`LGLSXP` vector).
+/// Infer `JType` of a live `Sexp` (plain scalar, plain `REALSXP`/`INTSXP`/`LGLSXP`
+/// vector, plain 2D matrix with sole `dim` attribute, or `OWN_ALTREP` compact sequence).
 unsafe fn probe_sexp_type(cx: &Cx, x: Sexp) -> Option<JType> {
     let nil = cx.nil().sexp();
     // SAFETY: `x` is a live object of this isolate.
     unsafe {
-        if x == nil || x.is_altrep() || x.has_flag(flags::EXTDATA) {
+        if x == nil || x.has_flag(flags::EXTDATA) || x.is_object() {
             return None;
         }
         let attr = x.attrib_raw();
-        let plain_attr = attr == nil;
-        if !plain_attr || x.is_object() {
-            return None;
+        if attr != nil {
+            if x.is_altrep() {
+                return None;
+            }
+            // Accept plain 2D matrices whose sole attribute is `dim = c(nrow, ncol)`.
+            let dim_sym = Ref::from(cx.sym(robigo_rtcore::RSym::Dim)).sexp();
+            if attr.typ() != LISTSXP || attr.tag() != dim_sym || attr.cdr() != nil {
+                return None;
+            }
+            let d = attr.car();
+            if d.typ() != INTSXP || d.is_altrep() || d.std_len() != 2 {
+                return None;
+            }
+            let dp = d.std_data() as *const i32;
+            let nrow = *dp;
+            let ncol = *dp.add(1);
+            if nrow < 0 || ncol < 0 || (nrow as i64).checked_mul(ncol as i64) != Some(x.std_len() as i64) {
+                return None;
+            }
+            return match x.typ() {
+                REALSXP => Some(JType::MatReal),
+                INTSXP => Some(JType::MatInt),
+                LGLSXP => Some(JType::MatLgl),
+                _ => None,
+            };
+        }
+        if x.is_altrep() {
+            let own = robigo_rtcore::altrep::own::own_class(x)?;
+            if let Some(exp) = robigo_rtcore::altrep::own::expanded(x) {
+                if exp.has_flag(flags::EXTDATA) {
+                    return None;
+                }
+                return match exp.typ() {
+                    REALSXP => Some(JType::VecReal),
+                    INTSXP => Some(JType::VecInt),
+                    _ => None,
+                };
+            }
+            return match own {
+                robigo_rtcore::altrep::own::OwnClass::CompactIntseq => Some(JType::CompactInt),
+                robigo_rtcore::altrep::own::OwnClass::CompactRealseq => Some(JType::CompactReal),
+            };
         }
         match x.typ() {
             REALSXP => Some(if x.std_len() == 1 { JType::Real } else { JType::VecReal }),
@@ -644,6 +738,47 @@ unsafe fn parse_scalar_expr(
             }
             _ => None,
         }
+    }
+}
+
+/// Parse a pure scalar colon range `a:b` in a `BcAssign` index (`x[a:b] <- ...`).
+unsafe fn parse_colon_expr(
+    cx: &Cx,
+    expr: Sexp,
+    shape: Sexp,
+    is_slot_frame: bool,
+    get_or_add_var: &mut impl FnMut(Sexp, u16, bool, bool) -> Option<usize>,
+    base_guards: &mut Vec<Sexp>,
+) -> Option<(ScalarExpr, ScalarExpr)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: `expr` is a live AST node in the rooted code object's constant pool.
+    unsafe {
+        if expr.typ() != LANGSXP {
+            return None;
+        }
+        let head = expr.car();
+        if head.typ() != SYMSXP {
+            return None;
+        }
+        let st = crate::prims::state(cx);
+        let off = st.by_sym.get(head)?;
+        if st.defs[off].name != ":" {
+            return None;
+        }
+        let a1 = expr.cdr();
+        if a1 == nil || a1.typ() != LISTSXP || a1.tag() != nil {
+            return None;
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || a2.typ() != LISTSXP || a2.tag() != nil || a2.cdr() != nil {
+            return None;
+        }
+        if !base_guards.contains(&head) {
+            base_guards.push(head);
+        }
+        let e1 = parse_scalar_expr(cx, a1.car(), shape, is_slot_frame, get_or_add_var, base_guards)?;
+        let e2 = parse_scalar_expr(cx, a2.car(), shape, is_slot_frame, get_or_add_var, base_guards)?;
+        Some((e1, e2))
     }
 }
 
@@ -811,10 +946,6 @@ fn analyze_loop(
                 let sym = unsafe { v.k(ins.e) };
                 let slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
                 let var_idx = get_or_add_var(sym, slot, true, false)?;
-                // S3: reject distinct `ForSpec`s writing the same induction variable.
-                if fors.iter().any(|f| f.state_reg != ins.a && f.var_idx == var_idx) {
-                    return None;
-                }
                 if let Some(&existing) = for_map.get(&ins.a) {
                     if !fors[existing].is_inner || fors[existing].var_idx != var_idx {
                         if trace {
@@ -839,10 +970,6 @@ fn analyze_loop(
                     let sym = unsafe { v.k(ins.e) };
                     let slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
                     let var_idx = get_or_add_var(sym, slot, true, false)?;
-                    // S3: reject distinct `ForSpec`s writing the same induction variable.
-                    if fors.iter().any(|f| f.state_reg != ins.a && f.var_idx == var_idx) {
-                        return None;
-                    }
                     // Check the sequence type from `act[ins.a]` (standard or compact intseq/realseq).
                     let elem_ty = probe_for_elem_type(act, ins.a)?;
                     let fidx = fors.len();
@@ -918,7 +1045,7 @@ fn analyze_loop(
                 }
             }
             Op::DfltSubset => {
-                if ins.c != 2 || ins.fl & F_NAMES != 0 || (ins.g != 1 && ins.g != 2) {
+                if (ins.c != 2 && ins.c != 3) || ins.fl & F_NAMES != 0 || (ins.g != 1 && ins.g != 2) {
                     return None;
                 }
                 reg_getfun[ins.a as usize] = None;
@@ -931,25 +1058,68 @@ fn analyze_loop(
                 // SAFETY: plan constant of the code object.
                 let plan = unsafe { v.k(ins.e) };
                 // SAFETY: `plan` is a live subassign plan from `v`.
-                let Some((sym, idx_expr, _sub2)) = (unsafe { crate::bcassign::simple_subassign_info(cx, plan) }) else {
+                if let Some((sym, idx_expr, sub2)) = unsafe { crate::bcassign::simple_subassign_info(cx, plan) } {
+                    let target_slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
+                    let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    // SAFETY: `idx_expr` is a live expression in the plan.
+                    let idx = if let Some(s) = unsafe {
+                        parse_scalar_expr(cx, idx_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
+                    } {
+                        SubassignIdx::Scalar(s)
+                    } else if !sub2
+                        && let Some((e1, e2)) = unsafe {
+                            parse_colon_expr(
+                                cx,
+                                idx_expr,
+                                v.shape,
+                                is_slot_frame,
+                                &mut get_or_add_var,
+                                &mut base_guards,
+                            )
+                        }
+                    {
+                        has_seq = true;
+                        SubassignIdx::Colon(e1, e2)
+                    } else {
+                        if trace {
+                            eprintln!("robigo-jit: loop {head}..={end} reject BcAssign idx at pc={pc}");
+                        }
+                        return None;
+                    };
+                    subassigns.insert(pc, SubassignInfo { target_var, idx });
+                    reg_getfun[ins.a as usize] = None;
+                } else if let Some((sym, r_expr, c_expr)) =
+                    // SAFETY: `plan` is a live subassign plan from `v`.
+                    unsafe { crate::bcassign::simple_subassign2_info(cx, plan) }
+                {
+                    let target_slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
+                    let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    // SAFETY: `r_expr` and `c_expr` are live expressions in the plan.
+                    let Some(re) = (unsafe {
+                        parse_scalar_expr(cx, r_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
+                    }) else {
+                        if trace {
+                            eprintln!("robigo-jit: loop {head}..={end} reject BcAssign mat2 row idx at pc={pc}");
+                        }
+                        return None;
+                    };
+                    // SAFETY: `c_expr` is a live expression in the plan.
+                    let Some(ce) = (unsafe {
+                        parse_scalar_expr(cx, c_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
+                    }) else {
+                        if trace {
+                            eprintln!("robigo-jit: loop {head}..={end} reject BcAssign mat2 col idx at pc={pc}");
+                        }
+                        return None;
+                    };
+                    subassigns.insert(pc, SubassignInfo { target_var, idx: SubassignIdx::Mat2(re, ce) });
+                    reg_getfun[ins.a as usize] = None;
+                } else {
                     if trace {
                         eprintln!("robigo-jit: loop {head}..={end} reject BcAssign plan at pc={pc}");
                     }
                     return None;
-                };
-                let target_slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
-                let target_var = get_or_add_var(sym, target_slot, false, true)?;
-                // SAFETY: `idx_expr` is a live expression in the plan.
-                let Some(idx) = (unsafe {
-                    parse_scalar_expr(cx, idx_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
-                }) else {
-                    if trace {
-                        eprintln!("robigo-jit: loop {head}..={end} reject BcAssign idx at pc={pc}");
-                    }
-                    return None;
-                };
-                subassigns.insert(pc, SubassignInfo { target_var, idx });
-                reg_getfun[ins.a as usize] = None;
+                }
             }
             Op::CallBuiltin => {
                 if ins.fl & F_NAMES != 0 {
@@ -1067,7 +1237,18 @@ fn analyze_loop(
     let mut n_vecs = 0usize;
     for (vi, vs) in vars.iter_mut().enumerate() {
         // If this variable is a `for` loop induction variable, its type is the sequence's element type.
-        let for_ty = fors.iter().find(|f| f.var_idx == vi).map(|f| f.elem_ty);
+        // Reject if multiple `ForSpec`s share the variable with different element types.
+        let mut for_ty: Option<JType> = None;
+        for f in &fors {
+            if f.var_idx == vi {
+                if let Some(prev) = for_ty
+                    && prev != f.elem_ty
+                {
+                    return None;
+                }
+                for_ty = Some(f.elem_ty);
+            }
+        }
         let ty = if let Some(ft) = for_ty {
             ft
         } else {
@@ -1098,7 +1279,14 @@ fn analyze_loop(
         if !vars[sa.target_var].ty.is_vector() {
             return None;
         }
-        if !matches!(sa.idx.ty(&vars), Some(JType::Int | JType::Real)) {
+        let idx_ok = match &sa.idx {
+            SubassignIdx::Scalar(e) => matches!(e.ty(&vars), Some(JType::Int | JType::Real)),
+            SubassignIdx::Colon(e1, e2) | SubassignIdx::Mat2(e1, e2) => {
+                matches!(e1.ty(&vars), Some(JType::Int | JType::Real))
+                    && matches!(e2.ty(&vars), Some(JType::Int | JType::Real))
+            }
+        };
+        if !idx_ok {
             return None;
         }
     }
@@ -1414,40 +1602,110 @@ fn analyze_loop(
                     Some(RegValKind::VecVar(vi)) => vi,
                     _ => return None,
                 };
-                if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
-                    return None;
+                if ins.c == 3 {
+                    // 2D matrix indexing: `m[i, j]` or `m[[i, j]]`.
+                    if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
+                        || !matches!(state[(ins.b + 2) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real)))
+                    {
+                        return None;
+                    }
+                    let elem = match vars[vi].ty {
+                        JType::MatReal => JType::Real,
+                        JType::MatInt => JType::Int,
+                        JType::MatLgl => JType::Lgl,
+                        _ => return None,
+                    };
+                    state[ins.b as usize] = None;
+                    state[(ins.b + 1) as usize] = None;
+                    state[(ins.b + 2) as usize] = None;
+                    state[ins.a as usize] = Some(RegValKind::Scalar(elem));
+                } else if matches!(state[(ins.b + 1) as usize], Some(RegValKind::Seq)) {
+                    // 1D range subset `x[a:b]` for `[` (virtual slice consumed by `BcAssign`).
+                    if ins.g != 1 || !matches!(vars[vi].ty, JType::VecReal | JType::VecInt | JType::VecLgl) {
+                        return None;
+                    }
+                    state[ins.b as usize] = None;
+                    state[(ins.b + 1) as usize] = None;
+                    state[ins.a as usize] = Some(RegValKind::Slice(vi));
+                } else {
+                    if !matches!(state[(ins.b + 1) as usize], Some(RegValKind::Scalar(JType::Int | JType::Real))) {
+                        return None;
+                    }
+                    let elem = match vars[vi].ty {
+                        JType::VecReal | JType::CompactReal | JType::MatReal => JType::Real,
+                        JType::VecInt | JType::CompactInt | JType::MatInt => JType::Int,
+                        JType::VecLgl | JType::MatLgl => JType::Lgl,
+                        _ => return None,
+                    };
+                    state[ins.b as usize] = None;
+                    state[(ins.b + 1) as usize] = None;
+                    state[ins.a as usize] = Some(RegValKind::Scalar(elem));
                 }
-                let elem = match vars[vi].ty {
-                    JType::VecReal => JType::Real,
-                    JType::VecInt => JType::Int,
-                    JType::VecLgl => JType::Lgl,
-                    _ => return None,
-                };
-                state[ins.b as usize] = None;
-                state[(ins.b + 1) as usize] = None;
-                state[ins.a as usize] = Some(RegValKind::Scalar(elem));
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
             Op::BcAssign => {
                 let sa = subassigns.get(&pc)?;
                 let vty = vars[sa.target_var].ty;
-                let rhs_ty = match state[ins.b as usize] {
-                    Some(RegValKind::Scalar(t)) => t,
-                    _ => return None,
-                };
-                // Only accept matching scalar type (Real -> VecReal, Int -> VecInt,
-                // Lgl -> VecLgl; Int -> VecReal is also promoted cleanly!).
-                let ok = matches!(
-                    (vty, rhs_ty),
-                    (JType::VecReal, JType::Real | JType::Int)
-                        | (JType::VecInt, JType::Int)
-                        | (JType::VecLgl, JType::Lgl)
-                );
-                if !ok {
-                    return None;
+                match &sa.idx {
+                    SubassignIdx::Scalar(e) => {
+                        if !matches!(e.ty(&vars), Some(JType::Int | JType::Real)) {
+                            return None;
+                        }
+                        let rhs_ty = match state[ins.b as usize] {
+                            Some(RegValKind::Scalar(t)) => t,
+                            _ => return None,
+                        };
+                        let ok = matches!(
+                            (vty, rhs_ty),
+                            (JType::VecReal | JType::MatReal, JType::Real | JType::Int)
+                                | (JType::VecInt | JType::MatInt, JType::Int)
+                                | (JType::VecLgl | JType::MatLgl, JType::Lgl)
+                        );
+                        if !ok {
+                            return None;
+                        }
+                        state[ins.b as usize] = None;
+                        state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
+                    }
+                    SubassignIdx::Colon(e1, e2) => {
+                        if !matches!(e1.ty(&vars), Some(JType::Int | JType::Real))
+                            || !matches!(e2.ty(&vars), Some(JType::Int | JType::Real))
+                        {
+                            return None;
+                        }
+                        let src_vi = match state[ins.b as usize] {
+                            Some(RegValKind::Slice(vi)) => vi,
+                            _ => return None,
+                        };
+                        if !matches!(vty, JType::VecReal | JType::VecInt | JType::VecLgl) || vars[src_vi].ty != vty {
+                            return None;
+                        }
+                        state[ins.b as usize] = None;
+                        state[ins.a as usize] = None;
+                    }
+                    SubassignIdx::Mat2(re, ce) => {
+                        if !matches!(re.ty(&vars), Some(JType::Int | JType::Real))
+                            || !matches!(ce.ty(&vars), Some(JType::Int | JType::Real))
+                        {
+                            return None;
+                        }
+                        let rhs_ty = match state[ins.b as usize] {
+                            Some(RegValKind::Scalar(t)) => t,
+                            _ => return None,
+                        };
+                        let ok = matches!(
+                            (vty, rhs_ty),
+                            (JType::MatReal, JType::Real | JType::Int)
+                                | (JType::MatInt, JType::Int)
+                                | (JType::MatLgl, JType::Lgl)
+                        );
+                        if !ok {
+                            return None;
+                        }
+                        state[ins.b as usize] = None;
+                        state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
+                    }
                 }
-                state[ins.b as usize] = None;
-                state[ins.a as usize] = Some(RegValKind::Scalar(rhs_ty));
                 push_succ(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
             }
             Op::CallBuiltin => {
@@ -1610,7 +1868,14 @@ fn cl_type(ty: JType) -> Type {
     match ty {
         JType::Real => types::F64,
         JType::Int | JType::Lgl => types::I32,
-        JType::VecReal | JType::VecInt | JType::VecLgl => types::I64,
+        JType::VecReal
+        | JType::VecInt
+        | JType::VecLgl
+        | JType::CompactInt
+        | JType::CompactReal
+        | JType::MatReal
+        | JType::MatInt
+        | JType::MatLgl => types::I64,
     }
 }
 
@@ -1753,6 +2018,78 @@ fn compile_loop(
         let vis_var = fb.declare_var(types::I8);
         let vis_init = fb.ins().iconst(types::I8, VIS_KEEP as i64);
         fb.def_var(vis_var, vis_init);
+
+        // Keep `bc_evalcount` in an SSA register for the duration of the loop,
+        // spilling to `ctx.bc_evalcount` only across calls and at exit/deopt.
+        let bc_cnt_var = fb.declare_var(types::I32);
+        let bc_init = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+        fb.def_var(bc_cnt_var, bc_init);
+
+        // Pre-load loop-invariant `VecDesc` fields once at entry.
+        let mut vec_data: Vec<CValue> = Vec::with_capacity(plan.n_vecs);
+        let mut vec_len: Vec<CValue> = Vec::with_capacity(plan.n_vecs);
+        let mut vec_writable: Vec<CValue> = Vec::with_capacity(plan.n_vecs);
+        let mut vec_start: Vec<CValue> = Vec::with_capacity(plan.n_vecs);
+        let mut vec_step: Vec<CValue> = Vec::with_capacity(plan.n_vecs);
+        for vi in 0..plan.n_vecs {
+            let voff = (vi as i32) * VEC_DESC_SIZE;
+            vec_data.push(fb.ins().load(ptr_ty, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_DATA));
+            vec_len.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_LEN));
+            vec_writable.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_WRITABLE));
+            vec_start.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_START));
+            vec_step.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_STEP));
+        }
+
+        // Keep `ForDesc` fields in SSA variables for the duration of the loop,
+        // spilling to `fors_ptr` only at exit/deopt.
+        let n_fors = plan.fors.len();
+        let mut for_idx: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_len: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_start: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_step: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_data: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_stepped: Vec<Variable> = Vec::with_capacity(n_fors);
+        let mut for_active: Vec<Variable> = Vec::with_capacity(n_fors);
+        let zero_ptr = fb.ins().iconst(ptr_ty, 0);
+        for (fi, fspec) in plan.fors.iter().enumerate() {
+            let v_idx = fb.declare_var(types::I64);
+            let v_len = fb.declare_var(types::I64);
+            let v_start = fb.declare_var(types::I64);
+            let v_step = fb.declare_var(types::I64);
+            let v_data = fb.declare_var(ptr_ty);
+            let v_stepped = fb.declare_var(types::I64);
+            let v_active = fb.declare_var(types::I64);
+            if fspec.is_inner {
+                fb.def_var(v_idx, zero_i64);
+                fb.def_var(v_len, zero_i64);
+                fb.def_var(v_start, zero_i64);
+                fb.def_var(v_step, zero_i64);
+                fb.def_var(v_data, zero_ptr);
+                fb.def_var(v_stepped, zero_i64);
+                fb.def_var(v_active, zero_i64);
+            } else {
+                let base_off = (fi as i32) * FOR_DESC_SIZE;
+                let li = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_IDX);
+                let ll = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_LEN);
+                let ls = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_START);
+                let lt = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_STEP);
+                let ld = fb.ins().load(ptr_ty, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_DATA);
+                fb.def_var(v_idx, li);
+                fb.def_var(v_len, ll);
+                fb.def_var(v_start, ls);
+                fb.def_var(v_step, lt);
+                fb.def_var(v_data, ld);
+                fb.def_var(v_stepped, zero_i64);
+                fb.def_var(v_active, zero_i64);
+            }
+            for_idx.push(v_idx);
+            for_len.push(v_len);
+            for_start.push(v_start);
+            for_step.push(v_step);
+            for_data.push(v_data);
+            for_stepped.push(v_stepped);
+            for_active.push(v_active);
+        }
 
         // Create one Cranelift block per instruction in `head..=end`.
         let ins_blks: Vec<Block> = (0..len).map(|_| fb.create_block()).collect();
@@ -2090,21 +2427,15 @@ fn compile_loop(
                 }
                 Op::BackJmp => {
                     let deopt = make_deopt(pc, &mut fb);
-                    // 1. Fast poll word check (`*ctx.poll_ptr != 0`).
-                    let p_ptr = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_POLL_PTR);
-                    let poll_val = fb.ins().load(types::I32, MemFlagsData::trusted(), p_ptr, 0);
-                    let poll_nz = fb.ins().icmp_imm_s(IntCC::NotEqual, poll_val, 0);
-                    let after_poll = fb.create_block();
-                    fb.ins().brif(poll_nz, deopt, &[], after_poll, &[]);
-                    fb.switch_to_block(after_poll);
-
-                    // 2. `bc_evalcount` tick (poll helper every 1024 back-edges).
-                    // Only store the incremented count on the fast (<= 1023)
-                    // path: if `slow_poll` deopts to `BackJmp`, `ctx.bc_evalcount`
+                    // `bc_evalcount` tick (poll helper every 1024 back-edges,
+                    // matching GNU R's `BC_CHECK_SIGINT`). Pure native loops
+                    // never allocate, so `GC_DUE` cannot become set mid-loop.
+                    // Only update `bc_cnt_var` on the fast (<= 1023) path: if
+                    // `slow_poll` deopts to `BackJmp`, `ctx.bc_evalcount`
                     // retains the pre-increment count (1023) so the VM's
                     // `bc_tick_backjmp` increments 1023 -> 1024 and fires the
                     // pending poll immediately.
-                    let cnt = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    let cnt = fb.use_var(bc_cnt_var);
                     let cnt1 = fb.ins().iadd_imm_s(cnt, 1);
                     let over = fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cnt1, 1023);
                     let fast_store = fb.create_block();
@@ -2117,7 +2448,7 @@ fn compile_loop(
                     };
                     fb.ins().brif(over, slow_poll, &[], fast_store, &[]);
                     fb.switch_to_block(fast_store);
-                    fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.def_var(bc_cnt_var, cnt1);
                     fb.ins().jump(tgt_blk, &[]);
                     fb.switch_to_block(slow_poll);
                     let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
@@ -2128,30 +2459,29 @@ fn compile_loop(
                     fb.ins().brif(need_b, deopt, &[], reset_blk, &[]);
                     fb.switch_to_block(reset_blk);
                     let z = fb.ins().iconst(types::I32, 0);
-                    fb.ins().store(MemFlagsData::trusted(), z, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.def_var(bc_cnt_var, z);
                     fb.ins().jump(tgt_blk, &[]);
                 }
                 Op::ForPrep => {
                     let fidx = plan.for_map[&ins.a];
-                    let base_off = (fidx as i32) * FOR_DESC_SIZE;
                     let start = fb.use_var(reg_seq_start[ins.a as usize]);
                     let flen = fb.use_var(reg_seq_len[ins.a as usize]);
                     let step = fb.use_var(reg_seq_step[ins.a as usize]);
                     let z64 = fb.ins().iconst(types::I64, 0);
                     let zptr = fb.ins().iconst(ptr_ty, 0);
                     let one64 = fb.ins().iconst(types::I64, 1);
-                    fb.ins().store(MemFlagsData::trusted(), z64, fors_ptr, base_off + OFF_FOR_IDX);
-                    fb.ins().store(MemFlagsData::trusted(), flen, fors_ptr, base_off + OFF_FOR_LEN);
-                    fb.ins().store(MemFlagsData::trusted(), start, fors_ptr, base_off + OFF_FOR_START);
-                    fb.ins().store(MemFlagsData::trusted(), step, fors_ptr, base_off + OFF_FOR_STEP);
-                    fb.ins().store(MemFlagsData::trusted(), zptr, fors_ptr, base_off + OFF_FOR_DATA);
-                    fb.ins().store(MemFlagsData::trusted(), one64, fors_ptr, base_off + OFF_FOR_ACTIVE);
+                    fb.def_var(for_idx[fidx], z64);
+                    fb.def_var(for_len[fidx], flen);
+                    fb.def_var(for_start[fidx], start);
+                    fb.def_var(for_step[fidx], step);
+                    fb.def_var(for_data[fidx], zptr);
+                    fb.def_var(for_stepped[fidx], z64);
+                    fb.def_var(for_active[fidx], one64);
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 Op::ForStep => {
                     let fidx = plan.for_map[&ins.a];
                     let fspec = plan.fors[fidx];
-                    let base_off = (fidx as i32) * FOR_DESC_SIZE;
                     let deopt = make_deopt(pc, &mut fb);
                     let tgt = ins.target();
                     let exit_blk = if tgt >= plan.head && tgt <= plan.end {
@@ -2160,8 +2490,8 @@ fn compile_loop(
                         get_exit_blk(tgt, &mut exit_blks, &mut fb)
                     };
 
-                    let idx = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_IDX);
-                    let flen = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_LEN);
+                    let idx = fb.use_var(for_idx[fidx]);
+                    let flen = fb.use_var(for_len[fidx]);
                     let done = fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, idx, flen);
                     let step_blk = fb.create_block();
                     fb.ins().brif(done, exit_blk, &[], step_blk, &[]);
@@ -2191,72 +2521,77 @@ fn compile_loop(
                     fb.ins().brif(need_b, deopt, &[], tick_ok, &[]);
                     fb.switch_to_block(tick_ok);
                     let z = fb.ins().iconst(types::I32, 0);
-                    fb.ins().store(MemFlagsData::trusted(), z, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.def_var(bc_cnt_var, z);
                     fb.ins().jump(load_blk, &[]);
 
                     fb.switch_to_block(load_blk);
                     let idx1 = fb.ins().iadd_imm_s(idx, 1);
-                    fb.ins().store(MemFlagsData::trusted(), idx1, fors_ptr, base_off + OFF_FOR_IDX);
+                    fb.def_var(for_idx[fidx], idx1);
                     let one64 = fb.ins().iconst(types::I64, 1);
-                    fb.ins().store(MemFlagsData::trusted(), one64, fors_ptr, base_off + OFF_FOR_STEPPED);
+                    fb.def_var(for_stepped[fidx], one64);
 
-                    let data_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_DATA);
-                    let is_compact = fb.ins().icmp_imm_s(IntCC::Equal, data_p, 0);
-                    let compact_blk = fb.create_block();
-                    let std_blk = fb.create_block();
-                    let join_blk = fb.create_block();
-                    fb.append_block_param(join_blk, cl_type(fspec.elem_ty));
-                    fb.ins().brif(is_compact, compact_blk, &[], std_blk, &[]);
+                    let elem = if fspec.is_inner {
+                        // Inner `for` loops are always compact sequences (`data == null`).
+                        let start = fb.use_var(for_start[fidx]);
+                        let step = fb.use_var(for_step[fidx]);
+                        let delta = fb.ins().imul(idx, step);
+                        let val64 = fb.ins().iadd(start, delta);
+                        match fspec.elem_ty {
+                            JType::Int => fb.ins().ireduce(types::I32, val64),
+                            JType::Real => fb.ins().fcvt_from_sint(types::F64, val64),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let data_p = fb.use_var(for_data[fidx]);
+                        let is_compact = fb.ins().icmp_imm_s(IntCC::Equal, data_p, 0);
+                        let compact_blk = fb.create_block();
+                        let std_blk = fb.create_block();
+                        let join_blk = fb.create_block();
+                        fb.append_block_param(join_blk, cl_type(fspec.elem_ty));
+                        fb.ins().brif(is_compact, compact_blk, &[], std_blk, &[]);
 
-                    fb.switch_to_block(compact_blk);
-                    let start = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_START);
-                    let step = fb.ins().load(types::I64, MemFlagsData::trusted(), fors_ptr, base_off + OFF_FOR_STEP);
-                    let delta = fb.ins().imul(idx, step);
-                    let val64 = fb.ins().iadd(start, delta);
-                    let cval = match fspec.elem_ty {
-                        JType::Int => fb.ins().ireduce(types::I32, val64),
-                        JType::Real => fb.ins().fcvt_from_sint(types::F64, val64),
-                        _ => unreachable!(),
+                        fb.switch_to_block(compact_blk);
+                        let start = fb.use_var(for_start[fidx]);
+                        let step = fb.use_var(for_step[fidx]);
+                        let delta = fb.ins().imul(idx, step);
+                        let val64 = fb.ins().iadd(start, delta);
+                        let cval = match fspec.elem_ty {
+                            JType::Int => fb.ins().ireduce(types::I32, val64),
+                            JType::Real => fb.ins().fcvt_from_sint(types::F64, val64),
+                            _ => unreachable!(),
+                        };
+                        fb.ins().jump(join_blk, &[cval.into()]);
+
+                        fb.switch_to_block(std_blk);
+                        let sval = match fspec.elem_ty {
+                            JType::Int => {
+                                let off = fb.ins().ishl_imm_s(idx, 2);
+                                let addr = fb.ins().iadd(data_p, off);
+                                fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0)
+                            }
+                            JType::Real => {
+                                let off = fb.ins().ishl_imm_s(idx, 3);
+                                let addr = fb.ins().iadd(data_p, off);
+                                fb.ins().load(types::F64, MemFlagsData::trusted(), addr, 0)
+                            }
+                            _ => unreachable!(),
+                        };
+                        fb.ins().jump(join_blk, &[sval.into()]);
+
+                        fb.switch_to_block(join_blk);
+                        fb.block_params(join_blk)[0]
                     };
-                    fb.ins().jump(join_blk, &[cval.into()]);
-
-                    fb.switch_to_block(std_blk);
-                    let sval = match fspec.elem_ty {
-                        JType::Int => {
-                            let off = fb.ins().ishl_imm_s(idx, 2);
-                            let addr = fb.ins().iadd(data_p, off);
-                            fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0)
-                        }
-                        JType::Real => {
-                            let off = fb.ins().ishl_imm_s(idx, 3);
-                            let addr = fb.ins().iadd(data_p, off);
-                            fb.ins().load(types::F64, MemFlagsData::trusted(), addr, 0)
-                        }
-                        _ => unreachable!(),
-                    };
-                    fb.ins().jump(join_blk, &[sval.into()]);
-
-                    fb.switch_to_block(join_blk);
-                    let elem = fb.block_params(join_blk)[0];
-                    // Store into `ForDesc::cur_val` and the loop variable's SSA var.
-                    match fspec.elem_ty {
-                        JType::Int => {
-                            let ext = fb.ins().uextend(types::I64, elem);
-                            fb.ins().store(MemFlagsData::trusted(), ext, fors_ptr, base_off + OFF_FOR_CUR_VAL);
-                        }
-                        JType::Real => {
-                            fb.ins().store(MemFlagsData::trusted(), elem, fors_ptr, base_off + OFF_FOR_CUR_VAL);
-                        }
-                        _ => unreachable!(),
-                    }
                     fb.def_var(var_cl[fspec.var_idx].unwrap(), elem);
+                    if let Some(dv) = var_dirty_cl[fspec.var_idx] {
+                        let one8 = fb.ins().iconst(types::I8, 1);
+                        fb.def_var(dv, one8);
+                    }
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 Op::ForDone => {
                     let fidx = plan.for_map[&ins.a];
-                    let base_off = (fidx as i32) * FOR_DESC_SIZE;
                     let z64 = fb.ins().iconst(types::I64, 0);
-                    fb.ins().store(MemFlagsData::trusted(), z64, fors_ptr, base_off + OFF_FOR_ACTIVE);
+                    fb.def_var(for_active[fidx], z64);
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 Op::StartSubset => {
@@ -2268,36 +2603,115 @@ fn compile_loop(
                         Some(RegValKind::VecVar(vi)) => vi,
                         _ => unreachable!(),
                     };
-                    let idx_ty = match rtypes[(ins.b + 1) as usize] {
-                        Some(RegValKind::Scalar(t)) => t,
-                        _ => unreachable!(),
-                    };
-                    let idx_val = read_reg(&mut fb, ins.b + 1, idx_ty);
-                    let deopt = make_deopt(pc, &mut fb);
-                    let voff = (plan.vars[vi].buf_idx as i32) * VEC_DESC_SIZE;
-                    let vdata = fb.ins().load(ptr_ty, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_DATA);
-                    let vlen = fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_LEN);
-                    let idx0 = emit_bounds_check(&mut fb, idx_val, idx_ty, vlen, deopt);
-                    match plan.vars[vi].ty {
-                        JType::VecReal => {
-                            let boff = fb.ins().ishl_imm_s(idx0, 3);
-                            let addr = fb.ins().iadd(vdata, boff);
-                            let val = fb.ins().load(types::F64, MemFlagsData::trusted(), addr, 0);
-                            write_reg(&mut fb, ins.a, JType::Real, val);
+                    let bidx = plan.vars[vi].buf_idx;
+                    let vdata = vec_data[bidx];
+                    let vlen = vec_len[bidx];
+                    if ins.c == 3 {
+                        // 2D matrix indexing: `m[i, j]` / `m[[i, j]]`.
+                        let r_ty = match rtypes[(ins.b + 1) as usize] {
+                            Some(RegValKind::Scalar(t)) => t,
+                            _ => unreachable!(),
+                        };
+                        let c_ty = match rtypes[(ins.b + 2) as usize] {
+                            Some(RegValKind::Scalar(t)) => t,
+                            _ => unreachable!(),
+                        };
+                        let r_val = read_reg(&mut fb, ins.b + 1, r_ty);
+                        let c_val = read_reg(&mut fb, ins.b + 2, c_ty);
+                        let deopt = make_deopt(pc, &mut fb);
+                        let nrow = vec_start[bidx];
+                        let ncol = vec_step[bidx];
+                        let r0 = emit_bounds_check(&mut fb, r_val, r_ty, nrow, deopt);
+                        let c0 = emit_bounds_check(&mut fb, c_val, c_ty, ncol, deopt);
+                        let col_off = fb.ins().imul(c0, nrow);
+                        let idx0 = fb.ins().iadd(r0, col_off);
+                        match plan.vars[vi].ty {
+                            JType::MatReal => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 3);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::F64, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Real, val);
+                            }
+                            JType::MatInt => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Int, val);
+                            }
+                            JType::MatLgl => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Lgl, val);
+                            }
+                            _ => unreachable!(),
                         }
-                        JType::VecInt => {
-                            let boff = fb.ins().ishl_imm_s(idx0, 2);
-                            let addr = fb.ins().iadd(vdata, boff);
-                            let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
-                            write_reg(&mut fb, ins.a, JType::Int, val);
+                    } else if matches!(rtypes[(ins.b + 1) as usize], Some(RegValKind::Seq)) {
+                        // Virtual 1D range subset `x[a:b]`: check endpoints in `1..=vlen`,
+                        // then forward `(start, len, step)` as `RegValKind::Slice(vi)`.
+                        let deopt = make_deopt(pc, &mut fb);
+                        let s = fb.use_var(reg_seq_start[(ins.b + 1) as usize]);
+                        let l = fb.use_var(reg_seq_len[(ins.b + 1) as usize]);
+                        let st = fb.use_var(reg_seq_step[(ins.b + 1) as usize]);
+                        let l_m1 = fb.ins().iadd_imm_s(l, -1);
+                        let delta = fb.ins().imul(l_m1, st);
+                        let e = fb.ins().iadd(s, delta);
+                        let s_lo = fb.ins().icmp_imm_s(IntCC::SignedLessThan, s, 1);
+                        let s_hi = fb.ins().icmp(IntCC::SignedGreaterThan, s, vlen);
+                        let e_lo = fb.ins().icmp_imm_s(IntCC::SignedLessThan, e, 1);
+                        let e_hi = fb.ins().icmp(IntCC::SignedGreaterThan, e, vlen);
+                        let bad1 = fb.ins().bor(s_lo, s_hi);
+                        let bad2 = fb.ins().bor(e_lo, e_hi);
+                        let bad = fb.ins().bor(bad1, bad2);
+                        let ok_blk = fb.create_block();
+                        fb.ins().brif(bad, deopt, &[], ok_blk, &[]);
+                        fb.switch_to_block(ok_blk);
+                        fb.def_var(reg_seq_start[ins.a as usize], s);
+                        fb.def_var(reg_seq_len[ins.a as usize], l);
+                        fb.def_var(reg_seq_step[ins.a as usize], st);
+                    } else {
+                        let idx_ty = match rtypes[(ins.b + 1) as usize] {
+                            Some(RegValKind::Scalar(t)) => t,
+                            _ => unreachable!(),
+                        };
+                        let idx_val = read_reg(&mut fb, ins.b + 1, idx_ty);
+                        let deopt = make_deopt(pc, &mut fb);
+                        let idx0 = emit_bounds_check(&mut fb, idx_val, idx_ty, vlen, deopt);
+                        match plan.vars[vi].ty {
+                            JType::VecReal | JType::MatReal => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 3);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::F64, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Real, val);
+                            }
+                            JType::VecInt | JType::MatInt => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Int, val);
+                            }
+                            JType::VecLgl | JType::MatLgl => {
+                                let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                let addr = fb.ins().iadd(vdata, boff);
+                                let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
+                                write_reg(&mut fb, ins.a, JType::Lgl, val);
+                            }
+                            JType::CompactInt => {
+                                let delta = fb.ins().imul(idx0, vec_step[bidx]);
+                                let val64 = fb.ins().iadd(vec_start[bidx], delta);
+                                let val = fb.ins().ireduce(types::I32, val64);
+                                write_reg(&mut fb, ins.a, JType::Int, val);
+                            }
+                            JType::CompactReal => {
+                                let start_f = fb.ins().bitcast(types::F64, MemFlagsData::new(), vec_start[bidx]);
+                                let step_f = fb.ins().bitcast(types::F64, MemFlagsData::new(), vec_step[bidx]);
+                                let idx_f = fb.ins().fcvt_from_sint(types::F64, idx0);
+                                let delta = fb.ins().fmul(idx_f, step_f);
+                                let val = fb.ins().fadd(start_f, delta);
+                                write_reg(&mut fb, ins.a, JType::Real, val);
+                            }
+                            _ => unreachable!(),
                         }
-                        JType::VecLgl => {
-                            let boff = fb.ins().ishl_imm_s(idx0, 2);
-                            let addr = fb.ins().iadd(vdata, boff);
-                            let val = fb.ins().load(types::I32, MemFlagsData::trusted(), addr, 0);
-                            write_reg(&mut fb, ins.a, JType::Lgl, val);
-                        }
-                        _ => unreachable!(),
                     }
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(vis_var, vt);
@@ -2305,43 +2719,215 @@ fn compile_loop(
                 }
                 Op::BcAssign => {
                     let sa = &plan.subassigns[&pc];
-                    let voff = (plan.vars[sa.target_var].buf_idx as i32) * VEC_DESC_SIZE;
+                    let bidx = plan.vars[sa.target_var].buf_idx;
                     let deopt = make_deopt(pc, &mut fb);
                     // Check `writable != 0` (unshared, untraced, and `!cx.no_inplace()`).
-                    let writable =
-                        fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_WRITABLE);
+                    let writable = vec_writable[bidx];
                     let not_w = fb.ins().icmp_imm_s(IntCC::Equal, writable, 0);
                     let w_ok = fb.create_block();
                     fb.ins().brif(not_w, deopt, &[], w_ok, &[]);
                     fb.switch_to_block(w_ok);
 
-                    let vdata = fb.ins().load(ptr_ty, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_DATA);
-                    let vlen = fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_LEN);
-                    let idx_ty = sa.idx.ty(&plan.vars).unwrap();
-                    let idx_val = emit_scalar_expr(
-                        &mut fb, ctx_ptr, &sa.idx, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
-                    );
-                    let idx0 = emit_bounds_check(&mut fb, idx_val, idx_ty, vlen, deopt);
-                    let rhs_ty = match rtypes[ins.b as usize] {
-                        Some(RegValKind::Scalar(t)) => t,
-                        _ => unreachable!(),
-                    };
-                    let rhs = read_reg(&mut fb, ins.b, rhs_ty);
-                    match plan.vars[sa.target_var].ty {
-                        JType::VecReal => {
-                            let rhs_f = if rhs_ty == JType::Real { rhs } else { emit_int_to_real(&mut fb, rhs) };
-                            let boff = fb.ins().ishl_imm_s(idx0, 3);
-                            let addr = fb.ins().iadd(vdata, boff);
-                            fb.ins().store(MemFlagsData::trusted(), rhs_f, addr, 0);
+                    let vdata = vec_data[bidx];
+                    let vlen = vec_len[bidx];
+                    match &sa.idx {
+                        SubassignIdx::Scalar(idx_expr) => {
+                            let idx_ty = idx_expr.ty(&plan.vars).unwrap();
+                            let idx_val = emit_scalar_expr(
+                                &mut fb, ctx_ptr, idx_expr, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
+                            );
+                            let idx0 = emit_bounds_check(&mut fb, idx_val, idx_ty, vlen, deopt);
+                            let rhs_ty = match rtypes[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => unreachable!(),
+                            };
+                            let rhs = read_reg(&mut fb, ins.b, rhs_ty);
+                            match plan.vars[sa.target_var].ty {
+                                JType::VecReal | JType::MatReal => {
+                                    let rhs_f =
+                                        if rhs_ty == JType::Real { rhs } else { emit_int_to_real(&mut fb, rhs) };
+                                    let boff = fb.ins().ishl_imm_s(idx0, 3);
+                                    let addr = fb.ins().iadd(vdata, boff);
+                                    fb.ins().store(MemFlagsData::trusted(), rhs_f, addr, 0);
+                                }
+                                JType::VecInt | JType::VecLgl | JType::MatInt | JType::MatLgl => {
+                                    let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                    let addr = fb.ins().iadd(vdata, boff);
+                                    fb.ins().store(MemFlagsData::trusted(), rhs, addr, 0);
+                                }
+                                _ => unreachable!(),
+                            }
+                            write_reg(&mut fb, ins.a, rhs_ty, rhs);
                         }
-                        JType::VecInt | JType::VecLgl => {
-                            let boff = fb.ins().ishl_imm_s(idx0, 2);
-                            let addr = fb.ins().iadd(vdata, boff);
-                            fb.ins().store(MemFlagsData::trusted(), rhs, addr, 0);
+                        SubassignIdx::Mat2(r_expr, c_expr) => {
+                            let nrow = vec_start[bidx];
+                            let ncol = vec_step[bidx];
+                            let r_ty = r_expr.ty(&plan.vars).unwrap();
+                            let c_ty = c_expr.ty(&plan.vars).unwrap();
+                            let r_val = emit_scalar_expr(
+                                &mut fb, ctx_ptr, r_expr, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
+                            );
+                            let c_val = emit_scalar_expr(
+                                &mut fb, ctx_ptr, c_expr, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
+                            );
+                            let r0 = emit_bounds_check(&mut fb, r_val, r_ty, nrow, deopt);
+                            let c0 = emit_bounds_check(&mut fb, c_val, c_ty, ncol, deopt);
+                            let col_off = fb.ins().imul(c0, nrow);
+                            let idx0 = fb.ins().iadd(r0, col_off);
+                            let rhs_ty = match rtypes[ins.b as usize] {
+                                Some(RegValKind::Scalar(t)) => t,
+                                _ => unreachable!(),
+                            };
+                            let rhs = read_reg(&mut fb, ins.b, rhs_ty);
+                            match plan.vars[sa.target_var].ty {
+                                JType::MatReal => {
+                                    let rhs_f =
+                                        if rhs_ty == JType::Real { rhs } else { emit_int_to_real(&mut fb, rhs) };
+                                    let boff = fb.ins().ishl_imm_s(idx0, 3);
+                                    let addr = fb.ins().iadd(vdata, boff);
+                                    fb.ins().store(MemFlagsData::trusted(), rhs_f, addr, 0);
+                                }
+                                JType::MatInt | JType::MatLgl => {
+                                    let boff = fb.ins().ishl_imm_s(idx0, 2);
+                                    let addr = fb.ins().iadd(vdata, boff);
+                                    fb.ins().store(MemFlagsData::trusted(), rhs, addr, 0);
+                                }
+                                _ => unreachable!(),
+                            }
+                            write_reg(&mut fb, ins.a, rhs_ty, rhs);
                         }
-                        _ => unreachable!(),
+                        SubassignIdx::Colon(e1, e2) => {
+                            let src_vi = match rtypes[ins.b as usize] {
+                                Some(RegValKind::Slice(vi)) => vi,
+                                _ => unreachable!(),
+                            };
+                            let t1 = e1.ty(&plan.vars).unwrap();
+                            let t2 = e2.ty(&plan.vars).unwrap();
+                            let v1 = emit_scalar_expr(
+                                &mut fb, ctx_ptr, e1, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
+                            );
+                            let v2 = emit_scalar_expr(
+                                &mut fb, ctx_ptr, e2, &plan.vars, &var_cl, deopt, pow_ref, fmod_ref, floor_ref,
+                            );
+                            let d_start = emit_exact_i32_for_colon(&mut fb, v1, t1, deopt);
+                            let d_end = emit_exact_i32_for_colon(&mut fb, v2, t2, deopt);
+                            let d_le = fb.ins().icmp(IntCC::SignedLessThanOrEqual, d_start, d_end);
+                            let pos1 = fb.ins().iconst(types::I64, 1);
+                            let neg1 = fb.ins().iconst(types::I64, -1);
+                            let d_step = fb.ins().select(d_le, pos1, neg1);
+                            let diff_ab = fb.ins().isub(d_end, d_start);
+                            let diff_ba = fb.ins().isub(d_start, d_end);
+                            let d_span = fb.ins().select(d_le, diff_ab, diff_ba);
+                            let d_len = fb.ins().iadd_imm_s(d_span, 1);
+
+                            let s_start = fb.use_var(reg_seq_start[ins.b as usize]);
+                            let s_len = fb.use_var(reg_seq_len[ins.b as usize]);
+                            let s_step = fb.use_var(reg_seq_step[ins.b as usize]);
+
+                            // Check matching lengths and 1..=vlen bounds on dst endpoints.
+                            let len_ne = fb.ins().icmp(IntCC::NotEqual, d_len, s_len);
+                            let d_lo1 = fb.ins().icmp_imm_s(IntCC::SignedLessThan, d_start, 1);
+                            let d_hi1 = fb.ins().icmp(IntCC::SignedGreaterThan, d_start, vlen);
+                            let d_lo2 = fb.ins().icmp_imm_s(IntCC::SignedLessThan, d_end, 1);
+                            let d_hi2 = fb.ins().icmp(IntCC::SignedGreaterThan, d_end, vlen);
+                            let b1 = fb.ins().bor(len_ne, d_lo1);
+                            let b2 = fb.ins().bor(d_hi1, d_lo2);
+                            let b3 = fb.ins().bor(b1, b2);
+                            let bad = fb.ins().bor(b3, d_hi2);
+                            let range_ok = fb.create_block();
+                            fb.ins().brif(bad, deopt, &[], range_ok, &[]);
+                            fb.switch_to_block(range_ok);
+
+                            let elem_shift: i64 = if plan.vars[sa.target_var].ty == JType::VecReal { 3 } else { 2 };
+                            let elem_ty =
+                                if plan.vars[sa.target_var].ty == JType::VecReal { types::F64 } else { types::I32 };
+
+                            if sa.target_var == src_vi {
+                                // In-place reverse (`perm[a:b] <- perm[b:a]`): require exact reversal.
+                                let s_lm1 = fb.ins().iadd_imm_s(s_len, -1);
+                                let s_delta = fb.ins().imul(s_lm1, s_step);
+                                let s_end = fb.ins().iadd(s_start, s_delta);
+                                let neg_s_step = fb.ins().ineg(s_step);
+                                let step_ne = fb.ins().icmp(IntCC::NotEqual, d_step, neg_s_step);
+                                let start_ne = fb.ins().icmp(IntCC::NotEqual, d_start, s_end);
+                                let not_rev = fb.ins().bor(step_ne, start_ne);
+                                let rev_ok = fb.create_block();
+                                fb.ins().brif(not_rev, deopt, &[], rev_ok, &[]);
+                                fb.switch_to_block(rev_ok);
+
+                                let lo0 = fb.ins().select(d_le, d_start, d_end);
+                                let hi0 = fb.ins().select(d_le, d_end, d_start);
+                                let lo_init = fb.ins().iadd_imm_s(lo0, -1);
+                                let hi_init = fb.ins().iadd_imm_s(hi0, -1);
+                                let loop_hdr = fb.create_block();
+                                let loop_body = fb.create_block();
+                                let loop_done = fb.create_block();
+                                fb.append_block_param(loop_hdr, types::I64);
+                                fb.append_block_param(loop_hdr, types::I64);
+                                fb.ins().jump(loop_hdr, &[lo_init.into(), hi_init.into()]);
+
+                                fb.switch_to_block(loop_hdr);
+                                let lo = fb.block_params(loop_hdr)[0];
+                                let hi = fb.block_params(loop_hdr)[1];
+                                let keep = fb.ins().icmp(IntCC::SignedLessThan, lo, hi);
+                                fb.ins().brif(keep, loop_body, &[], loop_done, &[]);
+
+                                fb.switch_to_block(loop_body);
+                                let lo_off = fb.ins().ishl_imm_s(lo, elem_shift);
+                                let hi_off = fb.ins().ishl_imm_s(hi, elem_shift);
+                                let lo_addr = fb.ins().iadd(vdata, lo_off);
+                                let hi_addr = fb.ins().iadd(vdata, hi_off);
+                                let a_val = fb.ins().load(elem_ty, MemFlagsData::trusted(), lo_addr, 0);
+                                let b_val = fb.ins().load(elem_ty, MemFlagsData::trusted(), hi_addr, 0);
+                                fb.ins().store(MemFlagsData::trusted(), b_val, lo_addr, 0);
+                                fb.ins().store(MemFlagsData::trusted(), a_val, hi_addr, 0);
+                                let lo1 = fb.ins().iadd_imm_s(lo, 1);
+                                let hi1 = fb.ins().iadd_imm_s(hi, -1);
+                                fb.ins().jump(loop_hdr, &[lo1.into(), hi1.into()]);
+
+                                fb.switch_to_block(loop_done);
+                            } else {
+                                // Distinct vector variables: guard non-aliasing data pointers, then copy.
+                                let src_data = vec_data[plan.vars[src_vi].buf_idx];
+                                let aliased = fb.ins().icmp(IntCC::Equal, vdata, src_data);
+                                let copy_ok = fb.create_block();
+                                fb.ins().brif(aliased, deopt, &[], copy_ok, &[]);
+                                fb.switch_to_block(copy_ok);
+
+                                let d0_init = fb.ins().iadd_imm_s(d_start, -1);
+                                let s0_init = fb.ins().iadd_imm_s(s_start, -1);
+                                let zero = fb.ins().iconst(types::I64, 0);
+                                let loop_hdr = fb.create_block();
+                                let loop_body = fb.create_block();
+                                let loop_done = fb.create_block();
+                                fb.append_block_param(loop_hdr, types::I64);
+                                fb.append_block_param(loop_hdr, types::I64);
+                                fb.append_block_param(loop_hdr, types::I64);
+                                fb.ins().jump(loop_hdr, &[zero.into(), d0_init.into(), s0_init.into()]);
+
+                                fb.switch_to_block(loop_hdr);
+                                let k = fb.block_params(loop_hdr)[0];
+                                let di = fb.block_params(loop_hdr)[1];
+                                let si = fb.block_params(loop_hdr)[2];
+                                let keep = fb.ins().icmp(IntCC::SignedLessThan, k, d_len);
+                                fb.ins().brif(keep, loop_body, &[], loop_done, &[]);
+
+                                fb.switch_to_block(loop_body);
+                                let d_off = fb.ins().ishl_imm_s(di, elem_shift);
+                                let s_off = fb.ins().ishl_imm_s(si, elem_shift);
+                                let d_addr = fb.ins().iadd(vdata, d_off);
+                                let s_addr = fb.ins().iadd(src_data, s_off);
+                                let val = fb.ins().load(elem_ty, MemFlagsData::trusted(), s_addr, 0);
+                                fb.ins().store(MemFlagsData::trusted(), val, d_addr, 0);
+                                let k1 = fb.ins().iadd_imm_s(k, 1);
+                                let di1 = fb.ins().iadd(di, d_step);
+                                let si1 = fb.ins().iadd(si, s_step);
+                                fb.ins().jump(loop_hdr, &[k1.into(), di1.into(), si1.into()]);
+
+                                fb.switch_to_block(loop_done);
+                            }
+                        }
                     }
-                    write_reg(&mut fb, ins.a, rhs_ty, rhs);
                     fb.ins().jump(ins_blks[rel + 1], &[]);
                 }
                 Op::CallBuiltin => {
@@ -2352,8 +2938,7 @@ fn compile_loop(
                                 Some(RegValKind::VecVar(vi)) => vi,
                                 _ => unreachable!(),
                             };
-                            let voff = (plan.vars[vi].buf_idx as i32) * VEC_DESC_SIZE;
-                            let vlen = fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_LEN);
+                            let vlen = vec_len[plan.vars[vi].buf_idx];
                             let deopt = make_deopt(pc, &mut fb);
                             let too_big = fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, vlen, i32::MAX as i64);
                             let ok_blk = fb.create_block();
@@ -2464,10 +3049,14 @@ fn compile_loop(
                             _ => fb.ins().uextend(types::I64, val),
                         };
                     }
+                    let cur_bc = fb.use_var(bc_cnt_var);
+                    fb.ins().store(MemFlagsData::trusted(), cur_bc, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
                     let call = fb
                         .ins()
                         .call(callee_refs[ci], &[ctx_ptr, call_args[0], call_args[1], call_args[2], call_args[3]]);
                     let res_raw = fb.inst_results(call)[0];
+                    let new_bc = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+                    fb.def_var(bc_cnt_var, new_bc);
                     let st = fb.ins().load(types::I8, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_STATUS);
                     let bailed = fb.ins().icmp_imm_s(IntCC::NotEqual, st, STATUS_OK as i64);
                     let ok_blk = fb.create_block();
@@ -2488,7 +3077,7 @@ fn compile_loop(
                             let val = read_reg(&mut fb, ins.b, t);
                             write_reg(&mut fb, ins.a, t, val);
                         }
-                        Some(RegValKind::Seq) => {
+                        Some(RegValKind::Seq | RegValKind::Slice(_)) => {
                             let s = fb.use_var(reg_seq_start[ins.b as usize]);
                             let l = fb.use_var(reg_seq_len[ins.b as usize]);
                             let st = fb.use_var(reg_seq_step[ins.b as usize]);
@@ -2539,10 +3128,30 @@ fn compile_loop(
             }
             let vis = fb.use_var(vis_var);
             fb.ins().store(MemFlagsData::trusted(), vis, ctx_ptr, OFF_CTX_VISIBLE);
+            let cur_bc = fb.use_var(bc_cnt_var);
+            fb.ins().store(MemFlagsData::trusted(), cur_bc, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
+            for fi in 0..n_fors {
+                let base_off = (fi as i32) * FOR_DESC_SIZE;
+                let li = fb.use_var(for_idx[fi]);
+                let ll = fb.use_var(for_len[fi]);
+                let ls = fb.use_var(for_start[fi]);
+                let lt = fb.use_var(for_step[fi]);
+                let ld = fb.use_var(for_data[fi]);
+                let lst = fb.use_var(for_stepped[fi]);
+                let la = fb.use_var(for_active[fi]);
+                fb.ins().store(MemFlagsData::trusted(), li, fors_ptr, base_off + OFF_FOR_IDX);
+                fb.ins().store(MemFlagsData::trusted(), ll, fors_ptr, base_off + OFF_FOR_LEN);
+                fb.ins().store(MemFlagsData::trusted(), ls, fors_ptr, base_off + OFF_FOR_START);
+                fb.ins().store(MemFlagsData::trusted(), lt, fors_ptr, base_off + OFF_FOR_STEP);
+                fb.ins().store(MemFlagsData::trusted(), ld, fors_ptr, base_off + OFF_FOR_DATA);
+                fb.ins().store(MemFlagsData::trusted(), lst, fors_ptr, base_off + OFF_FOR_STEPPED);
+                fb.ins().store(MemFlagsData::trusted(), la, fors_ptr, base_off + OFF_FOR_ACTIVE);
+            }
         };
 
         let mut emit_spill_regs = |fb: &mut FunctionBuilder, rtypes: &[Option<RegValKind>]| -> Vec<(Reg, DeoptReg)> {
             let mut live_regs = Vec::new();
+            let mut used_slice_out = false;
             for (r, rk) in rtypes.iter().enumerate() {
                 if let Some(rk) = *rk {
                     match rk {
@@ -2571,7 +3180,32 @@ fn compile_loop(
                             live_regs.push((r as Reg, DeoptReg::Nil));
                         }
                         RegValKind::Seq => {
-                            seq_live_at_deopt = true;
+                            if used_slice_out {
+                                seq_live_at_deopt = true;
+                            } else {
+                                used_slice_out = true;
+                                let s = fb.use_var(reg_seq_start[r]);
+                                let l = fb.use_var(reg_seq_len[r]);
+                                let st = fb.use_var(reg_seq_step[r]);
+                                fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
+                                fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
+                                fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
+                                live_regs.push((r as Reg, DeoptReg::Seq));
+                            }
+                        }
+                        RegValKind::Slice(vi) => {
+                            if used_slice_out {
+                                seq_live_at_deopt = true;
+                            } else {
+                                used_slice_out = true;
+                                let s = fb.use_var(reg_seq_start[r]);
+                                let l = fb.use_var(reg_seq_len[r]);
+                                let st = fb.use_var(reg_seq_step[r]);
+                                fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
+                                fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
+                                fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
+                                live_regs.push((r as Reg, DeoptReg::Slice(vi)));
+                            }
                         }
                     }
                 }
@@ -3028,6 +3662,7 @@ fn run_compiled_loop(
     act: &mut Act,
     v: &View,
     key: &LoopKey,
+    end: usize,
     cfg: super::Config,
 ) -> RResult<Option<usize>> {
     let Some(eng) = cx.ext::<super::Engine>() else {
@@ -3098,11 +3733,24 @@ fn run_compiled_loop(
     // are counted as shared and never mutated in place. Release before step 6
     // modifies VM registers on deopt (and on any early bail).
     let committed_links = if n_vecs > 0 { Some(crate::links::commit(cx)) } else { None };
-    let mut scalars = vec![0u64; n_scalars.max(1)];
-    let mut dirty = vec![0u8; n_scalars.max(1)];
-    let mut vecs = vec![VecDesc::default(); n_vecs.max(1)];
-    let mut vec_sexps = vec![Sexp::NULL; vars.len()];
-    let mut for_descs = vec![ForDesc::default(); n_fors.max(1)];
+    // Stack buffers avoid 6 heap allocations on every native loop entry.
+    let mut scalars_stack = [0u64; 32];
+    let mut scalars_heap = if n_scalars > 32 { vec![0u64; n_scalars] } else { Vec::new() };
+    let scalars: &mut [u64] = if n_scalars > 32 { &mut scalars_heap } else { &mut scalars_stack[..n_scalars.max(1)] };
+    let mut dirty_stack = [0u8; 32];
+    let mut dirty_heap = if n_scalars > 32 { vec![0u8; n_scalars] } else { Vec::new() };
+    let dirty: &mut [u8] = if n_scalars > 32 { &mut dirty_heap } else { &mut dirty_stack[..n_scalars.max(1)] };
+    let mut vecs_stack = [VecDesc::default(); 16];
+    let mut vecs_heap = if n_vecs > 16 { vec![VecDesc::default(); n_vecs] } else { Vec::new() };
+    let vecs: &mut [VecDesc] = if n_vecs > 16 { &mut vecs_heap } else { &mut vecs_stack[..n_vecs.max(1)] };
+    let mut vec_sexps_stack = [Sexp::NULL; 48];
+    let mut vec_sexps_heap = if vars.len() > 48 { vec![Sexp::NULL; vars.len()] } else { Vec::new() };
+    let vec_sexps: &mut [Sexp] =
+        if vars.len() > 48 { &mut vec_sexps_heap } else { &mut vec_sexps_stack[..vars.len().max(1)] };
+    let mut for_descs_stack = [ForDesc::default(); 8];
+    let mut for_descs_heap = if n_fors > 8 { vec![ForDesc::default(); n_fors] } else { Vec::new() };
+    let for_descs: &mut [ForDesc] =
+        if n_fors > 8 { &mut for_descs_heap } else { &mut for_descs_stack[..n_fors.max(1)] };
     let no_inplace = cx.no_inplace();
 
     let prep_ok = (|| -> Option<()> {
@@ -3171,23 +3819,81 @@ fn run_compiled_loop(
                     scalars[vs.buf_idx] = unsafe { *(b_val.std_data() as *const i32) } as u32 as u64;
                 }
                 JType::VecReal | JType::VecInt | JType::VecLgl => {
-                    // S2: Writable ONLY if the binding lives in `rho`'s own writable
-                    // local frame (handling both VALUE and CELL slots, as well as
-                    // non-slot envs like `R_GlobalEnv`), is not promise-backed,
-                    // is unshared (`refcnt <= 1` with stack links committed), not
-                    // traced (`!traced`), and `!cx.no_inplace()`.
+                    // Expanded `OWN_ALTREP` vectors are read-only standard vectors.
+                    // SAFETY: `b_val` is a live vector verified by `probe_sexp_type`.
+                    let (src_vec, is_expanded_altrep) = unsafe {
+                        if b_val.is_altrep() {
+                            (robigo_rtcore::altrep::own::expanded(b_val)?, true)
+                        } else {
+                            (b_val, false)
+                        }
+                    };
+                    // S2: Writable ONLY if not an expanded ALTREP, the binding lives in
+                    // `rho`'s own writable local frame, is not promise-backed, is unshared
+                    // (`refcnt <= 1` with stack links committed), not traced, and `!cx.no_inplace()`.
+                    let writable = !is_expanded_altrep
+                        && !no_inplace
+                        && !from_promise
+                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
+                        && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                        // SAFETY: `src_vec` is a live standard vector.
+                        && unsafe { src_vec.refcnt() <= 1 && (src_vec.extra() & extra::vector::TRACE == 0) };
+                    vecs[vs.buf_idx] = VecDesc {
+                        // SAFETY: `src_vec` is a non-ALTREP standard vector.
+                        data: unsafe { src_vec.std_data() },
+                        // SAFETY: `src_vec` is a non-ALTREP standard vector.
+                        len: unsafe { src_vec.std_len() as i64 },
+                        writable: u64::from(writable),
+                        start: 0,
+                        step: 0,
+                    };
+                    vec_sexps[vi] = b_val;
+                }
+                JType::MatReal | JType::MatInt | JType::MatLgl => {
                     let writable = !no_inplace
                         && !from_promise
                         // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
                         && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
-                        // SAFETY: `b_val` is a live standard vector.
+                        // SAFETY: `b_val` is a live standard matrix.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
+                    // SAFETY: `probe_sexp_type` verified `dim` is a length-2 `INTSXP`.
+                    let (nrow, ncol) = unsafe {
+                        let d = b_val.attrib_raw().car();
+                        let dp = d.std_data() as *const i32;
+                        (*dp as i64, *dp.add(1) as i64)
+                    };
                     vecs[vs.buf_idx] = VecDesc {
-                        // SAFETY: `probe_sexp_type` verified `b_val` is a non-ALTREP standard vector.
+                        // SAFETY: `b_val` is a non-ALTREP standard matrix.
                         data: unsafe { b_val.std_data() },
-                        // SAFETY: `probe_sexp_type` verified `b_val` is a non-ALTREP standard vector.
+                        // SAFETY: `b_val` is a non-ALTREP standard matrix.
                         len: unsafe { b_val.std_len() as i64 },
                         writable: u64::from(writable),
+                        start: nrow,
+                        step: ncol,
+                    };
+                    vec_sexps[vi] = b_val;
+                }
+                JType::CompactInt => {
+                    // SAFETY: `probe_sexp_type` verified `b_val` is an unexpanded `OwnClass::IntSeq`.
+                    let (total, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(b_val) };
+                    vecs[vs.buf_idx] = VecDesc {
+                        data: std::ptr::null_mut(),
+                        len: total as i64,
+                        writable: 0,
+                        start: n1 as i64,
+                        step: inc as i64,
+                    };
+                    vec_sexps[vi] = b_val;
+                }
+                JType::CompactReal => {
+                    // SAFETY: `probe_sexp_type` verified `b_val` is an unexpanded `OwnClass::RealSeq`.
+                    let (total, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(b_val) };
+                    vecs[vs.buf_idx] = VecDesc {
+                        data: std::ptr::null_mut(),
+                        len: total as i64,
+                        writable: 0,
+                        start: n1.to_bits() as i64,
+                        step: inc.to_bits() as i64,
                     };
                     vec_sexps[vi] = b_val;
                 }
@@ -3269,18 +3975,23 @@ fn run_compiled_loop(
         return Ok(None);
     }
 
-    let mut regs_out = vec![0u64; nregs.max(1)];
+    let mut regs_out_stack = [0u64; 128];
+    let mut regs_out_heap = if nregs > 128 { vec![0u64; nregs] } else { Vec::new() };
+    let regs_out: &mut [u64] = if nregs > 128 { &mut regs_out_heap } else { &mut regs_out_stack[..nregs.max(1)] };
+    let start_evalcount = cx.bc_evalcount().get();
+    let start_for0_idx = for_descs[0].idx;
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
-        bc_evalcount: cx.bc_evalcount().get(),
+        bc_evalcount: start_evalcount,
         depth_budget,
         deopt_pc: u32::MAX,
         status: STATUS_OK,
         visible: VIS_KEEP,
         no_inplace: u8::from(no_inplace),
         op_lost: 0,
+        slice_out: [0; 3],
     };
 
     // 4. Call the compiled native loop!
@@ -3301,6 +4012,15 @@ fn run_compiled_loop(
     // Release committed stack links BEFORE step 6 writes any VM registers on deopt.
     if let Some(old) = committed_links {
         crate::links::release(cx, old);
+    }
+
+    // Promote `BackJmp` -> `BackJmpJit` for immediate re-entry only once this
+    // loop demonstrates meaningful trip count (>= 16 iterations in one entry),
+    // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
+    let ran_iters =
+        (jctx.bc_evalcount - start_evalcount).abs() >= 16 || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16);
+    if jctx.status == STATUS_OK && ran_iters {
+        patch_backjmp_hot(v, end, true);
     }
 
     // 5. Commit `bc_evalcount` and `R_Visible`.
@@ -3328,6 +4048,7 @@ fn run_compiled_loop(
     // so `vec_sexps` and `callee_sexps` are rooted in `act`'s value-stack slots
     // before anything can move them.
     let next_pc = jctx.deopt_pc as usize;
+    let mut pending_slice: Option<(Reg, Option<usize>)> = None;
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
         inner.stats.loop_entries += 1;
@@ -3367,6 +4088,12 @@ fn run_compiled_loop(
                             DeoptReg::Nil => {
                                 act.set(r, Slot::object(nil_sexp));
                             }
+                            DeoptReg::Seq => {
+                                pending_slice = Some((r, None));
+                            }
+                            DeoptReg::Slice(vi) => {
+                                pending_slice = Some((r, Some(vi)));
+                            }
                             DeoptReg::Scalar(_) => unreachable!(),
                         }
                     }
@@ -3374,18 +4101,72 @@ fn run_compiled_loop(
             }
         }
     }
+    if let Some((r, src_opt)) = pending_slice {
+        let [s_start, s_len, s_step] = jctx.slice_out;
+        let len = s_len.max(0) as usize;
+        match src_opt {
+            None => {
+                // Materialize compact integer sequence `s_start..` directly into `act[r]`.
+                let end_val = s_start + (s_len - 1) * s_step;
+                cx.compact_intrange(s_start, end_val, act.out(r))?;
+            }
+            Some(vi) => {
+                let src_sexp = vec_sexps[vi];
+                let vty = vars[vi].ty;
+                cx.scope(|cx, sc| -> RResult<()> {
+                    // SAFETY: `src_sexp` is live before this allocation.
+                    let src_root = sc.root(cx, unsafe { Ref::from_sexp(src_sexp, cx) });
+                    let stype = match vty {
+                        JType::VecReal => REALSXP,
+                        JType::VecInt => INTSXP,
+                        JType::VecLgl => LGLSXP,
+                        _ => unreachable!(),
+                    };
+                    let out = cx.retry_alloc(|cx| cx.alloc_vector_raw(stype, len))?;
+                    // SAFETY: `out` is a freshly allocated standard vector of `len` elements;
+                    // `src_root` is rooted and its endpoints were checked in-bounds by `DfltSubset`.
+                    unsafe {
+                        let raw_s = src_root.bind(cx).sexp();
+                        let src_s = if raw_s.is_altrep() {
+                            robigo_rtcore::altrep::own::expanded(raw_s).expect("robigo: expanded own ALTREP")
+                        } else {
+                            raw_s
+                        };
+                        match vty {
+                            JType::VecReal => {
+                                let sp = src_s.std_data() as *const f64;
+                                let dp = out.std_data() as *mut f64;
+                                for k in 0..len {
+                                    let idx0 = (s_start + (k as i64) * s_step - 1) as usize;
+                                    *dp.add(k) = *sp.add(idx0);
+                                }
+                            }
+                            JType::VecInt | JType::VecLgl => {
+                                let sp = src_s.std_data() as *const i32;
+                                let dp = out.std_data() as *mut i32;
+                                for k in 0..len {
+                                    let idx0 = (s_start + (k as i64) * s_step - 1) as usize;
+                                    *dp.add(k) = *sp.add(idx0);
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        act.set(r, Slot::object(out));
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
 
-    // 7. Commit `for` loop state and loop variable cells back to `act` and `rho`.
+    // 7. Commit `for` loop state back to `act` (loop variable values are
+    // committed in chronological order by step 8 via `dirty`).
     for (fi, fspec) in fors.iter().enumerate() {
         let fd = for_descs[fi];
         let a = fspec.state_reg;
         if fspec.is_inner {
             if fd.active != 0 {
                 materialize_inner_for(cx, act, a, vars[fspec.var_idx].sym, fd)?;
-            }
-            if fd.stepped != 0 {
-                let vs = vars[fspec.var_idx];
-                commit_scalar(cx, act, vs, fd.cur_val);
             }
             continue;
         }
@@ -3401,10 +4182,6 @@ fn run_compiled_loop(
                 act.set(a + 1, Slot::real(fd.idx as f64));
             }
         }
-        // Commit the loop variable's latest value (reloading `rho`/`shape` from
-        // rooted registers in case a previous commit triggered GC).
-        let vs = vars[fspec.var_idx];
-        commit_scalar(cx, act, vs, fd.cur_val);
     }
 
     // 8. Commit all dirty local scalar variables back to `rho`.

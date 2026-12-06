@@ -520,14 +520,21 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
 /// native loop JIT probe on the single cold path so `vm::run`'s register
 /// allocation stays untouched.
 #[inline(always)]
-pub fn bc_tick_backjmp(cx: &mut Cx, act: &mut crate::vm::Act, tgt: usize, backjmp_pc: usize) -> RResult<(usize, bool)> {
+pub fn bc_tick_backjmp(
+    cx: &mut Cx,
+    act: &mut crate::vm::Act,
+    tgt: usize,
+    backjmp_pc: usize,
+    jit_hot: u8,
+) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
     // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
     // 1024, so `c == 1024` always satisfies `(c & mask) == 0` in this single
-    // branch.
-    if (c & cx.native_loop_mask()) == 0 {
+    // branch. When `jit_hot != 0` (patched on a compiled loop's `Op::BackJmp`),
+    // `jit_hot.wrapping_sub(1)` is 0 so the branch enters native code immediately.
+    if (c & cx.native_loop_mask() & i32::from(jit_hot as i8 - 1)) == 0 {
         return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc)?, true));
     }
     Ok((tgt, false))
