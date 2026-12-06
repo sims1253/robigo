@@ -252,15 +252,22 @@ fn get_y_limits(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult<[f64; 2]> {
     }
 }
 
+// R: plot.c:getInlinePar (`isList` is true for both `LISTSXP` and `NILSXP`).
 fn get_inline_par<'s>(cx: &Cx, s: robigo_rtcore::Scope<'s>, list: Root<'_>, name: &[u8]) -> Root<'s> {
     let mut cur = list.bind(cx);
+    let mut result = cx.nil();
     while let Some(c) = as_cons(cur) {
-        if sym_bytes(cx, c.tag()) == Some(name) {
-            return s.root(cx, c.car());
+        let car = c.car();
+        let car_type = sexp_type(car);
+        if car_type == LISTSXP {
+            let sub = get_inline_par(cx, s, s.root(cx, car), name);
+            result = sub.bind(cx);
+        } else if car_type != NILSXP && sym_bytes(cx, c.tag()) == Some(name) {
+            result = car;
         }
         cur = c.cdr();
     }
-    s.root(cx, cx.nil())
+    s.root(cx, result)
 }
 
 /// `plot.c:GetTextArg(spec, pt, pcol, pcex, pfont)`.
@@ -1596,7 +1603,9 @@ pub fn c_text(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         a = cdr_root(cx, s, a);
 
         let txt_raw = car_root(cx, s, a);
-        let txt = if matches!(sexp_type(txt_raw.bind(cx)), SYMSXP | LANGSXP) {
+        // R: plot.c uses `isSymbol(x) || isLanguage(x)`, and `isLanguage(R_NilValue)`
+        // is true (`NILSXP -> expression(NULL)`).
+        let txt = if matches!(sexp_type(txt_raw.bind(cx)), SYMSXP | LANGSXP | NILSXP) {
             s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, txt_raw, EXPRSXP, o))?
         } else if sexp_type(txt_raw.bind(cx)) == EXPRSXP {
             txt_raw
@@ -1757,7 +1766,9 @@ pub fn c_mtext(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
             return Err(cx.error("too few arguments"));
         }
         let text_raw = car_root(cx, s, a);
-        let text = if matches!(sexp_type(text_raw.bind(cx)), SYMSXP | LANGSXP) {
+        // R: plot.c:C_mtext uses `isSymbol(text) || isLanguage(text)`, and
+        // `isLanguage(R_NilValue)` is true (`NILSXP -> expression(NULL)`).
+        let text = if matches!(sexp_type(text_raw.bind(cx)), SYMSXP | LANGSXP | NILSXP) {
             s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, text_raw, EXPRSXP, o))?
         } else if sexp_type(text_raw.bind(cx)) == EXPRSXP {
             text_raw
@@ -2607,7 +2618,9 @@ fn str_dim(cx: &mut Cx, args: Root<'_>, is_width: bool) -> RResult<Sexp> {
             return Err(cx.error("too few arguments"));
         }
         let txt_raw = car_root(cx, s, a);
-        let txt = if matches!(sexp_type(txt_raw.bind(cx)), SYMSXP | LANGSXP) {
+        // R: plot.c uses `isSymbol(x) || isLanguage(x)`, and `isLanguage(R_NilValue)`
+        // is true (`NILSXP -> expression(NULL)`).
+        let txt = if matches!(sexp_type(txt_raw.bind(cx)), SYMSXP | LANGSXP | NILSXP) {
             s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, txt_raw, EXPRSXP, o))?
         } else if sexp_type(txt_raw.bind(cx)) == EXPRSXP {
             txt_raw

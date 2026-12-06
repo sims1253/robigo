@@ -1323,8 +1323,14 @@ pub fn process_inline_pars(cx: &mut Cx, list: Root<'_>, dd: *mut GEDevDesc) -> R
         while let Some(c) = as_cons(cur.bind(cx)) {
             let (car, tag_opt, next) =
                 (s.root(cx, c.car()), sym_bytes(cx, c.tag()).map(|b| b.to_vec()), s.root(cx, c.cdr()));
-            if as_cons(car.bind(cx)).is_some() {
+            // R: par.c:ProcessInlinePars uses `isList(CAR(s))` which is true for
+            // both `LISTSXP` and `NILSXP` (skipping `NULL` inline par values such
+            // as `yaxs = pars$yaxs` when `pars$yaxs` is `NULL`).
+            let car_type = sexp_type(car.bind(cx));
+            if car_type == LISTSXP {
                 process_inline_pars(cx, car, dd)?;
+            } else if car_type == NILSXP {
+                // no-op: `ProcessInlinePars(R_NilValue, dd)`
             } else if let Some(tb) = tag_opt {
                 let what = String::from_utf8_lossy(&tb).into_owned();
                 specify2(cx, &what, car, dd)?;
