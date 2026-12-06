@@ -1124,9 +1124,14 @@ def steps(crates):
 # quick profile (CRATE_TEST):
 #   modes         the crates' tests and every mode they run under
 #                 (no-inplace, gctorture with the stats check, materialize,
-#                 GC_MOVE, quarantine, the pin report), the conformance and
-#                 its short modes, stress, overshoot, E9's small limit and
-#                 failures, the byte-code crosscheck
+#                 GC_MOVE, quarantine, the pin report), boot_db, the
+#                 conformance and its short modes, tcache mutation, stress,
+#                 overshoot, E9's small limit and failures
+#   jit           the tortured start (ROBIGO_GC_MOVE=1 and gctorture from
+#                 creation, with R_ENABLE_JIT=3), hostile byte code, the
+#                 byte-code crosscheck, and the JIT compiler/routing checks
+#                 (ROBIGO_RT_COMPILER=always, cmp.R dispatches, jit sweep,
+#                 routing witness)
 #   gctorture     the two long conformance runs under gctorture: plain, and
 #                 with GC_MOVE=young:16 (a conformance build only)
 #   feature-builds  retry-torture's conformance, then, in its build
@@ -1145,7 +1150,7 @@ def steps(crates):
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "jit", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
 OWN_STEPS = ("debug-assertions", "release-crate-tests")
 
@@ -1161,24 +1166,14 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # slow-runner estimates (its two modes steps timed locally, C1,
     # 2026-11-23, scaled by 1.6: run 45072863916's conformance steps against
     # the same local run's, 1.34 against 0.84 min)
-    # modes re-based on main's run of 2026-12-02 (C1 round 11): its
-    # 143123762924, the slower of the two read (143290308625: 18.02),
-    # before C1's jit slice; C1's steps added at 1.6 times their local
-    # time, the factor above (that day's pair, CI 0.41 against 0.44 min
-    # locally for the plain conformance, is the smaller: 24 local CPUs
-    # against a hosted runner's 4)
-    "modes": (26, 21.15, "2026-12-02, run 143123762924: 18.10 (18.02 in 143290308625); and C1's jit slice "
-              "with the JIT's compiles by cmp.R, 0.07 (143290308625's); and C1's conformance with the "
-              "routing witnessed, 0.95 (35.7 s locally against 26.2 s plain, 2026-12-03); and C1's "
-              "cmp.R dispatch step, 0.78 (29.3 s locally, cold; 14.9 s warm); and C1's jit sweep, 1.25 "
-              "(37 s locally at --jobs 4, a hosted runner's CPUs, 2026-12-03: 12,895 forms, its round "
-              "13's msweep cut and round 15's x1 cut included, each shard run always, witnessed and "
-              "plain; 47 s with f13's 13,638 forms and runs, scaled by 66 s against main's 52 s, both "
-              "at --jobs 4 on the same 4 CPUs, 2026-12-04)"),
+    # modes split into modes + jit from PR #1148's green run on main ab9846483
+    # (2026-12-06, run 47580896207, job 145881335329: 38.55 min total before
+    # the split, hitting 148% of its 26-min budget; start_torture alone grew
+    # to 12.63 min, 17.54 min on a slower runner in run 47580891609).
+    "modes": (27, 21.95, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 18.76 crate/conformance/E3/E4/E9 steps after splitting jit out"),
+    "jit": (24, 19.78, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 12.63 start_torture + 3.96 bytecode/JIT steps (bc-mutate 1.50, jit-sweep 0.95, crosscheck 0.83, witness 0.43, cmp-dispatch 0.17, always 0.08)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
-    "feature-builds": (17, 13.90, "2026-11-23, run 45104024474: 13.30 (11.01 and 12.66 in the other two), and "
-                       "#979's tree for the retry-torture build and its verification test, estimated 0.6 (0.3 "
-                       "and 0.05 minutes locally)"),
+    "feature-builds": (28, 23.32, "2026-12-05, run 47580896207 (job 145881386519, PR #1148 / main ab9846483): 17.25 retry-torture conformance + 6.07 build/tree/poison-dead (29.36 on a slower runner in run 47580891609)"),
     "builtin-diff": (12, 9.34, "2026-11-23, run 45106626186 (8.01 and 7.49 in the other two)"),
     "debug-assertions": (5, 3.85, "2026-11-23, run 45108072544 (2.58 and 2.94 in the other two)"),
     "release-crate-tests": (17, 14.03, "2026-11-23, run 45104024474 (10.26 and 10.19 in the other two)"),
@@ -1262,6 +1257,14 @@ def shard_of(title):
         return "builtin-diff"
     if "RETRY_TORTURE" in title or "POISON_DEAD" in title:
         return "feature-builds"
+    if (title.startswith("the start tortured")
+            or title.startswith("hostile byte code")
+            or "ROBIGO_BC_CROSSCHECK" in title
+            or "ROBIGO_RT_COMPILER=always" in title
+            or "scripts/rt-cmp-dispatch.py" in title
+            or "scripts/rt-jit-sweep.py" in title
+            or "ROBIGO_JIT_WITNESS" in title):
+        return "jit"
     return "modes"
 
 
@@ -1279,7 +1282,7 @@ def shard_steps(crates, shard):
 
 # The shards of `steps` besides modes (where they are) that run the release
 # binary at the default boot: each builds it and writes its tree first
-TREE_SHARDS = ("gctorture", "builtin-diff")
+TREE_SHARDS = ("jit", "gctorture", "builtin-diff")
 
 
 # the environment that decides what cargo builds (the modes' variables are

@@ -115,6 +115,15 @@ class RtCi(unittest.TestCase):
         self.assertEqual(where["ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture"],
                          "modes")
         self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "modes")
+        self.assertEqual([t for t, s in where.items() if s == "jit"],
+                         [rt.start_torture_step()[0],
+                          "hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
+                          "conformance under the rdb boot with ROBIGO_BC_CROSSCHECK=1 (base.rdb's closures against the "
+                          "from-source compiler's)",
+                          rt.always_compiler_step(rt.conformance_command())[0],
+                          rt.cmp_dispatch_step()[0],
+                          rt.jit_sweep_step()[0],
+                          rt.witness_step(rt.conformance_command())[0]])
         self.assertEqual([t for t, s in where.items() if s == "gctorture"],
                          ["conformance under gctorture (E3)",
                           f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
@@ -229,7 +238,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(len(rdb), 4)
         tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertTrue(all(tree < i for i in rdb))
-        self.assertEqual({rt.shard_of(titles[i]) for i in rdb}, {"modes"})
+        self.assertEqual({rt.shard_of(titles[i]) for i in rdb}, {"modes", "jit"})
         # (ROBIGO_CONF_TIMEOUTS: the default-timeout steps' allowances, set apart)
         self.assertEqual(sorted(sorted(k for k in steps[i][1] if k != "ROBIGO_CONF_TIMEOUTS") for i in rdb),
                          [["ROBIGO_BC_CROSSCHECK", "ROBIGO_BC_CROSSCHECK_REPORT", "ROBIGO_CONF_JOBS", "ROBIGO_RT_BOOT"],
@@ -1173,8 +1182,8 @@ class RtCi(unittest.TestCase):
         self.assertEqual(e["ROBIGO_CONF_REQUIRE"], str(HERE.parent / rt.ALWAYS_REQUIRED))
         self.assertEqual(c, rt.conformance_command())
         self.assertIn("ROBIGO_CONF_JOBS", e)
-        self.assertEqual(rt.shard_of(t), "modes")
-        self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "modes")])
+        self.assertEqual(rt.shard_of(t), "jit")
+        self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "jit")])
         tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, always[0])
         # it requires every compile case by id, and only those (a case added
@@ -1969,7 +1978,7 @@ class CmpDispatch(unittest.TestCase):
         self.assertEqual(len(mine), 1)
         title, env, cmd = mine[0]
         self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
-        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "jit")])
         tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, steps.index(mine[0]))
         self.assertEqual(rt.CMP_DISPATCH, os.path.relpath(self.cd.TABLE, self.cd.ROOT))
@@ -2007,7 +2016,7 @@ class JitSweep(unittest.TestCase):
         cls.js = importlib.util.module_from_spec(spec_)
         spec_.loader.exec_module(cls.js)
 
-    def test_rt_ci_runs_it_in_the_modes_shard_after_the_tree(self):
+    def test_rt_ci_runs_it_in_the_jit_shard_after_the_tree(self):
         crates = ["robigo-rt", "robigo-rtapi"]
         steps = rt.steps(crates)
         mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-jit-sweep.py"]]
@@ -2015,7 +2024,7 @@ class JitSweep(unittest.TestCase):
         title, env, cmd = mine[0]
         self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
         self.assertEqual(env, {})
-        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "jit")])
         tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, steps.index(mine[0]))
 
