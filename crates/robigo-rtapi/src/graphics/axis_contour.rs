@@ -250,6 +250,18 @@ pub(crate) fn g_axis_pars_impl(cx: &mut Cx, min: &mut f64, max: &mut f64, n: &mu
     Ok(())
 }
 
+/// Internal Rust implementation of `Rf_GAxisPars`.
+pub(crate) fn gaxis_pars_impl(
+    cx: &mut Cx,
+    min: &mut c_double,
+    max: &mut c_double,
+    n: &mut c_int,
+    log: c_int,
+    _axis: c_int,
+) -> RResult<()> {
+    g_axis_pars_impl(cx, min, max, n, log != 0)
+}
+
 pub(crate) fn create_at_vector_vals(
     cx: &mut Cx,
     ax: &[f64; 3],
@@ -309,6 +321,7 @@ pub(crate) fn create_at_vector_vals(
         let mut v = Vec::new();
         match mode {
             1 => {
+                // Large range: 1 * 10^k
                 let i_exp = (a1.log10().floor() - a0.log10().ceil() + 0.25) as i32;
                 let mut ne = i_exp / nint.max(1);
                 let d0_span = umax.log10() - a0.log10();
@@ -334,6 +347,7 @@ pub(crate) fn create_at_vector_vals(
                 }
             }
             2 => {
+                // Medium range: 1, 5 * 10^k
                 let mut dn = a0;
                 if 0.5 * dn >= umin {
                     v.push(0.5 * dn);
@@ -347,6 +361,7 @@ pub(crate) fn create_at_vector_vals(
                 }
             }
             3 => {
+                // Small range: 1, 2, 5 * 10^k
                 let mut dn = a0;
                 if 0.2 * dn >= umin {
                     v.push(0.2 * dn);
@@ -374,6 +389,27 @@ pub(crate) fn create_at_vector_vals(
         }
         Ok(v)
     }
+}
+
+/// Internal Rust implementation of `Rf_CreateAtVector`.
+pub(crate) fn create_at_vector_impl(
+    cx: &mut Cx,
+    s: robigo_rtcore::Scope<'_>,
+    axp: *mut c_double,
+    usr: *const c_double,
+    nint: c_int,
+    logflag: c_int,
+) -> RResult<Sexp> {
+    if axp.is_null() {
+        return Err(cx.error("invalid 'axp' in CreateAtVector"));
+    }
+    // SAFETY: caller provides 3-element `axp` and (if log) 2-element `usr`.
+    let ax = unsafe { [*axp, *axp.add(1), *axp.add(2)] };
+    // SAFETY: caller provides 2-element `usr` when non-null.
+    let usr_arr = if usr.is_null() { None } else { Some(unsafe { [*usr, *usr.add(1)] }) };
+    let vals = create_at_vector_vals(cx, &ax, usr_arr, nint, logflag != 0)?;
+    let res = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&vals)?.finish().into())))?;
+    Ok(res.bind(cx).sexp())
 }
 
 pub(crate) fn trace_contour_level_pub(
@@ -413,7 +449,7 @@ entry! {
         max: *mut c_double,
         n: *mut c_int,
         log: c_int,
-        _axis: c_int,
+        axis: c_int,
     ) -> () => |cx, _s| {
         if min.is_null() || max.is_null() || n.is_null() {
             return Ok(());
@@ -438,137 +474,7 @@ entry! {
         nint: c_int,
         logflag: c_int,
     ) -> Sexp => |cx, s| {
-        if axp.is_null() {
-            return Err(cx.error("invalid 'axp' in CreateAtVector"));
-        }
-        // SAFETY: caller provides 3-element `axp` and (if log) 2-element `usr`.
-        let ax = unsafe { std::slice::from_raw_parts(axp, 3) };
-        let vals: Vec<f64> = if logflag == 0 || ax[2] < 0.0 {
-            let n = (ax[2].abs() + 0.25) as usize;
-            let dn = (n.max(1)) as f64;
-            let rng = ax[1] - ax[0];
-            let mut v = Vec::with_capacity(n + 1);
-            if !rng.is_finite() {
-                let r_step = ax[1] / dn - ax[0] / dn;
-                let small = r_step.abs() / 100.0;
-                for i in 0..=n {
-                    let a_i = ax[0] + (i as f64) * r_step;
-                    v.push(if a_i.abs() < small { 0.0 } else { a_i });
-                }
-            } else {
-                let small = rng.abs() / 100.0 / dn;
-                for i in 0..=n {
-                    let a_i = ax[0] + (i as f64 / dn) * rng;
-                    v.push(if a_i.abs() < small { 0.0 } else { a_i });
-                }
-            }
-            v
-        } else {
-            // Log axis ticks (R: plot.c:CreateAtVector):
-            // `usr[0:1]` is already in original (non-log10) scale!
-            let (mut a0, mut a1) = (ax[0], ax[1]);
-            let (mut umin, mut umax) = if usr.is_null() {
-                (a0, a1)
-            } else {
-                // SAFETY: caller provides 2-element `usr`.
-                unsafe { (*usr, *usr.add(1)) }
-            };
-            let mut reversed = false;
-            if umin > umax {
-                reversed = a0 > a1;
-                if reversed {
-                    std::mem::swap(&mut umin, &mut umax);
-                    std::mem::swap(&mut a0, &mut a1);
-                }
-            }
-            if (umin * (1.0 - 1e-12)).abs() > 0.0 {
-                umin *= 1.0 - 1e-12;
-            }
-            if (umax * (1.0 + 1e-12)).abs() <= f64::MAX {
-                umax *= 1.0 + 1e-12;
-            }
-            if a0 <= 0.0 {
-                return Err(cx.error(&format!("CreateAtVector [log-axis()]: axp[0] = {a0} < 0!")));
-            }
-            let mode = (ax[2] + 0.5) as i32;
-            let mut v = Vec::new();
-            match mode {
-                1 => {
-                    // Large range: 1 * 10^k
-                    let i_exp = (a1.log10().floor() - a0.log10().ceil() + 0.25) as i32;
-                    let mut ne = i_exp / nint.max(1);
-                    let d0_span = umax.log10() - a0.log10();
-                    if ne < 1 {
-                        ne = 1;
-                    } else {
-                        while ne > 1 && (nint * ne) as f64 > d0_span {
-                            ne -= 1;
-                        }
-                    }
-                    let k = 1 + ne / 308;
-                    if k > 1 {
-                        ne = k * (ne / k);
-                    }
-                    let d1 = d0_span - (nint * ne) as f64;
-                    let mut dn = if d1 > 5.0 { a0 * 10.0f64.powf((d1 / 2.0).floor()) } else { a0 };
-                    let step = 10.0f64.powf((ne as f64) / (k as f64));
-                    while dn < umax && dn.is_finite() && v.len() < 10000 {
-                        v.push(dn);
-                        for _ in 0..k {
-                            dn *= step;
-                        }
-                    }
-                }
-                2 => {
-                    // Medium range: 1, 5 * 10^k
-                    let mut dn = a0;
-                    if 0.5 * dn >= umin {
-                        v.push(0.5 * dn);
-                    }
-                    while dn <= umax && dn.is_finite() && v.len() < 10000 {
-                        v.push(dn);
-                        if 5.0 * dn <= umax {
-                            v.push(5.0 * dn);
-                        }
-                        dn *= 10.0;
-                    }
-                }
-                3 => {
-                    // Small range: 1, 2, 5 * 10^k
-                    let mut dn = a0;
-                    if 0.2 * dn >= umin {
-                        v.push(0.2 * dn);
-                    }
-                    if 0.5 * dn >= umin {
-                        v.push(0.5 * dn);
-                    }
-                    while dn <= umax && dn.is_finite() && v.len() < 10000 {
-                        v.push(dn);
-                        if 2.0 * dn <= umax {
-                            v.push(2.0 * dn);
-                        }
-                        if 5.0 * dn <= umax {
-                            v.push(5.0 * dn);
-                        }
-                        dn *= 10.0;
-                    }
-                }
-                _ => {
-                    v.push(a0);
-                    v.push(a1);
-                }
-            }
-            if v.is_empty() {
-                v.push(a0);
-                v.push(a1);
-            }
-            if reversed {
-                v.reverse();
-            }
-            v
-        };
-        let res = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&vals)?.finish().into())))?;
-        Ok(res.bind(cx).sexp())
+        create_at_vector_impl(cx, s, axp, usr, nint, logflag)
     }
 
     /// `do_contourLines(call, op, args, env)`: `.External2(C_contourLines, x, y, z, levels)`.

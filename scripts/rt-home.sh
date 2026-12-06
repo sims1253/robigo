@@ -209,12 +209,8 @@ for f in init io size sock stubs utils hashtab; do
     -I"$tmp/include" -I"$src/src/main" -I"$lib/utils/src" -c "$lib/utils/src/$f.c" -o "$tmp/build/utils/$f.o"
 done
 "$cc" -shared -o "$tmp/library/utils/libs/utils.so" "$tmp/build/utils"/*.o -llzma
-mkdir -p "$tmp/build/grDevices" "$tmp/library/grDevices/libs"
-for f in axis_scales.c chull.c devices.c init.c stubs.c colors.c clippath.c patterns.c mask.c group.c devCairo.c devPicTeX.c devPS.c devQuartz.c; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$lib/grDevices/src" -c "$lib/grDevices/src/$f" -o "$tmp/build/grDevices/${f%.c}.o"
-done
-"$cc" -shared -o "$tmp/library/grDevices/libs/grDevices.so" "$tmp/build/grDevices"/*.o -lz -lm
+# grDevices: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no grDevices.so on disk).
+mkdir -p "$tmp/library/grDevices/libs"
 # graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
 mkdir -p "$tmp/library/graphics/libs"
 # R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)

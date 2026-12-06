@@ -442,5 +442,191 @@ fn pure_rust_graphics_parity_and_gctorture() {
     assert!(out.contains("-0 | 20"), "stdout:\n{out}");
     assert!(out.contains(" 0 | 0123"), "stdout:\n{out}");
     assert!(out.contains(" 1 | 5"), "stdout:\n{out}");
+}
+
+#[test]
+fn grdevices_pure_rust_no_so_comprehensive_and_gctorture() {
+    let expr = r##"
+        # 1. Pure-Rust DLL registration metadata (no grDevices.so on disk in active R_HOME fixture)
+        libs_dir <- file.path(R.home("library"), "grDevices", "libs")
+        stopifnot(dir.exists(libs_dir), length(list.files(libs_dir)) == 0L)
+        dll <- getLoadedDLLs()[["grDevices"]]
+        stopifnot(!is.null(dll), identical(dll[["name"]], "grDevices"))
+        stopifnot(isFALSE(dll[["dynamicLookup"]]), isTRUE(dll[["forceSymbols"]]))
+        rtns <- getDLLRegisteredRoutines(dll)
+        stopifnot(length(rtns$.Call) == 20L, length(rtns$.External) == 32L)
+
+        # 2. Color math, alpha, fixup, recycling, names, rgb2hsv, palette
+        stopifnot(identical(rgb(255, 128, 0, 128, maxColorValue = 255, names = "o"), c(o = "#FF800080")))
+        stopifnot(identical(rgb(50, 25, 0, maxColorValue = 100), "#804000"))
+        stopifnot(identical(hsv(c(0, 1/3, 2/3), 1, 1, alpha = 0.5), c("#FF000080", "#00FF0080", "#0000FF80")))
+        stopifnot(is.na(hcl(0, 200, 90, fixup = FALSE)))
+        stopifnot(!is.na(hcl(0, 200, 90, fixup = TRUE)))
+        stopifnot(identical(gray(c(0, 1), alpha = c(0.5, 1)), c("#00000080", "#FFFFFFFF")))
+        c4 <- col2rgb(c(a = "#11223344", b = "transparent"), alpha = TRUE)
+        stopifnot(identical(dim(c4), c(4L, 2L)), identical(colnames(c4), c("a", "b")))
+        stopifnot(identical(as.integer(c4[, 1]), c(0x11L, 0x22L, 0x33L, 0x44L)))
+        stopifnot(identical(as.integer(c4[, 2]), c(255L, 255L, 255L, 0L)))
+        h <- rgb2hsv(matrix(c(255, 0, 0, 0, 255, 0), nrow = 3, dimnames = list(NULL, c("r", "g"))))
+        stopifnot(identical(rownames(h), c("h", "s", "v")), identical(colnames(h), c("r", "g")))
+        stopifnot(abs(h["h", "r"] - 0) < 1e-12, abs(h["h", "g"] - 1/3) < 1e-12)
+        old_pal <- palette(c("red", "green", "blue"))
+        stopifnot(identical(palette(), c("red", "green", "blue")))
+        stopifnot(identical(as.integer(col2rgb(2L)), c(0L, 255L, 0L)))
+        palette("default")
+        stopifnot(identical(palette(), old_pal))
+
+        # 3. chull edge cases: 1 point, 2 points, vertical line, duplicates
+        stopifnot(identical(chull(1, 2), 1L))
+        stopifnot(identical(chull(c(1, 2), c(1, 2)), c(1L, 2L)))
+        stopifnot(identical(chull(c(0, 0, 0), c(1, 3, 2)), c(1L, 2L)))
+        stopifnot(identical(chull(c(5, 5), c(5, 5)), 2L))
+
+        # 4. PicTeX device (lines, polygons, circles, text escaping, debug)
+        tex <- tempfile(fileext = ".tex")
+        pictex(tex, width = 4, height = 3, debug = TRUE)
+        plot(1:4, main = "a$b%c{d}e^f")
+        dev.off()
+        tex_lines <- readLines(tex)
+        stopifnot(any(grepl("\\\\beginpicture", tex_lines)), any(grepl("\\\\endpicture", tex_lines)))
+        stopifnot(any(grepl("\\\\\\$", tex_lines)), any(grepl("\\\\%", tex_lines)))
+
+        # 5. PDF modes: pdf(NULL), compress=FALSE, colormodel="cmyk", capabilities, devAskNewPage
+        pdf(NULL)
+        stopifnot(length(dev.size()) == 2L, all(dev.size() > 0))
+        caps <- dev.capabilities()
+        stopifnot(
+            is.list(caps),
+            "semiTransparency" %in% names(caps),
+            length(caps$patterns) == 3L,
+            isTRUE(caps$clippingPaths),
+            length(caps$masks) == 2L,
+            length(caps$compositing) == 11L,
+            isTRUE(caps$transformations),
+            isTRUE(caps$paths),
+            isTRUE(caps$glyphs)
+        )
+        old_ask <- devAskNewPage(TRUE)
+        stopifnot(isFALSE(old_ask), isTRUE(devAskNewPage(FALSE)))
+        stopifnot(identical(dev.hold(1L), 0L), identical(dev.flush(1L), 0L))
+        dev.off()
+
+        # S2: onefile=FALSE must fail immediately on nonexistent parent directory
+        e_pdf <- tryCatch({ pdf("/nonexistent_robigo_dir/out%03d.pdf", onefile = FALSE); NULL }, error = conditionMessage)
+        stopifnot(is.character(e_pdf), grepl("cannot open file", e_pdf, fixed = TRUE))
+        e_ps <- tryCatch({ postscript("/nonexistent_robigo_dir/out%03d.ps", onefile = FALSE); NULL }, error = conditionMessage)
+        stopifnot(is.character(e_ps), grepl("cannot open file", e_ps, fixed = TRUE))
+
+        # S3: pipe destination (|cat > file) and print.it=TRUE with named file + command
+        pipe_pdf <- tempfile(fileext = ".pdf")
+        w_pipe <- NULL
+        withCallingHandlers({
+            pdf(paste0("|cat > '", pipe_pdf, "'"), onefile = FALSE, compress = FALSE, encoding = "ISOLatin1")
+            plot(1:4)
+            plot(4:1)
+            dev.off()
+        }, warning = function(w) { w_pipe <<- conditionMessage(w); invokeRestart("muffleWarning") })
+        stopifnot(grepl("implies 'onefile = TRUE'", w_pipe, fixed = TRUE))
+        pipe_pdf_txt <- paste(readLines(pipe_pdf, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("/Count 2", pipe_pdf_txt, fixed = TRUE, useBytes = TRUE))
+
+        pipe_ps <- tempfile(fileext = ".ps")
+        postscript(paste0("|cat > '", pipe_ps, "'"), encoding = "ISOLatin1")
+        plot(1:4)
+        dev.off()
+        stopifnot(file.info(pipe_ps)$size > 500)
+
+        e_ps_empty <- tryCatch({ postscript(tempfile(), print.it = TRUE, command = ""); NULL }, error = conditionMessage)
+        stopifnot(grepl("empty 'print' command", e_ps_empty, fixed = TRUE))
+
+        ps_print_file <- tempfile(fileext = ".ps")
+        ps_print_log <- tempfile(fileext = ".log")
+        postscript(ps_print_file, print.it = TRUE, command = paste0("printf '%s' > '", ps_print_log, "'"), encoding = "ISOLatin1")
+        plot(1:3)
+        dev.off()
+        stopifnot(file.exists(ps_print_file), file.info(ps_print_file)$size > 500)
+        stopifnot(identical(readLines(ps_print_log, warn = FALSE), ps_print_file))
+
+        # S1: PDF gradient extend="none" emits /Extend [false false], pad emits [true true], and repeat warns + emits [false false]
+        f_grad <- tempfile(fileext = ".pdf")
+        pdf(f_grad, compress = FALSE, encoding = "ISOLatin1")
+        plot.new()
+        pat_none <- list(1L, 0, 0, 100, 100, c(0, 1), c("red", "blue"), 4L)
+        ref_none <- .External(grDevices:::C_setPattern, pat_none)
+        stopifnot(identical(ref_none, 0L))
+        pat_pad <- list(1L, 0, 0, 100, 100, c(0, 1), c("red", "blue"), 1L)
+        .External(grDevices:::C_setPattern, pat_pad)
+        w_rep <- NULL
+        withCallingHandlers({
+            pat_rep <- list(1L, 0, 0, 100, 100, c(0, 1), c("red", "blue"), 2L)
+            .External(grDevices:::C_setPattern, pat_rep)
+        }, warning = function(w) { w_rep <<- conditionMessage(w); invokeRestart("muffleWarning") })
+        stopifnot(grepl("Repeat or reflect pattern not supported on PDF device", w_rep, fixed = TRUE))
+        dev.off()
+        grad_txt <- paste(readLines(f_grad, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("/Extend [false false]", grad_txt, fixed = TRUE, useBytes = TRUE))
+        stopifnot(grepl("/Extend [true true]", grad_txt, fixed = TRUE, useBytes = TRUE))
+
+        # S4: missing encoding warns and raises device-specific error for both pdf() and postscript()
+        w_enc <- NULL
+        e_enc <- withCallingHandlers(
+            tryCatch({ pdf(NULL, encoding = "missing-encoding"); NULL }, error = conditionMessage),
+            warning = function(w) { w_enc <<- conditionMessage(w); invokeRestart("muffleWarning") }
+        )
+        stopifnot(grepl("failed to load encoding file", w_enc, fixed = TRUE))
+        stopifnot(grepl("failed to load default encoding", e_enc, fixed = TRUE))
+        w_ps_enc <- NULL
+        e_ps_enc <- withCallingHandlers(
+            tryCatch({ postscript(tempfile(), encoding = "missing-encoding"); NULL }, error = conditionMessage),
+            warning = function(w) { w_ps_enc <<- conditionMessage(w); invokeRestart("muffleWarning") }
+        )
+        stopifnot(grepl("failed to load encoding file", w_ps_enc, fixed = TRUE))
+        stopifnot(grepl("failed to load encoding file in postscript()", e_ps_enc, fixed = TRUE))
+
+        # S5: paper="default" honors options(papersize = "") -> A4 even if R_PAPERSIZE=letter
+        old_ps_opt <- options(papersize = "")
+        Sys.setenv(R_PAPERSIZE = "letter")
+        f_a4 <- tempfile(fileext = ".pdf")
+        pdf(f_a4, paper = "default", compress = FALSE, encoding = "ISOLatin1")
+        plot(1:3)
+        dev.off()
+        options(old_ps_opt)
+        a4_txt <- paste(readLines(f_a4, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("/MediaBox [0 0 595.44 841.68]", a4_txt, fixed = TRUE, useBytes = TRUE))
+
+        f_raw <- tempfile(fileext = ".pdf")
+        pdf(f_raw, compress = FALSE, colormodel = "cmyk", encoding = "ISOLatin1")
+        plot(1:5, col = rgb(1, 0, 0, 0.5))
+        dev.off()
+        raw_txt <- paste(readLines(f_raw, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("%PDF-", raw_txt, fixed = TRUE, useBytes = TRUE), grepl("%%EOF", raw_txt, fixed = TRUE, useBytes = TRUE))
+
+        # 6. PostScript colormodel="gray" & horizontal=FALSE
+        ps_g <- tempfile(fileext = ".ps")
+        postscript(ps_g, horizontal = FALSE, colormodel = "gray", encoding = "ISOLatin1")
+        plot(1:5)
+        dev.off()
+        ps_txt <- paste(readLines(ps_g, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("%!PS-Adobe-3.0", ps_txt, fixed = TRUE), grepl("%%EOF", ps_txt, fixed = TRUE))
+
+        # 7. Soft version & Cairo/Quartz headless stubs
+        sv <- grSoftVersion()
+        stopifnot(is.character(sv), "cairo" %in% names(sv))
+
+        # 8. gctorture(TRUE) stress test
+        gctorture(TRUE)
+        stopifnot(identical(rgb(1, 0, 0), "#FF0000"))
+        stopifnot(identical(hsv(0, 1, 1), "#FF0000"))
+        stopifnot(identical(hcl(0, 35, 85), "#FFC5D0"))
+        stopifnot(identical(as.integer(col2rgb("blue")), c(0L, 0L, 255L)))
+        stopifnot(identical(chull(c(0, 1, 1, 0), c(0, 0, 1, 1)), c(2L, 1L, 4L, 3L)))
+        palette(c("black", "white"))
+        palette("default")
+        gctorture(FALSE)
+
+        cat("OK\n")
+    "##;
+    let (out, err, status) = run_rt(expr);
+    assert_eq!(status, Some(0), "stderr:\n{err}\nstdout:\n{out}");
     assert!(out.ends_with("OK\n"), "stderr:\n{err}\nstdout:\n{out}");
 }

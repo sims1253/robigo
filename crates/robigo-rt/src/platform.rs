@@ -470,6 +470,11 @@ fn is_dir_path(path: &[u8]) -> bool {
     std::fs::metadata(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)).is_ok_and(|m| m.is_dir())
 }
 
+/// Per-isolate hook allowing built-in pure-Rust base packages (`robigo-rtapi`)
+/// to report `file.exists(...) == TRUE` for their `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.so`
+/// path when no `.so` exists on disk.
+pub struct BuiltinDllExistsHook(pub fn(&Cx, &[u8]) -> bool);
+
 /// `.Internal(file.exists(file))`: whether each file exists (`stat` of its
 /// expanded name). NA is FALSE, and so is a name iconv cannot translate
 /// (after the warning) or one longer than `R_PATH_MAX`.
@@ -492,7 +497,10 @@ pub fn do_fileexists(
         // (R_CheckUserInterrupt every 16: robigo-rt's interrupts are S3x's)
         let ok = match translate_fp2(cx, file, i)? {
             // documented to report FALSE for paths too long after expansion
-            Some(p) if p.len() <= R_PATH_MAX => stat_ok(&crate::connections::r_expand_file_name(cx, &p)?),
+            Some(p) if p.len() <= R_PATH_MAX => {
+                let expanded = crate::connections::r_expand_file_name(cx, &p)?;
+                stat_ok(&expanded) || cx.ext::<BuiltinDllExistsHook>().is_some_and(|h| (h.0)(cx, &expanded))
+            }
             _ => false,
         };
         ans.push(robigo_rtcore::Lgl(ok as i32));
