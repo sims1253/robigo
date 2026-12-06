@@ -7,54 +7,41 @@
 //! value, first or last; low bytes rounded off when grouping), `StrCmp2`
 //! for strings (`strcmp` of the bytes, the same CHARSXP equal, NA first or
 //! last), each times the key's `order`; with `na.last = NA` the rows with
-//! an NA in a key it reads are dropped. Its counting and radix passes are
-//! one way to compute that order, its sortedness checks a shortcut to it
-//! (they reverse only strictly decreasing runs, so ties stay stable); this
-//! port sorts the same keys with a stable merge sort, which gives the
-//! same order. What is not the order is kept: the arguments' checks and
-//! their messages, the first key's encoding check, and the column loop's
-//! early stop once every group has one row, which never reads, nor
-//! type-checks, the keys after it. Strings under `sortStr = FALSE` are
-//! not sorted, so there the shortcut is ported as it is: `csorted` keeps
-//! a group in order or reverses it, and only otherwise does `cgroup`
-//! number its strings by first appearance, keeping its NAs under
-//! `na.last = NA` (only a group of NAs alone is dropped).
+//! an NA in a key it reads are dropped.
+//!
+//! Groups are sorted with O(n) sortedness/reverse shortcuts, counting sort
+//! (`icount`) for narrow ranges, 11-bit LSD radix sort on packed
+//! `(key, pos)` words for <=32-bit ranges, and MSD radix sort with
+//! insertion-sort cutoff for wider 64-bit ranges. All passes are stable
+//! and preserve GNU R's exact tie, NA/NaN, and grouping semantics.
 
 use crate::util::{as_bool2, as_logical, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Root, View};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 const NA_INTEGER: i32 = i32::MIN;
 
-/// One key column, read as `forder` reads it.
-enum Col<'g> {
-    /// `icheck`'d values (an NA's `INT_MIN` or `INT_MAX` included).
-    Int(Vec<i64>, Vec<bool>),
-    /// `dtwiddle`'d values, and which were NaN.
-    Real(Vec<u64>, Vec<bool>),
-    /// The strings, with the key's order.
-    Str(&'g [Char<'g>], i32),
-    /// The strings, grouped by first appearance in each group
-    /// (`sortStr = FALSE`, `cgroup`); the ids are set group by group.
-    Group(&'g [Char<'g>], Vec<usize>),
-}
-
-/// `icheck(x)` (`order` -1 or 1, `nalast` -1, 0 or 1).
+/// `icheck`, as an order-preserving unsigned key (`icheck` of every value
+/// fits in `i32`). With `nalast == 0`, exactly the NAs have key `0`, as
+/// `dtwiddle` gives NaN.
 // R: radixsort.c:icheck
-fn icheck(x: i32, order: i32, nalast: i32) -> i64 {
-    let (x64, o) = (x as i64, order as i64);
-    if nalast != 1 {
-        if x != NA_INTEGER { x64 * o } else { x64 }
+#[inline(always)]
+fn ikey(x: i32, order: i32, nalast: i32) -> u64 {
+    let v = if nalast != 1 {
+        if x != NA_INTEGER { x.wrapping_mul(order) } else { x }
     } else if x != NA_INTEGER {
-        x64 * o - 1
+        x.wrapping_mul(order).wrapping_sub(1)
     } else {
-        i32::MAX as i64
-    }
+        i32::MAX
+    };
+    ((v as u32) ^ 0x8000_0000) as u64
 }
 
 /// `dtwiddle(x, i, order)` with `setNumericRounding(dround)`.
 // R: radixsort.c:dtwiddle, setNumericRounding
+#[inline(always)]
 fn dtwiddle(x: f64, order: i32, nalast: i32, dround: u32) -> u64 {
     let (dmask1, dmask2): (u64, u64) =
         if dround > 0 { (1 << (8 * dround - 1), !0u64 << (dround * 8)) } else { (0, !0) };
@@ -88,59 +75,523 @@ fn strcmp2(x: Char<'_>, y: Char<'_>, na: Char<'_>, order: i32, nalast: i32) -> O
     if order < 0 { c.reverse() } else { c }
 }
 
-/// `csorted`'s verdict on a group's strings, in `g`'s order.
-enum Sorted {
-    /// In order (ties allowed): 1.
-    Up,
-    /// Strictly the opposite order: -1.
-    Down,
-    /// Every one NA under `na.last = NA`: -2.
-    AllNa,
-    /// Neither: 0.
-    No,
+/// One key column, read as `forder` reads it.
+enum RadixCol<'g> {
+    Int(&'g [i32]),
+    Real(&'g [f64]),
+    /// Strings with `sortStr = TRUE`: checked with `csorted` first, then
+    /// ranked via the persistent `Ustr` table (`csort_pre`).
+    Str(&'g [Char<'g>]),
+    /// Strings grouped by first appearance (`cgroup`, `sortStr = FALSE`).
+    Group(&'g [Char<'g>]),
 }
 
-// R: radixsort.c:csorted
-fn csorted(strs: &[Char<'_>], g: &[usize], na: Char<'_>, order: i32, nalast: i32) -> Sorted {
-    let n = g.len();
-    if nalast == 0 {
-        let j = g.iter().filter(|&&i| strs[i] != na).count();
-        if j == 0 {
-            return Sorted::AllNa;
-        }
-        if j != n {
-            return Sorted::No;
-        }
-    }
-    if n <= 1 {
-        return Sorted::Up;
-    }
-    let c = |a: usize, b: usize| strcmp2(strs[g[a]], strs[g[b]], na, order, nalast);
-    if c(1, 0) == Ordering::Less {
-        let mut i = 2;
-        while i < n && c(i, i - 1) == Ordering::Less {
-            i += 1;
-        }
-        return if i == n { Sorted::Down } else { Sorted::No };
-    }
-    if (1..n).any(|i| c(i, i - 1) == Ordering::Less) { Sorted::No } else { Sorted::Up }
-}
-
-impl Col<'_> {
-    fn cmp(&self, a: usize, b: usize, na: Char<'_>, nalast: i32) -> Ordering {
-        match self {
-            Col::Int(k, _) => k[a].cmp(&k[b]),
-            Col::Real(k, _) => k[a].cmp(&k[b]),
-            Col::Str(s, order) => strcmp2(s[a], s[b], na, *order, nalast),
-            Col::Group(_, g) => g[a].cmp(&g[b]),
-        }
-    }
-
+impl RadixCol<'_> {
+    #[inline(always)]
     fn is_na(&self, i: usize, na: Char<'_>) -> bool {
         match self {
-            Col::Int(_, m) | Col::Real(_, m) => m[i],
-            Col::Str(s, _) | Col::Group(s, _) => s[i] == na,
+            RadixCol::Int(v) => v[i] == NA_INTEGER,
+            RadixCol::Real(v) => v[i].is_nan(),
+            RadixCol::Str(s) | RadixCol::Group(s) => s[i] == na,
         }
+    }
+}
+
+/// Working memory reused across the groups and columns of one sort
+/// (radixsort.c's xsub/newo/otmp/xtmp).
+#[derive(Default)]
+struct RadixScratch {
+    keys: Vec<u64>,
+    perm: Vec<u32>,
+    otmp: Vec<u32>,
+    bufs: SortBufs,
+}
+
+#[derive(Default)]
+struct SortBufs {
+    count: Vec<u32>,
+    packed: Vec<u64>,
+    packed2: Vec<u64>,
+    mkeys: Vec<u64>,
+    mkeys2: Vec<u64>,
+    mpos: Vec<u32>,
+    mpos2: Vec<u32>,
+}
+
+/// What one pass over a group's keys tells about them.
+struct KeyStats {
+    lo: u64,
+    hi: u64,
+    /// Bits in which some key differs from the first one.
+    diff: u64,
+    /// Non-decreasing.
+    asc: bool,
+    /// Strictly decreasing.
+    desc: bool,
+}
+
+fn key_stats(k: &[u64]) -> KeyStats {
+    let first = k.first().copied().unwrap_or(0);
+    let (mut lo, mut hi, mut diff) = (u64::MAX, 0u64, 0u64);
+    for &x in k {
+        lo = lo.min(x);
+        hi = hi.max(x);
+        diff |= x ^ first;
+    }
+    let (mut asc, mut desc) = (true, k.len() >= 2);
+    for w in k.windows(2) {
+        asc &= w[1] >= w[0];
+        desc &= w[1] < w[0];
+        if !(asc || desc) {
+            break;
+        }
+    }
+    KeyStats { lo, hi, diff, asc, desc }
+}
+
+/// Push the lengths of the runs of equal adjacent keys.
+fn push_runs(runs: &mut Vec<u32>, mut keys: impl Iterator<Item = u64>) {
+    let Some(mut prev) = keys.next() else { return };
+    let mut tt = 1u32;
+    for k in keys {
+        if k == prev {
+            tt += 1;
+        } else {
+            runs.push(tt);
+            tt = 1;
+            prev = k;
+        }
+    }
+    runs.push(tt);
+}
+
+/// Stable sort of the positions `0..keys.len()` by `keys` into `perm`,
+/// pushing the run lengths of equal keys onto `runs`.
+fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&mut Vec<u32>>, b: &mut SortBufs) {
+    let n = keys.len();
+    // Every key minus the smallest is a multiple of 2^tz: sort the
+    // quotients (the order is unchanged), as narrow as the keys allow.
+    let tz = if st.diff == 0 { 0 } else { st.diff.trailing_zeros() };
+    let lo = st.lo;
+    let rel = |k: u64| (k - lo) >> tz;
+    let range = rel(st.hi);
+    if range < 100_000 && range as usize <= n {
+        // R: radixsort.c:icount
+        let count = &mut b.count;
+        count.clear();
+        count.resize(range as usize + 1, 0);
+        for &k in keys {
+            count[rel(k) as usize] += 1;
+        }
+        let mut sum = 0u32;
+        match runs {
+            Some(runs) => {
+                for c in count.iter_mut() {
+                    if *c != 0 {
+                        runs.push(*c);
+                    }
+                    sum += *c;
+                    *c = sum;
+                }
+            }
+            None => {
+                for c in count.iter_mut() {
+                    sum += *c;
+                    *c = sum;
+                }
+            }
+        }
+        for (i, &k) in keys.iter().enumerate().rev() {
+            let c = &mut count[rel(k) as usize];
+            *c -= 1;
+            perm[*c as usize] = i as u32;
+        }
+    } else if range <= u32::MAX as u64 {
+        // Key and position packed in one word: an unstable sort of the
+        // words is a stable sort of the keys.
+        let p = &mut b.packed;
+        p.clear();
+        p.extend(keys.iter().enumerate().map(|(i, &k)| (rel(k) << 32) | i as u64));
+        if n <= 256 {
+            p.sort_unstable();
+        } else {
+            lsd_packed(b, 64 - range.leading_zeros());
+        }
+        let p = &b.packed;
+        for (d, &w) in perm.iter_mut().zip(p.iter()) {
+            *d = w as u32;
+        }
+        if let Some(runs) = runs {
+            push_runs(runs, p.iter().map(|&w| w >> 32));
+        }
+    } else {
+        b.mkeys.clear();
+        b.mkeys.extend(keys.iter().map(|&k| rel(k)));
+        b.mpos.clear();
+        b.mpos.extend(0..n as u32);
+        b.mkeys2.resize(n, 0);
+        b.mpos2.resize(n, 0);
+        msd_sort(
+            &mut b.mkeys,
+            &mut b.mpos,
+            &mut b.mkeys2[..n],
+            &mut b.mpos2[..n],
+            64 - range.leading_zeros(),
+            &mut b.count,
+        );
+        perm.copy_from_slice(&b.mpos);
+        if let Some(runs) = runs {
+            push_runs(runs, b.mkeys.iter().copied());
+        }
+    }
+}
+
+/// LSD radix sort of `b.packed` (keys in the high 32 bits, `bits` wide)
+/// in 11-bit digits, skipping digits that all keys share.
+fn lsd_packed(b: &mut SortBufs, bits: u32) {
+    const W: u32 = 11;
+    const B: usize = 1 << W;
+    let n = b.packed.len();
+    let passes = bits.div_ceil(W).max(1) as usize;
+    let hist = &mut b.count;
+    hist.clear();
+    hist.resize(passes * B, 0);
+    for &w in &b.packed {
+        let k = w >> 32;
+        for p in 0..passes {
+            hist[p * B + ((k >> (p as u32 * W)) as usize & (B - 1))] += 1;
+        }
+    }
+    b.packed2.resize(n, 0);
+    for p in 0..passes {
+        let shift = 32 + p as u32 * W;
+        let h = &mut hist[p * B..(p + 1) * B];
+        if h[(b.packed[0] >> shift) as usize & (B - 1)] as usize == n {
+            continue;
+        }
+        let mut sum = 0u32;
+        for c in h.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        let (src, dst) = (&b.packed, &mut b.packed2);
+        for &w in src.iter() {
+            let c = &mut h[(w >> shift) as usize & (B - 1)];
+            dst[*c as usize] = w;
+            *c += 1;
+        }
+        std::mem::swap(&mut b.packed, &mut b.packed2);
+    }
+}
+
+/// MSD radix sort of `k` (all below `2^bits`, equal above) carrying the
+/// positions `p`, stable; `k2`/`p2` are scratch of the same length.
+fn msd_sort(k: &mut [u64], p: &mut [u32], k2: &mut [u64], p2: &mut [u32], bits: u32, count: &mut Vec<u32>) {
+    let n = k.len();
+    if n <= 32 {
+        // Insertion sort: stable, and the positions arrive increasing.
+        for i in 1..n {
+            let (key, pos) = (k[i], p[i]);
+            let mut j = i;
+            while j > 0 && k[j - 1] > key {
+                k[j] = k[j - 1];
+                p[j] = p[j - 1];
+                j -= 1;
+            }
+            k[j] = key;
+            p[j] = pos;
+        }
+        return;
+    }
+    let mut bits = bits;
+    loop {
+        if bits == 0 {
+            return;
+        }
+        // About one bucket per key, at most 2^11 of them.
+        let w = (usize::BITS - n.leading_zeros()).clamp(4, 11).min(bits);
+        let shift = bits - w;
+        let mask = (1usize << w) - 1;
+        let digit = |x: u64| (x >> shift) as usize & mask;
+        count.clear();
+        count.resize(mask + 1, 0);
+        for &x in k.iter() {
+            count[digit(x)] += 1;
+        }
+        bits = shift;
+        if count[digit(k[0])] as usize == n {
+            // A digit all keys share.
+            continue;
+        }
+        let mut sum = 0u32;
+        for c in count.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        for (&x, &q) in k.iter().zip(p.iter()) {
+            let c = &mut count[digit(x)];
+            k2[*c as usize] = x;
+            p2[*c as usize] = q;
+            *c += 1;
+        }
+        k.copy_from_slice(k2);
+        p.copy_from_slice(p2);
+        break;
+    }
+    let shift = bits;
+    if shift == 0 {
+        return;
+    }
+    let mut s = 0;
+    while s < n {
+        let top = k[s] >> shift;
+        let mut e = s + 1;
+        while e < n && k[e] >> shift == top {
+            e += 1;
+        }
+        if e - s > 1 {
+            msd_sort(&mut k[s..e], &mut p[s..e], &mut k2[s..e], &mut p2[s..e], shift, count);
+        }
+        s = e;
+    }
+}
+
+/// R: radixsort.c:isort/dsort/csort, preceded by isorted/dsorted/csorted:
+/// sort one group `o` (its rows; with `identity`, `o` is `0..n`, the
+/// first column) by `key` of each row.
+fn sort_by_keys(
+    o: &mut [u32],
+    identity: bool,
+    nalast: i32,
+    runs: Option<&mut Vec<u32>>,
+    sc: &mut RadixScratch,
+    key: impl Fn(usize) -> u64,
+) {
+    let n = o.len();
+    sc.keys.clear();
+    if identity {
+        sc.keys.extend((0..n).map(&key));
+    } else {
+        sc.keys.extend(o.iter().map(|&r| key(r as usize)));
+    }
+    let st = key_stats(&sc.keys);
+    if nalast == 0 && st.lo == 0 && (st.hi == 0 || n == 2) {
+        // All NA (isorted's -2), or isort's n == 2 case with one NA: the
+        // order is kept as it is.
+        if let Some(runs) = runs {
+            if st.hi == 0 {
+                runs.push(n as u32);
+            } else {
+                runs.extend([1, 1]);
+            }
+        }
+        return;
+    }
+    // With NAs and `nalast == 0` R sorts even sorted input; a stable sort
+    // of it changes nothing, so the shortcuts apply all the same.
+    if st.asc {
+        if let Some(runs) = runs {
+            push_runs(runs, sc.keys.iter().copied());
+        }
+        return;
+    }
+    if st.desc {
+        o.reverse();
+        if let Some(runs) = runs {
+            runs.extend(std::iter::repeat_n(1, n));
+        }
+        return;
+    }
+    if identity {
+        sort_positions(&sc.keys, &st, o, runs, &mut sc.bufs);
+    } else {
+        sc.perm.clear();
+        sc.perm.resize(n, 0);
+        sort_positions(&sc.keys, &st, &mut sc.perm, runs, &mut sc.bufs);
+        sc.otmp.clear();
+        sc.otmp.extend_from_slice(o);
+        for (d, &p) in o.iter_mut().zip(&sc.perm) {
+            *d = sc.otmp[p as usize];
+        }
+    }
+}
+
+/// R: radixsort.c:csorted + cgroup (`sortStr = FALSE`): sorted input is
+/// kept, strictly reversed input reversed, anything else grouped by first
+/// appearance. Returns `true` when `cgroup` ran (which keeps NAs under
+/// `na.last = NA`).
+fn cgroup(
+    x: &[Char<'_>],
+    o: &mut [u32],
+    na: Char<'_>,
+    order: i32,
+    nalast: i32,
+    runs: Option<&mut Vec<u32>>,
+    sc: &mut RadixScratch,
+) -> bool {
+    let n = o.len();
+    let at = |k: usize| x[o[k] as usize];
+    let mut grouped = false;
+    if nalast == 0 {
+        let na_cnt = o.iter().filter(|&&r| x[r as usize] == na).count();
+        if na_cnt == n {
+            if let Some(runs) = runs {
+                runs.push(n as u32);
+            }
+            return false;
+        }
+        grouped = na_cnt != 0;
+    }
+    if !grouped {
+        let c = |a: usize, b: usize| strcmp2(at(a), at(b), na, order, nalast);
+        if n >= 2 && c(1, 0) == Ordering::Less {
+            if (2..n).all(|k| c(k, k - 1) == Ordering::Less) {
+                o.reverse();
+                if let Some(runs) = runs {
+                    runs.extend(std::iter::repeat_n(1, n));
+                }
+                return false;
+            }
+            grouped = true;
+        } else if (1..n).all(|k| c(k, k - 1) != Ordering::Less) {
+            if let Some(runs) = runs {
+                let mut tt = 1u32;
+                for k in 1..n {
+                    if c(k, k - 1) == Ordering::Equal {
+                        tt += 1;
+                    } else {
+                        runs.push(tt);
+                        tt = 1;
+                    }
+                }
+                runs.push(tt);
+            }
+            return false;
+        } else {
+            grouped = true;
+        }
+    }
+    debug_assert!(grouped);
+    // A counting sort by the index of first appearance.
+    let mut ids: HashMap<Char<'_>, u32> = HashMap::new();
+    let counts = &mut sc.bufs.count;
+    counts.clear();
+    sc.perm.clear();
+    for &r in o.iter() {
+        let next = ids.len() as u32;
+        let id = *ids.entry(x[r as usize]).or_insert(next);
+        if id == next {
+            counts.push(0);
+        }
+        counts[id as usize] += 1;
+        sc.perm.push(id);
+    }
+    if let Some(runs) = runs {
+        runs.extend_from_slice(counts);
+    }
+    let mut sum = 0u32;
+    for c in counts.iter_mut() {
+        let t = *c;
+        *c = sum;
+        sum += t;
+    }
+    sc.otmp.clear();
+    sc.otmp.extend_from_slice(o);
+    for (&r, &id) in sc.otmp.iter().zip(&sc.perm) {
+        let c = &mut counts[id as usize];
+        o[*c as usize] = r;
+        *c += 1;
+    }
+    true
+}
+
+/// R: radixsort.c:csorted shortcut for `sortStr = TRUE`. Returns `true` if
+/// the group was handled (all-NA, already sorted, or strictly reversed).
+fn csorted_shortcut(
+    x: &[Char<'_>],
+    o: &mut [u32],
+    na: Char<'_>,
+    order: i32,
+    nalast: i32,
+    runs: Option<&mut Vec<u32>>,
+) -> bool {
+    let n = o.len();
+    let at = |k: usize| x[o[k] as usize];
+    if nalast == 0 {
+        let na_cnt = o.iter().filter(|&&r| x[r as usize] == na).count();
+        if na_cnt == n {
+            if let Some(runs) = runs {
+                runs.push(n as u32);
+            }
+            return true;
+        }
+        if na_cnt != 0 {
+            return false;
+        }
+    }
+    let c = |a: usize, b: usize| strcmp2(at(a), at(b), na, order, nalast);
+    if n >= 2 && c(1, 0) == Ordering::Less {
+        if (2..n).all(|k| c(k, k - 1) == Ordering::Less) {
+            o.reverse();
+            if let Some(runs) = runs {
+                runs.extend(std::iter::repeat_n(1, n));
+            }
+            return true;
+        }
+        return false;
+    }
+    if (1..n).all(|k| c(k, k - 1) != Ordering::Less) {
+        if let Some(runs) = runs {
+            let mut tt = 1u32;
+            for k in 1..n {
+                if c(k, k - 1) == Ordering::Equal {
+                    tt += 1;
+                } else {
+                    runs.push(tt);
+                    tt = 1;
+                }
+            }
+            runs.push(tt);
+        }
+        return true;
+    }
+    false
+}
+
+/// Persistent sorted table of distinct `CHARSXP`s carried across character
+/// columns of a `radixsort` call (GNU R's `ustr` + `csort_pre`).
+// R: radixsort.c:csort_pre
+#[derive(Default)]
+struct Ustr<'g> {
+    list: Vec<Char<'g>>,
+    ranks: HashMap<Char<'g>, i32>,
+}
+
+impl<'g> Ustr<'g> {
+    fn pre(&mut self, x: &[Char<'g>], na: Char<'g>) {
+        let old = self.list.len();
+        for &s in x {
+            if s != na && !self.ranks.contains_key(&s) {
+                self.list.push(s);
+                self.ranks.insert(s, 0);
+            }
+        }
+        if self.list.len() == old {
+            return;
+        }
+        // Stable sort preserves first-appearance order for distinct CHARSXPs
+        // with identical bytes (matching GNU R's `cradix_r` + `SET_TRLEN`).
+        self.list.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        for (i, &s) in self.list.iter().enumerate() {
+            self.ranks.insert(s, i as i32);
+        }
+    }
+
+    #[inline(always)]
+    fn rank(&self, s: Char<'g>, na: Char<'g>) -> i32 {
+        if s == na { NA_INTEGER } else { self.ranks[&s] }
     }
 }
 
@@ -223,139 +674,149 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         }
     }
     let na = cx.na_string();
-    let mut o: Vec<usize> = (0..n).collect();
-    let mut drop = vec![false; n];
-    // the groups so far (ends of runs in `o`), refined key by key
-    let mut ends: Vec<usize> = if n > 0 { vec![n] } else { Vec::new() };
+    let mut o: Vec<u32> = (0..n as u32).collect();
+    let mut drop: Vec<bool> = if nalast == 0 { vec![false; n] } else { Vec::new() };
+    // the groups so far (lengths of runs in `o`), refined key by key
+    let mut groups: Vec<u32> = if n > 0 { vec![n as u32] } else { Vec::new() };
+    let mut next: Vec<u32> = Vec::new();
+    let mut sc = RadixScratch::default();
+    let mut ustr = Ustr::default();
     let mut col_err: Option<String> = None;
     for k in 0..nkeys {
-        if k > 0 && ends.len() == n && nalast != 0 {
+        if k > 0 && groups.len() == n && nalast != 0 {
             break;
         }
         let x = args.get(cx, 4 + k);
         let order = if decreasing[k] != 0 { -1 } else { 1 };
-        let mut col = match x.view() {
-            View::Lgl(_) | View::Int(_) => {
-                let v: Vec<i32> = match x.view() {
-                    View::Lgl(v) => v.as_slice().unwrap_or(&[]).iter().map(|l| l.0).collect(),
-                    View::Int(v) => v.as_slice().unwrap_or(&[]).to_vec(),
-                    _ => unreachable!(),
-                };
-                Col::Int(
-                    v.iter().map(|&x| icheck(x, order, nalast)).collect(),
-                    v.iter().map(|&x| x == NA_INTEGER).collect(),
-                )
+        let col = match x.sexptype() {
+            LGLSXP | INTSXP => RadixCol::Int(x.as_ints().unwrap_or(&[])),
+            REALSXP => RadixCol::Real(x.as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[])),
+            STRSXP if sort_str => {
+                let s = x.as_vector::<Char<'_>>().and_then(|v| v.as_slice()).unwrap_or(&[]);
+                if k > 0 {
+                    // R: radixsort.c:1746 — later character columns populate
+                    // `ustr` before the group loop and its `csorted` shortcuts.
+                    ustr.pre(s, na);
+                }
+                RadixCol::Str(s)
             }
-            View::Real(v) => {
-                let v = v.as_slice().unwrap_or(&[]);
-                Col::Real(
-                    v.iter().map(|&x| dtwiddle(x, order, nalast, dround)).collect(),
-                    v.iter().map(|x| x.is_nan()).collect(),
-                )
-            }
-            View::Str(v) if sort_str => Col::Str(v.as_slice().unwrap_or(&[]), order),
-            View::Str(v) => Col::Group(v.as_slice().unwrap_or(&[]), vec![0; n]),
+            STRSXP => RadixCol::Group(x.as_vector::<Char<'_>>().and_then(|v| v.as_slice()).unwrap_or(&[])),
             _ => {
                 let t = crate::util::type_to_char(x);
                 col_err = Some(format!("Arg {} is type '{t}', not yet supported", k + 1));
                 break;
             }
         };
-        // each group sorted by this key, stably
-        let mut start = 0;
-        let mut new_ends = Vec::with_capacity(ends.len());
-        for &end in &ends {
-            // (cgroup keeps a group's NAs under na.last = NA)
-            let mut keep_na = false;
-            if let Col::Group(strs, ids) = &mut col {
-                let g = &mut o[start..end];
-                match csorted(strs, g, na, order, nalast) {
-                    Sorted::Up => {
-                        // the group as it is, its runs of equal strings
-                        let mut run = 0;
-                        for k in 0..g.len() {
-                            if k > 0 && strcmp2(strs[g[k]], strs[g[k - 1]], na, order, nalast) != Ordering::Equal {
-                                run += 1;
-                            }
-                            ids[g[k]] = run;
-                        }
-                    }
-                    Sorted::Down => {
-                        g.reverse();
-                        for (k, &i) in g.iter().enumerate() {
-                            ids[i] = k;
-                        }
-                    }
-                    Sorted::AllNa => {}
-                    Sorted::No => {
-                        // cgroup: each distinct CHARSXP of the group numbered
-                        // by its first appearance there
-                        keep_na = true;
-                        let mut seen: std::collections::HashMap<Char<'_>, usize> = std::collections::HashMap::new();
-                        for &i in g.iter() {
-                            let l = seen.len();
-                            ids[i] = *seen.entry(strs[i]).or_insert(l);
-                        }
-                    }
-                }
-            }
+        // R: stackgrps: group sizes are only needed by a later column or for ret_grp
+        let stack = k + 1 < nkeys || ret_grp;
+        next.clear();
+        let mut start = 0usize;
+        for &g_len in &groups {
+            let g_len = g_len as usize;
+            let end = start + g_len;
             let g = &mut o[start..end];
-            if g.iter().all(|&i| drop[i]) {
+            if nalast == 0 && drop[g[0] as usize] && g.iter().all(|&i| drop[i as usize]) {
                 // R: radixsort.c — rows already dropped by an earlier key with
                 // na.last = NA remain in one group and are not split by later keys.
-                new_ends.push(end);
+                if stack {
+                    next.push(g_len as u32);
+                }
                 start = end;
                 continue;
             }
-            if nalast == 0 && !keep_na && g.len() == 2 && (col.is_na(g[0], na) ^ col.is_na(g[1], na)) {
-                // R: radixsort.c:1468-1477 — 2-element group with one NA and
-                // nalast = NA zeroes the NA in place without swapping.
-                if col.is_na(g[0], na) {
-                    drop[g[0]] = true;
-                } else {
-                    drop[g[1]] = true;
+            if g_len == 1 {
+                if stack {
+                    next.push(1);
                 }
-                new_ends.push(start + 1);
-                new_ends.push(end);
+                if nalast == 0 && col.is_na(g[0] as usize, na) {
+                    drop[g[0] as usize] = true;
+                }
                 start = end;
                 continue;
             }
-            g.sort_by(|&a, &b| col.cmp(a, b, na, nalast));
-            for i in start..end {
-                if i + 1 == end || col.cmp(o[i], o[i + 1], na, nalast) != Ordering::Equal {
-                    new_ends.push(i + 1);
+            let mut runs = if stack { Some(&mut next) } else { None };
+            let keep_na = match &col {
+                RadixCol::Int(v) => {
+                    sort_by_keys(g, k == 0, nalast, runs, &mut sc, |r| ikey(v[r], order, nalast));
+                    false
                 }
-            }
+                RadixCol::Str(s) => {
+                    if !csorted_shortcut(s, g, na, order, nalast, runs.as_deref_mut()) {
+                        if k == 0 {
+                            // R: radixsort.c:1686 — first column populates
+                            // `ustr` only when `csorted` did not shortcut.
+                            ustr.pre(s, na);
+                        }
+                        sort_by_keys(g, k == 0, nalast, runs, &mut sc, |r| ikey(ustr.rank(s[r], na), order, nalast));
+                    }
+                    false
+                }
+                RadixCol::Real(v) => {
+                    sort_by_keys(g, k == 0, nalast, runs, &mut sc, |r| dtwiddle(v[r], order, nalast, dround));
+                    false
+                }
+                RadixCol::Group(v) => cgroup(v, g, na, order, nalast, runs, &mut sc),
+            };
             if nalast == 0 && !keep_na {
-                for &i in &o[start..end] {
-                    if col.is_na(i, na) {
-                        drop[i] = true;
+                for &i in g.iter() {
+                    if col.is_na(i as usize, na) {
+                        drop[i as usize] = true;
                     }
                 }
             }
             start = end;
         }
-        ends = new_ends;
+        if stack {
+            std::mem::swap(&mut groups, &mut next);
+        }
     }
     if let Some(m) = col_err {
         return Err(cx.error(&m));
     }
     if !ret_grp {
-        let ans: Vec<i32> = o.iter().filter(|&&i| !drop[i]).map(|&i| i as i32 + 1).collect();
-        return cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()));
+        return cx.build(out, |cx| {
+            if nalast != 0 {
+                let mut v = cx.alloc_vector::<i32>(o.len())?;
+                for (d, &r) in v.as_mut_slice().iter_mut().zip(&o) {
+                    *d = r as i32 + 1;
+                }
+                Ok(v.finish().into())
+            } else {
+                let keep = o.iter().filter(|&&i| !drop[i as usize]).count();
+                let mut v = cx.alloc_vector::<i32>(keep)?;
+                let dst = v.as_mut_slice();
+                let mut j = 0;
+                for &r in &o {
+                    if !drop[r as usize] {
+                        dst[j] = r as i32 + 1;
+                        j += 1;
+                    }
+                }
+                Ok(v.finish().into())
+            }
+        });
     }
     // R: radixsort.c:1894-1915: retGrp keeps dropped entries as 0
-    let ans: Vec<i32> = o.iter().map(|&i| if drop[i] { 0 } else { i as i32 + 1 }).collect();
-    // grouping: the ends of the runs, the biggest group, class "grouping"
-    let gends: Vec<i32> = ends.iter().map(|&e| e as i32).collect();
-    let mut maxgrpn = if ends.is_empty() { NA_INTEGER } else { 0 };
-    let mut prev = 0;
-    for &e in &ends {
-        maxgrpn = maxgrpn.max((e - prev) as i32);
-        prev = e;
+    let mut gends: Vec<i32> = Vec::with_capacity(groups.len());
+    let mut maxgrpn = if groups.is_empty() { NA_INTEGER } else { 0 };
+    let mut acc = 0i32;
+    for &g in &groups {
+        let gi = g as i32;
+        maxgrpn = maxgrpn.max(gi);
+        acc += gi;
+        gends.push(acc);
     }
     cx.build(out, |cx| {
-        let mut v = cx.alloc_copy(&ans)?;
+        let mut v = cx.alloc_vector::<i32>(o.len())?;
+        if nalast != 0 {
+            for (d, &r) in v.as_mut_slice().iter_mut().zip(&o) {
+                *d = r as i32 + 1;
+            }
+        } else {
+            for (d, &r) in v.as_mut_slice().iter_mut().zip(&o) {
+                *d = if drop[r as usize] { 0 } else { r as i32 + 1 };
+            }
+        }
         let mut a = crate::attrib::Attrs::new();
         a.install(crate::attrib::Attr { tag: cx.install(b"ends")?, value: cx.alloc_copy(&gends)?.finish().into() });
         a.install(crate::attrib::Attr {

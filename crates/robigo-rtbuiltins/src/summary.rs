@@ -506,10 +506,13 @@ fn ld_to_double(s: LD) -> f64 {
 /// `rsum`: a double vector's sum in long double.
 // R: summary.c:rsum
 fn rsum(xs: &[f64], narm: bool) -> (bool, f64) {
+    if !narm {
+        return (!xs.is_empty(), ld_to_double(LD::ZERO.sum_from(xs)));
+    }
     let mut s = LD::ZERO;
     let mut updated = false;
     for &x in xs {
-        if !narm || !x.is_nan() {
+        if !x.is_nan() {
             updated = true;
             s += x;
         }

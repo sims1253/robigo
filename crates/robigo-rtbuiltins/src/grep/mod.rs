@@ -551,6 +551,20 @@ pub(crate) fn fgrep_one_bytes(
     }
 }
 
+/// Whether `pat` is a non-empty literal pattern with no POSIX ERE
+/// metacharacters (or NUL), so case-sensitive byte-mode matching is
+/// equivalent to fixed substring search.
+#[inline]
+pub(crate) fn is_posix_ere_literal(pat: &[u8]) -> bool {
+    !pat.is_empty()
+        && !pat.iter().any(|&b| {
+            matches!(
+                b,
+                0 | b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'^' | b'$' | b'|' | b'\\'
+            )
+        })
+}
+
 /// `strstr(hay, needle)`'s offset.
 pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -633,7 +647,58 @@ fn pcre_message(e: &pcre2::Error) -> String {
     }
 }
 
+/// Per-isolate cache of JIT-compiled PCRE2 patterns (no `static mut` / `thread_local!`).
+#[derive(Default)]
+struct PcreCache {
+    entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
+}
+
+const PCRE_CACHE_CAP: usize = 32;
+
 impl Pcre {
+    /// Like [`Pcre::prepare`], reusing a per-isolate cached compiled pattern
+    /// when available.
+    pub(crate) fn prepare_cached(
+        cx: &Cx,
+        pattern: &[u8],
+        use_utf8: bool,
+        caseless: bool,
+        loc: Locale,
+        rep: &mut Report,
+    ) -> Result<std::rc::Rc<Pcre>, Fail> {
+        if let Some(cache) = cx.ext::<PcreCache>() {
+            let mut entries = cache.entries.borrow_mut();
+            if let Some(pos) =
+                entries.iter().position(|(p, u, c, _)| *u == use_utf8 && *c == caseless && p.as_slice() == pattern)
+            {
+                let item = entries.remove(pos);
+                let rc = std::rc::Rc::clone(&item.3);
+                entries.push(item);
+                return Ok(rc);
+            }
+        }
+        let warn_before = rep.warnings.len();
+        let compiled = std::rc::Rc::new(Self::prepare(pattern, use_utf8, caseless, loc, rep)?);
+        // Only cache clean compilations (no warnings) when the cache is installed.
+        if rep.warnings.len() == warn_before
+            && let Some(cache) = cx.ext::<PcreCache>()
+        {
+            let mut entries = cache.entries.borrow_mut();
+            if entries.len() >= PCRE_CACHE_CAP {
+                entries.remove(0);
+            }
+            entries.push((pattern.to_vec(), use_utf8, caseless, std::rc::Rc::clone(&compiled)));
+        }
+        Ok(compiled)
+    }
+
+    /// Ensure the per-isolate PCRE2 cache extension is installed on `cx`.
+    pub(crate) fn ensure_cache(cx: &mut Cx) {
+        if cx.ext::<PcreCache>().is_none() {
+            cx.set_ext(PcreCache::default());
+        }
+    }
+
     /// `R_pcre2_prepare(pattern, subject, use_UTF8, caseless, ...)`: the
     /// pattern compiled, or GNU R's warning and error.
     // R: grep.c:R_pcre2_prepare

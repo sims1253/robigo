@@ -349,6 +349,360 @@ impl RealArg<'_> {
     }
 }
 
+/// Cold NaN repair for `real_binary` when any element in a SIMD-friendly
+/// fast loop produced NaN: recomputes only NaN outputs with exact SSE
+/// payload semantics (`nan::add`/`sub`/`mul`/`div`).
+#[cold]
+#[inline(never)]
+fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
+    for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+        if o.is_nan() {
+            *o = real_op(op, a, b, x_dest);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn repair_real_binary_scalar_r(op: ArithOp, xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) {
+    for (o, &a) in out.iter_mut().zip(xs) {
+        if o.is_nan() {
+            *o = real_op(op, a, s, x_dest);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn repair_real_binary_scalar_l(op: ArithOp, s: f64, ys: &[f64], out: &mut [f64], x_dest: bool) {
+    for (o, &b) in out.iter_mut().zip(ys) {
+        if o.is_nan() {
+            *o = real_op(op, s, b, x_dest);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn repair_real_inplace_eq(op: ArithOp, orig: &[f64], other: &[f64], dst: &mut [f64], dst_is_x: bool, x_dest: bool) {
+    if dst_is_x {
+        for ((d, &a), &b) in dst.iter_mut().zip(orig).zip(other) {
+            if d.is_nan() {
+                *d = real_op(op, a, b, x_dest);
+            }
+        }
+    } else {
+        for ((d, &b), &a) in dst.iter_mut().zip(orig).zip(other) {
+            if d.is_nan() {
+                *d = real_op(op, a, b, x_dest);
+            }
+        }
+    }
+}
+
+/// Whether `a op s` (with scalar `s` finite, and non-zero for `*` and `/`)
+/// can never produce a fresh NaN or have two NaN operands, so plain IEEE
+/// arithmetic is bit-for-bit identical to [`nan`] without any repair pass.
+#[inline(always)]
+fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
+    match op {
+        ArithOp::Plus | ArithOp::Minus => s.is_finite(),
+        ArithOp::Times | ArithOp::Div => s.is_finite() && s != 0.0,
+        _ => false,
+    }
+}
+
+/// Fast SIMD-friendly `real_binary` for `+ - * /` over two `f64` slices.
+fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
+    let (n1, n2, n) = (xs.len(), ys.len(), out.len());
+    if n == 0 {
+        return;
+    }
+    if n1 == n && n2 == n {
+        let mut any_nan = false;
+        match op {
+            ArithOp::Plus => {
+                for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                    let r = a + b;
+                    *o = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            ArithOp::Minus => {
+                for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                    let r = a - b;
+                    *o = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            ArithOp::Times => {
+                for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                    let r = a * b;
+                    *o = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            ArithOp::Div => {
+                for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                    let r = a / b;
+                    *o = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            _ => unreachable!(),
+        }
+        if any_nan {
+            repair_real_binary_eq(op, xs, ys, out, x_dest);
+        }
+    } else if n2 == 1 {
+        let s = ys[0];
+        if scalar_needs_no_repair(op, s) {
+            match op {
+                ArithOp::Plus => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        *o = a + s;
+                    }
+                }
+                ArithOp::Minus => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        *o = a - s;
+                    }
+                }
+                ArithOp::Times => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        *o = a * s;
+                    }
+                }
+                ArithOp::Div => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        *o = a / s;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let mut any_nan = false;
+            match op {
+                ArithOp::Plus => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        let r = a + s;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Minus => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        let r = a - s;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Times => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        let r = a * s;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Div => {
+                    for (o, &a) in out.iter_mut().zip(xs) {
+                        let r = a / s;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if any_nan {
+                repair_real_binary_scalar_r(op, xs, s, out, x_dest);
+            }
+        }
+    } else if n1 == 1 {
+        let s = xs[0];
+        if scalar_needs_no_repair(op, s) {
+            match op {
+                ArithOp::Plus => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        *o = s + b;
+                    }
+                }
+                ArithOp::Minus => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        *o = s - b;
+                    }
+                }
+                ArithOp::Times => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        *o = s * b;
+                    }
+                }
+                ArithOp::Div => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        *o = s / b;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let mut any_nan = false;
+            match op {
+                ArithOp::Plus => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        let r = s + b;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Minus => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        let r = s - b;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Times => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        let r = s * b;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                ArithOp::Div => {
+                    for (o, &b) in out.iter_mut().zip(ys) {
+                        let r = s / b;
+                        *o = r;
+                        any_nan |= r.is_nan();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if any_nan {
+                repair_real_binary_scalar_l(op, s, ys, out, x_dest);
+            }
+        }
+    } else {
+        match op {
+            ArithOp::Plus => zip2(xs, ys, out, |a, b| if x_dest { nan::add(a, b) } else { nan::add(b, a) }),
+            ArithOp::Minus => zip2(xs, ys, out, nan::sub),
+            ArithOp::Times => zip2(xs, ys, out, |a, b| if x_dest { nan::mul(a, b) } else { nan::mul(b, a) }),
+            ArithOp::Div => zip2(xs, ys, out, nan::div),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// In-place `real_binary` for `+ - * /` when `dst` is a reusable `REALSXP`
+/// of length `n` and `other` is a distinct `REALSXP` of length `n` or `1`.
+pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x: bool, x_dest: bool) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    if other.len() == 1 {
+        let s = other[0];
+        if scalar_needs_no_repair(op, s) {
+            match (op, dst_is_x) {
+                (ArithOp::Plus, _) => {
+                    for d in dst.iter_mut() {
+                        *d += s;
+                    }
+                }
+                (ArithOp::Times, _) => {
+                    for d in dst.iter_mut() {
+                        *d *= s;
+                    }
+                }
+                (ArithOp::Minus, true) => {
+                    for d in dst.iter_mut() {
+                        *d -= s;
+                    }
+                }
+                (ArithOp::Minus, false) => {
+                    for d in dst.iter_mut() {
+                        *d = s - *d;
+                    }
+                }
+                (ArithOp::Div, true) => {
+                    for d in dst.iter_mut() {
+                        *d /= s;
+                    }
+                }
+                (ArithOp::Div, false) => {
+                    for d in dst.iter_mut() {
+                        *d = s / *d;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        } else if dst_is_x {
+            for d in dst.iter_mut() {
+                *d = real_op(op, *d, s, x_dest);
+            }
+        } else {
+            for d in dst.iter_mut() {
+                *d = real_op(op, s, *d, x_dest);
+            }
+        }
+        return;
+    }
+    debug_assert_eq!(dst.len(), other.len());
+    const CHUNK: usize = 128;
+    let mut orig = [0.0f64; CHUNK];
+    for (dc, oc) in dst.chunks_mut(CHUNK).zip(other.chunks(CHUNK)) {
+        let len = dc.len();
+        orig[..len].copy_from_slice(dc);
+        let mut any_nan = false;
+        match (op, dst_is_x) {
+            (ArithOp::Plus, _) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = *d + o;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            (ArithOp::Times, _) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = *d * o;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            (ArithOp::Minus, true) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = *d - o;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            (ArithOp::Minus, false) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = o - *d;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            (ArithOp::Div, true) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = *d / o;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            (ArithOp::Div, false) => {
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let r = o / *d;
+                    *d = r;
+                    any_nan |= r.is_nan();
+                }
+            }
+            _ => unreachable!(),
+        }
+        if any_nan {
+            repair_real_inplace_eq(op, &orig[..len], oc, dc, dst_is_x, x_dest);
+        }
+    }
+}
+
 /// `real_binary`: `out[i] = x op y` over recycled operands; the number of
 /// `%%` and `^` elements that lose all accuracy in `myfmod` (GNU R warns
 /// "probable complete loss of accuracy in modulus" once for each). `int_operand`: an operand
@@ -357,6 +711,12 @@ impl RealArg<'_> {
 // R: arithmetic.c:real_binary
 pub fn real_binary(op: ArithOp, x: RealArg<'_>, y: RealArg<'_>, int_operand: bool, out: &mut [f64]) -> usize {
     let d = x_is_dest(int_operand, x.len(), y.len());
+    if matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
+        && let (RealArg::Real(xs), RealArg::Real(ys)) = (x, y)
+    {
+        real_binary_basic(op, xs, ys, out, d);
+        return 0;
+    }
     let mut lost = 0usize;
     let mut f = |a: f64, b: f64| {
         let (v, l) = real_op_lost(op, a, b, d);

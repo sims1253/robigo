@@ -51,17 +51,65 @@ fn nmath_warnings(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
+/// Apply `f` over `src` into `dst`, keeping incoming NaN/NA payloads and
+/// returning whether any finite/Inf input produced NaN (`naflag`).
+#[inline(always)]
+fn apply_math1_slice(src: &[f64], dst: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
+    let mut naflag = false;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        let y = f(x);
+        if y.is_nan() {
+            if x.is_nan() {
+                *d = x;
+            } else {
+                naflag = true;
+                *d = y;
+            }
+        } else {
+            *d = y;
+        }
+    }
+    naflag
+}
+
+/// Apply `f` in place over `vals`, keeping incoming NaN/NA payloads and
+/// returning whether any finite/Inf input produced NaN (`naflag`).
+#[inline(always)]
+fn apply_math1_inplace(vals: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
+    let mut naflag = false;
+    for slot in vals.iter_mut() {
+        let x = *slot;
+        let y = f(x);
+        if y.is_nan() {
+            if !x.is_nan() {
+                naflag = true;
+                *slot = y;
+            }
+        } else {
+            *slot = y;
+        }
+    }
+    naflag
+}
+
 /// `math1(sa, f, lcall)` (and `math1_ari`, whose `x == arg` test is in
 /// `f`): `f` over the double coercion of a numeric vector, its attributes
 /// kept, "NaNs produced" against `lcall` when a NaN appears from a number.
 /// `nmath`: `f` is nmath's, whose warnings come first.
 // R: arithmetic.c:math1
-fn math1(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: fn(f64) -> f64, nmath: bool, out: Out<'_>) -> RResult<()> {
+fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmath: bool, out: Out<'_>) -> RResult<()> {
     if !is_numeric(x.bind(cx)) {
         return Err(cx.error_call(Some(call), NONNUM));
     }
     if x.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
+    }
+    if !nmath && let Some(naflag) = cx.with_reused::<f64, bool>(x, true, |s| apply_math1_inplace(s, &f)) {
+        out.set(cx, x.bind(cx));
+        if naflag {
+            cx.warning_call(Some(call), "NaNs produced")?;
+        }
+        return Ok(());
     }
     let naflag = cx.build_with(out, |cx| {
         if nmath {
@@ -71,24 +119,49 @@ fn math1(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: fn(f64) -> f64, nmath: boo
         let xv = x.bind(cx);
         let mut a = Attrs::new();
         a.copy_all(xv);
-        let Some(vals) = reals(xv) else { return Ok(Built::fail(Diag::error_call(Some(call), NONNUM))) };
-        let mut naflag = false;
-        let mut r = cx.alloc_with(vals.len(), |i| {
-            let x = vals[i];
-            // ISNAN(x) implies ISNAN(f(x)): x is tested only then
-            let y = f(x);
-            if y.is_nan() {
-                if x.is_nan() {
-                    // the incoming NaN (or NA) is kept
-                    x
-                } else {
-                    naflag = true;
-                    y
-                }
-            } else {
-                y
+        let (mut r, naflag) = match xv.view() {
+            View::Real(v) => {
+                let src = v.as_slice().unwrap();
+                let mut r = cx.alloc_vector::<f64>(src.len())?;
+                let naflag = apply_math1_slice(src, r.as_mut_slice(), &f);
+                (r, naflag)
             }
-        })?;
+            View::Int(v) => {
+                let src = v.as_slice().unwrap();
+                let mut naflag = false;
+                let r = cx.alloc_with(src.len(), |i| {
+                    let iv = src[i];
+                    if iv == i32::MIN {
+                        return robigo_text::NA_REAL;
+                    }
+                    let x = iv as f64;
+                    let y = f(x);
+                    if y.is_nan() {
+                        naflag = true;
+                    }
+                    y
+                })?;
+                (r, naflag)
+            }
+            View::Lgl(v) => {
+                let src = v.as_slice().unwrap();
+                let mut naflag = false;
+                let r = cx.alloc_with(src.len(), |i| {
+                    let iv = src[i].0;
+                    if iv == i32::MIN {
+                        return robigo_text::NA_REAL;
+                    }
+                    let x = iv as f64;
+                    let y = f(x);
+                    if y.is_nan() {
+                        naflag = true;
+                    }
+                    y
+                })?;
+                (r, naflag)
+            }
+            _ => return Ok(Built::fail(Diag::error_call(Some(call), NONNUM))),
+        };
         a.apply(cx, &mut r)?;
         Ok(Built::done(r.finish()).with(naflag))
     })?;
@@ -364,17 +437,11 @@ pub fn do_log1arg<const CODE: i32>(
     })
 }
 
-/// `Rsqrt(x)`: exact for the squares of 1..11, `sqrt(-0) = -0`.
+/// `Rsqrt(x)`: IEEE-754 `sqrt` is already exact for `-0.0` and all perfect
+/// squares `1..=11`.
 // R: arithmetic.c:Rsqrt
+#[inline(always)]
 fn rsqrt(x: f64) -> f64 {
-    if x == 0.0 {
-        return x;
-    }
-    for i in 1..12 {
-        if x == (i * i) as f64 {
-            return i as f64;
-        }
-    }
     x.sqrt()
 }
 
@@ -559,8 +626,19 @@ pub fn do_math1<const CODE: i32>(
     if args.get(cx, 0).sexptype() == CPLXSXP {
         return complex_math1(cx, call, args.root(0), Math1::<CODE>::NAME, out);
     }
-    let (f, nmath) = Math1::<CODE>::KERNEL;
-    math1(cx, call, args.root(0), f, nmath, out)
+    match CODE {
+        1 => math1(cx, call, args.root(0), f64::floor, false, out),
+        2 => math1(cx, call, args.root(0), f64::ceil, false, out),
+        3 => math1(cx, call, args.root(0), rsqrt, false, out),
+        10 => math1(cx, call, args.root(0), exp_ari, false, out),
+        12 => math1(cx, call, args.root(0), log1p_ari, false, out),
+        20 => math1(cx, call, args.root(0), cos_ari, false, out),
+        21 => math1(cx, call, args.root(0), sin_ari, false, out),
+        _ => {
+            let (f, nmath) = Math1::<CODE>::KERNEL;
+            math1(cx, call, args.root(0), f, nmath, out)
+        }
+    }
 }
 
 /// `.Internal(atan2(y, x))`, `lbeta(a, b)`, `beta(a, b)`, `lchoose(n, k)`
@@ -642,6 +720,35 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         !(cfg!(feature = "diff-plant") && x.bind(cx).sexptype() == INTSXP && x.bind(cx).len() == Some(3)),
         "robigo: A4 planted crash"
     );
+    match x.bind(cx).sexptype() {
+        REALSXP
+            if cx
+                .with_reused::<f64, ()>(x, true, |s| {
+                    for v in s.iter_mut() {
+                        *v = v.abs();
+                    }
+                })
+                .is_some() =>
+        {
+            out.set(cx, x.bind(cx));
+            return Ok(());
+        }
+        INTSXP
+            if cx
+                .with_reused::<i32, ()>(x, true, |s| {
+                    for v in s.iter_mut() {
+                        if *v != i32::MIN {
+                            *v = v.abs();
+                        }
+                    }
+                })
+                .is_some() =>
+        {
+            out.set(cx, x.bind(cx));
+            return Ok(());
+        }
+        _ => {}
+    }
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let mut a = Attrs::new();

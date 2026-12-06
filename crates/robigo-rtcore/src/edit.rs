@@ -209,6 +209,77 @@ impl Cx {
         Ok(unsafe { Unique::new(sx, n, self) })
     }
 
+    /// Reuse `dst`'s backing buffer in place when it is an unreferenced
+    /// (`REFCNT == 0`), untraced, standard (non-ALTREP) vector of `T` and
+    /// `ROBIGO_NO_INPLACE` is not set (GNU R's `R_allocOrReuseVector` /
+    /// `NO_REFERENCES`). When `allow_attrib` is false, `dst` must also have
+    /// no attributes. Returns `None` if `dst` cannot be reused.
+    #[inline]
+    pub fn with_reused<T: Plain, R>(
+        &mut self,
+        dst: Root<'_>,
+        allow_attrib: bool,
+        f: impl FnOnce(&mut [T]) -> R,
+    ) -> Option<R> {
+        if self.no_inplace() {
+            return None;
+        }
+        let r = dst.bind(self);
+        if r.sexptype() != T::SEXPTYPE
+            || r.is_altrep()
+            || r.maybe_referenced()
+            || r.rtrace()
+            || (!allow_attrib && r.attrib().is_some_and(|a| a != self.nil()))
+        {
+            return None;
+        }
+        let sx = r.sexp();
+        let n = r.len()?;
+        // SAFETY: `sx` is a live standard vector of `T` with `n` elements and
+        // `REFCNT == 0` (no other reference exists), and `&mut self` prevents
+        // GC or concurrent access while `f` runs.
+        let slice = unsafe { std::slice::from_raw_parts_mut(sx.std_data() as *mut T, n) };
+        Some(f(slice))
+    }
+
+    /// Reuse `dst`'s backing buffer in place alongside a read-only slice of a
+    /// distinct vector `other` of `U` (checked `dst != other`, so the slices
+    /// never alias). Same `NO_REFERENCES` / `ROBIGO_NO_INPLACE` / `RTRACE` /
+    /// no-attribute / non-ALTREP guard as [`Cx::with_reused`].
+    #[inline]
+    pub fn with_reused_pair<T: Plain, U: Plain, R>(
+        &mut self,
+        dst: Root<'_>,
+        other: Root<'_>,
+        f: impl FnOnce(&mut [T], &[U]) -> R,
+    ) -> Option<R> {
+        if self.no_inplace() {
+            return None;
+        }
+        let (dr, or) = (dst.bind(self), other.bind(self));
+        if dr == or
+            || dr.sexptype() != T::SEXPTYPE
+            || dr.is_altrep()
+            || dr.maybe_referenced()
+            || dr.rtrace()
+            || dr.attrib().is_some_and(|a| a != self.nil())
+        {
+            return None;
+        }
+        let other_slice = or.as_vector::<U>().and_then(|v| v.dataptr_or_null())?;
+        let (optr, olen) = (other_slice.as_ptr(), other_slice.len());
+        let sx = dr.sexp();
+        let n = dr.len()?;
+        // SAFETY: `dr` and `or` are distinct live heap objects (`dr != or`),
+        // `dr` is a standard vector of `T` with `REFCNT == 0`, `or` is a
+        // standard/expanded vector of `U`, and `&mut self` prevents GC or
+        // re-entry while `f` runs, so the two slices are valid and disjoint.
+        let (d_slice, o_slice) = unsafe {
+            (std::slice::from_raw_parts_mut(sx.std_data() as *mut T, n), std::slice::from_raw_parts(optr, olen))
+        };
+        Some(f(d_slice, o_slice))
+    }
+
     /// The list (VECSXP, EXPRSXP) or character vector in root `x`, its
     /// elements writable (GNU R's `SET_VECTOR_ELT`, `SET_STRING_ELT`), after
     /// the same `MAYBE_SHARED` rule as [`Cx::unique_mut`].
