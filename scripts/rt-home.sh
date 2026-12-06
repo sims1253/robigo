@@ -211,7 +211,8 @@ for f in axis_scales.c chull.c devices.c init.c stubs.c colors.c clippath.c patt
     -I"$tmp/include" -I"$lib/grDevices/src" -c "$lib/grDevices/src/$f" -o "$tmp/build/grDevices/${f%.c}.o"
 done
 "$cc" -shared -o "$tmp/library/grDevices/libs/grDevices.so" "$tmp/build/grDevices"/*.o -lz -lm
-# graphics: pure-Rust built-in in robigo-rtapi (M8 L4; no graphics.so on disk).
+# graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
+mkdir -p "$tmp/library/graphics/libs"
 # R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)
 mkdir -p "$tmp/build/stats" "$tmp/library/stats/libs"
 for f in init.c kmeans.c \
