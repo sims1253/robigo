@@ -16,6 +16,7 @@ mod db_tree;
 
 fn run_r(script: &str) -> std::process::Output {
     let mut cmd = db_tree::rt_command();
+    db_tree::without_modes(&mut cmd);
     cmd.args(["--vanilla", "--no-echo", "-e", script])
         .env("LANGUAGE", "en")
         .env("LC_ALL", "C.UTF-8")
@@ -83,6 +84,7 @@ res <- tryCatch({
 cat("res=", res, "\n", sep = "")
 "#;
     let mut cmd = db_tree::rt_command();
+    db_tree::without_modes(&mut cmd);
     cmd.args(["--vanilla", "--no-echo", "-e", script])
         .env("LANGUAGE", "en")
         .env("LC_ALL", "C.UTF-8")
