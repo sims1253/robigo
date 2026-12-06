@@ -164,3 +164,99 @@ pub fn do_parentframe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         }
     }
 }
+
+/// `.Internal(browserText(n))` (1), `.Internal(browserCondition(n))` (2),
+/// `.Internal(browserSetDebug(n))` (3).
+// R: context.c:do_sysbrowser
+#[cold]
+#[inline(never)]
+pub fn do_sysbrowser<const CODE: i32>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    use robigo_rtcore::ctxt;
+    let row = match CODE {
+        1 => crate::row!("browserText", true),
+        2 => crate::row!("browserCondition", true),
+        3 => crate::row!("browserSetDebug", true),
+        _ => unreachable!("robigo: do_sysbrowser has codes 1..=3"),
+    };
+    row.check_arity(cx, call, args)?;
+    let mut n = as_integer(cx, args.root(0))?;
+    if n < 1 {
+        return Err(cx.error("number of contexts must be positive"));
+    }
+
+    let top = cx.toplevel_context().id();
+    let mut cptr = cx.global_context();
+    while cptr.id() != top {
+        if cptr.callflag() == ctxt::BROWSER {
+            break;
+        }
+        match cptr.next() {
+            Some(next) => cptr = next,
+            None => break,
+        }
+    }
+    if cptr.callflag() != ctxt::BROWSER {
+        return Err(cx.error("no browser context to query"));
+    }
+
+    match CODE {
+        1 | 2 => {
+            // R: context.c:585-593
+            if n > 1 {
+                while cptr.id() != top && n > 0 {
+                    if cptr.callflag() == ctxt::BROWSER {
+                        break;
+                    }
+                    match cptr.next() {
+                        Some(next) => cptr = next,
+                        None => break,
+                    }
+                }
+            }
+            if cptr.callflag() != ctxt::BROWSER {
+                return Err(cx.error("not that many calls to browser are active"));
+            }
+            let rval = if let Some(promargs) = cptr.promargs() {
+                if let Some(cell) = promargs.as_cons() {
+                    if CODE == 1 {
+                        cell.car()
+                    } else if let Some(c2) = cell.cdr().as_cons() {
+                        c2.car()
+                    } else {
+                        cx.nil()
+                    }
+                } else {
+                    cx.nil()
+                }
+            } else {
+                cx.nil()
+            };
+            out.set(cx, rval);
+            Ok(())
+        }
+        3 => {
+            while cptr.id() != top && n > 0 {
+                if cptr.callflag() & ctxt::FUNCTION != 0 {
+                    n -= 1;
+                }
+                match cptr.next() {
+                    Some(next) => cptr = next,
+                    None => break,
+                }
+            }
+            if cptr.callflag() & ctxt::FUNCTION == 0 {
+                return Err(cx.error("not that many functions on the call stack"));
+            }
+            cx.set_rdebug(cptr.cloenv(), true);
+            out.set(cx, cx.nil());
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}

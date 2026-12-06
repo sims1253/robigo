@@ -4365,6 +4365,44 @@ impl Drop for Core {
 }
 
 impl Core {
+    /// Total number of collections completed in this heap.
+    #[inline(always)]
+    pub fn collections(&self) -> u64 {
+        self.stats.collections
+    }
+
+    /// Count live objects carrying `RDEBUG`/`RSTEP` (`debug_count`), function
+    /// `RTRACE` (`fun_trace_count`), and non-function `RTRACE` (`rtrace_count`).
+    /// Used after a collection to reclaim fast-path counters whose objects were
+    /// collected without an explicit `undebug`/`.primUntrace`/`untracemem`.
+    #[cold]
+    #[inline(never)]
+    pub fn count_debug_trace_flags(&self) -> (u32, u32, u32) {
+        let mut debug = 0u32;
+        let mut fun_trace = 0u32;
+        let mut rtrace = 0u32;
+        self.for_each_live_object(|p| {
+            // SAFETY: `for_each_live_object` yields each live allocated object's header.
+            unsafe {
+                let s = Sexp::from_ptr(p);
+                if s.rdebug() {
+                    debug = debug.saturating_add(1);
+                }
+                if s.rstep() {
+                    debug = debug.saturating_add(1);
+                }
+                if s.rtrace() {
+                    if matches!(s.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) {
+                        fun_trace = fun_trace.saturating_add(1);
+                    } else {
+                        rtrace = rtrace.saturating_add(1);
+                    }
+                }
+            }
+        });
+        (debug, fun_trace, rtrace)
+    }
+
     /// Every allocated object's first byte (immortal ones included), as the
     /// sweep finds them: the object of each large chunk, and the start bits
     /// of each assigned block. After a panic out of a sweep, the block it

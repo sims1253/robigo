@@ -6,9 +6,9 @@
 //! `rt` makes (`.Primitive("+")`, the `.Internal` table) hold it.
 
 use crate::{
-    apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, dist,
-    envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, platform, random, raw,
-    relop, rng, seq, sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
+    apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, debug,
+    dist, envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, platform, random,
+    raw, relop, rng, seq, sort, split, sprintf, subset, summary, sysinfo, sysutils, times, unique, util, version,
 };
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
@@ -845,6 +845,21 @@ pub static BUILTINS: &[Builtin] = &[
     row("pretty", util::do_pretty, 0, 11, 8, FUNCALL, Pure),
     row("rapply", apply::do_rapply, 0, 11, 5, FUNCALL, Calls),
     row("sequence", seq::do_sequence, 0, 11, 4, FUNCALL, Pure),
+    // debug.c & context.c (do_sysbrowser)
+    op!("debug", 0, debug::do_debug, 111, 3, FUNCALL, External),
+    op!("undebug", 1, debug::do_debug, 111, 1, FUNCALL, External),
+    op!("isdebugged", 2, debug::do_debug, 11, 1, FUNCALL, External),
+    op!("debugonce", 3, debug::do_debug, 111, 3, FUNCALL, External),
+    op!(".primTrace", 0, debug::do_trace, 101, 1, FUNCALL, External),
+    op!(".primUntrace", 1, debug::do_trace, 101, 1, FUNCALL, External),
+    op!("traceOnOff", 0, debug::do_trace_on_off, 11, 1, FUNCALL, External),
+    op!("debugOnOff", 1, debug::do_trace_on_off, 11, 1, FUNCALL, External),
+    row("tracemem", debug::do_tracemem, 0, 1, 1, FUNCALL, External),
+    row("untracemem", debug::do_untracemem, 0, 101, 1, FUNCALL, External),
+    row("retracemem", debug::do_retracemem, 0, 201, -1, FUNCALL, External),
+    op!("browserText", 1, context::do_sysbrowser, 11, 1, FUNCALL, External),
+    op!("browserCondition", 2, context::do_sysbrowser, 11, 1, FUNCALL, External),
+    op!("browserSetDebug", 3, context::do_sysbrowser, 111, 1, FUNCALL, External),
 ];
 
 /// The row named `name`: among the `.Internal`s (`internal` `Some(true)`)

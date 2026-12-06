@@ -607,9 +607,11 @@ pub mod extra {
         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, BYTECODE as u64, TAG_MASK as u64]));
     }
 
-    /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0-3, 5,
+    /// A pairlist or call cell (LISTSXP, LANGSXP, DOTSXP). Free: 0, 2, 3, 5,
     /// 6, 8, 9, 11, 12, 14.
     pub mod cell {
+        /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on.
+        pub const TRACE: u16 = 1 << 1;
         /// robigo-rt compiled code for GNU R's AST (its `Eval` profile)
         /// from an expression this cell is part of. GNU R walks such an
         /// expression live, so a write into the cell through a setter
@@ -631,17 +633,26 @@ pub mod extra {
         /// so a copy (`duplicate`, `body<-`) and code a user wrote are
         /// not theirs.
         pub const THEIRS: u16 = 1 << 10;
+        // `access.rs` (`rtrace`/`set_rtrace`) and `gc.rs` rely on `cell::TRACE`,
+        // `vector::TRACE`, and `closure::TRACE` occupying the same bit.
+        const _: () = assert!(super::vector::TRACE == TRACE && super::closure::TRACE == TRACE);
         const _: () = assert!(super::super::disjoint(&[
             super::SEEN_BY_C as u64,
             super::MOVED as u64,
+            TRACE as u64,
             AST_SOURCE as u64,
             FORMALS_SOURCE as u64,
             THEIRS as u64
         ]));
     }
 
-    /// An environment. Free: 0-3, 5, 10-12.
+    /// An environment. Free: 1-3, 5, 10-12.
     pub mod env {
+        /// GNU R's RDEBUG (`sxpinfo.debug`): single-stepping in this frame.
+        pub const DEBUG: u16 = 1 << 0;
+        // `access.rs` (`rdebug`/`set_rdebug`) and `vm.rs` rely on `env::DEBUG`
+        // matching `closure::DEBUG`.
+        const _: () = assert!(super::closure::DEBUG == DEBUG);
         /// robigo-rt's JIT routing watches the environment's bindings: an
         /// `unlockBinding` in it is counted (robigo-rtcore's
         /// `Cx::watched_changes`), as a binding of the compiler's entry
@@ -668,6 +679,7 @@ pub mod extra {
         pub const ESCAPED: u16 = 1 << 14;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
+            DEBUG as u64,
             WATCH_UNLOCK as u64,
             WATCH_WRITE as u64,
             CALL_LIVE as u64,
@@ -675,7 +687,7 @@ pub mod extra {
         ]));
     }
 
-    /// A symbol. Free: 2, 3, 5, 6, 8-12, 14.
+    /// A symbol. Free: 3, 5, 6, 8-12, 14.
     pub mod sym {
         /// robigo-rt's JIT routing watches the definitions of the method
         /// name the symbol is (`as.list.call`, ...: one cmp.R's S3
@@ -689,7 +701,27 @@ pub mod extra {
         /// (robigo-rtcore's `Cx::watched_changes`), as a write in base of
         /// a function-like value is under any name.
         pub const WATCH_BASE: u16 = 1 << 1;
-        const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, WATCH_DEF as u64, WATCH_BASE as u64]));
+        /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on. Bit 2
+        /// because bits 0 and 1 are the symbol watch bits.
+        pub const TRACE: u16 = 1 << 2;
+        const _: () = assert!(super::super::disjoint(&[
+            super::TYPE_BLIND as u64,
+            WATCH_DEF as u64,
+            WATCH_BASE as u64,
+            TRACE as u64
+        ]));
+    }
+
+    /// A primitive (`BUILTINSXP`, `SPECIALSXP`). Free: 3, 5, 6, 8-12, 14.
+    pub mod prim {
+        /// GNU R's RDEBUG (`sxpinfo.debug`).
+        pub const DEBUG: u16 = super::closure::DEBUG;
+        /// GNU R's RTRACE (`sxpinfo.trace`).
+        pub const TRACE: u16 = super::closure::TRACE;
+        /// GNU R's RSTEP (`sxpinfo.spare`).
+        pub const STEP: u16 = super::closure::STEP;
+        const _: () =
+            assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, DEBUG as u64, TRACE as u64, STEP as u64]));
     }
 
     /// A vector. Free: 0, 5, 6, 8-12, 14.

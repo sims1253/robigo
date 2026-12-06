@@ -785,7 +785,7 @@ unsafe fn typed_ok(b: &Built) -> bool {
         }
         Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
         Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
-        Op::SpecialFn => prim(i.c, &[SPECIALSXP]) && call(i.e, 0),
+        Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
         Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
         Op::ErrorCall => is(i.f, &[CHARSXP]),
         Op::Resume => is(i.e, &[LANGSXP, LISTSXP]),

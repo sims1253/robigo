@@ -264,10 +264,29 @@ cat("big-brace:", eval(big_blk), "\n")
 }
 
 /// Proves `ROBIGO_REF_EVAL=1` actually runs the reference AST path (not ignored)
-/// and checks GNU R semantics where `ref_eval` already handles cases the VM
-/// rejects (`for` over a factor, `if` on non-vector conditions).
+/// and checks GNU R semantics on `for` over a factor and `if` on non-vector
+/// conditions.
 #[test]
 fn ref_eval_activates_reference_path() {
+    let jit_script = r#"
+f <- function(x) { s <- 0L; for (i in 1:x) s <- s + i; s }
+cat(f(5L), f(5L), f(5L), "\n", sep = ",")
+"#;
+    let env = [("R_ENABLE_JIT", "3"), ("ROBIGO_JIT_STATS", "1")];
+    let vm_jit = run_expr(jit_script, false, &env);
+    let re_jit = run_expr(jit_script, true, &env);
+    assert!(vm_jit.status.success(), "vm jit_script failed: {}", String::from_utf8_lossy(&vm_jit.stderr));
+    assert!(re_jit.status.success(), "ref_eval jit_script failed: {}", String::from_utf8_lossy(&re_jit.stderr));
+    assert_eq!(String::from_utf8_lossy(&vm_jit.stdout), "15,15,15,\n");
+    assert_eq!(String::from_utf8_lossy(&re_jit.stdout), "15,15,15,\n");
+    let vm_err = String::from_utf8_lossy(&vm_jit.stderr);
+    let re_err = String::from_utf8_lossy(&re_jit.stderr);
+    assert!(vm_err.contains("V2 compiles 1: closures 1"), "expected VM JIT compile: {vm_err}");
+    assert!(
+        re_err.contains("V2 compiles 0: closures 0, loops 0") && re_err.contains("translations 0"),
+        "expected ROBIGO_REF_EVAL=1 to bypass VM/JIT: {re_err}"
+    );
+
     let factor_script = r#"
 res <- character()
 for (x in factor(c("b", "a", "b"))) res <- c(res, x)
@@ -275,7 +294,7 @@ cat(paste(res, collapse = ","), "\n", sep = "")
 "#;
     let vm = run_expr(factor_script, false, &[]);
     let re = run_expr(factor_script, true, &[]);
-    assert!(!vm.status.success(), "VM is expected to report factor-for as unimplemented");
+    assert_identical("factor-for", &vm, &re);
     assert!(re.status.success(), "ref_eval should iterate over factor labels: {}", String::from_utf8_lossy(&re.stderr));
     assert_eq!(String::from_utf8_lossy(&re.stdout), "b,a,b\n");
 

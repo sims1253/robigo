@@ -1315,7 +1315,7 @@ fn add_internal_restart(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) 
 /// `R_RestartToken`, which sends an error to the default handling) and the
 /// internal restart `cname`.
 // R: errors.c:R_InsertRestartHandlers
-fn insert_restart_handlers(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) -> RResult<()> {
+pub(crate) fn insert_restart_handlers(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) -> RResult<()> {
     check_restart_stacks(cx, c)?;
     cx.scope(|cx, s| {
         let opt = get_option1(cx, s, b"browser.error.handler")?;

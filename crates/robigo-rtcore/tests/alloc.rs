@@ -322,22 +322,23 @@ fn unique_mut_writes_in_place_unless_shared() {
 }
 
 #[test]
-fn unique_mut_of_a_traced_shared_vector_is_not_implemented_yet() {
+fn unique_mut_of_a_traced_shared_vector_duplicates_and_keeps_rtrace() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.scope(|cx, s| {
         let x = s.root(cx, cx.alloc_copy(&[1]).unwrap().finish());
+        let orig = x.bind(cx).sexp();
         let mut l = cx.alloc_vector::<Ref<'_>>(2).unwrap();
         l.set(0, x.bind(cx));
         l.set(1, x.bind(cx));
         s.root(cx, l.finish());
-        // SAFETY: a live object's header; RTRACE is `tracemem`'s bit.
-        unsafe {
-            let o = x.bind(cx).sexp();
-            o.set_extra(o.extra() | 2);
+        cx.set_rtrace(x.bind(cx), true);
+        {
+            let mut u = cx.unique_mut::<i32>(x).unwrap();
+            u.as_mut_slice()[0] = 42;
         }
-        let e = cx.unique_mut::<i32>(x).map(|_| ()).unwrap_err();
-        assert_eq!(error_message(cx, e), "robigo: 'tracemem' is not implemented yet");
+        assert_ne!(x.bind(cx).sexp(), orig);
+        assert!(x.bind(cx).rtrace());
     });
 }
 
@@ -593,4 +594,23 @@ fn a_panicking_old_state_leaves_the_new_one_installed() {
     assert_eq!(cx.ext::<Bomb>().map(|b| b.0), Some(2));
     assert_eq!(cx.ext::<u64>(), Some(&7));
     assert_eq!(cx.ext::<String>().map(|s| s.as_str()), Some("a third state"));
+}
+
+#[test]
+fn deep_duplicate_does_not_trace_nested_children() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let child = s.root(cx, cx.alloc_copy(&[1i32, 2]).unwrap().finish());
+        cx.set_rtrace(child.bind(cx), true);
+        let mut l = cx.alloc_vector::<Ref<'_>>(1).unwrap();
+        l.set(0, child.bind(cx));
+        let l = s.root(cx, l.finish());
+        let dup_out = s.out(cx);
+        let dup = dup_out.root();
+        cx.duplicate(l, dup_out).unwrap();
+        let dup_child = dup.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0);
+        assert_ne!(dup_child, child.bind(cx), "deep duplicate copies child");
+        assert!(!dup_child.rtrace(), "deep duplicate must not propagate RTRACE to nested children");
+    });
 }

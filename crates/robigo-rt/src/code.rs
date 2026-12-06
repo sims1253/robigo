@@ -231,7 +231,7 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::ClearRange => i.a <= i.b && i.b as usize <= nregs,
             Op::Move => reg(i.a) && reg(i.b),
             Op::ErrorCall => k(i.e) && k(i.f) && (i.c == 0 || k(i.c)),
-            Op::SpecialFn => reg(i.a) && k(i.e) && k(i.c),
+            Op::SpecialFn => (i.a == NO_REG || reg(i.a)) && k(i.e) && k(i.c),
             Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => reg(i.a) && reg(i.b) && k(i.e),
             Op::BaseGuard | Op::TopLoop => reg(i.a) && k(i.e) && tgt(i.target()),
             Op::StartSubset => reg(i.a) && reg(i.b) && k(i.e) && tgt(i.target()),
@@ -250,7 +250,12 @@ fn check(b: &Built) -> Result<(), Malformed> {
                     && kinds
                     && (i.g >= crate::ir::MATH_SQRT || (i.g as usize) < robigo_rtbuiltins::math::BC_MATH1.len())
             }
-            Op::Resume => reg(i.a) && (i.b == NO_REG || reg(i.b)) && k(i.e) && tgt(i.target()),
+            Op::Resume => {
+                reg(i.a)
+                    && (i.b == NO_REG || reg(i.b))
+                    && (i.e == NO_CONST || (k(i.e) && (i.c < 6 || i.c & 2 == 0 || k(i.c >> 2))))
+                    && tgt(i.target())
+            }
             Op::LoopResume => reg(i.a) && k(i.e) && (i.c == NO_CONST || (k(i.c) && k(i.b))) && tgt(i.target() + 1),
             Op::Switch => {
                 if !(reg(i.b) && k(i.e) && k(i.c)) {

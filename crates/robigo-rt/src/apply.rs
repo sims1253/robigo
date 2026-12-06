@@ -24,6 +24,13 @@ use std::ptr::NonNull;
 /// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
 pub unsafe fn special_fn(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, call: Sexp) -> RResult<()> {
+    if dst == crate::ir::NO_REG && !cx.any_fun_trace() {
+        return Ok(());
+    }
+    if cx.any_fun_trace() || dst == crate::ir::NO_REG {
+        // SAFETY: the caller's contract: `fun` and `call` are live.
+        return unsafe { crate::call::call_special_fn(cx, act, dst, fun, call) };
+    }
     // SAFETY: the caller's contract: `fun` and `call` are live.
     unsafe { call_special(cx, act, dst, fun, call) }
 }
@@ -441,47 +448,60 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
             } else {
                 crate::eval::eval(cx, head, rho, f)?;
             }
-            // the function's entry: eval's PROTECT(op), then evalList's result
-            // (a builtin), PROTECT(e) (a special) or the promised arguments (a
-            // closure)
-            cx.with_pp_excess(2, |cx| {
-                // SAFETY: a rooted object.
-                let t = unsafe { fr.bind(cx).sexp().typ() };
-                if t == SPECIALSXP || t == BUILTINSXP {
-                    // eval's check_stack_balance, `save` after PROTECT(op)
-                    // SAFETY: a rooted primitive of this isolate.
-                    let name = unsafe { prims::def(cx, fr.bind(cx).sexp()) }.name;
-                    let save = cx.pp_save(-1);
-                    if t == SPECIALSXP {
-                        apply_special(cx, call, fr, rho, out)?;
-                    } else {
-                        builtin_evallist(cx, call, fr, rho, out, false, None)?;
-                    }
-                    cx.check_stack_balance(name.as_bytes(), save);
-                    return Ok(());
-                }
-                match t {
-                    // the arguments from the call in rho, as promiseArgs makes
-                    // them; a call made at run time has no call site (no match
-                    // plan)
-                    CLOSXP => crate::args::apply(
-                        cx,
-                        call,
-                        fr,
-                        crate::args::Source::Site(crate::ir::NO_SITE, 0),
-                        None,
-                        rho,
-                        None,
-                        None,
-                        true,
-                        out,
-                    ),
-                    _ => Err(cx.error("attempt to apply non-function")),
-                }
-            })
+            apply_resolved(cx, call, fr, rho, out)
         })
     });
     cx.bc_restore(bc_saved);
     cx.set_eval_depth(depthsave);
     r
+}
+
+/// Apply an already-resolved function `fr` to `call` in `rho` (shared by
+/// [`eval_call`] and `debug::try_eval_debug_special` so an active binding
+/// returning a non-matching function is invoked only once).
+pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // R: eval.c:1223 (RTRACE on runtime-constructed calls, e.g. do.call;
+    // BUILTINSXP traces inside `builtin_evallist`).
+    let fr_ref = fr.bind(cx);
+    if fr_ref.rtrace() && matches!(fr_ref.sexptype(), SPECIALSXP | CLOSXP) {
+        crate::debug::trace_call(cx, call, rho, false)?;
+    }
+    // the function's entry: eval's PROTECT(op), then evalList's result
+    // (a builtin), PROTECT(e) (a special) or the promised arguments (a
+    // closure)
+    cx.with_pp_excess(2, |cx| {
+        // SAFETY: a rooted object.
+        let t = unsafe { fr.bind(cx).sexp().typ() };
+        if t == SPECIALSXP || t == BUILTINSXP {
+            // eval's check_stack_balance, `save` after PROTECT(op)
+            // SAFETY: a rooted primitive of this isolate.
+            let name = unsafe { prims::def(cx, fr.bind(cx).sexp()) }.name;
+            let save = cx.pp_save(-1);
+            if t == SPECIALSXP {
+                apply_special(cx, call, fr, rho, out)?;
+            } else {
+                builtin_evallist(cx, call, fr, rho, out, false, None)?;
+            }
+            cx.check_stack_balance(name.as_bytes(), save);
+            return Ok(());
+        }
+        match t {
+            // the arguments from the call in rho, as promiseArgs makes
+            // them; a call made at run time has no call site (no match
+            // plan)
+            CLOSXP => crate::args::apply(
+                cx,
+                call,
+                fr,
+                crate::args::Source::Site(crate::ir::NO_SITE, 0),
+                None,
+                rho,
+                None,
+                None,
+                true,
+                out,
+            ),
+            _ => Err(cx.error("attempt to apply non-function")),
+        }
+    })
 }

@@ -1,0 +1,21 @@
+addr_ok: TRUE 
+retracemem_same: TRUE 
+inplace_lines: 0 
+same_after_inplace: TRUE 
+[1] "tracemem[0xADDR -> 0xADDR]: eval eval eval.parent capture_tracemem "
+changed_after_shared_copy: TRUE 
+[1] "tracemem[0xADDR -> 0xADDR]: eval eval eval.parent capture_tracemem "
+changed_after_coerce: TRUE 
+[1] "tracemem[0xADDR -> 0xADDR]: mut_fn eval eval eval.parent capture_tracemem "
+[2] "tracemem[0xADDR -> 0xADDR]: mut_fn eval eval eval.parent capture_tracemem "
+untraced_is_null: TRUE 
+[1] "tracemem[<0xADDR> -> 0xADDR]: eval eval eval.parent capture_tracemem "
+retracemem_prev_was_null: TRUE 
+retracemem_now_traced: TRUE 
+tracing_off_lines: 0 
+[1] "argument must not be a function"
+[1] "cannot trace NULL"
+[1] "'tracemem' is not useful for promise and environment objects"
+[1] "argument must not be a function"
+[1] "argument must not be a function"
+[1] "invalid 'previous' argument"
