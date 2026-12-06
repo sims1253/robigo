@@ -184,6 +184,7 @@ impl Ref<'_> {
     }
 
     fn altstring_methods(self) -> AltstringMethods {
+        assert!(self.sexptype() == STRSXP, "robigo: ALTSTRING method access on a non-STRSXP ALTREP");
         let c = self.altrep_class();
         assert!(c.sexptype() == RAWSXP);
         // SAFETY: STRSXP ALTREP class method tables are AltstringMethods.
@@ -191,12 +192,17 @@ impl Ref<'_> {
     }
 
     fn altlist_methods(self) -> AltlistMethods {
+        assert!(self.sexptype() == VECSXP, "robigo: ALTLIST method access on a non-VECSXP ALTREP");
         let c = self.altrep_class();
         assert!(c.sexptype() == RAWSXP);
         // SAFETY: VECSXP ALTREP class method tables are AltlistMethods.
         unsafe { (c.sexp().std_data() as *const AltlistMethods).read() }
     }
     fn altnum_methods(self) -> AltnumMethods {
+        assert!(
+            matches!(self.sexptype(), INTSXP | REALSXP),
+            "robigo: numeric ALTREP method access on a non-INTSXP/REALSXP ALTREP"
+        );
         let c = self.altrep_class();
         assert!(c.sexptype() == RAWSXP);
         // SAFETY: INTSXP/REALSXP ALTREP class method tables are AltnumMethods.
@@ -204,10 +210,35 @@ impl Ref<'_> {
     }
 
     fn altlogical_methods(self) -> AltlogicalMethods {
+        assert!(self.sexptype() == LGLSXP, "robigo: ALTLOGICAL method access on a non-LGLSXP ALTREP");
         let c = self.altrep_class();
         assert!(c.sexptype() == RAWSXP);
         // SAFETY: LGLSXP ALTREP class method tables are AltlogicalMethods.
         unsafe { (c.sexp().std_data() as *const AltlogicalMethods).read() }
+    }
+}
+
+/// RAII guard for `Core::gc_inhibit`: decrements on return, `?`, or unwind.
+/// Holds `*const Isolate` (not `*mut Core`) so no `&mut Core` reference stays
+/// alive across `call_native6`.
+struct GcInhibit(*const crate::isolate::Isolate);
+
+impl GcInhibit {
+    /// # Safety
+    /// Caller holds `&mut Cx` (exclusive isolate capability); the guard must
+    /// not outlive `iso`.
+    unsafe fn enter(iso: &crate::isolate::Isolate) -> Self {
+        // SAFETY: exclusive `&mut Cx` capability; no other `&mut Core` is live.
+        unsafe { iso.core().gc_inhibit += 1 };
+        Self(iso as *const crate::isolate::Isolate)
+    }
+}
+
+impl Drop for GcInhibit {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is live for the guard's lifetime and no other
+        // `&mut Core` reference is live when the guard drops.
+        unsafe { (*self.0).core().gc_inhibit -= 1 };
     }
 }
 
@@ -521,7 +552,10 @@ impl Cx {
                 crate::Native6::Word(p) => p,
                 _ => unreachable!(),
             };
-            // SAFETY: `UnserializeEX` returned a live SEXP of this isolate.
+            if p == 0 {
+                return Err(self.error("the ALTREP class's UnserializeEX method returned NULL"));
+            }
+            // SAFETY: `UnserializeEX` returned a non-null live SEXP of this isolate.
             let r = unsafe { Ref::from_sexp(Sexp::from_ptr(p as *mut u8), self) };
             out.set(self, r);
             return Ok(());
@@ -534,8 +568,11 @@ impl Cx {
             crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
+        if p == 0 {
+            return Err(self.error("the ALTREP class's Unserialize method returned NULL"));
+        }
         let val = out.root();
-        // SAFETY: `Unserialize` returned a live SEXP of this isolate.
+        // SAFETY: `Unserialize` returned a non-null live SEXP of this isolate.
         let r = unsafe { Ref::from_sexp(Sexp::from_ptr(p as *mut u8), self) };
         out.set(self, r);
         // altrep_UnserializeEX_default: SET_ATTRIB(val, attr); SET_OBJECT(val, objf); SETLEVELS(val, levs);
@@ -568,14 +605,11 @@ impl Cx {
             return Err(self.error(&msg));
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
-        // SAFETY: single-threaded isolate capability `&mut Cx`; inhibit GC for
-        // the `Dataptr` callback and restore unconditionally on return or unwind.
-        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: single-threaded isolate capability `&mut Cx`; guard restores
+        // `gc_inhibit` on return, `?`, or unwind.
+        let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void *(*)(SEXP, Rboolean)`; `x` is rooted.
-        let res = unsafe { self.call_native6(f, [w, writeable as usize, 0, 0, 0, 0], 1, Ret6::Word) };
-        // SAFETY: matches the increment above.
-        unsafe { self.iso().core().gc_inhibit -= 1 };
-        let p = match res? {
+        let p = match unsafe { self.call_native6(f, [w, writeable as usize, 0, 0, 0, 0], 1, Ret6::Word) }? {
             crate::Native6::Word(p) => p as *mut c_void,
             _ => unreachable!(),
         };
@@ -734,21 +768,21 @@ impl Cx {
             return Err(self.error(&msg));
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
-        // SAFETY: single-threaded isolate capability `&mut Cx`; inhibit GC for
-        // the `Elt` callback and restore unconditionally on return or unwind.
-        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: single-threaded isolate capability `&mut Cx`; guard restores
+        // `gc_inhibit` on return, `?`, or unwind.
+        let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is rooted; result is a live CHARSXP.
-        let res = unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) };
-        // SAFETY: matches the increment above.
-        unsafe { self.iso().core().gc_inhibit -= 1 };
-        let r = match res? {
-            crate::Native6::Word(p) => {
-                // SAFETY: `Elt` returned a live CHARSXP pointer of this isolate.
-                unsafe { Sexp::from_ptr(p as *mut u8) }
-            }
+        let p = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
-        Ok(r)
+        drop(_gc);
+        if p == 0 {
+            let msg = error_in_class("Elt method returned NULL", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        // SAFETY: `Elt` returned a non-null live SEXP pointer of this isolate.
+        Ok(unsafe { Sexp::from_ptr(p as *mut u8) })
     }
 
     /// Safe wrapper over [`Self::altstring_elt`] writing the CHARSXP into `out`.
@@ -775,13 +809,11 @@ impl Cx {
         }
         let wx = x.bind(self).sexp().as_ptr() as usize;
         let wv = v.bind(self).sexp().as_ptr() as usize;
-        // SAFETY: single-threaded isolate capability `&mut Cx`.
-        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: single-threaded isolate capability `&mut Cx`; guard restores
+        // `gc_inhibit` on return, `?`, or unwind.
+        let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void (*)(SEXP, R_xlen_t, SEXP)`; `x` and `v` are rooted.
-        let res = unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) };
-        // SAFETY: matches the increment above.
-        unsafe { self.iso().core().gc_inhibit -= 1 };
-        res?;
+        unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) }?;
         Ok(())
     }
 
@@ -797,19 +829,21 @@ impl Cx {
             return Err(self.error(&msg));
         }
         let w = x.bind(self).sexp().as_ptr() as usize;
-        // SAFETY: single-threaded isolate capability `&mut Cx`.
-        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: single-threaded isolate capability `&mut Cx`; guard restores
+        // `gc_inhibit` on return, `?`, or unwind.
+        let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `SEXP (*)(SEXP, R_xlen_t)`; `x` is rooted.
-        let res = unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) };
-        // SAFETY: matches the increment above.
-        unsafe { self.iso().core().gc_inhibit -= 1 };
-        let r = match res? {
-            crate::Native6::Word(p) => {
-                // SAFETY: `Elt` returned a live SEXP of this isolate.
-                unsafe { Ref::from_sexp(Sexp::from_ptr(p as *mut u8), self) }
-            }
+        let p = match unsafe { self.call_native6(f, [w, i, 0, 0, 0, 0], 1, Ret6::Word) }? {
+            crate::Native6::Word(p) => p,
             _ => unreachable!(),
         };
+        drop(_gc);
+        if p == 0 {
+            let msg = error_in_class("Elt method returned NULL", x.bind(self));
+            return Err(self.error(&msg));
+        }
+        // SAFETY: `Elt` returned a non-null live SEXP of this isolate.
+        let r = unsafe { Ref::from_sexp(Sexp::from_ptr(p as *mut u8), self) };
         out.set(self, r);
         Ok(())
     }
@@ -827,13 +861,11 @@ impl Cx {
         }
         let wx = x.bind(self).sexp().as_ptr() as usize;
         let wv = v.bind(self).sexp().as_ptr() as usize;
-        // SAFETY: single-threaded isolate capability `&mut Cx`.
-        unsafe { self.iso().core().gc_inhibit += 1 };
+        // SAFETY: single-threaded isolate capability `&mut Cx`; guard restores
+        // `gc_inhibit` on return, `?`, or unwind.
+        let _gc = unsafe { GcInhibit::enter(self.iso()) };
         // SAFETY: `f` is `void (*)(SEXP, R_xlen_t, SEXP)`; `x` and `v` are rooted.
-        let res = unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) };
-        // SAFETY: matches the increment above.
-        unsafe { self.iso().core().gc_inhibit -= 1 };
-        res?;
+        unsafe { self.call_native6(f, [wx, i, wv, 0, 0, 0], 0b101, Ret6::Word) }?;
         Ok(())
     }
 
@@ -1035,8 +1067,12 @@ impl Cx {
             }
             STRSXP => self.scope(|cx, s| {
                 let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(x, i, o))?;
+                if ch.bind(cx).as_char().is_none() {
+                    let msg = error_in_class("Elt method returned a non-CHARSXP", x.bind(cx));
+                    return Err(cx.error(&msg));
+                }
                 cx.build(out, |cx| {
-                    let c = ch.bind(cx).as_char().expect("ALTSTRING_ELT must return a CHARSXP");
+                    let c = ch.bind(cx).as_char().unwrap();
                     let mut v = cx.alloc_vector::<crate::Char<'_>>(1)?;
                     v.set(0, c);
                     Ok(v.finish().into())
@@ -1111,7 +1147,11 @@ impl Cx {
                                 _ => unreachable!(),
                             };
                             if got == 0 {
-                                break;
+                                let msg = error_in_class(
+                                    "Get_region returned 0 before all requested elements were read",
+                                    x.bind(self),
+                                );
+                                return Err(self.error(&msg));
                             }
                             let got = got.min(want);
                             for slot in &buf[..got] {

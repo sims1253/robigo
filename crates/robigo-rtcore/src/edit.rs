@@ -74,23 +74,24 @@ impl Cx {
     #[cold]
     #[inline(never)]
     fn package_altrep_duplicate(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<()> {
-        let handled = self.scope(|cx, s| {
+        self.scope(|cx, s| {
             let o = s.out(cx);
             let r = o.root();
             if cx.altrep_duplicate_ex(x, deep, o)? {
                 out.set(cx, r.bind(cx));
-                return Ok(true);
+                return Ok(());
             }
-            let (t, has_attr, is_obj, is_s4) = {
-                let xv = x.bind(cx);
-                (xv.sexptype(), xv.attrib().is_some(), xv.is_object(), xv.is_s4())
-            };
+            let t = x.bind(cx).sexptype();
             let res = s.capture(cx, |cx, o2| cx.altrep_to_std_vec(x, true, o2))?;
             if deep && matches!(t, VECSXP | EXPRSXP) {
                 cx.deep_elements(res)?;
             }
-            if has_attr {
-                let attr = s.root(cx, x.bind(cx).attrib().unwrap());
+            let attr = x.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP).map(|a| s.root(cx, a));
+            let (is_obj, is_s4) = {
+                let xv = x.bind(cx);
+                (xv.is_object(), xv.is_s4())
+            };
+            if let Some(attr) = attr {
                 let dup_attr =
                     s.capture(cx, |cx, o2| if deep { cx.duplicate(attr, o2) } else { cx.shallow_duplicate(attr, o2) })?;
                 cx.set_attrib_list(res, dup_attr);
@@ -98,10 +99,8 @@ impl Cx {
             cx.set_object_bit(res, is_obj);
             cx.set_s4_bit(res, is_s4);
             out.set(cx, res.bind(cx));
-            Ok(false)
-        })?;
-        let _ = handled;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn shallow_duplicate_inner(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
