@@ -499,7 +499,7 @@ fn alloc_real_int_binary<'g>(
         };
         if r.is_nan() { k::real_op(op, a, b, x_dest) } else { r }
     };
-    let to_f64 = |iv: i32| if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+    let to_f64 = k::int_to_real;
     match (x, y) {
         (RealArg::Int(xs), RealArg::Real(ys))
             if xs.len() == n && ys.len() == 1 && k::scalar_needs_no_repair(op, ys[0]) =>

@@ -373,6 +373,10 @@ fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
                 }
             }
         } else {
+            // Callers guarantee `times.iter().sum::<usize>() >= len` (rep_dflt sums
+            // `times` when `nt > 1`; rep2_counts returns the sum), so the fills below
+            // cover `dst[..len]` without leaving trailing zeroes.
+            debug_assert!(times.iter().sum::<usize>() >= len);
             let mut pos = 0;
             let mut k = 0;
             if let Some(src) = v.dataptr_or_null() {
