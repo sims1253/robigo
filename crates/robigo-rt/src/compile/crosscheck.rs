@@ -258,6 +258,9 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
                 vis = if i.g != 0 { 1 } else { 2 };
                 j += 1;
             }
+            // (a `{` block's srcref save/restore, dropped by the normal
+            // form: it neither jumps nor defines a value the way out reads)
+            Op::SetSrcref => j += 1,
             _ => return None,
         }
     }

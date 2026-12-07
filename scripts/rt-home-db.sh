@@ -16,9 +16,10 @@
 #                        installed as library/base/R/base
 #   base-mkdesc          base's description installed by R
 #   tools-mklazycomp     makeLazyLoading("tools") (tools.rdb, .rdx)
-#   vdesc, vns           Meta/package.rds and Meta/nsInfo.rds of base,
-#                        tools, compiler, datasets and utils
-# Not run: the R target's dictionaries.
+#   vdesc, vns           Meta/package.rds and Meta/nsInfo.rds of all base
+#                        packages
+#   bib, dict, NEWS      share/bibliographies, share/dictionaries, doc/NEWS.rds
+#   docs                 Rdobjects, package metadata, and help indices
 # The tree is rebuilt when the source tree, this script or the binary
 # changes (the stamp holds the three).
 #   scripts/rt-home-db.sh --robigo-rt BIN [DIR]   # default .robigo/rt-home-db
@@ -90,6 +91,9 @@ whole() {
            "$out/library/parallel/R/parallel.rdb" "$out/library/parallel/R/parallel.rdx" \
            "$out/library/datasets/data/Rdata.rdb" "$out/library/datasets/data/Rdata.rdx" \
            "$out/library/datasets/Meta/data.rds" \
+           "$out/doc/NEWS.rds" \
+           "$out/library/base/help/base.rdb" \
+           "$out/library/datasets/help/datasets.rdb" \
            "$out/bin/Rscript"; do
     [ -f "$f" ] && [ -s "$f" ] || return 1
   done
@@ -116,9 +120,10 @@ cp "$bin" "$tmp/bin/robigo-rt"
   { echo "rt-home-db.sh: $bin changed while the tree was being built" >&2; exit 1; }
 lib=$tmp/lib/robigo/library
 version=4.6.2
+base_pkgs="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel"
 # each package's configured DESCRIPTION (DESCRIPTION.in, config.status's),
 # the build directory's that mkdesc reads
-for p in base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel; do
+for p in $base_pkgs; do
   mkdir -p "$tmp/src/$p"
   cp "$lib/$p/DESCRIPTION" "$tmp/src/$p/DESCRIPTION"
 done
@@ -256,22 +261,23 @@ done
 # files as RDS
 (cd "$tmp/src/base" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
   rexe rdb RT_OUT="$lib/base" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel")' |
-  rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
+echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
+  rexe rdb RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
 rm -f "$lib/tools/Meta/nsInfo.rds"
-echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel")' |
-  rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
+echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
+  rexe rdb RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
 # R: src/library/Makefile.in docs (Rdobjects, metadata, help-indices) for all base packages
 echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.install_package_Rd_objects(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
-  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=NULL LC_ALL=C
 echo 'tools:::.vinstall_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
-  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=tools LC_ALL=C
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
 echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.writePkgIndices(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
-  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=utils LC_ALL=C
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=utils LC_ALL=C
 [ -s "$lib/datasets/Meta/data.rds" ] || { echo "rt-home-db.sh: .vinstall_package_indices wrote no Meta/data.rds" >&2; exit 1; }
 [ -s "$lib/base/help/base.rdb" ] || { echo "rt-home-db.sh: .install_package_Rd_objects wrote no base/help/base.rdb" >&2; exit 1; }
 # Keep demo/ mtime >= R/ mtime (as GNU R's install does; utils/filetest checks `-nt R demo`)
 for pkg in base grDevices graphics stats; do
+  [ -d "$lib/$pkg/demo" ] || { echo "rt-home-db.sh: no demo/ for $pkg (rt-home.sh copied none)" >&2; exit 1; }
   touch "$lib/$pkg/demo"
 done
 # where the tree was built, which its databases record (.Library, the

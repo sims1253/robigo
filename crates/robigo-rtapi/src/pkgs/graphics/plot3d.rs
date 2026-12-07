@@ -14,7 +14,7 @@ use super::helpers::{
 };
 use super::par::process_inline_pars;
 use crate::graphics::abi::{GEDevDesc, LTY_DOTTED, LTY_SOLID, R_TRANWHITE, r_alpha};
-use crate::graphics::axis_contour::{g_pretty_impl, trace_contour_level_pub};
+use crate::graphics::axis_contour::{g_pretty_impl, grid_atom, trace_contour_level_pub};
 use crate::graphics::devices::current_device_impl;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, RResult, Root, Sexp};
@@ -392,6 +392,7 @@ pub fn c_contour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
         let colsave = unsafe { (*gpptr(cx, dd)?).col };
         g_mode(cx, 1, dd)?;
 
+        let atom = grid_atom(&z);
         for (k, &lvl) in levels.iter().enumerate() {
             if !lvl.is_finite() {
                 continue;
@@ -406,7 +407,7 @@ pub fn c_contour(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
                     gp.cex = labcex * gp.cexbase;
                 }
             }
-            let paths = trace_contour_level_pub(&x, &y, &z, nx, ny, lvl);
+            let paths = trace_contour_level_pub(&x, &y, &z, nx, ny, lvl, atom);
             let lab_str: Option<String> = if draw_labels && nlab > 0 {
                 labels.bind(cx).as_vector::<Char<'_>>().and_then(|sv| {
                     let ch = sv.get(k % nlab);

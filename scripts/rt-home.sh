@@ -436,6 +436,8 @@ chmod +x "$tmp/bin/Rscript"
 cat > "$tmp/bin/pager" <<'PAGERWRAPPER'
 #!/bin/sh
 pager=${PAGER:-cat}
+# unquoted on purpose (src/scripts/pager.in parity): PAGER may carry arguments
+# ("less -R"); metacharacters/missing programs surface as shell errors, not cat.
 command -v ${pager%% *} >/dev/null 2>&1 || pager=cat
 if test -n "${1:-}"; then
   exec $pager < "$1"

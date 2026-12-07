@@ -93,20 +93,21 @@ fn gl_pretty(cx: &mut Cx, ul: &mut f64, uh: &mut f64, n: &mut i32) -> RResult<()
 
 fn fmt_g(spec: &[u8], x: f64) -> String {
     if x.is_nan() {
-        return "NaN".to_string();
+        return "nan".to_string();
     }
     if !x.is_finite() {
         return if x.is_sign_negative() { "-inf" } else { "inf" }.to_string();
     }
     let mut b = Vec::new();
-    robigo_text::printf::Spec::parse(spec).unwrap().double(&mut b, x);
+    match robigo_text::printf::Spec::parse(spec) {
+        Some(s) => s.double(&mut b, x),
+        None => return format!("{x}"),
+    }
     String::from_utf8_lossy(&b).into_owned()
 }
 
-/// Marching squares contour line tracing on a regular `(nx, ny)` grid.
-// R: plot3d.c:contourLines / contour-common.h
-fn trace_contour_level(x: &[f64], y: &[f64], z: &[f64], nx: usize, ny: usize, level: f64) -> Vec<(Vec<f64>, Vec<f64>)> {
-    // R: plot3d.c:207 — atom = 1e-3 * (zmax - zmin)
+// R: plot3d.c:188-207 — atom = 1e-3 * (zmax - zmin)
+pub(crate) fn grid_atom(z: &[f64]) -> f64 {
     let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
     for &v in z {
         if v.is_finite() {
@@ -118,7 +119,20 @@ fn trace_contour_level(x: &[f64], y: &[f64], z: &[f64], nx: usize, ny: usize, le
             }
         }
     }
-    let atom = if zmin.is_finite() && zmax.is_finite() { 1e-3 * (zmax - zmin) } else { 0.0 };
+    if zmin.is_finite() && zmax.is_finite() { 1e-3 * (zmax - zmin) } else { 0.0 }
+}
+
+/// Marching squares contour line tracing on a regular `(nx, ny)` grid.
+// R: plot3d.c:contourLines / contour-common.h
+fn trace_contour_level(
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    nx: usize,
+    ny: usize,
+    level: f64,
+    atom: f64,
+) -> Vec<(Vec<f64>, Vec<f64>)> {
     // Collect undirected segments from each cell (i, j) where all 4 corners are finite.
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let interp = |v0: f64, v1: f64, c0: f64, c1: f64| -> f64 {
@@ -494,8 +508,9 @@ pub(crate) fn trace_contour_level_pub(
     nx: usize,
     ny: usize,
     level: f64,
+    atom: f64,
 ) -> Vec<(Vec<f64>, Vec<f64>)> {
-    trace_contour_level(x, y, z, nx, ny, level)
+    trace_contour_level(x, y, z, nx, ny, level, atom)
 }
 
 entry! {
@@ -531,7 +546,6 @@ entry! {
         }
         // SAFETY: caller's pointers.
         let (mut mn, mut mx, mut nd) = unsafe { (*min, *max, *n) };
-        let _ = axis;
         g_axis_pars_impl(cx, &mut mn, &mut mx, &mut nd, log != 0, axis)?;
         // SAFETY: caller's pointers.
         unsafe {
@@ -585,12 +599,13 @@ entry! {
             return Err(cx.error("invalid 'x', 'y', or 'z' dimensions in contourLines"));
         }
 
+        let atom = grid_atom(&z);
         let mut all_lines: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::new();
         for &lvl in &levels {
             if !lvl.is_finite() {
                 continue;
             }
-            for (xs, ys) in trace_contour_level(&x, &y, &z, nx, ny, lvl) {
+            for (xs, ys) in trace_contour_level(&x, &y, &z, nx, ny, lvl, atom) {
                 all_lines.push((lvl, xs, ys));
             }
         }
