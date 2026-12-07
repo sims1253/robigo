@@ -1701,7 +1701,10 @@ impl<'g> State<'g> {
                 } else if all_na && strs.is_some_and(|v| v.get(i) == cx.na_string()) {
                     buf.extend_from_slice(b"NA_character_");
                 } else if t == REALSXP && scompat {
-                    return Err("robigo: deparse with control \"S_compatible\" is not implemented yet".into());
+                    // R: deparse.c:1771-1774, printutils.c:EncodeReal2
+                    let x = reals.unwrap().get(i);
+                    let f = format_real(&[x], 0, &self.pp);
+                    encode_real2(&mut buf, x, f, &self.pp);
                 } else if t == RAWSXP {
                     encode_raw(&mut buf, vector.as_vector::<u8>().unwrap().get(i), b"0x");
                 } else if matches!(t, REALSXP | CPLXSXP) && self.opts & (HEXNUMERIC | DIGITS17) != 0 {
@@ -1928,6 +1931,34 @@ fn usable_nice_names<'g>(cx: &'g Cx, nm: &Names<'g>, is_atomic: bool) -> bool {
 // R: printutils.c:EncodeElement0
 pub fn encode_element(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, pp: &PrintParams, out: &mut Vec<u8>) {
     encode_element0(cx, x, i, quote, b".", pp, out);
+}
+
+/// `EncodeReal2(x, w, d, e)`: S-compatible real formatting (`%#w.df` / `%#w.de`).
+// R: printutils.c:EncodeReal2
+fn encode_real2(out: &mut Vec<u8>, x: f64, fmt: robigo_text::num::RealFormat, pp: &PrintParams) {
+    let x = if x == 0.0 { 0.0 } else { x };
+    let w = (fmt.w.max(0) as usize).min(999);
+    if !x.is_finite() {
+        let s: &[u8] = if is_na(x) {
+            pp.na_string.bytes()
+        } else if x.is_nan() {
+            b"NaN"
+        } else if x > 0.0 {
+            b"Inf"
+        } else {
+            b"-Inf"
+        };
+        let pad = w.saturating_sub(s.len());
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.extend_from_slice(s);
+    } else {
+        let spec = if fmt.e != 0 {
+            if fmt.d != 0 { format!("%#{w}.{}e", fmt.d) } else { format!("%{w}.{}e", fmt.d) }
+        } else {
+            format!("%#{w}.{}f", fmt.d)
+        };
+        robigo_text::printf::Spec::parse(spec.as_bytes()).unwrap().double(out, x);
+    }
 }
 
 /// `EncodeElement0(x, indx, quote, dec)` with explicit decimal separator `dec`.

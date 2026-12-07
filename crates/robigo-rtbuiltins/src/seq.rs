@@ -590,6 +590,13 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
             let nr = rep4(cx, xn, &times, len, each, &none)?;
             a.install(Attr { tag: cx.sym(RSym::Names), value: nr });
         }
+        // R: seq.c:do_rep (_S4_rep_keepClass)
+        if xv.is_s4() {
+            if let Some(cl) = attr::get_value(xv, b"class") {
+                a.set_class(cx.sym(RSym::Class), Some(cl));
+            }
+            a.set_s4();
+        }
         rep4(cx, xv, &times, len, each, &a)
     })
 }
@@ -670,6 +677,13 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     cx.build(out, |cx| {
         let sv = s.bind(cx);
         let mut a = Attrs::new();
+        // R: seq.c:do_rep_int (_S4_rep_keepClass)
+        if sv.is_s4() {
+            if let Some(cl) = attr::get_value(sv, b"class") {
+                a.set_class(cx.sym(RSym::Class), Some(cl));
+            }
+            a.set_s4();
+        }
         if inherits(sv, b"factor") {
             let ordered = inherits(sv, b"ordered");
             let mut tmp = cx.alloc_vector::<Char<'_>>(if ordered { 2 } else { 1 })?;
@@ -807,6 +821,13 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
             return Ok(Built::done(if na > 0 { xlengthgets(cx, sv, na)? } else { sv }));
         }
         let mut a = Attrs::new();
+        // R: seq.c:do_rep_len (_S4_rep_keepClass)
+        if sv.is_s4() {
+            if let Some(cl) = attr::get_value(sv, b"class") {
+                a.set_class(cx.sym(RSym::Class), Some(cl));
+            }
+            a.set_s4();
+        }
         if inherits(sv, b"factor") {
             let mut tmp = cx.alloc_vector::<Char<'_>>(if inherits(sv, b"ordered") { 2 } else { 1 })?;
             if inherits(sv, b"ordered") {

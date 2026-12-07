@@ -344,7 +344,8 @@ pub fn do_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             Some(v) => {
                 let name = robigo_rtbuiltins::coerce::text(v.get(0)).bytes().to_vec();
                 let sym = cx.install_rooted(s, &name)?;
-                s.capture(cx, |cx, o| cx.find_fun3(sym, env, Some(call), o))?
+                // R: builtin.c:do_args calls findFun(s, rho) (context call, not .Internal's)
+                s.capture(cx, |cx, o| cx.find_fun3(sym, env, None, o))?
             }
             None => s.root(cx, a0),
         };

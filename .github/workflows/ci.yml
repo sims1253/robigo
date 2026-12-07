@@ -1639,7 +1639,7 @@ jobs:
           # every corpus runs; the step fails if any regressed
           failed=0
           for c in gnur-tests gnur-examples gnur-demos r-intro; do
-            python3 scripts/corpus.py run "$c" --runtime rt --robigo dist/robigo-rt --jobs "$(nproc)" \
+            python3 scripts/corpus.py run "$c" --runtime rt --robigo dist/robigo-rt --jobs "$(nproc)" --net-fixture \
               | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
           done
           exit "$failed"

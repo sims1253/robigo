@@ -1496,23 +1496,25 @@ pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             let cx: &Cx = cx;
             let mut ans = Vec::with_capacity(n);
             // the components' data, read once (valid_posixlt coerced them;
-            // nothing in the loop allocates or runs R code)
+            // nothing in the loop allocates or runs R code). Use Vector::get
+            // so unexpanded ALTREP components (e.g. CompactIntseq) work without
+            // materializing.
             let secs_of = match comps[0].bind(cx).view() {
-                View::Real(v) => v.as_slice().unwrap(),
+                View::Real(v) => v,
                 _ => unreachable!("coerced"),
             };
             // the integer components mktime reads, with their positions
             // (wday and yday, 6 and 7, it ignores)
             let int_of = |k: usize| match comps[k].bind(cx).view() {
-                View::Int(v) => (v.as_slice().unwrap(), k),
+                View::Int(v) => (v, k),
                 _ => unreachable!("coerced"),
             };
             let [min_of, hour_of, mday_of, mon_of, year_of, isdst_of] = [1, 2, 3, 4, 5, 8].map(int_of);
             for i in 0..n {
                 // element i % nlen[k] (no division for a full-length one)
                 let at = |k: usize| if nlen[k] == n { i } else { i % nlen[k] };
-                let int = |(v, k): (&[i32], usize)| v[at(k)];
-                let secs = secs_of[at(0)];
+                let int = |(v, k): (robigo_rtcore::Vector<'_, i32>, usize)| v.get(at(k));
+                let secs = secs_of.get(at(0));
                 let fsecs = secs.floor();
                 let mut tm = Tm {
                     // avoid (int) NAN
@@ -2269,25 +2271,26 @@ pub fn do_balance_posixlt<const OP: u8>(
         let mut gmtoff_out: Vec<i32> = if have_11 { Vec::with_capacity(n) } else { Vec::new() };
 
         {
-            let sec_in = comps[0].bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
-            let int_in: [&[i32]; 8] = std::array::from_fn(|k| comps[k + 1].bind(cx).as_ints().unwrap());
+            let sec_in = comps[0].bind(cx).as_vector::<f64>().unwrap();
+            let int_in: [robigo_rtcore::Vector<'_, i32>; 8] =
+                std::array::from_fn(|k| comps[k + 1].bind(cx).as_vector::<i32>().unwrap());
             let zone_in = if have_10 { Some(comps[9].bind(cx).as_vector::<Char<'_>>().unwrap()) } else { None };
-            let gmtoff_in = if have_11 { Some(comps[10].bind(cx).as_ints().unwrap()) } else { None };
+            let gmtoff_in = if have_11 { Some(comps[10].bind(cx).as_vector::<i32>().unwrap()) } else { None };
 
             for i in 0..n {
-                let secs = sec_in[i % nlen[0]];
+                let secs = sec_in.get(i % nlen[0]);
                 let fsecs = secs.floor();
                 let mut tm = Tm {
                     sec: if secs.is_finite() { c_int(fsecs) } else { NA_INTEGER },
-                    min: int_in[0][i % nlen[1]],
-                    hour: int_in[1][i % nlen[2]],
-                    mday: int_in[2][i % nlen[3]],
-                    mon: int_in[3][i % nlen[4]],
-                    year: int_in[4][i % nlen[5]],
-                    wday: int_in[5][i % nlen[6]],
-                    yday: int_in[6][i % nlen[7]],
-                    isdst: int_in[7][i % nlen[8]],
-                    gmtoff: gmtoff_in.map_or(NA_INTEGER, |g| g[i % nlen[10]]) as i64,
+                    min: int_in[0].get(i % nlen[1]),
+                    hour: int_in[1].get(i % nlen[2]),
+                    mday: int_in[2].get(i % nlen[3]),
+                    mon: int_in[3].get(i % nlen[4]),
+                    year: int_in[4].get(i % nlen[5]),
+                    wday: int_in[5].get(i % nlen[6]),
+                    yday: int_in[6].get(i % nlen[7]),
+                    isdst: int_in[7].get(i % nlen[8]),
+                    gmtoff: gmtoff_in.map_or(NA_INTEGER, |g| g.get(i % nlen[10])) as i64,
                 };
                 let zslice = zone_in.map(|z| {
                     let b = z.get(i % nlen[9]).bytes();

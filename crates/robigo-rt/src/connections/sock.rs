@@ -318,6 +318,15 @@ fn socket_listen(port: i32) -> Option<OwnedFd> {
     Some(sock)
 }
 
+/// Reverse-resolve a peer socket address to its hostname, or `"unknown"`.
+// R: modules/internet/sock.c:Sock_listen (gethostbyaddr)
+pub fn peer_hostname(addr: std::net::SocketAddr) -> String {
+    match addr {
+        std::net::SocketAddr::V4(v4) => peer_name(&inet_addr(*v4.ip(), i32::from(v4.port()))),
+        std::net::SocketAddr::V6(_) => "unknown".to_string(),
+    }
+}
+
 fn peer_name(addr: &libc::sockaddr_in) -> String {
     let mut host = [0 as libc::c_char; 256];
     // SAFETY: `addr` and `host` are live with their stated sizes.
