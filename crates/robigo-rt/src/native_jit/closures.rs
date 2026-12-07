@@ -235,6 +235,7 @@ pub(crate) unsafe fn probe_pure_callee(
 ///
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
+#[cold]
 pub(crate) unsafe fn compile_pure_callee(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -1069,6 +1070,7 @@ struct ClosurePlan {
 ///
 /// # Safety
 /// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
+#[cold]
 unsafe fn analyze_ast_apply_closure(
     cx: &Cx,
     fun: Sexp,
@@ -1131,6 +1133,7 @@ unsafe fn analyze_ast_apply_closure(
 
 /// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
 /// native Cranelift code with the standard 5-arg `ClosureFn` ABI.
+#[cold]
 #[allow(clippy::too_many_arguments)]
 fn compile_ast_apply_closure(
     inner: &mut super::EngineInner,
@@ -1232,6 +1235,7 @@ fn compile_ast_apply_closure(
 }
 
 /// Analyze a `Profile::Bc` closure body for Tier 1 native compilation.
+#[cold]
 unsafe fn analyze_closure(
     cx: &Cx,
     fun: Sexp,
@@ -1942,6 +1946,7 @@ fn cl_type(ty: JType) -> Type {
 }
 
 /// Compile `plan` into a native Cranelift function.
+#[cold]
 unsafe fn compile_closure(
     inner: &mut super::EngineInner,
     cx: &Cx,
