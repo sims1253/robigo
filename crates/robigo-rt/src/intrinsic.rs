@@ -88,8 +88,9 @@ fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g
 /// Returns `Ok(None)` when handled (having written the result into `out`), or
 /// `Ok(Some(out))` to fall through to the ordinary R closure call.
 ///
-/// Called from `args::apply_out_of_line` only when `op`'s enclosure is
-/// `base_namespace`.
+/// Called from `args::apply_out_of_line` when `NO_INTRINSIC` is not yet set on
+/// `op`. Non-base closures are stamped with `NO_INTRINSIC` on first call so
+/// subsequent calls pay a single bit test with no `CLOENV` load.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -103,6 +104,14 @@ pub(crate) fn try_base_intrinsic<'s>(
     supplied: Option<&S3Vars<'_>>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
+    let op_sexp = op.bind(cx).sexp();
+    // SAFETY: `op_sexp` is a live rooted CLOSXP; `tag()` is its `CLOENV`.
+    if unsafe { op_sexp.tag() } != cx.base_namespace().sexp() {
+        // SAFETY: `op_sexp` is a live rooted CLOSXP; a non-base closure cannot
+        // be one of base's built-in closures, so stamp `NO_INTRINSIC` once.
+        unsafe { op_sexp.set_extra(op_sexp.extra() | extra::closure::NO_INTRINSIC) };
+        return Ok(Some(out));
+    }
     if supplied.is_some() || cx.any_debug_or_fun_trace() {
         return Ok(Some(out));
     }
@@ -110,7 +119,6 @@ pub(crate) fn try_base_intrinsic<'s>(
     if st.ref_eval || st.materialize.get() {
         return Ok(Some(out));
     }
-    let op_sexp = op.bind(cx).sexp();
     // SAFETY: `op_sexp` is a live rooted CLOSXP.
     if unsafe { op_sexp.extra() } & extra::closure::DEBUG_BITS != 0 {
         return Ok(Some(out));
