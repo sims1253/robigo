@@ -7,10 +7,10 @@
     scripts/ci-select.py ... --github-output          # also write $GITHUB_OUTPUT
 
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
-mode). The result is `full` (run every job the event would normally run),
+mode). The result is `full` (run every job the event would normally run) or
 `light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
-perf, and the `rt` jobs) or `rt` (`light` plus the `rt` jobs). lint and miri
-always run. The pass/fail rules of every gate are unchanged.
+perf, and the `rt` jobs). lint and miri run on every non-stacked selection.
+The pass/fail rules of every gate are unchanged.
 
 Fail-safe: the run is `full` unless this is a pull request AND the changed
 paths could be listed AND every changed path matches a rule. An unmatched
@@ -62,7 +62,7 @@ def glob_re(pattern):
 
 
 # From least to most work: a diff gets the most demanding mode any of its paths asks for.
-MODES = ("light", "rt", "full")
+MODES = ("light", "full")
 
 
 def load(path=CONFIG):
@@ -85,7 +85,7 @@ def decide(paths, rules):
     """(mode, runtime, [(path, rule name or None)]).
 
     `runtime` is true when any matched path can change the binary's behaviour
-    (crates, rlib, Cargo, toolchain). On a full result caused by an unmatched
+    (crates, Cargo, toolchain). On a full result caused by an unmatched
     path or an empty diff, `runtime` is true (fail safe).
     """
     rows, mode, runtime, unmatched = [], "light", False, False
@@ -134,8 +134,6 @@ def summary(mode, why, rows, stacked=None):
     elif mode == "full":
         run = f"{heavy}, rt, {always}"
         skip = "nothing"
-    elif mode == "rt":
-        run, skip = f"rt, {always}", heavy
     else:
         run, skip = always, f"{heavy} and rt"
     lines = [f"### CI jobs: {mode}", "", why, "", f"- **run:** {run}", f"- **skip:** {skip}", ""]
@@ -163,7 +161,7 @@ def main():
     ap.add_argument("--github-output", action="store_true")
     a = ap.parse_args()
 
-    mode, runtime, rows, why = "full", True, [], ""
+    mode, rows, why = "full", [], ""
     try:
         rules = load(a.config)
         if a.changed is not None:
@@ -178,17 +176,15 @@ def main():
         if paths is None:
             why = f"Event `{a.event}` always runs every job (main records the full history)."
         else:
-            mode, runtime, rows = decide(paths, rules)
+            mode, _, rows = decide(paths, rules)
             why = {
                 "full": "No narrowing applies: the diff is empty, a path can change the binary or a gate, "
                         "or a path no rule covers.",
                 "light": "Every changed path is a file no CI job reads (docs, repo metadata or hooks); "
                          "build-dependent heavy jobs are skipped.",
-                "rt": "Every changed path is in G3's runtime crates or tests (or a file no CI job reads), "
-                      "which the robigo binary does not link: the `rt` job runs and the heavy jobs are skipped.",
             }[mode]
     except Exception as e:  # fail safe: run everything
-        mode, runtime, rows = "full", True, []
+        mode, rows = "full", []
         why = f"Selection failed ({e}); running every job."
         print(f"ci-select: {e}", file=sys.stderr)
 

@@ -48,19 +48,26 @@ fn private_home() -> &'static Path {
             })
             .unwrap_or_else(|| "test".into());
         let prefix = format!("robigo-cli-test-home-{name}");
-        try_unique_dir(&std::env::temp_dir(), &prefix)
-            .unwrap_or_else(|_| try_unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), &prefix).unwrap())
+        try_unique_dir(&std::env::temp_dir(), &prefix).unwrap_or_else(|_| {
+            try_unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), &prefix)
+                .unwrap_or_else(|e| panic!("making the private test home in {}: {e}", env!("CARGO_TARGET_TMPDIR")))
+        })
     })
 }
 
 fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = std::path::absolute(parent)?;
     let pid = std::process::id();
     for n in 0u32.. {
         let d = parent.join(format!("{prefix}-{pid}-{n}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&d) {
             Ok(()) => {
+                #[cfg(unix)]
                 std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
                 return Ok(d);
             }
@@ -120,19 +127,29 @@ fn make_db_tree(key: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir))
 }
 
-/// `Command::new(bin)` configured with `ROBIGO_RT_CHECKOUT` pointing at
-/// `bin`'s database tree, a private `HOME`, and caller `USER_VARS` stripped.
-pub fn command(bin: &Path) -> Command {
-    let checkout = ensure_db_tree(bin);
-    let mut cmd = Command::new(bin);
-    cmd.env("ROBIGO_RT_CHECKOUT", checkout).env("HOME", private_home());
+/// Apply test isolation to `cmd`: set a private `HOME`, strip caller
+/// `USER_VARS`, and preserve `ROBIGO_RESEARCH_CACHE` from the caller's `HOME`
+/// so GNU R's cached sources stay reachable.
+pub fn isolate(cmd: &mut Command) {
+    cmd.env("HOME", private_home());
     for v in USER_VARS {
         cmd.env_remove(v);
     }
+    // GNU R's sources stay where the caller's HOME has them, which the
+    // private HOME would hide (see rtapi's db_tree.rs::command_in).
     if std::env::var_os("ROBIGO_RSRC").is_none() && std::env::var_os("ROBIGO_RESEARCH_CACHE").is_none() {
         if let Some(h) = std::env::var_os("HOME") {
             cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));
         }
     }
+}
+
+/// `Command::new(bin)` configured with `ROBIGO_RT_CHECKOUT` pointing at
+/// `bin`'s database tree, a private `HOME`, and caller `USER_VARS` stripped.
+pub fn command(bin: &Path) -> Command {
+    let checkout = ensure_db_tree(bin);
+    let mut cmd = Command::new(bin);
+    isolate(&mut cmd);
+    cmd.env("ROBIGO_RT_CHECKOUT", checkout);
     cmd
 }

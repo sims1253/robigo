@@ -40,14 +40,14 @@ fn front_ends_print_gnu_r_versions() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(run(&robigo, &["--rscript-front", "--version"]), "Rscript (R) version 4.6.2 (2026-10-29)\n");
-    let platform = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        "x86_64-pc-linux-gnu".to_string()
-    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-        "aarch64-unknown-linux-gnu".to_string()
-    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        "aarch64-apple-darwin".to_string()
-    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
-        "x86_64-apple-darwin".to_string()
+    let platform = if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            "x86_64-pc-linux-gnu".to_string()
+        } else {
+            format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+        }
+    } else if cfg!(target_os = "macos") {
+        format!("{}-apple-darwin", std::env::consts::ARCH)
     } else {
         format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
     };
@@ -74,4 +74,22 @@ fn front_ends_print_gnu_r_versions() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(as_r, banner);
     assert!(run(&robigo, &["--version"]).starts_with("robigo "));
+
+    // Rscript forwards unknown options before `-e` to R (WARNING + exit 0),
+    // while options after `-e` go to `commandArgs(TRUE)` with no warning.
+    let warn_out = common::command(&robigo)
+        .args(["--rscript-front", "--vanilla", "--foo", "-e", "cat('ok\\n')"])
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .output()
+        .expect("spawn robigo");
+    assert!(warn_out.status.success(), "{}", warn_out.status);
+    assert_eq!(String::from_utf8_lossy(&warn_out.stdout), "WARNING: unknown option '--foo'\n\nok\n");
+
+    let arg_out = common::command(&robigo)
+        .args(["--rscript-front", "--vanilla", "-e", "cat(commandArgs(TRUE), '\\n')", "--foo"])
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .output()
+        .expect("spawn robigo");
+    assert!(arg_out.status.success(), "{}", arg_out.status);
+    assert_eq!(String::from_utf8_lossy(&arg_out.stdout), "--foo \n");
 }

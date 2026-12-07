@@ -145,7 +145,7 @@ class Selection(unittest.TestCase):
 
 class Config(unittest.TestCase):
     def test_rule_modes_are_ordered(self):
-        self.assertEqual(sel.MODES, ("light", "rt", "full"))
+        self.assertEqual(sel.MODES, ("light", "full"))
         self.assertEqual(pick("docs/a.md", "README.md")[0], "light")
 
     def test_every_rule_pattern_matches_a_tracked_file(self):
@@ -189,7 +189,7 @@ class Cli(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             return dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l), p.stdout
 
-    def test_outputs_for_light_tests_runtime_and_gate_inputs(self):
+    def test_outputs_for_light_tests_and_full_inputs(self):
         o, _ = self.outputs("--changed", "docs/verification.md")
         self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("light", "false", "false"))
         self.assertNotIn("runtime", o)

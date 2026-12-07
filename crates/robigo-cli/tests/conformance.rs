@@ -82,12 +82,9 @@ fn compiled_matches_interpreted() {
         scripts.len()
     );
     let run = |script: &Path, jit: &str| {
-        let out = conf::command(&bin, script)
-            .env("ROBIGO_RT_CHECKOUT", &checkout)
-            .env_remove("R_HOME")
-            .env("ROBIGO_JIT", jit)
-            .output()
-            .expect("spawn robigo");
+        let mut cmd = conf::command(&bin, script);
+        common::isolate(&mut cmd);
+        let out = cmd.env("ROBIGO_RT_CHECKOUT", &checkout).env("ROBIGO_JIT", jit).output().expect("spawn robigo");
         (out.stdout, out.stderr, out.status.code())
     };
     let mut bad = Vec::new();

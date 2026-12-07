@@ -30,8 +30,8 @@ Results of the last run are written to .robigo/results/NAME.json.
 
 `run` and `show` take `--runtime robigo|rt` (default robigo; both use the G3
 runtime, the `rt` pin in scripts/oracle-versions, and the `passing-rt/`
-ratchet; `rt` is retained as a compatibility alias for existing tooling). Each
-failing case records the first thing it found missing
+ratchet; `rt` is retained as a compatibility alias for existing tooling). With
+`--runtime rt`, each failing case records the first thing it found missing
 (`blocked`: a primitive or `.Internal` stub, another "not implemented yet",
 or a function base does not bind), and the run prints them ranked by the
 cases each blocks.
@@ -1037,7 +1037,7 @@ def cmd_absorb(a):
         by.setdefault((doc["summary"]["corpus"], RUNTIMES[runtime]["ratchet"], pinned), set()).update(
             r["id"] for r in doc["results"] if r["pass"]
         )
-    for (name, ratchet, pinned), ok in sorted(by.items()):
+    for (name, _ratchet, pinned), ok in sorted(by.items()):
         conf = corpus_conf(name)
         exp = load_expected(name, expected_file(conf, pinned))
         ok = {i for i in ok if i in exp}
@@ -1159,7 +1159,8 @@ def main():
     p.add_argument("--filter")
     p.add_argument("--mask-against-previous", action="store_true",
                    help="also mask lines that differ from the existing recording (made on another machine)")
-    p.add_argument("--r-version", help="the GNU R version recording (default $ROBIGO_R_VERSION, else 4.5.0)")
+    p.add_argument("--r-version", help="the GNU R version recording (default $ROBIGO_R_VERSION, "
+                   "else the gated pin in scripts/oracle-versions)")
     p = sub.add_parser("run")
     p.add_argument("name")
     p.add_argument("--profile", help="named corpus configuration and oracle recording")
