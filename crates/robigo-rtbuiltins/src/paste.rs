@@ -151,53 +151,14 @@ pub fn do_paste<const CODE: u8>(
         if do_collapse {
             // Fast path: collapsing a single already-character vector with an
             // ASCII/fast-UTF8 separator (e.g. `paste(x, collapse = "")`).
-            if nx == 1 && elts[0].is_none() {
-                let fast = {
-                    let xv = elt(cx, x, 0).as_vector::<Char<'_>>();
-                    let c = first(cx, collapse);
-                    let na = cx.na_string();
-                    let utf8_loc = cx.locale().utf8;
-                    let is_fast = |ch: Char<'_>| {
-                        ch.is_ascii() || ch.enc() == Encoding::Utf8 || (ch.enc() == Encoding::Native && utf8_loc)
-                    };
-                    if let Some(v) = xv
-                        && let Some(slice) = v.as_slice()
-                        && is_fast(c)
-                        && slice.iter().all(|&ch| ch != na && is_fast(ch))
-                    {
-                        let mut any_utf8 = c.enc() == Encoding::Utf8;
-                        let mut all_ascii = c.is_ascii();
-                        let cbytes = c.bytes();
-                        let mut total = cbytes.len().saturating_mul(slice.len().saturating_sub(1));
-                        for &ch in slice {
-                            any_utf8 |= ch.enc() == Encoding::Utf8;
-                            all_ascii &= ch.is_ascii();
-                            total = total.saturating_add(ch.bytes().len());
-                        }
-                        if total <= i32::MAX as usize { Some((total, any_utf8, all_ascii)) } else { None }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((total, any_utf8, all_ascii)) = fast {
-                    return cx.build(out, |cx| {
-                        let slice = elt(cx, x, 0).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
-                        let cbytes = first(cx, collapse).bytes();
-                        let mut buf = Vec::with_capacity(total);
-                        for (i, &ch) in slice.iter().enumerate() {
-                            if i > 0 && !cbytes.is_empty() {
-                                buf.extend_from_slice(cbytes);
-                            }
-                            buf.extend_from_slice(ch.bytes());
-                        }
-                        let enc = if any_utf8 { Encoding::Utf8 } else { Encoding::Native };
-                        let ch = cx.mk_char_joined(&buf, all_ascii, enc)?;
-                        let mut v = cx.alloc_vector::<Char<'_>>(1)?;
-                        v.set(0, ch);
-                        Ok(v.finish().into())
-                    });
+            let out = if nx == 1 && elts[0].is_none() {
+                match try_collapse_fast(cx, x, collapse, out)? {
+                    None => return Ok(()),
+                    Some(out) => out,
                 }
-            }
+            } else {
+                out
+            };
             return cx.build_with(out, |cx| {
                 let sv = strings_of(cx, x, &elts);
                 let mut p = Pieces { pieces: Vec::new(), ans: Vec::with_capacity(maxlen) };
@@ -220,6 +181,63 @@ pub fn do_paste<const CODE: u8>(
             })
         })
     })
+}
+
+/// Outlined single-vector collapse fast path (`paste(x, collapse = ...)`).
+/// Kept `#[inline(never)]` and using `cx.mk_char` so `do_paste<CODE>` stays
+/// compact and `cx.mk_char_joined` keeps its single hot call site in
+/// `paste_all` (critical for `e7-paste` / `d0-paste0` inlining).
+#[inline(never)]
+fn try_collapse_fast<'a>(cx: &mut Cx, x: Root<'_>, collapse: Root<'_>, out: Out<'a>) -> RResult<Option<Out<'a>>> {
+    let fast = {
+        let xv = elt(cx, x, 0).as_vector::<Char<'_>>();
+        let c = first(cx, collapse);
+        let na = cx.na_string();
+        let utf8_loc = cx.locale().utf8;
+        let is_fast = |ch: Char<'_>| {
+            ch.enc() != Encoding::Bytes
+                && (ch.is_ascii() || ch.enc() == Encoding::Utf8 || (ch.enc() == Encoding::Native && utf8_loc))
+        };
+        if let Some(v) = xv
+            && let Some(slice) = v.as_slice()
+            && is_fast(c)
+            && slice.iter().all(|&ch| ch != na && is_fast(ch))
+        {
+            let mut any_utf8 = c.enc() == Encoding::Utf8;
+            let cbytes = c.bytes();
+            let mut total = cbytes.len().saturating_mul(slice.len().saturating_sub(1));
+            for &ch in slice {
+                any_utf8 |= ch.enc() == Encoding::Utf8;
+                total = total.saturating_add(ch.bytes().len());
+            }
+            if total <= i32::MAX as usize { Some((total, any_utf8)) } else { None }
+        } else {
+            None
+        }
+    };
+    let Some((total, any_utf8)) = fast else {
+        return Ok(Some(out));
+    };
+    cx.build(out, |cx| {
+        let slice = elt(cx, x, 0)
+            .as_vector::<Char<'_>>()
+            .and_then(|v| v.as_slice())
+            .expect("x[[1]] validated as standard STRSXP");
+        let cbytes = first(cx, collapse).bytes();
+        let mut buf = Vec::with_capacity(total);
+        for (i, &ch) in slice.iter().enumerate() {
+            if i > 0 && !cbytes.is_empty() {
+                buf.extend_from_slice(cbytes);
+            }
+            buf.extend_from_slice(ch.bytes());
+        }
+        let enc = if any_utf8 { Encoding::Utf8 } else { Encoding::Native };
+        let ch = cx.mk_char(&buf, enc)?;
+        let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+        v.set(0, ch);
+        Ok(v.finish().into())
+    })?;
+    Ok(None)
 }
 
 /// `.Internal(file.path(list(...), fsep))`: the arguments' elements
