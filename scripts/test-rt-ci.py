@@ -158,7 +158,7 @@ class RtCi(unittest.TestCase):
         self.assertTrue(all(c[2] != "--release" for t, _, c in rt.steps(crates)[:built] if c[:2] == ["cargo", "test"]))
         rel = rt.shard_steps(crates, "release-crate-tests")
         self.assertEqual({c[2] for _, _, c in rel if c[:2] == ["cargo", "test"]}, {"--release"})
-        self.assertEqual(rel[0][0], "the R_HOME tree, tools.so built (scripts/rt-home.sh)")
+        self.assertEqual(rel[0][0], "the R_HOME tree (scripts/rt-home.sh)")
         plain = " ".join(t for t, _, _ in rt.steps(crates))
         self.assertNotIn("release profile", plain)
         self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "release-crate-tests"})
@@ -940,7 +940,7 @@ class RtCi(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(rt, "target_dir", return_value="/t/target"):
             steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
-        self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree, tools.so built (scripts/rt-home.sh)")
+        self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
         # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
         # for its headers), builds with the flag into the shard's target
         for _, e, _ in steps:

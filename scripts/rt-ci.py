@@ -654,7 +654,7 @@ def full_move_steps():
     gctorture, every collection moving everything it may."""
     full_slow = case_timeouts(FULL_MOVE_SLOW)
     return every_cpu([
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
         # the default boot with the boot heap frozen, as the young:16 step
@@ -722,7 +722,7 @@ def boot_move_steps():
     ruling, docs/ledger/g3/2026-11-29-h-mover-freeze.md). One collection
     after the start moves 42,727 objects here and 339 with the freeze on."""
     return every_cpu([
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
         # the witness: the boot objects do move here, every night (a step
@@ -817,7 +817,7 @@ def freeze_check_steps():
     more often than E3's."""
     return every_cpu([
         # (the tools cases need the tree: without it they skip, Sol r7 S13)
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         release_build(),
         db_tree(rt_binary()),
         # (the default boot, pinned: an exported ROBIGO_RT_BOOT=stage0 would
@@ -911,7 +911,7 @@ def steps(crates):
     out = [
         # robigo-rt's R_HOME tree with tools' native code (A5): the
         # conformance cases that load it (`.requires` r-home-tools) run
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         # the release binary users get, which the steps below run (base's
         # database tree, boot_db, the scripts): built as the conformance step
         # builds it (its features), since the crates' tests build quick
@@ -1219,7 +1219,7 @@ def debug_assertions_steps(crates):
     env = {"RUSTFLAGS": "-C debug-assertions=on", "CARGO_TARGET_DIR": target_dir() + "-debug-assertions"}
     test = ["cargo", "test", "--release", "--locked"]
     return every_cpu([
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", env, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", env, ["scripts/rt-home.sh"]),
         # the conformance's build (with the flag) first: its release binary
         # writes the database tree the crates' tests read
         ("the release binary and the conformance with debug assertions, built (cargo test --release --no-run)", env,
@@ -1238,7 +1238,7 @@ def release_crate_tests_steps(crates):
     pkgs = [x for c in crates for x in ("-p", c)]
     test = ["cargo", "test", "--release", "--locked", *pkgs]
     return every_cpu([
-        ("the R_HOME tree, tools.so built (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
+        ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         # built first (the same command, so the run below builds nothing):
         # its release binary writes the database tree the tests read
         ("the crates' tests (release profile), built", {}, [*test, "--no-run"]),

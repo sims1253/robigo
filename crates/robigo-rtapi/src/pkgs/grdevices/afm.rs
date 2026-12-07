@@ -66,9 +66,9 @@ pub(crate) fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> (f64, f64, f64, f64) {
 }
 
 /// Convert RGB (0..=1) to grayscale luminance (0..=1).
-// R: devPS.c:rgb2gray
+// R: devPS.c:3174, 4115, 6662, 7359, 7407
 pub(crate) fn rgb_to_gray(r: f64, g: f64, b: f64) -> f64 {
-    0.3 * r + 0.59 * g + 0.11 * b
+    0.213 * r + 0.715 * g + 0.072 * b
 }
 
 /// Single-byte character metrics from an AFM file (in 1/1000 em units).
@@ -255,6 +255,17 @@ impl OutputSink {
                 let _ = child.wait();
                 Ok(())
             }
+        }
+    }
+}
+
+impl Drop for OutputSink {
+    fn drop(&mut self) {
+        if let Self::Pipe(child, stdin) = self {
+            if let Some(mut w) = stdin.take() {
+                let _ = w.flush();
+            }
+            let _ = child.wait();
         }
     }
 }

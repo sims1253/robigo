@@ -616,16 +616,198 @@ fn stlss(
     }
 }
 
+// R: stats/src/stl.c:psort (1-based indexing preserved verbatim so even
+// descending `ind` arrays like `[n/2+1, n-n/2]` match GNU R's exact pivots)
+fn stl_psort(a: &mut [f64], n: usize, ind: &[usize]) {
+    let ni = ind.len();
+    if n < 2 || ni == 0 {
+        return;
+    }
+    let mut il = [0usize; 16];
+    let mut iu = [0usize; 16];
+    let mut indl = [0usize; 16];
+    let mut indu = [0usize; 16];
+
+    let mut jl = 1usize;
+    let mut ju = ni;
+    let mut i = 1usize;
+    let mut j = n;
+    let mut m = 0isize;
+    indl[0] = 1;
+    indu[0] = ni;
+
+    'outer: loop {
+        let mut enter_l10 = i < j;
+        loop {
+            if !enter_l10 {
+                m -= 1;
+                if m < 0 {
+                    return;
+                }
+                let mu = m as usize;
+                i = il[mu];
+                j = iu[mu];
+                jl = indl[mu];
+                ju = indu[mu];
+                if jl > ju {
+                    continue;
+                }
+                if j <= i + 10 {
+                    // L174
+                    if i != 1 {
+                        i -= 1;
+                        loop {
+                            i += 1;
+                            if i == j {
+                                break;
+                            }
+                            let t = a[i]; // a[i + 1] in 1-based
+                            if a[i - 1] > t {
+                                let mut k = i;
+                                loop {
+                                    a[k] = a[k - 1];
+                                    k -= 1;
+                                    if t >= a[k - 1] {
+                                        break;
+                                    }
+                                }
+                                a[k] = t;
+                            }
+                        }
+                        continue;
+                    }
+                    continue 'outer;
+                }
+            }
+            // L10: partition
+            enter_l10 = false;
+            loop {
+                let mut k = i;
+                let mut l = j;
+                let ij = (i + j) / 2;
+                let mut t = a[ij - 1];
+                if a[i - 1] > t {
+                    a[ij - 1] = a[i - 1];
+                    a[i - 1] = t;
+                    t = a[ij - 1];
+                }
+                if a[j - 1] < t {
+                    a[ij - 1] = a[j - 1];
+                    a[j - 1] = t;
+                    t = a[ij - 1];
+                    if a[i - 1] > t {
+                        a[ij - 1] = a[i - 1];
+                        a[i - 1] = t;
+                        t = a[ij - 1];
+                    }
+                }
+                loop {
+                    l -= 1;
+                    if a[l - 1] <= t {
+                        let tt = a[l - 1];
+                        loop {
+                            k += 1;
+                            if a[k - 1] >= t {
+                                break;
+                            }
+                        }
+                        if k > l {
+                            break;
+                        }
+                        a[l - 1] = a[k - 1];
+                        a[k - 1] = tt;
+                    }
+                }
+                let p1 = m as usize;
+                indl[p1] = jl;
+                indu[p1] = ju;
+                m += 1;
+                if l - i <= j - k {
+                    il[p1] = k;
+                    iu[p1] = j;
+                    j = l;
+                    let mut pop = false;
+                    loop {
+                        if jl > ju {
+                            pop = true;
+                            break;
+                        }
+                        if ind[ju - 1] > j {
+                            ju -= 1;
+                        } else {
+                            indl[p1] = ju + 1;
+                            break;
+                        }
+                    }
+                    if pop {
+                        break;
+                    }
+                } else {
+                    il[p1] = i;
+                    iu[p1] = l;
+                    i = k;
+                    let mut pop = false;
+                    loop {
+                        if jl > ju {
+                            pop = true;
+                            break;
+                        }
+                        if ind[jl - 1] < i {
+                            jl += 1;
+                        } else {
+                            indu[p1] = jl - 1;
+                            break;
+                        }
+                    }
+                    if pop {
+                        break;
+                    }
+                }
+                if j <= i + 10 {
+                    // L174
+                    if i != 1 {
+                        i -= 1;
+                        loop {
+                            i += 1;
+                            if i == j {
+                                break;
+                            }
+                            let t = a[i];
+                            if a[i - 1] > t {
+                                let mut k = i;
+                                loop {
+                                    a[k] = a[k - 1];
+                                    k -= 1;
+                                    if t >= a[k - 1] {
+                                        break;
+                                    }
+                                }
+                                a[k] = t;
+                            }
+                        }
+                        break;
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+    }
+}
+
 // R: stats/src/stl.c:stlrwt
 fn stlrwt(y: &[f64], n: usize, fit: &[f64], rw: &mut [f64]) {
     for i in 0..n {
         rw[i] = (y[i] - fit[i]).abs();
     }
-    let mid0 = n / 2; // 0-based index of (n/2 + 1)th element
-    let mid1 = n - 1 - mid0; // 0-based index of (n - (n/2 + 1) + 1)th element
-    let mut tmp = rw[..n].to_vec();
-    tmp.sort_unstable_by(f64::total_cmp);
-    let cmad = (tmp[mid0] + tmp[mid1]) * 3.0;
+    let mid0 = n / 2 + 1; // 1-based, matching stl.c:373
+    let mid1 = n - mid0 + 1;
+    let mid = [mid0, mid1];
+    if rw[..n].iter().all(|v| v.is_finite()) {
+        stl_psort(rw, n, &mid);
+    } else {
+        rw[..n].sort_unstable_by(f64::total_cmp);
+    }
+    let cmad = (rw[mid0 - 1] + rw[mid1 - 1]) * 3.0;
     let c9 = cmad * 0.999;
     let c1 = cmad * 0.001;
     for i in 0..n {

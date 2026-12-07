@@ -23,149 +23,102 @@ mod unit;
 mod util;
 mod viewport;
 
+use crate::pkgs::call_def;
 use crate::rdynload::DllInfo;
-use robigo_rtcore::{Ref, Sexp};
+use robigo_rtcore::{Cx, RResult, Ref, Sexp};
 use std::ffi::{c_int, c_void};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
-/// Whether `path` refers to the running `R_HOME`'s base `grid` package DLL
-/// (`<R_HOME>/library/grid/libs[/<arch>]/grid.so`) and that package is
-/// installed (`<R_HOME>/library/grid/DESCRIPTION` exists).
-#[inline]
-pub(crate) fn is_grid_dll(path: &[u8]) -> bool {
-    path.ends_with(b"/grid.so") && is_grid_dll_slow(path)
-}
-
-#[cold]
-#[inline(never)]
-fn is_grid_dll_slow(path: &[u8]) -> bool {
-    let Some(r_home) = std::env::var_os("R_HOME") else {
-        return false;
-    };
-    let r_home_path = Path::new(&r_home);
-    let grid_pkg = r_home_path.join("library/grid");
-    if !grid_pkg.join("DESCRIPTION").is_file() {
-        return false;
-    }
-    let matches_base = |base: &Path| -> bool {
-        let libs = base.join("library/grid/libs");
-        let libs_bytes = libs.as_os_str().as_bytes();
-        let Some(rest) = path.strip_prefix(libs_bytes) else {
-            return false;
-        };
-        if rest == b"/grid.so" {
-            return true;
-        }
-        if let Some(mid) = rest.strip_prefix(b"/").and_then(|r| r.strip_suffix(b"/grid.so")) {
-            if mid.is_empty() || mid == b"." || mid == b".." || mid.contains(&b'/') {
-                return false;
-            }
-            return libs.join(<std::ffi::OsStr as OsStrExt>::from_bytes(mid)).is_dir();
-        }
-        false
-    };
-    if matches_base(r_home_path) {
-        return true;
-    }
-    if let Ok(canon) = std::fs::canonicalize(r_home_path)
-        && canon != r_home_path
-    {
-        return matches_base(&canon);
-    }
-    false
-}
-
-/// Construct the in-process `DllInfo` for `grid` matching `grid/src/register.c`.
+/// Populate the in-process `DllInfo` for `grid` matching `grid/src/register.c`.
 // R: grid/src/register.c:R_init_grid
 #[cold]
 #[inline(never)]
-pub(crate) fn register(path: String) -> DllInfo {
-    crate::rdynload::builtin_dll(
-        "grid",
-        path,
-        &[],
-        &[
-            (b"initGrid", robigo_rtapi_grid_initGrid as *const c_void, 1),
-            (b"killGrid", robigo_rtapi_grid_killGrid as *const c_void, 0),
-            (b"gridDirty", robigo_rtapi_grid_gridDirty as *const c_void, 0),
-            (b"currentViewport", robigo_rtapi_grid_currentViewport as *const c_void, 0),
-            (b"setviewport", robigo_rtapi_grid_setviewport as *const c_void, 2),
-            (b"downviewport", robigo_rtapi_grid_downviewport as *const c_void, 2),
-            (b"downvppath", robigo_rtapi_grid_downvppath as *const c_void, 3),
-            (b"unsetviewport", robigo_rtapi_grid_unsetviewport as *const c_void, 1),
-            (b"upviewport", robigo_rtapi_grid_upviewport as *const c_void, 1),
-            (b"getDisplayList", robigo_rtapi_grid_getDisplayList as *const c_void, 0),
-            (b"setDisplayList", robigo_rtapi_grid_setDisplayList as *const c_void, 1),
-            (b"getDLelt", robigo_rtapi_grid_getDLelt as *const c_void, 1),
-            (b"setDLelt", robigo_rtapi_grid_setDLelt as *const c_void, 1),
-            (b"getDLindex", robigo_rtapi_grid_getDLindex as *const c_void, 0),
-            (b"setDLindex", robigo_rtapi_grid_setDLindex as *const c_void, 1),
-            (b"getDLon", robigo_rtapi_grid_getDLon as *const c_void, 0),
-            (b"setDLon", robigo_rtapi_grid_setDLon as *const c_void, 1),
-            (b"getEngineDLon", robigo_rtapi_grid_getEngineDLon as *const c_void, 0),
-            (b"setEngineDLon", robigo_rtapi_grid_setEngineDLon as *const c_void, 1),
-            (b"setGridState", robigo_rtapi_grid_setGridState as *const c_void, 2),
-            (b"getCurrentGrob", robigo_rtapi_grid_getCurrentGrob as *const c_void, 0),
-            (b"setCurrentGrob", robigo_rtapi_grid_setCurrentGrob as *const c_void, 1),
-            (b"getEngineRecording", robigo_rtapi_grid_getEngineRecording as *const c_void, 0),
-            (b"setEngineRecording", robigo_rtapi_grid_setEngineRecording as *const c_void, 1),
-            (b"currentGPar", robigo_rtapi_grid_currentGPar as *const c_void, 0),
-            (b"newpagerecording", robigo_rtapi_grid_newpagerecording as *const c_void, 0),
-            (b"newpage", robigo_rtapi_grid_newpage as *const c_void, 0),
-            (b"clearDefinitions", robigo_rtapi_grid_clearDefinitions as *const c_void, 1),
-            (b"initGPar", robigo_rtapi_grid_initGPar as *const c_void, 0),
-            (b"initViewportStack", robigo_rtapi_grid_initViewportStack as *const c_void, 0),
-            (b"initDisplayList", robigo_rtapi_grid_initDisplayList as *const c_void, 0),
-            (b"moveTo", robigo_rtapi_grid_moveTo as *const c_void, 2),
-            (b"lineTo", robigo_rtapi_grid_lineTo as *const c_void, 3),
-            (b"lines", robigo_rtapi_grid_lines as *const c_void, 4),
-            (b"segments", robigo_rtapi_grid_segments as *const c_void, 5),
-            (b"arrows", robigo_rtapi_grid_arrows as *const c_void, 12),
-            (b"path", robigo_rtapi_grid_path as *const c_void, 4),
-            (b"polygon", robigo_rtapi_grid_polygon as *const c_void, 3),
-            (b"xspline", robigo_rtapi_grid_xspline as *const c_void, 7),
-            (b"circle", robigo_rtapi_grid_circle as *const c_void, 3),
-            (b"rect", robigo_rtapi_grid_rect as *const c_void, 6),
-            (b"raster", robigo_rtapi_grid_raster as *const c_void, 8),
-            (b"cap", robigo_rtapi_grid_cap as *const c_void, 0),
-            (b"text", robigo_rtapi_grid_text as *const c_void, 7),
-            (b"points", robigo_rtapi_grid_points as *const c_void, 4),
-            (b"clip", robigo_rtapi_grid_clip as *const c_void, 6),
-            (b"pretty", robigo_rtapi_grid_pretty as *const c_void, 1),
-            (b"pretty2", robigo_rtapi_grid_pretty2 as *const c_void, 2),
-            (b"locator", robigo_rtapi_grid_locator as *const c_void, 0),
-            (b"convert", robigo_rtapi_grid_convert as *const c_void, 4),
-            (b"devLoc", robigo_rtapi_grid_devLoc as *const c_void, 3),
-            (b"devDim", robigo_rtapi_grid_devDim as *const c_void, 3),
-            (b"layoutRegion", robigo_rtapi_grid_layoutRegion as *const c_void, 2),
-            (b"getGPar", robigo_rtapi_grid_getGPar as *const c_void, 0),
-            (b"setGPar", robigo_rtapi_grid_setGPar as *const c_void, 1),
-            (b"circleBounds", robigo_rtapi_grid_circleBounds as *const c_void, 4),
-            (b"locnBounds", robigo_rtapi_grid_locnBounds as *const c_void, 3),
-            (b"rectBounds", robigo_rtapi_grid_rect_bounds as *const c_void, 7),
-            (b"textBounds", robigo_rtapi_grid_text_bounds as *const c_void, 7),
-            (b"xsplineBounds", robigo_rtapi_grid_xspline_bounds as *const c_void, 8),
-            (b"xsplinePoints", robigo_rtapi_grid_xspline_points as *const c_void, 8),
-            (b"pointsPoints", robigo_rtapi_grid_pointsPoints as *const c_void, 5),
-            (b"stringMetric", robigo_rtapi_grid_stringMetric as *const c_void, 1),
-            (b"stroke", robigo_rtapi_grid_stroke as *const c_void, 1),
-            (b"fill", robigo_rtapi_grid_fill as *const c_void, 2),
-            (b"fillStroke", robigo_rtapi_grid_fillStroke as *const c_void, 2),
-            (b"glyph", robigo_rtapi_grid_glyph as *const c_void, 4),
-            (b"validUnits", robigo_rtapi_grid_validUnits as *const c_void, 1),
-            (b"constructUnits", robigo_rtapi_grid_constructUnits as *const c_void, 3),
-            (b"asUnit", robigo_rtapi_grid_asUnit as *const c_void, 1),
-            (b"conformingUnits", robigo_rtapi_grid_conformingUnits as *const c_void, 1),
-            (b"matchUnit", robigo_rtapi_grid_matchUnit as *const c_void, 2),
-            (b"addUnits", robigo_rtapi_grid_addUnits as *const c_void, 2),
-            (b"multUnits", robigo_rtapi_grid_multUnits as *const c_void, 2),
-            (b"flipUnits", robigo_rtapi_grid_flipUnits as *const c_void, 1),
-            (b"absoluteUnits", robigo_rtapi_grid_absoluteUnits as *const c_void, 1),
-            (b"summaryUnits", robigo_rtapi_grid_summaryUnits as *const c_void, 2),
-        ],
-        &[],
-    )
+pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
+    let entries: &[(&[u8], *const c_void, i32)] = &[
+        (b"initGrid", robigo_rtapi_grid_initGrid as *const c_void, 1),
+        (b"killGrid", robigo_rtapi_grid_killGrid as *const c_void, 0),
+        (b"gridDirty", robigo_rtapi_grid_gridDirty as *const c_void, 0),
+        (b"currentViewport", robigo_rtapi_grid_currentViewport as *const c_void, 0),
+        (b"setviewport", robigo_rtapi_grid_setviewport as *const c_void, 2),
+        (b"downviewport", robigo_rtapi_grid_downviewport as *const c_void, 2),
+        (b"downvppath", robigo_rtapi_grid_downvppath as *const c_void, 3),
+        (b"unsetviewport", robigo_rtapi_grid_unsetviewport as *const c_void, 1),
+        (b"upviewport", robigo_rtapi_grid_upviewport as *const c_void, 1),
+        (b"getDisplayList", robigo_rtapi_grid_getDisplayList as *const c_void, 0),
+        (b"setDisplayList", robigo_rtapi_grid_setDisplayList as *const c_void, 1),
+        (b"getDLelt", robigo_rtapi_grid_getDLelt as *const c_void, 1),
+        (b"setDLelt", robigo_rtapi_grid_setDLelt as *const c_void, 1),
+        (b"getDLindex", robigo_rtapi_grid_getDLindex as *const c_void, 0),
+        (b"setDLindex", robigo_rtapi_grid_setDLindex as *const c_void, 1),
+        (b"getDLon", robigo_rtapi_grid_getDLon as *const c_void, 0),
+        (b"setDLon", robigo_rtapi_grid_setDLon as *const c_void, 1),
+        (b"getEngineDLon", robigo_rtapi_grid_getEngineDLon as *const c_void, 0),
+        (b"setEngineDLon", robigo_rtapi_grid_setEngineDLon as *const c_void, 1),
+        (b"setGridState", robigo_rtapi_grid_setGridState as *const c_void, 2),
+        (b"getCurrentGrob", robigo_rtapi_grid_getCurrentGrob as *const c_void, 0),
+        (b"setCurrentGrob", robigo_rtapi_grid_setCurrentGrob as *const c_void, 1),
+        (b"getEngineRecording", robigo_rtapi_grid_getEngineRecording as *const c_void, 0),
+        (b"setEngineRecording", robigo_rtapi_grid_setEngineRecording as *const c_void, 1),
+        (b"currentGPar", robigo_rtapi_grid_currentGPar as *const c_void, 0),
+        (b"newpagerecording", robigo_rtapi_grid_newpagerecording as *const c_void, 0),
+        (b"newpage", robigo_rtapi_grid_newpage as *const c_void, 0),
+        (b"clearDefinitions", robigo_rtapi_grid_clearDefinitions as *const c_void, 1),
+        (b"initGPar", robigo_rtapi_grid_initGPar as *const c_void, 0),
+        (b"initViewportStack", robigo_rtapi_grid_initViewportStack as *const c_void, 0),
+        (b"initDisplayList", robigo_rtapi_grid_initDisplayList as *const c_void, 0),
+        (b"moveTo", robigo_rtapi_grid_moveTo as *const c_void, 2),
+        (b"lineTo", robigo_rtapi_grid_lineTo as *const c_void, 3),
+        (b"lines", robigo_rtapi_grid_lines as *const c_void, 4),
+        (b"segments", robigo_rtapi_grid_segments as *const c_void, 5),
+        (b"arrows", robigo_rtapi_grid_arrows as *const c_void, 12),
+        (b"path", robigo_rtapi_grid_path as *const c_void, 4),
+        (b"polygon", robigo_rtapi_grid_polygon as *const c_void, 3),
+        (b"xspline", robigo_rtapi_grid_xspline as *const c_void, 7),
+        (b"circle", robigo_rtapi_grid_circle as *const c_void, 3),
+        (b"rect", robigo_rtapi_grid_rect as *const c_void, 6),
+        (b"raster", robigo_rtapi_grid_raster as *const c_void, 8),
+        (b"cap", robigo_rtapi_grid_cap as *const c_void, 0),
+        (b"text", robigo_rtapi_grid_text as *const c_void, 7),
+        (b"points", robigo_rtapi_grid_points as *const c_void, 4),
+        (b"clip", robigo_rtapi_grid_clip as *const c_void, 6),
+        (b"pretty", robigo_rtapi_grid_pretty as *const c_void, 1),
+        (b"pretty2", robigo_rtapi_grid_pretty2 as *const c_void, 2),
+        (b"locator", robigo_rtapi_grid_locator as *const c_void, 0),
+        (b"convert", robigo_rtapi_grid_convert as *const c_void, 4),
+        (b"devLoc", robigo_rtapi_grid_devLoc as *const c_void, 3),
+        (b"devDim", robigo_rtapi_grid_devDim as *const c_void, 3),
+        (b"layoutRegion", robigo_rtapi_grid_layoutRegion as *const c_void, 2),
+        (b"getGPar", robigo_rtapi_grid_getGPar as *const c_void, 0),
+        (b"setGPar", robigo_rtapi_grid_setGPar as *const c_void, 1),
+        (b"circleBounds", robigo_rtapi_grid_circleBounds as *const c_void, 4),
+        (b"locnBounds", robigo_rtapi_grid_locnBounds as *const c_void, 3),
+        (b"rectBounds", robigo_rtapi_grid_rect_bounds as *const c_void, 7),
+        (b"textBounds", robigo_rtapi_grid_text_bounds as *const c_void, 7),
+        (b"xsplineBounds", robigo_rtapi_grid_xspline_bounds as *const c_void, 8),
+        (b"xsplinePoints", robigo_rtapi_grid_xspline_points as *const c_void, 8),
+        (b"pointsPoints", robigo_rtapi_grid_pointsPoints as *const c_void, 5),
+        (b"stringMetric", robigo_rtapi_grid_stringMetric as *const c_void, 1),
+        (b"stroke", robigo_rtapi_grid_stroke as *const c_void, 1),
+        (b"fill", robigo_rtapi_grid_fill as *const c_void, 2),
+        (b"fillStroke", robigo_rtapi_grid_fillStroke as *const c_void, 2),
+        (b"glyph", robigo_rtapi_grid_glyph as *const c_void, 4),
+        (b"validUnits", robigo_rtapi_grid_validUnits as *const c_void, 1),
+        (b"constructUnits", robigo_rtapi_grid_constructUnits as *const c_void, 3),
+        (b"asUnit", robigo_rtapi_grid_asUnit as *const c_void, 1),
+        (b"conformingUnits", robigo_rtapi_grid_conformingUnits as *const c_void, 1),
+        (b"matchUnit", robigo_rtapi_grid_matchUnit as *const c_void, 2),
+        (b"addUnits", robigo_rtapi_grid_addUnits as *const c_void, 2),
+        (b"multUnits", robigo_rtapi_grid_multUnits as *const c_void, 2),
+        (b"flipUnits", robigo_rtapi_grid_flipUnits as *const c_void, 1),
+        (b"absoluteUnits", robigo_rtapi_grid_absoluteUnits as *const c_void, 1),
+        (b"summaryUnits", robigo_rtapi_grid_summaryUnits as *const c_void, 2),
+    ];
+    dll.set_builtin_tables(
+        Box::default(),
+        entries.iter().map(|&(n, f, a)| call_def(n, f, a)).collect(),
+        Box::default(),
+        Box::default(),
+    );
+    Ok(())
 }
 
 const OP_ARROWS: c_int = 1;

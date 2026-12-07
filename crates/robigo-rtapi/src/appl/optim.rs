@@ -16,6 +16,8 @@ const RELTEST: f64 = 10.0;
 const BIG: f64 = 1.0e+35;
 const E1: f64 = 1.7182818;
 
+/// Shared `optim()`/`optimhess()` callback state passed as `ex` to `nmmin`,
+/// `vmmin`, `cgmin`, `lbfgsb`, `samin`, and `fdhess` (`stats/src/optim.c:OptStruct`).
 #[repr(C)]
 pub(crate) struct OptStruct {
     pub(crate) r_fcall: Sexp,

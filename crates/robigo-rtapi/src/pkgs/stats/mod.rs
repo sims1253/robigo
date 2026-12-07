@@ -26,13 +26,11 @@ mod smooth;
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{c_int, c_void};
 
-/// `.C` entry table for `stats` Part 1 (Wave 8D-2b wires this into `rdynload.rs`).
-#[allow(dead_code)]
+/// `.C` entry table for `stats` Part 1.
 pub(crate) const PART1_C_ENTRIES: &[(&[u8], *const c_void, i32)] =
     &[(b"rcont2", robigo_rtapi_stats_rcont2 as *const c_void, 8)];
 
-/// `.Call` entry table for `stats` Part 1 (Wave 8D-2b wires this into `rdynload.rs`).
-#[allow(dead_code)]
+/// `.Call` entry table for `stats` Part 1.
 pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     // Direct CallEntries (32)
     (b"isoreg", robigo_rtapi_stats_isoreg as *const c_void, 1),
@@ -175,7 +173,6 @@ pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
 ];
 
 /// `.External` / `.External2` entry table for `stats` Part 1 (all 15 entries of `stats/src/init.c`).
-#[allow(dead_code)]
 pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"compcases", robigo_rtapi_stats_compcases as *const c_void, -1),
     (b"doD", robigo_rtapi_stats_doD as *const c_void, 2),
@@ -194,39 +191,261 @@ pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"wilcox_free", robigo_rtapi_stats_wilcox_free as *const c_void, 0),
 ];
 
-/// Bind every Part 1 routine as `P1_<name>` (`EXTPTRSXP` with tag `"native symbol"`)
-/// in `global_env()` for integration tests (before Wave 8D-2b wires `stats` into `rdynload.rs`).
-#[doc(hidden)]
+/// `R_init_stats(DllInfo *dll)`: registers all `.C`, `.Call`, `.Fortran`, and
+/// `.External` routines from Part 1 (`pkgs/stats/`) and Part 2 (`pkgs/stats_part2/`),
+/// plus the 6 `R_RegisterCCallable` callables from `stats/src/init.c`.
+// R: stats/src/init.c:CallEntries — exact registration order for getDLLRegisteredRoutines("stats")
+const CALL_ORDER: &[&[u8]] = &[
+    b"cutree",
+    b"isoreg",
+    b"monoFC_m",
+    b"numeric_deriv",
+    b"nls_iter",
+    b"setup_starma",
+    b"free_starma",
+    b"set_trans",
+    b"arma0fa",
+    b"get_s2",
+    b"get_resid",
+    b"Dotrans",
+    b"arma0_kfore",
+    b"Starma_method",
+    b"Invtrans",
+    b"Gradtrans",
+    b"ARMAtoMA",
+    b"KalmanLike",
+    b"KalmanFore",
+    b"KalmanSmooth",
+    b"ARIMA_undoPars",
+    b"ARIMA_transPars",
+    b"ARIMA_Invtrans",
+    b"ARIMA_Gradtrans",
+    b"ARIMA_Like",
+    b"ARIMA_CSS",
+    b"TSconv",
+    b"getQ0",
+    b"getQ0bis",
+    b"port_ivset",
+    b"port_nlminb",
+    b"port_nlsb",
+    b"logit_link",
+    b"logit_linkinv",
+    b"logit_mu_eta",
+    b"binomial_dev_resids",
+    b"rWishart",
+    b"Cdqrls",
+    b"Cdist",
+    b"cor",
+    b"cov",
+    b"updateform",
+    b"fft",
+    b"mvfft",
+    b"nextn",
+    b"r2dtable",
+    b"cfilter",
+    b"rfilter",
+    b"lowess",
+    b"DoubleCentre",
+    b"BinDist",
+    b"Rsm",
+    b"tukeyline",
+    b"runmed",
+    b"influence",
+    b"pkolmogorov_two_exact",
+    b"pkolmogorov_two_limit",
+    b"psmirnov_exact",
+    b"ksmooth",
+    b"SplineCoef",
+    b"SplineEval",
+    b"Approx",
+    b"ApproxTest",
+    b"LogLin",
+    b"pAnsari",
+    b"qAnsari",
+    b"pKendall",
+    b"pRho",
+    b"SWilk",
+    b"bw_den",
+    b"bw_den_binned",
+    b"bw_ucv",
+    b"bw_bcv",
+    b"bw_phi4",
+    b"bw_phi6",
+    b"acf",
+    b"pacf1",
+    b"ar2ma",
+    b"Burg",
+    b"intgrt_vec",
+    b"pp_sum",
+    b"Fexact",
+    b"Fisher_sim",
+    b"chisq_sim",
+    b"d2x2xk",
+    b"Smirnov_sim",
+    b"dpermdist1",
+    b"dpermdist2",
+    b"dchisq",
+    b"dexp",
+    b"dgeom",
+    b"dpois",
+    b"dt",
+    b"dsignrank",
+    b"pchisq",
+    b"qchisq",
+    b"pexp",
+    b"qexp",
+    b"pgeom",
+    b"qgeom",
+    b"ppois",
+    b"qpois",
+    b"pt",
+    b"qt",
+    b"psignrank",
+    b"qsignrank",
+    b"dbeta",
+    b"dbinom",
+    b"dcauchy",
+    b"df",
+    b"dgamma",
+    b"dlnorm",
+    b"dlogis",
+    b"dnbinom",
+    b"dnbinom_mu",
+    b"dnorm",
+    b"dweibull",
+    b"dunif",
+    b"dnt",
+    b"dnchisq",
+    b"dwilcox",
+    b"pbeta",
+    b"qbeta",
+    b"pbinom",
+    b"qbinom",
+    b"pcauchy",
+    b"qcauchy",
+    b"pf",
+    b"qf",
+    b"pgamma",
+    b"qgamma",
+    b"plnorm",
+    b"qlnorm",
+    b"plogis",
+    b"qlogis",
+    b"pnbinom",
+    b"qnbinom",
+    b"pnbinom_mu",
+    b"qnbinom_mu",
+    b"pnorm",
+    b"qnorm",
+    b"pweibull",
+    b"qweibull",
+    b"punif",
+    b"qunif",
+    b"pnt",
+    b"qnt",
+    b"pnchisq",
+    b"qnchisq",
+    b"pwilcox",
+    b"qwilcox",
+    b"dhyper",
+    b"dnbeta",
+    b"dnf",
+    b"phyper",
+    b"qhyper",
+    b"pnbeta",
+    b"qnbeta",
+    b"pnf",
+    b"qnf",
+    b"ptukey",
+    b"qtukey",
+    b"rchisq",
+    b"rexp",
+    b"rgeom",
+    b"rpois",
+    b"rt",
+    b"rsignrank",
+    b"rbeta",
+    b"rbinom",
+    b"rcauchy",
+    b"rf",
+    b"rgamma",
+    b"rlnorm",
+    b"rlogis",
+    b"rnbinom",
+    b"rnorm",
+    b"runif",
+    b"rweibull",
+    b"rwilcox",
+    b"rnchisq",
+    b"rnbinom_mu",
+    b"rhyper",
+    b"rmultinom",
+];
+
+// R: stats/src/init.c:R_init_stats
 #[cold]
-pub fn bind_part1_for_test(cx: &mut Cx) -> RResult<()> {
-    cx.scope(|cx, s| {
-        let tag = common::install(cx, s, b"native symbol")?;
-        let nil = s.root(cx, cx.nil());
-        let global = s.root(cx, cx.global_env());
-        for table in [PART1_C_ENTRIES, PART1_CALL_ENTRIES, PART1_EXT_ENTRIES] {
-            for &(name, ptr, _n) in table {
-                let mut sym_name = Vec::with_capacity(3 + name.len());
-                sym_name.extend_from_slice(b"P1_");
-                sym_name.extend_from_slice(name);
-                let sym = common::install(cx, s, &sym_name)?;
-                let ep_r = common::build_root(cx, s, |cx| {
-                    // SAFETY: `ptr` is a static `extern "C" fn` address; `tag` and `nil` are rooted.
-                    let x = unsafe {
-                        cx.alloc_node_raw(
-                            robigo_rtcore::types::EXTPTRSXP,
-                            robigo_rtcore::Sexp::from_ptr(ptr.cast_mut().cast()),
-                            nil.bind(cx).sexp(),
-                            tag.bind(cx).sexp(),
-                        )
-                    }?;
-                    // SAFETY: fresh node of this isolate.
-                    Ok(unsafe { robigo_rtcore::Ref::from_sexp(x, cx) })
-                })?;
-                cx.define_var(sym, ep_r, global)?;
-            }
+#[inline(never)]
+pub(crate) fn init(cx: &mut Cx, dll: &crate::rdynload::DllInfo) -> RResult<()> {
+    use crate::pkgs::stats_part2::{
+        PART2_C_ENTRIES, PART2_CALL_ENTRIES, PART2_EXT_ENTRIES, PART2_FORTRAN_ENTRIES, register_ccallables,
+    };
+    use crate::rdynload::{Routine, Routines};
+    use robigo_rtcore::types::{INTSXP, REALSXP};
+
+    let mk = |a: &[(&[u8], *const c_void, i32)], b: &[(&[u8], *const c_void, i32)]| -> Routines {
+        a.iter()
+            .chain(b.iter())
+            .map(|&(name, fun, num_args)| Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None })
+            .collect()
+    };
+
+    // R: stats/src/init.c:261-265 (`lowesw_types`, `lowesp_types`)
+    let fortran: Routines = PART2_FORTRAN_ENTRIES
+        .iter()
+        .map(|&(name, fun, num_args)| {
+            let types = match name {
+                b"lowesw" => {
+                    Some(Box::new([REALSXP as u32, INTSXP as u32, REALSXP as u32, INTSXP as u32]) as Box<[u32]>)
+                }
+                b"lowesp" => Some(Box::new([
+                    INTSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    INTSXP as u32,
+                    REALSXP as u32,
+                ]) as Box<[u32]>),
+                _ => None,
+            };
+            Routine { name: name.to_vec(), fun, num_args, types, rust_fn: None }
+        })
+        .collect();
+
+    let mut call_all: Vec<Routine> = PART1_CALL_ENTRIES
+        .iter()
+        .chain(PART2_CALL_ENTRIES.iter())
+        .map(|&(name, fun, num_args)| Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None })
+        .collect();
+    let mut call_ordered = Vec::with_capacity(call_all.len());
+    for &expected in CALL_ORDER {
+        if let Some(pos) = call_all.iter().position(|r| r.name.as_slice() == expected) {
+            call_ordered.push(call_all.swap_remove(pos));
         }
-        Ok(())
-    })
+    }
+    debug_assert!(call_all.is_empty(), "unlisted stats .Call entries: {}", call_all.len());
+    call_ordered.extend(call_all);
+
+    dll.set_builtin_tables(
+        mk(PART2_C_ENTRIES, PART1_C_ENTRIES),
+        call_ordered.into_boxed_slice(),
+        fortran,
+        mk(PART1_EXT_ENTRIES, PART2_EXT_ENTRIES),
+    );
+
+    crate::rdynload::register_ccallable(cx, "stats", "rcont2", robigo_rtapi_stats_rcont2 as *const c_void);
+    register_ccallables(cx);
+    Ok(())
 }
 
 /// Exercise the 8-argument `robigo_rtapi_stats_rcont2` native stub through a C-mode trampoline

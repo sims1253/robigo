@@ -13,6 +13,7 @@ use crate::stats_kernels::loess::{
 use crate::stats_kernels::port::{PortCallbacks, divset, nlminb_iterate, nlsb_iterate};
 use robigo_rtcore::types::{BUILTINSXP, CLOSXP, ENVSXP, INTSXP, LGLSXP, NILSXP, REALSXP, SPECIALSXP, VECSXP};
 use robigo_rtcore::{Cx, RError, RResult, Root, Scope, Sexp};
+use std::ffi::c_int;
 
 // =========================================================================
 // loessc.c: LoessWs + loess_raw, loess_dfit, loess_dfitse, loess_ifit, loess_ise
@@ -476,25 +477,47 @@ pub(crate) fn loess_ise_impl(
 // port.c: port_ivset, port_nlminb, port_nlsb
 // =========================================================================
 
+/// Format PORT iteration trace line matching GNU R's `port.c:ditsum`
+/// (`"%3d:%#14.8g:"` and `" %#8g"` per parameter).
+// R: stats/src/port.c:ditsum
+fn format_ditsum(iv: &[i32], v: &[f64], x: &[f64]) -> Option<Vec<u8>> {
+    // 1-based indices: OUTLEV = 19, NITER = 31, F = 10
+    let outlev = iv[18];
+    if outlev == 0 {
+        return None;
+    }
+    let niter = iv[30];
+    if niter % outlev != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32 + x.len() * 12);
+    let mut buf = [0u8; 64];
+    // SAFETY: NUL-terminated format string with matching `c_int`, `f64` varargs.
+    let n = unsafe { libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), c"%3d:%#14.8g:".as_ptr(), niter, v[9]) };
+    if n > 0 {
+        let len = (n as usize).min(buf.len() - 1);
+        out.extend_from_slice(&buf[..len]);
+    }
+    for &xi in x {
+        // SAFETY: NUL-terminated format string with matching `f64` vararg.
+        let n = unsafe { libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), c" %#8g".as_ptr(), xi) };
+        if n > 0 {
+            let len = (n as usize).min(buf.len() - 1);
+            out.extend_from_slice(&buf[..len]);
+        }
+    }
+    out.push(b'\n');
+    Some(out)
+}
+
 struct CxPortCallbacks<'a> {
     cx: &'a Cx,
 }
 
 impl PortCallbacks for CxPortCallbacks<'_> {
     fn ditsum(&mut self, _d: &[f64], _g: &[f64], iv: &mut [i32], v: &mut [f64], x: &[f64]) {
-        // 1-based indices: OUTLEV = 19, NITER = 31, F = 10
-        let outlev = iv[18];
-        if outlev == 0 {
-            return;
-        }
-        let niter = iv[30];
-        if niter % outlev == 0 {
-            let mut line = format!("{niter:3}:{:14.8e}:", v[9]);
-            for &xi in x {
-                line.push_str(&format!(" {xi:8.5}"));
-            }
-            line.push('\n');
-            self.cx.rprintf(line.as_bytes());
+        if let Some(line) = format_ditsum(iv, v, x) {
+            self.cx.rprintf(&line);
         }
     }
 }
@@ -953,4 +976,138 @@ pub(crate) fn port_nlsb(
         cx.set_plain_shared::<f64>(d, i, val)?;
     }
     Ok(cx.nil().sexp())
+}
+
+// =========================================================================
+// C-callable exports registered by `R_init_stats` (`R_RegisterCCallable`)
+// =========================================================================
+
+struct LeafPortCallbacks;
+
+impl PortCallbacks for LeafPortCallbacks {
+    fn ditsum(&mut self, _d: &[f64], _g: &[f64], iv: &mut [i32], v: &mut [f64], x: &[f64]) {
+        if let Some(line) = format_ditsum(iv, v, x) {
+            // SAFETY: called on the isolate thread from a C callable (`nlminb_iterate`/`nlsb_iterate`).
+            unsafe {
+                robigo_rtcore::enter_leaf(|cx| cx.rprintf(&line));
+            }
+        }
+    }
+}
+
+/// `Rf_divset(int alg, int iv[], int liv, int lv, double v[])` body.
+// R: stats/src/port.c:Rf_divset
+#[cold]
+pub(crate) unsafe fn rf_divset_impl(
+    cx: &mut Cx,
+    alg: c_int,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    v: *mut f64,
+) -> RResult<()> {
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    // SAFETY: C callable contract guarantees `iv[..liv]` and `v[..lv]` are writable.
+    let iv_sl = if liv_u == 0 || iv.is_null() { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(iv, liv_u) } };
+    // SAFETY: as above.
+    let v_sl = if lv_u == 0 || v.is_null() { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(v, lv_u) } };
+    if !(1..=4).contains(&alg) {
+        // R: port.c:130-133 updates PRUNIT/ALGSAV before raising
+        if 21 <= liv_u {
+            iv_sl[20] = 0;
+        }
+        if 51 <= liv_u {
+            iv_sl[50] = alg;
+        }
+        return Err(cx.error(&format!("Rf_divset: alg = {alg} must be 1, 2, 3, or 4")));
+    }
+    if let Err(msg) = divset(alg, iv_sl, liv_u, lv_u, v_sl) {
+        return Err(cx.error(msg));
+    }
+    Ok(())
+}
+
+/// C-callable `nlminb_iterate` registered by `R_init_stats`.
+///
+/// # Safety
+/// Caller must uphold GNU R's `stats/src/port.c:nlminb_iterate` pointer/length contract.
+// R: stats/src/port.c:nlminb_iterate
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn c_nlminb_iterate(
+    b: *const f64,
+    d: *mut f64,
+    mut fx: f64,
+    g: *const f64,
+    h: *mut f64,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    n: c_int,
+    v: *mut f64,
+    x: *mut f64,
+) {
+    let n_u = n.max(0) as usize;
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    let lh = n_u.saturating_mul(n_u.saturating_add(1)) / 2;
+    // SAFETY: caller upholds `port.c:nlminb_iterate` array length contracts.
+    unsafe {
+        let b_sl = if b.is_null() { None } else { Some(std::slice::from_raw_parts(b, 2 * n_u)) };
+        let d_sl = if d.is_null() || n_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(d, n_u) };
+        let g_sl = if g.is_null() { None } else { Some(std::slice::from_raw_parts(g, n_u)) };
+        let h_sl = if h.is_null() { None } else { Some(std::slice::from_raw_parts_mut(h, lh)) };
+        let iv_sl = if iv.is_null() || liv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(iv, liv_u) };
+        let v_sl = if v.is_null() || lv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(v, lv_u) };
+        let x_sl = if x.is_null() || n_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(x, n_u) };
+        let mut cb = LeafPortCallbacks;
+        nlminb_iterate(b_sl, d_sl, &mut fx, g_sl, h_sl, iv_sl, liv_u, lv_u, n_u, v_sl, x_sl, &mut cb);
+    }
+}
+
+/// C-callable `nlsb_iterate` registered by `R_init_stats`.
+///
+/// # Safety
+/// Caller must uphold GNU R's `stats/src/port.c:nlsb_iterate` pointer/length contract.
+// R: stats/src/port.c:nlsb_iterate
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn c_nlsb_iterate(
+    b: *const f64,
+    d: *mut f64,
+    dr: *mut f64,
+    iv: *mut c_int,
+    liv: c_int,
+    lv: c_int,
+    n: c_int,
+    nd: c_int,
+    p: c_int,
+    r: *mut f64,
+    rd: *mut f64,
+    v: *mut f64,
+    x: *mut f64,
+) {
+    let n_u = n.max(0) as usize;
+    let nd_u = nd.max(0) as usize;
+    let p_u = p.max(0) as usize;
+    let liv_u = liv.max(0) as usize;
+    let lv_u = lv.max(0) as usize;
+    // SAFETY: caller upholds `port.c:nlsb_iterate` array length contracts.
+    unsafe {
+        let b_sl = if b.is_null() { None } else { Some(std::slice::from_raw_parts(b, 2 * p_u)) };
+        let d_sl = if d.is_null() || p_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(d, p_u) };
+        let dr_sl = if dr.is_null() || nd_u == 0 || p_u == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(dr, nd_u * p_u)
+        };
+        let iv_sl = if iv.is_null() || liv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(iv, liv_u) };
+        let r_sl = if r.is_null() || nd_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(r, nd_u) };
+        let rd_sl = if rd.is_null() || nd_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(rd, nd_u) };
+        let v_sl = if v.is_null() || lv_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(v, lv_u) };
+        let x_sl = if x.is_null() || p_u == 0 { &mut [] } else { std::slice::from_raw_parts_mut(x, p_u) };
+        let mut cb = LeafPortCallbacks;
+        nlsb_iterate(b_sl, d_sl, dr_sl, iv_sl, liv_u, lv_u, n_u, nd_u, p_u, r_sl, rd_sl, v_sl, x_sl, &mut cb);
+    }
 }

@@ -31,9 +31,8 @@
 #                       stdin as the Makefiles pipe it; with --shim, FILE is
 #                       read first (stand-ins for internals robigo-rt lacks,
 #                       each naming its owner)
-#   library/tools/libs/tools.so  tools' native code from scripts/rt-home.sh
-#                       (the build tree has no src/library/tools/src, so
-#                       tools' mksrc builds nothing)
+#   library/tools/libs/ empty dir (tools native code is built-in pure Rust in
+#                       robigo-rtapi; no tools.so on disk)
 # The tree is made fresh each run; robigo-rt's binary and the tarball are
 # what it depends on (the stamp in OUT/stamp names both).
 set -euo pipefail
@@ -104,7 +103,6 @@ for p in profile translations base tools compiler; do
   fi
 done
 mkdir -p "$B/library/tools/libs"
-cp "$home/library/tools/libs/tools.so" "$B/library/tools/libs/"
 # R's share/ for the build (licenses, encodings, make/*.mk: rt-home.sh's)
 cp -a "$home/share" "$B/share"
 

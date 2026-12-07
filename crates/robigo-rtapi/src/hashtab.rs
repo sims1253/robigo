@@ -11,7 +11,9 @@ use robigo_rtcore::{Cx, RResult, Ref, Root, Scope, Sexp, View};
 use std::ffi::c_int;
 use std::hash::{Hash, Hasher};
 
-// R: Rinternals.h:1193-1194
+// R: Rinternals.h:1193-1194 (`HT_TYPE_IDENTICAL` hashes values + reference-typed
+// objects like ENVSXP/EXTPTRSXP by address, so `ht_is_valid` triggers a rehash
+// after any moving GC or `unserialize()`).
 pub(crate) const HT_TYPE_IDENTICAL: c_int = 0;
 pub(crate) const HT_TYPE_ADDRESS: c_int = 1;
 // R: unique.c:2374
@@ -206,8 +208,9 @@ fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     Ok(())
 }
 
-/// Encode a GC-move epoch as a non-null pointer sentinel for `EXTPTRSXP.car`
-/// (deserialized hash tables have `car == NULL`, which never matches).
+/// Encode a GC-move epoch as a non-null odd pointer sentinel for `EXTPTRSXP.car`
+/// (deserialized hash tables have `car == NULL`, which never matches; bit 0 is
+/// always 1, and wrapping on `2^63` moving GCs is practically unreachable).
 #[inline]
 fn epoch_ptr(epoch: u64) -> *mut u8 {
     (((epoch as usize) << 1) | 1) as *mut u8
@@ -300,7 +303,11 @@ fn rehash(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, resize: bool) -> RResult<()> {
         write_meta(cx, h, HT_META_K, new_k);
     }
     let mut new_count: c_int = 0;
-    let ot_sexp = old_table.bind(cx).sexp();
+    let ot_ref = old_table.bind(cx);
+    if ot_ref.sexptype() != VECSXP || ot_ref.is_altrep() || ot_ref.len() != Some(old_size) {
+        return Err(cx.error("hash table object is corrupted"));
+    }
+    let ot_sexp = ot_ref.sexp();
     for i in 0..old_size {
         // SAFETY: `i < old_size` on live standard VECSXP; no GC runs in this loop.
         let mut cell = unsafe { ot_sexp.std_data().cast::<Sexp>().add(i).read() };
@@ -424,29 +431,26 @@ pub(crate) fn mkhashtab_impl(cx: &mut Cx, s: Scope<'_>, ht_type: c_int, k: c_int
     Ok(ext)
 }
 
-pub(crate) fn as_hashtable_impl(cx: &mut Cx, h: Root<'_>) -> RResult<Sexp> {
+fn extract_hashtable_ptr(cx: &Cx, h: Root<'_>) -> Result<Sexp, &'static str> {
     let r = h.bind(cx);
     if r.sexptype() != VECSXP || r.len() != Some(1) || !robigo_rtbuiltins::attrib::inherits(r, b"hashtab") {
-        return Err(cx.error("not a proper hash table object"));
+        return Err("not a proper hash table object");
     }
     // SAFETY: length-1 VECSXP; element is live in this isolate.
     let p = unsafe { r.sexp().std_data().cast::<Sexp>().read() };
     // SAFETY: `p` is a live element of `h` in this isolate.
     if unsafe { Ref::from_sexp(p, cx) }.sexptype() != EXTPTRSXP {
-        return Err(cx.error("hash table object is corrupted"));
+        return Err("hash table object is corrupted");
     }
     Ok(p)
 }
 
+pub(crate) fn as_hashtable_impl(cx: &mut Cx, h: Root<'_>) -> RResult<Sexp> {
+    extract_hashtable_ptr(cx, h).map_err(|msg| cx.error(msg))
+}
+
 pub(crate) fn is_hashtable_impl(cx: &Cx, h: Root<'_>) -> bool {
-    let r = h.bind(cx);
-    if r.sexptype() != VECSXP || r.len() != Some(1) || !robigo_rtbuiltins::attrib::inherits(r, b"hashtab") {
-        return false;
-    }
-    // SAFETY: length-1 VECSXP; element is live in this isolate.
-    let p = unsafe { r.sexp().std_data().cast::<Sexp>().read() };
-    // SAFETY: `p` is a live element of `h` in this isolate.
-    unsafe { Ref::from_sexp(p, cx) }.sexptype() == EXTPTRSXP
+    extract_hashtable_ptr(cx, h).is_ok()
 }
 
 pub(crate) fn gethash_impl(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, key: Root<'_>, nomatch: Root<'_>) -> RResult<Sexp> {
@@ -487,7 +491,7 @@ pub(crate) fn remhash_impl(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, key: Root<'_>
         cell.set_tag(nil);
     }
     let (count, _, _) = read_meta(cx, h)?;
-    write_meta(cx, h, HT_META_COUNT, count - 1);
+    write_meta(cx, h, HT_META_COUNT, count.saturating_sub(1));
     Ok(true)
 }
 

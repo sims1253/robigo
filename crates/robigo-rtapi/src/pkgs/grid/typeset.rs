@@ -45,7 +45,7 @@ fn render_glyphs(
     let fonts = vec_elt(cx, s, glyph_info, 1); // glyph_info_fonts
     let id_vec = vec_elt(cx, s, glyphs, 0); // glyph_id
     let n = r_len(cx, id_vec);
-    let mut ids: Vec<c_int> = id_vec.bind(cx).as_vector::<i32>().and_then(|v| v.as_slice()).unwrap_or(&[]).to_vec();
+    let mut ids: Vec<c_int> = id_vec.bind(cx).as_vector::<i32>().map(crate::pkgs::copy_vec).unwrap_or_default();
     let mut gx = vec![0.0f64; n];
     let mut gy = vec![0.0f64; n];
 

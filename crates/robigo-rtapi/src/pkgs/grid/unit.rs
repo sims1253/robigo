@@ -293,20 +293,23 @@ pub(crate) fn pure_null_unit(cx: &mut Cx, s: Scope<'_>, u: Root<'_>, index: usiz
         let grob_raw = unit_data(cx, s, u, index)?;
         let savedgpar = grid_state_element(cx, s, dd, GSS_GPAR);
         let savedgrob = grid_state_element(cx, s, dd, GSS_CURRGROB);
-        let grob = resolve_grob_path(cx, s, grob_raw, savedgrob)?;
-        let updated = call_grid_fn(cx, s, b"preDraw", &[grob])?;
-        let dim_fn: &[u8] = if unit_code == L_GROBWIDTH { b"width" } else { b"height" };
-        let dim_res = call_grid_fn(cx, s, dim_fn, &[updated]);
-        let result = match dim_res {
-            Ok(dim) => pure_null_unit(cx, s, dim, 0, dd),
-            Err(e) => Err(e),
-        };
-        let post_res = call_grid_fn(cx, s, b"postDraw", &[updated]);
+        let res = (|| -> RResult<i32> {
+            let grob = resolve_grob_path(cx, s, grob_raw, savedgrob)?;
+            let updated = call_grid_fn(cx, s, b"preDraw", &[grob])?;
+            let dim_fn: &[u8] = if unit_code == L_GROBWIDTH { b"width" } else { b"height" };
+            let dim_res = call_grid_fn(cx, s, dim_fn, &[updated]);
+            let result = match dim_res {
+                Ok(dim) => pure_null_unit(cx, s, dim, 0, dd),
+                Err(e) => Err(e),
+            };
+            let post_res = call_grid_fn(cx, s, b"postDraw", &[updated]);
+            let val = result?;
+            post_res?;
+            Ok(val)
+        })();
         set_grid_state_element(cx, dd, GSS_GPAR, savedgpar);
         set_grid_state_element(cx, dd, GSS_CURRGROB, savedgrob);
-        let val = result?;
-        post_res?;
-        return Ok(val);
+        return res;
     }
     Ok(i32::from(unit_code == L_NULL))
 }
@@ -334,76 +337,101 @@ fn evaluate_grob_unit(
         let (_, _, saved_transform, _) = get_viewport_transform(cx, s, currentvp, dd)?;
         let savedgpar = grid_state_element(cx, s, dd, GSS_GPAR);
         let savedgrob = grid_state_element(cx, s, dd, GSS_CURRGROB);
+        let grob_res = (|| -> RResult<f64> {
+            let grob = resolve_grob_path(cx, s, grob_raw, savedgrob)?;
+            let updated = call_grid_fn(cx, s, b"preDraw", &[grob])?;
+            let eval_res = (|| -> RResult<f64> {
+                let cur_vp = grid_state_element(cx, s, dd, GSS_VP);
+                let cur_gp = grid_state_element(cx, s, dd, GSS_GPAR);
+                let (vp_w_cm, vp_h_cm, transform, _) = get_viewport_transform(cx, s, cur_vp, dd)?;
+                let vpc = fill_viewport_context_from_viewport(cx, cur_vp);
 
-        let grob = resolve_grob_path(cx, s, grob_raw, savedgrob)?;
-        let updated = call_grid_fn(cx, s, b"preDraw", &[grob])?;
-
-        let cur_vp = grid_state_element(cx, s, dd, GSS_VP);
-        let cur_gp = grid_state_element(cx, s, dd, GSS_GPAR);
-        let (vp_w_cm, vp_h_cm, transform, _) = get_viewport_transform(cx, s, cur_vp, dd)?;
-        let vpc = fill_viewport_context_from_viewport(cx, cur_vp);
-
-        let mut unitx = s.root(cx, cx.nil());
-        let mut unity = s.root(cx, cx.nil());
-        match eval_type {
-            0 | 1 => {
-                let val = scalar_real(cx, s, value)?;
-                unitx = call_grid_fn(cx, s, b"xDetails", &[updated, val])?;
-                unity = call_grid_fn(cx, s, b"yDetails", &[updated, val])?;
-            }
-            2 => {
-                unitx = call_grid_fn(cx, s, b"width", &[updated])?;
-            }
-            3 => {
-                unity = call_grid_fn(cx, s, b"height", &[updated])?;
-            }
-            4 => {
-                unity = call_grid_fn(cx, s, b"ascentDetails", &[updated])?;
-            }
-            5 => {
-                unity = call_grid_fn(cx, s, b"descentDetails", &[updated])?;
-            }
-            _ => {}
-        }
-
-        let mut gc = RGeGcontext::zeroed();
-        gcontext_from_gpar(cx, s, cur_gp, 0, &mut gc, dd)?;
-
-        let result = match eval_type {
-            0 | 1 => {
-                if eval_type != 0 && pure_null_unit(cx, s, unity, 0, dd)? != 0 {
-                    evaluate_null_unit(pure_null_unit_value(cx, s, unity, 0)?, vp_w_cm, null_l_mode, null_a_mode)
-                } else if pure_null_unit(cx, s, unitx, 0, dd)? != 0 {
-                    evaluate_null_unit(pure_null_unit_value(cx, s, unitx, 0)?, vp_w_cm, null_l_mode, null_a_mode)
-                } else {
-                    let invt = inv_transform(cx, &saved_transform)?;
-                    let (xx, yy) = transform_locn(cx, s, unitx, unity, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd, &transform)?;
-                    let lout = trans(location(xx, yy), &invt);
-                    if eval_type != 0 { location_y(lout) } else { location_x(lout) }
+                let mut unitx = s.root(cx, cx.nil());
+                let mut unity = s.root(cx, cx.nil());
+                match eval_type {
+                    0 | 1 => {
+                        let val = scalar_real(cx, s, value)?;
+                        unitx = call_grid_fn(cx, s, b"xDetails", &[updated, val])?;
+                        unity = call_grid_fn(cx, s, b"yDetails", &[updated, val])?;
+                    }
+                    2 => {
+                        unitx = call_grid_fn(cx, s, b"width", &[updated])?;
+                    }
+                    3 => {
+                        unity = call_grid_fn(cx, s, b"height", &[updated])?;
+                    }
+                    4 => {
+                        unity = call_grid_fn(cx, s, b"ascentDetails", &[updated])?;
+                    }
+                    5 => {
+                        unity = call_grid_fn(cx, s, b"descentDetails", &[updated])?;
+                    }
+                    _ => {}
                 }
-            }
-            2 => {
-                if pure_null_unit(cx, s, unitx, 0, dd)? != 0 {
-                    evaluate_null_unit(pure_null_unit_value(cx, s, unitx, 0)?, vp_w_cm, null_l_mode, null_a_mode)
-                } else {
-                    transform_width_to_inches(cx, s, unitx, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?
-                }
-            }
-            3..=5 => {
-                if pure_null_unit(cx, s, unity, 0, dd)? != 0 {
-                    evaluate_null_unit(pure_null_unit_value(cx, s, unity, 0)?, vp_w_cm, null_l_mode, null_a_mode)
-                } else {
-                    transform_height_to_inches(cx, s, unity, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?
-                }
-            }
-            _ => 0.0,
-        };
 
-        let post_res = call_grid_fn(cx, s, b"postDraw", &[updated]);
+                let mut gc = RGeGcontext::zeroed();
+                gcontext_from_gpar(cx, s, cur_gp, 0, &mut gc, dd)?;
+
+                let result = match eval_type {
+                    0 | 1 => {
+                        if eval_type != 0 && pure_null_unit(cx, s, unity, 0, dd)? != 0 {
+                            evaluate_null_unit(
+                                pure_null_unit_value(cx, s, unity, 0)?,
+                                vp_w_cm,
+                                null_l_mode,
+                                null_a_mode,
+                            )
+                        } else if pure_null_unit(cx, s, unitx, 0, dd)? != 0 {
+                            evaluate_null_unit(
+                                pure_null_unit_value(cx, s, unitx, 0)?,
+                                vp_w_cm,
+                                null_l_mode,
+                                null_a_mode,
+                            )
+                        } else {
+                            let invt = inv_transform(cx, &saved_transform)?;
+                            let (xx, yy) =
+                                transform_locn(cx, s, unitx, unity, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd, &transform)?;
+                            let lout = trans(location(xx, yy), &invt);
+                            if eval_type != 0 { location_y(lout) } else { location_x(lout) }
+                        }
+                    }
+                    2 => {
+                        if pure_null_unit(cx, s, unitx, 0, dd)? != 0 {
+                            evaluate_null_unit(
+                                pure_null_unit_value(cx, s, unitx, 0)?,
+                                vp_w_cm,
+                                null_l_mode,
+                                null_a_mode,
+                            )
+                        } else {
+                            transform_width_to_inches(cx, s, unitx, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?
+                        }
+                    }
+                    3..=5 => {
+                        if pure_null_unit(cx, s, unity, 0, dd)? != 0 {
+                            evaluate_null_unit(
+                                pure_null_unit_value(cx, s, unity, 0)?,
+                                vp_w_cm,
+                                null_l_mode,
+                                null_a_mode,
+                            )
+                        } else {
+                            transform_height_to_inches(cx, s, unity, 0, &vpc, &gc, vp_w_cm, vp_h_cm, dd)?
+                        }
+                    }
+                    _ => 0.0,
+                };
+                Ok(result)
+            })();
+            let post_res = call_grid_fn(cx, s, b"postDraw", &[updated]);
+            let val = eval_res?;
+            post_res?;
+            Ok(val)
+        })();
         set_grid_state_element(cx, dd, GSS_GPAR, savedgpar);
         set_grid_state_element(cx, dd, GSS_CURRGROB, savedgrob);
-        post_res?;
-        Ok(result)
+        grob_res
     })();
     // SAFETY: live GEDevDesc.
     unsafe { (*dd).record_graphics = record };

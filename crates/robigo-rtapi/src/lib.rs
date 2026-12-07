@@ -65,7 +65,6 @@ mod sysutils;
 mod trycatch;
 mod unwind;
 
-pub use pkgs::stats::bind_part1_for_test as bind_stats_part1_for_test;
 pub use pkgs::stats::call_rcont2_stub_for_test as call_stats_rcont2_stub_for_test;
 pub use rdynload::{DllInfo, loaded_dlls};
 

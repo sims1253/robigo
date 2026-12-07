@@ -512,10 +512,12 @@ pub(crate) fn check_device_available_impl(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-pub(crate) fn create_dd_impl() -> RResult<*mut DevDesc> {
+pub(crate) fn create_dd_impl(cx: &mut Cx) -> RResult<*mut DevDesc> {
     // SAFETY: zero-initialized allocation for device driver.
     let dd = unsafe { libc::calloc(1, std::mem::size_of::<DevDesc>()).cast::<DevDesc>() };
-    assert!(!dd.is_null(), "not enough memory to allocate device (in GEcreateDD)");
+    if dd.is_null() {
+        return Err(cx.error("not enough memory to allocate device (in GEcreateDD)"));
+    }
     Ok(dd)
 }
 

@@ -1726,7 +1726,7 @@ unsafe extern "C" fn pdf_capabilities(cap: Sexp) -> Sexp {
                         let o = s2.out(cx);
                         let vr = o.root();
                         cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into()))?;
-                        let _ = cx.set_vector_elt_shared(cap_r, idx, vr);
+                        cx.set_vector_elt_shared(cap_r, idx, vr)?;
                         Ok(())
                     })
                 };
@@ -2020,7 +2020,7 @@ pub(super) extern "C" fn pdf(args: Sexp) -> Sexp {
             let author = opt_string_arg(cx, next(&mut cur)).unwrap_or_default();
 
             check_device_available_impl(cx)?;
-            let dev = create_dd_impl()?;
+            let dev = create_dd_impl(cx)?;
             let res = pdf_device_driver(
                 cx,
                 dev,

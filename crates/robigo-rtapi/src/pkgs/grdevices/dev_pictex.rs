@@ -644,7 +644,7 @@ pub(super) extern "C" fn pictex(args: Sexp) -> Sexp {
             let debug = debug_i != 0 && debug_i != NA_LOGICAL;
 
             crate::graphics::devices::check_device_available_impl(cx)?;
-            let dev = create_dd_impl()?;
+            let dev = create_dd_impl(cx)?;
             match pictex_driver(cx, dev, &file, &bg, &fg, width, height, debug) {
                 Ok(true) => {}
                 Ok(false) => {
