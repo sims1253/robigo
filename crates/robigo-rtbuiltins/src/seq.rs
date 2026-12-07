@@ -334,34 +334,100 @@ fn rep4<'g>(
 ) -> Result<Ref<'g>, NeedGc> {
     let lx = x.len().unwrap_or(0);
     let nt = times.len();
+    macro_rules! plain_rep {
+        ($t:ty, $v:expr) => {{
+            let mut r = cx.alloc_vector::<$t>(len)?;
+            let dst = r.as_mut_slice();
+            if len > 0 && lx > 0 {
+                if nt == 1 {
+                    if lx == 1 {
+                        dst.fill($v.get(0));
+                    } else if each == 1 {
+                        let first = lx.min(len);
+                        if let Some(src) = $v.dataptr_or_null() {
+                            dst[..first].copy_from_slice(&src[..first]);
+                        } else {
+                            for (i, slot) in dst[..first].iter_mut().enumerate() {
+                                *slot = $v.get(i);
+                            }
+                        }
+                        let mut filled = first;
+                        while filled < len {
+                            let take = (len - filled).min(filled);
+                            dst.copy_within(..take, filled);
+                            filled += take;
+                        }
+                    } else {
+                        let cycle = lx.saturating_mul(each);
+                        let first = cycle.min(len);
+                        let mut pos = 0;
+                        let mut i = 0;
+                        while pos < first {
+                            let take = (first - pos).min(each);
+                            dst[pos..pos + take].fill($v.get(i));
+                            pos += take;
+                            i += 1;
+                        }
+                        let mut filled = first;
+                        while filled < len {
+                            let take = (len - filled).min(filled);
+                            dst.copy_within(..take, filled);
+                            filled += take;
+                        }
+                    }
+                } else {
+                    let mut pos = 0;
+                    let mut k = 0;
+                    if let Some(src) = $v.dataptr_or_null() {
+                        for &val in src {
+                            let mut sum = 0usize;
+                            for _ in 0..each {
+                                sum += times[k];
+                                k += 1;
+                            }
+                            if sum > 0 {
+                                let take = (len - pos).min(sum);
+                                dst[pos..pos + take].fill(val);
+                                pos += take;
+                                if pos == len {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..lx {
+                            let mut sum = 0usize;
+                            for _ in 0..each {
+                                sum += times[k];
+                                k += 1;
+                            }
+                            if sum > 0 {
+                                let take = (len - pos).min(sum);
+                                dst[pos..pos + take].fill($v.get(i));
+                                pos += take;
+                                if pos == len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            a.apply(cx, &mut r)?;
+            return Ok(r.finish().into());
+        }};
+    }
+    match x.view() {
+        View::Lgl(v) => plain_rep!(Lgl, v),
+        View::Int(v) => plain_rep!(i32, v),
+        View::Real(v) => plain_rep!(f64, v),
+        View::Cplx(v) => plain_rep!(Rcomplex, v),
+        View::Raw(v) => plain_rep!(u8, v),
+        _ => {}
+    }
     if nt == 1 {
         if lx == 1 {
             return replicate(cx, x, len, |_| 0, a);
-        }
-        if each == 1 && lx > 0 && !x.is_altrep() {
-            macro_rules! plain_cycle {
-                ($t:ty, $v:expr) => {{
-                    let src = $v.as_slice().unwrap();
-                    let mut r = cx.alloc_vector::<$t>(len)?;
-                    let dst = r.as_mut_slice();
-                    let mut pos = 0;
-                    while pos < len {
-                        let take = (len - pos).min(lx);
-                        dst[pos..pos + take].copy_from_slice(&src[..take]);
-                        pos += take;
-                    }
-                    a.apply(cx, &mut r)?;
-                    return Ok(r.finish().into());
-                }};
-            }
-            match x.view() {
-                View::Lgl(v) => plain_cycle!(Lgl, v),
-                View::Int(v) => plain_cycle!(i32, v),
-                View::Real(v) => plain_cycle!(f64, v),
-                View::Cplx(v) => plain_cycle!(Rcomplex, v),
-                View::Raw(v) => plain_cycle!(u8, v),
-                _ => {}
-            }
         }
         return replicate(cx, x, len, |k| (k / each) % lx, a);
     }
@@ -703,7 +769,7 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
                 a.install(l);
             }
         }
-        if rep == "rep3" { replicate(cx, sv, len, |k| k % ns, &a) } else { rep4(cx, sv, &times, len, 1, &a) }
+        if rep == "rep3" { rep4(cx, sv, &[1], len, 1, &a) } else { rep4(cx, sv, &times, len, 1, &a) }
     })
 }
 
@@ -853,7 +919,7 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
                 a.install(l);
             }
         }
-        Ok(Built::done(replicate(cx, sv, na, |k| k % ns, &a)?))
+        Ok(Built::done(rep4(cx, sv, &[1], na, 1, &a)?))
     })
     .map(|_: ()| ())
 }

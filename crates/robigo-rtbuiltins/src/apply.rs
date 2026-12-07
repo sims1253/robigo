@@ -41,6 +41,40 @@ struct Loop<'s> {
     pp: i32,
 }
 
+/// Batch-execution hooks installed lazily by `robigo-rt` on the first
+/// `force_and_call_indexed` call to run pure scalar native closures over
+/// `start..n` without per-element promise/env/guard/hash overhead.
+pub struct ApplyBatch {
+    /// Run `vapply` elements `start..n` (`common_len == 1`) directly into
+    /// `ans`, returning the index `next_i` (`start..=n`) where normal
+    /// execution should resume.
+    #[allow(clippy::type_complexity)]
+    pub vapply: fn(
+        cx: &mut Cx,
+        fcall: Root<'_>,
+        rho: Root<'_>,
+        xx: Root<'_>,
+        ind: Root<'_>,
+        ans: Root<'_>,
+        common_type: u8,
+        start: usize,
+        n: usize,
+    ) -> RResult<usize>,
+    /// Run `lapply` elements `start..n` directly into list `ans`, returning
+    /// `next_i` (`start..=n`).
+    #[allow(clippy::type_complexity)]
+    pub lapply: fn(
+        cx: &mut Cx,
+        fcall: Root<'_>,
+        rho: Root<'_>,
+        xx: Root<'_>,
+        ind: Root<'_>,
+        ans: Root<'_>,
+        start: usize,
+        n: usize,
+    ) -> RResult<usize>,
+}
+
 /// Which builtin's call a [`Loop`] evaluates: each keeps its own
 /// [`BaseCalls`] entry.
 #[derive(Clone, Copy)]
@@ -322,12 +356,29 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         // PROTECT(XX), PROTECT(ans), PROTECT(tmp), PROTECT(R_fcall),
         // PROTECT_WITH_INDEX(ind), PROTECT_WITH_INDEX(loc.cell)
         let lp = Loop::new(cx, s, Which::Lapply, x, xx, fun, rho, 6)?;
-        for i in 0..n {
+        let mut i = 0;
+        let mut allow_batch = true;
+        while i < n {
+            if i >= 17
+                && allow_batch
+                && let Some(xx) = lp.xx
+                && let Some(batch) = cx.ext::<ApplyBatch>().map(|b| b.lapply)
+            {
+                let next = cx.with_pp_excess(lp.pp, |cx| batch(cx, lp.fcall, lp.rho, xx, lp.ind, ans, i, n))?;
+                if next >= n {
+                    break;
+                }
+                if next == i && i > 17 {
+                    allow_batch = false;
+                }
+                i = next;
+            }
             cx.scope(|cx, t| {
                 let r = t.capture(cx, |cx, o| lp.call(cx, i, o))?;
                 cx.owned_list(ans)?.set(i, r);
                 lp.fix_index(cx)
             })?;
+            i += 1;
         }
         out.set(cx, ans.bind(cx));
         Ok(())
@@ -411,7 +462,26 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         // of FUN that writes a value an earlier one returned writes an
         // object `ans` does not hold
         let mut buf = Buf::default();
-        for i in 0..n {
+        let mut i = 0;
+        let mut allow_batch = true;
+        while i < n {
+            if i >= 17
+                && allow_batch
+                && common_len == 1
+                && matches!(common_type, REALSXP | INTSXP | LGLSXP)
+                && let Some(xx) = lp.xx
+                && let Some(batch) = cx.ext::<ApplyBatch>().map(|b| b.vapply)
+            {
+                let next =
+                    cx.with_pp_excess(lp.pp, |cx| batch(cx, lp.fcall, lp.rho, xx, lp.ind, ans, common_type, i, n))?;
+                if next >= n {
+                    break;
+                }
+                if next == i && i > 17 {
+                    allow_batch = false;
+                }
+                i = next;
+            }
             cx.scope(|cx, t| {
                 let val = t.capture(cx, |cx, o| lp.call(cx, i, o))?;
                 let len = if val.bind(cx).is_package_altrep() {
@@ -510,6 +580,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                     }
                 }
             })?;
+            i += 1;
         }
         if common_len != 1 {
             let dim: Vec<i32> = match &dim_v {

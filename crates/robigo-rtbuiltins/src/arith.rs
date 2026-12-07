@@ -235,28 +235,54 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         && n > 0
         && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
     {
-        let x_dest = k::x_is_dest(false, plan.nx, plan.ny);
-        if plan.nx == n
-            && (plan.ny == n || plan.ny == 1)
-            && cx
-                .with_reused_pair::<f64, f64, ()>(x, y, |dst, other| {
-                    k::real_binary_inplace(op, dst, other, true, x_dest);
-                })
-                .is_some()
-        {
-            out.set(cx, x.bind(cx));
-            return Ok(());
+        let (xt, yt) = (x.bind(cx).sexptype(), y.bind(cx).sexptype());
+        let int_operand = xt == INTSXP || yt == INTSXP;
+        let x_dest = k::x_is_dest(int_operand, plan.nx, plan.ny);
+        if plan.nx == n && (plan.ny == n || plan.ny == 1) {
+            if xt == REALSXP && yt == REALSXP {
+                if cx
+                    .with_reused_pair::<f64, f64, ()>(x, y, |dst, other| {
+                        k::real_binary_inplace(op, dst, other, true, x_dest);
+                    })
+                    .is_some()
+                {
+                    out.set(cx, x.bind(cx));
+                    return Ok(());
+                }
+            } else if xt == REALSXP
+                && yt == INTSXP
+                && cx
+                    .with_reused_pair::<f64, i32, ()>(x, y, |dst, other| {
+                        real_int_inplace(op, dst, other, true, x_dest);
+                    })
+                    .is_some()
+            {
+                out.set(cx, x.bind(cx));
+                return Ok(());
+            }
         }
-        if plan.ny == n
-            && (plan.nx == n || plan.nx == 1)
-            && cx
-                .with_reused_pair::<f64, f64, ()>(y, x, |dst, other| {
-                    k::real_binary_inplace(op, dst, other, false, x_dest);
-                })
-                .is_some()
-        {
-            out.set(cx, y.bind(cx));
-            return Ok(());
+        if plan.ny == n && (plan.nx == n || plan.nx == 1) {
+            if yt == REALSXP && xt == REALSXP {
+                if cx
+                    .with_reused_pair::<f64, f64, ()>(y, x, |dst, other| {
+                        k::real_binary_inplace(op, dst, other, false, x_dest);
+                    })
+                    .is_some()
+                {
+                    out.set(cx, y.bind(cx));
+                    return Ok(());
+                }
+            } else if yt == REALSXP
+                && xt == INTSXP
+                && cx
+                    .with_reused_pair::<f64, i32, ()>(y, x, |dst, other| {
+                        real_int_inplace(op, dst, other, false, x_dest);
+                    })
+                    .is_some()
+            {
+                out.set(cx, y.bind(cx));
+                return Ok(());
+            }
         }
     }
     // R_allocOrReuseVector fast path for attribute-free CPLXSXP + - *
@@ -332,8 +358,46 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
     }
 }
 
+/// In-place `REALSXP` (`dst`) op `INTSXP` (`other`, length `dst.len()` or 1)
+/// for `+ - * /`, preserving exact GNU R `NA_REAL` / NaN payload semantics.
+fn real_int_inplace(op: ArithOp, dst: &mut [f64], other: &[i32], dst_is_x: bool, x_dest: bool) {
+    let apply = |a: f64, b: f64| -> f64 {
+        let r = match op {
+            ArithOp::Plus => a + b,
+            ArithOp::Minus => a - b,
+            ArithOp::Times => a * b,
+            ArithOp::Div => a / b,
+            _ => unreachable!(),
+        };
+        if r.is_nan() { k::real_op(op, a, b, x_dest) } else { r }
+    };
+    if other.len() == 1 {
+        let iv = other[0];
+        let s = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+        if dst_is_x {
+            for d in dst.iter_mut() {
+                *d = apply(*d, s);
+            }
+        } else {
+            for d in dst.iter_mut() {
+                *d = apply(s, *d);
+            }
+        }
+    } else if dst_is_x {
+        for (d, &iv) in dst.iter_mut().zip(other) {
+            let b = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+            *d = apply(*d, b);
+        }
+    } else {
+        for (d, &iv) in dst.iter_mut().zip(other) {
+            let a = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+            *d = apply(a, *d);
+        }
+    }
+}
+
 /// Allocate and compute a double binary vector result without zero-initializing
-/// the payload on `+ - * /` over two `REALSXP` slices.
+/// the payload on `+ - * /` over `REALSXP`/`INTSXP` slices.
 fn alloc_real_binary<'g>(
     cx: &'g Cx,
     op: ArithOp,
@@ -342,130 +406,216 @@ fn alloc_real_binary<'g>(
     int_operand: bool,
     n: usize,
 ) -> Result<(FreshVec<'g, f64>, usize), NeedGc> {
-    if n > 0
-        && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
-        && let (RealArg::Real(xs), RealArg::Real(ys)) = (x, y)
-    {
-        let (n1, n2) = (xs.len(), ys.len());
-        let x_dest = k::x_is_dest(int_operand, n1, n2);
-        if n1 == n && n2 == n {
-            let (xs, ys) = (&xs[..n], &ys[..n]);
-            #[cfg(target_arch = "x86_64")]
-            match op {
-                ArithOp::Minus => return Ok((cx.alloc_with(n, |i| xs[i] - ys[i])?, 0)),
-                ArithOp::Div => return Ok((cx.alloc_with(n, |i| xs[i] / ys[i])?, 0)),
-                _ => {}
+    if n > 0 && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div) {
+        match (x, y) {
+            (RealArg::Real(xs), RealArg::Real(ys)) => {
+                let (n1, n2) = (xs.len(), ys.len());
+                let x_dest = k::x_is_dest(int_operand, n1, n2);
+                if n1 == n && n2 == n {
+                    let (xs, ys) = (&xs[..n], &ys[..n]);
+                    #[cfg(target_arch = "x86_64")]
+                    match op {
+                        ArithOp::Minus => return Ok((cx.alloc_with(n, |i| xs[i] - ys[i])?, 0)),
+                        ArithOp::Div => return Ok((cx.alloc_with(n, |i| xs[i] / ys[i])?, 0)),
+                        _ => {}
+                    }
+                    let mut any_nan = false;
+                    let mut v = match op {
+                        ArithOp::Plus => cx.alloc_with(n, |i| {
+                            let r = xs[i] + ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Minus => cx.alloc_with(n, |i| {
+                            let r = xs[i] - ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Times => cx.alloc_with(n, |i| {
+                            let r = xs[i] * ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Div => cx.alloc_with(n, |i| {
+                            let r = xs[i] / ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        _ => unreachable!(),
+                    };
+                    if any_nan {
+                        k::repair_real_binary_eq(op, xs, ys, v.as_mut_slice(), x_dest);
+                    }
+                    return Ok((v, 0));
+                } else if n2 == 1 {
+                    let xs = &xs[..n];
+                    let s = ys[0];
+                    if k::scalar_needs_no_repair(op, s) {
+                        let v = match op {
+                            ArithOp::Plus => cx.alloc_with(n, |i| xs[i] + s)?,
+                            ArithOp::Minus => cx.alloc_with(n, |i| xs[i] - s)?,
+                            ArithOp::Times => cx.alloc_with(n, |i| xs[i] * s)?,
+                            ArithOp::Div => cx.alloc_with(n, |i| xs[i] / s)?,
+                            _ => unreachable!(),
+                        };
+                        return Ok((v, 0));
+                    }
+                    let mut any_nan = false;
+                    let mut v = match op {
+                        ArithOp::Plus => cx.alloc_with(n, |i| {
+                            let r = xs[i] + s;
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Minus => cx.alloc_with(n, |i| {
+                            let r = xs[i] - s;
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Times => cx.alloc_with(n, |i| {
+                            let r = xs[i] * s;
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Div => cx.alloc_with(n, |i| {
+                            let r = xs[i] / s;
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        _ => unreachable!(),
+                    };
+                    if any_nan {
+                        k::repair_real_binary_scalar_r(op, xs, s, v.as_mut_slice(), x_dest);
+                    }
+                    return Ok((v, 0));
+                } else if n1 == 1 {
+                    let ys = &ys[..n];
+                    let s = xs[0];
+                    if k::scalar_needs_no_repair(op, s) {
+                        let v = match op {
+                            ArithOp::Plus => cx.alloc_with(n, |i| s + ys[i])?,
+                            ArithOp::Minus => cx.alloc_with(n, |i| s - ys[i])?,
+                            ArithOp::Times => cx.alloc_with(n, |i| s * ys[i])?,
+                            ArithOp::Div => cx.alloc_with(n, |i| s / ys[i])?,
+                            _ => unreachable!(),
+                        };
+                        return Ok((v, 0));
+                    }
+                    let mut any_nan = false;
+                    let mut v = match op {
+                        ArithOp::Plus => cx.alloc_with(n, |i| {
+                            let r = s + ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Minus => cx.alloc_with(n, |i| {
+                            let r = s - ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Times => cx.alloc_with(n, |i| {
+                            let r = s * ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        ArithOp::Div => cx.alloc_with(n, |i| {
+                            let r = s / ys[i];
+                            any_nan |= r.is_nan();
+                            r
+                        })?,
+                        _ => unreachable!(),
+                    };
+                    if any_nan {
+                        k::repair_real_binary_scalar_l(op, s, ys, v.as_mut_slice(), x_dest);
+                    }
+                    return Ok((v, 0));
+                }
             }
-            let mut any_nan = false;
-            let mut v = match op {
-                ArithOp::Plus => cx.alloc_with(n, |i| {
-                    let r = xs[i] + ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Minus => cx.alloc_with(n, |i| {
-                    let r = xs[i] - ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Times => cx.alloc_with(n, |i| {
-                    let r = xs[i] * ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Div => cx.alloc_with(n, |i| {
-                    let r = xs[i] / ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                _ => unreachable!(),
-            };
-            if any_nan {
-                k::repair_real_binary_eq(op, xs, ys, v.as_mut_slice(), x_dest);
-            }
-            return Ok((v, 0));
-        } else if n2 == 1 {
-            let xs = &xs[..n];
-            let s = ys[0];
-            if k::scalar_needs_no_repair(op, s) {
+            (RealArg::Int(xs), RealArg::Real(ys))
+                if xs.len() == n && ys.len() == 1 && k::scalar_needs_no_repair(op, ys[0]) =>
+            {
+                let s = ys[0];
                 let v = match op {
-                    ArithOp::Plus => cx.alloc_with(n, |i| xs[i] + s)?,
-                    ArithOp::Minus => cx.alloc_with(n, |i| xs[i] - s)?,
-                    ArithOp::Times => cx.alloc_with(n, |i| xs[i] * s)?,
-                    ArithOp::Div => cx.alloc_with(n, |i| xs[i] / s)?,
+                    ArithOp::Plus => cx.alloc_with(n, |i| {
+                        let a = xs[i];
+                        (if a == k::NA_INTEGER { k::NA_REAL } else { a as f64 }) + s
+                    })?,
+                    ArithOp::Minus => cx.alloc_with(n, |i| {
+                        let a = xs[i];
+                        (if a == k::NA_INTEGER { k::NA_REAL } else { a as f64 }) - s
+                    })?,
+                    ArithOp::Times => cx.alloc_with(n, |i| {
+                        let a = xs[i];
+                        (if a == k::NA_INTEGER { k::NA_REAL } else { a as f64 }) * s
+                    })?,
+                    ArithOp::Div => cx.alloc_with(n, |i| {
+                        let a = xs[i];
+                        (if a == k::NA_INTEGER { k::NA_REAL } else { a as f64 }) / s
+                    })?,
                     _ => unreachable!(),
                 };
                 return Ok((v, 0));
             }
-            let mut any_nan = false;
-            let mut v = match op {
-                ArithOp::Plus => cx.alloc_with(n, |i| {
-                    let r = xs[i] + s;
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Minus => cx.alloc_with(n, |i| {
-                    let r = xs[i] - s;
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Times => cx.alloc_with(n, |i| {
-                    let r = xs[i] * s;
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Div => cx.alloc_with(n, |i| {
-                    let r = xs[i] / s;
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                _ => unreachable!(),
-            };
-            if any_nan {
-                k::repair_real_binary_scalar_r(op, xs, s, v.as_mut_slice(), x_dest);
-            }
-            return Ok((v, 0));
-        } else if n1 == 1 {
-            let ys = &ys[..n];
-            let s = xs[0];
-            if k::scalar_needs_no_repair(op, s) {
+            (RealArg::Real(xs), RealArg::Int(ys))
+                if xs.len() == 1 && ys.len() == n && k::scalar_needs_no_repair(op, xs[0]) =>
+            {
+                let s = xs[0];
                 let v = match op {
-                    ArithOp::Plus => cx.alloc_with(n, |i| s + ys[i])?,
-                    ArithOp::Minus => cx.alloc_with(n, |i| s - ys[i])?,
-                    ArithOp::Times => cx.alloc_with(n, |i| s * ys[i])?,
-                    ArithOp::Div => cx.alloc_with(n, |i| s / ys[i])?,
+                    ArithOp::Plus => cx.alloc_with(n, |i| {
+                        let b = ys[i];
+                        s + (if b == k::NA_INTEGER { k::NA_REAL } else { b as f64 })
+                    })?,
+                    ArithOp::Minus => cx.alloc_with(n, |i| {
+                        let b = ys[i];
+                        s - (if b == k::NA_INTEGER { k::NA_REAL } else { b as f64 })
+                    })?,
+                    ArithOp::Times => cx.alloc_with(n, |i| {
+                        let b = ys[i];
+                        s * (if b == k::NA_INTEGER { k::NA_REAL } else { b as f64 })
+                    })?,
+                    ArithOp::Div => cx.alloc_with(n, |i| {
+                        let b = ys[i];
+                        s / (if b == k::NA_INTEGER { k::NA_REAL } else { b as f64 })
+                    })?,
                     _ => unreachable!(),
                 };
                 return Ok((v, 0));
             }
-            let mut any_nan = false;
-            let mut v = match op {
-                ArithOp::Plus => cx.alloc_with(n, |i| {
-                    let r = s + ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Minus => cx.alloc_with(n, |i| {
-                    let r = s - ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Times => cx.alloc_with(n, |i| {
-                    let r = s * ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                ArithOp::Div => cx.alloc_with(n, |i| {
-                    let r = s / ys[i];
-                    any_nan |= r.is_nan();
-                    r
-                })?,
-                _ => unreachable!(),
-            };
-            if any_nan {
-                k::repair_real_binary_scalar_l(op, s, ys, v.as_mut_slice(), x_dest);
+            (RealArg::Real(xs), RealArg::Int(ys)) if xs.len() == n && ys.len() == n => {
+                let x_dest = k::x_is_dest(true, n, n);
+                let v = cx.alloc_with(n, |i| {
+                    let a = xs[i];
+                    let iv = ys[i];
+                    let b = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+                    let r = match op {
+                        ArithOp::Plus => a + b,
+                        ArithOp::Minus => a - b,
+                        ArithOp::Times => a * b,
+                        ArithOp::Div => a / b,
+                        _ => unreachable!(),
+                    };
+                    if r.is_nan() { k::real_op(op, a, b, x_dest) } else { r }
+                })?;
+                return Ok((v, 0));
             }
-            return Ok((v, 0));
+            (RealArg::Int(xs), RealArg::Real(ys)) if xs.len() == n && ys.len() == n => {
+                let x_dest = k::x_is_dest(true, n, n);
+                let v = cx.alloc_with(n, |i| {
+                    let iv = xs[i];
+                    let a = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
+                    let b = ys[i];
+                    let r = match op {
+                        ArithOp::Plus => a + b,
+                        ArithOp::Minus => a - b,
+                        ArithOp::Times => a * b,
+                        ArithOp::Div => a / b,
+                        _ => unreachable!(),
+                    };
+                    if r.is_nan() { k::real_op(op, a, b, x_dest) } else { r }
+                })?;
+                return Ok((v, 0));
+            }
+            _ => {}
         }
     }
     let mut v = cx.alloc_vector::<f64>(n)?;

@@ -132,19 +132,54 @@ pub fn do_matrix(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             let dim = cx.alloc_copy(&[nr as i32, nc as i32])?.finish();
             a.set_dim(Attr { tag: cx.install(b"dim")?, value: dim.into() });
             macro_rules! plain {
-                ($vec:expr, $na:expr) => {{
+                ($t:ty, $vec:expr, $na:expr) => {{
                     let xs = $vec.as_slice().unwrap();
-                    let mut r = cx.alloc_with(n, |k| if lendat == 0 { $na } else { xs[src(k)] })?;
+                    let mut r = cx.alloc_vector::<$t>(n)?;
+                    let dst = r.as_mut_slice();
+                    if n > 0 {
+                        if lendat == 0 {
+                            dst.fill($na);
+                        } else if lendat == 1 {
+                            dst.fill(xs[0]);
+                        } else if !byrow {
+                            let first = lendat.min(n);
+                            dst[..first].copy_from_slice(&xs[..first]);
+                            let mut filled = first;
+                            while filled < n {
+                                let take = (n - filled).min(filled);
+                                dst.copy_within(..take, filled);
+                                filled += take;
+                            }
+                        } else if lendat >= n {
+                            for i in 0..nr {
+                                let row_off = i * nc;
+                                for j in 0..nc {
+                                    dst[j * nr + i] = xs[row_off + j];
+                                }
+                            }
+                        } else {
+                            let mut sidx = 0usize;
+                            for i in 0..nr {
+                                for j in 0..nc {
+                                    dst[j * nr + i] = xs[sidx];
+                                    sidx += 1;
+                                    if sidx == lendat {
+                                        sidx = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     a.apply(cx, &mut r)?;
                     r.finish().into()
                 }};
             }
             let r: Ref<'_> = match v.view() {
-                View::Lgl(x) => plain!(x, Lgl::NA),
-                View::Int(x) => plain!(x, NA_INTEGER),
-                View::Real(x) => plain!(x, NA_REAL),
-                View::Cplx(x) => plain!(x, Rcomplex { r: NA_REAL, i: 0.0 }),
-                View::Raw(x) => plain!(x, 0u8),
+                View::Lgl(x) => plain!(Lgl, x, Lgl::NA),
+                View::Int(x) => plain!(i32, x, NA_INTEGER),
+                View::Real(x) => plain!(f64, x, NA_REAL),
+                View::Cplx(x) => plain!(Rcomplex, x, Rcomplex { r: NA_REAL, i: 0.0 }),
+                View::Raw(x) => plain!(u8, x, 0u8),
                 View::Str(x) => {
                     let xs = x.as_slice().unwrap();
                     let mut r = cx.alloc_vector::<Char<'_>>(n)?;
@@ -402,18 +437,23 @@ pub fn do_colsum<const CODE: i32>(
     // None, is NA)
     enum Data<'a> {
         Real(&'a [f64]),
-        Int(Vec<i32>),
+        Int(&'a [i32]),
+        Lgl(&'a [Lgl]),
         Cplx(&'a [Rcomplex]),
     }
     let data = match x.view() {
         View::Real(v) => Data::Real(v.as_slice().unwrap()),
-        View::Int(v) => Data::Int(v.as_slice().unwrap().to_vec()),
-        View::Lgl(v) => Data::Int(v.as_slice().unwrap().iter().map(|l| l.0).collect()),
+        View::Int(v) => Data::Int(v.as_slice().unwrap()),
+        View::Lgl(v) => Data::Lgl(v.as_slice().unwrap()),
         View::Cplx(v) => Data::Cplx(v.as_slice().unwrap()),
         _ => unreachable!(),
     };
     let (mut re, mut im): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     if CODE <= 1 {
+        re.reserve(p);
+        if t == CPLXSXP {
+            im.reserve(p);
+        }
         for j in 0..p {
             let off = n * j;
             match &data {
@@ -438,6 +478,23 @@ pub fn do_colsum<const CODE: i32>(
                 Data::Int(x) => {
                     let (mut sum, mut cnt) = (LD::ZERO, 0usize);
                     for &v in &x[off..off + n] {
+                        if v != i32::MIN {
+                            cnt += 1;
+                            sum += v as f64;
+                        } else if keep_na {
+                            sum = LD::from_f64(na_real);
+                            break;
+                        }
+                    }
+                    if mean {
+                        sum /= cnt as f64;
+                    }
+                    re.push(sum.to_f64());
+                }
+                Data::Lgl(x) => {
+                    let (mut sum, mut cnt) = (LD::ZERO, 0usize);
+                    for &l in &x[off..off + n] {
+                        let v = l.0;
                         if v != i32::MIN {
                             cnt += 1;
                             sum += v as f64;
@@ -478,46 +535,80 @@ pub fn do_colsum<const CODE: i32>(
             }
         }
     } else {
-        let (mut rans, mut ians) = (vec![LD::ZERO; n], vec![LD::ZERO; n]);
-        let mut cnt = vec![0usize; n];
+        let mut rans = vec![LD::ZERO; n];
+        let mut ians = if t == CPLXSXP { vec![LD::ZERO; n] } else { Vec::new() };
+        let mut cnt = if !keep_na { vec![0usize; n] } else { Vec::new() };
         for j in 0..p {
             let off = n * j;
-            if let Data::Real(x) = &data
-                && keep_na
-            {
-                LD::add_each(&mut rans, &x[off..off + n]);
-                continue;
-            }
-            for i in 0..n {
-                match &data {
-                    Data::Real(x) => {
-                        let v = x[off + i];
-                        if keep_na {
-                            rans[i] += v;
-                        } else if !v.is_nan() {
+            match &data {
+                Data::Real(x) if keep_na => {
+                    LD::add_each(&mut rans, &x[off..off + n]);
+                }
+                Data::Real(x) => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let v = col[i];
+                        if !v.is_nan() {
                             rans[i] += v;
                             cnt[i] += 1;
                         }
                     }
-                    Data::Int(x) => {
-                        let v = x[off + i];
-                        if keep_na {
-                            if v != i32::MIN {
-                                rans[i] += v as f64;
-                            } else {
-                                rans[i] = LD::from_f64(na_real);
-                            }
-                        } else if v != i32::MIN {
+                }
+                Data::Int(x) if keep_na => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let v = col[i];
+                        if v != i32::MIN {
+                            rans[i] += v as f64;
+                        } else {
+                            rans[i] = LD::from_f64(na_real);
+                        }
+                    }
+                }
+                Data::Int(x) => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let v = col[i];
+                        if v != i32::MIN {
                             rans[i] += v as f64;
                             cnt[i] += 1;
                         }
                     }
-                    Data::Cplx(x) => {
-                        let z = x[off + i];
-                        if keep_na {
-                            rans[i] += z.r;
-                            ians[i] += z.i;
-                        } else if !z.r.is_nan() && !z.i.is_nan() {
+                }
+                Data::Lgl(x) if keep_na => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let v = col[i].0;
+                        if v != i32::MIN {
+                            rans[i] += v as f64;
+                        } else {
+                            rans[i] = LD::from_f64(na_real);
+                        }
+                    }
+                }
+                Data::Lgl(x) => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let v = col[i].0;
+                        if v != i32::MIN {
+                            rans[i] += v as f64;
+                            cnt[i] += 1;
+                        }
+                    }
+                }
+                Data::Cplx(x) if keep_na => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let z = col[i];
+                        rans[i] += z.r;
+                        ians[i] += z.i;
+                    }
+                }
+                Data::Cplx(x) => {
+                    let col = &x[off..off + n];
+                    for i in 0..n {
+                        let z = col[i];
+                        if !z.r.is_nan() && !z.i.is_nan() {
                             rans[i] += z.r;
                             ians[i] += z.i;
                             cnt[i] += 1;
@@ -530,11 +621,29 @@ pub fn do_colsum<const CODE: i32>(
             for i in 0..n {
                 let d = if keep_na { p as f64 } else { cnt[i] as f64 };
                 rans[i] /= d;
-                ians[i] /= d;
+                if t == CPLXSXP {
+                    ians[i] /= d;
+                }
             }
         }
-        re = rans.iter().map(|v| v.to_f64()).collect();
-        im = ians.iter().map(|v| v.to_f64()).collect();
+        if t == CPLXSXP {
+            return cx.build(out, |cx| {
+                let mut v = cx.alloc_vector::<Rcomplex>(n)?;
+                let dst = v.as_mut_slice();
+                for i in 0..n {
+                    dst[i] = Rcomplex { r: rans[i].to_f64(), i: ians[i].to_f64() };
+                }
+                Ok(v.finish().into())
+            });
+        }
+        return cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<f64>(n)?;
+            let dst = v.as_mut_slice();
+            for i in 0..n {
+                dst[i] = rans[i].to_f64();
+            }
+            Ok(v.finish().into())
+        });
     }
     cx.build(out, |cx| {
         Ok(if t == CPLXSXP {
@@ -1194,9 +1303,29 @@ pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 let src = $v.as_slice().unwrap();
                 let mut r = cx.alloc_vector::<$t>(len)?;
                 let o = r.as_mut_slice();
-                let mut j = 0;
-                for o in o.iter_mut() {
-                    *o = src[order(&mut j)];
+                if nrow >= 16 && ncol >= 16 {
+                    const TILE: usize = 16;
+                    let mut ii = 0;
+                    while ii < nrow {
+                        let i_end = (ii + TILE).min(nrow);
+                        let mut jj = 0;
+                        while jj < ncol {
+                            let j_end = (jj + TILE).min(ncol);
+                            for j in jj..j_end {
+                                let s_col = j * nrow;
+                                for i in ii..i_end {
+                                    o[i * ncol + j] = src[s_col + i];
+                                }
+                            }
+                            jj += TILE;
+                        }
+                        ii += TILE;
+                    }
+                } else {
+                    let mut j = 0;
+                    for o in o.iter_mut() {
+                        *o = src[order(&mut j)];
+                    }
                 }
                 r
             }};
