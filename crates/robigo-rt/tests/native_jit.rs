@@ -884,3 +884,41 @@ fn nested_loop_context_break_next_not_elided() {
     let st_cold = native_jit::stats(jit.cx());
     assert!(st_cold.loops_rejected > st_closure.loops_rejected, "st_cold={st_cold:?}");
 }
+
+#[test]
+fn super_assign_list_subassign_respects_enclosing_env() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // `<<-` skips `rho`'s own binding of `l` (here, a formal parameter with no
+    // local `<-` write) and writes to the enclosing frame's `l`.
+    let with_enclosing = r#"
+        outer_fn <- function() {
+            l <- list(10L, 20L, 30L)
+            inner <- function(l) {
+                for (i in 1:3) {
+                    l[[i]] <<- i
+                }
+                l
+            }
+            local_l <- inner(list(100L, 200L, 300L))
+            c(l[[1]], l[[2]], l[[3]], local_l[[1]], local_l[[2]], local_l[[3]])
+        }
+        outer_fn()
+    "#;
+    assert_eq!(jit.val(with_enclosing), vm.val(with_enclosing));
+    assert_eq!(jit.val(with_enclosing), Val::Int(vec![1, 2, 3, 100, 200, 300]));
+
+    // With no enclosing binding for `l`, `l[[i]] <<- i` must raise `object 'l' not found`
+    // even when `rho` itself binds `l` to a list.
+    let no_enclosing = r#"
+        inner <- function(l) {
+            for (i in 1:3) {
+                l[[i]] <<- i
+            }
+        }
+        environment(inner) <- baseenv()
+        inner(list(100L, 200L, 300L))
+    "#;
+    assert_eq!(jit.err(no_enclosing), vm.err(no_enclosing));
+}

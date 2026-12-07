@@ -4426,10 +4426,16 @@ fn run_compiled_loop(
                     vec_sexps[vi] = b_val;
                 }
                 JType::VecList => {
+                    let binding_writable = if vs.super_assign {
+                        // SAFETY: `rho` and `vs.sym` are live.
+                        unsafe { super_binding_writable(cx, rho, vs.sym) }
+                    } else {
+                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
+                        unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                    };
                     let writable = !no_inplace
                         && !from_promise
-                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
-                        && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                        && binding_writable
                         // SAFETY: `b_val` is a live standard `VECSXP`.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
                     // SAFETY: `b_val` is a non-ALTREP standard `VECSXP`.

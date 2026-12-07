@@ -838,6 +838,9 @@ pub(crate) unsafe fn try_call_apply_scalars(
 ) -> Option<(JType, u64, i32)> {
     // SAFETY: caller guarantees `fun` is live and `1 <= nargs <= MAX_ARGS`.
     let resolved = unsafe { resolve_apply_closure(cx, fun, nargs, arg_types) }?;
+    if !matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl) {
+        return None;
+    }
     if require_fresh && !resolved.fresh_result {
         return None;
     }

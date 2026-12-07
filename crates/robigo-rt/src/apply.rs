@@ -499,20 +499,28 @@ fn prepare_apply_batch<'s>(
     Some((fun_root, resolved, ty0, x_slot, arg_vals))
 }
 
-/// Batch native execution for `vapply` (`common_len == 1`, atomic `ans`).
+/// Shared batch native execution loop for `lapply` and `vapply`.
+///
+/// `check` validates the compiled closure's return/freshness properties before
+/// invoking native code; `write_results` stores the `done` raw scalar results
+/// into `ans` starting at `start`.
 #[allow(clippy::too_many_arguments)]
-fn batch_vapply(
+fn run_apply_batch<C, W>(
     cx: &mut Cx,
     fcall: Root<'_>,
     rho: Root<'_>,
     xx: Root<'_>,
     ind: Root<'_>,
-    ans: Root<'_>,
-    common_type: u8,
     start: usize,
     n: usize,
-) -> RResult<usize> {
-    use crate::native_jit::abi::{JType, JitCtx, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
+    check: C,
+    write_results: W,
+) -> RResult<usize>
+where
+    C: FnOnce(&crate::native_jit::closures::ResolvedApplyClosure) -> bool,
+    W: FnOnce(&mut Cx, robigo_rtcore::Scope<'_>, crate::native_jit::abi::JType, &[u64]) -> RResult<()>,
+{
+    use crate::native_jit::abi::{JitCtx, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
     use crate::native_jit::closures::MAX_NATIVE_DEPTH;
 
     cx.scope(|cx, s| {
@@ -521,13 +529,7 @@ fn batch_vapply(
         else {
             return Ok(start);
         };
-        let type_ok = match common_type {
-            REALSXP => matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl),
-            INTSXP => matches!(resolved.ret_ty, JType::Int | JType::Lgl),
-            LGLSXP => resolved.ret_ty == JType::Lgl,
-            _ => false,
-        };
-        if !type_ok {
+        if !check(&resolved) {
             return Ok(start);
         }
 
@@ -586,38 +588,7 @@ fn batch_vapply(
         if done > 0 {
             cx.bc_evalcount().set(last_bc_evalcount);
             cx.evalcount().set(cx.evalcount().get() + (done as i32) * ticks_per_elem);
-            match (common_type, resolved.ret_ty) {
-                (REALSXP, JType::Real) => {
-                    let mut owned = cx.owned_mut::<f64>(ans)?;
-                    let dst = &mut owned.as_mut_slice()[start..start + done];
-                    for (d, &bits) in dst.iter_mut().zip(&buf[..done]) {
-                        *d = f64::from_bits(bits);
-                    }
-                }
-                (REALSXP, JType::Int | JType::Lgl) => {
-                    let mut owned = cx.owned_mut::<f64>(ans)?;
-                    let dst = &mut owned.as_mut_slice()[start..start + done];
-                    for (d, &bits) in dst.iter_mut().zip(&buf[..done]) {
-                        let v = bits as u32 as i32;
-                        *d = if v == i32::MIN { robigo_rtbuiltins::kernel::arith::NA_REAL } else { v as f64 };
-                    }
-                }
-                (INTSXP, JType::Int | JType::Lgl) => {
-                    let mut owned = cx.owned_mut::<i32>(ans)?;
-                    let dst = &mut owned.as_mut_slice()[start..start + done];
-                    for (d, &bits) in dst.iter_mut().zip(&buf[..done]) {
-                        *d = bits as u32 as i32;
-                    }
-                }
-                (LGLSXP, JType::Lgl) => {
-                    let mut owned = cx.owned_mut::<robigo_rtcore::Lgl>(ans)?;
-                    let dst = &mut owned.as_mut_slice()[start..start + done];
-                    for (d, &bits) in dst.iter_mut().zip(&buf[..done]) {
-                        *d = robigo_rtcore::Lgl(bits as u32 as i32);
-                    }
-                }
-                _ => unreachable!(),
-            }
+            write_results(cx, s, resolved.ret_ty, &buf[..done])?;
             cx.set_plain_shared(ind, 0, (start + done) as i32)?;
             match last_visible {
                 VIS_TRUE => cx.set_visible(true),
@@ -632,6 +603,74 @@ fn batch_vapply(
     })
 }
 
+/// Batch native execution for `vapply` (`common_len == 1`, atomic `ans`).
+#[allow(clippy::too_many_arguments)]
+fn batch_vapply(
+    cx: &mut Cx,
+    fcall: Root<'_>,
+    rho: Root<'_>,
+    xx: Root<'_>,
+    ind: Root<'_>,
+    ans: Root<'_>,
+    common_type: u8,
+    start: usize,
+    n: usize,
+) -> RResult<usize> {
+    use crate::native_jit::abi::JType;
+
+    run_apply_batch(
+        cx,
+        fcall,
+        rho,
+        xx,
+        ind,
+        start,
+        n,
+        |resolved| match common_type {
+            REALSXP => matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl),
+            INTSXP => matches!(resolved.ret_ty, JType::Int | JType::Lgl),
+            LGLSXP => resolved.ret_ty == JType::Lgl,
+            _ => false,
+        },
+        |cx, _s, ret_ty, results| {
+            let done = results.len();
+            match (common_type, ret_ty) {
+                (REALSXP, JType::Real) => {
+                    let mut owned = cx.owned_mut::<f64>(ans)?;
+                    let dst = &mut owned.as_mut_slice()[start..start + done];
+                    for (d, &bits) in dst.iter_mut().zip(results) {
+                        *d = f64::from_bits(bits);
+                    }
+                }
+                (REALSXP, JType::Int | JType::Lgl) => {
+                    let mut owned = cx.owned_mut::<f64>(ans)?;
+                    let dst = &mut owned.as_mut_slice()[start..start + done];
+                    for (d, &bits) in dst.iter_mut().zip(results) {
+                        let v = bits as u32 as i32;
+                        *d = if v == i32::MIN { robigo_rtbuiltins::kernel::arith::NA_REAL } else { v as f64 };
+                    }
+                }
+                (INTSXP, JType::Int | JType::Lgl) => {
+                    let mut owned = cx.owned_mut::<i32>(ans)?;
+                    let dst = &mut owned.as_mut_slice()[start..start + done];
+                    for (d, &bits) in dst.iter_mut().zip(results) {
+                        *d = bits as u32 as i32;
+                    }
+                }
+                (LGLSXP, JType::Lgl) => {
+                    let mut owned = cx.owned_mut::<robigo_rtcore::Lgl>(ans)?;
+                    let dst = &mut owned.as_mut_slice()[start..start + done];
+                    for (d, &bits) in dst.iter_mut().zip(results) {
+                        *d = robigo_rtcore::Lgl(bits as u32 as i32);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        },
+    )
+}
+
 /// Batch native execution for `lapply` (writing fresh boxed scalars directly into `ans`).
 #[allow(clippy::too_many_arguments)]
 fn batch_lapply(
@@ -644,76 +683,22 @@ fn batch_lapply(
     start: usize,
     n: usize,
 ) -> RResult<usize> {
-    use crate::native_jit::abi::{JType, JitCtx, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
-    use crate::native_jit::closures::MAX_NATIVE_DEPTH;
+    use crate::native_jit::abi::JType;
 
-    cx.scope(|cx, s| {
-        let Some((_fun_root, resolved, ty0, x_slot, mut arg_vals)) =
-            prepare_apply_batch(cx, s, fcall, rho, xx, ind, start)
-        else {
-            return Ok(start);
-        };
-        if !resolved.fresh_result || !matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl) {
-            return Ok(start);
-        }
-
-        let ticks_per_elem = 4 + resolved.eval_ticks;
-        let avail_ticks = 1000i32.saturating_sub(cx.evalcount().get());
-        let chunk = (avail_ticks.max(0) as usize / ticks_per_elem as usize).min(APPLY_BATCH_CHUNK).min(n - start);
-        if chunk == 0 {
-            return Ok(start);
-        }
-
-        let elem_root = s.out(cx).root();
-        let mut buf = [0u64; APPLY_BATCH_CHUNK];
-        let depth_avail = (cx.expressions() - cx.eval_depth()).min(MAX_NATIVE_DEPTH);
-        let mut jctx = JitCtx {
-            cx: std::ptr::null(),
-            poll_ptr: cx.poll_word_ptr(),
-            bc_evalcount: cx.bc_evalcount().get(),
-            depth_budget: depth_avail,
-            deopt_pc: u32::MAX,
-            status: STATUS_OK,
-            visible: VIS_KEEP,
-            no_inplace: u8::from(cx.no_inplace()),
-            op_lost: 0,
-            slice_out: [0; 3],
-        };
-
-        let mut done = 0usize;
-        let mut bailed = false;
-        let mut last_bc_evalcount = jctx.bc_evalcount;
-        let mut last_visible = jctx.visible;
-        {
-            let cx_ref: &Cx = cx;
-            jctx.cx = std::ptr::from_ref(&cx_ref).cast();
-            let xv = xx.bind(cx_ref);
-            for slot in buf.iter_mut().take(chunk) {
-                let Some(raw) = read_apply_elem(cx_ref, xv, start + done, ty0) else {
-                    bailed = true;
-                    break;
-                };
-                arg_vals[x_slot] = raw;
-                jctx.status = STATUS_OK;
-                // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`.
-                let res = unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
-                if jctx.status != STATUS_OK {
-                    bailed = true;
-                    break;
-                }
-                last_bc_evalcount = jctx.bc_evalcount;
-                last_visible = jctx.visible;
-                *slot = res;
-                done += 1;
-            }
-        }
-
-        if done > 0 {
-            cx.bc_evalcount().set(last_bc_evalcount);
-            cx.evalcount().set(cx.evalcount().get() + (done as i32) * ticks_per_elem);
-            for (k, &bits) in buf[..done].iter().enumerate() {
+    run_apply_batch(
+        cx,
+        fcall,
+        rho,
+        xx,
+        ind,
+        start,
+        n,
+        |resolved| resolved.fresh_result && matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl),
+        |cx, s, ret_ty, results| {
+            let elem_root = s.out(cx).root();
+            for (k, &bits) in results.iter().enumerate() {
                 let o = elem_root.reset(cx);
-                match resolved.ret_ty {
+                match ret_ty {
                     JType::Real => cx.build_scalar(o, f64::from_bits(bits))?,
                     JType::Int => cx.build_scalar(o, bits as u32 as i32)?,
                     JType::Lgl => cx.build_scalar(o, robigo_rtcore::Lgl(bits as u32 as i32))?,
@@ -721,18 +706,9 @@ fn batch_lapply(
                 }
                 cx.owned_list(ans)?.set(start + k, elem_root);
             }
-            cx.set_plain_shared(ind, 0, (start + done) as i32)?;
-            match last_visible {
-                VIS_TRUE => cx.set_visible(true),
-                VIS_FALSE => cx.set_visible(false),
-                _ => {}
-            }
-            crate::native_jit::closures::record_apply_stats(cx, done as u64, u64::from(bailed));
-        } else if bailed {
-            crate::native_jit::closures::record_apply_stats(cx, 1, 1);
-        }
-        Ok(start + done)
-    })
+            Ok(())
+        },
+    )
 }
 
 /// Fast path for `lapply` / `vapply` calling a pure scalar closure `fun` on
@@ -808,11 +784,12 @@ fn try_apply_native_closure<'o>(
 
     // Match `force_x_i`'s 4 evaluation-count ticks plus any `Profile::Eval` body ticks.
     cx.evalcount().set(cx.evalcount().get() + 4 + eval_ticks);
+    debug_assert!(matches!(ret_ty, JType::Real | JType::Int | JType::Lgl));
     match ret_ty {
         JType::Real => cx.build_scalar(out, f64::from_bits(raw_res))?,
         JType::Int => cx.build_scalar(out, raw_res as u32 as i32)?,
         JType::Lgl => cx.build_scalar(out, robigo_rtcore::Lgl(raw_res as u32 as i32))?,
-        _ => return Ok(Some(out)),
+        _ => unreachable!("try_call_apply_scalars only returns scalar JTypes"),
     }
     Ok(None)
 }

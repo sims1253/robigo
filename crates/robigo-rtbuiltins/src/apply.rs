@@ -324,6 +324,16 @@ impl<'s> Loop<'s> {
     }
 }
 
+/// First 0-based element index eligible for native batch `lapply` / `vapply`.
+///
+/// Aligns with the Tier-1 closure JIT warm-up (`CLOSURE_THRESHOLD = 16`):
+/// elements `0..17` run through the normal path (handling `i == 0` row-names in
+/// `do_vapply` and warming the closure's apply counter) so the first batch
+/// attempt at `17` can compile instead of bouncing. A no-progress batch at
+/// `17` keeps `allow_batch` true for one retry at `18` before disabling batching
+/// for the remainder of the call.
+const APPLY_BATCH_FROM: usize = 17;
+
 /// `.Internal(lapply(X, FUN))`.
 // R: apply.c:do_lapply
 pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -359,7 +369,7 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let mut i = 0;
         let mut allow_batch = true;
         while i < n {
-            if i >= 17
+            if i >= APPLY_BATCH_FROM
                 && allow_batch
                 && let Some(xx) = lp.xx
                 && let Some(batch) = cx.ext::<ApplyBatch>().map(|b| b.lapply)
@@ -368,7 +378,7 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 if next >= n {
                     break;
                 }
-                if next == i && i > 17 {
+                if next == i && i > APPLY_BATCH_FROM {
                     allow_batch = false;
                 }
                 i = next;
@@ -465,7 +475,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         let mut i = 0;
         let mut allow_batch = true;
         while i < n {
-            if i >= 17
+            if i >= APPLY_BATCH_FROM
                 && allow_batch
                 && common_len == 1
                 && matches!(common_type, REALSXP | INTSXP | LGLSXP)
@@ -477,7 +487,7 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 if next >= n {
                     break;
                 }
-                if next == i && i > 17 {
+                if next == i && i > APPLY_BATCH_FROM {
                     allow_batch = false;
                 }
                 i = next;
