@@ -1,15 +1,12 @@
 //! A script read from stdin (`--file=-`) runs through the console REPL
 //! (R: main.c:Rf_ReplIteration), which echoes each line unless
-//! `--no-echo`. The expected bytes are GNU R 4.5.0's (`R --vanilla --quiet
+//! `--no-echo`. The expected bytes are GNU R 4.6.2's (`R --vanilla --quiet
 //! [--no-echo] --file=-`, C.UTF-8).
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+mod common;
 
-/// As in conformance.rs: `ROBIGO_CONF_BIN` tests the binary CI ships.
-fn robigo_bin() -> std::path::PathBuf {
-    std::env::var_os("ROBIGO_CONF_BIN").map_or_else(|| env!("CARGO_BIN_EXE_robigo").into(), Into::into)
-}
+use std::io::Write;
+use std::process::Stdio;
 
 fn run(input: &[u8], echo: bool) -> (Option<i32>, Vec<u8>, String) {
     let mut args = vec!["--vanilla", "--quiet"];
@@ -17,7 +14,8 @@ fn run(input: &[u8], echo: bool) -> (Option<i32>, Vec<u8>, String) {
         args.push("--no-echo");
     }
     args.push("--file=-");
-    let mut child = Command::new(robigo_bin())
+    let robigo = common::robigo_bin();
+    let mut child = common::command(&robigo)
         .args(&args)
         .env("R_DEFAULT_PACKAGES", "NULL")
         .env("LANGUAGE", "en")
@@ -46,13 +44,13 @@ fn invalid_byte_in_stdin_script_halts() {
 
 #[test]
 fn character_cut_short_at_chunk_start_ends_script_quietly() {
-    // The bytes 0xFF announces run out: END_OF_INPUT at the start of the
-    // chunk is PARSE_EOF, so the session ends with status 0 and, in echo
-    // mode, end_Rmainloop's newline after the echoed line.
-    assert_eq!(run(b"\xff ca\n", true), (Some(0), b"> \xff ca\n\n".to_vec(), String::new()));
+    // The bytes 0xFF announces run out: GNU R 4.6.2 asks for continuation
+    // (`+ `) before hitting EOF, then ends with status 0 and end_Rmainloop's
+    // newline in echo mode.
+    assert_eq!(run(b"\xff ca\n", true), (Some(0), b"> \xff ca\n+ \n".to_vec(), String::new()));
     assert_eq!(run(b"\xff ca\n", false), (Some(0), Vec::new(), String::new()));
-    assert_eq!(run(b"\xff\n", true), (Some(0), b"> \xff\n\n".to_vec(), String::new()));
-    assert_eq!(run(b"1\n\xff\n", true), (Some(0), b"> 1\n[1] 1\n> \xff\n\n".to_vec(), String::new()));
+    assert_eq!(run(b"\xff\n", true), (Some(0), b"> \xff\n+ \n".to_vec(), String::new()));
+    assert_eq!(run(b"1\n\xff\n", true), (Some(0), b"> 1\n[1] 1\n> \xff\n+ \n".to_vec(), String::new()));
     assert_eq!(run(b"1\n\xff\n", false), (Some(0), b"[1] 1\n".to_vec(), String::new()));
 }
 

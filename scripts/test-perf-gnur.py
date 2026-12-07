@@ -370,8 +370,9 @@ class RtSupport(unittest.TestCase):
             self.assertEqual(env_flag["ROBIGO_RT_CHECKOUT"], pg.perf.ROOT)
 
         with mock.patch.object(sys.modules["perf_suite"], "r_home", return_value="/fake/R"):
-            env_old = pg.perf.run_env("robigo", "/tmp/robigo", "utils,stats")
-            self.assertEqual(env_old["R_HOME"], "/fake/R")
+            env_robigo = pg.perf.run_env("robigo", "/tmp/robigo", "utils,stats")
+            self.assertNotIn("R_HOME", env_robigo)
+            self.assertEqual(env_robigo["ROBIGO_RT_CHECKOUT"], pg.perf.ROOT)
             env_gnur = pg.perf.run_env("gnur", "/tmp/robigo-rt", "utils,stats", rt=True)
             self.assertEqual(env_gnur["R_HOME"], "/fake/R")
 

@@ -94,10 +94,11 @@ whole() {
            "$out/doc/NEWS.rds" \
            "$out/library/base/help/base.rdb" \
            "$out/library/datasets/help/datasets.rdb" \
+           "$out/bin/R" \
            "$out/bin/Rscript"; do
     [ -f "$f" ] && [ -s "$f" ] || return 1
   done
-  [ -x "$out/bin/Rscript" ] || return 1
+  [ -x "$out/bin/R" ] && [ -x "$out/bin/Rscript" ] || return 1
 }
 if [ -f "$out/.rt-home-db" ] && [ "$(cat "$out/.rt-home-db")" = "$stamp" ] && whole; then
   echo "$out"
@@ -283,41 +284,6 @@ done
 # where the tree was built, which its databases record (.Library, the
 # namespaces' path) as GNU R's record its build tree: for
 # scripts/rt-rdb-compare.sh's path mapping
-mkdir -p "$tmp/lib/robigo/bin/exec"
-cat > "$tmp/lib/robigo/bin/R" <<'RWRAPPER'
-#!/bin/sh
-# Minimal R front-end wrapper for robigo-rt package building (R CMD INSTALL / SHLIB).
-set -e
-here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-bin=${ROBIGO_RT_BIN:-${ROBIGO:-$(dirname "$here")/bin/robigo-rt}}
-if [ ! -x "$bin" ]; then
-  echo "rt-home-db bin/R: set ROBIGO_RT_BIN (no robigo-rt at $bin)" >&2
-  exit 2
-fi
-export R_HOME="$here"
-export R_SHARE_DIR="$here/share"
-export R_INCLUDE_DIR="$here/include"
-export R_DOC_DIR="$here/doc"
-if [ "${1:-}" = "CMD" ]; then
-  shift
-  sub=${1:-}
-  shift || true
-  case "$sub" in
-    INSTALL)
-      exec "$bin" --vanilla --no-echo -e 'tools:::.install_packages(commandArgs(TRUE))' --args "$@"
-      ;;
-    SHLIB)
-      exec "$bin" --vanilla --no-echo -e 'tools:::.shlib_internal(commandArgs(TRUE))' --args "$@"
-      ;;
-    *)
-      echo "rt-home-db bin/R: unsupported CMD '$sub'" >&2
-      exit 2
-      ;;
-  esac
-fi
-exec "$bin" "$@"
-RWRAPPER
-chmod +x "$tmp/lib/robigo/bin/R"
 echo "$tmp/lib/robigo" > "$tmp/lib/robigo/.rt-home-db-built-at"
 # what built it (scripts/rt-builder.sh), for scripts/rt-rdb-compare.sh
 scripts/rt-builder.sh "$tmp/bin/robigo-rt" "$(realpath "$bin")" > "$tmp/lib/robigo/.rt-home-db-builder"

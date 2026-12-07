@@ -13,7 +13,7 @@ import os
 import sys
 
 # Skipped when `select` reports heavy=false: the change cannot affect the binary.
-HEAVY = {"build", "release-tests", "test", "counters", "corpora", "fuzz", "cran", "smoke", "perf"}
+HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "perf"}
 
 
 # Skipped on a stacked pull request (select's `stacked`), beside HEAVY and
@@ -22,7 +22,7 @@ STACKED_SKIP = {"miri", "bytecode-fidelity", "perf-rt-build", "perf-rt", "rt-cor
 
 
 def allowed_skip(job, sel, pull_request):
-    if sel.get("stacked") == "true" and (job in HEAVY or job in STACKED_SKIP or job == "package-gate"):
+    if sel.get("stacked") == "true" and (job in HEAVY or job in STACKED_SKIP):
         return True
     if job in HEAVY:
         return sel.get("heavy") == "false"
@@ -35,8 +35,6 @@ def allowed_skip(job, sel, pull_request):
         # the crates' tests on the full release profile: main's runs (and a
         # manual dispatch) only, where rt's other rules hold
         return pull_request or sel.get("rt") == "false"
-    if job == "package-gate":
-        return not pull_request or sel.get("runtime") == "false"
     if job == "perf-base":
         # perf's base build: pull requests with the heavy jobs only
         return not pull_request or sel.get("heavy") == "false"

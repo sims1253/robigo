@@ -1,68 +1,99 @@
-// The robigo executable exports GNU R's C API (robigo-capi) to the shared
-// objects it loads, and nothing else (docs/core.md §6).
+// The robigo executable exports GNU R's C API (robigo-rtapi) to the shared
+// objects it dlopens, and orders non-startup subsystems into `.text.cold`
+// (matching robigo-rtapi/build.rs: `cargo:rustc-link-arg-bins` only applies to
+// binaries in the crate that emits it).
 fn main() {
-    // (the package's directory now, not `env!` at the script's compile: a
-    // compiled build script is reused across checkouts sharing a target)
+    let sha = commit();
+    build_id(sha.as_deref());
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-cli: cargo sets CARGO_MANIFEST_DIR");
-    let list = std::path::Path::new(&manifest).join("../robigo-capi/exports.list");
+    let ver = std::path::Path::new(&manifest).join("../robigo-rtapi/rtapi-exports.ver");
+    let cold_ld = std::path::Path::new(&manifest).join("../robigo-rtapi/rtapi-cold-text.ld");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", list.display());
+    println!("cargo:rerun-if-changed={}", ver.display());
+    println!("cargo:rerun-if-changed={}", cold_ld.display());
     println!("cargo:rerun-if-env-changed=ROBIGO_RELEASE");
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");
-    // --dynamic-list is an ELF (GNU ld) option: macOS and Windows link
-    // without it (native package loading there is a later track).
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        println!("cargo:rustc-link-arg-bins=-Wl,--dynamic-list={}", list.display());
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => {
+            println!("cargo:rustc-link-arg-bins=-rdynamic");
+            println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+        }
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
+        }
+        _ => println!(
+            "cargo:warning=robigo-cli: no flag to export the C API from executables on this target; packages will not load"
+        ),
     }
-    // cargo does not relink when a file named in a link argument changes:
-    // make the list's contents part of the build so a new export relinks
-    let text = std::fs::read_to_string(&list).unwrap_or_default();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in text.bytes() {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    println!("cargo:rustc-env=ROBIGO_EXPORTS_HASH={h:016x}");
-    // Baked into `robigo --version` so a nightly binary identifies
-    // itself. The nightly workflow sets ROBIGO_RELEASE to
-    // nightly-YYYY-MM-DD-<sha>; local builds report dev-<sha>.
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .and_then(|o| (o.status.success()).then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
-            .filter(|s| !s.is_empty())
-    };
-    let release = std::env::var("ROBIGO_RELEASE").unwrap_or_else(|_| {
-        // A commit changes no file cargo watches: rerun when HEAD, or the
-        // branch it names, moves. git prints paths relative to this
-        // script's directory, the package's.
-        let watch = |path: &str| println!("cargo:rerun-if-changed={}", path);
-        if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-            watch(&head);
-        }
-        if let Some(loose) = git(&["symbolic-ref", "-q", "HEAD"]).and_then(|b| git(&["rev-parse", "--git-path", &b])) {
-            let loose = std::path::Path::new(&loose);
-            if loose.exists() {
-                watch(&loose.to_string_lossy());
-            } else {
-                // A packed branch lives in packed-refs, and its next commit
-                // writes the loose file, which shows in the nearest existing
-                // directory above it (a missing path would rerun this script
-                // on every build).
-                if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
-                    watch(&packed);
-                }
-                if let Some(dir) = loose.ancestors().skip(1).find(|d| d.is_dir()) {
-                    watch(&dir.to_string_lossy());
-                }
-            }
-        }
-        match git(&["rev-parse", "--short", "HEAD"]) {
-            Some(sha) => format!("dev-{sha}"),
-            None => "dev".to_string(),
-        }
+}
+
+fn build_id(sha: Option<&str>) {
+    let release = std::env::var("ROBIGO_RELEASE").unwrap_or_else(|_| match sha {
+        Some(s) if s.len() >= 7 => format!("dev-{}", &s[..7]),
+        _ => "dev".to_string(),
     });
     println!("cargo:rustc-env=ROBIGO_BUILD_ID={release}");
+}
+
+/// `ROBIGO_RT_COMMIT`: the 40-char git SHA checked out when `robigo` was built,
+/// read directly from git files (same logic as `robigo-rtapi/build.rs`, so CI
+/// containers with dubious-ownership checkouts still embed the real commit).
+fn commit() -> Option<String> {
+    use std::path::{Path, PathBuf};
+    let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());
+    let read = |p: &Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+    let is_sha = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-cli: cargo sets CARGO_MANIFEST_DIR");
+    let root = Path::new(&manifest).join("../..");
+    println!("cargo:rerun-if-env-changed=GIT_DIR");
+    let dot = root.join(".git");
+    let gitdir: Option<PathBuf> = match std::env::var_os("GIT_DIR") {
+        Some(g) => Some(root.join(g)),
+        None if dot.is_dir() => Some(dot.clone()),
+        None => {
+            if dot.is_file() {
+                watch(&dot);
+            }
+            read(&dot).and_then(|s| s.strip_prefix("gitdir:").map(|g| root.join(g.trim())))
+        }
+    };
+    let sha = gitdir.and_then(|gd| {
+        let cd = gd.join("commondir");
+        if cd.is_file() {
+            watch(&cd);
+        }
+        let common = read(&cd).map(|c| gd.join(c)).unwrap_or_else(|| gd.clone());
+        let lookup = |name: &str| -> Option<String> {
+            for d in [&gd, &common] {
+                let loose = d.join(name);
+                if let Some(s) = read(&loose) {
+                    watch(&loose);
+                    return Some(s);
+                }
+            }
+            let packed = common.join("packed-refs");
+            watch(&packed);
+            if let Some(dir) = common.join(name).ancestors().skip(1).find(|d| d.is_dir()) {
+                watch(dir);
+            }
+            read(&packed)?.lines().find_map(|l| {
+                let (s, n) = l.split_once(' ')?;
+                (n == name && is_sha(s)).then(|| s.to_string())
+            })
+        };
+        watch(&gd.join("HEAD"));
+        let mut v = read(&gd.join("HEAD"))?;
+        for _ in 0..5 {
+            match v.strip_prefix("ref:").map(str::trim) {
+                Some(name) => v = lookup(name)?,
+                None => return Some(v).filter(|h| is_sha(h)),
+            }
+        }
+        None
+    });
+    println!("cargo:rustc-env=ROBIGO_RT_COMMIT={}", sha.as_deref().unwrap_or("unknown"));
+    sha
 }

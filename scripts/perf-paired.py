@@ -111,6 +111,8 @@ def main():
     parser.add_argument('new', nargs='?', default=None, help='candidate perf.json')
     parser.add_argument('--base-robigo', default=None, help='baseline robigo executable')
     parser.add_argument('--robigo', required=True, help='candidate robigo executable')
+    parser.add_argument('--base-checkout', default=None, help='ROBIGO_RT_CHECKOUT for baseline robigo')
+    parser.add_argument('--checkout', default=None, help='ROBIGO_RT_CHECKOUT for candidate robigo')
     parser.add_argument('--rdbflat', default=None, help='path to rdbflat directory')
     parser.add_argument('--diagnostic-only', action='store_true',
                         help='run only the rdbflat diagnostic on nbody_2')
@@ -163,9 +165,11 @@ def run(args, profiles, binaries):
                     'driver': driver, 'cache': os.environ.get('ROBIGO_RDBFLAT'),
                     'driver_sha256': hashlib.sha256(driver.encode()).hexdigest()}
         profile.with_suffix('.scenario.json').write_text(json.dumps(scenario, indent=1))
+        checkout = (getattr(args, 'base_checkout', None) if side == 'base'
+                    else getattr(args, 'checkout', None) if side == 'candidate' else None)
         result = perf.run_one(program, 'gnur' if side == 'gnur' else 'robigo',
                               binaries.get(side, ''), 'instr', 1, 'valgrind', 600,
-                              profile=str(profile))
+                              profile=str(profile), checkout=checkout)
         (profile.with_suffix('.json')).write_text(json.dumps(result, indent=1))
         return result
 

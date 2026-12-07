@@ -68,43 +68,23 @@ class Selection(unittest.TestCase):
             mode, runtime, rows = pick(p)
             self.assertEqual((mode, runtime, rows[0][1]), ("full", True, "package-gate-inputs"), p)
 
-    def test_rt_crates_and_tests_run_the_rt_slice(self):
-        # G3's runtime crates: the binary does not link them (scripts/rt-ci.py
-        # checks it), so only lint, miri, bytecode-fidelity and the rt job run
+    def test_rt_crates_and_tests_run_full_ci_after_flip(self):
+        # Post-M7 flip: robigo-cli links G3's runtime crates, so changes to them
+        # change the robigo binary and run full CI (runtime = True).
         for p in ("crates/robigo-rt/src/lib.rs", "crates/robigo-rt/src/base.rs",
                   "crates/robigo-rtcore/Cargo.toml", "crates/robigo-rtbuiltins/src/arith.rs",
                   "crates/robigo-rtapi/src/lib.rs", "crates/robigo-heap/src/gc.rs",
-                  "crates/robigo-heap/shim.c", "crates/robigo-heap-derive/src/lib.rs",
-                  "tests/rt/calls/plain.R", "tests/rt/passing-rt/calls/plain.R.pass",
-                  "tests/rt/R-4.6.2/calls/plain.Rout", "tests/r/passing-rt/strings/x.R.pass",
-                  "tests/r/R-4.6.2/strings/x.Rout"):
-            mode, runtime, rows = pick(p)
-            self.assertEqual((mode, runtime, rows[0][1]), ("rt", False, "rt"), p)
-        # A4's builtin differential: rt-ci.py's step, which the binary never
-        # reads; ahead of the generic tests/** and scripts/** rules (full)
-        for p in ("scripts/builtin-diff.py", "scripts/builtin-diff/gen.R", "scripts/builtin-diff/driver.R",
-                  "scripts/test-builtin-diff.py", "tests/builtin-diff/rows.toml",
-                  "tests/builtin-diff/known/nchar.txt"):
-            mode, runtime, rows = pick(p)
-            self.assertEqual((mode, runtime, rows[0][1]), ("rt", False, "rt"), p)
-        # docs alongside stay rt; anything that can change the binary wins
-        self.assertEqual(pick("crates/robigo-rt/src/lib.rs", "docs/g3.md")[:2], ("rt", False))
-        self.assertEqual(pick("crates/robigo-rt/src/lib.rs", "Cargo.toml")[:2], ("full", True))
-        self.assertEqual(pick("crates/robigo-rt/src/lib.rs", "Cargo.lock")[:2], ("full", True))
-        self.assertEqual(pick("tests/rt/x.R", "tests/r/x.R")[:2], ("full", False))
-        # the old runtime's ratchet and 4.5.0 recordings are not rt's
-        for p in ("tests/r/passing/strings/x.R.pass", "tests/r/strings/x.Rout", "tests/r/R-4.6.2x/a"):
-            self.assertNotEqual(pick(p)[0], "rt", p)
-        self.assertEqual(pick("crates/robigo-rtcore/src/lib.rs", "crates/robigo-core/src/gc.rs")[:2],
-                         ("full", True))
-        # the frozen crates and the old runtime are not rt crates, nor is a
-        # crate that merely shares the prefix (robigo-runtime starts "robigo-r")
-        for p in ("crates/robigo-runtime/src/interp.rs", "crates/robigo-runtime/Cargo.toml",
-                  "crates/robigo-core/src/gc.rs", "crates/robigo-capi/src/lib.rs",
-                  "crates/robigo-rtx/src/lib.rs", "crates/robigo-heapster/src/lib.rs",
-                  "crates/robigo-rt-extra/src/lib.rs"):
+                  "crates/robigo-heap/shim.c", "crates/robigo-heap-derive/src/lib.rs"):
             mode, runtime, rows = pick(p)
             self.assertEqual((mode, runtime, rows[0][1]), ("full", True, "runtime"), p)
+        for p in ("tests/rt/calls/plain.R", "tests/rt/passing-rt/calls/plain.R.pass",
+                  "tests/rt/R-4.6.2/calls/plain.Rout", "tests/r/passing-rt/strings/x.R.pass",
+                  "tests/r/R-4.6.2/strings/x.Rout", "tests/builtin-diff/rows.toml"):
+            mode, runtime, rows = pick(p)
+            self.assertEqual((mode, runtime, rows[0][1]), ("full", False, "tests"), p)
+        for p in ("scripts/builtin-diff.py", "scripts/builtin-diff/gen.R", "scripts/test-builtin-diff.py"):
+            mode, runtime, rows = pick(p)
+            self.assertEqual((mode, runtime, rows[0][1]), ("full", False, "gates-and-infra"), p)
 
     def test_runtime_changes_run_everything_and_mark_runtime(self):
         for p in ("crates/robigo-runtime/src/interp.rs", "crates/robigo-syntax/src/lib.rs",
@@ -259,7 +239,7 @@ class Cli(unittest.TestCase):
 
     def test_rt_output(self):
         o, _ = self.outputs("--changed", "crates/robigo-rt/src/lib.rs", "docs/g3.md")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("rt", "false", "false", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("full", "true", "true", "true"))
         o, _ = self.outputs("--changed", "docs/g3.md")
         self.assertEqual(o["rt"], "false")
         o, _ = self.outputs("--changed", "crates/robigo-runtime/src/vm.rs")
@@ -267,7 +247,7 @@ class Cli(unittest.TestCase):
         for crate in ("robigo-rt", "robigo-rtcore", "robigo-rtbuiltins", "robigo-rtapi", "robigo-heap",
                       "robigo-heap-derive"):
             o, _ = self.outputs("--changed", f"crates/{crate}/src/lib.rs")
-            self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("rt", "false", "false", "true"),
+            self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("full", "true", "true", "true"),
                              crate)
         o, _ = self.outputs("--event", "push")
         self.assertEqual(o["rt"], "true")
@@ -291,10 +271,9 @@ class Cli(unittest.TestCase):
         self.assertIn("perf, the package regression gate, rt, lint", out)
         self.assertIn("- **skip:** nothing", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "docs/a.md")
-        self.assertIn("- **skip:** build, test, counters, corpora, fuzz, cran, smoke, perf, rt and the package regression gate", out)
+        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf, rt and the package regression gate", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "tests/rt/x.R")
-        self.assertIn("- **run:** rt, lint, miri and bytecode-fidelity", out)
-        self.assertIn("- **skip:** build, test, counters, corpora, fuzz, cran, smoke, perf and the package regression gate", out)
+        self.assertIn("- **skip:** the package regression gate", out)
 
     def test_other_events_run_everything(self):
         for ev in ("push", "workflow_dispatch", "schedule"):

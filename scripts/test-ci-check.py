@@ -13,8 +13,8 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test", "bytecode-fidelity", "counters",
-        "corpora", "fuzz", "cran", "smoke", "package-gate", "perf", "perf-rt-build", "perf-rt", "rt-corpora"]
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test", "bytecode-fidelity",
+        "corpora", "fuzz", "cran", "perf", "perf-rt-build", "perf-rt", "rt-corpora"]
 
 
 def needs(heavy="true", runtime="true", rt_sel="true", **results):
@@ -36,45 +36,38 @@ class Rule(unittest.TestCase):
     def test_all_green(self):
         self.assertTrue(passes(needs()))
 
-    def test_light_pull_request_skips_heavy_jobs_and_the_gate(self):
+    def test_light_pull_request_skips_heavy_jobs(self):
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped", package_gate="skipped",
+                                    perf_rt_build="skipped", perf_rt="skipped",
                                     **SKIP_HEAVY)))
 
     def test_rt_pull_request_runs_rt_and_skips_heavy_jobs(self):
-        self.assertTrue(passes(needs("false", "false", "true", package_gate="skipped", **SKIP_HEAVY)))
-        self.assertFalse(passes(needs("false", "false", "true", rt="skipped", package_gate="skipped",
-                                     **SKIP_HEAVY)))
-        self.assertFalse(passes(needs("false", "false", "true", rt="failure", package_gate="skipped",
-                                     **SKIP_HEAVY)))
+        self.assertTrue(passes(needs("false", "false", "true", **SKIP_HEAVY)))
+        self.assertFalse(passes(needs("false", "false", "true", rt="skipped", **SKIP_HEAVY)))
+        self.assertFalse(passes(needs("false", "false", "true", rt="failure", **SKIP_HEAVY)))
 
     def test_perf_rt_runs_with_rt(self):
         # robigo-rt's M1 bars (scripts/perf.py rt-bars): skipped only with rt
-        self.assertFalse(passes(needs("false", "false", "true", perf_rt="skipped", package_gate="skipped",
-                                     **SKIP_HEAVY)))
+        self.assertFalse(passes(needs("false", "false", "true", perf_rt="skipped", **SKIP_HEAVY)))
         self.assertFalse(passes(needs(perf_rt="failure")))
         # its build job too: a skipped or failed build is a skipped gate
-        self.assertFalse(passes(needs("false", "false", "true", perf_rt_build="skipped", package_gate="skipped",
-                                     **SKIP_HEAVY)))
+        self.assertFalse(passes(needs("false", "false", "true", perf_rt_build="skipped", **SKIP_HEAVY)))
         self.assertFalse(passes(needs(perf_rt_build="failure")))
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped", package_gate="skipped",
-                                    **SKIP_HEAVY)))
+                                    perf_rt_build="skipped", perf_rt="skipped", **SKIP_HEAVY)))
 
     def test_rt_corpora_and_rdb_data_run_with_rt(self):
         # robigo-rt's corpus column and L1's rdb data: skipped only with rt
         for job in ("rt_corpora", "rdb_data", "builtin_diff_data"):
-            self.assertFalse(passes(needs("false", "false", "true", package_gate="skipped", **{job: "skipped"},
-                                          **SKIP_HEAVY)), job)
+            self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
-                                    rdb_data="skipped", builtin_diff_data="skipped",
-                                    package_gate="skipped", **SKIP_HEAVY)))
+                                    rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_rt_skipped_without_reason_fails(self):
         self.assertFalse(passes(needs(rt="skipped")))
-        n = needs("false", "false", rt="skipped", package_gate="skipped", **SKIP_HEAVY)
+        n = needs("false", "false", rt="skipped", **SKIP_HEAVY)
         del n["select"]["outputs"]["rt"]
         self.assertFalse(passes(n))
 
@@ -91,27 +84,17 @@ class Rule(unittest.TestCase):
         self.assertFalse(passes(needs(perf="cancelled")))
 
     def test_failed_build_fails_even_though_dependents_skip(self):
-        self.assertFalse(passes(needs(package_gate="skipped", **{**SKIP_HEAVY, "build": "failure"})))
+        self.assertFalse(passes(needs(**{**SKIP_HEAVY, "build": "failure"})))
 
     def test_failed_select_fails(self):
-        n = needs(**SKIP_HEAVY, package_gate="skipped", select="failure")
-        n["select"]["outputs"] = {}
-        self.assertFalse(passes(n))
-
-    def test_package_gate_skips(self):
-        self.assertTrue(passes(needs(package_gate="skipped"), pull_request=False))
-        self.assertTrue(passes(needs("true", "false", package_gate="skipped")))
-        self.assertFalse(passes(needs(package_gate="skipped")))
-        self.assertFalse(passes(needs(package_gate="failure"), pull_request=False))
-        # a missing select output explains no skip: fail closed
-        n = needs(package_gate="skipped")
+        n = needs(**SKIP_HEAVY, select="failure")
         n["select"]["outputs"] = {}
         self.assertFalse(passes(n))
 
     def test_perf_base_runs_with_perf_on_pull_requests(self):
         # main measures no base; a light pull request runs no perf
         self.assertTrue(passes(needs(perf_base="skipped"), pull_request=False))
-        self.assertTrue(passes(needs("false", "false", perf_base="skipped", package_gate="skipped", **SKIP_HEAVY)))
+        self.assertTrue(passes(needs("false", "false", perf_base="skipped", **SKIP_HEAVY)))
         # a pull request with perf must have built its base
         self.assertFalse(passes(needs(perf_base="skipped")))
         self.assertFalse(passes(needs(perf_base="failure")))
@@ -121,15 +104,13 @@ class Rule(unittest.TestCase):
         # required where rt is, may be skipped only where rt may (rt mode
         # false), and fails the check when it fails
         for job in ("rt_jit", "rt_gctorture", "rt_feature_builds", "rt_builtin_diff", "rt_debug_assertions"):
-            self.assertFalse(passes(needs("false", "false", "true", package_gate="skipped",
-                                         **{job: "skipped"}, **SKIP_HEAVY)), job)
+            self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_jit="skipped", rt_gctorture="skipped",
                                     rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
-                                    rdb_data="skipped", builtin_diff_data="skipped",
-                                    package_gate="skipped", **SKIP_HEAVY)))
+                                    rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_cli(self):
         def run(n, *args):
@@ -142,7 +123,7 @@ class Rule(unittest.TestCase):
         self.assertIn("not passed: fuzz", p.stdout)
 
     def test_stacked_pull_request_skips_all_but_select_lint_and_rt_and_fails(self):
-        skip = {**SKIP_HEAVY, **{j.replace("-", "_"): "skipped" for j in chk.STACKED_SKIP}, "package_gate": "skipped"}
+        skip = {**SKIP_HEAVY, **{j.replace("-", "_"): "skipped" for j in chk.STACKED_SKIP}}
         n = needs("false", "false", "true", **skip)
         n["select"]["outputs"]["stacked"] = "true"
         self.assertTrue(passes(n))                  # every skip is explained...

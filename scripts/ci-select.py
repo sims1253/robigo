@@ -124,7 +124,7 @@ def summary(mode, why, rows, gate, stacked=None):
     """The step summary. `gate`: the package regression gate runs (ci.yml runs
     it only on a pull request whose selection says runtime). `stacked`: the
     pull request's base, when it is not main (only lint and rt run)."""
-    heavy = "build, test, counters, corpora, fuzz, cran, smoke, perf"
+    heavy = "build, test, corpora, fuzz, cran, perf"
     always = "lint, miri and bytecode-fidelity"
     pkg = "the package regression gate"
     if stacked:

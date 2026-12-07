@@ -32,7 +32,8 @@ is_r45_only() {
   esac
 }
 
-if [ "${ROBIGO_RUNTIME:-}" = "rt" ]; then
+robigo=${ROBIGO:-$root/.robigo/bin/robigo}
+if [ "${ROBIGO_RUNTIME:-}" = "rt" ] || [ -x "$robigo" ]; then
   trap 'rm -f support/*.so.tmp.$$' EXIT
   rsrc=$("$root/scripts/r-src.sh")
   cc=${CC:-cc}
@@ -91,17 +92,7 @@ if [ "${ROBIGO_RUNTIME:-}" = "rt" ]; then
   exit 0
 fi
 
-robigo=${ROBIGO:-$root/.robigo/bin/robigo}
-if [ -x "$robigo" ]; then
-  robigo=$(cd "$(dirname "$robigo")" && pwd)/$(basename "$robigo")
-  home=$root/.robigo/home
-  if [ ! -f "$home/etc/Makeconf" ] || [ "$(readlink "$home/bin/exec/R")" != "$robigo" ]; then
-    sh "$root/scripts/robigo-home.sh" "${R_HOME:-$(R RHOME)}" "$robigo" "$home"
-  fi
-  shlib="$home/bin/R CMD SHLIB"
-else
-  shlib="R CMD SHLIB"
-fi
+shlib="R CMD SHLIB"
 # rebuild everything when the toolchain changes (GNU R's: its version too)
 built_with=$shlib
 case "$shlib" in R\ *) built_with="$shlib, $(R --version | head -1)" ;; esac

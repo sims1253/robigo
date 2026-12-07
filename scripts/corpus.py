@@ -142,12 +142,11 @@ def expected_file(conf, version):
 # The oracle's environment, for GNU R and robigo alike.
 BASE_ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "R_ENVIRON_USER": "", "R_PROFILE_USER": ""}
 
-# The execution tiers `run --tier` selects (crates/robigo-runtime/src/vm.rs,
-# jit.rs). Unset, robigo runs the VM with the JIT, which is `jit`.
+# The execution tiers `run --tier` selects (crates/robigo-rt/src/native_jit/config.rs).
+# Unset, robigo runs the bytecode VM with the Cranelift native JIT (`jit`).
 TIERS = {
-    "interp": {"ROBIGO_COMPILE": "0", "ROBIGO_JIT": "0"},
-    "vm": {"ROBIGO_COMPILE": "1", "ROBIGO_JIT": "0"},
-    "jit": {"ROBIGO_COMPILE": "1", "ROBIGO_JIT": "1"},
+    "vm": {"ROBIGO_JIT": "0"},
+    "jit": {"ROBIGO_JIT": "1"},
 }
 
 # How each mode runs a case file. `{exe}` is Rscript/R or robigo.
@@ -236,10 +235,13 @@ def passing_dir(name, runtime="robigo"):
 # Ratchet marker suffix: `passing/<case id>.pass`, one file per case.
 MARKER = ".pass"
 
-# The runtimes `run` and `show` compare with GNU R: today's robigo, held to
-# the gated version's recordings by `passing/`, and robigo-rt, G3's runtime,
-# held to the rt pin's by `passing-rt/` (docs/ledger/g3/2026-11-17-rc-rt-corpora.md).
-RUNTIMES = {"robigo": {"ratchet": "passing", "pin": "gated"}, "rt": {"ratchet": "passing-rt", "pin": "rt"}}
+# The runtimes `run` and `show` compare with GNU R: post-flip `robigo` is G3
+# (held to the rt pin's 4.6.2 recordings by `passing-rt/`); `rt` is kept as an
+# alias for compatibility with `rt-corpora` and existing tooling.
+RUNTIMES = {
+    "robigo": {"ratchet": "passing-rt", "pin": "rt"},
+    "rt": {"ratchet": "passing-rt", "pin": "rt"},
+}
 
 
 def ensure_natives():
@@ -793,13 +795,11 @@ def cmd_run(a):
     runtime = getattr(a, "runtime", None) or "robigo"
     rt = runtime == "rt"
     pinned = pins()[RUNTIMES[runtime]["pin"]]
-    version = r_version(getattr(a, "r_version", None) or (pinned if rt else None))
+    version = r_version(getattr(a, "r_version", None) or pinned)
     # the ratchet holds runs against its runtime's pin only
     gated = version == pinned
-    if rt and (why := rt_unsupported(a.name, conf)):
-        sys.exit(f"--runtime rt: {why}")
-    if rt and a.tier:
-        sys.exit("--tier selects the old runtime's execution tiers; robigo-rt has none")
+    if (why := rt_unsupported(a.name, conf)):
+        sys.exit(f"--runtime {runtime}: {why}")
     if a.profile and a.update:
         sys.exit("profile runs cannot update the shared ratchet; activate the profile first")
     if a.tier and a.update:
@@ -810,18 +810,16 @@ def cmd_run(a):
     if not os.path.exists(robigo):
         sys.exit(f"no {'robigo-rt' if rt else 'robigo'} binary at {robigo}; "
                  + ("build it with cargo build --release -p robigo-rtapi (the package of the robigo-rt binary)" if rt else "run scripts/build.sh"))
-    if rt:
-        # robigo-rt ignores an inherited R_HOME (GNU R's) with GNU R's
-        # warning on stdout, in every case's output: none for its runs
-        os.environ.pop("R_HOME", None)
+    if not rt:
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import rt_trees
+        rt_trees.ensure(robigo, os.environ.get("ROBIGO_RT_CHECKOUT") or ROOT)
+    # G3 ignores an inherited R_HOME (GNU R's) with GNU R's warning on stdout,
+    # in every case's output: clear it for corpus runs.
+    os.environ.pop("R_HOME", None)
     fx = fixture_preflight(a.name, conf) if getattr(a, "net_fixture", False) else None
-    # the build step (capi: robigo CMD SHLIB) uses the binary under test
     os.environ["ROBIGO"] = os.path.abspath(robigo)
-    ensure_natives()
-    # what robigo loads (cran-purer's library) is built as for the runtime
-    # under test, which is gated on 4.5.0, whatever the recordings compared;
-    # robigo-rt builds against its own pinned R version's headers.
-    build_corpus(a.name, conf, version if rt else GATED_R_VERSION, rt=rt)
+    build_corpus(a.name, conf, version, rt=True)
     exp = load_expected(a.name, expected_file(conf, version))
     vflag = "" if version == GATED_R_VERSION else f" --r-version {version}"
     if not exp:
@@ -899,20 +897,19 @@ def cmd_run(a):
 
 def cmd_show(a):
     conf = corpus_conf(a.name, a.profile)
-    rt = getattr(a, "runtime", None) == "rt"
-    version = r_version(getattr(a, "r_version", None) or (pins()["rt"] if rt else None))
-    if rt and (why := rt_unsupported(a.name, conf)):
-        sys.exit(f"--runtime rt: {why}")
-    if rt and a.tier:
-        sys.exit("--tier selects the old runtime's execution tiers; robigo-rt has none")
-    if rt:
-        # robigo-rt ignores an inherited R_HOME (GNU R's) with GNU R's
-        # warning on stdout, in every case's output: none for its runs
-        os.environ.pop("R_HOME", None)
+    runtime = getattr(a, "runtime", None) or "robigo"
+    rt = runtime == "rt"
+    version = r_version(getattr(a, "r_version", None) or pins()[RUNTIMES[runtime]["pin"]])
+    if (why := rt_unsupported(a.name, conf)):
+        sys.exit(f"--runtime {runtime}: {why}")
+    os.environ.pop("R_HOME", None)
     robigo = robigo_rt_path(a.robigo) if rt else robigo_path(a.robigo)
+    if not rt and os.path.exists(robigo):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import rt_trees
+        rt_trees.ensure(robigo, os.environ.get("ROBIGO_RT_CHECKOUT") or ROOT)
     os.environ["ROBIGO"] = os.path.abspath(robigo)
-    ensure_natives()
-    build_corpus(a.name, conf, version if rt else GATED_R_VERSION, rt=rt)
+    build_corpus(a.name, conf, version, rt=True)
     cases = dict(load_cases(a.name))
     if a.id not in cases:
         sys.exit(f"no case {a.id}")

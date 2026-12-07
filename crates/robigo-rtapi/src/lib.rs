@@ -36,6 +36,7 @@
 #![allow(unsafe_code)]
 
 pub mod boot;
+pub mod cli;
 pub mod entry;
 pub mod renviron;
 #[forbid(unsafe_code)]

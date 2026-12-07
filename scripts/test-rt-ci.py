@@ -12,8 +12,6 @@ spec = importlib.util.spec_from_file_location("rt_ci", HERE / "rt-ci.py")
 rt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rt)
 
-PATS = rt.rt_patterns(rt.ci_select.load())
-
 
 def pkg(name, path, deps=()):
     return {"id": name, "name": name, "manifest_path": os.path.join(rt.ROOT, path, "Cargo.toml"),
@@ -65,19 +63,19 @@ class RtCi(unittest.TestCase):
         self.assertIn("resource.RLIMIT_AS", src)
         self.assertIn("check_cap(cmd, home, env)", src)
 
-    def test_crates_follow_the_selection_rule(self):
+    def test_crates_follow_rt_crates_list(self):
         m = meta(pkg("robigo-rt", "crates/robigo-rt"), pkg("robigo-rtcore", "crates/robigo-rtcore"),
                  pkg("robigo-heap", "crates/robigo-heap"), pkg("robigo-heap-derive", "crates/robigo-heap-derive"),
                  pkg("robigo-core", "crates/robigo-core"), pkg("robigo-runtime", "crates/robigo-runtime"))
-        self.assertEqual(rt.rt_crates(m, PATS), ["robigo-heap", "robigo-heap-derive", "robigo-rt", "robigo-rtcore"])
+        self.assertEqual(rt.rt_crates(m), ["robigo-heap", "robigo-heap-derive", "robigo-rt", "robigo-rtcore"])
 
-    def test_a_dependency_from_outside_breaks_the_premise(self):
+    def test_old_runtime_dependency_on_rt_is_rejected(self):
         m = meta(pkg("robigo-rt", "crates/robigo-rt", ["robigo-rtcore"]), pkg("robigo-rtcore", "crates/robigo-rtcore"),
-                 pkg("robigo-cli", "crates/robigo-cli", ["robigo-runtime", "robigo-rt"]),
-                 pkg("robigo-runtime", "crates/robigo-runtime"))
-        crates = rt.rt_crates(m, PATS)
-        self.assertEqual(rt.leaks(m, crates), [("robigo-cli", "robigo-rt")])
-        m["packages"][2]["dependencies"] = [{"name": "robigo-runtime"}]
+                 pkg("robigo-cli", "crates/robigo-cli", ["robigo-rtapi", "robigo-rt"]),
+                 pkg("robigo-runtime", "crates/robigo-runtime", ["robigo-rt"]))
+        crates = rt.rt_crates(m)
+        self.assertEqual(rt.leaks(m, crates), [("robigo-runtime", "robigo-rt")])
+        m["packages"][3]["dependencies"] = []
         self.assertEqual(rt.leaks(m, crates), [])
 
     def test_the_shards_cover_every_step_once(self):
@@ -731,7 +729,9 @@ class RtCi(unittest.TestCase):
         "scripts/rt-ci.py": "its plans: each binary's tree before its steps (the walk test above)",
         "scripts/builtin-diff.py": "run/show: rt_trees.ensure (ci: rt-ci's builtin-diff shard wrote it); the "
                                    "planted binary boots the plain one's tree; both with ROBIGO_TRANSLATION_CACHE=0",
-        "scripts/corpus.py": "rt_trees.ensure in robigo_rt_path; CI's rt-corpora unpacks perf-rt-build's trees",
+        "scripts/corpus.py": "rt_trees.ensure in robigo_path / robigo_rt_path; CI unpacks dist/rt-trees.tar",
+        "scripts/cran-gate.py": "CI unpacks dist/rt-trees.tar; --rt calls corpus.robigo_rt_path; local runs use .robigo/rt-home-db",
+        "scripts/package-suite.py": "invokes robigo CMD INSTALL against .robigo/rt-home-db (paused in PR CI pending G4)",
         "scripts/wall13.py": "rt_trees.ensure before the first run (local only)",
         "scripts/rt-build-gaps.py": "rt_trees.ensure before its probes (local only)",
         "scripts/rt-startup.py": "make_trees / --pack-trees / --trees-from: perf's rows and starts boot its trees",
@@ -757,6 +757,7 @@ class RtCi(unittest.TestCase):
                                        "through the install layout",
         ".github/workflows/ci.yml": "rt-ci's shards; rt-corpora unpacks dist/rt-trees.tar; perf-rt boots "
                                    "--trees dist/rt-trees.tar",
+        ".github/workflows/nightly.yml": "builds .robigo/rt-home-db with scripts/rt-home-db.sh --robigo-rt and stages lib/robigo beside bin/robigo",
     }
 
     def test_every_robigo_rt_caller_says_how_its_binary_gets_its_tree(self):
@@ -1728,7 +1729,7 @@ class RtCi(unittest.TestCase):
 
     def test_this_workspace_holds_the_premise(self):
         m = rt.metadata()
-        crates = rt.rt_crates(m, PATS)
+        crates = rt.rt_crates(m)
         self.assertIn("robigo-rt", crates)
         self.assertNotIn("robigo-cli", crates)
         self.assertEqual(rt.leaks(m, crates), [])

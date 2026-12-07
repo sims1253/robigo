@@ -44,12 +44,12 @@ def fresh(binary, root=ROOT):
             words = f.read().split()
         with open(os.path.join(root, ".robigo", "rt-home", ".rt-home")) as f:
             home = f.read().split()
-        if len(words) != 5 or words[:3] != home:
+        if len(words) < 5 or words[:-2] != home:
             return False
         # (a missing binary or script is not fresh: the scripts then say
         # what is missing, rt-home-db.sh's "no robigo-rt at ...")
-        if (words[1], words[3], words[4]) != (script_hash(root, "rt-home.sh"), script_hash(root, "rt-home-db.sh"),
-                                              binary_hash(binary)):
+        if (words[1], words[-2], words[-1]) != (script_hash(root, "rt-home.sh"), script_hash(root, "rt-home-db.sh"),
+                                                binary_hash(binary)):
             return False
     except OSError:
         return False

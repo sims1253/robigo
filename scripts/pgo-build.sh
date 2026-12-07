@@ -94,9 +94,17 @@ case "${1:-}" in
       mkdir -p "$work/raw"
       RUSTFLAGS="-Cprofile-generate=$work/raw" CARGO_TARGET_DIR="$work/target" \
         cargo build --release --locked -p robigo-cli --target "$target"
+      scripts/rt-home-db.sh --robigo-rt "$work/target/$target/release/robigo" > /dev/null
       python3 scripts/perf.py fetch
       python3 scripts/perf.py run --metric time --runs 1 --runtime robigo --jobs "$(nproc)" --timeout 300 --quiet \
         --robigo "$work/target/$target/release/robigo" --out "$work/training.json"
+      python3 - "$work/training.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+ok = sum(1 for r in doc.get("results", {}).values() if r.get("robigo", {}).get("status") == 0)
+if ok == 0:
+    sys.exit("pgo-build.sh: PGO training ran 0 passing benchmarks")
+PY
       "$profdata" merge -o "$work/robigo.profdata" "$work"/raw/*.profraw
     else
       work=${PGO_DIR:-$PWD/.robigo/pgo-rt}

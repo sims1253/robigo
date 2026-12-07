@@ -458,17 +458,14 @@ fn the_save_check_does_not_wait_for_stdin() {
     );
 }
 
-/// Interactive R's default save action asks at the end ("Save workspace
-/// image? [y/n/c]: "), which is the session's clean-up and not ported yet:
-/// without --no-save (or --vanilla) robigo-rt says so and starts nothing.
+/// Interactive R starts without requiring `--no-save` or `--vanilla` (bare
+/// `robigo` from a terminal opens a REPL cleanly and exits 0 on EOF).
 #[test]
-fn interactive_r_without_a_save_action_is_refused() {
+fn interactive_r_without_a_save_action_starts() {
     let (out, err, status) = run(&std::env::temp_dir(), &["--interactive", "--quiet"], None);
-    assert_eq!((out, status), (Vec::new(), 2));
-    assert_eq!(
-        String::from_utf8_lossy(&err),
-        "robigo-rt: interactive R without --no-save or --vanilla (the 'Save workspace image?' question) is not implemented yet\n"
-    );
+    assert_eq!(status, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&out).contains("> "), "stdout: {}", String::from_utf8_lossy(&out));
 }
 
 /// The console reads stdin as the session goes, a line at a time as

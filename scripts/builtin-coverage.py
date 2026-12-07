@@ -52,7 +52,7 @@ def registered(robigo):
 
 def names():
     rows = []
-    for line in open(HERE / "names-4.5.0.tsv"):
+    for line in open(HERE / "names-4.6.2.tsv"):
         name, cfun, cfile, kind = line.rstrip("\n").split("\t")
         rows.append((name, cfun, cfile, kind))
     return rows
@@ -125,11 +125,11 @@ def state(robigo):
 def control(have, rows, entries):
     known = {r[0] for r in rows}
     broken = [f"{c!r} not in {where}" for c in CONTROLS
-              for where, s in (("names-4.5.0.tsv", known), ("robigo --list-builtins", have)) if c not in s]
+              for where, s in (("names-4.6.2.tsv", known), ("robigo --list-builtins", have)) if c not in s]
     if not any(k == "gap" for k, _ in entries):
         broken.append("no 'not implemented yet' message extracted from crates/")
-    if "robigo-runtime" not in binary_crates():
-        broken.append("robigo-runtime is not among the robigo binary's crates (Cargo.toml's path dependencies)")
+    if "robigo-rt" not in binary_crates():
+        broken.append("robigo-rt is not among the robigo binary's crates (Cargo.toml's path dependencies)")
     if broken:
         print("builtin-coverage: CONTROL FAILED (the extraction is broken, not the tree): " + "; ".join(broken))
         sys.exit(2)

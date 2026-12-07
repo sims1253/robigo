@@ -115,12 +115,12 @@ def test_signature_and_blame():
 
 def test_tiers_all_differ_and_tier_crash():
     # every tier prints something else; a VM-only crash reduces in tiers mode
-    robigo = fake("each", 'out="$out $ROBIGO_COMPILE$ROBIGO_JIT"')
+    robigo = fake("each", 'out="$out ${ROBIGO_REF_EVAL:-0}:${ROBIGO_JIT:-1}"')
     src = TMP / "t.R"
     src.write_text("print(1)\n")
     v = rcheck.Checker(robigo).tiers(src)
     assert v.kind == "diff" and v.key[:2] == ("tier", "all"), v
-    robigo = fake("vmboom", 'if [ "$ROBIGO_JIT" = 0 ] && [ "$ROBIGO_COMPILE" = 1 ] && grep -q boom "$f"; then '
+    robigo = fake("vmboom", 'if [ "$ROBIGO_JIT" = 0 ] && [ "${ROBIGO_REF_EVAL:-0}" != 1 ] && grep -q boom "$f"; then '
                   'echo "thread \'main\' panicked at src/vm.rs:1:1:" >&2; exit 101; fi')
     src = TMP / "tier-crash-0123456789.R"
     src.write_text(NOISE + "boom <- 1\n")
@@ -131,7 +131,7 @@ def test_tiers_all_differ_and_tier_crash():
 
 def test_reduce_tiers():
     # the JIT tier alone prints 43 where R prints 42
-    robigo = fake("jit42", 'if [ "$ROBIGO_COMPILE" != 0 ] && [ "$ROBIGO_JIT" != 0 ]; then out=${out//42/43}; fi')
+    robigo = fake("jit42", 'if [ "${ROBIGO_REF_EVAL:-0}" != 1 ] && [ "${ROBIGO_JIT:-1}" != 0 ]; then out=${out//42/43}; fi')
     src = TMP / "tier-case.R"
     src.write_text(NOISE + "k <- function(v) v + 40\nprint(k(2))\n" + NOISE)
     r = reduce([str(src), "--robigo", str(robigo)])
@@ -196,7 +196,7 @@ def test_reduce_crash():
 
 def test_reduce_emi():
     # with dead code, the default tier drops a line of output
-    robigo = fake("emi", 'if [ "$ROBIGO_COMPILE" != 0 ] && grep -q "emi" "$f"; then out=${out/\\[1\\] 55/}; fi')
+    robigo = fake("emi", 'if [ "${ROBIGO_REF_EVAL:-0}" != 1 ] && [ "${ROBIGO_COMPILE:-1}" != 0 ] && grep -q "emi" "$f"; then out=${out/\\[1\\] 55/}; fi')
     p = rast.Parser(RSCRIPT)
     variant = rast.insert_dead(random.Random(3), p.parse(NOISE), 2)
     p.close()

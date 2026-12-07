@@ -4,21 +4,16 @@
 # merges. A pull request touching the harness tries it on one small package.
 name: packages
 
+# Paused at the M7 flip pending G4's R 4.6.2 source-built package library
+# (docs/design.md §5.6: G3 targets source compatibility, not binary
+# compatibility with pre-compiled GNU R 4.5.0 PPM .so files). Re-enable
+# schedule and pull_request triggers once G4 lands.
 on:
-  schedule:
-    - cron: "30 2 * * *" # daily 02:30 UTC
   workflow_dispatch:
     inputs:
       packages:
         description: Packages to run instead of all of them (no history is recorded)
         default: ""
-  pull_request:
-    paths:
-      - tests/packages/**
-      - scripts/package-suite.py
-      - scripts/test-package-suite.py
-      - .github/workflows/packages.yml
-      - .github/actions/package-suite/**
 
 # A spot check of a few packages does not queue behind the nightly.
 concurrency:
