@@ -2033,7 +2033,7 @@ fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
         V::List(v) if sub2 && in_range(v.len()) => unsafe { Slot::object(v.get(k).sexp()) },
         // ScalarComplex, ScalarRaw, and mkVector1(elt) for `[`: the
         // operands stay rooted in their registers while it allocates
-        V::Cplx(_) | V::Raw(_) | V::List(_) if in_range(xr.len().unwrap_or(0)) => {
+        V::Cplx(_) | V::Raw(_) | V::List(_) | V::Str(_) if in_range(xr.len().unwrap_or(0)) => {
             cx.build(act.out(dst), |cx| {
                 // SAFETY: the register's live object.
                 let xr = unsafe { Ref::from_sexp(act.obj(base), cx) };
@@ -2051,6 +2051,12 @@ fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
                         let mut l = cx.alloc_vector::<Ref<'_>>(1)?;
                         l.set(0, e);
                         l.finish().as_ref()
+                    }
+                    V::Str(v) => {
+                        let c = v.get(k);
+                        let mut sv = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+                        sv.set(0, c);
+                        sv.finish().as_ref()
                     }
                     _ => unreachable!(),
                 })
@@ -2074,6 +2080,67 @@ fn clear_subset_operands(cx: &mut Cx, act: &Act, base: Reg) {
     cx.set_visible(true);
 }
 
+/// Fast path for 2D matrix scalar indexing `x[i, j]` and `x[[i, j]]` (no
+/// named arguments, standard non-ALTREP atomic vector with 2-element `dim`).
+#[inline(never)]
+fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> RResult<bool> {
+    use robigo_rtcore::View as V;
+    let Some(x) = act.get(base).as_object() else {
+        return Ok(false);
+    };
+    // SAFETY: a register's object is live.
+    if unsafe { x.is_altrep() } {
+        return Ok(false);
+    }
+    let i = stack_index(act, base + 1);
+    let j = stack_index(act, base + 2);
+    if i <= 0 || j <= 0 {
+        return Ok(false);
+    }
+    // SAFETY: a register's object is live, of this isolate.
+    let xr = unsafe { Ref::from_sexp(x, cx) };
+    // For `[`, require only `dim` attribute (so `drop = TRUE` produces an unnamed scalar);
+    // for `[[`, any attributes are fine as long as `dim` is a 2-element INTSXP.
+    let dim_ref = if !sub2 {
+        match xr.attrib().filter(|a| a.sexptype() != NILSXP) {
+            Some(a) => match a.as_cons() {
+                Some(c) if c.tag() == cx.sym(robigo_rtcore::RSym::Dim).into() && c.cdr() == cx.nil() => c.car(),
+                _ => return Ok(false),
+            },
+            None => return Ok(false),
+        }
+    } else {
+        match robigo_rtbuiltins::attrib::get_sym(cx, xr, robigo_rtcore::RSym::Dim) {
+            Some(d) => d,
+            None => return Ok(false),
+        }
+    };
+    let Some(d) = dim_ref.as_ints() else {
+        return Ok(false);
+    };
+    if d.len() != 2 {
+        return Ok(false);
+    }
+    let (nrow, ncol) = (d[0] as i64, d[1] as i64);
+    if i > nrow || j > ncol {
+        return Ok(false);
+    }
+    let k = (i - 1 + nrow * (j - 1)) as usize;
+    let slot = match xr.view() {
+        V::Real(v) if k < v.len() => Slot::real(v.get(k)),
+        V::Int(v) if k < v.len() => Slot::int(v.get(k)),
+        V::Lgl(v) if k < v.len() => Slot::logical(v.get(k).0),
+        _ => return Ok(false),
+    };
+    // SAFETY: unboxed scalar slot.
+    unsafe { act.set(dst, slot) };
+    act.kill(base, u32::MAX);
+    act.kill(base + 1, u32::MAX);
+    act.kill(base + 2, u32::MAX);
+    cx.set_visible(true);
+    Ok(true)
+}
+
 /// bcEval's default subset (`VECSUBSET`, `MATSUBSET`, `SUBSET_N`, their
 /// `[[` forms, `DFLTSUBSET`): `do_subset_dflt` or `do_subset2_dflt` for
 /// the call `call` with the `n` arguments in registers `base..` (their
@@ -2095,6 +2162,9 @@ fn dflt_subset(
     // VECSUBSET's and VECSUBSET2's fast path: one index, no names (cmp.R
     // compiles any other form to MATSUBSET, SUBSET_N or DFLTSUBSET)
     if n == 2 && !names && vec_subset_fast(cx, act, dst, base, sub2)? {
+        return Ok(());
+    }
+    if n == 3 && !names && mat_subset_fast(cx, act, dst, base, sub2)? {
         return Ok(());
     }
     // SAFETY: as in `start_subset`.

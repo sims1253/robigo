@@ -850,6 +850,62 @@ fn sort2_with_index<E>(
     Ok(())
 }
 
+/// Assign dense integer ranks (`0..`, `NA_INTEGER` for `NA_STRING`) to a
+/// character vector `x` according to `collate`, deduplicating identical
+/// `(bytes, enc)` strings first so ICU collation runs only on unique values.
+fn rank_strings(x: &[Char<'_>], na: Char<'_>, loc: Locale, icu_ov: bool) -> Result<Vec<i32>, CollateError> {
+    let mut map: std::collections::HashMap<(&[u8], u8), u32> = std::collections::HashMap::new();
+    let mut unique: Vec<Char<'_>> = Vec::new();
+    let mut uid: Vec<u32> = Vec::with_capacity(x.len());
+    for &c in x {
+        if c == na {
+            uid.push(u32::MAX);
+        } else {
+            let key = (c.bytes(), c.enc() as u8);
+            let id = match map.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = unique.len() as u32;
+                    unique.push(c);
+                    map.insert(key, id);
+                    id
+                }
+            };
+            uid.push(id);
+        }
+    }
+    let u = unique.len();
+    let mut uorder: Vec<usize> = (0..u).collect();
+    let mut err: Option<CollateError> = None;
+    uorder.sort_by(|&a, &b| {
+        if err.is_some() {
+            return std::cmp::Ordering::Equal;
+        }
+        match collate(unique[a], unique[b], loc, icu_ov) {
+            Ok(c) => c.cmp(&0),
+            Err(e) => {
+                err = Some(e);
+                std::cmp::Ordering::Equal
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let mut urank = vec![0i32; u];
+    if u > 0 {
+        let mut r = 0i32;
+        urank[uorder[0]] = r;
+        for w in uorder.windows(2) {
+            if collate(unique[w[0]], unique[w[1]], loc, icu_ov)? != 0 {
+                r += 1;
+            }
+            urank[w[1]] = r;
+        }
+    }
+    Ok(uid.into_iter().map(|id| if id == u32::MAX { NA_INTEGER } else { urank[id as usize] }).collect())
+}
+
 /// `orderVector(indx, n, key, nalast, decreasing, listgreater)`: the
 /// keys in turn (`nalast ^ decreasing` placing NAs), the index last.
 // R: sort.c:orderVector, listgreater
@@ -867,6 +923,49 @@ fn order_vector(
         return Ok(());
     }
     let nl = nalast ^ decreasing;
+    // Fast path for n >= 32 when all keys are atomic: pre-rank string keys
+    // once (deduplicating unique strings before ICU collation) and sort with
+    // O(n log n) comparison sort instead of Shell sort.
+    if n >= 32 && keys.iter().any(|k| matches!(k, Key::Str(_))) && keys.iter().all(|k| !matches!(k, Key::Other(_))) {
+        let mut ranked: Vec<Key<'_>> = Vec::with_capacity(keys.len());
+        let mut ok = true;
+        for (ki, k) in keys.iter().enumerate() {
+            match k {
+                Key::Int(s) => ranked.push(Key::Int(Cow::Borrowed(s.as_ref()))),
+                Key::Real(s) => ranked.push(Key::Real(s)),
+                Key::Cplx(s) => ranked.push(Key::Cplx(s)),
+                Key::Str(s) => match rank_strings(s, na, loc, icu_ov) {
+                    Ok(r) => ranked.push(Key::Int(Cow::Owned(r))),
+                    Err(e) if ki == 0 => return Err(e.into()),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                },
+                Key::Other(_) => unreachable!(),
+            }
+        }
+        if ok {
+            indx.sort_unstable_by(|&i, &j| {
+                for k in &ranked {
+                    let mut c = match k {
+                        Key::Int(x) => icmp(x[i], x[j], nl),
+                        Key::Real(x) => rcmp(x[i], x[j], nl),
+                        Key::Cplx(x) => ccmp(x[i], x[j], nl),
+                        _ => unreachable!(),
+                    };
+                    if decreasing {
+                        c = -c;
+                    }
+                    if c != 0 {
+                        return c.cmp(&0);
+                    }
+                }
+                i.cmp(&j)
+            });
+            return Ok(());
+        }
+    }
     let greater = |i: usize, j: usize| -> Result<bool, CmpErr> {
         let mut c = -1;
         for k in keys {

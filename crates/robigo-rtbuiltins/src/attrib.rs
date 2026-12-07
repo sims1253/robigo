@@ -79,6 +79,20 @@ pub fn simple_as_environment<'g>(arg: Ref<'g>) -> Option<Ref<'g>> {
     }
 }
 
+/// Value of a pre-interned attribute symbol `sym` (pointer-compared, O(1) when
+/// `x` is in `AttrCache`).
+#[inline(always)]
+pub fn get_sym<'g>(cx: &'g Cx, x: Ref<'g>, sym: RSym) -> Option<Ref<'g>> {
+    if !has_attrib(x) {
+        return None;
+    }
+    let tag: Ref<'g> = cx.sym(sym).into();
+    if let Some(hit) = cx.get_attrib_cached(x, tag) {
+        return hit;
+    }
+    attrs(x).find(|a| a.tag.as_ref() == tag).map(|a| a.value)
+}
+
 /// GNU R's `isVector`: an atomic vector, a list or an expression vector.
 #[inline]
 pub fn is_vector(x: Ref<'_>) -> bool {
@@ -389,7 +403,25 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         out.set(cx, cx.nil());
         return Ok(());
     }
-    let str = which.bytes().to_vec();
+    // Fast path via AttrCache (O(1) exact hit, and O(1) miss when `exact` or
+    // when `which.len() >= max_tag_len`, since no attribute can strictly extend `which`).
+    {
+        let wb = which.bytes();
+        let xv = x.bind(cx);
+        if wb != b"names"
+            && wb != b"row.names"
+            && let Some((hit, max_len)) = cx.lookup_attr_exact(xv, wb)
+        {
+            if let Some(v) = hit {
+                out.set(cx, v);
+                return Ok(());
+            }
+            if exact || (wb.len() >= max_len && !b"names".starts_with(wb)) {
+                out.set(cx, cx.nil());
+                return Ok(());
+            }
+        }
+    }
     #[derive(PartialEq)]
     enum M {
         None,
@@ -397,32 +429,39 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         Partial2,
         Full,
     }
-    let (tag, mt) = {
+    // Single-pass scan without heap-allocating `which` or `tag` on the common
+    // exact-match / miss paths.
+    let mut partial_tag: Option<Vec<u8>> = None;
+    let mt = {
+        let wb = which.bytes();
         let xv = x.bind(cx);
-        let mut tag: Option<Vec<u8>> = None;
         let mut mt = M::None;
         for a in attrs(xv) {
             let s = a.tag.name_bytes();
-            if s.starts_with(&str) {
-                if s.len() == str.len() {
-                    tag = Some(s.to_vec());
+            if s.starts_with(wb) {
+                if s.len() == wb.len() {
+                    if s != b"names" && s != b"row.names" {
+                        out.set(cx, a.value);
+                        return Ok(());
+                    }
                     mt = M::Full;
                     break;
                 } else if mt == M::Partial || mt == M::Partial2 {
                     mt = M::Partial2;
                 } else {
-                    tag = Some(s.to_vec());
+                    partial_tag = Some(s.to_vec());
                     mt = M::Partial;
                 }
             }
         }
-        (tag, mt)
+        mt
     };
     if mt == M::Partial2 {
         out.set(cx, cx.nil());
         return Ok(());
     }
-    let (mut tag, mut mt) = (tag, mt);
+    let str = which.bytes().to_vec();
+    let (mut tag, mut mt) = (if mt == M::Full { Some(str.clone()) } else { partial_tag }, mt);
     if mt != M::Full && b"names".starts_with(&str) {
         if str.len() == 5 {
             tag = Some(b"names".to_vec());

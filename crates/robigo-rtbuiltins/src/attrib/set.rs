@@ -81,7 +81,11 @@ fn install_attrib(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RR
         let v = s.root(cx, val.bind(cx));
         let fixup = {
             let (xv, n, vv) = (x.bind(cx), name.bind(cx), v.bind(cx));
-            super::attrs(xv).find(|a| a.tag.as_ref() == n).is_some_and(|a| vv.maybe_referenced() && a.value != vv)
+            vv.maybe_referenced()
+                && match cx.get_attrib_cached(xv, n) {
+                    Some(cur) => cur.is_some_and(|c| c != vv),
+                    None => super::attrs(xv).find(|a| a.tag.as_ref() == n).is_some_and(|a| a.value != vv),
+                }
         };
         if fixup {
             crate::subassign::fixup_rhs(cx, x, v)?;

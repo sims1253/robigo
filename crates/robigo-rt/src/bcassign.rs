@@ -545,6 +545,217 @@ pub(crate) unsafe fn simple_subassign2_info(cx: &Cx, plan: Sexp) -> Option<(Sexp
     }
 }
 
+/// Resolve a simple index AST expression (a local symbol or numeric literal)
+/// to a positive 1-based `i64` index without allocating or running user code.
+///
+/// # Safety
+/// `expr` and `rho` are live objects of this isolate.
+#[inline]
+unsafe fn fast_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64> {
+    // SAFETY: caller's contract.
+    unsafe {
+        let from_sexp = |v: Sexp| -> Option<i64> {
+            if v.is_altrep() {
+                return None;
+            }
+            match v.typ() {
+                INTSXP if v.std_len() == 1 => {
+                    let i = *(v.std_data() as *const i32);
+                    (i > 0).then_some(i as i64)
+                }
+                REALSXP if v.std_len() == 1 => {
+                    let d = *(v.std_data() as *const f64);
+                    (d >= 1.0 && d <= i32::MAX as f64).then_some(d as i64)
+                }
+                _ => None,
+            }
+        };
+        match expr.typ() {
+            SYMSXP => match cx.var_lookup_raw(expr, rho) {
+                robigo_rtcore::RawBinding::Scalar(robigo_rtcore::Scalar::Int(i)) if i > 0 => Some(i as i64),
+                robigo_rtcore::RawBinding::Scalar(robigo_rtcore::Scalar::Real(d))
+                    if d >= 1.0 && d <= i32::MAX as f64 =>
+                {
+                    Some(d as i64)
+                }
+                robigo_rtcore::RawBinding::Value(v) | robigo_rtcore::RawBinding::Forced(v) => from_sexp(v),
+                _ => None,
+            },
+            INTSXP | REALSXP => from_sexp(expr),
+            _ => None,
+        }
+    }
+}
+
+/// Fast path for simple 1D (`x[i] <- v`, `x[[i]] <- v`) and 2D (`x[i, j] <- v`,
+/// `x[[i, j]] <- v`) in-place subassignments on unshared local standard vectors.
+/// Avoids boxing `rhs`, `links::commit`/`restore`, `default_args`, and
+/// `do_subassign_dflt`/`do_subassign2_dflt`.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+#[cold]
+#[inline(never)]
+unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp) -> bool {
+    if cx.no_inplace() {
+        return false;
+    }
+    let nil = cx.nil().sexp();
+    // SAFETY: caller's contract and live registers/environment.
+    unsafe {
+        let Some((sym, a2, sub2)) = simple_subassign_head(cx, plan) else {
+            return false;
+        };
+        let a3 = a2.cdr();
+        if a3 == nil || a3.typ() != LISTSXP {
+            return false;
+        }
+        let is_1d = a3.cdr() == nil;
+        // Skip 1D `[<-` (so growing `x[i] <- v` pays no extra lookup) and check
+        // cheap AST index shape before touching the environment frame.
+        if is_1d && !sub2 {
+            return false;
+        }
+        if !matches!(a2.car().typ(), SYMSXP | INTSXP | REALSXP) {
+            return false;
+        }
+        let rho = act.obj(R_ENV);
+        let Some(x) = cx.local_writable_vector_raw(rho, sym) else {
+            return false;
+        };
+        if links::has_uncommitted_ref(cx, x) {
+            return false;
+        }
+        let k = if is_1d {
+            // 1D: `x[[i]] <- v`
+            let Some(i) = fast_idx_expr(cx, a2.car(), rho) else {
+                return false;
+            };
+            let n = x.std_len() as i64;
+            if i > n {
+                return false;
+            }
+            (i - 1) as usize
+        } else {
+            // 2D: `x[i, j] <- v` / `x[[i, j]] <- v`
+            if a3.tag() != nil || !matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP) {
+                return false;
+            }
+            let a4 = a3.cdr();
+            if a4 == nil || a4.typ() != LISTSXP || a4.cdr() != nil {
+                return false;
+            }
+            let (Some(i), Some(j)) = (fast_idx_expr(cx, a2.car(), rho), fast_idx_expr(cx, a3.car(), rho)) else {
+                return false;
+            };
+            let xr = Ref::from_sexp(x, cx);
+            let Some(dim_ref) = robigo_rtbuiltins::attrib::get_sym(cx, xr, robigo_rtcore::RSym::Dim) else {
+                return false;
+            };
+            let Some(d) = dim_ref.as_ints() else {
+                return false;
+            };
+            if d.len() != 2 {
+                return false;
+            }
+            let (nrow, ncol) = (d[0] as i64, d[1] as i64);
+            if i > nrow || j > ncol {
+                return false;
+            }
+            let idx = (i - 1 + nrow * (j - 1)) as usize;
+            if idx >= x.std_len() as usize {
+                return false;
+            }
+            idx
+        };
+        let slot = act.get(rhs);
+        match (x.typ(), slot.tag()) {
+            (REALSXP, robigo_rtcore::Tag::Real) => {
+                *(x.std_data() as *mut f64).add(k) = slot.as_real().unwrap();
+            }
+            (REALSXP, robigo_rtcore::Tag::Int) => {
+                let v = slot.as_int().unwrap();
+                *(x.std_data() as *mut f64).add(k) = if v == i32::MIN { robigo_text::NA_REAL } else { v as f64 };
+            }
+            (INTSXP, robigo_rtcore::Tag::Int) => {
+                *(x.std_data() as *mut i32).add(k) = slot.as_int().unwrap();
+            }
+            (LGLSXP, robigo_rtcore::Tag::Logical) => {
+                *(x.std_data() as *mut i32).add(k) = slot.as_int().unwrap();
+            }
+            (REALSXP, robigo_rtcore::Tag::Object) => {
+                let v = slot.as_object().unwrap();
+                if v.is_altrep() || v.is_object() || v.typ() != REALSXP || v.std_len() != 1 {
+                    return false;
+                }
+                *(x.std_data() as *mut f64).add(k) = *(v.std_data() as *const f64);
+            }
+            (INTSXP, robigo_rtcore::Tag::Object) => {
+                let v = slot.as_object().unwrap();
+                if v.is_altrep() || v.is_object() || v.typ() != INTSXP || v.std_len() != 1 {
+                    return false;
+                }
+                *(x.std_data() as *mut i32).add(k) = *(v.std_data() as *const i32);
+            }
+            (STRSXP, robigo_rtcore::Tag::Object) => {
+                let v = slot.as_object().unwrap();
+                if v.is_altrep() || v.is_object() || v.typ() != STRSXP || v.std_len() != 1 {
+                    return false;
+                }
+                let ch = *(v.std_data() as *const Sexp);
+                cx.set_str_elt_raw(x, k, ch);
+            }
+            _ => return false,
+        }
+        if dst != rhs {
+            act.set(dst, slot);
+            act.kill(rhs, u32::MAX);
+        }
+        true
+    }
+}
+
+/// Cheap inline pre-filter before calling [`try_simple_subassign_fast`]:
+/// rejects non-`[<-`/`[[<-`, multi-step, 1D `[<-`, and expression-index plans
+/// in ~10 instructions with no out-of-line call.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+#[inline(always)]
+unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
+    // SAFETY: caller's contract: `plan` is a compiled assignment plan (`PLAN_LEN`-element VECSXP
+    // whose P_GETTERS and P_SETTERS are VECSXPs, and each setter step is a STEP_LEN-element VECSXP).
+    unsafe {
+        let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+        if el(plan, P_GETTERS).std_len() != 0 {
+            return false;
+        }
+        let setters = el(plan, P_SETTERS);
+        if setters.std_len() != 1 {
+            return false;
+        }
+        let step = el(setters, 0);
+        let k = *(el(step, S_KIND).std_data() as *const i32) as u8;
+        if k != K_SUB && k != K_SUB2 {
+            return false;
+        }
+        let nil = cx.nil().sexp();
+        let a1 = el(step, S_CALL).cdr();
+        if a1 == nil {
+            return false;
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || !matches!(a2.car().typ(), SYMSXP | INTSXP | REALSXP) {
+            return false;
+        }
+        let a3 = a2.cdr();
+        if a3 == nil {
+            return false;
+        }
+        if a3.cdr() == nil { k == K_SUB2 } else { matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP) }
+    }
+}
+
 /// The complex assignment of `plan` (`super_`: `<<-`), the right-hand
 /// side's value in register `rhs`: bcEval's `STARTASSIGN`, the getter
 /// calls, the setter calls and `ENDASSIGN`; the value in `dst`.
@@ -555,6 +766,13 @@ pub(crate) unsafe fn simple_subassign2_info(cx: &Cx, plan: Sexp) -> Option<(Sexp
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
 pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
+    if !super_ {
+        // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
+        let fast = unsafe { can_fast_subassign(cx, plan) && try_simple_subassign_fast(cx, act, dst, rhs, plan) };
+        if fast {
+            return Ok(());
+        }
+    }
     cx.scope(|cx, s| {
         // SAFETY: a constant of the rooted code; a register's value.
         let plan = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
@@ -628,30 +846,35 @@ fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<
     if maybe_in_assign || cx.shared(value.bind(cx)) {
         dup(cx, s, value)?;
     }
-    let mut vals = vec![value];
-    // the getter calls, from the inside out
     let getters = s.root(cx, field(cx, plan, P_GETTERS));
     let ng = getters.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
-    for j in 0..ng {
-        let step = s.root(cx, getters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(j));
-        let lhs = *vals.last().unwrap();
-        let v = with_expression(cx, step, |cx| getter(cx, s, step, lhs, rho))?;
-        // SWAP: an extracted value that may be shared, or whose container
-        // may be (it went through a closure), is copied
-        let x = v.bind(cx);
-        if cx.referenced(x) && (cx.shared(x) || cx.shared(lhs.bind(cx))) {
-            dup(cx, s, v)?;
-        }
-        vals.push(v);
-    }
-    // the setter calls, from the outside in
     let setters = s.root(cx, field(cx, plan, P_SETTERS));
     let ns = setters.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
     let mut rhs = saverhs;
-    for k in 0..ns {
-        let step = s.root(cx, setters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(k));
-        let lhs = vals[vals.len() - 1 - k];
-        rhs = with_expression(cx, step, |cx| setter(cx, s, step, lhs, rhs, rho))?;
+    if ng == 0 && ns == 1 {
+        let step = s.root(cx, setters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+        rhs = with_expression(cx, step, |cx| setter(cx, s, step, value, rhs, rho))?;
+    } else {
+        let mut vals = vec![value];
+        // the getter calls, from the inside out
+        for j in 0..ng {
+            let step = s.root(cx, getters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(j));
+            let lhs = *vals.last().unwrap();
+            let v = with_expression(cx, step, |cx| getter(cx, s, step, lhs, rho))?;
+            // SWAP: an extracted value that may be shared, or whose container
+            // may be (it went through a closure), is copied
+            let x = v.bind(cx);
+            if cx.referenced(x) && (cx.shared(x) || cx.shared(lhs.bind(cx))) {
+                dup(cx, s, v)?;
+            }
+            vals.push(v);
+        }
+        // the setter calls, from the outside in
+        for k in 0..ns {
+            let step = s.root(cx, setters.bind(cx).as_vector::<Ref<'_>>().unwrap().get(k));
+            let lhs = vals[vals.len() - 1 - k];
+            rhs = with_expression(cx, step, |cx| setter(cx, s, step, lhs, rhs, rho))?;
+        }
     }
     // ENDASSIGN
     if has_cell {
