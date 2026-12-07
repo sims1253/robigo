@@ -274,25 +274,47 @@ impl PdfDesc {
     }
 
     /// Apply pattern fill if `gc.pattern_fill` is an integer pattern reference; returns true if set.
+    /// Called from leaf `DevDesc` callbacks where no `Cx` is active.
     fn apply_pattern_or_fill(&mut self, gc: &RGeGcontext) -> bool {
-        if !gc.pattern_fill.is_null() {
+        let pat_idx = if !gc.pattern_fill.is_null() {
             // SAFETY: check whether `pattern_fill` is an INTSXP holding a pattern index.
-            let pat_idx = unsafe {
+            unsafe {
                 robigo_rtcore::enter_leaf(|cx| {
                     if gc.pattern_fill == cx.nil().sexp() {
                         return None;
                     }
                     Ref::from_sexp(gc.pattern_fill, cx).as_vector::<i32>().filter(|v| !v.is_empty()).map(|v| v.get(0))
                 })
-            };
-            if let Some(idx) = pat_idx
-                && idx >= 0
-                && (idx as usize) < self.patterns.len()
-            {
-                self.fill = -1;
-                let _ = writeln!(self.current_stream, "/Pattern cs /Pat{} scn", idx + 1);
-                return true;
             }
+        } else {
+            None
+        };
+        self.apply_pattern_or_fill_idx(pat_idx, gc)
+    }
+
+    /// Apply pattern fill when the caller already holds an active `Cx`
+    /// (e.g. `pdf_fill`, `pdf_fill_stroke` inside `run_native`).
+    fn apply_pattern_or_fill_cx(&mut self, cx: &Cx, gc: &RGeGcontext) -> bool {
+        let pat_idx = if !gc.pattern_fill.is_null() && gc.pattern_fill != cx.nil().sexp() {
+            // SAFETY: `gc.pattern_fill` is a live SEXP from the active isolate.
+            unsafe { Ref::from_sexp(gc.pattern_fill, cx) }
+                .as_vector::<i32>()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.get(0))
+        } else {
+            None
+        };
+        self.apply_pattern_or_fill_idx(pat_idx, gc)
+    }
+
+    fn apply_pattern_or_fill_idx(&mut self, pat_idx: Option<i32>, gc: &RGeGcontext) -> bool {
+        if let Some(idx) = pat_idx
+            && idx >= 0
+            && (idx as usize) < self.patterns.len()
+        {
+            self.fill = -1;
+            let _ = writeln!(self.current_stream, "/Pattern cs /Pat{} scn", idx + 1);
+            return true;
         }
         if !r_transparent(gc.fill) {
             self.set_fill_color(gc.fill);
@@ -1640,7 +1662,7 @@ unsafe extern "C" fn pdf_fill(path: Sexp, rule: c_int, gc: *const RGeGcontext, d
                 let path_r = s.root(cx, Ref::from_sexp(path, cx));
                 let ops = eval_pdf_callback(cx, dd, path_r, true)?;
                 let (pd, gc) = (pd_mut(dd), &*gc);
-                if !ops.is_empty() && pd.apply_pattern_or_fill(gc) {
+                if !ops.is_empty() && pd.apply_pattern_or_fill_cx(cx, gc) {
                     pd.apply_active_mask();
                     let _ = pd.current_stream.write_all(&ops);
                     let _ = writeln!(pd.current_stream, "{}", if rule == R_GE_EVEN_ODD_RULE { "f*" } else { "f" });
@@ -1663,7 +1685,7 @@ unsafe extern "C" fn pdf_fill_stroke(path: Sexp, rule: c_int, gc: *const RGeGcon
                 if ops.is_empty() {
                     return Ok(());
                 }
-                let do_fill = pd.apply_pattern_or_fill(gc);
+                let do_fill = pd.apply_pattern_or_fill_cx(cx, gc);
                 let do_stroke = !r_transparent(gc.col) && gc.lty != LTY_BLANK;
                 if !do_fill && !do_stroke {
                     return Ok(());

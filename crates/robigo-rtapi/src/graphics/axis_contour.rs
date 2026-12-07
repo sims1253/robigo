@@ -456,6 +456,7 @@ entry! {
         }
         // SAFETY: caller's pointers.
         let (mut mn, mut mx, mut nd) = unsafe { (*min, *max, *n) };
+        let _ = axis;
         g_axis_pars_impl(cx, &mut mn, &mut mx, &mut nd, log != 0)?;
         // SAFETY: caller's pointers.
         unsafe {
