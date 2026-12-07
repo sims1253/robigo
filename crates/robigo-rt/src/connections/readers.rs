@@ -4,8 +4,8 @@
 //! as GNU R's do.
 
 use super::{
-    Conn, FgetcErr, NA_INTEGER, R_EOF, close_quiet, conn_fgetc, conn_number, drive_need, flags, open_with_mode,
-    our_fgetc, rconn_seek, with_conn,
+    Conn, FgetcErr, NA_INTEGER, R_EOF, after_cr, close_quiet, conn_fgetc, conn_number, drive_need, flags,
+    open_with_mode, our_fgetc, rconn_seek, with_conn,
 };
 use robigo_heap::types::STRSXP;
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
@@ -132,13 +132,48 @@ pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// One line of `readLines`' loop into `buf`: the bytes up to a newline or
-/// the end (NULs dropped when `skip_nul`), and the character that ended
-/// it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
-/// for the line to go on after the read ([`line_of`]).
+/// One line of `readLines`' loop appended into `buf`: the bytes up to a
+/// newline or the end (NULs dropped when `skip_nul`), and the character that
+/// ended it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
+/// for the line to go on after the read.
 // R: connections.c:do_readLines (the inner loop)
 fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     loop {
+        if let Some((avail, is_text_ff)) = c.fast_read_avail(ours) {
+            if avail.is_empty() {
+                return Ok(R_EOF);
+            }
+            if let Some(i) = memchr::memchr3(b'\n', b'\r', 0, avail) {
+                if is_text_ff && let Some(ff) = memchr::memchr(0xFF, &avail[..i]) {
+                    buf.extend_from_slice(&avail[..ff]);
+                    c.fast_consume(ff + 1);
+                    return Ok(R_EOF);
+                }
+                let b = avail[i];
+                buf.extend_from_slice(&avail[..i]);
+                c.fast_consume(i + 1);
+                if b == b'\n' {
+                    return Ok(b'\n' as c_int);
+                }
+                if b == b'\r' {
+                    return after_cr(c);
+                }
+                // b == 0
+                if !skip_nul {
+                    buf.push(0);
+                }
+                continue;
+            }
+            if is_text_ff && let Some(ff) = memchr::memchr(0xFF, avail) {
+                buf.extend_from_slice(&avail[..ff]);
+                c.fast_consume(ff + 1);
+                return Ok(R_EOF);
+            }
+            let n = avail.len();
+            buf.extend_from_slice(avail);
+            c.fast_consume(n);
+            continue;
+        }
         let ch = conn_fgetc(c, ours)?;
         if ch == R_EOF {
             return Ok(ch);
@@ -174,7 +209,7 @@ fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResu
 
 /// `strlen(buf)`.
 fn strlen(b: &[u8]) -> usize {
-    b.iter().position(|&x| x == 0).unwrap_or(b.len())
+    memchr::memchr(0, b).unwrap_or(b.len())
 }
 
 /// `readLines(con, n, ok, warn, encoding, skipNul)`.
@@ -222,7 +257,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     // (the connection the cleanup closes: a handler may close it, and
     // another take its slot)
     let id = with_conn(cx, ncon, |c| c.id)?;
-    let body = (|| -> RResult<(Vec<Vec<u8>>, Encoding, Option<Vec<u8>>)> {
+    let body = (|| -> RResult<(Vec<u8>, Vec<(usize, usize)>, Encoding, Option<Vec<u8>>)> {
         let f = flags(cx, ncon)?;
         if !f.canread {
             return Err(cx.error("cannot read from this connection"));
@@ -253,27 +288,81 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             Encoding::Native
         };
         let nnn = if n < 0 { i64::MAX } else { n };
-        let mut lines = Vec::new();
+        let mut arena: Vec<u8> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut nread: i64 = 0;
-        while nread < nnn {
-            let (buf, ch) = line_of(cx, ncon, skip_nul, ours)?;
-            let len = strlen(&buf);
-            // Remove UTF-8 BOM
-            let from = if nread == 0 && utf8locale && len >= 3 && buf[..3] == *b"\xef\xbb\xbf" { 3 } else { 0 };
-            lines.push(buf[from..len].to_vec());
-            if warn && len < buf.len() {
-                cx.warning(&format!("line {} appears to contain an embedded nul", nread + 1))?;
-            }
-            if ch == R_EOF {
-                // no more lines: the last is incomplete, or none
-                if buf.is_empty() {
-                    lines.pop();
-                }
-                return Ok((lines, oenc, (!buf.is_empty()).then_some(buf)));
-            }
-            nread += 1;
+        let mut line_start = 0usize;
+        enum Step {
+            Done(Option<Vec<u8>>),
+            EmbeddedNul { line_no: i64, eof_last: Option<Vec<u8>> },
+            Err(FgetcErr),
         }
-        Ok((lines, oenc, None))
+        while nread < nnn {
+            let step = with_conn(cx, ncon, |c| -> Step {
+                while nread < nnn {
+                    match read_line(c, &mut arena, skip_nul, ours) {
+                        Ok(ch) => {
+                            let raw_len = arena.len() - line_start;
+                            let len = strlen(&arena[line_start..]);
+                            // Remove UTF-8 BOM
+                            let from = if nread == 0
+                                && utf8locale
+                                && len >= 3
+                                && arena[line_start..line_start + 3] == *b"\xef\xbb\xbf"
+                            {
+                                3
+                            } else {
+                                0
+                            };
+                            let had_nul = len < raw_len;
+                            let eof_last = if ch == R_EOF && raw_len > 0 {
+                                Some(arena[line_start..line_start + raw_len].to_vec())
+                            } else {
+                                None
+                            };
+                            if !(ch == R_EOF && raw_len == 0) {
+                                spans.push((line_start + from, len - from));
+                            }
+                            arena.truncate(line_start + len);
+                            line_start = arena.len();
+                            if warn && had_nul {
+                                let line_no = nread + 1;
+                                if ch != R_EOF {
+                                    nread += 1;
+                                }
+                                return Step::EmbeddedNul {
+                                    line_no,
+                                    eof_last: if ch == R_EOF { Some(eof_last.unwrap_or_default()) } else { None },
+                                };
+                            }
+                            if ch == R_EOF {
+                                return Step::Done(eof_last);
+                            }
+                            nread += 1;
+                        }
+                        Err(e) => return Step::Err(e),
+                    }
+                }
+                Step::Done(None)
+            })?;
+            match step {
+                Step::Done(last) => return Ok((arena, spans, oenc, last)),
+                Step::EmbeddedNul { line_no, eof_last } => {
+                    cx.warning(&format!("line {line_no} appears to contain an embedded nul"))?;
+                    if let Some(last) = eof_last {
+                        return Ok((arena, spans, oenc, (!last.is_empty()).then_some(last)));
+                    }
+                }
+                Step::Err(FgetcErr::Msg(m)) => return Err(cx.error(&m)),
+                Step::Err(FgetcErr::Warn(m)) => cx.warning(&m)?,
+                Step::Err(FgetcErr::Need) => {
+                    if let Err(m) = drive_need(cx, ncon)? {
+                        return Err(cx.error(&m));
+                    }
+                }
+            }
+        }
+        Ok((arena, spans, oenc, None))
     })();
     if !wasopen {
         // (quiet: a handler may have closed it; the read's error unwinds)
@@ -284,7 +373,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             cx.warning(&e)?;
         }
     }
-    let (mut lines, oenc, last) = body?;
+    let (arena, mut spans, oenc, last) = body?;
     let nnn = if n < 0 { i64::MAX } else { n };
     if let Some(buf) = last {
         // incomplete last line
@@ -292,7 +381,7 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             with_conn(cx, ncon, |c| (c.text(), c.blocking(), c.class, c.description.clone()))?;
         if text && !blocking && class != "gzfile" {
             // push back the rest
-            lines.pop();
+            spans.pop();
             let r = with_conn(cx, ncon, |c| {
                 let r = c.push_back_line(&buf, false);
                 c.set_incomplete(true);
@@ -304,15 +393,17 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             cx.warning(&format!("incomplete final line found on '{d}'"))?;
         }
     }
-    if (lines.len() as i64) < nnn && ok == 0 {
+    if (spans.len() as i64) < nnn && ok == 0 {
         return Err(cx.error("too few lines read in readLines"));
     }
-    cx.build(out, |cx| {
-        let mut v = cx.alloc_vector::<Char<'_>>(lines.len())?;
-        for (i, l) in lines.iter().enumerate() {
-            v.set(i, cx.mk_char(l, oenc)?);
+    cx.fill_strings(out, spans.len(), |cx, fill| {
+        for i in fill.start()..spans.len() {
+            let (start, len) = spans[i];
+            if fill.put(i, cx.mk_char(&arena[start..start + len], oenc))? {
+                return Ok(Ok(()));
+            }
         }
-        Ok(v.finish().into())
+        Ok(Ok(()))
     })
 }
 

@@ -2415,6 +2415,23 @@ pub(crate) trait Getc {
     /// after the read (false: with the connection borrowed throughout, no
     /// gzip warning can come between).
     fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr>;
+
+    /// Fast buffered read peek: returns `Some((bytes, is_text_eof_ff))` when
+    /// the underlying connection can serve raw bytes directly without pushback,
+    /// saved characters, iconv, or custom `fgetc`. `is_text_eof_ff` is true for
+    /// `textConnection`, where byte `0xFF` means `R_EOF`.
+    #[inline]
+    fn peek_avail(&mut self) -> Option<(&[u8], bool)> {
+        None
+    }
+
+    /// Consume `n` bytes previously returned by [`Self::peek_avail`].
+    ///
+    /// Every impl whose [`Self::peek_avail`] can return `Some` must override
+    /// this; the default no-op is only for impls that always return `None`
+    /// (returning `Some` without advancing would loop callers forever).
+    #[inline]
+    fn consume(&mut self, _n: usize) {}
 }
 
 /// [`Getc`] of a borrowed connection whose reads cannot warn.
@@ -2438,6 +2455,16 @@ impl Getc for Direct<'_> {
 
     fn warning(&mut self, _msg: &'static str) -> Result<bool, IoErr> {
         Ok(false)
+    }
+
+    #[inline]
+    fn peek_avail(&mut self) -> Option<(&[u8], bool)> {
+        self.c.fast_read_avail(self.ours)
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.c.fast_consume(n);
     }
 }
 
@@ -3260,6 +3287,79 @@ impl Conn {
             || !self.unread_buf.is_empty()
             || self.c.save != crate::rconn::NO_SAVE
     }
+
+    /// Borrow a chunk of raw unread bytes directly when no pushback, saved
+    /// byte, unread buffer, iconv, or custom `fgetc` is active; a connection
+    /// with an `RconnC::buff` is served from that buffer, filled in-borrow
+    /// when empty (`None` if reading needs `Cx`, such as a gzip connection).
+    /// Returns `Some((slice, is_text_eof_ff))`, where `slice.is_empty()` means
+    /// EOF for `File`/`Raw`/`Text`, and `None` means the caller must use
+    /// [`conn_fgetc`].
+    #[inline]
+    pub(crate) fn fast_read_avail(&mut self, ours: Option<usize>) -> Option<(&[u8], bool)> {
+        if self.pending_fgetc()
+            || self.ready.is_some()
+            || !self.c.inconv.is_null()
+            || self.inconv.is_some()
+            || self.is_custom()
+            || self.c.fgetc.map(|f| f as usize) != ours
+        {
+            return None;
+        }
+        let canread = self.canread();
+        if matches!(self.imp, Imp::Text(_) | Imp::Raw(_) | Imp::OutText(_)) {
+            return match &mut self.imp {
+                Imp::Raw(r) if canread => Some((&r.data[r.pos..], false)),
+                Imp::Text(t) => Some((&t.data[t.cur..], true)),
+                _ => None,
+            };
+        }
+        if !self.c.buff.is_null() {
+            if self.c.buff_pos == self.c.buff_stored_len {
+                if self.needs_cx_read() {
+                    return None;
+                }
+                match buff_fill_held(self, &mut Vec::new(), false) {
+                    Ok(0) => return Some((&[], false)),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+            return Some((&self.buff[self.c.buff_pos..self.c.buff_stored_len], false));
+        }
+        match &mut self.imp {
+            Imp::File(f) => f.to_read().map(|fp| (fp.read_avail(), false)),
+            _ => None,
+        }
+    }
+
+    /// Consume `n` bytes previously returned by [`Self::fast_read_avail`].
+    #[inline]
+    pub(crate) fn fast_consume(&mut self, n: usize) {
+        match &mut self.imp {
+            Imp::Raw(r) => {
+                r.pos += n;
+                return;
+            }
+            Imp::Text(t) => {
+                t.cur += n;
+                return;
+            }
+            _ => {}
+        }
+        if !self.c.buff.is_null() {
+            debug_assert!(self.c.buff_pos + n <= self.c.buff_stored_len);
+            self.c.buff_pos += n;
+            return;
+        }
+        if let Imp::File(f) = &mut self.imp
+            && let Some(fp) = f.to_read()
+        {
+            fp.consume(n);
+            return;
+        }
+        unreachable!("fast_consume called without fast_read_avail");
+    }
 }
 
 // R: connections.c:Rconn_fgetc
@@ -3312,7 +3412,7 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
 /// Rconn_fgetc after a CR: LF for CRLF, else LF with the next character
 /// saved (a second CR saved as LF).
 // R: connections.c:Rconn_fgetc
-fn after_cr(c: &mut Conn) -> Result<c_int, FgetcErr> {
+pub(crate) fn after_cr(c: &mut Conn) -> Result<c_int, FgetcErr> {
     let v = match dummy_fgetc(c) {
         Err(FgetcErr::Need) => {
             c.cr_pending = true;

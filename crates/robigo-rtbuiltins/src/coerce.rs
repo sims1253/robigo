@@ -31,6 +31,13 @@ pub fn real_string(out: &mut Vec<u8>, x: f64, dec: &[u8]) -> bool {
     if robigo_text::is_na(x) {
         return false;
     }
+    // Exact small integers format identically to `int_string` under default
+    // PP15 (`digits = 15, scipen = 0`), where scientific notation begins at
+    // 1e+05 (`100000` -> `"1e+05"`). Skip `-0.0` so signed-zero handling stays
+    // in `encode_real_drop0`.
+    if x.is_finite() && x.trunc() == x && (-99_999.0..=99_999.0).contains(&x) && (x != 0.0 || x.is_sign_positive()) {
+        return int_string(out, x as i32);
+    }
     let f = num::format_real(&[x], 0, &PP15);
     num::encode_real_drop0(out, x, f, dec, &PP15);
     true
@@ -177,6 +184,25 @@ fn list_elt<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Elt<'g>, Uncoercible> {
 }
 
 impl<'g> Strings<'g> {
+    /// Validate coercibility to character and return the length without
+    /// eagerly formatting atomic numeric/logical/raw vectors.
+    pub fn check_and_len(cx: &'g Cx, x: Ref<'g>) -> Result<usize, Uncoercible> {
+        Ok(match x.view() {
+            View::Str(v) => v.len(),
+            View::Null => 0,
+            View::Sym(_) => 1,
+            View::Lgl(v) => v.len(),
+            View::Int(v) => v.len(),
+            View::Real(v) => v.len(),
+            View::Raw(v) => v.len(),
+            View::Cplx(v) => v.len(),
+            View::List(_) | View::Expr(_) | View::Pairlist(_) | View::Lang(_) => Self::of(cx, x)?.len(),
+            View::Alt(_) => return Err(Uncoercible::NotYet("as.character() of a package ALTREP vector")),
+            View::Env(_) => return Err(Uncoercible::Env),
+            _ => return Err(Uncoercible::Type(type_to_char(x))),
+        })
+    }
+
     /// `x`'s elements as strings: a character vector's own, or
     /// `coerceVector(x, STRSXP)`'s for NULL, logical, integer, double and
     /// raw vectors and a symbol (`ScalarString(PRINTNAME(x))`, as `paste`

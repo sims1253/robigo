@@ -41,10 +41,8 @@ pub(super) fn logit_link(cx: &mut Cx, s: Scope<'_>, mu: Root<'_>) -> RResult<Sex
     for i in 0..n {
         rans[i] = x_d_omx(cx, rmu[i])?.ln();
     }
-    let o = s.out(cx);
-    let ans = o.root();
-    cx.shallow_duplicate(mu, o)?;
-    write_real_vec(cx, ans, &rans);
+    let ans = alloc_real_copy(cx, s, &rans)?;
+    shallow_duplicate_attrib(cx, ans, mu)?;
     Ok(sexp(cx, ans))
 }
 
@@ -71,10 +69,8 @@ pub(super) fn logit_linkinv(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult
         };
         rans[i] = x_d_opx(tmp);
     }
-    let o = s.out(cx);
-    let ans = o.root();
-    cx.shallow_duplicate(eta, o)?;
-    write_real_vec(cx, ans, &rans);
+    let ans = alloc_real_copy(cx, s, &rans)?;
+    shallow_duplicate_attrib(cx, ans, eta)?;
     Ok(sexp(cx, ans))
 }
 
@@ -96,10 +92,8 @@ pub(super) fn logit_mu_eta(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<
         let opexp = 1.0 + exp_e;
         rans[i] = if etai > THRESH || etai < MTHRESH { f64::EPSILON } else { exp_e / (opexp * opexp) };
     }
-    let o = s.out(cx);
-    let ans = o.root();
-    cx.shallow_duplicate(eta, o)?;
-    write_real_vec(cx, ans, &rans);
+    let ans = alloc_real_copy(cx, s, &rans)?;
+    shallow_duplicate_attrib(cx, ans, eta)?;
     Ok(sexp(cx, ans))
 }
 
@@ -139,9 +133,7 @@ pub(super) fn binomial_dev_resids(cx: &mut Cx, s: Scope<'_>, y: Root<'_>, mu: Ro
             rans[i] = 2.0 * wi * (y_log_y(yi, mui) + y_log_y(1.0 - yi, 1.0 - mui));
         }
     }
-    let o = s.out(cx);
-    let ans = o.root();
-    cx.shallow_duplicate(y, o)?;
-    write_real_vec(cx, ans, &rans);
+    let ans = alloc_real_copy(cx, s, &rans)?;
+    shallow_duplicate_attrib(cx, ans, y)?;
     Ok(sexp(cx, ans))
 }

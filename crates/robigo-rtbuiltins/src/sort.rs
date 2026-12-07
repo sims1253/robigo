@@ -495,14 +495,14 @@ fn sort_vector(
             let Key::Int(v) = Key::of(x) else { unreachable!() };
             let mut v = v.into_owned();
             if sort {
-                sort2(&mut v, |a, b| Ok::<_, CmpErr>(if decreasing { a < b } else { a > b }))?;
+                sort_i32_slice(&mut v, decreasing);
             }
             Vals::Int(v)
         }
         View::Real(v) => {
             let mut v = v.as_slice().unwrap_or(&[]).to_vec();
             if sort {
-                sort2(&mut v, |a, b| Ok::<_, CmpErr>(if decreasing { a < b } else { a > b }))?;
+                sort_f64_slice(&mut v, decreasing);
             }
             Vals::Real(v)
         }

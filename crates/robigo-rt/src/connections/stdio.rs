@@ -520,6 +520,31 @@ impl<F: SysFile> Stream<F> {
         Some(c)
     }
 
+    /// Borrow the currently buffered unread bytes, refilling once on empty.
+    /// Returns an empty slice at EOF or on error (clearing `eof_seen` just as
+    /// `file_fgetc_internal` does so appended data can be read later).
+    #[inline]
+    pub(crate) fn read_avail(&mut self) -> &[u8] {
+        if self.read_ptr < self.read_end {
+            return &self.buf[self.read_ptr..self.read_end];
+        }
+        if self.underflow().is_some() {
+            &self.buf[self.read_ptr..self.read_end]
+        } else {
+            if self.eof_seen {
+                self.clearerr();
+            }
+            &[]
+        }
+    }
+
+    /// Advance the read cursor by `n` bytes previously returned by [`Self::read_avail`].
+    #[inline]
+    pub(crate) fn consume(&mut self, n: usize) {
+        debug_assert!(self.read_ptr + n <= self.read_end);
+        self.read_ptr += n;
+    }
+
     /// Copy what fits into the buffer, overflowing a byte at a time.
     // glibc: libio/genops.c:_IO_default_xsputn
     fn default_xsputn(&mut self, data: &[u8]) -> usize {

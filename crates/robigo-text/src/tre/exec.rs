@@ -344,11 +344,29 @@ struct Reach {
     tags: usize,
 }
 
+/// Reusable scratch buffers for [`super::Regex::exec_bytes_with`] and
+/// [`super::Regex::exec_wide_with`], avoiding per-match heap allocations when
+/// matching a regex over a vector of strings.
+#[derive(Default)]
+pub struct ExecScratch {
+    tags: Vec<i32>,
+    tagmem: Vec<i32>,
+    reach: Vec<Reach>,
+    reach_next: Vec<Reach>,
+    reach_pos: Vec<(i32, usize)>,
+}
+
 /// Runs the TNFA over `s` with all paths in parallel; the leftmost
 /// match's end, or -1. `match_tags` is None when the caller wants no
 /// submatches (C's NULL).
 // R: tre-match-parallel.c:tre_tnfa_run_parallel
-fn run_parallel<T: Text + ?Sized>(ctx: &Ctx, s: &T, len: i32, match_tags: Option<&mut [i32]>) -> Result<i32, Error> {
+fn run_parallel<T: Text + ?Sized>(
+    ctx: &Ctx,
+    s: &T,
+    len: i32,
+    match_tags: Option<&mut [i32]>,
+    scratch: &mut ExecScratch,
+) -> Result<i32, Error> {
     let tnfa = ctx.tnfa;
     let mut no_tags: [i32; 0] = [];
     let (mt, nt) = match match_tags {
@@ -358,13 +376,20 @@ fn run_parallel<T: Text + ?Sized>(ctx: &Ctx, s: &T, len: i32, match_tags: Option
     let n = tnfa.num_states as usize;
     // Tag buffers: `reach` entries own 0..n, `reach_next` n..2n, and
     // `tmp_tags` 2n; TRE swaps these pointers rather than copying.
-    let mut tagmem = vec![0i32; (2 * n + 1) * nt];
-    let mut reach: Vec<Reach> = (0..n).map(|i| Reach { state: 0, tags: i }).collect();
-    let mut reach_next: Vec<Reach> = (0..n).map(|i| Reach { state: 0, tags: n + i }).collect();
+    let tagmem_len = (2 * n + 1) * nt;
+    scratch.tagmem.clear();
+    scratch.tagmem.resize(tagmem_len, 0);
+    scratch.reach.clear();
+    scratch.reach.extend((0..n).map(|i| Reach { state: 0, tags: i }));
+    scratch.reach_next.clear();
+    scratch.reach_next.extend((0..n).map(|i| Reach { state: 0, tags: n + i }));
+    scratch.reach_pos.clear();
+    scratch.reach_pos.resize(n, (-1, 0));
+    let tagmem = &mut scratch.tagmem;
+    let mut reach = &mut scratch.reach;
+    let mut reach_next = &mut scratch.reach_next;
+    let reach_pos = &mut scratch.reach_pos;
     let mut tmp_tags = 2 * n;
-    // `reach_pos[id]`: the position a state was last reached at and the
-    // `reach_next` entry holding its tags.
-    let mut reach_pos: Vec<(i32, usize)> = vec![(-1, 0); n];
     let mut match_eo = -1;
     let mut new_match = false;
     let dirs = &tnfa.tag_directions[..];
@@ -719,23 +744,52 @@ pub(super) fn tre_match<T: Text + ?Sized>(
     pmatch: &mut [Match],
     eflags: i32,
 ) -> Result<bool, Error> {
+    let mut scratch = ExecScratch::default();
+    tre_match_with(tnfa, locale, s, len, pmatch, eflags, &mut scratch)
+}
+
+/// Like [`tre_match`], reusing `scratch` across calls.
+pub(super) fn tre_match_with<T: Text + ?Sized>(
+    tnfa: &Tnfa,
+    locale: Locale,
+    s: &T,
+    len: i32,
+    pmatch: &mut [Match],
+    eflags: i32,
+    scratch: &mut ExecScratch,
+) -> Result<bool, Error> {
     let ctx = Ctx::new(tnfa, eflags, locale);
-    let mut tags =
-        if tnfa.num_tags > 0 && !pmatch.is_empty() { Some(vec![0i32; tnfa.num_tags as usize]) } else { None };
-    let eo = if tnfa.have_backrefs || eflags & super::REG_BACKTRACKING_MATCHER != 0 {
-        run_backtrack(&ctx, s, len, tags.as_deref_mut())?
-    } else if tnfa.have_approx || eflags & super::REG_APPROX_MATCHER != 0 {
-        // Edits only where the regex's parameters allow them.
-        let params = AParams { max_err: 0, max_cost: 0, ..AParams::default() };
-        run_approx(&ctx, s, len, tags.as_deref_mut(), &params)?.0
+    let use_tags = tnfa.num_tags > 0 && !pmatch.is_empty();
+    let mut tags = if use_tags {
+        let mut t = std::mem::take(&mut scratch.tags);
+        t.clear();
+        t.resize(tnfa.num_tags as usize, 0);
+        Some(t)
     } else {
-        run_parallel(&ctx, s, len, tags.as_deref_mut())?
+        None
     };
-    if eo < 0 {
-        return Ok(false);
+    let res = (|| -> Result<bool, Error> {
+        let eo = if tnfa.have_backrefs || eflags & super::REG_BACKTRACKING_MATCHER != 0 {
+            run_backtrack(&ctx, s, len, tags.as_deref_mut())?
+        } else if tnfa.have_approx || eflags & super::REG_APPROX_MATCHER != 0 {
+            // Edits only where the regex's parameters allow them.
+            let params = AParams { max_err: 0, max_cost: 0, ..AParams::default() };
+            run_approx(&ctx, s, len, tags.as_deref_mut(), &params)?.0
+        } else {
+            run_parallel(&ctx, s, len, tags.as_deref_mut(), scratch)?
+        };
+        if eo < 0 {
+            return Ok(false);
+        }
+        fill_pmatch(pmatch, tnfa.cflags, tnfa, tags.as_deref().unwrap_or(&[]), eo)?;
+        Ok(true)
+    })();
+    // Restore the pooled tags buffer on both Ok and Err; an unwinding panic
+    // simply sheds its cached capacity (reallocated on next match).
+    if let Some(t) = tags {
+        scratch.tags = t;
     }
-    fill_pmatch(pmatch, tnfa.cflags, tnfa, tags.as_deref().unwrap_or(&[]), eo)?;
-    Ok(true)
+    res
 }
 
 /// Matches `s` approximately within `params` and fills `pmatch`; the

@@ -127,7 +127,7 @@ pub fn do_paste<const CODE: u8>(
                 elts.push(Some(r));
                 len
             } else {
-                match Strings::of(cx, elt(cx, x, j)).map(|v| v.len()) {
+                match Strings::check_and_len(cx, elt(cx, x, j)) {
                     Ok(n) => n,
                     Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
                         return Err(cx.error(&e.message()));
@@ -160,9 +160,9 @@ pub fn do_paste<const CODE: u8>(
                 out
             };
             return cx.build_with(out, |cx| {
-                let sv = strings_of(cx, x, &elts);
+                let sv = paste_srcs(cx, x, &elts);
                 let mut p = Pieces { pieces: Vec::new(), ans: Vec::with_capacity(maxlen) };
-                if let Err(TooLong) = paste_all(cx, &sv, sep.map(|s| first(cx, s)), maxlen, &mut p)? {
+                if let Err(TooLong) = paste_all(cx, x, &elts, &sv, sep.map(|s| first(cx, s)), maxlen, &mut p)? {
                     return Ok(Built::fail(too_long()));
                 }
                 Ok(match collapse_pieces(cx, p, first(cx, collapse))? {
@@ -174,8 +174,8 @@ pub fn do_paste<const CODE: u8>(
         // one CHARSXP per element: a collection may run between two (the
         // arguments are in roots: `x`, and `held` for the coerced ones)
         cx.fill_strings(out, maxlen, |cx, fill| {
-            let sv = strings_of(cx, x, &elts);
-            Ok(match paste_all(cx, &sv, sep.map(|s| first(cx, s)), maxlen, fill)? {
+            let sv = paste_srcs(cx, x, &elts);
+            Ok(match paste_all(cx, x, &elts, &sv, sep.map(|s| first(cx, s)), maxlen, fill)? {
                 Ok(()) => Ok(()),
                 Err(TooLong) => Err(too_long()),
             })
@@ -301,7 +301,7 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 elts.push(Some(r));
                 r.bind(cx).len().unwrap_or(0)
             } else {
-                let n = match Strings::of(cx, elt(cx, x, j)).map(|v| v.len()) {
+                let n = match Strings::check_and_len(cx, elt(cx, x, j)) {
                     Ok(n) => n,
                     Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
                         return Err(cx.error(&e.message()));
@@ -412,6 +412,135 @@ fn mark(enc: Enc) -> Encoding {
     }
 }
 
+/// A lazily formatted argument to `paste`/`paste0`.
+/// Avoids eagerly formatting 50k+ integer/double/logical/raw vectors into
+/// intermediate byte buffers (and avoids re-formatting them on GC restarts
+/// inside `cx.fill_strings`).
+enum PasteSrc<'g> {
+    Chars(&'g [Char<'g>], Char<'g>),
+    One(Char<'g>),
+    Static(Vec<u8>),
+    Int(&'g [i32]),
+    Real(&'g [f64]),
+    Lgl(&'g [robigo_rtcore::Lgl]),
+    Raw(&'g [u8]),
+    Empty,
+    Other,
+}
+
+impl<'g> PasteSrc<'g> {
+    fn of(cx: &'g Cx, e: Ref<'g>) -> Self {
+        match e.view() {
+            View::Str(v) => match v.as_slice() {
+                Some([]) => PasteSrc::Empty,
+                Some(s) => PasteSrc::Chars(s, cx.na_string()),
+                None => PasteSrc::Other,
+            },
+            View::Null => PasteSrc::Empty,
+            View::Sym(s) => PasteSrc::One(s.name(cx)),
+            View::Int(v) => match v.dataptr_or_null() {
+                Some([]) => PasteSrc::Empty,
+                Some(&[x]) => {
+                    let mut b = Vec::with_capacity(12);
+                    if !crate::coerce::int_string(&mut b, x) {
+                        b.extend_from_slice(b"NA");
+                    }
+                    PasteSrc::Static(b)
+                }
+                Some(s) => PasteSrc::Int(s),
+                None => PasteSrc::Other,
+            },
+            View::Real(v) => match v.dataptr_or_null() {
+                Some([]) => PasteSrc::Empty,
+                Some(&[x]) => {
+                    let dec = cx.out_dec();
+                    if dec.is_ascii() {
+                        let mut b = Vec::with_capacity(24);
+                        if !crate::coerce::real_string(&mut b, x, &dec) {
+                            b.extend_from_slice(b"NA");
+                        }
+                        PasteSrc::Static(b)
+                    } else {
+                        PasteSrc::Other
+                    }
+                }
+                Some(s) => PasteSrc::Real(s),
+                None => PasteSrc::Other,
+            },
+            View::Lgl(v) => match v.as_slice() {
+                Some([]) => PasteSrc::Empty,
+                Some(s) => PasteSrc::Lgl(s),
+                None => PasteSrc::Other,
+            },
+            View::Raw(v) => match v.as_slice() {
+                Some([]) => PasteSrc::Empty,
+                Some(s) => PasteSrc::Raw(s),
+                None => PasteSrc::Other,
+            },
+            _ => PasteSrc::Other,
+        }
+    }
+
+    fn is_all_ascii(&self, dec_ascii: bool) -> bool {
+        match self {
+            PasteSrc::Chars(s, na) => s.iter().all(|&c| c == *na || c.is_ascii()),
+            PasteSrc::One(c) => c.is_ascii(),
+            PasteSrc::Static(_) | PasteSrc::Int(_) | PasteSrc::Lgl(_) | PasteSrc::Raw(_) | PasteSrc::Empty => true,
+            PasteSrc::Real(_) => dec_ascii,
+            PasteSrc::Other => false,
+        }
+    }
+
+    #[inline(always)]
+    fn push_ascii(&self, i: usize, dec: &[u8], buf: &mut Vec<u8>) {
+        match self {
+            PasteSrc::Chars(s, na) => {
+                let c = s[if s.len() == 1 { 0 } else { i % s.len() }];
+                if c == *na {
+                    buf.extend_from_slice(b"NA");
+                } else {
+                    buf.extend_from_slice(c.bytes());
+                }
+            }
+            PasteSrc::One(c) => buf.extend_from_slice(c.bytes()),
+            PasteSrc::Static(b) => buf.extend_from_slice(b),
+            PasteSrc::Int(s) => {
+                let v = s[if s.len() == 1 { 0 } else { i % s.len() }];
+                if !crate::coerce::int_string(buf, v) {
+                    buf.extend_from_slice(b"NA");
+                }
+            }
+            PasteSrc::Real(s) => {
+                let v = s[if s.len() == 1 { 0 } else { i % s.len() }];
+                if !crate::coerce::real_string(buf, v, dec) {
+                    buf.extend_from_slice(b"NA");
+                }
+            }
+            PasteSrc::Lgl(s) => {
+                let v = s[if s.len() == 1 { 0 } else { i % s.len() }].0;
+                buf.extend_from_slice(crate::coerce::lgl_string(v).unwrap_or(b"NA"));
+            }
+            PasteSrc::Raw(s) => {
+                let v = s[if s.len() == 1 { 0 } else { i % s.len() }];
+                crate::coerce::raw_string(buf, v);
+            }
+            PasteSrc::Empty => {}
+            PasteSrc::Other => unreachable!("Other is never all_ascii"),
+        }
+    }
+}
+
+/// The arguments as lazy paste sources, from their roots (an object's
+/// `as.character()` value from `elts`).
+fn paste_srcs<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<PasteSrc<'a>> {
+    (0..elts.len())
+        .map(|j| {
+            let e = elts[j].map_or_else(|| elt(cx, x, j), |r| r.bind(cx));
+            PasteSrc::of(cx, e)
+        })
+        .collect()
+}
+
 /// The arguments as strings, from their roots (an object's as.character()
 /// value from `elts`).
 fn strings_of<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<Strings<'a>> {
@@ -479,13 +608,39 @@ impl<'g> PasteOut<'g> for Pieces {
 // R: paste.c:do_paste
 fn paste_all<'g, O: PasteOut<'g>>(
     cx: &'g Cx,
-    sv: &[Strings<'_>],
+    x: Root<'_>,
+    elts: &[Option<Root<'_>>],
+    srcs: &[PasteSrc<'g>],
     sep: Option<Char<'_>>,
     maxlen: usize,
     out: &mut O,
 ) -> Result<Result<(), TooLong>, NeedGc> {
+    let nx = srcs.len();
+    let dec = cx.out_dec();
+    let dec_ascii = dec.is_ascii();
+    let sep_ascii = sep.is_none_or(|s| s.is_ascii());
+    if sep_ascii && srcs.iter().all(|s| s.is_all_ascii(dec_ascii)) {
+        let csep: &[u8] = sep.map_or(&[], |s| s.bytes());
+        let mut buf = Vec::with_capacity(64);
+        for i in out.start()..maxlen {
+            buf.clear();
+            for (j, src) in srcs.iter().enumerate() {
+                src.push_ascii(i, &dec, &mut buf);
+                if !csep.is_empty() && j != nx - 1 {
+                    buf.extend_from_slice(csep);
+                }
+            }
+            if buf.len() > i32::MAX as usize {
+                return Ok(Err(TooLong));
+            }
+            if out.put(cx, i, &buf, true, Enc::Native)? {
+                return Ok(Ok(()));
+            }
+        }
+        return Ok(Ok(()));
+    }
+    let sv = strings_of(cx, x, elts);
     let loc = cx.locale();
-    let nx = sv.len();
     let sep = sep.map(crate::coerce::text);
     // (translateChar(sep) was checked; a sep needs none in a UTF-8 locale
     // unless latin1, which is translated per use below)
@@ -509,7 +664,7 @@ fn paste_all<'g, O: PasteOut<'g>>(
             use_bytes = sep_bytes;
         }
         pcs.clear();
-        for s in sv {
+        for s in &sv {
             let k = s.len();
             pcs.push((k > 0).then(|| s.get_or_na_ascii(i % k)));
             if let Some(Some((cs, _))) = pcs.last() {
