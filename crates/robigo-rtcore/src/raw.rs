@@ -14,6 +14,19 @@ use robigo_heap::{NeedGc, Sexp, gp, types};
 use std::cell::Cell;
 
 impl Cx {
+    /// Write a `CHARSXP` into element `i` of an unshared standard `STRSXP`,
+    /// maintaining the GC barrier, refcounts, and `NameCache` validity.
+    ///
+    /// # Safety
+    /// `x` is a live unshared standard `STRSXP` of length `> i`, and `v` is a
+    /// live `CHARSXP` of this isolate.
+    #[inline]
+    pub unsafe fn set_str_elt_raw(&self, x: Sexp, i: usize, v: Sexp) {
+        self.invalidate_name_cache(x);
+        // SAFETY: caller's contract.
+        unsafe { x.set_elt(i, v) };
+    }
+
     /// The evaluator's per-isolate state, if one of type `T` is installed.
     #[inline]
     pub fn ext<T: 'static>(&self) -> Option<&T> {

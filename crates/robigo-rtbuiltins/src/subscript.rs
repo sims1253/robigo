@@ -250,7 +250,7 @@ pub fn raise_get1(cx: &mut Cx, call: Option<Root<'_>>, e: SubErr) -> RError {
 /// array's `dimnames[[1]]`), a pairlist's tags.
 pub enum Names<'g> {
     None,
-    Str(&'g [Char<'g>]),
+    Str(Ref<'g>, &'g [Char<'g>]),
     Tags(Vec<Option<Char<'g>>>),
 }
 
@@ -269,20 +269,20 @@ impl<'g> Names<'g> {
                 }
                 if any { Names::Tags(tags) } else { Names::None }
             }
-            _ => match attrib::names(x).and_then(|n| n.as_vector::<Char<'g>>()).and_then(|v| v.as_slice()) {
-                Some(s) => Names::Str(s),
-                None => {
-                    let _ = cx;
-                    Names::None
-                }
+            _ => match attrib::names(x) {
+                Some(n) => match n.as_vector::<Char<'g>>().and_then(|v| v.as_slice()) {
+                    Some(s) => Names::Str(n, s),
+                    None => Names::None,
+                },
+                None => Names::None,
             },
         }
     }
 
     /// The names in `v`: a character vector, or none (NULL, anything else).
     pub fn of_vector(v: Ref<'g>) -> Names<'g> {
-        match v.as_vector::<Char<'g>>().and_then(|v| v.as_slice()) {
-            Some(s) => Names::Str(s),
+        match v.as_vector::<Char<'g>>().and_then(|vec| vec.as_slice()) {
+            Some(s) => Names::Str(v, s),
             None => Names::None,
         }
     }
@@ -290,7 +290,7 @@ impl<'g> Names<'g> {
     pub fn len(&self) -> usize {
         match self {
             Names::None => 0,
-            Names::Str(s) => s.len(),
+            Names::Str(_, s) => s.len(),
             Names::Tags(t) => t.len(),
         }
     }
@@ -303,14 +303,18 @@ impl<'g> Names<'g> {
     pub fn get(&self, cx: &'g Cx, i: usize) -> Char<'g> {
         match self {
             Names::None => cx.blank_string(),
-            Names::Str(s) => s[i],
+            Names::Str(_, s) => s[i],
             Names::Tags(t) => t[i].unwrap_or_else(|| cx.blank_string()),
         }
     }
 }
 
 /// `translateChar(s)`'s bytes.
+#[inline(always)]
 fn native<'a>(cx: &Cx, s: Char<'a>) -> Cow<'a, [u8]> {
+    if s.is_ascii() || (s.enc() == robigo_rtcore::Encoding::Native && cx.locale().utf8) {
+        return Cow::Borrowed(s.bytes());
+    }
     text::to_native(crate::coerce::text(s), cx.locale()).unwrap_or(Cow::Borrowed(s.bytes()))
 }
 
@@ -411,16 +415,27 @@ pub fn get1index(
             if si == cx.na_string() || si.bytes().is_empty() {
                 return Ok((-1, warnings));
             }
-            let ss = native(cx, si);
             let na = cx.na_string();
-            for i in 0..names.len() {
-                let n = names.get(cx, i);
-                if n != na && native(cx, n) == ss {
+            let cached = match names {
+                Names::Str(nobj, nslice) => cx.name_cache_lookup(*nobj, nslice, si, false, false),
+                _ => None,
+            };
+            if let Some(hit) = cached {
+                if let Some(i) = hit {
                     indx = i as i64;
-                    break;
+                }
+            } else {
+                let ss = native(cx, si);
+                for i in 0..names.len() {
+                    let n = names.get(cx, i);
+                    if n != na && (n == si || native(cx, n) == ss) {
+                        indx = i as i64;
+                        break;
+                    }
                 }
             }
             if pok && indx < 0 {
+                let ss = native(cx, si);
                 for i in 0..names.len() {
                     let n = names.get(cx, i);
                     if n == na {
@@ -528,19 +543,32 @@ pub fn one_index<'g>(
         View::Str(v) => {
             let names = Names::of(cx, x);
             let si = v.get(pos);
-            let ss = native(cx, si);
-            for i in 0..nx.min(names.len()) {
-                let n = native(cx, names.get(cx, i));
-                if n.is_empty() {
-                    continue;
+            let cached = match &names {
+                Names::Str(nobj, nslice) => cx.name_cache_lookup(*nobj, nslice, si, false, true),
+                _ => None,
+            };
+            if let Some(hit) = cached {
+                indx = hit.filter(|&i| i < nx).map_or(nx as i64, |i| i as i64);
+            } else {
+                let ss = native(cx, si);
+                for i in 0..nx.min(names.len()) {
+                    let nc = names.get(cx, i);
+                    if nc == si && !si.bytes().is_empty() {
+                        indx = i as i64;
+                        break;
+                    }
+                    let n = native(cx, nc);
+                    if n.is_empty() {
+                        continue;
+                    }
+                    if n == ss {
+                        indx = i as i64;
+                        break;
+                    }
                 }
-                if n == ss {
-                    indx = i as i64;
-                    break;
+                if indx == -1 {
+                    indx = nx as i64;
                 }
-            }
-            if indx == -1 {
-                indx = nx as i64;
             }
             newname = NewName::Char(si);
         }
@@ -697,11 +725,17 @@ fn string_subscript(
     *stretch = 0;
     let na = cx.na_string();
     let usable = |c: Char<'_>| c != na && !c.bytes().is_empty();
-    // the first matching name, by Seql (hashed when large: the result is
-    // the linear scan's)
+    // the first matching name, by Seql (using the per-isolate NameCache when
+    // available, or a one-off hash when large and ns >= 16)
     let mut pindx: Vec<usize> = vec![0; ns];
-    let large = (ns > 1000 && nx > 0) || (nx > 1000 && ns > 0) || ns * nx > 15 * nx + ns;
-    if large && !names.is_empty() {
+    let resolved = match names {
+        Names::Str(nobj, nslice) => cx.name_cache_lookup_batch(*nobj, nslice, s, nx, &mut pindx),
+        _ => false,
+    };
+    let large = !resolved && ns >= 16 && ((ns > 1000 && nx > 0) || (nx > 1000 && ns > 0) || ns * nx > 15 * nx + ns);
+    if resolved {
+        // already filled in O(ns)
+    } else if large && !names.is_empty() {
         let mut first: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
         for j in (0..names.len().min(nx)).rev() {
             let n = names.get(cx, j);
@@ -797,6 +831,93 @@ fn match_self(cx: &Cx, s: &[Char<'_>]) -> Vec<usize> {
 // R: subscript.c:makeSubscript
 /// Package ALTREP slow path for [`make_subscript`]: computes `nx` via
 /// `altrep_length` and materializes a package ALTREP subscript `s`.
+/// Lazy `stringSubscript` when `names` is a package ALTREP character vector:
+/// reads elements via `altstring_elt` during the linear scan and stops at the
+/// first match (matching GNU R's `stringSubscript`, so later elements whose
+/// `Elt` might error are never forced).
+#[cold]
+#[inline(never)]
+fn string_subscript_altrep_names(
+    cx: &mut Cx,
+    s: Root<'_>,
+    nx: usize,
+    nm: Root<'_>,
+    can_stretch: bool,
+) -> RResult<Result<Subscript, Option<usize>>> {
+    let ns = s.bind(cx).len().unwrap_or(0);
+    // Match GNU R's `stringSubscript` hashing threshold: when hashing is used,
+    // all elements of `names` are read up front; otherwise linear scan reads
+    // `STRING_ELT(names, j)` per query and stops at the first match.
+    let usehashing = (ns > 1000 && nx > 0) || (nx > 1000 && ns > 0) || ns.saturating_mul(nx) > 15 * nx + ns;
+    if usehashing {
+        return cx.scope(|cx, sc| {
+            let nm_std = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(nm, false, o))?;
+            let cx = &*cx;
+            let names = Names::of_vector(nm_std.bind(cx));
+            let ps = s.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+            let mut st = can_stretch as usize;
+            Ok(string_subscript(cx, ps, nx, &names, &mut st).map(|mut r| {
+                r.stretch = st;
+                r
+            }))
+        });
+    }
+    let nnames = cx.altrep_length(nm)?.min(nx);
+    let mut pindx: Vec<usize> = vec![0; ns];
+    for (i, slot) in pindx.iter_mut().enumerate() {
+        for j in 0..nnames {
+            let matched = cx.scope(|cx, sc| {
+                let elt = sc.capture(cx, |cx, o| cx.altstring_elt_root(nm, j, o))?;
+                let si = s.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+                let nj = elt.bind(cx).as_char().unwrap();
+                Ok(non_null_string_match(cx, si, nj))
+            })?;
+            if matched {
+                *slot = j + 1;
+                break;
+            }
+        }
+    }
+    let sv = s.bind(cx);
+    let s_slice = sv.as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+    let na = cx.na_string();
+    let usable = |c: Char<'_>| c != na && !c.bytes().is_empty();
+    let mut extra = nx;
+    let mut index_names: Option<Vec<Option<usize>>> = None;
+    let mut sindx: Option<Vec<usize>> = None;
+    for i in 0..ns {
+        let mut sub = pindx[i];
+        if sub == 0 {
+            if sindx.is_none() {
+                sindx = Some(match_self(cx, s_slice));
+                index_names = Some(vec![None; ns]);
+            }
+            let j = sindx.as_ref().unwrap()[i];
+            if usable(s_slice[i]) {
+                sub = pindx[j];
+                index_names.as_mut().unwrap()[i] = Some(j);
+            }
+        }
+        if sub == 0 {
+            if !can_stretch {
+                return Ok(Err(Some(i)));
+            }
+            extra += 1;
+            sub = extra;
+            index_names.as_mut().unwrap()[i] = Some(i);
+        }
+        pindx[i] = sub;
+    }
+    let mut r = Subscript::many(pindx.into_iter().map(|p| p as i64).collect());
+    if extra != nx {
+        r.use_names = index_names;
+        if can_stretch {
+            r.stretch = extra;
+        }
+    }
+    Ok(Ok(r))
+}
+
 #[cold]
 #[inline(never)]
 fn make_subscript_package_altrep(
@@ -809,10 +930,20 @@ fn make_subscript_package_altrep(
     if s.bind(cx).is_package_altrep() {
         return cx.scope(|cx, sc| {
             let smat = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))?;
-            make_subscript_with_nx(cx, x, smat, can_stretch, call, None)
+            make_subscript_package_altrep(cx, x, smat, can_stretch, call)
         });
     }
-    let nx = cx.altrep_length(x)?;
+    let nx = if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
+    if s.bind(cx).sexptype() == STRSXP && attrib::names(x.bind(cx)).is_some_and(|n| n.is_package_altrep()) {
+        return cx.scope(|cx, sc| {
+            let nm_root = sc.root(cx, attrib::names(x.bind(cx)).unwrap());
+            match string_subscript_altrep_names(cx, s, nx, nm_root, can_stretch)? {
+                Ok(sub) => Ok(sub),
+                Err(Some(i)) => Err(out_of_bounds(cx, call, x, -1, Sindex::StrElt(s, i), None)),
+                Err(None) => unreachable!(),
+            }
+        });
+    }
     make_subscript_with_nx(cx, x, s, can_stretch, call, Some(nx))
 }
 
@@ -851,7 +982,11 @@ fn make_subscript_with_nx(
         let ok = attrib::is_vector(xv) || matches!(xt, NILSXP | LISTSXP | LANGSXP);
         if !ok {
             Err(E::Msg("subscripting on non-vector".into()))
-        } else if known_nx.is_none() && (sv.is_package_altrep() || xv.is_package_altrep()) {
+        } else if known_nx.is_none()
+            && (sv.is_package_altrep()
+                || xv.is_package_altrep()
+                || (sv.sexptype() == STRSXP && attrib::names(xv).is_some_and(|n| n.is_package_altrep())))
+        {
             Err(E::PackageAltrep)
         } else {
             let nx = known_nx.unwrap_or_else(|| xv.len().unwrap_or(0));
@@ -978,7 +1113,9 @@ pub fn array_subscript(
             let Some(dn) = attrib::get_value(x.bind(cx), b"dimnames") else {
                 return Err(ecall(cx, call, "no 'dimnames' attribute for array"));
             };
-            let r = {
+            let dn_needs_altrep = dn.is_package_altrep()
+                || matches!(dn.view(), View::List(l) if dim < l.len() && l.get(dim).is_package_altrep());
+            let r = if !dn_needs_altrep {
                 let cx = &*cx;
                 let names = match dn.view() {
                     View::List(l) if dim < l.len() => Names::of_vector(l.get(dim)),
@@ -986,6 +1123,33 @@ pub fn array_subscript(
                 };
                 let ps = s.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
                 string_subscript(cx, ps, nd, &names, &mut 0).map(|r| r.iter().collect())
+            } else {
+                cx.scope(|cx, sc| {
+                    let dn_root = sc.root(cx, attrib::get_value(x.bind(cx), b"dimnames").unwrap());
+                    let elt = if dn_root.bind(cx).is_package_altrep() {
+                        let dlen = cx.altrep_length(dn_root)?;
+                        if dim < dlen { Some(sc.capture(cx, |cx, o| cx.altlist_elt(dn_root, dim, o))?) } else { None }
+                    } else {
+                        match dn_root.bind(cx).view() {
+                            View::List(l) if dim < l.len() => Some(sc.root(cx, l.get(dim))),
+                            _ => None,
+                        }
+                    };
+                    match elt {
+                        Some(e) if e.bind(cx).is_package_altrep() => {
+                            Ok(string_subscript_altrep_names(cx, s, nd, e, false)?.map(|r| r.iter().collect()))
+                        }
+                        other => {
+                            let cx = &*cx;
+                            let names = match other {
+                                Some(e) => Names::of_vector(e.bind(cx)),
+                                None => Names::None,
+                            };
+                            let ps = s.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+                            Ok(string_subscript(cx, ps, nd, &names, &mut 0).map(|r| r.iter().collect()))
+                        }
+                    }
+                })?
             };
             r.map_err(|i| E::BoundsName(i.expect("robigo: a name past the end")))
         }

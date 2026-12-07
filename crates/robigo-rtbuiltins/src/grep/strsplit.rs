@@ -52,6 +52,49 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if x.bind(cx).sexptype() != STRSXP || tok.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
+    // Fast path: splitting a single short ASCII string on `""` (or `NULL`).
+    // Avoids allocating a `Vec<u8>` per byte (150k+ mallocs in reversecomplement).
+    {
+        let xv = strings(x.bind(cx));
+        let tv = strings(tok.bind(cx));
+        let split_empty =
+            tv.is_empty() || (tv.len() == 1 && tv.get(0) != cx.na_string() && tv.get(0).bytes().is_empty());
+        if xv.len() == 1 && split_empty {
+            let xi = xv.get(0);
+            if xi != cx.na_string() && xi.is_ascii() && xi.bytes().len() < 4096 {
+                let have_bytes = xi.enc() == Encoding::Bytes || (!tv.is_empty() && tv.get(0).enc() == Encoding::Bytes);
+                let enc = if use_bytes { bytes_new(have_bytes) } else { Encoding::Native };
+                let has_names = attrib::names(x.bind(cx)).is_some();
+                cx.build(out, |cx| {
+                    let b = strings(x.bind(cx)).get(0).bytes();
+                    let mut t = cx.alloc_vector::<Char<'_>>(b.len())?;
+                    let mut ascii_cache: [Option<Char<'_>>; 128] = [None; 128];
+                    for (j, &byte) in b.iter().enumerate() {
+                        let ch = match ascii_cache[byte as usize] {
+                            Some(c) => c,
+                            None => {
+                                let c = cx.mk_char(&[byte], enc)?;
+                                ascii_cache[byte as usize] = Some(c);
+                                c
+                            }
+                        };
+                        t.set(j, ch);
+                    }
+                    let mut list = cx.alloc_vector::<Ref<'_>>(1)?;
+                    list.set(0, t.finish().into());
+                    if has_names {
+                        let mut a = Attrs::new();
+                        if let Some(nm) = attrib::names(x.bind(cx)) {
+                            a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
+                        }
+                        a.apply(cx, &mut list)?;
+                    }
+                    Ok(list.finish().into())
+                })?;
+                return Ok(());
+            }
+        }
+    }
     let loc = cx.locale();
     let mut rep = Report::default();
     let res = {

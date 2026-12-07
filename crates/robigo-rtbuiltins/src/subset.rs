@@ -689,6 +689,8 @@ fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
 
 /// The elements of the vector `x` at the 1-based positions `flat` (NA,
 /// [`subscript::NA_IDX`], gives NA), rooted in `s`, without attributes.
+/// Matrix/array data extraction uses `Elt` (not `ALTVEC_EXTRACT_SUBSET`),
+/// matching GNU R's `MatrixSubset` and `ArraySubset`.
 fn extract_rooted<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, flat: Vec<i64>) -> RResult<Root<'s>> {
     let flat = Subscript::of(flat);
     if x.bind(cx).is_package_altrep() {
@@ -721,6 +723,7 @@ fn subset_dimnames(
     x: Root<'_>,
     r: Root<'_>,
     subs: &[Vec<i64>],
+    call: Root<'_>,
     keep: impl Fn(usize) -> bool,
 ) -> RResult<()> {
     if attrib::get_value(x.bind(cx), b"dimnames").is_none() {
@@ -729,18 +732,47 @@ fn subset_dimnames(
     cx.scope(|cx, s| {
         let k = subs.len();
         let idx: Vec<Subscript> = subs.iter().map(|v| Subscript::of(v.clone())).collect();
-        let nd = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
-                let mut l = cx.alloc_vector::<Ref<'_>>(k)?;
-                for (i, ix) in idx.iter().enumerate() {
-                    if keep(i) {
-                        l.set(i, extract_subset(cx, dimnames_elt(cx, dn, i), ix)?);
+        let dn_has_altrep = {
+            let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
+            dn.is_package_altrep() || (0..k).any(|i| keep(i) && dimnames_elt(cx, dn, i).is_package_altrep())
+        };
+        let nd = if !dn_has_altrep {
+            s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
+                    let mut l = cx.alloc_vector::<Ref<'_>>(k)?;
+                    for (i, ix) in idx.iter().enumerate() {
+                        if keep(i) {
+                            l.set(i, extract_subset(cx, dimnames_elt(cx, dn, i), ix)?);
+                        }
                     }
+                    Ok(l.finish().into())
+                })
+            })?
+        } else {
+            let dn = s.root(cx, attrib::get_value(x.bind(cx), b"dimnames").unwrap());
+            let dn_std = if dn.bind(cx).is_package_altrep() {
+                s.capture(cx, |cx, o| cx.altrep_to_std_vec(dn, false, o))?
+            } else {
+                dn
+            };
+            let nd = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(k)?.finish().into())))?;
+            for (i, ix) in idx.iter().enumerate() {
+                if !keep(i) {
+                    continue;
                 }
-                Ok(l.finish().into())
-            })
-        })?;
+                let elt = s.root(cx, dimnames_elt(cx, dn_std.bind(cx), i));
+                let sub = s.capture(cx, |cx, o| {
+                    if elt.bind(cx).is_package_altrep() {
+                        extract_subset_package_altrep(cx, elt, ix, Some(call), o)
+                    } else {
+                        cx.build(o, |cx| extract_subset(cx, elt.bind(cx), ix))
+                    }
+                })?;
+                cx.owned_list(nd)?.set(i, sub);
+            }
+            nd
+        };
         let dnn = attrib::get_value(x.bind(cx), b"dimnames").and_then(attrib::names);
         let dnn = s.root(cx, dnn.unwrap_or_else(|| cx.nil()));
         set_attrib(cx, nd, b"names", dnn)?;
@@ -791,8 +823,15 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
             if let Some(dn) = attrib::get_value(x.bind(cx), b"dimnames")
                 && dn.sexptype() != NILSXP
             {
-                let d0 = dimnames_elt(cx, dn, 0);
-                let d1 = dimnames_elt(cx, dn, 1);
+                let dn_root = s.root(cx, dn);
+                let dn_std = if dn_root.bind(cx).is_package_altrep() {
+                    s.capture(cx, |cx, o| cx.altrep_to_std_vec(dn_root, false, o))?
+                } else {
+                    dn_root
+                };
+                let dnv = dn_std.bind(cx);
+                let d0 = dimnames_elt(cx, dnv, 0);
+                let d1 = dimnames_elt(cx, dnv, 1);
                 let chosen: Option<(usize, &[i64])> = if nrs * ncs != 1 {
                     if nrs != 1 {
                         (d0.sexptype() != NILSXP).then_some((0, sr.as_slice()))
@@ -810,11 +849,13 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
                 };
                 if let Some((dim_idx, sub)) = chosen {
                     let ix = Subscript::of(sub.to_vec());
+                    let elt = s.root(cx, dimnames_elt(cx, dn_std.bind(cx), dim_idx));
                     let newnames = s.capture(cx, |cx, o| {
-                        cx.build(o, |cx| {
-                            let dn = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
-                            extract_subset(cx, dimnames_elt(cx, dn, dim_idx), &ix)
-                        })
+                        if elt.bind(cx).is_package_altrep() {
+                            extract_subset_package_altrep(cx, elt, &ix, Some(call), o)
+                        } else {
+                            cx.build(o, |cx| extract_subset(cx, elt.bind(cx), &ix))
+                        }
                     })?;
                     if newnames.bind(cx).sexptype() != NILSXP {
                         set_attrib(cx, r, b"names", newnames)?;
@@ -826,7 +867,7 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
         }
         let d = new_dim(cx, s, x, &[nrs, ncs])?;
         set_attrib(cx, r, b"dim", d)?;
-        subset_dimnames(cx, x, r, &[sr, sc], |_| true)?;
+        subset_dimnames(cx, x, r, &[sr, sc], call, |_| true)?;
         if drop {
             crate::array::drop_dims(cx, r)?;
         }
@@ -886,7 +927,7 @@ fn array_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop:
         let r = extract_rooted(cx, s, x, flat)?;
         let d = new_dim(cx, s, x, &bound)?;
         set_attrib(cx, r, b"dim", d)?;
-        subset_dimnames(cx, x, r, &subs, |i| bound[i] > 0)?;
+        subset_dimnames(cx, x, r, &subs, call, |i| bound[i] > 0)?;
         if drop {
             crate::array::drop_dims(cx, r)?;
         }
@@ -1150,14 +1191,16 @@ pub fn vector_index(
             };
             return Err(cx.error_call(Some(call), &msg));
         }
+        let nx_usize =
+            if x.bind(cx).is_package_altrep() { cx.altrep_length(x)? } else { x.bind(cx).len().unwrap_or(0) };
         let r = {
             let cx = &*cx;
             let xv = x.bind(cx);
             let names = Names::of(cx, xv);
-            get1index(cx, thesub.bind(cx), &names, xv.len().unwrap_or(0), pok, Some(i))
+            get1index(cx, thesub.bind(cx), &names, nx_usize, pok, Some(i))
         };
         let (offset, _) = r.map_err(|m| subscript::raise_get1(cx, Some(call), m))?;
-        let nx = x.bind(cx).len().unwrap_or(0) as i64;
+        let nx = nx_usize as i64;
         if offset < 0 || offset >= nx {
             let msg = format!("no such index at level {}\n", i + 1);
             return Err(cx.error_call(Some(call), &msg));
@@ -1165,12 +1208,17 @@ pub fn vector_index(
         let offset = offset as usize;
         cx.scope(|cx, s| {
             let container = s.root(cx, x.bind(cx));
-            let e = match found(cx, container.bind(cx), offset) {
-                Found::Value(e) => e,
-                _ => unreachable!(),
+            let is_alt = container.bind(cx).is_package_altrep();
+            let er = if is_alt {
+                s.capture(cx, |cx, o| cx.altlist_elt(container, offset, o))?
+            } else {
+                let e = match found(cx, container.bind(cx), offset) {
+                    Found::Value(e) => e,
+                    _ => unreachable!(),
+                };
+                s.root(cx, e)
             };
-            let er = s.root(cx, e);
-            if dup && cx.shared(e) {
+            if dup && cx.shared(er.bind(cx)) {
                 let o = s.out(cx);
                 let d = o.root();
                 cx.shallow_duplicate(er, o)?;
@@ -1181,6 +1229,8 @@ pub fn vector_index(
                     }
                     let cell = s.root(cx, c.as_ref());
                     cx.set_car(cell, d);
+                } else if is_alt {
+                    cx.altlist_set_elt(container, offset, d)?;
                 } else {
                     // the container is this walk's own (the caller's x, or
                     // the copy stored at the level above): a bare write

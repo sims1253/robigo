@@ -243,6 +243,26 @@ pub unsafe fn decrement_links(x: Sexp) {
     unsafe { x.decref() }
 }
 
+/// Whether any uncommitted value-stack slot (`committed..depth`) holds
+/// `target`. Used by `bcassign`'s fast path to ensure an in-place write cannot
+/// alias a live pending operand without paying for a full `commit` + `release`
+/// refcount walk.
+///
+/// # Safety
+/// `target` is a live object of `cx`'s isolate.
+#[inline]
+pub unsafe fn has_uncommitted_ref(cx: &Cx, target: Sexp) -> bool {
+    let m = &crate::prims::state(cx).links;
+    let from = m.committed.get();
+    let to = cx.stack_depth();
+    if from >= to {
+        return false;
+    }
+    // SAFETY: `0..to` are live value-stack slots.
+    let st = unsafe { cx.stack_slots(0, to) };
+    st[from..to].iter().any(|&s| s.as_object() == Some(target))
+}
+
 /// `INCREMENT_BCSTACK_LINKS(); INCLNK_stack_commit();`: every value on the
 /// stack now holds a link. Returns the old protection mark, for
 /// [`release`].

@@ -207,7 +207,7 @@ impl Cx {
     /// written in place. Under `ROBIGO_NO_INPLACE=1` it always copies
     /// ([`Cx::shared`]). Panics unless `x` holds a vector of a type `accepts`
     /// admits.
-    fn make_unique(&mut self, x: Root<'_>, accepts: impl Fn(u8) -> bool) -> RResult<()> {
+    pub(crate) fn make_unique(&mut self, x: Root<'_>, accepts: impl Fn(u8) -> bool) -> RResult<()> {
         let r = x.bind(self);
         let t = r.sexptype();
         assert!(accepts(t), "robigo: a write into a SEXPTYPE {t} object through the wrong handle");
@@ -523,6 +523,7 @@ impl UniqueList<'_> {
         unsafe {
             if self.x.typ() == STRSXP {
                 assert!(v.typ() == CHARSXP, "robigo: a character vector's element must be a CHARSXP");
+                cx.invalidate_name_cache(self.x);
             }
             self.x.set_elt(i, v);
         }
@@ -937,31 +938,52 @@ impl Cx {
             _ => {}
         }
         debug_assert!(name.bind(self).sexptype() == SYMSXP, "robigo: an attribute's tag is a symbol");
-        // this does no allocation
-        let last = {
+        // Fast path via AttrCache (O(1) lookup + O(1) tail append for large attribute lists).
+        let (last, cached, populate) = {
             let cx = &*self;
-            let (n, v) = (name.bind(cx).sexp(), val.bind(cx).sexp());
+            let (xs, n, v) = (x.bind(cx).sexp(), name.bind(cx).sexp(), val.bind(cx).sexp());
             cx.iso().check_owns(v);
             let nil = cx.iso().nil;
             // SAFETY: the rooted object's attribute list: live cells.
-            unsafe {
-                let mut s = x.bind(cx).sexp().attrib_raw();
-                let mut last = nil;
-                while s != nil {
-                    if s.tag() == n {
-                        // SAFETY: a live cell and a live object; the store
-                        // keeps the barrier and the counts. A tracked write:
-                        // C may have made these cells a call's too.
-                        cx.note_code_write(Ref::from_sexp(s, cx), Ref::from_sexp(v, cx));
-                        s.set_car(v);
-                        return Ok(());
+            let head = unsafe { xs.attrib_raw() };
+            if head == nil {
+                (nil, false, false)
+            } else if cx.iso().has_attr_cache.get()
+                && let Some((hit, tail)) = cx.attr_cache_find_for_install(xs, n)
+            {
+                if let Some(cell) = hit {
+                    // SAFETY: live cell of `x`'s attribute list and live `v`.
+                    unsafe {
+                        cx.note_code_write(Ref::from_sexp(cell, cx), Ref::from_sexp(v, cx));
+                        cell.set_car(v);
                     }
-                    last = s;
-                    s = s.cdr();
+                    return Ok(());
                 }
-                last
+                (tail, true, false)
+            } else {
+                // SAFETY: the rooted object's attribute list: live cells.
+                unsafe {
+                    let mut s = head;
+                    let mut last = nil;
+                    let mut len = 0usize;
+                    while s != nil {
+                        if s.tag() == n {
+                            cx.note_code_write(Ref::from_sexp(s, cx), Ref::from_sexp(v, cx));
+                            s.set_car(v);
+                            if len >= crate::index_cache::ATTR_MIN_LEN {
+                                cx.attr_cache_populate(xs);
+                            }
+                            return Ok(());
+                        }
+                        last = s;
+                        s = s.cdr();
+                        len += 1;
+                    }
+                    (last, false, len + 1 >= crate::index_cache::ATTR_MIN_LEN)
+                }
             }
         };
+        let gc_before = self.gc_collections();
         let cell = self.retry_alloc(|cx| {
             let (n, v) = (name.bind(cx).sexp(), val.bind(cx).sexp());
             // SAFETY: live objects of this heap; the allocation does not
@@ -970,15 +992,17 @@ impl Cx {
         })?;
         let cx = &*self;
         let nil = cx.iso().nil;
-        // `last` is a cell of the rooted object's list: nothing collected
-        // since it was read (a collection reruns the search)
+        let xs = x.bind(cx).sexp();
+        let gc_ran = cx.gc_collections() != gc_before;
+        // `last` is still valid when no collection ran during `retry_alloc`.
         let last = if last == nil {
             nil
+        } else if !gc_ran {
+            last
         } else {
-            // SAFETY: the list is unchanged unless `need_gc` ran, which
-            // moves nothing; re-walk to the end to be exact.
+            // SAFETY: re-walk after a collection to get the new tail cell.
             unsafe {
-                let mut s = x.bind(cx).sexp().attrib_raw();
+                let mut s = xs.attrib_raw();
                 let mut l = nil;
                 while s != nil {
                     l = s;
@@ -992,10 +1016,17 @@ impl Cx {
         // barrier and the counts. The append is a tracked write.
         unsafe {
             if last == nil {
-                x.bind(cx).sexp().set_attrib(cell);
+                xs.set_attrib(cell);
             } else {
                 cx.note_code_write(Ref::from_sexp(last, cx), Ref::from_sexp(cell, cx));
                 last.set_cdr(cell);
+            }
+            if cached && !gc_ran {
+                let n = name.bind(cx).sexp();
+                let tlen = n.car().char_bytes().len();
+                cx.attr_cache_note_append(xs, n, cell, tlen);
+            } else if populate {
+                cx.attr_cache_populate(xs);
             }
         }
         Ok(())
@@ -1024,6 +1055,7 @@ impl Cx {
         let cx = &*self;
         let nil = cx.iso().nil;
         let v = x.bind(cx).sexp();
+        cx.invalidate_attr_cache(v);
         if nm == b"names" && matches!(t, NILSXP | LISTSXP | LANGSXP | DOTSXP) {
             // SAFETY: the rooted pairlist's cells; the stores keep the
             // barrier and the counts. Each is a tracked write (a call's
@@ -1085,6 +1117,7 @@ impl Cx {
         assert!(v.sexptype() != CHARSXP, "robigo: SET_ATTRIB on a CHARSXP");
         assert!(matches!(a.sexptype(), NILSXP | LISTSXP), "robigo: an attribute list that is not a pairlist");
         self.iso().check_owns(a.sexp());
+        self.invalidate_attr_cache(v.sexp());
         // SAFETY: a rooted object (not a CHARSXP) and a live pairlist of this
         // heap; the store keeps the barrier and the counts.
         unsafe { v.sexp().set_attrib(a.sexp()) }
@@ -1194,6 +1227,9 @@ impl Cx {
             }
             v.set_std_len(newlen);
         }
+        if t == STRSXP {
+            self.invalidate_name_cache(v);
+        }
         true
     }
 
@@ -1252,6 +1288,9 @@ impl UniqueList<'_> {
         // SAFETY: element `j` of a live standard pointer vector is a live
         // object of this heap; the store keeps the barrier and the counts.
         unsafe {
+            if xt == STRSXP {
+                cx.invalidate_name_cache(self.x);
+            }
             let e = *(s.sexp().std_data() as *const Sexp).add(j);
             self.x.set_elt(i, e);
         }
@@ -1265,6 +1304,9 @@ impl UniqueList<'_> {
         // SAFETY: a live list; the fill is an immortal object of this heap,
         // and every element index is within its length.
         unsafe {
+            if self.x.typ() == STRSXP {
+                cx.invalidate_name_cache(self.x);
+            }
             let fill = if self.x.typ() == STRSXP { cx.na_string().as_ref().sexp() } else { cx.iso().nil };
             for i in 0..self.n {
                 self.x.set_elt(i, fill);
@@ -1279,6 +1321,9 @@ impl UniqueList<'_> {
         let cx = &*self.cx;
         // SAFETY: a live list; the fill is an immortal object of this heap.
         unsafe {
+            if self.x.typ() == STRSXP {
+                cx.invalidate_name_cache(self.x);
+            }
             let fill = if self.x.typ() == STRSXP { cx.na_string().as_ref().sexp() } else { cx.iso().nil };
             self.x.set_elt(i, fill);
         }
@@ -1291,6 +1336,7 @@ impl UniqueList<'_> {
         // SAFETY: a live character vector and an immortal CHARSXP.
         unsafe {
             assert!(self.x.typ() == STRSXP, "robigo: a blank string in a list");
+            cx.invalidate_name_cache(self.x);
             self.x.set_elt(i, cx.blank_string().as_ref().sexp());
         }
     }

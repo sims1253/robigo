@@ -213,6 +213,10 @@ pub struct Isolate {
     pub(crate) warn_partial_match_dollar: Cell<bool>,
     /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes.
     pub(crate) out_dec: Cell<OutDec>,
+    /// Fast flags for transient per-isolate name/attribute hash indexes (`index_cache.rs`).
+    pub(crate) has_name_cache: Cell<bool>,
+    pub(crate) has_attr_cache: Cell<bool>,
+    pub(crate) index_cache: std::cell::RefCell<crate::index_cache::IndexCache>,
 }
 
 /// GNU R's `OutDec` (`options(OutDec)`): up to 10 bytes, `Copy` with no heap allocation.
@@ -1513,6 +1517,9 @@ impl Drop for Suspend {
         debug_assert!(!iso.active.get(), "robigo: a callback did not end before its native call returned");
         iso.restore(self.frame);
         crate::capi::restore_current(self.cg, self.g);
+        if iso.has_name_cache.get() || iso.has_attr_cache.get() {
+            iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
+        }
         iso.active.set(true);
     }
 }
@@ -1554,6 +1561,12 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     let iso = unsafe { NonNull::new_unchecked(iso) };
     // SAFETY: as above.
     let i = unsafe { iso.as_ref() };
+    // Native C code may have mutated a cached STRSXP/attrib before calling
+    // back into R (e.g. `Rf_eval`): clear transient caches on reentry as well
+    // as on native return (`Suspend::drop`).
+    if i.has_name_cache.get() || i.has_attr_cache.get() {
+        i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
+    }
     if i.active.replace(true) {
         reentered_while_active();
     }
@@ -1790,6 +1803,9 @@ impl OwnedIsolate {
             warn_partial_match_attr: Cell::new(false),
             warn_partial_match_dollar: Cell::new(false),
             out_dec: Cell::new(OutDec::from_bytes(b".")),
+            has_name_cache: Cell::new(false),
+            has_attr_cache: Cell::new(false),
+            index_cache: std::cell::RefCell::new(crate::index_cache::IndexCache::new()),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),
             code: CodeStamps::default(),

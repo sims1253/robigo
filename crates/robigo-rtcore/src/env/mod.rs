@@ -3925,6 +3925,65 @@ impl Cx {
         }
     }
 
+    /// Look up `sym` in `rho`'s own frame and return its value if it is an
+    /// unshared, non-object, non-ALTREP standard vector in a plain writable
+    /// (unlocked, non-active, non-pending, non-missing, non-aliased) binding.
+    ///
+    /// # Safety
+    /// `rho` is a live environment and `sym` is a live symbol of this isolate.
+    #[inline]
+    pub unsafe fn local_writable_vector_raw(&self, rho: Sexp, sym: Sexp) -> Option<Sexp> {
+        let iso = self.iso();
+        if iso.rtrace_count.get() != 0 {
+            return None;
+        }
+        // SAFETY: the caller's contract: `rho` and `sym` are live.
+        unsafe {
+            if rho.is_object() {
+                return None;
+            }
+            let val = match kind(iso, rho) {
+                Kind::Frame => {
+                    let sl = frame::find_bound(rho, sym, iso.nil)?;
+                    match sl.kind() {
+                        VALUE => {
+                            if sl.meta() & (META_LOCKED | META_PENDING | META_ALIASED) != 0 || sl.missing() != 0 {
+                                return None;
+                            }
+                            sl.val()
+                        }
+                        CELL => {
+                            let c = sl.val();
+                            if c.gp() & (BINDING_LOCK | ACTIVE_BINDING | ASSIGNMENT_PENDING | 0b1111) != 0 {
+                                return None;
+                            }
+                            c.car()
+                        }
+                        _ => return None,
+                    }
+                }
+                Kind::Hashed(t) => {
+                    let c = hashtab::get_loc(sym, t, iso.nil)?;
+                    if c.gp() & (BINDING_LOCK | ACTIVE_BINDING | ASSIGNMENT_PENDING | 0b1111) != 0 {
+                        return None;
+                    }
+                    c.car()
+                }
+                _ => return None,
+            };
+            if val == iso.unbound || val.is_object() || val.is_altrep() {
+                return None;
+            }
+            if !robigo_heap::is_vector_type(val.typ()) || val.typ() == CHARSXP {
+                return None;
+            }
+            if self.shared(Ref::from_sexp(val, self)) {
+                return None;
+            }
+            Some(val)
+        }
+    }
+
     /// `sym`'s binding in `rho`'s own frame as `missing()` reads it.
     ///
     /// # Safety
