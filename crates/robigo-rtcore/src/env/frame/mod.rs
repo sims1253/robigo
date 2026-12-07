@@ -88,10 +88,7 @@ pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef
         if s.kind() != UNBOUND {
             return Some(s);
         }
-        if capacity(f) == 0 {
-            return find_bound_overflow_dup(f, sym, nil);
-        }
-        None
+        find_bound_overflow_dup(f, sym, nil)
     }
 }
 
@@ -100,6 +97,9 @@ pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef
 unsafe fn find_bound_overflow_dup(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
     // SAFETY: `f` is a live slot frame; `b` is either `nil` or a live overflow block.
     unsafe {
+        if capacity(f) != 0 {
+            return None;
+        }
         let b = get(f, OFF_OVERFLOW);
         if b == nil {
             return None;

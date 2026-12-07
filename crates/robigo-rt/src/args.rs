@@ -1654,9 +1654,9 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             };
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
-            // Fast pointer checks against `nil` reuse `f` already loaded above.
-            let nil = cx.nil().sexp();
-            if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
+            // Single branch on both pointers vs `nil` reuses `f` loaded above.
+            let nil = cx.nil().sexp().addr();
+            if ((f.attrib_raw().addr() ^ nil) | (cx.srcref().sexp().addr() ^ nil)) != 0 {
                 set_closure_srcref(cx, a.op);
             }
             // (a scalar may come back unboxed when compiled code made

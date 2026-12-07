@@ -1031,8 +1031,13 @@ fn make_subscript_with_nx(
             let nx = known_nx.unwrap_or_else(|| xv.len().unwrap_or(0));
             match sv.view() {
                 // the simple index: no copy (an attribute does not matter here)
-                View::Int(v) if v.len() == 1 && v.get(0) > 0 && v.get(0) as usize <= nx => {
-                    Ok(Subscript::one(v.get(0) as i64))
+                View::Int(v) if v.len() == 1 && v.get(0) > 0 && (v.get(0) as usize <= nx || can_stretch) => {
+                    let ix = v.get(0) as usize;
+                    let mut r = Subscript::one(ix as i64);
+                    if ix > nx {
+                        r.stretch = ix;
+                    }
+                    Ok(r)
                 }
                 View::Real(v) if v.len() == 1 && v.get(0) >= 1.0 && v.get(0) <= nx as f64 => {
                     Ok(Subscript::one(v.get(0) as i64))
