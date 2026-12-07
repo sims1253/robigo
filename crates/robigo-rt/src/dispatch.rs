@@ -169,6 +169,36 @@ fn implicit_parts(t: u8) -> &'static [&'static [u8]] {
     }
 }
 
+/// Cached implicit class vectors for `R_data_class2`, indexed by
+/// `dim_kind * 12 + type_slot` (each marked not mutable, as GNU R's
+/// `attrib.c:R_data_class2` caches them).
+pub struct ImplicitClasses([Option<Global>; 36]);
+
+impl Default for ImplicitClasses {
+    fn default() -> Self {
+        ImplicitClasses([const { None }; 36])
+    }
+}
+
+#[inline(always)]
+fn implicit_type_slot(t: u8) -> Option<usize> {
+    match t {
+        REALSXP => Some(0),
+        INTSXP => Some(1),
+        STRSXP => Some(2),
+        LGLSXP => Some(3),
+        VECSXP => Some(4),
+        CPLXSXP => Some(5),
+        RAWSXP => Some(6),
+        NILSXP => Some(7),
+        CLOSXP | SPECIALSXP | BUILTINSXP => Some(8),
+        ENVSXP => Some(9),
+        SYMSXP => Some(10),
+        EXPRSXP => Some(11),
+        _ => None,
+    }
+}
+
 /// `R_data_class2(obj)`: the class vector S3 dispatch uses: the class
 /// attribute, or the implicit class (`matrix`/`array` by `dim`, then the
 /// type's: `c("double", "numeric")`, `"function"`, ...), written to
@@ -177,38 +207,117 @@ fn implicit_parts(t: u8) -> &'static [&'static [u8]] {
 pub fn data_class2(cx: &mut Cx, obj: Root<'_>, out: Out<'_>) -> RResult<()> {
     let s = syms(cx);
     let x = obj.bind(cx);
-    if let Some(k) = get_attrib(x, s.class_attr).filter(|k| len_of(Some(*k)) > 0) {
-        if x.is_s4() {
-            return cx.scope(|cx, sc| {
-                let kr = sc.root(cx, get_attrib(obj.bind(cx), s.class_attr).unwrap());
-                crate::s4::s4_extends(cx, kr, true, out)
-            });
+    let mut dim_len = 0usize;
+    if let Some(mut a) = x.attrib() {
+        let mut class_val = None;
+        let mut dim_val = None;
+        while let Some(c) = a.as_cons() {
+            let tag = c.tag().sexp();
+            if tag == s.class_attr {
+                let cv = c.car();
+                if len_of(Some(cv)) > 0 {
+                    class_val = Some(cv);
+                    break;
+                }
+            } else if tag == s.dim {
+                dim_val = Some(c.car());
+            }
+            a = c.cdr();
         }
-        out.set(cx, k);
+        if let Some(k) = class_val {
+            if x.is_s4() {
+                return cx.scope(|cx, sc| {
+                    let kr = sc.root(cx, get_attrib(obj.bind(cx), s.class_attr).unwrap());
+                    crate::s4::s4_extends(cx, kr, true, out)
+                });
+            }
+            out.set(cx, k);
+            return Ok(());
+        }
+        dim_len = len_of(dim_val);
+    }
+    let t = x.sexptype();
+    let dim_kind = match dim_len {
+        0 => 0usize,
+        2 => 2,
+        _ => 1,
+    };
+    if let Some(slot) = implicit_type_slot(t) {
+        let idx = dim_kind * 12 + slot;
+        if let Some(ref g) = prims::state(cx).cond.implicit_classes.borrow().0[idx] {
+            out.set(cx, g.bind(cx));
+            return Ok(());
+        }
+        let mut parts: [&[u8]; 4] = [&[]; 4];
+        let mut np = 0usize;
+        match dim_kind {
+            2 => {
+                parts[0] = b"matrix";
+                parts[1] = b"array";
+                np = 2;
+            }
+            1 => {
+                parts[0] = b"array";
+                np = 1;
+            }
+            _ => {}
+        }
+        let imp = implicit_parts(t);
+        if !imp.is_empty() {
+            for &p in imp {
+                parts[np] = p;
+                np += 1;
+            }
+        } else {
+            parts[np] = robigo_rtbuiltins::util::type2char(t).as_bytes();
+            np += 1;
+        }
+        let r = out.root();
+        cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<Char<'_>>(np)?;
+            for (i, p) in parts[..np].iter().enumerate() {
+                v.set(i, cx.mk_char(p, Encoding::Native)?);
+            }
+            Ok(v.finish().into())
+        })?;
+        cx.mark_not_mutable(r);
+        let g = cx.global(r.bind(cx));
+        prims::state(cx).cond.implicit_classes.borrow_mut().0[idx] = Some(g);
         return Ok(());
     }
-    let n = len_of(get_attrib(x, s.dim));
-    let t = x.sexptype();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    match n {
-        0 => {}
-        2 => parts.extend_from_slice(&[b"matrix", b"array"]),
-        _ => parts.push(b"array"),
+    let mut parts: [&[u8]; 4] = [&[]; 4];
+    let mut np = 0usize;
+    match dim_kind {
+        2 => {
+            parts[0] = b"matrix";
+            parts[1] = b"array";
+            np = 2;
+        }
+        1 => {
+            parts[0] = b"array";
+            np = 1;
+        }
+        _ => {}
     }
-    let own: Vec<u8>;
+    let own: &str;
     match t {
-        LANGSXP => parts.push(lang2str(x)),
-        _ if !implicit_parts(t).is_empty() => parts.extend_from_slice(implicit_parts(t)),
+        LANGSXP => {
+            parts[np] = lang2str(x);
+            np += 1;
+        }
         _ => {
-            own = robigo_rtbuiltins::util::type2char(t).as_bytes().to_vec();
-            parts.push(&own);
+            own = robigo_rtbuiltins::util::type2char(t);
+            parts[np] = own.as_bytes();
+            np += 1;
         }
     }
-    let parts: Vec<Vec<u8>> = parts.iter().map(|p| p.to_vec()).collect();
+    let parts_owned: [robigo_rtcore::NameBuf; 4] = std::array::from_fn(|i| {
+        if i < np { robigo_rtcore::NameBuf::new(parts[i]) } else { robigo_rtcore::NameBuf::new(b"") }
+    });
     cx.build(out, |cx| {
-        let mut v = cx.alloc_vector::<Char<'_>>(parts.len())?;
-        for (i, p) in parts.iter().enumerate() {
-            v.set(i, cx.mk_char(p, Encoding::Native)?);
+        let mut v = cx.alloc_vector::<Char<'_>>(np)?;
+        for (i, p) in parts_owned[..np].iter().enumerate() {
+            v.set(i, cx.mk_char(&p[..], Encoding::Native)?);
         }
         Ok(v.finish().into())
     })
@@ -270,30 +379,43 @@ fn sig_key(generic: &[u8], class: &[u8]) -> u32 {
 /// The ways of a set of [`Assoc`].
 const WAYS: usize = 4;
 
-/// A set-associative store of a few entries: `sets` sets of [`WAYS`]
+/// A set-associative store of a few entries: up to `max_sets` sets of [`WAYS`]
 /// entries, an entry's set picked by its key (a symbol's id, a hash: never
 /// an address, g3.md §5.3), and the least recently used entry of a full
 /// set the one an entry put there replaces. A lookup scans one set.
+///
+/// Backing storage is allocated lazily on the first [`Assoc::put`] with a
+/// small initial table (`min(max_sets, 4)` sets) and doubles up to `max_sets`
+/// when a set fills, keeping startup heap allocation minimal.
 pub struct Assoc<E> {
-    /// The ways, set by set; each with the clock of its last use.
-    ways: Vec<Option<(E, std::cell::Cell<u32>)>>,
+    /// The ways, set by set; each with its key and the clock of its last use.
+    ways: Vec<Option<(u32, E, std::cell::Cell<u32>)>>,
     sets: usize,
+    max_sets: usize,
     clock: std::cell::Cell<u32>,
 }
 
 impl<E> Assoc<E> {
-    /// `sets` sets (a power of two).
+    /// Up to `sets` sets (a power of two). Backing storage is allocated lazily
+    /// on the first [`Assoc::put`] and grows by doubling up to `sets`.
     pub fn new(sets: usize) -> Assoc<E> {
         assert!(sets.is_power_of_two(), "robigo: a memo's sets are a power of two");
-        Assoc { ways: (0..sets * WAYS).map(|_| None).collect(), sets, clock: std::cell::Cell::new(0) }
+        Assoc { ways: Vec::new(), sets: 0, max_sets: sets, clock: std::cell::Cell::new(0) }
+    }
+
+    #[inline(always)]
+    fn set_for(sets: usize, key: u32) -> std::ops::Range<usize> {
+        let h = key.wrapping_mul(0x9e37_79b9) as usize;
+        let s = (h >> (32 - sets.trailing_zeros())) & (sets - 1);
+        s * WAYS..(s + 1) * WAYS
     }
 
     /// The ways of the set of `key`. The key is spread first (Fibonacci
     /// hashing), so dense keys, such as symbols' ids, fill every set.
+    #[cfg(test)]
     fn set(&self, key: u32) -> std::ops::Range<usize> {
-        let h = key.wrapping_mul(0x9e37_79b9) as usize;
-        let s = (h >> (32 - self.sets.trailing_zeros())) & (self.sets - 1);
-        s * WAYS..(s + 1) * WAYS
+        let sets = if self.ways.is_empty() { self.max_sets } else { self.sets };
+        Self::set_for(sets, key)
     }
 
     fn tick(&self) -> u32 {
@@ -302,30 +424,59 @@ impl<E> Assoc<E> {
         c
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_sets = if self.sets == 0 { self.max_sets.min(4) } else { (self.sets * 2).min(self.max_sets) };
+        let mut new_ways: Vec<Option<(u32, E, std::cell::Cell<u32>)>> = (0..new_sets * WAYS).map(|_| None).collect();
+        for item in self.ways.drain(..).flatten() {
+            let r = Self::set_for(new_sets, item.0);
+            let slot = new_ways[r].iter_mut().find(|w| w.is_none()).expect("doubling preserves set capacity");
+            *slot = Some(item);
+        }
+        self.ways = new_ways;
+        self.sets = new_sets;
+    }
+
     /// The entry of `key`'s set that `hit` accepts, marked used.
     pub fn get(&self, key: u32, hit: impl Fn(&E) -> bool) -> Option<&E> {
-        let r = self.set(key);
-        let (e, used) = self.ways[r].iter().flatten().find(|(e, _)| hit(e))?;
+        if self.ways.is_empty() {
+            return None;
+        }
+        let r = Self::set_for(self.sets, key);
+        let (_, e, used) = self.ways[r].iter().flatten().find(|(_, e, _)| hit(e))?;
         used.set(self.tick());
         Some(e)
     }
 
     /// Put `entry` in `key`'s set, in the way of the entry `same` accepts
-    /// if there is one, else an empty way, else the least recently used;
-    /// the entry it replaces is returned.
+    /// if there is one, else an empty way (growing up to `max_sets` before
+    /// evicting), else the least recently used; the entry it replaces is
+    /// returned.
     pub fn put(&mut self, key: u32, entry: E, same: impl Fn(&E) -> bool) -> Option<E> {
-        let r = self.set(key);
+        if self.ways.is_empty() {
+            self.grow();
+        }
         let now = self.tick();
-        let ways = &mut self.ways[r];
-        let i = ways
-            .iter()
-            .position(|w| w.as_ref().is_some_and(|(e, _)| same(e)))
-            .or_else(|| ways.iter().position(Option::is_none))
-            .unwrap_or_else(|| {
-                // the least recently used: the oldest by the wrapping clock
-                (0..WAYS).max_by_key(|&i| ways[i].as_ref().map_or(0, |(_, u)| now.wrapping_sub(u.get()))).unwrap()
-            });
-        ways[i].replace((entry, std::cell::Cell::new(now))).map(|(e, _)| e)
+        loop {
+            let r = Self::set_for(self.sets, key);
+            let ways = &mut self.ways[r];
+            if let Some(i) = ways
+                .iter()
+                .position(|w| w.as_ref().is_some_and(|(_, e, _)| same(e)))
+                .or_else(|| ways.iter().position(Option::is_none))
+            {
+                return ways[i].replace((key, entry, std::cell::Cell::new(now))).map(|(_, e, _)| e);
+            }
+            if self.sets < self.max_sets {
+                self.grow();
+                continue;
+            }
+            // the least recently used: the oldest by the wrapping clock
+            let i =
+                (0..WAYS).max_by_key(|&i| ways[i].as_ref().map_or(0, |(_, _, u)| now.wrapping_sub(u.get()))).unwrap();
+            return ways[i].replace((key, entry, std::cell::Cell::new(now))).map(|(_, e, _)| e);
+        }
     }
 }
 
@@ -943,10 +1094,40 @@ impl<'g> TableNow<'g> {
     }
 }
 
+/// Proof of a [`MethodMemo`] hit, used to populate [`ResolvedDispatch`].
+struct MethodProof {
+    found: Found,
+    top_box: (Sexp, u32),
+    table: Option<Sexp>,
+    table_version: Option<u32>,
+    chain: Vec<(Sexp, u32)>,
+}
+
 /// The memoized result of searching for `method` from `top` on for a
 /// generic defined in `table.def`, if the memo holds one that still holds:
 /// Some(None) for R_UnboundValue.
 fn memo_get<'g>(cx: &'g Cx, method: Sym<'g>, top: Ref<'g>, table: &mut TableNow<'g>) -> Option<Option<Ref<'g>>> {
+    memo_get_inner(cx, method, top, table, false).map(|(v, _)| v)
+}
+
+/// Like [`memo_get`], also returning the entry's version-box proof.
+fn memo_get_proof<'g>(
+    cx: &'g Cx,
+    method: Sym<'g>,
+    top: Ref<'g>,
+    table: &mut TableNow<'g>,
+) -> Option<(Option<Ref<'g>>, MethodProof)> {
+    memo_get_inner(cx, method, top, table, true).map(|(v, p)| (v, p.unwrap()))
+}
+
+#[inline(always)]
+fn memo_get_inner<'g>(
+    cx: &'g Cx,
+    method: Sym<'g>,
+    top: Ref<'g>,
+    table: &mut TableNow<'g>,
+    want_proof: bool,
+) -> Option<(Option<Ref<'g>>, Option<MethodProof>)> {
     let id = method.id();
     let memo = prims::state(cx).cond.method_memo.borrow();
     let e = memo.0.get(id.0, |e| same_search(cx, e, id, top.sexp(), table.def.sexp()))?;
@@ -984,7 +1165,14 @@ fn memo_get<'g>(cx: &'g Cx, method: Sym<'g>, top: Ref<'g>, table: &mut TableNow<
             return None;
         }
     }
-    Some(e.value.as_ref().map(|g| g.bind(cx)))
+    let proof = want_proof.then(|| MethodProof {
+        found: e.found,
+        top_box: (e.top_box.0.bind(cx).sexp(), e.top_box.1),
+        table: e.table.as_ref().map(|t| t.bind(cx).sexp()),
+        table_version: e.table_version,
+        chain: e.chain.iter().map(|(b, v)| (b.bind(cx).sexp(), *v)).collect(),
+    });
+    Some((e.value.as_ref().map(|g| g.bind(cx)), proof))
 }
 
 /// Keep what a search from the top environment saw; the value is in `res`.
@@ -1208,52 +1396,58 @@ fn get_object(cx: &mut Cx, cptr: ContextId, out: Out<'_>) -> RResult<()> {
             return Err(cx.error("generic 'function' is not a function"));
         }
         let nil = cx.nil().sexp();
-        // SAFETY: a live closure: its formals are its car.
-        let formals = unsafe { Ref::from_sexp(b.sexp().car(), cx) };
-        let tag = formals.as_cons().map(|f| f.tag());
         let cells = cells.as_slice();
-        // a tag's name (tags are symbols, immortal)
-        // SAFETY: as above.
-        let name = |t: Sexp| unsafe { Ref::from_sexp(t, cx) }.as_sym().map(|y| y.name_bytes());
-        let first = cells.first().map(|&(_, a)| a);
-        let chosen: Result<Option<GenericArg>, String> = match tag
-            .and_then(|t| t.as_sym())
-            .filter(|t| t.as_ref().sexp() != dots)
-        {
-            Some(t) => (|| {
-                let tn = t.name_bytes();
-                let multiple = || {
-                    format!("formal argument \"{}\" matched by multiple actual arguments", String::from_utf8_lossy(tn))
-                };
-                // exact matches (symbols are interned: the same name is
-                // the same symbol), then partial ones (pmatch(tag,
-                // TAG(b), 0): the tag a prefix of the formal), then the
-                // first untagged
-                let mut found: Option<GenericArg> = None;
-                for &(at, a) in cells {
-                    if at == t.as_ref().sexp() {
-                        if found.is_some() {
-                            return Err(multiple());
-                        }
-                        found = Some(a);
-                    }
-                }
-                if found.is_none() {
+        let chosen: Result<Option<GenericArg>, String> = if cells.len() == 1 && cells[0].0 == nil {
+            // Fast path: single untagged actual argument always matches the first formal
+            // (or is `first` if formals are empty or start with `...`).
+            Ok(Some(cells[0].1))
+        } else {
+            // SAFETY: a live closure: its formals are its car.
+            let formals = unsafe { Ref::from_sexp(b.sexp().car(), cx) };
+            let tag = formals.as_cons().map(|f| f.tag());
+            // a tag's name (tags are symbols, immortal)
+            // SAFETY: as above.
+            let name = |t: Sexp| unsafe { Ref::from_sexp(t, cx) }.as_sym().map(|y| y.name_bytes());
+            let first = cells.first().map(|&(_, a)| a);
+            match tag.and_then(|t| t.as_sym()).filter(|t| t.as_ref().sexp() != dots) {
+                Some(t) => (|| {
+                    let tn = t.name_bytes();
+                    let multiple = || {
+                        format!(
+                            "formal argument \"{}\" matched by multiple actual arguments",
+                            String::from_utf8_lossy(tn)
+                        )
+                    };
+                    // exact matches (symbols are interned: the same name is
+                    // the same symbol), then partial ones (pmatch(tag,
+                    // TAG(b), 0): the tag a prefix of the formal), then the
+                    // first untagged
+                    let mut found: Option<GenericArg> = None;
                     for &(at, a) in cells {
-                        if at != nil && name(at).is_some_and(|n| tn.starts_with(n)) {
+                        if at == t.as_ref().sexp() {
                             if found.is_some() {
                                 return Err(multiple());
                             }
                             found = Some(a);
                         }
                     }
-                }
-                if found.is_none() {
-                    found = cells.iter().find(|&&(at, _)| at == nil).map(|&(_, a)| a);
-                }
-                Ok(found.or(first))
-            })(),
-            None => Ok(first),
+                    if found.is_none() {
+                        for &(at, a) in cells {
+                            if at != nil && name(at).is_some_and(|n| tn.starts_with(n)) {
+                                if found.is_some() {
+                                    return Err(multiple());
+                                }
+                                found = Some(a);
+                            }
+                        }
+                    }
+                    if found.is_none() {
+                        found = cells.iter().find(|&&(at, _)| at == nil).map(|&(_, a)| a);
+                    }
+                    Ok(found.or(first))
+                })(),
+                None => Ok(first),
+            }
         };
         let chosen = match chosen {
             Ok(a) => a,
@@ -1297,6 +1491,104 @@ fn get_object(cx: &mut Cx, cptr: ContextId, out: Out<'_>) -> RResult<()> {
         }
         Ok(())
     })
+}
+
+/// A cached resolved lookup for a [`DispatchEntry`] or [`GroupEntry`]:
+/// holds the winning `(index, function, symbol)` (or `None` for no method)
+/// validated by the top environment's version box (and, when earlier methods
+/// missed or the winner is not in `top`, the defining environment's S3 table
+/// and the enclosure chain's version boxes).
+struct ResolvedDispatch {
+    top: Global,
+    top_box: (Global, u32),
+    table: Option<Global>,
+    table_version: Option<u32>,
+    needs_table: bool,
+    chain: Vec<(Global, u32)>,
+    hit: Option<(usize, Global, Sexp)>,
+}
+
+impl ResolvedDispatch {
+    fn release(self, cx: &mut Cx) {
+        cx.release_global(self.top);
+        cx.release_global(self.top_box.0);
+        if let Some(t) = self.table {
+            cx.release_global(t);
+        }
+        for (b, _) in self.chain {
+            cx.release_global(b);
+        }
+        if let Some((_, f, _)) = self.hit {
+            cx.release_global(f);
+        }
+    }
+}
+
+/// Validate a [`ResolvedDispatch`] entry without running R code or touching
+/// [`MethodMemo`]. Returns `Some(hit)` when valid, `None` when stale or when
+/// an un-skipped frame below `top` must be searched.
+#[inline(always)]
+fn resolved_hit<'g>(
+    cx: &'g Cx,
+    r: &'g ResolvedDispatch,
+    methods: &[Option<Sexp>],
+    shapes: &std::cell::RefCell<Vec<Global>>,
+    callrho: Ref<'g>,
+    defrho: Ref<'g>,
+) -> Option<Option<(usize, Ref<'g>, Sexp)>> {
+    if callrho.sexptype() != ENVSXP {
+        return None;
+    }
+    let top_ref = r.top.bind(cx);
+    let top_sexp = top_ref.sexp();
+    if top_sexp != cx.global_env().sexp() && top_sexp != cx.base_env().sexp() && top_sexp != cx.base_namespace().sexp()
+    {
+        let pkg = symref(cx, syms(cx).package_name).as_sym()?;
+        let still_top = is_package_env(cx, top_ref)
+            || is_namespace_env(cx, top_ref)
+            || env_ref(top_ref).is_some_and(|e| !matches!(cx.frame_binding(e, pkg), Lookup::Unbound));
+        if !still_top {
+            return None;
+        }
+    }
+    if callrho.sexp() != top_sexp {
+        let empty = cx.empty_env().sexp();
+        let mut env = callrho;
+        while env.sexp() != top_sexp {
+            if env.sexp() == empty {
+                return None;
+            }
+            if !passed_for_resolved(cx, env, methods, shapes) {
+                return None;
+            }
+            env = enclos(cx, env);
+        }
+    }
+    if cx.box_version(r.top_box.0.bind(cx)) != r.top_box.1 {
+        return None;
+    }
+    if r.needs_table {
+        let def = if defrho.sexp() == cx.base_env().sexp() {
+            cx.base_namespace()
+        } else if defrho.sexptype() == ENVSXP {
+            defrho
+        } else {
+            return None;
+        };
+        let table = s3_table_now(cx, def)?;
+        if table.map(|t| t.sexp()) != r.table.as_ref().map(|g| g.bind(cx).sexp()) {
+            return None;
+        }
+        if let Some(t) = table
+            && (r.table_version.is_none() || cx.env_version(t) != r.table_version)
+        {
+            return None;
+        }
+        if !r.chain.iter().all(|(b, v)| cx.box_version(b.bind(cx)) == *v) {
+            return None;
+        }
+    }
+    Some(r.hit.as_ref().map(|(i, f, m)| (*i, f.bind(cx), *m)))
 }
 
 /// usemethod's methods for `generic` on an object's classes and the
@@ -1371,19 +1663,54 @@ fn search_methods<'s>(
     }
     let key = dispatch_key(generic, klass.bind(cx));
     type Hit<'s> = Option<(usize, Root<'s>, Sexp)>;
-    let memoized: Option<(Result<Hit<'_>, Vec<Option<Sexp>>>, Root<'_>)> = {
+    let mut old_resolved: Option<Box<ResolvedDispatch>> = None;
+    let memoized: Option<(Result<Hit<'_>, Vec<Option<Sexp>>>, Option<Root<'_>>)> = {
         let memo = prims::state(cx).cond.dispatch_memo.borrow();
-        memo.0.get(key, |e| same_dispatch(cx, e, generic, klass.bind(cx), defrho.bind(cx))).map(|e| {
-            let found = match quick_search(cx, &e.methods, Some(&e.shapes), callrho.bind(cx), defrho.bind(cx)) {
-                Some(f) => Ok(f.map(|(i, v, m)| (i, s.root(cx, v), m))),
-                None => Err(e.methods.clone()),
+        memo.0.get(key, |e| e.hash == key && same_dispatch(cx, e, generic, klass.bind(cx), defrho.bind(cx))).map(|e| {
+            let fast = e
+                .resolved
+                .borrow()
+                .as_deref()
+                .and_then(|r| resolved_hit(cx, r, &e.methods, &e.shapes, callrho.bind(cx), defrho.bind(cx)))
+                .map(|f| f.map(|(i, v, m)| (i, s.root(cx, v), m)));
+            let found = if let Some(f) = fast {
+                Ok(f)
+            } else {
+                let h = e.hits.get();
+                let build_proof = h >= 2;
+                if !build_proof {
+                    e.hits.set(h + 1);
+                }
+                match quick_search_proof(
+                    cx,
+                    &e.methods,
+                    Some(&e.shapes),
+                    callrho.bind(cx),
+                    defrho.bind(cx),
+                    true,
+                    build_proof,
+                ) {
+                    Some((f, proof)) => {
+                        if let Some(new_r) = proof {
+                            old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
+                        }
+                        Ok(f.map(|(i, v, m)| (i, s.root(cx, v), m)))
+                    }
+                    None => Err(e.methods.clone()),
+                }
             };
-            (found, s.root(cx, e.generic_str.bind(cx)))
+            if matches!(found, Ok(None)) {
+                return (found, None);
+            }
+            (found, Some(s.root(cx, e.generic_str.bind(cx))))
         })
     };
+    if let Some(old) = old_resolved {
+        old.release(cx);
+    }
     let (quick, methods, gstr) = match memoized {
-        Some((Ok(f), g)) => (Some(f), None, g),
-        Some((Err(methods), g)) => (None, Some(methods), g),
+        Some((Ok(f), g)) => (Some(f), None, g.unwrap_or_else(|| s.root(cx, cx.nil()))),
+        Some((Err(methods), g)) => (None, Some(methods), g.unwrap_or_else(|| s.root(cx, cx.nil()))),
         None => {
             let (methods, g) = dispatch_methods(cx, s, generic, klass, defrho, key)?;
             let q = quick_search(cx, &methods, None, callrho.bind(cx), defrho.bind(cx));
@@ -1506,6 +1833,22 @@ fn quick_search<'g>(
     callrho: Ref<'g>,
     defrho: Ref<'g>,
 ) -> Option<Option<(usize, Ref<'g>, Sexp)>> {
+    quick_search_proof(cx, methods, shapes, callrho, defrho, true, false).map(|(hit, _)| hit)
+}
+
+/// Like [`quick_search`], also building a [`ResolvedDispatch`] proof when
+/// `build_proof` is set, no un-skipped local frames lie below `top`, and all
+/// checked `MethodMemo` entries are safely cacheable as a single check.
+#[allow(clippy::type_complexity)]
+fn quick_search_proof<'g>(
+    cx: &'g Cx,
+    methods: &[Option<Sexp>],
+    shapes: Option<&std::cell::RefCell<Vec<Global>>>,
+    callrho: Ref<'g>,
+    defrho: Ref<'g>,
+    check_sort_list: bool,
+    build_proof: bool,
+) -> Option<(Option<(usize, Ref<'g>, Sexp)>, Option<ResolvedDispatch>)> {
     // R_LookupMethod's checks: anything else is the full search's to report
     if callrho.sexptype() != ENVSXP {
         return None;
@@ -1536,30 +1879,131 @@ fn quick_search<'g>(
         env = enclos(cx, env);
     }
     let mut table = TableNow::new(def);
+    let can_cache = build_proof && n == 0 && shapes.is_some();
+    let mut all_skipped_nowhere = true;
+    let mut first_nowhere: Option<MethodProof> = None;
     'methods: for (i, &m) in methods.iter().enumerate() {
         // (a signature too long: the full search raises its error)
         let m = m?;
         let sym = symref(cx, m).as_sym()?;
         for f in below[..n].iter().flatten() {
             match frame_function(cx, *f, sym)? {
-                Some(v) if sort_list_kludge(cx, m, v) => continue 'methods,
-                Some(v) => return Some(Some((i, v, m))),
+                Some(v) if check_sort_list && sort_list_kludge(cx, m, v) => continue 'methods,
+                Some(v) => return Some((Some((i, v, m)), None)),
                 None => {}
             }
         }
-        let v = memo_get(cx, sym, top, &mut table)?.unwrap_or(cx.unbound());
-        if is_function(v) && !sort_list_kludge(cx, m, v) {
-            return Some(Some((i, v, m)));
+        let (val, proof) = if can_cache {
+            let (v, p) = memo_get_proof(cx, sym, top, &mut table)?;
+            (v, Some(p))
+        } else {
+            (memo_get(cx, sym, top, &mut table)?, None)
+        };
+        let v = val.unwrap_or(cx.unbound());
+        if is_function(v) && !(check_sort_list && sort_list_kludge(cx, m, v)) {
+            let resolved = proof.and_then(|p| {
+                if !all_skipped_nowhere {
+                    return None;
+                }
+                let mk_global = |s: Sexp| {
+                    // SAFETY: live object held by MethodMemo / top / v, nothing collected.
+                    cx.global(unsafe { Ref::from_sexp(s, cx) })
+                };
+                if i == 0 && p.found == Found::Top {
+                    return Some(ResolvedDispatch {
+                        top: cx.global(top),
+                        top_box: (mk_global(p.top_box.0), p.top_box.1),
+                        table: None,
+                        table_version: None,
+                        needs_table: false,
+                        chain: Vec::new(),
+                        hit: Some((i, cx.global(v), m)),
+                    });
+                }
+                if p.found == Found::Chain && p.table.is_some() {
+                    // A non-function binding in `table` would hide a Chain hit
+                    // without bumping `table_version`.
+                    return None;
+                }
+                let src = first_nowhere.as_ref().unwrap_or(&p);
+                let chain_src = if p.chain.len() > src.chain.len() { &p.chain } else { &src.chain };
+                Some(ResolvedDispatch {
+                    top: cx.global(top),
+                    top_box: (mk_global(p.top_box.0), p.top_box.1),
+                    table: src.table.map(mk_global),
+                    table_version: src.table_version,
+                    needs_table: true,
+                    chain: chain_src.iter().map(|&(b, ver)| (mk_global(b), ver)).collect(),
+                    hit: Some((i, cx.global(v), m)),
+                })
+            });
+            return Some((Some((i, v, m)), resolved));
+        }
+        if let Some(p) = proof {
+            if p.found != Found::Nowhere {
+                all_skipped_nowhere = false;
+            } else if first_nowhere.is_none() {
+                first_nowhere = Some(p);
+            }
         }
     }
-    Some(None)
+    let resolved = if can_cache && all_skipped_nowhere {
+        first_nowhere.map(|src| {
+            let mk_global = |s: Sexp| {
+                // SAFETY: live object held by MethodMemo / top, nothing collected.
+                cx.global(unsafe { Ref::from_sexp(s, cx) })
+            };
+            ResolvedDispatch {
+                top: cx.global(top),
+                top_box: (mk_global(src.top_box.0), src.top_box.1),
+                table: src.table.map(mk_global),
+                table_version: src.table_version,
+                needs_table: true,
+                chain: src.chain.iter().map(|&(b, ver)| (mk_global(b), ver)).collect(),
+                hit: None,
+            }
+        })
+    } else {
+        None
+    };
+    Some((None, resolved))
 }
 
 /// How many shapes a dispatch entry remembers.
 const ENTRY_SHAPES: usize = 4;
 
+/// Whether `env` is a slot frame with no overflow block and no attributes
+/// whose shape has none of `methods` and neither `.packageName` nor
+/// `.__NAMESPACE__.`, remembering the shape in `shapes` (an entry's).
+/// Proves both `passed_by_shape` and `passed_for_methods` in a single check.
+fn passed_for_resolved(
+    cx: &Cx,
+    env: Ref<'_>,
+    methods: &[Option<Sexp>],
+    shapes: &std::cell::RefCell<Vec<Global>>,
+) -> bool {
+    let Some((shape, overflow)) = cx.slot_frame_shape(env) else { return false };
+    if overflow || env.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+        return false;
+    }
+    if shapes.borrow().iter().any(|g| g.bind(cx).sexp() == shape.sexp()) {
+        return true;
+    }
+    let sy = syms(cx);
+    if !shape_lacks(shape, |x| x == sy.package_name || x == sy.namespace || methods.iter().flatten().any(|&m| m == x)) {
+        return false;
+    }
+    let mut l = shapes.borrow_mut();
+    if l.len() < ENTRY_SHAPES {
+        l.push(cx.global(shape));
+    }
+    true
+}
+
 /// Whether `env` is a slot frame with no overflow block whose shape has
-/// none of `methods`, remembering the shape in `shapes` (an entry's).
+/// none of `methods`, remembering the shape in `shapes` (an entry's) only
+/// when it also lacks `.packageName` and `.__NAMESPACE__.` (so
+/// [`passed_for_resolved`] may reuse the same shape list).
 fn passed_for_methods(
     cx: &Cx,
     env: Ref<'_>,
@@ -1576,9 +2020,12 @@ fn passed_for_methods(
     if !shape_lacks(shape, |x| methods.iter().flatten().any(|&m| m == x)) {
         return false;
     }
-    let mut l = shapes.borrow_mut();
-    if l.len() < ENTRY_SHAPES {
-        l.push(cx.global(shape));
+    let sy = syms(cx);
+    if shape_lacks(shape, |x| x == sy.package_name || x == sy.namespace) {
+        let mut l = shapes.borrow_mut();
+        if l.len() < ENTRY_SHAPES {
+            l.push(cx.global(shape));
+        }
     }
     true
 }
@@ -1648,17 +2095,20 @@ fn dispatch_methods<'s>(
     mk_string(cx, generic, gstr)?;
     cx.mark_not_mutable(gstr_r);
     let entry = DispatchEntry {
+        hash: key,
         generic_str: cx.global(gstr_r.bind(cx)),
         generic: generic.to_vec(),
         klass: cx.global(copy_r.bind(cx)),
         def: cx.global(defrho.bind(cx)),
         methods: methods.clone(),
         shapes: std::cell::RefCell::new(Vec::new()),
+        resolved: std::cell::RefCell::new(None),
+        hits: std::cell::Cell::new(0),
     };
     let old = {
         let st = prims::state(cx).cond.clone();
         let mut memo = st.dispatch_memo.borrow_mut();
-        memo.0.put(key, entry, |e| same_dispatch(cx, e, generic, klass.bind(cx), defrho.bind(cx)))
+        memo.0.put(key, entry, |e| e.hash == key && same_dispatch(cx, e, generic, klass.bind(cx), defrho.bind(cx)))
     };
     if let Some(old) = old {
         cx.release_global(old.klass);
@@ -1666,6 +2116,9 @@ fn dispatch_methods<'s>(
         cx.release_global(old.generic_str);
         for g in old.shapes.into_inner() {
             cx.release_global(g);
+        }
+        if let Some(r) = old.resolved.into_inner() {
+            r.release(cx);
         }
     }
     Ok((methods, gstr_r))
@@ -1677,6 +2130,7 @@ fn dispatch_methods<'s>(
 /// attribute reaches it; its elements (CHARSXPs, which never change) are
 /// compared by identity.
 pub struct DispatchEntry {
+    hash: u32,
     generic: Vec<u8>,
     /// `mkString(generic)`, not mutable: the methods' `.Generic`.
     generic_str: Global,
@@ -1686,6 +2140,10 @@ pub struct DispatchEntry {
     methods: Vec<Option<Sexp>>,
     /// Frame shapes that have none of the methods ([`passed_for_methods`]).
     shapes: std::cell::RefCell<Vec<Global>>,
+    /// Last resolved lookup validated by version boxes ([`resolved_hit`]).
+    resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
+    /// Saturated hit counter; `resolved` is only allocated once a site is warm.
+    hits: std::cell::Cell<u8>,
 }
 
 /// The memo of usemethod's methods.
@@ -1693,7 +2151,7 @@ pub struct DispatchMemo(Assoc<DispatchEntry>);
 
 impl Default for DispatchMemo {
     fn default() -> Self {
-        DispatchMemo(Assoc::new(32))
+        DispatchMemo(Assoc::new(64))
     }
 }
 
@@ -1904,6 +2362,67 @@ fn mk_string(cx: &mut Cx, b: &[u8], out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| cx.mk_string(b, robigo_rtcore::Encoding::Native))
 }
 
+/// Shallow-duplicate a call (`LANGSXP`) with `head` as its new `CAR`
+/// (`shallow_duplicate(gcall)` + `SETCAR(newcall, head)`). Fast path for
+/// plain, attribute-less calls with at most 4 arguments; falls back to
+/// `shallow_duplicate` otherwise.
+fn clone_call_with_head(cx: &mut Cx, gcall: Root<'_>, head: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let fast = {
+        let g = gcall.bind(cx);
+        let nil = cx.nil().sexp();
+        if g.sexptype() == LANGSXP
+            && !g.is_object()
+            && !g.is_s4()
+            && !g.rtrace()
+            && g.attrib().is_none_or(|a| a.sexp() == nil)
+        {
+            let mut ok = true;
+            let mut n = 0usize;
+            let mut a = g.as_cons().map_or(cx.nil(), |c| c.cdr());
+            while let Some(c) = a.as_cons() {
+                if n == 4 || c.as_ref().attrib().is_some_and(|at| at.sexp() != nil) {
+                    ok = false;
+                    break;
+                }
+                n += 1;
+                a = c.cdr();
+            }
+            ok && a.sexptype() == NILSXP
+        } else {
+            false
+        }
+    };
+    if fast {
+        return cx.build(out, |cx| {
+            let g = gcall.bind(cx).as_cons().unwrap();
+            let nil = cx.nil().sexp();
+            let head_tag = g.tag().sexp();
+            let mut items: [(Sexp, Sexp); 4] = [(nil, nil); 4];
+            let mut n = 0usize;
+            let mut a = g.cdr();
+            while let Some(c) = a.as_cons() {
+                items[n] = (c.car().sexp(), c.tag().sexp());
+                n += 1;
+                a = c.cdr();
+            }
+            let mut tail = nil;
+            for &(car, tag) in items[..n].iter().rev() {
+                // SAFETY: live parts of the rooted call, `tail` is fresh.
+                tail = unsafe { cx.alloc_node_raw(LISTSXP, car, tail, tag)? };
+            }
+            // SAFETY: rooted `head`, fresh `tail`, live `head_tag`.
+            let h = unsafe { cx.alloc_node_raw(LANGSXP, head.bind(cx).sexp(), tail, head_tag)? };
+            // SAFETY: fresh node of this isolate.
+            Ok(unsafe { Ref::from_sexp(h, cx) })
+        });
+    }
+    let res = out.root();
+    cx.shallow_duplicate(gcall, out)?;
+    // SAFETY: a fresh LANGSXP (rooted) and a symbol: SETCAR.
+    unsafe { res.bind(cx).sexp().set_car(head.bind(cx).sexp()) };
+    Ok(())
+}
+
 /// `dispatchMethod(op, sxp, dotClass, cptr, method, generic, rho,
 /// callrho, defrho)`: the method `sxp` called with the generic's
 /// arguments (`cptr->promargs`) for a copy of the generic's call naming
@@ -1955,9 +2474,7 @@ fn dispatch_method(
         let gcall = s.root(cx, rec.call());
         let newcall = s.out(cx).root();
         let o = newcall.reset(cx);
-        cx.shallow_duplicate(gcall, o)?;
-        // SAFETY: a fresh LANGSXP (rooted) and a symbol: SETCAR.
-        unsafe { newcall.bind(cx).sexp().set_car(method.bind(cx).sexp()) };
+        clone_call_with_head(cx, gcall, method, o)?;
         cx.set_context_callflag(cptr, ctxt::GENERIC);
         // cptr->promargs: a closure method reads the generic's arguments
         // from its record and frame where it can (call::apply_closure_generic);
@@ -2122,6 +2639,19 @@ fn invoke_builtin(
 fn read_s3_vars<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>) -> RResult<[Root<'s>; 6]> {
     let sy = syms(cx);
     let get = |cx: &mut Cx, sym: Sexp| -> RResult<Root<'s>> {
+        if let Some(e) = env_ref(rho.bind(cx))
+            && let Some(y) = symref(cx, sym).as_sym()
+        {
+            match cx.frame_binding(e, y) {
+                Lookup::Unbound => return Ok(s.root(cx, cx.unbound())),
+                Lookup::Bound(b) => {
+                    if let robigo_rtcore::BindingValue::Value(v) = b.get(cx) {
+                        return Ok(s.root(cx, v));
+                    }
+                }
+                Lookup::Special => {}
+            }
+        }
         let sr = s.root(cx, symref(cx, sym));
         let r = s.out(cx).root();
         let o = r.reset(cx);
@@ -2151,48 +2681,67 @@ fn patch_args_by_actuals(
 ) -> RResult<()> {
     let dots = prims::state(cx).syms.dots;
     let missing = cx.missing_arg().sexp();
+    let nil = cx.nil().sexp();
     cx.scope(|cx, s| {
         // Shallow-duplicate supplied arguments
         let list = s.out(cx).root();
         let o = list.reset(cx);
         cx.build(o, |cx| {
-            let mut cells: Vec<(Ref<'_>, Ref<'_>)> = Vec::new();
+            let mut cells: Buf<(Sexp, Sexp)> = Buf::new();
             let mut b = supplied.bind(cx);
             while let Some(c) = b.as_cons() {
-                cells.push((c.car(), c.tag()));
+                cells.push((c.car().sexp(), c.tag().sexp()));
                 b = c.cdr();
             }
-            let mut l = cx.nil();
-            for &(v, t) in cells.iter().rev() {
-                l = match t.as_sym() {
-                    Some(t) => cx.cons_tagged(v, l, t)?,
-                    None => cx.cons(v, l)?,
-                };
+            let mut l = nil;
+            for &(v, t) in cells.as_slice().iter().rev() {
+                // SAFETY: live parts of rooted `supplied`; `l` is fresh.
+                l = unsafe { cx.alloc_node_raw(LISTSXP, v, l, t)? };
             }
-            Ok(l)
+            // SAFETY: fresh pairlist of this isolate.
+            Ok(unsafe { Ref::from_sexp(l, cx) })
         })?;
-        let ftags: Vec<Sexp> = {
-            let mut v = Vec::new();
+        let mut ftags: Buf<Sexp> = Buf::new();
+        {
             let mut f = formals.bind(cx);
             while let Some(c) = f.as_cons() {
-                v.push(c.tag().sexp());
+                ftags.push(c.tag().sexp());
                 f = c.cdr();
             }
-            v
-        };
-        let atags: Vec<Option<Vec<u8>>> = {
-            let mut v = Vec::new();
+        }
+        let mut atags: Buf<Sexp> = Buf::new();
+        let mut any_tag = false;
+        {
             let mut b = list.bind(cx);
             while let Some(c) = b.as_cons() {
-                v.push(c.tag().as_sym().map(|t| t.name_bytes().to_vec()));
+                let t = c.tag().sexp();
+                if t != nil {
+                    any_tag = true;
+                }
+                atags.push(t);
                 b = c.cdr();
             }
-            v
-        };
+        }
+        let ftags = ftags.as_slice();
+        let atags = atags.as_slice();
         let n = atags.len();
         // fstype_t: 0 unmatched, 1 present, 2 missing, 3 local
-        let mut farg = vec![0u8; ftags.len()];
-        let mut argused = vec![0u8; n];
+        let mut farg_inline = [0u8; 8];
+        let mut farg_heap = Vec::new();
+        let farg: &mut [u8] = if ftags.len() <= farg_inline.len() {
+            &mut farg_inline[..ftags.len()]
+        } else {
+            farg_heap.resize(ftags.len(), 0);
+            &mut farg_heap
+        };
+        let mut argused_inline = [0u8; 8];
+        let mut argused_heap = Vec::new();
+        let argused: &mut [u8] = if n <= argused_inline.len() {
+            &mut argused_inline[..n]
+        } else {
+            argused_heap.resize(n, 0);
+            &mut argused_heap
+        };
         let cell = |cx: &Cx, i: usize| -> Sexp {
             let mut b = list.bind(cx).sexp();
             for _ in 0..i {
@@ -2201,7 +2750,6 @@ fn patch_args_by_actuals(
             }
             b
         };
-        let fname = |cx: &Cx, f: Sexp| symref(cx, f).as_sym().unwrap().name_bytes().to_vec();
         // patchArgument: R_MissingArg stays if the formal's binding is
         // R_MissingArg too; else a promise of the formal in cloenv
         let patch = |cx: &mut Cx, i: usize, f: Sexp| -> RResult<u8> {
@@ -2230,35 +2778,42 @@ fn patch_args_by_actuals(
             unsafe { cell(cx, i).set_car(p) };
             Ok(kind)
         };
-        // First pass: exact matches by tag
-        for (fi, &f) in ftags.iter().enumerate() {
-            if f == dots {
-                continue;
+        if any_tag {
+            // First pass: exact matches by tag (symbols are interned)
+            for (fi, &f) in ftags.iter().enumerate() {
+                if f == dots {
+                    continue;
+                }
+                if let Some(bi) = atags.iter().position(|&t| t == f) {
+                    farg[fi] = patch(cx, bi, f)?;
+                    argused[bi] = 2;
+                }
             }
-            let fnm = fname(cx, f);
-            if let Some(bi) = atags.iter().position(|t| t.as_deref() == Some(&fnm[..])) {
-                farg[fi] = patch(cx, bi, f)?;
-                argused[bi] = 2;
-            }
-        }
-        // Second pass: partial matches based on tags
-        let mut seendots = false;
-        for (fi, &f) in ftags.iter().enumerate() {
-            if farg[fi] != 0 {
-                continue;
-            }
-            if f == dots && !seendots {
-                seendots = true;
-                continue;
-            }
-            let fnm = fname(cx, f);
-            let hit = (0..n).find(|&bi| {
-                argused[bi] == 0
-                    && atags[bi].as_ref().is_some_and(|t| if seendots { fnm[..] == t[..] } else { fnm.starts_with(t) })
-            });
-            if let Some(bi) = hit {
-                farg[fi] = patch(cx, bi, f)?;
-                argused[bi] = 1;
+            // Second pass: partial matches based on tags
+            let mut seendots = false;
+            for (fi, &f) in ftags.iter().enumerate() {
+                if farg[fi] != 0 {
+                    continue;
+                }
+                if f == dots && !seendots {
+                    seendots = true;
+                    continue;
+                }
+                let hit = {
+                    let fnm = symref(cx, f).as_sym().unwrap().name_bytes();
+                    (0..n).find(|&bi| {
+                        argused[bi] == 0
+                            && atags[bi] != nil
+                            && symref(cx, atags[bi]).as_sym().is_some_and(|t| {
+                                let tn = t.name_bytes();
+                                if seendots { fnm == tn } else { fnm.starts_with(tn) }
+                            })
+                    })
+                };
+                if let Some(bi) = hit {
+                    farg[fi] = patch(cx, bi, f)?;
+                    argused[bi] = 1;
+                }
             }
         }
         // Third pass: matches based on order
@@ -2268,7 +2823,7 @@ fn patch_args_by_actuals(
                 break;
             } else if farg[fi] == 1 {
                 fi += 1;
-            } else if argused[bi] != 0 || atags[bi].is_some() {
+            } else if argused[bi] != 0 || atags[bi] != nil {
                 bi += 1;
             } else {
                 if farg[fi] == 3 {
@@ -2416,6 +2971,48 @@ fn equal_s3_signature(sig: &[u8], left: &[u8], right: &[u8]) -> bool {
         && &sig[left.len() + 1..] == right
 }
 
+/// Like [`class_elt`], returning a stack-allocated [`robigo_rtcore::NameBuf`]
+/// for ASCII class names (avoiding heap `Vec<u8>` allocations).
+#[inline(always)]
+fn class_elt_buf(cx: &mut Cx, klass: Root<'_>, i: usize) -> RResult<robigo_rtcore::NameBuf> {
+    let k = klass.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
+    if k.is_ascii() {
+        return Ok(robigo_rtcore::NameBuf::new(k.bytes()));
+    }
+    Ok(robigo_rtcore::NameBuf::from(class_elt_slow(cx, klass, i)?))
+}
+
+/// Fast `R_LookupMethod` for a single symbol using [`MethodMemo`], returning
+/// `Some(Some(fn))` on a function hit, `Some(None)` on a proven non-function
+/// miss, or `None` when the full [`lookup_method`] must run.
+fn quick_lookup_one<'g>(cx: &'g Cx, sym: Sym<'g>, callrho: Ref<'g>, defrho: Ref<'g>) -> Option<Option<Ref<'g>>> {
+    if callrho.sexptype() != ENVSXP {
+        return None;
+    }
+    let def = if defrho.sexp() == cx.base_env().sexp() {
+        cx.base_namespace()
+    } else if defrho.sexptype() == ENVSXP {
+        defrho
+    } else {
+        return None;
+    };
+    let top = topenv(cx, None, callrho);
+    let empty = cx.empty_env().sexp();
+    let mut env = callrho;
+    while env.sexp() != top.sexp() {
+        if env.sexp() == empty {
+            return None;
+        }
+        if let Some(v) = frame_function(cx, env, sym)? {
+            return Some(Some(v));
+        }
+        env = enclos(cx, env);
+    }
+    let mut table = TableNow::new(def);
+    let v = memo_get(cx, sym, top, &mut table)?.unwrap_or(cx.unbound());
+    Some(is_function(v).then_some(v))
+}
+
 /// `do_nextmethod(call, op, args, env)`: `.Internal(NextMethod(generic,
 /// object, ...))`.
 // R: objects.c:do_nextmethod
@@ -2453,13 +3050,14 @@ pub fn do_nextmethod(
             return Err(cx.error("'NextMethod' called from outside a function"));
         };
         let ccall = s.root(cx, cx.context(cptr).unwrap().call());
+        // eg get("print.ts")(1) or do.call()
+        let Some(ccall_head_ref) = ccall.bind(cx).as_cons().map(|c| c.car()).filter(|h| h.sexptype() == SYMSXP) else {
+            return Err(cx.error("'NextMethod' called from an anonymous function"));
+        };
+        let ccall_head = s.root(cx, ccall_head_ref);
         let newcall = s.out(cx).root();
         let o = newcall.reset(cx);
-        cx.shallow_duplicate(ccall, o)?;
-        // eg get("print.ts")(1) or do.call()
-        if ccall.bind(cx).as_cons().map(|c| c.car().sexptype()) != Some(SYMSXP) {
-            return Err(cx.error("'NextMethod' called from an anonymous function"));
-        }
+        clone_call_with_head(cx, ccall, ccall_head, o)?;
         let [generic, group, klass, method, callenv, defenv] = read_s3_vars(cx, s, sysp)?;
         // Find dispatching environments
         let callenv = if callenv.bind(cx).sexptype() == PROMSXP {
@@ -2512,10 +3110,32 @@ pub fn do_nextmethod(
             .and_then(|c| c.cdr().as_cons())
             .map(|c| c.car());
         if third.map(|t| t.sexp()) == Some(dots_sym) {
-            let dsym = s.root(cx, symref(cx, dots_sym));
-            let t = s.out(cx).root();
-            let o = t.reset(cx);
-            find_var_in_frame(cx, env, dsym, o)?;
+            let t = {
+                let mut fast = None;
+                if let Some(e) = env_ref(env.bind(cx))
+                    && let Some(y) = symref(cx, dots_sym).as_sym()
+                {
+                    match cx.frame_binding(e, y) {
+                        Lookup::Unbound => fast = Some(s.root(cx, cx.unbound())),
+                        Lookup::Bound(b) => {
+                            if let robigo_rtcore::BindingValue::Value(v) = b.get(cx) {
+                                fast = Some(s.root(cx, v));
+                            }
+                        }
+                        Lookup::Special => {}
+                    }
+                }
+                match fast {
+                    Some(r) => r,
+                    None => {
+                        let dsym = s.root(cx, symref(cx, dots_sym));
+                        let r = s.out(cx).root();
+                        let o = r.reset(cx);
+                        find_var_in_frame(cx, env, dsym, o)?;
+                        r
+                    }
+                }
+            };
             let tv = t.bind(cx);
             if tv.sexptype() != NILSXP && tv.sexp() != cx.missing_arg().sexp() {
                 // SET_TYPEOF(t, LISTSXP): the `...` list as a pairlist (a
@@ -2585,22 +3205,26 @@ pub fn do_nextmethod(
             return Err(cx.error("generic function not specified"));
         }
         // sg = translateChar(STRING_ELT(generic, 0))
-        let sg = class_elt(cx, generic, 0)?;
+        let sg = class_elt_buf(cx, generic, 0)?;
         // determine whether we are in a Group dispatch
         let (group, basename) = if group.bind(cx).sexp() == unbound {
-            (s.root(cx, cx.blank_scalar_string()), sg.clone())
+            (s.root(cx, cx.blank_scalar_string()), robigo_rtcore::NameBuf::new(&sg[..]))
         } else {
             let gr = group.bind(cx);
             let Some(gs) = gr.as_vector::<Char<'_>>().filter(|v| gr.sexptype() == STRSXP && v.len() == 1) else {
                 return Err(cx.error("invalid 'group' argument found in 'NextMethod'"));
             };
             // sb = translateChar(STRING_ELT(basename, 0))
-            let base = if gs.get(0).bytes().is_empty() { sg.clone() } else { class_elt(cx, group, 0)? };
+            let base = if gs.get(0).bytes().is_empty() {
+                robigo_rtcore::NameBuf::new(&sg[..])
+            } else {
+                class_elt_buf(cx, group, 0)?
+            };
             (group, base)
         };
         // Find the method currently being invoked and jump over the
         // current call
-        let b: Vec<u8> = if method.bind(cx).sexp() != unbound {
+        let b: robigo_rtcore::NameBuf = if method.bind(cx).sexp() != unbound {
             let mv = method.bind(cx);
             if mv.sexptype() != STRSXP {
                 return Err(cx.error("wrong value for .Method"));
@@ -2608,10 +3232,10 @@ pub fn do_nextmethod(
             let nm = mv.len().unwrap_or(0);
             // b = translateChar(STRING_ELT(method, i))
             let mut i = 0;
-            let mut b = Vec::new();
+            let mut b = robigo_rtcore::NameBuf::new(b"");
             while i < nm {
-                b = class_elt(cx, method, i)?;
-                if !b.is_empty() {
+                b = class_elt_buf(cx, method, i)?;
+                if !b[..].is_empty() {
                     break;
                 }
                 i += 1;
@@ -2620,8 +3244,8 @@ pub fn do_nextmethod(
             // method is the same or absent
             let mut incompatible = false;
             for j in i..nm {
-                let bb = class_elt(cx, method, j)?;
-                if !bb.is_empty() && bb != b {
+                let bb = class_elt_buf(cx, method, j)?;
+                if !bb[..].is_empty() && bb[..] != b[..] {
                     incompatible = true;
                 }
             }
@@ -2630,14 +3254,14 @@ pub fn do_nextmethod(
             }
             b
         } else {
-            ccall.bind(cx).as_cons().unwrap().car().as_sym().unwrap().name_bytes().to_vec()
+            robigo_rtcore::NameBuf::new(ccall_head.bind(cx).as_sym().unwrap().name_bytes())
         };
         let nk = klass.bind(cx).len().unwrap_or(0);
         let mut j = 0;
         let mut found = false;
         while j < nk {
-            let sk = class_elt(cx, klass, j)?;
-            if equal_s3_signature(&b, &basename, &sk) {
+            let sk = class_elt_buf(cx, klass, j)?;
+            if equal_s3_signature(&b[..], &basename[..], &sk[..]) {
                 found = true;
                 break;
             }
@@ -2654,38 +3278,97 @@ pub fn do_nextmethod(
         let nextfun = s.out(cx).root();
         let mut sig: Option<Root<'_>> = None;
         let mut i = j;
+        let same_base = basename[..] == sg[..];
         while i < nk {
-            let sk = class_elt(cx, klass, i)?;
-            let ns = install_s3_signature(cx, s, &sg, &sk)?;
-            let o = nextfun.reset(cx);
-            lookup_method(cx, ns, env, callenv, defenv, o)?;
+            let sk = class_elt_buf(cx, klass, i)?;
+            let ns = install_s3_signature(cx, s, &sg[..], &sk[..])?;
             sig = Some(ns);
-            if is_function(nextfun.bind(cx)) {
-                if crate::witness::enabled(cx) {
-                    crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+            let quick = ns
+                .bind(cx)
+                .as_sym()
+                .and_then(|sym| quick_lookup_one(cx, sym, callenv.bind(cx), defenv.bind(cx)))
+                .map(|opt| opt.map(|v| v.sexp()));
+            match quick {
+                Some(Some(v)) => {
+                    let o = nextfun.reset(cx);
+                    // SAFETY: live function held by env/memo, nothing collected.
+                    o.set(cx, unsafe { Ref::from_sexp(v, cx) });
+                    if crate::witness::enabled(cx) {
+                        crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                    }
+                    break;
                 }
-                break;
+                Some(None) => {
+                    if same_base {
+                        i += 1;
+                        continue;
+                    }
+                }
+                None => {
+                    let o = nextfun.reset(cx);
+                    lookup_method(cx, ns, env, callenv, defenv, o)?;
+                    if is_function(nextfun.bind(cx)) {
+                        if crate::witness::enabled(cx) {
+                            crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                        }
+                        break;
+                    }
+                }
             }
             // if not Generic.foo, look for Group.foo (GNU R's test of
             // `group != R_UnboundValue` always holds here: an unbound
             // .Group became the blank string above)
-            let ns = install_s3_signature(cx, s, &basename, &sk)?;
-            let o = nextfun.reset(cx);
-            lookup_method(cx, ns, env, callenv, defenv, o)?;
+            let ns = install_s3_signature(cx, s, &basename[..], &sk[..])?;
             sig = Some(ns);
-            if is_function(nextfun.bind(cx)) {
-                if crate::witness::enabled(cx) {
-                    crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+            let quick = ns
+                .bind(cx)
+                .as_sym()
+                .and_then(|sym| quick_lookup_one(cx, sym, callenv.bind(cx), defenv.bind(cx)))
+                .map(|opt| opt.map(|v| v.sexp()));
+            match quick {
+                Some(Some(v)) => {
+                    let o = nextfun.reset(cx);
+                    // SAFETY: live function held by env/memo, nothing collected.
+                    o.set(cx, unsafe { Ref::from_sexp(v, cx) });
+                    if crate::witness::enabled(cx) {
+                        crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                    }
+                    break;
                 }
-                break;
+                Some(None) => {}
+                None => {
+                    let o = nextfun.reset(cx);
+                    lookup_method(cx, ns, env, callenv, defenv, o)?;
+                    if is_function(nextfun.bind(cx)) {
+                        if crate::witness::enabled(cx) {
+                            crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
+                        }
+                        break;
+                    }
+                }
             }
             i += 1;
         }
         if !is_function(nextfun.bind(cx)) {
-            let ns = install_s3_signature(cx, s, &sg, b"default")?;
-            let o = nextfun.reset(cx);
-            lookup_method(cx, ns, env, callenv, defenv, o)?;
+            let ns = install_s3_signature(cx, s, &sg[..], b"default")?;
             sig = Some(ns);
+            let quick = ns
+                .bind(cx)
+                .as_sym()
+                .and_then(|sym| quick_lookup_one(cx, sym, callenv.bind(cx), defenv.bind(cx)))
+                .map(|opt| opt.map(|v| v.sexp()));
+            match quick {
+                Some(Some(v)) => {
+                    let o = nextfun.reset(cx);
+                    // SAFETY: live function held by env/memo, nothing collected.
+                    o.set(cx, unsafe { Ref::from_sexp(v, cx) });
+                }
+                Some(None) => {}
+                None => {
+                    let o = nextfun.reset(cx);
+                    lookup_method(cx, ns, env, callenv, defenv, o)?;
+                }
+            }
             if crate::witness::enabled(cx) && is_function(nextfun.bind(cx)) {
                 crate::witness::method_found(cx, ns.bind(cx), nextfun.bind(cx));
             }
@@ -2695,7 +3378,7 @@ pub fn do_nextmethod(
             if !is_function(nextfun.bind(cx)) {
                 let t = s.out(cx).root();
                 let o = t.reset(cx);
-                cx.build(o, |cx| Ok(cx.install(&sg)?.as_ref()))?;
+                cx.build(o, |cx| Ok(cx.install(&sg[..])?.as_ref()))?;
                 let o = nextfun.reset(cx);
                 cx.find_var(t, env, o)?;
                 if nextfun.bind(cx).sexptype() == PROMSXP {
@@ -2730,7 +3413,7 @@ pub fn do_nextmethod(
                         }
                         let prim = match v.bind(cx).sexptype() {
                             BUILTINSXP | SPECIALSXP => v.bind(cx),
-                            CLOSXP => primitive_named(cx, &String::from_utf8_lossy(&sg)),
+                            CLOSXP => primitive_named(cx, &String::from_utf8_lossy(&sg[..])),
                             _ => cx.nil(),
                         };
                         if prim.sexptype() == NILSXP {
@@ -2749,7 +3432,6 @@ pub fn do_nextmethod(
         string_suffix(cx, klass, i.min(nk), o)?;
         // It is possible that if a method was called directly that
         // 'method' is unset
-        let sig_name = sig.bind(cx).as_sym().unwrap().name_bytes().to_vec();
         let method = if method.bind(cx).sexp() != unbound {
             // for Ops we need `method' to be a vector
             let m = s.out(cx).root();
@@ -2757,7 +3439,7 @@ pub fn do_nextmethod(
             cx.build(o, |cx| {
                 let mv = method.bind(cx).as_vector::<Char<'_>>().unwrap();
                 let mut v = cx.alloc_vector::<Char<'_>>(mv.len())?;
-                let sn = cx.mk_char(&sig_name, Encoding::Native)?;
+                let sn = sig.bind(cx).as_sym().unwrap().name(cx);
                 for j in 0..mv.len() {
                     v.set(j, if mv.get(j).bytes().is_empty() { mv.get(j) } else { sn });
                 }
@@ -2767,7 +3449,11 @@ pub fn do_nextmethod(
         } else {
             let m = s.out(cx).root();
             let o = m.reset(cx);
-            mk_string(cx, &sig_name, o)?;
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                v.set(0, sig.bind(cx).as_sym().unwrap().name(cx));
+                Ok(v.finish().into())
+            })?;
             m
         };
         let newvars = create_s3_vars(generic, group, s_class, method, callenv, defenv);
@@ -2855,19 +3541,20 @@ fn promise_values<'s>(
     })?;
     // IF_PROMSXP_SET_PRVALUE: the first (DispatchOrEval) or every
     // (DispatchGroup) promise's value is its argument
-    let cells: Vec<Root<'_>> = {
-        let mut v = Vec::new();
+    let mut cells: Buf<Root<'_>> = Buf::new();
+    {
         let mut l = r.bind(cx);
+        let mut i = 0;
         while let Some(c) = l.as_cons() {
-            v.push(c.car());
+            if i > 0 && !set_all {
+                break;
+            }
+            cells.push(s.root(cx, c.car()));
             l = c.cdr();
+            i += 1;
         }
-        v.into_iter().map(|p| s.root(cx, p)).collect()
-    };
-    for (i, p) in cells.iter().enumerate() {
-        if i > 0 && !set_all {
-            break;
-        }
+    }
+    for (i, p) in cells.as_slice().iter().enumerate() {
         cx.set_promise_value(*p, args.root(i));
     }
     Ok(r)
@@ -2942,14 +3629,14 @@ fn dispatch_or_eval<'o>(
         let resr = res.root();
         let mut hit = false;
         let mut no_on_exit = |_: &mut Cx, _: Root<'_>, _: Root<'_>| -> RResult<()> { Ok(()) };
-        let gname = generic.as_bytes().to_vec();
+        let gname = generic.as_bytes();
         cx.function_context(&spec, res, &mut no_on_exit, |cx, id, o| {
             cx.scope(|cx, s2| {
                 let r = s2.out(cx).root();
                 let oo = r.reset(cx);
                 // under DispatchOrEval's PROTECT(x), PROTECT(pargs),
                 // PROTECT(rho1) (robigo_rtcore's ppacct)
-                hit = cx.with_pp_excess(3, |cx| usemethod(cx, &gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
+                hit = cx.with_pp_excess(3, |cx| usemethod(cx, gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
                 if hit {
                     o.set(cx, r.bind(cx));
                 } else {
@@ -2979,24 +3666,90 @@ fn class_for_group<'g>(cx: &'g Cx, x: Ref<'g>) -> Ref<'g> {
     get_attrib(x, syms(cx).class_attr).unwrap_or(cx.nil())
 }
 
+/// `DispatchGroup`'s memoized methods for one `(generic, group, all-ASCII class vector)`:
+/// the symbols `findmethod` tried up to the winning method (or all `2 * n` when
+/// `complete`), plus cached `CHARSXP`s for `.Generic`/`.Group` and a
+/// version-box-validated [`ResolvedDispatch`].
+pub struct GroupEntry {
+    hash: u32,
+    generic: &'static str,
+    group: &'static str,
+    generic_char: Option<Global>,
+    group_char: Option<Global>,
+    klass: Global,
+    methods: Vec<Option<Sexp>>,
+    complete: bool,
+    shapes: std::cell::RefCell<Vec<Global>>,
+    resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
+    hits: std::cell::Cell<u8>,
+}
+
+/// The memo of `DispatchGroup`'s `findmethod` lookups.
+pub struct GroupMemo(Assoc<GroupEntry>);
+
+impl Default for GroupMemo {
+    fn default() -> Self {
+        GroupMemo(Assoc::new(64))
+    }
+}
+
+fn group_key(generic: &str, group: &str, klass: Ref<'_>) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    let mut eat = |b: &[u8]| {
+        for &c in b.iter().chain(b"\0") {
+            h = (h ^ u32::from(c)).wrapping_mul(0x0100_0193);
+        }
+    };
+    eat(generic.as_bytes());
+    eat(group.as_bytes());
+    if let Some(k) = klass.as_vector::<Char<'_>>() {
+        for i in 0..k.len() {
+            eat(k.get(i).bytes());
+        }
+    }
+    h
+}
+
+fn same_group(cx: &Cx, e: &GroupEntry, generic: &str, group: &str, klass: Ref<'_>) -> bool {
+    if e.generic != generic || e.group != group {
+        return false;
+    }
+    let (Some(a), Some(b)) = (e.klass.bind(cx).as_vector::<Char<'_>>(), klass.as_vector::<Char<'_>>()) else {
+        return false;
+    };
+    a.len() == b.len() && (0..a.len()).all(|i| a.get(i).as_ref().sexp() == b.get(i).as_ref().sexp())
+}
+
+/// Result of [`findmethod`]: `(method_sym, func, is_group, which_class, generic_char, group_char)`.
+type GroupHit<'s> = (Root<'s>, Root<'s>, bool, usize, Option<Root<'s>>, Option<Root<'s>>);
+
 /// `findmethod(Class, group, generic, ...)`: for each class in turn, the
-/// generic's method, then the group's. (method symbol, function, group
-/// string (None: the blank string), which class).
+/// generic's method, then the group's. All-ASCII class vectors are memoized
+/// via [`GroupMemo`] and [`ResolvedDispatch`], interning only signatures
+/// actually reached; non-ASCII classes run sequentially for locale safety.
+/// Returns `(hit, ran_code)` where `ran_code` is false when answered purely
+/// from the memo without running R code.
 // R: eval.c:findmethod
-#[allow(clippy::type_complexity)]
 fn findmethod<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
     klass: Root<'_>,
-    group: &str,
-    generic: &str,
+    group: &'static str,
+    generic: &'static str,
     rho: Root<'_>,
-) -> RResult<Option<(Root<'s>, Root<'s>, bool, usize)>> {
-    let n = klass.bind(cx).len().unwrap_or(0);
-    if klass.bind(cx).sexptype() != STRSXP {
-        return Ok(None);
-    }
-    let base = s.root(cx, cx.base_env());
+) -> RResult<(Option<GroupHit<'s>>, bool)> {
+    let (n, all_ascii) = {
+        let kv = klass.bind(cx);
+        let Some(v) = kv.as_vector::<Char<'_>>().filter(|_| kv.sexptype() == STRSXP) else {
+            return Ok((None, false));
+        };
+        let n = v.len();
+        if n == 0 {
+            return Ok((None, false));
+        }
+        let ascii = (0..n).all(|i| v.get(i).is_ascii());
+        (n, ascii)
+    };
     if crate::dispatch_log::enabled() {
         crate::dispatch_log::note(
             cx,
@@ -3008,30 +3761,159 @@ fn findmethod<'s>(
             rho.bind(cx),
         );
     }
-    for which in 0..n {
-        let ss = class_elt(cx, klass, which)?;
-        let meth = install_s3_signature(cx, s, generic.as_bytes(), &ss)?;
-        let sxp = s.out(cx).root();
-        let o = sxp.reset(cx);
-        lookup_method(cx, meth, rho, rho, base, o)?;
-        if is_function(sxp.bind(cx)) {
-            if crate::witness::enabled(cx) {
-                crate::witness::method_found(cx, meth.bind(cx), sxp.bind(cx));
-            }
-            return Ok(Some((meth, sxp, false, which)));
+    let key = if all_ascii { group_key(generic, group, klass.bind(cx)) } else { 0 };
+    if all_ascii {
+        let base_ns = cx.base_namespace();
+        let mut old_resolved: Option<Box<ResolvedDispatch>> = None;
+        let memo_res: Option<Option<GroupHit<'_>>> = {
+            let memo = prims::state(cx).cond.group_memo.borrow();
+            memo.0.get(key, |e| e.hash == key && same_group(cx, e, generic, group, klass.bind(cx))).and_then(|e| {
+                let fast = e
+                    .resolved
+                    .borrow()
+                    .as_deref()
+                    .and_then(|r| resolved_hit(cx, r, &e.methods, &e.shapes, rho.bind(cx), base_ns))
+                    .map(|f| f.map(|(i, v, m)| (i, s.root(cx, v), m)));
+                let quick = if let Some(f) = fast {
+                    Some(f)
+                } else {
+                    let h = e.hits.get();
+                    let build_proof = h >= 2;
+                    if !build_proof {
+                        e.hits.set(h + 1);
+                    }
+                    quick_search_proof(cx, &e.methods, Some(&e.shapes), rho.bind(cx), base_ns, false, build_proof).map(
+                        |(f, proof)| {
+                            if let Some(new_r) = proof {
+                                old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
+                            }
+                            f.map(|(i, v, m)| (i, s.root(cx, v), m))
+                        },
+                    )
+                };
+                match quick {
+                    Some(Some((idx, sxp, m))) => {
+                        let meth = s.root(cx, symref(cx, m));
+                        let gc = e.generic_char.as_ref().map(|g| s.root(cx, g.bind(cx)));
+                        let grc = e.group_char.as_ref().map(|g| s.root(cx, g.bind(cx)));
+                        Some(Some((meth, sxp, idx % 2 == 1, idx / 2, gc, grc)))
+                    }
+                    Some(None) if e.complete => Some(None),
+                    _ => None,
+                }
+            })
+        };
+        if let Some(old) = old_resolved {
+            old.release(cx);
         }
-        let meth = install_s3_signature(cx, s, group.as_bytes(), &ss)?;
-        let sxp = s.out(cx).root();
-        let o = sxp.reset(cx);
-        lookup_method(cx, meth, rho, rho, base, o)?;
-        if is_function(sxp.bind(cx)) {
-            if crate::witness::enabled(cx) {
+        if let Some(hit) = memo_res {
+            if let Some((ref meth, ref sxp, _, _, _, _)) = hit
+                && crate::witness::enabled(cx)
+            {
                 crate::witness::method_found(cx, meth.bind(cx), sxp.bind(cx));
             }
-            return Ok(Some((meth, sxp, true, which)));
+            return Ok((hit, false));
         }
     }
-    Ok(None)
+    let base = s.root(cx, cx.base_env());
+    let mut tried: Vec<Option<Sexp>> = Vec::new();
+    let mut found: Option<(Root<'_>, Root<'_>, bool, usize)> = None;
+    for which in 0..n {
+        let ss = class_elt_buf(cx, klass, which)?;
+        let meth = install_s3_signature(cx, s, generic.as_bytes(), &ss[..])?;
+        if all_ascii {
+            tried.push(Some(meth.bind(cx).sexp()));
+        }
+        let sxp = s.out(cx).root();
+        let o = sxp.reset(cx);
+        lookup_method(cx, meth, rho, rho, base, o)?;
+        if is_function(sxp.bind(cx)) {
+            found = Some((meth, sxp, false, which));
+            break;
+        }
+        let meth = install_s3_signature(cx, s, group.as_bytes(), &ss[..])?;
+        if all_ascii {
+            tried.push(Some(meth.bind(cx).sexp()));
+        }
+        let sxp = s.out(cx).root();
+        let o = sxp.reset(cx);
+        lookup_method(cx, meth, rho, rho, base, o)?;
+        if is_function(sxp.bind(cx)) {
+            found = Some((meth, sxp, true, which));
+            break;
+        }
+    }
+    let mut cached_chars: Option<(Root<'_>, Root<'_>)> = None;
+    if all_ascii {
+        let copy = s.out(cx);
+        let copy_r = copy.root();
+        cx.build(copy, |cx| {
+            let k = klass.bind(cx).as_vector::<Char<'_>>().unwrap();
+            let mut v = cx.alloc_vector::<Char<'_>>(k.len())?;
+            for i in 0..k.len() {
+                v.set(i, k.get(i));
+            }
+            Ok(v.finish().into())
+        })?;
+        let (generic_char, group_char) = if found.is_some() {
+            let gchar = s.out(cx);
+            let gchar_r = gchar.root();
+            cx.build(gchar, |cx| Ok(cx.mk_char(generic.as_bytes(), Encoding::Native)?.as_ref()))?;
+            let grchar = s.out(cx);
+            let grchar_r = grchar.root();
+            cx.build(grchar, |cx| Ok(cx.mk_char(group.as_bytes(), Encoding::Native)?.as_ref()))?;
+            cached_chars = Some((gchar_r, grchar_r));
+            (Some(cx.global(gchar_r.bind(cx))), Some(cx.global(grchar_r.bind(cx))))
+        } else {
+            (None, None)
+        };
+        let entry = GroupEntry {
+            hash: key,
+            generic,
+            group,
+            generic_char,
+            group_char,
+            klass: cx.global(copy_r.bind(cx)),
+            methods: tried,
+            complete: found.is_none(),
+            shapes: std::cell::RefCell::new(Vec::new()),
+            resolved: std::cell::RefCell::new(None),
+            hits: std::cell::Cell::new(0),
+        };
+        let old = {
+            let st = prims::state(cx).cond.clone();
+            let mut memo = st.group_memo.borrow_mut();
+            memo.0.put(key, entry, |e| e.hash == key && same_group(cx, e, generic, group, klass.bind(cx)))
+        };
+        if let Some(old) = old {
+            if let Some(g) = old.generic_char {
+                cx.release_global(g);
+            }
+            if let Some(g) = old.group_char {
+                cx.release_global(g);
+            }
+            cx.release_global(old.klass);
+            for g in old.shapes.into_inner() {
+                cx.release_global(g);
+            }
+            if let Some(r) = old.resolved.into_inner() {
+                r.release(cx);
+            }
+        }
+    }
+    match found {
+        Some((meth, sxp, is_group, which)) => {
+            if crate::witness::enabled(cx) {
+                crate::witness::method_found(cx, meth.bind(cx), sxp.bind(cx));
+            }
+            let (gc, grc) = match cached_chars {
+                Some((g, gr)) => (Some(g), Some(gr)),
+                None => (None, None),
+            };
+            Ok((Some((meth, sxp, is_group, which, gc, grc)), true))
+        }
+        None => Ok((None, true)),
+    }
 }
 
 /// `R_chooseOpsMethod(x, y, mx, my, call, rev, rho)`: call
@@ -3193,14 +4075,18 @@ fn dispatch_group<'o>(
         return Ok(Dispatched::Default(out));
     }
     let r = cx.scope(|cx, s| {
-        let lclass = s.root(cx, class_for_group(cx, args.get(cx, 0)));
-        let rclass = if nargs == 2 { s.root(cx, class_for_group(cx, args.get(cx, 1))) } else { s.root(cx, cx.nil()) };
-        let lm = findmethod(cx, s, lclass, group, generic, rho)?;
-        let rm = if nargs == 2 { findmethod(cx, s, rclass, group, generic, rho)? } else { None };
-        let (meth, sxp, is_group, which, klass) = match (lm, rm) {
+        let l_is_obj = obj(cx, 0);
+        let r_is_obj = nargs == 2 && obj(cx, 1);
+        let lclass = if l_is_obj { s.root(cx, class_for_group(cx, args.get(cx, 0))) } else { s.root(cx, cx.nil()) };
+        let rclass = if r_is_obj { s.root(cx, class_for_group(cx, args.get(cx, 1))) } else { s.root(cx, cx.nil()) };
+        let (lm, l_ran) = if l_is_obj { findmethod(cx, s, lclass, group, generic, rho)? } else { (None, false) };
+        let (rm, r_ran) = if r_is_obj { findmethod(cx, s, rclass, group, generic, rho)? } else { (None, false) };
+        let both_found = lm.is_some() && rm.is_some();
+        let any_ran_code = l_ran || r_ran;
+        let (meth, sxp, is_group, which, klass, g_char, gr_char) = match (lm, rm) {
             (None, None) => return Ok(None),
-            (Some(l), None) => (l.0, l.1, l.2, l.3, lclass),
-            (None, Some(r)) => (r.0, r.1, r.2, r.3, rclass),
+            (Some(l), None) => (l.0, l.1, l.2, l.3, lclass, l.4, l.5),
+            (None, Some(r)) => (r.0, r.1, r.2, r.3, rclass, r.4, r.5),
             (Some(l), Some(r)) => {
                 if l.1.bind(cx).sexp() != r.1.bind(cx).sexp() {
                     let lname = l.0.bind(cx).as_sym().unwrap().name_bytes().to_vec();
@@ -3209,9 +4095,9 @@ fn dispatch_group<'o>(
                     let rn: &[u8] = &rname;
                     let ln: &[u8] = &lname;
                     if rn == b"Ops.difftime" && matches!(ln, b"+.POSIXt" | b"-.POSIXt" | b"+.Date" | b"-.Date") {
-                        (l.0, l.1, l.2, l.3, lclass)
+                        (l.0, l.1, l.2, l.3, lclass, l.4, l.5)
                     } else if ln == b"Ops.difftime" && matches!(rn, b"+.POSIXt" | b"+.Date") {
-                        (r.0, r.1, r.2, r.3, rclass)
+                        (r.0, r.1, r.2, r.3, rclass, r.4, r.5)
                     } else {
                         // R: eval.c:4446 (16 + 1 + 2 + 4: cloenv, bitwise nums/NAs, attr order; ignore bytecode/srcref)
                         let flags = robigo_rtbuiltins::identical::IDENT_USE_CLOENV
@@ -3222,14 +4108,14 @@ fn dispatch_group<'o>(
                             robigo_rtbuiltins::identical::compute_identical(cx, l.1.bind(cx), r.1.bind(cx), flags)
                                 .map_err(|ny| robigo_rtbuiltins::util::not_yet(cx, None, ny.0))?;
                         if same {
-                            (l.0, l.1, l.2, l.3, lclass)
+                            (l.0, l.1, l.2, l.3, lclass, l.4, l.5)
                         } else {
                             let x_arg = args.root(0);
                             let y_arg = args.root(1);
                             if choose_ops_method(cx, x_arg, y_arg, l.1, r.1, call, false, rho)? {
-                                (l.0, l.1, l.2, l.3, lclass)
+                                (l.0, l.1, l.2, l.3, lclass, l.4, l.5)
                             } else if choose_ops_method(cx, y_arg, x_arg, r.1, l.1, call, true, rho)? {
-                                (r.0, r.1, r.2, r.3, rclass)
+                                (r.0, r.1, r.2, r.3, rclass, r.4, r.5)
                             } else {
                                 let msg = format!(
                                     "Incompatible methods (\"{}\", \"{}\") for \"{generic}\"",
@@ -3242,48 +4128,57 @@ fn dispatch_group<'o>(
                         }
                     }
                 } else {
-                    (l.0, l.1, l.2, l.3, lclass)
+                    (l.0, l.1, l.2, l.3, lclass, l.4, l.5)
                 }
             }
         };
         // we either have a group method or a class method
-        let dispatch_class = class_elt(cx, klass, which)?;
+        let mut hits_inline = [false; 2];
+        let mut hits_heap = Vec::new();
+        let hits: &mut [bool] = if nargs <= 2 {
+            &mut hits_inline[..nargs]
+        } else {
+            hits_heap.resize(nargs, false);
+            &mut hits_heap
+        };
+        if !any_ran_code && !both_found && nargs <= 2 && (nargs == 1 || (!r_is_obj || !l_is_obj)) {
+            if nargs >= 1 {
+                hits[0] = l_is_obj && klass.bind(cx).sexp() == lclass.bind(cx).sexp();
+            }
+            if nargs == 2 {
+                hits[1] = r_is_obj && klass.bind(cx).sexp() == rclass.bind(cx).sexp();
+            }
+        } else {
+            let dispatch_class = class_elt_buf(cx, klass, which)?;
+            for (i, slot) in hits.iter_mut().enumerate() {
+                let t = class_for_group(cx, args.get(cx, i));
+                let Some(tv) = t.as_vector::<Char<'_>>().filter(|_| t.sexptype() == STRSXP) else {
+                    continue;
+                };
+                for k in 0..tv.len() {
+                    let c = tv.get(k);
+                    let eq = if c.is_ascii() {
+                        c.bytes() == &dispatch_class[..]
+                    } else if c == cx.na_string() {
+                        &dispatch_class[..] == b"NA"
+                    } else {
+                        match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) {
+                            Ok(b) => *b == dispatch_class[..],
+                            Err(e) => return Err(cx.error(&e.to_string())),
+                        }
+                    };
+                    if eq {
+                        *slot = true;
+                        break;
+                    }
+                }
+            }
+        }
         let m = s.out(cx).root();
         let o = m.reset(cx);
-        let mname = meth.bind(cx).as_sym().unwrap().name_bytes().to_vec();
-        // stringPositionTr(lclass, dispatchClassName) for each argument:
-        // its classes translated in turn up to the first equal one
-        let hits: Result<Vec<bool>, String> = {
-            let cx = &*cx;
-            (0..nargs)
-                .map(|i| {
-                    let t = class_for_group(cx, args.get(cx, i));
-                    let Some(tv) = t.as_vector::<Char<'_>>().filter(|_| t.sexptype() == STRSXP) else {
-                        return Ok(false);
-                    };
-                    for k in 0..tv.len() {
-                        let c = tv.get(k);
-                        let b = if c == cx.na_string() {
-                            std::borrow::Cow::Borrowed(&b"NA"[..])
-                        } else {
-                            robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
-                                .map_err(|e| e.to_string())?
-                        };
-                        if *b == dispatch_class[..] {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                })
-                .collect()
-        };
-        let hits = match hits {
-            Ok(h) => h,
-            Err(m) => return Err(cx.error(&m)),
-        };
         cx.build(o, |cx| {
             let mut v = cx.alloc_vector::<Char<'_>>(nargs)?;
-            let mn = cx.mk_char(&mname, Encoding::Native)?;
+            let mn = meth.bind(cx).as_sym().unwrap().name(cx);
             for (i, &hit) in hits.iter().enumerate() {
                 v.set(i, if hit { mn } else { cx.blank_string() });
             }
@@ -3291,10 +4186,32 @@ fn dispatch_group<'o>(
         })?;
         let g = s.out(cx).root();
         let o = g.reset(cx);
-        mk_string(cx, generic.as_bytes(), o)?;
+        match g_char {
+            Some(gc) => cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                v.set(0, gc.bind(cx).as_char().unwrap());
+                Ok(v.finish().into())
+            })?,
+            None => mk_string(cx, generic.as_bytes(), o)?,
+        }
         let gr = s.out(cx).root();
         let o = gr.reset(cx);
-        mk_string(cx, if is_group { group.as_bytes() } else { b"" }, o)?;
+        if is_group {
+            match gr_char {
+                Some(grc) => cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                    v.set(0, grc.bind(cx).as_char().unwrap());
+                    Ok(v.finish().into())
+                })?,
+                None => mk_string(cx, group.as_bytes(), o)?,
+            }
+        } else {
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                v.set(0, cx.blank_string());
+                Ok(v.finish().into())
+            })?;
+        }
         let sc = s.out(cx).root();
         let o = sc.reset(cx);
         string_suffix(cx, klass, which, o)?;
@@ -3307,37 +4224,86 @@ fn dispatch_group<'o>(
         // the arguments as promises of the call's argument expressions
         // whose values are the evaluated arguments
         let pargs = s.out(cx).root();
-        let o = pargs.reset(cx);
-        promise_call_args(cx, call, rho, o)?;
-        let plen = {
-            let mut k = 0;
-            let mut l = pargs.bind(cx);
-            while let Some(c) = l.as_cons() {
-                k += 1;
-                l = c.cdr();
+        let dots = prims::state(cx).syms.dots;
+        let missing = cx.missing_arg().sexp();
+        let fast_pargs = if n == 1 || n == 2 {
+            let mut a = call.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr());
+            let mut count = 0usize;
+            let mut ok = true;
+            while let Some(c) = a.as_cons() {
+                let e = c.car().sexp();
+                if count == n || e == dots || e == missing {
+                    ok = false;
+                    break;
+                }
+                count += 1;
+                a = c.cdr();
             }
-            k
+            ok && count == n
+        } else {
+            false
         };
-        if plen != n {
-            return Err(cx.error("dispatch error in group dispatch"));
-        }
-        let cells: Vec<(Root<'_>, Root<'_>)> = {
-            let mut v = Vec::new();
-            let mut l = pargs.bind(cx);
-            while let Some(c) = l.as_cons() {
-                v.push((l, c.car()));
-                l = c.cdr();
+        if fast_pargs {
+            let o = pargs.reset(cx);
+            cx.build(o, |cx| {
+                let nil = cx.nil().sexp();
+                let rho_s = rho.bind(cx).sexp();
+                let c0 = call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap();
+                let e0 = c0.car().sexp();
+                let t0 = if is_ops { nil } else { c0.tag().sexp() };
+                if n == 2 {
+                    let c1 = c0.cdr().as_cons().unwrap();
+                    let e1 = c1.car().sexp();
+                    let t1 = if is_ops { nil } else { c1.tag().sexp() };
+                    // SAFETY: live call expressions & rooted `rho`.
+                    let l = unsafe {
+                        let p1 = crate::args::mk_promise(cx, e1, rho_s)?;
+                        let tail = cx.alloc_node_raw(LISTSXP, p1, nil, t1)?;
+                        let p0 = crate::args::mk_promise(cx, e0, rho_s)?;
+                        cx.alloc_node_raw(LISTSXP, p0, tail, t0)?
+                    };
+                    // SAFETY: fresh pairlist of this isolate.
+                    Ok(unsafe { Ref::from_sexp(l, cx) })
+                } else {
+                    // SAFETY: live call expression & rooted `rho`.
+                    let l = unsafe {
+                        let p0 = crate::args::mk_promise(cx, e0, rho_s)?;
+                        cx.alloc_node_raw(LISTSXP, p0, nil, t0)?
+                    };
+                    // SAFETY: fresh pairlist of this isolate.
+                    Ok(unsafe { Ref::from_sexp(l, cx) })
+                }
+            })?;
+            let p0 = s.root(cx, pargs.bind(cx).as_cons().unwrap().car());
+            cx.set_promise_value(p0, args.root(0));
+            if n == 2 {
+                let p1 = s.root(cx, pargs.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().car());
+                cx.set_promise_value(p1, args.root(1));
             }
-            v.into_iter().map(|(c, p)| (s.root(cx, c), s.root(cx, p))).collect()
-        };
-        for (i, (cell, p)) in cells.iter().enumerate() {
-            if p.bind(cx).sexptype() == PROMSXP {
-                cx.set_promise_value(*p, args.root(i));
+        } else {
+            let o = pargs.reset(cx);
+            promise_call_args(cx, call, rho, o)?;
+            let mut cells: Buf<(Root<'_>, Root<'_>)> = Buf::new();
+            {
+                let mut l = pargs.bind(cx);
+                while let Some(c) = l.as_cons() {
+                    cells.push((s.root(cx, l), s.root(cx, c.car())));
+                    l = c.cdr();
+                }
             }
-            if is_ops {
-                // ensure positional matching for operators
-                // SAFETY: a cell of the rooted list: SET_TAG to R_NilValue.
-                unsafe { cell.bind(cx).sexp().set_tag(cx.nil().sexp()) };
+            if cells.as_slice().len() != n {
+                return Err(cx.error("dispatch error in group dispatch"));
+            }
+            let nil_sexp = cx.nil().sexp();
+            for (i, (cell, p)) in cells.as_slice().iter().enumerate() {
+                if p.bind(cx).sexptype() == PROMSXP {
+                    cx.set_promise_value(*p, args.root(i));
+                }
+                if is_ops {
+                    // ensure positional matching for operators
+                    // SAFETY: a cell of the rooted list: SET_TAG to R_NilValue.
+                    unsafe { cell.bind(cx).sexp().set_tag(nil_sexp) };
+                }
             }
         }
         let res = s.out(cx).root();
@@ -3607,41 +4573,76 @@ pub fn dispatch_special_tagged(
         // pargs = promiseArgs(args, rho): the first a promise of the
         // promise, its value the object; the rest promised in turn (or freshly
         // promised from S4's already-evaluated rest, matching `eval.c:4206`).
-        let rest_p = match s4_rest {
-            S4Rest::Lazy(rp) => rp,
-            S4Rest::Evaled(evaled) => {
-                let rp = s.out(cx).root();
-                let o = rp.reset(cx);
-                promise_args(cx, evaled, rho, o)?;
-                rp
-            }
-            S4Rest::None if rest_promised => rest,
-            S4Rest::None => {
-                let rp = s.out(cx).root();
-                let o = rp.reset(cx);
-                promise_args(cx, rest, rho, o)?;
-                rp
-            }
+        let dots = prims::state(cx).syms.dots;
+        let missing = cx.missing_arg().sexp();
+        let fast_single_rest = matches!(s4_rest, S4Rest::None)
+            && !rest_promised
+            && rest.bind(cx).as_cons().is_some_and(|c| {
+                let e = c.car().sexp();
+                e != dots && e != missing && c.cdr().sexptype() == NILSXP
+            });
+        let pargs = if fast_single_rest {
+            let pa = s.out(cx).root();
+            let o = pa.reset(cx);
+            cx.build(o, |cx| {
+                let nil = cx.nil().sexp();
+                let rho_s = rho.bind(cx).sexp();
+                let c1 = rest.bind(cx).as_cons().unwrap();
+                let e1 = c1.car().sexp();
+                let t1 = c1.tag().sexp();
+                let t0 = first_tag.map_or(nil, |t| t.bind(cx).sexp());
+                let f0 = first.bind(cx).sexp();
+                // SAFETY: rooted `first`, `rest`, `rho`, `first_tag`.
+                let l = unsafe {
+                    let p1 = crate::args::mk_promise(cx, e1, rho_s)?;
+                    let tail = cx.alloc_node_raw(LISTSXP, p1, nil, t1)?;
+                    let p0 = crate::args::mk_promise(cx, f0, rho_s)?;
+                    cx.alloc_node_raw(LISTSXP, p0, tail, t0)?
+                };
+                // SAFETY: fresh pairlist of this isolate.
+                Ok(unsafe { Ref::from_sexp(l, cx) })
+            })?;
+            let p0 = s.root(cx, pa.bind(cx).as_cons().unwrap().car());
+            cx.set_promise_value(p0, x);
+            pa
+        } else {
+            let rest_p = match s4_rest {
+                S4Rest::Lazy(rp) => rp,
+                S4Rest::Evaled(evaled) => {
+                    let rp = s.out(cx).root();
+                    let o = rp.reset(cx);
+                    promise_args(cx, evaled, rho, o)?;
+                    rp
+                }
+                S4Rest::None if rest_promised => rest,
+                S4Rest::None => {
+                    let rp = s.out(cx).root();
+                    let o = rp.reset(cx);
+                    promise_args(cx, rest, rho, o)?;
+                    rp
+                }
+            };
+            let p0 = s.out(cx).root();
+            let o = p0.reset(cx);
+            cx.build(o, |cx| {
+                // SAFETY: rooted promise and environment of this heap.
+                let p = unsafe { crate::args::mk_promise(cx, first.bind(cx).sexp(), rho.bind(cx).sexp())? };
+                // SAFETY: fresh.
+                Ok(unsafe { Ref::from_sexp(p, cx) })
+            })?;
+            cx.set_promise_value(p0, x);
+            let pargs = s.out(cx).root();
+            let o = pargs.reset(cx);
+            cx.build(o, |cx| {
+                let c = cx.cons(p0.bind(cx), rest_p.bind(cx))?;
+                if let Some(tag) = first_tag {
+                    // SAFETY: freshly allocated cons cell and rooted tag.
+                    unsafe { c.sexp().set_tag(tag.bind(cx).sexp()) };
+                }
+                Ok(c)
+            })?;
+            pargs
         };
-        let p0 = s.out(cx).root();
-        let o = p0.reset(cx);
-        cx.build(o, |cx| {
-            // SAFETY: rooted promise and environment of this heap.
-            let p = unsafe { crate::args::mk_promise(cx, first.bind(cx).sexp(), rho.bind(cx).sexp())? };
-            // SAFETY: fresh.
-            Ok(unsafe { Ref::from_sexp(p, cx) })
-        })?;
-        cx.set_promise_value(p0, x);
-        let pargs = s.out(cx).root();
-        let o = pargs.reset(cx);
-        cx.build(o, |cx| {
-            let c = cx.cons(p0.bind(cx), rest_p.bind(cx))?;
-            if let Some(tag) = first_tag {
-                // SAFETY: freshly allocated cons cell and rooted tag.
-                unsafe { c.sexp().set_tag(tag.bind(cx).sexp()) };
-            }
-            Ok(c)
-        })?;
         let rho1 = s.out(cx).root();
         let o = rho1.reset(cx);
         cx.build(o, |cx| cx.new_env(rho.bind(cx), false, 0))?;
@@ -3658,7 +4659,7 @@ pub fn dispatch_special_tagged(
         let resr = res.root();
         let mut hit = false;
         let mut no_on_exit = |_: &mut Cx, _: Root<'_>, _: Root<'_>| -> RResult<()> { Ok(()) };
-        let gname = generic.as_bytes().to_vec();
+        let gname = generic.as_bytes();
         cx.function_context(&spec, res, &mut no_on_exit, |cx, id, o| {
             cx.scope(|cx, s2| {
                 let r = s2.out(cx).root();
@@ -3666,7 +4667,7 @@ pub fn dispatch_special_tagged(
                 // under R_DispatchOrEvalSP's PROTECT(args), then
                 // DispatchOrEval's PROTECT(x), PROTECT(pargs), PROTECT(rho1)
                 // (robigo_rtcore's ppacct)
-                hit = cx.with_pp_excess(4, |cx| usemethod(cx, &gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
+                hit = cx.with_pp_excess(4, |cx| usemethod(cx, gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
                 o.set(cx, if hit { r.bind(cx) } else { cx.nil() });
                 Ok(())
             })

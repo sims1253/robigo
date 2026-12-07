@@ -76,6 +76,10 @@ pub struct CondState {
     pub sig_memo: RefCell<crate::dispatch::SigMemo>,
     /// usemethod's methods by (generic, class vector, defining environment).
     pub dispatch_memo: RefCell<crate::dispatch::DispatchMemo>,
+    /// DispatchGroup's methods by (generic, group, class vector).
+    pub group_memo: RefCell<crate::dispatch::GroupMemo>,
+    /// R_data_class2's cached implicit class vectors (marked not mutable).
+    pub implicit_classes: RefCell<crate::dispatch::ImplicitClasses>,
     /// The internal generics' primitives by name (`DispatchOrEval`'s `op`),
     /// as offsets into the primitive table.
     pub prim_names: RefCell<Vec<(String, usize)>>,
@@ -117,6 +121,8 @@ impl CondState {
             method_memo: RefCell::new(Default::default()),
             sig_memo: RefCell::new(Default::default()),
             dispatch_memo: RefCell::new(Default::default()),
+            group_memo: RefCell::new(Default::default()),
+            implicit_classes: RefCell::new(Default::default()),
             prim_names: RefCell::new(Vec::new()),
             topenv_shapes: RefCell::new(Vec::new()),
             method_shapes: RefCell::new(Default::default()),
