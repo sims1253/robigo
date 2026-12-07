@@ -771,9 +771,11 @@ fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Optio
             return Ok(Some(out));
         }
         // Require an exiting handler for `"error"` or `"simpleError"` or `"condition"`
-        // before any calling handler on `R_HandlerStack`.
+        // before any calling handler on `R_HandlerStack`, AND verify its target context
+        // is reachable before a TOPLEVEL barrier (otherwise `find_context` errors with
+        // "no function to return from" and reports `stop(...)`'s own frame as the call).
         let mut h = cx.handler_stack().as_cons();
-        let mut has_exiting = false;
+        let mut target = None;
         while let Some(cell) = h {
             let entry = cell.car();
             // SAFETY: handler stack entries are live 5-element VECSXP; gp() != 0 means calling handler.
@@ -781,18 +783,34 @@ fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Optio
                 return Ok(Some(out));
             }
             if let Some(ev) = entry.as_vector::<Ref<'_>>()
-                && !ev.is_empty()
+                && ev.len() >= 4
                 && let Some(cls) = ev.get(0).as_char()
             {
                 let b = cls.bytes();
                 if b == b"error" || b == b"simpleError" || b == b"condition" {
-                    has_exiting = true;
+                    let mask = if ev.get(2).sexp() == cx.unbound().sexp() { ctxt::CCODE } else { ctxt::FUNCTION };
+                    target = Some((mask, ev.get(3).sexp()));
                     break;
                 }
             }
             h = cell.cdr().as_cons();
         }
-        if !has_exiting {
+        let Some((mask, target_env)) = target else {
+            return Ok(Some(out));
+        };
+        let mut c = Some(cx.global_context());
+        let mut reachable = false;
+        while let Some(r) = c {
+            if r.callflag() == ctxt::TOPLEVEL {
+                break;
+            }
+            if r.callflag() & mask != 0 && r.cloenv().sexp() == target_env {
+                reachable = true;
+                break;
+            }
+            c = r.next();
+        }
+        if !reachable {
             return Ok(Some(out));
         }
         ch.bytes().to_vec()
