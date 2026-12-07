@@ -1073,18 +1073,18 @@ jobs:
     env:
       VALGRIND: valgrind
     steps:
+      - name: git and valgrind
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git valgrind ca-certificates > /dev/null
+          valgrind --version
       - uses: actions/checkout@v7
         with:
           # A pull request's test merge commit and both its parents: the diff
           # against main's commit (HEAD^1) is what scripts/perf-select.py maps
           # to benchmarks.
           fetch-depth: 2
-      - name: valgrind
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends valgrind > /dev/null
-          valgrind --version
       - uses: actions/download-artifact@v8
         with:
           name: robigo
