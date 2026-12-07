@@ -942,7 +942,7 @@ class RtCi(unittest.TestCase):
             steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
         self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
         # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
-        # for its headers), builds with the flag into the shard's target
+        # for cairo.so headers when Cairo is installed), builds with the flag into the shard's target
         for _, e, _ in steps:
             self.assertEqual(e["RUSTFLAGS"], "-C debug-assertions=on")
             self.assertEqual(e["CARGO_TARGET_DIR"], "/t/target-debug-assertions")
@@ -1268,7 +1268,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual([(t, ok_) for t, _, ok_ in done], [("e3", False)])
 
     def test_the_r_home_tree_is_made_before_any_conformance_step(self):
-        # the cases that load tools' native code need it (r-home-tools)
+        # the cases that need the R_HOME tree (r-home-tools)
         steps = rt.steps(["robigo-rt", "robigo-rtcore"])
         names = [c for _, _, c in steps]
         tree = names.index(["scripts/rt-home.sh"])

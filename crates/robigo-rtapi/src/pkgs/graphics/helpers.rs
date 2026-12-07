@@ -354,6 +354,18 @@ pub(crate) fn fixup_pch(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Ve
     if n == 0 {
         return Ok(vec![dflt]);
     }
+    if sexp_type(r) == LGLSXP {
+        let mut out = Vec::with_capacity(n);
+        let lv = r.as_vector::<Lgl>().unwrap();
+        for i in 0..n {
+            if lv.get(i).0 == robigo_heap::NA_INTEGER {
+                out.push(robigo_heap::NA_INTEGER);
+            } else {
+                return Err(cx.error("only NA allowed in logical plotting symbol"));
+            }
+        }
+        return Ok(out);
+    }
     if sexp_type(r) == STRSXP {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {

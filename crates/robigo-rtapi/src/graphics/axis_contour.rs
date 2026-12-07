@@ -91,23 +91,75 @@ fn gl_pretty(cx: &mut Cx, ul: &mut f64, uh: &mut f64, n: &mut i32) -> RResult<()
     Ok(())
 }
 
+fn fmt_g(spec: &[u8], x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    if !x.is_finite() {
+        return if x.is_sign_negative() { "-inf" } else { "inf" }.to_string();
+    }
+    let mut b = Vec::new();
+    match robigo_text::printf::Spec::parse(spec) {
+        Some(s) => s.double(&mut b, x),
+        None => return format!("{x}"),
+    }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+// R: plot3d.c:188-207 — atom = 1e-3 * (zmax - zmin)
+pub(crate) fn grid_atom(z: &[f64]) -> f64 {
+    let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in z {
+        if v.is_finite() {
+            if v < zmin {
+                zmin = v;
+            }
+            if v > zmax {
+                zmax = v;
+            }
+        }
+    }
+    if zmin.is_finite() && zmax.is_finite() { 1e-3 * (zmax - zmin) } else { 0.0 }
+}
+
 /// Marching squares contour line tracing on a regular `(nx, ny)` grid.
 // R: plot3d.c:contourLines / contour-common.h
-fn trace_contour_level(x: &[f64], y: &[f64], z: &[f64], nx: usize, ny: usize, level: f64) -> Vec<(Vec<f64>, Vec<f64>)> {
+fn trace_contour_level(
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    nx: usize,
+    ny: usize,
+    level: f64,
+    atom: f64,
+) -> Vec<(Vec<f64>, Vec<f64>)> {
     // Collect undirected segments from each cell (i, j) where all 4 corners are finite.
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let interp = |v0: f64, v1: f64, c0: f64, c1: f64| -> f64 {
         let d = v1 - v0;
         if d.abs() < 1e-300 { 0.5 * (c0 + c1) } else { c0 + ((level - v0) / d) * (c1 - c0) }
     };
-    for j in 0..(ny - 1) {
-        for i in 0..(nx - 1) {
-            let z00 = z[i + j * nx];
-            let z10 = z[(i + 1) + j * nx];
-            let z11 = z[(i + 1) + (j + 1) * nx];
-            let z01 = z[i + (j + 1) * nx];
+    for i in 0..(nx - 1) {
+        for j in 0..(ny - 1) {
+            let mut z00 = z[i + j * nx];
+            let mut z10 = z[(i + 1) + j * nx];
+            let mut z11 = z[(i + 1) + (j + 1) * nx];
+            let mut z01 = z[i + (j + 1) * nx];
             if !z00.is_finite() || !z10.is_finite() || !z11.is_finite() || !z01.is_finite() {
                 continue;
+            }
+            // R: contour-common.h:198-201 — perturb corners equal to level by atom
+            if z00 == level {
+                z00 += atom;
+            }
+            if z10 == level {
+                z10 += atom;
+            }
+            if z11 == level {
+                z11 += atom;
+            }
+            if z01 == level {
+                z01 += atom;
             }
             let b0 = usize::from(z00 >= level);
             let b1 = usize::from(z10 >= level);
@@ -220,11 +272,21 @@ pub(crate) fn g_pretty_impl(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut 
     ge_pretty(cx, lo, up, ndiv)
 }
 
-pub(crate) fn g_axis_pars_impl(cx: &mut Cx, min: &mut f64, max: &mut f64, n: &mut i32, log: bool) -> RResult<()> {
+// R: graphics.c:GAxisPars
+pub(crate) fn g_axis_pars_impl(
+    cx: &mut Cx,
+    min: &mut f64,
+    max: &mut f64,
+    n: &mut i32,
+    log: bool,
+    axis: i32,
+) -> RResult<()> {
+    const EPS_FAC_2: f64 = 16.0;
     let swap = *min > *max;
     if swap {
         std::mem::swap(min, max);
     }
+    let (min_o, max_o) = (*min, *max);
     if log {
         if *max > 308.0 {
             *max = 308.0;
@@ -244,6 +306,28 @@ pub(crate) fn g_axis_pars_impl(cx: &mut Cx, min: &mut f64, max: &mut f64, n: &mu
     } else {
         ge_pretty(cx, min, max, n)?;
     }
+    let t_ = max.abs().max(min.abs());
+    let mut tf = if t_ > 1.0 { (t_ * f64::EPSILON) * EPS_FAC_2 } else { (t_ * EPS_FAC_2) * f64::EPSILON };
+    if tf == 0.0 {
+        tf = f64::MIN_POSITIVE;
+    }
+    if (*max - *min).abs() <= tf {
+        if axis != 0 {
+            let r_s = fmt_g(b"%5.2g", (*max - *min).abs());
+            let t_s = fmt_g(b"%7.2g", t_);
+            cx.warning(&format!("axis({axis}, *): range of values ({r_s}) is small wrt |M| = {t_s} --> not pretty()"))?;
+        }
+        *min = min_o;
+        *max = max_o;
+        let eps = 0.005 * (*max - *min);
+        *min += eps;
+        *max -= eps;
+        if log {
+            *min = 10.0f64.powf(*min);
+            *max = 10.0f64.powf(*max);
+        }
+        *n = 1;
+    }
     if swap {
         std::mem::swap(min, max);
     }
@@ -257,9 +341,9 @@ pub(crate) fn gaxis_pars_impl(
     max: &mut c_double,
     n: &mut c_int,
     log: c_int,
-    _axis: c_int,
+    axis: c_int,
 ) -> RResult<()> {
-    g_axis_pars_impl(cx, min, max, n, log != 0)
+    g_axis_pars_impl(cx, min, max, n, log != 0, axis)
 }
 
 pub(crate) fn create_at_vector_vals(
@@ -314,8 +398,13 @@ pub(crate) fn create_at_vector_vals(
         if (umax * (1.0 + 1e-12)).abs() <= f64::MAX {
             umax *= 1.0 + 1e-12;
         }
-        if a0 <= 0.0 {
-            return Err(cx.error(&format!("CreateAtVector [log-axis()]: axp[0] = {a0} < 0!")));
+        if a0 < f64::MIN_POSITIVE {
+            if a0 <= 0.0 {
+                let a0_s = fmt_g(b"%g", a0);
+                return Err(cx.error(&format!("CreateAtVector [log-axis()]: axp[0] = {a0_s} < 0!")));
+            }
+            let a0_s = fmt_g(b"%g", a0);
+            cx.warning(&format!("CreateAtVector [log-axis()]: small axp[0] = {a0_s}"))?;
         }
         let mode = (ax[2] + 0.5) as i32;
         let mut v = Vec::new();
@@ -419,8 +508,9 @@ pub(crate) fn trace_contour_level_pub(
     nx: usize,
     ny: usize,
     level: f64,
+    atom: f64,
 ) -> Vec<(Vec<f64>, Vec<f64>)> {
-    trace_contour_level(x, y, z, nx, ny, level)
+    trace_contour_level(x, y, z, nx, ny, level, atom)
 }
 
 entry! {
@@ -456,8 +546,7 @@ entry! {
         }
         // SAFETY: caller's pointers.
         let (mut mn, mut mx, mut nd) = unsafe { (*min, *max, *n) };
-        let _ = axis;
-        g_axis_pars_impl(cx, &mut mn, &mut mx, &mut nd, log != 0)?;
+        g_axis_pars_impl(cx, &mut mn, &mut mx, &mut nd, log != 0, axis)?;
         // SAFETY: caller's pointers.
         unsafe {
             *min = mn;
@@ -510,12 +599,13 @@ entry! {
             return Err(cx.error("invalid 'x', 'y', or 'z' dimensions in contourLines"));
         }
 
+        let atom = grid_atom(&z);
         let mut all_lines: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::new();
         for &lvl in &levels {
             if !lvl.is_finite() {
                 continue;
             }
-            for (xs, ys) in trace_contour_level(&x, &y, &z, nx, ny, lvl) {
+            for (xs, ys) in trace_contour_level(&x, &y, &z, nx, ny, lvl, atom) {
                 all_lines.push((lvl, xs, ys));
             }
         }

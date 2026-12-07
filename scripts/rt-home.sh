@@ -28,8 +28,13 @@
 #                             on the oracle image: glibc's log1p works)
 #   library/PKG/libs/         empty directory for every base package with
 #                             built-in pure-Rust native routines in robigo-rtapi
-#                             (zero .so files under library/; exists so
+#                             (zero base-package .so files under library/;
+#                             optional grDevices/libs/cairo.so is built when
+#                             cairo/pangocairo is installed; libs/ exists so
 #                             base::library.dynam's normalizePath succeeds)
+#   COPYING, doc/*, bin/pager, library/base/CITATION, library/*/demo/*
+#                             GNU R's installed docs, pager wrapper, citation,
+#                             and base-package demos (Makefile.in, doc/Makefile.in)
 # The tree is rebuilt when the tarball's tree or this script changes (the
 # stamp holds both hashes).
 set -euo pipefail
@@ -58,8 +63,21 @@ if pkg-config --exists cairo pangocairo 2>/dev/null; then
   has_cairo=1
 fi
 headers=(crates/robigo-rtapi/include crates/robigo-rtcore/include)
+layout=""
 if [ "$has_cairo" -eq 1 ]; then
-  headers=(crates/robigo-rtapi/internal "${headers[@]}")
+  layout=$(cargo build -q --release --locked -p robigo-heap --message-format=json | python3 -c '
+import json, sys
+dirs = []
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "build-script-executed" and "/robigo-heap#" in m.get("package_id", ""):
+        dirs.append(m["out_dir"] + "/include")
+if len(dirs) != 1:
+    sys.exit(f"rt-home.sh: {len(dirs)} build script runs of robigo-heap, not one")
+print(dirs[0])
+')
+  [ -f "$layout/robigo_layout.h" ] || { echo "rt-home.sh: no robigo_layout.h from robigo-heap's build" >&2; exit 1; }
+  headers=(crates/robigo-rtapi/internal "${headers[@]}" "$layout")
 fi
 hfiles=()
 for d in "${headers[@]}"; do
@@ -86,6 +104,7 @@ mkdir -p "$tmp/library/base/R"
 (cd "$lib/base" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) |
   sed -e "s:@WHICH@:$which_path:" > "$tmp/library/base/R/base"
 cat "$lib/profile/Common.R" "$lib/profile/Rprofile.unix" > "$tmp/library/base/R/Rprofile"
+cp -p "$lib/base/inst/CITATION" "$tmp/library/base/CITATION"
 desc base
 for pkg in compiler tools graphics grid; do
   mkdir -p "$tmp/library/$pkg/R"
@@ -166,6 +185,28 @@ cp "$lib/parallel/NAMESPACE" "$tmp/library/parallel/NAMESPACE"
 # shellcheck disable=SC2046
 (cd "$lib/parallel" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/parallel/R/parallel"
 cp -p "$lib/parallel/inst/doc"/* "$tmp/library/parallel/doc/"
+# R: share/make/basepkg.mk (demo directories for base, grDevices, graphics, stats)
+for pkg in base grDevices graphics stats; do
+  mkdir -p "$tmp/library/$pkg/demo"
+  cp -p "$lib/$pkg/demo"/* "$tmp/library/$pkg/demo/"
+done
+# R: Makefile.in (top-level COPYING), doc/Makefile.in (INSTFILES + NON_SVN_INSTFILES),
+# and doc/html/Makefile.in (INSTFILES + NON_SVN_INSTFILES + index.html + INSTDIRS)
+cp -p "$src/COPYING" "$tmp/COPYING"
+mkdir -p "$tmp/doc/html"
+for f in AUTHORS COPYING COPYRIGHTS CRAN_mirrors.csv BioC_mirrors.csv \
+         KEYWORDS KEYWORDS.db THANKS NEWS.0 NEWS.1 NEWS.2 NEWS.3 \
+         FAQ RESOURCES NEWS NEWS.pdf; do
+  cp -p "$src/doc/$f" "$tmp/doc/$f"
+done
+for f in NEWS.2.html NEWS.3.html R.css Rlogo.svg Rlogo.pdf Search.html SearchOn.html \
+         favicon.ico left.jpg logo.jpg right.jpg up.jpg about.html packages-head-utf8.html \
+         mathjax-config.js katex-config.js katex-check.js R-nav.css prism.css prism.js \
+         orcid.svg ror.svg resources.html NEWS.html; do
+  cp -p "$src/doc/html/$f" "$tmp/doc/html/$f"
+done
+cp -p "$src/doc/html/index-default.html" "$tmp/doc/html/index.html"
+cp -p -R "$src/doc/html/katex" "$tmp/doc/html/katex"
 # R: share/Makefile.in install-sources: each glob in its order, expanded once
 # against the tarball's share/ (installdirs makes each one's directory)
 share_globs=('R/*.R' 'bibliographies/*.R' 'dictionaries/*.txt' 'encodings/*' 'java/*' 'licenses/*'
@@ -217,19 +258,7 @@ for pkg in tools utils methods grDevices graphics grid stats splines parallel; d
 done
 # R: src/library/grDevices/src/cairo/Makefile.in — optional external cairo.so module loaded by R_cairoCdynload
 if [ "$has_cairo" -eq 1 ]; then
-  layout=$(cargo build -q --release --locked -p robigo-heap --message-format=json | python3 -c '
-import json, sys
-dirs = []
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "build-script-executed" and "/robigo-heap#" in m.get("package_id", ""):
-        dirs.append(m["out_dir"] + "/include")
-if len(dirs) != 1:
-    sys.exit(f"rt-home.sh: {len(dirs)} build script runs of robigo-heap, not one")
-print(dirs[0])
-')
-  [ -f "$layout/robigo_layout.h" ] || { echo "rt-home.sh: no robigo_layout.h from robigo-heap's build" >&2; exit 1; }
-  cairo_headers=("${headers[@]}" "$layout")
+  cairo_headers=("${headers[@]}")
   mkdir -p "$tmp/build/cairo"
   cairo_defs=(-DHAVE_WORKING_CAIRO=1 -DHAVE_PANGOCAIRO=1)
   # shellcheck disable=SC2207
@@ -403,6 +432,20 @@ export R_DOC_DIR="$here/doc"
 exec "$bin" "$@"
 RSCRIPTWRAPPER
 chmod +x "$tmp/bin/Rscript"
+# R: src/scripts/pager.in (falls back to cat when etc/Renviron's PAGER is absent on host)
+cat > "$tmp/bin/pager" <<'PAGERWRAPPER'
+#!/bin/sh
+pager=${PAGER:-cat}
+# unquoted on purpose (src/scripts/pager.in parity): PAGER may carry arguments
+# ("less -R"); metacharacters/missing programs surface as shell errors, not cat.
+command -v ${pager%% *} >/dev/null 2>&1 || pager=cat
+if test -n "${1:-}"; then
+  exec $pager < "$1"
+else
+  exec $pager
+fi
+PAGERWRAPPER
+chmod +x "$tmp/bin/pager"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"
 mv "$tmp" "$out"

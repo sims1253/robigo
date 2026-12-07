@@ -592,7 +592,7 @@ fn grdevices_pure_rust_no_so_comprehensive_and_gctorture() {
         dev.off()
         options(old_ps_opt)
         a4_txt <- paste(readLines(f_a4, warn = FALSE), collapse = "\n")
-        stopifnot(grepl("/MediaBox [0 0 595.44 841.68]", a4_txt, fixed = TRUE, useBytes = TRUE))
+        stopifnot(grepl("/MediaBox [0 0 595 841]", a4_txt, fixed = TRUE, useBytes = TRUE))
 
         f_raw <- tempfile(fileext = ".pdf")
         pdf(f_raw, compress = FALSE, colormodel = "cmyk", encoding = "ISOLatin1")

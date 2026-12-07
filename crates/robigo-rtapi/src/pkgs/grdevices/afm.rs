@@ -15,14 +15,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 /// Paper size dimensions in inches (width, height).
-// R: devPS.c:PaperSize
-pub(crate) fn paper_size(paper: &str, width: f64, height: f64, default_paper: &str) -> Option<(f64, f64)> {
-    let p = if paper.eq_ignore_ascii_case("default") { default_paper } else { paper };
-    match p.to_ascii_lowercase().as_str() {
-        "a4" => Some((8.27, 11.69)),
-        "letter" => Some((8.5, 11.0)),
-        "legal" => Some((8.5, 14.0)),
-        "executive" => Some((7.25, 10.5)),
+/// Rotated paper types (`a4r`, `usr`) are accepted only by PDF (`allow_rotated = true`).
+// R: devPS.c:PSDeviceDriver, PDFDeviceDriver
+pub(crate) fn paper_size(
+    paper: &str,
+    width: f64,
+    height: f64,
+    default_paper: &str,
+    allow_rotated: bool,
+) -> Option<(f64, f64)> {
+    let p = match paper {
+        "Default" | "default" => default_paper,
+        _ => paper,
+    };
+    match p {
+        "A4" | "a4" => Some((21.0 / 2.54, 29.7 / 2.54)),
+        "A4r" | "a4r" if allow_rotated => Some((29.7 / 2.54, 21.0 / 2.54)),
+        "Letter" | "letter" | "US" | "us" => Some((8.5, 11.0)),
+        "USr" | "usr" if allow_rotated => Some((11.0, 8.5)),
+        "Legal" | "legal" => Some((8.5, 14.0)),
+        "Executive" | "executive" => Some((7.25, 10.5)),
         "special" => Some((width, height)),
         "" => Some((8.5, 11.0)),
         _ => None,

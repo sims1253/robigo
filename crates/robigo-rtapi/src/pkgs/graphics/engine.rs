@@ -1576,7 +1576,7 @@ pub fn g_scale(cx: &mut Cx, mut min: f64, mut max: f64, axis: c_int, dd: *mut GE
         }
     }
 
-    g_axis_pars_impl(cx, &mut min, &mut max, &mut n, log)?;
+    g_axis_pars_impl(cx, &mut min, &mut max, &mut n, log, axis)?;
     {
         // SAFETY: `dd` is a live `GEDevDesc` with registered base graphics state.
         let gp = unsafe { &mut *gpptr(cx, dd)? };
