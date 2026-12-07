@@ -6,8 +6,8 @@ the drift gate on what it does not.
     scripts/builtin-coverage.py --check [ROBIGO]     # the gate (CI's build job)
     scripts/builtin-coverage.py --update [ROBIGO]    # rewrite the baseline
 
-The report compares `robigo --list-builtins` with scripts/names-4.5.0.tsv
-(extracted from GNU R 4.5.0's src/main/names.c: name, C function, C file,
+The report compares `robigo --list-builtins` with scripts/names-4.6.2.tsv
+(extracted from GNU R 4.6.2's src/main/names.c: name, C function, C file,
 kind).
 
 The gate compares three things with scripts/builtin-coverage.baseline:
@@ -62,9 +62,7 @@ def binary_crates(package="robigo-cli"):
     """The crates the robigo binary is built from: `package` and the local
     crates its [dependencies] reach through `path` (target-specific ones too;
     `workspace = true` resolves through the root manifest), never
-    [dev-dependencies]. G3's crates (robigo-rt and the rest, docs/g3.md
-    §14.1) and what only they use (robigo-text) are not among them: their
-    refusals belong to robigo-rt's own coverage."""
+    [dev-dependencies]."""
     with open(ROOT / "Cargo.toml", "rb") as f:
         ws = tomllib.load(f).get("workspace", {})
     ws_deps = ws.get("dependencies", {})

@@ -8,11 +8,9 @@
 
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
 mode). The result is `full` (run every job the event would normally run),
-`light` (skip build-dependent heavy jobs: build, test, counters, corpora, fuzz, cran,
-smoke, perf, and the package regression gate) or `rt` (`light` plus the `rt`
-job: only G3's runtime crates changed, which the binary does not link). lint,
-miri and bytecode-fidelity always run. The pass/fail rules of every gate are
-unchanged.
+`light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
+perf, and the `rt` jobs) or `rt` (`light` plus the `rt` jobs). lint and miri
+always run. The pass/fail rules of every gate are unchanged.
 
 Fail-safe: the run is `full` unless this is a pull request AND the changed
 paths could be listed AND every changed path matches a rule. An unmatched
@@ -27,9 +25,8 @@ no run, so a green stacked `Check` would let the pull request merge into
 main with the heavy jobs never run.
 
 Prints a markdown summary (what runs and why) on stdout. `--github-output`
-sets `mode`, `heavy` (true only for `full`, and not stacked), `runtime`
-(true when the package regression gate should run), `rt` (true unless
-`light`: the `rt` job runs) and `stacked` for later steps.
+sets `mode`, `heavy` (true only for `full`, and not stacked), `rt` (true unless
+`light`: the `rt` jobs run) and `stacked` for later steps.
 """
 import argparse
 import os
@@ -120,29 +117,27 @@ def changed_paths(base, head):
     return [x for x in p.stdout.split("\0") if x]
 
 
-def summary(mode, why, rows, gate, stacked=None):
-    """The step summary. `gate`: the package regression gate runs (ci.yml runs
-    it only on a pull request whose selection says runtime). `stacked`: the
-    pull request's base, when it is not main (only lint and rt run)."""
+def summary(mode, why, rows, stacked=None):
+    """The step summary. `stacked`: the pull request's base, when it is not
+    main (only lint and rt run)."""
     heavy = "build, test, corpora, fuzz, cran, perf"
-    always = "lint, miri and bytecode-fidelity"
-    pkg = "the package regression gate"
+    always = "lint and miri"
     if stacked:
         rt = mode != "light"
         why = (f"Stacked on `{stacked}`: the heavy jobs run once the pull request targets main. Retargeting "
                "starts no run: push, or close and reopen the pull request, after it. `Check` fails until then. "
                f"(Not stacked, this diff would be `{mode}`: {why})")
         run = "lint and rt (with rdb-data)" if rt else "lint"
-        skip = (f"{heavy}, {pkg}, miri, bytecode-fidelity, perf-rt-build, perf-rt, rt-corpora"
+        skip = (f"{heavy}, miri, perf-rt-build, perf-rt"
                 + ("" if rt else ", rt and rdb-data"))
         mode = "stacked"
     elif mode == "full":
-        run = f"{heavy}, {pkg + ', ' if gate else ''}rt, {always}"
-        skip = "nothing" if gate else pkg
+        run = f"{heavy}, rt, {always}"
+        skip = "nothing"
     elif mode == "rt":
-        run, skip = f"rt, {always}", f"{heavy} and {pkg}"
+        run, skip = f"rt, {always}", heavy
     else:
-        run, skip = always, f"{heavy}, rt and {pkg}"
+        run, skip = always, f"{heavy} and rt"
     lines = [f"### CI jobs: {mode}", "", why, "", f"- **run:** {run}", f"- **skip:** {skip}", ""]
     if rows:
         lines += ["| changed path | rule |", "|---|---|"]
@@ -198,14 +193,12 @@ def main():
         print(f"ci-select: {e}", file=sys.stderr)
 
     stacked = a.event == "pull_request" and a.base_ref not in ("", "main")
-    print(summary(mode, why, rows, gate=runtime and mode == "full" and a.event == "pull_request",
-                  stacked=a.base_ref if stacked else None))
+    print(summary(mode, why, rows, stacked=a.base_ref if stacked else None))
     if a.github_output and os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             heavy = "true" if mode == "full" and not stacked else "false"
             rt = "false" if mode == "light" else "true"
-            f.write(f"mode={mode}\nheavy={heavy}\nruntime={'true' if runtime and heavy == 'true' else 'false'}\n"
-                    f"rt={rt}\nstacked={'true' if stacked else 'false'}\n")
+            f.write(f"mode={mode}\nheavy={heavy}\nrt={rt}\nstacked={'true' if stacked else 'false'}\n")
     return 0
 
 

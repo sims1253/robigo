@@ -714,7 +714,7 @@ class FromRun(unittest.TestCase):
                  patch.object(corpus, "add_passing", side_effect=AssertionError("wrote")), \
                  contextlib.redirect_stdout(io.StringIO()) as out:
                 corpus.cmd_absorb(argparse.Namespace(files=[str(f)], from_run=None, dry_run=True))
-        self.assertEqual(out.getvalue(), "fastr (rt): 1 new pass(es) would be added\n  a/new\n")
+        self.assertEqual(out.getvalue(), "fastr: 1 new pass(es) would be added\n  a/new\n")
 
     def test_files_and_from_run_do_not_mix(self):
         with self.assertRaises(SystemExit):

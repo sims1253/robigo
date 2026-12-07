@@ -36,7 +36,7 @@ def pick(*paths):
 class Selection(unittest.TestCase):
     def test_vm_change_runs_everything(self):
         # Every closure body, base R's included, runs on the bytecode VM.
-        for p in ("crates/robigo-runtime/src/vm.rs", "crates/robigo-runtime/src/compile.rs"):
+        for p in ("crates/robigo-rt/src/vm.rs", "crates/robigo-rt/src/compile.rs"):
             mode, names, rows = pick(p)
             self.assertEqual((mode, rows[0][1]), ("full", "vm"), p)
 
@@ -47,7 +47,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(pick(p)[0], "full", p)
 
     def test_jit_change_runs_loops_not_idioms(self):
-        mode, names, _ = pick("crates/robigo-runtime/src/jit/closure.rs")
+        mode, names, _ = pick("crates/robigo-rt/src/native_jit/mod.rs")
         self.assertEqual(mode, "subset")
         self.assertIn("robigo/fib", names)
         self.assertIn("rbench/shootout/nbody", names)
@@ -56,20 +56,20 @@ class Selection(unittest.TestCase):
         self.assertNotIn("robigo/csv", names)
 
     def test_evaluator_change_adds_idioms(self):
-        mode, names, _ = pick("crates/robigo-runtime/src/interp.rs")
+        mode, names, _ = pick("crates/robigo-rt/src/eval.rs")
         self.assertEqual(mode, "subset")
         self.assertIn("robigo/fib", names)
         self.assertIn("rbench/shootout/knucleotide_brute_3", names)
 
     def test_builtins_change_runs_idioms(self):
-        mode, names, rows = pick("crates/robigo-runtime/src/builtins/paste.rs")
+        mode, names, rows = pick("crates/robigo-rtbuiltins/src/paste.rs")
         self.assertEqual(mode, "subset")
         self.assertEqual(rows[0][1], "builtins")
         self.assertIn("robigo/strings", names)
         self.assertNotIn("robigo/fib", names)
 
     def test_hot_builtin_also_runs_loops(self):
-        mode, names, rows = pick("crates/robigo-runtime/src/builtins/subassign.rs")
+        mode, names, rows = pick("crates/robigo-rtbuiltins/src/subassign.rs")
         self.assertEqual(rows[0][1], "hot-builtins")
         self.assertIn("robigo/fib", names)
         self.assertIn("robigo/strings", names)
@@ -89,34 +89,34 @@ class Selection(unittest.TestCase):
         self.assertEqual(pick("docs/verification.md", "README.md", "tests/r/x/y.R")[0], "none")
 
     def test_mixed_is_the_union_and_ignores_docs(self):
-        _, vm, _ = pick("crates/robigo-runtime/src/jit.rs")
-        _, bi, _ = pick("crates/robigo-runtime/src/builtins/paste.rs")
-        mode, both, _ = pick("crates/robigo-runtime/src/jit.rs", "docs/x.md",
-                             "crates/robigo-runtime/src/builtins/paste.rs")
+        _, vm, _ = pick("crates/robigo-rt/src/jit.rs")
+        _, bi, _ = pick("crates/robigo-rtbuiltins/src/paste.rs")
+        mode, both, _ = pick("crates/robigo-rt/src/jit.rs", "docs/x.md",
+                             "crates/robigo-rtbuiltins/src/paste.rs")
         self.assertEqual(mode, "subset")
         self.assertEqual(set(both), set(vm) | set(bi))
 
     def test_unknown_path_runs_everything(self):
-        for p in ("crates/robigo-runtime/src/value.rs", "crates/new-crate/src/lib.rs", "something-new.txt",
-                  "crates/robigo-runtime/src/jit_new.rs"):
+        for p in ("crates/robigo-rt/src/assign.rs", "crates/new-crate/src/lib.rs", "something-new.txt",
+                  "crates/robigo-rt/src/jit_new.rs"):
             mode, names, rows = pick(p)
             self.assertEqual((mode, len(names)), ("full", len(ALL)), p)
             self.assertIsNone(rows[0][1])
 
     def test_one_unknown_path_among_known_ones_runs_everything(self):
-        self.assertEqual(pick("crates/robigo-runtime/src/jit.rs", "docs/a.md", "weird/file")[0], "full")
+        self.assertEqual(pick("crates/robigo-rt/src/jit.rs", "docs/a.md", "weird/file")[0], "full")
 
     def test_infrastructure_runs_everything(self):
         for p in (".github/workflows/ci.yml", "benchmarks/benchmarks.toml", "benchmarks/selection.toml",
-                  "scripts/perf.py", "Cargo.lock", "crates/robigo-runtime/Cargo.toml", "rlib/base/R/apply.R"):
+                  "scripts/perf.py", "Cargo.lock", "crates/robigo-rt/Cargo.toml"):
             self.assertEqual(pick(p, "docs/a.md")[0], "full", p)
 
     def test_empty_diff_runs_everything(self):
         self.assertEqual(pick()[0], "full")
 
     def test_first_matching_rule_wins(self):
-        self.assertEqual(pick("crates/robigo-runtime/src/builtins/s4.rs")[2][0][1], "s4")
-        self.assertEqual(pick("crates/robigo-runtime/src/builtins/arith_exact.rs")[2][0][1], "hot-builtins")
+        self.assertEqual(pick("crates/robigo-rt/src/s4.rs")[2][0][1], "s4")
+        self.assertEqual(pick("crates/robigo-rtbuiltins/src/kernel/arith.rs")[2][0][1], "hot-builtins")
 
     def test_glob(self):
         g = sel.glob_re

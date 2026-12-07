@@ -13,8 +13,8 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test", "bytecode-fidelity",
-        "corpora", "fuzz", "cran", "perf", "perf-rt-build", "perf-rt", "rt-corpora"]
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test",
+        "corpora", "fuzz", "cran", "perf", "perf-rt-build", "perf-rt"]
 
 
 def needs(heavy="true", runtime="true", rt_sel="true", **results):
@@ -56,13 +56,13 @@ class Rule(unittest.TestCase):
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
                                     perf_rt_build="skipped", perf_rt="skipped", **SKIP_HEAVY)))
 
-    def test_rt_corpora_and_rdb_data_run_with_rt(self):
-        # robigo-rt's corpus column and L1's rdb data: skipped only with rt
-        for job in ("rt_corpora", "rdb_data", "builtin_diff_data"):
+    def test_rdb_data_and_builtin_diff_data_run_with_rt(self):
+        # L1's rdb data and A4's GNU R records: skipped only with rt
+        for job in ("rdb_data", "builtin_diff_data"):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
+                                    perf_rt_build="skipped", perf_rt="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_rt_skipped_without_reason_fails(self):
@@ -76,7 +76,7 @@ class Rule(unittest.TestCase):
         self.assertFalse(passes(needs("true", "false", perf="skipped")))
 
     def test_always_on_jobs_may_never_skip(self):
-        for j in ("lint", "miri", "bytecode-fidelity", "select"):
+        for j in ("lint", "miri", "select"):
             self.assertFalse(passes(needs("false", "false", **{j.replace("-", "_"): "skipped"})), j)
 
     def test_failure_and_cancel_fail(self):
@@ -109,7 +109,7 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_jit="skipped", rt_gctorture="skipped",
                                     rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped", rt_corpora="skipped",
+                                    perf_rt_build="skipped", perf_rt="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_cli(self):

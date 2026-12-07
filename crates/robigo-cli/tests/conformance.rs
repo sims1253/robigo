@@ -17,15 +17,25 @@ mod common;
 use robigo_conformance as conf;
 use std::path::{Path, PathBuf};
 
-fn has_pcre2_pre_10_49(bin: &Path, checkout: &Path) -> bool {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.env("ROBIGO_RT_CHECKOUT", checkout).env_remove("R_HOME").env("R_DEFAULT_PACKAGES", "NULL").args([
+fn has_pcre2_pre_10_49(bin: &Path) -> bool {
+    let mut cmd = common::command(bin);
+    cmd.args([
+        "--vanilla",
         "-e",
         "v <- strsplit(sub(' .*', '', extSoftVersion()[['PCRE']]), '.', fixed = TRUE)[[1]]; \
              cat(as.integer(v[1]) < 10L || (as.integer(v[1]) == 10L && as.integer(v[2]) < 49L))",
     ]);
     let out = conf::output_retrying(&mut cmd).expect("pcre2 probe");
-    out.status.success() && out.stdout == b"TRUE"
+    match (out.status.success(), out.stdout.as_slice()) {
+        (true, b"TRUE") => true,
+        (true, b"FALSE") => false,
+        _ => panic!(
+            "pcre2 probe failed (status={:?}, stdout={:?}, stderr={:?})",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ),
+    }
 }
 
 #[test]
@@ -47,7 +57,7 @@ fn conformance() {
     o.env.push(("RT_CAPI_LIBS".into(), Some(libs.into())));
     // G3 retains BCODESXP bytecode natively (no feature gate).
     o.features.push("bytecode-fidelity");
-    if has_pcre2_pre_10_49(&o.bin, &checkout) {
+    if has_pcre2_pre_10_49(&o.bin) {
         o.features.push("pcre2-pre-10-49");
     }
     o.results = std::env::var_os("ROBIGO_CONF_RESULTS").map(PathBuf::from);
@@ -66,7 +76,11 @@ fn compiled_matches_interpreted() {
         .flat_map(|dir| conf::scripts(&root.join(dir), &["bytecode-fidelity"]))
         .collect();
     scripts.push(root.join("benchmarks/suite/nbody.R"));
-    assert!(scripts.len() > 1, "no scripts found for JIT vs VM check");
+    assert!(
+        scripts.len() > 1,
+        "expected scripts under tests/r/jit and tests/r/basics beyond benchmarks/suite/nbody.R, got {} script(s)",
+        scripts.len()
+    );
     let run = |script: &Path, jit: &str| {
         let out = conf::command(&bin, script)
             .env("ROBIGO_RT_CHECKOUT", &checkout)

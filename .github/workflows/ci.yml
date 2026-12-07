@@ -78,7 +78,6 @@ jobs:
     outputs:
       heavy: ${{ steps.sel.outputs.heavy }}
       mode: ${{ steps.sel.outputs.mode }}
-      runtime: ${{ steps.sel.outputs.runtime }}
       rt: ${{ steps.sel.outputs.rt }}
       stacked: ${{ steps.sel.outputs.stacked }}
       image_base: ${{ steps.image.outputs.base }}
@@ -138,8 +137,6 @@ jobs:
       # one toolchain for every Miri step below (each step stands alone)
       - name: Miri toolchain
         run: rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
-      - name: Miri on RString and the Rc alias writes
-        run: cargo +nightly-2026-11-02 miri test --locked -p robigo-runtime --lib -- 'value::'
       # G3's object API (docs/g3.md §2.2): the isolate's cells, scopes, roots,
       # re-entry and the heap's allocation; not the value stack's mmap (an
       # allocator stands in) or collections (the heap's C shim). It adds about
@@ -156,8 +153,7 @@ jobs:
   # G3's runtime crates (docs/g3.md §14.1, §16): their tests, then the
   # same under gctorture; the verification modes add steps as they land.
   # Every pull request but a docs-only one runs it. One that touches only
-  # those crates (`rt` mode) runs this instead of the heavy jobs:
-  # scripts/rt-ci.py first checks that the robigo binary does not link them.
+  # those crates (`rt` mode) runs this instead of the heavy jobs.
   # L1's byte-exactness bar's data (crates/robigo-rt/tests/rdb_roundtrip.rs):
   # GNU R 4.6.2's own base, compiler and tools databases with GNU R's round
   # trip of each record, made in the oracle image (scripts/rt-rdb-roundtrip.sh
@@ -789,8 +785,8 @@ jobs:
           # build saves the release dependencies; the test harnesses are
           # compiled here
           save-if: false
-      - name: Core, C API and heap tests (release)
-        run: cargo test --release --locked -p robigo-core -p robigo-capi -p robigo-heap
+      - name: Heap tests (release)
+        run: cargo test --release --locked -p robigo-heap
 
   # Compiling the test harnesses took 85% of this step when it ran inside
   # build at release settings, and every job below waited for it. Here they
@@ -860,39 +856,10 @@ jobs:
           path: .robigo/conformance-results/
           if-no-files-found: ignore
           retention-days: 14
-      - name: Core, C API and heap under gctorture (collect on every allocation)
-        run: ROBIGO_GCTORTURE=1 cargo test --locked --profile quick -p robigo-core -p robigo-capi -p robigo-heap
-
-  bytecode-fidelity:
-    needs: select
-    if: ${{ needs.select.outputs.stacked != 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: bytecode-fidelity
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - name: Bytecode metadata and encoding round trips
-        run: cargo test --locked --profile quick -p robigo-runtime -p robigo-capi --features bytecode-fidelity
-      - name: GNU bytecode fixtures on robigo (VM and JIT)
-        run: |
-          export ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_
-          ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
-          cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
+      - name: Heap under gctorture (collect on every allocation)
+        run: ROBIGO_GCTORTURE=1 cargo test --locked --profile quick -p robigo-heap
+      - name: Bytecode fixtures under VM (ROBIGO_JIT=0)
+        run: ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
 
   corpora:
     name: corpora (${{ matrix.group }}, ${{ matrix.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
@@ -1425,67 +1392,6 @@ jobs:
           python3 scripts/perf.py rt-starts --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar \
             "${main_flag[@]}" --gnur rt-gnur.json --out rt-starts.json | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # robigo-rt's corpus column (`corpus.py run --runtime rt`, against the rt
-  # pin's recordings and the `passing-rt/` ratchets;
-  # docs/ledger/g3/2026-11-17-rc-rt-corpora.md). A pull request runs a
-  # quarter of fastr, the quarter rotating with its number, and a push to
-  # main runs all of it (about two minutes). The four corpora in echo mode
-  # (`-f FILE`'s transcript) run whole every time: they are small. Those
-  # with a build step wait for robigo-rt's natives.
-  rt-corpora:
-    needs: [select, perf-rt-build]
-    if: ${{ needs.select.outputs.rt == 'true' && needs.select.outputs.stacked != 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - uses: actions/download-artifact@v8
-        with:
-          name: perf-rt-bins
-          path: dist
-      # base's database tree that dist/robigo-rt wrote (perf-rt-build packs
-      # it beside the binary): the cases name no boot, which boots rdb once
-      # it is the default; corpus.py then finds the tree fresh
-      - name: base's database tree for the binary (from perf-rt-build)
-        run: tar -xf dist/rt-trees.tar
-      - name: fastr on robigo-rt
-        env:
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          chmod +x dist/robigo-rt
-          shard=1/1
-          if [ -n "$PR" ]; then shard="$(( PR % 4 + 1 ))/4"; fi
-          # named as the corpora jobs' results are (corpus-GROUP-SHARD)
-          echo "RESULT_NAME=corpus-rt-fastr-${shard/\//of}" >> "$GITHUB_ENV"
-          python3 scripts/corpus.py run fastr --runtime rt --shard "$shard" --robigo dist/robigo-rt \
-            --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: the echo-mode corpora on robigo-rt
-        run: |
-          # every corpus runs; the step fails if any regressed
-          failed=0
-          for c in gnur-tests gnur-examples gnur-demos r-intro; do
-            python3 scripts/corpus.py run "$c" --runtime rt --robigo dist/robigo-rt --jobs "$(nproc)" --net-fixture \
-              | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
-          done
-          exit "$failed"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ${{ env.RESULT_NAME || 'corpus-rt-fastr' }}
-          path: .robigo/results/
-          retention-days: 14
-
   # Branch protection requires this job, `Check`, and nothing else, so
   # adding, splitting or resharding jobs needs no ruleset change: add every
   # new gating job to `needs`. It passes when each job passed, or was skipped
@@ -1502,7 +1408,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, bytecode-fidelity, corpora, fuzz, cran, perf, perf-rt-build, perf-rt, rt-corpora]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, corpora, fuzz, cran, perf, perf-rt-build, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -86,21 +86,15 @@ sets a shared target directory.)
 ## Use in your project
 
 Parse with `robigo-syntax` and compute with `robigo-numerics` from
-crates.io; embed the full runtime (a git dependency until it is
-publishable):
+crates.io:
 
 ```sh
 cargo add robigo-syntax robigo-numerics
-cargo add robigo-runtime --git https://github.com/sims1253/robigo
 ```
 
 ```rust
 let arena = robigo_syntax::Arena::new();
 let exprs = robigo_syntax::parse_program(&arena, "1 + 1").unwrap();
-
-let mut interp = robigo_runtime::Interp::new();
-robigo_runtime::bootstrap::load_base(&mut interp).unwrap();
-interp.run_source("x <- 1 + 1\n", true);
 ```
 
 Details — library entry points, the crates.io table, and how releases
@@ -108,14 +102,15 @@ are cut — are in [docs/distribution.md](docs/distribution.md).
 
 ## How correctness is checked
 
-GNU R 4.5.0 is the oracle:
+GNU R 4.6.2 is the oracle:
 
 - `tests/parse/` — parse trees compared with GNU R's `parse()`. Regenerate
   with `scripts/regen-parse.sh`; run the big corpus (R's own sources) with
   `ROBIGO_PARSE_CORPUS=... ROBIGO_PARSE_DUMPS=... cargo test -p robigo-syntax -- --ignored`.
-- `tests/r/` — conformance scripts; stdout/stderr/exit status recorded from
-  `Rscript` with `scripts/regen-expected.sh`. `tests/r/passing/` is a
-  ratchet (one marker file per script) of scripts that must keep passing.
+- `tests/r/` and `tests/rt/` — conformance scripts; stdout/stderr/exit status
+  recorded from `Rscript` with `scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh FILE.R`.
+  `tests/r/passing-rt/` and `tests/rt/passing-rt/` are ratchets (one marker
+  file per script) of scripts that must keep passing.
 
 ```sh
 cargo test                                             # everything
@@ -127,11 +122,13 @@ ROBIGO_CONF_FILTER=tests/r/basics ROBIGO_CONF_DIFF=1 \
 
 - `crates/robigo-syntax` — lexer and parser
 - `crates/robigo-numerics` — nmath and long double arithmetic
-- `crates/robigo-runtime` — object model, evaluator, builtins, printing
-- `crates/robigo-core` — object model and memory manager (G2)
-- `crates/robigo-capi` — `libR.so`, GNU R 4.5's C API (G2)
+- `crates/robigo-text` — collation, Unicode, and text helpers
+- `crates/robigo-heap` — G3 SEXP heap and moving/generational GC
+- `crates/robigo-rtcore` — isolate, scopes/roots, object API, and C API core
+- `crates/robigo-rtbuiltins` — `.Primitive`/`.Internal` builtin kernels
+- `crates/robigo-rt` — evaluator, bytecode VM, Cranelift JIT, compiler, and serializer
+- `crates/robigo-rtapi` — GNU R 4.6.2 C API (`libR`), `robigo-rt` binary, and CLI driver
 - `crates/robigo-cli` — the `robigo` binary and conformance runner
-- `rlib/` — vendored GNU R base-package R sources (GPL-2+)
 - `docs/` — design notes (`distribution.md` for installs and releases)
 
 ## License

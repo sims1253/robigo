@@ -28,7 +28,7 @@ fn run(input: &str) -> std::process::Output {
 }
 
 #[test]
-#[ignore = "G3 gap: repl.rs refuses returning to main loop after quit() .Last error"]
+#[ignore = "G3 gap (#1136): repl.rs refuses returning to main loop after quit() .Last error"]
 fn interactive_q_last_error_returns_to_repl() {
     let out = run(".Last <- function() stop(\"last failed\")\n\
          reg.finalizer(new.env(), function(e) cat(\"fin\\n\"), onexit = TRUE)\n\
@@ -66,7 +66,7 @@ fn interactive_reports_true() {
 }
 
 #[test]
-#[ignore = "G3 gap: repl.rs refuses returning to main loop after quit() .Last error"]
+#[ignore = "G3 gap (#1136): repl.rs refuses returning to main loop after quit() .Last error"]
 fn interactive_q_last_error_skips_caller_on_exit() {
     let out = run(".Last <- function() stop(\"last failed\")\n\
          f <- function() { on.exit(return(invisible(NULL))); q(\"no\") }\n\
@@ -112,7 +112,7 @@ fn interactive_is_set_before_first() {
 }
 
 #[test]
-#[ignore = "G3 gap: repl.rs refuses returning to main loop after quit() .Last error"]
+#[ignore = "G3 gap (#1136): repl.rs refuses returning to main loop after quit() .Last error"]
 fn interactive_startup_last_error_reaches_prompt() {
     let out = run_profile(
         "startup-last",

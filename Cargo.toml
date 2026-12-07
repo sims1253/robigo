@@ -5,13 +5,10 @@ members = [
     "crates/robigo-numerics",
     "crates/robigo-text",
     "crates/robigo-collate-data",
-    "crates/robigo-runtime",
     "crates/robigo-cli",
-    "crates/robigo-core",
-    "crates/robigo-capi",
-    # The conformance runner both runtimes' tests share (dev-dependency only).
+    # The conformance test runner (dev-dependency only).
     "crates/robigo-conformance",
-    # G3 (docs/g3.md §14.1): outside the robigo binary until the flip (M7).
+    # G3 runtime crates (docs/g3.md).
     "crates/robigo-heap",
     "crates/robigo-heap-derive",
     "crates/robigo-rtcore",
@@ -34,7 +31,6 @@ authors = ["Maximilian Scholz"]
 [workspace.dependencies]
 robigo-syntax = { path = "crates/robigo-syntax" }
 robigo-numerics = { path = "crates/robigo-numerics" }
-robigo-runtime = { path = "crates/robigo-runtime" }
 robigo-collate-data = { path = "crates/robigo-collate-data" }
 # ICU4X (docs/architecture.md, "Text"): the root collator; its data
 # (robigo-collate-data) is baked for this minor version.
@@ -43,7 +39,7 @@ icu_normalizer = { version = "~2.3.0", default-features = false }
 # zlib (connections.c's gzip, the lazy-load databases) on zlib-rs, one
 # configuration for every crate that reads them
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-# Cranelift codegen stack shared by robigo-runtime and robigo-rt's Tier 1 JIT.
+# Cranelift codegen stack for robigo-rt's Tier 1 JIT.
 # Disable default `unwind` (`gimli`) and `timing` features on cranelift-codegen
 # to cut binary size and startup RSS.
 cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "host-arch"] }

@@ -37,6 +37,6 @@ jobs:
           args=""
           if [ "${{ inputs.dry_run }}" = "true" ]; then args="--dry-run"; fi
           # No dependencies between these; keep leaf-first anyway.
-          for crate in robigo-syntax robigo-numerics robigo-core; do
+          for crate in robigo-syntax robigo-numerics; do
             cargo publish -p "$crate" $args
           done

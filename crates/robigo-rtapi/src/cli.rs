@@ -43,29 +43,58 @@ pub const fn build_commit(commit: &str) -> [u8; 64] {
     out
 }
 
+/// Target platform triple matching GNU R's `Platform:` banner line.
+fn r_platform() -> std::borrow::Cow<'static, str> {
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        std::borrow::Cow::Borrowed("x86_64-pc-linux-gnu")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        std::borrow::Cow::Borrowed("aarch64-unknown-linux-gnu")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        std::borrow::Cow::Borrowed("aarch64-apple-darwin")
+    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        std::borrow::Cow::Borrowed("x86_64-apple-darwin")
+    } else {
+        std::borrow::Cow::Owned(format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))
+    }
+}
+
 /// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
 /// adds the final newline). Matches GNU R 4.6.2.
-const R_VERSION_BANNER: &str = "\
-R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"
-Copyright (C) 2026 The R Foundation for Statistical Computing
-Platform: x86_64-pc-linux-gnu
-
-R is free software and comes with ABSOLUTELY NO WARRANTY.
-You are welcome to redistribute it under the terms of the
-GNU General Public License versions 2 or 3.
-For more information about these matters see
-https://www.gnu.org/licenses/.
-
-";
-
-fn usage(name: &str) -> String {
+fn r_version_banner() -> String {
+    let platform = r_platform();
     format!(
-        "Usage: {name} [--vanilla] [options] file [args]\n\
-         \x20  or: {name} [--vanilla] [options] -e expr [-e expr2 ...] [args]\n\
-         \x20  or: {name} --quiet [options] -f file [--args args]\n\
-         \x20  or: {name} parse file\n\
-         \x20  or: {name} CMD command [args]\n"
+        "R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"\n\
+         Copyright (C) 2026 The R Foundation for Statistical Computing\n\
+         Platform: {platform}\n\
+         \n\
+         R is free software and comes with ABSOLUTELY NO WARRANTY.\n\
+         You are welcome to redistribute it under the terms of the\n\
+         GNU General Public License versions 2 or 3.\n\
+         For more information about these matters see\n\
+         https://www.gnu.org/licenses/.\n\
+         \n"
     )
+}
+
+fn usage(name: &str, r_front: bool, rscript_front: bool) -> String {
+    if r_front {
+        "Usage: R [options] [< infile] [> outfile]\n\
+         \x20  or: R CMD command [arguments]\n"
+            .to_string()
+    } else if rscript_front {
+        "Usage: Rscript [options] file [args]\n\
+         \x20  or: Rscript [options] -e expr [-e expr2 ...] [args]\n"
+            .to_string()
+    } else {
+        format!(
+            "Usage: {name} [--vanilla] [options] file [args]\n\
+             \x20  or: {name} [--vanilla] [options] -e expr [-e expr2 ...] [args]\n\
+             \x20  or: {name} --quiet [options] -f file [--args args]\n\
+             \x20  or: {name} parse file\n\
+             \x20  or: {name} --list-builtins\n\
+             \x20  or: {name} CMD command [args]\n"
+        )
+    }
 }
 
 /// Entry point shared by `robigo` and `robigo-rt`.
@@ -81,15 +110,6 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
 
-    // Subcommands and metadata queries that do not need R_HOME or a session.
-    if let Some(first) = args.first().and_then(|a| a.to_str()) {
-        match first {
-            "parse" => std::process::exit(parse_cmd(meta.name, &args[1..])),
-            "--list-builtins" => std::process::exit(list_builtins()),
-            _ => {}
-        }
-    }
-
     // Which front end ran: R_HOME's `bin/Rscript` passes `--rscript-front`
     // first; `bin/R` passes `--r-front` first (or is invoked via a symlink
     // named `R`); anything else is `robigo` / `robigo-rt` itself.
@@ -104,6 +124,17 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let r_front =
         explicit_r_front || (!rscript_front && std::path::Path::new(&argv0).file_name().is_some_and(|n| n == "R"));
 
+    // Robigo-only subcommands and metadata queries that do not need R_HOME or a session.
+    if !r_front && !rscript_front {
+        if let Some(first) = args.first().and_then(|a| a.to_str()) {
+            match first {
+                "parse" => std::process::exit(parse_cmd(meta.name, &args[1..])),
+                "--list-builtins" => std::process::exit(list_builtins()),
+                _ => {}
+            }
+        }
+    }
+
     // Check `--version` / `-h` / `--help` in options before any positional
     // argument, `-e`, `-f`, or `--args`.
     let opts_end = opts_end_index(&args);
@@ -113,14 +144,14 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             println!("Rscript (R) version 4.6.2 (2026-10-29)");
         } else if rscript_front || r_front {
             // R: CommandLineArgs.c:R_common_command_line -> version.c:PrintVersion
-            print!("{R_VERSION_BANNER}");
+            print!("{}", r_version_banner());
         } else {
             println!("{} {} ({})", meta.name, meta.version, meta.build_id);
         }
         std::process::exit(0);
     }
     if args[..opts_end].iter().any(|a| matches!(a.as_encoded_bytes(), b"-h" | b"--help")) {
-        print!("{}", usage(meta.name));
+        print!("{}", usage(meta.name, r_front, rscript_front));
         std::process::exit(0);
     }
 
@@ -137,11 +168,11 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     }
     let home = init_r_home();
 
-    if args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
+    if !rscript_front && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
         std::process::exit(r_cmd(meta.name, &args[1..], &home));
     }
 
-    std::process::exit(run(meta.name, argv0, args, &home, r_front));
+    std::process::exit(run(meta.name, argv0, args, &home, r_front, rscript_front));
 }
 
 /// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
@@ -159,7 +190,7 @@ fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
 /// `robigo parse FILE`: print the parse tree in the oracle dump format.
 fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let Some(path) = args.first() else {
-        eprint!("{}", usage(name));
+        eprint!("{}", usage(name, false, false));
         return 2;
     };
     // (as parse(file) reads it, through a text connection)
@@ -553,7 +584,14 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
     out
 }
 
-fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome, r_front: bool) -> i32 {
+fn run(
+    bin_name: &str,
+    argv0: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    home: &RHome,
+    r_front: bool,
+    rscript_front: bool,
+) -> i32 {
     let raw_args = args.clone();
     // Rf_initialize_R's system Renviron, before the options are read
     // (not read from a tree that is not there: the start stops at the
@@ -622,7 +660,7 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
                 r_file = Some((f != "-").then_some(f));
             }
             b"--help" | b"-h" => {
-                print!("{}", usage(bin_name));
+                print!("{}", usage(bin_name, r_front, rscript_front));
                 return 0;
             }
             // R: CommandLineArgs.c:R_common_command_line
@@ -656,11 +694,15 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             // R: the rest are commandArgs()'s, whatever the mode (an
             // Rscript's FILE ends the options before it)
             b"--args" => break,
+            _ if (r_front || r_file.is_some()) && b.starts_with(b"-") => {
+                // R: CommandLineArgs.c:R_common_command_line, by R_ShowMessage
+                println!("WARNING: unknown option '{}'\n", a.to_string_lossy());
+            }
             _ if b.starts_with(b"-") && exprs.is_empty() && file.is_none() => {
                 eprintln!("{bin_name}: unknown option '{}'", a.to_string_lossy());
                 return 2;
             }
-            _ if r_file.is_some() => {
+            _ if r_file.is_some() || r_front => {
                 // R: unix/system.c:Rf_initialize_R, by R_ShowMessage (to
                 // stdout this early)
                 println!("ARGUMENT '{}' __ignored__\n", a.to_string_lossy());

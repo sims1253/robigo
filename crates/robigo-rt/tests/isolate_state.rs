@@ -4,9 +4,8 @@
 //! `L6: the isolate thread-local` in a comment anywhere from the line above
 //! the `thread_local!` to the macro's closing delimiter.
 //!
-//! Scans the library and build sources (`src/**/*.rs`, `build.rs`) of the
-//! crates CI's `rt` rule names (scripts/ci-selection.toml), each of
-//! `RT_CRATES` that exists under `crates/`.
+//! Scans the library and build sources (`src/**/*.rs`, `build.rs`) of each
+//! crate in `RT_CRATES` under `crates/`.
 //! Test code may keep fixture state where it likes. Comments, string and
 //! character literals are blanked before matching, so neither a `//` inside
 //! a string nor a mention of the macro in a message changes the verdict.
@@ -21,10 +20,9 @@ const MARKER: &str = concat!("L6: the isolate", " thread-local");
 /// one out of the scan fails here instead of shrinking it silently).
 const KNOWN: &[&str] = &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore"];
 
-/// The crate directories of CI's `rt` rule (`crates/<name>/**` in
-/// scripts/ci-selection.toml, `paths` and `planned`), by exact name: no
-/// other crate (robigo-runtime, a look-alike) is scanned.
-/// `ci_selection_names_the_same_crates` keeps the two in step.
+/// G3's runtime crate directories under `crates/` (kept in step with
+/// `RT_CRATES` in `scripts/rt-ci.py`), by exact name so non-runtime crates
+/// stay out of the scan.
 const RT_CRATES: &[&str] =
     &["robigo-heap", "robigo-heap-derive", "robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore"];
 
@@ -400,12 +398,15 @@ fn the_scan_finds_what_it_rejects() {
     assert_eq!(marked, ["a.rs:9", "a.rs:14"], "{marked:#?}");
 }
 
-/// `RT_CRATES` lists G3's runtime crates by exact name: the old runtime and
-/// look-alikes stay out of the scan.
+/// `RT_CRATES` lists G3's runtime crates by exact name: non-runtime crates
+/// and look-alikes stay out of the scan, and every entry exists under `crates/`.
 #[test]
 fn rt_crate_list_excludes_non_rt_crates() {
     for other in ["robigo-runtime", "robigo-core", "robigo-capi", "robigo-rtx", "robigo-rt-extra", "robigo-heapster"] {
         assert!(!is_rt_crate(other), "{other} must not be scanned as an rt crate");
     }
-    assert!(RT_CRATES.iter().all(|c| is_rt_crate(c)));
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for c in RT_CRATES {
+        assert!(crates_dir.join(c).is_dir(), "RT_CRATES entry {c} does not exist under crates/");
+    }
 }

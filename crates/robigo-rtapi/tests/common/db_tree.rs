@@ -226,11 +226,11 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
     let mut cmd = Command::new(root.join(script));
     cmd.arg("--robigo-rt").arg(bin).current_dir(&root);
     for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
+        let b = k.as_encoded_bytes();
         // (ROBIGO_RESEARCH_CACHE is where rt-home.sh finds GNU R's
         // sources: kept)
-        if (k.starts_with("ROBIGO_") && k != "ROBIGO_RESEARCH_CACHE") || k.starts_with("R_GCTORTURE") {
-            cmd.env_remove(&*k);
+        if (b.starts_with(b"ROBIGO_") && b != b"ROBIGO_RESEARCH_CACHE") || b.starts_with(b"R_GCTORTURE") {
+            cmd.env_remove(&k);
         }
     }
     // nor the user's start-up settings (R_KEEP_PKG_SOURCE=yes, say, would

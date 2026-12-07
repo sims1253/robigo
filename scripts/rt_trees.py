@@ -34,10 +34,10 @@ def script_hash(root, name):
 def fresh(binary, root=ROOT):
     """Whether the checkout's trees are `binary`'s and whole, as far as can
     be told without a build: the database stamp's script hashes and binary
-    hash match (`<src> <rt-home.sh> <natives> <rt-home-db.sh> <binary>`), the
-    R_HOME tree's stamp is the one it was made from, and the files a start
-    needs exist (base's loader, the two databases and their indexes, the two translation caches). (The
-    natives' hash needs robigo-heap's build: rt-home.sh checks that one.)"""
+    hash match (`<src> <rt-home.sh> <hdr-hash> cairo=N <rt-home-db.sh> <binary>`),
+    the R_HOME tree's stamp is the one it was made from, and the files a start
+    needs exist (base's loader, the databases and their indexes, the translation
+    caches). (The headers' hash and cairo toggle are checked by rt-home.sh.)"""
     db = os.path.join(root, ".robigo", "rt-home-db")
     try:
         with open(os.path.join(db, ".rt-home-db")) as f:

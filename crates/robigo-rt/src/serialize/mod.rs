@@ -1059,3 +1059,32 @@ pub fn serialize_chunked(
     let out = write::serialize_stream(cx, object, OutStream::new_chunked(fmt, version), hook)?;
     Ok((out.buf, out.chunks.unwrap_or_default()))
 }
+
+/// Fuzz target entry point (`fuzz/fuzz_targets/rds.rs`): decode raw bytes as an
+/// RDS/serialize stream in a fresh isolate. Malformed input must return `false`,
+/// never panic.
+pub fn fuzz_decode(data: &[u8]) -> bool {
+    let mut iso = robigo_rtcore::OwnedIsolate::new();
+    let cx = iso.cx();
+    crate::install(cx);
+    cx.scope(|cx, s| {
+        let out = s.out(cx);
+        unserialize_bytes(cx, data.to_vec(), None, out).is_ok()
+    })
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::fuzz_decode;
+
+    #[test]
+    fn fuzz_decode_handles_primitive_stream() {
+        // GNU R 4.6.2: serialize(.Primitive("+"), NULL)
+        let stream: &[u8] = &[
+            0x58, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04, 0x06, 0x02, 0x00, 0x03, 0x05, 0x00, 0x00, 0x00, 0x00, 0x05,
+            0x55, 0x54, 0x46, 0x2d, 0x38, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x2b,
+        ];
+        assert!(fuzz_decode(stream));
+        assert!(!fuzz_decode(b"not an rds stream"));
+    }
+}

@@ -18,8 +18,7 @@ fn run_expr(expr: &str) -> String {
 }
 
 /// 300 unreachable cycles of 1 MB each (300 MB total allocated): G3's tracing
-/// GC reclaims them automatically so finalizers run and peak heap stays well
-/// below the total allocated.
+/// GC reclaims all of them so every finalizer runs.
 #[test]
 fn leaked_cycles_are_reclaimed_automatically() {
     let out = run_expr(
@@ -36,7 +35,7 @@ fn leaked_cycles_are_reclaimed_automatically() {
          cat(reclaimed, \"\\n\")",
     );
     let n: usize = out.trim().parse().unwrap_or_else(|e| panic!("unexpected stdout {out:?}: {e}"));
-    assert!(n >= 250, "expected most cyclic environments to be reclaimed, got {n}/300");
+    assert_eq!(n, 300, "expected all cyclic environments to be reclaimed, got {n}/300");
 }
 
 /// Unreachable cycles stay bounded under a tight `R_MAX_VSIZE` limit without
