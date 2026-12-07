@@ -38,7 +38,7 @@ pub(crate) unsafe fn run_native<T: crate::entry::CRet>(f: impl FnOnce(&mut Cx) -
 }
 
 fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routine {
-    Routine { name: name.to_vec(), fun, num_args, types: None }
+    Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None }
 }
 
 /// `R_init_grDevices(dll)`: initializes the per-isolate palette & color hooks,
