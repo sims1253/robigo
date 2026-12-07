@@ -582,7 +582,7 @@ fn alloc_real_binary<'g>(
                 return Ok((v, 0));
             }
             (RealArg::Real(xs), RealArg::Int(ys)) if xs.len() == n && ys.len() == n => {
-                let x_dest = k::x_is_dest(true, n, n);
+                let x_dest = k::x_is_dest(int_operand, n, n);
                 let v = cx.alloc_with(n, |i| {
                     let a = xs[i];
                     let iv = ys[i];
@@ -599,7 +599,7 @@ fn alloc_real_binary<'g>(
                 return Ok((v, 0));
             }
             (RealArg::Int(xs), RealArg::Real(ys)) if xs.len() == n && ys.len() == n => {
-                let x_dest = k::x_is_dest(true, n, n);
+                let x_dest = k::x_is_dest(int_operand, n, n);
                 let v = cx.alloc_with(n, |i| {
                     let iv = xs[i];
                     let a = if iv == k::NA_INTEGER { k::NA_REAL } else { iv as f64 };
