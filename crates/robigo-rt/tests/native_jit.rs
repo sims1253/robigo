@@ -909,6 +909,31 @@ fn super_assign_list_subassign_respects_enclosing_env() {
     assert_eq!(jit.val(with_enclosing), vm.val(with_enclosing));
     assert_eq!(jit.val(with_enclosing), Val::Int(vec![1, 2, 3, 100, 200, 300]));
 
+    // Positive path: `acc` lives only in the enclosing frame (absent from `bump`'s
+    // frame shape), so the loop JIT-compiles and updates the enclosing list in place.
+    let before = native_jit::stats(jit.cx()).loops_compiled;
+    let positive = r#"
+        mk <- function() {
+            acc <- list(0L, 0L, 0L)
+            bump <- function(off) {
+                for (i in 1:3) {
+                    acc[[i]] <<- i + off
+                }
+                acc[[1]] + acc[[2]] + acc[[3]]
+            }
+            r1 <- bump(0L)
+            r2 <- bump(10L)
+            c(r1, r2, acc[[1]], acc[[2]], acc[[3]])
+        }
+        mk()
+    "#;
+    assert_eq!(jit.val(positive), vm.val(positive));
+    assert_eq!(jit.val(positive), Val::Int(vec![6, 36, 11, 12, 13]));
+    assert!(
+        native_jit::stats(jit.cx()).loops_compiled > before,
+        "expected enclosing `acc[[i]] <<- i` loop to JIT-compile"
+    );
+
     // With no enclosing binding for `l`, `l[[i]] <<- i` must raise `object 'l' not found`
     // even when `rho` itself binds `l` to a list.
     let no_enclosing = r#"
