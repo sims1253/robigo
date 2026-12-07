@@ -223,6 +223,8 @@ fn finish_relop(
         let (cxv, cyv) = (cx_x.bind(cx), cx_y.bind(cx));
         let mut v = if n > 0
             && ty == Ty::Num
+            && !cxv.is_altrep()
+            && !cyv.is_altrep()
             && let (Some(px), Some(py)) =
                 (cxv.as_vector::<f64>().and_then(|v| v.as_slice()), cyv.as_vector::<f64>().and_then(|v| v.as_slice()))
             && ((px.len() == n && py.len() == n) || py.len() == 1 || px.len() == 1)
