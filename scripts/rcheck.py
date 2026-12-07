@@ -45,7 +45,7 @@ def limit_resources():
     in every tool that runs it."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-TIERS = corpus.TIERS  # interp, vm, jit (the default)
+TIERS = {"interp": {"ROBIGO_REF_EVAL": "1", "R_ENABLE_JIT": "0", "ROBIGO_JIT": "0"}, **corpus.TIERS}  # interp, vm, jit (the default)
 
 Run = collections.namedtuple("Run", "out err status")
 # ROBIGO_JIT_OPT=report's section at the end of stderr (crates/robigo-runtime/src/jit/report.rs)

@@ -212,7 +212,16 @@ def run_env(runtime, robigo, pk, rt=False, checkout=None):
         else:
             env.setdefault("ROBIGO_RT_CHECKOUT", ROOT)
         return env
-    return dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk, R_HOME=r_home())
+    home = r_home()
+    env = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk, R_HOME=home)
+    # A source-built --enable-R-shlib oracle (e.g. image_oracle_4_6_2) puts
+    # libR.so under <R_HOME>/lib without an ldconfig entry; running
+    # <R_HOME>/bin/exec/R directly under callgrind bypasses bin/R's wrapper.
+    r_lib = os.path.join(home, "lib")
+    if os.path.isfile(os.path.join(r_lib, "libR.so")):
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{r_lib}:{prev}" if prev else r_lib
+    return env
 
 
 def command(runtime, robigo, file, instr):
