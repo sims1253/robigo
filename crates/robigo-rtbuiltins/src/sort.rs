@@ -495,31 +495,14 @@ fn sort_vector(
             let Key::Int(v) = Key::of(x) else { unreachable!() };
             let mut v = v.into_owned();
             if sort {
-                // `i32` has a total order with no distinct equal bit patterns,
-                // so any comparison sort yields the exact same result as Shell
-                // sort (including `NA_INTEGER` = `i32::MIN`, since `sort2`
-                // compares raw `i32` with `<` / `>`).
-                if decreasing {
-                    v.sort_unstable_by(|a, b| b.cmp(a));
-                } else {
-                    v.sort_unstable();
-                }
+                sort_i32_slice(&mut v, decreasing);
             }
             Vals::Int(v)
         }
         View::Real(v) => {
             let mut v = v.as_slice().unwrap_or(&[]).to_vec();
             if sort {
-                const NEG_ZERO: u64 = (-0.0f64).to_bits();
-                if v.iter().all(|x| !x.is_nan() && x.to_bits() != NEG_ZERO) {
-                    if decreasing {
-                        v.sort_unstable_by(|a, b| b.total_cmp(a));
-                    } else {
-                        v.sort_unstable_by(f64::total_cmp);
-                    }
-                } else {
-                    sort2(&mut v, |a, b| Ok::<_, CmpErr>(if decreasing { a < b } else { a > b }))?;
-                }
+                sort_f64_slice(&mut v, decreasing);
             }
             Vals::Real(v)
         }

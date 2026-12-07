@@ -746,7 +746,9 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 return cx.build(out, |cx| {
                     let mut out_v = cx.alloc_vector::<i32>(n)?;
                     let dst = out_v.as_mut_slice();
-                    let xs = args.get(cx, 4).as_ints().unwrap();
+                    // Slot 4 is the same INT/LGL key validated by `x0.as_ints()` above;
+                    // `build`'s `for<'g>` bound prevents capturing the outer slice.
+                    let xs = args.get(cx, 4).as_ints().expect("slot 4 is the validated INT/LGL key");
                     if order > 0 {
                         for (i, &v) in xs.iter().enumerate().rev() {
                             let p = &mut count[(v as i64 - lo as i64) as usize];

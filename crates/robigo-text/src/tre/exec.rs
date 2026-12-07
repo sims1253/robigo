@@ -768,21 +768,22 @@ pub(super) fn tre_match_with<T: Text + ?Sized>(
     } else {
         None
     };
-    let eo = if tnfa.have_backrefs || eflags & super::REG_BACKTRACKING_MATCHER != 0 {
-        run_backtrack(&ctx, s, len, tags.as_deref_mut())?
-    } else if tnfa.have_approx || eflags & super::REG_APPROX_MATCHER != 0 {
-        // Edits only where the regex's parameters allow them.
-        let params = AParams { max_err: 0, max_cost: 0, ..AParams::default() };
-        run_approx(&ctx, s, len, tags.as_deref_mut(), &params)?.0
-    } else {
-        run_parallel(&ctx, s, len, tags.as_deref_mut(), scratch)?
-    };
-    let res = if eo < 0 {
-        Ok(false)
-    } else {
+    let res = (|| -> Result<bool, Error> {
+        let eo = if tnfa.have_backrefs || eflags & super::REG_BACKTRACKING_MATCHER != 0 {
+            run_backtrack(&ctx, s, len, tags.as_deref_mut())?
+        } else if tnfa.have_approx || eflags & super::REG_APPROX_MATCHER != 0 {
+            // Edits only where the regex's parameters allow them.
+            let params = AParams { max_err: 0, max_cost: 0, ..AParams::default() };
+            run_approx(&ctx, s, len, tags.as_deref_mut(), &params)?.0
+        } else {
+            run_parallel(&ctx, s, len, tags.as_deref_mut(), scratch)?
+        };
+        if eo < 0 {
+            return Ok(false);
+        }
         fill_pmatch(pmatch, tnfa.cflags, tnfa, tags.as_deref().unwrap_or(&[]), eo)?;
         Ok(true)
-    };
+    })();
     if let Some(t) = tags {
         scratch.tags = t;
     }
