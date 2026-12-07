@@ -43,8 +43,11 @@ fn main() {
                 "{\n  local:\n    _ZN*;\n    _R*;\n    __rustc*;\n    __rdl_*;\n    __rg_*;\n    rust_*;\n  global:\n    *;\n};\n",
             )
             .expect("robigo-rtapi: write rtapi-exports.ver");
+            let cold_ld = std::path::Path::new(&out_dir).join("rtapi-cold-text.ld");
+            std::fs::write(&cold_ld, COLD_TEXT_LD).expect("robigo-rtapi: write rtapi-cold-text.ld");
             println!("cargo:rustc-link-arg-bins=-rdynamic");
             println!("cargo:rustc-link-arg-bins=-Wl,--version-script={}", ver.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", cold_ld.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
             println!("cargo:rustc-link-arg-tests=-rdynamic");
             println!("cargo:rustc-link-arg-tests=-Wl,--version-script={}", ver.display());
@@ -59,6 +62,87 @@ fn main() {
         ),
     }
 }
+
+/// Linker section-ordering fragment placing non-startup / cold subsystems into
+/// a contiguous `.text.cold` output section after `.text` (inside the same RX
+/// `PT_LOAD` segment) so Linux `fault_around` and readahead on hot startup
+/// functions do not pull megabytes of unexecuted code into `VmRSS`.
+///
+/// Matches only `.text._R*` and `.text.unlikely._R*` (never `.text.hot.*`, so
+/// PGO `-Cprofile-use` hot functions are excluded from `.text.cold`) using
+/// Rust v0 symbol mangling length-prefixed globs.
+const COLD_TEXT_LD: &str = r#"SECTIONS
+{
+  .text.cold :
+  {
+    /* Cranelift JIT backend and native loop/closure codegen */
+    *(.text._R*cranelift_* .text.unlikely._R*cranelift_*)
+    *(.text._R*9regalloc2* .text.unlikely._R*9regalloc2*)
+    *(.text._R*8smallvec* .text.unlikely._R*8smallvec*)
+    *(.text._R*10native_jit5loops* .text.unlikely._R*10native_jit5loops*)
+    *(.text._R*10native_jit8closures* .text.unlikely._R*10native_jit8closures*)
+    /* Built-in pure-Rust base packages and C API exports (unused under R_DEFAULT_PACKAGES=NULL) */
+    *(.text._R*12robigo_rtapi4pkgs* .text.unlikely._R*12robigo_rtapi4pkgs*)
+    *(.text._R*12robigo_rtapi13stats_kernels* .text.unlikely._R*12robigo_rtapi13stats_kernels*)
+    *(.text._R*12robigo_rtapi8graphics* .text.unlikely._R*12robigo_rtapi8graphics*)
+    *(.text._R*12robigo_rtapi5nmath* .text.unlikely._R*12robigo_rtapi5nmath*)
+    *(.text._R*12robigo_rtapi7dotcode* .text.unlikely._R*12robigo_rtapi7dotcode*)
+    *(.text._R*12robigo_rtapi6attrib* .text.unlikely._R*12robigo_rtapi6attrib*)
+    *(.text._R*12robigo_rtapi5envir* .text.unlikely._R*12robigo_rtapi5envir*)
+    *(.text._R*12robigo_rtapi8sysutils* .text.unlikely._R*12robigo_rtapi8sysutils*)
+    *(.text._R*12robigo_rtapi4eval* .text.unlikely._R*12robigo_rtapi4eval*)
+    *(.text._R*12robigo_rtapi8internet* .text.unlikely._R*12robigo_rtapi8internet*)
+    *(.text._R*12robigo_rtapi6memory* .text.unlikely._R*12robigo_rtapi6memory*)
+    *(.text._R*12robigo_rtapi6altrep* .text.unlikely._R*12robigo_rtapi6altrep*)
+    *(.text._R*12robigo_rtapi7linpack* .text.unlikely._R*12robigo_rtapi7linpack*)
+    *(.text._R*12robigo_rtapi4appl* .text.unlikely._R*12robigo_rtapi4appl*)
+    *(.text._R*12robigo_rtapi4sort* .text.unlikely._R*12robigo_rtapi4sort*)
+    *(.text._R*12robigo_rtapi4gram* .text.unlikely._R*12robigo_rtapi4gram*)
+    *(.text._R*12robigo_rtapi2s4* .text.unlikely._R*12robigo_rtapi2s4*)
+    *(.text._R*12robigo_rtapi7hashtab* .text.unlikely._R*12robigo_rtapi7hashtab*)
+    *(.text._R*12robigo_rtapi7support* .text.unlikely._R*12robigo_rtapi7support*)
+    *(.text._R*12robigo_rtapi8trycatch* .text.unlikely._R*12robigo_rtapi8trycatch*)
+    *(.text._R*12robigo_rtapi6unwind* .text.unlikely._R*12robigo_rtapi6unwind*)
+    *(.text._R*12robigo_rtapi11connections* .text.unlikely._R*12robigo_rtapi11connections*)
+    /* Numeric, compression, collation, and DWARF/backtrace dependencies */
+    *(.text._R*15robigo_numerics* .text.unlikely._R*15robigo_numerics*)
+    *(.text._R*13libbz2_rs_sys* .text.unlikely._R*13libbz2_rs_sys*)
+    *(.text._R*12icu_collator* .text.unlikely._R*12icu_collator*)
+    *(.text._R*14icu_normalizer* .text.unlikely._R*14icu_normalizer*)
+    *(.text._R*14icu_properties* .text.unlikely._R*14icu_properties*)
+    *(.text._R*5gimli* .text.unlikely._R*5gimli*)
+    *(.text._R*9addr2line* .text.unlikely._R*9addr2line*)
+    *(.text._R*7zlib_rs7deflate* .text.unlikely._R*7zlib_rs7deflate*)
+    /* Non-startup robigo-rt subsystems */
+    *(.text._R*10crosscheck* .text.unlikely._R*10crosscheck*)
+    *(.text._R*8ref_eval* .text.unlikely._R*8ref_eval*)
+    *(.text._R*7deparse* .text.unlikely._R*7deparse*)
+    *(.text._R*7inspect* .text.unlikely._R*7inspect*)
+    *(.text._R*9robigo_rt5debug* .text.unlikely._R*9robigo_rt5debug*)
+    *(.text._R*9robigo_rt6format* .text.unlikely._R*9robigo_rt6format*)
+    *(.text._R*11connections4scan* .text.unlikely._R*11connections4scan*)
+    *(.text._R*9serialize5write* .text.unlikely._R*9serialize5write*)
+    /* Non-startup / rarely-touched robigo-rtbuiltins modules */
+    *(.text._R*17robigo_rtbuiltins4math* .text.unlikely._R*17robigo_rtbuiltins4math*)
+    *(.text._R*17robigo_rtbuiltins8datetime* .text.unlikely._R*17robigo_rtbuiltins8datetime*)
+    *(.text._R*17robigo_rtbuiltins4sort* .text.unlikely._R*17robigo_rtbuiltins4sort*)
+    *(.text._R*17robigo_rtbuiltins6lapack* .text.unlikely._R*17robigo_rtbuiltins6lapack*)
+    *(.text._R*17robigo_rtbuiltins6random* .text.unlikely._R*17robigo_rtbuiltins6random*)
+    *(.text._R*17robigo_rtbuiltins6kernel* .text.unlikely._R*17robigo_rtbuiltins6kernel*)
+    *(.text._R*17robigo_rtbuiltins4dist* .text.unlikely._R*17robigo_rtbuiltins4dist*)
+    *(.text._R*17robigo_rtbuiltins3rng* .text.unlikely._R*17robigo_rtbuiltins3rng*)
+    *(.text._R*17robigo_rtbuiltins3raw* .text.unlikely._R*17robigo_rtbuiltins3raw*)
+    *(.text._R*17robigo_rtbuiltins7complex* .text.unlikely._R*17robigo_rtbuiltins7complex*)
+    *(.text._R*17robigo_rtbuiltins5apply* .text.unlikely._R*17robigo_rtbuiltins5apply*)
+    *(.text._R*17robigo_rtbuiltins5array* .text.unlikely._R*17robigo_rtbuiltins5array*)
+    *(.text._R*17robigo_rtbuiltins4grep7regexpr* .text.unlikely._R*17robigo_rtbuiltins4grep7regexpr*)
+    *(.text._R*17robigo_rtbuiltins9character* .text.unlikely._R*17robigo_rtbuiltins9character*)
+    *(.text._R*17robigo_rtbuiltins8platform* .text.unlikely._R*17robigo_rtbuiltins8platform*)
+    *(.text._R*17robigo_rtbuiltins6format* .text.unlikely._R*17robigo_rtbuiltins6format*)
+  }
+}
+INSERT AFTER .text;
+"#;
 
 /// `ROBIGO_RT_COMMIT`: the commit checked out when the binary was built,
 /// which the binary carries as a marker string (src/main.rs) so that the
