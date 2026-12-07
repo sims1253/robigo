@@ -778,18 +778,7 @@ entry! {
     /// `R_cairoCdynload(local, now)`: load `R_HOME/library/grDevices/libs/cairo.so`.
     // R: Rdynload.c:R_cairoCdynload
     [2] fn R_cairoCdynload(local: c_int, now: c_int) -> c_int => |cx, _s| {
-        let Some(r_home) = std::env::var_os("R_HOME") else {
-            return Ok(0);
-        };
-        let r_home = r_home.to_string_lossy();
-        let dllpath = format!("{r_home}/library/grDevices/libs/cairo.so");
-        match crate::rdynload::add_dll(cx, &dllpath, local != 0, now != 0)? {
-            Ok(_) => Ok(1),
-            Err(m) => {
-                cx.warning(&format!("unable to load shared object '{dllpath}':\n  {m}"))?;
-                Ok(0)
-            }
-        }
+        cairo_cdynload(cx, local != 0, now != 0)
     }
 
     /// `R_ShowMessage(s)`: print a message line to stderr (`unix/sys-std.c:Rstd_ShowMessage`).
@@ -854,5 +843,22 @@ entry! {
             })
         })?;
         Ok(ans.bind(cx).sexp())
+    }
+}
+
+/// Load `R_HOME/library/grDevices/libs/cairo.so` into the isolate's DLL table.
+// R: Rdynload.c:R_cairoCdynload
+pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool) -> robigo_rtcore::RResult<c_int> {
+    let Some(r_home) = std::env::var_os("R_HOME") else {
+        return Ok(0);
+    };
+    let r_home = r_home.to_string_lossy();
+    let dllpath = format!("{r_home}/library/grDevices/libs/cairo.so");
+    match crate::rdynload::add_dll(cx, &dllpath, local, now)? {
+        Ok(_) => Ok(1),
+        Err(m) => {
+            cx.warning(&format!("unable to load shared object '{dllpath}':\n  {m}"))?;
+            Ok(0)
+        }
     }
 }
