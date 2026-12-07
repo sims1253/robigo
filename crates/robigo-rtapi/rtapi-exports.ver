@@ -1,0 +1,11 @@
+{
+  local:
+    _ZN*;
+    _R*;
+    __rustc*;
+    __rdl_*;
+    __rg_*;
+    rust_*;
+  global:
+    *;
+};

@@ -1,0 +1,1028 @@
+//! Shared CLI front end for `robigo` and `robigo-rt` over G3's runtime
+//! (`docs/g3.md` §14.2): the isolate made, the evaluator and the C API
+//! installed, R started GNU R's way from robigo's `R_HOME` tree
+//! (`crate::boot::start`: base from its database, the profiles), and the
+//! script run as Rscript runs it (`robigo_rt::repl`). `--quiet [--no-save] -f
+//! FILE` runs it as `R -f FILE` does instead, echoing each line after its
+//! prompt (R CMD check's transcripts), and with neither a FILE nor `-e`, a
+//! stdin that is not a terminal is read the same way (`R --vanilla --no-echo <
+//! script`, as GNU R's own build runs R). Exit status 0, or 1 after "Execution
+//! halted"; 2 for a usage or start-up failure.
+
+use robigo_rt::repl::run_session;
+use robigo_rtcore::OwnedIsolate;
+use std::os::unix::ffi::OsStrExt;
+
+/// Identity of the binary invoking [`run_main`] (`robigo` or `robigo-rt`).
+#[derive(Clone, Copy)]
+pub struct CliMeta {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub build_id: &'static str,
+}
+
+/// `robigo-rt-commit:<commit>\n`, then NULs, in 64 bytes (a 40-digit commit
+/// fits; a longer value is cut). Embedded by each binary in a `#[used] static`
+/// so `scripts/rt-builder.sh` can identify what built an `R_HOME` tree.
+pub const fn build_commit(commit: &str) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let head = b"robigo-rt-commit:";
+    let c = commit.as_bytes();
+    let mut i = 0;
+    while i < head.len() {
+        out[i] = head[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < c.len() && i < 63 {
+        out[i] = c[j];
+        i += 1;
+        j += 1;
+    }
+    out[i] = b'\n';
+    out
+}
+
+/// `R --version` (R: version.c:PrintVersion, shown with R_ShowMessage, which
+/// adds the final newline). Matches GNU R 4.6.2.
+const R_VERSION_BANNER: &str = "\
+R version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"
+Copyright (C) 2026 The R Foundation for Statistical Computing
+Platform: x86_64-pc-linux-gnu
+
+R is free software and comes with ABSOLUTELY NO WARRANTY.
+You are welcome to redistribute it under the terms of the
+GNU General Public License versions 2 or 3.
+For more information about these matters see
+https://www.gnu.org/licenses/.
+
+";
+
+fn usage(name: &str) -> String {
+    format!(
+        "Usage: {name} [--vanilla] [options] file [args]\n\
+         \x20  or: {name} [--vanilla] [options] -e expr [-e expr2 ...] [args]\n\
+         \x20  or: {name} --quiet [options] -f file [--args args]\n\
+         \x20  or: {name} parse file\n\
+         \x20  or: {name} CMD command [args]\n"
+    )
+}
+
+/// Entry point shared by `robigo` and `robigo-rt`.
+///
+/// # Safety
+///
+/// Must be called once at process startup from `main`, on the main thread,
+/// before any other thread exists in the process. It mutates the process
+/// environment (`init_r_home`, `process_*_renviron`, `EnvWrites::assume`) and
+/// installs a `SIGINT` signal handler under that single-threaded precondition.
+pub unsafe fn run_main(meta: CliMeta) -> ! {
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
+    let mut args: Vec<std::ffi::OsString> = raw_args.collect();
+
+    // Subcommands and metadata queries that do not need R_HOME or a session.
+    if let Some(first) = args.first().and_then(|a| a.to_str()) {
+        match first {
+            "parse" => std::process::exit(parse_cmd(meta.name, &args[1..])),
+            "--list-builtins" => std::process::exit(list_builtins()),
+            _ => {}
+        }
+    }
+
+    // Which front end ran: R_HOME's `bin/Rscript` passes `--rscript-front`
+    // first; `bin/R` passes `--r-front` first (or is invoked via a symlink
+    // named `R`); anything else is `robigo` / `robigo-rt` itself.
+    let rscript_front = args.first().is_some_and(|a| a.as_encoded_bytes() == b"--rscript-front");
+    if rscript_front {
+        args.remove(0);
+    }
+    let explicit_r_front = !rscript_front && args.first().is_some_and(|a| a.as_encoded_bytes() == b"--r-front");
+    if explicit_r_front {
+        args.remove(0);
+    }
+    let r_front =
+        explicit_r_front || (!rscript_front && std::path::Path::new(&argv0).file_name().is_some_and(|n| n == "R"));
+
+    // Check `--version` / `-h` / `--help` in options before any positional
+    // argument, `-e`, `-f`, or `--args`.
+    let opts_end = opts_end_index(&args);
+    if args[..opts_end].iter().any(|a| a.as_encoded_bytes() == b"--version") {
+        if rscript_front && args.len() == 1 {
+            // R: unix/Rscript.c:main (`Rscript --version` alone)
+            println!("Rscript (R) version 4.6.2 (2026-10-29)");
+        } else if rscript_front || r_front {
+            // R: CommandLineArgs.c:R_common_command_line -> version.c:PrintVersion
+            print!("{R_VERSION_BANNER}");
+        } else {
+            println!("{} {} ({})", meta.name, meta.version, meta.build_id);
+        }
+        std::process::exit(0);
+    }
+    if args[..opts_end].iter().any(|a| matches!(a.as_encoded_bytes(), b"-h" | b"--help")) {
+        print!("{}", usage(meta.name));
+        std::process::exit(0);
+    }
+
+    // an unknown boot is a mistake, not the default boot; read once,
+    // before anything (an Renviron's ROBIGO_RT_BOOT changes nothing)
+    match boot_checked() {
+        Ok(b) => {
+            let _ = BOOT.set(b);
+        }
+        Err(m) => {
+            eprintln!("{}: {m}", meta.name);
+            std::process::exit(2);
+        }
+    }
+    let home = init_r_home();
+
+    if args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
+        std::process::exit(r_cmd(meta.name, &args[1..], &home));
+    }
+
+    std::process::exit(run(meta.name, argv0, args, &home, r_front));
+}
+
+/// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
+/// top-level `--version` / `-h` / `--help` scanning stops.
+fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
+    for (i, a) in args.iter().enumerate() {
+        let b = a.as_encoded_bytes();
+        if matches!(b, b"-e" | b"-f" | b"--args") || !(b.starts_with(b"-") && b.len() > 1) {
+            return i;
+        }
+    }
+    args.len()
+}
+
+/// `robigo parse FILE`: print the parse tree in the oracle dump format.
+fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
+    let Some(path) = args.first() else {
+        eprint!("{}", usage(name));
+        return 2;
+    };
+    // (as parse(file) reads it, through a text connection)
+    let raw = match std::fs::read(path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{name}: cannot read '{}': {e}", path.to_string_lossy());
+            return 1;
+        }
+    };
+    let src = String::from_utf8_lossy(&robigo_syntax::text_connection_lines(&raw)).into_owned();
+    let arena = robigo_syntax::Arena::new();
+    match robigo_syntax::parse_program(&arena, &src) {
+        Ok(exprs) => {
+            use std::io::Write;
+            // a parse dump: no isolate and no robigo lock while it is held
+            #[allow(clippy::disallowed_methods)]
+            let mut out = std::io::stdout().lock();
+            for e in &exprs {
+                if out.write_all(&robigo_syntax::dump::dump(e)).is_err() || out.write_all(b"\n").is_err() {
+                    return 1;
+                }
+            }
+            0
+        }
+        Err(e) => {
+            let (line, col) = robigo_syntax::error_line_col(&src, &e);
+            eprintln!("{}:{}:{}: {}", path.to_string_lossy(), line, col, e.message);
+            1
+        }
+    }
+}
+
+/// `robigo --list-builtins`: print every registered `.Primitive` and
+/// `.Internal` in `NAME\tKIND` tab-separated format.
+fn list_builtins() -> i32 {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    robigo_rt::install(cx);
+    crate::install(cx);
+    let mut order: Vec<&'static str> = Vec::new();
+    let mut kinds: std::collections::HashMap<&'static str, bool> = std::collections::HashMap::new();
+    for d in &robigo_rt::prims::state(cx).defs {
+        if !kinds.contains_key(d.name) {
+            order.push(d.name);
+        }
+        kinds.insert(d.name, d.internal());
+    }
+    for name in order {
+        let kind = if kinds[name] { "internal" } else { "primitive" };
+        println!("{name}\t{kind}");
+    }
+    0
+}
+
+/// `robigo CMD command args`: invoke `<R_HOME>/bin/R CMD ...` against G3's
+/// `R_HOME` (`.robigo/rt-home-db` or installed `<prefix>/lib/robigo`).
+fn r_cmd(name: &str, args: &[std::ffi::OsString], home: &RHome) -> i32 {
+    if let Some(e) = missing_tree(home, boot()) {
+        eprintln!("{name}: {e}");
+        return 2;
+    }
+    let r_bin = home.path().join("bin/R");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&r_bin).arg("CMD").args(args).exec();
+        eprintln!("{name}: cannot run {}: {err}", r_bin.display());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        eprintln!("{name}: 'CMD' is only supported on Unix (needs {})", r_bin.display());
+    }
+    1
+}
+
+/// The `R_HOME` in effect, and where it came from.
+enum RHome {
+    /// The install's or the checkout's tree, with base's files.
+    Given(std::path::PathBuf),
+    /// Neither an install's tree nor the checkout's has base's files: the
+    /// checkout's, which `scripts/rt-home.sh` makes.
+    MissingDefault(std::path::PathBuf),
+}
+
+impl RHome {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            RHome::Given(p) | RHome::MissingDefault(p) => p,
+        }
+    }
+
+    /// Whether the tree is there (an install's or the checkout's, with
+    /// base's files), so that a start may read it.
+    fn is_made(&self) -> bool {
+        matches!(self, RHome::Given(_))
+    }
+}
+
+/// The front end's `R_HOME` (m2m3-plan F7b): robigo's own R_HOME tree, as GNU
+/// R's `R` script exports its own `R_HOME_DIR` with `R_SHARE_DIR`,
+/// `R_INCLUDE_DIR` and `R_DOC_DIR` under it. An installed binary's is
+/// `<prefix>/lib/robigo` (the binary in `<prefix>/bin`); else the tree of the
+/// checkout it was built from, `.robigo/rt-home-db` (`scripts/rt-home-db.sh`),
+/// as an uninstalled GNU R's is its build directory. As the script does, an
+/// `R_HOME` the environment has that is another (GNU R's own, say) is ignored
+/// with GNU R's warning (to stdout: the script's `echo`), and the three
+/// directories are always the tree's. Returns that `R_HOME`.
+// R: scripts/R.sh.in
+fn init_r_home() -> RHome {
+    let home = default_r_home();
+    if std::env::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
+        println!("WARNING: ignoring environment value of R_HOME");
+    }
+    // SAFETY: the first thing main does, before any other thread exists
+    // to read the environment.
+    #[allow(unsafe_code)]
+    unsafe {
+        crate::boot::export_r_home(home.path());
+        if let Ok(exe) = std::env::current_exe() {
+            if std::env::var_os("ROBIGO_RT_BIN").is_none() {
+                std::env::set_var("ROBIGO_RT_BIN", &exe);
+            }
+            if std::env::var_os("ROBIGO").is_none() {
+                std::env::set_var("ROBIGO", &exe);
+            }
+        }
+    };
+    home
+}
+
+/// robigo's R_HOME tree when the environment names none: an install's, else
+/// the build checkout's, each only when it has base's files. `MissingDefault`
+/// with the checkout's when neither has: it is still exported (so that
+/// `R.home()` names where the tree belongs), and what reads the tree says it
+/// is missing ([`missing_tree`]).
+fn default_r_home() -> RHome {
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.parent()?.join("lib/robigo")))
+        .filter(|h| has_base(h));
+    if let Some(h) = installed {
+        return RHome::Given(std::path::absolute(&h).unwrap_or(h));
+    }
+    // the build checkout, or the one `ROBIGO_RT_CHECKOUT` names (robigo's
+    // own control, not GNU R's R_HOME: a relocated binary, a test)
+    let checkout = match std::env::var_os("ROBIGO_RT_CHECKOUT").filter(|c| !c.is_empty()) {
+        Some(c) => std::path::PathBuf::from(c),
+        None => match option_env!("ROBIGO_WORKTREE") {
+            Some(w) if !w.is_empty() => std::path::PathBuf::from(w),
+            _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        },
+    };
+    // the tree with base's database (scripts/rt-home-db.sh), or with
+    // ROBIGO_RT_BOOT=stage0 the source tree (scripts/rt-home.sh)
+    let rdb = boot() == Boot::Rdb;
+    let h = checkout.join(if rdb { ".robigo/rt-home-db" } else { ".robigo/rt-home" });
+    let h = std::path::absolute(&h).unwrap_or(h);
+    let whole = if rdb { has_base_db(&h) } else { has_base(&h) };
+    if whole { RHome::Given(h) } else { RHome::MissingDefault(h) }
+}
+
+/// What `R_common_command_line`'s start-up options leave for
+/// `Rf_initialize_R` and `setup_Rmainloop`: whether the site and user
+/// Renviron files are read (`NoRenviron`), the site and user profiles
+/// (`LoadSiteFile`, `LoadInitFile`), and the saved workspace restored
+/// (`RestoreAction`).
+#[derive(Clone, Copy)]
+struct Startup {
+    environ: bool,
+    site_file: bool,
+    init_file: bool,
+    restore: bool,
+}
+
+/// Which of the checkout's trees base boots from (`ROBIGO_RT_BOOT`): GNU
+/// R's boot, `R_ReplFile` of R_HOME's `library/base/R/base`, of the tree
+/// with base's database (`rdb`, the default) or of the checkout's source
+/// tree (`stage0`). An installed tree is what it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boot {
+    Stage0,
+    Rdb,
+}
+
+/// `ROBIGO_RT_BOOT`'s boot; unset or empty is GNU R's from base's
+/// database (`rdb`), any other value than `rdb` or `stage0` an error (a
+/// typo must not choose a boot silently).
+fn boot_checked() -> Result<Boot, String> {
+    match std::env::var_os("ROBIGO_RT_BOOT") {
+        None => Ok(Boot::Rdb),
+        Some(v) if v.is_empty() || v == "rdb" => Ok(Boot::Rdb),
+        Some(v) if v == "stage0" => Ok(Boot::Stage0),
+        Some(v) => Err(format!(
+            "ROBIGO_RT_BOOT is '{}': it is 'rdb' (the default, also when unset) or 'stage0'",
+            v.to_string_lossy()
+        )),
+    }
+}
+
+/// The boot `main` read at the start ([`boot_checked`]).
+static BOOT: std::sync::OnceLock<Boot> = std::sync::OnceLock::new();
+
+/// The boot `main` read at the start.
+fn boot() -> Boot {
+    *BOOT.get().expect("robigo: the boot is read first in main")
+}
+
+/// Whether `h` holds base's tree: the file stage 0 reads first,
+/// `library/base/R/base`.
+fn has_base(h: &std::path::Path) -> bool {
+    h.join("library/base/R/base").is_file()
+}
+
+/// Whether the checkout's database tree is whole: its base file
+/// (baseloader.R) and the database it loads.
+fn has_base_db(h: &std::path::Path) -> bool {
+    has_base(h) && ["base.rdb", "base.rdx"].iter().all(|f| h.join("library/base/R").join(f).is_file())
+}
+
+/// The start-up error when robigo's tree is not there: GNU R's script's
+/// "R_HOME ('...') not found" (it checks its own home at start-up; robigo
+/// checks it where stage 0 is to read it), with the command that makes the
+/// tree: for the database tree the default boot needs, with this binary
+/// named.
+// R: scripts/R.sh.in ("R_HOME may have moved, so check")
+fn missing_tree(home: &RHome, boot: Boot) -> Option<String> {
+    match home {
+        RHome::Given(_) => None,
+        RHome::MissingDefault(p) => Some(format!(
+            "R_HOME ('{}') not found: no installed tree (<prefix>/lib/robigo) has library/base/R/base, \
+             and the checkout's is not made ({})",
+            p.display(),
+            if boot == Boot::Rdb {
+                // (a path the shell reads back as one word; BIN for one that is
+                // not text)
+                let exe = std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.to_str().map(shell_word))
+                    .unwrap_or_else(|| "BIN".into());
+                format!("scripts/rt-home-db.sh --robigo-rt {exe}")
+            } else {
+                "scripts/rt-home.sh".to_string()
+            }
+        )),
+    }
+}
+
+/// `s` as one word for a POSIX shell: as it is when every byte is one the
+/// shell leaves alone, else single-quoted (a `'` as `'\''`).
+fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&b));
+    if plain { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
+/// Whether `b` is one of R_common_command_line's options that robigo reads
+/// (those it processes wherever they stand), or `--default-packages=`, which
+/// the R script reads before the front end runs.
+// R: CommandLineArgs.c:R_common_command_line; unix/R.sh.in
+fn common_option(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"--quiet"
+            | b"--silent"
+            | b"-q"
+            | b"--no-echo"
+            | b"--slave"
+            | b"-s"
+            | b"--save"
+            | b"--no-save"
+            | b"--vanilla"
+            | b"--no-environ"
+            | b"--no-site-file"
+            | b"--no-init-file"
+            | b"--no-restore"
+            | b"--no-restore-data"
+            | b"--restore"
+            | b"--verbose"
+            | b"--args"
+    ) || b.starts_with(b"--default-packages=")
+}
+
+/// Build the `commandArgs()` vector for R or Rscript mode.
+// R: unix/Rscript.c:main, CommandLineArgs.c:R_set_command_line_arguments
+fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mode: bool) -> Vec<Vec<u8>> {
+    let mut out = vec![argv0.as_bytes().to_vec()];
+    if !r_mode {
+        out.push(b"--no-echo".to_vec());
+        out.push(b"--no-restore".to_vec());
+        let mut e_mode = false;
+        let mut i0: isize = -1;
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"-e" {
+                e_mode = true;
+                out.push(b"-e".to_vec());
+                if let Some(e) = raw.get(k + 1) {
+                    out.push(e.as_bytes().to_vec());
+                }
+                i0 = k as isize + 1;
+                k += 2;
+                continue;
+            }
+            if e_mode {
+                break;
+            }
+            if !b.starts_with(b"--") {
+                break;
+            }
+            if b == b"--verbose" || b.starts_with(b"--default-packages=") {
+                i0 = k as isize;
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            i0 = k as isize;
+            k += 1;
+        }
+        if !e_mode && i0 + 1 < raw.len() as isize {
+            let mut f = b"--file=".to_vec();
+            f.extend_from_slice(raw[(i0 + 1) as usize].as_bytes());
+            out.push(f);
+        }
+        let user = (if e_mode { i0 + 1 } else { i0 + 2 }) as usize;
+        if user < raw.len() {
+            out.push(b"--args".to_vec());
+            out.extend(raw[user..].iter().map(|a| a.as_bytes().to_vec()));
+        }
+    } else {
+        // R: scripts/R.sh.in escapes spaces as `~+~` in `-f`/`--file=`, and
+        // spaces/newlines/tabs as `~+~`/`~n~`/`~t~` in `-e`, before `--args`.
+        let esc_spaces = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                if c == b' ' {
+                    v.extend_from_slice(b"~+~");
+                } else {
+                    v.push(c);
+                }
+            }
+            v
+        };
+        let esc_expr = |b: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(b.len());
+            for &c in b {
+                match c {
+                    b' ' => v.extend_from_slice(b"~+~"),
+                    b'\n' => v.extend_from_slice(b"~n~"),
+                    b'\t' => v.extend_from_slice(b"~t~"),
+                    _ => v.push(c),
+                }
+            }
+            v
+        };
+        let mut k = 0usize;
+        while k < raw.len() {
+            let b = raw[k].as_bytes();
+            if b == b"--args" {
+                out.extend(raw[k..].iter().map(|a| a.as_bytes().to_vec()));
+                break;
+            }
+            if b == b"-e"
+                && let Some(e) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_expr(e.as_bytes()));
+                k += 2;
+                continue;
+            }
+            if b == b"-f"
+                && let Some(f) = raw.get(k + 1)
+            {
+                out.push(b.to_vec());
+                out.push(esc_spaces(f.as_bytes()));
+                k += 2;
+                continue;
+            }
+            if let Some(rest) = b.strip_prefix(b"--file=") {
+                let mut v = b"--file=".to_vec();
+                v.extend_from_slice(&esc_spaces(rest));
+                out.push(v);
+                k += 1;
+                continue;
+            }
+            out.push(b.to_vec());
+            k += 1;
+        }
+    }
+    out
+}
+
+fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome, r_front: bool) -> i32 {
+    let raw_args = args.clone();
+    // Rf_initialize_R's system Renviron, before the options are read
+    // (not read from a tree that is not there: the start stops at the
+    // check below, after the options as R's script checks R_HOME after its
+    // argument loop, with that error alone)
+    if home.is_made() {
+        // SAFETY: before the isolate, before any other thread exists.
+        #[allow(unsafe_code)]
+        unsafe {
+            crate::renviron::process_system_renviron(home.path())
+        };
+    }
+    // Rscript's options: R's start-up options, then FILE or -e EXPR, then
+    // the script's arguments. Or R's: start-up options with -f FILE among
+    // them, then --args.
+    let mut exprs: Vec<Vec<u8>> = Vec::new();
+    let mut file = None;
+    // -f FILE or --file=FILE: None for stdin (`-f -`)
+    let mut r_file: Option<Option<std::ffi::OsString>> = None;
+    // R_Quiet and R_NoEcho (R_common_command_line), and whether the save
+    // action is given (SA_NOSAVE: --vanilla, --no-save, --no-echo)
+    let (mut quiet, mut no_echo, mut save_given) = (false, false, false);
+    // --verbose before the script: R's R_Verbose, or Rscript's own
+    let mut verbose = false;
+    // --interactive (force_interactive); --no-readline is robigo's only
+    // console (it has no readline)
+    let mut force_interactive = false;
+    // R_common_command_line's NoRenviron, LoadSiteFile, LoadInitFile and
+    // RestoreAction (--vanilla is all four, with --no-save)
+    let mut st = Startup { environ: true, site_file: true, init_file: true, restore: true };
+    // the restore action as the options leave it, in their order (None:
+    // the mode's, R's restore or Rscript's --no-restore, which Rscript puts
+    // before the user's options)
+    let mut restore: Option<bool> = None;
+    // after --interactive only R_common_command_line's options count: the
+    // unix front end's own loop stops there (`-f`, `--file=`, `-e` and a
+    // FILE after it are not seen, and R reads stdin)
+    // R: unix/system.c:Rf_initialize_R ("--interactive": force_interactive, break)
+    let mut after_interactive = false;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let b = a.as_encoded_bytes();
+        if after_interactive && !common_option(b) {
+            continue;
+        }
+        match b {
+            b"-e" => match it.next() {
+                Some(e) => exprs.push(e.as_encoded_bytes().to_vec()),
+                None => {
+                    eprintln!("-e not followed by an expression");
+                    return 2;
+                }
+            },
+            // the R front end's `-f FILE` is `--file=FILE` for a FILE that
+            // does not start with "-" (R: unix/R.sh.in)
+            b"-f" => match it.next() {
+                Some(f) if !f.is_empty() && !f.as_encoded_bytes().starts_with(b"-") => r_file = Some(Some(f)),
+                _ => {
+                    eprintln!("ERROR: option '-f' requires a filename argument");
+                    return 1;
+                }
+            },
+            // R: unix/system.c:Rf_initialize_R, R_INIT_TREAT_F (`-`: stdin)
+            _ if b.starts_with(b"--file=") => {
+                let f = std::ffi::OsStr::from_bytes(&b[b"--file=".len()..]).to_os_string();
+                r_file = Some((f != "-").then_some(f));
+            }
+            b"--help" | b"-h" => {
+                print!("{}", usage(bin_name));
+                return 0;
+            }
+            // R: CommandLineArgs.c:R_common_command_line
+            b"--quiet" | b"--silent" | b"-q" => quiet = true,
+            b"--no-echo" | b"--slave" | b"-s" => (quiet, no_echo, save_given) = (true, true, true),
+            b"--save" => {
+                eprintln!("{bin_name}: --save (the workspace saved at the end) is not implemented yet");
+                return 2;
+            }
+            // start-up options that change nothing robigo has
+            b"--vanilla" => {
+                save_given = true;
+                st = Startup { environ: false, site_file: false, init_file: false, restore: false };
+                restore = Some(false);
+            }
+            b"--no-save" => save_given = true,
+            b"--no-environ" => st.environ = false,
+            b"--no-site-file" => st.site_file = false,
+            b"--no-init-file" => st.init_file = false,
+            b"--no-restore" | b"--no-restore-data" => restore = Some(false),
+            b"--restore" => restore = Some(true),
+            // after -e, Rscript's: the expressions' argument (its e_mode,
+            // PR#18102), for commandArgs()
+            // R: unix/Rscript.c:main
+            b"--verbose" if !exprs.is_empty() => {}
+            // refused below, by mode
+            b"--verbose" => verbose = true,
+            b"--interactive" => (force_interactive, after_interactive) = (true, true),
+            b"--no-readline" => {}
+            _ if b.starts_with(b"--default-packages=") => {}
+            // R: the rest are commandArgs()'s, whatever the mode (an
+            // Rscript's FILE ends the options before it)
+            b"--args" => break,
+            _ if b.starts_with(b"-") && exprs.is_empty() && file.is_none() => {
+                eprintln!("{bin_name}: unknown option '{}'", a.to_string_lossy());
+                return 2;
+            }
+            _ if r_file.is_some() => {
+                // R: unix/system.c:Rf_initialize_R, by R_ShowMessage (to
+                // stdout this early)
+                println!("ARGUMENT '{}' __ignored__\n", a.to_string_lossy());
+            }
+            _ => {
+                if exprs.is_empty() && file.is_none() {
+                    file = Some(a);
+                }
+                // the rest are the script's arguments
+                break;
+            }
+        }
+    }
+    // R with neither a file nor -e: stdin is the console. R_Interactive is
+    // TRUE but for -f, --file and -e, then `R_Interactive && (force_interactive
+    // || R_isatty(0))`: `R --vanilla --no-echo < script`, as GNU R's own build
+    // runs R_EXE, is not interactive; a terminal, or --interactive, is (the
+    // console without readline, as `--no-readline`)
+    // R: unix/system.c:Rf_initialize_R
+    let mut interactive = false;
+    if exprs.is_empty() && file.is_none() && r_file.is_none() {
+        interactive = force_interactive || std::io::IsTerminal::is_terminal(&std::io::stdin());
+        r_file = Some(None);
+    }
+    // R (invoked as `R` / `--r-front`, or `-f`, `--file`, stdin), not Rscript
+    // (a positional FILE or `-e`, with `--no-echo`)
+    let r_mode = r_front || r_file.is_some();
+    // Rscript runs R with --no-echo; R -f echoes unless told not to
+    let echo = r_mode && !no_echo;
+    let mut stdin = false;
+    if let Some(f) = r_file {
+        if !exprs.is_empty() {
+            // R: unix/system.c:Rf_initialize_R, R_Suicide (to stdout this
+            // early)
+            println!("Fatal error: cannot use -e with -f or --file");
+            return 2;
+        }
+        stdin = f.is_none();
+        file = f;
+    }
+    // R's --verbose is R_Verbose (R_common_command_line): options(verbose)
+    // TRUE, and the start's, the console's and the collector's reports.
+    // Rscript's is its own (it prints the R command it runs, and R starts
+    // without it). robigo has neither.
+    // R: CommandLineArgs.c:R_common_command_line; unix/Rscript.c:main
+    if verbose {
+        let what = if r_mode { "R_Verbose" } else { "Rscript's report of the R command it runs" };
+        eprintln!("{bin_name}: --verbose ({what}) is not implemented yet");
+        return 2;
+    }
+    // Rscript runs R with --no-restore before the user's options (a FILE or
+    // -e); R restores unless told not to
+    st.restore = restore.unwrap_or(r_mode);
+    // Rf_initialize_R's site and user Renviron, after the options and
+    // before any input is read, unless --no-environ
+    if st.environ {
+        // SAFETY: as for the system Renviron above.
+        #[allow(unsafe_code)]
+        unsafe {
+            crate::renviron::process_site_renviron(home.path());
+            crate::renviron::process_user_renviron();
+        }
+    }
+    let src = if !exprs.is_empty() {
+        // R -e: the expressions, one per line
+        let mut s = Vec::new();
+        for e in exprs {
+            s.extend_from_slice(&e);
+            s.push(b'\n');
+        }
+        s
+    } else if stdin {
+        // non-interactive R needs the save action named, which a FILE
+        // implies (`if (ifp && ...) SaveAction = SA_NOSAVE`) and stdin does
+        // not: checked before anything is read (an open pipe does not hold
+        // it up)
+        // R: unix/system.c:Rf_initialize_R, R_Suicide
+        if !interactive && !save_given {
+            eprintln!("Fatal error: you must specify '--save', '--no-save' or '--vanilla'");
+            return 2;
+        }
+        // the console input is stdin, read as the session goes (below)
+        Vec::new()
+    } else {
+        // (a start with neither -e nor a FILE reads stdin: the console
+        // branch above made it `stdin`)
+        let f = file.expect("robigo: a start with no -e and no FILE is the console's");
+        match std::fs::read(&f) {
+            Ok(s) => s,
+            Err(e) => {
+                // R: unix/system.c:Rf_initialize_R, R_INIT_TREAT_F's
+                // R_Suicide (to stdout this early)
+                println!("Fatal error: cannot open file '{}': {}", f.to_string_lossy(), io_reason(&e));
+                return 2;
+            }
+        }
+    };
+    // R_Quiet: --quiet, or --no-echo (which Rscript passes)
+    let r_quiet = quiet || !r_mode;
+
+    // setup_Rmainloop's setlocale(<category>, "") calls and R_check_locale:
+    // the isolate's locale is the environment's (the process's stays "C")
+    let env_loc = robigo_rtcore::clib::env_locale();
+    let utf8 = if env_loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
+        true
+    } else if env_loc.codeset == b"ANSI_X3.4-1968" {
+        false
+    } else {
+        eprintln!(
+            "{bin_name}: a locale whose codeset is '{}' is not implemented yet",
+            String::from_utf8_lossy(&env_loc.codeset)
+        );
+        return 2;
+    };
+    // the torture settings as the heap made below reads them, after every
+    // Renviron (a test hook with nothing to hold would silently do nothing)
+    if let Err(m) = robigo_rt::torture_after_start_check() {
+        eprintln!("{bin_name}: {m}");
+        return 2;
+    }
+    let mut iso = OwnedIsolate::new();
+    // The process environment is this isolate's to write (Sys.setenv,
+    // Sys.unsetenv), as it is GNU R's.
+    // SAFETY: EnvWrites::assume's contract holds for this binary. It runs
+    // this one isolate, on the main thread, and starts no threads of its
+    // own (the rt crates spawn none), so every write happens on that
+    // thread, and so do its own C readers of the environment outside clib,
+    // which are therefore sequential with the writes: RC_fopen's `fopen`
+    // with a `ccs=` mode reads GCONV_PATH (rtapi sysutils.rs); `dlerror`
+    // reads LANGUAGE through gettext, and `dlopen`, `dlclose` and `dlsym`
+    // run a library's constructors, destructors and IFUNC resolvers (rtapi
+    // rdynload.rs). On a glibc older than 2.41 it also assumes, as the
+    // contract asks, that no thread started by loaded native code reads the
+    // environment while this isolate may write: GNU R's rule that R's API
+    // belongs to the one R thread does not cover such threads, so this is
+    // an assumption about the packages it loads, not a consequence.
+    #[allow(unsafe_code)]
+    iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() });
+    let cx = iso.cx();
+    // ROBIGO_TORTURE_AFTER_START=1 (refused above with no mode to hold): this
+    // front end holds the heap's torture through the start, before anything
+    // of the start allocates, and arms it where ROBIGO_FAIL_ALLOC_AT is armed
+    // (the one that holds is the one that arms: no other embedder holds)
+    if robigo_heap::torture_after_start_from_env() {
+        cx.hold_torture_until_armed();
+    }
+    cx.set_locale(robigo_rtcore::Locale { utf8, collate_c: env_loc.collate_c });
+    cx.set_locale_names(env_loc.names);
+    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
+    // negation and `quiet` the second
+    cx.set_no_echo(!echo);
+    cx.set_quiet(r_quiet);
+    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
+    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
+    robigo_rtbuiltins::sysutils::seed_rand();
+    if let Err(m) = robigo_rtbuiltins::sysutils::init_temp_dir(cx, true) {
+        eprintln!("Fatal error: {m}");
+        std::process::exit(2);
+    }
+    robigo_rt::install(cx);
+    // Install `CommandArgs` after `robigo_rt::install` so `RtState` stays at
+    // `ext_index[0]` (every hot `prims::state(cx)` lookup scans `ext_index`).
+    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
+    // R_Interactive, as Rf_initialize_R left it, before base and the profiles
+    robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
+    // `.Call` and `dyn.load`, before base binds its stubs
+    crate::install(cx);
+    // GNU R's start (crate::boot: base from R_HOME's library/base/R/base,
+    // the source tree's, ROBIGO_RT_BOOT=stage0, or baseloader.R's ..lazyLoad
+    // from base.rdb, ROBIGO_RT_BOOT=rdb; the profiles; the JIT's start; the
+    // boot boundary)
+    if let Some(e) = missing_tree(home, boot()) {
+        eprintln!("{bin_name}: {e}");
+        return 2;
+    }
+    let o = crate::boot::Opts {
+        site_file: st.site_file,
+        init_file: st.init_file,
+        restore: st.restore,
+        failed_locales: env_loc.failed,
+    };
+    let started = match crate::boot::start(cx, home.path(), o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{bin_name}: stage 0: {e}");
+            return 2;
+        }
+    };
+    match started {
+        crate::boot::Started::Ready => {}
+        crate::boot::Started::Halt => halt(cx),
+        crate::boot::Started::Suicide => suicide(cx),
+    }
+    // the isolate's console is the process's stdout and stderr
+    install_sigint();
+    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1) runs .Last; after an
+    // error, check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0) does not
+    // (end_Rmainloop's newline unless R_NoEcho, then .Last: run_session)
+    let mut ok = if stdin {
+        run_session(cx, &mut robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new()))
+    } else {
+        run_session(cx, &mut robigo_rt::repl::Input::Bytes(&src))
+    };
+    // the translation cache's writer (scripts/rt-home-db.sh): every closure
+    // of base's and the compiler's databases translated, then the files
+    if ok && robigo_rt::writing_translation_cache() {
+        ok = robigo_rt::compile::translate_for_cache(cx).is_ok() && robigo_rt::write_translation_cache(cx);
+    }
+    // its verify pass: every closure's cached translation compared with a
+    // fresh one (each hit verified); any difference fails the run
+    if ok && robigo_rt::verifying_translation_cache() {
+        // (a writer's own run never reads the cache, so its verify pass
+        // would find every body already translated by the write pass and
+        // compare nothing: the combination is refused, not faked)
+        if robigo_rt::writing_translation_cache() {
+            cx.reprintf(
+                b"robigo: ROBIGO_TRANSLATION_CACHE_WRITE and ROBIGO_TRANSLATION_CACHE=verify together verify nothing: \
+                  write the cache, then verify it in a run of its own\n",
+            );
+            ok = false;
+        } else {
+            ok = robigo_rt::compile::translate_for_cache(cx).is_ok() && robigo_rt::translation_cache_mismatches() == 0;
+        }
+    }
+    // (the translation cache's counts, under ROBIGO_TRANSLATION_CACHE_STATS:
+    // before the exits below, which do not return)
+    robigo_rt::report_translation_cache();
+    if !ok {
+        // R: main.c:check_session_exit
+        cx.reprintf(b"Execution halted\n");
+        halt(cx);
+    }
+    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): .Last ran in run_session;
+    // the save action, the exit finalizers, the warnings .Last left
+    match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::Default, 0, false) {
+        Ok(never) => match never {},
+        Err(e) => {
+            // (an error saving the image, reported where it was raised:
+            // check_session_exit's halt)
+            cx.resolve_exit(e, None);
+            cx.reprintf(b"Execution halted\n");
+            halt(cx)
+        }
+    }
+}
+
+/// GNU R's `handleInterrupt` (main.c), the SIGINT handler:
+/// `R_interrupts_pending = 1`, which the next poll takes.
+extern "C" fn handle_interrupt(_sig: libc::c_int) {
+    robigo_rtcore::note_sigint();
+}
+
+/// setup_Rmainloop's `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
+/// signal(SIGINT, SIG_IGN)`: SIGINT is the user interrupt, unless the
+/// process started with it ignored.
+// R: main.c:setup_Rmainloop
+fn install_sigint() {
+    // SAFETY: the handler is async-signal-safe (one atomic store); signal()
+    // is called before any other thread exists.
+    #[allow(unsafe_code)]
+    unsafe {
+        if libc::signal(libc::SIGINT, handle_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t)
+            == libc::SIG_IGN
+        {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+    }
+}
+
+/// `strerror` for the usual cases, as GNU R prints it.
+fn io_reason(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".into(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => e.to_string(),
+    }
+}
+
+// The checkout this crate is built from (.cargo/config.toml): cargo then
+// rebuilds the crate when another worktree built it last in a shared
+// target directory.
+const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
+
+/// check_session_exit's `R_CleanUp(SA_NOSAVE, 1, 0)`, its "Execution
+/// halted" written: the exit finalizers, the warnings, status 1.
+// R: main.c:check_session_exit
+fn halt(cx: &mut robigo_rtcore::Cx) -> ! {
+    match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::NoSave, 1, false) {
+        Ok(never) => match never {},
+        Err(_) => unreachable!("robigo: SA_NOSAVE saves nothing"),
+    }
+}
+
+/// R_Suicide's `R_CleanUp(SA_SUICIDE, 2, 0)`, its message written: the exit
+/// finalizers, no warnings, status 2.
+// R: unix/sys-std.c:Rstd_Suicide
+fn suicide(cx: &mut robigo_rtcore::Cx) -> ! {
+    match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::Suicide, 2, false) {
+        Ok(never) => match never {},
+        Err(_) => unreachable!("robigo: SA_SUICIDE saves nothing"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_word_is_one_word() {
+        assert_eq!(shell_word("/home/u/.cache/release/robigo-rt"), "/home/u/.cache/release/robigo-rt");
+        assert_eq!(shell_word("/tmp/a b/robigo-rt"), "'/tmp/a b/robigo-rt'");
+        assert_eq!(shell_word("/tmp/it's/robigo-rt"), "'/tmp/it'\\''s/robigo-rt'");
+    }
+
+    /// The unmade checkout's message (no installed tree either), which an
+    /// integration test cannot reach: it depends on the machine's trees.
+    #[test]
+    fn a_missing_default_tree_says_how_to_make_it() {
+        let h = std::path::PathBuf::from("/nonexistent/robigo/.robigo/rt-home");
+        assert_eq!(
+            missing_tree(&RHome::MissingDefault(h.clone()), Boot::Stage0).as_deref(),
+            Some(
+                "R_HOME ('/nonexistent/robigo/.robigo/rt-home') not found: no installed tree \
+                 (<prefix>/lib/robigo) has library/base/R/base, and the checkout's is not made (scripts/rt-home.sh)"
+            )
+        );
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            missing_tree(&RHome::MissingDefault(h.clone()), Boot::Rdb)
+                .unwrap()
+                .ends_with(&format!("(scripts/rt-home-db.sh --robigo-rt {})", shell_word(exe.to_str().unwrap())))
+        );
+        assert_eq!(missing_tree(&RHome::Given(h), Boot::Rdb), None);
+    }
+
+    #[test]
+    fn build_command_args_shapes_rscript_and_r_modes() {
+        let os = |xs: &[&str]| -> Vec<std::ffi::OsString> { xs.iter().map(std::ffi::OsString::from).collect() };
+        let strs = |v: Vec<Vec<u8>>| -> Vec<String> { v.into_iter().map(|b| String::from_utf8(b).unwrap()).collect() };
+
+        // Rscript -e mode with user trailing args
+        assert_eq!(
+            strs(build_command_args(std::ffi::OsStr::new("R"), &os(&["--vanilla", "-e", "1+1", "a", "b"]), false)),
+            vec!["R", "--no-echo", "--no-restore", "--vanilla", "-e", "1+1", "--args", "a", "b"]
+        );
+        // Rscript file mode drops --verbose and --default-packages=, emits --file= and --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["--verbose", "--default-packages=base", "script.R", "x", "y"]),
+                false
+            )),
+            vec!["R", "--no-echo", "--no-restore", "--file=script.R", "--args", "x", "y"]
+        );
+        // R mode escapes spaces/tabs/newlines in -e, spaces only in -f/--file=, stops at --args
+        assert_eq!(
+            strs(build_command_args(
+                std::ffi::OsStr::new("R"),
+                &os(&["-e", "a b\tc\nd", "-f", "my file.R", "--file=a b.R", "--args", "k v"]),
+                true
+            )),
+            vec!["R", "-e", "a~+~b~t~c~n~d", "-f", "my~+~file.R", "--file=a~+~b.R", "--args", "k v"]
+        );
+    }
+}

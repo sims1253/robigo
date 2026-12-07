@@ -16,6 +16,7 @@ robigo-numerics = { path = "../robigo-numerics" }
 robigo-rt = { path = "../robigo-rt" }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }
+robigo-syntax.workspace = true
 robigo-text = { path = "../robigo-text" }
 
 [build-dependencies]

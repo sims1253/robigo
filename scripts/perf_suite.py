@@ -197,17 +197,20 @@ def rt_oracle_rscript():
     return cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else None
 
 
-def run_env(runtime, robigo, pk, rt=False):
+def run_env(runtime, robigo, pk, rt=False, checkout=None):
     """Process environment for one benchmark run.
 
-    robigo-rt resolves its own `.robigo/rt-home-db` via `ROBIGO_RT_CHECKOUT`
-    and warns on stdout if `R_HOME` points at GNU R's tree, so `R_HOME` is
-    omitted for robigo-rt runs.
+    Post-flip `robigo` (and `robigo-rt`) resolves its own `.robigo/rt-home-db`
+    via `ROBIGO_RT_CHECKOUT` and warns on stdout if `R_HOME` points at GNU R's
+    tree, so `R_HOME` is omitted for robigo runs.
     """
-    if runtime == "robigo" and (rt or is_rt_binary(robigo)):
+    if runtime == "robigo":
         env = dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk)
         env.pop("R_HOME", None)
-        env.setdefault("ROBIGO_RT_CHECKOUT", ROOT)
+        if checkout:
+            env["ROBIGO_RT_CHECKOUT"] = checkout
+        else:
+            env.setdefault("ROBIGO_RT_CHECKOUT", ROOT)
         return env
     return dict(os.environ, **BASE_ENV, R_DEFAULT_PACKAGES=pk, R_HOME=r_home())
 
@@ -285,9 +288,9 @@ def run_rt_oracle(prog, timeout, rscript=None):
     return p.stdout.decode("utf-8", "replace"), p.returncode
 
 
-def run_one(prog, runtime, robigo, metric, runs, valgrind, timeout, profile=None, rt=False):
+def run_one(prog, runtime, robigo, metric, runs, valgrind, timeout, profile=None, rt=False, checkout=None):
     name, _, text, pk = prog
-    env = run_env(runtime, robigo, pk, rt=rt)
+    env = run_env(runtime, robigo, pk, rt=rt, checkout=checkout)
     res = {}
     with tempfile.TemporaryDirectory(prefix="robigo-bench-") as tmp:
         file = os.path.join(tmp, "bench.R")

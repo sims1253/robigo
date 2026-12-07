@@ -417,24 +417,93 @@ ALL_LIBS = $(PKG_LIBS) $(SHLIB_LIBADD) $(LIBR) $(LIBINTL)
 .f.o:
 	$(FC) $(ALL_FFLAGS) -c $< -o $@
 MAKECONF
-mkdir -p "$tmp/bin"
+mkdir -p "$tmp/bin" "$tmp/bin/exec"
 cat > "$tmp/bin/Rscript" <<'RSCRIPTWRAPPER'
 #!/bin/sh
-# Minimal Rscript wrapper for robigo-rt (e.g. parallel::makeCluster PSOCK workers).
+# Minimal Rscript wrapper for robigo / robigo-rt (e.g. parallel::makeCluster PSOCK workers).
 set -e
 here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-bin=${ROBIGO_RT_BIN:-${ROBIGO:-$(dirname "$here")/bin/robigo-rt}}
+if [ -n "${ROBIGO_RT_BIN:-}" ]; then
+  bin=$ROBIGO_RT_BIN
+elif [ -n "${ROBIGO:-}" ]; then
+  bin=$ROBIGO
+elif [ -x "$(dirname "$here")/bin/robigo" ]; then
+  bin="$(dirname "$here")/bin/robigo"
+else
+  bin="$(dirname "$here")/bin/robigo-rt"
+fi
 if [ ! -x "$bin" ]; then
-  echo "rt-home bin/Rscript: set ROBIGO_RT_BIN (no robigo-rt at $bin)" >&2
+  echo "rt-home bin/Rscript: set ROBIGO_RT_BIN or ROBIGO (no binary at $bin)" >&2
   exit 2
 fi
 export R_HOME="$here"
 export R_SHARE_DIR="$here/share"
 export R_INCLUDE_DIR="$here/include"
 export R_DOC_DIR="$here/doc"
-exec "$bin" "$@"
+exec "$bin" --rscript-front "$@"
 RSCRIPTWRAPPER
 chmod +x "$tmp/bin/Rscript"
+cat > "$tmp/bin/R" <<'RWRAPPER'
+#!/bin/sh
+# Minimal R front-end wrapper for robigo / robigo-rt (R CMD INSTALL / SHLIB / config).
+set -e
+here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+if [ -n "${ROBIGO_RT_BIN:-}" ]; then
+  bin=$ROBIGO_RT_BIN
+elif [ -n "${ROBIGO:-}" ]; then
+  bin=$ROBIGO
+elif [ -x "$(dirname "$here")/bin/robigo" ]; then
+  bin="$(dirname "$here")/bin/robigo"
+else
+  bin="$(dirname "$here")/bin/robigo-rt"
+fi
+if [ ! -x "$bin" ]; then
+  echo "rt-home bin/R: set ROBIGO_RT_BIN or ROBIGO (no binary at $bin)" >&2
+  exit 2
+fi
+export R_HOME="$here"
+export R_SHARE_DIR="$here/share"
+export R_INCLUDE_DIR="$here/include"
+export R_DOC_DIR="$here/doc"
+if [ "${1:-}" = "RHOME" ]; then
+  echo "$here"
+  exit 0
+fi
+if [ "${1:-}" = "CMD" ]; then
+  shift
+  sub=${1:-}
+  shift || true
+  case "$sub" in
+    INSTALL)
+      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.install_packages(commandArgs(TRUE))' --args "$@"
+      ;;
+    SHLIB)
+      exec "$bin" --r-front --vanilla --no-echo -e 'tools:::.shlib_internal(commandArgs(TRUE))' --args "$@"
+      ;;
+    config)
+      if [ "${1:-}" = "--all" ]; then
+        cat "$here/etc/Makeconf"
+        exit 0
+      fi
+      if [ -z "${1:-}" ]; then
+        echo "Usage: R CMD config <var>" >&2
+        exit 2
+      fi
+      var=$1
+      exec make -s -f "$here/etc/Makeconf" -f - print-var <<EOF
+print-var:
+	@echo "\$($var)"
+EOF
+      ;;
+    *)
+      echo "rt-home bin/R: unsupported CMD '$sub'" >&2
+      exit 2
+      ;;
+  esac
+fi
+exec "$bin" --r-front "$@"
+RWRAPPER
+chmod +x "$tmp/bin/R"
 # R: src/scripts/pager.in (falls back to cat when etc/Renviron's PAGER is absent on host)
 cat > "$tmp/bin/pager" <<'PAGERWRAPPER'
 #!/bin/sh

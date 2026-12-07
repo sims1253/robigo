@@ -400,25 +400,12 @@ fn the_scan_finds_what_it_rejects() {
     assert_eq!(marked, ["a.rs:9", "a.rs:14"], "{marked:#?}");
 }
 
-/// `RT_CRATES` mirrors the crate globs of CI's `rt` rule by hand: fail when
-/// scripts/ci-selection.toml names crates this scan would not, or the other
-/// way round.
+/// `RT_CRATES` lists G3's runtime crates by exact name: the old runtime and
+/// look-alikes stay out of the scan.
 #[test]
-fn ci_selection_names_the_same_crates() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci-selection.toml");
-    let toml = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    // the `rt` rule runs from its `name = "rt"` line to the next rule
-    let start = toml.find("name = \"rt\"").unwrap_or_else(|| panic!("{}: no rule named \"rt\"", path.display()));
-    let end = toml[start..].find("[[rules]]").map_or(toml.len(), |k| start + k);
-    let mut globs: Vec<&str> =
-        toml[start..end].split('"').skip(1).step_by(2).filter(|s| s.starts_with("crates/")).collect();
-    globs.sort();
-    let mut want: Vec<String> = RT_CRATES.iter().map(|c| format!("crates/{c}/**")).collect();
-    want.sort();
-    // exact names: the old runtime and look-alikes stay out
+fn rt_crate_list_excludes_non_rt_crates() {
     for other in ["robigo-runtime", "robigo-core", "robigo-capi", "robigo-rtx", "robigo-rt-extra", "robigo-heapster"] {
         assert!(!is_rt_crate(other), "{other} must not be scanned as an rt crate");
     }
     assert!(RT_CRATES.iter().all(|c| is_rt_crate(c)));
-    assert_eq!(globs, want, "{}: the rt rule's crate globs differ from RT_CRATES", path.display());
 }

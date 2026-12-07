@@ -1333,8 +1333,10 @@ def cmd_install(a):
             state[n] = f"dependency {bad[0]}"
         else:
             tar = source_tarball(n, by_name[n]["version"])
-            env = dict(os.environ, **ENV, MAKEFLAGS=f"-j{jobs()}", R_LIBS=lib)
+            env = dict(os.environ, **ENV, MAKEFLAGS=f"-j{jobs()}", R_LIBS=lib,
+                       ROBIGO=os.path.abspath(ROBIGO), ROBIGO_RT_BIN=os.path.abspath(ROBIGO))
             env.pop("R_HOME", None)
+            env.pop("ROBIGO_NATIVES", None)
             with tempfile.TemporaryDirectory(prefix="pkgsuite-") as tmp:
                 log = os.path.join(tmp, "log")
                 status, rc, secs = supervise([ROBIGO, "CMD", "INSTALL", f"--library={lib}", tar], env, tmp, log, 3600)

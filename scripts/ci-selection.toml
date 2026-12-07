@@ -5,13 +5,10 @@
 # - `rules` map changed paths to a `mode`. For each changed file the FIRST rule
 #   whose `paths` match wins, so specific rules go before general ones.
 #   `mode = "light"` means the binary's behaviour cannot change: skip the
-#   build-dependent heavy jobs (build, test, counters, corpora, fuzz, cran, smoke, perf)
-#   and the package regression gate. lint, miri and bytecode-fidelity still
-#   run. `mode = "rt"` is `light` plus the `rt` job: the change touches only
-#   G3's runtime crates, which the binary does not link. `mode = "full"` runs
-#   everything the event would normally run (the `rt` job included).
-# - `runtime = true` means the change can affect the binary's behaviour or the
-#   package regression gate's inputs: on a pull request the package-gate runs.
+#   build-dependent heavy jobs (build, test, corpora, fuzz, cran, perf) and the
+#   `rt` jobs. lint, miri and bytecode-fidelity still run. `mode = "full"` runs
+#   everything the event would normally run (the `rt` jobs included).
+# - `runtime = true` means the change can affect the binary's behaviour.
 # - A changed file that no rule matches runs EVERYTHING: new code is never
 #   silently skipped. Put a path here only when it cannot change the binary's
 #   behaviour or any gate.
@@ -21,45 +18,6 @@
 #
 # Glob syntax: `*` stays inside one path segment, `**` crosses segments, `?`
 # is one character.
-
-[[rules]]
-name = "rt"
-# G3's runtime crates (docs/g3.md §14.1, §16) and their tests. The robigo
-# binary does not depend on them until the flip (M7), so they cannot change
-# its behaviour, its benchmarks or the package gate: `mode = "rt"` runs lint,
-# miri, bytecode-fidelity and the `rt` job (scripts/rt-ci.py, which checks
-# that premise first) and skips the heavy jobs as `light` does. First, so it
-# wins over the generic `crates/**` and `tests/**` rules. Workspace manifests
-# (Cargo.toml, Cargo.lock) stay `runtime`, and so does the conformance runner
-# both runtimes share (crates/robigo-conformance). `planned` paths match like
-# `paths` but may name crates or files that do not exist yet.
-# Named one by one, not by a prefix glob, so that no other crate can fall in
-# by its name (a new rt crate adds its line here, and that change runs
-# everything). crates/robigo-rt/tests/isolate_state.rs checks its own list
-# against this one.
-paths = [
-  "crates/robigo-rt/**",
-  "crates/robigo-rtcore/**",
-  "crates/robigo-rtbuiltins/**",
-  "crates/robigo-rtapi/**",
-  "tests/rt/**",
-  # The 4.6.2 recordings of tests/r: only robigo-rt is gated on them (the
-  # old runtime's runs against them only report).
-  "tests/r/R-4.6.2/**",
-  # A4's builtin differential (scripts/builtin-diff.py): it diffs robigo-rt
-  # against GNU R 4.6.2 in rt-ci.py's step, and the binary never reads it
-  "tests/builtin-diff/**",
-  "scripts/builtin-diff.py",
-  "scripts/builtin-diff/**",
-  "scripts/test-builtin-diff.py",
-]
-planned = [
-  # robigo-rt's ratchet column in tests/r (its first marker comes with L1).
-  "tests/r/passing-rt/**",
-  "crates/robigo-heap/**",
-  "crates/robigo-heap-derive/**",
-]
-mode = "rt"
 
 [[rules]]
 name = "runtime"

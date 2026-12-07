@@ -66,7 +66,7 @@ def robigo_bin():
 
 
 def cache_lib():
-    return os.path.join(CACHE, "lib-rt" if USE_RT else "lib")
+    return os.path.join(CACHE, "lib-rt")
 # The oracle's environment, as scripts/regen-expected.sh uses it.
 ENV = dict(os.environ, LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC")
 ENV.pop("R_HOME", None)
@@ -157,7 +157,7 @@ def entry(name):
 
 def fetch(name, version):
     src = os.path.join(CACHE, "src", f"{name}_{version}.tar.gz")
-    build = os.path.join(CACHE, "build", f"{name}-{version}" if USE_RT else name)
+    build = os.path.join(CACHE, "build", f"{name}-{version}")
     os.makedirs(os.path.dirname(src), exist_ok=True)
     os.makedirs(os.path.dirname(build), exist_ok=True)
     with open(build + ".lock", "w") as lf:
@@ -194,13 +194,9 @@ def robigo_install(src, lib):
     os.makedirs(lib, exist_ok=True)
     bin_path = robigo_bin()
     env = dict(ENV, MAKEFLAGS=os.environ.get("MAKEFLAGS", "-j2"))
-    if USE_RT:
-        env["ROBIGO"] = os.path.abspath(bin_path)
-        cmd = [bin_path, "--vanilla", "--no-echo",
-               "-e", "tools:::.install_packages(commandArgs(TRUE))",
-               "--args", f"--library={lib}", src]
-    else:
-        cmd = [bin_path, "CMD", "INSTALL", f"--library={lib}", src]
+    env["ROBIGO"] = os.path.abspath(bin_path)
+    env["ROBIGO_RT_BIN"] = os.path.abspath(bin_path)
+    cmd = [bin_path, "CMD", "INSTALL", f"--library={lib}", src]
     p = run_step("install", cmd, INSTALL_TIMEOUT, env=env)
     if p.returncode != 0:
         tail = "\n".join((p.stdout + p.stderr).strip().splitlines()[-25:])
@@ -256,16 +252,11 @@ def rt_lib_dir(name, version):
 
 def robigo_test(name, version, tests, quiet=False):
     src, tree = fetch(name, version)
-    if USE_RT:
-        lib = rt_lib_dir(name, version)
-        os.makedirs(os.path.dirname(lib), exist_ok=True)
-        with open(lib + ".lock", "w") as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
-            if not os.path.isfile(os.path.join(lib, name, "Meta", "package.rds")):
-                robigo_install(src, lib)
-    else:
-        lib = cache_lib()
-        if not os.path.isdir(os.path.join(lib, name)):
+    lib = rt_lib_dir(name, version)
+    os.makedirs(os.path.dirname(lib), exist_ok=True)
+    with open(lib + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not os.path.isfile(os.path.join(lib, name, "Meta", "package.rds")):
             robigo_install(src, lib)
     tdir = os.path.join(tree, tests)
     if not os.path.isdir(tdir):

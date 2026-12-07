@@ -2,7 +2,6 @@
 # compares it: `missing NAME` (a names.c builtin robigo does not register),
 # `kind ...` (registered as the wrong kind), `gap MESSAGE` (a refusal in the
 # sources). Regenerate with --update; never edit by hand.
-missing C_tryCatchHelper
 missing Sys.which
 missing address
 missing altrep_class
@@ -11,37 +10,14 @@ missing bcprofstart
 missing bcprofstop
 missing compilerVersion
 missing curlGetHeaders
-missing dnbeta
-missing dnchisq
-missing dnf
-missing dnt
-missing dsignrank
-missing dtukey
-missing dwilcox
 missing file.choose
 missing file.link
 missing load
 missing machine
-missing memory.profile
 missing mkjunction
 missing mmap_file
 missing munmap_file
 missing named
-missing pipe
-missing pnbeta
-missing pnchisq
-missing pnf
-missing pnt
-missing psignrank
-missing ptukey
-missing pwilcox
-missing qnbeta
-missing qnchisq
-missing qnf
-missing qnt
-missing qsignrank
-missing qtukey
-missing qwilcox
 missing refcnt
 missing save
 missing shell.exec
@@ -49,41 +25,109 @@ missing tryWrap
 missing tzone_name
 missing unz
 missing vhash
-gap robigo: C API function '{name}' is not implemented yet
-gap robigo: C API host operation '{name}' is not implemented yet
+gap robigo: '$' with '...' as its object is not implemented yet
+gap robigo: '$<-' with '...' as its object is not implemented yet
+gap robigo: '@<-' with '...' as its object is not implemented yet
+gap robigo: '[[' without an object is not implemented yet
+gap robigo: 'a negative ALTREP length' is not implemented yet
+gap robigo: 'args() of a primitive whose argument closure has attributes' is not implemented yet
+gap robigo: 'args() of a primitive without base's argument environments' is not implemented yet
+gap robigo: 'deparse' is not implemented yet (no evaluator is registered)
+gap robigo: 'duplicate' of SEXPTYPE {t} is not implemented yet
+gap robigo: 'file()' of a URL is not implemented yet
+gap robigo: 'file()' of a zstd file is not implemented yet
+gap robigo: 'missing' in this kind of environment is not implemented yet
+gap robigo: 'names<-' from a pairlist with a package ALTREP element is not implemented yet
+gap robigo: 'names<-' from a pairlist with an empty element is not implemented yet
+gap robigo: 'promargs' after '...' was rebound is not implemented yet
+gap robigo: 'reading an ALTREP vector in place' is not implemented yet
+gap robigo: 'switch' on a complex or character code (asInteger) is not implemented yet
+gap robigo: 'writing into an ALTREP vector' is not implemented yet
+gap robigo: '{what}' is not implemented yet
+gap robigo: '{}' connections are not implemented yet
+gap robigo: .Internal({}()) is not implemented yet
+gap robigo: ALTREP element access for SEXPTYPE {t} is not implemented yet
+gap robigo: ALTREP vector of SEXPTYPE {t} is not implemented yet
 gap robigo: La_dgecon() of a matrix with fewer rows than columns is not implemented (GNU R reads past the matrix)
-gap robigo: PCRE (*VERB) syntax is not supported
-gap robigo: PCRE recursion is not supported
-gap robigo: URL connections are not implemented yet
-gap robigo: Zstd compression is not implemented yet
-gap robigo: Zstd decompression is not implemented yet
-gap robigo: an invalid UTF-8 byte after '\\' is not implemented yet
-gap robigo: approximate matching needs GNU R's TRE, which is not available here
-gap robigo: ascii lazy-load databases are not implemented yet
-gap robigo: asciihex serialization is not implemented yet
-gap robigo: attributes on bytecode closure formals are not implemented yet
-gap robigo: bzip2 lazy-load databases are not implemented yet
+gap robigo: R_ParseVector with n >= 0 on text with a parse error is not implemented yet
+gap robigo: SET_FRAME on a closure or unhashed frame is not supported (its bindings are slots)
+gap robigo: Sys.setlocale() changing {n} from '{a}' to '{b}' is not implemented yet
+gap robigo: a call of more than {NO} arguments is not implemented yet
+gap robigo: a connection closed while it was being read is not implemented yet
+gap robigo: a connection robigo did not make is not implemented yet
+gap robigo: a connection whose fgetc C replaced is not implemented yet
+gap robigo: a file name not representable in the native encoding is not implemented yet
+gap robigo: a function frame of more than {} variables is not implemented yet
+gap robigo: a function of more than {NO} formal arguments is not implemented yet
+gap robigo: a gzcon read after its connection's read failed is not implemented yet
+gap robigo: a persistent name hook's value that is not a non-empty character vector is not implemented yet
+gap robigo: a promised '.__NAMESPACE__.' (it is forced) is not implemented yet
+gap robigo: a promised namespace 'spec' (it is forced) is not implemented yet
+gap robigo: a pushback position C set past its line is not implemented yet
+gap robigo: a serialized frame that binds a variable twice is not implemented yet
+gap robigo: an environment of more than {MAX_SLOTS} variables is not implemented yet
+gap robigo: an environment of more than {} variables is not implemented yet
+gap robigo: an environment's serialized enclosure that is not an environment is not implemented yet
+gap robigo: an environment's serialized hash table that is an ALTREP list is not implemented yet
+gap robigo: an unhashed environment serialized with a hash table is not implemented yet
+gap robigo: as.pairlist() of a list with attributes besides names is not implemented yet
+gap robigo: asInteger() of a character value is not implemented yet
+gap robigo: attach() of a user-defined database is not implemented yet
+gap robigo: attach() of an S4 environment object is not implemented yet
+gap robigo: bzip2 compressed lazy-load databases are not implemented yet
+gap robigo: cat() of a package ALTREP vector is not implemented yet
 gap robigo: clipboard connections are not implemented yet
-gap robigo: coerceVector to type {} is not implemented yet
-gap robigo: coercing type '{}' to 'char' is not implemented yet
-gap robigo: grepRaw() of this pattern on non-ASCII or NUL bytes is not implemented yet
-gap robigo: hash tables restored from a saved image are not supported yet
+gap robigo: coercing a package ALTREP vector (ALTREP_COERCE) is not implemented yet
+gap robigo: deparse from a srcref outside print and deparse is not implemented yet
+gap robigo: deparse of a package ALTREP vector is not implemented yet
+gap robigo: deparse of an S4 object is not implemented yet
+gap robigo: deparse of an unforced promise (it forces it) is not implemented yet here
+gap robigo: detach() of a user-defined database is not implemented yet
+gap robigo: endcontext of a null context is not implemented yet
+gap robigo: enlarging an ALTREP vector is not implemented yet
+gap robigo: environmentName() of an S4 environment object is not implemented yet
+gap robigo: environments that are S4 objects are not implemented yet
+gap robigo: fifo connections are not implemented yet
+gap robigo: going back to the main loop after an error in quit()'s .Last or save is not implemented yet
+gap robigo: host ISA not supported by Cranelift
+gap robigo: importIntoEnv with an S4 environment object is not implemented yet
 gap robigo: invalid UTF-8 in a %op% name is not implemented yet
-gap robigo: long vectors are not supported
-gap robigo: native routine '{}' of package '{}' is not implemented yet
-gap robigo: non-integer bytecode instructions are not implemented yet
-gap robigo: non-list bytecode constants are not implemented yet
+gap robigo: lazyLoadDBflush of a non-string is not implemented yet
+gap robigo: load() of a pairlist with an untagged element is not implemented yet
+gap robigo: load(verbose = NA) is not implemented yet
+gap robigo: load.from.file() of a file from R before 1.4.0 is not implemented yet
+gap robigo: load.from.file() of a version 1 file is not implemented yet
+gap robigo: makeLazy() of an 'expr' that is not a call is not implemented yet
+gap robigo: non-ASCII characters outside strings and comments in a non-UTF-8 locale are not implemented yet
 gap robigo: non-real SVD output buffers are not supported
+gap robigo: on.exit code in a context C pushed is not implemented yet
+gap robigo: package ALTREP element access in ref_eval is not implemented yet
 gap robigo: parse() from the console is not implemented yet
-gap robigo: partial matching in recursive [[<- is not implemented yet
-gap robigo: regular expression '{}' is not supported: {}
-gap robigo: regular expression '{}' needs GNU R's TRE, which is not available here
-gap robigo: seeking a connection from C is not implemented yet
-gap robigo: serialization hooks are not implemented yet
-gap robigo: slots on objects of type '{}' are not implemented yet
-gap robigo: the byte code of a compiled closure (bodyCode) is not implemented yet
-gap robigo: truncating a connection from C is not implemented yet
+gap robigo: printing a call from its srcref is not implemented yet
+gap robigo: printing a matrix whose dimnames are not character vectors is not implemented yet
+gap robigo: prmatrix() of an object without two extents is not implemented yet
+gap robigo: re-encoding a custom C connection is not implemented yet
+gap robigo: readChar() of a package ALTREP 'nchars' is not implemented yet
+gap robigo: readChar() of a package ALTREP raw vector is not implemented yet
+gap robigo: readChar() with a non-integer 'nchars' is not implemented yet
+gap robigo: reading the standard connections is not implemented yet
+gap robigo: restoring .RData without base's sys.load.image (R_LoadSavedData) is not implemented yet
+gap robigo: restoring a special environment is not implemented yet
+gap robigo: save.to.file() with an empty 'ascii' is not implemented yet
+gap robigo: save.to.file(version = 1) is not implemented yet
+gap robigo: saving the workspace without base's sys.save.image (R_SaveToFileV) is not implemented yet
+gap robigo: scan()'s count of a raw vector is not implemented yet
+gap robigo: seeking a '{}' connection is not implemented yet
+gap robigo: serializing a promise of byte code is not implemented yet
+gap robigo: setting S4 bit on a shared singleton (e.g. NULL) is not supported
+gap robigo: strings serialized in the native encoding '{from_name}' are not implemented yet
+gap robigo: subscripting with an ALTREP object is not implemented yet
+gap robigo: the labels of a factor of type '{}' are not implemented yet
+gap robigo: the primitive '{}' is not implemented yet
 gap robigo: undersized SVD output buffers are not supported
-gap robigo: version 1 save files are not implemented yet
-gap robigo: zstd compressed file connections are not implemented yet
-gap robigo: {} lazy-load databases are not implemented yet
+gap robigo: unserializing a package ALTREP raw vector is not implemented yet
+gap robigo: user-defined database environments (R_ObjectTable) are not implemented yet
+gap robigo: writing the standard connections is not implemented yet
+gap robigo: {what} is not implemented yet
+gap robigo: {what} is not implemented yet (no evaluator is registered)
+gap robigo: {} is not implemented yet

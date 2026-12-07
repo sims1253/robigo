@@ -45,6 +45,13 @@ class RecordingTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rt_trees
+        p = patch.object(rt_trees, "ensure", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_profile_uses_separate_oracle_and_results_with_same_ratchet(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -53,17 +60,18 @@ class ProfileTests(unittest.TestCase):
                 '[fixture]\ndefault_packages = "NULL"\n'
                 '[fixture.profiles.methods]\ndefault_packages = "methods"\n'
                 'expected_file = "expected-methods.jsonl.gz"\n')
-            (root / "fixture/passing").mkdir()
-            (root / "fixture/passing/case.pass").write_text("")
+            (root / "fixture/passing-rt").mkdir()
+            (root / "fixture/passing-rt/case.pass").write_text("")
             base = {"case": {"id": "case", "sha": corpus.sha(b"1"),
                               "out": corpus.enc(b"base"), "err": corpus.enc(b""), "status": 0}}
             candidate = {"case": dict(base["case"], out=corpus.enc(b"methods"))}
+            pin = corpus.pins()["rt"]
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  patch.object(corpus, "run_case", return_value=(b"methods", b"", 0)), \
                  contextlib.redirect_stdout(io.StringIO()):
-                corpus.write_expected("fixture", base)
-                corpus.write_expected("fixture", candidate, "expected-methods.jsonl.gz")
+                corpus.write_expected("fixture", base, corpus.expected_file({}, pin))
+                corpus.write_expected("fixture", candidate, corpus.expected_file({"expected_file": "expected-methods.jsonl.gz"}, pin))
                 args = argparse.Namespace(name="fixture", profile=None, update=False,
                     robigo=__file__, filter=None, shard=None, tier=None, jobs=1, keep_output=False, quiet=True)
                 self.assertEqual(corpus.cmd_run(args), 1)
@@ -73,13 +81,13 @@ class ProfileTests(unittest.TestCase):
                 profile_result = root / "state/results/fixture.methods.json"
                 self.assertEqual(json.loads(default_result.read_text())["summary"]["regressions"], ["case"])
                 self.assertEqual(json.loads(profile_result.read_text())["summary"]["regressions"], [])
-                self.assertEqual(corpus.load_expected("fixture"), base)
+                self.assertEqual(corpus.load_expected("fixture", corpus.expected_file({}, pin)), base)
                 with self.assertRaises(SystemExit):
                     corpus.cmd_absorb(argparse.Namespace(files=[str(profile_result)]))
                 args.update = True
                 with self.assertRaises(SystemExit):
                     corpus.cmd_run(args)
-                self.assertTrue((root / "fixture/passing/case.pass").is_file())
+                self.assertTrue((root / "fixture/passing-rt/case.pass").is_file())
                 self.assertFalse((root / "fixture/passing.txt").exists())
 
 
@@ -87,12 +95,19 @@ def fixture_corpus(root):
     """A corpus directory and manifest, as corpus.py reads them."""
     (root / "fixture").mkdir()
     (root / "corpora.toml").write_text('[fixture]\ndefault_packages = "NULL"\n')
-    (root / "fixture/passing").mkdir()
+    (root / "fixture/passing-rt").mkdir()
     return {"case": {"id": "case", "sha": corpus.sha(b"1"),
                      "out": corpus.enc(b"out"), "err": corpus.enc(b""), "status": 0}}
 
 
 class VersionTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rt_trees
+        p = patch.object(rt_trees, "ensure", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_versions_keep_case_ids_in_their_own_files(self):
         self.assertEqual(corpus.expected_file({}, "4.5.0"), "expected.jsonl.gz")
         self.assertEqual(corpus.expected_file({}, "4.6.2"), "R-4.6.2/expected.jsonl.gz")
@@ -106,32 +121,31 @@ class VersionTests(unittest.TestCase):
     def test_other_version_run_reports_without_the_ratchet(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "fixture/passing").mkdir(parents=True)
+            (root / "fixture/passing-rt").mkdir(parents=True)
             (root / "corpora.toml").write_text('[fixture]\ndefault_packages = "NULL"\n')
-            (root / "fixture/passing/case.pass").write_text("")
-            rec = {"id": "case", "sha": corpus.sha(b"1"), "out": corpus.enc(b"4.5.0"), "err": corpus.enc(b""),
+            (root / "fixture/passing-rt/case.pass").write_text("")
+            rec = {"id": "case", "sha": corpus.sha(b"1"), "out": corpus.enc(b"4.6.2"), "err": corpus.enc(b""),
                    "status": 0}
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1"), ("new", b"2")]), \
-                 patch.object(corpus, "run_case", return_value=(b"4.6.2", b"", 0)), \
+                 patch.object(corpus, "run_case", return_value=(b"4.5.0", b"", 0)), \
                  contextlib.redirect_stdout(io.StringIO()):
-                corpus.write_expected("fixture", {"case": rec})
-                corpus.write_expected("fixture", {"case": dict(rec, out=corpus.enc(b"4.6.2")),
-                                                  "new": dict(rec, id="new", sha=corpus.sha(b"2"))},
-                                      corpus.expected_file({}, "4.6.2"))
-                args = argparse.Namespace(name="fixture", profile=None, update=False, r_version="4.6.2",
+                corpus.write_expected("fixture", {"case": dict(rec, out=corpus.enc(b"4.5.0")),
+                                                  "new": dict(rec, id="new", sha=corpus.sha(b"2"), out=corpus.enc(b"4.5.0"))})
+                corpus.write_expected("fixture", {"case": rec}, corpus.expected_file({}, "4.6.2"))
+                args = argparse.Namespace(name="fixture", profile=None, update=False, r_version="4.5.0",
                     robigo=__file__, filter=None, shard=None, tier=None, jobs=1, keep_output=False, quiet=True)
                 self.assertEqual(corpus.cmd_run(args), 0)
-                result = root / "state/results/fixture.R-4.6.2.json"
+                result = root / "state/results/fixture.R-4.5.0.json"
                 summary = json.loads(result.read_text())["summary"]
-                self.assertEqual((summary["r_version"], summary["pass"], summary["new"]), ("4.6.2", 1, []))
+                self.assertEqual((summary["r_version"], summary["pass"], summary["new"]), ("4.5.0", 2, []))
                 with self.assertRaises(SystemExit):
                     corpus.cmd_absorb(argparse.Namespace(files=[str(result)]))
                 args.update = True
                 with self.assertRaises(SystemExit):
                     corpus.cmd_run(args)
-                self.assertEqual(sorted(p.name for p in (root / "fixture/passing").iterdir()), ["case.pass"])
-                # the 4.5.0 run still holds the ratcheted case to 4.5.0's output
+                self.assertEqual(sorted(p.name for p in (root / "fixture/passing-rt").iterdir()), ["case.pass"])
+                # the default 4.6.2 run still holds the ratcheted case to 4.6.2's output
                 args.update, args.r_version = False, None
                 self.assertEqual(corpus.cmd_run(args), 1)
 
@@ -289,31 +303,36 @@ class PinTests(unittest.TestCase):
         # the rt oracle image (scripts/ci-image.sh's output) and its sources
         self.assertEqual(set(re.findall(r"image_oracle_(\w+)", ci)), {rt.replace(".", "_")})
         self.assertEqual(set(re.findall(r"r-(\d+\.\d+\.\d+)-tarball", ci)), {rt})
-        # the gated version's sources (the base-package natives)
-        self.assertEqual(set(re.findall(r"r-(\d+\.\d+\.\d+)-sources", ci)), {pins["gated"]})
 
 
 class RatchetTests(unittest.TestCase):
     """The ratchet is one marker file per case: additions never touch a
     shared file, and a marker that names no case fails loudly."""
 
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rt_trees
+        p = patch.object(rt_trees, "ensure", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_one_marker_per_case(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "fixture/passing").mkdir(parents=True)
+            (root / "fixture/passing-rt").mkdir(parents=True)
             with patch.object(corpus, "CORPORA", tmp), \
                  patch.object(corpus, "load_cases", return_value=[("a", b"1"), ("S4/x/y", b"2")]):
                 self.assertEqual(corpus.add_passing("fixture", {"a", "S4/x/y"}), ["S4/x/y", "a"])
-                self.assertTrue((root / "fixture/passing/a.pass").is_file())
-                self.assertTrue((root / "fixture/passing/S4/x/y.pass").is_file())
+                self.assertTrue((root / "fixture/passing-rt/a.pass").is_file())
+                self.assertTrue((root / "fixture/passing-rt/S4/x/y.pass").is_file())
                 self.assertEqual(corpus.add_passing("fixture", {"a"}), [])
                 self.assertEqual(corpus.load_passing("fixture"), {"a", "S4/x/y"})
 
     def test_dangling_marker_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "fixture/passing").mkdir(parents=True)
-            (root / "fixture/passing/ghost.pass").write_text("")
+            (root / "fixture/passing-rt").mkdir(parents=True)
+            (root / "fixture/passing-rt/ghost.pass").write_text("")
             with patch.object(corpus, "CORPORA", tmp), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  self.assertRaises(SystemExit) as e:
@@ -323,8 +342,8 @@ class RatchetTests(unittest.TestCase):
     def test_stray_file_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "fixture/passing").mkdir(parents=True)
-            (root / "fixture/passing/notes.txt").write_text("x")
+            (root / "fixture/passing-rt").mkdir(parents=True)
+            (root / "fixture/passing-rt/notes.txt").write_text("x")
             with patch.object(corpus, "CORPORA", tmp), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  self.assertRaises(SystemExit) as e:
@@ -345,29 +364,31 @@ class RatchetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exp = fixture_corpus(root)
+            pin = corpus.pins()["rt"]
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  patch.object(corpus, "run_case", return_value=(b"out", b"", 0)), \
                  contextlib.redirect_stdout(io.StringIO()):
-                corpus.write_expected("fixture", exp)
+                corpus.write_expected("fixture", exp, corpus.expected_file({}, pin))
                 args = argparse.Namespace(name="fixture", profile=None, update=True,
                     robigo=__file__, filter=None, shard=None, tier=None, jobs=1, keep_output=False, quiet=True)
                 self.assertEqual(corpus.cmd_run(args), 0)
-            self.assertTrue((root / "fixture/passing/case.pass").is_file())
+            self.assertTrue((root / "fixture/passing-rt/case.pass").is_file())
 
     def test_absorb_creates_a_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exp = fixture_corpus(root)
+            pin = corpus.pins()["rt"]
             result = root / "result.json"
             result.write_text(json.dumps({"summary": {"corpus": "fixture", "profile": None},
                                           "results": [{"id": "case", "pass": True}]}))
             with patch.object(corpus, "CORPORA", tmp), patch.object(corpus, "STATE", str(root / "state")), \
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  contextlib.redirect_stdout(io.StringIO()) as out:
-                corpus.write_expected("fixture", exp)
+                corpus.write_expected("fixture", exp, corpus.expected_file({}, pin))
                 corpus.cmd_absorb(argparse.Namespace(files=[str(result)]))
-            self.assertTrue((root / "fixture/passing/case.pass").is_file())
+            self.assertTrue((root / "fixture/passing-rt/case.pass").is_file())
             self.assertIn("1 new pass", out.getvalue())
 
 
@@ -375,11 +396,19 @@ class TierTests(unittest.TestCase):
     """`run --tier` sets the tier's environment, writes its own result file
     against the shared ratchet, and never feeds the ratchet."""
 
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rt_trees
+        p = patch.object(rt_trees, "ensure", lambda *a, **k: None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_tier_run_is_gated_and_kept_apart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exp = fixture_corpus(root)
-            (root / "fixture/passing/case.pass").write_text("")
+            pin = corpus.pins()["rt"]
+            (root / "fixture/passing-rt/case.pass").write_text("")
             seen = []
 
             def fake_run_case(name, conf, cid, src, runtime, robigo=None, tier=None):
@@ -390,7 +419,7 @@ class TierTests(unittest.TestCase):
                  patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
                  patch.object(corpus, "run_case", side_effect=fake_run_case), \
                  contextlib.redirect_stdout(io.StringIO()):
-                corpus.write_expected("fixture", exp)
+                corpus.write_expected("fixture", exp, corpus.expected_file({}, pin))
                 args = argparse.Namespace(name="fixture", profile=None, update=False, robigo=__file__,
                     filter=None, shard=None, tier=None, jobs=1, keep_output=False, quiet=True)
                 self.assertEqual(corpus.cmd_run(args), 0)
@@ -417,10 +446,10 @@ class TierTests(unittest.TestCase):
 
         with patch.object(corpus.subprocess, "run", side_effect=fake):
             corpus.run_case("fixture", {}, "case", b"1", "robigo", "robigo", "vm")
-        self.assertEqual((captured["ROBIGO_COMPILE"], captured["ROBIGO_JIT"]), ("1", "0"))
+        self.assertEqual(captured["ROBIGO_JIT"], "0")
         with patch.object(corpus.subprocess, "run", side_effect=fake):
-            corpus.run_case("fixture", {}, "case", b"1", "robigo", "robigo", "interp")
-        self.assertEqual((captured["ROBIGO_COMPILE"], captured["ROBIGO_JIT"]), ("0", "0"))
+            corpus.run_case("fixture", {}, "case", b"1", "robigo", "robigo", "jit")
+        self.assertEqual(captured["ROBIGO_JIT"], "1")
 
 
     def test_rt_gets_the_corpus_default_packages(self):

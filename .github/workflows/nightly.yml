@@ -244,6 +244,8 @@ jobs:
           ref: ${{ needs.check.outputs.sha }}
       - uses: ./.github/actions/setup
       - run: rustup component add llvm-tools
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
       - env:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
         run: scripts/pgo-build.sh profile ${{ matrix.target }}
@@ -273,6 +275,11 @@ jobs:
           ref: ${{ needs.check.outputs.sha }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zlib1g-dev libbz2-dev
+      - if: runner.os == 'macOS'
+        run: |
+          brew install bash coreutils util-linux
+          prefix=$(brew --prefix)
+          printf '%s\n' "$prefix/opt/coreutils/libexec/gnubin" "$prefix/opt/util-linux/bin" "$prefix/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: runner.os == 'Linux'
@@ -289,18 +296,21 @@ jobs:
           else
             cargo build --release --locked -p robigo-cli --target ${{ matrix.target }}
           fi
-      - name: "Smoke test (no GNU R installed: vendored base only)"
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: Package and smoke test (installed bin/robigo + lib/robigo layout)
         run: |
           bin="target/${{ matrix.target }}/release/robigo"
-          "$bin" --version
-          out=$(env -u R_HOME "$bin" --vanilla -e 'cat(1+1, "\n")' 2>/dev/null)
-          [ "$out" = "2 " ] || { echo "smoke test failed: got '$out'"; exit 1; }
-      - name: Package
-        run: |
-          bin="target/${{ matrix.target }}/release/robigo"
+          scripts/rt-home-db.sh --robigo-rt "$bin"
           staging="dist/robigo-${{ matrix.target }}"
-          mkdir -p "$staging"
-          cp "$bin" README.md LICENSE "$staging/"
+          mkdir -p "$staging/bin" "$staging/lib"
+          cp "$bin" "$staging/bin/robigo"
+          cp -a .robigo/rt-home-db "$staging/lib/robigo"
+          cp -a .robigo/rt-home-db-cache "$staging/lib/robigo-cache"
+          cp README.md LICENSE "$staging/"
+          "$staging/bin/robigo" --version
+          out=$(env -u R_HOME "$staging/bin/robigo" --vanilla -e 'cat(1+1, "\n")' 2>/dev/null)
+          [ "$out" = "2 " ] || { echo "smoke test failed: got '$out'"; exit 1; }
           tar -czf "dist/robigo-${{ matrix.target }}.tar.gz" -C dist "robigo-${{ matrix.target }}"
       - uses: actions/upload-artifact@v7
         with:

@@ -6,9 +6,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-# Not on crates.io yet: depends on robigo-runtime, which is not
-# publishable yet (see its manifest). Install the binary from a nightly
-# release or with `cargo install --git ...` (docs/distribution.md).
 publish = false
 
 [[bin]]
@@ -16,22 +13,13 @@ name = "robigo"
 path = "src/main.rs"
 
 [dependencies]
+robigo-rt = { path = "../robigo-rt" }
+robigo-rtapi = { path = "../robigo-rtapi" }
+robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-syntax.workspace = true
-robigo-runtime.workspace = true
-# GNU R's C API (libR); the executable exports it to packages' objects
-robigo-capi = { path = "../robigo-capi" }
-libmimalloc-sys = { version = "0.1.49", default-features = false }
-pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 
 [dev-dependencies]
 robigo-conformance = { path = "../robigo-conformance" }
-
-[features]
-profile = ["dep:pprof"]
-counters = ["robigo-runtime/counters"]
-
-# Preserve GNU R BCODESXP serialization metadata; intentionally opt-in.
-bytecode-fidelity = ["robigo-runtime/bytecode-fidelity", "robigo-capi/bytecode-fidelity"]
 
 [lints]
 workspace = true

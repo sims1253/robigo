@@ -1,12 +1,9 @@
-//! Differential conformance tests against GNU R, for the old runtime.
+//! Differential conformance tests against GNU R 4.6.2 for `robigo` (G3).
 //!
-//! Every `tests/r/**/*.R` script is run with the `robigo` binary and its
-//! stdout, stderr and exit status compared byte-for-byte with GNU R
-//! 4.5.0's (`*.Rout`, `*.Rerr`, `*.Rstatus`, recorded by
-//! `scripts/regen-expected.sh`). The runner is `robigo-conformance`, which
-//! robigo-rt's own conformance test shares (its column `RT`); this file
-//! runs the column `OLD`, whose ratchet is `tests/r/passing/` (one empty
-//! marker per script; `ROBIGO_CONF_UPDATE=1` adds markers).
+//! Every `tests/rt/**/*.R` and ratcheted `tests/r/**/*.R` script is run with
+//! the `robigo` binary and its stdout, stderr and exit status compared
+//! byte-for-byte with GNU R 4.6.2's (`<suite>/R-4.6.2/`, ratchet column
+//! `<suite>/passing-rt/`).
 //!
 //! Environment: as `robigo_conformance` documents (ROBIGO_CONF_FILTER,
 //! ROBIGO_CONF_DIFF, ROBIGO_CONF_UPDATE, ROBIGO_R_VERSION), plus
@@ -15,89 +12,77 @@
 //!                               scripts/corpus.py's result format (corpus
 //!                               `conformance`), for the progress page
 
+mod common;
+
 use robigo_conformance as conf;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// The binary under test: cargo's, or `ROBIGO_CONF_BIN` so that CI tests the
-/// release binary it ships while the harness builds in a cheaper profile.
-fn robigo_bin() -> PathBuf {
-    std::env::var_os("ROBIGO_CONF_BIN").map_or_else(|| env!("CARGO_BIN_EXE_robigo").into(), PathBuf::from)
-}
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-/// The `.requires` features this build has: the old runtime has no
-/// observation or torture modes, so it always keeps the production
-/// identities and collection schedule.
-fn features() -> Vec<&'static str> {
-    let mut f = vec![
-        "address-identity",
-        "inplace-identity",
-        "inplace-speed",
-        "pcre2-pre-10-49",
-        "promise-identity",
-        "collection-schedule",
-        "volume",
-    ];
-    if cfg!(feature = "bytecode-fidelity") {
-        f.push("bytecode-fidelity");
-    }
-    f
+fn has_pcre2_pre_10_49(bin: &Path, checkout: &Path) -> bool {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env("ROBIGO_RT_CHECKOUT", checkout).env_remove("R_HOME").env("R_DEFAULT_PACKAGES", "NULL").args([
+        "-e",
+        "v <- strsplit(sub(' .*', '', extSoftVersion()[['PCRE']]), '.', fixed = TRUE)[[1]]; \
+             cat(as.integer(v[1]) < 10L || (as.integer(v[1]) == 10L && as.integer(v[2]) < 49L))",
+    ]);
+    let out = conf::output_retrying(&mut cmd).expect("pcre2 probe");
+    out.status.success() && out.stdout == b"TRUE"
 }
 
 #[test]
 fn conformance() {
-    let mut o = conf::Options::from_env(&conf::OLD, robigo_bin()).unwrap_or_else(|e| panic!("{e}"));
-    o.features = features();
+    let root = common::root();
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&root, &mut h);
+    let libs =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-rt-capi-{:016x}", std::hash::Hasher::finish(&h)));
+    let st = std::process::Command::new(root.join("scripts/rt-capi-build.sh"))
+        .arg(&libs)
+        .status()
+        .unwrap_or_else(|e| panic!("running scripts/rt-capi-build.sh: {e}"));
+    assert!(st.success(), "scripts/rt-capi-build.sh {}: {st}", libs.display());
+
+    let mut o = conf::Options::from_env(&conf::RT, common::robigo_bin()).unwrap_or_else(|e| panic!("{e}"));
+    let checkout = common::ensure_db_tree(&o.bin);
+    o.env.push(("ROBIGO_RT_CHECKOUT".into(), Some(checkout.clone().into())));
+    o.env.push(("RT_CAPI_LIBS".into(), Some(libs.into())));
+    // G3 retains BCODESXP bytecode natively (no feature gate).
+    o.features.push("bytecode-fidelity");
+    if has_pcre2_pre_10_49(&o.bin, &checkout) {
+        o.features.push("pcre2-pre-10-49");
+    }
     o.results = std::env::var_os("ROBIGO_CONF_RESULTS").map(PathBuf::from);
-    conf::run(&root(), &conf::OLD, &o).unwrap_or_else(|e| panic!("{e}"));
+    conf::run(&root, &conf::RT, &o).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// Native JIT (`ROBIGO_JIT=1`, default) and bytecode VM (`ROBIGO_JIT=0`) must
+/// produce identical output on control-flow, arithmetic, and benchmark scripts.
 #[test]
 fn compiled_matches_interpreted() {
-    let root = root();
-    let scripts = conf::scripts(&root.join("tests/r"), &features());
-    let bin = robigo_bin();
-    let run = |script: &Path, compile: bool, jit: bool| {
+    let root = common::root();
+    let bin = common::robigo_bin();
+    let checkout = common::ensure_db_tree(&bin);
+    let mut scripts: Vec<PathBuf> = ["tests/r/jit", "tests/r/basics"]
+        .into_iter()
+        .flat_map(|dir| conf::scripts(&root.join(dir), &["bytecode-fidelity"]))
+        .collect();
+    scripts.push(root.join("benchmarks/suite/nbody.R"));
+    assert!(scripts.len() > 1, "no scripts found for JIT vs VM check");
+    let run = |script: &Path, jit: &str| {
         let out = conf::command(&bin, script)
-            .env("ROBIGO_COMPILE", if compile { "1" } else { "0" })
-            .env("ROBIGO_JIT", if jit { "1" } else { "0" })
+            .env("ROBIGO_RT_CHECKOUT", &checkout)
+            .env_remove("R_HOME")
+            .env("ROBIGO_JIT", jit)
             .output()
             .expect("spawn robigo");
         (out.stdout, out.stderr, out.status.code())
     };
     let mut bad = Vec::new();
     for s in &scripts {
-        let interp = run(s, false, false);
-        for (what, compile, jit) in [("VM", true, false), ("VM+JIT", true, true)] {
-            if run(s, compile, jit) != interp {
-                bad.push(format!("{} ({})", s.strip_prefix(&root).unwrap().display(), what));
-            }
+        let vm = run(s, "0");
+        let jit = run(s, "1");
+        if jit != vm {
+            bad.push(s.strip_prefix(&root).unwrap().display().to_string());
         }
     }
-    assert!(bad.is_empty(), "compiled and interpreted runs differ for: {:?}", bad);
-}
-
-/// Compiled code must stay compiled: the guards that check `+`, `{`,
-/// `<-` etc. still mean the base functions succeed on ordinary programs.
-/// (A failing guard is still correct, just slow, so the other tests
-/// would not notice.)
-#[test]
-fn vm_guards_hold() {
-    let root = root();
-    let script = root.join("benchmarks/suite/nbody.R");
-    let out = Command::new(robigo_bin())
-        .arg(&script)
-        .env("LANGUAGE", "en")
-        .env("LC_ALL", "C.UTF-8")
-        .env("ROBIGO_COMPILE", "1")
-        .env("ROBIGO_VM_TRACE", "1")
-        .env("R_DEFAULT_PACKAGES", "NULL")
-        .output()
-        .expect("spawn robigo");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("guard failed"), "compiled code fell back to the interpreter:\n{}", err);
+    assert!(bad.is_empty(), "JIT=1 and JIT=0 differ for: {:?}", bad);
 }

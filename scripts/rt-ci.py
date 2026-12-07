@@ -78,33 +78,42 @@ rt_cmp_dispatch = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rt_cmp_dispatch)
 
 
-def rt_patterns(rules):
-    for name, pats, _mode, _runtime in rules:
-        if name == "rt":
-            return pats
-    raise ValueError("scripts/ci-selection.toml has no rule named 'rt'")
+# G3's runtime crates (matching crates/robigo-rt/tests/isolate_state.rs).
+RT_CRATES = (
+    "robigo-heap",
+    "robigo-heap-derive",
+    "robigo-rt",
+    "robigo-rtapi",
+    "robigo-rtbuiltins",
+    "robigo-rtcore",
+)
+
+# Pre-flip old-runtime crates (kept untouched during M7 PR 1 for bisectability;
+# they must not depend on G3's runtime crates).
+OLD_RUNTIME_CRATES = ("robigo-runtime", "robigo-core", "robigo-capi")
 
 
-def rt_crates(meta, pats, root=ROOT):
-    """Names of the workspace members whose manifest the rt rule covers."""
+def rt_crates(meta, root=ROOT):
+    """Names of the workspace members in RT_CRATES."""
     members = set(meta["workspace_members"])
+    want = set(RT_CRATES)
     out = []
     for p in meta["packages"]:
         if p["id"] not in members:
             continue
-        rel = os.path.relpath(p["manifest_path"], root).replace(os.sep, "/")
-        if any(g.match(rel) for g in pats):
+        if p["name"] in want:
             out.append(p["name"])
     return sorted(out)
 
 
 def leaks(meta, crates):
-    """(member, rt dependency) for every other workspace member that depends on an rt crate."""
+    """(member, rt dependency) for any old-runtime crate depending on an rt crate."""
     members = set(meta["workspace_members"])
     rt = set(crates)
+    old = set(OLD_RUNTIME_CRATES)
     out = []
     for p in meta["packages"]:
-        if p["id"] not in members or p["name"] in rt:
+        if p["id"] not in members or p["name"] not in old:
             continue
         for d in p["dependencies"]:
             if d["name"] in rt:
@@ -1422,9 +1431,9 @@ def main(argv):
         ap.error("--boot-move, --freeze-check, --full-move and --shard select different steps: give one")
 
     meta = metadata()
-    crates = rt_crates(meta, rt_patterns(ci_select.load()))
+    crates = rt_crates(meta)
     if not crates:
-        print("rt-ci: no workspace member matches the rt rule", file=sys.stderr)
+        print("rt-ci: no workspace member matches RT_CRATES", file=sys.stderr)
         return 1
     if a.list:
         print("\n".join(crates))
@@ -1432,10 +1441,9 @@ def main(argv):
     bad = leaks(meta, crates)
     if bad:
         for member, dep in bad:
-            print(f"::error::{member} depends on {dep}: an rt-only change could change it, "
-                  "so the `rt` rule in scripts/ci-selection.toml no longer holds")
+            print(f"::error::{member} depends on {dep}: old-runtime crates must stay isolated from G3")
         return 1
-    print(f"rt crates: {' '.join(crates)}; no other workspace member depends on them")
+    print(f"rt crates: {' '.join(crates)}")
     if a.check:
         return 0
 

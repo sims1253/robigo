@@ -670,31 +670,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --release --locked --workspace
-      # GNU R's base-package natives built from the R 4.5.0 sources
-      # (docs/core.md §8): robigo's dyn.load serves the base packages with
-      # them instead of the Rust ports (ROBIGO_NATIVES)
+      # GNU R 4.6.2's pinned sources: build .robigo/rt-home and .robigo/rt-home-db
+      # using the flipped release `robigo` binary and pack them into dist/rt-trees.tar
+      # so downstream jobs unpack them once in ~0.2s.
       - uses: actions/cache/restore@v6
-        id: rsrc
+        id: rsrc462
         with:
-          path: ~/.cache/robigo-research/rsrc
-          key: r-4.5.0-sources
-      - name: Base-package natives
-        run: |
-          scripts/build-natives.sh stats splines tools parallel utils grDevices graphics grid
-          echo "ROBIGO_NATIVES=$PWD/.robigo/natives" >> "$GITHUB_ENV"
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
       - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.rsrc.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.rsrc462.outputs.cache-hit != 'true'
         with:
-          path: ~/.cache/robigo-research/rsrc
-          key: r-4.5.0-sources
-      # The flat lazy-load cache (rdbflat.rs): startup stops inflating a
-      # zlib stream per lazyLoadDBfetch. Enumerate the actual .rdx keys.
-      - name: Flat lazy-load cache
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: R_HOME trees for robigo
         run: |
-          mkdir -p .robigo/bin
-          cp "$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/robigo" .robigo/bin/robigo
-          scripts/build-rdbflat.sh
-          python3 scripts/test-rdbflat.py
+          mkdir -p .robigo/bin dist
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          cp "$target/release/robigo" .robigo/bin/robigo
+          cp "$target/release/robigo" dist/robigo
+          python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar
       - name: Ratchet markers
         run: python3 scripts/ratchet.py check | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Parse corpus ratchet
@@ -703,28 +700,17 @@ jobs:
       # names.c builtins missing or of the wrong kind, and new "not
       # implemented yet" refusals, against the baseline (with its controls)
       - name: Builtin coverage drift
-        run: python3 scripts/builtin-coverage.py --check .robigo/bin/robigo | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Keep the binary for later jobs
-        run: |
-          mkdir -p dist/natives
-          cp "$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/robigo" dist/
-          # each base package's shared object, and grDevices' cairo module
-          for d in .robigo/natives/*/; do
-            p=$(basename "$d"); [ -f "$d$p.so" ] && mkdir -p "dist/natives/$p" && cp "$d"*.so "dist/natives/$p/"
-          done
-          cp -r .robigo/rdbflat dist/rdbflat
+        run: python3 scripts/builtin-coverage.py --check dist/robigo | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: robigo
           path: dist
           retention-days: 7
 
-  # perf's base on a pull request: robigo and the base-package natives built
-  # from the merge's base, HEAD^1, as `build` builds them, beside `build`.
-  # `perf` measures it on its own runner instead of waiting for main's run of
-  # that commit to publish `perf-main` (2026-11-18: a median 23 minutes on a
-  # runner, 31 of 73 jobs cut off at 50 and compared with an ancestor:
-  # docs/ledger/g3/2026-11-18-perf-base.md). Main does not run it.
+  # perf's base on a pull request: robigo and its R_HOME trees built from the
+  # merge's base, HEAD^1, beside `build`. On the M7 Flip PR itself (where
+  # HEAD^1's robigo-cli still links the old runtime), builds HEAD^1's
+  # `robigo-rt` as `dist/robigo` so `perf` compares G3 apples-to-apples.
   perf-base:
     needs: select
     if: ${{ needs.select.outputs.heavy == 'true' && github.event_name == 'pull_request' }}
@@ -743,6 +729,7 @@ jobs:
       - name: The merge's base
         run: |
           git config --global --add safe.directory '*'
+          cp scripts/rt-startup.py scripts/scratch.py "$RUNNER_TEMP/"
           git checkout -q --detach HEAD^1
           git log -1 --format='base: %H %s' | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/setup
@@ -752,21 +739,25 @@ jobs:
           shared-key: release
           key: ${{ hashFiles('Cargo.lock') }}
           save-if: false
-      - name: Build
-        run: cargo build --release --locked --workspace
       - uses: actions/cache/restore@v6
         with:
-          path: ~/.cache/robigo-research/rsrc
-          key: r-4.5.0-sources
-      - name: Base-package natives
-        run: scripts/build-natives.sh stats splines tools parallel utils grDevices graphics grid
-      - name: Keep the binary for perf
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - name: Build and pack trees for perf
         run: |
-          mkdir -p dist/natives
-          cp "$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/robigo" dist/
-          for d in .robigo/natives/*/; do
-            p=$(basename "$d"); [ -f "$d$p.so" ] && mkdir -p "dist/natives/$p" && cp "$d"*.so "dist/natives/$p/"
-          done
+          mkdir -p dist
+          target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          if grep -q 'robigo-rtapi' crates/robigo-cli/Cargo.toml; then
+            cargo build --release --locked -p robigo-cli --bin robigo
+            cp "$target/release/robigo" dist/robigo
+          else
+            # Transition for M7 Flip PR: HEAD^1 is pre-flip, compare against HEAD^1's robigo-rt.
+            cargo build --release --locked -p robigo-rtapi --bin robigo-rt
+            cp "$target/release/robigo-rt" dist/robigo
+          fi
+          python3 "$RUNNER_TEMP/rt-startup.py" --robigo-rt dist/robigo --checkout . --pack-trees dist/rt-trees.tar
           git rev-parse HEAD > dist/BASELINE
       - uses: actions/upload-artifact@v7
         with:
@@ -829,7 +820,7 @@ jobs:
           path: dist
       - run: |
           chmod +x dist/robigo
-          echo "ROBIGO_NATIVES=$PWD/dist/natives" >> "$GITHUB_ENV"
+          tar -xf dist/rt-trees.tar
       # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
       # them (crates/robigo-rt/src/base.rs). The tarball is cached;
       # scripts/r-src.sh checks its sha256 and extracts it.
@@ -889,41 +880,19 @@ jobs:
         with:
           key: bytecode-fidelity
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
       - name: Bytecode metadata and encoding round trips
         run: cargo test --locked --profile quick -p robigo-runtime -p robigo-capi --features bytecode-fidelity
-      - name: GNU bytecode fixtures in all three tiers
+      - name: GNU bytecode fixtures on robigo (VM and JIT)
         run: |
           export ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_
-          ROBIGO_COMPILE=0 cargo test --locked --profile quick -p robigo-cli --features bytecode-fidelity --test conformance -- --exact conformance --nocapture
-          ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --features bytecode-fidelity --test conformance -- --exact conformance --nocapture
-          cargo test --locked --profile quick -p robigo-cli --features bytecode-fidelity --test conformance -- --exact conformance --nocapture
-
-  # Work counters on fixed loops (scripts/counters.py, docs/verification.md
-  # "Counter gate"): vector copies, promises, environments, allocations, VM
-  # ops and JIT deopts per iteration, held to tests/counters' bounds and the
-  # shrink-only known list. Its own quick build with `--features counters`
-  # (a few minutes, off build's critical path); the checks take seconds.
-  counters:
-    needs: select
-    if: ${{ needs.select.outputs.heavy == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: counters
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: python3 scripts/test-counters.py
-      - run: python3 scripts/counters.py build
-      - name: Counter gate
-        run: python3 scripts/counters.py check | tee -a "$GITHUB_STEP_SUMMARY"
+          ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
+          cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
 
   corpora:
     name: corpora (${{ matrix.group }}, ${{ matrix.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
@@ -943,15 +912,15 @@ jobs:
           - { group: fastr, corpora: fastr, shard: "2/4" }
           - { group: fastr, corpora: fastr, shard: "3/4" }
           - { group: fastr, corpora: fastr, shard: "4/4" }
-          # The same cases in the bytecode VM without the JIT (the top tier
-          # on wasm32), against the same ratchet: `corpus.py run --tier`.
+          # The same cases in the bytecode VM without the native JIT (`ROBIGO_JIT=0`),
+          # against the same ratchet: `corpus.py run --tier vm`.
           - { group: small, corpora: gnur-tests gnur-examples gnur-demos r-intro cran-purer capi, shard: "1/1", tier: vm }
           - { group: fastr, corpora: fastr, shard: "1/4", tier: vm }
           - { group: fastr, corpora: fastr, shard: "2/4", tier: vm }
           - { group: fastr, corpora: fastr, shard: "3/4", tier: vm }
           - { group: fastr, corpora: fastr, shard: "4/4", tier: vm }
     container:
-      image: ${{ needs.select.outputs.image_base }}
+      image: ${{ needs.select.outputs.image_rust }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -961,19 +930,25 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: "false"
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
       - uses: actions/download-artifact@v8
         with:
           name: robigo
           path: dist
-      - run: chmod +x dist/robigo
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
       - name: Run ${{ matrix.group }} (${{ matrix.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
         env:
           CORPORA: ${{ matrix.corpora }}
           SHARD: ${{ matrix.shard }}
           TIER: ${{ matrix.tier }}
         run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          export ROBIGO_RDBFLAT="$PWD/dist/rdbflat"
           tier=()
           if [ -n "$TIER" ]; then tier=(--tier "$TIER"); fi
           # every corpus runs even after one fails; any failure fails the job.
@@ -1018,7 +993,9 @@ jobs:
         with:
           name: robigo
           path: dist
-      - run: chmod +x dist/robigo
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
       - name: Parser and unserialize
         env:
           FUZZ_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
@@ -1040,8 +1017,14 @@ jobs:
           path: .robigo/fuzz
 
   # CRAN packages with compiled code (tests/cran/packages.tsv), installed
-  # from source with robigo's own R_HOME and compared with GNU R 4.5.0's
-  # recorded result (scripts/cran-gate.py; docs/verification.md).
+  # from source with `robigo CMD INSTALL` against G3's R_HOME (.robigo/rt-home-db)
+  # and compared with GNU R's recorded result (scripts/cran-gate.py; docs/verification.md).
+  #
+  # Note: `smoke` and `package-gate` are paused at the M7 flip pending G4's
+  # R 4.6.2 source-built package library (docs/design.md §5.6: G3 targets source
+  # compatibility, not binary compatibility with pre-compiled GNU R 4.5.0 PPM .so
+  # files; tests/packages/passing/ and tests/packages/smoke/passing/ markers are
+  # preserved untouched).
   cran:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
@@ -1063,146 +1046,25 @@ jobs:
         with:
           name: robigo
           path: dist
-      - run: chmod +x dist/robigo
-      # The gate installs from source, so robigo needs its own R_HOME
-      # (bin/R, etc/Makeconf, include/, lib/libR.so). robigo looks for it at
-      # <exe>/../home: dist/robigo means $PWD/home.
-      - name: robigo's R_HOME
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
       - name: Run the CRAN gate
         run: |
           python3 scripts/test-cran-gate.py
           python3 scripts/test-package-suite.py
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          export ROBIGO_RDBFLAT="$PWD/dist/rdbflat"
-          ROBIGO=dist/robigo python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # User-level package scripts (tests/packages/smoke), transcript-checked
-  # against GNU R's recordings on the package suite's pinned library:
-  # minutes, on every pull request, where the block suites are nightly.
-  # A marked case that stops matching fails here (scripts/package-suite.py
-  # smoke; docs/verification.md).
-  smoke:
-    needs: [select, build]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    timeout-minutes: 30
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_packages }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      # Workers run in a network namespace of their own (unshare -n).
-      # No --add-host list: smoke cases use no test server.
-      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN
-    env:
-      ROBIGO_PKG_ORACLE: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      # The pinned library, sources and rv, keyed by the lock and the
-      # system libraries: sync() is idempotent, and a 504 on the rv
-      # download used to flake every job that installs it. Main saves them
-      # at the end of the job (package-cache mode: save).
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: restore
-      - uses: ./.github/actions/package-suite
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-      - run: chmod +x dist/robigo
-      - name: robigo's R_HOME
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
-      - name: Run the smoke tier
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives" ROBIGO_RDBFLAT="$PWD/dist/rdbflat" ROBIGO="$PWD/dist/robigo"
-          python3 scripts/package-suite.py smoke --out out/smoke.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: smoke
-          path: out
-          if-no-files-found: ignore
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: save
-
-  # PRs that change the binary's behaviour: run every block the ratchet
-  # already covers (tests/packages/passing/), sharded, and fail on REGRESSED
-  # markers only. The library is restored from cache; the job runs in
-  # parallel with perf and must not become the critical path.
-  # Transitional: main currently has pre-existing package regressions being
-  # fixed on another track; until that lands, this gate can flag those same
-  # regressions on PRs based on main. It is correct once main is green.
-  package-gate:
-    needs: [select, build]
-    if: ${{ !cancelled() && !failure() && github.event_name == 'pull_request' && needs.select.outputs.runtime == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    timeout-minutes: 60
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_packages }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --add-host=httpbin.org:127.0.0.1
-    env:
-      ROBIGO_PKG_ORACLE: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      # The pinned library, sources and rv, keyed by the lock and the
-      # system libraries: sync() is idempotent, and a 504 on the rv
-      # download used to flake every job that installs it. Main saves them
-      # at the end of the job (package-cache mode: save).
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: restore
-      - uses: ./.github/actions/package-suite
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-      - run: chmod +x dist/robigo
-      - name: robigo's R_HOME
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
-      - name: Package regression gate (${{ matrix.shard }}/${{ strategy.job-total }})
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives" ROBIGO_RDBFLAT="$PWD/dist/rdbflat" ROBIGO="$PWD/dist/robigo"
-          python3 scripts/test-package-suite.py
-          python3 scripts/package-suite.py run --ratchet-only --shard "${{ matrix.shard }}/${{ strategy.job-total }}" \
-            --out "out/package-gate.shard${{ matrix.shard }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: package-gate-${{ matrix.shard }}
-          path: out
-          if-no-files-found: ignore
+          ROBIGO="$PWD/dist/robigo" python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
 
   perf:
     needs: [select, build, perf-base]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     runs-on: ubuntu-24.04
     container:
-      image: ${{ needs.select.outputs.image_base }}
+      image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
+      options: --security-opt seccomp=unconfined
     # the base and the candidate, each a filtered run (all of them on main),
     # and on a cache miss GNU R too
     timeout-minutes: 90
@@ -1217,14 +1079,20 @@ jobs:
           # against main's commit (HEAD^1) is what scripts/perf-select.py maps
           # to benchmarks.
           fetch-depth: 2
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
+      - name: valgrind
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends valgrind > /dev/null
+          valgrind --version
       - uses: actions/download-artifact@v8
         with:
           name: robigo
           path: dist
-      - run: chmod +x dist/robigo
+      - run: |
+          chmod +x dist/robigo
+          mkdir -p dist-checkout
+          tar -C dist-checkout -xf dist/rt-trees.tar
       - run: python3 scripts/perf.py fetch
       - name: Select benchmarks
         id: select
@@ -1240,9 +1108,7 @@ jobs:
       # The base, HEAD^1, built by perf-base and measured here, on this
       # runner, with the same filter as the candidate below: the comparison
       # never mixes runners and never waits for main's run. It sits at
-      # base/robigo, a path as long as dist/robigo's: robigo's counts move
-      # with the length of its own path (by up to 0.16%,
-      # docs/ledger/g3/2026-11-18-perf-base.md).
+      # base/robigo, a path as long as dist/robigo's.
       - uses: actions/download-artifact@v8
         if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
         with:
@@ -1254,26 +1120,13 @@ jobs:
       - name: GNU R's records' cache key
         id: gnur
         env:
-          IMAGE: ${{ needs.select.outputs.image_base }}
+          IMAGE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
         run: |
           sig=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[1])')
           pkgs=$(dpkg-query -W -f '${Package}=${Version} ' libc6 valgrind 2> /dev/null || true)
           image=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-16)
-          # the files the records depend on, as perf_suite.py lists them (its
-          # suites' programs, the suite list, the known failures, the
-          # measuring code): not benchmarks/rt/ or perf.py, robigo-rt's
-          # side, which this job does not measure (perf-gnur-1 hashed all of
-          # benchmarks/ and perf.py; perf-gnur-2 still perf.py)
-          # (a file that cannot be read ends the step: no key from a partial hash)
           inputs=$(python3 scripts/perf.py gnur-inputs | while read -r f; do printf '%s\0' "$f"; sha256sum < "$f" || exit 1; done | sha256sum | cut -c1-16)
-          # the prefix, without the inputs: a pull request whose exact key
-          # is missing restores the newest set of its image, CPU signature
-          # and packages, and fill reuses a record of it only if the
-          # record's program and code digests match (scripts/perf-gnur.py)
           prefix="perf-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)-"
-          # and the measuring code's digest (cmd_run, the environment): a
-          # change there alone must give main a new entry to save, or pull
-          # requests keep restoring records fill then measures again
           code=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.gnur_code_digest())')
           {
             echo "prefix=$prefix"
@@ -1287,8 +1140,6 @@ jobs:
           path: gnur.json
           key: ${{ steps.gnur.outputs.key }}
           restore-keys: ${{ steps.gnur.outputs.prefix }}
-      # (the spread of CPU signatures shows here, run by run: a pull request
-      # hits only a signature main's runs have saved)
       - name: The CPU signature and GNU R's records
         if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
         env:
@@ -1306,16 +1157,13 @@ jobs:
           PERF_FILTER: ${{ steps.select.outputs.filter }}
         run: |
           chmod +x base/robigo
+          mkdir -p base-checkout
+          tar -C base-checkout -xf base/rt-trees.tar
           echo "baseline: $(cat base/BASELINE), built from the merge's base and measured on this runner" | tee -a "$GITHUB_STEP_SUMMARY"
-          export ROBIGO_NATIVES="$PWD/base/natives"
-          export ROBIGO_RDBFLAT=""
           filter_flag=()
           if [ -n "$PERF_FILTER" ]; then filter_flag=(--filter "$PERF_FILTER"); fi
-          # every selected benchmark gets a GNU R record first: the cache's
-          # (main's, failures included), else measured here (and a failure
-          # once more), so the base and the candidate are both judged
           python3 scripts/perf-gnur.py fill gnur.json "$PERF_FILTER" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
+          ROBIGO_RT_CHECKOUT="$PWD/base-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
             --robigo base/robigo --jobs "$(nproc)" --out base/perf.json --quiet "${filter_flag[@]}"
       - name: Measure robigo (and GNU R on main)
         if: steps.select.outputs.run == 'true'
@@ -1323,34 +1171,25 @@ jobs:
           # Empty: every benchmark. Only pull requests get a filter.
           PERF_FILTER: ${{ steps.select.outputs.filter }}
         run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          export ROBIGO_RDBFLAT=""
           filter_flag=()
           if [ -n "$PERF_FILTER" ]; then filter_flag=(--filter "$PERF_FILTER"); fi
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            python3 scripts/perf.py run --metric instr --runtime both --robigo dist/robigo \
+            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime both --robigo dist/robigo \
               --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           else
-            oracle_flag=""
+            oracle_flag=()
             runtime="robigo"
             if [ -f base/perf.json ]; then
-              oracle_flag="--oracle base/perf.json"
+              oracle_flag=(--oracle base/perf.json)
             else
               runtime="both"
             fi
-            python3 scripts/perf.py run --metric instr --runtime "$runtime" $oracle_flag --robigo dist/robigo \
+            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime "$runtime" "${oracle_flag[@]}" --robigo dist/robigo \
               --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           fi
-      - name: "Diagnostic: rdbflat win"
-        if: github.ref == 'refs/heads/main'
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          python3 scripts/perf-paired.py --diagnostic-only --robigo dist/robigo --rdbflat dist/rdbflat | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compare with main
         if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
         run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          export ROBIGO_RDBFLAT=""
           python3 - <<'PY'
           import json
           # Ensure GNU R's counts and outputs come from baseline if not already attached.
@@ -1364,13 +1203,10 @@ jobs:
               json.dump(n, open("perf.json", "w"), indent=1, sort_keys=True)
           PY
           python3 scripts/perf.py report perf.json --markdown >> "$GITHUB_STEP_SUMMARY"
-          # Compare flagged regressions with both exact executables and the
-          # cache disabled. Cache wins are diagnostic only. Preserve original
-          # measurements and profiles; the 0.5% threshold is unchanged.
           python3 scripts/test-perf-paired.py
           python3 scripts/perf-paired.py base/perf.json perf.json \
             --base-robigo base/robigo --robigo dist/robigo \
-            --rdbflat dist/rdbflat | tee -a "$GITHUB_STEP_SUMMARY"
+            --base-checkout "$PWD/base-checkout" --checkout "$PWD/dist-checkout" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report
         if: github.ref == 'refs/heads/main'
         run: |
@@ -1666,7 +1502,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, bytecode-fidelity, counters, corpora, fuzz, cran, smoke, package-gate, perf, perf-rt-build, perf-rt, rt-corpora]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, bytecode-fidelity, corpora, fuzz, cran, perf, perf-rt-build, perf-rt, rt-corpora]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1680,15 +1516,17 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
           PULL_REQUEST: ${{ github.event_name == 'pull_request' && '--pull-request' || '' }}
         run: |
+          pr_flag=()
+          if [ -n "$PULL_REQUEST" ]; then pr_flag=("$PULL_REQUEST"); fi
           python3 scripts/test-ci-check.py 2>&1 | tail -1
-          python3 scripts/ci-check.py $PULL_REQUEST
+          python3 scripts/ci-check.py "${pr_flag[@]}"
 
   progress:
     # main only: record this commit's speed and compatibility on the orphan
     # branch progress-data and publish the README's charts and badges on
     # GitHub Pages (scripts/history.py, docs/verification.md). `sync`
     # also records earlier main runs the history lacks.
-    needs: [build, test, corpora, perf, smoke]
+    needs: [build, test, corpora, perf]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     container: debian:trixie

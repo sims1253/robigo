@@ -16,16 +16,14 @@
 //!
 //! Any disagreement on a pattern the rule keeps on the fast engine fails it.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-fn robigo_bin() -> PathBuf {
-    std::env::var_os("ROBIGO_CONF_BIN").map_or_else(|| env!("CARGO_BIN_EXE_robigo").into(), PathBuf::from)
-}
-
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    common::root()
 }
 
 const REGEX_FNS: &[&str] = &["grep", "sub(", "regexpr", "regexec", "strsplit", "regmatches", "list.files"];
@@ -37,7 +35,8 @@ fn uses_regex(code: &str) -> bool {
 /// Run `script` (in `dir`) with the disagreement log at `log`; its own
 /// output and status do not matter here.
 fn run(script: &Path, dir: &Path, log: &Path, limit: Duration) {
-    let mut child = Command::new(robigo_bin())
+    let robigo = common::robigo_bin();
+    let mut child = common::command(&robigo)
         .arg(script)
         .current_dir(dir)
         .env("ROBIGO_TRE_DIFF", log)
