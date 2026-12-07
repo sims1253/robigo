@@ -221,18 +221,28 @@ fn finish_relop(
     cx.build(out, |cx| {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
         let (cxv, cyv) = (cx_x.bind(cx), cx_y.bind(cx));
-        let mut v = cx.alloc_vector::<Lgl>(n)?;
-        if n > 0 {
-            match (ty, &vals) {
-                (Ty::Str, Some(vals)) => v.as_mut_slice().iter_mut().zip(vals).for_each(|(o, &r)| *o = Lgl(r)),
-                (Ty::Cplx, _) => cplx_relop(op, cxv, cyv, v.as_mut_slice()),
-                (Ty::Raw, _) => {
-                    let (a, b) = (raw(cxv), raw(cyv));
-                    zip2(a, b, v.as_mut_slice(), |p, q| Lgl(k::raw(op, p, q)));
+        let mut v = if n > 0
+            && ty == Ty::Num
+            && let (Some(px), Some(py)) =
+                (cxv.as_vector::<f64>().and_then(|v| v.as_slice()), cyv.as_vector::<f64>().and_then(|v| v.as_slice()))
+            && ((px.len() == n && py.len() == n) || py.len() == 1 || px.len() == 1)
+        {
+            alloc_relop_real(cx, op, px, py, n)?
+        } else {
+            let mut v = cx.alloc_vector::<Lgl>(n)?;
+            if n > 0 {
+                match (ty, &vals) {
+                    (Ty::Str, Some(vals)) => v.as_mut_slice().iter_mut().zip(vals).for_each(|(o, &r)| *o = Lgl(r)),
+                    (Ty::Cplx, _) => cplx_relop(op, cxv, cyv, v.as_mut_slice()),
+                    (Ty::Raw, _) => {
+                        let (a, b) = (raw(cxv), raw(cyv));
+                        zip2(a, b, v.as_mut_slice(), |p, q| Lgl(k::raw(op, p, q)));
+                    }
+                    _ => numeric_relop(op, cxv, cyv, v.as_mut_slice()),
                 }
-                _ => numeric_relop(op, cxv, cyv, v.as_mut_slice()),
             }
-        }
+            v
+        };
         if xattr || yattr {
             let mut a = Attrs::new();
             binary_shape(cx, &mut a, shape, None, (true, true), true, xv, yv, n)?;
@@ -267,6 +277,110 @@ fn scalar(op: RelOp, x: Ref<'_>, y: Ref<'_>) -> Option<i32> {
 /// here: `do_relop_dflt` takes the raw path only for two raw vectors.
 fn raw<'g>(x: Ref<'g>) -> &'g [u8] {
     x.as_vector::<u8>().and_then(|v| v.as_slice()).unwrap_or(&[])
+}
+
+/// Allocate and fill a `LGLSXP` comparison result for two `REALSXP` slices
+/// without zero-initializing the output vector first.
+fn alloc_relop_real<'g>(
+    cx: &'g Cx,
+    op: RelOp,
+    p: &[f64],
+    q: &[f64],
+    n: usize,
+) -> Result<robigo_rtcore::FreshVec<'g, Lgl>, robigo_rtcore::NeedGc> {
+    if p.len() == n && q.len() == n {
+        let (p, q) = (&p[..n], &q[..n]);
+        match op {
+            RelOp::Eq => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s == t) as i32 })
+            }),
+            RelOp::Ne => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s != t) as i32 })
+            }),
+            RelOp::Lt => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s < t) as i32 })
+            }),
+            RelOp::Le => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s <= t) as i32 })
+            }),
+            RelOp::Ge => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s >= t) as i32 })
+            }),
+            RelOp::Gt => cx.alloc_with(n, |i| {
+                let (s, t) = (p[i], q[i]);
+                Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s > t) as i32 })
+            }),
+        }
+    } else if q.len() == 1 {
+        let p = &p[..n];
+        let t = q[0];
+        if t.is_nan() {
+            return cx.alloc_with(n, |_| Lgl(NA_LOGICAL));
+        }
+        match op {
+            RelOp::Eq => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s == t) as i32 })
+            }),
+            RelOp::Ne => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s != t) as i32 })
+            }),
+            RelOp::Lt => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s < t) as i32 })
+            }),
+            RelOp::Le => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s <= t) as i32 })
+            }),
+            RelOp::Ge => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s >= t) as i32 })
+            }),
+            RelOp::Gt => cx.alloc_with(n, |i| {
+                let s = p[i];
+                Lgl(if s.is_nan() { NA_LOGICAL } else { (s > t) as i32 })
+            }),
+        }
+    } else {
+        let q = &q[..n];
+        let s = p[0];
+        if s.is_nan() {
+            return cx.alloc_with(n, |_| Lgl(NA_LOGICAL));
+        }
+        match op {
+            RelOp::Eq => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s == t) as i32 })
+            }),
+            RelOp::Ne => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s != t) as i32 })
+            }),
+            RelOp::Lt => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s < t) as i32 })
+            }),
+            RelOp::Le => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s <= t) as i32 })
+            }),
+            RelOp::Ge => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s >= t) as i32 })
+            }),
+            RelOp::Gt => cx.alloc_with(n, |i| {
+                let t = q[i];
+                Lgl(if t.is_nan() { NA_LOGICAL } else { (s > t) as i32 })
+            }),
+        }
+    }
 }
 
 /// Specialize `zip2` by `RelOp` outside the loop so LLVM hoists the operator

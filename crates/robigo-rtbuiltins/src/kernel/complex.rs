@@ -7,8 +7,9 @@
 //! (`crates/robigo-runtime/src/builtins/complex.rs`, which this ports to
 //! safe code) and re-checked on 4.6.2 by this crate's tests.
 
-use super::arith::r_pow;
-use super::nan::{add, div, mul, sub};
+use super::arith::{ArithOp, r_pow};
+use super::nan::{INDEFINITE, add, div, mul, sub};
+use super::zip2;
 use robigo_rtcore::Rcomplex;
 
 // libgcc2.c's constants for the double complex routines.
@@ -102,6 +103,362 @@ fn cmul_recover(
         y = mul(f64::INFINITY, add(mul(a, d), mul(b, cc)));
     }
     c(x, y)
+}
+
+const INDEF_BITS: u64 = INDEFINITE.to_bits();
+
+#[inline(always)]
+pub fn other_nan(v: f64) -> bool {
+    v.is_nan() & (v.to_bits() != INDEF_BITS)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cmul_sq_recover_rare(
+    a: f64,
+    b: f64,
+    aa: f64,
+    bb: f64,
+    ab: f64,
+    re: f64,
+    im: f64,
+    a_inf: bool,
+    b_inf: bool,
+) -> Rcomplex {
+    if a_inf | b_inf {
+        return match (a_inf, b_inf) {
+            (true, false) => c(f64::INFINITY, INDEFINITE),
+            (false, true) => c(f64::NEG_INFINITY, INDEFINITE),
+            (true, true) => c(INDEFINITE, f64::copysign(f64::INFINITY, a * b)),
+            (false, false) => unreachable!(),
+        };
+    }
+    if aa.is_infinite() | bb.is_infinite() | ab.is_infinite() {
+        let a0 = if a.is_nan() { f64::copysign(0.0, a) } else { a };
+        let b0 = if b.is_nan() { f64::copysign(0.0, b) } else { b };
+        let u = a0 * a0 - b0 * b0;
+        let v = a0 * b0 + a0 * b0;
+        return c(
+            if u == 0.0 { INDEFINITE } else { f64::INFINITY * u },
+            if v == 0.0 { INDEFINITE } else { f64::INFINITY * v },
+        );
+    }
+    c(re, im)
+}
+
+/// Fast `z * z` (same-operand squaring) with inline infinity recovery.
+/// Exact on x86-64 whenever `!(z.r.is_nan() && z.i.is_nan())`.
+#[inline(always)]
+pub fn cmul_sq_fast(z: Rcomplex) -> Rcomplex {
+    let (a, b) = (z.r, z.i);
+    let aa = a * a;
+    let bb = b * b;
+    let ab = a * b;
+    let re = aa - bb;
+    let im = ab + ab;
+    if !(re.is_nan() & im.is_nan()) {
+        return c(re, im);
+    }
+    let a_inf = a.abs() == f64::INFINITY;
+    let b_inf = b.abs() == f64::INFINITY;
+    if a_inf & !b_inf {
+        return c(f64::INFINITY, INDEFINITE);
+    }
+    cmul_sq_recover_rare(a, b, aa, bb, ab, re, im, a_inf, b_inf)
+}
+
+/// Fast `x * y` with inline infinity recovery. Exact on x86-64 whenever no
+/// operand component is a NaN other than [`INDEFINITE`].
+#[inline(always)]
+pub fn cmul_fast(x: Rcomplex, y: Rcomplex) -> Rcomplex {
+    let (a, b, cc, d) = (x.r, x.i, y.r, y.i);
+    let ac = a * cc;
+    let bd = b * d;
+    let ad = a * d;
+    let bc = cc * b;
+    let re = ac - bd;
+    let im = ad + bc;
+    if re.is_nan() && im.is_nan() {
+        let a_inf = a.is_infinite() | b.is_infinite();
+        let c_inf = cc.is_infinite() | d.is_infinite();
+        if a_inf | c_inf | ac.is_infinite() | bd.is_infinite() | ad.is_infinite() | bc.is_infinite() {
+            let (mut a, mut b, mut cc, mut d) = (a, b, cc, d);
+            let boxed = |v: f64| f64::copysign(if v.is_infinite() { 1.0 } else { 0.0 }, v);
+            let zero_nan = |v: f64| if v.is_nan() { f64::copysign(0.0, v) } else { v };
+            if a_inf {
+                a = boxed(a);
+                b = boxed(b);
+                cc = zero_nan(cc);
+                d = zero_nan(d);
+            }
+            if c_inf {
+                cc = boxed(cc);
+                d = boxed(d);
+                a = zero_nan(a);
+                b = zero_nan(b);
+            }
+            if !a_inf && !c_inf {
+                a = zero_nan(a);
+                b = zero_nan(b);
+                cc = zero_nan(cc);
+                d = zero_nan(d);
+            }
+            let u = a * cc - b * d;
+            let v = a * d + b * cc;
+            return c(
+                if u == 0.0 { INDEFINITE } else { f64::INFINITY * u },
+                if v == 0.0 { INDEFINITE } else { f64::INFINITY * v },
+            );
+        }
+    }
+    c(re, im)
+}
+
+#[cold]
+#[inline(never)]
+pub fn repair_cplx_eq(op: ArithOp, xs: &[Rcomplex], ys: &[Rcomplex], out: &mut [Rcomplex]) {
+    match op {
+        ArithOp::Plus => {
+            for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                if o.r.is_nan() || o.i.is_nan() {
+                    *o = cadd(a, b);
+                }
+            }
+        }
+        ArithOp::Minus => {
+            for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                if o.r.is_nan() || o.i.is_nan() {
+                    *o = csub(a, b);
+                }
+            }
+        }
+        ArithOp::Times => {
+            for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
+                if o.r.is_nan() || o.i.is_nan() {
+                    *o = ctimes(a, b);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn repair_cplx_inplace_eq(op: ArithOp, orig: &[Rcomplex], other: &[Rcomplex], dst: &mut [Rcomplex], dst_is_x: bool) {
+    match (op, dst_is_x) {
+        (ArithOp::Plus, true) => {
+            for ((d, &a), &b) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = cadd(a, b);
+                }
+            }
+        }
+        (ArithOp::Plus, false) => {
+            for ((d, &b), &a) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = cadd(a, b);
+                }
+            }
+        }
+        (ArithOp::Minus, true) => {
+            for ((d, &a), &b) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = csub(a, b);
+                }
+            }
+        }
+        (ArithOp::Minus, false) => {
+            for ((d, &b), &a) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = csub(a, b);
+                }
+            }
+        }
+        (ArithOp::Times, true) => {
+            for ((d, &a), &b) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = ctimes(a, b);
+                }
+            }
+        }
+        (ArithOp::Times, false) => {
+            for ((d, &b), &a) in dst.iter_mut().zip(orig).zip(other) {
+                if d.r.is_nan() || d.i.is_nan() {
+                    *d = ctimes(a, b);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Fallback complex binary kernel for recycling, `/`, and `^`.
+pub fn complex_binary(op: ArithOp, xs: &[Rcomplex], ys: &[Rcomplex], out: &mut [Rcomplex]) {
+    if out.is_empty() {
+        return;
+    }
+    match op {
+        ArithOp::Plus => zip2(xs, ys, out, cadd),
+        ArithOp::Minus => zip2(xs, ys, out, csub),
+        ArithOp::Times => zip2(xs, ys, out, ctimes),
+        ArithOp::Div => zip2(xs, ys, out, cdiv),
+        ArithOp::Pow => zip2(xs, ys, out, cpow),
+        ArithOp::Mod | ArithOp::IDiv => unreachable!(),
+    }
+}
+
+/// In-place `complex_binary` for `+ - *` when `dst` is a reusable `CPLXSXP`
+/// of length `n` and `other` is a distinct `CPLXSXP` of length `n` or `1`.
+pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcomplex], dst_is_x: bool) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    if other.len() == 1 {
+        let s = other[0];
+        match (op, dst_is_x) {
+            (ArithOp::Plus, true) => {
+                for d in dst.iter_mut() {
+                    *d = cadd(*d, s);
+                }
+            }
+            (ArithOp::Plus, false) => {
+                for d in dst.iter_mut() {
+                    *d = cadd(s, *d);
+                }
+            }
+            (ArithOp::Minus, true) => {
+                for d in dst.iter_mut() {
+                    *d = csub(*d, s);
+                }
+            }
+            (ArithOp::Minus, false) => {
+                for d in dst.iter_mut() {
+                    *d = csub(s, *d);
+                }
+            }
+            (ArithOp::Times, true) => {
+                for d in dst.iter_mut() {
+                    *d = ctimes(*d, s);
+                }
+            }
+            (ArithOp::Times, false) => {
+                for d in dst.iter_mut() {
+                    *d = ctimes(s, *d);
+                }
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    debug_assert_eq!(dst.len(), other.len());
+    match (op, dst_is_x) {
+        #[cfg(target_arch = "x86_64")]
+        (ArithOp::Plus, _) => {
+            // If `other` contains no NaN, at most one operand per lane can be NaN,
+            // so x86-64 addpd/addsd preserves exact NaN payloads in a single pass.
+            let mut other_has_nan = false;
+            for &o in other {
+                other_has_nan |= o.r.is_nan() | o.i.is_nan();
+            }
+            if !other_has_nan {
+                for (d, &o) in dst.iter_mut().zip(other) {
+                    d.r += o.r;
+                    d.i += o.i;
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        (ArithOp::Minus, true) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d = c(d.r - o.r, d.i - o.i);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        (ArithOp::Minus, false) => {
+            for (d, &o) in dst.iter_mut().zip(other) {
+                *d = c(o.r - d.r, o.i - d.i);
+            }
+            return;
+        }
+        _ => {}
+    }
+    const CHUNK: usize = 64;
+    let mut orig = [c(0.0, 0.0); CHUNK];
+    for (dc, oc) in dst.chunks_mut(CHUNK).zip(other.chunks(CHUNK)) {
+        let len = dc.len();
+        let mut need_repair = false;
+        match op {
+            ArithOp::Plus => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut chunk_both_nan = false;
+                    for (&d, &o) in dc.iter().zip(oc) {
+                        chunk_both_nan |= (d.r.is_nan() & o.r.is_nan()) | (d.i.is_nan() & o.i.is_nan());
+                    }
+                    if chunk_both_nan {
+                        orig[..len].copy_from_slice(dc);
+                        need_repair = true;
+                    }
+                    for (d, &o) in dc.iter_mut().zip(oc) {
+                        *d = c(o.r + d.r, o.i + d.i);
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    orig[..len].copy_from_slice(dc);
+                    for (d, &o) in dc.iter_mut().zip(oc) {
+                        let r = o.r + d.r;
+                        let i = o.i + d.i;
+                        *d = c(r, i);
+                        need_repair |= r.is_nan() | i.is_nan();
+                    }
+                }
+            }
+            ArithOp::Minus => {
+                orig[..len].copy_from_slice(dc);
+                if dst_is_x {
+                    for (d, &o) in dc.iter_mut().zip(oc) {
+                        let r = d.r - o.r;
+                        let i = d.i - o.i;
+                        *d = c(r, i);
+                        need_repair |= r.is_nan() | i.is_nan();
+                    }
+                } else {
+                    for (d, &o) in dc.iter_mut().zip(oc) {
+                        let r = o.r - d.r;
+                        let i = o.i - d.i;
+                        *d = c(r, i);
+                        need_repair |= r.is_nan() | i.is_nan();
+                    }
+                }
+            }
+            ArithOp::Times => {
+                orig[..len].copy_from_slice(dc);
+                for (d, &o) in dc.iter_mut().zip(oc) {
+                    let (a, b) = if dst_is_x { (*d, o) } else { (o, *d) };
+                    let r = cmul_fast(b, a);
+                    *d = r;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        need_repair |= other_nan(a.r) | other_nan(a.i) | other_nan(b.r) | other_nan(b.i);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        need_repair |= r.r.is_nan() | r.i.is_nan();
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        if need_repair {
+            repair_cplx_inplace_eq(op, &orig[..len], oc, dc, dst_is_x);
+        }
+    }
 }
 
 /// libgcc's `__divdc3(a, b)`: C99's `a / b` (gcc 12+'s scaled Smith

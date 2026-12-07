@@ -72,6 +72,7 @@ impl Cx {
     }
 
     /// A vector of plain data whose element `i` is `f(i)`: no zeroing.
+    #[inline]
     pub fn alloc_with<'g, T: Plain>(
         &'g self,
         n: usize,

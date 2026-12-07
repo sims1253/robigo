@@ -51,22 +51,19 @@ fn nmath_warnings(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// Apply `f` over `src` into `dst`, keeping incoming NaN/NA payloads and
-/// returning whether any finite/Inf input produced NaN (`naflag`).
-#[inline(always)]
-fn apply_math1_slice(src: &[f64], dst: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
+/// Cold NaN repair after a branchless `math1` pass: restores incoming NaN/NA
+/// payloads and reports whether any non-NaN input produced NaN (`naflag`).
+#[cold]
+#[inline(never)]
+fn repair_math1_slice(src: &[f64], dst: &mut [f64]) -> bool {
     let mut naflag = false;
     for (d, &x) in dst.iter_mut().zip(src) {
-        let y = f(x);
-        if y.is_nan() {
+        if d.is_nan() {
             if x.is_nan() {
                 *d = x;
             } else {
                 naflag = true;
-                *d = y;
             }
-        } else {
-            *d = y;
         }
     }
     naflag
@@ -122,8 +119,13 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
         let (mut r, naflag) = match xv.view() {
             View::Real(v) => {
                 if let Some(src) = v.dataptr_or_null() {
-                    let mut r = cx.alloc_vector::<f64>(src.len())?;
-                    let naflag = apply_math1_slice(src, r.as_mut_slice(), &f);
+                    let mut any_nan = false;
+                    let mut r = cx.alloc_with(src.len(), |i| {
+                        let y = f(src[i]);
+                        any_nan |= y.is_nan();
+                        y
+                    })?;
+                    let naflag = if any_nan { repair_math1_slice(src, r.as_mut_slice()) } else { false };
                     (r, naflag)
                 } else {
                     let mut naflag = false;
@@ -484,53 +486,54 @@ fn rsqrt(x: f64) -> f64 {
     x.sqrt()
 }
 
-/// `f_x_x(x, f, m)`: `x` itself where `|x| <= m`, else `f(x)`.
-// R: arithmetic.c:f_x_x
-#[inline]
-fn f_x_x(x: f64, f: fn(f64) -> f64, m: f64) -> f64 {
-    if x.abs() <= m { x } else { f(x) }
-}
-
-/// `Rexp(x)`: `1 + x` where `x^2 < DBL_EPSILON`.
+/// `Rexp(x)`: `1 + x` where `x^2 < DBL_EPSILON` (covers `+-0.0` -> `1.0`).
 // R: arithmetic.c:Rexp
+#[inline(always)]
 fn rexp(x: f64) -> f64 {
     if x.abs() <= f64::EPSILON.sqrt() { 1.0 + x } else { x.exp() }
 }
 
 // R: arithmetic.c:Rexpm1
+#[inline(always)]
 fn rexpm1(x: f64) -> f64 {
-    f_x_x(x, robigo_numerics::expm1, f64::EPSILON)
+    if x.abs() <= f64::EPSILON { if x == 0.0 { 0.0 } else { x } } else { x.exp_m1() }
 }
 
 // R: arithmetic.c:Rlog1p
+#[inline(always)]
 fn rlog1p(x: f64) -> f64 {
-    f_x_x(x, robigo_numerics::log1p, f64::EPSILON)
+    if x.abs() <= f64::EPSILON { if x == 0.0 { 0.0 } else { x } } else { x.ln_1p() }
 }
 
 // R: arithmetic.c:Rsin
+#[inline(always)]
 fn rsin(x: f64) -> f64 {
-    f_x_x(x, f64::sin, (3.0 * f64::EPSILON).sqrt())
+    if x.abs() <= (3.0 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.sin() }
 }
 
 // R: arithmetic.c:Rtan
+#[inline(always)]
 fn rtan(x: f64) -> f64 {
-    f_x_x(x, f64::tan, (1.5 * f64::EPSILON).sqrt())
+    if x.abs() <= (1.5 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.tan() }
 }
 
-/// `Rcos(x)`: `1 - x^2/2` where `x^4 < 12 DBL_EPSILON`.
+/// `Rcos(x)`: `1 - x^2/2` where `x^4 < 12 DBL_EPSILON` (covers `+-0.0` -> `1.0`).
 // R: arithmetic.c:Rcos
+#[inline(always)]
 fn rcos(x: f64) -> f64 {
     if x.abs() < (12.0 * f64::EPSILON).sqrt().sqrt() { 1.0 - x * x * 0.5 } else { x.cos() }
 }
 
 // R: arithmetic.c:Rasin
+#[inline(always)]
 fn rasin(x: f64) -> f64 {
-    f_x_x(x, f64::asin, (3.0 * f64::EPSILON).sqrt())
+    if x.abs() <= (3.0 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.asin() }
 }
 
 // R: arithmetic.c:Ratan
+#[inline(always)]
 fn ratan(x: f64) -> f64 {
-    f_x_x(x, f64::atan, (1.5 * f64::EPSILON).sqrt())
+    if x.abs() <= (1.5 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.atan() }
 }
 
 /// `math1_ari(sa, f, arg, res, lcall)`'s element: `res` where `x == arg`
@@ -546,15 +549,7 @@ macro_rules! ari {
 }
 
 ari! {
-    exp_ari = rexp, 0.0, 1.0;
-    expm1_ari = rexpm1, 0.0, 0.0;
-    log1p_ari = rlog1p, 0.0, 0.0;
-    cos_ari = rcos, 0.0, 1.0;
-    sin_ari = rsin, 0.0, 0.0;
-    tan_ari = rtan, 0.0, 0.0;
     acos_ari = f64::acos, 1.0, 0.0;
-    asin_ari = rasin, 0.0, 0.0;
-    atan_ari = ratan, 0.0, 0.0;
     cosh_ari = f64::cosh, 0.0, 1.0;
     sinh_ari = f64::sinh, 0.0, 0.0;
     tanh_ari = f64::tanh, 0.0, 0.0;
@@ -620,15 +615,15 @@ impl<const CODE: i32> Math1<CODE> {
         2 => (f64::ceil, false),
         3 => (rsqrt, false),
         4 => (sign, false),
-        10 => (exp_ari, false),
-        11 => (expm1_ari, false),
-        12 => (log1p_ari, false),
-        20 => (cos_ari, false),
-        21 => (sin_ari, false),
-        22 => (tan_ari, false),
+        10 => (rexp, false),
+        11 => (rexpm1, false),
+        12 => (rlog1p, false),
+        20 => (rcos, false),
+        21 => (rsin, false),
+        22 => (rtan, false),
         23 => (acos_ari, false),
-        24 => (asin_ari, false),
-        25 => (atan_ari, false),
+        24 => (rasin, false),
+        25 => (ratan, false),
         30 => (cosh_ari, false),
         31 => (sinh_ari, false),
         32 => (tanh_ari, false),
@@ -669,10 +664,10 @@ pub fn do_math1<const CODE: i32>(
         1 => math1(cx, call, args.root(0), f64::floor, false, out),
         2 => math1(cx, call, args.root(0), f64::ceil, false, out),
         3 => math1(cx, call, args.root(0), rsqrt, false, out),
-        10 => math1(cx, call, args.root(0), exp_ari, false, out),
-        12 => math1(cx, call, args.root(0), log1p_ari, false, out),
-        20 => math1(cx, call, args.root(0), cos_ari, false, out),
-        21 => math1(cx, call, args.root(0), sin_ari, false, out),
+        10 => math1(cx, call, args.root(0), rexp, false, out),
+        12 => math1(cx, call, args.root(0), rlog1p, false, out),
+        20 => math1(cx, call, args.root(0), rcos, false, out),
+        21 => math1(cx, call, args.root(0), rsin, false, out),
         _ => {
             let (f, nmath) = Math1::<CODE>::KERNEL;
             math1(cx, call, args.root(0), f, nmath, out)
@@ -801,8 +796,9 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
             }
             View::Cplx(v) => {
                 let na = crate::kernel::arith::NA_REAL;
-                let mut r = cx.alloc_with(v.len(), |i| {
-                    let z = v.get(i);
+                let xs = v.as_slice().unwrap();
+                let mut r = cx.alloc_with(xs.len(), |i| {
+                    let z = xs[i];
                     if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { na } else { z.r.hypot(z.i) }
                 })?;
                 a.apply(cx, &mut r)?;
