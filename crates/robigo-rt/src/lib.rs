@@ -255,6 +255,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     h.eval_args = specials::eval_args_hook;
     h.deparse = |cx, x, opts| deparse::deparse1line(cx, x, false, opts);
     h.encode_string = encode_string_hook;
+    h.run_pending_finalizers = fin::run_pending_finalizers;
     cx.install_hooks(h);
     // the condition system's and S3 dispatch's (S1)
     conditions::install_hooks(cx);

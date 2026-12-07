@@ -185,6 +185,11 @@ pub type EncodeStringFn = fn(&Cx, &[u8], crate::Encoding) -> Vec<u8>;
 /// `dyn.load` (or the base one) has the native symbol `name`.
 pub type FindSymbolFn = fn(&Cx, &[u8]) -> bool;
 
+/// `R_RunPendingFinalizers()`: run finalizers already marked ready by a
+/// collection (cold OOM recovery in [`Cx::need_gc`] when dead objects waiting
+/// on finalization push an allocation past `R_MaxVSize`/`R_MaxNSize`).
+pub type RunFinalizersFn = fn(&mut Cx);
+
 /// What an internal generic asks the dispatcher: a static descriptor
 /// (builtins name theirs in a `const`), passed by reference so that the
 /// hook call carries one word for it.
@@ -277,6 +282,10 @@ pub struct Hooks {
     /// `R_HOME/library/methods/libs/methods.so`) so `file.exists()` succeeds
     /// in `library.dynam()` even when no `.so` file is present on disk.
     pub is_builtin_dll: FindSymbolFn,
+    /// `R_RunPendingFinalizers()`: invoked only on the cold OOM path in
+    /// [`Cx::need_gc`] when a collection queued pending finalizers and memory
+    /// limits would otherwise be exceeded. Defaults to a no-op.
+    pub run_pending_finalizers: RunFinalizersFn,
     /// The JIT routing's witness (robigo-rt's `ROBIGO_JIT_WITNESS`): a
     /// function record of the closure `callfun` was pushed while the
     /// witness watches ([`Cx::set_witness`]). Defaults to nothing.
@@ -322,6 +331,7 @@ impl Default for Hooks {
             encode_string: |_, b, _| b.iter().flat_map(|&c| if c == 0 { b"\\0".to_vec() } else { vec![c] }).collect(),
             has_native_symbol: |_, _| false,
             is_builtin_dll: |_, _| false,
+            run_pending_finalizers: |_| {},
             witness_closure: |_, _| {},
             witness_force: |_, _, _| {},
         }

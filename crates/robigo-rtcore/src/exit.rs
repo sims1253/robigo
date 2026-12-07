@@ -463,7 +463,32 @@ impl Cx {
         // only queued).
         let r = unsafe { iso.core().make_room(e, iso.roots_mut()) };
         self.flush_gc_report();
+        let r = match r {
+            Err(robigo_heap::AllocError::VectorMemory { .. } | robigo_heap::AllocError::ConsMemory { .. })
+                if self.finalizers_pending() =>
+            {
+                self.retry_need_gc_after_finalizers(e)
+            }
+            other => other,
+        };
         r.map_err(|a| self.error_call(None, &a.message()))
+    }
+
+    /// Cold OOM recovery: when a collection hit `R_MaxVSize`/`R_MaxNSize`
+    /// while dead objects are still kept alive solely by pending finalizers
+    /// (e.g., generational GC batching finalized environments before a large
+    /// allocation), drain pending finalizers once and retry `make_room` before
+    /// raising OOM (cf. GNU R `memory.c:3277-3291`).
+    #[cold]
+    #[inline(never)]
+    fn retry_need_gc_after_finalizers(&mut self, e: NeedGc) -> Result<(), robigo_heap::AllocError> {
+        (self.iso().hooks.get().run_pending_finalizers)(self);
+        let iso = self.iso();
+        // SAFETY: as in `need_gc`: `&mut Cx` holds exclusive access and all
+        // live references across the call are rooted in `iso.roots_mut()`.
+        let r = unsafe { iso.core().make_room(e, iso.roots_mut()) };
+        self.flush_gc_report();
+        r
     }
 
     /// GNU R's `error(_("embedded nul in string: '%s'"), EncodeString(c, 0,
