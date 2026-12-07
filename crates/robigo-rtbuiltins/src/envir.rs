@@ -1298,24 +1298,37 @@ enum DotWhat {
     ForcedExpr,
 }
 
-/// C API `R_GetDotType(i, env)`: returns `R_DotType_t` (`0` = Value,
-/// `1` = Missing, `2` = Delayed, `3` = Forced).
-// R: envir.c:R_GetDotType
-pub fn dot_type(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<i32> {
+/// How a `...` element classifies (values match `R_DotType_t`).
+#[repr(i32)]
+enum DotKind {
+    Value = 0,
+    Missing = 1,
+    Delayed = 2,
+    Forced = 3,
+}
+
+fn dot_kind(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<DotKind> {
     cx.scope(|cx, s| {
         let v = dots_nth(cx, s, env, i)?;
         let vv = v.bind(cx);
         if vv == cx.missing_arg() {
-            return Ok(1);
+            return Ok(DotKind::Missing);
         }
         if vv.sexptype() != PROMSXP {
-            return Ok(0);
+            return Ok(DotKind::Value);
         }
         let Some(inner) = promise_unwrap(vv) else {
             return Err(cx.error("cycle detected in promise chain"));
         };
-        Ok(if cx.promise_is_forced(inner) { 3 } else { 2 })
+        Ok(if cx.promise_is_forced(inner) { DotKind::Forced } else { DotKind::Delayed })
     })
+}
+
+/// C API `R_GetDotType(i, env)`: returns `R_DotType_t` (`0` = Value,
+/// `1` = Missing, `2` = Delayed, `3` = Forced).
+// R: envir.c:R_GetDotType
+pub fn dot_type(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<i32> {
+    dot_kind(cx, i, env).map(|k| k as i32)
 }
 
 /// C API `R_DotDelayedExpression(i, env)`.
@@ -1340,6 +1353,15 @@ pub fn dot_forced_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RRes
 /// `R_DotForcedExpression` on `(i, env)` directly (without `resolveDotsEnv`).
 // R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
 fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
+    if matches!(what, DotWhat::Type) {
+        let t = match dot_kind(cx, i, env)? {
+            DotKind::Value => "value",
+            DotKind::Missing => "missing",
+            DotKind::Delayed => "delayed",
+            DotKind::Forced => "forced",
+        };
+        return cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native));
+    }
     cx.scope(|cx, s| {
         let v = dots_nth(cx, s, env, i)?;
         let vv = v.bind(cx);
@@ -1347,10 +1369,6 @@ fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: 
         let forced_err = "not a forced ... element";
         if vv.sexptype() != PROMSXP {
             let msg = match what {
-                DotWhat::Type => {
-                    let t = if vv == cx.missing_arg() { "missing" } else { "value" };
-                    return cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native));
-                }
                 DotWhat::ForcedExpr => forced_err,
                 _ => delayed_err,
             };
@@ -1362,10 +1380,7 @@ fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: 
         let forced = cx.promise_is_forced(inner);
         let View::Promise(p) = inner.view() else { unreachable!("robigo: a promise") };
         match what {
-            DotWhat::Type => {
-                let t = if forced { "forced" } else { "delayed" };
-                cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native))
-            }
+            DotWhat::Type => unreachable!("handled above"),
             DotWhat::DelayedExpr | DotWhat::DelayedEnv if forced => Err(cx.error(delayed_err)),
             DotWhat::ForcedExpr if !forced => Err(cx.error(forced_err)),
             DotWhat::DelayedEnv => {

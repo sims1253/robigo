@@ -345,11 +345,6 @@ impl ArgLoc {
 }
 
 impl Cx {
-    /// GNU R's `PRVALUE(p)` of the evaluated promise `p`, written to `out`:
-    /// an unboxed value (`PROMISE_TAG`) is boxed and stored back
-    /// (`R_expand_promise_value`), so it has one identity. False (nothing
-    /// written) if `p` is not evaluated.
-    // R: memory.c:R_expand_promise_value
     /// Whether promise `p` has already been forced (evaluated), without
     /// boxing or allocating.
     // R: envir.c:promiseUnwrap (`PRVALUE(p) != R_UnboundValue`)
@@ -362,6 +357,11 @@ impl Cx {
         !matches!(unsafe { pr_value(self.iso(), x) }, PrValue::Unevaluated)
     }
 
+    /// GNU R's `PRVALUE(p)` of the evaluated promise `p`, written to `out`:
+    /// an unboxed value (`PROMISE_TAG`) is boxed and stored back
+    /// (`R_expand_promise_value`), so it has one identity. False (nothing
+    /// written) if `p` is not evaluated.
+    // R: memory.c:R_expand_promise_value
     pub fn promise_value(&mut self, p: Root<'_>, out: Out<'_>) -> RResult<bool> {
         let x = p.bind(self).sexp();
         assert_eq!(p.bind(self).sexptype(), PROMSXP, "robigo: promise_value of a non-promise");

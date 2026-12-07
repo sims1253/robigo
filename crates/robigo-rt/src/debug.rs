@@ -298,7 +298,7 @@ fn browser_repl(cx: &mut Cx, rho: Root<'_>, browselevel: i32) -> RResult<()> {
             }
             let text = robigo_syntax::lexable(&iob);
             let source = robigo_syntax::Source::new(&text, &iob).known_to_be_utf8(cx.locale().utf8);
-            let stack_ok = || cx.c_stack_headroom(64 * 1024);
+            let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
             let status = robigo_syntax::parse_console_checked(&arena, source, &stack_ok);
             incomplete = false;
             prompt_type = 1;

@@ -4455,24 +4455,22 @@ pub(crate) fn read_raw_buffered(
         let left = r.oend - r.opos;
         if left > need {
             let take = left - 1;
-            if dst.try_reserve(take).is_ok() {
-                dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
-                r.opos += take;
-                r.out_pos = r.out_pos.saturating_add(take as u64);
-                return Ok(take - need);
-            }
-            if dst.try_reserve(need).is_err() {
-                return Err("error reading from connection".into());
-            }
-            dst.extend_from_slice(&r.obuf[r.opos..r.opos + need]);
-            r.opos += need;
-            r.out_pos = r.out_pos.saturating_add(need as u64);
-            return Ok(0);
+            let take = if dst.try_reserve(take).is_ok() {
+                take
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Err("cannot allocate memory to read from connection".into());
+            };
+            dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
+            r.opos += take;
+            r.out_pos = r.out_pos.saturating_add(take as u64);
+            return Ok(take - need);
         }
     }
     let start = dst.len();
     if dst.try_reserve(need).is_err() {
-        return Err("error reading from connection".into());
+        return Err("cannot allocate memory to read from connection".into());
     }
     dst.resize(start + need, 0);
     if !c.c.buff.is_null() {

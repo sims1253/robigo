@@ -39,8 +39,12 @@ const CONTEXTSTACK_SIZE: usize = 50;
 /// stack (and `with_stack_check` guards smaller stacks).
 const MAX_PARSE_DEPTH: usize = 512;
 
-/// Maximum length of an iterative unary prefix / `repeat` chain (matching
-/// GNU R's bison `YYMAXDEPTH = 10000`).
+/// Cap shared by three nesting/chain guards (matching GNU R's bison
+/// `YYMAXDEPTH = 10000`): the iterative unary-prefix / `repeat` chain in
+/// `prefix`, the right-associative chain folded in `infix`, and — when a
+/// `stack_ok` predicate is attached via [`Parser::with_stack_check`] — the
+/// recursive expression nesting depth in `expr` ([`MAX_PARSE_DEPTH`] applies
+/// without one).
 const MAX_PREFIX_CHAIN: usize = 10_000;
 
 /// [`Parser::la`] of [`Parser::nl`].
@@ -208,6 +212,16 @@ pub fn parse_console_checked<'a, 's>(
     stack_ok: &'s dyn Fn() -> bool,
 ) -> ConsoleStatus<'a> {
     parse_console_inner(arena, src, Some(stack_ok))
+}
+
+/// Like [`parse_program`], with a stack-headroom predicate checked before each
+/// recursive expression descent.
+pub fn parse_program_checked<'a, 's>(
+    arena: &'a Arena,
+    src: impl Into<Source<'a>>,
+    stack_ok: &'s dyn Fn() -> bool,
+) -> Result<Vec<Expr<'a>>, ParseError> {
+    Parser::new(arena, src).and_then(|p| p.with_stack_check(stack_ok).program())
 }
 
 fn parse_console_inner<'a, 's>(
@@ -1317,8 +1331,9 @@ impl<'a, 's> Parser<'a, 's> {
     }
 
     /// The expression that starts with the next token, up to its operators.
-    /// Unary prefix operator chains (`+`, `-`, `!`, `~`, `?`) are parsed
-    /// iteratively so long prefix runs do not consume Rust call stack.
+    /// Unary prefix operator chains (`+`, `-`, `!`, `~`, `?`) and `repeat`
+    /// chains are parsed iteratively, capped at [`MAX_PREFIX_CHAIN`], so
+    /// long prefix runs do not consume Rust call stack.
     fn prefix(&mut self) -> Result<Expr<'a>, ParseError> {
         let arena = self.arena;
         let mut prefixes: Vec<(&'static str, Span, u8)> = Vec::new();

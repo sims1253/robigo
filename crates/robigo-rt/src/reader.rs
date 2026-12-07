@@ -90,7 +90,7 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     };
     // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
-    let stack_ok = || cx.c_stack_headroom(64 * 1024);
+    let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
     let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
         let mut p = p.with_stack_check(&stack_ok);
         p.program().inspect_err(|_| frontier = Some(p.error_frontier()))

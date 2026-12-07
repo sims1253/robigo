@@ -52,15 +52,15 @@ pub(crate) fn build_lower(
     Ok(())
 }
 
+/// C stack headroom reserved before each recursive descent in `robigo_syntax::Parser`.
+pub(crate) const PARSE_STACK_HEADROOM: usize = 64 * 1024;
+
 /// Parse `src` and write its expressions as an EXPRSXP to `out`. A syntax
 /// error is reported with the parser's message (L1 owns GNU R's format).
 pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
     let arena = robigo_syntax::Arena::new();
-    let stack_ok = || cx.c_stack_headroom(64 * 1024);
-    let exprs = match robigo_syntax::parser::Parser::new(&arena, src).and_then(|mut p| {
-        p = p.with_stack_check(&stack_ok);
-        p.program()
-    }) {
+    let stack_ok = || cx.c_stack_headroom(PARSE_STACK_HEADROOM);
+    let exprs = match robigo_syntax::parse_program_checked(&arena, src, &stack_ok) {
         Ok(e) => e,
         Err(e) => return Err(cx.error(&e.message)),
     };

@@ -387,7 +387,7 @@ impl InStream {
                     };
                 }
                 if self.data.try_reserve(need).is_err() {
-                    let m = "error reading from connection".to_string();
+                    let m = "cannot allocate memory to read from connection".to_string();
                     st.error = Some(m.clone());
                     return Err(m);
                 }
