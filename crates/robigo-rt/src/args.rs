@@ -1519,6 +1519,18 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
 /// an iteration although it makes no call through here, X9-1c).
 #[inline(never)]
 fn apply_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
+    let op_sexp = a.op.bind(cx).sexp();
+    // SAFETY: `op_sexp` is a live rooted CLOSXP; `tag()` is its `CLOENV`.
+    let out = if unsafe {
+        op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 && op_sexp.tag() == cx.base_namespace().sexp()
+    } {
+        match crate::intrinsic::try_base_intrinsic(cx, a.call, a.op, a.src, a.arglist, a.rho, a.supplied, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        }
+    } else {
+        out
+    };
     apply_in::<false, false>(cx, s, a, out)
 }
 

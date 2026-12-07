@@ -2441,20 +2441,97 @@ impl Getc for Direct<'_> {
     }
 }
 
-/// [`Getc`] of connection `n`, borrowed per character; the gzip reads an
-/// fgetc needs are made outside the borrow ([`drive_need`]).
+/// [`Getc`] of connection `n`, draining buffered non-CR chunks locally so
+/// `scan` does not borrow the connection per byte; gzip fills and warnings
+/// run outside the borrow ([`drive_need`]).
 pub(crate) struct Shared<'a> {
-    pub cx: &'a mut Cx,
-    pub n: i32,
-    pub ours: Option<usize>,
+    cx: &'a mut Cx,
+    n: i32,
+    ours: Option<usize>,
+    buf: [u8; 4096],
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> Shared<'a> {
+    pub(crate) fn new(cx: &'a mut Cx, n: i32, ours: Option<usize>) -> Self {
+        Self { cx, n, ours, buf: [0u8; 4096], pos: 0, len: 0 }
+    }
+
+    /// Put any unconsumed buffered bytes back into the connection before
+    /// yielding control (warning, error, or end of scan).
+    fn rewind(&mut self) {
+        if self.pos < self.len {
+            let rem = self.len - self.pos;
+            let _ = with_conn(self.cx, self.n, |c| {
+                c.c.buff_pos -= rem;
+            });
+            self.pos = 0;
+            self.len = 0;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn getc_slow(&mut self) -> Result<c_int, IoErr> {
+        // Try to drain a chunk of non-CR bytes directly from `c.buff` in one borrow.
+        let ours = self.ours;
+        let drained = with_conn(self.cx, self.n, |c| -> usize {
+            if !c.cr_pending
+                && c.c.save2 == crate::rconn::NO_SAVE
+                && c.push_back_len() == 0
+                && c.unread_buf.is_empty()
+                && c.c.save == crate::rconn::NO_SAVE
+                && !c.is_custom()
+                && c.c.fgetc.map(|f| f as usize) == ours
+                && !matches!(c.imp, Imp::Text(_) | Imp::Raw(_) | Imp::OutText(_))
+                && c.c.inconv.is_null()
+                && c.inconv.is_none()
+                && !c.c.buff.is_null()
+                && c.ready.is_none()
+                && c.c.buff_pos < c.c.buff_stored_len
+            {
+                let avail = &c.buff[c.c.buff_pos..c.c.buff_stored_len];
+                let limit = avail.len().min(self.buf.len());
+                let slice = &avail[..limit];
+                let count = slice.iter().position(|&b| b == b'\r').unwrap_or(limit);
+                if count > 0 {
+                    self.buf[..count].copy_from_slice(&slice[..count]);
+                    c.c.buff_pos += count;
+                    return count;
+                }
+            }
+            0
+        })
+        .map_err(IoErr::R)?;
+        if drained > 0 {
+            self.pos = 1;
+            self.len = drained;
+            return Ok(self.buf[0] as c_int);
+        }
+        fgetc_cx(self.cx, self.n, |c| conn_fgetc(c, self.ours))
+    }
+}
+
+impl Drop for Shared<'_> {
+    fn drop(&mut self) {
+        self.rewind();
+    }
 }
 
 impl Getc for Shared<'_> {
+    #[inline(always)]
     fn getc(&mut self) -> Result<c_int, IoErr> {
-        fgetc_cx(self.cx, self.n, |c| conn_fgetc(c, self.ours))
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            return Ok(b as c_int);
+        }
+        self.getc_slow()
     }
 
     fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr> {
+        self.rewind();
         self.cx.warning(msg).map_err(IoErr::R)?;
         Ok(true)
     }

@@ -42,8 +42,23 @@ pub fn int_string(out: &mut Vec<u8>, x: i32) -> bool {
     if x == robigo_text::NA_INTEGER {
         return false;
     }
-    let w = num::format_integer(&[x], &PP15);
-    num::encode_integer(out, x, w, &PP15);
+    let mut tmp = [0u8; 12];
+    let mut idx = tmp.len();
+    let neg = x < 0;
+    let mut n = x.unsigned_abs();
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        idx -= 1;
+        tmp[idx] = b'-';
+    }
+    out.extend_from_slice(&tmp[idx..]);
     true
 }
 

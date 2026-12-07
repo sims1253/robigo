@@ -548,7 +548,7 @@ pub mod extra {
     /// other types.
     pub const TYPE_BLIND: u16 = SEEN_BY_C | MOVED | cell::AST_SOURCE | cell::FORMALS_SOURCE;
 
-    /// A closure. Free: 9-12.
+    /// A closure. Free: 10-12.
     pub mod closure {
         /// GNU R's RDEBUG (`sxpinfo.debug`).
         pub const DEBUG: u16 = 1 << 0;
@@ -584,6 +584,10 @@ pub mod extra {
         /// once, never cleared: a stale mark only costs a native run, never a
         /// result.
         pub const NO_NATIVE: u16 = 1 << 8;
+        /// robigo-rt's base-closure intrinsic verdict: this closure is not one
+        /// of `robigo-rt`'s base intrinsics (`intrinsic.rs`). Set once on the
+        /// first call to an unrelated base closure; never cleared.
+        pub const NO_INTRINSIC: u16 = 1 << 9;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             DEBUG_BITS as u64,
@@ -591,6 +595,7 @@ pub mod extra {
             JIT_CHECK as u64,
             NO_INLINE as u64,
             NO_NATIVE as u64,
+            NO_INTRINSIC as u64,
         ]));
     }
 

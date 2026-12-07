@@ -1618,11 +1618,18 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
             let mut warnings: Vec<String> = Vec::new();
             {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
+                let mut last_sexp = na_sexp;
+                let mut last_val = 0.0f64;
+                let mut has_last = false;
                 for i in 0..len {
                     let c = sv.get(i);
+                    let c_sexp = c.as_ref().sexp();
+                    if has_last && c_sexp == last_sexp {
+                        v.push(last_val);
+                        continue;
+                    }
                     let b = c.bytes();
-                    if c.as_ref().sexp() == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b)
-                    {
+                    if c_sexp == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b) {
                         v.push(robigo_heap::NA_REAL);
                     } else {
                         let (val, consumed, warn_loss) = robigo_text::strtod::r_strtod5_checked(b, dec, false, i_exact);
@@ -1633,6 +1640,11 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                             info.is_real = false;
                             ruleout_types(b, &mut info, dec, exact);
                             break;
+                        }
+                        if !warn_loss {
+                            last_sexp = c_sexp;
+                            last_val = val;
+                            has_last = true;
                         }
                         v.push(val);
                     }
