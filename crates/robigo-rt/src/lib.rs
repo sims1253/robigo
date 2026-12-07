@@ -63,7 +63,7 @@ pub mod fin;
 pub mod fold;
 mod format;
 mod inline;
-mod inspect;
+pub mod inspect;
 pub mod ir;
 pub mod jit;
 pub mod jitcache;

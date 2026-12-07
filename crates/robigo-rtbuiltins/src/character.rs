@@ -484,7 +484,7 @@ pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 /// `na.encode`.
 // R: util.c:do_encodeString
 pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    use robigo_text::string::{Justify, encode_string, rstrlen};
+    use robigo_text::string::Justify;
     crate::row!("encodeString", true).check_arity(cx, call, args)?;
     let x = args.get(cx, 0);
     if x.sexptype() != STRSXP {
@@ -525,15 +525,33 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     let pp = robigo_text::PrintParams { locale: crate::text::ctype(loc), ..robigo_text::PrintParams::DEFAULT };
     let jt = [Justify::Left, Justify::Right, Justify::Centre, Justify::None][justify as usize];
     let x = args.root(0);
-    // a package class's elements are its C methods' (M5)
     if x.bind(cx).is_package_altrep() {
-        return Err(cx.error("robigo: encodeString() of a package ALTREP vector is not implemented yet"));
+        return cx.scope(|cx, s| {
+            let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, false, o))?;
+            encode_string_std(cx, mat, x, w, quote, jt, na, &pp, out)
+        });
     }
+    encode_string_std(cx, x, x, w, quote, jt, na, &pp, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_string_std(
+    cx: &mut Cx,
+    src: Root<'_>,
+    attr_src: Root<'_>,
+    w: i32,
+    quote: u8,
+    jt: robigo_text::string::Justify,
+    na: bool,
+    pp: &robigo_text::PrintParams<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    use robigo_text::string::{Justify, encode_string, rstrlen};
     cx.build(out, |cx| {
-        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let xv = src.bind(cx).as_vector::<Char<'_>>().unwrap();
         let nas = cx.na_string();
         let mut w = w;
-        if w == NA && justify < 3 {
+        if w == i32::MIN && !matches!(jt, Justify::None) {
             w = 0;
             for i in 0..xv.len() {
                 let c = xv.get(i);
@@ -557,11 +575,11 @@ pub fn do_encode_string(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
             b.clear();
             let utf8 = c != nas && c.enc() == Encoding::Utf8;
             let s = (c != nas).then(|| crate::coerce::text(c));
-            encode_string(&mut b, s, w, quote, jt, utf8, &pp);
+            encode_string(&mut b, s, w, quote, jt, utf8, pp);
             ans.set(i, cx.mk_char(&b, if utf8 { Encoding::Utf8 } else { Encoding::Native })?);
         }
         let mut a = crate::attrib::Attrs::new();
-        a.copy_all(x.bind(cx));
+        a.copy_all(attr_src.bind(cx));
         a.apply(cx, &mut ans)?;
         Ok(ans.finish().into())
     })

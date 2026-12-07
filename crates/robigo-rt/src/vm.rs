@@ -1571,6 +1571,7 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
             let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
             let len = match x.len() {
                 Some(n) => n,
+                None if x.is_package_altrep() => return as_logical_no_na_package_altrep(cx, act, r, call),
                 None => match x.sexptype() {
                     NILSXP => 0,
                     LISTSXP | LANGSXP | DOTSXP => {
@@ -1632,6 +1633,76 @@ pub(crate) fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     }
 }
 
+/// Package-ALTREP slow path for [`as_logical_no_na`].
+#[cold]
+#[inline(never)]
+fn as_logical_no_na_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
+    let is_lgl = act.root(r).bind(cx).sexptype() == LGLSXP;
+    let len = cx.altrep_length(act.root(r))?;
+    if len > 1 {
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), "the condition has length > 1"));
+    }
+    let cond = if len == 0 { ops::NA_LOGICAL } else { as_logical_package_altrep(cx, act.root(r))? };
+    if cond == ops::NA_LOGICAL {
+        let msg = if len == 0 {
+            "argument is of length zero"
+        } else if is_lgl {
+            "missing value where TRUE/FALSE needed"
+        } else {
+            "argument is not interpretable as logical"
+        };
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), msg));
+    }
+    Ok(cond != 0)
+}
+
+/// Package-ALTREP slow path for [`and_or_operand`].
+#[cold]
+#[inline(never)]
+fn and_or_operand_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<i32> {
+    let len = cx.altrep_length(act.root(r))?;
+    if len < 1 {
+        return Ok(ops::NA_LOGICAL);
+    }
+    if len > 1 {
+        let msg = format!("'length = {len}' in coercion to 'logical(1)'");
+        // SAFETY: a live constant.
+        let c = unsafe { act.scratch(R_SCRATCH, call) };
+        return Err(cx.error_call(Some(c), &msg));
+    }
+    as_logical_package_altrep(cx, act.root(r))
+}
+
+/// `asLogical(x)` for a package ALTREP vector of length >= 1, reading element
+/// 0 through its `Elt` method.
+// R: coerce.c:asLogical2
+#[cold]
+#[inline(never)]
+fn as_logical_package_altrep(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
+    match x.bind(cx).sexptype() {
+        LGLSXP => cx.altlogical_elt(x, 0),
+        INTSXP => Ok(ops::as_lgl(Num::Int(cx.altinteger_elt(x, 0)?))),
+        REALSXP => Ok(ops::as_lgl(Num::Real(cx.altreal_elt(x, 0)?))),
+        CPLXSXP => {
+            let c = cx.altcomplex_elt(x, 0)?;
+            Ok(if c.r.is_nan() || c.i.is_nan() { ops::NA_LOGICAL } else { (c.r != 0.0 || c.i != 0.0) as i32 })
+        }
+        RAWSXP => Ok((cx.altraw_elt(x, 0)? != 0) as i32),
+        STRSXP => cx.scope(|cx, s| {
+            let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(x, 0, o))?;
+            let Some(c) = ch.bind(cx).as_char() else {
+                return Err(cx.error("robigo: an ALTSTRING's Elt method returned a non-CHARSXP"));
+            };
+            Ok(logical_from_string(cx, c))
+        }),
+        _ => Ok(ops::NA_LOGICAL),
+    }
+}
+
 /// `LogicalFromString`: `StringTrue`/`StringFalse`.
 // R: coerce.c:LogicalFromString, util.c:StringTrue
 fn logical_from_string(cx: &Cx, c: robigo_rtcore::Char<'_>) -> i32 {
@@ -1655,6 +1726,19 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         Tag::Real => return Ok(ops::as_lgl(Num::Real(s.as_real().unwrap()))),
         _ => {}
     }
+    // Fast path for a standard length-1 LGLSXP (e.g. boxed TRUE/FALSE defaults).
+    let o = act.obj(r);
+    // SAFETY: live object header; standard length-1 LGLSXP has an i32 at std_data.
+    if unsafe { o.typ() == LGLSXP && !o.is_altrep() && o.std_len() == 1 } {
+        // SAFETY: `o` is a live standard LGLSXP of length 1.
+        return Ok(unsafe { *(o.std_data() as *const i32) });
+    }
+    and_or_operand_boxed(cx, act, r, call, op, first)
+}
+
+#[cold]
+#[inline(never)]
+fn and_or_operand_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bool) -> RResult<i32> {
     // SAFETY: a register's object is live.
     let x = unsafe { Ref::from_sexp(act.obj(r), cx) };
     let opname = if op == 1 { "&&" } else { "||" };
@@ -1671,7 +1755,11 @@ fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bo
         let c = unsafe { act.scratch(R_SCRATCH, call) };
         return Err(cx.error_call(Some(c), &msg));
     }
-    let len = x.len().unwrap_or(0);
+    let len = match x.len() {
+        Some(n) => n,
+        None if x.is_package_altrep() => return and_or_operand_package_altrep(cx, act, r, call),
+        None => 0,
+    };
     if len < 1 {
         return Ok(ops::NA_LOGICAL);
     }
@@ -2246,6 +2334,7 @@ fn for_prep_factor(cx: &mut Cx, act: &Act, a: Reg) -> RResult<()> {
 /// become (sequence or pairlist node, index, length, loop value, binding
 /// cell).
 // R: eval.c:do_for
+#[inline(never)]
 fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
     let val = boxed(cx, act, a)?;
     // SAFETY: a register's object is live.
@@ -2260,7 +2349,7 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
         NILSXP | LISTSXP | LANGSXP | DOTSXP => x.len().unwrap(),
         _ if robigo_heap::is_vector_type(x.sexptype()) => match x.len() {
             Some(n) => n,
-            None => return Err(cx.error("robigo: 'for' over an ALTREP sequence is not implemented yet")),
+            None => cx.altrep_length(act.root(a))?,
         },
         _ => {
             // XLENGTH of a non-vector: GNU R's error comes at the first
@@ -2307,10 +2396,22 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
         act.set(a + 5, Slot::object(nil));
         act.set(a + 6, Slot::real(0.0));
     }
-    // one of robigo's compact sequences: read by region
+    // one of robigo's compact sequences: read by region; a package ALTREP
+    // stays in `act[a]` with fast-path chunk end `act[a + 2] = 0` and real
+    // length in `act[a + 6]` so `for_step_in` routes every step into
+    // `#[cold] for_next_chunk` without any ALTREP check on the hot loop path.
     // SAFETY: a live object.
     if unsafe { act.obj(a).is_altrep() } {
-        compact_prep(cx, act, a)?;
+        // SAFETY: a live ALTREP object.
+        if unsafe { robigo_rtcore::altrep::own::own_class(act.obj(a)).is_some() } {
+            compact_prep(cx, act, a)?;
+        } else {
+            // SAFETY: unboxed f64 loop state slots.
+            unsafe {
+                act.set(a + 2, Slot::real(0.0));
+                act.set(a + 6, Slot::real(n as f64));
+            }
+        }
     }
     Ok(())
 }
@@ -2435,6 +2536,22 @@ fn for_step(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Prof
 #[cold]
 #[inline(never)]
 fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Profile) -> RResult<bool> {
+    // SAFETY: `act.obj(a)` is the live rooted loop sequence.
+    if unsafe { act.obj(a).is_altrep() } {
+        let i = act.get(a + 1).as_real().unwrap();
+        let total = act.get(a + 6).as_real().unwrap();
+        if i >= total {
+            return Ok(false);
+        }
+        let idx = i as usize;
+        // SAFETY: unboxed f64 slot.
+        unsafe { act.set(a + 1, Slot::real(i + 1.0)) };
+        if profile == Profile::Bc {
+            // R: eval.c:BC_CHECK_SIGINT_LOOP(i)
+            crate::eval::bc_tick_loop(cx, idx)?;
+        }
+        return for_step_package_altrep(cx, act, a, idx, sym, call);
+    }
     if !for_refill(act, a) {
         return Ok(false);
     }
@@ -2548,6 +2665,122 @@ fn for_step_in<const FIRST: bool>(
             let c = unsafe { act.scratch(R_SCRATCH, call) };
             return Err(cx.error_call(Some(c), "invalid for() loop sequence"));
         }
+    }
+    Ok(true)
+}
+
+/// One step of a `for` loop over a package ALTREP vector: reads element `idx`
+/// via the class's `Elt` method (which may run R code, collect, or error),
+/// then binds `sym` in `rho` reusing the scalar cell when unshared.
+// R: eval.c:do_for, bcEval (STEPFOR)
+#[cold]
+#[inline(never)]
+fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp, call: Sexp) -> RResult<bool> {
+    // SAFETY: `act.obj(a)` is a live rooted package ALTREP vector.
+    let t = unsafe { act.obj(a).typ() };
+    if t == VECSXP || t == EXPRSXP {
+        return cx.scope(|cx, s| {
+            let el = s.capture(cx, |cx, o| cx.altlist_elt(act.root(a), idx, o))?;
+            let e = el.bind(cx).sexp();
+            // SAFETY: `e` is a live rooted object.
+            unsafe { e.mark_not_mutable() };
+            define_loop_var(cx, act, sym, e)?;
+            Ok(true)
+        });
+    }
+    // Read the element first (before mutating any reused scalar) so an error
+    // in `Elt` leaves the loop variable's previous value intact.
+    enum EltVal {
+        Int(i32),
+        Real(f64),
+        Cplx(robigo_heap::Rcomplex),
+        Raw(u8),
+        Str(Sexp),
+    }
+    let elem = match t {
+        LGLSXP => EltVal::Int(cx.altlogical_elt(act.root(a), idx)?),
+        INTSXP => EltVal::Int(cx.altinteger_elt(act.root(a), idx)?),
+        REALSXP => EltVal::Real(cx.altreal_elt(act.root(a), idx)?),
+        CPLXSXP => EltVal::Cplx(cx.altcomplex_elt(act.root(a), idx)?),
+        RAWSXP => EltVal::Raw(cx.altraw_elt(act.root(a), idx)?),
+        STRSXP => {
+            let ch = cx.altstring_elt(act.root(a), idx)?;
+            // SAFETY: `ch` is a non-null SEXP returned by `ALTSTRING_ELT`.
+            if unsafe { ch.typ() } != CHARSXP {
+                return Err(cx.error("robigo: an ALTSTRING's Elt method returned a non-CHARSXP"));
+            }
+            EltVal::Str(ch)
+        }
+        _ => {
+            // SAFETY: a live constant.
+            let c = unsafe { act.scratch(R_SCRATCH, call) };
+            return Err(cx.error_call(Some(c), "invalid for() loop sequence"));
+        }
+    };
+    let nil = cx.nil().sexp();
+    let vv = act.obj(a + 3);
+    let cell = act.obj(a + 4);
+    // SAFETY: `vv` and `cell` are live rooted objects (or `R_NilValue`).
+    let reuse = !cx.no_inplace()
+        && unsafe { vv != nil && vv.refcnt() <= 1 && vv.attrib_raw() == nil && cell != nil && vv == cell.car() };
+    let v = if reuse {
+        vv
+    } else {
+        // Root `Str` across allocation in `R_SCRATCH2` if needed.
+        let str_keep = if let EltVal::Str(ch) = elem {
+            // SAFETY: `ch` is a live CHARSXP returned by `ALTSTRING_ELT`.
+            unsafe { act.set(R_SCRATCH2, Slot::object(ch)) };
+            true
+        } else {
+            false
+        };
+        let nv = cx.retry_alloc(|cx| cx.alloc_vector_raw(t, 1));
+        if str_keep {
+            let nv = match nv {
+                Ok(nv) => nv,
+                Err(e) => {
+                    act.kill(R_SCRATCH2, u32::MAX);
+                    return Err(e);
+                }
+            };
+            let ch = act.obj(R_SCRATCH2);
+            act.kill(R_SCRATCH2, u32::MAX);
+            // SAFETY: fresh length-1 STRSXP and live CHARSXP.
+            unsafe {
+                act.set(a + 3, Slot::object(nv));
+                nv.set_elt(0, ch);
+            }
+            let cell = act.obj(a + 4);
+            // SAFETY: `cell` and `nv` are live objects of this isolate.
+            let stored = unsafe {
+                cell != nil && cell.car() != cx.unbound().sexp() && cx.set_cell_value_raw(act.rho(), cell, nv)
+            };
+            if !stored {
+                define_loop_var(cx, act, sym, nv)?;
+            }
+            return Ok(true);
+        }
+        let nv = nv?;
+        // SAFETY: fresh, of this isolate.
+        unsafe { act.set(a + 3, Slot::object(nv)) };
+        nv
+    };
+    // SAFETY: `v` is a length-1 vector of type `t`.
+    unsafe {
+        match elem {
+            EltVal::Int(x) => *(v.std_data() as *mut i32) = x,
+            EltVal::Real(x) => *(v.std_data() as *mut f64) = x,
+            EltVal::Cplx(x) => *(v.std_data() as *mut robigo_heap::Rcomplex) = x,
+            EltVal::Raw(x) => *v.std_data() = x,
+            EltVal::Str(ch) => v.set_elt(0, ch),
+        }
+    }
+    let cell = act.obj(a + 4);
+    // SAFETY: live objects of this isolate.
+    let stored =
+        unsafe { cell != nil && cell.car() != cx.unbound().sexp() && cx.set_cell_value_raw(act.rho(), cell, v) };
+    if !stored {
+        define_loop_var(cx, act, sym, v)?;
     }
     Ok(true)
 }

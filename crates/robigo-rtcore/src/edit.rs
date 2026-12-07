@@ -67,6 +67,42 @@ impl Cx {
         }
     }
 
+    /// `duplicate1` of a package ALTREP object: `ALTREP_DUPLICATE_EX(s, deep)`,
+    /// falling back to copying the elements into a standard vector via
+    /// `DATAPTR_RO` (atomic) or `Elt` (string/list) and duplicating attributes.
+    // R: duplicate.c:duplicate1 (ALTREP_DUPLICATE_EX, DUPLICATE_ATOMIC_VECTOR)
+    #[cold]
+    #[inline(never)]
+    fn package_altrep_duplicate(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<()> {
+        self.scope(|cx, s| {
+            let o = s.out(cx);
+            let r = o.root();
+            if cx.altrep_duplicate_ex(x, deep, o)? {
+                out.set(cx, r.bind(cx));
+                return Ok(());
+            }
+            let t = x.bind(cx).sexptype();
+            let res = s.capture(cx, |cx, o2| cx.altrep_to_std_vec(x, true, o2))?;
+            if deep && matches!(t, VECSXP | EXPRSXP) {
+                cx.deep_elements(res)?;
+            }
+            let attr = x.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP).map(|a| s.root(cx, a));
+            let (is_obj, is_s4) = {
+                let xv = x.bind(cx);
+                (xv.is_object(), xv.is_s4())
+            };
+            if let Some(attr) = attr {
+                let dup_attr =
+                    s.capture(cx, |cx, o2| if deep { cx.duplicate(attr, o2) } else { cx.shallow_duplicate(attr, o2) })?;
+                cx.set_attrib_list(res, dup_attr);
+            }
+            cx.set_object_bit(res, is_obj);
+            cx.set_s4_bit(res, is_s4);
+            out.set(cx, res.bind(cx));
+            Ok(())
+        })
+    }
+
     fn shallow_duplicate_inner(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let r = x.bind(self);
         if r.is_altrep() {
@@ -74,7 +110,7 @@ impl Cx {
             if r.own_class().is_some() {
                 return self.own_duplicate(x, false, out);
             }
-            return Err(self.error_call(None, "robigo: 'duplicate' of an ALTREP object is not implemented yet"));
+            return self.package_altrep_duplicate(x, false, out);
         }
         match r.sexptype() {
             NILSXP | SYMSXP | ENVSXP | SPECIALSXP | BUILTINSXP | EXTPTRSXP | BCODESXP | WEAKREFSXP | CHARSXP
@@ -688,7 +724,7 @@ impl Cx {
             if x.bind(self).own_class().is_some() {
                 return self.own_duplicate(x, true, out);
             }
-            return Err(self.error_call(None, "robigo: 'duplicate' of an ALTREP object is not implemented yet"));
+            return self.package_altrep_duplicate(x, true, out);
         }
         match t {
             _ if shared_by_duplicate(t) => {

@@ -278,32 +278,272 @@ fn print_object_s3(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     })
 }
 
-/// Where `x` holds a package ALTREP vector, if it does: `x` itself, one of
-/// its attributes' values, an element of a list among them, or an
-/// attribute of such a list (`dimnames` and its names, the matrix
-/// printers' titles). Such storage's length and elements are its C
-/// methods' (M5), which the printers and deparse do not read.
-pub(crate) fn package_altrep_in(x: Ref<'_>) -> Option<String> {
+/// Whether `x` is a package ALTREP vector, or a vector/array whose special
+/// printing attributes (`names`, `dimnames`, `names(dimnames)`) hold one.
+/// Arbitrary attributes are printed by `print_attributes` -> `print_value_rec`
+/// recursively, so non-duplicable objects like environments with ALTREP
+/// attributes do not re-enter `print_package_altrep`.
+fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
     if x.is_package_altrep() {
-        return Some("the object".into());
+        return true;
+    }
+    if !attrib::is_vector(x) {
+        return false;
     }
     for a in attrib::attrs(x) {
-        let name = String::from_utf8_lossy(a.tag.name_bytes()).into_owned();
+        let name = a.tag.name_bytes();
+        if name != b"names" && name != b"dimnames" && name != b"dim" {
+            continue;
+        }
         let v = a.value;
         if v.is_package_altrep() {
-            return Some(format!("its attribute '{name}'"));
+            return true;
+        }
+        if name == b"dimnames"
+            && let View::List(l) = v.view()
+        {
+            if (0..l.len()).any(|i| l.get(i).is_package_altrep()) {
+                return true;
+            }
+            if attrib::attrs(v).any(|b| b.value.is_package_altrep()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `x` or its immediate attributes (including list attributes like
+/// `dimnames` and their attributes) hold a package ALTREP vector (for deparse).
+pub(crate) fn has_package_altrep(x: Ref<'_>) -> bool {
+    if x.is_package_altrep() {
+        return true;
+    }
+    for a in attrib::attrs(x) {
+        let v = a.value;
+        if v.is_package_altrep() {
+            return true;
         }
         if let View::List(l) = v.view() {
             if (0..l.len()).any(|i| l.get(i).is_package_altrep()) {
-                return Some(format!("an element of its attribute '{name}'"));
+                return true;
             }
-            if let Some(b) = attrib::attrs(v).find(|b| b.value.is_package_altrep()) {
-                let inner = String::from_utf8_lossy(b.tag.name_bytes()).into_owned();
-                return Some(format!("the attribute '{inner}' of its attribute '{name}'"));
+            if attrib::attrs(v).any(|b| b.value.is_package_altrep()) {
+                return true;
             }
         }
     }
-    None
+    false
+}
+
+/// Materialize a package ALTREP vector (or an object whose attributes hold one)
+/// into a temporary standard copy for printing/deparsing, preserving attributes
+/// and `OBJECT`/`S4` bits without mutating the original object.
+/// Uses `altrep_to_std_vec_region_limit` (matching GNU R's `printvector.c`
+/// `DATAPTR_OR_NULL`/`Get_region` path) and respects `limit` when provided.
+#[cold]
+#[inline(never)]
+pub(crate) fn materialize_for_print(cx: &mut Cx, x: Root<'_>, out: robigo_rtcore::Out<'_>) -> RResult<()> {
+    materialize_for_print_limit(cx, x, None, true, out)?;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_for_print_limit(
+    cx: &mut Cx,
+    x: Root<'_>,
+    limit: Option<usize>,
+    materialize_all_attrs: bool,
+    out: robigo_rtcore::Out<'_>,
+) -> RResult<Option<usize>> {
+    cx.check_c_stack()?;
+    let (is_alt, has_attr, is_obj, is_s4) = {
+        let v = x.bind(cx);
+        (v.is_package_altrep(), v.attrib().is_some(), v.is_object(), v.is_s4())
+    };
+    let res = out.root();
+    let omitted = if is_alt {
+        let total = cx.altrep_to_std_vec_region_limit(x, limit, out)?;
+        limit.and_then(|l| total.checked_sub(l)).filter(|&o| o > 0)
+    } else {
+        // Shallow-copy the container so we can replace its attribute pairlist
+        // without mutating `x`.
+        cx.shallow_duplicate(x, out)?;
+        None
+    };
+    if has_attr {
+        cx.scope(|cx, s| {
+            let mut pairs = Vec::new();
+            {
+                let v = x.bind(cx);
+                for a in attrib::attrs(v) {
+                    pairs.push((s.root(cx, a.tag.as_ref()), s.root(cx, a.value)));
+                }
+            }
+            let mut mat_pairs = Vec::with_capacity(pairs.len());
+            for (tag, val) in pairs {
+                let tag_bytes = tag.bind(cx).as_sym().map(|sym| sym.name_bytes());
+                let is_names = tag_bytes == Some(b"names");
+                let is_dimnames = tag_bytes == Some(b"dimnames");
+                let is_dim = tag_bytes == Some(b"dim");
+                // When printing (vs deparsing), only pre-materialize `names`,
+                // `dimnames`, and `dim`; arbitrary attributes are printed lazily by
+                // `print_attributes` -> `print_value_rec` after the vector/footer.
+                if !materialize_all_attrs && !is_names && !is_dimnames && !is_dim {
+                    mat_pairs.push((tag, val));
+                    continue;
+                }
+                let mv = if val.bind(cx).is_package_altrep() {
+                    let sub_lim = if is_names { limit } else { None };
+                    s.capture(cx, |cx, o| {
+                        materialize_for_print_limit(cx, val, sub_lim, materialize_all_attrs, o)?;
+                        Ok(())
+                    })?
+                } else if val.bind(cx).sexptype() == VECSXP
+                    && (val
+                        .bind(cx)
+                        .as_vector::<Ref<'_>>()
+                        .is_some_and(|l| (0..l.len()).any(|i| l.get(i).is_package_altrep()))
+                        || has_package_altrep(val.bind(cx)))
+                {
+                    let n = val.bind(cx).as_vector::<Ref<'_>>().expect("VECSXP attribute is a list").len();
+                    let list_copy =
+                        s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into())))?;
+                    for i in 0..n {
+                        cx.scope(|cx, t| {
+                            let el = t.root(cx, val.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                            let mel = if has_package_altrep(el.bind(cx)) {
+                                t.capture(cx, |cx, o| materialize_for_print(cx, el, o))?
+                            } else {
+                                el
+                            };
+                            cx.owned_list(list_copy)?.set(i, mel);
+                            Ok(())
+                        })?;
+                    }
+                    if val.bind(cx).attrib().is_some() {
+                        s.capture(cx, |cx, o| {
+                            // Copy attributes of `val` onto `list_copy`, materializing any package ALTREP attrs.
+                            let mut inner = Vec::new();
+                            for b in attrib::attrs(val.bind(cx)) {
+                                inner.push((s.root(cx, b.tag.as_ref()), s.root(cx, b.value)));
+                            }
+                            let mut inner_mat = Vec::with_capacity(inner.len());
+                            for (bt, bv) in inner {
+                                let mbv = if has_package_altrep(bv.bind(cx)) {
+                                    s.capture(cx, |cx, o2| materialize_for_print(cx, bv, o2))?
+                                } else {
+                                    bv
+                                };
+                                inner_mat.push((bt, mbv));
+                            }
+                            let alist = build_attrib_pairlist(cx, s, &inner_mat)?;
+                            cx.set_attrib_list(list_copy, alist);
+                            cx.set_object_bit(list_copy, val.bind(cx).is_object());
+                            cx.set_s4_bit(list_copy, val.bind(cx).is_s4());
+                            o.set(cx, list_copy.bind(cx));
+                            Ok(())
+                        })?
+                    } else {
+                        list_copy
+                    }
+                } else {
+                    val
+                };
+                mat_pairs.push((tag, mv));
+            }
+            if res.bind(cx) != x.bind(cx) {
+                let alist = build_attrib_pairlist(cx, s, &mat_pairs)?;
+                cx.set_attrib_list(res, alist);
+            }
+            Ok(())
+        })?;
+    }
+    if is_alt {
+        cx.set_object_bit(res, is_obj);
+        cx.set_s4_bit(res, is_s4);
+    }
+    Ok(omitted)
+}
+
+fn build_attrib_pairlist<'s>(
+    cx: &mut Cx,
+    s: robigo_rtcore::Scope<'s>,
+    pairs: &[(Root<'_>, Root<'_>)],
+) -> RResult<Root<'s>> {
+    let mut head = s.root(cx, cx.nil());
+    for (tag, val) in pairs.iter().rev() {
+        head = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let tag = tag.bind(cx).as_sym().expect("attribute tag is a symbol");
+                cx.cons_tagged(val.bind(cx), head.bind(cx), tag)
+            })
+        })?;
+    }
+    Ok(head)
+}
+
+#[cold]
+#[inline(never)]
+fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
+    cx.scope(|cx, sc| {
+        let is_plain_1d =
+            s.bind(cx).is_package_altrep() && attrib::dims(s.bind(cx)).is_none() && !s.bind(cx).is_object();
+        // R: printvector.c: vectors of length `max.print + 1` print in full so
+        // the omitted-entries footer is always plural (>= 2 omitted).
+        let limit = if is_plain_1d {
+            let total = cx.altrep_length(s)?;
+            if total <= data.max.saturating_add(1) { None } else { Some(data.max) }
+        } else {
+            None
+        };
+        let o = sc.out(cx);
+        let mat = o.root();
+        let omitted = materialize_for_print_limit(cx, s, limit, false, o)?;
+        if let Some(rem) = omitted {
+            // Print the truncated vector (keeping only `names`, if any) so the
+            // omitted-entries footer appears immediately after the elements and
+            // BEFORE any custom attributes (matching GNU R's PrintValueRec).
+            let has_other_attrs = attrib::attrs(mat.bind(cx)).any(|a| a.tag.name_bytes() != b"names");
+            if limit == Some(0) {
+                // Nonempty vector with max.print == 0 prints newline + omission footer,
+                // never the empty-vector header (e.g. `integer(0)`).
+                let msg = max_print_footer(rem, true);
+                cx.rprintf(msg.as_bytes());
+                if has_other_attrs {
+                    print_attributes(cx, mat, data, false)?;
+                }
+            } else if has_other_attrs {
+                let names_only = if let Some(nm) = attrib::names(mat.bind(cx)) {
+                    let nm_r = sc.root(cx, nm);
+                    let sym = sc.root(cx, cx.sym(robigo_rtcore::RSym::Names).as_ref());
+                    build_attrib_pairlist(cx, sc, &[(sym, nm_r)])?
+                } else {
+                    sc.root(cx, cx.nil())
+                };
+                let saved_attrs = sc.root(cx, mat.bind(cx).attrib().unwrap());
+                cx.set_attrib_list(mat, names_only);
+                print_value_rec(cx, mat, data)?;
+                let msg = max_print_footer(rem, false);
+                cx.rprintf(msg.as_bytes());
+                cx.set_attrib_list(mat, saved_attrs);
+                print_attributes(cx, mat, data, false)?;
+            } else {
+                print_value_rec(cx, mat, data)?;
+                let msg = max_print_footer(rem, false);
+                cx.rprintf(msg.as_bytes());
+            }
+        } else {
+            print_value_rec(cx, mat, data)?;
+        }
+        Ok(())
+    })
+}
+
+fn max_print_footer(rem: usize, leading_newline: bool) -> String {
+    let prefix = if leading_newline { "\n" } else { "" };
+    format!("{prefix} [ reached 'max' / getOption(\"max.print\") -- omitted {rem} entries ]\n")
 }
 
 /// `PrintValueRec(s, data)`: print `s` by its type, then its attributes.
@@ -336,12 +576,8 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
         cx.rprintf(text.as_bytes());
         return Ok(());
     }
-    // a package class's length and elements are its C methods' (M5): the
-    // printers below read standard storage (the S4 branch above reads
-    // no slot)
-    if let Some(at) = package_altrep_in(v) {
-        let msg = format!("robigo: printing a package ALTREP vector ({at}) is not implemented yet");
-        return Err(cx.error(&msg));
+    if has_package_altrep_for_print(v) {
+        return print_package_altrep(cx, s, data);
     }
     match v.sexptype() {
         NILSXP => cx.rprintf(b"NULL\n"),

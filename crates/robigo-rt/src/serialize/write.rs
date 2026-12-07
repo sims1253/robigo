@@ -513,9 +513,72 @@ impl Writer<'_> {
                     }
                     if s.is_altrep() {
                         if robigo_rtcore::altrep::own::own_class(s).is_none() {
-                            return Err(cx
-                                .error("robigo: serializing an ALTREP object of a package class is not implemented yet")
-                                .into());
+                            // Package ALTREP: R: serialize.c:WriteItem (ALTREP).
+                            // Route callbacks and materialization through `self.effect` so
+                            // any GC restarts the writer with fresh post-GC pointers and
+                            // invokes each callback at most once.
+                            let s_g = cx.global(Ref::from_sexp(s, cx));
+                            if self.out.version >= 3 {
+                                let st = self.effect(cx, |cx, out| {
+                                    cx.scope(|cx, sc| {
+                                        let sr = sc.root(cx, s_g.bind(cx));
+                                        let so = sc.out(cx);
+                                        let sr_out = so.root();
+                                        if cx.altrep_serialized_state(sr, so)? {
+                                            out.set(cx, sr_out.bind(cx));
+                                        } else {
+                                            out.set(cx, cx.unbound());
+                                        }
+                                        Ok(())
+                                    })
+                                });
+                                cx.release_global(s_g);
+                                let st = st?;
+                                if st != cx.unbound().sexp() {
+                                    self.out.integer(pack_flags(ALTREP_SXP, s.gp(), s.is_object(), false, false));
+                                    self.item(cx, s.tag().attrib_raw())?;
+                                    self.item(cx, st)?;
+                                    return self.item(cx, s.attrib_raw());
+                                }
+                                // Serialized_state returned NULL: fall back to standard vector.
+                                let s_g2 = cx.global(Ref::from_sexp(s, cx));
+                                let mat = self.effect(cx, |cx, out| {
+                                    cx.scope(|cx, sc| {
+                                        let sr = sc.root(cx, s_g2.bind(cx));
+                                        let m = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(sr, false, o))?;
+                                        let cur = sr.bind(cx).sexp();
+                                        let ms = m.bind(cx).sexp();
+                                        if cur.attrib_raw() != cx.nil().sexp() {
+                                            let ar = sc.root(cx, Ref::from_sexp(cur.attrib_raw(), cx));
+                                            cx.set_attrib_list(m, ar);
+                                        }
+                                        cx.set_object_bit(m, cur.is_object());
+                                        ms.set_gp(cur.gp());
+                                        out.set(cx, m.bind(cx));
+                                        Ok(())
+                                    })
+                                });
+                                cx.release_global(s_g2);
+                                return self.item(cx, mat?);
+                            }
+                            let mat = self.effect(cx, |cx, out| {
+                                cx.scope(|cx, sc| {
+                                    let sr = sc.root(cx, s_g.bind(cx));
+                                    let m = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(sr, false, o))?;
+                                    let cur = sr.bind(cx).sexp();
+                                    let ms = m.bind(cx).sexp();
+                                    if cur.attrib_raw() != cx.nil().sexp() {
+                                        let ar = sc.root(cx, Ref::from_sexp(cur.attrib_raw(), cx));
+                                        cx.set_attrib_list(m, ar);
+                                    }
+                                    cx.set_object_bit(m, cur.is_object());
+                                    ms.set_gp(cur.gp());
+                                    out.set(cx, m.bind(cx));
+                                    Ok(())
+                                })
+                            });
+                            cx.release_global(s_g);
+                            return self.item(cx, mat?);
                         }
                         // one of robigo's classes: ALTREP_SERIALIZED_CLASS
                         // (the class object's ATTRIB) and _STATE (a compact

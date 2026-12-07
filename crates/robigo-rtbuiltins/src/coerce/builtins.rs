@@ -223,13 +223,28 @@ pub fn do_asatomic<const CODE: i32>(
         });
     }
     let x = args.root(0);
-    if x.bind(cx).is_package_altrep() {
-        return Err(not_yet(cx, Some(call), "as.vector() of a package ALTREP vector"));
-    }
     if x.bind(cx).sexptype() == ty {
+        if x.bind(cx).is_package_altrep() {
+            return without_attrib_altrep(cx, x, out);
+        }
         return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
     }
     ascommon(cx, call, x, ty, true, out)
+}
+
+#[cold]
+#[inline(never)]
+fn without_attrib_altrep(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+    if !attrib::has_attrib(x.bind(cx)) {
+        out.set(cx, x.bind(cx));
+        return Ok(());
+    }
+    let res = out.root();
+    cx.shallow_duplicate(x, out)?;
+    if attrib::has_attrib(res.bind(cx)) {
+        strip_attrib_in_place(cx, res)?;
+    }
+    Ok(())
 }
 
 const AS_VECTOR: Generic = Generic::builtin("as.vector");
@@ -240,12 +255,15 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     let Dispatched::Default(out) = dispatch_or_eval(cx, &AS_VECTOR, call, args, env, out)? else { return Ok(()) };
     crate::row!("as.vector", true).check_arity(cx, call, args)?;
     cx.scope(|cx, s| {
+        let mode = {
+            let m = args.get(cx, 1);
+            m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
+        };
+        let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
+        let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
         let mut x = args.root(0);
         {
             let xv = x.bind(cx);
-            if xv.is_package_altrep() {
-                return Err(not_yet(cx, Some(call), "as.vector() of a package ALTREP vector"));
-            }
             if xv.is_s4() && xv.sexptype() == OBJSXP {
                 // R: coerce.c:do_asvector: R_getS4DataSlot(x, ANYSXP)
                 match crate::attrib::get_s4_data_slot_readonly(xv, ANYSXP) {
@@ -254,12 +272,6 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 }
             }
         }
-        let mode = {
-            let m = args.get(cx, 1);
-            m.as_scalar::<Char<'_>>().map(|c| c.bytes().to_vec())
-        };
-        let Some(mode) = mode else { return Err(cx.error("invalid 'mode' argument")) };
-        let ty = if mode == b"function" { Some(CLOSXP) } else { str2type(&mode) };
         let Some(ty) = ty.filter(|&t| {
             matches!(
                 t,
@@ -285,6 +297,9 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
         if ty == ANYSXP || xt == ty {
             match xt {
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP => {
+                    if x.bind(cx).is_package_altrep() {
+                        return without_attrib_altrep(cx, x, out);
+                    }
                     return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
                 }
                 // _R_IS_AS_VECTOR_EXPERIMENTS_ is unset: a list stays as
@@ -607,7 +622,13 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
         });
     }
     if x.bind(cx).is_package_altrep() {
-        return Err(not_yet(cx, Some(call), "anyNA() of a package ALTREP vector"));
+        if cx.altrep_no_na(x)? {
+            return Ok(false);
+        }
+        return cx.scope(|cx, s| {
+            let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec_region(x, o))?;
+            any_na(cx, call, mat, recursive, env)
+        });
     }
     let xv = x.bind(cx);
     let na = cx.na_string();

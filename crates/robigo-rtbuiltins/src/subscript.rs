@@ -795,6 +795,27 @@ fn match_self(cx: &Cx, s: &[Char<'_>]) -> Vec<usize> {
 /// positions past the end are allowed (assignment), reported as
 /// [`Subscript::stretch`].
 // R: subscript.c:makeSubscript
+/// Package ALTREP slow path for [`make_subscript`]: computes `nx` via
+/// `altrep_length` and materializes a package ALTREP subscript `s`.
+#[cold]
+#[inline(never)]
+fn make_subscript_package_altrep(
+    cx: &mut Cx,
+    x: Root<'_>,
+    s: Root<'_>,
+    can_stretch: bool,
+    call: Option<Root<'_>>,
+) -> RResult<Subscript> {
+    if s.bind(cx).is_package_altrep() {
+        return cx.scope(|cx, sc| {
+            let smat = sc.capture(cx, |cx, o| cx.altrep_to_std_vec(s, false, o))?;
+            make_subscript_with_nx(cx, x, smat, can_stretch, call, None)
+        });
+    }
+    let nx = cx.altrep_length(x)?;
+    make_subscript_with_nx(cx, x, s, can_stretch, call, Some(nx))
+}
+
 pub fn make_subscript(
     cx: &mut Cx,
     x: Root<'_>,
@@ -802,12 +823,26 @@ pub fn make_subscript(
     can_stretch: bool,
     call: Option<Root<'_>>,
 ) -> RResult<Subscript> {
+    make_subscript_with_nx(cx, x, s, can_stretch, call, None)
+}
+
+#[inline(always)]
+fn make_subscript_with_nx(
+    cx: &mut Cx,
+    x: Root<'_>,
+    s: Root<'_>,
+    can_stretch: bool,
+    call: Option<Root<'_>>,
+    known_nx: Option<usize>,
+) -> RResult<Subscript> {
     enum E {
         Msg(SubErr),
         /// past the end: the largest position
         Bounds(f64),
         /// a name `x` lacks: its index in the subscript
         BoundsName(usize),
+        /// either `x` or `s` is a package ALTREP vector
+        PackageAltrep,
     }
     let r = {
         let cx = &*cx;
@@ -816,10 +851,10 @@ pub fn make_subscript(
         let ok = attrib::is_vector(xv) || matches!(xt, NILSXP | LISTSXP | LANGSXP);
         if !ok {
             Err(E::Msg("subscripting on non-vector".into()))
-        } else if sv.is_package_altrep() || xv.is_package_altrep() {
-            Err(E::Msg("robigo: subscripting with an ALTREP object is not implemented yet".into()))
+        } else if known_nx.is_none() && (sv.is_package_altrep() || xv.is_package_altrep()) {
+            Err(E::PackageAltrep)
         } else {
-            let nx = xv.len().unwrap_or(0);
+            let nx = known_nx.unwrap_or_else(|| xv.len().unwrap_or(0));
             match sv.view() {
                 // the simple index: no copy (an attribute does not matter here)
                 View::Int(v) if v.len() == 1 && v.get(0) > 0 && v.get(0) as usize <= nx => {
@@ -884,6 +919,7 @@ pub fn make_subscript(
         // stringSubscript(..., x, -1): no dimension
         Err(E::Bounds(max)) => Err(out_of_bounds(cx, call, x, -1, Sindex::Real(max), None)),
         Err(E::BoundsName(i)) => Err(out_of_bounds(cx, call, x, -1, Sindex::StrElt(s, i), None)),
+        Err(E::PackageAltrep) => make_subscript_package_altrep(cx, x, s, can_stretch, call),
     }
 }
 

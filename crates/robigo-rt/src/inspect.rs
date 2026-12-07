@@ -95,12 +95,63 @@ fn format_g(x: f64, buf: &mut String) {
     }
 }
 
+/// Machine-entry trampoline installed by `robigo-rtapi` for `ALTREP_INSPECT`'s
+/// `inspect_subtree(SEXP, int, int, int)` callback so that nested inspection
+/// closes the C scan segment, roots `x`, and propagates errors cleanly.
+pub struct InspectSubtreeHook(pub unsafe extern "C" fn(robigo_heap::Sexp, i32, i32, i32));
+
+/// Entry point invoked by `robigo-rtapi`'s `robigo_rtapi_inspect_subtree`
+/// machine entry.
+// R: inspect.c:inspect_subtree
+pub fn inspect_subtree_entry(cx: &mut Cx, x: Root<'_>, pre: i32, deep: i32, pvec: i32) -> RResult<()> {
+    let mut buf = String::new();
+    let res = inspect_tree(cx, (pre + 2).max(0) as usize, x, deep.saturating_sub(1), pvec as u32 as usize, &mut buf);
+    if !buf.is_empty() {
+        cx.rprintf(buf.as_bytes());
+    }
+    res
+}
+
+/// Fallback C callback when `robigo-rtapi` is not installed (no package ALTREP
+/// can be registered without `robigo-rtapi`).
+#[allow(unsafe_code)]
+unsafe extern "C" fn inspect_subtree_uninstalled(_x: robigo_heap::Sexp, _pre: i32, _deep: i32, _pvec: i32) {}
+
+/// GNU R's `NODE_CLASS` (`sxpinfo.gccls`, `memory.c:allocVector3`): small
+/// vector size classes 1..=5 for 1, 2, 4, 8, 16 VECRECs (8-byte units), 6 for
+/// larger vectors, 0 for non-vectors / ALTREP / empty vectors.
+fn gnu_gccls(v: Ref<'_>) -> u8 {
+    if v.is_altrep() {
+        return 0;
+    }
+    let nbytes = match v.sexptype() {
+        CHARSXP => v.as_char().map_or(0, |c| c.bytes().len() + 1),
+        RAWSXP => v.len().unwrap_or(0),
+        LGLSXP | INTSXP => v.len().unwrap_or(0).saturating_mul(4),
+        REALSXP | STRSXP | VECSXP | EXPRSXP => v.len().unwrap_or(0).saturating_mul(8),
+        CPLXSXP => v.len().unwrap_or(0).saturating_mul(16),
+        _ => return 0,
+    };
+    let vecrecs = nbytes.div_ceil(8);
+    match vecrecs {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3..=4 => 3,
+        5..=8 => 4,
+        9..=16 => 5,
+        _ => 6,
+    }
+}
+
 /// `inspect.c:inspect_tree(pre, v, deep, pvec)`.
-fn inspect_tree(cx: &Cx, pre: usize, v: Ref<'_>, deep: i32, pvec: usize, buf: &mut String) {
+fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, buf: &mut String) -> RResult<()> {
+    let v = vr.bind(cx);
     push_indent(buf, pre);
     let typ = v.sexptype();
     let addr = v.sexp().as_ptr() as usize;
-    let _ = write!(buf, "@{addr:x} {typ:02} {} g0c0 [", type_name(v));
+    let gccls = gnu_gccls(v);
+    let _ = write!(buf, "@{addr:x} {typ:02} {} g0c{gccls} [", type_name(v));
     let mut any_flag = false;
     let mut push_flag = |buf: &mut String, flag: &str| {
         if any_flag {
@@ -119,12 +170,30 @@ fn inspect_tree(cx: &Cx, pre: usize, v: Ref<'_>, deep: i32, pvec: usize, buf: &m
     if v.is_s4() {
         push_flag(buf, "S4");
     }
+    // SAFETY: `v` is a live object of this isolate; `gp()` reads its header flags.
     #[allow(unsafe_code)]
+    let mut gp = unsafe { v.sexp().gp() };
     if typ == ENVSXP {
-        // SAFETY: `v` is a live ENVSXP; `gp()` reads its header flags.
-        let gp = unsafe { v.sexp().gp() };
         if gp & (1 << 14) != 0 {
             push_flag(buf, "LCK");
+        }
+        if v.sexp() == cx.global_env().sexp() {
+            push_flag(buf, "GL");
+            gp |= 0x8000;
+        }
+    }
+    if typ == CHARSXP
+        && let Some(c) = v.as_char()
+    {
+        gp |= 0x20; // CACHED_MASK
+        if c.is_ascii() {
+            gp |= 0x40; // ASCII_MASK
+        }
+        match c.enc() {
+            Encoding::Bytes => gp |= 0x02,
+            Encoding::Latin1 => gp |= 0x04,
+            Encoding::Utf8 => gp |= 0x08,
+            Encoding::Native => {}
         }
     }
     if typ == PROMSXP
@@ -133,12 +202,15 @@ fn inspect_tree(cx: &Cx, pre: usize, v: Ref<'_>, deep: i32, pvec: usize, buf: &m
     {
         push_flag(buf, "VAL");
     }
+    if gp != 0 {
+        push_flag(buf, &format!("gp=0x{gp:x}"));
+    }
     if v.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
         push_flag(buf, "ATT");
     }
     buf.push_str("] ");
 
-    // R: inspect.c:126 — ALTREP inspection (compact_intseq / compact_realseq)
+    // R: inspect.c:126 — ALTREP inspection (own compact sequences and package ALTREP)
     #[allow(unsafe_code)]
     if v.is_altrep() {
         // SAFETY: `v` is a live ALTREP object of this isolate.
@@ -157,16 +229,70 @@ fn inspect_tree(cx: &Cx, pre: usize, v: Ref<'_>, deep: i32, pvec: usize, buf: &m
                     let _ = writeln!(buf, " {n1:.0} : {n2:.0} ({kind})");
                 }
             }
+            if v.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+                push_indent(buf, pre);
+                buf.push_str("ATTRIB:\n");
+                return cx.scope(|cx, s| {
+                    let ar = s.root(cx, vr.bind(cx).attrib().unwrap());
+                    inspect_tree(cx, pre + 2, ar, deep, pvec, buf)
+                });
+            }
+            return Ok(());
         } else {
-            let _ = writeln!(buf, "(ALTREP)");
+            // Package ALTREP: flush prefix before C's `Inspect` method calls `Rprintf`.
+            if !buf.is_empty() {
+                cx.rprintf(buf.as_bytes());
+                buf.clear();
+            }
+            let cb = cx.ext::<InspectSubtreeHook>().map_or(inspect_subtree_uninstalled as _, |h| h.0);
+            // SAFETY: `cb` is `robigo-rtapi`'s machine-entry trampoline matching
+            // GNU R's `void (*)(SEXP, int, int, int)` signature.
+            let handled = unsafe { cx.altrep_inspect(vr, pre as i32, deep, pvec as i32, cb)? };
+            if handled {
+                if vr.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) && typ != CHARSXP {
+                    push_indent(buf, pre);
+                    buf.push_str("ATTRIB:\n");
+                    cx.scope(|cx, s| {
+                        let ar = s.root(cx, vr.bind(cx).attrib().unwrap());
+                        inspect_tree(cx, pre + 2, ar, deep, pvec, buf)
+                    })?;
+                }
+                return Ok(());
+            }
+            if !robigo_heap::is_vector_type(typ) {
+                let _ = writeln!(buf, "(ALTREP)");
+                if vr.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) && typ != CHARSXP {
+                    push_indent(buf, pre);
+                    buf.push_str("ATTRIB:\n");
+                    cx.scope(|cx, s| {
+                        let ar = s.root(cx, vr.bind(cx).attrib().unwrap());
+                        inspect_tree(cx, pre + 2, ar, deep, pvec, buf)
+                    })?;
+                }
+                return Ok(());
+            }
+            // Inspect returned FALSE: fall through to default vector inspection on a
+            // materialized copy (length + elements), preserving `vr`'s attributes.
+            return cx.scope(|cx, s| {
+                let mat = s.capture(cx, |cx, o| cx.altrep_to_std_vec(vr, false, o))?;
+                inspect_vector_body(cx, pre, mat, vr, deep, pvec, buf)
+            });
         }
-        if let Some(attr) = v.attrib().filter(|a| a.sexptype() != NILSXP) {
-            push_indent(buf, pre);
-            buf.push_str("ATTRIB:\n");
-            inspect_tree(cx, pre + 2, attr, deep, pvec, buf);
-        }
-        return;
     }
+    inspect_vector_body(cx, pre, vr, vr, deep, pvec, buf)
+}
+
+fn inspect_vector_body(
+    cx: &mut Cx,
+    pre: usize,
+    vr: Root<'_>,
+    attr_owner: Root<'_>,
+    deep: i32,
+    pvec: usize,
+    buf: &mut String,
+) -> RResult<()> {
+    let v = vr.bind(cx);
+    let typ = v.sexptype();
 
     match typ {
         VECSXP | STRSXP | LGLSXP | INTSXP | RAWSXP | REALSXP | CPLXSXP | EXPRSXP => {
@@ -277,96 +403,119 @@ fn inspect_tree(cx: &Cx, pre: usize, v: Ref<'_>, deep: i32, pvec: usize, buf: &m
         let next_deep = if deep > 0 { deep - 1 } else { deep };
         match typ {
             VECSXP | EXPRSXP => {
-                if let Some(vec) = v.as_vector::<Ref<'_>>() {
-                    let n = vec.len();
-                    let show = n.min(pvec);
-                    for i in 0..show {
-                        inspect_tree(cx, pre + 2, vec.get(i), next_deep, pvec, buf);
-                    }
-                    if show < n {
-                        push_indent(buf, pre + 2);
-                        buf.push_str("...\n");
-                    }
+                let n = vr.bind(cx).as_vector::<Ref<'_>>().map_or(0, |vec| vec.len());
+                let show = n.min(pvec);
+                for i in 0..show {
+                    cx.scope(|cx, s| {
+                        let el = s.root(cx, vr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                        inspect_tree(cx, pre + 2, el, next_deep, pvec, buf)
+                    })?;
+                }
+                if show < n {
+                    push_indent(buf, pre + 2);
+                    buf.push_str("...\n");
                 }
             }
             STRSXP => {
-                if let Some(vec) = v.as_vector::<Char<'_>>() {
-                    let n = vec.len();
-                    let show = n.min(pvec);
-                    for i in 0..show {
-                        inspect_tree(cx, pre + 2, vec.get(i).as_ref(), next_deep, pvec, buf);
-                    }
-                    if show < n {
-                        push_indent(buf, pre + 2);
-                        buf.push_str("...\n");
-                    }
+                let n = vr.bind(cx).as_vector::<Char<'_>>().map_or(0, |vec| vec.len());
+                let show = n.min(pvec);
+                for i in 0..show {
+                    cx.scope(|cx, s| {
+                        let el = s.root(cx, vr.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).as_ref());
+                        inspect_tree(cx, pre + 2, el, next_deep, pvec, buf)
+                    })?;
+                }
+                if show < n {
+                    push_indent(buf, pre + 2);
+                    buf.push_str("...\n");
                 }
             }
             LISTSXP | LANGSXP => {
-                let mut lc = v;
-                while lc.sexptype() != NILSXP {
-                    let t = lc.sexptype();
-                    if t != LISTSXP && t != LANGSXP {
-                        push_indent(buf, pre + 2);
-                        buf.push_str(".\n");
-                        inspect_tree(cx, pre + 2, lc, next_deep, pvec, buf);
-                        break;
+                cx.scope(|cx, s| {
+                    let lc = s.root(cx, vr.bind(cx));
+                    while lc.bind(cx).sexptype() != NILSXP {
+                        let t = lc.bind(cx).sexptype();
+                        if t != LISTSXP && t != LANGSXP {
+                            push_indent(buf, pre + 2);
+                            buf.push_str(".\n");
+                            inspect_tree(cx, pre + 2, lc, next_deep, pvec, buf)?;
+                            break;
+                        }
+                        let (tag, car, cdr) = {
+                            let c = lc.bind(cx).as_cons().unwrap();
+                            (s.root(cx, c.tag()), s.root(cx, c.car()), s.root(cx, c.cdr()))
+                        };
+                        if tag.bind(cx).sexptype() != NILSXP {
+                            push_indent(buf, pre + 2);
+                            buf.push_str("TAG: ");
+                            inspect_tree(cx, 0, tag, next_deep, pvec, buf)?;
+                        }
+                        inspect_tree(cx, pre + 2, car, next_deep, pvec, buf)?;
+                        lc.replace_from(cx, cdr);
                     }
-                    let c = lc.as_cons().unwrap();
-                    if c.tag().sexptype() != NILSXP {
-                        push_indent(buf, pre + 2);
-                        buf.push_str("TAG: ");
-                        inspect_tree(cx, 0, c.tag(), next_deep, pvec, buf);
-                    }
-                    inspect_tree(cx, pre + 2, c.car(), next_deep, pvec, buf);
-                    lc = c.cdr();
-                }
+                    Ok(())
+                })?;
             }
             ENVSXP => {
-                if let View::Env(e) = v.view() {
+                if matches!(vr.bind(cx).view(), View::Env(_)) {
                     push_indent(buf, pre);
                     buf.push_str("ENCLOS:\n");
-                    inspect_tree(cx, pre + 2, e.enclos(), 0, pvec, buf);
+                    cx.scope(|cx, s| {
+                        let View::Env(e) = vr.bind(cx).view() else { unreachable!() };
+                        let r = s.root(cx, e.enclos());
+                        inspect_tree(cx, pre + 2, r, 0, pvec, buf)
+                    })?;
                 }
             }
             CLOSXP => {
-                if let View::Closure(cl) = v.view() {
-                    push_indent(buf, pre);
-                    buf.push_str("FORMALS:\n");
-                    inspect_tree(cx, pre + 2, cl.formals(), next_deep, pvec, buf);
-                    push_indent(buf, pre);
-                    buf.push_str("BODY:\n");
-                    inspect_tree(cx, pre + 2, cl.body(), next_deep, pvec, buf);
-                    push_indent(buf, pre);
-                    buf.push_str("CLOENV:\n");
-                    inspect_tree(cx, pre + 2, cl.env(), 0, pvec, buf);
+                if matches!(vr.bind(cx).view(), View::Closure(_)) {
+                    cx.scope(|cx, s| {
+                        let View::Closure(cl) = vr.bind(cx).view() else { unreachable!() };
+                        let (rf, rb, re) = (s.root(cx, cl.formals()), s.root(cx, cl.body()), s.root(cx, cl.env()));
+                        push_indent(buf, pre);
+                        buf.push_str("FORMALS:\n");
+                        inspect_tree(cx, pre + 2, rf, next_deep, pvec, buf)?;
+                        push_indent(buf, pre);
+                        buf.push_str("BODY:\n");
+                        inspect_tree(cx, pre + 2, rb, next_deep, pvec, buf)?;
+                        push_indent(buf, pre);
+                        buf.push_str("CLOENV:\n");
+                        inspect_tree(cx, pre + 2, re, 0, pvec, buf)
+                    })?;
                 }
             }
             EXTPTRSXP => {
-                if let View::ExtPtr(e) = v.view() {
-                    if e.prot().sexptype() != NILSXP {
-                        push_indent(buf, pre);
-                        buf.push_str("PROTECTED:\n");
-                        inspect_tree(cx, pre + 2, e.prot(), next_deep, pvec, buf);
-                    }
-                    if e.tag().sexptype() != NILSXP {
-                        push_indent(buf, pre);
-                        buf.push_str("TAG:\n");
-                        inspect_tree(cx, pre + 2, e.tag(), next_deep, pvec, buf);
-                    }
+                if matches!(vr.bind(cx).view(), View::ExtPtr(_)) {
+                    cx.scope(|cx, s| {
+                        let View::ExtPtr(e) = vr.bind(cx).view() else { unreachable!() };
+                        let (rp, rt) = (s.root(cx, e.prot()), s.root(cx, e.tag()));
+                        if rp.bind(cx).sexptype() != NILSXP {
+                            push_indent(buf, pre);
+                            buf.push_str("PROTECTED:\n");
+                            inspect_tree(cx, pre + 2, rp, next_deep, pvec, buf)?;
+                        }
+                        if rt.bind(cx).sexptype() != NILSXP {
+                            push_indent(buf, pre);
+                            buf.push_str("TAG:\n");
+                            inspect_tree(cx, pre + 2, rt, next_deep, pvec, buf)?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             _ => {}
         }
     }
 
-    if let Some(attr) = v.attrib().filter(|a| a.sexptype() != NILSXP)
-        && typ != CHARSXP
-    {
+    if attr_owner.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) && typ != CHARSXP {
         push_indent(buf, pre);
         buf.push_str("ATTRIB:\n");
-        inspect_tree(cx, pre + 2, attr, deep, pvec, buf);
+        cx.scope(|cx, s| {
+            let ar = s.root(cx, attr_owner.bind(cx).attrib().unwrap());
+            inspect_tree(cx, pre + 2, ar, deep, pvec, buf)
+        })?;
     }
+    Ok(())
 }
 
 /// `.Internal(inspect(x, maxdepth = -1, pvec = 5))`.
@@ -378,10 +527,15 @@ pub fn do_inspect(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     } else {
         5
     };
-    let obj = if args.is_empty() { cx.nil() } else { args.get(cx, 0) };
     let mut buf = String::new();
-    inspect_tree(cx, 0, obj, deep, pvec, &mut buf);
-    cx.rprintf(buf.as_bytes());
+    let res = cx.scope(|cx, s| {
+        let obj = if args.is_empty() { s.root(cx, cx.nil()) } else { args.root(0) };
+        inspect_tree(cx, 0, obj, deep, pvec, &mut buf)
+    });
+    if !buf.is_empty() {
+        cx.rprintf(buf.as_bytes());
+    }
+    res?;
     out.set(cx, if args.is_empty() { cx.nil() } else { args.get(cx, 0) });
     Ok(())
 }

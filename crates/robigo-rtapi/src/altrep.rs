@@ -10,59 +10,14 @@ use crate::entry;
 use crate::memory::{alloc, safepoint};
 use robigo_rtcore::altrep::*;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Cx, Global, RResult, Ref, Root, Scope, Sexp};
+use robigo_rtcore::{Cx, RResult, Ref, Root, Scope, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::offset_of;
 
-/// GNU R's `Registry`: a preserved pairlist whose CDR lists the classes'
-/// entries, `list4(class, psym, stype, iptr)` tagged by the class symbol.
-struct Registry(Global);
-
-/// The registry's head cell, made at the first class (`if (Registry ==
-/// NULL)`).
-fn registry<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
-    if let Some(r) = cx.ext::<Registry>() {
-        let head = r.0.bind(cx);
-        return Ok(s.root(cx, head));
-    }
-    let head = s.capture(cx, |cx, o| {
-        cx.build(o, |cx| {
-            let nil = cx.nil().sexp();
-            // SAFETY: R_NilValue is live and immortal.
-            unsafe { Ok(Ref::from_sexp(cx.alloc_node_raw(LISTSXP, nil, nil, nil)?, cx)) }
-        })
-    })?;
-    let g = cx.global(head.bind(cx));
-    cx.set_ext(Registry(g));
-    Ok(head)
-}
-
-/// `R_reinit_altrep_classes(dll)`: each class registered with `dll` gets
-/// GNU R's default methods back (`reinit_altrep_class`; all null here, as
-/// [`make_class`] makes them), so that nothing calls into an object
-/// `dyn.unload` closes.
+/// `R_reinit_altrep_classes(dll)`: delegates to `robigo-rtcore`'s registry.
 // R: altrep.c:R_reinit_altrep_classes, reinit_altrep_class
 pub(crate) fn reinit_classes(cx: &mut Cx, dll: *mut c_void) -> RResult<()> {
-    let Some(r) = cx.ext::<Registry>() else { return Ok(()) };
-    let head = r.0.bind(cx).sexp();
-    let nil = cx.nil().sexp();
-    // SAFETY: the registry is a pairlist of `list4(class, psym, stype,
-    // iptr)` entries, iptr an external pointer (its address an untraced
-    // word) and class a RAWSXP method table of plain data; nothing here
-    // allocates.
-    unsafe {
-        let mut chain = head.cdr();
-        while chain != nil {
-            let entry = chain.car();
-            let iptr = entry.cdr().cdr().cdr().car();
-            if iptr.car().as_ptr().cast::<c_void>() == dll {
-                let class = entry.car();
-                std::ptr::write_bytes(class.std_data(), 0, class.std_len() as usize);
-            }
-            chain = chain.cdr();
-        }
-    }
-    Ok(())
+    cx.reinit_altrep_classes(dll)
 }
 
 /// `install(name)` of a C string.
@@ -96,7 +51,7 @@ fn register_class(
     pname: *const c_char,
     dll: *mut c_void,
 ) -> RResult<()> {
-    let head = registry(cx, s)?;
+    let head = cx.altrep_registry(s)?;
     let csym = install(cx, s, cname)?;
     let psym = install(cx, s, pname)?;
     let stype = s.capture(cx, |cx, o| cx.build_scalar(o, t as i32))?;
@@ -489,6 +444,75 @@ entry! {
             Ok(k) => unsafe { robigo_rtcore::altrep::own::realseq_elt(r.sexp(), k) },
             Err((n1, inc)) => n1 + inc * i as f64,
         })
+    }
+
+    /// `ALTLOGICAL_ELT(x, i)`.
+    // R: altrep.c:ALTLOGICAL_ELT
+    [2] fn robigo_rtapi_altlogical_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlogical_elt: negative index"));
+        }
+        cx.altlogical_elt(x, i as usize)
+    }
+
+    /// `ALTRAW_ELT(x, i)`.
+    // R: altrep.c:ALTRAW_ELT
+    [2] fn robigo_rtapi_altraw_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altraw_elt: negative index"));
+        }
+        Ok(cx.altraw_elt(x, i as usize)? as c_int)
+    }
+
+    /// `ALTCOMPLEX_ELT(x, i)` (returned via out-pointer for C ABI simplicity).
+    // R: altrep.c:ALTCOMPLEX_ELT
+    [3] fn robigo_rtapi_altcomplex_elt(x: Sexp, i: isize, out: *mut c_void) -> c_int => |cx, _s| {
+        if out.is_null() {
+            return Err(cx.error("robigo_rtapi_altcomplex_elt: output pointer is NULL"));
+        }
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altcomplex_elt: negative index"));
+        }
+        let v = cx.altcomplex_elt(x, i as usize)?;
+        // SAFETY: `out` is non-null and points to `Rcomplex` storage supplied by the caller.
+        unsafe { out.cast::<robigo_rtcore::Rcomplex>().write(v) };
+        Ok(0)
+    }
+
+    /// `ALTSTRING_SET_ELT(x, i, v)`.
+    // R: altrep.c:ALTSTRING_SET_ELT
+    [3] fn robigo_rtapi_altstring_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altstring_set_elt: negative index"));
+        }
+        cx.altstring_set_elt(x, i as usize, v)?;
+        Ok(0)
+    }
+
+    /// `ALTLIST_ELT(x, i)`.
+    // R: altrep.c:ALTLIST_ELT
+    [2] fn robigo_rtapi_altlist_elt(x: Sexp, i: isize) -> Sexp => |cx, s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlist_elt: negative index"));
+        }
+        let el = s.capture(cx, |cx, o| cx.altlist_elt(x, i as usize, o))?;
+        Ok(el.bind(cx).sexp())
+    }
+
+    /// `ALTLIST_SET_ELT(x, i, v)`.
+    // R: altrep.c:ALTLIST_SET_ELT
+    [3] fn robigo_rtapi_altlist_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
+        if i < 0 {
+            return Err(cx.error("robigo_rtapi_altlist_set_elt: negative index"));
+        }
+        cx.altlist_set_elt(x, i as usize, v)?;
+        Ok(0)
+    }
+
+    /// `inspect_subtree(x, pre, deep, pvec)` trampoline for `ALTREP_INSPECT`.
+    // R: inspect.c:inspect_subtree
+    [4] fn robigo_rtapi_inspect_subtree(x: Sexp, pre: c_int, deep: c_int, pvec: c_int) -> () => |cx, _s| {
+        robigo_rt::inspect::inspect_subtree_entry(cx, x, pre, deep, pvec)
     }
 }
 

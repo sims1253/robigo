@@ -89,6 +89,9 @@ enum Stop {
     /// needs to evaluate via R code: the forcing caller evaluates them and
     /// deparses again.
     S4(robigo_rtcore::Global),
+    /// A package ALTREP vector (or object with package ALTREP attributes)
+    /// that the forcing caller materializes before deparsing again.
+    Altrep(robigo_rtcore::Global),
 }
 
 impl From<String> for Stop {
@@ -113,8 +116,8 @@ impl Stop {
     fn message(self) -> Fail {
         match self {
             Stop::Msg(m) => m,
-            Stop::Unforced(_) | Stop::Source(_) | Stop::S4(_) => {
-                unreachable!("robigo: an Unforced, Source, or S4 stop of a deparse that does not force")
+            Stop::Unforced(_) | Stop::Source(_) | Stop::S4(_) | Stop::Altrep(_) => {
+                unreachable!("robigo: an Unforced, Source, S4, or Altrep stop of a deparse that does not force")
             }
         }
     }
@@ -135,7 +138,7 @@ pub fn deparse1_with_cutoff(
     opts: i32,
     nlines: i32,
 ) -> Result<Deparsed, Fail> {
-    deparse_run(cx, call, abbrev, cutoff, backtick, opts, nlines, false, &[], &[]).map_err(Stop::message)
+    deparse_run(cx, call, abbrev, cutoff, backtick, opts, nlines, false, &[], &[], &[]).map_err(Stop::message)
 }
 
 /// [`deparse1_with_cutoff`] forcing the promises it meets, as GNU R's
@@ -162,6 +165,7 @@ pub fn deparse1_with_cutoff_forcing(
     let mut held: Vec<robigo_rtcore::Global> = Vec::new();
     let mut s4_entries: Vec<(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)> = Vec::new();
     let mut s4_held: Vec<robigo_rtcore::Global> = Vec::new();
+    let mut altreps: Vec<(robigo_rtcore::Global, robigo_rtcore::Global)> = Vec::new();
     let r = loop {
         // the addresses now: a collection since the text was evaluated may
         // have moved its srcref (and put another object where it was); a
@@ -172,10 +176,40 @@ pub fn deparse1_with_cutoff_forcing(
         for ((k, _, _), g) in s4_entries.iter_mut().zip(&s4_held) {
             *k = g.bind(cx).sexp().as_ptr() as usize;
         }
-        let r = deparse_run(cx, call.bind(cx), abbrev, cutoff, backtick, opts, nlines, true, &sources, &s4_entries);
+        let r = {
+            let alt_refs: Vec<(usize, Ref<'_>)> =
+                altreps.iter().map(|(orig, mat)| (orig.bind(cx).sexp().as_ptr() as usize, mat.bind(cx))).collect();
+            deparse_run(
+                cx,
+                call.bind(cx),
+                abbrev,
+                cutoff,
+                backtick,
+                opts,
+                nlines,
+                true,
+                &sources,
+                &s4_entries,
+                &alt_refs,
+            )
+        };
         match r {
             Ok(d) => break Ok(Ok(d)),
             Err(Stop::Msg(m)) => break Ok(Err(m)),
+            Err(Stop::Altrep(g)) => {
+                let mat = cx.scope(|cx, s| {
+                    let orig = s.root(cx, g.bind(cx));
+                    let m = s.capture(cx, |cx, o| crate::print::materialize_for_print(cx, orig, o))?;
+                    Ok::<_, robigo_rtcore::RError>(cx.global(m.bind(cx)))
+                });
+                match mat {
+                    Ok(mg) => altreps.push((g, mg)),
+                    Err(e) => {
+                        cx.release_global(g);
+                        break Err(e);
+                    }
+                }
+            }
             Err(Stop::Source(g)) => {
                 // src2buff1: as.character(srcref) evaluated in base, each
                 // line written out (the srcref held until the deparse is
@@ -260,6 +294,10 @@ pub fn deparse1_with_cutoff_forcing(
     }
     for g in s4_held {
         cx.release_global(g);
+    }
+    for (orig, mat) in altreps {
+        cx.release_global(orig);
+        cx.release_global(mat);
     }
     r
 }
@@ -347,17 +385,18 @@ fn eval_s4_deparse(
 
 /// The deparse itself ([`deparse1_with_cutoff`]).
 #[allow(clippy::too_many_arguments)]
-fn deparse_run(
-    cx: &Cx,
-    call: Ref<'_>,
+fn deparse_run<'g>(
+    cx: &'g Cx,
+    call: Ref<'g>,
     abbrev: bool,
     cutoff: i32,
     backtick: bool,
     opts: i32,
     nlines: i32,
     forcing: bool,
-    sources: &[(usize, Vec<Vec<u8>>)],
-    s4_entries: &[(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
+    sources: &'g [(usize, Vec<Vec<u8>>)],
+    s4_entries: &'g [(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
+    altreps: &'g [(usize, Ref<'g>)],
 ) -> Result<Deparsed, Stop> {
     let maxlines = if nlines > 0 { nlines as usize } else { usize::MAX };
     let mut d = State {
@@ -381,6 +420,7 @@ fn deparse_run(
         forcing,
         sources,
         s4_entries,
+        altreps,
         // PrintDefaults(), then R_print.digits = DBL_DIG
         pp: PrintParams { digits: 15, locale: robigo_rtbuiltins::text::ctype(cx.locale()), ..PrintParams::DEFAULT },
     };
@@ -452,6 +492,8 @@ struct State<'g> {
     sources: &'g [(usize, Vec<Vec<u8>>)],
     /// Pre-evaluated S4 `(slotlist, asS3)` objects (by address).
     s4_entries: &'g [(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
+    /// Materialized copies of package ALTREP objects (by original address).
+    altreps: &'g [(usize, Ref<'g>)],
     lines: Vec<Vec<u8>>,
     linenumber: usize,
     len: usize,
@@ -919,9 +961,18 @@ impl<'g> State<'g> {
         }
         // a package class's length and elements are its C methods' (M5), and
         // so are its names' or dimnames' when they are one
-        if let Some(at) = crate::print::package_altrep_in(s) {
-            return Err(format!("robigo: deparse of a package ALTREP vector ({at}) is not implemented yet").into());
-        }
+        let s = if crate::print::has_package_altrep(s) {
+            let addr = s.sexp().as_ptr() as usize;
+            if let Some(&(_, mat)) = self.altreps.iter().find(|&&(a, _)| a == addr) {
+                mat
+            } else if self.forcing {
+                return Err(Stop::Altrep(self.cx.global(s)));
+            } else {
+                return Err("robigo: deparse of a package ALTREP vector is not implemented yet".into());
+            }
+        } else {
+            s
+        };
         match s.sexptype() {
             NILSXP => self.print(b"NULL"),
             SYMSXP => {
@@ -1296,9 +1347,21 @@ impl<'g> State<'g> {
                             self.args2buff(car, false, true)?;
                             self.print(b") ");
                             self.deparse2buff(cadr)?;
-                        } else if srcs.is_package_altrep() {
-                            return Err("robigo: deparse of a package ALTREP vector is not implemented yet".into());
                         } else {
+                            let srcs = if srcs.is_package_altrep() {
+                                let addr = srcs.sexp().as_ptr() as usize;
+                                if let Some(&(_, mat)) = self.altreps.iter().find(|&&(a, _)| a == addr) {
+                                    mat
+                                } else if self.forcing {
+                                    return Err(Stop::Altrep(self.cx.global(srcs)));
+                                } else {
+                                    return Err(
+                                        "robigo: deparse of a package ALTREP vector is not implemented yet".into()
+                                    );
+                                }
+                            } else {
+                                srcs
+                            };
                             let v = srcs.as_vector::<Char<'_>>().unwrap();
                             for i in 0..v.len() {
                                 let t = self.native(v.get(i))?;
