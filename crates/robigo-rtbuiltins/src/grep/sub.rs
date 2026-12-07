@@ -147,7 +147,9 @@ struct Opts {
 
 /// How the pattern matches, and the replacement in the same units.
 enum Matcher {
-    Fixed(Vec<u8>, Vec<u8>),
+    /// Fixed-string matcher (`check_buf_init` preserves `buffer_init` overflow
+    /// errors when a regex call is routed through the fixed fast path).
+    Fixed(Vec<u8>, Vec<u8>, bool),
     Perl(std::rc::Rc<Pcre>, Vec<u8>),
     TreBytes(Regex, Vec<u8>),
     TreWide(Regex, Vec<i32>, bool),
@@ -227,9 +229,12 @@ fn substitute(
             if spat.is_empty() {
                 return Err(Fail::Error("zero-length pattern".into()));
             }
-            Matcher::Fixed(spat.into_owned(), srep.into_owned())
-        } else if !perl && !igcase && use_bytes && is_posix_ere_literal(&spat) && !srep.contains(&b'\\') {
-            Matcher::Fixed(spat.into_owned(), srep.into_owned())
+            Matcher::Fixed(spat.into_owned(), srep.into_owned(), false)
+        } else if !igcase && use_bytes && is_posix_ere_literal(&spat) && !srep.contains(&b'\\') {
+            if perl {
+                Pcre::check_jit_stack_warning(cx, rep);
+            }
+            Matcher::Fixed(spat.into_owned(), srep.into_owned(), true)
         } else if perl {
             Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?, srep.into_owned())
         } else {
@@ -278,7 +283,12 @@ fn substitute(
                     .ok_or_else(|| Fail::Error(format!("input string {} is invalid in this locale", i + 1)))?
             };
             let done = match &m {
-                Matcher::Fixed(spat, srep) => fixed_sub(spat, srep, &s, global, use_bytes, use_utf8, loc),
+                Matcher::Fixed(spat, srep, check_buf_init) => {
+                    if *check_buf_init {
+                        buffer_init(srep.len(), s.len(), 0, global)?;
+                    }
+                    fixed_sub(spat, srep, &s, global, use_bytes, use_utf8, loc)?
+                }
                 Matcher::Perl(re, srep) => perl_sub(re, srep, &s, global, use_utf8, i, loc, rep)?,
                 Matcher::TreBytes(re, srep) => tre_sub(re, &s, srep, global, i, true, rep)?,
                 Matcher::TreWide(..) => unreachable!(),
@@ -411,6 +421,16 @@ fn buffer_step(used: usize, rest: usize, maxrep: f64) -> Result<(), Fail> {
     check_overflow(used as f64 + rest as f64 + maxrep + 100.)
 }
 
+/// Final byte length for a fixed replacement of `count` occurrences of a
+/// `patlen`-byte pattern with a `replen`-byte replacement, checking GNU R's
+/// `INT_MAX` string length limit before allocating.
+fn fixed_result_len(slen: usize, patlen: usize, replen: usize, count: usize) -> Result<usize, Fail> {
+    let delta = replen as f64 - patlen as f64;
+    let total = slen as f64 + (count as f64) * delta;
+    check_overflow(total)?;
+    Ok(total as usize)
+}
+
 /// The fixed-string path: the result up to the unmatched tail and where
 /// the tail starts, or `None` without a match.
 // R: grep.c:do_gsub (fixed_opt)
@@ -422,12 +442,48 @@ fn fixed_sub(
     use_bytes: bool,
     use_utf8: bool,
     loc: Locale,
-) -> Option<(Vec<u8>, usize)> {
+) -> Result<Option<(Vec<u8>, usize)>, Fail> {
     let patlen = spat.len();
-    let mut st = fgrep_one_bytes(spat, s, use_bytes, use_utf8, loc)?;
-    let mut u = Vec::with_capacity(s.len() + srep.len());
+    if patlen == 1 && (use_bytes || use_utf8 || !loc.utf8) {
+        let needle = spat[0];
+        let Some(st) = memchr::memchr(needle, s) else {
+            return Ok(None);
+        };
+        if !global {
+            let cap = fixed_result_len(s.len(), 1, srep.len(), 1)?;
+            let mut u = Vec::with_capacity(cap);
+            u.extend_from_slice(&s[..st]);
+            u.extend_from_slice(srep);
+            return Ok(Some((u, st + 1)));
+        }
+        let cap = if srep.len() > 1 {
+            let count = 1 + memchr::memchr_iter(needle, &s[st + 1..]).count();
+            fixed_result_len(s.len(), 1, srep.len(), count)?
+        } else {
+            s.len()
+        };
+        let mut u = Vec::with_capacity(cap);
+        u.extend_from_slice(&s[..st]);
+        u.extend_from_slice(srep);
+        let mut off = st + 1;
+        let tail = &s[off..];
+        let base = off;
+        for rel in memchr::memchr_iter(needle, tail) {
+            let pos = base + rel;
+            u.extend_from_slice(&s[off..pos]);
+            u.extend_from_slice(srep);
+            off = pos + 1;
+        }
+        return Ok(Some((u, off)));
+    }
+    let Some(mut st) = fgrep_one_bytes(spat, s, use_bytes, use_utf8, loc) else {
+        return Ok(None);
+    };
+    let cap = fixed_result_len(s.len(), patlen, srep.len(), 1)?;
+    let mut u = Vec::with_capacity(cap);
     let mut off = 0;
     loop {
+        check_overflow(u.len() as f64 + st as f64 + srep.len() as f64 + (s.len() - off - st - patlen) as f64)?;
         u.extend_from_slice(&s[off..off + st]);
         off += st + patlen;
         u.extend_from_slice(srep);
@@ -439,7 +495,7 @@ fn fixed_sub(
             None => break,
         }
     }
-    Some((u, off))
+    Ok(Some((u, off)))
 }
 
 /// The TRE path, on bytes (`tre_regexecb`) or wide characters
@@ -521,22 +577,33 @@ fn perl_sub(
     rep: &mut Report,
 ) -> Result<Option<(Vec<u8>, usize)>, Fail> {
     let ns = s.len();
-    let maxrep = buffer_init(srep.len(), ns, count_subs(srep), global)?;
+    let literal_rep = !srep.contains(&b'\\');
+    let maxrep = buffer_init(srep.len(), ns, if literal_rep { 0 } else { count_subs(srep) }, global)?;
     let mut u = Vec::new();
     let (mut offset, mut nmatch, mut notbol, mut last_end) = (0usize, 0usize, false, None::<usize>);
-    let mut locs = re.locations();
+    let mut locs = if literal_rep { None } else { Some(re.locations()) };
     let rc = loop {
         if use_utf8 && offset < ns && s[offset] & 0xc0 == 0x80 {
             // after a match ending inside a character (`\C`): GNU R goes on
             // with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
             return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (gsub after '\\C')".into()));
         }
-        match re.match_at(&mut locs, s, offset, notbol)? {
-            Ok(true) => {}
-            Ok(false) => break Ok(()),
-            Err(msg) => break Err(msg),
-        }
-        let (so, eo) = locs.get(0).expect("robigo: a match");
+        let (so, eo) = if let Some(locs) = locs.as_mut() {
+            match re.match_at(locs, s, offset, notbol)? {
+                Ok(true) => locs.get(0).expect("robigo: a match"),
+                Ok(false) => break Ok(()),
+                Err(msg) => break Err(msg),
+            }
+        } else {
+            if notbol && re.notbol_matters() {
+                return Err(Fail::NotYet("PCRE2_NOTBOL with a lookbehind and '^'".into()));
+            }
+            match re.find_at(s, offset) {
+                Ok(Some(m)) => m,
+                Ok(None) => break Ok(()),
+                Err(msg) => break Err(msg),
+            }
+        };
         nmatch += 1;
         if nmatch == 1 {
             u.reserve(ns + srep.len());
@@ -545,7 +612,11 @@ fn perl_sub(
             u.extend_from_slice(&s[offset..so]);
         }
         if last_end.is_none_or(|l| eo > l) {
-            pcre_string_adj(&mut u, s, srep, &locs, use_utf8, loc);
+            if let Some(locs) = locs.as_ref() {
+                pcre_string_adj(&mut u, s, srep, locs, use_utf8, loc);
+            } else if !srep.is_empty() {
+                u.extend_from_slice(srep);
+            }
             last_end = Some(eo);
         }
         offset = eo;
@@ -656,5 +727,13 @@ mod tests {
         regmatch[..4].copy_from_slice(&m);
         string_adj(&mut t, b"abc", b"<\\1|\\2|\\0\\", &regmatch);
         assert_eq!(t, b"<b||0");
+    }
+
+    #[test]
+    fn fixed_result_len_rejects_int_max_overflow() {
+        assert_eq!(fixed_result_len(100, 1, 7, 10).unwrap(), 160);
+        // 500M occurrences expanding by +5 bytes each -> > INT_MAX
+        let err = fixed_result_len(500_000_000, 1, 6, 500_000_000).unwrap_err();
+        assert!(matches!(err, Fail::Error(m) if m == "result string is too long"));
     }
 }

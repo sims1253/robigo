@@ -2,8 +2,8 @@
 //! invert))` and `grepl`.
 
 use super::{
-    Fail, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern, pcre_exec_error,
-    strings, tre_exec, tre_fail, wide_input, wtrans,
+    Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
+    pcre_exec_error, strings, tre_exec, tre_fail, wide_input, wtrans,
 };
 use crate::attrib::{self, Attr, Attrs};
 use crate::util::as_bool2;
@@ -14,6 +14,7 @@ use robigo_text::tre::{self, Regex};
 /// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
+    FixedAlt(FixedLenAlt),
     Perl(std::rc::Rc<Pcre>),
     Tre(Regex),
 }
@@ -236,8 +237,19 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         Matcher::Tre(Regex::new(&wpat, cflags, crate::text::ctype(loc)).map_err(|e| tre_fail(e, None, rep))?)
     } else {
         let spat = pattern(p0, what, use_bytes, use_utf8, loc, rep)?;
-        if fixed || (!perl && !igcase && use_bytes && is_posix_ere_literal(&spat)) {
+        if fixed || (!igcase && use_bytes && is_posix_ere_literal(&spat)) {
+            if perl {
+                Pcre::check_jit_stack_warning(cx, rep);
+            }
             Matcher::Fixed(spat.into_owned())
+        } else if !igcase
+            && use_bytes
+            && let Some(alt) = FixedLenAlt::try_compile(&spat)
+        {
+            if perl {
+                Pcre::check_jit_stack_warning(cx, rep);
+            }
+            Matcher::FixedAlt(alt)
         } else if perl {
             Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?)
         } else {
@@ -266,6 +278,7 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         };
         ind[i] = match (&m, s.subj()) {
             (Matcher::Fixed(p), Subj::Bytes(b)) => fgrep_one(p, b, use_bytes, use_utf8, loc).is_some(),
+            (Matcher::FixedAlt(alt), Subj::Bytes(b)) => alt.is_match(b),
             (Matcher::Perl(re), Subj::Bytes(b)) => match re.is_match(b) {
                 Ok(m) => m,
                 Err(msg) => {

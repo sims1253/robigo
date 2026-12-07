@@ -1128,6 +1128,7 @@ dependencies = [
 name = "robigo-rtbuiltins"
 version = "0.0.1"
 dependencies = [
+ "memchr",
  "pcre2",
  "robigo-numerics",
  "robigo-rtcore",
