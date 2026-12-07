@@ -270,9 +270,13 @@ pub struct Hooks {
     pub exit_value: ExitValueFn,
     pub deparse: DeparseFn,
     pub encode_string: EncodeStringFn,
-    /// `R_FindSymbol`'s lookup (rtapi's table of loaded objects). Defaults
+    /// `R_FindSymbol(name, "", NULL) != NULL` (rtapi's table of loaded objects). Defaults
     /// to none found: with no table, nothing is loaded.
     pub has_native_symbol: FindSymbolFn,
+    /// Whether `path` names a built-in pure-Rust base package DLL (e.g.
+    /// `R_HOME/library/methods/libs/methods.so`) so `file.exists()` succeeds
+    /// in `library.dynam()` even when no `.so` file is present on disk.
+    pub is_builtin_dll: FindSymbolFn,
     /// The JIT routing's witness (robigo-rt's `ROBIGO_JIT_WITNESS`): a
     /// function record of the closure `callfun` was pushed while the
     /// witness watches ([`Cx::set_witness`]). Defaults to nothing.
@@ -317,6 +321,7 @@ impl Default for Hooks {
             // it is)
             encode_string: |_, b, _| b.iter().flat_map(|&c| if c == 0 { b"\\0".to_vec() } else { vec![c] }).collect(),
             has_native_symbol: |_, _| false,
+            is_builtin_dll: |_, _| false,
             witness_closure: |_, _| {},
             witness_force: |_, _, _| {},
         }
@@ -406,6 +411,13 @@ impl Cx {
     #[inline]
     pub fn has_native_symbol(&self, name: &[u8]) -> bool {
         (self.iso().hooks.get().has_native_symbol)(self, name)
+    }
+
+    /// Whether `path` names a built-in pure-Rust package DLL
+    /// ([`Hooks::is_builtin_dll`]).
+    #[inline]
+    pub fn is_builtin_dll(&self, path: &[u8]) -> bool {
+        (self.iso().hooks.get().is_builtin_dll)(self, path)
     }
 
     /// The installed hooks (to wrap or restore one).

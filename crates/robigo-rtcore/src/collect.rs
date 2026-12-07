@@ -370,4 +370,13 @@ impl Cx {
         // SAFETY: one read of the core, which calls nothing of ours.
         unsafe { self.iso().core() }.stats.clone()
     }
+
+    /// Number of moving collections completed in this isolate (0 when the
+    /// moving collector is off). Address-hashed structures compare against
+    /// this epoch to rehash after objects relocate.
+    #[inline(always)]
+    pub fn gc_move_epoch(&self) -> u64 {
+        // SAFETY: one read of the core's moving-collection counter.
+        unsafe { self.iso().core() }.moving_collections()
+    }
 }

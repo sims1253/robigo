@@ -45,6 +45,9 @@ pub struct Routine {
     pub fun: *const c_void,
     pub num_args: i32,
     pub types: Option<Box<[u32]>>,
+    /// Non-`None` for pure-Rust built-in base-package routines (`pkgs/`),
+    /// dispatched directly by `dotcode.rs` without C FFI.
+    pub rust_fn: Option<crate::pkgs::RustNativeFn>,
 }
 
 /// One interface's routines, as `R_registerRoutines` copied them.
@@ -76,6 +79,8 @@ pub struct DllInfo {
     dynamic_lookup: Cell<bool>,
     /// `forceSymbols`: its routines are not found by name alone.
     force_symbols: Cell<bool>,
+    /// Optional unload hook for built-in pure-Rust packages (`pkgs/`).
+    on_unload: Option<fn(&mut Cx)>,
     tables: RefCell<Tables>,
     /// The tables a later `R_registerRoutines` replaced: GNU R leaks them,
     /// and a lookup's result may still point into one; they go with the
@@ -94,6 +99,7 @@ impl DllInfo {
             handle,
             dynamic_lookup: Cell::new(dynamic_lookup),
             force_symbols: Cell::new(force_symbols),
+            on_unload: None,
             tables: Default::default(),
             retired: Default::default(),
             eref: Default::default(),
@@ -144,7 +150,10 @@ pub(crate) fn builtin_dll(
     external: &[(&[u8], *const c_void, i32)],
 ) -> DllInfo {
     let mk = |entries: &[(&[u8], *const c_void, i32)]| -> Routines {
-        entries.iter().map(|&(n, fun, num_args)| Routine { name: n.to_vec(), fun, num_args, types: None }).collect()
+        entries
+            .iter()
+            .map(|&(n, fun, num_args)| Routine { name: n.to_vec(), fun, num_args, types: None, rust_fn: None })
+            .collect()
     };
     let dll = DllInfo::new(name.to_owned(), path, std::ptr::null_mut(), false, true);
     *dll.tables.borrow_mut() = Tables { c: mk(c), call: mk(call), fortran: Box::default(), external: mk(external) };
@@ -209,7 +218,13 @@ pub fn loaded_dlls(cx: &Cx) -> Vec<(String, String)> {
 /// `R_init_base`), and Rdynload.c's builtins bound.
 // R: Rdynload.c:InitDynload, registration.c:R_init_base
 pub(crate) fn install(cx: &mut Cx) {
-    let call = |name: &[u8], fun: *const c_void, num_args| Routine { name: name.to_vec(), fun, num_args, types: None };
+    let call = |name: &[u8], fun: *const c_void, num_args| Routine {
+        name: name.to_vec(),
+        fun,
+        num_args,
+        types: None,
+        rust_fn: None,
+    };
     // R_registerRoutines sets useDynamicLookup from the handle; R_init_base's
     // R_useDynamicSymbols(dll, FALSE) and R_forceSymbols(dll, TRUE)
     let base = DllInfo::new("base".into(), "base".into(), std::ptr::null_mut(), false, true);
@@ -250,6 +265,7 @@ pub(crate) fn install(cx: &mut Cx) {
     cx.set_ext(robigo_rt::inspect::InspectSubtreeHook(crate::altrep::robigo_rtapi_inspect_subtree));
     let mut h = cx.hooks();
     h.has_native_symbol = has_symbol;
+    h.is_builtin_dll = is_builtin_dll;
     cx.install_hooks(h);
     cx.set_ext(robigo_rt::platform::BuiltinDllExistsHook(crate::pkgs::builtin_dll_exists));
     robigo_rt::define_builtins(
@@ -275,68 +291,8 @@ pub(crate) fn install(cx: &mut Cx) {
                 eval: 11,
                 arity: 3,
             },
-            // names.c: {"file.exists", do_fileexists, 0, 11, 1, ...}
-            // Wraps robigo_rt::platform::do_fileexists so in-process built-in
-            // base-package DLLs (e.g. tools.so) report as present to
-            // library.dynam even when the C .so is absent on disk.
-            PrimDef {
-                name: "file.exists",
-                kind: Kind::Builtin(do_fileexists_with_builtins, Inline::None),
-                eval: 11,
-                arity: 1,
-            },
         ],
     );
-}
-
-fn do_fileexists_with_builtins(
-    cx: &mut Cx,
-    call: Root<'_>,
-    args: Args<'_>,
-    env: Root<'_>,
-    out: Out<'_>,
-) -> RResult<()> {
-    let res = out.root();
-    robigo_rt::platform::do_fileexists(cx, call, args, env, out)?;
-    let file = args.root(0);
-    let n = file.bind(cx).as_vector::<Char<'_>>().map_or(0, |v| v.len());
-    let mut patch = Vec::new();
-    for i in 0..n {
-        let missing = res.bind(cx).as_vector::<robigo_rtcore::Lgl>().is_some_and(|v| v.get(i).0 == 0);
-        if !missing {
-            continue;
-        }
-        let native = {
-            let c = file.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
-            if c == cx.na_string()
-                || !(c.bytes().ends_with(b"/tools.so")
-                    || c.bytes().ends_with(b"/graphics.so")
-                    || c.bytes().ends_with(b"/grid.so"))
-            {
-                continue;
-            }
-            let Ok(nat) = robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale()) else {
-                continue;
-            };
-            nat.into_owned()
-        };
-        let expanded = robigo_rt::connections::r_expand_file_name(cx, &native)?;
-        if crate::pkgs::tools::is_tools_dll(&expanded)
-            || crate::pkgs::graphics::is_graphics_dll(&expanded)
-            || crate::pkgs::grid::is_grid_dll(&expanded)
-        {
-            patch.push(i);
-        }
-    }
-    if !patch.is_empty() {
-        // SAFETY: `res` is the freshly allocated, unshared LGLSXP vector just built by `do_fileexists`.
-        let ptr = unsafe { res.bind(cx).sexp().std_data() }.cast::<robigo_rtcore::Lgl>();
-        for i in patch {
-            // SAFETY: `i < n` and `res` has length `n`.
-            unsafe { *ptr.add(i) = robigo_rtcore::Lgl(1) };
-        }
-    }
-    Ok(())
 }
 
 // --- base's routines ----------------------------------------------------
@@ -601,6 +557,66 @@ fn has_symbol(cx: &Cx, name: &[u8]) -> bool {
     let Some(d) = cx.ext::<Dlls>() else { return false };
     let mut symbol = Found::of(SymType::Any);
     !find_symbol_in(&d.list.borrow(), name, "", &mut symbol).is_null()
+}
+
+/// Whether `path` names a built-in pure-Rust base package DLL (`pkgs/`), so
+/// `file.exists()` in `library.dynam()` succeeds even when the `.so` file is
+/// absent from `R_HOME/library/<pkg>/libs/`.
+#[cold]
+fn is_builtin_dll(_cx: &Cx, path: &[u8]) -> bool {
+    crate::pkgs::tools::is_tools_dll(path)
+        || crate::pkgs::graphics::is_graphics_dll(path)
+        || crate::pkgs::grid::is_grid_dll(path)
+        || std::str::from_utf8(path).ok().and_then(crate::pkgs::lookup_builtin_package).is_some()
+}
+
+/// Result of checking whether a resolved native symbol targets an in-process
+/// pure-Rust built-in base-package routine (`pkgs/`).
+pub(crate) enum RustDispatch {
+    /// Target is a built-in pure-Rust routine matching the requested interface,
+    /// along with its declared `num_args` and registered routine name.
+    Call(crate::pkgs::RustNativeFn, i32, Vec<u8>),
+    /// Target is a built-in pure-Rust routine from a different interface
+    /// (e.g. a `.Call` raw `NativeSymbol` passed to `.External` or `.C`);
+    /// must never fall through to C FFI.
+    WrongInterface,
+    /// Target is a regular C/Fortran native routine.
+    Foreign,
+}
+
+/// Resolve a pure-Rust built-in routine for `.Call` / `.External` / `.C` /
+/// `.Fortran`, ensuring a built-in Rust function pointer can never fall through
+/// to C FFI even via a raw `NativeSymbol` external pointer, and returning its
+/// declared arity so raw symbols are arity-checked too.
+pub(crate) fn resolve_rust_fn(cx: &Cx, symbol: &Found, fun: *const c_void, ty: SymType) -> RustDispatch {
+    if !symbol.routine.is_null() {
+        // SAFETY: `symbol.routine` points into a loaded `DllInfo`'s routine table.
+        let r = unsafe { &*symbol.routine };
+        return match r.rust_fn {
+            Some(f) if symbol.ty == ty => RustDispatch::Call(f, r.num_args, r.name.clone()),
+            Some(_) => RustDispatch::WrongInterface,
+            None => RustDispatch::Foreign,
+        };
+    }
+    // Slow path: raw `NativeSymbol` external pointer (withRegistrationInfo = FALSE).
+    let Some(d) = cx.ext::<Dlls>() else { return RustDispatch::Foreign };
+    let list = d.list.borrow();
+    for info in list.iter().rev() {
+        if info.handle.is_null() && info.name != "base" {
+            for t in [SymType::Call, SymType::External, SymType::C, SymType::Fortran] {
+                if let Some(r) = info.routines(t).iter().find(|r| r.fun == fun) {
+                    if let Some(f) = r.rust_fn {
+                        return if t == ty {
+                            RustDispatch::Call(f, r.num_args, r.name.clone())
+                        } else {
+                            RustDispatch::WrongInterface
+                        };
+                    }
+                }
+            }
+        }
+    }
+    RustDispatch::Foreign
 }
 
 /// `R_FindSymbol(name, pkg, &symbol)` for `resolveNativeRoutine`: the
@@ -1268,6 +1284,30 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else if let Some(pkg) = builtin_pkg {
             list.push(Box::new(DllInfo::new(pkg.to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
             Ok(usize::MAX)
+        } else if let Some(pkg) = crate::pkgs::lookup_builtin_package(&path) {
+            let to_routines = |entries: &[crate::pkgs::BuiltinEntry]| -> Routines {
+                entries
+                    .iter()
+                    .map(|e| Routine {
+                        name: e.name.to_vec(),
+                        fun: e.fun as *const c_void,
+                        num_args: e.num_args,
+                        types: None,
+                        rust_fn: Some(e.fun),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            };
+            let mut info = DllInfo::new(pkg.name.to_owned(), path.clone(), std::ptr::null_mut(), false, true);
+            info.on_unload = pkg.on_unload;
+            *info.tables.borrow_mut() = Tables {
+                c: Box::default(),
+                call: to_routines(pkg.call_entries),
+                fortran: Box::default(),
+                external: to_routines(pkg.ext_entries),
+            };
+            list.push(Box::new(info));
+            Ok(list.len() - 1)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
@@ -1399,6 +1439,9 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
             None => return Ok(true),
         }
     };
+    if let Some(on_unload) = info.on_unload {
+        on_unload(cx);
+    }
     if !info.handle.is_null() {
         // SAFETY: the handle dlopen gave this record, closed once; its
         // finalizers run with the environment's lock held shared, as the
@@ -1532,7 +1575,13 @@ unsafe fn copy_table<T>(
             } else {
                 None
             };
-            out.push(Routine { name: CStr::from_ptr(name(&*p)).to_bytes().to_vec(), fun, num_args, types });
+            out.push(Routine {
+                name: CStr::from_ptr(name(&*p)).to_bytes().to_vec(),
+                fun,
+                num_args,
+                types,
+                rust_fn: None,
+            });
             p = p.add(1);
         }
     }

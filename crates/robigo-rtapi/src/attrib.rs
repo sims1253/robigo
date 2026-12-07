@@ -45,7 +45,7 @@ pub(crate) fn install(cx: &mut Cx) {
 /// Helper: format a real or complex scalar as GNU R's `asChar` does, formatting
 /// only element 0 and checking the CHARSXP cache before allocating (L8).
 // R: util.c:asChar
-fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
+pub(crate) fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     let r = x.bind(cx);
     match r.sexptype() {
         CHARSXP => Ok(r.sexp()),
@@ -805,7 +805,7 @@ entry! {
 
 /// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
 // R: sort.c:sortVector
-fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<()> {
+pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<()> {
     let (ty, n, sx, is_alt) = {
         let r = x.bind(cx);
         (r.sexptype(), r.len().unwrap_or(0), r.sexp(), r.is_altrep())

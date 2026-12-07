@@ -240,6 +240,13 @@ impl Core {
         self.young.young_only
     }
 
+    /// Total collections that moved objects (young-only and full moving GCs;
+    /// stays 0 when the moving collector is disabled).
+    #[inline(always)]
+    pub fn moving_collections(&self) -> u64 {
+        self.young.collections
+    }
+
     /// Whether the collection starting now moves only the young objects;
     /// counts the moving collections. Not while the pin report watches: its
     /// scan is the full collection's.

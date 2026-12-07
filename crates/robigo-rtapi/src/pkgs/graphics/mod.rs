@@ -231,7 +231,13 @@ fn is_graphics_dll_slow(path: &[u8]) -> bool {
 /// `init.c:R_init_graphics(DllInfo *dll)`.
 // R: init.c:R_init_graphics
 pub(crate) fn init(cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
-    let r = |name: &[u8], fun: *const c_void, num_args| Routine { name: name.to_vec(), fun, num_args, types: None };
+    let r = |name: &[u8], fun: *const c_void, num_args| Routine {
+        name: name.to_vec(),
+        fun,
+        num_args,
+        types: None,
+        rust_fn: None,
+    };
     let call_entries = Box::new([
         r(b"C_contourDef", robigo_graphics_C_contourDef as *const c_void, 0),
         r(b"C_StemLeaf", robigo_graphics_C_StemLeaf as *const c_void, 4),

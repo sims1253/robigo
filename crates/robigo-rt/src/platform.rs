@@ -499,7 +499,9 @@ pub fn do_fileexists(
             // documented to report FALSE for paths too long after expansion
             Some(p) if p.len() <= R_PATH_MAX => {
                 let expanded = crate::connections::r_expand_file_name(cx, &p)?;
-                stat_ok(&expanded) || cx.ext::<BuiltinDllExistsHook>().is_some_and(|h| (h.0)(cx, &expanded))
+                stat_ok(&expanded)
+                    || cx.is_builtin_dll(&expanded)
+                    || cx.ext::<BuiltinDllExistsHook>().is_some_and(|h| (h.0)(cx, &expanded))
             }
             _ => false,
         };
