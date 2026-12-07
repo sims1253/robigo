@@ -1655,6 +1655,9 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
             let nil = cx.nil().sexp();
+            // Re-bind from `a.op`: `check_in_call` above may have allocated and
+            // triggered moving GC, invalidating the earlier raw `f`.
+            let f = a.op.bind(cx).sexp();
             if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
                 set_closure_srcref(cx, a.op);
             }

@@ -6477,8 +6477,16 @@ pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8]) -> RResult<()> {
     let err = with_conn(cx, n, |c| {
         if c.push_back_len() > 0 {
             if c.c.pos_push_back > 0 {
-                c.push_back.pop();
+                let pos = c.c.pos_push_back as usize;
+                let rem =
+                    c.push_back.pop().map(|top| top.as_bytes().get(pos..).unwrap_or(&[]).to_vec()).unwrap_or_default();
                 c.sync_push_back();
+                if !rem.is_empty() {
+                    let mut merged = Vec::with_capacity(bytes.len() + rem.len());
+                    merged.extend_from_slice(bytes);
+                    merged.extend_from_slice(&rem);
+                    return c.push_back_line(&merged, false).err();
+                }
             }
             let (body, nl) = match bytes.strip_suffix(b"\n") {
                 Some(b) => (b, true),

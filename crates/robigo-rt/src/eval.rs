@@ -1491,8 +1491,16 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                         let res = (|| -> RResult<()> {
                             for i in 0..n {
                                 if let Some(srs) = srcrefs {
+                                    // R: eval.c:getSrcref — only INTSXP of length >= 6 is a valid srcref
                                     let sr = match srs.bind(cx).view() {
-                                        View::List(v) if i < v.len() => v.get(i),
+                                        View::List(v) if i < v.len() => {
+                                            let e = v.get(i);
+                                            if e.sexptype() == INTSXP && e.len().is_some_and(|n| n >= 6) {
+                                                e
+                                            } else {
+                                                cx.nil()
+                                            }
+                                        }
                                         _ => cx.nil(),
                                     };
                                     cx.set_srcref(sr);

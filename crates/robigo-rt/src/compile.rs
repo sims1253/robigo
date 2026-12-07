@@ -4159,7 +4159,12 @@ impl<'g> Comp<'g> {
                             self.cur_srcref = sref;
                             let mut ins = Ins::new(Op::SetSrcref);
                             ins.g = 1;
-                            ins.e = sref.map_or(0, |sr| self.k(sr) + 1);
+                            ins.e = sref.map_or(0, |sr| {
+                                self.k(sr).checked_add(1).unwrap_or_else(|| {
+                                    self.too_large.get_or_insert("a code object of more than 65535 constants");
+                                    0
+                                })
+                            });
                             self.emit(ins);
                         }
                         if i + 1 == n {

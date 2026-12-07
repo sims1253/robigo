@@ -274,10 +274,10 @@ if pkg-config --exists cairo pangocairo 2>/dev/null; then
       "${cairo_defs[@]}" -DHAVE_CAIRO_SVG=1 -DHAVE_CAIRO_PDF=1 -DHAVE_CAIRO_PS=1 ${bmp_defs[@]+"${bmp_defs[@]}"} \
       "${headers[@]/#/-I}" -I"$src/src/include" -I"$tmp/include" -I"$src/src/main" \
       -I"$src/src/modules/X11" -I"$lib/grDevices/src/cairo" \
-      "${cairo_cflags[@]}" ${bmp_cflags[@]+"${bmp_cflags[@]}"} \
+      ${cairo_cflags[@]+"${cairo_cflags[@]}"} ${bmp_cflags[@]+"${bmp_cflags[@]}"} \
       -c "$f" -o "$tmp/build/cairo/$(basename "$f" .c).o"
   done
-  "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} "${cairo_libs[@]}" -lm
+  "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
   printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
 fi
 # graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
