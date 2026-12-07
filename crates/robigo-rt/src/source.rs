@@ -625,7 +625,6 @@ fn attach_parse_data(cx: &mut Cx, read: &[u8], srcfile: Root<'_>) -> RResult<()>
 #[cold]
 #[inline(never)]
 pub fn do_edit(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RResult<()> {
-    use std::io::Write as _;
     cx.scope(|cx, s| {
         // Unpack pairlist (x, fn, title, ed) — checkArity == 4
         let mut items = Vec::with_capacity(4);
@@ -636,6 +635,17 @@ pub fn do_edit(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RRe
                 cur = c.cdr();
             }
         }
+        do_edit_args(cx, call, &items, out)
+    })
+}
+
+/// Pure-Rust entry point for `utils:::C_edit` (`.External2(C_edit, x, fn, title, ed)`).
+// R: edit.c:do_edit
+#[cold]
+#[inline(never)]
+pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+    use std::io::Write as _;
+    cx.scope(|cx, s| {
         if items.len() != 4 {
             return Err(
                 cx.error_call(Some(call), &format!("{} arguments passed to 'edit' which requires 4", items.len()))

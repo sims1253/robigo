@@ -632,10 +632,10 @@ fn dataviewer(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, 
     Err(cx.error("X11 is not available"))
 }
 
-// R: stubs.c:edit
+// R: stubs.c:edit -> main/edit.c:do_edit
 #[cold]
-fn edit(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "edit"))
+fn edit(cx: &mut Cx, call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    robigo_rt::source::do_edit_args(cx, call, args, out)
 }
 
 // R: stubs.c:fileedit
