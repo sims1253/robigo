@@ -73,49 +73,13 @@ pub(crate) unsafe fn find_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef>
 }
 
 /// The slot binding `sym` in frame `f`, if bound (any kind but unbound).
-/// Skips unbound slots so duplicate-tagged frames (from `eval(expr, list(...))`)
-/// expose the next binding after `rm()`.
 ///
 /// # Safety
 /// As for [`find_slot`].
 #[inline]
 pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
-    // SAFETY: the caller's contract. Duplicate keys only exist in unhashed
-    // overflow-only frames created by `define_eval_bindings` (`capacity == 0`),
-    // and only matter after an earlier duplicate was removed (`UNBOUND`).
-    unsafe {
-        let s = find_slot(f, sym, nil)?;
-        if s.kind() != UNBOUND {
-            return Some(s);
-        }
-        find_bound_overflow_dup(f, sym, nil)
-    }
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn find_bound_overflow_dup(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
-    // SAFETY: `f` is a live slot frame; `b` is either `nil` or a live overflow block.
-    unsafe {
-        if capacity(f) != 0 {
-            return None;
-        }
-        let b = get(f, OFF_OVERFLOW);
-        if b == nil {
-            return None;
-        }
-        let want = sym.addr() as u64;
-        let n = counter(b) as usize;
-        let mut k = b.as_ptr().add(OFF_SLOTS + SLOT_KEY) as *const u64;
-        for index in 0..n {
-            let w = *k;
-            if w & !KIND_MASK == want && (w & KIND_MASK) != UNBOUND {
-                return Some(SlotRef { owner: b, index });
-            }
-            k = k.add(SLOT_SIZE / 8);
-        }
-        None
-    }
+    // SAFETY: the caller's contract.
+    unsafe { find_slot(f, sym, nil).filter(|s| s.kind() != UNBOUND) }
 }
 
 /// The next definition stamp of frame `f`, advancing it. Stamps only

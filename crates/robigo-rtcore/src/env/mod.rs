@@ -2665,6 +2665,12 @@ impl Cx {
                             promise::retire_arg(iso, sl);
                         }
                         frame::unbind(sl, iso.unbound);
+                        // Unkey removed slots in unhashed overflow-only frames
+                        // (`define_eval_bindings`) so `find_slot` skips them
+                        // and exposes any shadowed duplicate tag behind them.
+                        if sl.owner != r && layout::capacity(r) == 0 {
+                            sl.set_key(Sexp::NULL, UNBOUND);
+                        }
                         if was_caller {
                             frame::release_caller(r, iso.nil);
                         }
