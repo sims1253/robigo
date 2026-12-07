@@ -403,7 +403,8 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
         if mv.sexptype() == STRSXP && len > 1 {
             crate::text::mark_icu_used(cx);
         }
-        match is_unsorted(mv, strictly, cx.na_string(), cx.locale(), cx.icu_override()) {
+        let custom = cx.icu_collator();
+        match is_unsorted(mv, strictly, cx.na_string(), cx.locale(), cx.icu_override(), custom.as_deref()) {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
             Err(e) => Err(e.raise(cx, call)),
         }
