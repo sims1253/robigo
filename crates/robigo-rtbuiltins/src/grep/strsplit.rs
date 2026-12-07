@@ -63,7 +63,7 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             let xi = xv.get(0);
             if xi != cx.na_string() && xi.is_ascii() && xi.bytes().len() < 4096 {
                 let have_bytes = xi.enc() == Encoding::Bytes || (!tv.is_empty() && tv.get(0).enc() == Encoding::Bytes);
-                let enc = if use_bytes { bytes_new(have_bytes) } else { Encoding::Native };
+                let enc = bytes_new(have_bytes);
                 let has_names = attrib::names(x.bind(cx)).is_some();
                 cx.build(out, |cx| {
                     let b = strings(x.bind(cx)).get(0).bytes();

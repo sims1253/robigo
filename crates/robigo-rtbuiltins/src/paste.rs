@@ -190,14 +190,8 @@ pub fn do_paste<const CODE: u8>(
                             }
                             buf.extend_from_slice(ch.bytes());
                         }
-                        let enc = if all_ascii {
-                            Encoding::Native
-                        } else if any_utf8 {
-                            Encoding::Utf8
-                        } else {
-                            Encoding::Native
-                        };
-                        let ch = cx.mk_char(&buf, enc)?;
+                        let enc = if any_utf8 { Encoding::Utf8 } else { Encoding::Native };
+                        let ch = cx.mk_char_joined(&buf, all_ascii, enc)?;
                         let mut v = cx.alloc_vector::<Char<'_>>(1)?;
                         v.set(0, ch);
                         Ok(v.finish().into())

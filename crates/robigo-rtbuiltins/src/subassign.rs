@@ -143,12 +143,13 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     cx.scope(|cx, s| {
         if cx.grow_in_place(x, newlen) {
             if attrib::has_attrib(x.bind(cx)) {
-                if let Some(nm) = attrib::get_sym(cx, x.bind(cx), RSym::Names) {
+                let had_names_attr = attrib::get_sym(cx, x.bind(cx), RSym::Names).is_some();
+                if let Some(nm) = get_names(x.bind(cx)) {
                     let nr = s.root(cx, nm);
                     let o = s.out(cx);
                     let nn = o.root();
                     enlarge_names(cx, nr, len, newlen, o)?;
-                    if nn.bind(cx) != nr.bind(cx) {
+                    if !had_names_attr || nn.bind(cx) != nr.bind(cx) {
                         let sym = install_sym(cx, s, b"names")?;
                         cx.install_attrib(x, sym, nn)?;
                     }
@@ -209,23 +210,19 @@ fn enlarge_names(cx: &mut Cx, names: Root<'_>, len: usize, newlen: usize, out: O
     }
     cx.scope(|cx, s| {
         let nr = if is_alt {
-            let r = s.capture(cx, |cx, o| cx.altrep_to_std_vec(names, false, o))?;
-            if let Some(a) = names.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP) {
-                let ar = s.root(cx, a);
-                let dup_a = s.capture(cx, |cx, o| cx.shallow_duplicate(ar, o))?;
-                cx.set_attrib_list(r, dup_a);
-            }
-            if names.bind(cx).is_object() {
-                cx.set_object_bit(r, true);
-            }
-            if names.bind(cx).is_s4() {
-                cx.set_s4_bit(r, true);
-            }
-            r
+            s.capture(cx, |cx, o| materialize_altrep_keep_meta(cx, names, false, o))?
         } else {
             s.root(cx, names.bind(cx))
         };
         if cx.grow_names_in_place(nr, newlen) {
+            if attrib::has_attrib(nr.bind(cx)) {
+                for (sym_id, name) in [(RSym::Dim, &b"dim"[..]), (RSym::DimNames, &b"dimnames"[..])] {
+                    if attrib::get_sym(cx, nr.bind(cx), sym_id).is_some() {
+                        let sym = install_sym(cx, s, name)?;
+                        cx.remove_attrib(nr, sym)?;
+                    }
+                }
+            }
             out.set(cx, nr.bind(cx));
             return Ok(());
         }
@@ -623,23 +620,31 @@ fn vector_assign_dispatch(
 
 #[cold]
 #[inline(never)]
+fn materialize_altrep_keep_meta(cx: &mut Cx, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let r = s.capture(cx, |cx, o| cx.altrep_to_std_vec(x, deep, o))?;
+        if let Some(a) = x.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP) {
+            let ar = s.root(cx, a);
+            let dup_a = s.capture(cx, |cx, o| cx.shallow_duplicate(ar, o))?;
+            cx.set_attrib_list(r, dup_a);
+        }
+        if x.bind(cx).is_object() {
+            cx.set_object_bit(r, true);
+        }
+        if x.bind(cx).is_s4() {
+            cx.set_s4_bit(r, true);
+        }
+        out.set(cx, r.bind(cx));
+        Ok(())
+    })
+}
+
+#[cold]
+#[inline(never)]
 fn delete_list_elements_assign(cx: &mut Cx, x: Root<'_>, idx: &Subscript) -> RResult<()> {
     cx.scope(|cx, sc| {
         if x.bind(cx).is_package_altrep() {
-            let o = sc.out(cx);
-            let r = o.root();
-            cx.altrep_to_std_vec(x, true, o)?;
-            if let Some(a) = x.bind(cx).attrib().filter(|a| a.sexptype() != NILSXP) {
-                let ar = sc.root(cx, a);
-                let dup_a = sc.capture(cx, |cx, o| cx.duplicate(ar, o))?;
-                cx.set_attrib_list(r, dup_a);
-            }
-            if x.bind(cx).is_object() {
-                cx.set_object_bit(r, true);
-            }
-            if x.bind(cx).is_s4() {
-                cx.set_s4_bit(r, true);
-            }
+            let r = sc.capture(cx, |cx, o| materialize_altrep_keep_meta(cx, x, true, o))?;
             x.replace_from(cx, r);
         }
         let o = sc.out(cx);
@@ -661,7 +666,7 @@ fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newn
         let names = if has {
             let nm = sc.root(cx, attrib::names(x.bind(cx)).unwrap());
             if nm.bind(cx).is_package_altrep() {
-                sc.capture(cx, |cx, o| cx.altrep_to_std_vec(nm, false, o))?
+                sc.capture(cx, |cx, o| materialize_altrep_keep_meta(cx, nm, false, o))?
             } else {
                 nm
             }
@@ -1239,7 +1244,7 @@ pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root
         let dim_val = attrib::get_sym(cx, x.bind(cx), RSym::Dim);
         let dims = match dim_val {
             None => None,
-            Some(d) if d.sexptype() == INTSXP => d.as_ints().map(|s| s.to_vec()),
+            Some(d) if d.sexptype() == INTSXP => d.std_or_expanded_ints().map(|s| s.to_vec()),
             Some(_) => return Err(cx.error("improper dimensions")),
         };
         let ndims = dims.as_ref().map_or(0, |d| d.len());
