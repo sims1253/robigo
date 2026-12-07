@@ -553,35 +553,38 @@ fn object_size(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, 
     cx.build(out, |cx| Ok(cx.alloc_copy(&[sz])?.finish().into()))
 }
 
-// ---- sockets & internet/stubs not_yet delegates --------------------------
+// ---- sockets & internet delegates (sock.c -> src/main/internet.c) --------
 
 #[cold]
-fn sockconnect(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rsockconnect"))
+fn sockconnect(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_connect(cx, args[0], args[1], out)
 }
 #[cold]
-fn sockread(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rsockread"))
+fn sockread(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_read(cx, args[0], args[1], out)
 }
 #[cold]
-fn sockclose(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rsockclose"))
+fn sockclose(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_close(cx, args[0], out)
 }
 #[cold]
-fn sockopen(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "make.socket / Rsockopen"))
+fn sockopen(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_open(cx, args[0], out)
 }
 #[cold]
-fn socklisten(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rsocklisten"))
+fn socklisten(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_listen(cx, args[0], out)
 }
 #[cold]
-fn sockwrite(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "Rsockwrite"))
+fn sockwrite(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::internet::rsock_write(cx, args[0], args[1], out)
 }
 #[cold]
-fn download(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
-    Err(not_yet(cx, "download.file"))
+fn download(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let arg = |i: usize| args.get(i).copied().unwrap_or_else(|| s.root(cx, cx.nil()));
+        crate::internet::do_rdownload_args(cx, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), out)
+    })
 }
 #[cold]
 fn unzip(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
