@@ -105,6 +105,8 @@ size_t Rf_utf8toucs(wchar_t *wc, const char *s);
 size_t Rf_utf8towcs(wchar_t *wc, const char *s, size_t n);
 size_t Rf_ucstoutf8(char *s, const unsigned int wc);
 Rboolean Rf_mbcsValid(const char *str);
+Rboolean Rf_utf8Valid(const char *str);
+#define utf8Valid Rf_utf8Valid
 const char *Rf_translateCharFP(SEXP);
 extern const char *locale2charset(const char *);
 

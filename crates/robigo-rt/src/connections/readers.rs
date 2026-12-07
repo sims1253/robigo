@@ -162,6 +162,7 @@ fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResu
         match with_conn(cx, ncon, |c| read_line(c, &mut buf, skip_nul, ours))? {
             Ok(ch) => return Ok((buf, ch)),
             Err(FgetcErr::Msg(m)) => return Err(cx.error(&m)),
+            Err(FgetcErr::Warn(m)) => cx.warning(&m)?,
             Err(FgetcErr::Need) => {
                 if let Err(m) = drive_need(cx, ncon)? {
                     return Err(cx.error(&m));

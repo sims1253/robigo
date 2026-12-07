@@ -235,7 +235,7 @@ fn apply_closure_in<const EXEC: bool>(
         });
         if let Err(e) = r {
             if cx.exit_info(&e).kind == ExitKind::Exec {
-                return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise.then_some(arglist), res);
+                return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise.then_some(arglist), res, None);
             }
             cx.end_call(newrho, false);
             return Err(e);

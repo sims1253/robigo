@@ -753,9 +753,10 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     // GNU R does between its comparisons is observable)
     let mut collate_err = None;
     let icu_ov = cx.icu_override();
+    let custom = cx.icu_collator();
     let mut cmp = |a: robigo_text::Str<'_>, b: robigo_text::Str<'_>| -> std::cmp::Ordering {
         crate::text::mark_icu_used(cx);
-        match crate::text::scollate_with(a, b, loc, icu_ov) {
+        match crate::text::scollate_custom(a, b, loc, icu_ov, custom.as_deref()) {
             Ok(o) => o,
             Err(e) => {
                 collate_err.get_or_insert(e);
@@ -1117,17 +1118,19 @@ pub fn do_pmin<const CODE: i32>(
                 let na = cx.na_string();
                 let first = parts[0].as_vector::<Char<'_>>().unwrap();
                 let mut ra: Vec<Char<'_>> = (0..len).map(|i| first.get(i % first.len())).collect();
+                let custom = cx.icu_collator();
                 for p in &parts[1..] {
                     let r = p.as_vector::<Char<'_>>().unwrap();
                     for (i, slot) in ra.iter_mut().enumerate() {
                         let (tmp, t2) = (r.get(i % r.len()), *slot);
                         let better = t2 != na && tmp != na && tmp != t2 && {
                             crate::text::mark_icu_used(cx);
-                            match crate::text::scollate_with(
+                            match crate::text::scollate_custom(
                                 crate::coerce::text(tmp),
                                 crate::coerce::text(t2),
                                 loc,
                                 cx.icu_override(),
+                                custom.as_deref(),
                             ) {
                                 Ok(o) => {
                                     o == if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }

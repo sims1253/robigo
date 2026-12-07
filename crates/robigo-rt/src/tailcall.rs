@@ -216,12 +216,19 @@ pub(crate) fn landed<const EXEC: bool>(
     newrho: Root<'_>,
     unpromise: Option<Root<'_>>,
     res: Root<'_>,
+    debug_exit: Option<(Root<'_>, Root<'_>)>,
 ) -> RResult<()> {
     cx.scope(|cx, s| {
         // the continuation, one slot for the whole loop
         let o = s.out(cx);
         let val = o.root();
         cx.resolve_exit(e, Some(o));
+        if let Some((call, rho)) = debug_exit
+            && let Err(err) = crate::debug::debug_exit_closure(cx, call, rho)
+        {
+            cx.end_call(newrho, false);
+            return Err(err);
+        }
         cx.cleanup_envir(newrho, Some(val));
         cx.end_call(newrho, true);
         if let Some(l) = unpromise {

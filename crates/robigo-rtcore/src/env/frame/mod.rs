@@ -118,6 +118,17 @@ pub(crate) unsafe fn bind(f: Sexp, s: SlotRef, sym: Sexp, v: Sexp, nil: Sexp) {
     // the key can change to VALUE before its `val` is stored.
     unsafe {
         let stamp = next_stamp(f, nil);
+        bind_with_stamp(s, sym, v, stamp);
+    }
+}
+
+/// Bind the unbound slot `s` to `v` with an explicit definition stamp.
+///
+/// # Safety
+/// `s` belongs to a live slot frame, is unbound and keyed by `sym`, and `v` is live.
+pub(crate) unsafe fn bind_with_stamp(s: SlotRef, sym: Sexp, v: Sexp, stamp: u32) {
+    // SAFETY: the caller's contract.
+    unsafe {
         s.set_meta(stamp as u64);
         s.set_key(sym, VALUE);
         s.store_val(v);

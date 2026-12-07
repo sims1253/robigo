@@ -72,6 +72,8 @@ pub enum IcuCollate {
     Ascii,
     /// Collation turned off (`icuSetCollate(locale = "none")`).
     None,
+    /// Open system ICU collator (tailored locale or modified attributes).
+    Custom,
 }
 
 impl Default for Locale {
@@ -194,8 +196,10 @@ pub struct Isolate {
     /// (docs/g3.md §3, "What a collection marks", item 1). Derived `Trace`,
     /// so a root added here is traced or does not compile.
     roots: UnsafeCell<Roots>,
-    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`).
+    /// Per-isolate ICU collation state (`NotInUse`, `Default`, `Ascii`, `None`, `Custom`).
     pub(crate) icu_collate: Cell<IcuCollate>,
+    /// Open system ICU collator when `icu_collate == Custom`.
+    pub(crate) icu_collator: std::cell::RefCell<Option<std::rc::Rc<crate::icu::Collator>>>,
     /// True after `icuSetCollate(locale = ...)` explicitly chose ICU or C
     /// collation, overriding the startup environment (`LC_ALL`/`LC_COLLATE`).
     pub(crate) icu_override: Cell<bool>,
@@ -958,7 +962,24 @@ impl Cx {
 
     /// Set the per-isolate ICU collation mode.
     pub fn set_icu_collate(&mut self, mode: IcuCollate) {
+        if mode != IcuCollate::Custom {
+            *self.iso().icu_collator.borrow_mut() = None;
+        }
         self.iso().icu_collate.set(mode);
+    }
+
+    /// The open custom system ICU collator, if any (`None` on the default fast path).
+    #[inline]
+    pub fn icu_collator(&self) -> Option<std::rc::Rc<crate::icu::Collator>> {
+        if self.iso().icu_collate.get() == IcuCollate::Custom { self.iso().icu_collator.borrow().clone() } else { None }
+    }
+
+    /// Install an open custom system ICU collator and switch mode to `Custom`.
+    #[cold]
+    #[inline(never)]
+    pub fn set_icu_collator(&mut self, coll: crate::icu::Collator) {
+        *self.iso().icu_collator.borrow_mut() = Some(std::rc::Rc::new(coll));
+        self.iso().icu_collate.set(IcuCollate::Custom);
     }
 
     /// Whether `icuSetCollate(locale = ...)` explicitly overrode startup collation.
@@ -1792,6 +1813,7 @@ impl OwnedIsolate {
             locale: Cell::new(opts.locale),
             locale_names: Default::default(),
             icu_collate: Cell::new(IcuCollate::NotInUse),
+            icu_collator: Default::default(),
             icu_override: Cell::new(false),
             seq_recycle_warned: Cell::new(false),
             cpoly_relstp: Cell::new(0.0),

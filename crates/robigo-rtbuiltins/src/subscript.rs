@@ -614,14 +614,51 @@ pub(crate) fn logical_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
     Ok(out)
 }
 
-/// `negativeSubscript(s, ns, nx, call)`: the positions not excluded.
+/// `negativeSubscript(s, ns, nx, call)`: allocate the logical mask through the
+/// R allocator (matching GNU R's `allocVector(LGLSXP, nx)` OOM behavior) and
+/// return the positions not excluded.
 // R: subscript.c:negativeSubscript
-fn negative_subscript(excluded: impl Iterator<Item = usize>, nx: usize) -> Vec<i64> {
-    let mut keep = vec![true; nx];
-    for i in excluded {
-        keep[i] = false;
-    }
-    (0..nx).filter(|&i| keep[i]).map(|i| i as i64 + 1).collect()
+#[cold]
+#[inline(never)]
+fn negative_subscript_cx(cx: &mut Cx, s: Root<'_>, nx: usize) -> RResult<Vec<i64>> {
+    use robigo_rtcore::Lgl;
+    cx.scope(|cx, sc| {
+        let mask_out = sc.out(cx);
+        let mask = mask_out.root();
+        cx.build(mask_out, |cx| {
+            let mut v = cx.alloc_with(nx, |_| Lgl(1))?;
+            let mask_slice = v.as_mut_slice();
+            match s.bind(cx).view() {
+                View::Int(ps) => {
+                    for i in 0..ps.len() {
+                        let ix = ps.get(i);
+                        if ix != 0 && ix != NA_INTEGER && (-ix) as usize <= nx {
+                            mask_slice[(-ix) as usize - 1] = Lgl(0);
+                        }
+                    }
+                }
+                View::Real(ps) => {
+                    for i in 0..ps.len() {
+                        let dx = ps.get(i);
+                        if dx.is_finite() && dx <= -1.0 && -dx < nx as f64 + 1.0 {
+                            mask_slice[(-dx - 1.0) as usize] = Lgl(0);
+                        }
+                    }
+                }
+                _ => unreachable!("negative_subscript_cx"),
+            }
+            Ok(v.finish().into())
+        })?;
+        let slice = mask.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap();
+        let count = slice.iter().filter(|l| l.0 != 0).count();
+        let mut out = Vec::with_capacity(count);
+        for (i, l) in slice.iter().enumerate() {
+            if l.0 != 0 {
+                out.push(i as i64 + 1);
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// `integerSubscript(s, ns, nx, &stretch, call, x)`.
@@ -650,8 +687,7 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
     }
     if neg {
         if max == 0 && !isna {
-            let ex = ps.iter().filter(|&&ix| ix != 0 && ix != NA_INTEGER && (-ix) as usize <= nx);
-            Ok(negative_subscript(ex.map(|&ix| (-ix) as usize - 1), nx))
+            Err(IntErr::Negative)
         } else {
             Err(IntErr::Msg("only 0's may be mixed with negative subscripts".into()))
         }
@@ -661,11 +697,13 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
 }
 
 /// An integer or real subscript's failure: GNU R's out-of-bounds condition
-/// (`ECALL_OutOfBounds`), or a message.
+/// (`ECALL_OutOfBounds`), negative subscript (handled via R allocator), or a message.
 pub enum IntErr {
     /// The largest position, past the end (`ECALL_OutOfBounds(x, -1, max,
     /// call)`).
     OutOfBounds(f64),
+    /// Negative subscript: allocate `LGLSXP(nx)` mask via the R allocator.
+    Negative,
     Msg(SubErr),
 }
 
@@ -693,8 +731,7 @@ fn real_subscript(ps: &[f64], nx: usize, stretch: &mut usize) -> Result<Vec<i64>
     }
     if min <= -1.0 {
         if max < 1.0 && !isna {
-            let ex = ps.iter().filter(|&&dx| dx.is_finite() && dx <= -1.0 && -dx < nx as f64 + 1.0);
-            Ok(negative_subscript(ex.map(|&dx| (-dx - 1.0) as usize), nx))
+            Err(IntErr::Negative)
         } else {
             Err(IntErr::Msg("only 0's may be mixed with negative subscripts".into()))
         }
@@ -974,6 +1011,8 @@ fn make_subscript_with_nx(
         BoundsName(usize),
         /// either `x` or `s` is a package ALTREP vector
         PackageAltrep,
+        /// negative subscript mask allocation through R's allocator
+        Negative(usize),
     }
     let r = {
         let cx = &*cx;
@@ -992,8 +1031,13 @@ fn make_subscript_with_nx(
             let nx = known_nx.unwrap_or_else(|| xv.len().unwrap_or(0));
             match sv.view() {
                 // the simple index: no copy (an attribute does not matter here)
-                View::Int(v) if v.len() == 1 && v.get(0) > 0 && v.get(0) as usize <= nx => {
-                    Ok(Subscript::one(v.get(0) as i64))
+                View::Int(v) if v.len() == 1 && v.get(0) > 0 && (v.get(0) as usize <= nx || can_stretch) => {
+                    let ix = v.get(0) as usize;
+                    let mut r = Subscript::one(ix as i64);
+                    if ix > nx {
+                        r.stretch = ix;
+                    }
+                    Ok(r)
                 }
                 View::Real(v) if v.len() == 1 && v.get(0) >= 1.0 && v.get(0) <= nx as f64 => {
                     Ok(Subscript::one(v.get(0) as i64))
@@ -1016,6 +1060,7 @@ fn make_subscript_with_nx(
                             Ok(r)
                         }
                         Err(IntErr::OutOfBounds(max)) => Err(E::Bounds(max)),
+                        Err(IntErr::Negative) => Err(E::Negative(nx)),
                         Err(IntErr::Msg(m)) => Err(E::Msg(m)),
                     }
                 }
@@ -1028,6 +1073,7 @@ fn make_subscript_with_nx(
                             Ok(r)
                         }
                         Err(IntErr::OutOfBounds(max)) => Err(E::Bounds(max)),
+                        Err(IntErr::Negative) => Err(E::Negative(nx)),
                         Err(IntErr::Msg(m)) => Err(E::Msg(m)),
                     }
                 }
@@ -1055,6 +1101,7 @@ fn make_subscript_with_nx(
         Err(E::Bounds(max)) => Err(out_of_bounds(cx, call, x, -1, Sindex::Real(max), None)),
         Err(E::BoundsName(i)) => Err(out_of_bounds(cx, call, x, -1, Sindex::StrElt(s, i), None)),
         Err(E::PackageAltrep) => make_subscript_package_altrep(cx, x, s, can_stretch, call),
+        Err(E::Negative(nx)) => Ok(Subscript::many(negative_subscript_cx(cx, s, nx)?)),
     }
 }
 
@@ -1075,6 +1122,7 @@ pub fn array_subscript(
         Msg(SubErr),
         Bounds(f64),
         BoundsName(usize),
+        Negative,
     }
     let nd = dims[dim].max(0) as usize;
     let sv = s.bind(cx);
@@ -1084,6 +1132,7 @@ pub fn array_subscript(
     let int = |ps: &[i32]| {
         integer_subscript(ps, nd, &mut 0).map_err(|e| match e {
             IntErr::OutOfBounds(max) => E::Bounds(max),
+            IntErr::Negative => E::Negative,
             IntErr::Msg(m) => E::Msg(m),
         })
     };
@@ -1163,6 +1212,7 @@ pub fn array_subscript(
         Err(E::Bounds(max)) => Err(out_of_bounds(cx, call, x, -1, Sindex::Real(max), None)),
         // stringSubscript's ECALL_OutOfBoundsCHAR(x, dim, ...)
         Err(E::BoundsName(i)) => Err(out_of_bounds(cx, call, x, dim as i32, Sindex::StrElt(s, i), None)),
+        Err(E::Negative) => negative_subscript_cx(cx, s, nd),
     }
 }
 

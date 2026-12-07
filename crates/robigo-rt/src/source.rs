@@ -92,20 +92,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             // with n, R_ParseConn reads no further than the n-th expression,
             // and a syntax error no further than its token: what this read
             // takes past that is given back (a file's)
-            let partial = wasopen && num != i32::MIN && num >= 0;
-            let give_back = wasopen && crate::connections::is_file(cx, ifile)?;
-            // (the give-back seeks the file and restores a held character:
-            // a pushback cannot be given back so)
-            if partial && crate::connections::has_push_back(cx, ifile)? {
-                return Err(cx.error(
-                    "robigo: parse(n = ) from an open connection with pushed-back input is not implemented yet",
-                ));
-            }
-            if partial && !crate::connections::is_file(cx, ifile)? {
-                return Err(
-                    cx.error("robigo: parse(n = ) from an open connection that is not a file is not implemented yet")
-                );
-            }
             if !wasopen && !crate::connections::open(cx, ifile)? {
                 return Err(cx.error("cannot open the connection"));
             }
@@ -113,9 +99,19 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 if !crate::connections::flags(cx, ifile)?.canread {
                     return Err(cx.error("cannot read from this connection"));
                 }
+                let is_file = crate::connections::is_file(cx, ifile)?;
+                let has_inconv = crate::connections::has_inconv(cx, ifile)?;
+                let has_pb = crate::connections::has_push_back(cx, ifile)?;
+                if has_inconv || has_pb || !is_file {
+                    let num = if num == i32::MIN { -1 } else { num };
+                    return parse_conn_demand(cx, ifile, wasopen, known_utf8, num, &srcname, srcfile, out);
+                }
+                let give_back = wasopen;
+                let snap = if give_back { crate::connections::snapshot_buff(cx, ifile)? } else { None };
                 // what Rconn_fgetc gives before the stream (a held
                 // character), then the stream with its line ends mapped
                 let (given, raw) = crate::connections::read_to_end(cx, ifile)?;
+                let raw_saved = if snap.is_some() { raw.clone() } else { Vec::new() };
                 let raw_len = raw.len();
                 let (mapped, line_ends) = map_line_ends(raw);
                 let given_len = given.len();
@@ -133,7 +129,16 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     src.push(b'\n');
                 }
                 let num = if num == i32::MIN { -1 } else { num };
-                let conn = give_back.then_some(ConnRead { ifile, read, given: given_len, raw_len, line_ends });
+                let conn = give_back.then_some(ConnRead {
+                    ifile,
+                    read,
+                    given: given_len,
+                    raw_len,
+                    line_ends,
+                    raw: raw_saved,
+                    snap,
+                    demand: false,
+                });
                 parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, out)
             })();
             if !wasopen {
@@ -164,6 +169,81 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+/// Read a connection on demand (line by line through `conn_fgetc`) for
+/// non-file, encoded, or pushed-back connections, stopping as soon as `num`
+/// expressions are complete or a syntax error is reached.
+// R: gram.y:R_ParseConn, con_getc
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn parse_conn_demand(
+    cx: &mut Cx,
+    ifile: i32,
+    wasopen: bool,
+    known_utf8: bool,
+    num: i32,
+    srcname: &str,
+    srcfile: Option<Root<'_>>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let limit = if num < 0 { usize::MAX } else { num as usize };
+    if limit == 0 {
+        return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, out);
+    }
+    let incremental = limit != usize::MAX || wasopen;
+    let mut src = Vec::new();
+    let mut read = 0usize;
+    loop {
+        match crate::connections::read_line_demand(cx, ifile, incremental)? {
+            Some(line) => {
+                src.extend_from_slice(&line);
+                read = src.len();
+                if incremental {
+                    let text = robigo_syntax::lexable(&src);
+                    let source = robigo_syntax::Source::new(&text, &src).known_to_be_utf8(known_utf8);
+                    let arena = robigo_syntax::Arena::new();
+                    match robigo_syntax::parser::Parser::new(&arena, source).and_then(|mut p| p.program_n(limit)) {
+                        Ok(exprs) if exprs.len() >= limit => {
+                            // If we stopped at `;` (not `\n`), only accept if `;` was an actual
+                            // statement-terminating token (not inside a `# ...;` comment).
+                            let terminated = src.ends_with(b"\n")
+                                || robigo_syntax::lexer::Lexer::new(source).lex().ok().is_some_and(|l| {
+                                    l.toks
+                                        .iter()
+                                        .rev()
+                                        .find(|t| !matches!(t.tok, robigo_syntax::lexer::Tok::Eof))
+                                        .is_some_and(|t| matches!(t.tok, robigo_syntax::lexer::Tok::Semi))
+                                });
+                            if terminated {
+                                break;
+                            }
+                        }
+                        Err(e) if !e.incomplete => break,
+                        _ => {}
+                    }
+                }
+            }
+            None => {
+                if !src.is_empty() && !src.ends_with(b"\n") {
+                    src.push(b'\n');
+                }
+                break;
+            }
+        }
+    }
+    let conn = wasopen.then_some(ConnRead {
+        ifile,
+        read,
+        given: 0,
+        raw_len: 0,
+        line_ends: None,
+        raw: Vec::new(),
+        snap: None,
+        demand: true,
+    });
+    parse_text(cx, &src, known_utf8, num, srcname, srcfile, conn, out)
+}
+
 /// What a parse read from an open file connection: the first `read` bytes
 /// of its text, of which the first `given` are what Rconn_fgetc gave
 /// before the stream (a held character) and the rest came from the
@@ -175,6 +255,9 @@ struct ConnRead {
     given: usize,
     raw_len: usize,
     line_ends: Option<LineEnds>,
+    raw: Vec<u8>,
+    snap: Option<crate::connections::FileBuffSnap>,
+    demand: bool,
 }
 
 /// [`map_line_ends`]'s record of each byte of its result: `behind[i]`
@@ -374,9 +457,15 @@ fn parse_text(
     // R: gram.y:R_ParseConn, con_getc
     let give_back = |cx: &mut Cx, consumed: usize| -> RResult<bool> {
         match &conn {
+            Some(c) if c.demand => {
+                if consumed < c.read {
+                    crate::connections::push_unread_bytes(cx, c.ifile, &src[consumed..c.read])?;
+                }
+                Ok(true)
+            }
             Some(c) => match c.rest(src, consumed) {
-                Some((0, None)) => Ok(true),
-                Some((k, held)) => crate::connections::unread(cx, c.ifile, k, held),
+                Some((0, None)) if c.snap.is_none() => Ok(true),
+                Some((k, held)) => crate::connections::unread(cx, c.ifile, k, held, &c.raw, c.snap.as_ref()),
                 None => Ok(false),
             },
             None => Ok(true),
@@ -455,8 +544,305 @@ fn parse_text(
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)
+            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)?;
+            attach_parse_data(cx, read, f)?;
+            Ok(())
         }
         None => crate::reader::lower_all(cx, &exprs, known_utf8, out),
     }
+}
+
+/// R: gram.y:finalizeData — attach `parseData` to `srcfile` when
+/// `getOption("keep.parse.data")` is TRUE.
+#[cold]
+#[inline(never)]
+fn attach_parse_data(cx: &mut Cx, read: &[u8], srcfile: Root<'_>) -> RResult<()> {
+    if srcfile.bind(cx).sexptype() != ENVSXP {
+        return Ok(());
+    }
+    let keep = cx.scope(|cx, s| -> RResult<i32> {
+        let opt = robigo_rtbuiltins::options::get_option(cx, s, b"keep.parse.data")?;
+        Ok(robigo_rtbuiltins::coerce::vector::as_logical(cx, opt.bind(cx)))
+    })?;
+    if keep != 1 {
+        return Ok(());
+    }
+    let src_str = String::from_utf8_lossy(read);
+    let records = match robigo_syntax::parse_data::record_parse_data(&src_str) {
+        Ok(r) => r,
+        Err(msg) => return Err(cx.error(&msg)),
+    };
+    let n = records.len();
+    let mut data = Vec::with_capacity(n * 8);
+    for r in &records {
+        data.extend([
+            r.line1 as i32,
+            r.col1 as i32,
+            r.line2 as i32,
+            r.col2 as i32,
+            i32::from(r.terminal()),
+            r.token as i32,
+            r.id as i32,
+            r.parent,
+        ]);
+    }
+    cx.scope(|cx, s| {
+        let obj = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_copy(&data)?;
+                let dim = cx.alloc_copy(&[8i32, n as i32])?.finish();
+                let mut toks = cx.alloc_vector::<Char<'_>>(n)?;
+                let mut texts = cx.alloc_vector::<Char<'_>>(n)?;
+                let enc =
+                    if cx.locale().utf8 { robigo_rtcore::Encoding::Utf8 } else { robigo_rtcore::Encoding::Native };
+                for (i, r) in records.iter().enumerate() {
+                    toks.set(i, cx.mk_char(r.token_name().as_bytes(), robigo_rtcore::Encoding::Native)?);
+                    let t_enc = if r.text.is_ascii() { robigo_rtcore::Encoding::Native } else { enc };
+                    texts.set(i, cx.mk_char(r.text.as_bytes(), t_enc)?);
+                }
+                let mut cls = cx.alloc_vector::<Char<'_>>(1)?;
+                cls.set(0, cx.mk_char(b"parseData", robigo_rtcore::Encoding::Native)?);
+                let mut a = robigo_rtbuiltins::attrib::Attrs::new();
+                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Dim), value: dim.into() });
+                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"tokens")?, value: toks.finish().into() });
+                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"text")?, value: texts.finish().into() });
+                a.install(robigo_rtbuiltins::attrib::Attr {
+                    tag: cx.sym(robigo_rtcore::RSym::Class),
+                    value: cls.finish().into(),
+                });
+                a.apply(cx, &mut v)?;
+                v.set_object(true);
+                Ok(v.finish().into())
+            })
+        })?;
+        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"parseData")?.into())))?;
+        cx.define_var(sym, obj, srcfile)
+    })
+}
+
+/// `do_edit(call, op, args, rho)` (`src/main/edit.c`; called via `.External2(C_edit, ...)`).
+// R: edit.c:do_edit
+#[cold]
+#[inline(never)]
+pub fn do_edit(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        // Unpack pairlist (x, fn, title, ed) — checkArity == 4
+        let mut items = Vec::with_capacity(4);
+        {
+            let mut cur = args.bind(cx);
+            while let Some(c) = cur.as_cons() {
+                items.push(s.root(cx, c.car()));
+                cur = c.cdr();
+            }
+        }
+        do_edit_args(cx, call, &items, out)
+    })
+}
+
+/// Pure-Rust entry point for `utils:::C_edit` (`.External2(C_edit, x, fn, title, ed)`).
+// R: edit.c:do_edit
+#[cold]
+#[inline(never)]
+pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_>) -> RResult<()> {
+    use std::io::Write as _;
+    cx.scope(|cx, s| {
+        if items.len() != 4 {
+            return Err(
+                cx.error_call(Some(call), &format!("{} arguments passed to 'edit' which requires 4", items.len()))
+            );
+        }
+        let (x, fn_arg, _title, ed_arg) = (items[0], items[1], items[2], items[3]);
+        let envir = {
+            let xv = x.bind(cx);
+            if xv.sexptype() == CLOSXP {
+                match xv.view() {
+                    robigo_rtcore::View::Closure(cl) => s.root(cx, cl.env()),
+                    _ => s.root(cx, cx.nil()),
+                }
+            } else {
+                s.root(cx, cx.nil())
+            }
+        };
+        let fn_str = {
+            let fv = fn_arg.bind(cx);
+            if fv.sexptype() != STRSXP || fv.len().unwrap_or(0) == 0 {
+                return Err(cx.error("invalid argument to edit()"));
+            }
+            let c = fv.as_vector::<Char<'_>>().unwrap().get(0);
+            String::from_utf8_lossy(c.bytes()).into_owned()
+        };
+        let filename = if !fn_str.is_empty() {
+            fn_str
+        } else {
+            let td = cx
+                .temp_dir()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+            format!("{td}/Redit.R")
+        };
+        let expanded = expand_tilde_path(&filename);
+        if x.bind(cx) != cx.nil() {
+            let mut f =
+                std::fs::File::create(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file"))?;
+            // R: edit.c:124: deparse1(x, 0, FORSOURCING) where FORSOURCING = 95
+            const FORSOURCING: i32 = 95;
+            let dep = crate::deparse::deparse1(cx, x.bind(cx), false, FORSOURCING)
+                .map_err(|e| cx.error_call(Some(call), &e))?;
+            for line in dep.lines {
+                f.write_all(&line)
+                    .and_then(|()| f.write_all(b"\n"))
+                    .map_err(|_| cx.error_call(Some(call), "unable to open file"))?;
+            }
+        }
+        let cmd = {
+            let ev = ed_arg.bind(cx);
+            if ev.sexptype() != STRSXP || ev.len().unwrap_or(0) == 0 {
+                return Err(cx.error_call(Some(call), "argument 'editor' type not valid"));
+            }
+            let c = ev.as_vector::<Char<'_>>().unwrap().get(0);
+            String::from_utf8_lossy(c.bytes()).into_owned()
+        };
+        if cmd.is_empty() {
+            return Err(cx.error_call(Some(call), "argument 'editor' is not set"));
+        }
+        let editcmd = format!("'{cmd}' '{filename}'");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&editcmd)
+            .status()
+            .map_err(|_| cx.error_call(Some(call), &format!("problem with running editor {cmd}")))?;
+        if !status.success() {
+            return Err(cx.error_call(Some(call), &format!("problem with running editor {cmd}")));
+        }
+        // R: edit.c:176-186
+        let keep_source = robigo_rtbuiltins::options::get_option(cx, s, b"keep.source")
+            .map(|opt| robigo_rtbuiltins::coerce::vector::as_logical(cx, opt.bind(cx)))
+            .unwrap_or(0);
+        let srcfile = if keep_source == 1 {
+            let base = s.root(cx, cx.base_env());
+            let read_lines_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"readLines")?.into())))?;
+            let path_s = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                    v.set(0, cx.mk_char(expanded.as_bytes(), robigo_rtcore::Encoding::Native)?);
+                    Ok(v.finish().into())
+                })
+            })?;
+            let rl_call = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let tail = cx.cons(path_s.bind(cx), cx.nil())?;
+                    cx.lcons(read_lines_sym.bind(cx), tail)
+                })
+            })?;
+            let lines = s.capture(cx, |cx, o| crate::eval::eval(cx, rl_call, base, o))?;
+            let sfc_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"srcfilecopy")?.into())))?;
+            let tmp_s = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                    v.set(0, cx.mk_char(b"<tmp>", robigo_rtcore::Encoding::Native)?);
+                    Ok(v.finish().into())
+                })
+            })?;
+            let sfc_call = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let t2 = cx.cons(lines.bind(cx), cx.nil())?;
+                    let t1 = cx.cons(tmp_s.bind(cx), t2)?;
+                    cx.lcons(sfc_sym.bind(cx), t1)
+                })
+            })?;
+            Some(s.capture(cx, |cx, o| crate::eval::eval(cx, sfc_call, base, o))?)
+        } else {
+            None
+        };
+        let bytes = std::fs::read(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file to read"))?;
+        let (mut src, _) = map_line_ends(bytes);
+        if !src.is_empty() && !src.ends_with(b"\n") {
+            src.push(b'\n');
+        }
+        let known_utf8 = cx.locale().utf8;
+        let text = robigo_syntax::lexable(&src);
+        let source = robigo_syntax::Source::new(&text, &src).known_to_be_utf8(known_utf8);
+        let arena = robigo_syntax::Arena::new();
+        let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
+            Ok(l) => {
+                let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, &src) } else { Vec::new() };
+                (l.warnings, m, l.line_directives)
+            }
+            Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
+        };
+        let mut frontier = None;
+        let parsed =
+            robigo_syntax::parser::Parser::new(&arena, source).and_then(|mut p| match p.program_n(usize::MAX) {
+                Ok(exprs) => Ok(exprs),
+                Err(e) => {
+                    frontier = Some(p.error_frontier());
+                    Err(e)
+                }
+            });
+        let exprs = match parsed {
+            Ok(exprs) => {
+                for w in &warnings {
+                    cx.warning(&w.message)?;
+                }
+                exprs
+            }
+            Err(e) => {
+                let upto = if e.incomplete { usize::MAX } else { frontier.unwrap_or(e.offset) };
+                for w in warnings.iter().filter(|w| (w.at as usize) <= upto) {
+                    cx.warning(&w.message)?;
+                }
+                if matches!(e.style, robigo_syntax::ErrorStyle::Condition) {
+                    let at = frontier.unwrap_or(e.offset).max(e.offset);
+                    let f = crate::reader::error_filename(cx, &src, known_utf8, srcfile, &in_string, &directives, at);
+                    return Err(crate::parse_cond::signal(cx, source, &e, &String::from_utf8_lossy(&f)));
+                }
+                let line = src[..e.offset.min(src.len())].iter().filter(|&&b| b == b'\n').count() + 1;
+                return Err(cx.error_call(
+                    Some(call),
+                    &format!("{} occurred on line {}\n use a command like\n x <- edit()\n to recover", e.message, line),
+                ));
+            }
+        };
+        let parsed_exprs = s.capture(cx, |cx, o| match srcfile {
+            Some(f) => {
+                let dirs = &directives[..directives.partition_point(|d| d.at <= src.len())];
+                crate::reader::lower_all_src(cx, &src, &exprs, known_utf8, f, &in_string[..src.len()], dirs, o)?;
+                attach_parse_data(cx, &src, f)
+            }
+            None => crate::reader::lower_all(cx, &exprs, known_utf8, o),
+        })?;
+        // R: edit.c:200-208: evaluate each expression in R_GlobalEnv
+        let global = s.root(cx, cx.global_env());
+        let n = parsed_exprs.bind(cx).len().unwrap_or(0);
+        let result = s.root(cx, cx.nil());
+        for j in 0..n {
+            let ej = match parsed_exprs.bind(cx).view() {
+                robigo_rtcore::View::Expr(v) => s.root(cx, v.get(j)),
+                _ => unreachable!("robigo: expression vector"),
+            };
+            let val = s.capture(cx, |cx, o| crate::eval::eval(cx, ej, global, o))?;
+            result.replace_from(cx, val);
+        }
+        // R: edit.c:209-210: if (TYPEOF(x) == CLOSXP && envir != R_NilValue) SET_CLOENV(x, envir)
+        if result.bind(cx).sexptype() == CLOSXP && envir.bind(cx) != cx.nil() {
+            let f = result.bind(cx).sexp();
+            // SAFETY: `f` is a rooted CLOSXP, `envir` is a rooted ENVSXP.
+            #[allow(unsafe_code)]
+            unsafe {
+                crate::jit::decompile(cx, f);
+                f.set_tag(envir.bind(cx).sexp());
+            }
+        }
+        out.set(cx, result.bind(cx));
+        Ok(())
+    })
+}
+
+fn expand_tilde_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
+    }
+    p.to_string()
 }

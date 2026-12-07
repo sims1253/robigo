@@ -1748,6 +1748,11 @@ impl LocaleNames {
         LocaleNames { names: vec![b"C".to_vec(); CATEGORIES.len()] }
     }
 
+    /// The `LC_COLLATE` category name.
+    pub fn collate(&self) -> &[u8] {
+        &self.names[libc::LC_COLLATE as usize]
+    }
+
     /// `setlocale(cat, NULL)`: the category's name; for `LC_ALL` the one
     /// name when every category has it, else glibc's composite
     /// `LC_CTYPE=...;LC_NUMERIC=...;...`.

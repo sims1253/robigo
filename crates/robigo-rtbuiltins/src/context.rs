@@ -22,13 +22,23 @@ fn frame_ref<'g>(cx: &'g Cx, f: Frame<'g>) -> Ref<'g> {
     }
 }
 
-/// `getCallWithSrcref(cptr)`: a copy of the record's call (robigo-rt keeps
-/// no srcrefs, so none is attached), written to `out`.
+/// `getCallWithSrcref(cptr)`: a copy of the record's call with its saved
+/// `srcref` attached (when non-NULL), written to `out`.
 // R: context.c:getCallWithSrcref
 fn call_of(cx: &mut Cx, id: ContextId, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
-        let c = s.root(cx, cx.context(id).expect("robigo: a record on the chain").call());
-        cx.shallow_duplicate(c, out)
+        let (c, sr) = {
+            let ctx = cx.context(id).expect("robigo: a record on the chain");
+            (s.root(cx, ctx.call()), s.root(cx, ctx.srcref()))
+        };
+        let res = out.root();
+        cx.shallow_duplicate(c, out)?;
+        if sr.bind(cx) != cx.nil() {
+            let sr_dup = s.capture(cx, |cx, o| cx.duplicate(sr, o))?;
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"srcref")?.into())))?;
+            cx.install_attrib(res, sym, sr_dup)?;
+        }
+        Ok(())
     })
 }
 

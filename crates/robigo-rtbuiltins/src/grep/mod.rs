@@ -655,6 +655,210 @@ struct PcreCache {
 
 const PCRE_CACHE_CAP: usize = 32;
 
+/// Rewrite a non-UTF-8 byte-mode PCRE2 pattern into an ASCII-safe PCRE2
+/// pattern (escaping bytes >= 0x80 as `\xHH`) while recording an offset map
+/// back to the original pattern for compile error reporting.
+#[cold]
+#[inline(never)]
+fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(pattern.len() * 2);
+    let mut map = Vec::with_capacity(pattern.len() * 2);
+    let mut i = 0;
+    let mut in_quote = false;
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut negation_seen = false;
+    let mut in_line_comment = false;
+    let mut in_paren_comment = false;
+    let mut extended = false;
+    let mut paren_ext: Vec<bool> = Vec::new();
+    while i < pattern.len() {
+        let b = pattern[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            if b < 0x80 {
+                out.push(b as char);
+                map.push(i);
+            } else {
+                let start = out.len();
+                let _ = write!(out, "\\x{b:02x}");
+                map.resize(map.len() + (out.len() - start), i);
+            }
+            i += 1;
+            continue;
+        }
+        if in_paren_comment {
+            if b == b')' {
+                in_paren_comment = false;
+            }
+            if b < 0x80 {
+                out.push(b as char);
+                map.push(i);
+            } else {
+                let start = out.len();
+                let _ = write!(out, "\\x{b:02x}");
+                map.resize(map.len() + (out.len() - start), i);
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            if b == b'\\' && i + 1 < pattern.len() && pattern[i + 1] == b'E' {
+                out.push_str("\\E");
+                map.push(i);
+                map.push(i + 1);
+                in_quote = false;
+                i += 2;
+                continue;
+            }
+            if b < 0x80 {
+                out.push(b as char);
+                map.push(i);
+            } else {
+                let start = out.len();
+                let _ = write!(out, "\\E\\x{b:02x}\\Q");
+                map.resize(map.len() + (out.len() - start), i);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < pattern.len() {
+            let next = pattern[i + 1];
+            class_start = false;
+            if next == b'Q' && !in_class {
+                out.push_str("\\Q");
+                map.push(i);
+                map.push(i + 1);
+                in_quote = true;
+                i += 2;
+                continue;
+            }
+            if next >= 0x80 {
+                let start = out.len();
+                let _ = write!(out, "\\x{next:02x}");
+                map.resize(map.len() + (out.len() - start), i);
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            out.push(next as char);
+            map.push(i);
+            map.push(i + 1);
+            i += 2;
+            continue;
+        }
+        if in_class {
+            // POSIX bracket class `[:name:]`: consume verbatim so its closing
+            // `]` is not mistaken for the end of the outer class.
+            if b == b'[' && pattern.get(i + 1) == Some(&b':') {
+                let mut j = i + 2;
+                while j + 1 < pattern.len() && !(pattern[j] == b':' && pattern[j + 1] == b']') {
+                    j += 1;
+                }
+                if j + 1 < pattern.len() {
+                    for k in i..=j + 1 {
+                        let bk = pattern[k];
+                        if bk < 0x80 {
+                            out.push(bk as char);
+                            map.push(k);
+                        } else {
+                            let start = out.len();
+                            let _ = write!(out, "\\x{bk:02x}");
+                            map.resize(map.len() + (out.len() - start), k);
+                        }
+                    }
+                    class_start = false;
+                    i = j + 2;
+                    continue;
+                }
+            }
+            if b == b']' && !class_start {
+                in_class = false;
+            } else if b == b'^' && class_start && !negation_seen {
+                negation_seen = true;
+            } else {
+                class_start = false;
+            }
+        } else {
+            match b {
+                b'#' if extended => {
+                    in_line_comment = true;
+                }
+                b'[' => {
+                    in_class = true;
+                    class_start = true;
+                    negation_seen = false;
+                }
+                b'(' => {
+                    if i + 2 < pattern.len() && pattern[i + 1] == b'?' && pattern[i + 2] == b'#' {
+                        out.push_str("(?#");
+                        map.extend_from_slice(&[i, i + 1, i + 2]);
+                        in_paren_comment = true;
+                        i += 3;
+                        continue;
+                    }
+                    paren_ext.push(extended);
+                    if i + 2 < pattern.len() && pattern[i + 1] == b'?' {
+                        let mut j = i + 2;
+                        let mut neg = false;
+                        let mut next_ext = extended;
+                        while j < pattern.len()
+                            && matches!(
+                                pattern[j],
+                                b'i' | b'm' | b's' | b'x' | b'J' | b'U' | b'n' | b'a' | b'd' | b'u' | b'-' | b'^'
+                            )
+                        {
+                            match pattern[j] {
+                                b'-' => neg = true,
+                                b'^' => {
+                                    neg = false;
+                                    next_ext = false;
+                                }
+                                b'x' => next_ext = !neg,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if j < pattern.len() && (pattern[j] == b')' || pattern[j] == b':') {
+                            extended = next_ext;
+                            if pattern[j] == b')' {
+                                // Standalone option setting `(?x)`: consume through `)` immediately
+                                // so its closing `)` does not pop an enclosing group's saved state.
+                                paren_ext.pop();
+                                for k in i..=j {
+                                    out.push(pattern[k] as char);
+                                    map.push(k);
+                                }
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                b')' => {
+                    if let Some(prev) = paren_ext.pop() {
+                        extended = prev;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if b < 0x80 {
+            out.push(b as char);
+            map.push(i);
+        } else {
+            let start = out.len();
+            let _ = write!(out, "\\x{b:02x}");
+            map.resize(map.len() + (out.len() - start), i);
+        }
+        i += 1;
+    }
+    (out, map)
+}
+
 impl Pcre {
     /// Like [`Pcre::prepare`], reusing a per-isolate cached compiled pattern
     /// when available.
@@ -709,8 +913,16 @@ impl Pcre {
         loc: Locale,
         rep: &mut Report,
     ) -> Result<Pcre, Fail> {
-        let Ok(pat) = std::str::from_utf8(pattern) else {
-            return Err(Fail::NotYet("a PCRE pattern that is not valid UTF-8".into()));
+        let encoded;
+        let (pat, off_map): (&str, Option<&[usize]>) = match std::str::from_utf8(pattern) {
+            Ok(s) => (s, None),
+            Err(_) if !use_utf8 => {
+                encoded = encode_pcre_byte_pattern(pattern);
+                (&encoded.0, Some(&encoded.1))
+            }
+            Err(_) => {
+                return Err(Fail::NotYet("a PCRE pattern that is not valid UTF-8".into()));
+            }
         };
         let (stack, invalid) = jit_stack_size();
         let build = |jit: bool| {
@@ -736,7 +948,12 @@ impl Pcre {
                 build(false).expect("robigo: compiled once")
             }
             Err(e) => {
-                let off = e.offset().unwrap_or(0).min(pattern.len());
+                let raw_off = e.offset().unwrap_or(0);
+                let off = match off_map {
+                    Some(map) => map.get(raw_off).copied().unwrap_or(pattern.len()),
+                    None => raw_off,
+                }
+                .min(pattern.len());
                 rep.warn(format!(
                     "PCRE pattern compilation error\n\t'{}'\n\tat '{}'\n",
                     pcre_message(&e),

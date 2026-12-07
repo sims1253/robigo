@@ -738,8 +738,7 @@ pub fn do_url(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
             Conn::new("file", rest, mode, Imp::File(FileConn { fp: None, rpos: 0, wpos: 0, last_was_write: false }));
         con.set_blocking(block != 0);
         con.set_encname(&enc);
-        con.reencode = !enc.is_empty() && enc != "native.enc";
-        con.set_canseek(!con.reencode);
+        con.set_canseek(enc.is_empty() || enc == "native.enc");
         publish(cx, ncon, con, "file", out)?;
         if !open.is_empty() {
             checked_open(cx, ncon)?;
@@ -765,7 +764,6 @@ pub fn do_url(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     con.set_canwrite(false);
     con.set_blocking(block != 0);
     con.set_encname(&enc);
-    con.reencode = !enc.is_empty() && enc != "native.enc";
     publish(cx, ncon, con, "url", out)?;
     if !open.is_empty() {
         checked_open(cx, ncon)?;

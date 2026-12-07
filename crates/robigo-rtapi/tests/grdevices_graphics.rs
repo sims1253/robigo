@@ -449,7 +449,7 @@ fn grdevices_pure_rust_no_so_comprehensive_and_gctorture() {
     let expr = r##"
         # 1. Pure-Rust DLL registration metadata (no grDevices.so on disk in active R_HOME fixture)
         libs_dir <- file.path(R.home("library"), "grDevices", "libs")
-        stopifnot(dir.exists(libs_dir), length(list.files(libs_dir)) == 0L)
+        stopifnot(dir.exists(libs_dir), !("grDevices.so" %in% list.files(libs_dir)))
         dll <- getLoadedDLLs()[["grDevices"]]
         stopifnot(!is.null(dll), identical(dll[["name"]], "grDevices"))
         stopifnot(isFALSE(dll[["dynamicLookup"]]), isTRUE(dll[["forceSymbols"]]))

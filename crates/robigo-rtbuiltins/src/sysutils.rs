@@ -1079,6 +1079,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let (status, stdout, timed_out) = if timeout > 0 {
         let mut command = std::process::Command::new("/bin/sh");
         command
+            .arg0("sh")
             .arg("-c")
             .arg(OsStr::from_bytes(&cmd))
             .env_clear()
@@ -1209,6 +1210,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     } else if intern != 0 {
         let mut command = std::process::Command::new("/bin/sh");
         command
+            .arg0("sh")
             .arg("-c")
             .arg(OsStr::from_bytes(&cmd))
             .env_clear()
@@ -1226,7 +1228,7 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         (raw_status(output.status, true), output.stdout, false)
     } else {
         let mut command = std::process::Command::new("/bin/sh");
-        command.arg("-c").arg(OsStr::from_bytes(&cmd)).env_clear().envs(env_snap);
+        command.arg0("sh").arg("-c").arg(OsStr::from_bytes(&cmd)).env_clear().envs(env_snap);
         if use_pg_no_timeout {
             command.stdin(std::process::Stdio::null()).process_group(0);
         }

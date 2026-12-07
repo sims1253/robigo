@@ -6,7 +6,7 @@
 use robigo_rtcore::Cx;
 use std::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use std::collections::HashSet;
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 
 pub(crate) const MAX_PALETTE_SIZE: usize = 1024;
 
@@ -34,6 +34,11 @@ pub(crate) struct GrDevicesState {
     pub col_buf: UnsafeCell<[u8; 10]>,
     /// Cached Cairo DLL initialization status: 0 = uninitialized, -1 = failed, 1 = loaded.
     pub cairo_init: Cell<c_int>,
+    /// Resolved function pointers from `cairo.so` (`in_Cairo`, `in_CairoVersion`, `in_PangoVersion`, `in_CairoFT`).
+    pub cairo_dev: Cell<*const c_void>,
+    pub cairo_version: Cell<*const c_void>,
+    pub pango_version: Cell<*const c_void>,
+    pub cairo_ft: Cell<*const c_void>,
     /// Reference-counted active Type1 and CID fonts currently used by open PS/PDF devices.
     /// Each open device inserts its device id + font name so closing removes only its entries.
     pub active_fonts: RefCell<HashSet<(usize, ActiveFontKey)>>,
@@ -51,6 +56,10 @@ impl GrDevicesState {
             palette0: RefCell::new(palette0),
             col_buf: UnsafeCell::new([0u8; 10]),
             cairo_init: Cell::new(0),
+            cairo_dev: Cell::new(std::ptr::null()),
+            cairo_version: Cell::new(std::ptr::null()),
+            pango_version: Cell::new(std::ptr::null()),
+            cairo_ft: Cell::new(std::ptr::null()),
             active_fonts: RefCell::new(HashSet::new()),
             next_device_id: Cell::new(1),
         }

@@ -679,6 +679,8 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     }
     // R: ssort(STRING_PTR(ans), count) uses Scollate
     let loc = cx.locale();
+    let icu_ov = cx.icu_override();
+    let custom = cx.icu_collator();
     let mut sort_err = None;
     found.sort_by(|a, b| {
         if sort_err.is_some() {
@@ -686,7 +688,7 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         }
         let sa = robigo_text::Str::new(a, robigo_text::Enc::Native);
         let sb = robigo_text::Str::new(b, robigo_text::Enc::Native);
-        match crate::text::scollate(sa, sb, loc) {
+        match crate::text::scollate_custom(sa, sb, loc, icu_ov, custom.as_deref()) {
             Ok(ord) => ord,
             Err(e) => {
                 sort_err = Some(e);
@@ -953,10 +955,21 @@ pub fn do_capabilities_x11(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
 pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("capabilities", true).check_arity(cx, call, args)?;
     let long_double = size_of::<robigo_numerics::ldouble::LDouble>() > size_of::<f64>();
+    let (has_cairo, has_jpeg, has_png, has_tiff) = std::env::var_os("R_HOME")
+        .map(|h| {
+            let dir = std::path::Path::new(&h).join("library/grDevices/libs");
+            if !dir.join("cairo.so").exists() {
+                return (false, false, false, false);
+            }
+            let caps = std::fs::read_to_string(dir.join("cairo.caps")).unwrap_or_default();
+            let has = |name: &str| caps.lines().any(|l| l == name);
+            (true, has("jpeg"), has("png"), has("tiff"))
+        })
+        .unwrap_or((false, false, false, false));
     let caps: [(&[u8], bool); 19] = [
-        (b"jpeg", false),
-        (b"png", false),
-        (b"tiff", false),
+        (b"jpeg", has_jpeg),
+        (b"png", has_png),
+        (b"tiff", has_tiff),
         (b"tcltk", false),
         (b"X11", false),
         (b"aqua", false),
@@ -969,7 +982,7 @@ pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         (b"NLS", false),
         (b"Rprof", false),
         (b"profmem", false),
-        (b"cairo", false),
+        (b"cairo", has_cairo),
         (b"ICU", true),
         (b"long.double", long_double),
         (b"libcurl", false),

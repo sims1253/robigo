@@ -1652,6 +1652,15 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             } else {
                 code.bind(cx).sexp()
             };
+            // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
+            // (context entry already saved the caller's srcref and pops restore it).
+            let nil = cx.nil().sexp();
+            // Re-bind from `a.op`: `check_in_call` above may have allocated and
+            // triggered moving GC, invalidating the earlier raw `f`.
+            let f = a.op.bind(cx).sexp();
+            if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
+                set_closure_srcref(cx, a.op);
+            }
             // (a scalar may come back unboxed when compiled code made
             // the call: its register takes it so)
             vm::exec(cx, c, newrho.bind(cx).sexp(), slot, true, a.caller.is_some())
@@ -1697,6 +1706,21 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
     Ok(())
 }
 
+/// Cold path for setting `R_Srcref` on closure entry when either the closure
+/// has attributes (possibly `srcref`) or the caller's `R_Srcref` is non-NULL.
+// R: eval.c:2355
+#[cold]
+#[inline(never)]
+fn set_closure_srcref(cx: &mut Cx, op: Root<'_>) {
+    let op_ref = op.bind(cx);
+    let op_sr = if robigo_rtbuiltins::attrib::has_attrib(op_ref) {
+        robigo_rtbuiltins::attrib::get_value(op_ref, b"srcref").unwrap_or_else(|| cx.nil())
+    } else {
+        cx.nil()
+    };
+    cx.set_srcref(op_sr);
+}
+
 /// The exit `e` left the call's record: an `Exec` or `Tailcall` that
 /// landed there (`applyClosure`'s `handle_exec_continuation`, run by
 /// [`crate::tailcall::landed`]), or a jump past the call, for which GNU R's
@@ -1713,7 +1737,7 @@ fn call_left<const EXEC: bool>(
     res: Root<'_>,
 ) -> RResult<()> {
     if cx.exit_info(&e).kind == robigo_rtcore::ExitKind::Exec {
-        return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise, res);
+        return crate::tailcall::landed::<EXEC>(cx, e, newrho, unpromise, res, None);
     }
     // a jump past the call: GNU R's cleanup does not run
     cx.end_call(newrho, false);
@@ -2943,7 +2967,11 @@ fn apply_in_debug<const GENERIC: bool, const EXEC: bool>(
         st.end_early(cx, newrho);
         if let Err(e) = r {
             let l = if a.unpromise && matches!(src, Source::List) { arglist } else { None };
-            return call_left::<EXEC>(cx, e, newrho, l, res);
+            if cx.exit_info(&e).kind == robigo_rtcore::ExitKind::Exec {
+                return crate::tailcall::landed::<EXEC>(cx, e, newrho, l, res, Some((a.call, a.rho)));
+            }
+            cx.end_call(newrho, false);
+            return Err(e);
         }
         crate::debug::debug_exit_closure(cx, a.call, a.rho)?;
         let nil = cx.nil().sexp();

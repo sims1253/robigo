@@ -187,13 +187,19 @@ impl<'g> Strings<'g> {
                 owned(v.len(), Box::new(move |b, i| lgl_string(v[i].0).map(|s| b.extend_from_slice(s)).is_some()))
             }
             View::Int(v) => {
-                let v = v.as_slice().unwrap();
-                owned(v.len(), Box::new(move |b, i| int_string(b, v[i])))
+                if let Some(s) = v.dataptr_or_null() {
+                    owned(s.len(), Box::new(move |b, i| int_string(b, s[i])))
+                } else {
+                    owned(v.len(), Box::new(move |b, i| int_string(b, v.get(i))))
+                }
             }
             View::Real(v) => {
-                let v = v.as_slice().unwrap();
                 let dec = cx.out_dec();
-                owned(v.len(), Box::new(move |b, i| real_string(b, v[i], &dec)))
+                if let Some(s) = v.dataptr_or_null() {
+                    owned(s.len(), Box::new(move |b, i| real_string(b, s[i], &dec)))
+                } else {
+                    owned(v.len(), Box::new(move |b, i| real_string(b, v.get(i), &dec)))
+                }
             }
             View::Raw(v) => {
                 let v = v.as_slice().unwrap();

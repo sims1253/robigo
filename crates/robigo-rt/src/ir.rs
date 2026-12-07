@@ -212,6 +212,11 @@ pub enum Op {
     Move,
     /// Set `R_Visible` to `g != 0`.
     SetVis,
+    /// Statement srcref tracking for `{` blocks (`do_begin`):
+    /// `g == 0`: save `R_Srcref` into register `a`;
+    /// `g == 1`: set `R_Srcref` to `consts[e - 1]` (or `R_NilValue` if `e == 0`);
+    /// `g == 2`: restore `R_Srcref` from register `b`.
+    SetSrcref,
     /// No operation (an evaluation point with nothing else to do).
     Nop,
     /// `a <- eval(consts[e])` for a constant `eval` treats specially (a

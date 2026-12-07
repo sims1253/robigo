@@ -415,8 +415,10 @@ fn all_options<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, call: Root<'_>, l: 
         })
     })?;
     let mut idx: Vec<usize> = (0..names.len()).collect();
-    let (na, loc, icu_ov) = (cx.na_string(), cx.locale(), cx.icu_override());
-    if let Err(e) = crate::sort::order_vector1(&mut idx, names_v.bind(cx), true, false, na, loc, icu_ov) {
+    let (na, loc, icu_ov, custom) = (cx.na_string(), cx.locale(), cx.icu_override(), cx.icu_collator());
+    if let Err(e) =
+        crate::sort::order_vector1(&mut idx, names_v.bind(cx), true, false, na, loc, icu_ov, custom.as_deref())
+    {
         return Err(e.raise(cx, call));
     }
     cx.build(out, |cx| {

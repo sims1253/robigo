@@ -142,6 +142,12 @@ pub(crate) fn call_str2col_str(cx: &mut Cx, s: &str) -> RResult<c_uint> {
 }
 
 entry! {
+    /// `Rf_RGBpar(x, i)` = `Rf_RGBpar3(x, i, R_RGB(255, 255, 255))`.
+    // R: colors.c:RGBpar
+    [2] fn Rf_RGBpar(x: Sexp, i: c_int) -> c_uint => |cx, _s| {
+        call_rgb_par3(cx, x.bind(cx).sexp(), i, 0xFFFF_FFFF)
+    }
+
     /// `Rf_RGBpar3(x, i, bg)`.
     // R: colors.c:RGBpar3
     [3] fn Rf_RGBpar3(x: Sexp, i: c_int, bg: c_uint) -> c_uint => |cx, _s| {
@@ -314,6 +320,12 @@ entry! {
         vec_elt_real(cx, pattern, 5, 0)
     }
 
+    // R: patterns.c:R_GE_tilingPatternExtend
+    [1] fn R_GE_tilingPatternExtend(pattern: Sexp) -> c_int => |cx, _s| {
+        check_pattern_type(cx, pattern, R_GE_TILING_PATTERN, "pattern is not a tiling pattern")?;
+        vec_elt_int(cx, pattern, 6)
+    }
+
     // ---- clippath.c, mask.c, engine.c:R_GE_glyphFontPSname ------------------
 
     // R: clippath.c:R_GE_clipPathFillRule
@@ -340,17 +352,87 @@ entry! {
         }
     }
 
+    // R: engine.c:R_GE_glyphFontFile
+    [1] fn R_GE_glyphFontFile(glyph_font: Sexp) -> *const c_char => |cx, _s| {
+        glyph_font_str(cx, glyph_font, 0, "file")
+    }
+
+    // R: engine.c:R_GE_glyphFontIndex
+    [1] fn R_GE_glyphFontIndex(glyph_font: Sexp) -> c_int => |cx, _s| {
+        vec_elt_int(cx, glyph_font, 1)
+    }
+
+    // R: engine.c:R_GE_glyphFontFamily
+    [1] fn R_GE_glyphFontFamily(glyph_font: Sexp) -> *const c_char => |cx, _s| {
+        glyph_font_str(cx, glyph_font, 2, "family")
+    }
+
+    // R: engine.c:R_GE_glyphFontWeight
+    [1] fn R_GE_glyphFontWeight(glyph_font: Sexp) -> c_double => |cx, _s| {
+        vec_elt_real(cx, glyph_font, 3, 0)
+    }
+
+    // R: engine.c:R_GE_glyphFontStyle
+    [1] fn R_GE_glyphFontStyle(glyph_font: Sexp) -> c_int => |cx, _s| {
+        vec_elt_int(cx, glyph_font, 4)
+    }
+
     // R: engine.c:R_GE_glyphFontPSname
     [1] fn R_GE_glyphFontPSname(glyph_font: Sexp) -> *const c_char => |cx, _s| {
-        let p = glyph_font
+        glyph_font_str(cx, glyph_font, GLYPH_FONT_PSNAME, "PSname")
+    }
+
+    // R: engine.c:R_GE_glyphFontNumVar
+    [1] fn R_GE_glyphFontNumVar(glyph_font: Sexp) -> c_int => |cx, _s| {
+        let n = glyph_font
             .bind(cx)
             .as_vector::<Ref<'_>>()
-            .and_then(|lv| (GLYPH_FONT_PSNAME < lv.len()).then(|| lv.get(GLYPH_FONT_PSNAME)))
-            .and_then(|elt| elt.as_vector::<robigo_rtcore::Char<'_>>())
-            .and_then(|sv| (!sv.is_empty()).then(|| sv.get(0).bytes().as_ptr().cast::<c_char>()));
+            .and_then(|lv| (6 < lv.len()).then(|| lv.get(6)))
+            .and_then(|v| v.len())
+            .unwrap_or(0);
+        Ok(n as c_int)
+    }
+
+    // R: engine.c:R_GE_glyphFontVarFormatted
+    [2] fn R_GE_glyphFontVarFormatted(glyph_font: Sexp, index: c_int) -> *const c_char => |cx, s| {
+        let Some(fv) = glyph_font
+            .bind(cx)
+            .as_vector::<Ref<'_>>()
+            .and_then(|lv| (6 < lv.len()).then(|| lv.get(6)))
+        else {
+            return Err(cx.error("Index out of bounds"));
+        };
+        let n = fv.len().unwrap_or(0) as c_int;
+        if index < 0 || index >= n {
+            return Err(cx.error("Index out of bounds"));
+        }
+        let fv_root = s.root(cx, fv);
+        let attr = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                Ok(robigo_rtbuiltins::attrib::get_attrib(cx, fv_root.bind(cx), b"formatted")?
+                    .unwrap_or_else(|| cx.nil()))
+            })
+        })?;
+        let p = attr
+            .bind(cx)
+            .as_vector::<robigo_rtcore::Char<'_>>()
+            .and_then(|sv| ((index as usize) < sv.len()).then(|| sv.get(index as usize).bytes().as_ptr().cast::<c_char>()));
         match p {
             Some(ptr) => Ok(ptr),
-            None => Err(cx.error("invalid glyphFont PSname")),
+            None => Err(cx.error("Index out of bounds")),
         }
+    }
+}
+
+fn glyph_font_str(cx: &mut Cx, glyph_font: Root<'_>, slot: usize, label: &str) -> RResult<*const c_char> {
+    let p = glyph_font
+        .bind(cx)
+        .as_vector::<Ref<'_>>()
+        .and_then(|lv| (slot < lv.len()).then(|| lv.get(slot)))
+        .and_then(|elt| elt.as_vector::<robigo_rtcore::Char<'_>>())
+        .and_then(|sv| (!sv.is_empty()).then(|| sv.get(0).bytes().as_ptr().cast::<c_char>()));
+    match p {
+        Some(ptr) => Ok(ptr),
+        None => Err(cx.error(&format!("invalid glyphFont {label}"))),
     }
 }

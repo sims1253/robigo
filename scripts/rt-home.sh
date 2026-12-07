@@ -231,8 +231,55 @@ for f in init io size sock stubs utils hashtab; do
     -I"$tmp/include" -I"$src/src/main" -I"$lib/utils/src" -c "$lib/utils/src/$f.c" -o "$tmp/build/utils/$f.o"
 done
 "$cc" -shared -o "$tmp/library/utils/libs/utils.so" "$tmp/build/utils"/*.o -llzma
-# grDevices: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no grDevices.so on disk).
+# grDevices: pure-Rust built-in in robigo-rtapi (M8 L4; no grDevices.so on disk).
 mkdir -p "$tmp/library/grDevices/libs"
+# R: src/library/grDevices/src/cairo/Makefile.in — cairo.so module loaded by R_cairoCdynload
+if pkg-config --exists cairo pangocairo 2>/dev/null; then
+  mkdir -p "$tmp/build/cairo"
+  cairo_defs=(-DHAVE_WORKING_CAIRO=1 -DHAVE_PANGOCAIRO=1)
+  # shellcheck disable=SC2207
+  cairo_cflags=($(pkg-config --cflags cairo pangocairo))
+  # shellcheck disable=SC2207
+  cairo_libs=($(pkg-config --libs cairo pangocairo))
+  bmp_defs=()
+  bmp_cflags=()
+  bmp_libs=()
+  cairo_caps=(cairo)
+  if pkg-config --exists libpng 2>/dev/null; then
+    bmp_defs+=(-DHAVE_PNG=1)
+    cairo_caps+=(png)
+    # shellcheck disable=SC2207
+    bmp_cflags+=($(pkg-config --cflags libpng))
+    # shellcheck disable=SC2207
+    bmp_libs+=($(pkg-config --libs libpng))
+  fi
+  if pkg-config --exists libjpeg 2>/dev/null; then
+    bmp_defs+=(-DHAVE_JPEG=1)
+    cairo_caps+=(jpeg)
+    # shellcheck disable=SC2207
+    bmp_cflags+=($(pkg-config --cflags libjpeg))
+    # shellcheck disable=SC2207
+    bmp_libs+=($(pkg-config --libs libjpeg))
+  fi
+  if pkg-config --exists libtiff-4 2>/dev/null; then
+    bmp_defs+=(-DHAVE_TIFF=1)
+    cairo_caps+=(tiff)
+    # shellcheck disable=SC2207
+    bmp_cflags+=($(pkg-config --cflags libtiff-4))
+    # shellcheck disable=SC2207
+    bmp_libs+=($(pkg-config --libs libtiff-4))
+  fi
+  for f in "$lib/grDevices/src/cairo/cairoBM.c" "$src/src/modules/X11/rbitmap.c"; do
+    "$cc" -std=gnu11 -O2 -fPIC -DHAVE_CONFIG_H \
+      "${cairo_defs[@]}" -DHAVE_CAIRO_SVG=1 -DHAVE_CAIRO_PDF=1 -DHAVE_CAIRO_PS=1 ${bmp_defs[@]+"${bmp_defs[@]}"} \
+      "${headers[@]/#/-I}" -I"$src/src/include" -I"$tmp/include" -I"$src/src/main" \
+      -I"$src/src/modules/X11" -I"$lib/grDevices/src/cairo" \
+      ${cairo_cflags[@]+"${cairo_cflags[@]}"} ${bmp_cflags[@]+"${bmp_cflags[@]}"} \
+      -c "$f" -o "$tmp/build/cairo/$(basename "$f" .c).o"
+  done
+  "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
+  printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
+fi
 # graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
 mkdir -p "$tmp/library/graphics/libs"
 # R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)

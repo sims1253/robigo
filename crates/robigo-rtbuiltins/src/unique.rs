@@ -666,6 +666,20 @@ pub fn do_duplicated<const CODE: i32>(
     if x.bind(cx).is_package_altrep() || incomp.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, Some(call), &format!("{name}() of a package ALTREP vector")));
     }
+    if x.bind(cx).is_altrep() {
+        // R: unique.c:duplicated allocates the LGLSXP(n) flag vector before
+        // expanding/hashing `x` (so huge compact sequences fail with LGLSXP's size).
+        if CODE <= 1 && n > (1 << 24) {
+            cx.scope(|cx, s| {
+                let o = s.out(cx);
+                cx.build(o, |cx| Ok(cx.alloc_vector::<Lgl>(n)?.finish().into()))
+            })?;
+        }
+        cx.materialize(x)?;
+    }
+    if incomp.bind(cx).is_altrep() {
+        cx.materialize(incomp)?;
+    }
     let mut nmax = None;
     if CODE <= 1 {
         let (v, w) = as_integer(cx, args.get(cx, 3));

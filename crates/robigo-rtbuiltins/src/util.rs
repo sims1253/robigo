@@ -893,20 +893,55 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     cx.set_locale(loc);
                     cx.set_icu_override(true);
                 }
-                b"C" | b"POSIX" | b"default" | b"root" | b"C.UTF-8" | b"C.utf8" => {
-                    cx.set_icu_collate(robigo_rtcore::IcuCollate::Default);
-                    loc.collate_c = false;
-                    cx.set_locale(loc);
-                    cx.set_icu_override(true);
-                }
                 other => {
                     let s = String::from_utf8_lossy(other);
-                    return Err(not_yet(cx, None, &format!("icuSetCollate(locale = \"{s}\")")));
+                    let target = if other == b"default" {
+                        let env_icu = std::env::var("R_ICU_LOCALE").ok().filter(|v| !v.is_empty());
+                        env_icu.unwrap_or_else(|| String::from_utf8_lossy(cx.locale_names().collate()).into_owned())
+                    } else {
+                        s.into_owned()
+                    };
+                    match robigo_rtcore::icu::Collator::open_default(&target) {
+                        Ok(coll) => {
+                            cx.set_icu_collator(coll);
+                            loc.collate_c = false;
+                            cx.set_locale(loc);
+                            cx.set_icu_override(true);
+                        }
+                        Err(robigo_rtcore::icu::OpenError::Locale(e)) => {
+                            let orig = String::from_utf8_lossy(other);
+                            return Err(cx.error(&format!("failed to set ICU locale {orig} ({e})")));
+                        }
+                        Err(robigo_rtcore::icu::OpenError::Collator(e)) => {
+                            return Err(cx.error(&format!("failed to open ICU collator ({e})")));
+                        }
+                    }
                 }
             }
         } else {
             let nm = String::from_utf8_lossy(&name);
-            return Err(not_yet(cx, None, &format!("icuSetCollate({nm} = ...)")));
+            let sv = String::from_utf8_lossy(&val);
+            let find = |k: &str| robigo_rtcore::icu::AT_TABLE.iter().find(|(n, _)| *n == k).map_or(-1, |&(_, v)| v);
+            let (at, attr_val) = (find(&nm), find(&sv));
+            if at >= 0 && attr_val >= 0 {
+                // Lazily materialize system ICU collator if we were on the fast ICU4X root path.
+                if cx.icu_collate() == robigo_rtcore::IcuCollate::Default {
+                    let target = std::env::var("R_ICU_LOCALE")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| String::from_utf8_lossy(cx.locale_names().collate()).into_owned());
+                    if let Ok(coll) = robigo_rtcore::icu::Collator::open_default(&target) {
+                        cx.set_icu_collator(coll);
+                    }
+                }
+                if let Some(coll) = cx.icu_collator() {
+                    if at == 999 {
+                        coll.set_strength(attr_val);
+                    } else if coll.set_attribute(at, attr_val).is_err() {
+                        return Err(cx.error("failed to set ICU collator attribute"));
+                    }
+                }
+            }
         }
     }
     cx.build(out, |cx| Ok(cx.nil()))
@@ -916,6 +951,7 @@ pub fn do_icuset(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 // R: util.c:do_ICUget
 pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("icuGetCollate", true).check_arity(cx, call, args)?;
+    let owned: String;
     let ans: &[u8] = match cx.icu_collate() {
         robigo_rtcore::IcuCollate::Ascii => b"ASCII",
         robigo_rtcore::IcuCollate::Default => {
@@ -925,6 +961,15 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 return Err(cx.error("invalid 'type' value"));
             }
             b"root"
+        }
+        robigo_rtcore::IcuCollate::Custom => {
+            let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0));
+            crate::coerce::vector::coercion_warning(cx, w)?;
+            if !(1..=2).contains(&ty) {
+                return Err(cx.error("invalid 'type' value"));
+            }
+            owned = cx.icu_collator().and_then(|c| c.locale(ty == 2)).unwrap_or_else(|| "unknown".to_string());
+            owned.as_bytes()
         }
         robigo_rtcore::IcuCollate::NotInUse | robigo_rtcore::IcuCollate::None => b"ICU not in use",
     };

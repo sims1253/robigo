@@ -191,8 +191,7 @@ fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()>
                 f.finish().into()
             }
             View::Real(v) => {
-                let s = v.as_slice().unwrap();
-                let mut f = cx.alloc_with(s.len(), |i| Lgl(k::not_real(s[i])))?;
+                let mut f = cx.alloc_with(v.len(), |i| Lgl(k::not_real(v.get(i))))?;
                 a.apply(cx, &mut f)?;
                 f.finish().into()
             }
@@ -202,6 +201,11 @@ fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()>
                     let z = s[i];
                     Lgl(if z.r.is_nan() || z.i.is_nan() { k::NA } else { (z.r == 0.0 && z.i == 0.0) as i32 })
                 })?;
+                a.apply(cx, &mut f)?;
+                f.finish().into()
+            }
+            View::Int(v) => {
+                let mut f = cx.alloc_with(v.len(), |i| Lgl(k::not(v.get(i))))?;
                 a.apply(cx, &mut f)?;
                 f.finish().into()
             }
