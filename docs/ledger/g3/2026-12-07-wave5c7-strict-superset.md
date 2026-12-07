@@ -12,10 +12,10 @@ Scope: Close the remaining strict-superset ratchet gaps (`passing/` minus `passi
 | `gnur-demos` | 16 | 16 | **0** | 100% strict superset |
 | `gnur-tests` | 39 | 40 | **1** | 1 unnormalized temp-path/timing diff (`reg-packages`) |
 | `r-intro` | 9 | 11 | **1** | 1 `R.home()` path diff (`appendix-a-sample-session`) |
-| `gnur-examples` | 1,116 | 1,114 | **18** | 10 `R.home()` path, 4 host/lib version, 1 Debian `NEWS.2` oracle diff, 1 `tcltk` absence, 2 `plotmath` layout metrics |
+| `gnur-examples` | 1,116 | 1,113 | **19** | 10 `R.home()` path, 5 host/core/lib version, 1 Debian `NEWS.2` oracle diff, 1 `tcltk` absence, 2 `plotmath` layout metrics |
 | `capi` | 80 | 43 | **39** | Audited in Wave 5C-6a (#1167; old-bridge white-box cases) |
 
-Across the 4 GNU R corpora targeted by Wave 5C-7, **62 of 82 gaps were closed** (82 -> 20) and **69 new `.pass` markers** were ratcheted (`+4` `gnur-tests`, `+58` `gnur-examples`, `+6` `gnur-demos`, `+1` `r-intro`; zero existing markers removed, zero regressions).
+Across the 4 GNU R corpora targeted by Wave 5C-7, **61 of 82 gaps were closed** (82 -> 21) and **68 new `.pass` markers** were ratcheted (`+4` `gnur-tests`, `+57` `gnur-examples`, `+6` `gnur-demos`, `+1` `r-intro`; zero existing markers removed, zero regressions).
 
 ## Changes & Fixes
 
@@ -29,16 +29,18 @@ Across the 4 GNU R corpora targeted by Wave 5C-7, **62 of 82 gaps were closed** 
 | Reject non-NA logical `pch` in `fixup_pch`; port `GAxisPars` small-range fallback/warning (`EPS_FAC_2 = 16`) and `CreateAtVector` small-`axp[0]` warning | `crates/robigo-rtapi/src/pkgs/graphics/helpers.rs`, `crates/robigo-rtapi/src/graphics/axis_contour.rs`, `crates/robigo-rtapi/src/pkgs/graphics/engine.rs` | `graphics/src/plot.c:124`, `main/graphics.c:84-113`, `main/plot.c:122-127` | `gnur-tests/reg-plot` |
 | Perturb exact-level corners by `atom = 1e-3 * (zmax - zmin)` and match `(i, j)` cell scan order in `trace_contour_level` | `crates/robigo-rtapi/src/graphics/axis_contour.rs` | `main/plot3d.c:207`, `main/contour-common.h:183-201` | `gnur-examples/grDevices/contourLines` |
 
-## Remaining Documented Gaps (20 Cases across the 4 Corpora, per `docs/g3.md` §14.3)
+## Remaining Documented Gaps (21 Cases across the 4 Corpora, per `docs/g3.md` §14.3)
 
-None of the remaining 20 gaps are regressions. All 16 environment/oracle-packaging diffs exist because `passing/` (old runtime, 4.5.0) inherits `R_HOME` from the local oracle while `passing-rt/` compares `robigo-rt` (running from `.robigo/rt-home-db` on the host) against recordings captured in the Debian GNU R 4.6.2 Docker image (`R.home() == "/usr/lib/R"`). We intentionally do **not** mask `R.home()` or weaken the corpus oracle.
+None of the remaining 21 gaps are regressions. All 17 environment/oracle-packaging diffs exist because `passing/` (old runtime, 4.5.0) inherits `R_HOME` from the local oracle while `passing-rt/` compares `robigo-rt` (running from `.robigo/rt-home-db` on the host) against recordings captured in the Debian GNU R 4.6.2 Docker image (`R.home() == "/usr/lib/R"`). We intentionally do **not** mask `R.home()` or weaken the corpus oracle.
 
 ### 1. `R.home()` Path Printed Verbatim (11 cases)
 - `gnur-examples/base/Platform`, `base/Rhome`, `base/as.environment`, `base/getCallingDLL`, `base/getLoadedDLLs`, `base/library.dynam`, `base/search`, `base/srcfile` (also file mtime), `base/system.file`, `utils/aspell`
 - `r-intro/appendix-a-sample-session`
 - Minimized repro: `R.home()` prints `"/usr/lib/R"` in the Debian 4.6.2 oracle recording vs `".../.robigo/rt-home-db"` in `robigo-rt` (and `system.file("CITATION", package = "base")` / `list.files(R.home("share"), ...)` embed `R.home()`).
 
-### 2. Host / Tool / Library Version Diffs (4 cases)
+### 2. Host / Tool / Library Version Diffs (5 cases)
+- `gnur-examples/parallel/detectCores`: `R-4.6.2/expected.jsonl.gz` records unmasked `[1] 24` (from a 24-core recording host, lacking the `mask_out: [9, 11]` present in 4.5.0 `expected.jsonl.gz`), so runners with different CPU core counts differ.
+  - Repro: `parallel::detectCores()`
 - `gnur-examples/base/Sys.info`: `nodename`/`release`/`version` reflect the host kernel vs the Debian oracle container.
   - Repro: `Sys.info()[["nodename"]]`
 - `gnur-examples/base/Sys.which`: installed binaries on host `PATH` differ from the Debian oracle image.
