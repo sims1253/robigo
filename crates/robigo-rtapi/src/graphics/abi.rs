@@ -8,8 +8,16 @@ use robigo_rtcore::Sexp;
 use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
 pub const R_GE_VERSION: c_int = 17;
+pub const R_GE_GROUP: c_int = 15;
+pub const R_GE_GLYPHS: c_int = 16;
 pub const MAX_GRAPHICS_SYSTEMS: usize = 24;
 pub const R_MAX_DEVICES: usize = 64;
+
+// GEUnit enum values (R_ext/GraphicsEngine.h)
+pub const GE_DEVICE: c_int = 0;
+pub const GE_NDC: c_int = 1;
+pub const GE_INCHES: c_int = 2;
+pub const GE_CM: c_int = 3;
 
 // GEevent enum values (R_ext/GraphicsEngine.h)
 pub const GE_INIT_STATE: c_int = 0;
@@ -75,6 +83,28 @@ pub struct RGeGcontext {
     pub fontface: c_int,
     pub fontfamily: [c_char; 201],
     pub pattern_fill: Sexp,
+}
+
+impl RGeGcontext {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            col: 0,
+            fill: 0,
+            gamma: 1.0,
+            lwd: 1.0,
+            lty: 0,
+            lend: GE_ROUND_CAP,
+            ljoin: GE_ROUND_JOIN,
+            lmitre: 10.0,
+            cex: 1.0,
+            ps: 12.0,
+            lineheight: 1.2,
+            fontface: 1,
+            fontfamily: [0; 201],
+            pattern_fill: Sexp::NULL,
+        }
+    }
 }
 
 /// `R_ext/GraphicsDevice.h`: `struct _DevDesc`.

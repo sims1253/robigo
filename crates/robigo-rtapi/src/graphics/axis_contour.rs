@@ -19,7 +19,7 @@ const LPR_MEDIUM: i32 = 3;
 
 /// `engine.c:GEPretty`: sets `*lo`, `*up`, `*ndiv` using `R_pretty`.
 // R: engine.c:GEPretty
-fn ge_pretty(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32) -> RResult<()> {
+pub(crate) fn ge_pretty(cx: &mut Cx, lo: &mut f64, up: &mut f64, ndiv: &mut i32) -> RResult<()> {
     if *ndiv <= 0 {
         return Err(cx.error(&format!("invalid axis extents [GEPretty(.,.,n={})]", *ndiv)));
     }

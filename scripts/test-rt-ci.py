@@ -801,6 +801,8 @@ class RtCi(unittest.TestCase):
                  os.path.join(db, "library", "grDevices", "R", "grDevices.rdx"),
                  os.path.join(db, "library", "graphics", "R", "graphics.rdb"),
                  os.path.join(db, "library", "graphics", "R", "graphics.rdx"),
+                 os.path.join(db, "library", "grid", "R", "grid.rdb"),
+                 os.path.join(db, "library", "grid", "R", "grid.rdx"),
                  os.path.join(db, "library", "stats", "R", "stats.rdb"),
                  os.path.join(db, "library", "stats", "R", "stats.rdx"),
                  os.path.join(db, "library", "methods", "R", "methods.rdb"),
@@ -813,6 +815,7 @@ class RtCi(unittest.TestCase):
                  os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "grDevices.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "graphics.rtc"),
+                 os.path.join(d, ".robigo", "rt-home-db-cache", "grid.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "stats.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "methods.rtc")]
         def make_whole():

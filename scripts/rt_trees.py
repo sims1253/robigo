@@ -58,6 +58,7 @@ def fresh(binary, root=ROOT):
         [os.path.join(db, "library", "utils", "R", f) for f in ("utils.rdb", "utils.rdx")] + \
         [os.path.join(db, "library", "grDevices", "R", f) for f in ("grDevices.rdb", "grDevices.rdx")] + \
         [os.path.join(db, "library", "graphics", "R", f) for f in ("graphics.rdb", "graphics.rdx")] + \
+        [os.path.join(db, "library", "grid", "R", f) for f in ("grid.rdb", "grid.rdx")] + \
         [os.path.join(db, "library", "stats", "R", f) for f in ("stats.rdb", "stats.rdx")] + \
         [os.path.join(db, "library", "methods", "R", f) for f in ("methods.rdb", "methods.rdx")] + \
         [os.path.join(db, "library", "datasets", "data", f) for f in ("Rdata.rdb", "Rdata.rdx")] + \
@@ -69,6 +70,7 @@ def fresh(binary, root=ROOT):
             os.path.join(root, ".robigo", "rt-home-db-cache", "utils.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "grDevices.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "graphics.rtc"),
+            os.path.join(root, ".robigo", "rt-home-db-cache", "grid.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "stats.rtc"),
             os.path.join(root, ".robigo", "rt-home-db-cache", "methods.rtc")]
     return all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in need)

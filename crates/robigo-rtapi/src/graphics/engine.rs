@@ -4,7 +4,7 @@
 //! interpolation.
 
 use super::abi::{
-    GE_BEVEL_JOIN, GE_BUTT_CAP, GE_COPY_STATE, GE_FINALISE_STATE, GE_INIT_STATE, GE_MITRE_JOIN,
+    GE_BEVEL_JOIN, GE_BUTT_CAP, GE_COPY_STATE, GE_FINALISE_STATE, GE_INCHES, GE_INIT_STATE, GE_MITRE_JOIN, GE_NDC,
     GE_RESTORE_SNAPSHOT_STATE, GE_RESTORE_STATE, GE_ROUND_CAP, GE_ROUND_JOIN, GE_SAVE_SNAPSHOT_STATE, GE_SAVE_STATE,
     GE_SQUARE_CAP, GEDevDesc, GESystemDesc, GEcallback, LTY_BLANK, LTY_DASHED, LTY_DOTDASH, LTY_DOTTED, LTY_LONGDASH,
     LTY_SOLID, LTY_TWODASH, MAX_GRAPHICS_SYSTEMS, R_GE_VERSION, R_MAX_DEVICES, RGeGcontext, r_transparent,
@@ -129,6 +129,9 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
     let prev_replaying = graphics_state(cx).replaying.replace(true);
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> RResult<()> {
         let nil = cx.nil().sexp();
+        // SAFETY: live GEDevDesc.
+        let dl_head = unsafe { (*dd).display_list };
+        let dl_arg = if dl_head.is_null() { nil } else { dl_head };
         for i in 0..MAX_GRAPHICS_SYSTEMS {
             // SAFETY: live GEDevDesc.
             let sd = unsafe { (*dd).gesd[i] };
@@ -136,10 +139,10 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
                 // SAFETY: valid GESystemDesc.
                 && let Some(cb) = unsafe { (*sd).callback }
             {
-                let _ = call_sys_cb(cx, cb, GE_RESTORE_STATE, dd, nil)?;
+                let _ = call_sys_cb(cx, cb, GE_RESTORE_STATE, dd, dl_arg)?;
             }
         }
-        // SAFETY: live GEDevDesc.
+        // SAFETY: live GEDevDesc (re-read in case a callback updated it).
         let dl_head = unsafe { (*dd).display_list };
         if dl_head.is_null() || dl_head == nil {
             return Ok(());
@@ -373,6 +376,235 @@ pub extern "C" fn R_GE_checkVersionOrDie(version: c_int) {
     }
 }
 
+/// `fromDeviceX(value, to, dd)`.
+// R: engine.c:fromDeviceX
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fromDeviceX(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        match to {
+            super::abi::GE_DEVICE => value,
+            super::abi::GE_NDC => (value - (*dev).left) / ((*dev).right - (*dev).left),
+            super::abi::GE_INCHES => {
+                (value - (*dev).left) / ((*dev).right - (*dev).left)
+                    * ((*dev).right - (*dev).left).abs()
+                    * (*dev).ipr[0]
+            }
+            super::abi::GE_CM => {
+                (value - (*dev).left) / ((*dev).right - (*dev).left)
+                    * ((*dev).right - (*dev).left).abs()
+                    * (*dev).ipr[0]
+                    * 2.54
+            }
+            _ => value,
+        }
+    }
+}
+
+/// `toDeviceX(value, from, dd)`.
+// R: engine.c:toDeviceX
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn toDeviceX(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        let mut result = value;
+        if from == super::abi::GE_CM {
+            result /= 2.54;
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES {
+            result = (result / (*dev).ipr[0]) / ((*dev).right - (*dev).left).abs();
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES || from == super::abi::GE_NDC {
+            result = (*dev).left + result * ((*dev).right - (*dev).left);
+        }
+        result
+    }
+}
+
+/// `fromDeviceY(value, to, dd)`.
+// R: engine.c:fromDeviceY
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fromDeviceY(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        match to {
+            super::abi::GE_DEVICE => value,
+            super::abi::GE_NDC => (value - (*dev).bottom) / ((*dev).top - (*dev).bottom),
+            super::abi::GE_INCHES => {
+                (value - (*dev).bottom) / ((*dev).top - (*dev).bottom)
+                    * ((*dev).top - (*dev).bottom).abs()
+                    * (*dev).ipr[1]
+            }
+            super::abi::GE_CM => {
+                (value - (*dev).bottom) / ((*dev).top - (*dev).bottom)
+                    * ((*dev).top - (*dev).bottom).abs()
+                    * (*dev).ipr[1]
+                    * 2.54
+            }
+            _ => value,
+        }
+    }
+}
+
+/// `toDeviceY(value, from, dd)`.
+// R: engine.c:toDeviceY
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn toDeviceY(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        let mut result = value;
+        if from == super::abi::GE_CM {
+            result /= 2.54;
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES {
+            result = (result / (*dev).ipr[1]) / ((*dev).top - (*dev).bottom).abs();
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES || from == super::abi::GE_NDC {
+            result = (*dev).bottom + result * ((*dev).top - (*dev).bottom);
+        }
+        result
+    }
+}
+
+/// `fromDeviceWidth(value, to, dd)`.
+// R: engine.c:fromDeviceWidth
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fromDeviceWidth(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        match to {
+            super::abi::GE_DEVICE => value,
+            super::abi::GE_NDC => value / ((*dev).right - (*dev).left),
+            super::abi::GE_INCHES => value * (*dev).ipr[0],
+            super::abi::GE_CM => value * (*dev).ipr[0] * 2.54,
+            _ => value,
+        }
+    }
+}
+
+/// `toDeviceWidth(value, from, dd)`.
+// R: engine.c:toDeviceWidth
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn toDeviceWidth(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        let mut result = value;
+        if from == super::abi::GE_CM {
+            result /= 2.54;
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES {
+            result = (result / (*dev).ipr[0]) / ((*dev).right - (*dev).left).abs();
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES || from == super::abi::GE_NDC {
+            result *= (*dev).right - (*dev).left;
+        }
+        result
+    }
+}
+
+/// `fromDeviceHeight(value, to, dd)`.
+// R: engine.c:fromDeviceHeight
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fromDeviceHeight(value: c_double, to: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        match to {
+            super::abi::GE_DEVICE => value,
+            super::abi::GE_NDC => value / ((*dev).top - (*dev).bottom),
+            super::abi::GE_INCHES => value * (*dev).ipr[1],
+            super::abi::GE_CM => value * (*dev).ipr[1] * 2.54,
+            _ => value,
+        }
+    }
+}
+
+/// `toDeviceHeight(value, from, dd)`.
+// R: engine.c:toDeviceHeight
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn toDeviceHeight(value: c_double, from: c_int, dd: *mut GEDevDesc) -> c_double {
+    if dd.is_null() {
+        return value;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return value;
+        }
+        let mut result = value;
+        if from == super::abi::GE_CM {
+            result /= 2.54;
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES {
+            result = (result / (*dev).ipr[1]) / ((*dev).top - (*dev).bottom).abs();
+        }
+        if from == super::abi::GE_CM || from == super::abi::GE_INCHES || from == super::abi::GE_NDC {
+            result *= (*dev).top - (*dev).bottom;
+        }
+        result
+    }
+}
+
+/// `GEdeviceDirty(dd)`: whether `dd->dirty != 0`.
+// R: engine.c:GEdeviceDirty
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GEdeviceDirty(dd: *mut GEDevDesc) -> c_int {
+    if dd.is_null() {
+        return 0;
+    }
+    // SAFETY: live GEDevDesc.
+    unsafe { (*dd).dirty }
+}
+
 /// `GEdirtyDevice(dd)`: mark `dd->dirty = TRUE`.
 // R: engine.c:GEdirtyDevice
 #[unsafe(no_mangle)]
@@ -548,7 +780,13 @@ pub unsafe extern "C" fn GEPolygon(
         if !dev.is_null()
             && let Some(f) = (*dev).polygon
         {
-            f(n, x, y, gc, dev);
+            if !gc.is_null() && (*gc).lty == LTY_BLANK {
+                let mut gc2 = *gc;
+                gc2.col = super::abi::R_TRANWHITE as c_int;
+                f(n, x, y, &gc2, dev);
+            } else {
+                f(n, x, y, gc, dev);
+            }
         }
     }
 }
@@ -750,6 +988,249 @@ pub unsafe extern "C" fn GEStrHeight(
         let char_h = if asc > 0.0 { asc } else { (*dev).cra[1] * cex * (ps / (*dev).startps.max(1.0)) };
         if nlines == 1 { char_h } else { char_h + ((nlines - 1) as f64) * (*dev).cra[1] * cex * lheight }
     }
+}
+
+/// `GEStrMetric(str, enc, gc, ascent, descent, width, dd)`.
+// R: engine.c:GEStrMetric
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GEStrMetric(
+    str_ptr: *const c_char,
+    enc: c_int,
+    gc: *const RGeGcontext,
+    ascent: *mut c_double,
+    descent: *mut c_double,
+    width: *mut c_double,
+    dd: *mut GEDevDesc,
+) {
+    // SAFETY: caller's output pointers and live GEDevDesc/DevDesc.
+    unsafe {
+        if !ascent.is_null() {
+            *ascent = 0.0;
+        }
+        if !descent.is_null() {
+            *descent = 0.0;
+        }
+        if !width.is_null() {
+            *width = 0.0;
+        }
+        if dd.is_null() || str_ptr.is_null() || gc.is_null() {
+            return;
+        }
+        let dev = (*dd).dev;
+        if dev.is_null() {
+            return;
+        }
+        let s = CStr::from_ptr(str_ptr).to_bytes();
+        let lineheight = (*gc).lineheight * (*gc).cex * (*dev).cra[1] * (*gc).ps / (*dev).startps;
+        let mut asc = 0.0f64;
+        let mut dsc = 0.0f64;
+        let mut wid = 0.0f64;
+        if let Some(mi) = (*dev).metric_info {
+            mi(b'M' as c_int, gc, &mut asc, &mut dsc, &mut wid, dev);
+        }
+        let no_metric_info = asc == 0.0 && dsc == 0.0 && wid == 0.0;
+
+        let first_end = s.iter().position(|&b| b == b'\n').unwrap_or(s.len());
+        let first_line = &s[..first_end];
+        let mut out_asc = 0.0f64;
+        if no_metric_info {
+            let mut line_buf = [0u8; 4096];
+            let ptr = copy_to_stack_cstr(first_line, &mut line_buf);
+            out_asc = GEStrHeight(ptr, enc, gc, dd);
+        } else if let Some(mi) = (*dev).metric_info {
+            if let Ok(text) = std::str::from_utf8(first_line) {
+                for ch in text.chars() {
+                    let code = if ch.is_ascii() { ch as c_int } else { -(ch as c_int) };
+                    mi(code, gc, &mut asc, &mut dsc, &mut wid, dev);
+                    if asc > out_asc {
+                        out_asc = asc;
+                    }
+                }
+            } else {
+                for &b in first_line {
+                    mi(b as c_int, gc, &mut asc, &mut dsc, &mut wid, dev);
+                    if asc > out_asc {
+                        out_asc = asc;
+                    }
+                }
+            }
+        }
+
+        let n_newlines = s.iter().filter(|&&b| b == b'\n').count();
+        let h = (n_newlines as f64) * lineheight;
+        let last_start = s.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        let last_line = &s[last_start..];
+        let mut out_dsc = 0.0f64;
+        if !no_metric_info && let Some(mi) = (*dev).metric_info {
+            if let Ok(text) = std::str::from_utf8(last_line) {
+                for ch in text.chars() {
+                    let code = if ch.is_ascii() { ch as c_int } else { -(ch as c_int) };
+                    mi(code, gc, &mut asc, &mut dsc, &mut wid, dev);
+                    if dsc > out_dsc {
+                        out_dsc = dsc;
+                    }
+                }
+            } else {
+                for &b in last_line {
+                    mi(b as c_int, gc, &mut asc, &mut dsc, &mut wid, dev);
+                    if dsc > out_dsc {
+                        out_dsc = dsc;
+                    }
+                }
+            }
+        }
+
+        if !ascent.is_null() {
+            *ascent = out_asc + h;
+        }
+        if !descent.is_null() {
+            *descent = out_dsc;
+        }
+        if !width.is_null() {
+            *width = GEStrWidth(str_ptr, enc, gc, dd);
+        }
+    }
+}
+
+/// `GEGlyph(n, glyphs, x, y, font, size, colour, rot, dd)`.
+// R: engine.c:GEGlyph
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn GEGlyph(
+    n: c_int,
+    glyphs: *mut c_int,
+    x: *mut c_double,
+    y: *mut c_double,
+    font: Sexp,
+    size: c_double,
+    colour: c_int,
+    rot: c_double,
+    dd: *mut GEDevDesc,
+) {
+    if dd.is_null() {
+        return;
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        if !dev.is_null()
+            && (*dev).device_version >= super::abi::R_GE_GLYPHS
+            && let Some(f) = (*dev).glyph
+        {
+            f(n, glyphs, x, y, font, size, colour, rot, dev);
+        }
+    }
+}
+
+/// `GEStroke(path, gc, dd)` (internal Rust entry point).
+// R: engine.c:GEStroke
+pub(crate) fn ge_stroke(cx: &mut Cx, path: Sexp, gc: &RGeGcontext, dd: *mut GEDevDesc) -> RResult<()> {
+    if dd.is_null() {
+        return Ok(());
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    let (dev, f, appending) = unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() || (*dev).device_version < super::abi::R_GE_GROUP {
+            return Ok(());
+        }
+        (dev, (*dev).stroke, (*dd).appending)
+    };
+    if appending != 0 {
+        cx.warning("Stroke ignored (device is appending path)")?;
+    } else if let Some(f) = f {
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 1 };
+        // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
+        let res = unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [path.as_ptr() as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0, 0],
+                1,
+                Ret6::Word,
+            )
+        };
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 0 };
+        res?;
+    }
+    Ok(())
+}
+
+/// `GEFill(path, rule, gc, dd)` (internal Rust entry point).
+// R: engine.c:GEFill
+pub(crate) fn ge_fill(cx: &mut Cx, path: Sexp, rule: c_int, gc: &RGeGcontext, dd: *mut GEDevDesc) -> RResult<()> {
+    if dd.is_null() {
+        return Ok(());
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    let (dev, f, appending) = unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() || (*dev).device_version < super::abi::R_GE_GROUP {
+            return Ok(());
+        }
+        (dev, (*dev).fill, (*dd).appending)
+    };
+    if appending != 0 {
+        cx.warning("Fill ignored (device is appending path)")?;
+    } else if let Some(f) = f {
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 1 };
+        // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
+        let res = unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
+                1,
+                Ret6::Word,
+            )
+        };
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 0 };
+        res?;
+    }
+    Ok(())
+}
+
+/// `GEFillStroke(path, rule, gc, dd)` (internal Rust entry point).
+// R: engine.c:GEFillStroke
+pub(crate) fn ge_fill_stroke(
+    cx: &mut Cx,
+    path: Sexp,
+    rule: c_int,
+    gc: &RGeGcontext,
+    dd: *mut GEDevDesc,
+) -> RResult<()> {
+    if dd.is_null() {
+        return Ok(());
+    }
+    // SAFETY: live GEDevDesc / DevDesc.
+    let (dev, f, appending) = unsafe {
+        let dev = (*dd).dev;
+        if dev.is_null() || (*dev).device_version < super::abi::R_GE_GROUP {
+            return Ok(());
+        }
+        (dev, (*dev).fill_stroke, (*dd).appending)
+    };
+    if appending != 0 {
+        cx.warning("FillStroke ignored (device is appending path)")?;
+    } else if let Some(f) = f {
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 1 };
+        // SAFETY: live GEDevDesc / DevDesc; `path` is a live Sexp pinned by `objects = 1`.
+        let res = unsafe {
+            cx.call_native6(
+                f as *const c_void,
+                [path.as_ptr() as usize, rule as usize, (gc as *const RGeGcontext) as usize, dev as usize, 0, 0],
+                1,
+                Ret6::Word,
+            )
+        };
+        // SAFETY: live GEDevDesc.
+        unsafe { (*dd).appending = 0 };
+        res?;
+    }
+    Ok(())
 }
 
 /// `GEText(x, y, str, enc, x_adjust, y_adjust, rot, gc, dd)`.
@@ -1046,11 +1527,9 @@ pub struct XsplineArgs {
     pub dd: *mut GEDevDesc,
 }
 
-/// Blanc-Schlick X-spline basis blending function `f(u, p)` (R: `engine.c:f_blend`).
-const XSPLINE_MAXNUMPTS: usize = 25000;
-const XSPLINE_LOW_PRECISION: f64 = 1.0;
-const XSPLINE_MAX_STEP: f64 = 0.2;
-
+/// Exact port of GNU R 4.6.2's `src/main/xspline.c` (Xfig 3.2.4 / Blanc-Schlick
+/// adaptive X-spline) + `engine.c:GEXspline` aspect-ratio scaling and validation.
+// R: xspline.c:f_blend
 fn xspline_f_blend(numerator: f64, denominator: f64) -> f64 {
     let p = 2.0 * denominator * denominator;
     let u = numerator / denominator;
@@ -1058,23 +1537,30 @@ fn xspline_f_blend(numerator: f64, denominator: f64) -> f64 {
     u * u2 * (10.0 - p + (2.0 * p - 15.0) * u + (6.0 - p) * u2)
 }
 
+// R: xspline.c:g_blend
 fn xspline_g_blend(u: f64, q: f64) -> f64 {
     u * (q + u * (2.0 * q + u * (8.0 - 12.0 * q + u * (14.0 * q - 11.0 + u * (4.0 - 5.0 * q)))))
 }
 
+// R: xspline.c:h_blend
 fn xspline_h_blend(u: f64, q: f64) -> f64 {
     let u2 = u * u;
     u * (q + u * (2.0 * q + u2 * (-2.0 * q - u * q)))
 }
 
+// R: xspline.c:negative_s1_influence
 fn xspline_neg_s1(t: f64, s1: f64) -> (f64, f64) {
-    (xspline_h_blend(-t, -s1), xspline_g_blend(t, -s1))
+    let q = -s1;
+    (xspline_h_blend(-t, q), xspline_g_blend(t, q))
 }
 
+// R: xspline.c:negative_s2_influence
 fn xspline_neg_s2(t: f64, s2: f64) -> (f64, f64) {
-    (xspline_g_blend(1.0 - t, -s2), xspline_h_blend(t - 1.0, -s2))
+    let q = -s2;
+    (xspline_g_blend(1.0 - t, q), xspline_h_blend(t - 1.0, q))
 }
 
+// R: xspline.c:positive_s1_influence
 fn xspline_pos_s1(k: f64, t: f64, s1: f64) -> (f64, f64) {
     let tk0 = k + 1.0 + s1;
     let a0 = if t + k + 1.0 < tk0 { xspline_f_blend(t + k + 1.0 - tk0, k - tk0) } else { 0.0 };
@@ -1083,6 +1569,7 @@ fn xspline_pos_s1(k: f64, t: f64, s1: f64) -> (f64, f64) {
     (a0, a2)
 }
 
+// R: xspline.c:positive_s2_influence
 fn xspline_pos_s2(k: f64, t: f64, s2: f64) -> (f64, f64) {
     let tk1 = k + 2.0 + s2;
     let a1 = xspline_f_blend(t + k + 1.0 - tk1, k + 1.0 - tk1);
@@ -1091,86 +1578,46 @@ fn xspline_pos_s2(k: f64, t: f64, s2: f64) -> (f64, f64) {
     (a1, a3)
 }
 
+// R: xspline.c:point_computing
 fn xspline_point_computing(a: &[f64; 4], px: &[f64; 4], py: &[f64; 4]) -> (f64, f64) {
-    let w = a[0] + a[1] + a[2] + a[3];
-    (
-        (a[0] * px[0] + a[1] * px[1] + a[2] * px[2] + a[3] * px[3]) / w,
-        (a[0] * py[0] + a[1] * py[1] + a[2] * py[2] + a[3] * py[3]) / w,
-    )
+    let wsum = a[0] + a[1] + a[2] + a[3];
+    let x = (a[0] * px[0] + a[1] * px[1] + a[2] * px[2] + a[3] * px[3]) / wsum;
+    let y = (a[0] * py[0] + a[1] * py[1] + a[2] * py[2] + a[3] * py[3]) / wsum;
+    (x, y)
 }
 
-struct XsplineDevGeom {
-    left: f64,
-    right: f64,
-    bottom: f64,
-    top: f64,
-    ipr: [f64; 2],
-}
-
-impl XsplineDevGeom {
-    fn from_dd(dd: *mut GEDevDesc) -> Self {
-        if dd.is_null() {
-            return Self { left: 0.0, right: 1.0, bottom: 0.0, top: 1.0, ipr: [1.0, 1.0] };
-        }
-        // SAFETY: `dd` is a live `GEDevDesc`.
-        let dev = unsafe { (*dd).dev };
-        if dev.is_null() {
-            return Self { left: 0.0, right: 1.0, bottom: 0.0, top: 1.0, ipr: [1.0, 1.0] };
-        }
-        // SAFETY: `dev` is a live `DevDesc`.
-        unsafe {
-            Self { left: (*dev).left, right: (*dev).right, bottom: (*dev).bottom, top: (*dev).top, ipr: (*dev).ipr }
-        }
-    }
-
-    fn from_dev_x_inches(&self, v: f64) -> f64 {
-        (v - self.left) / (self.right - self.left) * (self.right - self.left).abs() * self.ipr[0]
-    }
-
-    fn from_dev_y_inches(&self, v: f64) -> f64 {
-        (v - self.bottom) / (self.top - self.bottom) * (self.top - self.bottom).abs() * self.ipr[1]
-    }
-
-    fn to_dev_x_inches(&self, v: f64) -> f64 {
-        let ndc = (v / self.ipr[0]) / (self.right - self.left).abs();
-        self.left + ndc * (self.right - self.left)
-    }
-
-    fn to_dev_y_inches(&self, v: f64) -> f64 {
-        let ndc = (v / self.ipr[1]) / (self.top - self.bottom).abs();
-        self.bottom + ndc * (self.top - self.bottom)
-    }
-
-    fn dev_diag_1200(&self) -> f64 {
-        let w = (self.right - self.left) * self.ipr[0] * 1200.0;
-        let h = (self.top - self.bottom) * self.ipr[1] * 1200.0;
-        (w * w + h * h).sqrt()
-    }
-}
-
+// R: xspline.c:add_point
 fn xspline_add_point(
     cx: &mut Cx,
+    ox: &mut Vec<f64>,
+    oy: &mut Vec<f64>,
+    max_points: &mut usize,
     x: f64,
     y: f64,
-    geom: &XsplineDevGeom,
-    xpoints: &mut Vec<f64>,
-    ypoints: &mut Vec<f64>,
+    dd: *mut GEDevDesc,
 ) -> RResult<()> {
-    if xpoints.len() >= XSPLINE_MAXNUMPTS {
-        let tmp_n = xpoints.len() + 200;
-        return Err(cx.error(&format!("add_point - reached MAXNUMPTS ({tmp_n})")));
+    const MAXNUMPTS: usize = 25000;
+    if ox.len() >= *max_points {
+        let tmp_n = *max_points + 200;
+        if tmp_n > MAXNUMPTS {
+            return Err(cx.error(&format!("add_point - reached MAXNUMPTS ({tmp_n})")));
+        }
+        *max_points = tmp_n;
     }
-    if let (Some(&lx), Some(&ly)) = (xpoints.last(), ypoints.last())
+    if let (Some(&lx), Some(&ly)) = (ox.last(), oy.last())
         && lx == x
         && ly == y
     {
         return Ok(());
     }
-    xpoints.push(geom.to_dev_x_inches(x / 1200.0));
-    ypoints.push(geom.to_dev_y_inches(y / 1200.0));
+    // SAFETY: live GEDevDesc.
+    let (dx, dy) = unsafe { (toDeviceX(x / 1200.0, GE_INCHES, dd), toDeviceY(y / 1200.0, GE_INCHES, dd)) };
+    ox.push(dx);
+    oy.push(dy);
     Ok(())
 }
 
+// R: xspline.c:step_computing
 fn xspline_step_computing(
     k: i32,
     px: &[f64; 4],
@@ -1178,8 +1625,9 @@ fn xspline_step_computing(
     s1: f64,
     s2: f64,
     precision: f64,
-    geom: &XsplineDevGeom,
+    dd: *mut GEDevDesc,
 ) -> f64 {
+    const MAX_SPLINE_STEP: f64 = 0.2;
     if s1 == 0.0 && s2 == 0.0 {
         return 1.0;
     }
@@ -1198,21 +1646,20 @@ fn xspline_step_computing(
     } else {
         (px[2], py[2])
     };
-    let (a0, a2, a1, a3) = if s2 > 0.0 {
+    let (a0, a1, a2, a3) = if s2 > 0.0 {
         let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(0.5, s1) } else { xspline_pos_s1(kf, 0.5, s1) };
         let (a1, a3) = xspline_pos_s2(kf, 0.5, s2);
-        (a0, a2, a1, a3)
+        (a0, a1, a2, a3)
     } else if s1 < 0.0 {
         let (a0, a2) = xspline_neg_s1(0.5, s1);
         let (a1, a3) = xspline_neg_s2(0.5, s2);
-        (a0, a2, a1, a3)
+        (a0, a1, a2, a3)
     } else {
         let (a0, a2) = xspline_pos_s1(kf, 0.5, s1);
         let (a1, a3) = xspline_neg_s2(0.5, s2);
-        (a0, a2, a1, a3)
+        (a0, a1, a2, a3)
     };
     let (xmid, ymid) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
-
     let xv1 = xstart - xmid;
     let yv1 = ystart - ymid;
     let xv2 = xend - xmid;
@@ -1220,94 +1667,127 @@ fn xspline_step_computing(
     let scal_prod = xv1 * xv2 + yv1 * yv2;
     let sides_length_prod = ((xv1 * xv1 + yv1 * yv1) * (xv2 * xv2 + yv2 * yv2)).sqrt();
     let angle_cos = if sides_length_prod == 0.0 { 0.0 } else { scal_prod / sides_length_prod };
-
     let xlength = xend - xstart;
     let ylength = yend - ystart;
     let mut start_to_end_dist = (xlength * xlength + ylength * ylength).sqrt();
-    let dev_diag = geom.dev_diag_1200();
+    // SAFETY: live GEDevDesc.
+    let (dev_w, dev_h) = unsafe {
+        (
+            fromDeviceWidth(toDeviceWidth(1.0, GE_NDC, dd), GE_INCHES, dd) * 1200.0,
+            fromDeviceHeight(toDeviceHeight(1.0, GE_NDC, dd), GE_INCHES, dd) * 1200.0,
+        )
+    };
+    let dev_diag = (dev_w * dev_w + dev_h * dev_h).sqrt();
     if start_to_end_dist > dev_diag {
         start_to_end_dist = dev_diag;
     }
     let mut number_of_steps = start_to_end_dist.sqrt() / 2.0;
     number_of_steps += ((1.0 + angle_cos) * 10.0) as i32 as f64;
     let mut step = if number_of_steps == 0.0 { 1.0 } else { precision / number_of_steps };
-    if step > XSPLINE_MAX_STEP || step == 0.0 {
-        step = XSPLINE_MAX_STEP;
+    if step > MAX_SPLINE_STEP || step == 0.0 {
+        step = MAX_SPLINE_STEP;
     }
     step
 }
 
+// R: xspline.c:spline_segment_computing
 #[allow(clippy::too_many_arguments)]
 fn xspline_segment_computing(
     cx: &mut Cx,
+    ox: &mut Vec<f64>,
+    oy: &mut Vec<f64>,
+    max_points: &mut usize,
     step: f64,
     k: i32,
     px: &[f64; 4],
     py: &[f64; 4],
     s1: f64,
     s2: f64,
-    geom: &XsplineDevGeom,
-    xpoints: &mut Vec<f64>,
-    ypoints: &mut Vec<f64>,
+    dd: *mut GEDevDesc,
 ) -> RResult<()> {
     let kf = k as f64;
     let mut t = 0.0;
     while t < 1.0 {
         let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(t, s1) } else { xspline_pos_s1(kf, t, s1) };
         let (a1, a3) = if s2 < 0.0 { xspline_neg_s2(t, s2) } else { xspline_pos_s2(kf, t, s2) };
-        let (nx, ny) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
-        xspline_add_point(cx, nx, ny, geom, xpoints, ypoints)?;
+        let (x, y) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
+        xspline_add_point(cx, ox, oy, max_points, x, y, dd)?;
         t += step;
     }
     Ok(())
 }
 
+// R: xspline.c:spline_last_segment_computing
 #[allow(clippy::too_many_arguments)]
 fn xspline_last_segment_computing(
     cx: &mut Cx,
+    ox: &mut Vec<f64>,
+    oy: &mut Vec<f64>,
+    max_points: &mut usize,
     k: i32,
     px: &[f64; 4],
     py: &[f64; 4],
     s1: f64,
     s2: f64,
-    geom: &XsplineDevGeom,
-    xpoints: &mut Vec<f64>,
-    ypoints: &mut Vec<f64>,
+    dd: *mut GEDevDesc,
 ) -> RResult<()> {
     let kf = k as f64;
     let t = 1.0;
     let (a0, a2) = if s1 < 0.0 { xspline_neg_s1(t, s1) } else { xspline_pos_s1(kf, t, s1) };
     let (a1, a3) = if s2 < 0.0 { xspline_neg_s2(t, s2) } else { xspline_pos_s2(kf, t, s2) };
-    let (nx, ny) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
-    xspline_add_point(cx, nx, ny, geom, xpoints, ypoints)
+    let (x, y) = xspline_point_computing(&[a0, a1, a2, a3], px, py);
+    xspline_add_point(cx, ox, oy, max_points, x, y, dd)
 }
 
-/// Evaluate Blanc-Schlick X-spline curve through control points `(x, y)` with
-/// shape parameters `s`, `open`, and `rep_ends` (R: `engine.c:GEXspline` + `xspline.c`).
-// R: engine.c:GEXspline, xspline.c:compute_open_spline, xspline.c:compute_closed_spline
-fn compute_xspline(
+/// Evaluate GNU R 4.6.2's adaptive Blanc-Schlick X-spline (`src/main/xspline.c` +
+/// `engine.c:GEXspline`) in device coordinates. When `draw` is true, invokes the
+/// device's polyline/polygon callback with the aspect-scaled coordinates BEFORE
+/// dividing `y` by `asp` for the returned points (matching `engine.c:GEXspline`).
+// R: engine.c:GEXspline + xspline.c:compute_open_spline / compute_closed_spline
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_xspline(
     cx: &mut Cx,
     x: &[f64],
     y: &[f64],
     s: &[f64],
     open: bool,
     rep_ends: bool,
+    draw: bool,
+    gc: *const RGeGcontext,
     dd: *mut GEDevDesc,
 ) -> RResult<(Vec<f64>, Vec<f64>)> {
+    const LOW_PRECISION: f64 = 1.0;
     let n = x.len();
-    let geom = XsplineDevGeom::from_dd(dd);
-    let asp = if geom.ipr[1] != 0.0 { geom.ipr[0] / geom.ipr[1] } else { 1.0 };
-    let ys: Vec<f64> = y.iter().map(|&v| v * asp).collect();
+    let asp = if !dd.is_null() {
+        // SAFETY: live GEDevDesc / DevDesc.
+        unsafe {
+            let dev = (*dd).dev;
+            if !dev.is_null() && (*dev).ipr[1] != 0.0 { (*dev).ipr[0] / (*dev).ipr[1] } else { 1.0 }
+        }
+    } else {
+        1.0
+    };
+    let ys: Vec<f64> = y.iter().map(|&yi| yi * asp).collect();
 
-    let copy_cp = |pi: usize, idx: usize, px: &mut [f64; 4], py: &mut [f64; 4], ps: &mut [f64; 4]| {
-        let j = idx % n;
-        px[pi] = geom.from_dev_x_inches(x[j]) * 1200.0;
-        py[pi] = geom.from_dev_y_inches(ys[j]) * 1200.0;
-        ps[pi] = s[j];
+    let copy_cp = |pi: usize, i: usize, px: &mut [f64; 4], py: &mut [f64; 4], ps: &mut [f64; 4]| {
+        let idx = i % n;
+        // SAFETY: live GEDevDesc.
+        unsafe {
+            px[pi] = fromDeviceX(x[idx], GE_INCHES, dd) * 1200.0;
+            py[pi] = fromDeviceY(ys[idx], GE_INCHES, dd) * 1200.0;
+        }
+        ps[pi] = s[idx];
+    };
+    let next_cps = |k: usize, px: &mut [f64; 4], py: &mut [f64; 4], ps: &mut [f64; 4]| {
+        copy_cp(0, k, px, py, ps);
+        copy_cp(1, k + 1, px, py, ps);
+        copy_cp(2, k + 2, px, py, ps);
+        copy_cp(3, k + 3, px, py, ps);
     };
 
-    let mut xpoints = Vec::new();
-    let mut ypoints = Vec::new();
+    let mut ox = Vec::new();
+    let mut oy = Vec::new();
+    let mut max_points = 0usize;
     let mut px = [0.0f64; 4];
     let mut py = [0.0f64; 4];
     let mut ps = [0.0f64; 4];
@@ -1323,68 +1803,79 @@ fn compute_xspline(
             copy_cp(0, 0, &mut px, &mut py, &mut ps);
             copy_cp(1, 0, &mut px, &mut py, &mut ps);
             copy_cp(2, 1, &mut px, &mut py, &mut ps);
-            if n == 2 {
-                copy_cp(3, 1, &mut px, &mut py, &mut ps);
-            } else {
-                copy_cp(3, 2, &mut px, &mut py, &mut ps);
-            }
-            let mut k = 0i32;
-            loop {
-                let step = xspline_step_computing(k, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
-                xspline_segment_computing(cx, step, k, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
-                if (k as usize) + 3 >= n {
-                    break;
-                }
-                let ku = k as usize;
-                copy_cp(0, ku, &mut px, &mut py, &mut ps);
-                copy_cp(1, ku + 1, &mut px, &mut py, &mut ps);
-                copy_cp(2, ku + 2, &mut px, &mut py, &mut ps);
-                copy_cp(3, ku + 3, &mut px, &mut py, &mut ps);
-                k += 1;
-            }
-            if n == 2 {
-                copy_cp(0, n - 2, &mut px, &mut py, &mut ps);
-            } else {
-                copy_cp(0, n - 3, &mut px, &mut py, &mut ps);
-            }
-            copy_cp(1, n - 2, &mut px, &mut py, &mut ps);
-            copy_cp(2, n - 1, &mut px, &mut py, &mut ps);
-            copy_cp(3, n - 1, &mut px, &mut py, &mut ps);
-            let step = xspline_step_computing(k, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
-            xspline_segment_computing(cx, step, k, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
-            xspline_add_point(cx, px[3], py[3], &geom, &mut xpoints, &mut ypoints)?;
-        } else {
+            copy_cp(3, if n == 2 { 1 } else { 2 }, &mut px, &mut py, &mut ps);
             let mut k = 0usize;
-            while k + 3 < n {
-                copy_cp(0, k, &mut px, &mut py, &mut ps);
-                copy_cp(1, k + 1, &mut px, &mut py, &mut ps);
-                copy_cp(2, k + 2, &mut px, &mut py, &mut ps);
-                copy_cp(3, k + 3, &mut px, &mut py, &mut ps);
-                let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
+            loop {
+                let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], LOW_PRECISION, dd);
                 xspline_segment_computing(
                     cx,
+                    &mut ox,
+                    &mut oy,
+                    &mut max_points,
                     step,
                     k as i32,
                     &px,
                     &py,
                     ps[1],
                     ps[2],
-                    &geom,
-                    &mut xpoints,
-                    &mut ypoints,
+                    dd,
+                )?;
+                if k + 3 >= n {
+                    break;
+                }
+                next_cps(k, &mut px, &mut py, &mut ps);
+                k += 1;
+            }
+            copy_cp(0, if n == 2 { n - 2 } else { n - 3 }, &mut px, &mut py, &mut ps);
+            copy_cp(1, n - 2, &mut px, &mut py, &mut ps);
+            copy_cp(2, n - 1, &mut px, &mut py, &mut ps);
+            copy_cp(3, n - 1, &mut px, &mut py, &mut ps);
+            let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], LOW_PRECISION, dd);
+            xspline_segment_computing(
+                cx,
+                &mut ox,
+                &mut oy,
+                &mut max_points,
+                step,
+                k as i32,
+                &px,
+                &py,
+                ps[1],
+                ps[2],
+                dd,
+            )?;
+            xspline_add_point(cx, &mut ox, &mut oy, &mut max_points, px[3], py[3], dd)?;
+        } else {
+            let mut k = 0usize;
+            while k + 3 < n {
+                next_cps(k, &mut px, &mut py, &mut ps);
+                let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], LOW_PRECISION, dd);
+                xspline_segment_computing(
+                    cx,
+                    &mut ox,
+                    &mut oy,
+                    &mut max_points,
+                    step,
+                    k as i32,
+                    &px,
+                    &py,
+                    ps[1],
+                    ps[2],
+                    dd,
                 )?;
                 k += 1;
             }
             xspline_last_segment_computing(
                 cx,
+                &mut ox,
+                &mut oy,
+                &mut max_points,
                 (n - 4) as i32,
                 &px,
                 &py,
                 ps[1],
                 ps[2],
-                &geom,
-                &mut xpoints,
-                &mut ypoints,
+                dd,
             )?;
         }
     } else {
@@ -1396,21 +1887,48 @@ fn compute_xspline(
         copy_cp(2, 1, &mut px, &mut py, &mut ps);
         copy_cp(3, 2, &mut px, &mut py, &mut ps);
         for k in 0..n {
-            let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], XSPLINE_LOW_PRECISION, &geom);
-            xspline_segment_computing(cx, step, k as i32, &px, &py, ps[1], ps[2], &geom, &mut xpoints, &mut ypoints)?;
-            copy_cp(0, k, &mut px, &mut py, &mut ps);
-            copy_cp(1, k + 1, &mut px, &mut py, &mut ps);
-            copy_cp(2, k + 2, &mut px, &mut py, &mut ps);
-            copy_cp(3, k + 3, &mut px, &mut py, &mut ps);
+            let step = xspline_step_computing(k as i32, &px, &py, ps[1], ps[2], LOW_PRECISION, dd);
+            xspline_segment_computing(
+                cx,
+                &mut ox,
+                &mut oy,
+                &mut max_points,
+                step,
+                k as i32,
+                &px,
+                &py,
+                ps[1],
+                ps[2],
+                dd,
+            )?;
+            next_cps(k, &mut px, &mut py, &mut ps);
         }
     }
 
-    if asp != 0.0 && asp != 1.0 {
-        for v in &mut ypoints {
-            *v /= asp;
+    // Draw through `GEPolyline`/`GEPolygon` (preserving blank-line / clipping guards)
+    // with aspect-scaled coordinates BEFORE dividing `oy` by `asp`, matching `engine.c:GEXspline`.
+    if draw && !ox.is_empty() && !dd.is_null() {
+        let f = if open { GEPolyline as *const c_void } else { GEPolygon as *const c_void };
+        // SAFETY: `GEPolyline` / `GEPolygon` takes 5 word args `(c_int, *mut f64, *mut f64, *const RGeGcontext, *mut GEDevDesc)`.
+        let _ = unsafe {
+            cx.call_native6(
+                f,
+                [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize, 0],
+                0,
+                Ret6::Word,
+            )?
+        };
+    }
+
+    if ox.len() <= 1 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if asp != 1.0 {
+        for yi in &mut oy {
+            *yi /= asp;
         }
     }
-    Ok((xpoints, ypoints))
+    Ok((ox, oy))
 }
 
 /// `R_GE_rasterInterpolate(sraster, swidth, sheight, draster, dwidth, dheight)`:
@@ -1748,7 +2266,7 @@ pub(crate) fn compute_xspline_points(
     rep_ends: bool,
     dd: *mut GEDevDesc,
 ) -> RResult<(Vec<f64>, Vec<f64>)> {
-    compute_xspline(cx, x, y, s, open, rep_ends, dd)
+    compute_xspline(cx, x, y, s, open, rep_ends, false, std::ptr::null(), dd)
 }
 
 entry! {
@@ -1869,55 +2387,8 @@ entry! {
                 std::slice::from_raw_parts(a.s, n),
             )
         };
-        let (mut ox, mut oy) = compute_xspline(cx, xs, ys, ss, a.open != 0, a.rep_ends != 0, a.dd)?;
-        if a.draw != 0 {
-            if ox.len() >= 2 && !a.dd.is_null() {
-                // SAFETY: live GEDevDesc.
-                let dev = unsafe { (*a.dd).dev };
-                if !dev.is_null() {
-                    if a.open != 0 {
-                        // SAFETY: live DevDesc.
-                        if let Some(f) = unsafe { (*dev).polyline } {
-                            // SAFETY: calling device polyline via `call_native6`.
-                            let _ = unsafe {
-                                cx.call_native6(
-                                    f as *const c_void,
-                                    [
-                                        ox.len(),
-                                        ox.as_mut_ptr() as usize,
-                                        oy.as_mut_ptr() as usize,
-                                        a.gc as usize,
-                                        dev as usize,
-                                        0,
-                                    ],
-                                    0,
-                                    Ret6::Word,
-                                )?
-                            };
-                        }
-                    } else {
-                        // SAFETY: live DevDesc.
-                        if let Some(f) = unsafe { (*dev).polygon } {
-                            // SAFETY: calling device polygon via `call_native6`.
-                            let _ = unsafe {
-                                cx.call_native6(
-                                    f as *const c_void,
-                                    [
-                                        ox.len(),
-                                        ox.as_mut_ptr() as usize,
-                                        oy.as_mut_ptr() as usize,
-                                        a.gc as usize,
-                                        dev as usize,
-                                        0,
-                                    ],
-                                    0,
-                                    Ret6::Word,
-                                )?
-                            };
-                        }
-                    }
-                }
-            }
+        let (ox, oy) = compute_xspline(cx, xs, ys, ss, a.open != 0, a.rep_ends != 0, a.draw != 0, a.gc, a.dd)?;
+        if a.draw != 0 || ox.is_empty() {
             return Ok(cx.nil().sexp());
         }
         let res = s.capture(cx, |cx, o| {
@@ -2005,5 +2476,245 @@ entry! {
     // R: engine.c:GEstring_to_pch
     [1] fn GEstring_to_pch(pch: Sexp) -> c_int => |cx, _s| {
         ge_string_to_pch_impl(cx, pch)
+    }
+}
+
+/// `GE_LTYget(lty)` as a Rust helper.
+pub(crate) fn ge_lty_get_str(lty: c_int) -> String {
+    for &(name, pat) in LINE_TYPES {
+        if pat == lty {
+            return name.to_owned();
+        }
+    }
+    let mut hex = String::new();
+    let mut x = lty as u32;
+    while x != 0 {
+        let d = x & 0xf;
+        hex.push(char::from_digit(d, 16).unwrap_or('1'));
+        x >>= 4;
+    }
+    hex
+}
+
+/// `GE_LTYpar(value, ind)` as a Rust helper.
+pub(crate) fn ge_lty_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
+    let v = value.bind(cx);
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(ind).bytes();
+        for &(name, pat) in LINE_TYPES {
+            if s == name.as_bytes() {
+                return Ok(pat);
+            }
+        }
+        if s.len() < 2 || s.len() > 8 || s.len() % 2 == 1 {
+            return Err(cx.error("invalid line type: must be length 2, 4, 6 or 8"));
+        }
+        let mut code = 0i32;
+        for (i, &b) in s.iter().enumerate() {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as i32,
+                b'a'..=b'f' => (b - b'a' + 10) as i32,
+                b'A'..=b'F' => (b - b'A' + 10) as i32,
+                _ => return Err(cx.error("invalid hex digit in 'color' or 'lty'")),
+            };
+            if digit == 0 {
+                return Err(cx.error("invalid line type: zeroes are not allowed"));
+            }
+            code |= digit << (i * 4);
+        }
+        return Ok(code);
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(ind);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line type"));
+        }
+        let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
+        return Ok(LINE_TYPES[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(ind);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line type"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { ((code - 1) as usize % 6) + 1 } else { 0 };
+        return Ok(LINE_TYPES[c].1);
+    }
+    Err(cx.error("invalid line type"))
+}
+
+/// `GE_LENDpar(value, ind)` as a Rust helper.
+pub(crate) fn ge_lend_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
+    let v = value.bind(cx);
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(ind).bytes();
+        for &(name, code) in LINE_ENDS {
+            if s == name.as_bytes() {
+                return Ok(code);
+            }
+        }
+        return Err(cx.error("invalid line end"));
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(ind);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line end"));
+        }
+        let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
+        return Ok(LINE_ENDS[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(ind);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line end"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { (code - 1) as usize % LINE_ENDS.len() } else { 0 };
+        return Ok(LINE_ENDS[c].1);
+    }
+    Err(cx.error("invalid line end"))
+}
+
+/// `GE_LJOINpar(value, ind)` as a Rust helper.
+pub(crate) fn ge_ljoin_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<c_int> {
+    let v = value.bind(cx);
+    if let Some(sv) = v.as_vector::<Char<'_>>() {
+        let s = sv.get(ind).bytes();
+        for &(name, code) in LINE_JOINS {
+            if s == name.as_bytes() {
+                return Ok(code);
+            }
+        }
+        return Err(cx.error("invalid line join"));
+    }
+    if let Some(iv) = v.as_vector::<i32>() {
+        let code = iv.get(ind);
+        if code == robigo_heap::NA_INTEGER || code < 0 {
+            return Err(cx.error("invalid line join"));
+        }
+        let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
+        return Ok(LINE_JOINS[c].1);
+    }
+    if let Some(rv) = v.as_vector::<f64>() {
+        let r = rv.get(ind);
+        if !r.is_finite() || r < 0.0 {
+            return Err(cx.error("invalid line join"));
+        }
+        let code = r as i32;
+        let c = if code > 0 { (code - 1) as usize % LINE_JOINS.len() } else { 0 };
+        return Ok(LINE_JOINS[c].1);
+    }
+    Err(cx.error("invalid line join"))
+}
+
+/// `GEregisterSystem(callback, systemRegisterIndex)` shared implementation.
+/// Calls `publish_index(cx, idx)` BEFORE invoking `GE_INIT_STATE` on open devices
+/// so the system's callback can read its own register index during initialization.
+pub(crate) fn ge_register_system(
+    cx: &mut Cx,
+    cb: GEcallback,
+    mut publish_index: impl FnMut(&mut Cx, c_int),
+) -> RResult<c_int> {
+    let idx = {
+        let gs = graphics_state(cx);
+        let mut systems = gs.systems.borrow_mut();
+        let slot = systems.iter().position(|s| s.is_none());
+        if let Some(i) = slot {
+            systems[i] = Some(cb);
+            gs.num_systems.set(gs.num_systems.get() + 1);
+        }
+        slot
+    };
+    let Some(idx) = idx else {
+        return Err(cx.error("too many graphics systems registered"));
+    };
+    publish_index(cx, idx as c_int);
+    let open_dds: Vec<*mut GEDevDesc> = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+    };
+    let nil = cx.nil().sexp();
+    let mut initialized: Vec<*mut GEDevDesc> = Vec::with_capacity(open_dds.len());
+    let rollback = |cx: &mut Cx, initialized: &[*mut GEDevDesc], publish_index: &mut dyn FnMut(&mut Cx, c_int)| {
+        for &dd in initialized {
+            // SAFETY: live GEDevDesc with slot `idx` allocated by this call.
+            unsafe {
+                let sd = (*dd).gesd[idx];
+                (*dd).gesd[idx] = std::ptr::null_mut();
+                if !sd.is_null() {
+                    libc::free(sd.cast());
+                }
+            }
+        }
+        {
+            let gs = graphics_state(cx);
+            let mut systems = gs.systems.borrow_mut();
+            if systems[idx].is_some() {
+                systems[idx] = None;
+                gs.num_systems.set(gs.num_systems.get().saturating_sub(1));
+            }
+        }
+        publish_index(cx, -1);
+    };
+    for dd in open_dds {
+        if dd.is_null() {
+            continue;
+        }
+        // SAFETY: calloc'd GESystemDesc, freed on unregister, rollback, or device kill.
+        let sd = unsafe { libc::calloc(1, std::mem::size_of::<GESystemDesc>()).cast::<GESystemDesc>() };
+        if sd.is_null() {
+            rollback(cx, &initialized, &mut publish_index);
+            return Err(cx.error("unable to allocate memory (in GEregisterSystem)"));
+        }
+        // SAFETY: live GEDevDesc.
+        unsafe {
+            (*sd).callback = Some(cb);
+            (*dd).gesd[idx] = sd;
+        }
+        initialized.push(dd);
+        if let Err(e) = call_sys_cb(cx, cb, GE_INIT_STATE, dd, nil) {
+            rollback(cx, &initialized, &mut publish_index);
+            return Err(e);
+        }
+    }
+    Ok(idx as c_int)
+}
+
+/// `GEunregisterSystem(registerIndex)` as a Rust helper.
+pub(crate) fn ge_unregister_system(cx: &mut Cx, register_index: c_int) {
+    if register_index < 0 || (register_index as usize) >= MAX_GRAPHICS_SYSTEMS {
+        return;
+    }
+    let idx = register_index as usize;
+    let open_dds: Vec<*mut GEDevDesc> = {
+        let gs = graphics_state(cx);
+        let devs = gs.devices.borrow();
+        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+    };
+    let nil = cx.nil().sexp();
+    for dd in open_dds {
+        if dd.is_null() {
+            continue;
+        }
+        // SAFETY: live GEDevDesc.
+        let sd = unsafe { (*dd).gesd[idx] };
+        if !sd.is_null() {
+            // SAFETY: valid GESystemDesc.
+            if let Some(cb) = unsafe { (*sd).callback } {
+                let _ = call_sys_cb(cx, cb, GE_FINALISE_STATE, dd, nil);
+            }
+            // SAFETY: `sd` was calloc'd.
+            unsafe {
+                libc::free(sd.cast());
+                (*dd).gesd[idx] = std::ptr::null_mut();
+            }
+        }
+    }
+    let gs = graphics_state(cx);
+    let mut systems = gs.systems.borrow_mut();
+    if systems[idx].take().is_some() {
+        gs.num_systems.set((gs.num_systems.get() - 1).max(0));
     }
 }

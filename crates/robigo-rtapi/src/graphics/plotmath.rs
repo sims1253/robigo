@@ -499,6 +499,50 @@ pub unsafe extern "C" fn GEExpressionHeight(expr: Sexp, gc: *const RGeGcontext, 
     b.ascent + b.descent
 }
 
+/// `GEExpressionMetric(expr, gc, ascent, descent, width, dd)`.
+// R: plotmath.c:GEExpressionMetric
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GEExpressionMetric(
+    expr: Sexp,
+    gc: *const RGeGcontext,
+    ascent: *mut c_double,
+    descent: *mut c_double,
+    width: *mut c_double,
+    dd: *mut GEDevDesc,
+) {
+    if !ascent.is_null() {
+        // SAFETY: caller's output pointer.
+        unsafe { *ascent = 0.0 };
+    }
+    if !descent.is_null() {
+        // SAFETY: caller's output pointer.
+        unsafe { *descent = 0.0 };
+    }
+    if !width.is_null() {
+        // SAFETY: caller's output pointer.
+        unsafe { *width = 0.0 };
+    }
+    if expr.is_null() || gc.is_null() || dd.is_null() {
+        return;
+    }
+    let ast = extract_ast(expr);
+    // SAFETY: `gc` is non-null.
+    let g = unsafe { *gc };
+    let b = measure_node(&ast, &g, dd);
+    // SAFETY: caller's output pointers.
+    unsafe {
+        if !ascent.is_null() {
+            *ascent = b.ascent;
+        }
+        if !descent.is_null() {
+            *descent = b.descent;
+        }
+        if !width.is_null() {
+            *width = b.width;
+        }
+    }
+}
+
 /// `GEMathText(x, y, expr, xc, yc, rot, gc, dd)`.
 // R: plotmath.c:GEMathText
 #[unsafe(no_mangle)]
