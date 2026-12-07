@@ -251,7 +251,8 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>) -> bool {
             let text = robigo_syntax::lexable(&iob);
             // known_to_be_utf8: the session's (mkString2's UTF-8 mark)
             let source = robigo_syntax::Source::new(&text, &iob).known_to_be_utf8(cx.locale().utf8);
-            let status = robigo_syntax::parse_console(&arena, source);
+            let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+            let status = robigo_syntax::parse_console_checked(&arena, source, &stack_ok);
             incomplete = false;
             // PARSE_NULL, PARSE_OK and PARSE_ERROR start a new statement
             prompt_type = 1;

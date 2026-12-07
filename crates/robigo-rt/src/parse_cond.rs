@@ -12,7 +12,7 @@
 
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
-use robigo_rtcore::{Cx, NeedGc, RError, Ref};
+use robigo_rtcore::{Cx, RError, Ref};
 use robigo_syntax::{ConditionValue, ErrorExpr, ParseError, Source};
 
 /// The condition's `filename` without a source file: gram.y's
@@ -75,9 +75,12 @@ pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> R
         let call = match e.call.as_deref() {
             None => None,
             Some(c) => Some(s.capture(cx, |cx, o| {
-                // SAFETY: a fresh object of this heap, the result of the
-                // build (nothing collects under `&Cx`).
-                cx.build(o, |cx| Ok(unsafe { Ref::from_sexp(error_expr(cx, c, src.is_known_utf8())?, cx) }))
+                crate::lower::build_lower(cx, o, |cx| {
+                    let sexp = error_expr(cx, c, src.is_known_utf8())?;
+                    // SAFETY: a fresh object of this heap, the result of the
+                    // build (nothing collects under `&Cx`).
+                    Ok(unsafe { Ref::from_sexp(sexp, cx) })
+                })
             })?),
         };
         let fields = [("value", value), ("filename", filename), ("lineno", lineno), ("colno", colno)];
@@ -101,7 +104,10 @@ pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> R
 // R: gram.y:xxpipe, xxdefun (the objects raiseParseError is given)
 /// `known`: the parse's `known_to_be_utf8`, which an unmarked string's
 /// encoding follows (gram.y:mkString2), as the normal lowering's.
-fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp, NeedGc> {
+fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp, crate::lower::LowerError> {
+    if !cx.c_stack_headroom(0) {
+        return Err(crate::lower::LowerError::CStack(cx.c_stack_info().usage));
+    }
     let nil = cx.nil().sexp();
     Ok(match e {
         ErrorExpr::Atom(c) => crate::lower::constant(cx, *c, known)?,

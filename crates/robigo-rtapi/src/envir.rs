@@ -103,6 +103,38 @@ fn check_formals(cx: &mut Cx, formals: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
+/// Lookup the `"name"` attribute of a package environment (a non-empty `STRSXP`
+/// whose first element starts with `"package:"`), or `None` if `rho` is not one.
+// R: envir.c:R_IsPackageEnv, R_PackageEnvName
+fn package_env_name(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
+    let r = rho.bind(cx);
+    if r.sexptype() != ENVSXP {
+        return Ok(None);
+    }
+    let Some(name) = robigo_rtbuiltins::attrib::get_value(r, b"name") else {
+        return Ok(None);
+    };
+    if let Some(sv) = name.as_vector::<Char<'_>>() {
+        if sv.is_empty() {
+            return Ok(None);
+        }
+        let s0 = sv.get(0);
+        return Ok((s0 != cx.na_string() && s0.bytes().starts_with(b"package:")).then(|| name.sexp()));
+    }
+    if name.sexptype() == STRSXP && name.is_altrep() {
+        let name_r = s.root(cx, name);
+        if cx.altrep_length(name_r)? == 0 {
+            return Ok(None);
+        }
+        let elt = cx.altstring_elt(name_r, 0)?;
+        // SAFETY: `elt` is a live CHARSXP returned by `altstring_elt` of this isolate.
+        let s0 = unsafe { Ref::from_sexp(elt, cx) };
+        let ok = s0.as_char().is_some_and(|c| c != cx.na_string() && c.bytes().starts_with(b"package:"));
+        return Ok(ok.then(|| name_r.bind(cx).sexp()));
+    }
+    Ok(None)
+}
+
 /// Lookup the non-empty `STRSXP` `spec` of a non-base namespace environment,
 /// or `None` if `rho` is not a valid namespace environment.
 // R: envir.c:R_IsNamespaceEnv, R_NamespaceEnvSpec
@@ -297,6 +329,42 @@ entry! {
         cx.make_active_binding(sym, fun, env)
     }
 
+    /// `R_ActiveBindingFunction(sym, env)`.
+    // R: envir.c:R_ActiveBindingFunction
+    [2] fn R_ActiveBindingFunction(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        cx.active_binding_function(sym, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_DelayedBindingExpression(sym, env)`.
+    // R: envir.c:R_DelayedBindingExpression
+    [2] fn R_DelayedBindingExpression(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::delayed_binding_expr(cx, sym, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_DelayedBindingEnvironment(sym, env)`.
+    // R: envir.c:R_DelayedBindingEnvironment
+    [2] fn R_DelayedBindingEnvironment(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::delayed_binding_env(cx, sym, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_ForcedBindingExpression(sym, env)`.
+    // R: envir.c:R_ForcedBindingExpression
+    [2] fn R_ForcedBindingExpression(sym: Sexp, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::forced_binding_expr(cx, sym, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
     /// `R_BindingIsActive(sym, env)`.
     // R: envir.c:R_BindingIsActive
     [2] fn R_BindingIsActive(sym: Sexp, env: Sexp) -> c_int => |cx, _s| {
@@ -469,7 +537,72 @@ entry! {
         Ok(elt.bind(cx).sexp())
     }
 
+    /// `R_GetDotType(i, env)`.
+    // R: envir.c:R_GetDotType
+    [2] fn R_GetDotType(i: c_int, env: Sexp) -> c_int => |cx, _s| {
+        Ok(robigo_rtbuiltins::envir::dot_type(cx, i, env)? as c_int)
+    }
+
+    /// `R_DotDelayedExpression(i, env)`.
+    // R: envir.c:R_DotDelayedExpression
+    [2] fn R_DotDelayedExpression(i: c_int, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::dot_delayed_expr(cx, i, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_DotDelayedEnvironment(i, env)`.
+    // R: envir.c:R_DotDelayedEnvironment
+    [2] fn R_DotDelayedEnvironment(i: c_int, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::dot_delayed_env(cx, i, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_DotForcedExpression(i, env)`.
+    // R: envir.c:R_DotForcedExpression
+    [2] fn R_DotForcedExpression(i: c_int, env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::dot_forced_expr(cx, i, env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_envSymbols(env)`.
+    // R: envir.c:R_envSymbols
+    [1] fn R_envSymbols(env: Sexp) -> Sexp => |cx, s| {
+        safepoint(cx)?;
+        let o = s.out(cx);
+        let r = o.root();
+        cx.env_symbols(env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `R_lsInternal3(env, all, sorted)`.
+    // R: envir.c:R_lsInternal3
+    [3] fn R_lsInternal3(env: Sexp, all: c_int, sorted: c_int) -> Sexp => |cx, s| {
+        safepoint(cx)?;
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::envir::ls_internal3(cx, env, all != 0, sorted != 0, None, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
     // ---- Namespaces & closures (envir.c, dstruct.c) ------------------------
+
+    /// `R_IsPackageEnv(rho)`.
+    // R: envir.c:R_IsPackageEnv
+    [1] fn R_IsPackageEnv(rho: Sexp) -> c_int => |cx, s| {
+        Ok(package_env_name(cx, s, rho)?.is_some() as c_int)
+    }
+
+    /// `R_PackageEnvName(rho)`.
+    // R: envir.c:R_PackageEnvName
+    [1] fn R_PackageEnvName(rho: Sexp) -> Sexp => |cx, s| {
+        Ok(package_env_name(cx, s, rho)?.unwrap_or_else(|| cx.nil().sexp()))
+    }
 
     /// `R_IsNamespaceEnv(rho)`.
     // R: envir.c:R_IsNamespaceEnv

@@ -34,10 +34,23 @@ use crate::{Source, line_col};
 /// gram.y's `CONTEXTSTACK_SIZE`.
 const CONTEXTSTACK_SIZE: usize = 50;
 
+/// Maximum recursive expression nesting depth when no dynamic stack-headroom
+/// check is attached, keeping the Rust call stack well within a 2 MiB thread
+/// stack (and `with_stack_check` guards smaller stacks).
+const MAX_PARSE_DEPTH: usize = 512;
+
+/// Cap shared by three nesting/chain guards (matching GNU R's bison
+/// `YYMAXDEPTH = 10000`): the iterative unary-prefix / `repeat` chain in
+/// `prefix`, the right-associative chain folded in `infix`, and — when a
+/// `stack_ok` predicate is attached via [`Parser::with_stack_check`] — the
+/// recursive expression nesting depth in `expr` ([`MAX_PARSE_DEPTH`] applies
+/// without one).
+const MAX_PREFIX_CHAIN: usize = 10_000;
+
 /// [`Parser::la`] of [`Parser::nl`].
 const NL: usize = usize::MAX;
 
-pub struct Parser<'a> {
+pub struct Parser<'a, 's> {
     src: &'a str,
     /// The source bytes ([`Source::raw`]), for errors in a context that
     /// ends inside a character.
@@ -101,6 +114,10 @@ pub struct Parser<'a> {
     /// parentheses, braces, `function`, `if`, the loops) parse
     /// `expr_or_assign_or_help` and allow it.
     no_eq_next: bool,
+    /// Current recursive expression nesting depth (guarded against [`MAX_PARSE_DEPTH`]).
+    depth: usize,
+    /// Optional runtime stack-headroom predicate (e.g. `Cx::c_stack_headroom`).
+    stack_ok: Option<&'s dyn Fn() -> bool>,
 }
 
 const BP_QUESTION: u8 = 2;
@@ -184,8 +201,39 @@ pub enum ConsoleStatus<'a> {
 /// is incomplete. Trailing bytes after the first statement are ignored:
 /// the REPL's buffer discipline never produces them.
 pub fn parse_console<'a>(arena: &'a Arena, src: impl Into<Source<'a>>) -> ConsoleStatus<'a> {
+    parse_console_inner(arena, src, None)
+}
+
+/// Like [`parse_console`], with a stack-headroom predicate checked before each
+/// recursive expression descent.
+pub fn parse_console_checked<'a, 's>(
+    arena: &'a Arena,
+    src: impl Into<Source<'a>>,
+    stack_ok: &'s dyn Fn() -> bool,
+) -> ConsoleStatus<'a> {
+    parse_console_inner(arena, src, Some(stack_ok))
+}
+
+/// Like [`parse_program`], with a stack-headroom predicate checked before each
+/// recursive expression descent.
+pub fn parse_program_checked<'a, 's>(
+    arena: &'a Arena,
+    src: impl Into<Source<'a>>,
+    stack_ok: &'s dyn Fn() -> bool,
+) -> Result<Vec<Expr<'a>>, ParseError> {
+    Parser::new(arena, src).and_then(|p| p.with_stack_check(stack_ok).program())
+}
+
+fn parse_console_inner<'a, 's>(
+    arena: &'a Arena,
+    src: impl Into<Source<'a>>,
+    stack_ok: Option<&'s dyn Fn() -> bool>,
+) -> ConsoleStatus<'a> {
     let mut p = match Parser::new(arena, src) {
-        Ok(p) => p,
+        Ok(p) => match stack_ok {
+            Some(f) => p.with_stack_check(f),
+            None => p,
+        },
         // The lexer never fails: lexical errors become `Invalid` tokens
         // the parser reports when it reaches them.
         Err(e) => return ConsoleStatus::Error(e, Vec::new()),
@@ -382,7 +430,7 @@ fn lookahead(tok: &[u8]) -> Lookahead {
     }
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 's> Parser<'a, 's> {
     /// How far GNU R's lexer had read when it raised `e`: through the last
     /// token it lexed (the error token, or the lookahead of the action
     /// that failed) and the character it looked at past that token, or
@@ -474,7 +522,16 @@ impl<'a> Parser<'a> {
             defer_codegen: false,
             codegen_err: None,
             no_eq_next: false,
+            depth: 0,
+            stack_ok: None,
         })
+    }
+
+    /// Attach a stack-headroom predicate checked before each recursive
+    /// expression descent (returning `out of memory while parsing` instead of
+    /// overflowing a small OS thread stack).
+    pub fn with_stack_check<'t>(self, stack_ok: &'t dyn Fn() -> bool) -> Parser<'a, 't> {
+        Parser { stack_ok: Some(stack_ok), ..self }
     }
 
     /// `ParseInit`'s part of yylex's state, which `R_Parse` resets before
@@ -1024,15 +1081,35 @@ impl<'a> Parser<'a> {
 
     /// Parse an expression whose operators all bind tighter than `min_bp`.
     fn expr(&mut self, min_bp: u8) -> Result<Expr<'a>, ParseError> {
-        let no_eq = std::mem::take(&mut self.no_eq_next);
-        let lhs = self.prefix()?;
-        self.infix(lhs, min_bp, no_eq)
+        let over_limit = match self.stack_ok {
+            Some(ok) => self.depth >= MAX_PREFIX_CHAIN || !ok(),
+            None => self.depth >= MAX_PARSE_DEPTH,
+        };
+        if over_limit {
+            return Err(ParseError::r_error("out of memory while parsing"));
+        }
+        self.depth += 1;
+        let res = {
+            let no_eq = std::mem::take(&mut self.no_eq_next);
+            match self.prefix() {
+                Ok(lhs) => self.infix(lhs, min_bp, no_eq),
+                Err(e) => Err(e),
+            }
+        };
+        self.depth -= 1;
+        res
     }
 
     /// The operators after `lhs` in an expression whose operators all bind
     /// tighter than `min_bp` (`no_eq`: see [`Parser::no_eq_next`]).
+    /// Right-associative chains (`<-`, `<<-`, `:=`, `=`, `^`) are folded
+    /// iteratively via an explicit stack so long chains do not consume Rust
+    /// call stack.
     fn infix(&mut self, mut lhs: Expr<'a>, min_bp: u8, no_eq: bool) -> Result<Expr<'a>, ParseError> {
         let arena = self.arena;
+        let mut cur_min_bp = min_bp;
+        let mut cur_no_eq = no_eq;
+        let mut right: Vec<(Expr<'a>, &'static str, Span, u8, bool)> = Vec::new();
         loop {
             // Read the lookahead's binding powers (Copy) before any
             // mutable call, so the token itself can be taken by value
@@ -1045,89 +1122,107 @@ impl<'a> Parser<'a> {
                 }
             };
             if postfixable {
-                if BP_POSTFIX > min_bp {
+                if BP_POSTFIX > cur_min_bp {
                     lhs = self.postfix(lhs)?;
                     continue;
                 }
-                break;
-            }
-            if lbp <= min_bp {
-                break;
-            }
-            if no_eq && lbp == BP_EQ_ASSIGN {
-                // (an argument's value: the caller reports the `=`)
-                break;
-            }
-            let t = self.take();
-            lhs = match &t.tok {
-                Tok::Dollar | Tok::At => {
-                    let name = self.member_name()?;
-                    let op = if matches!(t.tok, Tok::Dollar) { "$" } else { "@" };
-                    let span = lhs.span().to(name.span());
-                    call2(arena, op, t.span, vec![Arg::positional(lhs), Arg::positional(name)], span)
+            } else if lbp > cur_min_bp && !(cur_no_eq && lbp == BP_EQ_ASSIGN) {
+                let t = self.take();
+                if rbp < lbp {
+                    // Right-associative binary operator (`=`, `<-`, `<<-`, `:=`, `^`):
+                    // handle iteratively rather than recursing through `expr(rbp)`.
+                    if right.len() >= MAX_PREFIX_CHAIN {
+                        return Err(ParseError::r_error("out of memory while parsing"));
+                    }
+                    let name = binary_name(&t.tok);
+                    right.push((lhs, name, t.span, cur_min_bp, cur_no_eq));
+                    cur_min_bp = rbp;
+                    cur_no_eq = false;
+                    lhs = self.prefix()?;
+                    continue;
                 }
-                Tok::NsGet(op) => {
-                    let pkg = match lhs {
-                        Expr::Sym(..)
-                        | Expr::Const(Const::Str(Some(_)) | Const::StrNative(_) | Const::StrUtf8(_), _) => lhs,
-                        _ => return Err(self.unexpected(&t)),
-                    };
-                    let name = self.member_name()?;
-                    let span = pkg.span().to(name.span());
-                    call2(arena, op, t.span, vec![Arg::positional(pkg), Arg::positional(name)], span)
-                }
-                Tok::Pipe => {
-                    let rhs = self.expr(rbp)?;
-                    match self.pipe(lhs, rhs, t.span) {
-                        Ok(e) => e,
-                        // `xxpipe`'s checks are GenerateCode-gated. A
-                        // deferred error leaves a stand-in, so the trial
-                        // parse can go on.
-                        Err(e) => {
-                            self.codegen_after_lookahead(e)?;
-                            Expr::Const(Const::Null, t.span)
+                lhs = match &t.tok {
+                    Tok::Dollar | Tok::At => {
+                        let name = self.member_name()?;
+                        let op = if matches!(t.tok, Tok::Dollar) { "$" } else { "@" };
+                        let span = lhs.span().to(name.span());
+                        call2(arena, op, t.span, vec![Arg::positional(lhs), Arg::positional(name)], span)
+                    }
+                    Tok::NsGet(op) => {
+                        let pkg = match lhs {
+                            Expr::Sym(..)
+                            | Expr::Const(Const::Str(Some(_)) | Const::StrNative(_) | Const::StrUtf8(_), _) => lhs,
+                            _ => return Err(self.unexpected(&t)),
+                        };
+                        let name = self.member_name()?;
+                        let span = pkg.span().to(name.span());
+                        call2(arena, op, t.span, vec![Arg::positional(pkg), Arg::positional(name)], span)
+                    }
+                    Tok::Pipe => {
+                        let rhs = self.expr(rbp)?;
+                        match self.pipe(lhs, rhs, t.span) {
+                            Ok(e) => e,
+                            // `xxpipe`'s checks are GenerateCode-gated. A
+                            // deferred error leaves a stand-in, so the trial
+                            // parse can go on.
+                            Err(e) => {
+                                self.codegen_after_lookahead(e)?;
+                                Expr::Const(Const::Null, t.span)
+                            }
                         }
                     }
-                }
-                Tok::PipeBind => {
-                    let rhs = self.expr(rbp)?;
-                    // `// R: gram.y:xxpipebind`: `=>` is disabled unless
-                    // `_R_USE_PIPEBIND_` asks for it. The check is not
-                    // gated, so the trial parse raises it once the
-                    // lookahead after the RHS is lexed.
-                    if !pipebind_enabled() {
-                        self.peek()?;
-                        return Err(ParseError::condition(
-                            "pipebindDisabled",
-                            "'=>' is disabled; set '_R_USE_PIPEBIND_' envvar to a true value to enable it",
-                            t.span.start as usize,
-                            t.span.end as usize,
-                            None,
-                        ));
+                    Tok::PipeBind => {
+                        let rhs = self.expr(rbp)?;
+                        // `// R: gram.y:xxpipebind`: `=>` is disabled unless
+                        // `_R_USE_PIPEBIND_` asks for it. The check is not
+                        // gated, so the trial parse raises it once the
+                        // lookahead after the RHS is lexed.
+                        if !pipebind_enabled() {
+                            self.peek()?;
+                            return Err(ParseError::condition(
+                                "pipebindDisabled",
+                                "'=>' is disabled; set '_R_USE_PIPEBIND_' envvar to a true value to enable it",
+                                t.span.start as usize,
+                                t.span.end as usize,
+                                None,
+                            ));
+                        }
+                        let span = lhs.span().to(rhs.span());
+                        call2(arena, "=>", t.span, vec![Arg::positional(lhs), Arg::positional(rhs)], span)
                     }
-                    let span = lhs.span().to(rhs.span());
-                    call2(arena, "=>", t.span, vec![Arg::positional(lhs), Arg::positional(rhs)], span)
-                }
-                _ => {
-                    // `expr '?' expr`: in an argument, its right side is no
-                    // assignment either
-                    self.no_eq_next = no_eq && matches!(t.tok, Tok::Question);
-                    let rhs = self.expr(rbp)?;
-                    let span = lhs.span().to(rhs.span());
-                    let (name, a, b) = match &t.tok {
-                        Tok::RightAssign(op) => ((if *op == "->" { "<-" } else { "<<-" }), rhs, lhs),
-                        // `%op%` names are source slices; the rest are static.
-                        Tok::Special(op) => (*op, lhs, rhs),
-                        _ => (binary_name(&t.tok), lhs, rhs),
-                    };
-                    let e = call2(arena, name, t.span, vec![Arg::positional(a), Arg::positional(b)], span);
-                    // Comparisons do not associate: `a < b < c` is an error.
-                    if matches!(t.tok, Tok::Cmp(_)) && min_bp < BP_CMP && matches!(self.peek()?.tok, Tok::Cmp(_)) {
-                        return Err(self.unexpected_la());
+                    _ => {
+                        // `expr '?' expr`: in an argument, its right side is no
+                        // assignment either
+                        self.no_eq_next = cur_no_eq && matches!(t.tok, Tok::Question);
+                        let rhs = self.expr(rbp)?;
+                        let span = lhs.span().to(rhs.span());
+                        let (name, a, b) = match &t.tok {
+                            Tok::RightAssign(op) => ((if *op == "->" { "<-" } else { "<<-" }), rhs, lhs),
+                            // `%op%` names are source slices; the rest are static.
+                            Tok::Special(op) => (*op, lhs, rhs),
+                            _ => (binary_name(&t.tok), lhs, rhs),
+                        };
+                        let e = call2(arena, name, t.span, vec![Arg::positional(a), Arg::positional(b)], span);
+                        // Comparisons do not associate: `a < b < c` is an error.
+                        if matches!(t.tok, Tok::Cmp(_))
+                            && cur_min_bp < BP_CMP
+                            && matches!(self.peek()?.tok, Tok::Cmp(_))
+                        {
+                            return Err(self.unexpected_la());
+                        }
+                        e
                     }
-                    e
-                }
-            };
+                };
+                continue;
+            }
+            if let Some((prev_lhs, name, op_span, prev_min_bp, prev_no_eq)) = right.pop() {
+                let span = prev_lhs.span().to(lhs.span());
+                lhs = call2(arena, name, op_span, vec![Arg::positional(prev_lhs), Arg::positional(lhs)], span);
+                cur_min_bp = prev_min_bp;
+                cur_no_eq = prev_no_eq;
+                continue;
+            }
+            break;
         }
         Ok(lhs)
     }
@@ -1236,7 +1331,39 @@ impl<'a> Parser<'a> {
     }
 
     /// The expression that starts with the next token, up to its operators.
+    /// Unary prefix operator chains (`+`, `-`, `!`, `~`, `?`) and `repeat`
+    /// chains are parsed iteratively, capped at [`MAX_PREFIX_CHAIN`], so
+    /// long prefix runs do not consume Rust call stack.
     fn prefix(&mut self) -> Result<Expr<'a>, ParseError> {
+        let arena = self.arena;
+        let mut prefixes: Vec<(&'static str, Span, u8)> = Vec::new();
+        loop {
+            let (name, bp) = match self.peek()?.tok {
+                Tok::Minus => ("-", BP_UNARY),
+                Tok::Plus => ("+", BP_UNARY),
+                Tok::Not => ("!", BP_NOT),
+                Tok::Tilde => ("~", BP_TILDE),
+                Tok::Question => ("?", BP_QUESTION),
+                Tok::Repeat => ("repeat", BP_LOW),
+                _ => break,
+            };
+            if prefixes.len() >= MAX_PREFIX_CHAIN {
+                return Err(ParseError::r_error("out of memory while parsing"));
+            }
+            let span = self.take().span;
+            prefixes.push((name, span, bp));
+        }
+        let mut expr = self.prefix_atom()?;
+        for (name, op_span, bp) in prefixes.into_iter().rev() {
+            expr = self.infix(expr, bp, false)?;
+            let full = op_span.to(expr.span());
+            expr = call2(arena, name, op_span, vec![Arg::positional(expr)], full);
+        }
+        Ok(expr)
+    }
+
+    /// A non-unary-prefix primary or compound expression.
+    fn prefix_atom(&mut self) -> Result<Expr<'a>, ParseError> {
         let arena = self.arena;
         let t = self.bump()?;
         let span = t.span;
@@ -1251,27 +1378,6 @@ impl<'a> Parser<'a> {
                 Ok(call2(arena, "(", span, vec![Arg::positional(inner)], span.to(close.span)))
             }
             Tok::LBrace => self.brace_body(span),
-            Tok::Minus | Tok::Plus => {
-                let operand = self.expr(BP_UNARY)?;
-                let name = if matches!(t.tok, Tok::Minus) { "-" } else { "+" };
-                let full = span.to(operand.span());
-                Ok(call2(arena, name, span, vec![Arg::positional(operand)], full))
-            }
-            Tok::Not => {
-                let operand = self.expr(BP_NOT)?;
-                let full = span.to(operand.span());
-                Ok(call2(arena, "!", span, vec![Arg::positional(operand)], full))
-            }
-            Tok::Tilde => {
-                let operand = self.expr(BP_TILDE)?;
-                let full = span.to(operand.span());
-                Ok(call2(arena, "~", span, vec![Arg::positional(operand)], full))
-            }
-            Tok::Question => {
-                let operand = self.expr(BP_QUESTION)?;
-                let full = span.to(operand.span());
-                Ok(call2(arena, "?", span, vec![Arg::positional(operand)], full))
-            }
             Tok::Function | Tok::Lambda => self.function(span),
             Tok::If => self.if_expr(span),
             Tok::For => {
@@ -1304,11 +1410,6 @@ impl<'a> Parser<'a> {
                 let body = self.expr(BP_LOW)?;
                 let full = span.to(body.span());
                 Ok(call2(arena, "while", span, vec![Arg::positional(cond), Arg::positional(body)], full))
-            }
-            Tok::Repeat => {
-                let body = self.expr(BP_LOW)?;
-                let full = span.to(body.span());
-                Ok(call2(arena, "repeat", span, vec![Arg::positional(body)], full))
             }
             Tok::Break => Ok(call2(arena, "break", span, vec![], span)),
             Tok::Next => Ok(call2(arena, "next", span, vec![], span)),
@@ -1650,15 +1751,24 @@ fn binary_name(t: &Tok) -> &'static str {
 /// `checkForPlaceholder` in gram.y: the placeholder symbol anywhere in a
 /// call tree (GNU R's trees keep formals pairlists opaque, so function
 /// formals are not descended into).
-fn contains_placeholder(e: &Expr) -> bool {
-    match e {
-        Expr::Placeholder(_) => true,
-        Expr::Call { fun, args, .. } => {
-            contains_placeholder(fun) || args.iter().any(|a| a.value.as_ref().is_some_and(contains_placeholder))
+fn contains_placeholder(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Placeholder(_) => return true,
+            Expr::Call { fun, args, .. } => {
+                stack.push(fun);
+                for a in *args {
+                    if let Some(v) = &a.value {
+                        stack.push(v);
+                    }
+                }
+            }
+            Expr::Function { body, .. } => stack.push(body),
+            _ => {}
         }
-        Expr::Function { body, .. } => contains_placeholder(body),
-        _ => false,
     }
+    false
 }
 
 /// The syntactically special functions of GNU R (`Spec_name` in names.c):
@@ -1723,30 +1833,40 @@ fn substitute_extraction_placeholder<'a>(
     args: &'a [Arg<'a>],
     lhs: &Expr<'a>,
 ) -> Option<Result<Expr<'a>, ()>> {
-    let Expr::Sym(name, name_span) = fun else { return None };
-    if !matches!(*name, "$" | "@" | "[[" | "[") || args.is_empty() {
-        return None;
+    let mut chain: Vec<(&'a str, Span, &'a [Arg<'a>])> = Vec::new();
+    let mut cur_fun = fun;
+    let mut cur_args = args;
+    loop {
+        let Expr::Sym(name, name_span) = cur_fun else { return None };
+        if !matches!(*name, "$" | "@" | "[[" | "[") || cur_args.is_empty() {
+            return None;
+        }
+        chain.push((*name, *name_span, cur_args));
+        let first = cur_args[0].value.as_ref()?;
+        match first {
+            Expr::Placeholder(_) => break,
+            Expr::Call { fun: f, args: a, .. } => {
+                cur_fun = f;
+                cur_args = a;
+            }
+            _ => return None,
+        }
     }
-    let first = args[0].value.as_ref()?;
-    let replaced = match first {
-        Expr::Placeholder(_) => *lhs,
-        Expr::Call { fun: f, args: a, .. } => match substitute_extraction_placeholder(arena, f, a, lhs) {
-            Some(Ok(e)) => e,
-            Some(Err(e)) => return Some(Err(e)),
-            None => return None,
-        },
-        _ => return None,
-    };
-    // On the way back out: no other placeholder in this level's arguments.
-    if args[1..].iter().any(|a| a.value.as_ref().is_some_and(contains_placeholder)) {
-        return Some(Err(()));
+    let mut replaced = *lhs;
+    for (name, name_span, level_args) in chain.into_iter().rev() {
+        // On the way back out: no other placeholder in this level's arguments.
+        if level_args[1..].iter().any(|a| a.value.as_ref().is_some_and(contains_placeholder)) {
+            return Some(Err(()));
+        }
+        let mut new_args = level_args.to_vec();
+        new_args[0].value = Some(replaced);
+        let span =
+            lhs.span().to(level_args.last().and_then(|a| a.value.as_ref()).map(|v| v.span()).unwrap_or(name_span));
+        let fun = arena.alloc(Expr::Sym(name, name_span));
+        let new_args = arena.alloc_slice(&new_args);
+        replaced = Expr::Call { fun, args: new_args, span, pipe: false };
     }
-    let mut new_args = args.to_vec();
-    new_args[0].value = Some(replaced);
-    let span = lhs.span().to(args.last().and_then(|a| a.value.as_ref()).map(|v| v.span()).unwrap_or(*name_span));
-    let fun = arena.alloc(Expr::Sym(name, *name_span));
-    let new_args = arena.alloc_slice(&new_args);
-    Some(Ok(Expr::Call { fun, args: new_args, span, pipe: false }))
+    Some(Ok(replaced))
 }
 
 #[cfg(test)]
@@ -1978,5 +2098,33 @@ mod tests {
         assert!(!pipe("f(x, y)\n"));
         assert!(!pipe("x |> f(y = _)\n"));
         assert!(!pipe("x |> _$a\n"));
+    }
+
+    #[test]
+    fn deeply_nested_prefix_and_expressions_return_err_without_overflow() {
+        // 3000× `??` (6000 `?` tokens with no operand) returns a syntax error cleanly.
+        let qq = "??".repeat(3000);
+        assert!(parse_program(&Arena::new(), qq.as_str()).is_err());
+
+        // GNU R accepts 513 unary minuses, 512 chained assignments, and 256 nested repeats.
+        let minuses = format!("{}1\n", "-".repeat(513));
+        assert!(parse_program(&Arena::new(), minuses.as_str()).is_ok());
+        let assigns = format!("{}1\n", "a <- ".repeat(512));
+        assert!(parse_program(&Arena::new(), assigns.as_str()).is_ok());
+        let repeats = format!("{}1\n", "repeat ".repeat(256));
+        assert!(parse_program(&Arena::new(), repeats.as_str()).is_ok());
+
+        // Exceeding MAX_PREFIX_CHAIN / MAX_PARSE_DEPTH returns a clean parse error.
+        let too_many_q = format!("{}1\n", "?".repeat(MAX_PREFIX_CHAIN + 1));
+        assert!(parse_program(&Arena::new(), too_many_q.as_str()).is_err());
+        let too_many_assigns = format!("{}1\n", "a <- ".repeat(MAX_PREFIX_CHAIN + 1));
+        assert!(parse_program(&Arena::new(), too_many_assigns.as_str()).is_err());
+
+        // Deep left-associative binary chain with placeholder error does not overflow
+        // in ErrorExpr::from_expr or Drop, and deep extraction chain does not overflow.
+        let deep_ph = format!("{}+_\n", "1+".repeat(20_000));
+        assert!(parse_program(&Arena::new(), deep_ph.as_str()).is_err());
+        let deep_ext = format!("1 |> _{}\n", "$a".repeat(20_000));
+        assert!(parse_program(&Arena::new(), deep_ext.as_str()).is_ok());
     }
 }

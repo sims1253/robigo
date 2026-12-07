@@ -1035,3 +1035,72 @@ fn pointers_and_weak_references_print() {
         );
     });
 }
+
+/// R 4.6.2 environment, binding, dot-inspection, and `any_duplicated` C API exports.
+#[test]
+fn envir_binding_dot_and_any_duplicated_exports() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        // R_IsPackageEnv / R_PackageEnvName
+        s.val("pe <- new.env(parent = emptyenv()); attr(pe, 'name') <- 'package:foo'");
+        s.val("oe <- new.env(parent = emptyenv()); attr(oe, 'name') <- 'other'");
+        assert_eq!(s.val(".Call('rt_is_pkg_env', pe)"), Val::Lgl(vec![1]));
+        assert_eq!(s.val(".Call('rt_is_pkg_env', oe)"), Val::Lgl(vec![0]));
+        assert_eq!(s.val(".Call('rt_is_pkg_env', 1L)"), Val::Lgl(vec![0]));
+        assert_eq!(s.val(".Call('rt_pkg_env_name', pe)"), Val::Str(vec!["package:foo".into()]));
+        assert_eq!(s.val(".Call('rt_pkg_env_name', oe)"), Val::Null);
+
+        // R_ActiveBindingFunction
+        s.val("ae <- new.env(parent = emptyenv()); fn <- function(v) 42L; makeActiveBinding('a', fn, ae)");
+        assert_eq!(s.val("identical(.Call('rt_active_binding_fn', as.symbol('a'), ae), fn)"), Val::Lgl(vec![1]));
+
+        // R_DelayedBindingExpression / R_DelayedBindingEnvironment / R_ForcedBindingExpression
+        s.val("de <- new.env(parent = emptyenv()); eval_e <- new.env(parent = baseenv()); delayedAssign('d', 1L + 2L, eval.env = eval_e, assign.env = de)");
+        assert_eq!(
+            s.val("deparse(.Call('rt_delayed_binding_expr', as.symbol('d'), de))"),
+            Val::Str(vec!["1L + 2L".into()])
+        );
+        assert_eq!(s.val("identical(.Call('rt_delayed_binding_env', as.symbol('d'), de), eval_e)"), Val::Lgl(vec![1]));
+        s.val("invisible(de$d)");
+        assert_eq!(
+            s.val("deparse(.Call('rt_forced_binding_expr', as.symbol('d'), de))"),
+            Val::Str(vec!["1L + 2L".into()])
+        );
+
+        // R_GetDotType / R_DotDelayedExpression / R_DotDelayedEnvironment / R_DotForcedExpression
+        s.val("f <- function(...) { e <- environment(); t1 <- .Call('rt_get_dot_type', 1L, e); de1 <- deparse(.Call('rt_dot_delayed_expr', 1L, e)); env_ok <- identical(.Call('rt_dot_delayed_env', 1L, e), parent.frame()); force(..1); t1f <- .Call('rt_get_dot_type', 1L, e); fe1 <- deparse(.Call('rt_dot_forced_expr', 1L, e)); t2 <- .Call('rt_get_dot_type', 2L, e); list(t1, t1f, t2, de1, fe1, env_ok) }");
+        s.val("res <- f(10L + 20L, )");
+        assert_eq!(s.val("res[[1]]"), Val::Int(vec![2])); // R_DotTypeDelayed
+        assert_eq!(s.val("res[[2]]"), Val::Int(vec![3])); // R_DotTypeForced
+        assert_eq!(s.val("res[[3]]"), Val::Int(vec![1])); // R_DotTypeMissing
+        assert_eq!(s.val("res[[4]]"), Val::Str(vec!["10L + 20L".into()]));
+        assert_eq!(s.val("res[[5]]"), Val::Str(vec!["10L + 20L".into()]));
+        assert_eq!(s.val("res[[6]]"), Val::Lgl(vec![1]));
+
+        // R_envSymbols / R_lsInternal3
+        s.val("le <- new.env(parent = emptyenv()); le$b <- 1; le$a <- 2; le$.h <- 3");
+        assert_eq!(
+            s.val("sort(vapply(.Call('rt_env_symbols', le), as.character, ''))"),
+            Val::Str(vec![".h".into(), "a".into(), "b".into()])
+        );
+        assert_eq!(s.val(".Call('rt_ls_internal3', le, FALSE, TRUE)"), Val::Str(vec!["a".into(), "b".into()]));
+        assert_eq!(
+            s.val(".Call('rt_ls_internal3', le, TRUE, TRUE)"),
+            Val::Str(vec![".h".into(), "a".into(), "b".into()])
+        );
+
+        // Rf_any_duplicated / Rf_any_duplicated3 (including compact ALTREP sequences)
+        assert_eq!(s.val(".Call('rt_any_duplicated', c(1L, 2L, 3L), FALSE)"), Val::Int(vec![0]));
+        assert_eq!(s.val(".Call('rt_any_duplicated', 1:5, FALSE)"), Val::Int(vec![0]));
+        assert_eq!(s.val(".Call('rt_any_duplicated', (2^53):(2^53 + 2), FALSE)"), Val::Int(vec![2]));
+        assert_eq!(s.val(".Call('rt_any_duplicated', c(1L, 2L, 1L, 2L), FALSE)"), Val::Int(vec![3]));
+        assert_eq!(s.val(".Call('rt_any_duplicated', c(1L, 2L, 1L, 2L), TRUE)"), Val::Int(vec![2]));
+        assert_eq!(s.val(".Call('rt_any_duplicated3', 1:5, 1:2, FALSE)"), Val::Int(vec![0]));
+        assert_eq!(s.val(".Call('rt_any_duplicated3', c(1L, 2L, 1L, 2L), 1L, FALSE)"), Val::Int(vec![4]));
+        assert_eq!(s.val(".Call('rt_any_duplicated3', c(1L, 2L, 1L), 1L, FALSE)"), Val::Int(vec![0]));
+        assert!(
+            s.err(".Call('rt_any_duplicated3', c(1L, 1L), integer(), FALSE)")
+                .contains("any_duplicated3(., <0-length incomp>)")
+        );
+    });
+}

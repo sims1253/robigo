@@ -428,9 +428,9 @@ exports! {
     (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
         Rf_nrows Rf_ncols Rf_nlevels Rf_csduplicated;
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
-        Rf_copyMostAttribNoTs Rf_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class R_check_class_etc
-        Rf_copyVector Rf_sortVector;
-    (entry 3), true => R_compute_identical;
+        Rf_copyMostAttribNoTs Rf_duplicated Rf_any_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class
+        R_check_class_etc Rf_copyVector Rf_sortVector;
+    (entry 3), true => R_compute_identical Rf_any_duplicated3;
     (entry 4), true => Rf_matchE;
     // hashtab.rs (unique.c)
     (entry 1), true => R_asHashtable R_HashtabSEXP R_isHashtable R_numhash R_typhash R_clrhash;
@@ -441,12 +441,15 @@ exports! {
     // envir.rs (envir.c, dstruct.c, R 4.6 resizable vectors & bindings & dots)
     (leaf), false => R_isResizable R_maxLength R_GetVarLocMISSING;
     (entry 1), true => R_duplicateAsResizable R_EnvironmentIsLocked Rf_envlength Rf_envxlength R_DotsExist R_DotsLength
-        R_DotsNames R_IsNamespaceEnv R_NamespaceEnvSpec R_getRegisteredNamespace R_FindNamespace R_ParentEnv;
+        R_DotsNames R_envSymbols R_IsPackageEnv R_PackageEnvName R_IsNamespaceEnv R_NamespaceEnvSpec
+        R_getRegisteredNamespace R_FindNamespace R_ParentEnv;
     (entry 2), true => R_allocResizableVector R_resizeVector R_GetBindingType R_MakeMissingBinding
+        R_ActiveBindingFunction R_DelayedBindingExpression R_DelayedBindingEnvironment R_ForcedBindingExpression
         R_BindingIsActive R_BindingIsLocked R_LockBinding R_unLockBinding R_LockEnvironment
-        R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt Rf_findVarInFrame R_findVarLocInFrame;
+        R_existsVarInFrame R_removeVarFromFrame Rf_findFun R_DotsElt R_GetDotType R_DotDelayedExpression
+        R_DotDelayedEnvironment R_DotForcedExpression Rf_findVarInFrame R_findVarLocInFrame;
     (entry 1), true => SYMVALUE INTERNAL;
-    (entry 3), true => R_MakeActiveBinding R_mkClosure Rf_NewEnvironment;
+    (entry 3), true => R_MakeActiveBinding R_lsInternal3 R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
     (entry 2), true => Rf_eval Rf_nthcdr Rf_getAttrib Rf_coerceVector Rf_findVar R_NewHashedEnv

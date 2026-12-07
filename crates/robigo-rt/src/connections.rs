@@ -4455,6 +4455,13 @@ pub(crate) fn read_raw_buffered(
         let left = r.oend - r.opos;
         if left > need {
             let take = left - 1;
+            let take = if dst.try_reserve(take).is_ok() {
+                take
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Err("cannot allocate memory to read from connection".into());
+            };
             dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
             r.opos += take;
             r.out_pos = r.out_pos.saturating_add(take as u64);
@@ -4462,6 +4469,9 @@ pub(crate) fn read_raw_buffered(
         }
     }
     let start = dst.len();
+    if dst.try_reserve(need).is_err() {
+        return Err("cannot allocate memory to read from connection".into());
+    }
     dst.resize(start + need, 0);
     if !c.c.buff.is_null() {
         let mut k = 0;
@@ -4494,10 +4504,12 @@ pub(crate) fn read_raw_buffered(
                 let left = r.oend - r.opos;
                 if left > 1 {
                     let extra = left - 1;
-                    dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
-                    r.opos += extra;
-                    r.out_pos = r.out_pos.saturating_add(extra as u64);
-                    return Ok(extra);
+                    if dst.try_reserve(extra).is_ok() {
+                        dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
+                        r.opos += extra;
+                        r.out_pos = r.out_pos.saturating_add(extra as u64);
+                        return Ok(extra);
+                    }
                 }
             }
             Ok(0)

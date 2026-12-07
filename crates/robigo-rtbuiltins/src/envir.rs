@@ -458,13 +458,27 @@ pub fn do_ls(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
         v != i32::MIN && v != 0
     };
     let (all, sorted) = (flag(cx, 1), flag(cx, 2));
+    ls_internal3(cx, args.root(0), all, sorted, Some(call), out)
+}
+
+/// `R_lsInternal3(env, all, sorted)`: binding names of `env`, optionally
+/// including dot-names and sorted with `sortVector` collation.
+// R: envir.c:R_lsInternal3
+pub fn ls_internal3(
+    cx: &mut Cx,
+    env: Root<'_>,
+    all: bool,
+    sorted: bool,
+    call: Option<Root<'_>>,
+    out: Out<'_>,
+) -> RResult<()> {
     if !sorted {
-        return cx.ls_internal(args.root(0), all, out);
+        return cx.ls_internal(env, all, out);
     }
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let names = o.root();
-        cx.ls_internal(args.root(0), all, o)?;
+        cx.ls_internal(env, all, o)?;
         let mut held: Vec<(Vec<u8>, Encoding)> = {
             let v = names.bind(cx).as_vector::<Char<'_>>().unwrap();
             (0..v.len()).map(|i| (v.get(i).bytes().to_vec(), v.get(i).enc())).collect()
@@ -486,7 +500,7 @@ pub fn do_ls(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
 /// raised once the sort is done (nothing GNU R does between its
 /// comparisons is observable).
 // R: sort.c:sortVector, isUnsorted, ssort2, scmp
-fn sort_vector_str(cx: &mut Cx, call: Root<'_>, x: &mut [(Vec<u8>, Encoding)]) -> RResult<()> {
+fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encoding)]) -> RResult<()> {
     // (the long vector increments, LONG_VECTOR_SUPPORT)
     const INCS: [usize; 21] = [
         274878693377,
@@ -559,7 +573,7 @@ fn sort_vector_str(cx: &mut Cx, call: Root<'_>, x: &mut [(Vec<u8>, Encoding)]) -
         }
     }
     match err {
-        Some(e) => Err(e.raise(cx, Some(call))),
+        Some(e) => Err(e.raise(cx, call)),
         None => Ok(()),
     }
 }
@@ -881,6 +895,24 @@ fn delayed_binding(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, what: Delayed, out
     })
 }
 
+/// C API `R_DelayedBindingExpression(sym, env)`.
+// R: envir.c:R_DelayedBindingExpression
+pub fn delayed_binding_expr(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    delayed_binding(cx, sym, env, Delayed::Expr, out)
+}
+
+/// C API `R_DelayedBindingEnvironment(sym, env)`.
+// R: envir.c:R_DelayedBindingEnvironment
+pub fn delayed_binding_env(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    delayed_binding(cx, sym, env, Delayed::Env, out)
+}
+
+/// C API `R_ForcedBindingExpression(sym, env)`.
+// R: envir.c:R_ForcedBindingExpression
+pub fn forced_binding_expr(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    delayed_binding(cx, sym, env, Delayed::Forced, out)
+}
+
 /// `.Internal(delayedBindingExpression(sym, env))`.
 // R: envir.c:do_delayedBindingExpr
 pub fn do_delayed_binding_expr(
@@ -1148,14 +1180,6 @@ fn dots_nth<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>, i: i32) -> RResult<Roo
     Ok(s.root(cx, c.car()))
 }
 
-/// The arguments `(i, env, inherits)` of the element accessors: the element.
-fn dots_elt_arg<'s>(cx: &mut Cx, s: Scope<'s>, args: Args<'_>) -> RResult<Root<'s>> {
-    let i = crate::coerce::vector::as_integer_warn(cx, args.root(0))?;
-    let inherits = c_bool(cx, args.get(cx, 2));
-    let e = resolve_dots_env(cx, s, args.root(1), inherits)?;
-    dots_nth(cx, s, e, i)
-}
-
 /// `.Internal(dotsExist(env, inherits))`.
 // R: envir.c:do_dotsExist, R_DotsExist
 pub fn do_dots_exist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -1274,21 +1298,77 @@ enum DotWhat {
     ForcedExpr,
 }
 
-/// `R_GetDotType`, `R_DotDelayedExpression`, `R_DotDelayedEnvironment`,
-/// `R_DotForcedExpression` of `(i, env, inherits)`.
-// R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
-fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
+/// How a `...` element classifies (values match `R_DotType_t`).
+#[repr(i32)]
+enum DotKind {
+    Value = 0,
+    Missing = 1,
+    Delayed = 2,
+    Forced = 3,
+}
+
+fn dot_kind(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<DotKind> {
     cx.scope(|cx, s| {
-        let v = dots_elt_arg(cx, s, args)?;
+        let v = dots_nth(cx, s, env, i)?;
+        let vv = v.bind(cx);
+        if vv == cx.missing_arg() {
+            return Ok(DotKind::Missing);
+        }
+        if vv.sexptype() != PROMSXP {
+            return Ok(DotKind::Value);
+        }
+        let Some(inner) = promise_unwrap(vv) else {
+            return Err(cx.error("cycle detected in promise chain"));
+        };
+        Ok(if cx.promise_is_forced(inner) { DotKind::Forced } else { DotKind::Delayed })
+    })
+}
+
+/// C API `R_GetDotType(i, env)`: returns `R_DotType_t` (`0` = Value,
+/// `1` = Missing, `2` = Delayed, `3` = Forced).
+// R: envir.c:R_GetDotType
+pub fn dot_type(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<i32> {
+    dot_kind(cx, i, env).map(|k| k as i32)
+}
+
+/// C API `R_DotDelayedExpression(i, env)`.
+// R: envir.c:R_DotDelayedExpression
+pub fn dot_delayed_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    dot_element_in_frame(cx, i, env, DotWhat::DelayedExpr, out)
+}
+
+/// C API `R_DotDelayedEnvironment(i, env)`.
+// R: envir.c:R_DotDelayedEnvironment
+pub fn dot_delayed_env(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    dot_element_in_frame(cx, i, env, DotWhat::DelayedEnv, out)
+}
+
+/// C API `R_DotForcedExpression(i, env)`.
+// R: envir.c:R_DotForcedExpression
+pub fn dot_forced_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    dot_element_in_frame(cx, i, env, DotWhat::ForcedExpr, out)
+}
+
+/// `R_GetDotType`, `R_DotDelayedExpression`, `R_DotDelayedEnvironment`,
+/// `R_DotForcedExpression` on `(i, env)` directly (without `resolveDotsEnv`).
+// R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
+fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
+    if matches!(what, DotWhat::Type) {
+        let t = match dot_kind(cx, i, env)? {
+            DotKind::Value => "value",
+            DotKind::Missing => "missing",
+            DotKind::Delayed => "delayed",
+            DotKind::Forced => "forced",
+        };
+        return cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native));
+    }
+    cx.scope(|cx, s| {
+        let v = dots_nth(cx, s, env, i)?;
         let vv = v.bind(cx);
         let delayed_err = "not a delayed ... element";
         let forced_err = "not a forced ... element";
         if vv.sexptype() != PROMSXP {
             let msg = match what {
-                DotWhat::Type => {
-                    let t = if vv == cx.missing_arg() { "missing" } else { "value" };
-                    return cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native));
-                }
                 DotWhat::ForcedExpr => forced_err,
                 _ => delayed_err,
             };
@@ -1297,17 +1377,10 @@ fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RRes
         let Some(inner) = promise_unwrap(vv) else {
             return Err(cx.error("cycle detected in promise chain"));
         };
-        let inner = s.root(cx, inner);
-        let forced = {
-            let o = s.out(cx);
-            cx.promise_value(inner, o)?
-        };
-        let View::Promise(p) = inner.bind(cx).view() else { unreachable!("robigo: a promise") };
+        let forced = cx.promise_is_forced(inner);
+        let View::Promise(p) = inner.view() else { unreachable!("robigo: a promise") };
         match what {
-            DotWhat::Type => {
-                let t = if forced { "forced" } else { "delayed" };
-                cx.build(out, |cx| cx.mk_string(t.as_bytes(), Encoding::Native))
-            }
+            DotWhat::Type => unreachable!("handled above"),
             DotWhat::DelayedExpr | DotWhat::DelayedEnv if forced => Err(cx.error(delayed_err)),
             DotWhat::ForcedExpr if !forced => Err(cx.error(forced_err)),
             DotWhat::DelayedEnv => {
@@ -1320,6 +1393,18 @@ fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RRes
                 Ok(())
             }
         }
+    })
+}
+
+/// `R_GetDotType`, `R_DotDelayedExpression`, `R_DotDelayedEnvironment`,
+/// `R_DotForcedExpression` of `(i, env, inherits)`.
+// R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
+fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let i = crate::coerce::vector::as_integer_warn(cx, args.root(0))?;
+        let inherits = c_bool(cx, args.get(cx, 2));
+        let e = resolve_dots_env(cx, s, args.root(1), inherits)?;
+        dot_element_in_frame(cx, i, e, what, out)
     })
 }
 

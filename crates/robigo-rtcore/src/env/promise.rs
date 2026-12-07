@@ -345,6 +345,18 @@ impl ArgLoc {
 }
 
 impl Cx {
+    /// Whether promise `p` has already been forced (evaluated), without
+    /// boxing or allocating.
+    // R: envir.c:promiseUnwrap (`PRVALUE(p) != R_UnboundValue`)
+    #[inline]
+    pub fn promise_is_forced(&self, p: Ref<'_>) -> bool {
+        let x = p.sexp();
+        assert_eq!(p.sexptype(), PROMSXP, "robigo: promise_is_forced of a non-promise");
+        self.iso().check_owns(x);
+        // SAFETY: a live promise of this isolate.
+        !matches!(unsafe { pr_value(self.iso(), x) }, PrValue::Unevaluated)
+    }
+
     /// GNU R's `PRVALUE(p)` of the evaluated promise `p`, written to `out`:
     /// an unboxed value (`PROMISE_TAG`) is boxed and stored back
     /// (`R_expand_promise_value`), so it has one identity. False (nothing

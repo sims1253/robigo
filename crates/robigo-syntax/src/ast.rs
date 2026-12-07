@@ -298,32 +298,104 @@ impl ErrorExpr {
         }
     }
 
-    pub fn from_expr(e: &Expr<'_>) -> Self {
-        match e {
-            Expr::Const(Const::Str(s), _) => Self::String(s.map(|s| s.to_vec()), StrMark::Unmarked),
-            Expr::Const(Const::StrNative(s), _) => Self::String(Some(s.to_vec()), StrMark::Native),
-            Expr::Const(Const::StrUtf8(s), _) => Self::String(Some(s.to_vec()), StrMark::Utf8),
-            Expr::Const(c, _) => Self::Atom(match *c {
-                Const::Null => Const::Null,
-                Const::Lgl(x) => Const::Lgl(x),
-                Const::Int(x) => Const::Int(x),
-                Const::Dbl(x) => Const::Dbl(x),
-                Const::DblNa => Const::DblNa,
-                Const::Cplx(x, y) => Const::Cplx(x, y),
-                Const::CplxNa => Const::CplxNa,
-                Const::Str(_) | Const::StrNative(_) | Const::StrUtf8(_) => unreachable!(),
-            }),
-            Expr::Sym(s, _) => Self::Symbol(s.to_string()),
-            Expr::Placeholder(_) => Self::String(Some(b"_".to_vec()), StrMark::Unmarked),
-            Expr::Call { fun, args, pipe, .. } => Self::Call(
-                Box::new(Self::from_expr(fun)),
-                args.iter().map(|a| (a.name.map(str::to_string), a.value.as_ref().map(Self::from_expr))).collect(),
-                *pipe,
-            ),
-            Expr::Function { formals, body, .. } => Self::Function(
-                formals.iter().map(|f| (f.name.to_string(), f.default.as_ref().map(Self::from_expr))).collect(),
-                Box::new(Self::from_expr(body)),
-            ),
+    pub fn from_expr(root: &Expr<'_>) -> Self {
+        enum Frame<'a> {
+            Visit(&'a Expr<'a>),
+            BuildCall { names: Vec<Option<String>>, present: Vec<bool>, pipe: bool },
+            BuildFunction { names: Vec<String>, present: Vec<bool> },
+        }
+        let mut work = vec![Frame::Visit(root)];
+        let mut vals: Vec<ErrorExpr> = Vec::new();
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Visit(e) => match e {
+                    Expr::Const(Const::Str(s), _) => vals.push(Self::String(s.map(|s| s.to_vec()), StrMark::Unmarked)),
+                    Expr::Const(Const::StrNative(s), _) => vals.push(Self::String(Some(s.to_vec()), StrMark::Native)),
+                    Expr::Const(Const::StrUtf8(s), _) => vals.push(Self::String(Some(s.to_vec()), StrMark::Utf8)),
+                    Expr::Const(c, _) => vals.push(Self::Atom(match *c {
+                        Const::Null => Const::Null,
+                        Const::Lgl(x) => Const::Lgl(x),
+                        Const::Int(x) => Const::Int(x),
+                        Const::Dbl(x) => Const::Dbl(x),
+                        Const::DblNa => Const::DblNa,
+                        Const::Cplx(x, y) => Const::Cplx(x, y),
+                        Const::CplxNa => Const::CplxNa,
+                        Const::Str(_) | Const::StrNative(_) | Const::StrUtf8(_) => unreachable!(),
+                    })),
+                    Expr::Sym(s, _) => vals.push(Self::Symbol((*s).to_string())),
+                    Expr::Placeholder(_) => vals.push(Self::String(Some(b"_".to_vec()), StrMark::Unmarked)),
+                    Expr::Call { fun, args, pipe, .. } => {
+                        let names = args.iter().map(|a| a.name.map(str::to_string)).collect();
+                        let present = args.iter().map(|a| a.value.is_some()).collect();
+                        work.push(Frame::BuildCall { names, present, pipe: *pipe });
+                        for a in args.iter().rev() {
+                            if let Some(v) = &a.value {
+                                work.push(Frame::Visit(v));
+                            }
+                        }
+                        work.push(Frame::Visit(fun));
+                    }
+                    Expr::Function { formals, body, .. } => {
+                        let names = formals.iter().map(|f| f.name.to_string()).collect();
+                        let present = formals.iter().map(|f| f.default.is_some()).collect();
+                        work.push(Frame::BuildFunction { names, present });
+                        work.push(Frame::Visit(body));
+                        for f in formals.iter().rev() {
+                            if let Some(d) = &f.default {
+                                work.push(Frame::Visit(d));
+                            }
+                        }
+                    }
+                },
+                Frame::BuildCall { names, present, pipe } => {
+                    let count = present.iter().filter(|&&p| p).count();
+                    let arg_vals: Vec<ErrorExpr> = vals.drain(vals.len() - count..).collect();
+                    let fun = vals.pop().expect("fun evaluated before args");
+                    let mut it = arg_vals.into_iter();
+                    let args =
+                        names.into_iter().zip(present).map(|(n, p)| (n, if p { it.next() } else { None })).collect();
+                    vals.push(Self::Call(Box::new(fun), args, pipe));
+                }
+                Frame::BuildFunction { names, present } => {
+                    let body = vals.pop().expect("body evaluated after defaults");
+                    let count = present.iter().filter(|&&p| p).count();
+                    let def_vals: Vec<ErrorExpr> = vals.drain(vals.len() - count..).collect();
+                    let mut it = def_vals.into_iter();
+                    let formals =
+                        names.into_iter().zip(present).map(|(n, p)| (n, if p { it.next() } else { None })).collect();
+                    vals.push(Self::Function(formals, Box::new(body)));
+                }
+            }
+        }
+        vals.pop().expect("root produced one ErrorExpr")
+    }
+}
+
+impl Drop for ErrorExpr {
+    fn drop(&mut self) {
+        let mut stack: Vec<ErrorExpr> = Vec::new();
+        let take_children = |node: &mut ErrorExpr, stack: &mut Vec<ErrorExpr>| match node {
+            ErrorExpr::Call(fun, args, _) => {
+                stack.push(std::mem::replace(fun.as_mut(), ErrorExpr::Atom(Const::Null)));
+                for (_, val) in args.drain(..) {
+                    if let Some(v) = val {
+                        stack.push(v);
+                    }
+                }
+            }
+            ErrorExpr::Function(formals, body) => {
+                stack.push(std::mem::replace(body.as_mut(), ErrorExpr::Atom(Const::Null)));
+                for (_, def) in formals.drain(..) {
+                    if let Some(d) = def {
+                        stack.push(d);
+                    }
+                }
+            }
+            ErrorExpr::Atom(_) | ErrorExpr::String(..) | ErrorExpr::Symbol(_) => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
         }
     }
 }

@@ -811,3 +811,75 @@ SEXP rt_set_first(SEXP x, SEXP v)
     SET_VECTOR_ELT(x, 0, v);
     return R_NilValue;
 }
+
+/* ---- R 4.6.2 envir / binding / dot / unique C API exports ---------------- */
+
+SEXP rt_is_pkg_env(SEXP env)
+{
+    return ScalarLogical(R_IsPackageEnv(env));
+}
+
+SEXP rt_pkg_env_name(SEXP env)
+{
+    return R_PackageEnvName(env);
+}
+
+SEXP rt_active_binding_fn(SEXP sym, SEXP env)
+{
+    return R_ActiveBindingFunction(sym, env);
+}
+
+SEXP rt_delayed_binding_expr(SEXP sym, SEXP env)
+{
+    return R_DelayedBindingExpression(sym, env);
+}
+
+SEXP rt_delayed_binding_env(SEXP sym, SEXP env)
+{
+    return R_DelayedBindingEnvironment(sym, env);
+}
+
+SEXP rt_forced_binding_expr(SEXP sym, SEXP env)
+{
+    return R_ForcedBindingExpression(sym, env);
+}
+
+SEXP rt_get_dot_type(SEXP idx, SEXP env)
+{
+    return ScalarInteger((int) R_GetDotType(asInteger(idx), env));
+}
+
+SEXP rt_dot_delayed_expr(SEXP idx, SEXP env)
+{
+    return R_DotDelayedExpression(asInteger(idx), env);
+}
+
+SEXP rt_dot_delayed_env(SEXP idx, SEXP env)
+{
+    return R_DotDelayedEnvironment(asInteger(idx), env);
+}
+
+SEXP rt_dot_forced_expr(SEXP idx, SEXP env)
+{
+    return R_DotForcedExpression(asInteger(idx), env);
+}
+
+SEXP rt_env_symbols(SEXP env)
+{
+    return R_envSymbols(env);
+}
+
+SEXP rt_ls_internal3(SEXP env, SEXP all, SEXP sorted)
+{
+    return R_lsInternal3(env, asLogical(all), asLogical(sorted));
+}
+
+SEXP rt_any_duplicated(SEXP x, SEXP from_last)
+{
+    return ScalarInteger((int) Rf_any_duplicated(x, asLogical(from_last)));
+}
+
+SEXP rt_any_duplicated3(SEXP x, SEXP incomp, SEXP from_last)
+{
+    return ScalarInteger((int) Rf_any_duplicated3(x, incomp, asLogical(from_last)));
+}

@@ -202,7 +202,10 @@ fn parse_conn_demand(
                     let text = robigo_syntax::lexable(&src);
                     let source = robigo_syntax::Source::new(&text, &src).known_to_be_utf8(known_utf8);
                     let arena = robigo_syntax::Arena::new();
-                    match robigo_syntax::parser::Parser::new(&arena, source).and_then(|mut p| p.program_n(limit)) {
+                    let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+                    match robigo_syntax::parser::Parser::new(&arena, source)
+                        .and_then(|p| p.with_stack_check(&stack_ok).program_n(limit))
+                    {
                         Ok(exprs) if exprs.len() >= limit => {
                             // If we stopped at `;` (not `\n`), only accept if `;` was an actual
                             // statement-terminating token (not inside a `# ...;` comment).
@@ -481,7 +484,9 @@ fn parse_text(
     // R_Parse stops after the n-th expression: what follows is not parsed
     // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
-    let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|mut p| {
+    let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+    let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
+        let mut p = p.with_stack_check(&stack_ok);
         match p.program_n(if num < 0 { usize::MAX } else { num as usize }) {
             Ok(exprs) => Ok((exprs, p.consumed_end())),
             Err(e) => {
@@ -771,14 +776,17 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
             Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
         };
         let mut frontier = None;
-        let parsed =
-            robigo_syntax::parser::Parser::new(&arena, source).and_then(|mut p| match p.program_n(usize::MAX) {
+        let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+        let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
+            let mut p = p.with_stack_check(&stack_ok);
+            match p.program_n(usize::MAX) {
                 Ok(exprs) => Ok(exprs),
                 Err(e) => {
                     frontier = Some(p.error_frontier());
                     Err(e)
                 }
-            });
+            }
+        });
         let exprs = match parsed {
             Ok(exprs) => {
                 for w in &warnings {

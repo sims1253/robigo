@@ -13,15 +13,58 @@ use robigo_heap::{NeedGc, Sexp};
 use robigo_rtcore::{Cx, Encoding, Out, RResult, Ref};
 use robigo_syntax::ast::{Const, Expr};
 
+/// Why [`lower_in`] stopped before finishing: either the heap needs a
+/// collection, or C stack usage exceeded `R_CStackLimit`.
+pub(crate) enum LowerError {
+    Gc(NeedGc),
+    CStack(isize),
+}
+
+impl From<NeedGc> for LowerError {
+    #[inline]
+    fn from(e: NeedGc) -> Self {
+        Self::Gc(e)
+    }
+}
+
+/// Run a lowering closure inside `cx.build`, turning a C-stack-limit hit
+/// into GNU R's `CStackOverflowError` instead of aborting the process.
+pub(crate) fn build_lower(
+    cx: &mut Cx,
+    out: Out<'_>,
+    mut f: impl for<'g> FnMut(&'g Cx) -> Result<Ref<'g>, LowerError>,
+) -> RResult<()> {
+    let mut cstack = None;
+    cx.build(out, |cx| {
+        cstack = None;
+        match f(cx) {
+            Ok(r) => Ok(r),
+            Err(LowerError::Gc(e)) => Err(e),
+            Err(LowerError::CStack(usage)) => {
+                cstack = Some(usage);
+                Ok(cx.nil())
+            }
+        }
+    })?;
+    if let Some(usage) = cstack {
+        return Err(cx.signal_c_stack_overflow(usage));
+    }
+    Ok(())
+}
+
+/// C stack headroom reserved before each recursive descent in `robigo_syntax::Parser`.
+pub(crate) const PARSE_STACK_HEADROOM: usize = 64 * 1024;
+
 /// Parse `src` and write its expressions as an EXPRSXP to `out`. A syntax
 /// error is reported with the parser's message (L1 owns GNU R's format).
 pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
     let arena = robigo_syntax::Arena::new();
-    let exprs = match robigo_syntax::parse_program(&arena, src) {
+    let stack_ok = || cx.c_stack_headroom(PARSE_STACK_HEADROOM);
+    let exprs = match robigo_syntax::parse_program_checked(&arena, src, &stack_ok) {
         Ok(e) => e,
         Err(e) => return Err(cx.error(&e.message)),
     };
-    cx.build(out, |cx| {
+    build_lower(cx, out, |cx| {
         let mut v = cx.alloc_expression(exprs.len())?;
         for (i, e) in exprs.iter().enumerate() {
             let x = lower(cx, e)?;
@@ -34,14 +77,14 @@ pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
 
 /// One expression as a language object, under `&Cx` (never collects; the
 /// caller retries the whole lowering after a refusal).
-pub fn lower(cx: &Cx, e: &Expr<'_>) -> Result<Sexp, NeedGc> {
+pub(crate) fn lower(cx: &Cx, e: &Expr<'_>) -> Result<Sexp, LowerError> {
     lower_known(cx, e, cx.locale().utf8)
 }
 
 /// [`lower`] of a parse whose `known_to_be_utf8` is `known` (GNU R's
 /// mkString2 marks a string without escapes UTF-8 when the parse is known
 /// to be UTF-8, and leaves it native otherwise).
-pub fn lower_known(cx: &Cx, e: &Expr<'_>, known: bool) -> Result<Sexp, NeedGc> {
+pub(crate) fn lower_known(cx: &Cx, e: &Expr<'_>, known: bool) -> Result<Sexp, LowerError> {
     lower_in(cx, e, known, ())
 }
 
@@ -132,7 +175,10 @@ impl Src for &SrcCtx<'_> {
 }
 
 /// [`lower_known`] with source references when `sr` is a [`SrcCtx`].
-pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Result<Sexp, NeedGc> {
+pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Result<Sexp, LowerError> {
+    if !cx.c_stack_headroom(0) {
+        return Err(LowerError::CStack(cx.c_stack_info().usage));
+    }
     let nil = cx.nil().sexp();
     Ok(match *e {
         Expr::Const(c, _) => constant(cx, c, known)?,

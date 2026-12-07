@@ -395,6 +395,9 @@ SHLIB_EXT = .so
 SHLIB_FFLAGS =
 SHLIB_LD = $(CC)
 SHLIB_LDFLAGS = -shared
+# GNU R 4.6.2's share/make/shlib.mk sets SHLIB_LDFLAGS = $(SHLIB_LDFLAGS_R);
+# left undefined it expands to empty and drops -shared from pure-C links.
+SHLIB_LDFLAGS_R = -shared
 SHLIB_LIBADD = 
 SHLIB_LINK = $(SHLIB_LD) $(SHLIB_LDFLAGS) $(LIBR0) $(LDFLAGS)
 STRIP_SHARED_LIB = strip --strip-unneeded
