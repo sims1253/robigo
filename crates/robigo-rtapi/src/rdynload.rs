@@ -1338,8 +1338,8 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             };
             list.push(Box::new(info));
             Ok(list.len() - 1)
-        } else if let Some(pkg) = builtin_pkg_for_path(cx, std::path::Path::new(&path)) {
-            let info = DllInfo::new(pkg.to_owned(), path.clone(), std::ptr::null_mut(), false, true);
+        } else if let Some(pkg) = builtin_pkg_for_path(cx, std::path::Path::new(path)) {
+            let info = DllInfo::new(pkg.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true);
             info.tables.borrow_mut().call = crate::pkgs::builtin_call_routines(pkg);
             list.push(Box::new(info));
             Ok(list.len() - 1)
