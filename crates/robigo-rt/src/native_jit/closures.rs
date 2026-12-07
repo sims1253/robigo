@@ -58,7 +58,7 @@ pub(crate) struct ClosureKey {
 
 /// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
 /// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
-type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
+pub(crate) type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
 /// A guarded free scalar variable read inside a pure closure (e.g. `F`/`T` from `base`).
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +173,17 @@ pub(crate) struct CompiledClosure {
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
     /// Non-self pure scalar closures called directly from `fun`.
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
+    /// True when the closure is guaranteed to compute a fresh scalar result
+    /// rather than forwarding an input argument (preserving `tracemem` / object
+    /// identity in `lapply`).
+    pub(crate) fresh_result: bool,
+    /// Number of `eval()` ticks the closure body performs in `Profile::Eval`
+    /// (`0` for `Profile::Bc`, which ticks `bc_evalcount` inside native code).
+    pub(crate) eval_ticks: i32,
+    /// Conservative extra `eval_depth` headroom required by a `Profile::Eval`
+    /// AST body (`0` for `Profile::Bc`), so `options(expressions = ...)`
+    /// overflows are never elided.
+    pub(crate) eval_depth_req: i32,
     /// `Cx::watched_changes()` at compile time.
     watched: u64,
 }
@@ -224,6 +235,7 @@ pub(crate) unsafe fn probe_pure_callee(
 ///
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
+#[cold]
 pub(crate) unsafe fn compile_pure_callee(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -266,7 +278,11 @@ pub(crate) unsafe fn compile_pure_callee(
 
 pub(crate) enum ClosureEntry {
     Compiled(CompiledClosure),
+    /// Rejected for direct VM calls (`try_call`, which requires loop/recursion).
+    /// Does NOT disqualify apply calls (`resolve_apply_closure`).
     Rejected,
+    /// Rejected for apply calls (`resolve_apply_closure`) on this specialization key.
+    ApplyRejected,
 }
 
 /// Ultra-cheap 1-load pre-filter inlined into `args::apply` so non-bytecode,
@@ -442,7 +458,7 @@ unsafe fn try_call_hot(
     let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
         let inner = eng.inner.borrow();
         match inner.closures.get(&key) {
-            Some(ClosureEntry::Rejected) => return false,
+            Some(ClosureEntry::Rejected | ClosureEntry::ApplyRejected) => return false,
             Some(ClosureEntry::Compiled(cc)) => cc.watched != cx.watched_changes(),
             None => true,
         }
@@ -590,6 +606,276 @@ unsafe fn try_call_hot(
     // SAFETY: unboxed scalar slot into caller's empty `out_slot`.
     unsafe { out_slot.write(slot) };
     true
+}
+
+/// Resolved native closure ready for tight-loop invocation from `batch_vapply`
+/// / `batch_lapply`.
+pub(crate) struct ResolvedApplyClosure {
+    pub(crate) code_ptr: ClosureFn,
+    pub(crate) ret_ty: JType,
+    pub(crate) fresh_result: bool,
+    pub(crate) eval_ticks: i32,
+}
+
+/// Resolve (compiling if hot and not yet compiled) a pure scalar closure for
+/// `lapply` / `vapply`. Supports both `Profile::Bc` and `Profile::Eval` pure
+/// scalar closures (closures created inside an uncompiled function frame are
+/// skipped by GNU R's `R_CheckJIT` and stay in `Profile::Eval`).
+///
+/// Rejection and hotness are scoped to the apply entry path and keyed by
+/// `(stamp, nargs, arg_types)` so direct-call rejections (`MARK_NATIVE_REJECT`
+/// / `ClosureEntry::Rejected`) never disqualify eligible apply closures and
+/// type-dependent failures stay on their specialization key.
+///
+/// # Safety
+/// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
+#[inline(never)]
+pub(crate) unsafe fn resolve_apply_closure(
+    cx: &mut Cx,
+    fun: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<ResolvedApplyClosure> {
+    let st = crate::prims::state(cx);
+    let cfg = st.native_jit_cfg.get();
+    if !cfg.closures || st.materialize.get() || st.forced == Some(Profile::Eval) || st.jit.get().disable_bytecode {
+        return None;
+    }
+    // SAFETY: `fun` is a live closure.
+    if unsafe { fun.extra() & extra::closure::DEBUG_BITS != 0 } || cx.any_fun_trace() {
+        return None;
+    }
+    // SAFETY: `fun` is a live closure.
+    let (code, is_bc) = unsafe {
+        let c = fun.aux();
+        if crate::code::is_closure_code(cx, c, Profile::Bc, fun.car()) {
+            (c, true)
+        } else if crate::code::is_closure_code(cx, c, Profile::Eval, fun.car()) {
+            (c, false)
+        } else {
+            return None;
+        }
+    };
+    // SAFETY: `code` is a live code object; element 0 is its pinned blob with `Header`.
+    let hdr = unsafe { (*(code.inline_data() as *const Sexp)).inline_data() as *const crate::ir::Header };
+    // SAFETY: `hdr` points to `code`'s live `Header`.
+    let stamp = unsafe { (*hdr).stamp };
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types };
+    let mut apply_hot_key = stamp ^ 0x9e37_79b9_7f4a_7c15 ^ ((nargs as u64) << 48);
+    for (k, &ty) in arg_types.iter().take(nargs).enumerate() {
+        apply_hot_key ^= (ty as u64).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left((k * 13) as u32);
+    }
+
+    // Check existing specialization cache first (ignores direct-call `Rejected`).
+    let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
+        let inner = eng.inner.borrow();
+        match inner.closures.get(&key) {
+            Some(ClosureEntry::ApplyRejected) => return None,
+            Some(ClosureEntry::Compiled(cc)) => cc.watched != cx.watched_changes(),
+            Some(ClosureEntry::Rejected) | None => true,
+        }
+    } else {
+        true
+    };
+
+    if need_compile {
+        if st.native_hot.is_rejected(apply_hot_key) {
+            return None;
+        }
+        let threshold = if cfg.eager { 1 } else { CLOSURE_THRESHOLD };
+        if st.native_hot.bump(apply_hot_key) < threshold {
+            return None;
+        }
+    }
+    if cx.safepoint_pending() || cx.has_pending_interrupt() || cx.finalizers_pending() {
+        return None;
+    }
+    if cx.expressions() - cx.eval_depth() <= 2 {
+        return None;
+    }
+
+    if need_compile {
+        if is_bc {
+            // SAFETY: `fun` and `code` are live objects.
+            let Some(plan) = (unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }) else {
+                if let Some(eng) = cx.ext::<super::Engine>() {
+                    let mut inner = eng.inner.borrow_mut();
+                    inner.stats.closures_rejected += 1;
+                    inner.closures.insert(key, ClosureEntry::ApplyRejected);
+                }
+                crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                return None;
+            };
+            // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+            let cloenv = unsafe { fun.tag() };
+            // SAFETY: `cloenv` is live.
+            if !unsafe { closure_guards_ok(cx, cloenv, &plan.guard_syms, &plan.free_scalars, &plan.sub_callee_guards) }
+            {
+                return None;
+            }
+            ensure_engine(cx);
+            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+            let mut inner = eng.inner.borrow_mut();
+            // SAFETY: `code` is live.
+            let Some(cc) = (unsafe { compile_closure(&mut inner, cx, code, &plan, cfg) }) else {
+                inner.stats.closures_rejected += 1;
+                inner.closures.insert(key, ClosureEntry::ApplyRejected);
+                crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                return None;
+            };
+            inner.stats.closures_compiled += 1;
+            if cfg.trace {
+                eprintln!(
+                    "robigo-jit: compiled apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
+                    &arg_types[..nargs],
+                    cc.ret_ty
+                );
+            }
+            inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+        } else {
+            // `Profile::Eval` closure (e.g. closure created inside an uncompiled
+            // function frame, skipped by GNU R's `R_CheckJIT`): compile a single
+            // pure scalar AST expression body directly.
+            // SAFETY: `fun` is a live closure.
+            let Some((expr, guard_syms, eval_ticks, eval_depth_req)) =
+                (unsafe { analyze_ast_apply_closure(cx, fun, nargs, arg_types) })
+            else {
+                if let Some(eng) = cx.ext::<super::Engine>() {
+                    let mut inner = eng.inner.borrow_mut();
+                    inner.stats.closures_rejected += 1;
+                    inner.closures.insert(key, ClosureEntry::ApplyRejected);
+                }
+                crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                return None;
+            };
+            // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+            let cloenv = unsafe { fun.tag() };
+            // SAFETY: `cloenv` is live.
+            if !unsafe { closure_guards_ok(cx, cloenv, &guard_syms, &[], &[]) } {
+                return None;
+            }
+            ensure_engine(cx);
+            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+            let mut inner = eng.inner.borrow_mut();
+            let Some(cc) = compile_ast_apply_closure(
+                &mut inner,
+                cx,
+                &expr,
+                nargs,
+                arg_types,
+                guard_syms,
+                eval_ticks,
+                eval_depth_req,
+                cfg,
+            ) else {
+                inner.stats.closures_rejected += 1;
+                inner.closures.insert(key, ClosureEntry::ApplyRejected);
+                crate::prims::state(cx).native_hot.reject(apply_hot_key);
+                return None;
+            };
+            inner.stats.closures_compiled += 1;
+            if cfg.trace {
+                eprintln!(
+                    "robigo-jit: compiled eval-apply closure stamp={stamp} nargs={nargs} args={:?} ret={:?}",
+                    &arg_types[..nargs],
+                    cc.ret_ty
+                );
+            }
+            inner.closures.insert(key.clone(), ClosureEntry::Compiled(cc));
+        }
+    }
+
+    let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+    let (code_ptr, ret_ty, fresh_result, eval_ticks, eval_depth_req, self_sym, guards_ok) = {
+        let inner = eng.inner.borrow();
+        let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
+            return None;
+        };
+        // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+        let cloenv = unsafe { fun.tag() };
+        // SAFETY: `cloenv` is live.
+        let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
+        (cc.code_ptr, cc.ret_ty, cc.fresh_result, cc.eval_ticks, cc.eval_depth_req, cc.self_sym, ok)
+    };
+    if !guards_ok || cx.eval_depth().saturating_add(eval_depth_req).saturating_add(4) > cx.expressions() {
+        return None;
+    }
+    if let Some(sym) = self_sym {
+        // SAFETY: `sym` is immortal, `fun.tag()` is the closure's live enclosure.
+        if unsafe { cx.fun_lookup_raw(sym, fun.tag()) } != Some(fun) {
+            return None;
+        }
+    }
+    Some(ResolvedApplyClosure { code_ptr, ret_ty, fresh_result, eval_ticks })
+}
+
+/// Record batch closure entries/bails in `Engine::stats`.
+pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
+    if let Some(eng) = cx.ext::<super::Engine>() {
+        let mut inner = eng.inner.borrow_mut();
+        inner.stats.closure_entries += entries;
+        inner.stats.closure_bails += bails;
+    }
+}
+
+/// Fast-path hook called from `crate::apply::force_and_call_indexed` (`lapply`
+/// and `vapply`) for a pure scalar closure with already-extracted unboxed
+/// arguments `(arg_types[..nargs], arg_vals[..nargs])`.
+///
+/// When `require_fresh` is true (`lapply`), falls back if the closure can
+/// forward an existing input object unchanged (preserving `tracemem` / object
+/// identity).
+///
+/// # Safety
+/// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
+#[inline(never)]
+pub(crate) unsafe fn try_call_apply_scalars(
+    cx: &mut Cx,
+    fun: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+    arg_vals: &[u64; MAX_ARGS],
+    require_fresh: bool,
+) -> Option<(JType, u64, i32)> {
+    // SAFETY: caller guarantees `fun` is live and `1 <= nargs <= MAX_ARGS`.
+    let resolved = unsafe { resolve_apply_closure(cx, fun, nargs, arg_types) }?;
+    if !matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl) {
+        return None;
+    }
+    if require_fresh && !resolved.fresh_result {
+        return None;
+    }
+    if cx.evalcount().get() + 4 + resolved.eval_ticks > 1000 {
+        return None;
+    }
+    let depth_avail = cx.expressions() - cx.eval_depth();
+    let cx_ref: &Cx = cx;
+    let mut jctx = JitCtx {
+        cx: std::ptr::from_ref(&cx_ref).cast(),
+        poll_ptr: cx.poll_word_ptr(),
+        bc_evalcount: cx.bc_evalcount().get(),
+        depth_budget: depth_avail.min(MAX_NATIVE_DEPTH),
+        deopt_pc: u32::MAX,
+        status: STATUS_OK,
+        visible: VIS_KEEP,
+        no_inplace: u8::from(cx.no_inplace()),
+        op_lost: 0,
+        slice_out: [0; 3],
+    };
+    // SAFETY: `resolved.code_ptr` is finalized Cranelift code matching `ClosureFn`.
+    let raw_res = unsafe { (resolved.code_ptr)(&mut jctx, arg_vals[0], arg_vals[1], arg_vals[2], arg_vals[3]) };
+    if jctx.status != STATUS_OK {
+        record_apply_stats(cx, 1, 1);
+        return None;
+    }
+    record_apply_stats(cx, 1, 0);
+    cx.bc_evalcount().set(jctx.bc_evalcount);
+    match jctx.visible {
+        VIS_TRUE => cx.set_visible(true),
+        VIS_FALSE => cx.set_visible(false),
+        _ => {}
+    }
+    Some((resolved.ret_ty, raw_res, resolved.eval_ticks))
 }
 
 /// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
@@ -773,10 +1059,183 @@ struct ClosurePlan {
     sub_calls: HashMap<usize, SubCallPlan>,
     /// Guard entries for all non-self sub-callees discovered during analysis.
     sub_callee_guards: Vec<SubCalleeGuard>,
+    fresh_result: bool,
+    reachable: Vec<bool>,
     reg_types_before: Vec<Vec<Option<JType>>>,
 }
 
+/// Analyze a single-expression `Profile::Eval` closure body directly from its
+/// AST (`fun.cdr()`), for pure scalar `lapply`/`vapply` closures like
+/// `function(x) x + 1.5` or `function(x, y) x + 1.5 * y`.
+///
+/// # Safety
+/// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
+#[cold]
+unsafe fn analyze_ast_apply_closure(
+    cx: &Cx,
+    fun: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<(SelfArgExpr, Vec<Sexp>, i32, i32)> {
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    let mut formal_syms = Vec::with_capacity(nargs);
+    let mut slot_types = Vec::with_capacity(nargs);
+    // SAFETY: `fun.car()` is `fun`'s live formals pairlist.
+    unsafe {
+        let mut f = fun.car();
+        while f != nil {
+            if formal_syms.len() == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots {
+                return None;
+            }
+            formal_syms.push(f.tag());
+            f = f.cdr();
+        }
+        if formal_syms.len() != nargs {
+            return None;
+        }
+    }
+    for &ty in &arg_types[..nargs] {
+        slot_types.push(Some(ty));
+    }
+    let mut guard_syms = Vec::new();
+    let mut brace_extra = 0i32;
+    // SAFETY: `fun.cdr()` is `fun`'s live body expression.
+    let mut body = unsafe { fun.cdr() };
+    // Unwrap single-expression `{ expr }` blocks.
+    // SAFETY: `body` is a live AST node.
+    unsafe {
+        if body.typ() == LANGSXP && body.car().typ() == SYMSXP {
+            let head = body.car();
+            let sym_name = robigo_rtcore::Ref::from_sexp(head, cx).as_sym().map(|s| s.name(cx).bytes());
+            if sym_name == Some(b"{") {
+                let a1 = body.cdr();
+                if a1 != nil && a1.typ() == LISTSXP && a1.cdr() == nil {
+                    if formal_syms.contains(&head) {
+                        return None;
+                    }
+                    guard_syms.push(head);
+                    body = a1.car();
+                    brace_extra = 1;
+                }
+            }
+        }
+    }
+    let max_depth = (cx.expressions() - cx.eval_depth() - 6 - brace_extra).min(32);
+    let mut budget = 128i32 - brace_extra;
+    // SAFETY: `body` is a live AST node.
+    let (expr, ticks, depth) = unsafe {
+        parse_self_arg_expr_bounded(cx, body, &formal_syms, &slot_types, &mut guard_syms, max_depth, &mut budget)
+    }?;
+    // Reserve `+ 2` margin for closure entry (`applyClosure`) + `evalList` frames.
+    Some((expr, guard_syms, ticks.saturating_add(brace_extra), depth.saturating_add(brace_extra).saturating_add(2)))
+}
+
+/// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
+/// native Cranelift code with the standard 5-arg `ClosureFn` ABI.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn compile_ast_apply_closure(
+    inner: &mut super::EngineInner,
+    cx: &Cx,
+    expr: &SelfArgExpr,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+    guard_syms: Vec<Sexp>,
+    eval_ticks: i32,
+    eval_depth_req: i32,
+    cfg: super::Config,
+) -> Option<CompiledClosure> {
+    let ptr_ty = inner.module_mut().target_config().pointer_type();
+    let mut sig = Signature::new(inner.module_mut().target_config().default_call_conv);
+    sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..MAX_ARGS {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+
+    let fn_id = inner.next_fn;
+    inner.next_fn += 1;
+    let name = format!("robigo_ast_clos_{fn_id}");
+    let func_id: FuncId = inner.module_mut().declare_function(&name, Linkage::Local, &sig).ok()?;
+
+    inner.cl_ctx.clear();
+    inner.cl_ctx.func.signature = sig;
+
+    let pow_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.r_pow, &mut inner.cl_ctx.func);
+    let fmod_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfmod, &mut inner.cl_ctx.func);
+    let floor_ref = inner.module.as_mut().unwrap().declare_func_in_func(inner.helpers.myfloor, &mut inner.cl_ctx.func);
+    let ret_ty = expr.ty();
+
+    {
+        let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
+        let entry_blk = fb.create_block();
+        fb.append_block_params_for_function_params(entry_blk);
+        fb.switch_to_block(entry_blk);
+
+        let ctx_ptr = fb.block_params(entry_blk)[0];
+        let raw_args = [
+            fb.block_params(entry_blk)[1],
+            fb.block_params(entry_blk)[2],
+            fb.block_params(entry_blk)[3],
+            fb.block_params(entry_blk)[4],
+        ];
+        let bail_blk = fb.create_block();
+
+        let mut slot_vars: Vec<Option<Variable>> = Vec::with_capacity(nargs);
+        for k in 0..nargs {
+            let (ty, val) = match arg_types[k] {
+                JType::Real => (types::F64, fb.ins().bitcast(types::F64, MemFlagsData::new(), raw_args[k])),
+                _ => (types::I32, fb.ins().ireduce(types::I32, raw_args[k])),
+            };
+            let var = fb.declare_var(ty);
+            fb.def_var(var, val);
+            slot_vars.push(Some(var));
+        }
+
+        let res = emit_self_arg(&mut fb, ctx_ptr, expr, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
+        let vis_t = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+        fb.ins().store(MemFlagsData::trusted(), vis_t, ctx_ptr, OFF_CTX_VISIBLE);
+        let raw_ret = match ret_ty {
+            JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), res),
+            _ => fb.ins().uextend(types::I64, res),
+        };
+        fb.ins().return_(&[raw_ret]);
+
+        fb.switch_to_block(bail_blk);
+        let st_bail = fb.ins().iconst(types::I8, STATUS_BAIL as i64);
+        fb.ins().store(MemFlagsData::trusted(), st_bail, ctx_ptr, OFF_CTX_STATUS);
+        let zero64 = fb.ins().iconst(types::I64, 0);
+        fb.ins().return_(&[zero64]);
+        fb.seal_all_blocks();
+        fb.finalize(inner.module.as_ref().unwrap().target_config());
+    }
+
+    if cfg.verify {
+        cranelift_codegen::verify_function(&inner.cl_ctx.func, inner.module.as_ref().unwrap().isa().flags()).unwrap();
+    }
+    inner.module.as_mut().unwrap().define_function(func_id, &mut inner.cl_ctx).ok()?;
+    inner.module.as_mut().unwrap().finalize_definitions().ok()?;
+    let ptr = inner.module.as_ref().unwrap().get_finalized_function(func_id);
+    // SAFETY: finalized Cranelift function with `ClosureFn` signature.
+    let code_ptr: ClosureFn = unsafe { std::mem::transmute(ptr) };
+    Some(CompiledClosure {
+        func_id,
+        code_ptr,
+        ret_ty,
+        self_sym: None,
+        guard_syms,
+        free_scalars: Vec::new(),
+        sub_callees: Vec::new(),
+        fresh_result: matches!(expr, SelfArgExpr::Binary(_, _, _) | SelfArgExpr::Unary(MINUSOP, _)),
+        eval_ticks,
+        eval_depth_req,
+        watched: cx.watched_changes(),
+    })
+}
+
 /// Analyze a `Profile::Bc` closure body for Tier 1 native compilation.
+#[cold]
 unsafe fn analyze_closure(
     cx: &Cx,
     fun: Sexp,
@@ -845,8 +1304,39 @@ unsafe fn analyze_closure(
     let mut sub_calls: HashMap<usize, SubCallPlan> = HashMap::new();
     let mut sub_callee_guards: Vec<SubCalleeGuard> = Vec::new();
 
+    // Pass 0: compute reachable PCs assuming `Op::BaseGuard` takes its fast
+    // fallthrough path (skipping dead `Op::EvalConst` fallback blocks).
+    let mut reachable = vec![false; v.nins];
+    if v.nins > 0 {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(pc) = stack.pop() {
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let mut add = |tgt: usize| {
+                if tgt < v.nins && !reachable[tgt] {
+                    reachable[tgt] = true;
+                    stack.push(tgt);
+                }
+            };
+            match ins.op {
+                Op::Jmp | Op::BackJmp => add(ins.target()),
+                Op::BrFalse | Op::AndOr1 => {
+                    add(pc + 1);
+                    add(ins.target());
+                }
+                Op::BaseGuard => add(pc + 1),
+                Op::Ret | Op::Return => {}
+                _ => add(pc + 1),
+            }
+        }
+    }
+
     // First pass: check ops, discover self-recursion, sub-callees, and free scalars.
     for pc in 0..v.nins {
+        if !reachable[pc] {
+            continue;
+        }
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
         match ins.op {
@@ -1025,7 +1515,16 @@ unsafe fn analyze_closure(
             Op::BackJmp => {
                 has_loop = true;
             }
-            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop => {}
+            Op::BaseGuard => {
+                // SAFETY: call constant whose CAR is a symbol.
+                let call = unsafe { v.k(ins.e) };
+                // SAFETY: `call` is a live `LANGSXP` constant.
+                let sym = unsafe { call.car() };
+                if !guard_syms.contains(&sym) {
+                    guard_syms.push(sym);
+                }
+            }
+            Op::Move | Op::Clear | Op::ClearRange | Op::SetVis | Op::Nop | Op::Resume => {}
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::Ret | Op::Return => {}
             _ => return None,
@@ -1234,7 +1733,7 @@ unsafe fn analyze_closure(
                     }
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
-                Op::SetVis | Op::Nop => {
+                Op::SetVis | Op::Nop | Op::Resume | Op::BaseGuard => {
                     push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -1256,6 +1755,30 @@ unsafe fn analyze_closure(
 
         let rt = found_ret?;
         if ret_ty == Some(rt) || self_sym.is_none() {
+            // Conservative freshness check: true iff every reachable `Ret`/`Return`
+            // register is written solely by fresh-allocating compute ops (never
+            // `GetVar` or `Move` from a formal/free var), so `lapply` never
+            // loses `tracemem`/object identity on forwarded inputs.
+            let mut reg_may_be_input = vec![false; v.nregs];
+            let mut ret_regs = Vec::new();
+            for pc in 0..v.nins {
+                if !reachable[pc] {
+                    continue;
+                }
+                // SAFETY: `pc < v.nins`.
+                let ins = unsafe { v.at(pc) };
+                match ins.op {
+                    Op::GetVar | Op::Move | Op::Call | Op::LdScalar | Op::LdConst => {
+                        reg_may_be_input[ins.a as usize] = true;
+                    }
+                    Op::Arith1 if ins.g as u8 == PLUSOP => {
+                        reg_may_be_input[ins.a as usize] = true;
+                    }
+                    Op::Ret | Op::Return => ret_regs.push(ins.b as usize),
+                    _ => {}
+                }
+            }
+            let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
             let reg_types_before: Vec<Vec<Option<JType>>> =
                 reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
             return Some(ClosurePlan {
@@ -1270,6 +1793,8 @@ unsafe fn analyze_closure(
                 self_calls,
                 sub_calls,
                 sub_callee_guards,
+                fresh_result,
+                reachable,
                 reg_types_before,
             });
         }
@@ -1288,23 +1813,45 @@ unsafe fn parse_self_arg_expr(
     slot_types: &[Option<JType>],
     guard_syms: &mut Vec<Sexp>,
 ) -> Option<SelfArgExpr> {
+    let mut budget = 128i32;
+    // SAFETY: caller's contract on `expr`.
+    unsafe { parse_self_arg_expr_bounded(cx, expr, shape_syms, slot_types, guard_syms, 32, &mut budget) }
+        .map(|(e, _, _)| e)
+}
+
+/// Bounded AST parser for pure scalar expressions, enforcing `max_depth` and
+/// node `budget` during recursion and returning `(expr, eval_ticks, max_depth)`.
+unsafe fn parse_self_arg_expr_bounded(
+    cx: &Cx,
+    expr: Sexp,
+    shape_syms: &[Sexp],
+    slot_types: &[Option<JType>],
+    guard_syms: &mut Vec<Sexp>,
+    max_depth: i32,
+    budget: &mut i32,
+) -> Option<(SelfArgExpr, i32, i32)> {
+    if max_depth <= 0 || *budget <= 0 {
+        return None;
+    }
+    *budget -= 1;
     let nil = cx.nil().sexp();
     // SAFETY: `expr` is a live AST node of the call constant.
     unsafe {
         if crate::code::plain_scalar(expr) {
             let d = expr.inline_data();
-            return match expr.typ() {
-                REALSXP => Some(SelfArgExpr::ConstReal(*(d as *const f64))),
-                INTSXP => Some(SelfArgExpr::ConstInt(*(d as *const i32))),
-                LGLSXP => Some(SelfArgExpr::ConstLgl(*(d as *const i32))),
-                _ => None,
+            let e = match expr.typ() {
+                REALSXP => SelfArgExpr::ConstReal(*(d as *const f64)),
+                INTSXP => SelfArgExpr::ConstInt(*(d as *const i32)),
+                LGLSXP => SelfArgExpr::ConstLgl(*(d as *const i32)),
+                _ => return None,
             };
+            return Some((e, 1, 1));
         }
         match expr.typ() {
             SYMSXP => {
                 let idx = shape_syms.iter().position(|&s| s == expr)?;
                 let ty = slot_types[idx]?;
-                Some(SelfArgExpr::Slot(idx, ty))
+                Some((SelfArgExpr::Slot(idx, ty), 1, 1))
             }
             LANGSXP => {
                 let head = expr.car();
@@ -1330,7 +1877,16 @@ unsafe fn parse_self_arg_expr(
                     if a1.cdr() != nil {
                         return None;
                     }
-                    return parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms);
+                    let (e, t, d) = parse_self_arg_expr_bounded(
+                        cx,
+                        a1.car(),
+                        shape_syms,
+                        slot_types,
+                        guard_syms,
+                        max_depth - 1,
+                        budget,
+                    )?;
+                    return Some((e, t.saturating_add(1), d.saturating_add(1)));
                 }
                 let op = match def.name {
                     "+" => PLUSOP,
@@ -1339,19 +1895,43 @@ unsafe fn parse_self_arg_expr(
                     "/" => DIVOP,
                     _ => return None,
                 };
-                let e1 = parse_self_arg_expr(cx, a1.car(), shape_syms, slot_types, guard_syms)?;
+                let (e1, t1, d1) = parse_self_arg_expr_bounded(
+                    cx,
+                    a1.car(),
+                    shape_syms,
+                    slot_types,
+                    guard_syms,
+                    max_depth - 1,
+                    budget,
+                )?;
                 let a2 = a1.cdr();
                 if a2 == nil {
                     if op == PLUSOP || op == MINUSOP {
-                        return Some(SelfArgExpr::Unary(op, Box::new(e1)));
+                        return Some((
+                            SelfArgExpr::Unary(op, Box::new(e1)),
+                            t1.saturating_add(1),
+                            d1.saturating_add(1),
+                        ));
                     }
                     return None;
                 }
                 if a2.typ() != LISTSXP || a2.tag() != nil || a2.cdr() != nil {
                     return None;
                 }
-                let e2 = parse_self_arg_expr(cx, a2.car(), shape_syms, slot_types, guard_syms)?;
-                Some(SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)))
+                let (e2, t2, d2) = parse_self_arg_expr_bounded(
+                    cx,
+                    a2.car(),
+                    shape_syms,
+                    slot_types,
+                    guard_syms,
+                    max_depth - 1,
+                    budget,
+                )?;
+                Some((
+                    SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)),
+                    t1.saturating_add(t2).saturating_add(1),
+                    d1.max(d2).saturating_add(1),
+                ))
             }
             _ => None,
         }
@@ -1366,6 +1946,7 @@ fn cl_type(ty: JType) -> Type {
 }
 
 /// Compile `plan` into a native Cranelift function.
+#[cold]
 unsafe fn compile_closure(
     inner: &mut super::EngineInner,
     cx: &Cx,
@@ -1533,6 +2114,10 @@ unsafe fn compile_closure(
         // 3. Emit each instruction of the closure body.
         for pc in 0..v.nins {
             fb.switch_to_block(ins_blks[pc]);
+            if !plan.reachable[pc] {
+                fb.ins().jump(bail_blk, &[]);
+                continue;
+            }
             // SAFETY: `pc < v.nins`.
             let ins = unsafe { v.at(pc) };
             let rtypes = &plan.reg_types_before[pc];
@@ -1835,7 +2420,7 @@ unsafe fn compile_closure(
                     fb.def_var(vis_var, vv);
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
-                Op::Clear | Op::ClearRange | Op::Nop => {
+                Op::Clear | Op::ClearRange | Op::Nop | Op::Resume | Op::BaseGuard => {
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
@@ -1897,6 +2482,9 @@ unsafe fn compile_closure(
         guard_syms: plan.guard_syms.clone(),
         free_scalars: plan.free_scalars.clone(),
         sub_callees: emitted_sub_callees,
+        fresh_result: plan.fresh_result,
+        eval_ticks: 0,
+        eval_depth_req: 0,
         watched: cx.watched_changes(),
     })
 }

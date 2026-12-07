@@ -919,6 +919,8 @@ fn analyze_loop(
     let mut pending_calls: Vec<(usize, usize, Vec<ScalarExpr>)> = Vec::new();
     let mut reg_getfun: Vec<Option<usize>> = vec![None; v.nregs];
     let mut super_vars: Vec<usize> = Vec::new();
+    let mut local_subassign_vars: Vec<usize> = Vec::new();
+    let mut super_subassign_vars: Vec<usize> = Vec::new();
     let mut has_seq = false;
 
     // Helper to find or register a variable.
@@ -1220,16 +1222,27 @@ fn analyze_loop(
                 reg_getfun[ins.a as usize] = None;
             }
             Op::BcAssign => {
-                if ins.g != 0 {
-                    // No `<<-` subassign in Tier 1 loops.
-                    return None;
-                }
+                let is_super = ins.g != 0;
                 // SAFETY: plan constant of the code object.
                 let plan = unsafe { v.k(ins.e) };
                 // SAFETY: `plan` is a live subassign plan from `v`.
                 if let Some((sym, idx_expr, sub2)) = unsafe { crate::bcassign::simple_subassign_info(cx, plan) } {
-                    let target_slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
+                    let target_slot = if is_super {
+                        if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
+                            return None;
+                        }
+                        0
+                    } else if is_slot_frame {
+                        find_slot_in_shape(v.shape, sym)?
+                    } else {
+                        0
+                    };
                     let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    if is_super {
+                        super_subassign_vars.push(target_var);
+                    } else {
+                        local_subassign_vars.push(target_var);
+                    }
                     // SAFETY: `idx_expr` is a live expression in the plan.
                     let idx = if let Some(s) = unsafe {
                         parse_scalar_expr(cx, idx_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
@@ -1261,8 +1274,22 @@ fn analyze_loop(
                     // SAFETY: `plan` is a live subassign plan from `v`.
                     unsafe { crate::bcassign::simple_subassign2_info(cx, plan) }
                 {
-                    let target_slot = if is_slot_frame { find_slot_in_shape(v.shape, sym)? } else { 0 };
+                    let target_slot = if is_super {
+                        if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
+                            return None;
+                        }
+                        0
+                    } else if is_slot_frame {
+                        find_slot_in_shape(v.shape, sym)?
+                    } else {
+                        0
+                    };
                     let target_var = get_or_add_var(sym, target_slot, false, true)?;
+                    if is_super {
+                        super_subassign_vars.push(target_var);
+                    } else {
+                        local_subassign_vars.push(target_var);
+                    }
                     // SAFETY: `r_expr` and `c_expr` are live expressions in the plan.
                     let Some(re) = (unsafe {
                         parse_scalar_expr(cx, r_expr, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
@@ -1409,6 +1436,14 @@ fn analyze_loop(
             return None;
         }
         vars[idx].written = true;
+        vars[idx].super_assign = true;
+    }
+    // Mark `<<-` subassign targets as `super_assign` (in-place vector write; not scalar `written`).
+    // Reject if mixed with local `SetVar` or local subassignment for the same target variable.
+    for idx in super_subassign_vars {
+        if vars[idx].written || local_subassign_vars.contains(&idx) {
+            return None;
+        }
         vars[idx].super_assign = true;
     }
 
@@ -4309,13 +4344,20 @@ fn run_compiled_loop(
                         }
                     };
                     // S2: Writable ONLY if not an expanded ALTREP, the binding lives in
-                    // `rho`'s own writable local frame, is not promise-backed, is unshared
+                    // `rho`'s own writable local frame (or a writable enclosing binding
+                    // for `<<-` subassign), is not promise-backed, is unshared
                     // (`refcnt <= 1` with stack links committed), not traced, and `!cx.no_inplace()`.
+                    let binding_writable = if vs.super_assign {
+                        // SAFETY: `rho` and `vs.sym` are live.
+                        unsafe { super_binding_writable(cx, rho, vs.sym) }
+                    } else {
+                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
+                        unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                    };
                     let writable = !is_expanded_altrep
                         && !no_inplace
                         && !from_promise
-                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
-                        && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                        && binding_writable
                         // SAFETY: `src_vec` is a live standard vector.
                         && unsafe { src_vec.refcnt() <= 1 && (src_vec.extra() & extra::vector::TRACE == 0) };
                     vecs[vs.buf_idx] = VecDesc {
@@ -4330,10 +4372,16 @@ fn run_compiled_loop(
                     vec_sexps[vi] = b_val;
                 }
                 JType::MatReal | JType::MatInt | JType::MatLgl => {
+                    let binding_writable = if vs.super_assign {
+                        // SAFETY: `rho` and `vs.sym` are live.
+                        unsafe { super_binding_writable(cx, rho, vs.sym) }
+                    } else {
+                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
+                        unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                    };
                     let writable = !no_inplace
                         && !from_promise
-                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
-                        && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                        && binding_writable
                         // SAFETY: `b_val` is a live standard matrix.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
                     // SAFETY: `probe_sexp_type` verified `dim` is a length-2 `INTSXP`.
@@ -4378,10 +4426,16 @@ fn run_compiled_loop(
                     vec_sexps[vi] = b_val;
                 }
                 JType::VecList => {
+                    let binding_writable = if vs.super_assign {
+                        // SAFETY: `rho` and `vs.sym` are live.
+                        unsafe { super_binding_writable(cx, rho, vs.sym) }
+                    } else {
+                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
+                        unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                    };
                     let writable = !no_inplace
                         && !from_promise
-                        // SAFETY: `rho`, `v.shape`, and `vs.sym` are live.
-                        && unsafe { local_binding_writable(cx, rho, v.shape, vs.sym, vs.slot, false) }
+                        && binding_writable
                         // SAFETY: `b_val` is a live standard `VECSXP`.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
                     // SAFETY: `b_val` is a non-ALTREP standard `VECSXP`.

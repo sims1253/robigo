@@ -273,6 +273,83 @@ fn put<'g>(r: &mut Fill<'g>, di: usize, src: Ref<'g>, si: usize) {
     }
 }
 
+/// Copy `idx` elements from `src` (length `k > 0`) into `r` starting at `offset`,
+/// recycling `src` if `idx > k`. Returns `true` if handled by a bulk slice copy.
+fn copy_cbind_plain<'g>(r: &mut Fill<'g>, offset: usize, src: Ref<'g>, k: usize, idx: usize) -> bool {
+    macro_rules! bulk {
+        ($dst_vec:expr, $src_vec:expr) => {{
+            let dst = &mut $dst_vec.as_mut_slice()[offset..offset + idx];
+            let s = $src_vec.as_slice().unwrap();
+            if idx <= k {
+                dst.copy_from_slice(&s[..idx]);
+            } else if k == 1 {
+                dst.fill(s[0]);
+            } else {
+                let first = k.min(idx);
+                dst[..first].copy_from_slice(&s[..first]);
+                let mut filled = first;
+                while filled < idx {
+                    let take = (idx - filled).min(filled);
+                    dst.copy_within(..take, filled);
+                    filled += take;
+                }
+            }
+            true
+        }};
+    }
+    match (r, src.view()) {
+        (Fill::Lgl(r), View::Lgl(v)) => bulk!(r, v),
+        (Fill::Int(r), View::Int(v)) => bulk!(r, v),
+        (Fill::Real(r), View::Real(v)) => bulk!(r, v),
+        (Fill::Cplx(r), View::Cplx(v)) => bulk!(r, v),
+        (Fill::Raw(r), View::Raw(v)) => bulk!(r, v),
+        _ => false,
+    }
+}
+
+/// Copy `idx` rows x `cols` columns from `src` (length `k > 0`) into `r`
+/// (with total `rows` rows) starting at row `row_off`, column-by-column.
+/// Returns `true` if handled by a bulk slice copy.
+fn copy_rbind_plain<'g>(
+    r: &mut Fill<'g>,
+    row_off: usize,
+    rows: usize,
+    cols: usize,
+    src: Ref<'g>,
+    k: usize,
+    idx: usize,
+) -> bool {
+    if idx == 0 || cols == 0 || k != idx * cols {
+        return false;
+    }
+    macro_rules! bulk {
+        ($dst_vec:expr, $src_vec:expr) => {{
+            let dst = $dst_vec.as_mut_slice();
+            let s = $src_vec.as_slice().unwrap();
+            if idx == 1 {
+                for j in 0..cols {
+                    dst[j * rows + row_off] = s[j];
+                }
+            } else {
+                for j in 0..cols {
+                    let d = j * rows + row_off;
+                    let o = j * idx;
+                    dst[d..d + idx].copy_from_slice(&s[o..o + idx]);
+                }
+            }
+            true
+        }};
+    }
+    match (r, src.view()) {
+        (Fill::Lgl(r), View::Lgl(v)) => bulk!(r, v),
+        (Fill::Int(r), View::Int(v)) => bulk!(r, v),
+        (Fill::Real(r), View::Real(v)) => bulk!(r, v),
+        (Fill::Cplx(r), View::Cplx(v)) => bulk!(r, v),
+        (Fill::Raw(r), View::Raw(v)) => bulk!(r, v),
+        _ => false,
+    }
+}
+
 /// The result vector being filled.
 enum Fill<'g> {
     Lgl(robigo_rtcore::FreshVec<'g, Lgl>),
@@ -368,12 +445,14 @@ fn do_cbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
                     );
                     let idx = if mat { k } else { p.rows };
                     if k > 0 {
-                        for i in 0..idx {
-                            if whole {
-                                if let Fill::List(r) = &mut r {
+                        if whole {
+                            if let Fill::List(r) = &mut r {
+                                for i in 0..idx {
                                     r.set(n + i, u);
                                 }
-                            } else {
+                            }
+                        } else if !copy_cbind_plain(&mut r, n, u, k, idx) {
+                            for i in 0..idx {
                                 put(&mut r, n + i, u, i % k);
                             }
                         }
@@ -465,15 +544,17 @@ fn do_rbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
                     // srows: the rows this source fills
                     let idx = if mat { urows } else { (k > 0) as usize };
                     // R: duplicate.h:FILL_MATRIX_ITERATE
-                    for i in 0..idx {
-                        let (mut sidx, mut didx) = (i, n + i);
-                        for _ in 0..p.cols {
-                            put(&mut r, didx, u, sidx);
-                            sidx += idx;
-                            if sidx >= k {
-                                sidx -= k;
+                    if !copy_rbind_plain(&mut r, n, p.rows, p.cols, u, k, idx) {
+                        for i in 0..idx {
+                            let (mut sidx, mut didx) = (i, n + i);
+                            for _ in 0..p.cols {
+                                put(&mut r, didx, u, sidx);
+                                sidx += idx;
+                                if sidx >= k {
+                                    sidx -= k;
+                                }
+                                didx += p.rows;
                             }
-                            didx += p.rows;
                         }
                     }
                     n += idx;

@@ -467,10 +467,76 @@ fn alloc_real_binary<'g>(
             }
             return Ok((v, 0));
         }
+    } else if n > 0
+        && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
+        && let Some(v) = alloc_real_int_binary(cx, op, x, y, int_operand, n)?
+    {
+        return Ok((v, 0));
     }
     let mut v = cx.alloc_vector::<f64>(n)?;
     let lost = k::real_binary(op, x, y, int_operand, v.as_mut_slice());
     Ok((v, lost))
+}
+
+/// Out-of-line `alloc_with` fast path for mixed `REALSXP`/`INTSXP` `+ - * /`
+/// so `alloc_real_binary`'s `(Real, Real)` path stays compact and inlined.
+#[inline(never)]
+fn alloc_real_int_binary<'g>(
+    cx: &'g Cx,
+    op: ArithOp,
+    x: RealArg<'_>,
+    y: RealArg<'_>,
+    int_operand: bool,
+    n: usize,
+) -> Result<Option<FreshVec<'g, f64>>, NeedGc> {
+    let apply = |a: f64, b: f64, x_dest: bool| -> f64 {
+        let r = match op {
+            ArithOp::Plus => a + b,
+            ArithOp::Minus => a - b,
+            ArithOp::Times => a * b,
+            ArithOp::Div => a / b,
+            _ => unreachable!(),
+        };
+        if r.is_nan() { k::real_op(op, a, b, x_dest) } else { r }
+    };
+    let to_f64 = k::int_to_real;
+    match (x, y) {
+        (RealArg::Int(xs), RealArg::Real(ys))
+            if xs.len() == n && ys.len() == 1 && k::scalar_needs_no_repair(op, ys[0]) =>
+        {
+            let s = ys[0];
+            let v = match op {
+                ArithOp::Plus => cx.alloc_with(n, |i| to_f64(xs[i]) + s)?,
+                ArithOp::Minus => cx.alloc_with(n, |i| to_f64(xs[i]) - s)?,
+                ArithOp::Times => cx.alloc_with(n, |i| to_f64(xs[i]) * s)?,
+                ArithOp::Div => cx.alloc_with(n, |i| to_f64(xs[i]) / s)?,
+                _ => unreachable!(),
+            };
+            Ok(Some(v))
+        }
+        (RealArg::Real(xs), RealArg::Int(ys))
+            if xs.len() == 1 && ys.len() == n && k::scalar_needs_no_repair(op, xs[0]) =>
+        {
+            let s = xs[0];
+            let v = match op {
+                ArithOp::Plus => cx.alloc_with(n, |i| s + to_f64(ys[i]))?,
+                ArithOp::Minus => cx.alloc_with(n, |i| s - to_f64(ys[i]))?,
+                ArithOp::Times => cx.alloc_with(n, |i| s * to_f64(ys[i]))?,
+                ArithOp::Div => cx.alloc_with(n, |i| s / to_f64(ys[i]))?,
+                _ => unreachable!(),
+            };
+            Ok(Some(v))
+        }
+        (RealArg::Real(xs), RealArg::Int(ys)) if xs.len() == n && ys.len() == n => {
+            let x_dest = k::x_is_dest(int_operand, n, n);
+            Ok(Some(cx.alloc_with(n, |i| apply(xs[i], to_f64(ys[i]), x_dest))?))
+        }
+        (RealArg::Int(xs), RealArg::Real(ys)) if xs.len() == n && ys.len() == n => {
+            let x_dest = k::x_is_dest(int_operand, n, n);
+            Ok(Some(cx.alloc_with(n, |i| apply(to_f64(xs[i]), ys[i], x_dest))?))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Allocate and compute a complex binary vector result without zero-initializing
