@@ -4,19 +4,27 @@
 //! Ported directly from GNU R 4.6.2 `src/library/splines/src/splines.c`.
 
 use crate::pkgs::{call_def, copy_vec};
-use crate::rdynload::Routines;
+use crate::rdynload::DllInfo;
 use robigo_heap::NA_INTEGER;
-use robigo_rtcore::Sexp;
 use robigo_rtcore::types::{INTSXP, REALSXP};
+use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::c_void;
 
-/// Registered `.Call` routines for package `splines`.
+/// Populate the in-process `DllInfo` for `splines` matching `splines/src/splines.c`.
 // R: splines/src/splines.c:R_init_splines
-pub(crate) fn call_routines() -> Routines {
-    Box::new([
-        call_def(b"spline_basis", robigo_rtapi_splines_spline_basis as *const c_void, 4),
-        call_def(b"spline_value", robigo_rtapi_splines_spline_value as *const c_void, 5),
-    ])
+#[cold]
+#[inline(never)]
+pub(crate) fn init(_cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
+    dll.set_builtin_tables(
+        Box::default(),
+        Box::new([
+            call_def(b"spline_basis", robigo_rtapi_splines_spline_basis as *const c_void, 4),
+            call_def(b"spline_value", robigo_rtapi_splines_spline_value as *const c_void, 5),
+        ]),
+        Box::default(),
+        Box::default(),
+    );
+    Ok(())
 }
 
 /// Scratch state for B-spline evaluation (`struct spl_struct`).
@@ -72,6 +80,7 @@ impl<'a> SplineState<'a> {
 
     // R: splines/src/splines.c:diff_table
     fn diff_table(&mut self, x: f64, ndiff: usize) {
+        debug_assert!(self.curs >= 0);
         let curs = self.curs as usize;
         for i in 0..ndiff {
             self.rdel[i] = self.knots.get(curs + i).copied().unwrap_or(f64::NAN) - x;
@@ -110,6 +119,7 @@ impl<'a> SplineState<'a> {
         if self.boundary && nder == self.ordm1 {
             return 0.0;
         }
+        debug_assert!(self.curs >= 0);
         let curs = self.curs as usize;
         for _ in 0..nder {
             if outer == 0 {
@@ -156,12 +166,21 @@ crate::entry! {
         if ord == NA_INTEGER || ord <= 0 {
             return Err(cx.error("'ord' must be a positive integer"));
         }
+        if der == NA_INTEGER || der < 0 || der >= ord {
+            return Err(cx.error(&format!("'deriv' = {der} must be in {{0,..,ord-1}} (ord = {ord})")));
+        }
         let ord_u = ord as usize;
-        let der_u = if der <= 0 { 0 } else { der as usize };
+        let der_u = der as usize;
 
-        let kk = copy_vec(knots_r.bind(cx).as_vector::<f64>().unwrap());
-        let cc = copy_vec(coeff_r.bind(cx).as_vector::<f64>().unwrap());
-        let xx = copy_vec(x_r.bind(cx).as_vector::<f64>().unwrap());
+        let Some(kk) = knots_r.bind(cx).as_vector::<f64>().map(copy_vec) else {
+            return Err(cx.error("invalid 'knots'"));
+        };
+        let Some(cc) = coeff_r.bind(cx).as_vector::<f64>().map(copy_vec) else {
+            return Err(cx.error("invalid 'coeff'"));
+        };
+        let Some(xx) = x_r.bind(cx).as_vector::<f64>().map(copy_vec) else {
+            return Err(cx.error("invalid 'x'"));
+        };
         let nk = kk.len();
         let n = xx.len();
 
@@ -209,9 +228,15 @@ crate::entry! {
         }
         let ord_u = ord as usize;
 
-        let kk = copy_vec(knots_r.bind(cx).as_vector::<f64>().unwrap());
-        let xx = copy_vec(xvals_r.bind(cx).as_vector::<f64>().unwrap());
-        let ders = copy_vec(derivs_r.bind(cx).as_vector::<i32>().unwrap());
+        let Some(kk) = knots_r.bind(cx).as_vector::<f64>().map(copy_vec) else {
+            return Err(cx.error("invalid 'knots'"));
+        };
+        let Some(xx) = xvals_r.bind(cx).as_vector::<f64>().map(copy_vec) else {
+            return Err(cx.error("invalid 'xvals'"));
+        };
+        let Some(ders) = derivs_r.bind(cx).as_vector::<i32>().map(copy_vec) else {
+            return Err(cx.error("invalid 'derivs'"));
+        };
         let nk = kk.len();
         let nx = xx.len();
         let nd = ders.len();

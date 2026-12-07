@@ -999,7 +999,7 @@ pub(super) extern "C" fn postscript(args: Sexp) -> Sexp {
             let fill_odd_even = fill_oe_i != 0;
 
             check_device_available_impl(cx)?;
-            let dev = create_dd_impl()?;
+            let dev = create_dd_impl(cx)?;
             let res = ps_device_driver(
                 cx,
                 dev,

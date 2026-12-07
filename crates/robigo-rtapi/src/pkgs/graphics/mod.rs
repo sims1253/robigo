@@ -180,56 +180,10 @@ entry! {
     }
 }
 
-/// Whether `path` refers to the running `R_HOME`'s base `graphics` package DLL
-/// (`<R_HOME>/library/graphics/libs[/<arch>]/graphics.so`) and that package is
-/// installed (`<R_HOME>/library/graphics/DESCRIPTION` exists).
-#[inline]
-pub(crate) fn is_graphics_dll(path: &[u8]) -> bool {
-    path.ends_with(b"/graphics.so") && is_graphics_dll_slow(path)
-}
-
-#[cold]
-#[inline(never)]
-fn is_graphics_dll_slow(path: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-    let Some(r_home) = std::env::var_os("R_HOME") else {
-        return false;
-    };
-    let r_home_path = Path::new(&r_home);
-    if !r_home_path.join("library/graphics/DESCRIPTION").is_file() {
-        return false;
-    }
-    let matches_base = |base: &Path| -> bool {
-        let libs = base.join("library/graphics/libs");
-        let libs_bytes = libs.as_os_str().as_bytes();
-        let Some(rest) = path.strip_prefix(libs_bytes) else {
-            return false;
-        };
-        if rest == b"/graphics.so" {
-            return true;
-        }
-        if let Some(mid) = rest.strip_prefix(b"/").and_then(|r| r.strip_suffix(b"/graphics.so")) {
-            if mid.is_empty() || mid == b"." || mid == b".." || mid.contains(&b'/') {
-                return false;
-            }
-            return libs.join(<std::ffi::OsStr as OsStrExt>::from_bytes(mid)).is_dir();
-        }
-        false
-    };
-    if matches_base(r_home_path) {
-        return true;
-    }
-    if let Ok(canon) = std::fs::canonicalize(r_home_path)
-        && canon != r_home_path
-    {
-        return matches_base(&canon);
-    }
-    false
-}
-
 /// `init.c:R_init_graphics(DllInfo *dll)`.
 // R: init.c:R_init_graphics
+#[cold]
+#[inline(never)]
 pub(crate) fn init(cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
     let r = |name: &[u8], fun: *const c_void, num_args| Routine {
         name: name.to_vec(),
@@ -279,11 +233,12 @@ pub(crate) fn init(cx: &mut Cx, dll: &DllInfo) -> RResult<()> {
         r(b"C_locator", robigo_graphics_C_locator as *const c_void, -1),
         r(b"C_identify", robigo_graphics_C_identify as *const c_void, -1),
     ]);
-    dll.set_builtin_routines(call_entries, ext_entries);
+    dll.set_builtin_tables(Box::default(), call_entries, Box::default(), ext_entries);
     base::register_base(cx)
 }
 
 /// Built-in unload hook called when `graphics.so` is unloaded via `dyn.unload`.
+#[cold]
 pub(crate) fn unload(cx: &mut Cx) -> RResult<()> {
     base::unregister_base(cx)
 }

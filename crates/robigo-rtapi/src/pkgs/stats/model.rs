@@ -1078,7 +1078,8 @@ impl<'s> TermsState<'s> {
     #[cold]
     fn install_var(&mut self, cx: &mut Cx, s: Scope<'s>, var: Root<'s>) -> RResult<usize> {
         let ty = var.bind(cx).sexptype();
-        if ty != SYMSXP && ty != LANGSXP && !is_zero_one(cx, var) {
+        // R: model.c:InstallVar — `isLanguage(s)` is true for `R_NilValue` as well as `LANGSXP`.
+        if ty != SYMSXP && ty != LANGSXP && ty != NILSXP && !is_zero_one(cx, var) {
             return Err(cx.error("invalid term in model formula"));
         }
         for (i, &existing) in self.vars.iter().enumerate() {

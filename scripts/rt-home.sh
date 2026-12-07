@@ -26,14 +26,10 @@
 #                             Rmath.h0 from Rmath.h0.in (@PACKAGE_VERSION@, and
 #                             @RMATH_HAVE_WORKING_LOG1P@ as configure finds it
 #                             on the oracle image: glibc's log1p works)
-#   library/tools/libs/tools.so
-#                             tools' native code (src/library/tools/src, its
-#                             Makefile.in's flags: -DHAVE_CONFIG_H and
-#                             C_VISIBILITY), built against robigo's headers for
-#                             GNU R's natives (crates/robigo-rtapi/internal,
-#                             docs/g3.md §10) and the C API's, then the
-#                             tarball's public ones and the tree's include/:
-#                             nothing from an installed R
+#   library/PKG/libs/         empty directory for every base package with
+#                             built-in pure-Rust native routines in robigo-rtapi
+#                             (zero .so files under library/; exists so
+#                             base::library.dynam's normalizePath succeeds)
 # The tree is rebuilt when the tarball's tree or this script changes (the
 # stamp holds both hashes).
 set -euo pipefail
@@ -54,34 +50,29 @@ src=$(scripts/r-src.sh)
 version=4.6.2
 # configure's WHICH on the oracle image (Sys.which's body there)
 which_path=/usr/bin/which
-# robigo_layout.h, which robigo-heap's build writes (its out_dir: the one
-# build script run of robigo-heap's; cargo's errors stay on stderr)
-layout=$(cargo build -q --release --locked -p robigo-heap --message-format=json | python3 -c '
-import json, sys
-dirs = []
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "build-script-executed" and "/robigo-heap#" in m.get("package_id", ""):
-        dirs.append(m["out_dir"] + "/include")
-if len(dirs) != 1:
-    sys.exit(f"rt-home.sh: {len(dirs)} build script runs of robigo-heap, not one")
-print(dirs[0])
-')
-[ -f "$layout/robigo_layout.h" ] || { echo "rt-home.sh: no robigo_layout.h from robigo-heap's build" >&2; exit 1; }
+# Public C-API headers copied into include/ for CRAN package builds (R CMD SHLIB / INSTALL).
+# When cairo/pangocairo is installed, optional grDevices/libs/cairo.so also uses internal headers + cc.
 cc=${CC:-cc}
-fc=${FC:-gfortran}
-headers=(crates/robigo-rtapi/internal crates/robigo-rtapi/include crates/robigo-rtcore/include "$layout")
-# the natives' inputs: the headers, in C order whatever the caller's locale
-# (the stamp is their hash), and the compilers (the sources are the
-# tarball's, named by its directory)
+has_cairo=0
+if pkg-config --exists cairo pangocairo 2>/dev/null; then
+  has_cairo=1
+fi
+headers=(crates/robigo-rtapi/include crates/robigo-rtcore/include)
+if [ "$has_cairo" -eq 1 ]; then
+  headers=(crates/robigo-rtapi/internal "${headers[@]}")
+fi
 hfiles=()
 for d in "${headers[@]}"; do
   mapfile -t hs < <(find "$d" -maxdepth 1 -name '*.h' -type f | LC_ALL=C sort)
   [ "${#hs[@]}" -gt 0 ] || { echo "rt-home.sh: no headers in $d" >&2; exit 1; }
   hfiles+=("${hs[@]}")
 done
-natives=$( (cat "${hfiles[@]}" && "$cc" --version && "$fc" --version) | sha256sum | cut -c1-16)
-stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $natives"
+if [ "$has_cairo" -eq 1 ]; then
+  hdr_hash=$( (cat "${hfiles[@]}" && "$cc" --version) | sha256sum | cut -c1-16)
+else
+  hdr_hash=$(cat "${hfiles[@]}" | sha256sum | cut -c1-16)
+fi
+stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $hdr_hash cairo=$has_cairo"
 if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
@@ -218,23 +209,27 @@ grep -qxF "$libs_site" "$tmp/etc/Renviron" ||
 mkdir -p "$tmp/include"
 sed -e "s/@PACKAGE_VERSION@/$version/" -e "s/@RMATH_HAVE_WORKING_LOG1P@/# define HAVE_WORKING_LOG1P 1/" \
   "$src/src/include/Rmath.h0.in" > "$tmp/include/Rmath.h"
-mkdir -p "$tmp/build/tools" "$tmp/library/tools/libs"
-for f in "$lib/tools/src"/*.c; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$lib/tools/src" -c "$f" -o "$tmp/build/tools/$(basename "$f" .c).o"
+# Pure-Rust built-in base packages (M8 L4): empty libs/ directories so
+# base::library.dynam's normalizePath(DLLpath, "/", TRUE) succeeds with
+# zero base-package .so files on disk under library/.
+for pkg in tools utils methods grDevices graphics grid stats splines parallel; do
+  mkdir -p "$tmp/library/$pkg/libs"
 done
-"$cc" -shared -o "$tmp/library/tools/libs/tools.so" "$tmp/build/tools"/*.o
-# R: src/library/utils/src/Makefile.in (SOURCES_C, PKG_CPPFLAGS, PKG_CFLAGS)
-mkdir -p "$tmp/build/utils" "$tmp/library/utils/libs"
-for f in init io size sock stubs utils hashtab; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$src/src/main" -I"$lib/utils/src" -c "$lib/utils/src/$f.c" -o "$tmp/build/utils/$f.o"
-done
-"$cc" -shared -o "$tmp/library/utils/libs/utils.so" "$tmp/build/utils"/*.o -llzma
-# grDevices: pure-Rust built-in in robigo-rtapi (M8 L4; no grDevices.so on disk).
-mkdir -p "$tmp/library/grDevices/libs"
-# R: src/library/grDevices/src/cairo/Makefile.in — cairo.so module loaded by R_cairoCdynload
-if pkg-config --exists cairo pangocairo 2>/dev/null; then
+# R: src/library/grDevices/src/cairo/Makefile.in — optional external cairo.so module loaded by R_cairoCdynload
+if [ "$has_cairo" -eq 1 ]; then
+  layout=$(cargo build -q --release --locked -p robigo-heap --message-format=json | python3 -c '
+import json, sys
+dirs = []
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "build-script-executed" and "/robigo-heap#" in m.get("package_id", ""):
+        dirs.append(m["out_dir"] + "/include")
+if len(dirs) != 1:
+    sys.exit(f"rt-home.sh: {len(dirs)} build script runs of robigo-heap, not one")
+print(dirs[0])
+')
+  [ -f "$layout/robigo_layout.h" ] || { echo "rt-home.sh: no robigo_layout.h from robigo-heap's build" >&2; exit 1; }
+  cairo_headers=("${headers[@]}" "$layout")
   mkdir -p "$tmp/build/cairo"
   cairo_defs=(-DHAVE_WORKING_CAIRO=1 -DHAVE_PANGOCAIRO=1)
   # shellcheck disable=SC2207
@@ -272,49 +267,15 @@ if pkg-config --exists cairo pangocairo 2>/dev/null; then
   for f in "$lib/grDevices/src/cairo/cairoBM.c" "$src/src/modules/X11/rbitmap.c"; do
     "$cc" -std=gnu11 -O2 -fPIC -DHAVE_CONFIG_H \
       "${cairo_defs[@]}" -DHAVE_CAIRO_SVG=1 -DHAVE_CAIRO_PDF=1 -DHAVE_CAIRO_PS=1 ${bmp_defs[@]+"${bmp_defs[@]}"} \
-      "${headers[@]/#/-I}" -I"$src/src/include" -I"$tmp/include" -I"$src/src/main" \
+      "${cairo_headers[@]/#/-I}" -I"$src/src/include" -I"$tmp/include" -I"$src/src/main" \
       -I"$src/src/modules/X11" -I"$lib/grDevices/src/cairo" \
       ${cairo_cflags[@]+"${cairo_cflags[@]}"} ${bmp_cflags[@]+"${bmp_cflags[@]}"} \
       -c "$f" -o "$tmp/build/cairo/$(basename "$f" .c).o"
   done
   "$cc" -shared -o "$tmp/library/grDevices/libs/cairo.so" "$tmp/build/cairo"/*.o ${bmp_libs[@]+"${bmp_libs[@]}"} ${cairo_libs[@]+"${cairo_libs[@]}"} -lm
   printf '%s\n' "${cairo_caps[@]}" > "$tmp/library/grDevices/libs/cairo.caps"
+  rm -rf "$tmp/build"
 fi
-# graphics: pure-Rust built-in in robigo-rtapi (M8 L4; empty libs/ dir for library.dynam's normalizePath, no graphics.so on disk).
-mkdir -p "$tmp/library/graphics/libs"
-# R: src/library/stats/src/Makefile.in (SOURCES_C, SOURCES_F)
-mkdir -p "$tmp/build/stats" "$tmp/library/stats/libs"
-for f in init.c kmeans.c \
-  ansari.c bandwidths.c chisqsim.c d2x2xk.c fexact.c kendall.c ks.c \
-  line.c smooth.c \
-  prho.c swilk.c \
-  ksmooth.c loessc.c monoSpl.c isoreg.c Srunmed.c \
-  dblcen.c distance.c hclust-utils.c \
-  nls.c rWishart.c \
-  HoltWinters.c PPsum.c arima.c burg.c filter.c \
-  mAR.c pacf.c starma.c stl.c port.c family.c sbart.c \
-  approx.c loglin.c lowess.c massdist.c splines.c lm.c \
-  complete_cases.c cov.c deriv.c fft.c fourier.c model.c optim.c optimize.c \
-  integrate.c random.c distn.c zeroin.c rcont.c influence.c permdist.c; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$lib/stats/src" -c "$lib/stats/src/$f" -o "$tmp/build/stats/${f%.c}.o"
-done
-for f in bsplvd.f bvalue.f bvalus.f loessf.f ppr.f qsbart.f \
-  sgram.f sinerp.f sslvrg.f stxwx.f \
-  hclust.f kmns.f \
-  eureka.f portsrc.f lminfl.f; do
-  "$fc" -O2 -fPIC -fvisibility=hidden -c "$lib/stats/src/$f" -o "$tmp/build/stats/${f%.f}.o"
-done
-"$cc" -shared -o "$tmp/library/stats/libs/stats.so" "$tmp/build/stats"/*.o -llapack -lblas -lgfortran -lm
-# R: src/library/methods/src/Makefile.in (SOURCES_C)
-mkdir -p "$tmp/build/methods" "$tmp/library/methods/libs"
-for f in do_substitute_direct.c init.c methods_list_dispatch.c \
-  slot.c class_support.c tests.c utils.c; do
-  "$cc" -std=gnu11 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H "${headers[@]/#/-I}" -I"$src/src/include" \
-    -I"$tmp/include" -I"$lib/methods/src" -c "$lib/methods/src/$f" -o "$tmp/build/methods/${f%.c}.o"
-done
-"$cc" -shared -o "$tmp/library/methods/libs/methods.so" "$tmp/build/methods"/*.o
-rm -rf "$tmp/build"
 # Package-build support (R CMD INSTALL / R CMD SHLIB): Makeconf and public headers
 # (robigo's Rinternals.h/Rconfig.h/Rversion.h/robigo_capi.h + GNU R 4.6.2's
 # under include/gnur/ for #include_next).

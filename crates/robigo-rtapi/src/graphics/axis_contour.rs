@@ -405,8 +405,8 @@ pub(crate) fn create_at_vector_impl(
     }
     // SAFETY: caller provides 3-element `axp` and (if log) 2-element `usr`.
     let ax = unsafe { [*axp, *axp.add(1), *axp.add(2)] };
-    // SAFETY: caller provides 2-element `usr` when non-null.
-    let usr_arr = if usr.is_null() { None } else { Some(unsafe { [*usr, *usr.add(1)] }) };
+    // SAFETY: caller provides 2-element `usr` when `logflag != 0` and non-null.
+    let usr_arr = if logflag != 0 && !usr.is_null() { Some(unsafe { [*usr, *usr.add(1)] }) } else { None };
     let vals = create_at_vector_vals(cx, &ax, usr_arr, nint, logflag != 0)?;
     let res = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&vals)?.finish().into())))?;
     Ok(res.bind(cx).sexp())

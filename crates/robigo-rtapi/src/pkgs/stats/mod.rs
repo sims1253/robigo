@@ -26,13 +26,11 @@ mod smooth;
 use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{c_int, c_void};
 
-/// `.C` entry table for `stats` Part 1 (Wave 8D-2b wires this into `rdynload.rs`).
-#[allow(dead_code)]
+/// `.C` entry table for `stats` Part 1.
 pub(crate) const PART1_C_ENTRIES: &[(&[u8], *const c_void, i32)] =
     &[(b"rcont2", robigo_rtapi_stats_rcont2 as *const c_void, 8)];
 
-/// `.Call` entry table for `stats` Part 1 (Wave 8D-2b wires this into `rdynload.rs`).
-#[allow(dead_code)]
+/// `.Call` entry table for `stats` Part 1.
 pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     // Direct CallEntries (32)
     (b"isoreg", robigo_rtapi_stats_isoreg as *const c_void, 1),
@@ -175,7 +173,6 @@ pub(crate) const PART1_CALL_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
 ];
 
 /// `.External` / `.External2` entry table for `stats` Part 1 (all 15 entries of `stats/src/init.c`).
-#[allow(dead_code)]
 pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"compcases", robigo_rtapi_stats_compcases as *const c_void, -1),
     (b"doD", robigo_rtapi_stats_doD as *const c_void, 2),
@@ -194,39 +191,59 @@ pub(crate) const PART1_EXT_ENTRIES: &[(&[u8], *const c_void, i32)] = &[
     (b"wilcox_free", robigo_rtapi_stats_wilcox_free as *const c_void, 0),
 ];
 
-/// Bind every Part 1 routine as `P1_<name>` (`EXTPTRSXP` with tag `"native symbol"`)
-/// in `global_env()` for integration tests (before Wave 8D-2b wires `stats` into `rdynload.rs`).
-#[doc(hidden)]
+/// `R_init_stats(DllInfo *dll)`: registers all `.C`, `.Call`, `.Fortran`, and
+/// `.External` routines from Part 1 (`pkgs/stats/`) and Part 2 (`pkgs/stats_part2/`),
+/// plus the 6 `R_RegisterCCallable` callables from `stats/src/init.c`.
+// R: stats/src/init.c:R_init_stats
 #[cold]
-pub fn bind_part1_for_test(cx: &mut Cx) -> RResult<()> {
-    cx.scope(|cx, s| {
-        let tag = common::install(cx, s, b"native symbol")?;
-        let nil = s.root(cx, cx.nil());
-        let global = s.root(cx, cx.global_env());
-        for table in [PART1_C_ENTRIES, PART1_CALL_ENTRIES, PART1_EXT_ENTRIES] {
-            for &(name, ptr, _n) in table {
-                let mut sym_name = Vec::with_capacity(3 + name.len());
-                sym_name.extend_from_slice(b"P1_");
-                sym_name.extend_from_slice(name);
-                let sym = common::install(cx, s, &sym_name)?;
-                let ep_r = common::build_root(cx, s, |cx| {
-                    // SAFETY: `ptr` is a static `extern "C" fn` address; `tag` and `nil` are rooted.
-                    let x = unsafe {
-                        cx.alloc_node_raw(
-                            robigo_rtcore::types::EXTPTRSXP,
-                            robigo_rtcore::Sexp::from_ptr(ptr.cast_mut().cast()),
-                            nil.bind(cx).sexp(),
-                            tag.bind(cx).sexp(),
-                        )
-                    }?;
-                    // SAFETY: fresh node of this isolate.
-                    Ok(unsafe { robigo_rtcore::Ref::from_sexp(x, cx) })
-                })?;
-                cx.define_var(sym, ep_r, global)?;
-            }
-        }
-        Ok(())
-    })
+#[inline(never)]
+pub(crate) fn init(cx: &mut Cx, dll: &crate::rdynload::DllInfo) -> RResult<()> {
+    use crate::pkgs::stats_part2::{
+        PART2_C_ENTRIES, PART2_CALL_ENTRIES, PART2_EXT_ENTRIES, PART2_FORTRAN_ENTRIES, register_ccallables,
+    };
+    use crate::rdynload::{Routine, Routines};
+    use robigo_rtcore::types::{INTSXP, REALSXP};
+
+    let mk = |a: &[(&[u8], *const c_void, i32)], b: &[(&[u8], *const c_void, i32)]| -> Routines {
+        a.iter()
+            .chain(b.iter())
+            .map(|&(name, fun, num_args)| Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None })
+            .collect()
+    };
+
+    // R: stats/src/init.c:261-265 (`lowesw_types`, `lowesp_types`)
+    let fortran: Routines = PART2_FORTRAN_ENTRIES
+        .iter()
+        .map(|&(name, fun, num_args)| {
+            let types = match name {
+                b"lowesw" => {
+                    Some(Box::new([REALSXP as u32, INTSXP as u32, REALSXP as u32, INTSXP as u32]) as Box<[u32]>)
+                }
+                b"lowesp" => Some(Box::new([
+                    INTSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    REALSXP as u32,
+                    INTSXP as u32,
+                    REALSXP as u32,
+                ]) as Box<[u32]>),
+                _ => None,
+            };
+            Routine { name: name.to_vec(), fun, num_args, types, rust_fn: None }
+        })
+        .collect();
+
+    dll.set_builtin_tables(
+        mk(PART1_C_ENTRIES, PART2_C_ENTRIES),
+        mk(PART1_CALL_ENTRIES, PART2_CALL_ENTRIES),
+        fortran,
+        mk(PART1_EXT_ENTRIES, PART2_EXT_ENTRIES),
+    );
+
+    crate::rdynload::register_ccallable(cx, "stats", "rcont2", robigo_rtapi_stats_rcont2 as *const c_void);
+    register_ccallables(cx);
+    Ok(())
 }
 
 /// Exercise the 8-argument `robigo_rtapi_stats_rcont2` native stub through a C-mode trampoline

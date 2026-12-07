@@ -45,7 +45,9 @@ fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routine {
 /// registers the 20 `CallEntries` and 32 `ExtEntries`, and sets
 /// `useDynamicSymbols = FALSE`, `forceSymbols = TRUE`.
 // R: init.c:R_init_grDevices
-pub(crate) fn init_dll(cx: &mut Cx, info: &DllInfo) {
+#[cold]
+#[inline(never)]
+pub(crate) fn init(cx: &mut Cx, info: &DllInfo) -> RResult<()> {
     colors::init_palette(cx);
 
     let call_entries: Vec<Routine> = vec![
@@ -106,7 +108,13 @@ pub(crate) fn init_dll(cx: &mut Cx, info: &DllInfo) {
         call_def(b"X11", stubs::x11 as *const c_void, 18),
     ];
 
-    info.register_builtin_routines(call_entries, ext_entries, false, true);
+    info.set_builtin_tables(
+        Box::default(),
+        call_entries.into_boxed_slice(),
+        Box::default(),
+        ext_entries.into_boxed_slice(),
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -144,7 +144,7 @@ fn grid_symbol<'s>(
         } else {
             let cstr = CString::new([pch as u8]).unwrap();
             if draw {
-                let enc = if gc.fontface == 5 { 6 } else { 0 };
+                let enc = if gc.fontface == 5 { 5 } else { 0 };
                 // SAFETY: live GEDevDesc, RGeGcontext, NUL-terminated string.
                 ge_text(cx, x, y, cstr.as_ptr(), enc, robigo_heap::NA_REAL, robigo_heap::NA_REAL, 0.0, gc, dd)?;
             } else {

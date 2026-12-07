@@ -166,7 +166,7 @@ pub(super) fn nls_iter(
         while fac >= min_fac {
             if print_eval {
                 let line = format!(
-                    "  It. {:3}, fac= {:11}, eval (no.,total): ({:2},{:3}):",
+                    "  It. {:3}, fac= {:>11}, eval (no.,total): ({:2},{:3}):",
                     i + 1,
                     robigo_numerics::fmt_g(fac),
                     eval_cnt,

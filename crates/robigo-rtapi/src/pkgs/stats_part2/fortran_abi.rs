@@ -563,7 +563,7 @@ pub(crate) unsafe extern "C" fn f_eureka(
     // SAFETY: `.Fortran("eureka", ...)` passes valid pointers.
     unsafe {
         let lrv = (*lr).max(0) as usize;
-        eureka(lrv, sl(r, lrv + 1), sl(g, lrv), sl_mut(f, lrv * lrv), sl_mut(var, lrv), sl_mut(a, lrv));
+        eureka(lrv, sl(r, lrv + 1), sl(g, lrv + 1), sl_mut(f, lrv * lrv), sl_mut(var, lrv), sl_mut(a, lrv));
     }
 }
 

@@ -1596,7 +1596,7 @@ fn grid_text(
                         let (cstr, enc) = {
                             let ch = txt.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % ntxt_len);
                             let enc = if gc.fontface == 5 {
-                                6
+                                5 // CE_SYMBOL (Rinternals.h)
                             } else {
                                 match ch.enc() {
                                     Encoding::Utf8 => 1,

@@ -111,26 +111,45 @@ struct Resolved {
     keep: Option<Vec<usize>>,
 }
 
+impl Resolved {
+    /// Name of the resolved routine for error messages: uses `self.name` when
+    /// resolved by string, otherwise reads the registered routine's name on demand
+    /// (avoiding a `Vec<u8>` clone on the `.Call(C_foo, ...)` happy path).
+    fn display_name(&self) -> &[u8] {
+        if !self.name.is_empty() {
+            &self.name
+        } else if !self.symbol.routine.is_null() {
+            // SAFETY: `symbol.routine` points into a loaded `DllInfo`'s routine table.
+            unsafe { &(*self.symbol.routine).name }
+        } else {
+            &[]
+        }
+    }
+}
+
 /// What `.NAME` is (`checkValidSymbolId`).
 enum SymId {
     /// A name: its first string in the native encoding (`translateChar`),
     /// or the translation's error, which `resolveNativeRoutine` raises
     /// where GNU R translates it (after `PACKAGE` and the namespace).
     Name(Result<Vec<u8>, String>),
-    /// A native symbol reference: its routine and, for a registered one,
-    /// the routine's name.
-    Ref(*const c_void, Option<Vec<u8>>),
+    /// A native symbol reference: its routine address (name stays in `symbol.routine`).
+    Ref(*const c_void),
 }
 
 /// `checkValidSymbolId(op, call, &fun, &symbol, buf)`: for a string, the
 /// name; for a native symbol reference (an external pointer, or a
-/// "NativeSymbolInfo" holding one) its routine, the registration it carries
-/// and the routine's name.
+/// "NativeSymbolInfo" holding one) its routine and the registration it carries.
 // R: dotcode.c:checkValidSymbolId
 fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut Found) -> RResult<SymId> {
+    enum PtrTag {
+        Native,
+        Registered,
+        Other,
+    }
     enum Kind {
         Str(Result<Vec<u8>, String>),
-        Ptr(Option<Vec<u8>>, *mut c_void),
+        Ptr(PtrTag, *mut c_void),
         Info,
         Other,
     }
@@ -144,7 +163,12 @@ fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut
                     .map_err(|e| e.to_string()),
             )
         } else if let View::ExtPtr(e) = x.view() {
-            Kind::Ptr(e.tag().as_sym().map(|t| t.name_bytes().to_vec()), e.addr())
+            let tag = match e.tag().as_sym().map(|t| t.name_bytes()) {
+                Some(b"native symbol") => PtrTag::Native,
+                Some(b"registered native symbol") => PtrTag::Registered,
+                _ => PtrTag::Other,
+            };
+            Kind::Ptr(tag, e.addr())
         } else if x.as_vector::<Ref<'_>>().is_some_and(|v| v.len() >= 2 && v.get(1).sexptype() == EXTPTRSXP) {
             // isNativeSymbolInfo: a list of at least two whose second is a
             // pointer
@@ -157,10 +181,9 @@ fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut
         Kind::Str(name) => Ok(SymId::Name(name)),
         Kind::Ptr(tag, addr) => {
             let mut fun = std::ptr::null::<c_void>();
-            let mut name = None;
-            match tag.as_deref() {
-                Some(b"native symbol") => fun = addr.cast_const(),
-                Some(b"registered native symbol") => {
+            match tag {
+                PtrTag::Native => fun = addr.cast_const(),
+                PtrTag::Registered => {
                     let tmp = addr.cast_const().cast::<Found>();
                     if !tmp.is_null() {
                         // SAFETY: a "registered native symbol" reference's
@@ -174,22 +197,21 @@ fn check_valid_symbol_id(cx: &mut Cx, call: Root<'_>, op: Root<'_>, symbol: &mut
                             // SAFETY: as above: a routine of a loaded record.
                             let r = unsafe { &*tmp.routine };
                             fun = r.fun;
-                            name = Some(r.name.clone());
+                            if r.name.len() >= MAX_SYMBOL_BYTES {
+                                return Err(
+                                    cx.error(&format!("symbol '{}' is too long", String::from_utf8_lossy(&r.name)))
+                                );
+                            }
                         }
                         *symbol = tmp;
                     }
                 }
-                _ => {}
+                PtrTag::Other => {}
             }
             if fun.is_null() {
                 return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
             }
-            if let Some(n) = &name
-                && n.len() >= MAX_SYMBOL_BYTES
-            {
-                return Err(cx.error(&format!("symbol '{}' is too long", String::from_utf8_lossy(n))));
-            }
-            Ok(SymId::Ref(fun, name))
+            Ok(SymId::Ref(fun))
         }
         Kind::Info => cx.scope(|cx, s| {
             let a = op.bind(cx).as_vector::<Ref<'_>>().unwrap().get(1);
@@ -257,7 +279,7 @@ fn resolve_native_routine(
     let id = check_valid_symbol_id(cx, call, args.root(0), &mut symbol)?;
     let (dll, keep) = pkgtrim(cx, args)?;
     let translated = match id {
-        SymId::Ref(fun, name) => return Ok(Resolved { fun, symbol, name: name.unwrap_or_default(), keep }),
+        SymId::Ref(fun) => return Ok(Resolved { fun, symbol, name: Vec::new(), keep }),
         SymId::Name(t) => t,
     };
     if dll.as_deref() == Some("") {
@@ -353,7 +375,7 @@ fn check_num_args(cx: &mut Cx, call: Root<'_>, r: &Resolved, n: usize) -> RResul
             Some(call),
             &format!(
                 "Incorrect number of arguments ({n}), expecting {want} for '{}'",
-                String::from_utf8_lossy(&r.name)
+                String::from_utf8_lossy(r.display_name())
             ),
         ));
     }
@@ -420,23 +442,23 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         return Err(cx.error_call(Some(call), "too many arguments in foreign function call"));
     }
     check_num_args(cx, call, &r, nargs)?;
-    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::Call) {
-        crate::rdynload::RustDispatch::Call(rust_fn, want, rname) => {
-            if want > -1 && want as usize != nargs {
-                return Err(cx.error_call(
-                    Some(call),
-                    &format!(
-                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
-                        String::from_utf8_lossy(&rname)
-                    ),
-                ));
-            }
+    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::Call, Some(nargs)) {
+        crate::rdynload::RustDispatch::Call(rust_fn) => {
             let mut roots = [args.root(0); MAX_ARGS];
             for (k, slot) in roots.iter_mut().enumerate().take(nargs) {
                 let i = r.keep.as_ref().map_or(k + 1, |v| v[k]);
                 *slot = args.root(i);
             }
             return rust_fn(cx, call, &roots[..nargs], env, out);
+        }
+        crate::rdynload::RustDispatch::WrongArity(want, rname) => {
+            return Err(cx.error_call(
+                Some(call),
+                &format!(
+                    "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                    String::from_utf8_lossy(&rname)
+                ),
+            ));
         }
         crate::rdynload::RustDispatch::WrongInterface => {
             return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
@@ -479,19 +501,10 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         Some(k) => std::iter::once(0).chain(k.iter().copied()).collect(),
         None => (0..args.len()).collect(),
     };
-    check_num_args(cx, call, &r, keep.len() - 1)?;
-    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::External) {
-        crate::rdynload::RustDispatch::Call(rust_fn, want, rname) => {
-            let nargs = keep.len() - 1;
-            if want > -1 && want as usize != nargs {
-                return Err(cx.error_call(
-                    Some(call),
-                    &format!(
-                        "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
-                        String::from_utf8_lossy(&rname)
-                    ),
-                ));
-            }
+    let nargs = keep.len() - 1;
+    check_num_args(cx, call, &r, nargs)?;
+    match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::External, Some(nargs)) {
+        crate::rdynload::RustDispatch::Call(rust_fn) => {
             if two {
                 cx.set_visible(true);
             }
@@ -504,6 +517,15 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             }
             let roots: Vec<Root<'_>> = keep.iter().skip(1).map(|&i| args.root(i)).collect();
             return rust_fn(cx, call, &roots, env, out);
+        }
+        crate::rdynload::RustDispatch::WrongArity(want, rname) => {
+            return Err(cx.error_call(
+                Some(call),
+                &format!(
+                    "Incorrect number of arguments ({nargs}), expecting {want} for '{}'",
+                    String::from_utf8_lossy(&rname)
+                ),
+            ));
         }
         crate::rdynload::RustDispatch::WrongInterface => {
             return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
@@ -868,8 +890,8 @@ fn resolve_dotcode_routine(
     let id = check_valid_symbol_id(cx, call, args.root(0), &mut symbol)?;
     let (dll, naok, keep) = dotcode_trim(cx, call, args)?;
     let translated = match id {
-        SymId::Ref(fun, name) => {
-            return Ok((Resolved { fun, symbol, name: name.unwrap_or_default(), keep: Some(keep) }, naok));
+        SymId::Ref(fun) => {
+            return Ok((Resolved { fun, symbol, name: Vec::new(), keep: Some(keep) }, naok));
         }
         SymId::Name(t) => t,
     };
@@ -1033,7 +1055,10 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     let keep = r.keep.clone().unwrap_or_default();
     let nargs = keep.len();
     check_num_args(cx, call, &r, nargs)?;
-    if !matches!(crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, ty), crate::rdynload::RustDispatch::Foreign) {
+    if !matches!(
+        crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, ty, None),
+        crate::rdynload::RustDispatch::Foreign
+    ) {
         return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
     }
     let check_types: Option<Vec<u32>> = if !r.symbol.routine.is_null() {
@@ -1042,7 +1067,7 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     } else {
         None
     };
-    let sym_name = String::from_utf8_lossy(&r.name).into_owned();
+    let sym_name = String::from_utf8_lossy(r.display_name()).into_owned();
     let copy = cx.scope(|cx, s| -> RResult<bool> {
         let opt = robigo_rtbuiltins::options::get_option(cx, s, b"CBoundsCheck")?;
         Ok(robigo_rtbuiltins::util::as_logical(cx, opt.bind(cx)) == 1)

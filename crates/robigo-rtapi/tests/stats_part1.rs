@@ -1,8 +1,8 @@
 //! Wave 8D-2a (M8 L4) integration tests for pure-Rust `stats` Part 1 (28 C files).
 //!
-//! Exercises all 5 groups of Part 1 entry points via `bind_stats_part1_for_test`
-//! (`P1_<name>` native symbol external pointers in `.GlobalEnv`) inside a real
-//! booted `robigo-rt` session, verifying exact GNU R 4.6.2 semantics, edge cases,
+//! Exercises all 5 groups of Part 1 entry points via the live built-in `stats`
+//! package (`dyn.load` + `getRegisteredRoutines`) inside a real booted
+//! `robigo-rt` session, verifying exact GNU R 4.6.2 semantics, edge cases,
 //! NAs, verbatim error messages, and `ROBIGO_GC_MOVE=young:16` callback safety.
 
 #![cfg(all(target_os = "linux", not(miri)))]
@@ -13,7 +13,17 @@ use robigo_rt::Profile;
 
 fn stats_session() -> Session {
     let mut s = Session::new(Profile::Eval);
-    robigo_rtapi::bind_stats_part1_for_test(s.cx()).expect("bind stats Part 1 symbols");
+    s.val(
+        r#"
+        dll <- dyn.load(file.path(R.home(), "library/stats/libs/stats.so"))
+        regs <- getDLLRegisteredRoutines(dll)
+        for (iface in c(".C", ".Call", ".External")) {
+            for (r in regs[[iface]]) {
+                assign(paste0("P1_", r$name), r$address, envir = .GlobalEnv)
+            }
+        }
+        "#,
+    );
     s
 }
 

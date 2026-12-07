@@ -90,6 +90,8 @@ cat("res=", res, "\n", sep = "")
         .env("LC_ALL", "C.UTF-8")
         .env("TZ", "UTC")
         .env_remove("R_HOME")
+        .env_remove("ROBIGO_RT_BIN")
+        .env_remove("ROBIGO")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -115,6 +117,12 @@ cat("res=", res, "\n", sep = "")
         }
     });
 
+    let mut se = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = se.read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if String::from_utf8_lossy(&out.lock().unwrap()).contains("ready\n") {
@@ -133,8 +141,13 @@ cat("res=", res, "\n", sep = "")
     let status = child.wait().expect("wait");
     let elapsed = sent_at.elapsed();
     reader.join().unwrap();
+    let stderr_bytes = err_reader.join().unwrap();
     let stdout = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
-    assert!(status.success(), "expected clean exit after caught SIGINT, got {status:?}, stdout={stdout:?}");
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    assert!(
+        status.success(),
+        "expected clean exit after caught SIGINT, got {status:?}, stdout={stdout:?}, stderr={stderr:?}"
+    );
     assert!(stdout.contains("res=caught\n"), "expected caught interrupt, got stdout={stdout:?}");
     assert!(elapsed < Duration::from_secs(2), "expected prompt interrupt delivery (<2s), took {elapsed:?}");
 }

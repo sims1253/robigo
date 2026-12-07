@@ -79,9 +79,9 @@ const RUST_HANDLER_TAG: &[u8] = b"robigo_rust_error_handler";
 
 /// Run `body(cx, out)` with a calling `"error"` handler `on_error(cx, cond)`,
 /// matching GNU R's `R_withCallingErrorHandler` without C FFI.
-/// Always restores `R_HandlerStack` on exit (both normal and error).
+/// Always restores `R_HandlerStack` and clears the handler external pointer on
+/// normal exit, R error, or Rust panic so no dangling stack pointer can survive.
 // R: errors.c:R_withCallingErrorHandler
-#[cold]
 pub(crate) fn with_calling_error_handler(
     cx: &mut Cx,
     body: impl FnOnce(&mut Cx, Out<'_>) -> RResult<()>,
@@ -98,12 +98,16 @@ pub(crate) fn with_calling_error_handler(
             })
         })?;
         let old = robigo_rt::conditions::push_calling_error_handler(cx, s, addr)?;
-        let res = body(cx, out);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(cx, out)));
         cx.set_handler_stack(old);
-        // SAFETY: `addr` is the live EXTPTRSXP created above; clear its address
-        // before `handler` leaves the stack so no stale pointer can survive.
+        // SAFETY: `addr` is the live EXTPTRSXP created above; clearing its
+        // address unconditionally (even on panic) guarantees `handler` is
+        // never dereferenced after leaving this stack frame.
         unsafe { addr.bind(cx).sexp().set_extptr_addr(std::ptr::null_mut()) };
-        res
+        match res {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     })
 }
 

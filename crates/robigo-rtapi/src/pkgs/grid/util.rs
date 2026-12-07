@@ -107,7 +107,7 @@ pub(crate) fn text_rect(
                 let v = r.as_vector::<Char<'_>>().unwrap();
                 let ch = v.get(i % v.len());
                 let enc = if gc.fontface == 5 {
-                    6 // CE_SYMBOL
+                    5 // CE_SYMBOL (Rinternals.h)
                 } else {
                     match ch.enc() {
                         Encoding::Utf8 => 1,

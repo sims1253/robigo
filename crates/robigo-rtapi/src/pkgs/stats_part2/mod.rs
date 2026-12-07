@@ -334,6 +334,10 @@ mod entries {
         [3] fn robigo_rtapi_stats2_port_ivset(kind: Sexp, iv: Sexp, v: Sexp) -> Sexp => |cx, s| {
             loess_sbart_port::port_ivset(cx, s, kind, iv, v)
         }
+        [5] fn robigo_rtapi_stats2_Rf_divset(alg: c_int, iv: *mut c_int, liv: c_int, lv: c_int, v: *mut f64) -> () => |cx, _s| {
+            // SAFETY: C callable contract (`stats/src/port.c:Rf_divset`).
+            unsafe { loess_sbart_port::rf_divset_impl(cx, alg, iv, liv, lv, v) }
+        }
 
         // ---- fortran_abi.rs (1-arg setsmu needs Cx) ----
         [1] fn robigo_rtapi_stats2_F_setsmu(tr: *const c_int) -> () => |cx, _s| {
@@ -985,11 +989,9 @@ entry_many! {
 }
 
 // =========================================================================
-// Registration tables matching `stats/src/init.c` (wired in follow-up PR)
+// Registration tables matching `stats/src/init.c`
 // =========================================================================
 
-// Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
-#[allow(dead_code)]
 pub(crate) const PART2_C_ENTRIES: &[EntryDef] = &[
     (b"loess_raw", robigo_rtapi_stats2_loess_raw as *const c_void, 24),
     (b"loess_dfit", robigo_rtapi_stats2_loess_dfit as *const c_void, 13),
@@ -1003,8 +1005,6 @@ pub(crate) const PART2_C_ENTRIES: &[EntryDef] = &[
     (b"kmeans_MacQueen", robigo_rtapi_stats2_kmeans_MacQueen as *const c_void, 9),
 ];
 
-// Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
-#[allow(dead_code)]
 pub(crate) const PART2_CALL_ENTRIES: &[EntryDef] = &[
     (b"cutree", robigo_rtapi_stats2_cutree as *const c_void, 2),
     (b"setup_starma", robigo_rtapi_stats2_setup_starma as *const c_void, 8),
@@ -1064,8 +1064,6 @@ pub(crate) const PART2_CALL_ENTRIES: &[EntryDef] = &[
     (b"dpermdist2", robigo_rtapi_stats2_dpermdist2 as *const c_void, 2),
 ];
 
-// Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
-#[allow(dead_code)]
 pub(crate) const PART2_FORTRAN_ENTRIES: &[EntryDef] = &[
     (b"lowesw", fortran_abi::f_lowesw as *const c_void, 4),
     (b"lowesp", fortran_abi::f_lowesp as *const c_void, 7),
@@ -1083,6 +1081,20 @@ pub(crate) const PART2_FORTRAN_ENTRIES: &[EntryDef] = &[
     (b"stl", fortran_abi::f_stl as *const c_void, 17),
 ];
 
-// Not yet wired into `rdynload.rs` (follow-up wiring PR combines Part 1 + Part 2).
-#[allow(dead_code)]
 pub(crate) const PART2_EXT_ENTRIES: &[EntryDef] = &[];
+
+/// Register `stats` Part 2 C callables (`R_init_stats`: `nlminb_iterate`, `nlsb_iterate`,
+/// `Rf_divset`, `dpermdist1`, `dpermdist2`).
+#[cold]
+pub(crate) fn register_ccallables(cx: &robigo_rtcore::Cx) {
+    crate::rdynload::register_ccallable(
+        cx,
+        "stats",
+        "nlminb_iterate",
+        loess_sbart_port::c_nlminb_iterate as *const c_void,
+    );
+    crate::rdynload::register_ccallable(cx, "stats", "nlsb_iterate", loess_sbart_port::c_nlsb_iterate as *const c_void);
+    crate::rdynload::register_ccallable(cx, "stats", "Rf_divset", robigo_rtapi_stats2_Rf_divset as *const c_void);
+    crate::rdynload::register_ccallable(cx, "stats", "dpermdist1", robigo_rtapi_stats2_dpermdist1 as *const c_void);
+    crate::rdynload::register_ccallable(cx, "stats", "dpermdist2", robigo_rtapi_stats2_dpermdist2 as *const c_void);
+}
