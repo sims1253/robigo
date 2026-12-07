@@ -144,7 +144,7 @@ fn kinds(op: Op) -> ([K; 6], bool) {
 
 /// Whether the normal form drops `i`.
 fn dropped(i: &Ins) -> bool {
-    matches!(i.op, Op::Nop | Op::Clear | Op::ClearRange | Op::Move | Op::LoopEnd)
+    matches!(i.op, Op::Nop | Op::Clear | Op::ClearRange | Op::Move | Op::LoopEnd | Op::SetSrcref)
 }
 
 /// One instruction normalized: its op, flags (no clear flags), operands:

@@ -511,15 +511,15 @@ impl PdfDesc {
         info.push_str(">>\nendobj\n");
         write_bytes(&mut w, &mut pos, info.as_bytes())?;
 
-        // Obj 3: Pages
+        // Obj 3: Pages (R: devPS.c:7238, 7911 — paperwidth/paperheight truncated to whole points)
         offsets.push(pos);
+        let pw_pt = (self.pagewidth * 72.0) as i32;
+        let ph_pt = (self.pageheight * 72.0) as i32;
         let kids: Vec<String> = page_obj_ids.iter().map(|id| format!("{id} 0 R")).collect();
         let pages_obj = format!(
-            "3 0 obj\n<< /Type /Pages /Kids [ {} ] /Count {} /MediaBox [0 0 {:.2} {:.2}] >>\nendobj\n",
+            "3 0 obj\n<< /Type /Pages /Kids [ {} ] /Count {} /MediaBox [0 0 {pw_pt} {ph_pt}] >>\nendobj\n",
             kids.join(" "),
             self.pages.len(),
-            self.pagewidth * 72.0,
-            self.pageheight * 72.0,
         );
         write_bytes(&mut w, &mut pos, pages_obj.as_bytes())?;
 
@@ -615,7 +615,7 @@ impl PdfDesc {
         }
 
         // Mask Form XObjects
-        let bbox = format!("[0 0 {:.2} {:.2}]", self.pagewidth * 72.0, self.pageheight * 72.0);
+        let bbox = format!("[0 0 {pw_pt} {ph_pt}]");
         for (i, mask) in self.masks.iter().enumerate() {
             offsets.push(pos);
             let (data, filt) = self.maybe_compress(&mask.stream);
@@ -1778,7 +1778,7 @@ fn pdf_device_driver(
     let cm = ColorModel::parse(colormodel_str)
         .ok_or_else(|| cx.error(&format!("invalid color model '{colormodel_str}'")))?;
     let def_paper = default_papersize(cx);
-    let (pw, ph) = paper_size(paper, width, height, &def_paper)
+    let (pw, ph) = paper_size(paper, width, height, &def_paper, true)
         .ok_or_else(|| cx.error(&format!("invalid page type '{paper}' (PDF)")))?;
     if width <= 0.0 {
         width = pw - 0.5;

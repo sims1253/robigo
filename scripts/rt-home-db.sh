@@ -214,16 +214,14 @@ install -m 644 "$rsrc/src/library/datasets/data/morley.tab" "$lib/datasets/data/
 for f in Rdata.rdb Rdata.rdx; do
   [ -s "$lib/datasets/data/$f" ] || { echo "rt-home-db.sh: data2LazyLoadDB wrote no $f" >&2; exit 1; }
 done
-# R: src/library/Makefile.in bibliographies + Rdobjects + metadata for datasets
-# so share/bibliographies/R.rds exists for \Sexpr in datasets Rd files and
-# datasets/Meta/data.rds lists all 108 titled entries for data(package = "datasets").
+# R: src/library/Makefile.in bibliographies + dictionaries + doc/NEWS.rds
 echo 'tools:::.install_R_bibliographies_as_RDS(Sys.getenv("RT_BIB"))' |
   rexe rdb RT_BIB="$tmp/lib/robigo/share/bibliographies" R_DEFAULT_PACKAGES=tools,utils LC_ALL=C
-echo 'tools:::.install_package_Rd_objects(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"))' |
-  rexe rdb RT_SRC="$rsrc/src/library/datasets" RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL LC_ALL=C
-echo 'tools:::.install_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"))' |
-  rexe rdb RT_SRC="$rsrc/src/library/datasets" RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL LC_ALL=C
-[ -s "$lib/datasets/Meta/data.rds" ] || { echo "rt-home-db.sh: .install_package_indices wrote no Meta/data.rds" >&2; exit 1; }
+echo 'tools:::.install_R_dictionaries_as_RDS(Sys.getenv("RT_DICT"))' |
+  rexe rdb RT_DICT="$tmp/lib/robigo/share/dictionaries" R_DEFAULT_PACKAGES=tools LC_ALL=C
+echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
+  rexe rdb RT_NEWS_RD="$rsrc/doc/NEWS.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/NEWS.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+[ -s "$tmp/lib/robigo/doc/NEWS.rds" ] || { echo "rt-home-db.sh: NEWS.rds build failed" >&2; exit 1; }
 # R: src/library/methods/Makefile.in (mkdesc, RfilesLazy: loadNamespace writes
 # methods.rdb/.rdx via ...onLoad, then install share/R/nspackloader.R)
 (cd "$tmp/src/methods" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
@@ -263,6 +261,19 @@ echo 'tools:::.vinstall_package_descriptions_as_RDS(Sys.getenv("RT_OUT"), "base 
 rm -f "$lib/tools/Meta/nsInfo.rds"
 echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), "base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel")' |
   rexe rdb RT_OUT="$lib" R_DEFAULT_PACKAGES=tools LC_ALL=C
+# R: src/library/Makefile.in docs (Rdobjects, metadata, help-indices) for all base packages
+echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.install_package_Rd_objects(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+echo 'tools:::.vinstall_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=tools LC_ALL=C
+echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.writePkgIndices(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
+  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="base tools compiler datasets utils grDevices graphics grid stats methods splines stats4 parallel" R_DEFAULT_PACKAGES=utils LC_ALL=C
+[ -s "$lib/datasets/Meta/data.rds" ] || { echo "rt-home-db.sh: .vinstall_package_indices wrote no Meta/data.rds" >&2; exit 1; }
+[ -s "$lib/base/help/base.rdb" ] || { echo "rt-home-db.sh: .install_package_Rd_objects wrote no base/help/base.rdb" >&2; exit 1; }
+# Keep demo/ mtime >= R/ mtime (as GNU R's install does; utils/filetest checks `-nt R demo`)
+for pkg in base grDevices graphics stats; do
+  touch "$lib/$pkg/demo"
+done
 # where the tree was built, which its databases record (.Library, the
 # namespaces' path) as GNU R's record its build tree: for
 # scripts/rt-rdb-compare.sh's path mapping

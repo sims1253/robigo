@@ -4124,10 +4124,12 @@ impl<'g> Comp<'g> {
                     let mut resumes = Vec::new();
                     let block_sr = if live && e.attrib_raw() != self.nil() { Some(e) } else { None };
                     let block_k = block_sr.map(|be| self.k(be));
-                    let block_srcrefs = block_sr.and_then(|be| {
-                        robigo_rtbuiltins::attrib::get_value(robigo_rtcore::Ref::from_sexp(be, self.cx), b"srcref")
-                            .map(|r| r.sexp())
-                    });
+                    let block_srcrefs = (e.attrib_raw() != self.nil())
+                        .then(|| {
+                            robigo_rtbuiltins::attrib::get_value(robigo_rtcore::Ref::from_sexp(e, self.cx), b"srcref")
+                                .map(|r| r.sexp())
+                        })
+                        .flatten();
                     let prev_srcref = self.cur_srcref;
                     // (at the start too: the guard's evaluation tick before
                     // it may run R code, a finalizer)

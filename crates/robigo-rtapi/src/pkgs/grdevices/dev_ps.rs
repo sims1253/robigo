@@ -779,7 +779,7 @@ fn ps_device_driver(
     let cm = ColorModel::parse(colormodel_str)
         .ok_or_else(|| cx.error(&format!("invalid color model '{colormodel_str}'")))?;
     let def_paper = default_papersize(cx);
-    let (pw, ph) = paper_size(paper, width, height, &def_paper)
+    let (pw, ph) = paper_size(paper, width, height, &def_paper, false)
         .ok_or_else(|| cx.error(&format!("invalid page type '{paper}' (postscript)")))?;
     if width <= 0.0 {
         width = if horizontal { ph - 0.5 } else { pw - 0.5 };

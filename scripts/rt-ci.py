@@ -909,8 +909,8 @@ def steps(crates):
     conformance = conformance_command()
     slow = SLOW
     out = [
-        # robigo-rt's R_HOME tree with tools' native code (A5): the
-        # conformance cases that load it (`.requires` r-home-tools) run
+        # robigo-rt's R_HOME tree (scripts/rt-home.sh): the
+        # conformance cases that need it (`.requires` r-home-tools) run
         ("the R_HOME tree (scripts/rt-home.sh)", {}, ["scripts/rt-home.sh"]),
         # the release binary users get, which the steps below run (base's
         # database tree, boot_db, the scripts): built as the conformance step
