@@ -443,8 +443,8 @@ pub(crate) fn calc_viewport_location_from_layout<'s>(
     };
     let lw = viewport_layout_widths(cx, s, parent);
     let lh = viewport_layout_heights(cx, s, parent);
-    let w_slice = lw.bind(cx).as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[]).to_vec();
-    let h_slice = lh.bind(cx).as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[]).to_vec();
+    let w_slice = lw.bind(cx).as_vector::<f64>().map(crate::pkgs::copy_vec).unwrap_or_default();
+    let h_slice = lh.bind(cx).as_vector::<f64>().map(crate::pkgs::copy_vec).unwrap_or_default();
     let pw_cm = real0(cx, viewport_width_cm(cx, s, parent));
     let ph_cm = real0(cx, viewport_height_cm(cx, s, parent));
     let (x, y, width, height) =

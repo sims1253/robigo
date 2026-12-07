@@ -68,15 +68,7 @@ pub(crate) fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let Some(v) = r.as_vector::<f64>() else {
         return Err(cx.error("REAL() can only be applied to a 'numeric', not a non-numeric"));
     };
-    if let Some(sl) = v.as_slice() {
-        return Ok(sl.to_vec());
-    }
-    let n = v.len();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(v.get(i));
-    }
-    Ok(out)
+    Ok(crate::pkgs::copy_vec(v))
 }
 
 /// Read an existing `INTSXP` (or `LGLSXP`) vector into a `Vec<i32>`.
@@ -88,15 +80,7 @@ pub(crate) fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
         return Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"));
     }
     if let Some(v) = r.as_vector::<i32>() {
-        if let Some(sl) = v.as_slice() {
-            return Ok(sl.to_vec());
-        }
-        let n = v.len();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(v.get(i));
-        }
-        return Ok(out);
+        return Ok(crate::pkgs::copy_vec(v));
     }
     if let Some(v) = r.as_vector::<robigo_rtcore::Lgl>() {
         let n = v.len();
