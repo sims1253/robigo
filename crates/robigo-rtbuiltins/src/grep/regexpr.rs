@@ -3,8 +3,8 @@
 //! ignore.case, fixed, useBytes))`.
 
 use super::{
-    Fail, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern, pcre_exec_error,
-    strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
+    Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
+    pcre_exec_error, strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
 };
 use crate::attrib::{Attr, Attrs};
 use crate::util::{as_bool2, as_logical};
@@ -19,6 +19,7 @@ const NA_INTEGER: i32 = i32::MIN;
 /// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
+    FixedAlt(FixedLenAlt),
     Perl(std::rc::Rc<Pcre>),
     Tre(Regex),
 }
@@ -430,8 +431,19 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         Matcher::Tre(Regex::new(&wpat, cflags, crate::text::ctype(loc)).map_err(|e| tre_fail(e, None, rep))?)
     } else {
         spat = pattern(p0, || "regular expression".to_string(), use_bytes, use_utf8, loc, rep)?.into_owned();
-        if fixed || (!perl && !igcase && use_bytes && is_posix_ere_literal(&spat)) {
+        if fixed || (!igcase && use_bytes && is_posix_ere_literal(&spat)) {
+            if perl {
+                Pcre::check_jit_stack_warning(cx, rep);
+            }
             Matcher::Fixed(spat.clone())
+        } else if !igcase
+            && use_bytes
+            && let Some(alt) = FixedLenAlt::try_compile(&spat)
+        {
+            if perl {
+                Pcre::check_jit_stack_warning(cx, rep);
+            }
+            Matcher::FixedAlt(alt)
         } else if perl {
             Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?)
         } else {
@@ -486,6 +498,12 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                         None => (-1, -1),
                     };
                 }
+                (Matcher::FixedAlt(alt), Subj::Bytes(b)) => {
+                    (h.st[i], h.ml[i]) = match alt.find_first(b) {
+                        Some(st) => (st as i32 + 1, alt.match_len() as i32),
+                        None => (-1, -1),
+                    };
+                }
                 (Matcher::Perl(re), Subj::Bytes(b)) => {
                     let mut locs = re.locations();
                     match re.match_at(&mut locs, b, 0, false)? {
@@ -531,14 +549,26 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                 continue;
             }
             let e = match &m {
-                Matcher::Fixed(_) | Matcher::Perl(_) => match input(xi, i, use_bytes, use_utf8, loc, rep) {
-                    None => GElt::Bad,
-                    Some(s) => match &m {
-                        Matcher::Fixed(p) => GElt::Hits(gregexpr_fixed(p, &s, use_bytes, use_utf8, patlen, loc)),
-                        Matcher::Perl(re) => GElt::Hits(pcre_gregexpr(re, &s, use_utf8, cc, i, rep)?),
-                        Matcher::Tre(_) => unreachable!(),
-                    },
-                },
+                Matcher::Fixed(_) | Matcher::FixedAlt(_) | Matcher::Perl(_) => {
+                    match input(xi, i, use_bytes, use_utf8, loc, rep) {
+                        None => GElt::Bad,
+                        Some(s) => match &m {
+                            Matcher::Fixed(p) => GElt::Hits(gregexpr_fixed(p, &s, use_bytes, use_utf8, patlen, loc)),
+                            Matcher::FixedAlt(alt) => {
+                                let st = alt.find_all(&s);
+                                let h = if st.is_empty() {
+                                    Hits { st: vec![-1], ml: vec![-1], cs: Vec::new(), cl: Vec::new() }
+                                } else {
+                                    let ml = vec![alt.match_len() as i32; st.len()];
+                                    Hits { st, ml, cs: Vec::new(), cl: Vec::new() }
+                                };
+                                GElt::Hits(h)
+                            }
+                            Matcher::Perl(re) => GElt::Hits(pcre_gregexpr(re, &s, use_utf8, cc, i, rep)?),
+                            Matcher::Tre(_) => unreachable!(),
+                        },
+                    }
+                }
                 Matcher::Tre(re) => gregexpr_regexc(re, xi, use_bytes, use_wc, i, loc, rep)?,
             };
             elts.push(e);
@@ -619,8 +649,32 @@ fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen:
 fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: &mut Report) -> Result<Hits, Fail> {
     let slen = s.len();
     let mut start = 0;
-    let mut locs = re.locations();
     let (mut st, mut ml) = (Vec::new(), Vec::new());
+    if cc == 0 && !use_utf8 {
+        loop {
+            match re.find_at(s, start) {
+                Ok(Some((so, eo))) => {
+                    st.push(so as i32 + 1);
+                    ml.push((eo - so) as i32);
+                    start = if eo == so { so + 1 } else { eo };
+                    if start >= slen {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(msg) => {
+                    rep.warn(pcre_exec_error(&msg, i));
+                    break;
+                }
+            }
+        }
+        if st.is_empty() {
+            st.push(-1);
+            ml.push(-1);
+        }
+        return Ok(Hits { st, ml, cs: Vec::new(), cl: Vec::new() });
+    }
+    let mut locs = re.locations();
     let mut caps: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new()); cc];
     loop {
         if use_utf8 && start < slen && s[start] & 0xc0 == 0x80 {

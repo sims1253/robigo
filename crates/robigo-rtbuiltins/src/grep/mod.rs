@@ -492,7 +492,7 @@ pub(crate) fn fgrep_one(
     let mbcs = loc.utf8;
     if plen == 1 && (use_bytes || !(mbcs || use_utf8)) {
         // a single byte is a common case
-        return target.iter().position(|&b| b == pat[0]).map(|i| (i, i + 1));
+        return memchr::memchr(pat[0], target).map(|i| (i, i + 1));
     }
     if !use_bytes && use_utf8 {
         let ib = find(target, pat)?;
@@ -534,7 +534,7 @@ pub(crate) fn fgrep_one_bytes(
     // valid target string, because lead and continuation bytes are taken
     // from distinct ranges.
     if plen == 1 && (use_bytes || use_utf8 || !mbcs) {
-        return target.iter().position(|&b| b == pat[0]);
+        return memchr::memchr(pat[0], target);
     }
     if !use_utf8 && !use_bytes && mbcs {
         // skip along by chars
@@ -551,12 +551,15 @@ pub(crate) fn fgrep_one_bytes(
     }
 }
 
-/// Whether `pat` is a non-empty literal pattern with no POSIX ERE
-/// metacharacters (or NUL), so case-sensitive byte-mode matching is
-/// equivalent to fixed substring search.
+/// Whether `pat` is a non-empty short literal pattern with no POSIX ERE /
+/// PCRE2 metacharacters (or NUL), so case-sensitive byte-mode matching is
+/// equivalent to fixed substring search. The length cap keeps huge patterns
+/// on the real regex engine so engine-specific compile limits (e.g. PCRE2's
+/// pattern size limit) still fire.
 #[inline]
 pub(crate) fn is_posix_ere_literal(pat: &[u8]) -> bool {
     !pat.is_empty()
+        && pat.len() <= 4096
         && !pat.iter().any(|&b| {
             matches!(
                 b,
@@ -565,24 +568,287 @@ pub(crate) fn is_posix_ere_literal(pat: &[u8]) -> bool {
         })
 }
 
+/// One atom of a fixed-length byte-mode ERE branch: either a single literal
+/// byte or a 256-bit membership table (ASCII bracket class `[...]` / `[^...]`).
+enum FixedAtom {
+    Byte(u8),
+    Class([u64; 4]),
+}
+
+impl FixedAtom {
+    #[inline]
+    fn matches(&self, b: u8) -> bool {
+        match *self {
+            FixedAtom::Byte(c) => b == c,
+            FixedAtom::Class(bits) => (bits[(b >> 6) as usize] & (1u64 << (b & 63))) != 0,
+        }
+    }
+}
+
+struct FixedBranch {
+    anchor_off: usize,
+    anchor: Vec<u8>,
+    checks: Vec<(usize, FixedAtom)>,
+}
+
+impl FixedBranch {
+    #[inline]
+    fn matches_checks(&self, s: &[u8], start: usize) -> bool {
+        self.checks.iter().all(|(off, atom)| atom.matches(s[start + *off]))
+    }
+}
+
+/// A compiled byte-mode alternation of equal-length branches where every
+/// branch has a contiguous literal anchor of length >= 3, accelerated with
+/// SIMD `memchr::memmem`.
+pub(crate) struct FixedLenAlt {
+    len: usize,
+    branches: Vec<FixedBranch>,
+}
+
+impl FixedLenAlt {
+    /// Compile `pat` if it is a byte-mode POSIX ERE / PCRE2 alternation of
+    /// 1..=16 equal-length branches (`L >= 3`), each a sequence of literal
+    /// non-metacharacter ASCII bytes and simple ASCII `[...]` / `[^...]`
+    /// classes (no `\`, `[`, `-`, `]`), with a literal run of length >= 3 in
+    /// every branch.
+    pub(crate) fn try_compile(pat: &[u8]) -> Option<Self> {
+        if pat.is_empty() || pat.len() > 4096 {
+            return None;
+        }
+        let mut branch_len: Option<usize> = None;
+        let mut branches: Vec<FixedBranch> = Vec::new();
+        let mut atoms: Vec<FixedAtom> = Vec::new();
+        let mut i = 0;
+        loop {
+            atoms.clear();
+            while i < pat.len() && pat[i] != b'|' {
+                let b = pat[i];
+                if b == b'[' {
+                    i += 1;
+                    let neg = i < pat.len() && pat[i] == b'^';
+                    if neg {
+                        i += 1;
+                    }
+                    let start = i;
+                    let mut bits = if neg { [!1u64, !0u64, !0u64, !0u64] } else { [0u64; 4] };
+                    while i < pat.len() && pat[i] != b']' {
+                        let cb = pat[i];
+                        if cb == 0 || cb >= 0x80 || matches!(cb, b'\\' | b'[' | b'-') {
+                            return None;
+                        }
+                        let mask = 1u64 << (cb & 63);
+                        if neg {
+                            bits[(cb >> 6) as usize] &= !mask;
+                        } else {
+                            bits[(cb >> 6) as usize] |= mask;
+                        }
+                        i += 1;
+                    }
+                    if i == start || i >= pat.len() {
+                        return None;
+                    }
+                    i += 1; // consume `]`
+                    atoms.push(FixedAtom::Class(bits));
+                } else {
+                    if b == 0
+                        || b >= 0x80
+                        || matches!(
+                            b,
+                            b'.' | b'*' | b'+' | b'?' | b']' | b'(' | b')' | b'{' | b'}' | b'^' | b'$' | b'\\'
+                        )
+                    {
+                        return None;
+                    }
+                    atoms.push(FixedAtom::Byte(b));
+                    i += 1;
+                }
+            }
+            if atoms.len() < 3 {
+                return None;
+            }
+            match branch_len {
+                Some(expected) if atoms.len() != expected => return None,
+                None => branch_len = Some(atoms.len()),
+                _ => {}
+            }
+            // Find the longest contiguous run of literal bytes in this branch.
+            let (mut best_off, mut best_len) = (0usize, 0usize);
+            let mut j = 0;
+            while j < atoms.len() {
+                if matches!(atoms[j], FixedAtom::Byte(_)) {
+                    let start = j;
+                    while j < atoms.len() && matches!(atoms[j], FixedAtom::Byte(_)) {
+                        j += 1;
+                    }
+                    if j - start > best_len {
+                        best_off = start;
+                        best_len = j - start;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if best_len < 3 {
+                return None;
+            }
+            let mut anchor = Vec::with_capacity(best_len);
+            let mut checks = Vec::with_capacity(atoms.len() - best_len);
+            for (idx, atom) in atoms.drain(..).enumerate() {
+                if idx >= best_off && idx < best_off + best_len {
+                    if let FixedAtom::Byte(b) = atom {
+                        anchor.push(b);
+                    }
+                } else {
+                    checks.push((idx, atom));
+                }
+            }
+            branches.push(FixedBranch { anchor_off: best_off, anchor, checks });
+            if branches.len() > 16 {
+                return None;
+            }
+            if i >= pat.len() {
+                break;
+            }
+            i += 1; // consume `|`
+            if i == pat.len() {
+                return None; // trailing `|` -> empty branch
+            }
+        }
+        Some(FixedLenAlt { len: branch_len?, branches })
+    }
+
+    #[inline]
+    pub(crate) fn match_len(&self) -> usize {
+        self.len
+    }
+
+    /// Find the first valid match of `br` at or after `min_start`.
+    #[inline]
+    fn find_branch_from(
+        br: &FixedBranch,
+        finder: &memchr::memmem::Finder<'_>,
+        s: &[u8],
+        len: usize,
+        min_start: usize,
+    ) -> Option<usize> {
+        let tail = len - br.anchor_off - br.anchor.len();
+        let hay = &s[br.anchor_off..s.len() - tail];
+        let mut pos = min_start;
+        while pos + br.anchor.len() <= hay.len() {
+            let rel = finder.find(&hay[pos..])?;
+            let cand = pos + rel;
+            if br.matches_checks(s, cand) {
+                return Some(cand);
+            }
+            pos = cand + 1;
+        }
+        None
+    }
+
+    /// Find all non-overlapping left-to-right matches (1-based byte starts),
+    /// merging one pending hit per branch and advancing past each emitted match.
+    pub(crate) fn find_all(&self, s: &[u8]) -> Vec<i32> {
+        if s.len() < self.len {
+            return Vec::new();
+        }
+        let n = self.branches.len();
+        let finders: Vec<memchr::memmem::Finder<'_>> =
+            self.branches.iter().map(|br| memchr::memmem::Finder::new(&br.anchor)).collect();
+        let mut pending = [None::<usize>; 16];
+        for k in 0..n {
+            pending[k] = Self::find_branch_from(&self.branches[k], &finders[k], s, self.len, 0);
+        }
+        let mut out = Vec::new();
+        loop {
+            let mut best = None::<usize>;
+            for &hit in &pending[..n] {
+                if let Some(p) = hit
+                    && best.is_none_or(|b| p < b)
+                {
+                    best = Some(p);
+                }
+            }
+            let Some(pos) = best else { break };
+            out.push(pos as i32 + 1);
+            let next_allowed = pos + self.len;
+            if next_allowed + self.len > s.len() {
+                break;
+            }
+            for k in 0..n {
+                if pending[k].is_some_and(|p| p < next_allowed) {
+                    pending[k] = Self::find_branch_from(&self.branches[k], &finders[k], s, self.len, next_allowed);
+                }
+            }
+        }
+        out
+    }
+
+    /// Find the leftmost match start (0-based byte offset).
+    pub(crate) fn find_first(&self, s: &[u8]) -> Option<usize> {
+        if s.len() < self.len {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        for br in &self.branches {
+            let finder = memchr::memmem::Finder::new(&br.anchor);
+            let tail = self.len - br.anchor_off - br.anchor.len();
+            let max_end = match best {
+                Some(b) => (b + br.anchor_off + br.anchor.len() - 1).min(s.len() - tail),
+                None => s.len() - tail,
+            };
+            if max_end < br.anchor_off + br.anchor.len() {
+                continue;
+            }
+            let hay = &s[br.anchor_off..max_end];
+            let mut pos = 0;
+            while let Some(rel) = finder.find(&hay[pos..]) {
+                let cand = pos + rel;
+                if best.is_some_and(|b| cand >= b) {
+                    break;
+                }
+                if br.matches_checks(s, cand) {
+                    best = Some(cand);
+                    break;
+                }
+                pos = cand + 1;
+            }
+        }
+        best
+    }
+
+    /// Whether any branch matches anywhere in `s`.
+    pub(crate) fn is_match(&self, s: &[u8]) -> bool {
+        if s.len() < self.len {
+            return false;
+        }
+        for br in &self.branches {
+            let finder = memchr::memmem::Finder::new(&br.anchor);
+            let tail = self.len - br.anchor_off - br.anchor.len();
+            let hay = &s[br.anchor_off..s.len() - tail];
+            let mut pos = 0;
+            while let Some(rel) = finder.find(&hay[pos..]) {
+                let cand = pos + rel;
+                if br.matches_checks(s, cand) {
+                    return true;
+                }
+                pos = cand + 1;
+            }
+        }
+        false
+    }
+}
+
 /// `strstr(hay, needle)`'s offset.
+#[inline]
 pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    if needle.len() > hay.len() {
-        return None;
+    if needle.len() == 1 {
+        return memchr::memchr(needle[0], hay);
     }
-    let first = needle[0];
-    let mut from = 0;
-    while let Some(k) = hay[from..=hay.len() - needle.len()].iter().position(|&b| b == first) {
-        let at = from + k;
-        if hay[at..].starts_with(needle) {
-            return Some(at);
-        }
-        from = at + 1;
-    }
-    None
+    memchr::memmem::find(hay, needle)
 }
 
 // ---- PCRE -----------------------------------------------------------------
@@ -651,6 +917,7 @@ fn pcre_message(e: &pcre2::Error) -> String {
 #[derive(Default)]
 struct PcreCache {
     entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
+    jit_stack_warned: std::cell::Cell<bool>,
 }
 
 const PCRE_CACHE_CAP: usize = 32;
@@ -662,13 +929,33 @@ const PCRE_CACHE_CAP: usize = 32;
 #[inline(never)]
 fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(pattern.len() * 2);
-    let mut map = Vec::with_capacity(pattern.len() * 2);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ClassPos {
+        Start,
+        AfterCaret,
+        Body,
+    }
+
+    let non_ascii = pattern.iter().filter(|&&b| b >= 0x80).count();
+    let per_byte = if pattern.windows(2).any(|w| w == b"\\Q") { 7 } else { 3 };
+    let cap = pattern.len().saturating_add(non_ascii.saturating_mul(per_byte));
+    let mut out = String::with_capacity(cap);
+    let mut map = Vec::with_capacity(cap);
+    fn emit(out: &mut String, map: &mut Vec<usize>, b: u8, idx: usize) {
+        if b < 0x80 {
+            out.push(b as char);
+            map.push(idx);
+        } else {
+            let start = out.len();
+            let _ = write!(out, "\\x{b:02x}");
+            map.resize(map.len() + (out.len() - start), idx);
+        }
+    }
     let mut i = 0;
     let mut in_quote = false;
     let mut in_class = false;
-    let mut class_start = false;
-    let mut negation_seen = false;
+    let mut class_pos = ClassPos::Body;
     let mut in_line_comment = false;
     let mut in_paren_comment = false;
     let mut extended = false;
@@ -679,14 +966,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
             if b == b'\n' {
                 in_line_comment = false;
             }
-            if b < 0x80 {
-                out.push(b as char);
-                map.push(i);
-            } else {
-                let start = out.len();
-                let _ = write!(out, "\\x{b:02x}");
-                map.resize(map.len() + (out.len() - start), i);
-            }
+            emit(&mut out, &mut map, b, i);
             i += 1;
             continue;
         }
@@ -694,14 +974,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
             if b == b')' {
                 in_paren_comment = false;
             }
-            if b < 0x80 {
-                out.push(b as char);
-                map.push(i);
-            } else {
-                let start = out.len();
-                let _ = write!(out, "\\x{b:02x}");
-                map.resize(map.len() + (out.len() - start), i);
-            }
+            emit(&mut out, &mut map, b, i);
             i += 1;
             continue;
         }
@@ -713,6 +986,9 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                 in_quote = false;
                 i += 2;
                 continue;
+            }
+            if in_class {
+                class_pos = ClassPos::Body;
             }
             if b < 0x80 {
                 out.push(b as char);
@@ -727,13 +1003,26 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
         }
         if b == b'\\' && i + 1 < pattern.len() {
             let next = pattern[i + 1];
-            class_start = false;
-            if next == b'Q' && !in_class {
+            if next == b'Q' {
                 out.push_str("\\Q");
                 map.push(i);
                 map.push(i + 1);
                 in_quote = true;
                 i += 2;
+                continue;
+            }
+            if in_class {
+                class_pos = ClassPos::Body;
+            }
+            if next == b'c' && i + 2 < pattern.len() {
+                let op = pattern[i + 2];
+                out.push_str("\\c");
+                // PCRE2 requires a printable ASCII byte (0x20..=0x7e) after `\c`.
+                // For non-ASCII bytes (>= 0x80), emit DEL (0x7f) so PCRE2 raises
+                // the same compile error at the mapped offset.
+                out.push(if op < 0x80 { op as char } else { '\x7f' });
+                map.extend_from_slice(&[i, i + 1, i + 2]);
+                i += 3;
                 continue;
             }
             if next >= 0x80 {
@@ -759,28 +1048,20 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                     j += 1;
                 }
                 if j + 1 < pattern.len() {
-                    for k in i..=j + 1 {
-                        let bk = pattern[k];
-                        if bk < 0x80 {
-                            out.push(bk as char);
-                            map.push(k);
-                        } else {
-                            let start = out.len();
-                            let _ = write!(out, "\\x{bk:02x}");
-                            map.resize(map.len() + (out.len() - start), k);
-                        }
+                    for (k, &bk) in pattern.iter().enumerate().take(j + 2).skip(i) {
+                        emit(&mut out, &mut map, bk, k);
                     }
-                    class_start = false;
+                    class_pos = ClassPos::Body;
                     i = j + 2;
                     continue;
                 }
             }
-            if b == b']' && !class_start {
+            if b == b']' && class_pos == ClassPos::Body {
                 in_class = false;
-            } else if b == b'^' && class_start && !negation_seen {
-                negation_seen = true;
+            } else if b == b'^' && class_pos == ClassPos::Start {
+                class_pos = ClassPos::AfterCaret;
             } else {
-                class_start = false;
+                class_pos = ClassPos::Body;
             }
         } else {
             match b {
@@ -789,8 +1070,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                 }
                 b'[' => {
                     in_class = true;
-                    class_start = true;
-                    negation_seen = false;
+                    class_pos = ClassPos::Start;
                 }
                 b'(' => {
                     if i + 2 < pattern.len() && pattern[i + 1] == b'?' && pattern[i + 2] == b'#' {
@@ -828,8 +1108,8 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                                 // Standalone option setting `(?x)`: consume through `)` immediately
                                 // so its closing `)` does not pop an enclosing group's saved state.
                                 paren_ext.pop();
-                                for k in i..=j {
-                                    out.push(pattern[k] as char);
+                                for (k, &pk) in pattern.iter().enumerate().take(j + 1).skip(i) {
+                                    out.push(pk as char);
                                     map.push(k);
                                 }
                                 i = j + 1;
@@ -846,14 +1126,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                 _ => {}
             }
         }
-        if b < 0x80 {
-            out.push(b as char);
-            map.push(i);
-        } else {
-            let start = out.len();
-            let _ = write!(out, "\\x{b:02x}");
-            map.resize(map.len() + (out.len() - start), i);
-        }
+        emit(&mut out, &mut map, b, i);
         i += 1;
     }
     (out, map)
@@ -882,7 +1155,7 @@ impl Pcre {
             }
         }
         let warn_before = rep.warnings.len();
-        let compiled = std::rc::Rc::new(Self::prepare(pattern, use_utf8, caseless, loc, rep)?);
+        let compiled = std::rc::Rc::new(Self::prepare_inner(pattern, use_utf8, caseless, loc, rep, Some(cx))?);
         // Only cache clean compilations (no warnings) when the cache is installed.
         if rep.warnings.len() == warn_before
             && let Some(cache) = cx.ext::<PcreCache>()
@@ -903,6 +1176,22 @@ impl Pcre {
         }
     }
 
+    /// Emit GNU R's `R_PCRE_JIT_STACK_MAXSIZE` warning once per isolate if the
+    /// env var is invalid, shared by [`Pcre::prepare_cached`] and `perl = TRUE`
+    /// shortcuts that bypass [`Pcre::prepare`].
+    #[inline]
+    pub(crate) fn check_jit_stack_warning(cx: &Cx, rep: &mut Report) {
+        if jit_stack_size().1 {
+            let should_warn = match cx.ext::<PcreCache>() {
+                Some(cache) => !cache.jit_stack_warned.replace(true),
+                None => true,
+            };
+            if should_warn {
+                rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
+            }
+        }
+    }
+
     /// `R_pcre2_prepare(pattern, subject, use_UTF8, caseless, ...)`: the
     /// pattern compiled, or GNU R's warning and error.
     // R: grep.c:R_pcre2_prepare
@@ -912,6 +1201,17 @@ impl Pcre {
         caseless: bool,
         loc: Locale,
         rep: &mut Report,
+    ) -> Result<Pcre, Fail> {
+        Self::prepare_inner(pattern, use_utf8, caseless, loc, rep, None)
+    }
+
+    fn prepare_inner(
+        pattern: &[u8],
+        use_utf8: bool,
+        caseless: bool,
+        loc: Locale,
+        rep: &mut Report,
+        cx: Option<&Cx>,
     ) -> Result<Pcre, Fail> {
         let encoded;
         let (pat, off_map): (&str, Option<&[usize]>) = match std::str::from_utf8(pattern) {
@@ -936,7 +1236,10 @@ impl Pcre {
         let re = match build(true) {
             Ok(re) => {
                 if invalid {
-                    rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
+                    match cx {
+                        Some(cx) => Self::check_jit_stack_warning(cx, rep),
+                        None => rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored"),
+                    }
                 }
                 re
             }
@@ -1002,6 +1305,12 @@ impl Pcre {
         self.re.is_match(subject).map_err(|e| pcre_message(&e))
     }
 
+    /// Whether `PCRE2_NOTBOL` could affect matching from an offset past 0.
+    #[inline]
+    pub(crate) fn notbol_matters(&self) -> bool {
+        self.notbol_matters
+    }
+
     /// `pcre2_match(re, subject, len, start, 0, ...)`: the match's offsets,
     /// `Ok(None)` for no match, `Err` a matching error's message.
     pub(crate) fn find_at(&self, subject: &[u8], start: usize) -> Result<Option<(usize, usize)>, String> {
@@ -1043,7 +1352,7 @@ fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::notbol_matters;
+    use super::{FixedLenAlt, encode_pcre_byte_pattern, is_posix_ere_literal, notbol_matters};
 
     #[test]
     fn notbol_needs_a_lookbehind_and_an_anchor() {
@@ -1064,5 +1373,60 @@ mod tests {
         ] {
             assert!(notbol_matters(p), "{}", String::from_utf8_lossy(p));
         }
+    }
+
+    #[test]
+    fn encode_pcre_byte_pattern_handles_q_in_class_and_ctrl_c() {
+        // \Q...\E inside a character class quotes non-ASCII bytes and `]`
+        let (out, _) = encode_pcre_byte_pattern(b"[\\Q]\xff\\E]");
+        assert_eq!(out, "[\\Q]\\E\\xff\\Q\\E]");
+        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
+        assert!(re.is_match(b"]").unwrap());
+        assert!(re.is_match(b"\xff").unwrap());
+        assert!(!re.is_match(b"a").unwrap());
+
+        // \c[ consumes `[` as operand instead of opening a character class,
+        // so `(?x)` after it is still recognized outside a class.
+        let (out, _) = encode_pcre_byte_pattern(b"\\c[\xff");
+        assert_eq!(out, "\\c[\\xff");
+        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
+        assert!(re.is_match(b"\x1b\xff").unwrap());
+
+        // \c followed by non-ASCII byte maps to DEL so PCRE2 still errors
+        let (out, map) = encode_pcre_byte_pattern(b"\\c\xff");
+        assert_eq!(out, "\\c\x7f");
+        assert_eq!(map, vec![0, 1, 2]);
+        assert!(pcre2::bytes::RegexBuilder::new().utf(false).build(&out).is_err());
+
+        // [^^] closes the class at `]` (second `^` is a class body item)
+        let (out, _) = encode_pcre_byte_pattern(b"[^^]\xff");
+        assert_eq!(out, "[^^]\\xff");
+        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
+        assert!(re.is_match(b"a\xff").unwrap());
+        assert!(!re.is_match(b"^\xff").unwrap());
+    }
+
+    #[test]
+    fn fixed_len_alt_handles_overlaps_and_classes() {
+        // Overlapping anchor `aaa` where first occurrence fails `[b]` check
+        let alt = FixedLenAlt::try_compile(b"[b]aaa").unwrap();
+        assert_eq!(alt.find_all(b"aaaaabaaa"), vec![6]);
+        assert_eq!(alt.find_first(b"aaaaabaaa"), Some(5));
+        assert!(alt.is_match(b"aaaaabaaa"));
+        assert!(!alt.is_match(b"aaaaaa"));
+
+        // Overlapping cross-branch matches must pick leftmost non-overlapping
+        let alt = FixedLenAlt::try_compile(b"abc|bcd").unwrap();
+        assert_eq!(alt.find_all(b"abcdabcd"), vec![1, 5]);
+        assert_eq!(alt.find_first(b"xbcdabc"), Some(1));
+
+        // Negated class in fixed-length alternation
+        let alt = FixedLenAlt::try_compile(b"[^a]bbb|ccc[^d]").unwrap();
+        assert_eq!(alt.find_all(b"abbbxbbbcccdccce"), vec![5, 13]);
+
+        // Huge literal pattern stays off the fixed-literal shortcut so PCRE2
+        // compile limits still apply.
+        let huge = vec![b'a'; 5000];
+        assert!(!is_posix_ere_literal(&huge));
     }
 }
