@@ -692,6 +692,9 @@ pub struct RtState {
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
     pub native_hot: crate::native_jit::HotTable,
+    /// Cached base-namespace intrinsic closure handles (populated lazily on first
+    /// base-closure call, invalidated when `search_epoch` moves).
+    pub(crate) intrinsics: crate::intrinsic::Cache,
 }
 
 /// How [`BySym::set`] enters a definition whose symbol already has one.

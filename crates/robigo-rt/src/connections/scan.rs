@@ -29,8 +29,43 @@ enum Ty {
     Nil,
 }
 
+/// Flat byte arena for scanned character columns (`len == u32::MAX` means NA).
+struct StrCol {
+    data: Vec<u8>,
+    spans: Vec<(usize, u32)>,
+}
+
+impl StrCol {
+    fn new() -> Self {
+        Self { data: Vec::new(), spans: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    fn push(&mut self, b: Option<&[u8]>) -> Result<(), IoErr> {
+        match b {
+            Some(s) => {
+                // `u32::MAX` is the NA sentinel: reject items that would
+                // truncate or collide with it.
+                let len = u32::try_from(s.len())
+                    .ok()
+                    .filter(|&l| l != u32::MAX)
+                    .ok_or_else(|| IoErr::Msg("a scanned item is too long".to_owned()))?;
+                let start = self.data.len();
+                self.data.extend_from_slice(s);
+                self.spans.push((start, len));
+            }
+            None => self.spans.push((0, u32::MAX)),
+        }
+        Ok(())
+    }
+}
+
 enum ColData {
-    Str(Vec<Option<Vec<u8>>>),
+    Str(StrCol),
     Real(Vec<f64>),
     Int(Vec<i32>),
     Lgl(Vec<robigo_rtcore::Lgl>),
@@ -41,7 +76,7 @@ enum ColData {
 impl ColData {
     fn new(ty: Ty) -> Self {
         match ty {
-            Ty::Str => ColData::Str(Vec::new()),
+            Ty::Str => ColData::Str(StrCol::new()),
             Ty::Real => ColData::Real(Vec::new()),
             Ty::Int => ColData::Int(Vec::new()),
             Ty::Lgl => ColData::Lgl(Vec::new()),
@@ -63,10 +98,7 @@ impl ColData {
 
     fn push(&mut self, d: &Local<'_>, b: &[u8]) -> Result<(), IoErr> {
         match self {
-            ColData::Str(v) => {
-                v.push(d.item(b));
-                Ok(())
-            }
+            ColData::Str(v) => v.push(if d.is_na_string(b) { None } else { Some(b) }),
             ColData::Real(v) => {
                 if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
                     v.push(robigo_text::NA_REAL);
@@ -169,6 +201,7 @@ struct Local<'a> {
     skip_nul: bool,
     utf8locale: bool,
     warnings: Vec<&'static str>,
+    scratch: Vec<u8>,
 }
 
 /// `strchr(quoteset, c)`: C converts `c` to a char, and the terminator
@@ -199,6 +232,7 @@ impl Local<'_> {
     }
 
     // R: scan.c:scanchar_raw (not the console)
+    #[inline(always)]
     fn raw(&mut self, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut c = con.getc()?;
         if c == 0 {
@@ -214,6 +248,7 @@ impl Local<'_> {
     }
 
     // R: scan.c:scanchar
+    #[inline(always)]
     fn scanchar(&mut self, in_quote: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut next = if self.save != 0 {
             let s = self.save;
@@ -290,11 +325,25 @@ impl Local<'_> {
         Ok(next)
     }
 
-    /// `fillBuffer(type, strip, &bch, d, buffer)`: the next item's bytes
-    /// (up to the first NUL, as C reads them later) and `bch`.
+    /// `fillBuffer(type, strip, &bch, d, buffer)`: fills `self.scratch` with
+    /// the next item's bytes (up to the first NUL, as C reads them later) and
+    /// returns `bch`.
     // R: scan.c:fillBuffer
-    fn fill_buffer(&mut self, ty: Ty, mut strip: bool, con: &mut impl Getc) -> Result<(Vec<u8>, c_int), IoErr> {
-        let mut buf: Vec<u8> = Vec::new();
+    fn fill_buffer(&mut self, ty: Ty, strip: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        let res = self.fill_buffer_into(&mut buf, ty, strip, con);
+        self.scratch = buf;
+        res
+    }
+
+    fn fill_buffer_into(
+        &mut self,
+        buf: &mut Vec<u8>,
+        ty: Ty,
+        mut strip: bool,
+        con: &mut impl Getc,
+    ) -> Result<c_int, IoErr> {
+        buf.clear();
         let mut mm = 0;
         let mut filled: c_int = 1;
         let nl = b'\n' as c_int;
@@ -427,20 +476,21 @@ impl Local<'_> {
             end = (p + 1).max(0) as usize;
         }
         buf.truncate(end);
-        let len = strlen(&buf);
+        let len = strlen(buf);
         buf.truncate(len);
         // Remove UTF-8 BOM
         if self.at_start && self.utf8locale && buf.starts_with(b"\xef\xbb\xbf") {
             buf.drain(..3);
         }
         self.at_start = false;
-        Ok((buf, filled))
+        Ok(filled)
     }
 
-    /// `extractItem` of text: NA when `na.strings` has it.
+    /// `isNAstring (mode 1)`: whether `b` matches `na.strings`.
     // R: scan.c:extractItem, isNAstring (mode 1)
-    fn item(&self, b: &[u8]) -> Option<Vec<u8>> {
-        if self.na_strings.iter().any(|n| n.as_slice() == b) { None } else { Some(b.to_vec()) }
+    #[inline]
+    fn is_na_string(&self, b: &[u8]) -> bool {
+        self.na_strings.iter().any(|n| n.as_slice() == b)
     }
 }
 
@@ -478,14 +528,13 @@ fn scan_vector(
             }
             nprev = ans.len();
         }
-        let (buf, b) = d.fill_buffer(ty, strip, con)?;
-        bch = b;
-        if nprev == ans.len() && buf.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
+        bch = d.fill_buffer(ty, strip, con)?;
+        if nprev == ans.len() && d.scratch.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
             if d.ttyflag || bch == R_EOF {
                 break;
             }
         } else {
-            if let Err(e) = ans.push(d, &buf) {
+            if let Err(e) = ans.push(d, &d.scratch) {
                 // R: scan.c:expected (tty skip is best-effort; preserve `e`)
                 if d.ttyflag {
                     loop {
@@ -576,14 +625,13 @@ fn scan_frame(
         if vec_strip {
             strip = lstrip[colsread] != 0;
         }
-        let (buf, b) = d.fill_buffer(cols[ii], strip, con)?;
-        bch = b;
-        if colsread == 0 && buf.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
+        bch = d.fill_buffer(cols[ii], strip, con)?;
+        if colsread == 0 && d.scratch.is_empty() && ((blskip && bch == nl) || bch == R_EOF) {
             if d.ttyflag || bch == R_EOF {
                 break;
             }
         } else {
-            if let Err(e) = ans[ii].push(d, &buf) {
+            if let Err(e) = ans[ii].push(d, &d.scratch) {
                 // R: scan.c:expected (tty skip is best-effort; preserve `e`)
                 if d.ttyflag {
                     loop {
@@ -903,6 +951,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         skip_nul: skip_nul != 0,
         utf8locale,
         warnings: Vec::new(),
+        scratch: Vec::with_capacity(64),
     };
     let p = Params {
         nskip,
@@ -918,7 +967,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     };
     let (shared_read, id) = with_conn(cx, ii, |c| (c.needs_cx_read(), c.id))?;
     let r = if shared_read {
-        scan_all(&mut d, &mut Shared { cx: &mut *cx, n: ii, ours }, &p)
+        scan_all(&mut d, &mut Shared::new(&mut *cx, ii, ours), &p)
     } else {
         with_conn(cx, ii, |c| scan_all(&mut d, &mut Direct { c, ours }, &p))?
     };
@@ -1009,17 +1058,28 @@ fn colvec<'g>(cx: &'g Cx, col: &ColData, enc: Encoding) -> Result<Ref<'g>, robig
     }
 }
 
-/// A character vector of `items` (None: NA), marked `enc`.
-fn strvec<'g>(cx: &'g Cx, items: &[Option<Vec<u8>>], enc: Encoding) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
-    let mut v = cx.alloc_vector::<Char<'g>>(items.len())?;
-    for (i, it) in items.iter().enumerate() {
-        v.set(
-            i,
-            match it {
-                Some(b) => cx.mk_char(b, enc)?,
-                None => cx.na_string(),
-            },
-        );
+/// A character vector of `items` (len == u32::MAX: NA), marked `enc`.
+fn strvec<'g>(cx: &'g Cx, col: &StrCol, enc: Encoding) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
+    let mut v = cx.alloc_vector::<Char<'g>>(col.spans.len())?;
+    let mut last_slice: &[u8] = &[];
+    let mut last_char: Option<Char<'g>> = None;
+    for (i, &(start, len)) in col.spans.iter().enumerate() {
+        let ch = if len == u32::MAX {
+            cx.na_string()
+        } else {
+            let s = &col.data[start..start + len as usize];
+            if let Some(prev) = last_char
+                && s == last_slice
+            {
+                prev
+            } else {
+                let c = cx.mk_char(s, enc)?;
+                last_slice = s;
+                last_char = Some(c);
+                c
+            }
+        };
+        v.set(i, ch);
     }
     Ok(v.finish().into())
 }

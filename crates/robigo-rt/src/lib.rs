@@ -64,6 +64,7 @@ pub mod fold;
 mod format;
 mod inline;
 pub mod inspect;
+mod intrinsic;
 pub mod ir;
 pub mod jit;
 pub mod jitcache;
@@ -225,6 +226,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         part_host: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
+        intrinsics: crate::intrinsic::Cache::new(),
     });
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
@@ -421,6 +423,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         part_host: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
+        intrinsics: crate::intrinsic::Cache::new(),
     }
 }
 

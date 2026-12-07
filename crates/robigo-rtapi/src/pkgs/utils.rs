@@ -1618,11 +1618,21 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
             let mut warnings: Vec<String> = Vec::new();
             {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
+                let mut last: Option<(_, f64)> = None;
                 for i in 0..len {
                     let c = sv.get(i);
+                    let c_sexp = c.as_ref().sexp();
+                    // Pointer equality is byte equality: CHARSXP bytes never
+                    // change and stay pinned for `'g`, so the cached value is
+                    // exactly what a re-parse would yield. `warn_loss` and
+                    // NA/blank elements stay uncached so their warnings and
+                    // classification are still recomputed per occurrence.
+                    if let Some((_, val)) = last.filter(|(s, _)| *s == c_sexp) {
+                        v.push(val);
+                        continue;
+                    }
                     let b = c.bytes();
-                    if c.as_ref().sexp() == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b)
-                    {
+                    if c_sexp == na_sexp || b.is_empty() || is_na_string(b, &na_strings) || is_blank_bytes(b) {
                         v.push(robigo_heap::NA_REAL);
                     } else {
                         let (val, consumed, warn_loss) = robigo_text::strtod::r_strtod5_checked(b, dec, false, i_exact);
@@ -1633,6 +1643,9 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                             info.is_real = false;
                             ruleout_types(b, &mut info, dec, exact);
                             break;
+                        }
+                        if !warn_loss {
+                            last = Some((c_sexp, val));
                         }
                         v.push(val);
                     }
