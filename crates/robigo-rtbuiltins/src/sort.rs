@@ -896,7 +896,13 @@ fn sort2_with_index<E>(
 /// Assign dense integer ranks (`0..`, `NA_INTEGER` for `NA_STRING`) to a
 /// character vector `x` according to `collate`, deduplicating identical
 /// `(bytes, enc)` strings first so ICU collation runs only on unique values.
-fn rank_strings(x: &[Char<'_>], na: Char<'_>, loc: Locale, icu_ov: bool) -> Result<Vec<i32>, CollateError> {
+fn rank_strings(
+    x: &[Char<'_>],
+    na: Char<'_>,
+    loc: Locale,
+    icu_ov: bool,
+    custom: Option<&robigo_rtcore::icu::Collator>,
+) -> Result<Vec<i32>, CollateError> {
     let mut map: std::collections::HashMap<(&[u8], u8), u32> = std::collections::HashMap::new();
     let mut unique: Vec<Char<'_>> = Vec::new();
     let mut uid: Vec<u32> = Vec::with_capacity(x.len());
@@ -924,7 +930,7 @@ fn rank_strings(x: &[Char<'_>], na: Char<'_>, loc: Locale, icu_ov: bool) -> Resu
         if err.is_some() {
             return std::cmp::Ordering::Equal;
         }
-        match collate(unique[a], unique[b], loc, icu_ov) {
+        match collate(unique[a], unique[b], loc, icu_ov, custom) {
             Ok(c) => c.cmp(&0),
             Err(e) => {
                 err = Some(e);
@@ -940,7 +946,7 @@ fn rank_strings(x: &[Char<'_>], na: Char<'_>, loc: Locale, icu_ov: bool) -> Resu
         let mut r = 0i32;
         urank[uorder[0]] = r;
         for w in uorder.windows(2) {
-            if collate(unique[w[0]], unique[w[1]], loc, icu_ov)? != 0 {
+            if collate(unique[w[0]], unique[w[1]], loc, icu_ov, custom)? != 0 {
                 r += 1;
             }
             urank[w[1]] = r;
@@ -979,7 +985,7 @@ fn order_vector(
                 Key::Int(s) => ranked.push(Key::Int(Cow::Borrowed(s.as_ref()))),
                 Key::Real(s) => ranked.push(Key::Real(s)),
                 Key::Cplx(s) => ranked.push(Key::Cplx(s)),
-                Key::Str(s) => match rank_strings(s, na, loc, icu_ov) {
+                Key::Str(s) => match rank_strings(s, na, loc, icu_ov, custom) {
                     Ok(r) => ranked.push(Key::Int(Cow::Owned(r))),
                     Err(e) if ki == 0 => return Err(e.into()),
                     Err(_) => {

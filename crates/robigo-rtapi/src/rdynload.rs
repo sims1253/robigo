@@ -1314,7 +1314,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         } else if let Some(pkg) = builtin_pkg {
             list.push(Box::new(DllInfo::new(pkg.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true)));
             Ok(usize::MAX)
-        } else if let Some(pkg) = crate::pkgs::lookup_builtin_package(&path) {
+        } else if let Some(pkg) = crate::pkgs::lookup_builtin_package(path) {
             let to_routines = |entries: &[crate::pkgs::BuiltinEntry]| -> Routines {
                 entries
                     .iter()
@@ -1328,7 +1328,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             };
-            let mut info = DllInfo::new(pkg.name.to_owned(), path.clone(), std::ptr::null_mut(), false, true);
+            let mut info = DllInfo::new(pkg.name.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true);
             info.on_unload = pkg.on_unload;
             *info.tables.borrow_mut() = Tables {
                 c: Box::default(),
