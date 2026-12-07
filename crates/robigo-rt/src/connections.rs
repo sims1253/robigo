@@ -2426,6 +2426,10 @@ pub(crate) trait Getc {
     }
 
     /// Consume `n` bytes previously returned by [`Self::peek_avail`].
+    ///
+    /// Every impl whose [`Self::peek_avail`] can return `Some` must override
+    /// this; the default no-op is only for impls that always return `None`
+    /// (returning `Some` without advancing would loop callers forever).
     #[inline]
     fn consume(&mut self, _n: usize) {}
 }
@@ -3285,17 +3289,15 @@ impl Conn {
     }
 
     /// Borrow a chunk of raw unread bytes directly when no pushback, saved
-    /// byte, unread buffer, iconv, custom `fgetc`, or `RconnC::buff` is active.
+    /// byte, unread buffer, iconv, or custom `fgetc` is active; a connection
+    /// with an `RconnC::buff` is served from that buffer, filled in-borrow
+    /// when empty (`None` if reading needs `Cx`, such as a gzip connection).
     /// Returns `Some((slice, is_text_eof_ff))`, where `slice.is_empty()` means
     /// EOF for `File`/`Raw`/`Text`, and `None` means the caller must use
     /// [`conn_fgetc`].
     #[inline]
     pub(crate) fn fast_read_avail(&mut self, ours: Option<usize>) -> Option<(&[u8], bool)> {
-        if self.cr_pending
-            || self.c.save2 != crate::rconn::NO_SAVE
-            || self.push_back_len() != 0
-            || !self.unread_buf.is_empty()
-            || self.c.save != crate::rconn::NO_SAVE
+        if self.pending_fgetc()
             || self.ready.is_some()
             || !self.c.inconv.is_null()
             || self.inconv.is_some()

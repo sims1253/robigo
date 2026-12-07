@@ -784,6 +784,8 @@ pub(super) fn tre_match_with<T: Text + ?Sized>(
         fill_pmatch(pmatch, tnfa.cflags, tnfa, tags.as_deref().unwrap_or(&[]), eo)?;
         Ok(true)
     })();
+    // Restore the pooled tags buffer on both Ok and Err; an unwinding panic
+    // simply sheds its cached capacity (reallocated on next match).
     if let Some(t) = tags {
         scratch.tags = t;
     }

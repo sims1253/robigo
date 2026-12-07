@@ -699,9 +699,10 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             }
         }
         if !has_na {
-            let (mut asc, mut desc) = (true, n >= 2);
+            let (mut asc, mut strict_asc, mut desc) = (true, true, true);
             for w in xs.windows(2) {
                 asc &= w[1] >= w[0];
+                strict_asc &= w[1] > w[0];
                 desc &= w[1] < w[0];
                 if !(asc || desc) {
                     break;
@@ -716,7 +717,7 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                     Ok(v.finish().into())
                 });
             }
-            if (order > 0 && desc) || (order < 0 && asc && xs.windows(2).all(|w| w[1] > w[0])) {
+            if (order > 0 && desc) || (order < 0 && asc && strict_asc) {
                 return cx.build(out, |cx| {
                     let mut v = cx.alloc_vector::<i32>(n)?;
                     for (i, slot) in v.as_mut_slice().iter_mut().enumerate() {
