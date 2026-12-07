@@ -737,6 +737,7 @@ class RtCi(unittest.TestCase):
         "scripts/rt-startup.py": "make_trees / --pack-trees / --trees-from: perf's rows and starts boot its trees",
         "scripts/perf.py": "rt-startup's trees (rt-starts --trees, rt-bars' make_trees)",
         "scripts/rt_trees.py": "is the way",
+        "scripts/rt-home.sh": "writes the stage0 tree (installs bin/Rscript wrapper pointing at ROBIGO_RT_BIN)",
         "scripts/rt-home-db.sh": "writes the tree (boots stage0 itself)",
         "scripts/rt-test-tree.sh": "writes a test binary's own tree (rt-home-db.sh into .robigo/test-trees/<key>, "
                                    "never the checkout's): tests/common/db_tree.rs and CI's test job",
@@ -807,9 +808,16 @@ class RtCi(unittest.TestCase):
                  os.path.join(db, "library", "stats", "R", "stats.rdx"),
                  os.path.join(db, "library", "methods", "R", "methods.rdb"),
                  os.path.join(db, "library", "methods", "R", "methods.rdx"),
+                 os.path.join(db, "library", "splines", "R", "splines.rdb"),
+                 os.path.join(db, "library", "splines", "R", "splines.rdx"),
+                 os.path.join(db, "library", "stats4", "R", "stats4.rdb"),
+                 os.path.join(db, "library", "stats4", "R", "stats4.rdx"),
+                 os.path.join(db, "library", "parallel", "R", "parallel.rdb"),
+                 os.path.join(db, "library", "parallel", "R", "parallel.rdx"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdb"),
                  os.path.join(db, "library", "datasets", "data", "Rdata.rdx"),
                  os.path.join(db, "library", "datasets", "Meta", "data.rds"),
+                 os.path.join(db, "bin", "Rscript"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "base.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "compiler.rtc"),
                  os.path.join(d, ".robigo", "rt-home-db-cache", "utils.rtc"),
@@ -822,6 +830,7 @@ class RtCi(unittest.TestCase):
             for f in files:
                 os.makedirs(os.path.dirname(f), exist_ok=True)
                 open(f, "w").write("x")
+            os.chmod(os.path.join(db, "bin", "Rscript"), 0o755)
             home = ["R-4.6.2-x", tr.script_hash(d, "rt-home.sh"), "natives"]
             os.makedirs(os.path.join(d, ".robigo", "rt-home"), exist_ok=True)
             open(os.path.join(d, ".robigo", "rt-home", ".rt-home"), "w").write(" ".join(home) + "\n")

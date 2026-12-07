@@ -308,6 +308,7 @@ macro_rules! __entry_one {
         pub(crate) mod $name {
             #[allow(unused_imports)]
             use super::*;
+            #[allow(dead_code)]
             pub(crate) const CLASS: u8 = $n;
             /// # Safety
             /// Only the export's stub calls this, with `lo` as [`run`] states it.

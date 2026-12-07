@@ -11,14 +11,56 @@ pub(crate) mod graphics;
 pub(crate) mod grdevices;
 pub(crate) mod grid;
 pub mod methods;
+pub(crate) mod parallel;
+pub(crate) mod splines;
 pub(crate) mod stats;
 pub(crate) mod stats_part2;
 pub(crate) mod tools;
 pub mod utils;
 
-use crate::rdynload::DllInfo;
-use robigo_rtcore::{Cx, Out, RResult, Root};
+use crate::rdynload::{DllInfo, Routine, Routines};
+use robigo_rtcore::{Cx, Out, RResult, Root, Vector};
+use std::ffi::c_void;
 use std::path::Path;
+
+/// Copy an R vector's elements into a `Vec<T>`, supporting both standard and ALTREP vectors.
+pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -> Vec<T> {
+    if !v.as_ref().is_altrep()
+        && let Some(s) = v.as_slice()
+    {
+        s.to_vec()
+    } else {
+        (0..v.len()).map(|i| v.get(i)).collect()
+    }
+}
+
+/// Install per-isolate state for built-in native packages.
+pub(crate) fn install(cx: &mut Cx) {
+    parallel::install(cx);
+}
+
+/// Returns the canonical package name if `name` is a built-in pure-Rust native package.
+pub(crate) fn find_builtin_pkg(name: &str) -> Option<&'static str> {
+    match name {
+        "splines" => Some("splines"),
+        "parallel" => Some("parallel"),
+        _ => None,
+    }
+}
+
+/// Helper to construct a registered `.Call` routine entry.
+pub(crate) fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routine {
+    Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None }
+}
+
+/// Returns the registered `.Call` routines for a built-in native package.
+pub(crate) fn builtin_call_routines(pkg: &str) -> Routines {
+    match pkg {
+        "splines" => splines::call_routines(),
+        "parallel" => parallel::call_routines(),
+        _ => Box::default(),
+    }
+}
 
 /// Signature of a pure-Rust `.Call` or `.External`/`.External2` routine.
 /// `args` holds the rooted positional arguments after `.NAME` (with any

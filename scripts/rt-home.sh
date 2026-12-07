@@ -82,7 +82,7 @@ for d in "${headers[@]}"; do
 done
 natives=$( (cat "${hfiles[@]}" && "$cc" --version && "$fc" --version) | sha256sum | cut -c1-16)
 stamp="$(basename "$src") $(sha256sum "$0" | cut -c1-16) $natives"
-if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ]; then
+if [ -f "$out/.rt-home" ] && [ "$(cat "$out/.rt-home")" = "$stamp" ] && [ -x "$out/bin/Rscript" ]; then
   echo "$out"
   exit 0
 fi
@@ -153,6 +153,28 @@ cp "$lib/methods/NAMESPACE" "$tmp/library/methods/NAMESPACE"
   # shellcheck disable=SC2046
   (cd "$lib/methods" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R))
 } > "$tmp/library/methods/R/methods"
+# R: src/library/splines/Makefile.in (mkR1; pure-Rust native routines in robigo-rtapi, no .so)
+mkdir -p "$tmp/library/splines/R" "$tmp/library/splines/libs"
+desc splines
+cp "$lib/splines/NAMESPACE" "$tmp/library/splines/NAMESPACE"
+# shellcheck disable=SC2046
+(cd "$lib/splines" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R)) > "$tmp/library/splines/R/splines"
+# R: src/library/stats4/Makefile.in (mkR2: prepends `.packageName <- "stats4"`)
+mkdir -p "$tmp/library/stats4/R"
+desc stats4
+cp "$lib/stats4/NAMESPACE" "$tmp/library/stats4/NAMESPACE"
+{
+  echo '.packageName <- "stats4"'
+  # shellcheck disable=SC2046
+  (cd "$lib/stats4" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R))
+} > "$tmp/library/stats4/R/stats4"
+# R: src/library/parallel/Makefile.in (mkR1, instdirs=doc; pure-Rust native routines in robigo-rtapi, no .so)
+mkdir -p "$tmp/library/parallel/R" "$tmp/library/parallel/doc" "$tmp/library/parallel/libs"
+desc parallel
+cp "$lib/parallel/NAMESPACE" "$tmp/library/parallel/NAMESPACE"
+# shellcheck disable=SC2046
+(cd "$lib/parallel" && LC_COLLATE=C cat $(LC_COLLATE=C ls R/*.R R/unix/*.R)) > "$tmp/library/parallel/R/parallel"
+cp -p "$lib/parallel/inst/doc"/* "$tmp/library/parallel/doc/"
 # R: share/Makefile.in install-sources: each glob in its order, expanded once
 # against the tarball's share/ (installdirs makes each one's directory)
 share_globs=('R/*.R' 'bibliographies/*.R' 'dictionaries/*.txt' 'encodings/*' 'java/*' 'licenses/*'
@@ -355,6 +377,24 @@ ALL_LIBS = $(PKG_LIBS) $(SHLIB_LIBADD) $(LIBR) $(LIBINTL)
 .f.o:
 	$(FC) $(ALL_FFLAGS) -c $< -o $@
 MAKECONF
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/Rscript" <<'RSCRIPTWRAPPER'
+#!/bin/sh
+# Minimal Rscript wrapper for robigo-rt (e.g. parallel::makeCluster PSOCK workers).
+set -e
+here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+bin=${ROBIGO_RT_BIN:-${ROBIGO:-$(dirname "$here")/bin/robigo-rt}}
+if [ ! -x "$bin" ]; then
+  echo "rt-home bin/Rscript: set ROBIGO_RT_BIN (no robigo-rt at $bin)" >&2
+  exit 2
+fi
+export R_HOME="$here"
+export R_SHARE_DIR="$here/share"
+export R_INCLUDE_DIR="$here/include"
+export R_DOC_DIR="$here/doc"
+exec "$bin" "$@"
+RSCRIPTWRAPPER
+chmod +x "$tmp/bin/Rscript"
 echo "$stamp" > "$tmp/.rt-home"
 rm -rf "$out"
 mv "$tmp" "$out"
