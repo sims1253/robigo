@@ -572,6 +572,20 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `Rf_any_duplicated(x, from_last)`.
+    // R: unique.c:any_duplicated
+    [2] fn Rf_any_duplicated(x: Sexp, from_last: c_int) -> isize => |cx, _s| {
+        safepoint(cx)?;
+        Ok(robigo_rtbuiltins::unique::any_duplicated_c(cx, x, from_last != 0)? as isize)
+    }
+
+    /// `Rf_any_duplicated3(x, incomp, from_last)`.
+    // R: unique.c:any_duplicated3
+    [3] fn Rf_any_duplicated3(x: Sexp, incomp: Sexp, from_last: c_int) -> isize => |cx, _s| {
+        safepoint(cx)?;
+        Ok(robigo_rtbuiltins::unique::any_duplicated3_c(cx, x, incomp, from_last != 0)? as isize)
+    }
+
     /// `SHALLOW_DUPLICATE_ATTRIB(to, from)`.
     // R: memory.c:SHALLOW_DUPLICATE_ATTRIB
     [2] fn SHALLOW_DUPLICATE_ATTRIB(to: Sexp, from: Sexp) -> () => |cx, s| {

@@ -386,6 +386,11 @@ impl InStream {
                         }
                     };
                 }
+                if self.data.try_reserve(need).is_err() {
+                    let m = "error reading from connection".to_string();
+                    st.error = Some(m.clone());
+                    return Err(m);
+                }
                 self.data.resize(start + need, 0);
                 let r = super::conn_read_raw(cx, c, &mut self.data[start..], &mut st.scratch);
                 if !st.scratch.is_empty() {

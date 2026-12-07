@@ -612,6 +612,9 @@ pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RR
     if x.bind(cx).is_package_altrep() {
         return Err(not_yet(cx, None, "duplicated() of a package ALTREP vector"));
     }
+    if x.bind(cx).is_altrep() {
+        cx.materialize(x)?;
+    }
     cx.build_with(out, |cx| {
         let xv = x.bind(cx);
         let utf8 = any_known(xv).unwrap_or(false);
@@ -748,11 +751,60 @@ pub fn do_duplicated<const CODE: i32>(
 /// 1-based index of the first element equal to an earlier one, 0 for none.
 // R: unique.c:any_duplicated
 pub fn any_duplicated_of(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
+    any_duplicated_c(cx, x, false)
+}
+
+/// C API `Rf_any_duplicated(x, from_last)`.
+// R: unique.c:any_duplicated
+pub fn any_duplicated_c(cx: &mut Cx, x: Root<'_>, from_last: bool) -> RResult<usize> {
+    any_duplicated_with(cx, x, None, from_last)
+}
+
+/// C API `Rf_any_duplicated3(x, incomp, from_last)`.
+// R: unique.c:any_duplicated3
+pub fn any_duplicated3_c(cx: &mut Cx, x: Root<'_>, incomp: Root<'_>, from_last: bool) -> RResult<usize> {
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("'duplicated' applies only to vectors"));
     }
-    if x.bind(cx).is_package_altrep() {
+    if crate::coerce::xlength(incomp.bind(cx)) == 0 {
+        return Err(cx.error("any_duplicated3(., <0-length incomp>)"));
+    }
+    if incomp.bind(cx).sexptype() != x.bind(cx).sexptype() {
+        let xv_ty = x.bind(cx).sexptype();
+        return cx.scope(|cx, s| {
+            let inc = s.capture(cx, |cx, o| coerce_vector(cx, incomp, xv_ty, o))?;
+            any_duplicated_with(cx, x, Some(inc), from_last)
+        });
+    }
+    any_duplicated_with(cx, x, Some(incomp), from_last)
+}
+
+fn any_duplicated_with(cx: &mut Cx, x: Root<'_>, incomp: Option<Root<'_>>, from_last: bool) -> RResult<usize> {
+    if !attrib::is_vector(x.bind(cx)) {
+        return Err(cx.error("'duplicated' applies only to vectors"));
+    }
+    if x.bind(cx).is_package_altrep() || incomp.is_some_and(|inc| inc.bind(cx).is_package_altrep()) {
         return Err(not_yet(cx, None, "any_duplicated() of a package ALTREP vector"));
+    }
+    if crate::coerce::xlength(x.bind(cx)) == 0 {
+        return Ok(0);
+    }
+    // Unexpanded integer compact sequences (e.g. `seq_len(20000000L)`) have
+    // strictly distinct exact `i32` elements when `inc != 0`, so return 0
+    // without expanding or allocating a hash table (R: unique.c:sorted_any_duplicated).
+    if x.bind(cx).own_class().is_some() && !x.bind(cx).own_is_expanded() && x.bind(cx).sexptype() == INTSXP {
+        let (n, _, inc) = x.bind(cx).compact_info();
+        if n <= 1 || inc != 0.0 {
+            return Ok(0);
+        }
+    }
+    if x.bind(cx).is_altrep() {
+        cx.materialize(x)?;
+    }
+    if let Some(inc) = incomp
+        && inc.bind(cx).is_altrep()
+    {
+        cx.materialize(inc)?;
     }
     let mut retried = None;
     loop {
@@ -760,7 +812,12 @@ pub fn any_duplicated_of(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
             let cx = &*cx;
             let xv = x.bind(cx);
             let utf8 = any_known(xv).unwrap_or(false);
-            with_keys!(cx, xv, utf8, |k| any_duplicated(cx, &k, None, false))
+            match incomp.map(|r| r.bind(cx)) {
+                None => with_keys!(cx, xv, utf8, |k| any_duplicated(cx, &k, None, from_last)),
+                Some(iv) => with_keys!(cx, xv, utf8, |k| {
+                    with_same_keys(cx, iv, &k, utf8, |kk| any_duplicated(cx, &k, Some(kk), from_last))
+                }),
+            }
         };
         match r {
             Ok(i) => return Ok(i),

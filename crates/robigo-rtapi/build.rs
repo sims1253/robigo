@@ -138,7 +138,6 @@ const COLD_TEXT_LD: &str = r#"SECTIONS
     *(.text._R*17robigo_rtbuiltins4grep7regexpr* .text.unlikely._R*17robigo_rtbuiltins4grep7regexpr*)
     *(.text._R*17robigo_rtbuiltins9character* .text.unlikely._R*17robigo_rtbuiltins9character*)
     *(.text._R*17robigo_rtbuiltins8platform* .text.unlikely._R*17robigo_rtbuiltins8platform*)
-    *(.text._R*17robigo_rtbuiltins6format* .text.unlikely._R*17robigo_rtbuiltins6format*)
   }
 }
 INSERT AFTER .text;

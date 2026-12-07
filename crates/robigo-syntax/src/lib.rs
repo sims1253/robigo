@@ -24,7 +24,8 @@ pub use lexer::{LineDirective, is_valid_name};
 pub use arena::Arena;
 pub use ast::{Arg, ConditionValue, Const, ErrorExpr, ErrorStyle, Expr, Formal, ParseError, Span, StrMark};
 pub use parser::{
-    ConnStatus, ConsoleStatus, parse_conn_statement, parse_console, parse_program, parse_program_with_warnings,
+    ConnStatus, ConsoleStatus, parse_conn_statement, parse_console, parse_console_checked, parse_program,
+    parse_program_with_warnings,
 };
 
 /// The byte that stands in, in [`Source::text`], for each byte of the raw

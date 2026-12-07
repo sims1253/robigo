@@ -611,8 +611,9 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
     let mut stmts = Vec::new();
     let mut parse_err = None;
     {
+        let stack_ok = || cx.c_stack_headroom(64 * 1024);
         let mut p = match robigo_syntax::parser::Parser::new(&arena, source) {
-            Ok(p) => p,
+            Ok(p) => p.with_stack_check(&stack_ok),
             Err(e) => {
                 crate::repl::parse_error_at_top_after(cx, &[], source, &e, &message(&e, 0));
                 return crate::repl::check_session_exit(cx);

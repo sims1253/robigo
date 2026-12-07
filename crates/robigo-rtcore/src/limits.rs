@@ -265,7 +265,7 @@ impl Cx {
     /// `R_SignalCStackOverflow(usage)`.
     #[cold]
     #[inline(never)]
-    fn signal_c_stack_overflow(&mut self, usage: isize) -> RError {
+    pub fn signal_c_stack_overflow(&mut self, usage: isize) -> RError {
         let st = self.ctxs();
         // R: errors.c:R_SignalCStackOverflow
         if st.old_cstack_limit.get() == 0 {

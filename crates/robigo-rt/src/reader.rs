@@ -90,8 +90,11 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     };
     // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
-    let parsed = robigo_syntax::parser::Parser::new(&arena, source)
-        .and_then(|mut p| p.program().inspect_err(|_| frontier = Some(p.error_frontier())));
+    let stack_ok = || cx.c_stack_headroom(64 * 1024);
+    let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
+        let mut p = p.with_stack_check(&stack_ok);
+        p.program().inspect_err(|_| frontier = Some(p.error_frontier()))
+    });
     let exprs = match parsed {
         Ok(r) => r,
         Err(e) => {
@@ -127,7 +130,7 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
 /// Lower `exprs`, of a parse whose `known_to_be_utf8` is `known`, into a
 /// new expression vector written to `out`.
 pub fn lower_all(cx: &mut Cx, exprs: &[robigo_syntax::Expr<'_>], known: bool, out: Out<'_>) -> RResult<()> {
-    cx.build(out, |cx| {
+    crate::lower::build_lower(cx, out, |cx| {
         let mut v = cx.alloc_expression(exprs.len())?;
         for (i, e) in exprs.iter().enumerate() {
             let x = crate::lower::lower_known(cx, e, known)?;
@@ -162,7 +165,7 @@ pub fn lower_all_src(
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
         let files = src_files(cx, s, &pos, srcfile, known)?;
-        cx.build(out, |cx| {
+        crate::lower::build_lower(cx, out, |cx| {
             let ctx = crate::lower::SrcCtx {
                 src,
                 pos: &pos,
@@ -414,7 +417,7 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
         let files = src_files(cx, s, &pos, srcfile, known)?;
         let mut attached = false;
         let x = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
+            crate::lower::build_lower(cx, o, |cx| {
                 let ctx = crate::lower::SrcCtx {
                     src,
                     pos: &pos,
@@ -456,7 +459,7 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
 
 /// One expression lowered into `out` (the console's statement).
 pub fn lower_one(cx: &mut Cx, e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RResult<()> {
-    cx.build(out, |cx| {
+    crate::lower::build_lower(cx, out, |cx| {
         let x = crate::lower::lower(cx, e)?;
         // SAFETY: fresh; nothing collects under `&Cx`.
         #[allow(unsafe_code)]
