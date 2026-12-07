@@ -45,15 +45,22 @@ impl StrCol {
     }
 
     #[inline]
-    fn push(&mut self, b: Option<&[u8]>) {
+    fn push(&mut self, b: Option<&[u8]>) -> Result<(), IoErr> {
         match b {
             Some(s) => {
+                // `u32::MAX` is the NA sentinel: reject items that would
+                // truncate or collide with it.
+                let len = u32::try_from(s.len())
+                    .ok()
+                    .filter(|&l| l != u32::MAX)
+                    .ok_or_else(|| IoErr::Msg("a scanned item is too long".to_owned()))?;
                 let start = self.data.len();
                 self.data.extend_from_slice(s);
-                self.spans.push((start, s.len() as u32));
+                self.spans.push((start, len));
             }
             None => self.spans.push((0, u32::MAX)),
         }
+        Ok(())
     }
 }
 
@@ -91,10 +98,7 @@ impl ColData {
 
     fn push(&mut self, d: &Local<'_>, b: &[u8]) -> Result<(), IoErr> {
         match self {
-            ColData::Str(v) => {
-                v.push(if d.is_na_string(b) { None } else { Some(b) });
-                Ok(())
-            }
+            ColData::Str(v) => v.push(if d.is_na_string(b) { None } else { Some(b) }),
             ColData::Real(v) => {
                 if robigo_text::strtod::is_blank(b) || d.na_strings.iter().any(|n| n.as_slice() == b) {
                     v.push(robigo_text::NA_REAL);
@@ -325,8 +329,20 @@ impl Local<'_> {
     /// the next item's bytes (up to the first NUL, as C reads them later) and
     /// returns `bch`.
     // R: scan.c:fillBuffer
-    fn fill_buffer(&mut self, ty: Ty, mut strip: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
+    fn fill_buffer(&mut self, ty: Ty, strip: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut buf = std::mem::take(&mut self.scratch);
+        let res = self.fill_buffer_into(&mut buf, ty, strip, con);
+        self.scratch = buf;
+        res
+    }
+
+    fn fill_buffer_into(
+        &mut self,
+        buf: &mut Vec<u8>,
+        ty: Ty,
+        mut strip: bool,
+        con: &mut impl Getc,
+    ) -> Result<c_int, IoErr> {
         buf.clear();
         let mut mm = 0;
         let mut filled: c_int = 1;
@@ -460,14 +476,13 @@ impl Local<'_> {
             end = (p + 1).max(0) as usize;
         }
         buf.truncate(end);
-        let len = strlen(&buf);
+        let len = strlen(buf);
         buf.truncate(len);
         // Remove UTF-8 BOM
         if self.at_start && self.utf8locale && buf.starts_with(b"\xef\xbb\xbf") {
             buf.drain(..3);
         }
         self.at_start = false;
-        self.scratch = buf;
         Ok(filled)
     }
 

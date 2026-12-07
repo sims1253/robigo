@@ -1618,14 +1618,17 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
             let mut warnings: Vec<String> = Vec::new();
             {
                 let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-                let mut last_sexp = na_sexp;
-                let mut last_val = 0.0f64;
-                let mut has_last = false;
+                let mut last: Option<(_, f64)> = None;
                 for i in 0..len {
                     let c = sv.get(i);
                     let c_sexp = c.as_ref().sexp();
-                    if has_last && c_sexp == last_sexp {
-                        v.push(last_val);
+                    // Pointer equality is byte equality: CHARSXP bytes never
+                    // change and stay pinned for `'g`, so the cached value is
+                    // exactly what a re-parse would yield. `warn_loss` and
+                    // NA/blank elements stay uncached so their warnings and
+                    // classification are still recomputed per occurrence.
+                    if let Some((_, val)) = last.filter(|(s, _)| *s == c_sexp) {
+                        v.push(val);
                         continue;
                     }
                     let b = c.bytes();
@@ -1642,9 +1645,7 @@ fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, o
                             break;
                         }
                         if !warn_loss {
-                            last_sexp = c_sexp;
-                            last_val = val;
-                            has_last = true;
+                            last = Some((c_sexp, val));
                         }
                         v.push(val);
                     }

@@ -2460,15 +2460,22 @@ impl<'a> Shared<'a> {
 
     /// Put any unconsumed buffered bytes back into the connection before
     /// yielding control (warning, error, or end of scan).
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> Result<(), IoErr> {
         if self.pos < self.len {
             let rem = self.len - self.pos;
-            let _ = with_conn(self.cx, self.n, |c| {
+            with_conn(self.cx, self.n, |c| {
                 c.c.buff_pos -= rem;
-            });
+            })
+            .map_err(IoErr::R)?;
             self.pos = 0;
             self.len = 0;
         }
+        Ok(())
+    }
+
+    /// Best-effort put-back for the `Drop` path, which cannot propagate.
+    fn rewind_lossy(&mut self) {
+        let _ = self.rewind();
     }
 
     #[cold]
@@ -2477,11 +2484,7 @@ impl<'a> Shared<'a> {
         // Try to drain a chunk of non-CR bytes directly from `c.buff` in one borrow.
         let ours = self.ours;
         let drained = with_conn(self.cx, self.n, |c| -> usize {
-            if !c.cr_pending
-                && c.c.save2 == crate::rconn::NO_SAVE
-                && c.push_back_len() == 0
-                && c.unread_buf.is_empty()
-                && c.c.save == crate::rconn::NO_SAVE
+            if !c.pending_fgetc()
                 && !c.is_custom()
                 && c.c.fgetc.map(|f| f as usize) == ours
                 && !matches!(c.imp, Imp::Text(_) | Imp::Raw(_) | Imp::OutText(_))
@@ -2515,7 +2518,7 @@ impl<'a> Shared<'a> {
 
 impl Drop for Shared<'_> {
     fn drop(&mut self) {
-        self.rewind();
+        self.rewind_lossy();
     }
 }
 
@@ -2531,7 +2534,7 @@ impl Getc for Shared<'_> {
     }
 
     fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr> {
-        self.rewind();
+        self.rewind()?;
         self.cx.warning(msg).map_err(IoErr::R)?;
         Ok(true)
     }
@@ -3246,6 +3249,19 @@ fn our_fgetc(cx: &Cx) -> Option<usize> {
 /// CRLF read as LF. `ours` is [`our_fgetc`]: a `fgetc` method C replaced is
 /// not robigo's. A gzip stream's read is asked for ([`FgetcErr::Need`]),
 /// and the fgetc made again after it.
+impl Conn {
+    /// Whether `conn_fgetc` yields a pending character before reading from
+    /// the underlying stream. Kept next to [`conn_fgetc`] and shared by
+    /// `Shared::getc_slow`'s drain guard and `read_to_end`'s pre-stream loop.
+    fn pending_fgetc(&mut self) -> bool {
+        self.cr_pending
+            || self.c.save2 != crate::rconn::NO_SAVE
+            || self.push_back_len() > 0
+            || !self.unread_buf.is_empty()
+            || self.c.save != crate::rconn::NO_SAVE
+    }
+}
+
 // R: connections.c:Rconn_fgetc
 pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     if c.cr_pending {
@@ -6215,16 +6231,8 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
     let mut all = Vec::new();
     // what Rconn_fgetc gives before the stream: a saved character, the
     // pushback; a text connection has no stream but its fgetc
-    let before = |c: &mut Conn| {
-        c.c.save2 != crate::rconn::NO_SAVE
-            || c.push_back_len() > 0
-            || !c.unread_buf.is_empty()
-            || c.c.save != crate::rconn::NO_SAVE
-            || c.ready.is_some()
-            || c.cr_pending
-            || c.inconv.is_some()
-            || matches!(c.imp, Imp::Text(_))
-    };
+    let before =
+        |c: &mut Conn| c.pending_fgetc() || c.ready.is_some() || c.inconv.is_some() || matches!(c.imp, Imp::Text(_));
     // (with the connection borrowed throughout, unless a gzip stream's
     // read may need it released)
     let pre = with_conn(cx, n, |c| -> Option<Result<bool, FgetcErr>> {
