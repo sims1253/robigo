@@ -391,10 +391,11 @@ pub struct Assoc<E> {
 }
 
 impl<E> Assoc<E> {
-    /// `sets` sets (a power of two).
+    /// `sets` sets (a power of two). Backing storage is allocated lazily on the
+    /// first [`Assoc::put`] so unused memos cost zero heap bytes at startup.
     pub fn new(sets: usize) -> Assoc<E> {
         assert!(sets.is_power_of_two(), "robigo: a memo's sets are a power of two");
-        Assoc { ways: (0..sets * WAYS).map(|_| None).collect(), sets, clock: std::cell::Cell::new(0) }
+        Assoc { ways: Vec::new(), sets, clock: std::cell::Cell::new(0) }
     }
 
     /// The ways of the set of `key`. The key is spread first (Fibonacci
@@ -413,6 +414,9 @@ impl<E> Assoc<E> {
 
     /// The entry of `key`'s set that `hit` accepts, marked used.
     pub fn get(&self, key: u32, hit: impl Fn(&E) -> bool) -> Option<&E> {
+        if self.ways.is_empty() {
+            return None;
+        }
         let r = self.set(key);
         let (e, used) = self.ways[r].iter().flatten().find(|(e, _)| hit(e))?;
         used.set(self.tick());
@@ -423,6 +427,9 @@ impl<E> Assoc<E> {
     /// if there is one, else an empty way, else the least recently used;
     /// the entry it replaces is returned.
     pub fn put(&mut self, key: u32, entry: E, same: impl Fn(&E) -> bool) -> Option<E> {
+        if self.ways.is_empty() {
+            self.ways = (0..self.sets * WAYS).map(|_| None).collect();
+        }
         let r = self.set(key);
         let now = self.tick();
         let ways = &mut self.ways[r];
@@ -1621,14 +1628,14 @@ fn search_methods<'s>(
     }
     let key = dispatch_key(generic, klass.bind(cx));
     type Hit<'s> = Option<(usize, Root<'s>, Sexp)>;
-    let mut old_resolved: Option<ResolvedDispatch> = None;
+    let mut old_resolved: Option<Box<ResolvedDispatch>> = None;
     let memoized: Option<(Result<Hit<'_>, Vec<Option<Sexp>>>, Option<Root<'_>>)> = {
         let memo = prims::state(cx).cond.dispatch_memo.borrow();
         memo.0.get(key, |e| e.hash == key && same_dispatch(cx, e, generic, klass.bind(cx), defrho.bind(cx))).map(|e| {
             let fast = e
                 .resolved
                 .borrow()
-                .as_ref()
+                .as_deref()
                 .and_then(|r| resolved_hit(cx, r, &e.methods, &e.shapes, callrho.bind(cx), defrho.bind(cx)))
                 .map(|f| f.map(|(i, v, m)| (i, s.root(cx, v), m)));
             let found = if let Some(f) = fast {
@@ -1637,7 +1644,7 @@ fn search_methods<'s>(
                 match quick_search_proof(cx, &e.methods, Some(&e.shapes), callrho.bind(cx), defrho.bind(cx), true) {
                     Some((f, proof)) => {
                         if let Some(new_r) = proof {
-                            old_resolved = e.resolved.borrow_mut().replace(new_r);
+                            old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
                         }
                         Ok(f.map(|(i, v, m)| (i, s.root(cx, v), m)))
                     }
@@ -2084,7 +2091,7 @@ pub struct DispatchEntry {
     /// Frame shapes that have none of the methods ([`passed_for_methods`]).
     shapes: std::cell::RefCell<Vec<Global>>,
     /// Last resolved lookup validated by version boxes ([`resolved_hit`]).
-    resolved: std::cell::RefCell<Option<ResolvedDispatch>>,
+    resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
 }
 
 /// The memo of usemethod's methods.
@@ -3621,7 +3628,7 @@ pub struct GroupEntry {
     methods: Vec<Option<Sexp>>,
     complete: bool,
     shapes: std::cell::RefCell<Vec<Global>>,
-    resolved: std::cell::RefCell<Option<ResolvedDispatch>>,
+    resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
 }
 
 /// The memo of `DispatchGroup`'s `findmethod` lookups.
@@ -3704,14 +3711,14 @@ fn findmethod<'s>(
     let key = if all_ascii { group_key(generic, group, klass.bind(cx)) } else { 0 };
     if all_ascii {
         let base_ns = cx.base_namespace();
-        let mut old_resolved: Option<ResolvedDispatch> = None;
+        let mut old_resolved: Option<Box<ResolvedDispatch>> = None;
         let memo_res: Option<Option<GroupHit<'_>>> = {
             let memo = prims::state(cx).cond.group_memo.borrow();
             memo.0.get(key, |e| e.hash == key && same_group(cx, e, generic, group, klass.bind(cx))).and_then(|e| {
                 let fast = e
                     .resolved
                     .borrow()
-                    .as_ref()
+                    .as_deref()
                     .and_then(|r| resolved_hit(cx, r, &e.methods, &e.shapes, rho.bind(cx), base_ns))
                     .map(|f| f.map(|(i, v, m)| (i, s.root(cx, v), m)));
                 let quick = if let Some(f) = fast {
@@ -3720,7 +3727,7 @@ fn findmethod<'s>(
                     quick_search_proof(cx, &e.methods, Some(&e.shapes), rho.bind(cx), base_ns, false).map(
                         |(f, proof)| {
                             if let Some(new_r) = proof {
-                                old_resolved = e.resolved.borrow_mut().replace(new_r);
+                                old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
                             }
                             f.map(|(i, v, m)| (i, s.root(cx, v), m))
                         },
