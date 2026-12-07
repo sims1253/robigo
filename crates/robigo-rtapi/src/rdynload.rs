@@ -151,6 +151,22 @@ pub(crate) fn builtin_dll(
     dll
 }
 
+impl DllInfo {
+    /// Register routines for an in-process built-in base package (no `dlopen`).
+    pub(crate) fn register_builtin_routines(
+        &self,
+        call: Vec<Routine>,
+        external: Vec<Routine>,
+        dynamic_lookup: bool,
+        force_symbols: bool,
+    ) {
+        let mut tables = self.tables.borrow_mut();
+        tables.call = call.into_boxed_slice();
+        tables.external = external.into_boxed_slice();
+        self.dynamic_lookup.set(dynamic_lookup);
+        self.force_symbols.set(force_symbols);
+    }
+}
 /// An isolate's loaded objects (`LoadedDLL`, `CountDLL`), in load order,
 /// the weak list of the references handed out for them, and the `.Call`
 /// routines found in them by name.
@@ -235,6 +251,7 @@ pub(crate) fn install(cx: &mut Cx) {
     let mut h = cx.hooks();
     h.has_native_symbol = has_symbol;
     cx.install_hooks(h);
+    cx.set_ext(robigo_rt::platform::BuiltinDllExistsHook(crate::pkgs::builtin_dll_exists));
     robigo_rt::define_builtins(
         cx,
         &[
@@ -1202,6 +1219,10 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
 fn init_builtin_pkg(cx: &mut Cx, name: &str, dll: &DllInfo) -> RResult<()> {
     match name {
         "graphics" => crate::pkgs::graphics::init(cx, dll),
+        "grDevices" => {
+            crate::pkgs::init_builtin_dll(cx, name, dll);
+            Ok(())
+        }
         _ => Err(cx.error(&format!("unknown built-in package '{name}'"))),
     }
 }
@@ -1223,6 +1244,7 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     let local = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 1));
     let now = robigo_rtbuiltins::util::as_logical(cx, args.get(cx, 2));
     let path = full_dll_path(cx, call, &String::from_utf8_lossy(&x))?;
+    let builtin_pkg = crate::pkgs::is_builtin_dll_path(cx, &path);
     let loaded = {
         let d = dlls(cx);
         d.found.borrow_mut().clear();
@@ -1243,6 +1265,9 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
         } else if crate::pkgs::grid::is_grid_dll(path.as_bytes()) {
             list.push(Box::new(crate::pkgs::grid::register(path.clone())));
             Ok(list.len() - 1)
+        } else if let Some(pkg) = builtin_pkg {
+            list.push(Box::new(DllInfo::new(pkg.to_owned(), path.clone(), std::ptr::null_mut(), false, true)));
+            Ok(usize::MAX)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local != 0 { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };

@@ -135,6 +135,12 @@ pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
     }
 }
 
+/// Call `ptr_str2col(s)` for a Rust `&str`.
+pub(crate) fn call_str2col_str(cx: &mut Cx, s: &str) -> RResult<c_uint> {
+    let cs = std::ffi::CString::new(s).map_err(|_| cx.error("embedded nul in color string"))?;
+    call_str2col(cx, cs.as_ptr())
+}
+
 entry! {
     /// `Rf_RGBpar3(x, i, bg)`.
     // R: colors.c:RGBpar3

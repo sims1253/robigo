@@ -2269,6 +2269,59 @@ pub(crate) fn compute_xspline_points(
     compute_xspline(cx, x, y, s, open, rep_ends, false, std::ptr::null(), dd)
 }
 
+pub(crate) fn copy_display_list_impl(cx: &mut Cx, from_device: c_int) -> RResult<()> {
+    if from_device <= 0 || (from_device as usize) >= R_MAX_DEVICES {
+        return Err(cx.error("invalid device number"));
+    }
+    let from_dd =
+        graphics_state(cx).devices.borrow()[from_device as usize].as_ref().map_or(std::ptr::null_mut(), |s| s.dd);
+    if from_dd.is_null() {
+        return Err(cx.error("invalid device"));
+    }
+    let to_dd = current_device_impl(cx)?;
+    let nil = cx.nil().sexp();
+    for i in 0..MAX_GRAPHICS_SYSTEMS {
+        // SAFETY: live GEDevDesc.
+        let sd = unsafe { (*from_dd).gesd[i] };
+        if !sd.is_null()
+            // SAFETY: valid GESystemDesc.
+            && let Some(cb) = unsafe { (*sd).callback }
+        {
+            let _ = call_sys_cb(cx, cb, GE_COPY_STATE, from_dd, nil)?;
+        }
+    }
+    let dl_copy = cx.scope(|cx, s| {
+        // SAFETY: live GEDevDesc.
+        let dl = unsafe { (*from_dd).display_list };
+        if dl.is_null() || dl == nil {
+            Ok(nil)
+        } else {
+            // SAFETY: `dl` is a live SEXP rooted in `DeviceSlot`.
+            let r = s.root(cx, unsafe { Ref::from_sexp(dl, cx) });
+            let dup = s.capture(cx, |cx, o| cx.duplicate(r, o))?;
+            Ok(dup.bind(cx).sexp())
+        }
+    })?;
+    let mut last_elt = dl_copy;
+    while !last_elt.is_null() && last_elt != nil {
+        // SAFETY: `last_elt` is a live pairlist node in `dl_copy`.
+        let r = unsafe { Ref::from_sexp(last_elt, cx) };
+        let Some(p) = as_cons(r) else { break };
+        let next = p.cdr().sexp();
+        if next == nil {
+            break;
+        }
+        last_elt = next;
+    }
+    // SAFETY: live GEDevDesc.
+    unsafe {
+        (*to_dd).display_list = dl_copy;
+        (*to_dd).dl_last_elt = last_elt;
+    }
+    crate::graphics::state::sync_device_roots(cx, to_dd);
+    play_display_list_impl(cx, to_dd)
+}
+
 entry! {
     /// `GEregisterSystem(callback, systemRegisterIndex)`.
     // R: engine.c:GEregisterSystem

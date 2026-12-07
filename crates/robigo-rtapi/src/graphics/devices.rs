@@ -503,6 +503,57 @@ pub unsafe extern "C" fn GEfreeDD(dd: *mut DevDesc) {
     }
 }
 
+// ---- Internal Rust helpers for built-in device drivers ---------------------
+
+pub(crate) fn check_device_available_impl(cx: &mut Cx) -> RResult<()> {
+    if graphics_state(cx).num_devices.get() >= R_MAX_DEVICES as c_int {
+        return Err(cx.error("too many open devices"));
+    }
+    Ok(())
+}
+
+pub(crate) fn create_dd_impl() -> RResult<*mut DevDesc> {
+    // SAFETY: zero-initialized allocation for device driver.
+    let dd = unsafe { libc::calloc(1, std::mem::size_of::<DevDesc>()).cast::<DevDesc>() };
+    assert!(!dd.is_null(), "not enough memory to allocate device (in GEcreateDD)");
+    Ok(dd)
+}
+
+pub(crate) fn create_dev_desc_impl(cx: &mut Cx, dev_ptr: *mut DevDesc) -> RResult<*mut GEDevDesc> {
+    // SAFETY: zero-initialized allocation for GEDevDesc.
+    let gdd = unsafe { libc::calloc(1, std::mem::size_of::<GEDevDesc>()).cast::<GEDevDesc>() };
+    if gdd.is_null() {
+        return Err(cx.error("not enough memory to allocate device (in GEcreateDevDesc)"));
+    }
+    let nil = cx.nil().sexp();
+    let ask = cx.scope(|cx, s| -> RResult<bool> {
+        let opt = robigo_rtbuiltins::options::get_option(cx, s, b"device.ask.default")?;
+        Ok(opt
+            .bind(cx)
+            .as_vector::<robigo_rtcore::Lgl>()
+            .filter(|v| v.len() == 1)
+            .map(|v| v.get(0).0 == 1)
+            .unwrap_or(false))
+    })?;
+    // SAFETY: `gdd` and `dev_ptr` are valid.
+    unsafe {
+        (*gdd).dev = dev_ptr;
+        (*gdd).display_list_on = if dev_ptr.is_null() { 0 } else { (*dev_ptr).display_list_on };
+        (*gdd).display_list = nil;
+        (*gdd).dl_last_elt = nil;
+        (*gdd).saved_snapshot = nil;
+        (*gdd).dirty = 0;
+        (*gdd).record_graphics = 1;
+        (*gdd).lock = 0;
+        (*gdd).ask = ask as c_int;
+        (*gdd).appending = 0;
+        if !dev_ptr.is_null() {
+            (*dev_ptr).event_env = nil;
+        }
+    }
+    Ok(gdd)
+}
+
 // ---- Entry exports (may allocate or signal R errors) ------------------------
 
 entry! {
