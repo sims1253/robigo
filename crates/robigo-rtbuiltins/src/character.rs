@@ -158,7 +158,7 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     if x.bind(cx).sexptype() == INTSXP && attrib::inherits(x.bind(cx), b"factor") {
         return Err(cx.error(requires));
     }
-    match Strings::of(cx, x.bind(cx)).map(|_| ()) {
+    match Strings::check_and_len(cx, x.bind(cx)).map(|_| ()) {
         Ok(()) => {}
         Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
             return Err(cx.error(&e.message()));
@@ -234,6 +234,27 @@ const NCHAR: Generic = Generic::builtin("nchar");
 
 // ---- strrep ---------------------------------------------------------------------
 
+/// Repeat `b` `times` times into `buf` using `memset` for 1-byte strings or
+/// doubling copies (`O(log times)` memcpys) for longer strings.
+fn fill_repeat(buf: &mut Vec<u8>, b: &[u8], times: usize) {
+    let total = b.len() * times;
+    if total == 0 {
+        return;
+    }
+    if b.len() == 1 {
+        buf.resize(total, b[0]);
+        return;
+    }
+    buf.reserve(total);
+    buf.extend_from_slice(b);
+    while buf.len() * 2 <= total {
+        buf.extend_from_within(..);
+    }
+    if buf.len() < total {
+        buf.extend_from_within(..total - buf.len());
+    }
+}
+
 /// `.Internal(strrep(x, times))`: each string repeated, `x` and `times`
 /// recycled to the longer, NA for an NA of either; the names of `x` kept
 /// when it is not recycled. base's `strrep` passes a character `x` and an
@@ -266,37 +287,76 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         }
     }
     let ns = nx.max(nn);
-    cx.build_with(out, |cx| {
+    let res = out.root();
+    cx.fill_strings(out, ns, |cx, fill| {
         let (xv, nv) = (x.bind(cx), n.bind(cx));
         let xs = xv.as_vector::<Char<'_>>().unwrap();
         let times = nv.as_ints().unwrap();
-        let mut s = cx.alloc_vector::<Char<'_>>(ns)?;
-        for i in 0..ns {
-            let (el, ni) = (xs.get(i % nx), times[i % nn]);
-            if el == cx.na_string() || ni == NA_INTEGER {
-                s.set(i, cx.na_string());
-                continue;
+        let na = cx.na_string();
+        let mut buf = Vec::new();
+        // Fast cache for `nx == 1` (e.g. `strrep("x", (1:100000) %% 40)`):
+        // cache the interned CHARSXP for small non-negative repeat counts.
+        let mut single_cache: [Option<Char<'_>>; 64] = [None; 64];
+        for i in fill.start()..ns {
+            let el = if nx == 1 { xs.get(0) } else { xs.get(i % nx) };
+            let ni = if nn == 1 { times[0] } else { times[i % nn] };
+            let ch = if el == na || ni == NA_INTEGER {
+                Ok(na)
+            } else if ni < 0 {
+                return Ok(Err(Diag::error("invalid 'times' value")));
+            } else if nx == 1 && (ni as usize) < single_cache.len() {
+                if let Some(cached) = single_cache[ni as usize] {
+                    Ok(cached)
+                } else {
+                    let b = el.bytes();
+                    if b.len() as f64 * ni as f64 > i32::MAX as f64 {
+                        return Ok(Err(Diag::error("R character strings are limited to 2^31-1 bytes")));
+                    }
+                    buf.clear();
+                    fill_repeat(&mut buf, b, ni as usize);
+                    match cx.mk_char(&buf, el.enc()) {
+                        Ok(c) => {
+                            single_cache[ni as usize] = Some(c);
+                            Ok(c)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else {
+                let b = el.bytes();
+                // a feasible length, in double against integer overflow
+                if b.len() as f64 * ni as f64 > i32::MAX as f64 {
+                    return Ok(Err(Diag::error("R character strings are limited to 2^31-1 bytes")));
+                }
+                buf.clear();
+                fill_repeat(&mut buf, b, ni as usize);
+                cx.mk_char(&buf, el.enc())
+            };
+            if fill.put(i, ch)? {
+                return Ok(Ok(()));
             }
-            if ni < 0 {
-                return Ok(Built::fail(Diag::error("invalid 'times' value")));
-            }
-            let b = el.bytes();
-            // a feasible length, in double against integer overflow
-            if b.len() as f64 * ni as f64 > i32::MAX as f64 {
-                return Ok(Built::fail(Diag::error("R character strings are limited to 2^31-1 bytes")));
-            }
-            s.set(i, cx.mk_char(&b.repeat(ni as usize), el.enc())?);
         }
-        // the names, if not recycled
-        if ns == nx
-            && let Some(d) = attrib::names(xv)
-        {
-            let mut a = Attrs::new();
-            a.install(attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Names), value: d });
-            a.apply(cx, &mut s)?;
-        }
-        Ok(Built::done(s.finish()))
-    })
+        Ok(Ok(()))
+    })?;
+    // the names, if not recycled
+    if ns == nx && attrib::names(x.bind(cx)).is_some() {
+        cx.scope(|cx, s| {
+            let al = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut a = Attrs::new();
+                    if let Some(d) = attrib::names(x.bind(cx)) {
+                        a.install(attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Names), value: d });
+                    }
+                    a.pairlist(cx)
+                })
+            })?;
+            if al.bind(cx).sexptype() != NILSXP {
+                cx.set_attrib_list(res, al);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 // ---- substr, startsWith (B2b) ------------------------------------------------
@@ -837,6 +897,70 @@ pub fn do_tolower<const CODE: i32>(
         return Err(not_yet(cx, Some(call), "tolower/toupper of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
+    // Fast path: when every element is NA or ASCII, case conversion is pure
+    // ASCII byte mapping into one reused buffer via `cx.fill_strings` (no
+    // per-string Vec allocations, no wide-char conversion, no GC restart).
+    let all_ascii = {
+        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let na = cx.na_string();
+        xv.as_slice().is_some_and(|s| s.iter().all(|&c| c == na || c.is_ascii()))
+    };
+    if all_ascii {
+        let res = out.root();
+        cx.fill_strings(out, n, |cx, fill| {
+            let xs = x.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+            let na = cx.na_string();
+            let mut buf = Vec::with_capacity(64);
+            for i in fill.start()..n {
+                let c = xs[i];
+                let ch = if c == na {
+                    Ok(na)
+                } else {
+                    let b = c.bytes();
+                    buf.clear();
+                    buf.extend_from_slice(b);
+                    if CODE == 1 {
+                        buf.make_ascii_uppercase();
+                    } else {
+                        buf.make_ascii_lowercase();
+                    }
+                    cx.mk_char(&buf, Encoding::Native)
+                };
+                if fill.put(i, ch)? {
+                    return Ok(Ok(()));
+                }
+            }
+            Ok(Ok(()))
+        })?;
+        // SHALLOW_DUPLICATE_ATTRIB(y, x): this copies the class, if any
+        if attrib::has_attrib(x.bind(cx)) {
+            cx.scope(|cx, s| {
+                let (object, s4) = {
+                    let mut a = Attrs::new();
+                    a.copy_all(x.bind(cx));
+                    (a.object(), a.s4())
+                };
+                let al = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut a = Attrs::new();
+                        a.copy_all(x.bind(cx));
+                        a.pairlist(cx)
+                    })
+                })?;
+                if al.bind(cx).sexptype() != NILSXP {
+                    cx.set_attrib_list(res, al);
+                }
+                if object {
+                    cx.set_object_bit(res, true);
+                }
+                if let Some(b) = s4 {
+                    cx.set_s4_bit(res, b);
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
     let rloc = cx.locale();
     let loc = crate::text::ctype(rloc);
     let map = |wc: u32| if CODE == 1 { towupper(wc, loc) } else { towlower(wc, loc) };

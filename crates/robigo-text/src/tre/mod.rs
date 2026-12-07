@@ -106,8 +106,8 @@ pub const REG_BACKTRACKING_MATCHER: i32 = 8;
 pub use approx::{AMatch, AParams};
 /// glibc's `wctype` classes, `iswspace`, `towupper` and `towlower` in a locale.
 pub use ctype::{Class, iswspace, tolower as towlower, toupper as towupper};
-pub use exec::Match;
 use exec::Mbs;
+pub use exec::{ExecScratch, Match};
 
 /// A compiled regex (`regex_t`).
 pub struct Regex {
@@ -158,6 +158,17 @@ impl Regex {
         exec::tre_match(&self.tnfa, self.locale, s, -1, pmatch, eflags)
     }
 
+    /// Like [`Self::exec_bytes`], reusing `scratch` across calls.
+    pub fn exec_bytes_with(
+        &self,
+        s: &[u8],
+        pmatch: &mut [Match],
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<bool, Error> {
+        exec::tre_match_with(&self.tnfa, self.locale, s, -1, pmatch, eflags, scratch)
+    }
+
     /// Matches exactly the bytes of `s`, which may contain NULs.
     // R: regexec.c:tre_regnexecb
     pub fn exec_bytes_n(&self, s: &[u8], pmatch: &mut [Match], eflags: i32) -> Result<bool, Error> {
@@ -176,6 +187,17 @@ impl Regex {
     // R: regexec.c:tre_regwexec
     pub fn exec_wide(&self, s: &[i32], pmatch: &mut [Match], eflags: i32) -> Result<bool, Error> {
         exec::tre_match(&self.tnfa, self.locale, s, -1, pmatch, eflags)
+    }
+
+    /// Like [`Self::exec_wide`], reusing `scratch` across calls.
+    pub fn exec_wide_with(
+        &self,
+        s: &[i32],
+        pmatch: &mut [Match],
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<bool, Error> {
+        exec::tre_match_with(&self.tnfa, self.locale, s, -1, pmatch, eflags, scratch)
     }
 
     /// Matches a byte string approximately: `tre_regaexecb`, or

@@ -202,6 +202,10 @@ struct Local<'a> {
     utf8locale: bool,
     warnings: Vec<&'static str>,
     scratch: Vec<u8>,
+    /// Lookup table for fast bulk scanning in `sepchar != 0` mode: `true` for
+    /// bytes that need special handling (NUL, LF, CR, sepchar, comchar,
+    /// backslash when escapes, quotes).
+    stop_sep: [bool; 256],
 }
 
 /// `strchr(quoteset, c)`: C converts `c` to a char, and the terminator
@@ -218,7 +222,7 @@ fn rspace(c: c_int) -> bool {
 
 /// `strlen`.
 fn strlen(b: &[u8]) -> usize {
-    b.iter().position(|&x| x == 0).unwrap_or(b.len())
+    memchr::memchr(0, b).unwrap_or(b.len())
 }
 
 impl Local<'_> {
@@ -408,6 +412,45 @@ impl Local<'_> {
                 // a separator
                 let mut c;
                 loop {
+                    if self.save == 0
+                        && (!strip || !buf.is_empty())
+                        && let Some((avail, is_text_ff)) = con.peek_avail()
+                    {
+                        if avail.is_empty() {
+                            filled = R_EOF;
+                            break 'done;
+                        }
+                        let stop = &self.stop_sep;
+                        let eat_blank = ty != Ty::Str;
+                        let mut k = 0usize;
+                        while k < avail.len() {
+                            let b = avail[k];
+                            if stop[b as usize] || (is_text_ff && b == 0xFF) || (eat_blank && (b == b' ' || b == b'\t'))
+                            {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        let next = avail.get(k).copied();
+                        let reached_end = k == avail.len();
+                        if k > 0 {
+                            buf.extend_from_slice(&avail[..k]);
+                            con.consume(k);
+                        }
+                        if reached_end {
+                            continue;
+                        }
+                        if let Some(next) = next
+                            && (next as c_int == self.sepchar || next == b'\n')
+                            && !(is_text_ff && next >= 0x80)
+                            && Some(next as c_int) != self.comchar
+                            && !(self.escapes && next == b'\\')
+                        {
+                            con.consume(1);
+                            filled = next as c_int;
+                            break 'done;
+                        }
+                    }
                     c = self.scanchar(false, con)?;
                     if c == self.sepchar || c == nl || c == cr || c == R_EOF {
                         break;
@@ -937,6 +980,24 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
     let ours = our_fgetc(cx);
     let utf8locale = cx.locale().utf8;
+    let mut stop_sep = [false; 256];
+    stop_sep[0] = true;
+    stop_sep[b'\n' as usize] = true;
+    stop_sep[b'\r' as usize] = true;
+    if let Ok(b) = u8::try_from(sepchar) {
+        stop_sep[b as usize] = true;
+    }
+    if let Some(cc) = comchar
+        && let Ok(b) = u8::try_from(cc)
+    {
+        stop_sep[b as usize] = true;
+    }
+    if escapes != 0 {
+        stop_sep[b'\\' as usize] = true;
+    }
+    for &q in &quoteset {
+        stop_sep[q as usize] = true;
+    }
     let mut d = Local {
         na_strings: &na_strings,
         sepchar,
@@ -952,6 +1013,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         utf8locale,
         warnings: Vec::new(),
         scratch: Vec::with_capacity(64),
+        stop_sep,
     };
     let p = Params {
         nskip,
@@ -1029,57 +1091,77 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     } else {
         Encoding::Native
     };
-    cx.build(out, |cx| match &read {
-        Read::Vector(col) => colvec(cx, col, enc),
-        Read::Frame(cols, _) => {
-            let mut l = cx.alloc_vector::<Ref<'_>>(cols.len())?;
-            for (i, c) in cols.iter().enumerate() {
-                l.set(i, colvec(cx, c, enc)?);
+    match &read {
+        Read::Vector(ColData::Str(items)) => fill_strvec(cx, out, items, enc),
+        Read::Vector(col) => cx.build(out, |cx| colvec(cx, col)),
+        Read::Frame(cols, _) => cx.scope(|cx, s| {
+            let mut built = Vec::with_capacity(cols.len());
+            for c in cols {
+                let r = s.capture(cx, |cx, o| match c {
+                    ColData::Str(items) => fill_strvec(cx, o, items, enc),
+                    _ => cx.build(o, |cx| colvec(cx, c)),
+                })?;
+                built.push(r);
             }
-            // setAttrib(ans, R_NamesSymbol, getAttrib(what, R_NamesSymbol))
-            if let Some(nm) = robigo_rtbuiltins::attrib::names(args.get(cx, 1)) {
-                let mut a = robigo_rtbuiltins::attrib::Attrs::new();
-                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Names), value: nm });
-                a.apply(cx, &mut l)?;
+            cx.build(out, |cx| {
+                let mut l = cx.alloc_vector::<Ref<'_>>(built.len())?;
+                for (i, r) in built.iter().enumerate() {
+                    l.set(i, r.bind(cx));
+                }
+                // setAttrib(ans, R_NamesSymbol, getAttrib(what, R_NamesSymbol))
+                if let Some(nm) = robigo_rtbuiltins::attrib::names(args.get(cx, 1)) {
+                    let mut a = robigo_rtbuiltins::attrib::Attrs::new();
+                    a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Names), value: nm });
+                    a.apply(cx, &mut l)?;
+                }
+                Ok(l.finish().into())
+            })
+        }),
+    }
+}
+
+/// Fill a character vector of `items` (`len == u32::MAX`: NA), marked `enc`,
+/// via `cx.fill_strings` so GC pauses resume in place instead of restarting.
+fn fill_strvec(cx: &mut Cx, out: Out<'_>, col: &StrCol, enc: Encoding) -> RResult<()> {
+    cx.fill_strings(out, col.spans.len(), |cx, fill| {
+        let mut last_slice: &[u8] = &[];
+        let mut last_char: Option<Char<'_>> = None;
+        for i in fill.start()..col.spans.len() {
+            let (start, len) = col.spans[i];
+            let res = if len == u32::MAX {
+                Ok(cx.na_string())
+            } else {
+                let s = &col.data[start..start + len as usize];
+                if let Some(prev) = last_char
+                    && s == last_slice
+                {
+                    Ok(prev)
+                } else {
+                    match cx.mk_char(s, enc) {
+                        Ok(c) => {
+                            last_slice = s;
+                            last_char = Some(c);
+                            Ok(c)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            if fill.put(i, res)? {
+                return Ok(Ok(()));
             }
-            Ok(l.finish().into())
         }
+        Ok(Ok(()))
     })
 }
 
-fn colvec<'g>(cx: &'g Cx, col: &ColData, enc: Encoding) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
+fn colvec<'g>(cx: &'g Cx, col: &ColData) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     match col {
-        ColData::Str(items) => strvec(cx, items, enc),
+        ColData::Str(_) => unreachable!("handled by fill_strvec"),
         ColData::Real(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Int(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Lgl(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Cplx(v) => Ok(cx.alloc_copy(v)?.finish().into()),
         ColData::Nil => Ok(cx.nil()),
     }
-}
-
-/// A character vector of `items` (len == u32::MAX: NA), marked `enc`.
-fn strvec<'g>(cx: &'g Cx, col: &StrCol, enc: Encoding) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
-    let mut v = cx.alloc_vector::<Char<'g>>(col.spans.len())?;
-    let mut last_slice: &[u8] = &[];
-    let mut last_char: Option<Char<'g>> = None;
-    for (i, &(start, len)) in col.spans.iter().enumerate() {
-        let ch = if len == u32::MAX {
-            cx.na_string()
-        } else {
-            let s = &col.data[start..start + len as usize];
-            if let Some(prev) = last_char
-                && s == last_slice
-            {
-                prev
-            } else {
-                let c = cx.mk_char(s, enc)?;
-                last_slice = s;
-                last_char = Some(c);
-                c
-            }
-        };
-        v.set(i, ch);
-    }
-    Ok(v.finish().into())
 }

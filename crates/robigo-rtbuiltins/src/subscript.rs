@@ -604,11 +604,36 @@ pub(crate) fn logical_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
         return Ok(Vec::new());
     }
     let nmax = ns.max(nx);
+    if ns == 1 {
+        let v = ps[0];
+        if v == 0 {
+            return Ok(Vec::new());
+        }
+        if v == NA_INTEGER {
+            return Ok(vec![NA_IDX; nmax]);
+        }
+        return Ok((1..=nmax as i64).collect());
+    }
+    if ns == nmax {
+        let cnt = ps.iter().filter(|&&v| v != 0).count();
+        let mut out = Vec::with_capacity(cnt);
+        for (i, &v) in ps.iter().enumerate() {
+            if v != 0 {
+                out.push(if v == NA_INTEGER { NA_IDX } else { i as i64 + 1 });
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
+    let mut j = 0usize;
     for i in 0..nmax {
-        let v = ps[i % ns];
+        let v = ps[j];
         if v != 0 {
             out.push(if v == NA_INTEGER { NA_IDX } else { i as i64 + 1 });
+        }
+        j += 1;
+        if j == ns {
+            j = 0;
         }
     }
     Ok(out)

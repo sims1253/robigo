@@ -676,6 +676,95 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error(&format!("First arg is type '{t}', not yet supported")));
         }
     }
+    // Fast path: single integer/logical key without group return or NA dropping.
+    // Avoids allocating `o: Vec<u32>` and `keys: Vec<u64>` by scanning `&[i32]`
+    // directly and writing 1-based indices straight into the output INTSXP.
+    if nkeys == 1
+        && !ret_grp
+        && nalast != 0
+        && matches!(x0.sexptype(), INTSXP | LGLSXP)
+        && let Some(xs) = x0.as_ints()
+    {
+        if n == 0 {
+            return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
+        }
+        let order = if decreasing[0] != 0 { -1 } else { 1 };
+        let (mut lo, mut hi, mut has_na) = (i32::MAX, i32::MIN, false);
+        for &v in xs {
+            if v == NA_INTEGER {
+                has_na = true;
+            } else {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !has_na {
+            let (mut asc, mut desc) = (true, n >= 2);
+            for w in xs.windows(2) {
+                asc &= w[1] >= w[0];
+                desc &= w[1] < w[0];
+                if !(asc || desc) {
+                    break;
+                }
+            }
+            if (order > 0 && asc) || (order < 0 && desc) {
+                return cx.build(out, |cx| {
+                    let mut v = cx.alloc_vector::<i32>(n)?;
+                    for (i, slot) in v.as_mut_slice().iter_mut().enumerate() {
+                        *slot = i as i32 + 1;
+                    }
+                    Ok(v.finish().into())
+                });
+            }
+            if (order > 0 && desc) || (order < 0 && asc && xs.windows(2).all(|w| w[1] > w[0])) {
+                return cx.build(out, |cx| {
+                    let mut v = cx.alloc_vector::<i32>(n)?;
+                    for (i, slot) in v.as_mut_slice().iter_mut().enumerate() {
+                        *slot = (n - i) as i32;
+                    }
+                    Ok(v.finish().into())
+                });
+            }
+            let range = (hi as i64 - lo as i64) as u64;
+            if range < 100_000 && range as usize <= n {
+                let rlen = range as usize + 1;
+                let mut count = vec![0u32; rlen];
+                if order > 0 {
+                    for &v in xs {
+                        count[(v as i64 - lo as i64) as usize] += 1;
+                    }
+                } else {
+                    for &v in xs {
+                        count[(hi as i64 - v as i64) as usize] += 1;
+                    }
+                }
+                let mut sum = 0u32;
+                for c in count.iter_mut() {
+                    sum += *c;
+                    *c = sum;
+                }
+                return cx.build(out, |cx| {
+                    let mut out_v = cx.alloc_vector::<i32>(n)?;
+                    let dst = out_v.as_mut_slice();
+                    let xs = args.get(cx, 4).as_ints().unwrap();
+                    if order > 0 {
+                        for (i, &v) in xs.iter().enumerate().rev() {
+                            let p = &mut count[(v as i64 - lo as i64) as usize];
+                            *p -= 1;
+                            dst[*p as usize] = i as i32 + 1;
+                        }
+                    } else {
+                        for (i, &v) in xs.iter().enumerate().rev() {
+                            let p = &mut count[(hi as i64 - v as i64) as usize];
+                            *p -= 1;
+                            dst[*p as usize] = i as i32 + 1;
+                        }
+                    }
+                    Ok(out_v.finish().into())
+                });
+            }
+        }
+    }
     let na = cx.na_string();
     let mut o: Vec<u32> = (0..n as u32).collect();
     let mut drop: Vec<bool> = if nalast == 0 { vec![false; n] } else { Vec::new() };

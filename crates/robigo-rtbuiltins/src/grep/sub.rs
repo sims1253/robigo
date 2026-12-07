@@ -3,7 +3,7 @@
 
 use super::{
     Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old, mark_known,
-    mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec, tre_fail,
+    mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec_with, tre_fail,
     utf8_valid, utf8clen, wide_utf8, wtrans,
 };
 use crate::attrib::{self, Attrs};
@@ -254,6 +254,7 @@ fn substitute(
         }
     };
     let mut ans = Vec::with_capacity(xs.len());
+    let mut tre_scratch = tre::ExecScratch::default();
     for (i, &xi) in xs.iter().enumerate() {
         // NA pattern was handled above
         if xi == na {
@@ -265,7 +266,7 @@ fn substitute(
                 return Err(Fail::Error(format!("input string {} is invalid", i + 1)));
             };
             let ascii_texti = xi.is_ascii();
-            tre_sub(re, &ws, wrep, global, i, false, rep)?.map(|(mut buf, offset)| {
+            tre_sub(re, &ws, wrep, global, i, false, rep, &mut tre_scratch)?.map(|(mut buf, offset)| {
                 buf.extend_from_slice(&ws[offset..]);
                 let len = buf.len();
                 Elt::Str(wide_utf8(&buf, len, *ascii_patrep && ascii_texti), Encoding::Utf8)
@@ -290,7 +291,7 @@ fn substitute(
                     fixed_sub(spat, srep, &s, global, use_bytes, use_utf8, loc)?
                 }
                 Matcher::Perl(re, srep) => perl_sub(re, srep, &s, global, use_utf8, i, loc, rep)?,
-                Matcher::TreBytes(re, srep) => tre_sub(re, &s, srep, global, i, true, rep)?,
+                Matcher::TreBytes(re, srep) => tre_sub(re, &s, srep, global, i, true, rep, &mut tre_scratch)?,
                 Matcher::TreWide(..) => unreachable!(),
             };
             done.map(|(mut buf, offset)| {
@@ -503,6 +504,7 @@ fn fixed_sub(
 /// starts, or `None` without a match. Only the bytes loop reports
 /// REG_ESPACE (`espace`).
 // R: grep.c:do_gsub (!fixed_opt && !perl_opt)
+#[allow(clippy::too_many_arguments)]
 fn tre_sub<T: Unit>(
     re: &Regex,
     s: &[T],
@@ -511,6 +513,7 @@ fn tre_sub<T: Unit>(
     i: usize,
     espace: bool,
     rep: &mut Report,
+    scratch: &mut tre::ExecScratch,
 ) -> Result<Option<(Vec<T>, usize)>, Fail> {
     let ns = s.len();
     let maxrep = buffer_init(srep.len(), ns, count_subs(srep), global)?;
@@ -518,7 +521,7 @@ fn tre_sub<T: Unit>(
     let (mut offset, mut nmatch, mut eflags, mut last_end) = (0usize, 0usize, 0, -1i64);
     let mut regmatch = [Match::UNSET; 10];
     let rc = loop {
-        match tre_exec(re, T::subj(&s[offset..]), &mut regmatch, eflags)? {
+        match tre_exec_with(re, T::subj(&s[offset..]), &mut regmatch, eflags, scratch)? {
             Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(st) => break Err(st),

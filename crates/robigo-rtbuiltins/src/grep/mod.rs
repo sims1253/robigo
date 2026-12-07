@@ -442,6 +442,25 @@ pub(crate) fn tre_exec(
     }
 }
 
+/// Like [`tre_exec`], reusing `scratch` across repeated matches.
+pub(crate) fn tre_exec_with(
+    re: &Regex,
+    s: Subj<'_>,
+    pm: &mut [Match],
+    eflags: i32,
+    scratch: &mut tre::ExecScratch,
+) -> Result<Result<bool, tre::Status>, Fail> {
+    let r = match s {
+        Subj::Bytes(b) => re.exec_bytes_with(b, pm, eflags, scratch),
+        Subj::Wide(w) => re.exec_wide_with(w, pm, eflags, scratch),
+    };
+    match r {
+        Ok(m) => Ok(Ok(m)),
+        Err(tre::Error::Status(st)) => Ok(Err(st)),
+        Err(e) => Err(exec_fail(e)),
+    }
+}
+
 /// An input string for TRE's wide matching, or `None` after its warnings.
 pub(crate) fn wide_input(c: Char<'_>, i: usize, loc: Locale, rep: &mut Report) -> Option<Vec<i32>> {
     let w = wtrans(c, loc, rep);

@@ -759,8 +759,9 @@ pub(super) fn modelmatrix(
         jstart = jnext;
     }
 
-    let x = alloc_matrix_real(cx, s, n, nc)?;
-    write_real_vec(cx, x, &rx);
+    let x = alloc_real_copy(cx, s, &rx)?;
+    let dim = alloc_int_copy(cx, s, &[n as i32, nc as i32])?;
+    set_attrib(cx, x, b"dim", dim)?;
     let tnames = alloc_list(cx, s, 2)?;
     set_vec_elt(cx, tnames, 0, rnames)?;
     set_vec_elt(cx, tnames, 1, xnames)?;

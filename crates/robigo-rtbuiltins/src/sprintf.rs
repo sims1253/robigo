@@ -63,6 +63,225 @@ fn conv_diag<'r>(
     Ok(())
 }
 
+/// Pre-parsed format component for `nfmt == 1` ASCII fast path (rows `1..maxlen`).
+enum CompiledPart {
+    Lit(Vec<u8>),
+    Int { arg: usize, spec: Spec, na_spec: Spec },
+    Lgl { arg: usize, spec: Spec, na_spec: Spec },
+    Real { arg: usize, spec: Spec, raw_fmt: Vec<u8> },
+    StrPlain { arg: usize },
+    StrSpec { arg: usize, spec: Spec },
+}
+
+/// Try to compile a single ASCII format string (without `*` widths) once after
+/// row 0 has finished coercions, so rows `1..maxlen` skip re-parsing the format
+/// string, `row_use_utf8`, `tr_cow`, `checkfmt`, and `Spec::parse`.
+fn try_compile_fmt(cx: &Cx, fmt_arg: Root<'_>, a: &[Root<'_>]) -> Option<Vec<CompiledPart>> {
+    let fc = fmt_arg.bind(cx).as_vector::<Char<'_>>()?.get(0);
+    if !fc.is_ascii() || fc.bytes().len() > MAXLINE {
+        return None;
+    }
+    // Require all string arguments to be ASCII so `use_utf8` is always false
+    // and `c.bytes()` needs no translation.
+    for r in a {
+        if let View::Str(v) = r.bind(cx).view() {
+            let s = v.as_slice()?;
+            if !s.iter().all(|c| c.is_ascii()) {
+                return None;
+            }
+        }
+    }
+    let format = fc.bytes();
+    let n = format.len();
+    let nargs = a.len();
+    let mut parts = Vec::new();
+    let mut cnt = 0usize;
+    let mut cur = 0usize;
+    let mut fmt_buf = Vec::new();
+    while cur < n {
+        let cf = &format[cur..];
+        if format[cur] != b'%' {
+            let chunk = cf.iter().position(|&c| c == b'%').unwrap_or(cf.len());
+            parts.push(CompiledPart::Lit(cf[..chunk].to_vec()));
+            cur += chunk;
+            continue;
+        }
+        if cur < n - 1 && format[cur + 1] == b'%' {
+            parts.push(CompiledPart::Lit(vec![b'%']));
+            cur += 2;
+            continue;
+        }
+        let chunk = cf[1..].iter().position(|c| b"diosfeEgGxXaA".contains(c)).unwrap_or(cf.len() - 1) + 2;
+        if cur + chunk > n {
+            return None;
+        }
+        fmt_buf.clear();
+        fmt_buf.extend_from_slice(&cf[..chunk]);
+        cur += chunk;
+        let nthis = strip_arg_index(&mut fmt_buf, 0, nargs).ok()?;
+        if fmt_buf.contains(&b'*') {
+            return None;
+        }
+        if fmt_buf.last() == Some(&b'%') {
+            parts.push(CompiledPart::Lit(fmt_buf.clone()));
+            continue;
+        }
+        let k = match nthis {
+            Some(k) => k,
+            None => {
+                if cnt >= nargs {
+                    return None;
+                }
+                cnt += 1;
+                cnt - 1
+            }
+        };
+        let spec = Spec::parse(&fmt_buf)?;
+        match a[k].bind(cx).view() {
+            View::Int(_) => {
+                if checkfmt(&fmt_buf, b"dioxX") {
+                    return None;
+                }
+                let mut na_fmt = fmt_buf.clone();
+                *na_fmt.last_mut()? = b's';
+                let na_spec = Spec::parse(&na_fmt)?;
+                parts.push(CompiledPart::Int { arg: k, spec, na_spec });
+            }
+            View::Lgl(_) => {
+                if checkfmt(&fmt_buf, b"di") {
+                    return None;
+                }
+                let mut na_fmt = fmt_buf.clone();
+                *na_fmt.last_mut()? = b's';
+                let na_spec = Spec::parse(&na_fmt)?;
+                parts.push(CompiledPart::Lgl { arg: k, spec, na_spec });
+            }
+            View::Real(_) => {
+                if checkfmt(&fmt_buf, b"aAfeEgG") {
+                    return None;
+                }
+                parts.push(CompiledPart::Real { arg: k, spec, raw_fmt: fmt_buf.clone() });
+            }
+            View::Str(_) => {
+                if checkfmt(&fmt_buf, b"s") {
+                    return None;
+                }
+                if fmt_buf.get(1) == Some(&b's') {
+                    parts.push(CompiledPart::StrPlain { arg: k });
+                } else {
+                    parts.push(CompiledPart::StrSpec { arg: k, spec });
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
+/// Format row `ns >= 1` using a pre-compiled ASCII format.
+fn format_compiled_row<'r>(
+    cx: &Cx,
+    parts: &[CompiledPart],
+    a: &[Root<'_>],
+    lens: &[usize],
+    ns: usize,
+    bufs: &mut RowBufs,
+) -> Result<usize, (Diag<'r>, usize)> {
+    bufs.output.clear();
+    let mut row_trunc_warns = 0usize;
+    let push_bit = |out: &mut Vec<u8>, bit: &[u8]| -> Result<(), Diag<'r>> {
+        if bit.len() > MAXLINE {
+            return Err(Diag::error(format!(
+                "required resulting string length {} is greater than maximal {}",
+                bit.len(),
+                MAXLINE
+            )));
+        }
+        out.extend_from_slice(bit);
+        Ok(())
+    };
+    for part in parts {
+        match part {
+            CompiledPart::Lit(b) => bufs.output.extend_from_slice(b),
+            CompiledPart::Int { arg, spec, na_spec } => {
+                let v = a[*arg].bind(cx).as_vector::<i32>().unwrap();
+                let x = v.get(if lens[*arg] == 1 { 0 } else { ns % lens[*arg] });
+                bufs.bit.clear();
+                if x == i32::MIN {
+                    na_spec.string(&mut bufs.bit, b"NA");
+                } else {
+                    spec.int(&mut bufs.bit, x);
+                }
+                push_bit(&mut bufs.output, &bufs.bit).map_err(|d| (d, row_trunc_warns))?;
+            }
+            CompiledPart::Lgl { arg, spec, na_spec } => {
+                let v = a[*arg].bind(cx).as_vector::<robigo_rtcore::Lgl>().unwrap();
+                let x = v.get(if lens[*arg] == 1 { 0 } else { ns % lens[*arg] }).0;
+                bufs.bit.clear();
+                if x == i32::MIN {
+                    na_spec.string(&mut bufs.bit, b"NA");
+                } else {
+                    spec.int(&mut bufs.bit, x);
+                }
+                push_bit(&mut bufs.output, &bufs.bit).map_err(|d| (d, row_trunc_warns))?;
+            }
+            CompiledPart::Real { arg, spec, raw_fmt } => {
+                let v = a[*arg].bind(cx).as_vector::<f64>().unwrap();
+                let x = v.get(if lens[*arg] == 1 { 0 } else { ns % lens[*arg] });
+                if x.is_finite() {
+                    bufs.bit.clear();
+                    spec.double(&mut bufs.bit, x);
+                    push_bit(&mut bufs.output, &bufs.bit).map_err(|d| (d, row_trunc_warns))?;
+                } else {
+                    bufs.fmtp.clear();
+                    bufs.fmtp.extend_from_slice(raw_fmt);
+                    match bufs.fmtp.iter().position(|&ch| ch == b'.') {
+                        Some(p) => {
+                            bufs.fmtp.truncate(p);
+                            bufs.fmtp.push(b's');
+                        }
+                        None => *bufs.fmtp.last_mut().unwrap() = b's',
+                    }
+                    let has = |ch: u8| bufs.fmtp.contains(&ch);
+                    let txt: &[u8] = if robigo_text::is_na(x) {
+                        if has(b' ') { b" NA" } else { b"NA" }
+                    } else if x.is_nan() {
+                        if has(b' ') { b" NaN" } else { b"NaN" }
+                    } else if x > 0.0 {
+                        if has(b'+') {
+                            b"+Inf"
+                        } else if has(b' ') {
+                            b" Inf"
+                        } else {
+                            b"Inf"
+                        }
+                    } else {
+                        b"-Inf"
+                    };
+                    conv_diag(&mut bufs.output, &mut bufs.bit, &bufs.fmtp, |sp, o| sp.string(o, txt))
+                        .map_err(|d| (d, row_trunc_warns))?;
+                }
+            }
+            CompiledPart::StrPlain { arg } => {
+                let v = a[*arg].bind(cx).as_vector::<Char<'_>>().unwrap();
+                let c = v.get(if lens[*arg] == 1 { 0 } else { ns % lens[*arg] });
+                bufs.output.extend_from_slice(c.bytes());
+            }
+            CompiledPart::StrSpec { arg, spec } => {
+                let v = a[*arg].bind(cx).as_vector::<Char<'_>>().unwrap();
+                let ss = v.get(if lens[*arg] == 1 { 0 } else { ns % lens[*arg] }).bytes();
+                if ss.len() > MAXLINE {
+                    row_trunc_warns += 1;
+                }
+                bufs.bit.clear();
+                spec.string(&mut bufs.bit, ss);
+                push_bit(&mut bufs.output, &bufs.bit).map_err(|d| (d, row_trunc_warns))?;
+            }
+        }
+    }
+    Ok(row_trunc_warns)
+}
+
 /// Scratch buffers reused across rows of `do_sprintf`'s `fill_strings` loop.
 struct RowBufs {
     output: Vec<u8>,
@@ -563,6 +782,7 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
 
         // Rows 0..maxlen into `out` via `Cx::fill_strings` so collections run
         // between elements (E4).
+        let compiled = if nfmt == 1 && maxlen > 1 { try_compile_fmt(cx, fmt_arg, &a) } else { None };
         let mut trunc_warns = 0usize;
         cx.fill_strings(out, maxlen, |cx, fill| {
             let mut ns = fill.start();
@@ -574,7 +794,11 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
                 ns = 1;
             }
             while ns < maxlen {
-                match format_row_n(cx, call, fmt_arg, nfmt, &a, &lens, &mut used, ns, &mut bufs) {
+                let row = match &compiled {
+                    Some(parts) => format_compiled_row(cx, parts, &a, &lens, ns, &mut bufs).map(|w| (false, w)),
+                    None => format_row_n(cx, call, fmt_arg, nfmt, &a, &lens, &mut used, ns, &mut bufs),
+                };
+                match row {
                     Ok((use_utf8, row_warns)) => {
                         let enc = if use_utf8 { Encoding::Utf8 } else { Encoding::Native };
                         let stop = fill.put(ns, mk_char_checked(cx, &bufs.output, enc))?;
