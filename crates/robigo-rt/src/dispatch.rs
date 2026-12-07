@@ -379,31 +379,43 @@ fn sig_key(generic: &[u8], class: &[u8]) -> u32 {
 /// The ways of a set of [`Assoc`].
 const WAYS: usize = 4;
 
-/// A set-associative store of a few entries: `sets` sets of [`WAYS`]
+/// A set-associative store of a few entries: up to `max_sets` sets of [`WAYS`]
 /// entries, an entry's set picked by its key (a symbol's id, a hash: never
 /// an address, g3.md §5.3), and the least recently used entry of a full
 /// set the one an entry put there replaces. A lookup scans one set.
+///
+/// Backing storage is allocated lazily on the first [`Assoc::put`] with a
+/// small initial table (`min(max_sets, 4)` sets) and doubles up to `max_sets`
+/// when a set fills, keeping startup heap allocation minimal.
 pub struct Assoc<E> {
-    /// The ways, set by set; each with the clock of its last use.
-    ways: Vec<Option<(E, std::cell::Cell<u32>)>>,
+    /// The ways, set by set; each with its key and the clock of its last use.
+    ways: Vec<Option<(u32, E, std::cell::Cell<u32>)>>,
     sets: usize,
+    max_sets: usize,
     clock: std::cell::Cell<u32>,
 }
 
 impl<E> Assoc<E> {
-    /// `sets` sets (a power of two). Backing storage is allocated lazily on the
-    /// first [`Assoc::put`] so unused memos cost zero heap bytes at startup.
+    /// Up to `sets` sets (a power of two). Backing storage is allocated lazily
+    /// on the first [`Assoc::put`] and grows by doubling up to `sets`.
     pub fn new(sets: usize) -> Assoc<E> {
         assert!(sets.is_power_of_two(), "robigo: a memo's sets are a power of two");
-        Assoc { ways: Vec::new(), sets, clock: std::cell::Cell::new(0) }
+        Assoc { ways: Vec::new(), sets: 0, max_sets: sets, clock: std::cell::Cell::new(0) }
+    }
+
+    #[inline(always)]
+    fn set_for(sets: usize, key: u32) -> std::ops::Range<usize> {
+        let h = key.wrapping_mul(0x9e37_79b9) as usize;
+        let s = (h >> (32 - sets.trailing_zeros())) & (sets - 1);
+        s * WAYS..(s + 1) * WAYS
     }
 
     /// The ways of the set of `key`. The key is spread first (Fibonacci
     /// hashing), so dense keys, such as symbols' ids, fill every set.
+    #[cfg(test)]
     fn set(&self, key: u32) -> std::ops::Range<usize> {
-        let h = key.wrapping_mul(0x9e37_79b9) as usize;
-        let s = (h >> (32 - self.sets.trailing_zeros())) & (self.sets - 1);
-        s * WAYS..(s + 1) * WAYS
+        let sets = if self.ways.is_empty() { self.max_sets } else { self.sets };
+        Self::set_for(sets, key)
     }
 
     fn tick(&self) -> u32 {
@@ -412,36 +424,59 @@ impl<E> Assoc<E> {
         c
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_sets = if self.sets == 0 { self.max_sets.min(4) } else { (self.sets * 2).min(self.max_sets) };
+        let mut new_ways: Vec<Option<(u32, E, std::cell::Cell<u32>)>> = (0..new_sets * WAYS).map(|_| None).collect();
+        for item in self.ways.drain(..).flatten() {
+            let r = Self::set_for(new_sets, item.0);
+            let slot = new_ways[r].iter_mut().find(|w| w.is_none()).expect("doubling preserves set capacity");
+            *slot = Some(item);
+        }
+        self.ways = new_ways;
+        self.sets = new_sets;
+    }
+
     /// The entry of `key`'s set that `hit` accepts, marked used.
     pub fn get(&self, key: u32, hit: impl Fn(&E) -> bool) -> Option<&E> {
         if self.ways.is_empty() {
             return None;
         }
-        let r = self.set(key);
-        let (e, used) = self.ways[r].iter().flatten().find(|(e, _)| hit(e))?;
+        let r = Self::set_for(self.sets, key);
+        let (_, e, used) = self.ways[r].iter().flatten().find(|(_, e, _)| hit(e))?;
         used.set(self.tick());
         Some(e)
     }
 
     /// Put `entry` in `key`'s set, in the way of the entry `same` accepts
-    /// if there is one, else an empty way, else the least recently used;
-    /// the entry it replaces is returned.
+    /// if there is one, else an empty way (growing up to `max_sets` before
+    /// evicting), else the least recently used; the entry it replaces is
+    /// returned.
     pub fn put(&mut self, key: u32, entry: E, same: impl Fn(&E) -> bool) -> Option<E> {
         if self.ways.is_empty() {
-            self.ways = (0..self.sets * WAYS).map(|_| None).collect();
+            self.grow();
         }
-        let r = self.set(key);
         let now = self.tick();
-        let ways = &mut self.ways[r];
-        let i = ways
-            .iter()
-            .position(|w| w.as_ref().is_some_and(|(e, _)| same(e)))
-            .or_else(|| ways.iter().position(Option::is_none))
-            .unwrap_or_else(|| {
-                // the least recently used: the oldest by the wrapping clock
-                (0..WAYS).max_by_key(|&i| ways[i].as_ref().map_or(0, |(_, u)| now.wrapping_sub(u.get()))).unwrap()
-            });
-        ways[i].replace((entry, std::cell::Cell::new(now))).map(|(e, _)| e)
+        loop {
+            let r = Self::set_for(self.sets, key);
+            let ways = &mut self.ways[r];
+            if let Some(i) = ways
+                .iter()
+                .position(|w| w.as_ref().is_some_and(|(_, e, _)| same(e)))
+                .or_else(|| ways.iter().position(Option::is_none))
+            {
+                return ways[i].replace((key, entry, std::cell::Cell::new(now))).map(|(_, e, _)| e);
+            }
+            if self.sets < self.max_sets {
+                self.grow();
+                continue;
+            }
+            // the least recently used: the oldest by the wrapping clock
+            let i =
+                (0..WAYS).max_by_key(|&i| ways[i].as_ref().map_or(0, |(_, _, u)| now.wrapping_sub(u.get()))).unwrap();
+            return ways[i].replace((key, entry, std::cell::Cell::new(now))).map(|(_, e, _)| e);
+        }
     }
 }
 
@@ -1641,7 +1676,20 @@ fn search_methods<'s>(
             let found = if let Some(f) = fast {
                 Ok(f)
             } else {
-                match quick_search_proof(cx, &e.methods, Some(&e.shapes), callrho.bind(cx), defrho.bind(cx), true) {
+                let h = e.hits.get();
+                let build_proof = h >= 2;
+                if !build_proof {
+                    e.hits.set(h + 1);
+                }
+                match quick_search_proof(
+                    cx,
+                    &e.methods,
+                    Some(&e.shapes),
+                    callrho.bind(cx),
+                    defrho.bind(cx),
+                    true,
+                    build_proof,
+                ) {
                     Some((f, proof)) => {
                         if let Some(new_r) = proof {
                             old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
@@ -1785,12 +1833,12 @@ fn quick_search<'g>(
     callrho: Ref<'g>,
     defrho: Ref<'g>,
 ) -> Option<Option<(usize, Ref<'g>, Sexp)>> {
-    quick_search_proof(cx, methods, shapes, callrho, defrho, true).map(|(hit, _)| hit)
+    quick_search_proof(cx, methods, shapes, callrho, defrho, true, false).map(|(hit, _)| hit)
 }
 
 /// Like [`quick_search`], also building a [`ResolvedDispatch`] proof when
-/// no un-skipped local frames lie below `top` and all checked `MethodMemo`
-/// entries are safely cacheable as a single check.
+/// `build_proof` is set, no un-skipped local frames lie below `top`, and all
+/// checked `MethodMemo` entries are safely cacheable as a single check.
 #[allow(clippy::type_complexity)]
 fn quick_search_proof<'g>(
     cx: &'g Cx,
@@ -1799,6 +1847,7 @@ fn quick_search_proof<'g>(
     callrho: Ref<'g>,
     defrho: Ref<'g>,
     check_sort_list: bool,
+    build_proof: bool,
 ) -> Option<(Option<(usize, Ref<'g>, Sexp)>, Option<ResolvedDispatch>)> {
     // R_LookupMethod's checks: anything else is the full search's to report
     if callrho.sexptype() != ENVSXP {
@@ -1830,7 +1879,7 @@ fn quick_search_proof<'g>(
         env = enclos(cx, env);
     }
     let mut table = TableNow::new(def);
-    let can_cache = n == 0 && shapes.is_some();
+    let can_cache = build_proof && n == 0 && shapes.is_some();
     let mut all_skipped_nowhere = true;
     let mut first_nowhere: Option<MethodProof> = None;
     'methods: for (i, &m) in methods.iter().enumerate() {
@@ -2054,6 +2103,7 @@ fn dispatch_methods<'s>(
         methods: methods.clone(),
         shapes: std::cell::RefCell::new(Vec::new()),
         resolved: std::cell::RefCell::new(None),
+        hits: std::cell::Cell::new(0),
     };
     let old = {
         let st = prims::state(cx).cond.clone();
@@ -2092,6 +2142,8 @@ pub struct DispatchEntry {
     shapes: std::cell::RefCell<Vec<Global>>,
     /// Last resolved lookup validated by version boxes ([`resolved_hit`]).
     resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
+    /// Saturated hit counter; `resolved` is only allocated once a site is warm.
+    hits: std::cell::Cell<u8>,
 }
 
 /// The memo of usemethod's methods.
@@ -3622,13 +3674,14 @@ pub struct GroupEntry {
     hash: u32,
     generic: &'static str,
     group: &'static str,
-    generic_char: Global,
-    group_char: Global,
+    generic_char: Option<Global>,
+    group_char: Option<Global>,
     klass: Global,
     methods: Vec<Option<Sexp>>,
     complete: bool,
     shapes: std::cell::RefCell<Vec<Global>>,
     resolved: std::cell::RefCell<Option<Box<ResolvedDispatch>>>,
+    hits: std::cell::Cell<u8>,
 }
 
 /// The memo of `DispatchGroup`'s `findmethod` lookups.
@@ -3724,7 +3777,12 @@ fn findmethod<'s>(
                 let quick = if let Some(f) = fast {
                     Some(f)
                 } else {
-                    quick_search_proof(cx, &e.methods, Some(&e.shapes), rho.bind(cx), base_ns, false).map(
+                    let h = e.hits.get();
+                    let build_proof = h >= 2;
+                    if !build_proof {
+                        e.hits.set(h + 1);
+                    }
+                    quick_search_proof(cx, &e.methods, Some(&e.shapes), rho.bind(cx), base_ns, false, build_proof).map(
                         |(f, proof)| {
                             if let Some(new_r) = proof {
                                 old_resolved = e.resolved.borrow_mut().replace(Box::new(new_r));
@@ -3736,9 +3794,9 @@ fn findmethod<'s>(
                 match quick {
                     Some(Some((idx, sxp, m))) => {
                         let meth = s.root(cx, symref(cx, m));
-                        let gc = s.root(cx, e.generic_char.bind(cx));
-                        let grc = s.root(cx, e.group_char.bind(cx));
-                        Some(Some((meth, sxp, idx % 2 == 1, idx / 2, Some(gc), Some(grc))))
+                        let gc = e.generic_char.as_ref().map(|g| s.root(cx, g.bind(cx)));
+                        let grc = e.group_char.as_ref().map(|g| s.root(cx, g.bind(cx)));
+                        Some(Some((meth, sxp, idx % 2 == 1, idx / 2, gc, grc)))
                     }
                     Some(None) if e.complete => Some(None),
                     _ => None,
@@ -3797,23 +3855,30 @@ fn findmethod<'s>(
             }
             Ok(v.finish().into())
         })?;
-        let gchar = s.out(cx);
-        let gchar_r = gchar.root();
-        cx.build(gchar, |cx| Ok(cx.mk_char(generic.as_bytes(), Encoding::Native)?.as_ref()))?;
-        let grchar = s.out(cx);
-        let grchar_r = grchar.root();
-        cx.build(grchar, |cx| Ok(cx.mk_char(group.as_bytes(), Encoding::Native)?.as_ref()))?;
+        let (generic_char, group_char) = if found.is_some() {
+            let gchar = s.out(cx);
+            let gchar_r = gchar.root();
+            cx.build(gchar, |cx| Ok(cx.mk_char(generic.as_bytes(), Encoding::Native)?.as_ref()))?;
+            let grchar = s.out(cx);
+            let grchar_r = grchar.root();
+            cx.build(grchar, |cx| Ok(cx.mk_char(group.as_bytes(), Encoding::Native)?.as_ref()))?;
+            cached_chars = Some((gchar_r, grchar_r));
+            (Some(cx.global(gchar_r.bind(cx))), Some(cx.global(grchar_r.bind(cx))))
+        } else {
+            (None, None)
+        };
         let entry = GroupEntry {
             hash: key,
             generic,
             group,
-            generic_char: cx.global(gchar_r.bind(cx)),
-            group_char: cx.global(grchar_r.bind(cx)),
+            generic_char,
+            group_char,
             klass: cx.global(copy_r.bind(cx)),
             methods: tried,
             complete: found.is_none(),
             shapes: std::cell::RefCell::new(Vec::new()),
             resolved: std::cell::RefCell::new(None),
+            hits: std::cell::Cell::new(0),
         };
         let old = {
             let st = prims::state(cx).cond.clone();
@@ -3821,8 +3886,12 @@ fn findmethod<'s>(
             memo.0.put(key, entry, |e| e.hash == key && same_group(cx, e, generic, group, klass.bind(cx)))
         };
         if let Some(old) = old {
-            cx.release_global(old.generic_char);
-            cx.release_global(old.group_char);
+            if let Some(g) = old.generic_char {
+                cx.release_global(g);
+            }
+            if let Some(g) = old.group_char {
+                cx.release_global(g);
+            }
             cx.release_global(old.klass);
             for g in old.shapes.into_inner() {
                 cx.release_global(g);
@@ -3831,7 +3900,6 @@ fn findmethod<'s>(
                 r.release(cx);
             }
         }
-        cached_chars = Some((gchar_r, grchar_r));
     }
     match found {
         Some((meth, sxp, is_group, which)) => {
