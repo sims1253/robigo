@@ -5460,7 +5460,14 @@ pub fn do_open(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
     let utf8locale = cx.locale().utf8;
-    if let Err(w) = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))? {
+    let open_res = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+    if open_res.is_ok()
+        && let Some(m) = with_conn(cx, i, |c| c.iconv_err.take())?
+    {
+        let _ = con_destroy(cx, i as usize);
+        return Err(cx.error(&m));
+    }
+    if let Err(w) = open_res {
         if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
             cx.reprintf(msg.as_bytes());
         } else if !w.is_empty() {
@@ -6469,6 +6476,10 @@ pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8]) -> RResult<()> {
     }
     let err = with_conn(cx, n, |c| {
         if c.push_back_len() > 0 {
+            if c.c.pos_push_back > 0 {
+                c.push_back.pop();
+                c.sync_push_back();
+            }
             let (body, nl) = match bytes.strip_suffix(b"\n") {
                 Some(b) => (b, true),
                 None => (bytes, false),

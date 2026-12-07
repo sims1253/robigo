@@ -442,6 +442,11 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
     // R: seq.c:rep3, seq.c:rep4 — read `x` by element so huge compact sequences
     // fail on the output vector's allocation size rather than expanding `x`.
     let m = crate::util::match_args(cx, call, &["x", "times", "length.out", "each", "..."], args)?;
+    for k in [1usize, 2, 3] {
+        if m.formals[k].is_some_and(|i| args.get(cx, i).is_package_altrep()) {
+            return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP argument"));
+        }
+    }
     fn arg<'g>(cx: &'g Cx, m: &crate::util::Matched, args: Args<'_>, k: usize) -> Option<Ref<'g>> {
         m.formals[k].map(|i| args.get(cx, i)).filter(|v| *v != cx.missing_arg())
     }

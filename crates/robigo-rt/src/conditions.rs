@@ -1103,10 +1103,8 @@ fn jump_to_top_ex(
 }
 
 /// `R_GetTracebackOnly(skip)`'s walk: the calls of the function and
-/// builtin records from the innermost out, the first `skip` left out.
-/// GNU R gives a call its record's srcref as an attribute; robigo-rt's
-/// records have none yet (`keep.source` is not honored), and one that has
-/// is refused rather than dropped.
+/// builtin records from the innermost out, the first `skip` left out,
+/// paired with each record's srcref so callers attach it like GNU R.
 // R: errors.c:R_GetTracebackOnly
 fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Vec<(Root<'s>, Root<'s>)>> {
     let mut v = Vec::new();

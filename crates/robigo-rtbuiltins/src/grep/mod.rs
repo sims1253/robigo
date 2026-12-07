@@ -728,7 +728,7 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
         if b == b'\\' && i + 1 < pattern.len() {
             let next = pattern[i + 1];
             class_start = false;
-            if next == b'Q' {
+            if next == b'Q' && !in_class {
                 out.push_str("\\Q");
                 map.push(i);
                 map.push(i + 1);
@@ -760,8 +760,15 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
                 }
                 if j + 1 < pattern.len() {
                     for k in i..=j + 1 {
-                        out.push(pattern[k] as char);
-                        map.push(k);
+                        let bk = pattern[k];
+                        if bk < 0x80 {
+                            out.push(bk as char);
+                            map.push(k);
+                        } else {
+                            let start = out.len();
+                            let _ = write!(out, "\\x{bk:02x}");
+                            map.resize(map.len() + (out.len() - start), k);
+                        }
                     }
                     class_start = false;
                     i = j + 2;

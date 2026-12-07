@@ -270,7 +270,6 @@ impl Collator {
         }
     }
 
-    #[cold]
     #[inline(never)]
     pub fn cmp(&self, a: &[u8], b: &[u8]) -> Result<Ordering, i32> {
         let Ok(la) = i32::try_from(a.len()) else { return Err(1) };
