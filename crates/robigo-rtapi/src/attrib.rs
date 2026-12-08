@@ -800,21 +800,35 @@ entry! {
     /// `Rf_matchE(itable, ix, nmatch, env)`.
     // R: unique.c:matchE
     [4] fn Rf_matchE(itable: Sexp, ix: Sexp, nmatch: c_int, env: Sexp) -> Sexp => |cx, s| {
-        safepoint(cx)?;
-        let nil = s.root(cx, cx.nil());
-        let nm = alloc(cx, s, |cx| {
-            let mut v = cx.alloc_vector::<i32>(1)?;
-            v.as_mut_slice()[0] = nmatch;
-            Ok(v.finish().into())
-        })?;
-        // SAFETY: freshly allocated live INTSXP of this isolate.
-        let nm_root = s.root(cx, unsafe { Ref::from_sexp(nm, cx) });
-        let args = s.args(cx, &[ix.bind(cx), itable.bind(cx), nm_root.bind(cx), nil.bind(cx)], None);
-        let out = s.out(cx);
-        let res = out.root();
-        robigo_rtbuiltins::unique::do_match(cx, nil, args, env, out)?;
-        Ok(res.bind(cx).sexp())
+        match5(cx, s, itable, ix, nmatch, env)
     }
+
+    /// `Rf_match(itable, ix, nmatch)`: `Rf_matchE` in the base environment.
+    // R: unique.c:match
+    [3] fn Rf_match(itable: Sexp, ix: Sexp, nmatch: c_int) -> Sexp => |cx, s| {
+        let base = s.root(cx, cx.base_env());
+        match5(cx, s, itable, ix, nmatch, base)
+    }
+}
+
+/// `match5(itable, ix, nmatch, NULL, env)`: `.Internal(match())` with no
+/// incomparables, `env` the environment of `mtfrm` dispatch.
+// R: unique.c:match5
+fn match5(cx: &mut Cx, s: Scope<'_>, itable: Root<'_>, ix: Root<'_>, nmatch: c_int, env: Root<'_>) -> RResult<Sexp> {
+    safepoint(cx)?;
+    let nil = s.root(cx, cx.nil());
+    let nm = alloc(cx, s, |cx| {
+        let mut v = cx.alloc_vector::<i32>(1)?;
+        v.as_mut_slice()[0] = nmatch;
+        Ok(v.finish().into())
+    })?;
+    // SAFETY: freshly allocated live INTSXP of this isolate.
+    let nm_root = s.root(cx, unsafe { Ref::from_sexp(nm, cx) });
+    let args = s.args(cx, &[ix.bind(cx), itable.bind(cx), nm_root.bind(cx), nil.bind(cx)], None);
+    let out = s.out(cx);
+    let res = out.root();
+    robigo_rtbuiltins::unique::do_match(cx, nil, args, env, out)?;
+    Ok(res.bind(cx).sexp())
 }
 
 /// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
