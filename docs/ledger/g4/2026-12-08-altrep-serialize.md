@@ -43,7 +43,20 @@ Track R3 (nanonext, mirai, mori, future), batch 1.
 - Kept: `CAR(env)` returns the frame snapshot (GNU R's FRAME) and
   `SETCDR(env, x)` sets the enclosure, both used by nanonext.
 
+- Kept: `R_getAttributes` shares `attributes()`'s builder and does GNU R's
+  `R_CheckStack()` for an environment in the C API entry. Not kept: the
+  check in the shared builder, as in GNU R (`do_attributes` calls
+  `R_getAttributes`): rt-bars' `d0-attributes` +1.47% instructions
+  (2,178.1 -> 2,210.1) out of line, +0.60% inlined with a cold check; the
+  cost is the second read of `x`'s type, which the builder's retry
+  closure cannot take over (it cannot signal). `attributes()` stays
+  without the check, as on main (next item).
+
 ## Gaps recorded without a marker
+
+- `attributes(env)` does not check the C stack first, where GNU R's
+  `do_attributes` does (through `R_getAttributes`); as on main. Seen only
+  at C stack exhaustion. Follow-up: a check that costs no second type read.
 
 - `tests/rt/serialize/deferred-string.R`: robigo has no `deferred_string`
   ALTREP class, so `serialize(as.character(1:n))` writes a STRSXP where GNU R
