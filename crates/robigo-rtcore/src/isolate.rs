@@ -1878,7 +1878,12 @@ impl OwnedIsolate {
             let i = iso.as_ref();
             i.core().set_poll_word(NonNull::from(&i.poll));
         }
-        OwnedIsolate { _registration: registration, cx: capability(iso) }
+        let owned = OwnedIsolate { _registration: registration, cx: capability(iso) };
+        // the C API's thread-local names this isolate on its thread between
+        // native calls too (docs/g3.md §11)
+        let cx: &Cx = &owned.cx;
+        crate::capi::adopt_home(cx.cglobals_ptr());
+        owned
     }
 
     /// Give this isolate the process environment's writes (`Sys.setenv`,
@@ -1905,6 +1910,7 @@ impl Drop for OwnedIsolate {
     fn drop(&mut self) {
         // Rf_endEmbeddedR's R_CleanTempDir
         self.cx().clean_temp_dir();
+        crate::capi::release_home(self.cx().cglobals_ptr());
         // SAFETY: made by `Box::leak` in `with_options` and freed once, here.
         // A capability cannot be moved out of its storage (`Cx` is
         // unsized), so this owner's still names its isolate, and every

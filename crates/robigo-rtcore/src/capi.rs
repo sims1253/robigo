@@ -8,7 +8,10 @@
 //! (`capi.c`, initial-exec): every native entry makes it the block of the
 //! isolate whose code it calls and restores the previous one when the code
 //! returns or is left ([`Cx::call_out`]), so several isolates may run on
-//! one thread, one at a time, and on several threads at once.
+//! one thread, one at a time, and on several threads at once. Between
+//! native calls it names the isolate made on the thread ([`adopt_home`]),
+//! so C that interrupts R code there (a signal handler) finds the globals,
+//! as it finds GNU R's.
 //!
 //! The protect stack and `R_VStack` are precise roots; a context saves
 //! their tops when it is pushed and an exit restores them at its stop, as
@@ -307,8 +310,8 @@ fn tls_set(g: *mut CGlobals) {
     CG.set(g)
 }
 
-/// The block of the isolate whose native code runs on this thread (null:
-/// none), the C API's thread-local.
+/// The block of the isolate whose native code runs on this thread, else of
+/// the isolate made on it (null: none), the C API's thread-local.
 #[inline]
 pub fn current() -> *mut CGlobals {
     tls_get()
@@ -329,6 +332,29 @@ pub(crate) fn set_current(g: *mut CGlobals) -> *mut CGlobals {
 pub(crate) fn restore_current(old: *mut CGlobals, now: *mut CGlobals) {
     if old != now {
         tls_set(old);
+    }
+}
+
+/// Make `g` the thread's block between native calls too, if no isolate's
+/// block is there: the isolate made on this thread (an `OwnedIsolate` is
+/// `!Send`, so it stays here). GNU R's globals are valid whenever C runs on
+/// its thread, also in a signal handler that interrupts R code (processx's
+/// SIGCHLD handler reads `R_WeakRefKey`); robigo's are while this thread's
+/// block names the isolate. Returns whether `g` became the thread's block.
+pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
+    if tls_get().is_null() {
+        tls_set(g);
+        true
+    } else {
+        false
+    }
+}
+
+/// Undo [`adopt_home`] when the isolate ends, if the thread's block is
+/// still `g`.
+pub(crate) fn release_home(g: *mut CGlobals) {
+    if tls_get() == g {
+        tls_set(std::ptr::null_mut());
     }
 }
 
