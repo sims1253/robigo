@@ -183,7 +183,10 @@ jobs:
   sweep:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sweep == 'true' }}
-    timeout-minutes: 240
+    # rt-ci's rule: a fresh sweep measured 11.8 min (436 packages, 4 jobs;
+    # docs/ledger/g4/2026-12-08-load-sweep.md), plus the tarballs on a cold
+    # cache, 104 s: 13.6 min, budget ceil(13.6 x 1.2) = 17, timeout 2 x 17
+    timeout-minutes: 34
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.binary.outputs.image }}
