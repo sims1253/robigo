@@ -7,7 +7,7 @@
 //! a stream of its own, never to stderr unless asked (stderr is GNU R's):
 //!
 //! - `1`: the file `robigo-native-trace.<pid>.log` in the working
-//!   directory, where a script's other output (and a core file) goes; the
+//!   directory at start (a relative name is made absolute then), where a script's other output (and a core file) goes; the
 //!   pid keeps two runs, or a run and its forked children's own runs, apart.
 //! - `fd:N`: file descriptor N, already open (`fd:2` for stderr, `fd:3`
 //!   with `3>trace.log` in the shell);
