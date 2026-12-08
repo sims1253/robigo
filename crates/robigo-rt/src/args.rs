@@ -1651,15 +1651,17 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool>(
             // read after it would be this one.
             let f = a.op.bind(cx).sexp();
             let x = f.extra();
-            let c = if x & robigo_heap::extra::closure::JIT_CHECK != 0
-                && (x & robigo_heap::extra::closure::BYTECODE == 0 || f.aux() != code.bind(cx).sexp())
+            let code_sexp = code.bind(cx).sexp();
+            let c = if code_sexp == cx.nil().sexp()
+                || (x & robigo_heap::extra::closure::JIT_CHECK != 0
+                    && (x & robigo_heap::extra::closure::BYTECODE == 0 || f.aux() != code_sexp))
             {
                 match crate::jit::check_in_call(cx, a.op, code, newrho)? {
                     Some(c) => c,
                     None => code.bind(cx).sexp(),
                 }
             } else {
-                code.bind(cx).sexp()
+                code_sexp
             };
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
@@ -2207,15 +2209,32 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     } else {
         0
     };
-    let code = if code.bind(cx).sexp() == nil {
-        let resolved = crate::call::resolve_deferred_closure_code(cx, op, supplied.is_none())?;
-        // SAFETY: a code object of this isolate.
-        s.root(cx, unsafe { Ref::from_sexp(resolved, cx) })
+    let (code, shape) = if code.bind(cx).sexp() == nil {
+        match crate::call::resolve_deferred_closure_code(cx, op, supplied.is_none())? {
+            Some(resolved) => {
+                // SAFETY: a code object of this isolate.
+                let code = s.root(cx, unsafe { Ref::from_sexp(resolved, cx) });
+                // SAFETY: the code's shape, a rooted part of the code object.
+                let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
+                (code, shape)
+            }
+            None => {
+                // Deferred to `check_in_call` inside `function_context_raw`:
+                // build a formals-only shape so no discarded `Eval` code is
+                // compiled (#1110).
+                let sh = cx.retry_alloc(|cx| {
+                    // SAFETY: `op` is a rooted closure; its formals list is live.
+                    unsafe { crate::code::make_shape(cx, op.bind(cx).sexp().car(), &[]) }
+                })?;
+                // SAFETY: fresh shape of this isolate.
+                (code, s.root(cx, unsafe { Ref::from_sexp(sh, cx) }))
+            }
+        }
     } else {
-        code
+        // SAFETY: the code's shape, a rooted part of the code object.
+        let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
+        (code, shape)
     };
-    // SAFETY: the code's shape, a rooted part of the code object.
-    let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
     // a method's frame: the shape with slots for dispatch's variables
     let shape = match supplied {
         Some(sv) => {

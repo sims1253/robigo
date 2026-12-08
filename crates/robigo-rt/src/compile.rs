@@ -3946,6 +3946,7 @@ impl<'g> Comp<'g> {
         }
         let cenv = self.bc.take().expect("robigo: argument code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        sub.no_r_code = self.no_r_code;
         // R: cmp.R:make.promiseContext ("cntxt$needRETURNJMP <- TRUE")
         sub.ret_jmp = promise || self.ret_jmp;
         sub.part = !promise || self.part;
@@ -4050,6 +4051,7 @@ impl<'g> Comp<'g> {
             return Ok(None);
         }
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        sub.no_r_code = self.no_r_code;
         // SAFETY: as above.
         let mut b = unsafe { sub.root(body)? };
         sub.add_unit_locals(&mut b);

@@ -302,11 +302,11 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
                 clear_maybejit(cx);
                 return Ok(true);
             }
-            Hit::Bytecode(code) => {
-                // SAFETY: a rooted closure and a cache entry's BCODESXP.
-                unsafe { set_body(cx, op.bind(cx).sexp(), code) };
-                clear_maybejit(cx);
-                return Ok(true);
+            Hit::Bytecode(_) => {
+                // Translating GNU R bytecode may retry after GC or run a
+                // crosscheck fold: defer to `check_in_call` inside the call's
+                // context (#1110).
+                return Ok(false);
             }
             Hit::EnvMismatch => {
                 set_nojit(cx, op);

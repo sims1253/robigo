@@ -407,21 +407,36 @@ fn closure_code_or_defer_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
 /// Resolves a closure deferred by [`closure_code_or_defer`], after argument
 /// matching and partial-match warnings have finished and before frame
 /// creation. When `R_CheckJIT` says compile now and the compile stays in pure
-/// Rust (cache hit or routed V2), compiles directly to `Bc` without building
-/// `Eval` code; otherwise falls back to [`closure_code`] (which builds `Eval`
-/// and marks `JIT_CHECK` for `check_in_call` inside the call's context).
+/// Rust (cache hit or routed V2 without R code or GC), compiles directly to
+/// `Bc` without building `Eval` code. When `R_CheckJIT` says compile now but
+/// the compile must run inside the callee's context (constant fold, lazy-load
+/// force, bytecode cache hit, GC retry, or `cmp.R` hand-off), returns
+/// `Ok(None)` so the caller builds a formals-only frame and defers to
+/// `check_in_call` without building discarded `Eval` code (#1110). Otherwise
+/// falls back to [`closure_code`].
 #[inline(never)]
-pub(crate) fn resolve_deferred_closure_code(cx: &mut Cx, op: Root<'_>, allow_pure_jit: bool) -> RResult<Sexp> {
+pub(crate) fn resolve_deferred_closure_code(cx: &mut Cx, op: Root<'_>, allow_pure_jit: bool) -> RResult<Option<Sexp>> {
     let st = prims::state(cx);
     if allow_pure_jit && st.forced.is_none() && st.compiler.get() == crate::jit::Compiler::Auto {
         let cfg = st.jit.get();
         let f = op.bind(cx).sexp();
         // SAFETY: a rooted closure of `cx`'s isolate.
         if unsafe { crate::jit::would_compile(cx, &cfg, f) } {
-            let _ = crate::jitcache::try_cmpfun_pure(cx, op, cfg.strategy)?;
+            if !crate::jitcache::try_cmpfun_pure(cx, op, cfg.strategy)? {
+                // Defer to `check_in_call` inside `function_context_raw`
+                // without building discarded `Eval` code.
+                // SAFETY: a rooted closure.
+                unsafe {
+                    let f = op.bind(cx).sexp();
+                    if f.gp() & crate::jit::NOJIT_MASK == 0 {
+                        f.set_extra(f.extra() | robigo_heap::extra::closure::JIT_CHECK);
+                    }
+                }
+                return Ok(None);
+            }
         }
     }
-    closure_code(cx, op)
+    closure_code(cx, op).map(Some)
 }
 
 /// [`closure_code`] past its common case.

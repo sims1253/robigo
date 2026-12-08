@@ -912,7 +912,7 @@ fn other(p: Profile) -> Profile {
 /// # Safety
 /// `formals` is a live pairlist whose tags are symbols; `locals` live
 /// symbols.
-unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Result<Sexp, NeedGc> {
+pub(crate) unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Result<Sexp, NeedGc> {
     let nil = cx.nil().sexp();
     let mut syms: Vec<robigo_rtcore::Sym<'_>> = Vec::new();
     let mut f = formals;

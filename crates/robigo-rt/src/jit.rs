@@ -841,12 +841,13 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>, rho: Root<'_>) -
         let jit = &prims::state(cx).jit;
         jit.set(Config { level: old_enabled, ..jit.get() });
     }
+    let deferred = code.bind(cx).sexp() == cx.nil().sexp();
     // SAFETY: a rooted closure.
-    if !(unsafe { compiled(op.bind(cx).sexp()) } || bytecode_body(op.bind(cx))) {
+    if !deferred && !(unsafe { compiled(op.bind(cx).sexp()) } || bytecode_body(op.bind(cx))) {
         return Ok(None);
     }
     let now = crate::call::closure_code(cx, op)?;
-    if now == code.bind(cx).sexp() {
+    if !deferred && now == code.bind(cx).sexp() {
         return Ok(None);
     }
     // SAFETY: a rooted environment and the closure's live code object.
