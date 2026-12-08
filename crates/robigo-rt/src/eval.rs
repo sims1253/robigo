@@ -531,11 +531,16 @@ pub fn bc_tick_backjmp(
     cx.bc_evalcount().set(c);
     // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
     // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
-    // 1024, so `c == 1024` always satisfies `(c & mask) == 0` in this single
-    // branch. When `jit_hot != 0` (patched on a compiled loop's `Op::BackJmp`),
-    // `jit_hot.wrapping_sub(1)` is 0 so the branch enters native code immediately.
-    if (c & cx.native_loop_mask() & i32::from(jit_hot as i8 - 1)) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc)?, true));
+    // 1024, so `c == 1024` always satisfies `(c & mask) == 0`.
+    // `jit_hot`: 0 = uncompiled (`native_loop_mask`), 1 = compiled hot loop
+    // (0, enter immediately), 2 = permanently rejected (1023, poll at 1024 only).
+    let mask = match jit_hot {
+        1 => 0,
+        2 => 1023,
+        _ => cx.native_loop_mask(),
+    };
+    if (c & mask) == 0 {
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_hot)?, true));
     }
     Ok((tgt, false))
 }
@@ -548,6 +553,7 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
+    jit_hot: u8,
 ) -> RResult<usize> {
     // The fast path's single `(c & mask) == 0` branch keeps `poll` reachable
     // only while the mask is `(1 << k) - 1` with `k <= 10`
@@ -558,6 +564,9 @@ fn bc_tick_backjmp_slow(
     if c > 1023 {
         poll(cx)?;
         cx.bc_evalcount().set(0);
+    }
+    if jit_hot == 2 {
+        return Ok(tgt);
     }
     crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)
 }

@@ -204,10 +204,20 @@ fn patch_backjmp_hot(v: &View, backjmp_pc: usize, hot: bool) {
     }
 }
 
-/// Mark `MARK_LOOP_REJECT` on `act.obj(R_CODE)`'s header if `backjmp_pc` is the
-/// only `Op::BackJmp` in the code object, so future iterations skip `on_backjmp`
-/// in one bit test.
-fn mark_single_loop_rejected(act: &Act, v: &View, backjmp_pc: usize) {
+/// Mark an `Op::BackJmp` permanently rejected (`fl = 2`) in the isolate-private
+/// code blob so future iterations only poll at 1024 and skip `on_backjmp`
+/// without relying on the fixed-size `HotTable` (avoiding hash-collision
+/// thrashing between loops in the same function). Also sets `MARK_LOOP_REJECT`
+/// on `act.obj(R_CODE)`'s header when `backjmp_pc` is the only `Op::BackJmp`.
+fn mark_loop_rejected(act: &Act, v: &View, backjmp_pc: usize) {
+    // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
+    // and no other reference to this instruction is live while `&mut Cx` is held.
+    unsafe {
+        let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
+        if (*p).op == Op::BackJmp {
+            (*p).fl = 2;
+        }
+    }
     // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
     let single = !(0..v.nins).any(|k| k != backjmp_pc && unsafe { v.at(k).op } == Op::BackJmp);
     if single {
@@ -286,7 +296,7 @@ fn enter_loop(
         Some(p) => p,
         None => {
             crate::prims::state(cx).native_hot.reject(hot_key);
-            mark_single_loop_rejected(act, v, end);
+            mark_loop_rejected(act, v, end);
             if cfg.trace {
                 eprintln!("robigo-jit: reject loop stamp={stamp} {head}..={end}");
             }
@@ -307,7 +317,7 @@ fn enter_loop(
         match inner.loops.get(&key) {
             Some(LoopEntry::Rejected) => {
                 crate::prims::state(cx).native_hot.reject(hot_key);
-                mark_single_loop_rejected(act, v, end);
+                mark_loop_rejected(act, v, end);
                 return Ok(None);
             }
             Some(LoopEntry::Compiled(cl)) => {
@@ -315,7 +325,7 @@ fn enter_loop(
                 if cl.deopts > 16 && cl.deopts > cl.entries / 2 {
                     patch_backjmp_hot(v, end, false);
                     crate::prims::state(cx).native_hot.reject(hot_key);
-                    mark_single_loop_rejected(act, v, end);
+                    mark_loop_rejected(act, v, end);
                     return Ok(None);
                 }
                 cl.watched != cx.watched_changes()
