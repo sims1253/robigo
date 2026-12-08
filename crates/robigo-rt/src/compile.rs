@@ -432,7 +432,6 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                 let head = e.car();
                 if head == st.syms.function
                     || head == st.syms.quote
-                    || head == st.syms.bquote
                     || head == st.syms.expression
                     || head == st.syms.tilde
                 {
@@ -2241,8 +2240,16 @@ impl<'g> Comp<'g> {
     /// compile frame), so that code compiled later for a promise it made
     /// sees them as cmp.R did ([`Cenv::of_promise`]).
     fn add_unit_locals(&self, b: &mut Built) {
+        // Keep unit locals within the same cap as `closure_frame_shape` so
+        // pathological bodies (e.g. 65,537 assignments inside `bquote(...)`)
+        // cannot overflow the 65,536-slot frame limit; extra bindings fall
+        // back to the frame's dynamic table.
+        const MAX_LOCALS: usize = 4096;
         if let Some(c) = &self.bc {
             for &v in c.unit() {
+                if b.locals.len() >= MAX_LOCALS {
+                    break;
+                }
                 if !b.locals.contains(&v) {
                     b.locals.push(v);
                 }
