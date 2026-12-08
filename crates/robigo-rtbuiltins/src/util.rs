@@ -729,8 +729,13 @@ pub fn do_enc2<const CODE: i32>(
     cx.scope(|cx, s| {
         let d = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
         for (i, b, enc) in &changed {
-            let c = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, *enc)?.into())))?;
-            cx.owned_list(d)?.set(*i, c);
+            // one scope per string: its root ends with it (a scope for all
+            // of them would hold one value-stack slot per string)
+            cx.scope(|cx, s| {
+                let c = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, *enc)?.into())))?;
+                cx.owned_list(d)?.set(*i, c);
+                Ok(())
+            })?;
         }
         out.set(cx, d.bind(cx));
         Ok(())
