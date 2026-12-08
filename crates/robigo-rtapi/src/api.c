@@ -183,6 +183,10 @@ int robigo_rtapi_altstring_set_elt(SEXP x, R_xlen_t i, SEXP v);
 SEXP robigo_rtapi_altlist_elt(SEXP x, R_xlen_t i);
 int robigo_rtapi_altlist_set_elt(SEXP x, R_xlen_t i, SEXP v);
 int robigo_rtapi_unwind_protect(SEXP (*fun)(void *), void *data, SEXP cont, SEXP *result);
+/* an ALTREP vector's Get_region, Is_sorted and No_NA (altregion.rs) */
+R_xlen_t robigo_rtapi_alt_get_region(SEXP x, R_xlen_t i, R_xlen_t n, void *buf);
+int robigo_rtapi_alt_is_sorted(SEXP x);
+int robigo_rtapi_alt_no_na(SEXP x);
 #ifndef R_INTERNALS_H_
 /* never returns: the exit `cont` owns continues (unwind.rs) */
 __attribute__((noreturn)) void R_ContinueUnwind(SEXP cont);
@@ -746,6 +750,52 @@ const Rbyte *(RAW_OR_NULL)(SEXP x)
     return (const Rbyte *) DATAPTR_OR_NULL(x);
 }
 
+/* R: altrep.c:INTEGER_GET_REGION, REAL_GET_REGION, LOGICAL_GET_REGION,
+ * RAW_GET_REGION, COMPLEX_GET_REGION. GNU R's reads x[k + i] for i < 0;
+ * here nothing is read then. */
+#define GET_REGION(NAME, T, OR_NULL)                                      \
+    R_xlen_t(NAME)(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf)               \
+    {                                                                     \
+        const T *x = OR_NULL(sx);                                         \
+        if (i < 0)                                                        \
+            return 0;                                                     \
+        if (x != NULL) {                                                  \
+            R_xlen_t size = XLENGTH(sx);                                  \
+            R_xlen_t ncopy = size - i > n ? n : size - i;                 \
+            for (R_xlen_t k = 0; k < ncopy; k++)                          \
+                buf[k] = x[k + i];                                        \
+            return ncopy;                                                 \
+        }                                                                 \
+        return robigo_rtapi_alt_get_region(sx, i, n, buf);                \
+    }
+GET_REGION(INTEGER_GET_REGION, int, INTEGER_OR_NULL)
+GET_REGION(REAL_GET_REGION, double, REAL_OR_NULL)
+GET_REGION(LOGICAL_GET_REGION, int, DATAPTR_OR_NULL)
+GET_REGION(RAW_GET_REGION, Rbyte, DATAPTR_OR_NULL)
+GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL)
+#undef GET_REGION
+
+/* R: altrep.c:INTEGER_IS_SORTED, INTEGER_NO_NA and the others' */
+#define IS_SORTED(TYPE)                                                   \
+    int(TYPE##_IS_SORTED)(SEXP x)                                         \
+    {                                                                     \
+        return RB_IS_ALTREP(x) ? robigo_rtapi_alt_is_sorted(x) : INT_MIN /* UNKNOWN_SORTEDNESS */; \
+    }
+#define NO_NA(TYPE) \
+    int(TYPE##_NO_NA)(SEXP x) { return RB_IS_ALTREP(x) ? robigo_rtapi_alt_no_na(x) : 0; }
+IS_SORTED(INTEGER) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
+IS_SORTED(REAL)
+IS_SORTED(STRING)
+NO_NA(INTEGER)
+NO_NA(REAL)
+NO_NA(LOGICAL)
+NO_NA(STRING)
+#undef IS_SORTED
+#undef NO_NA
+
+/* R: memory.c:DATAPTR_RW */
+void *(DATAPTR_RW)(SEXP x) { return DATAPTR(x); }
+
 int *(LOGICAL)(SEXP x)
 {
     if (RB_TYPE(x) != LGLSXP)
@@ -949,6 +999,10 @@ SEXP (CADDR)(SEXP e) { return seen(car_of(CDR_(CDR_(e)))); }
 SEXP (CADDDR)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(e))))); }
 SEXP (CAD4R)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(CDR_(e)))))); }
 SEXP (CAD5R)(SEXP e) { return seen(car_of(CDR_(CDR_(CDR_(CDR_(CDR_(e))))))); }
+
+/* R: altrep.c:R_altrep_class_name, R_altrep_class_package */
+SEXP (R_altrep_class_name)(SEXP x) { return ALTREP(x) ? CAR(ATTRIB(ALTREP_CLASS(x))) : R_NilValue; }
+SEXP (R_altrep_class_package)(SEXP x) { return ALTREP(x) ? CADR(ATTRIB(ALTREP_CLASS(x))) : R_NilValue; }
 
 /* GNU R's CHKCONS(x) == NULL || x == R_NilValue: "bad value" */
 static inline void check_cons(SEXP x)

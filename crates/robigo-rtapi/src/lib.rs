@@ -42,6 +42,7 @@ pub mod renviron;
 #[forbid(unsafe_code)]
 pub mod stats_kernels;
 
+mod altregion;
 mod altrep;
 mod appl;
 mod attrib;
@@ -137,6 +138,7 @@ macro_rules! exports {
     (@check $f:ident ($other:ident)) => {};
 }
 
+use altregion::*;
 use altrep::*;
 use appl::*;
 use attrib::*;
@@ -190,6 +192,21 @@ unsafe extern "C" {
     fn DATAPTR();
     fn DATAPTR_RO();
     fn DATAPTR_OR_NULL();
+    fn INTEGER_GET_REGION();
+    fn REAL_GET_REGION();
+    fn LOGICAL_GET_REGION();
+    fn RAW_GET_REGION();
+    fn COMPLEX_GET_REGION();
+    fn INTEGER_IS_SORTED();
+    fn REAL_IS_SORTED();
+    fn STRING_IS_SORTED();
+    fn INTEGER_NO_NA();
+    fn REAL_NO_NA();
+    fn LOGICAL_NO_NA();
+    fn STRING_NO_NA();
+    fn R_altrep_class_name();
+    fn R_altrep_class_package();
+    fn DATAPTR_RW();
     fn INTEGER_ELT();
     fn REAL_ELT();
     fn LOGICAL_ELT();
@@ -374,9 +391,11 @@ exports! {
         R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
         COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
-        R_getAttribCount Rf_ScalarLogical;
+        R_getAttribCount Rf_ScalarLogical R_altrep_class_name R_altrep_class_package;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
-    (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
+    (c), true => DATAPTR DATAPTR_RO DATAPTR_RW INTEGER_GET_REGION REAL_GET_REGION LOGICAL_GET_REGION RAW_GET_REGION COMPLEX_GET_REGION
+        INTEGER_IS_SORTED REAL_IS_SORTED STRING_IS_SORTED INTEGER_NO_NA REAL_NO_NA LOGICAL_NO_NA
+        STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
     // C over entries that allocate (the error's condition, the cleanup's
@@ -407,7 +426,8 @@ exports! {
     (entry 2), true => ALTSTRING_ELT;
     (entry 3), true => R_make_altinteger_class R_make_altreal_class R_make_altlogical_class
         R_make_altraw_class R_make_altcomplex_class R_make_altstring_class R_make_altlist_class R_new_altrep;
-    (entry 4), true => INTEGER_GET_REGION;
+    (entry 4), true => robigo_rtapi_alt_get_region;
+    (entry 1), true => robigo_rtapi_alt_is_sorted robigo_rtapi_alt_no_na;
     // errors and warnings (the entries api.c calls)
     (entry 1), true =>
         robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error

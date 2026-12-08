@@ -905,36 +905,51 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `ALTINTEGER_GET_REGION(x, i, n, buf)` for a package ALTREP object.
-    // R: altrep.c:ALTINTEGER_GET_REGION, altinteger_Get_region_default
+    /// GNU R's `ALT<type>_GET_REGION(x, i, n, buf)` for a package ALTREP
+    /// vector of an atomic type: its class's `Get_region`, or the default's
+    /// copy through `Elt`. Returns GNU R's count, `min(n, length - i)`, which
+    /// is negative when `i` is past the end (nothing is copied then).
+    ///
+    /// # Safety
+    /// `buf` is writable for `n` elements of `x`'s type, and `i >= 0`.
+    // R: altrep.c:ALTINTEGER_GET_REGION, altinteger_Get_region_default (and
+    // the real, logical, raw and complex ones)
     #[cold]
     #[inline(never)]
-    pub fn altinteger_get_region(
-        &mut self,
-        x: Root<'_>,
-        i: usize,
-        buf: &mut [std::mem::MaybeUninit<i32>],
-    ) -> RResult<usize> {
-        let n = buf.len();
+    pub unsafe fn altvec_get_region(&mut self, x: Root<'_>, i: isize, n: isize, buf: *mut c_void) -> RResult<isize> {
+        let t = x.bind(self).sexptype();
+        assert!(
+            x.bind(self).is_package_altrep() && matches!(t, INTSXP | LGLSXP | REALSXP | RAWSXP | CPLXSXP) && i >= 0,
+            "altvec_get_region: expected an atomic package ALTREP vector and an index >= 0"
+        );
         let f = x.bind(self).altvec_get_region_method();
         if !f.is_null() {
             let wx = x.bind(self).sexp().as_ptr() as usize;
-            // SAFETY: `f` is `R_xlen_t (*)(SEXP, R_xlen_t, R_xlen_t, int *)`; `buf` has `n` ints.
-            let k = match unsafe { self.call_native6(f, [wx, i, n, buf.as_mut_ptr() as usize, 0, 0], 1, Ret6::Word) }? {
-                crate::Native6::Word(k) => k,
+            // SAFETY: `f` is `R_xlen_t (*)(SEXP, R_xlen_t, R_xlen_t, T *)`, `x`
+            // rooted, `buf` the caller's.
+            return match unsafe {
+                self.call_native6(f, [wx, i as usize, n as usize, buf as usize, 0, 0], 1, Ret6::Word)
+            }? {
+                crate::Native6::Word(k) => Ok(k as isize),
                 _ => unreachable!(),
             };
-            return Ok(k);
         }
-        let len = self.altrep_length(x)?;
-        if i >= len {
-            return Ok(0);
+        let size = self.altrep_length(x)? as isize;
+        let ncopy = if size - i > n { n } else { size - i };
+        for k in 0..ncopy.max(0) as usize {
+            let j = i as usize + k;
+            // SAFETY: the caller's: `buf` has room for `n >= ncopy` elements.
+            unsafe {
+                match t {
+                    INTSXP => *buf.cast::<i32>().add(k) = self.altinteger_elt(x, j)?,
+                    LGLSXP => *buf.cast::<i32>().add(k) = self.altlogical_elt(x, j)?,
+                    REALSXP => *buf.cast::<f64>().add(k) = self.altreal_elt(x, j)?,
+                    RAWSXP => *buf.cast::<u8>().add(k) = self.altraw_elt(x, j)?,
+                    _ => *buf.cast::<Rcomplex>().add(k) = self.altcomplex_elt(x, j)?,
+                }
+            }
         }
-        let count = n.min(len - i);
-        for (k, slot) in buf[..count].iter_mut().enumerate() {
-            slot.write(self.altinteger_elt(x, i + k)?);
-        }
-        Ok(count)
+        Ok(ncopy)
     }
 
     /// GNU R's `INTEGER_IS_SORTED` / `REAL_IS_SORTED` / `LOGICAL_IS_SORTED` /
