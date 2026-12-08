@@ -1163,6 +1163,64 @@ mod x87_vs_soft {
                 }
             }
         }
+        // every pair of NaN classes in both orders: the x87's `fadd m64`
+        // keeps a double's signaling NaN signaling (sum(c(NaN, NA)) is NaN)
+        let na = f64::from_bits(0x7ff0_0000_0000_07a2);
+        let nans = [
+            na,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_07a2),
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            1.5,
+        ];
+        for (i, &a) in nans.iter().enumerate() {
+            for &b in &nans {
+                let xs = [a, b, a];
+                for init in [LDouble::ZERO, imp::from_f64(f64::NAN), imp::from_f64(na)] {
+                    let i = i as u64;
+                    check_one(
+                        "sum_from nan",
+                        i,
+                        &init,
+                        &imp::sum_from(&init, &xs),
+                        &soft::sum_from(&init, &xs),
+                        &mut fails,
+                    );
+                    check_one(
+                        "prod_from nan",
+                        i,
+                        &init,
+                        &imp::prod_from(&init, &xs),
+                        &soft::prod_from(&init, &xs),
+                        &mut fails,
+                    );
+                    let (mut o1, mut o2) = ([0.0; 3], [0.0; 3]);
+                    check_one(
+                        "cumsum nan",
+                        i,
+                        &init,
+                        &imp::cumsum_from(&init, &xs, &mut o1),
+                        &soft::cumsum_from(&init, &xs, &mut o2),
+                        &mut fails,
+                    );
+                    check_one(
+                        "cumprod nan",
+                        i,
+                        &init,
+                        &imp::cumprod_from(&init, &xs, &mut o1),
+                        &soft::cumprod_from(&init, &xs, &mut o2),
+                        &mut fails,
+                    );
+                    let (mut a1, mut a2) = ([init; 3], [init; 3]);
+                    imp::add_each(&mut a1, &xs);
+                    soft::add_each(&mut a2, &xs);
+                    for j in 0..3 {
+                        check_one("add_each nan", i, &init, &a1[j], &a2[j], &mut fails);
+                    }
+                }
+            }
+        }
         assert_eq!(fails, 0, "{fails} loop mismatches");
     }
 
