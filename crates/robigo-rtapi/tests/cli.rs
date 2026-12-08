@@ -837,6 +837,55 @@ stopifnot(identical(readLines(c4), c("z", "7")))
 close(c4)
 unlink(f4)
 
+# #1090 (Sol R1 #1): closed gzfile containing ")x\n" with corrupt CRC emits 0 warnings
+f5 <- tempfile(fileext = ".gz")
+c5 <- gzfile(f5, "wb")
+writeBin(charToRaw(")x\n"), c5)
+close(c5)
+raw5 <- readBin(f5, "raw", file.info(f5)$size)
+raw5[length(raw5) - 7L] <- as.raw(bitwXor(as.integer(raw5[length(raw5) - 7L]), 1L))
+writeBin(raw5, f5)
+warns5 <- character()
+err5 <- tryCatch(
+  withCallingHandlers(parse(gzfile(f5)), warning = function(w) {
+    warns5 <<- c(warns5, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns5) == 0L, grepl("unexpected '\\)'", err5))
+unlink(f5)
+
+# #593 (Sol R1 #3): "1\r" EOF sentinel does not fabricate 0xff; "1\r2\n" readLines does not duplicate "2"
+f6 <- tempfile(fileext = ".gz")
+c6 <- gzfile(f6, "wb"); writeBin(charToRaw("1\r"), c6); close(c6)
+c6 <- gzfile(f6, "rb")
+stopifnot(identical(as.character(parse(c6, n = 1)), "1"))
+stopifnot(identical(readBin(c6, "raw", 10), raw(0)))
+close(c6); unlink(f6)
+
+f7 <- tempfile(fileext = ".gz")
+c7 <- gzfile(f7, "wb"); writeBin(charToRaw("1\r2\n"), c7); close(c7)
+c7 <- gzfile(f7, "rb")
+stopifnot(identical(as.character(parse(c7, n = 1)), "1"))
+stopifnot(identical(readLines(c7, n = 1), "2"))
+close(c7); unlink(f7)
+
+# #593 (Sol R1 #4): rawConnection preserves raw bytes after parse error
+rc <- rawConnection(charToRaw("1 )z\r7\r"), "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(rc, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(rc, "raw", 10), charToRaw("z\r7\r")))
+close(rc)
+
+# #593 (Sol R1 #5): text-mode "r" gzfile readChar does not replay text unread bytes
+f8 <- tempfile(fileext = ".gz")
+c8 <- gzfile(f8, "wb"); writeBin(charToRaw("1 )abc\nnext\n"), c8); close(c8)
+c8 <- gzfile(f8, "r")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c8, n = 1), error = conditionMessage)))
+stopifnot(identical(suppressWarnings(readChar(c8, 10, useBytes = TRUE)), character(0)))
+stopifnot(identical(readLines(c8), c("abc", "next")))
+close(c8); unlink(f8)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);

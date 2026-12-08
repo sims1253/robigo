@@ -198,8 +198,11 @@ fn parse_conn_demand(
     let mut read = 0usize;
     let mut expr_start = 0usize;
     let mut n_done = 0usize;
+    let mut lines_in_expr = 0usize;
+    let mut next_check = 1usize;
     loop {
-        match crate::connections::read_line_demand(cx, ifile, stop_semi, wasopen)? {
+        let at_expr_start = expr_start == src.len();
+        match crate::connections::read_line_demand(cx, ifile, stop_semi, at_expr_start, wasopen)? {
             Some(line) => {
                 if wasopen {
                     let base = raw_all.len();
@@ -208,6 +211,13 @@ fn parse_conn_demand(
                 }
                 src.extend_from_slice(&line.mapped);
                 read = src.len();
+                lines_in_expr += 1;
+                // Exponential check backoff within a single multi-line
+                // expression keeps total incremental parse work O(N) while
+                // checking single-line errors immediately (lines_in_expr == 1).
+                if lines_in_expr < next_check {
+                    continue;
+                }
                 let tail = &src[expr_start..];
                 let text = robigo_syntax::lexable(tail);
                 let source = robigo_syntax::Source::new(&text, tail).known_to_be_utf8(known_utf8);
@@ -231,13 +241,19 @@ fn parse_conn_demand(
                         if terminated {
                             n_done += exprs.len();
                             expr_start = src.len();
+                            lines_in_expr = 0;
+                            next_check = 1;
                             if n_done >= limit {
                                 break;
                             }
+                        } else {
+                            next_check = next_check.saturating_mul(2);
                         }
                     }
                     Err(e) if !e.incomplete => break,
-                    _ => {}
+                    _ => {
+                        next_check = next_check.saturating_mul(2);
+                    }
                 }
             }
             None => {

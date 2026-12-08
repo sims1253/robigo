@@ -1663,10 +1663,11 @@ fn deeper(h: Held, depth: u8) -> Held {
 
 /// Drain raw unread bytes left by on-demand `parse(con)` into `buf` (up to
 /// `buf.len()`), clearing the companion text `unread_buf` and absorbed `save`
-/// byte (#593). Skipped while `raw_tap` is active so `read_line_demand`'s own
-/// stream reads never consume `unread_raw`.
+/// byte (#593). Only applies to binary-mode connections (`!c.text()`), and is
+/// skipped while `raw_tap` is active so `read_line_demand`'s own stream reads
+/// never consume `unread_raw`.
 fn drain_unread_raw(c: &mut Conn, buf: &mut [u8]) -> usize {
-    if c.raw_tap.is_some() || c.unread_raw.is_empty() || buf.is_empty() {
+    if c.text() || c.raw_tap.is_some() || c.unread_raw.is_empty() || buf.is_empty() {
         return 0;
     }
     c.unread_buf.clear();
@@ -2277,11 +2278,12 @@ fn dummy_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
         if !canread {
             return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
         }
-        return Ok(match r.data.get(r.pos) {
-            Some(&b) => {
-                r.pos += 1;
-                b as c_int
-            }
+        let b = r.data.get(r.pos).copied();
+        if b.is_some() {
+            r.pos += 1;
+        }
+        return Ok(match b {
+            Some(b) => tap_raw(c, b as c_int),
             None => R_EOF,
         });
     }
@@ -3445,6 +3447,8 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
         if c.c.save != crate::rconn::NO_SAVE {
             let v = c.c.save;
             c.c.save = crate::rconn::NO_SAVE;
+            c.unread_raw.clear();
+            c.unread_raw_clears_save = false;
             return Ok(v);
         }
         if !c.is_custom() && c.c.fgetc.map(|f| f as usize) != ours {
@@ -6750,13 +6754,23 @@ pub struct DemandLine {
 
 #[cold]
 #[inline(never)]
-pub fn read_line_demand(cx: &mut Cx, n: i32, stop_semi: bool, track_raw: bool) -> RResult<Option<DemandLine>> {
+pub fn read_line_demand(
+    cx: &mut Cx,
+    n: i32,
+    stop_semi: bool,
+    stop_unmatched_close: bool,
+    track_raw: bool,
+) -> RResult<Option<DemandLine>> {
     let ours = our_fgetc(cx);
     if track_raw {
         with_conn(cx, n, |c| c.raw_tap = Some(Vec::new()))?;
     }
     let mut mapped = Vec::new();
     let mut raw_offsets = Vec::new();
+    let mut quote: u8 = 0;
+    let mut escape = false;
+    let mut in_comment = false;
+    let mut depth: u32 = 0;
     let res = (|| -> RResult<bool> {
         loop {
             let off = if track_raw { with_conn(cx, n, |c| c.raw_tap.as_ref().map_or(0, Vec::len))? } else { 0 };
@@ -6764,12 +6778,37 @@ pub fn read_line_demand(cx: &mut Cx, n: i32, stop_semi: bool, track_raw: bool) -
             if ch == R_EOF {
                 return Ok(!mapped.is_empty());
             }
+            let b = ch as u8;
             if track_raw {
                 raw_offsets.push(off);
             }
-            mapped.push(ch as u8);
-            if ch == b'\n' as c_int || (stop_semi && ch == b';' as c_int) {
+            mapped.push(b);
+            if b == b'\n' || (stop_semi && b == b';') {
                 return Ok(true);
+            }
+            if stop_unmatched_close && !in_comment {
+                if quote != 0 {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == quote {
+                        quote = 0;
+                    }
+                } else {
+                    match b {
+                        b'\'' | b'"' | b'`' => quote = b,
+                        b'#' => in_comment = true,
+                        b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
+                        b')' | b']' | b'}' => {
+                            if depth == 0 {
+                                return Ok(true);
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     })();
@@ -6793,14 +6832,16 @@ pub fn read_line_demand(cx: &mut Cx, n: i32, stop_semi: bool, track_raw: bool) -
 #[inline(never)]
 pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8], raw_bytes: &[u8]) -> RResult<()> {
     let err = with_conn(cx, n, |c| {
-        if !raw_bytes.is_empty() {
-            for &b in raw_bytes.iter().rev() {
-                c.unread_raw.push_front(b);
+        if !c.text() {
+            if !raw_bytes.is_empty() {
+                for &b in raw_bytes.iter().rev() {
+                    c.unread_raw.push_front(b);
+                }
+                c.unread_raw_clears_save = c.c.save != crate::rconn::NO_SAVE;
+            } else if bytes.is_empty() && c.c.save >= 0 {
+                c.unread_raw.push_front(c.c.save as u8);
+                c.unread_raw_clears_save = true;
             }
-            c.unread_raw_clears_save = c.c.save != crate::rconn::NO_SAVE;
-        } else if bytes.is_empty() && !c.text() && c.c.save != crate::rconn::NO_SAVE {
-            c.unread_raw.push_front(c.c.save as u8);
-            c.unread_raw_clears_save = true;
         }
         if bytes.is_empty() {
             return None;
