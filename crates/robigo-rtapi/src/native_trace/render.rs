@@ -23,8 +23,8 @@ impl Lines for NoLines {
 
 /// The lines an error's record shows: the DWARF ones when built with them.
 #[cfg(feature = "native-trace-dwarf")]
-pub(crate) fn lines() -> super::dwarf::ThreadLines {
-    super::dwarf::ThreadLines
+pub(crate) fn lines() -> super::dwarf::SharedLines {
+    super::dwarf::SharedLines
 }
 
 /// The lines an error's record shows: none, built without DWARF.
