@@ -996,8 +996,9 @@ jobs:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     # A backstop only: above the steps' own limits with every package hanging.
-    # That is 25 min per package plus setup, so raise it as packages.tsv grows.
-    timeout-minutes: 60
+    # That is 25 min per package plus setup (3 packages: 75 + setup), so raise
+    # it as packages.tsv grows. A green run takes about 10 minutes.
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_base }}
