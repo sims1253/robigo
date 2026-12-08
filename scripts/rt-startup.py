@@ -627,10 +627,10 @@ def _rss_roots(var, home):
     return [os.path.join(h, ".robigo")] if var == "ROBIGO_RT_CHECKOUT" else [h]
 
 
-def _prepare_rss(cmd, env, roots):
+def _prepare_rss(cmd, env, roots, direct=False):
     """Bring the program's own files to rss.py's dropped-warmup cache state
     before peak-RSS runs (#1105)."""
-    return _rss_module().prepare(cmd, env, roots)
+    return _rss_module().prepare(cmd, env, roots, direct=direct)
 
 
 def measure(cmd, env, runs, valgrind, var, home):
@@ -675,7 +675,7 @@ def measure(cmd, env, runs, valgrind, var, home):
     # stopped only at exit, at the home itself (memory())
     anon_shifts = {str(n): run(shifted(n), True) for n in homes}
     rss_env = dict(env, **{var: os.path.abspath(home)})
-    _prepare_rss(cmd, rss_env, _rss_roots(var, home))
+    _prepare_rss(cmd, rss_env, _rss_roots(var, home), direct=(var == "R_HOME"))
     rss = [run(rss_env, False) for _ in range(runs)]
     # memory as allocation: one run at the first shift (the figure moves
     # across shifts only by the home path's own strings, so both binaries
@@ -971,7 +971,7 @@ def run_gnur(runs=9, valgrind=None):
     home = os.environ.get("R_HOME_DIR", "/usr/lib/R")
     if not os.path.exists(exe):
         raise SystemExit(f"rt-startup: no GNU R at {exe} (set RSCRIPT_BIN to its exec/R and R_HOME_DIR)")
-    _rss_module().check_direct_gnur(exe)
+    _rss_module().check_direct_gnur(exe, home)
     res = {}
     for n, extra in GNUR_STARTS.items():
         env = dict(clean_env(), **extra)

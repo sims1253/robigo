@@ -259,11 +259,11 @@ def settle(paths, tries=None, pause=None):
     return left
 
 
-def check_direct_gnur(r_bin):
+def check_direct_gnur(r_bin, r_home=None):
     """Refuse a GNU R launcher (`Rscript`, a symlink chain through `Rscript`,
-    or the `bin/R` shell wrapper): gated samples must start `R_HOME/bin/exec/R`
-    directly so the executable whose page cache is dropped and verified is the
-    process that runs (#1105)."""
+    a renamed copy of `Rscript`, or the `bin/R` shell wrapper): gated samples
+    must start `R_HOME/bin/exec/R` directly so the executable whose page cache
+    is dropped and verified is the process that runs (#1105)."""
     cur = r_bin
     seen = set()
     for _ in range(40):
@@ -282,6 +282,13 @@ def check_direct_gnur(r_bin):
             f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
             "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
         )
+    if r_home:
+        expected = os.path.join(r_home, "bin", "exec", "R")
+        if os.path.exists(expected) and not os.path.samefile(r_bin, expected):
+            raise SystemExit(
+                f"rss.py: {r_bin} is not GNU R's direct binary {expected} "
+                "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
+            )
     try:
         with open(r_bin, "rb") as f:
             magic = f.read(2)
@@ -345,17 +352,35 @@ def drop_and_verify(own):
                          + "; ".join(f"{p} ({n} pages; {held(p)})" for p, n in sorted(left.items())))
 
 
-def prepare(cmd, env, roots, warmup=True):
+def prepare(cmd, env, roots, warmup=True, direct=False):
     """Bring the program's own files to one cache state before its measured
     runs (the module's docstring): a run that lists what it maps, its own
     files dropped until they are empty (drop_and_verify()), and (when
     `warmup` is true) a discarded warm-up run. When `warmup` is false, the
-    caller gets a verifiably cold page cache. Returns the files dropped."""
+    caller gets a verifiably cold page cache. When `direct` is true, refuses
+    if the process exec'd a different binary than `cmd[0]`. Returns the files
+    dropped."""
     mapped = set()
-    _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
+    exit_exe = []
+
+    def inspect_exit(pid):
+        mapped.update(mapped_files(pid))
+        if direct:
+            try:
+                exit_exe.append(os.path.realpath(f"/proc/{pid}/exe"))
+            except OSError:
+                pass
+
+    _, status, _ = peak(cmd, env, at_exit=inspect_exit)
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
-    own_set = own_files(resolve(cmd[0], env), mapped, roots)
+    exe = resolve(cmd[0], env)
+    if direct and exit_exe and exit_exe[0] != os.path.realpath(exe):
+        raise SystemExit(
+            f"rss.py: {exe} exec'd {exit_exe[0]} instead of running directly "
+            "(point RSCRIPT_BIN at the direct binary, e.g. R_HOME/bin/exec/R)"
+        )
+    own_set = own_files(exe, mapped, roots)
     if not warmup:
         own_set |= cached_under_roots(roots)
     own = sorted(own_set)
@@ -367,12 +392,12 @@ def prepare(cmd, env, roots, warmup=True):
     return own
 
 
-def measure(cmd, env, runs, roots=(), cold=False):
+def measure(cmd, env, runs, roots=(), cold=False, direct=False):
     """`runs` measured runs of `cmd`, after prepare() (`roots`: the
     program's own root directories). When `cold` is true, each measured run
     starts from a verifiably empty page cache (no warm-up run; re-dropped and
     verified before every run after the first)."""
-    prepared = prepare(cmd, env, roots, warmup=not cold)
+    prepared = prepare(cmd, env, roots, warmup=not cold, direct=direct)
     kib, outs = [], set()
     for i in range(runs):
         if cold and i > 0:
@@ -444,7 +469,7 @@ def main():
         robigo = resolve(a.robigo if a.robigo and os.sep not in a.robigo else robigo_path(a.robigo), renv)
     if not a.no_r:
         r_bin = resolve(r_bin, genv)
-        check_direct_gnur(r_bin)
+        check_direct_gnur(r_bin, r_home)
 
     # each runtime's own files (prepare()): robigo's trees, GNU R's R_HOME
     robigo_roots = [os.path.join(renv.get("ROBIGO_RT_CHECKOUT", os.path.dirname(HERE)), ".robigo")]
@@ -458,7 +483,7 @@ def main():
     for f in a.files:
         r = None if a.no_robigo else measure([robigo, "--vanilla", f], renv, a.runs, robigo_roots, cold=a.cold)
         g = None if a.no_r else measure([r_bin, "--vanilla", "--no-echo", "-f", f], genv, a.runs, [r_home],
-                                        cold=a.cold)
+                                        cold=a.cold, direct=True)
         for label, m in (("robigo", r), ("GNU R", g)):
             if m is not None:
                 floor_check(floor, f"{label} on {f}", m)

@@ -159,7 +159,7 @@ class Layout(unittest.TestCase):
             seen["gc"] = env
             return None
 
-        def prep(cmd, env, roots):
+        def prep(cmd, env, roots, direct=False):
             seen["prep"] = (cmd, env["HOME_VAR"], list(roots), len(seen["memory"]))
             return []
         with tempfile.TemporaryDirectory() as home, \

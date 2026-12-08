@@ -996,7 +996,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
             envs.append(env)
             return None
 
-        def prep(cmd, env, roots):
+        def prep(cmd, env, roots, direct=False):
             envs.append(env)
             return []
         with tempfile.TemporaryDirectory() as home, patch.object(su, "instructions", instr), \

@@ -247,7 +247,7 @@ class Prepare(unittest.TestCase):
     def test_main_gives_each_runtime_its_own_root(self):
         roots = []
         saved = rss.measure, rss.floor_kib
-        rss.measure = lambda cmd, env, runs, r=(), cold=False: roots.append(list(r)) or {
+        rss.measure = lambda cmd, env, runs, r=(), cold=False, direct=False: roots.append(list(r)) or {
             "median_kib": 9, "min_kib": 9, "max_kib": 9, "runs_kib": [9], "out": "", "prepared": []}
         rss.floor_kib = lambda env: 1
         saved_env = {k: os.environ.get(k) for k in ("RSCRIPT_BIN", "R_HOME_DIR")}
@@ -542,7 +542,7 @@ class ColdAndLaunchers(unittest.TestCase):
     def test_main_cold_records_cold_method_in_json(self):
         seen_cold = []
         saved = rss.measure, rss.floor_kib
-        rss.measure = lambda cmd, env, runs, r=(), cold=False: seen_cold.append(cold) or {
+        rss.measure = lambda cmd, env, runs, r=(), cold=False, direct=False: seen_cold.append(cold) or {
             "median_kib": 50_000, "min_kib": 50_000, "max_kib": 50_000,
             "runs_kib": [50_000], "out": "", "prepared": [], "method": rss.RSS_METHOD_COLD if cold else rss.RSS_METHOD}
         rss.floor_kib = lambda env: 1_000
@@ -597,6 +597,26 @@ class ColdAndLaunchers(unittest.TestCase):
             direct = os.path.join(tmp, "R_elf")
             shutil.copy("/bin/true", direct)
             rss.check_direct_gnur(direct)
+
+            # renamed copy of a launcher refused when R_HOME/bin/exec/R exists
+            r_home = os.path.join(tmp, "rhome")
+            exec_dir = os.path.join(r_home, "bin", "exec")
+            os.makedirs(exec_dir)
+            exec_r = os.path.join(exec_dir, "R")
+            shutil.copy("/bin/true", exec_r)
+            renamed = os.path.join(tmp, "r-bench")
+            shutil.copy("/bin/true", renamed)
+            with self.assertRaises(SystemExit) as e_ren:
+                rss.check_direct_gnur(renamed, r_home)
+            self.assertIn("exec/R", str(e_ren.exception))
+            rss.check_direct_gnur(exec_r, r_home)
+
+    def test_prepare_direct_refuses_binary_that_execs_another(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
+            launcher = tool(tmp, "r-bench-wrapper", "exec /bin/true")
+            with self.assertRaises(SystemExit) as e:
+                rss.prepare([launcher], dict(os.environ), [tmp], direct=True)
+            self.assertIn("exec'd", str(e.exception))
 
     def test_cold_evicts_transient_root_file_unmapped_before_exit(self):
         # A file under `roots` loaded and unloaded before exit (not in
