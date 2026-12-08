@@ -943,6 +943,35 @@ class RtCi(unittest.TestCase):
         self.assertEqual(r, 1)
         self.assertEqual([(t, ok_) for t, _, ok_ in done], [("crosscheck", False)])
 
+    def test_a_run_stops_at_its_first_failed_step_unless_told_to_keep_going(self):
+        # (platforms.yml's full run measures every step on a platform where
+        # several fail: --keep-going runs them all and fails with the first
+        # failure's status)
+        import contextlib, io
+        from unittest import mock
+        plan = [("a", {}, ["true"]), ("b", {}, ["false"]), ("c", {}, ["true"]), ("d", {}, ["fail3"])]
+        codes = {"true": 0, "false": 1, "fail3": 3}
+
+        def run(cmd, **_kw):
+            return mock.Mock(returncode=codes[cmd[0]])
+
+        for keep_going, status, ran in ((False, 1, ["a", "b"]), (True, 1, ["a", "b", "c", "d"])):
+            done = []
+            with mock.patch.object(rt.subprocess, "run", side_effect=run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rt.run_steps(plan, done, keep_going), status)
+            self.assertEqual([t for t, _, _ in done], ran)
+            self.assertEqual([ok for _, _, ok in done], [t in ("a", "c") for t in ran])
+        with mock.patch.object(rt, "run_steps", return_value=0) as run_steps, \
+                mock.patch.object(rt, "metadata", return_value={**meta(pkg("robigo-rt", "crates/robigo-rt")),
+                                                                "target_directory": "/nonexistent"}), \
+                mock.patch.object(rt, "free_space_problem", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rt.main(["--keep-going"])
+            self.assertIs(run_steps.call_args.args[2], True)
+            rt.main([])
+            self.assertIs(run_steps.call_args.args[2], False)
+
     def test_the_debug_assertions_shard_builds_apart(self):
         # its own build (RUSTFLAGS) in its own target directory, never in the
         # plain run, and the conformance and the crates' tests both on it
