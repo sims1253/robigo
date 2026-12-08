@@ -1302,7 +1302,8 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
 #[inline(never)]
 pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResult<Result<*const DllInfo, String>> {
     let builtin_pkg = lookup_builtin_pkg(cx, path.as_bytes());
-    let loaded = {
+    // what the table says to do: a record found or refused, or an object to open
+    let plan = {
         let d = dlls(cx);
         d.found.borrow_mut().clear();
         let mut list = d.list.borrow_mut();
@@ -1310,47 +1311,52 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         if let Some(k) = list.iter().position(|i| i.path == path) {
             let info = list.remove(k);
             list.push(info);
-            Ok(list.len() - 1)
+            Err(Ok(list.len() - 1))
         } else if list.len() == MAX_NUM_DLLS {
-            Err("`maximal number of DLLs reached...".to_owned())
+            Err(Err("`maximal number of DLLs reached...".to_owned()))
         } else if let Some(pkg) = builtin_pkg {
             let mut info = DllInfo::new(pkg.name.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true);
             info.on_unload = pkg.unload;
             list.push(Box::new(info));
-            Ok(usize::MAX)
+            Err(Ok(usize::MAX))
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
             flags |= if now { libc::RTLD_NOW } else { libc::RTLD_LAZY };
-            let cpath = CString::new(path).map_err(|_| "embedded nul in the path".to_owned());
-            match cpath {
-                Err(m) => Err(m),
-                Ok(cpath) => {
-                    // SAFETY: a NUL-terminated path; the library's
-                    // initializers run as GNU R's dlopen runs them, with
-                    // the environment's lock held shared, since they may
-                    // read it (clib::with_env_shared says what they must
-                    // not do); R_init_<pkg> runs after, outside it
-                    let h = robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlopen(cpath.as_ptr(), flags) });
-                    if h.is_null() {
-                        // SAFETY: dlerror returns the thread's message.
-                        let e = unsafe { libc::dlerror() };
-                        Err(if e.is_null() {
-                            String::new()
-                        } else {
-                            // SAFETY: as above, a C string.
-                            unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
-                        })
-                    } else {
-                        // R_RegisterDLL: the basename without SHLIB_EXT
-                        let base = path.rsplit('/').next().unwrap_or(path);
-                        let name = base.strip_suffix(".so").filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
-                        // R_RegisterDLL: old-style dynamic lookup until the
-                        // object's R_init_<name> says otherwise
-                        list.push(Box::new(DllInfo::new(name, path.to_owned(), h, true, false)));
-                        Ok(usize::MAX)
-                    }
-                }
+            CString::new(path).map(|c| (c, flags)).map_err(|_| Err("embedded nul in the path".to_owned()))
+        }
+    };
+    let loaded = match plan {
+        Err(done) => done,
+        Ok((cpath, flags)) => {
+            // SAFETY: a NUL-terminated path. The library's initializers
+            // run inside dlopen as GNU R runs them: with the C API's
+            // thread-local naming this isolate (a C++ package's static
+            // initializers read R_NilValue, as Rcpp's barrier.cpp does), and
+            // with the environment's lock held shared, since they may read
+            // it (clib::with_env_shared says what they must not do);
+            // R_init_<pkg> runs after, outside it. There is no native entry
+            // here: an allocating export aborts, and a longjmp or C++
+            // exception out of an initializer is as undefined as in GNU R.
+            let h = cx
+                .call_out(|_| robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlopen(cpath.as_ptr(), flags) }));
+            if h.is_null() {
+                // SAFETY: dlerror returns the thread's message.
+                let e = unsafe { libc::dlerror() };
+                Err(if e.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: as above, a C string.
+                    unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+                })
+            } else {
+                // R_RegisterDLL: the basename without SHLIB_EXT
+                let base = path.rsplit('/').next().unwrap_or(path);
+                let name = base.strip_suffix(".so").filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
+                // R_RegisterDLL: old-style dynamic lookup until the
+                // object's R_init_<name> says otherwise
+                dlls(cx).list.borrow_mut().push(Box::new(DllInfo::new(name, path.to_owned(), h, true, false)));
+                Ok(usize::MAX)
             }
         }
     };
@@ -1478,10 +1484,16 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         }
     };
     if !info.handle.is_null() {
-        // SAFETY: the handle dlopen gave this record, closed once; its
-        // finalizers run with the environment's lock held shared, as the
-        // initializers did (clib::with_env_shared).
-        robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlclose(info.handle) });
+        // the library's finalizers run as its initializers did (add_dll):
+        // the C API's thread-local naming this isolate, the environment's
+        // lock shared
+        let h = info.handle;
+        cx.call_out(|_| {
+            robigo_rtcore::clib::with_env_shared(|| {
+                // SAFETY: the handle dlopen gave this record, closed once.
+                unsafe { libc::dlclose(h) }
+            })
+        });
     }
     // zero the pointers to the record and its handle: its DLLInfoReference,
     // then each reference SymbolEptrs holds for it (infallible; no allocations)

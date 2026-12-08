@@ -88,11 +88,11 @@ class Timeouts(unittest.TestCase):
         a = SimpleNamespace(pkgs=['hung@1.0', 'next@1.0'], tests='tests', diff=False)
         calls = []
 
-        def test(name, version, tests):
-            calls.append(name)
-            if name == 'hung':
+        def test(pkg):
+            calls.append(pkg.name)
+            if pkg.name == 'hung':
                 raise gate.StepTimeout('test', 600, '')
-            return version, 2, 0, [], None, None, None
+            return gate.Outcome(pkg.version, 2, 0, [], [])
 
         out = io.StringIO()
         with patch.object(gate, 'robigo_test', test), patch.object(gate, 'entry', lambda _: None), \
@@ -105,11 +105,41 @@ class Timeouts(unittest.TestCase):
         self.assertIn(' - hung: timeout (test after 600s)', out.getvalue())
 
 
+class Manifest(unittest.TestCase):
+    def test_optional_fields(self):
+        e = gate.parse_line('Rcpp 1.1.2 inst/tinytest runner=tinytest '
+                            'needs=tinytest@1.4.3,inline@0.3.21 env=A=yes env=B=x=y')
+        self.assertEqual(e, gate.Pkg('Rcpp', '1.1.2', 'inst/tinytest', 'tinytest',
+                                     (('tinytest', '1.4.3'), ('inline', '0.3.21')),
+                                     (('A', 'yes'), ('B', 'x=y'))))
+        self.assertEqual(gate.parse_line('fastmap 1.2.0 tests/testthat'),
+                         gate.Pkg('fastmap', '1.2.0', 'tests/testthat'))
+        for bad in ('x 1 t runner=testthat', 'x 1 t needs=tinytest', 'x 1 t env=A', 'x 1 t foo=1'):
+            with self.assertRaises(SystemExit):
+                gate.parse_line(bad)
+
+
+class Compare(unittest.TestCase):
+    def test_a_file_that_differs_fails_with_equal_totals(self):
+        """Two files trading an expectation keep the totals: still a mismatch,
+        and the diff names both files."""
+        want = {'p': {'version': '1', 'passed': 3, 'failed': 0, 'failures': [],
+                      'files': ['a.R: 2 passed, 0 failed', 'b.R: 1 passed, 0 failed']}}
+        got = gate.Outcome('1', 3, 0, [], ['a.R: 1 passed, 0 failed', 'b.R: 2 passed, 0 failed'])
+        out = io.StringIO()
+        with patch.object(gate, 'robigo_test', lambda pkg: got), \
+                patch.object(gate, 'entry', lambda _: None), patch('json.load', lambda _: want), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            gate.cmd_run(SimpleNamespace(pkgs=['p@1'], tests='t', diff=True))
+        self.assertIn('robigo only: file a.R: 1 passed, 0 failed', out.getvalue())
+        self.assertIn('GNU R only:  file b.R: 1 passed, 0 failed', out.getvalue())
+
+
 class Recordings(unittest.TestCase):
     def test_every_package_is_recorded_by_gnu_r_4_6_2(self):
         """The gate compares with the GNU R robigo targets, nothing older."""
         exp = json.loads(Path(gate.EXPECTED).read_text())
-        names = [n for n, _, _ in gate.manifest()]
+        names = [e.name for e in gate.manifest()]
         self.assertTrue(names)
         for name in names:
             self.assertIn(name, exp)

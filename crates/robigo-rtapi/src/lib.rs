@@ -324,6 +324,8 @@ unsafe extern "C" {
     fn R_getAttribCount();
     fn R_getAttribNames();
     fn R_hasAttrib();
+    fn R_nrow();
+    fn R_ncol();
     fn Rf_strchr();
     fn Rf_strchr_const();
     fn R_opendir();
@@ -371,7 +373,7 @@ exports! {
         R_getAttribCount;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
     (c), true => DATAPTR DATAPTR_RO Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
-        R_mapAttrib R_getAttribNames R_hasAttrib;
+        R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
     // C over entries that allocate (the error's condition, the cleanup's
     // continuation)
     (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall Rf_warningcall_immediate
