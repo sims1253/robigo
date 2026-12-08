@@ -1516,8 +1516,8 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             _ => Ok(GzStep::Done(0)),
         },
         // R: connections.c:bzfile_read (BZ2 uses 'int' for len). It fills
-        // the buffer: one BZ2_bzRead stops at the end of a block, and a
-        // short read is an error to serialize.c:InBytesConn.
+        // the buffer: one MultiBzDecoder::read stops at the end of a block,
+        // and a short read is an error to serialize.c:InBytesConn.
         Imp::Bz(b) => match &mut b.io {
             Some(BzIo::Read(_)) if buf.len() as u64 > i32::MAX as u64 => {
                 Err(std::io::Error::other("too large a block specified"))

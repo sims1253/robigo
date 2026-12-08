@@ -19,6 +19,11 @@ needs the exact count, so `load()` stopped with "error reading from
 connection". GNU R's `connections.c:bzfile_read` loops `BZ2_bzRead` until
 the request is filled, reopening on `BZ_STREAM_END` for a further stream.
 The port does the same, with its "too large a block specified" check.
+Parity holds for valid streams. On damaged input it differs in small ways:
+before a decoder error robigo keeps the bytes it decoded in that request
+(GNU R discards them for a truncated member), and robigo drops the decoder
+after the first warning where GNU R can warn again on a later read of
+trailing garbage.
 
 ## Audit: which reads fill the request
 
@@ -33,13 +38,15 @@ and on robigo before the fix: everything matched except bzip2.
 | `bzfile`, `gzfile` on bzip2 | `bzfile_read` loops `BZ2_bzRead` | **stopped at every block: fixed** |
 | `xzfile` (and `gzfile` on xz), multi-stream too; lzma alone | `xzfile_read` loops, `LZMA_CONCATENATED` | fills (probe matches) |
 | `rawConnection` | `raw_read`: what is left | same |
-| `url` (file:// probed; http(s) by reading) | `curl_read` fills until the transfer ends | `read_bytes` loops the same way |
+| `url` http(s) (by reading; `url("file://...")` opens a file connection, probed above) | `curl_read` fills until the transfer ends | `read_bytes` loops the same way |
 | `pipe` | `fread`, fills | loops like `fread` |
-| `fifo`, `socket` | one `read(2)` / recv: short is legitimate | same |
+| `fifo` | one `read(2)`: short is legitimate | same |
+| `socket` | `sock_read_helper` loops over receives; short when non-blocking or at the end | same |
 | text connections | no read method | 'read' not enabled |
 
-Callers: `readBin` calls `con->read` once in GNU R (no loop), and so does
-ours; `InBytesConn` errors on a short count in both. So the fill belongs in
+Callers: `readBin` stops at the first short result of `con->read`, even
+when it splits a large request into several reads, in GNU R and in ours;
+`InBytesConn` errors on a short count in both. So the fill belongs in
 the connection's read method, which is where the fix is.
 
 ## Proof

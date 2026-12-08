@@ -32,7 +32,7 @@ lens(bzfile(f2, "rb"))
 con <- bzfile(f2, "rb"); identical(readBin(con, "raw", 6e5), c(x, x)); close(con)
 
 # what R CMD INSTALL does with a bzip2 .rda: load() through gzfile
-big <- list(r = x, i = seq_len(60000L) * 3L)
+big <- list(r = rep(x, 5L), i = seq_len(60000L) * 3L)  # past one block
 rda <- tempfile(fileext = ".rda")
 save(big, file = rda, compress = "bzip2")
 e <- new.env()
