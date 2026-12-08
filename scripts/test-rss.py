@@ -253,7 +253,11 @@ class Prepare(unittest.TestCase):
         saved_env = {k: os.environ.get(k) for k in ("RSCRIPT_BIN", "R_HOME_DIR")}
         try:
             with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as r_home:
-                os.environ.update(RSCRIPT_BIN="/bin/true", R_HOME_DIR=r_home)
+                exec_dir = os.path.join(r_home, "bin", "exec")
+                os.makedirs(exec_dir)
+                exec_r = os.path.join(exec_dir, "R")
+                shutil.copy("/bin/true", exec_r)
+                os.environ.update(RSCRIPT_BIN=exec_r, R_HOME_DIR=r_home)
                 status, err = run_main(["--runs", "1", "--robigo", "/bin/true", "--robigo-env",
                                         f"ROBIGO_RT_CHECKOUT={home}", __file__])
                 self.assertIsNone(err)
@@ -610,6 +614,13 @@ class ColdAndLaunchers(unittest.TestCase):
                 rss.check_direct_gnur(renamed, r_home)
             self.assertIn("exec/R", str(e_ren.exception))
             rss.check_direct_gnur(exec_r, r_home)
+
+            # split R_HOME without bin/exec/R must also be refused
+            empty_r_home = os.path.join(tmp, "empty-rhome")
+            os.mkdir(empty_r_home)
+            with self.assertRaises(SystemExit) as e_empty:
+                rss.check_direct_gnur(renamed, empty_r_home)
+            self.assertIn("exec/R", str(e_empty.exception))
 
     def test_prepare_direct_refuses_binary_that_execs_another(self):
         with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:

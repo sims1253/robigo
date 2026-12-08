@@ -282,12 +282,12 @@ def check_direct_gnur(r_bin, r_home=None):
             f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
             "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
         )
-    if r_home:
+    if r_home is not None:
         expected = os.path.join(r_home, "bin", "exec", "R")
-        if os.path.exists(expected) and not os.path.samefile(r_bin, expected):
+        if not os.path.exists(expected) or not os.path.samefile(r_bin, expected):
             raise SystemExit(
                 f"rss.py: {r_bin} is not GNU R's direct binary {expected} "
-                "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
+                "(point RSCRIPT_BIN at R_HOME/bin/exec/R and R_HOME_DIR at R_HOME)"
             )
     try:
         with open(r_bin, "rb") as f:
