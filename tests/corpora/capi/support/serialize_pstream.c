@@ -22,6 +22,10 @@ typedef struct {
 static SEXP direct_fun;  // the R function a direct hook calls
 static R_outpstream_t cur_out;
 static R_inpstream_t cur_in;
+static int out_fail;               // the OutBytes call that fails (0: none)
+static int out_calls;              // OutBytes calls of the last serialize
+static int in_nchar, in_nbytes;    // InChar / InBytes calls of the last unserialize
+static int in_type;                // the stream's type after the last unserialize
 
 static void grow(pbuf *b, size_t need) {
     if (b->cur + need <= b->len) return;
@@ -41,6 +45,8 @@ static void out_char(R_outpstream_t s, int c) {
 static void out_bytes(R_outpstream_t s, void *src, int n) {
     pbuf *b = s->data;
     b->nbytes++;
+    out_calls = b->nbytes;
+    if (out_fail && b->nbytes == out_fail) Rf_error("ps: write %d failed", out_fail);
     grow(b, (size_t) n);
     memcpy(b->buf + b->cur, src, (size_t) n);
     b->cur += (size_t) n;
@@ -56,6 +62,7 @@ static void in_check(pbuf *b, size_t n) {
 static int in_char(R_inpstream_t s) {
     pbuf *b = s->data;
     b->nchar++;
+    in_nchar++;
     in_check(b, 1);
     return b->buf[b->cur++];
 }
@@ -63,6 +70,7 @@ static int in_char(R_inpstream_t s) {
 static void in_bytes(R_inpstream_t s, void *dst, int n) {
     pbuf *b = s->data;
     b->nbytes++;
+    in_nbytes++;
     in_check(b, (size_t) n);
     memcpy(dst, b->buf + b->cur, (size_t) n);
     b->cur += (size_t) n;
@@ -142,6 +150,7 @@ SEXP ps_serialize(SEXP x, SEXP type, SEXP version, SEXP hook, SEXP fun) {
     int h = Rf_asInteger(hook);
     direct_fun = fun;
     cur_out = &out;
+    out_calls = 0;
     R_InitOutPStream(&out, (R_pstream_data_t) &b, (R_pstream_format_t) Rf_asInteger(type),
                      Rf_asInteger(version), out_char, out_bytes, hook_of(h, 0),
                      h ? Rf_mkString("out") : R_NilValue);
@@ -155,8 +164,7 @@ SEXP ps_serialize(SEXP x, SEXP type, SEXP version, SEXP hook, SEXP fun) {
 }
 
 // unserialize from a raw vector: type, hook, alloc (each read allocates),
-// fail_at (a read past this offset errors), bytes (1: InBytes only, 2:
-// InChar only, 0: both)
+// fail_at (a read past this offset errors), which (1: InBytes only, 0: both)
 SEXP ps_unserialize(SEXP raw, SEXP type, SEXP hook, SEXP alloc, SEXP fail_at, SEXP which) {
     pbuf b = {0};
     b.len = (size_t) XLENGTH(raw);
@@ -167,12 +175,35 @@ SEXP ps_unserialize(SEXP raw, SEXP type, SEXP hook, SEXP alloc, SEXP fail_at, SE
     int h = Rf_asInteger(hook), w = Rf_asInteger(which);
     struct R_inpstream_st in;
     cur_in = &in;
+    in_nchar = in_nbytes = 0;
+    in_type = -1;
     R_InitInPStream(&in, (R_pstream_data_t) &b, (R_pstream_format_t) Rf_asInteger(type),
-                    w == 1 ? NULL : in_char, w == 2 ? NULL : in_bytes, hook_of(h, 1),
+                    w == 1 ? NULL : in_char, in_bytes, hook_of(h, 1),
                     h ? Rf_mkString("in") : R_NilValue);
     SEXP v = PROTECT(R_Unserialize(&in));
+    in_type = (int) in.type;
     Rprintf("unserialized %d of %d bytes\n", (int) b.cur, (int) b.len);
     free(b.buf);
     UNPROTECT(1);
     return v;
+}
+
+// the OutBytes call the next serializations fail at (0: none)
+SEXP ps_out_fail(SEXP n) {
+    out_fail = Rf_asInteger(n);
+    return R_NilValue;
+}
+
+// OutBytes calls of the last serialization, failed or not
+SEXP ps_out_calls(void) {
+    return Rf_ScalarInteger(out_calls);
+}
+
+// the last unserialization's InChar and InBytes calls and stream type
+SEXP ps_in_info(void) {
+    SEXP r = Rf_allocVector(INTSXP, 3);
+    INTEGER(r)[0] = in_nchar;
+    INTEGER(r)[1] = in_nbytes;
+    INTEGER(r)[2] = in_type;
+    return r;
 }

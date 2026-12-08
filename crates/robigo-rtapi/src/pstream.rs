@@ -10,10 +10,8 @@
 //! the hook) and read them back (`InBytes` in the hook). robigo-rt's
 //! writer gives the stream every byte before each call of its hook
 //! ([`robigo_rt::serialize::stream::NativeOut`]); its reader takes exactly
-//! the bytes each read needs, and a hook that runs while the reader holds
-//! bytes it read ahead (an environment's look-ahead) reads those first:
-//! for the hook's call, the stream's `InBytes`/`InChar` are this module's,
-//! which serve them and then call the stream's own ([`with_pending`]).
+//! the bytes each read needs, so the hook's reads find the bytes after the
+//! ones the reader has taken.
 
 #![allow(unsafe_code)]
 
@@ -22,7 +20,6 @@ use crate::errors::not_yet;
 use robigo_rt::serialize::Format;
 use robigo_rt::serialize::stream::{NativeIn, NativeOut};
 use robigo_rtcore::{Cx, Native6, Out, RResult, Ref, Ret6, Root, Sexp};
-use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
 
 type PHook = unsafe extern "C" fn(Sexp, Sexp) -> Sexp;
@@ -148,55 +145,45 @@ impl NativeOut for COut {
 /// The stream of `R_Unserialize(stream)`.
 struct CIn(*mut RInPStreamSt);
 
-impl CIn {
-    /// `InBytes(stream, buf, len)`, or `InChar` per byte for a stream
-    /// without `InBytes`.
-    fn bytes(cx: &mut Cx, stream: *mut RInPStreamSt, buf: &mut [u8]) -> RResult<()> {
+impl NativeIn for CIn {
+    fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()> {
         // SAFETY: the caller's stream.
-        let (ib, ic) = unsafe { ((*stream).in_bytes, (*stream).in_char) };
-        Self::read_with(cx, stream, ib, ic, buf)
-    }
-
-    /// `buf` read from `stream` by its reads `ib` (`InBytes`) or else `ic`.
-    fn read_with(
-        cx: &mut Cx,
-        stream: *mut RInPStreamSt,
-        ib: Option<InBytesFn>,
-        ic: Option<InCharFn>,
-        buf: &mut [u8],
-    ) -> RResult<()> {
-        if let Some(f) = ib {
-            for piece in buf.chunks_mut(c_int::MAX as usize) {
-                let a = [stream as usize, piece.as_mut_ptr() as usize, piece.len(), 0, 0, 0];
-                // SAFETY: `f` is `void (*)(R_inpstream_t, void *, int)`;
-                // `piece` is ours to write.
-                unsafe { cx.call_native6(f as *const c_void, a, 0, Ret6::Word) }?;
-            }
-            return Ok(());
-        }
-        let Some(f) = ic else {
-            return Err(not_yet(cx, "R_Unserialize from a stream without InBytes or InChar"));
+        let Some(f) = (unsafe { (*self.0).in_bytes }) else {
+            // (GNU R reads the header by InBytes: it cannot read such a stream)
+            return Err(not_yet(cx, "R_Unserialize from a stream without InBytes"));
         };
-        for b in buf.iter_mut() {
-            // SAFETY: `f` is `int (*)(R_inpstream_t)`.
-            let c = match unsafe {
-                cx.call_native6(f as *const c_void, [stream as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)
-            }? {
-                Native6::Word(w) => w as c_int,
-                _ => unreachable!(),
-            };
-            if c == -1 {
-                return Err(cx.error("read error"));
-            }
-            *b = c as u8;
+        for piece in buf.chunks_mut(c_int::MAX as usize) {
+            let a = [self.0 as usize, piece.as_mut_ptr() as usize, piece.len(), 0, 0, 0];
+            // SAFETY: `f` is `void (*)(R_inpstream_t, void *, int)`; `piece`
+            // is ours to write.
+            unsafe { cx.call_native6(f as *const c_void, a, 0, Ret6::Word) }?;
         }
         Ok(())
     }
-}
 
-impl NativeIn for CIn {
-    fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()> {
-        Self::bytes(cx, self.0, buf)
+    fn read_char(&mut self, cx: &mut Cx) -> RResult<Option<u8>> {
+        // SAFETY: the caller's stream.
+        let Some(f) = (unsafe { (*self.0).in_char }) else {
+            return Err(not_yet(cx, "R_Unserialize of an ascii stream without InChar"));
+        };
+        // SAFETY: `f` is `int (*)(R_inpstream_t)`.
+        let c = match unsafe { cx.call_native6(f as *const c_void, [self.0 as usize, 0, 0, 0, 0, 0], 0, Ret6::Word) }? {
+            Native6::Word(w) => w as c_int,
+            _ => unreachable!(),
+        };
+        Ok(u8::try_from(c).ok())
+    }
+
+    fn set_format(&mut self, fmt: Format) {
+        let kind = match fmt {
+            Format::Any => 0,
+            Format::Ascii => 1,
+            Format::Binary => 2,
+            Format::Xdr => 3,
+            Format::AsciiHex => 4,
+        };
+        // SAFETY: the caller's stream.
+        unsafe { (*self.0).kind = kind };
     }
 
     fn has_hook(&self) -> bool {
@@ -205,117 +192,10 @@ impl NativeIn for CIn {
     }
 
     // R: serialize.c:PersistentRestore
-    fn restore(&mut self, cx: &mut Cx, x: Root<'_>, pending: &[u8], out: Out<'_>) -> RResult<usize> {
+    fn restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         // SAFETY: the caller's stream.
         let (f, data) = unsafe { ((*self.0).in_persist_hook_func, (*self.0).in_persist_hook_data) };
-        let f = f.expect("a stream with a hook");
-        if pending.is_empty() {
-            call_hook(cx, f, x, data, out)?;
-            return Ok(0);
-        }
-        with_pending(cx, self.0, pending, |cx| call_hook(cx, f, x, data, out))
-    }
-}
-
-/// A stream whose hook runs while the reader holds bytes it read ahead:
-/// the bytes, how many the hook has taken, and the stream's own reads.
-struct Pending {
-    stream: *mut RInPStreamSt,
-    bytes: *const u8,
-    len: usize,
-    used: usize,
-    in_char: Option<InCharFn>,
-    in_bytes: Option<InBytesFn>,
-}
-
-/// The streams [`with_pending`] serves, innermost last (a hook's R code
-/// may unserialize from another stream): the isolate's.
-#[derive(Default)]
-struct PendingExt(RefCell<Vec<Pending>>);
-
-/// `f(cx)` with `stream`'s `InBytes`/`InChar` serving `pending` first (the
-/// bytes the reader read ahead), then the stream's own; the stream's
-/// callbacks are restored after. Returns how many of `pending` were read.
-fn with_pending(
-    cx: &mut Cx,
-    stream: *mut RInPStreamSt,
-    pending: &[u8],
-    f: impl FnOnce(&mut Cx) -> RResult<()>,
-) -> RResult<usize> {
-    if cx.ext::<PendingExt>().is_none() {
-        cx.set_ext(PendingExt::default());
-    }
-    // SAFETY: the caller's stream.
-    let (in_char, in_bytes) = unsafe { ((*stream).in_char, (*stream).in_bytes) };
-    let e = Pending { stream, bytes: pending.as_ptr(), len: pending.len(), used: 0, in_char, in_bytes };
-    cx.ext::<PendingExt>().expect("just installed").0.borrow_mut().push(e);
-    // SAFETY: as above; restored below, whatever `f` returns (an error is a
-    // return here, never a jump over this frame).
-    unsafe {
-        (*stream).in_char = Some(robigo_rtapi_pstream_in_char);
-        (*stream).in_bytes = Some(robigo_rtapi_pstream_in_bytes);
-    }
-    let r = f(cx);
-    // SAFETY: as above.
-    unsafe {
-        (*stream).in_char = in_char;
-        (*stream).in_bytes = in_bytes;
-    }
-    let used = cx.ext::<PendingExt>().and_then(|p| p.0.borrow_mut().pop()).map_or(0, |e| e.used);
-    r.map(|()| used)
-}
-
-/// The innermost [`Pending`] of `stream`: its next bytes (as many as `n`
-/// at most, taken), and the stream's own reads.
-fn take_pending(cx: &Cx, stream: *mut RInPStreamSt, n: usize) -> (Vec<u8>, Option<InCharFn>, Option<InBytesFn>) {
-    let Some(p) = cx.ext::<PendingExt>() else { return (Vec::new(), None, None) };
-    let mut p = p.0.borrow_mut();
-    let Some(e) = p.iter_mut().rev().find(|e| e.stream == stream) else {
-        return (Vec::new(), None, None);
-    };
-    let k = n.min(e.len - e.used);
-    // SAFETY: `bytes` is the reader's buffer, live while the hook runs.
-    let taken = unsafe { std::slice::from_raw_parts(e.bytes.add(e.used), k) }.to_vec();
-    e.used += k;
-    (taken, e.in_char, e.in_bytes)
-}
-
-entry! {
-    /// The stream's `InBytes` while its hook runs ([`with_pending`]): the
-    /// bytes read ahead, then the stream's own reads.
-    [3] fn robigo_rtapi_pstream_in_bytes(stream: *mut c_void, buf: *mut c_void, len: c_int) -> () => |cx, _s| {
-        let stream = stream as *mut RInPStreamSt;
-        let n = len.max(0) as usize;
-        let (taken, in_char, in_bytes) = take_pending(cx, stream, n);
-        let k = taken.len();
-        // SAFETY: C's contract: `buf` has room for `len` bytes.
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, n) };
-        buf[..k].copy_from_slice(&taken);
-        if k < n {
-            CIn::read_with(cx, stream, in_bytes, in_char, &mut buf[k..])?;
-        }
-        Ok(())
-    }
-
-    /// The stream's `InChar` while its hook runs ([`with_pending`]).
-    [1] fn robigo_rtapi_pstream_in_char(stream: *mut c_void) -> c_int => |cx, _s| {
-        let stream = stream as *mut RInPStreamSt;
-        let (taken, in_char, in_bytes) = take_pending(cx, stream, 1);
-        if let Some(&b) = taken.first() {
-            return Ok(b as c_int);
-        }
-        if let Some(f) = in_char {
-            // SAFETY: `f` is `int (*)(R_inpstream_t)`.
-            return match unsafe {
-                cx.call_native6(f as *const c_void, [stream as usize, 0, 0, 0, 0, 0], 0, Ret6::Word)
-            }? {
-                Native6::Word(w) => Ok(w as c_int),
-                _ => unreachable!(),
-            };
-        }
-        let mut b = [0u8];
-        CIn::read_with(cx, stream, in_bytes, None, &mut b)?;
-        Ok(b[0] as c_int)
+        call_hook(cx, f.expect("a stream with a hook"), x, data, out)
     }
 }
 
@@ -345,12 +225,22 @@ entry! {
         let st = stream as *mut RInPStreamSt;
         // SAFETY: `stream` is a caller-initialized `struct R_inpstream_st`.
         let kind = unsafe { (*st).kind };
-        let Some(fmt) = format(kind) else {
-            return Err(not_yet(cx, "R_Unserialize from a stream of an unknown format"));
+        let mut io = CIn(st);
+        let Some(fmt) = format(kind).filter(|&f| f != Format::AsciiHex) else {
+            // InFormat: no header is of this type
+            let mut b = [0u8; 2];
+            io.read(cx, &mut b)?;
+            if !matches!(b, [b'A' | b'B' | b'X', _] | [b'\n', b'A']) {
+                return Err(cx.error("unknown input format"));
+            }
+            if b[0] == b'\n' {
+                io.read(cx, &mut b[..1])?;
+            }
+            return Err(cx.error("input format does not match specified format"));
         };
         let o = s.out(cx);
         let r = o.root();
-        robigo_rt::serialize::unserialize_native(cx, Box::new(CIn(st)), fmt, o)?;
+        robigo_rt::serialize::unserialize_native(cx, Box::new(io), fmt, o)?;
         Ok(r.bind(cx).sexp())
     }
 }
@@ -403,8 +293,8 @@ pub unsafe extern "C" fn R_InitInPStream(
     stream: *mut c_void,
     data: *mut c_void,
     kind: c_int,
-    in_char: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    in_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+    in_char: Option<InCharFn>,
+    in_bytes: Option<InBytesFn>,
     phook: Option<PHook>,
     pdata: Sexp,
 ) {
@@ -414,12 +304,8 @@ pub unsafe extern "C" fn R_InitInPStream(
         let st = stream as *mut RInPStreamSt;
         (*st).data = data;
         (*st).kind = kind;
-        (*st).in_char =
-            std::mem::transmute::<Option<unsafe extern "C" fn(*mut c_void) -> c_int>, Option<InCharFn>>(in_char);
-        (*st).in_bytes = std::mem::transmute::<
-            Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
-            Option<InBytesFn>,
-        >(in_bytes);
+        (*st).in_char = in_char;
+        (*st).in_bytes = in_bytes;
         (*st).in_persist_hook_func = phook;
         (*st).in_persist_hook_data = pdata;
         (*st).native_encoding[0] = 0;

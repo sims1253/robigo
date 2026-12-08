@@ -1069,20 +1069,6 @@ pub fn unserialize_native(cx: &mut Cx, stream: Box<dyn stream::NativeIn>, fmt: F
     read::unserialize(cx, inp, None, out)
 }
 
-/// Like [`serialize_bytes`], also returning the serializer's per-write chunk
-/// lengths so `R_Serialize` can invoke `OutBytes` on the exact field and
-/// payload boundaries that GNU R's `serialize.c` uses.
-pub fn serialize_chunked(
-    cx: &mut Cx,
-    object: Root<'_>,
-    fmt: Format,
-    version: i32,
-    hook: Option<Root<'_>>,
-) -> RResult<(Vec<u8>, Vec<usize>)> {
-    let out = write::serialize_stream(cx, object, OutStream::new_chunked(fmt, version), hook)?;
-    Ok((out.buf, out.chunks.unwrap_or_default()))
-}
-
 /// Fuzz target entry point (`fuzz/fuzz_targets/rds.rs`): decode raw bytes as an
 /// RDS/serialize stream in a fresh isolate. Malformed input must return `false`,
 /// never panic.

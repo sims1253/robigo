@@ -349,17 +349,26 @@ impl Writer<'_> {
     /// Give the C API stream the writes made since it was last given
     /// some ([`Writer::native`]); a walk that started over and has not yet
     /// written them again has none to give.
+    /// A write that fails ends the stream's writes: GNU R's longjmp leaves
+    /// the stream there, with no write after it.
     fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
         let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
         let Some(chunks) = &self.out.chunks else { return Ok(()) };
+        let mut r = Ok(());
         while self.delivered_chunks < chunks.len() {
             let len = chunks[self.delivered_chunks];
             let at = self.delivered;
             self.delivered += len;
             self.delivered_chunks += 1;
-            native.write(cx, &self.out.buf[at..at + len])?;
+            r = native.write(cx, &self.out.buf[at..at + len]);
+            if r.is_err() {
+                break;
+            }
         }
-        Ok(())
+        if r.is_err() {
+            self.native = None;
+        }
+        r
     }
 
     fn hash_add(&mut self, x: Sexp) {

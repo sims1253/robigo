@@ -560,6 +560,7 @@ fn in_format(cx: &mut Cx, inp: &mut InStream) -> RResult<()> {
     }
     if inp.fmt == Format::Any {
         inp.fmt = ty;
+        inp.native_set_format(ty);
     } else if !(ty == inp.fmt || (ty == Format::Ascii && inp.fmt == Format::AsciiHex)) {
         return Err(inp.error(cx, "input format does not match specified format"));
     }
@@ -1030,7 +1031,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             if guessed && table.bind(cx).sexp() == cx.nil().sexp() {
                 return Err(self.inp.error(
                     cx,
-                    "robigo: an unhashed environment whose enclosure a stream's hook restores is not implemented yet",
+                    "robigo: an unhashed environment whose enclosure holds an object a stream's hook restores is not implemented yet",
                 ));
             }
             cx.restore_env(env, frame, table)?;

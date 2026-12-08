@@ -293,28 +293,34 @@ pub enum Source {
     /// mode (`con->text`: `Rconn_fgetc` per byte, here a read of each).
     Conn(i32, bool),
     /// A C API stream (`R_InitInPStream`'s), read as needed: exactly the
-    /// bytes each read takes, through the stream's own `InBytes`/`InChar`
-    /// ([`NativeIn`]), so the stream's persistent-name hook, which reads
-    /// the stream itself (nanonext's), finds the bytes after the ones the
-    /// reader has taken.
+    /// bytes each read takes, through the stream's own `InBytes`, or
+    /// `InChar` where GNU R reads by it ([`NativeIn`]), so the stream's
+    /// persistent-name hook, which reads the stream itself (nanonext's),
+    /// finds the bytes after the ones the reader has taken.
     Native,
 }
 
 /// A C API input stream (`struct R_inpstream_st`): its reads, and the
 /// persistent-name hook it carries (`InPersistHookFunc`).
 pub trait NativeIn {
-    /// `stream->InBytes(stream, buf, len)` (or `InChar` per byte): exactly
-    /// `buf.len()` bytes. Runs C code: it may collect, or exit by an error.
+    /// `stream->InBytes(stream, buf, len)`: exactly `buf.len()` bytes.
+    /// Runs C code: it may collect, or exit by an error.
     fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()>;
+
+    /// `stream->InChar(stream)`: a byte, or None for its EOF. As
+    /// [`NativeIn::read`] otherwise.
+    fn read_char(&mut self, cx: &mut Cx) -> RResult<Option<u8>>;
+
+    /// `stream->type = fmt`: InFormat's for a stream of any format.
+    fn set_format(&mut self, fmt: Format);
 
     /// Whether the stream has a persistent-name hook.
     fn has_hook(&self) -> bool;
 
     /// `PersistentRestore(stream, x)`: the hook's value for the names `x`.
-    /// The hook reads the stream itself; `pending` are bytes the reader
-    /// has taken from the stream but not consumed (its look-ahead), which
-    /// the hook's reads get first. Returns how many of them it took.
-    fn restore(&mut self, cx: &mut Cx, x: Root<'_>, pending: &[u8], out: Out<'_>) -> RResult<usize>;
+    /// The hook reads the stream itself, from the bytes after the ones the
+    /// reader has taken.
+    fn restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()>;
 }
 
 /// What an [`InStream`] of a C API stream keeps.
@@ -417,17 +423,55 @@ impl InStream {
         self.native.as_ref().is_some_and(|st| st.io.has_hook())
     }
 
-    /// The C API stream's `PersistentRestore(stream, x)` ([`NativeIn::restore`]):
-    /// the bytes read ahead and not consumed go to the hook's reads first.
+    /// The C API stream's `PersistentRestore(stream, x)` ([`NativeIn::restore`]).
+    /// The reader's look-ahead stops before a hooked object
+    /// (`Reader::skip_item`), so it has consumed every byte it took when
+    /// the hook reads the stream.
     pub fn native_restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
-        let st = self.native.as_mut().expect("a C API stream");
-        let used = st.io.restore(cx, x, &self.data[self.pos..], out)?;
-        self.pos += used;
+        if self.pos < self.data.len() {
+            return Err(
+                cx.error("robigo: a stream's hook reading after the reader's look-ahead is not implemented yet")
+            );
+        }
         if self.marks == 0 {
+            self.data.clear();
+            self.pos = 0;
+        }
+        let st = self.native.as_mut().expect("a C API stream");
+        st.io.restore(cx, x, out)
+    }
+
+    /// InFormat's `stream->type = type` for a C API stream.
+    pub fn native_set_format(&mut self, fmt: Format) {
+        if let Some(st) = self.native.as_mut() {
+            st.io.set_format(fmt);
+        }
+    }
+
+    /// `stream->InChar(stream)` of a C API stream, into the buffer: GNU R
+    /// reads an ascii stream's words and strings by it. Its EOF is GNU R's
+    /// "read error" (InWord).
+    #[cold]
+    fn native_fill_char(&mut self, cx: &mut Cx) -> InResult<()> {
+        let st = self.native.as_mut().expect("a C API stream");
+        if st.error.is_some() {
+            return Err(NATIVE_READ_FAILED.into());
+        }
+        if self.marks == 0 && self.pos > 0 {
             self.data.drain(..self.pos);
             self.pos = 0;
         }
-        Ok(())
+        match st.io.read_char(cx) {
+            Ok(Some(b)) => {
+                self.data.push(b);
+                Ok(())
+            }
+            Ok(None) => Err("read error".into()),
+            Err(e) => {
+                st.error = Some(e);
+                Err(NATIVE_READ_FAILED.into())
+            }
+        }
     }
 
     /// Have the next `n` bytes in hand: a C API stream's read runs C code,
@@ -646,6 +690,9 @@ impl InStream {
     /// stream for GNU R's EOF.
     #[inline]
     pub fn in_char(&mut self, cx: &mut Cx) -> InResult<Option<u8>> {
+        if self.pos >= self.data.len() && matches!(self.src, Source::Native) {
+            self.native_fill_char(cx)?;
+        }
         match self.fill(cx, 1) {
             Ok(()) => {
                 self.pos += 1;

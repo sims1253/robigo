@@ -63,3 +63,20 @@ r <- ser(z, 2L, hook = 2L, fun = fun)
 v <- unser(r, hook = 2L)
 print(v[c(1L, 3L, 5L)])
 print(rawToChar(attr(v[[2]], "payload"))); print(attr(v[[2]], "tag")); print(identical(v[[2]], v[[4]]))
+
+# the stream's calls: ascii words and strings by InChar, the rest by
+# InBytes; an "any" stream is given the format it read
+invisible(unser(ser(x, 1L))); print(.Call("ps_in_info"))
+invisible(unser(ser(x, 3L))); print(.Call("ps_in_info"))
+invisible(unser(ser(x, 3L), type = 3L)); print(.Call("ps_in_info"))
+print(tryCatch(unser(ser(x, 1L), type = 4L), error = conditionMessage))
+print(tryCatch(unser(ser(x, 3L), type = 7L), error = conditionMessage))
+
+# a write's error is the stream's: no write after it
+z2 <- list(1:3, "a", d, 2.5, "tail", 7L)
+for (n in c(2L, 5L, 12L)) {
+    invisible(.Call("ps_out_fail", n))
+    print(tryCatch(ser(z2, 3L, hook = 2L, fun = fun), error = conditionMessage))
+    print(.Call("ps_out_calls"))
+}
+invisible(.Call("ps_out_fail", 0L))
