@@ -19,3 +19,9 @@ try_eval(list(a = 1))
 f <- function() eval(alist(x = )$x, environment())
 tryCatch(f(), error = conditionMessage)
 tryCatch(evalq(x, list(x = alist(x = )$x), emptyenv()), error = function(e) c(class(e)[1L], conditionMessage(e)))
+# a global environment whose enclosure is the empty one does not reach base
+old <- parent.env(globalenv())
+parent.env(globalenv()) <- emptyenv()
+r <- try_eval(globalenv())
+parent.env(globalenv()) <- old
+r

@@ -155,6 +155,8 @@ unsafe extern "C" {
     static robigo_cglobals_nsymbols: usize;
     fn robigo_rtcore_cg() -> *mut CGlobals;
     fn robigo_rtcore_set_cg(g: *mut CGlobals);
+    fn robigo_rtcore_home() -> *mut CGlobals;
+    fn robigo_rtcore_set_home(g: *mut CGlobals);
 }
 
 /// The symbol shortcuts, in `ROBIGO_CAPI_SYMBOLS`' order (their names
@@ -284,6 +286,8 @@ pub fn symbol_names() -> Vec<&'static [u8]> {
 std::thread_local! {
     // L6: the isolate thread-local (capi.c's robigo_cg, for Miri)
     static CG: Cell<*mut CGlobals> = const { Cell::new(std::ptr::null_mut()) };
+    // (capi.c's robigo_home)
+    static HOME: Cell<*mut CGlobals> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 #[cfg(not(miri))]
@@ -298,6 +302,30 @@ fn tls_get() -> *mut CGlobals {
 fn tls_set(g: *mut CGlobals) {
     // SAFETY: writes a thread-local word.
     unsafe { robigo_rtcore_set_cg(g) }
+}
+
+#[cfg(not(miri))]
+#[inline(always)]
+fn home_get() -> *mut CGlobals {
+    // SAFETY: reads a thread-local word.
+    unsafe { robigo_rtcore_home() }
+}
+
+#[cfg(not(miri))]
+#[inline(always)]
+fn home_set(g: *mut CGlobals) {
+    // SAFETY: writes a thread-local word.
+    unsafe { robigo_rtcore_set_home(g) }
+}
+
+#[cfg(miri)]
+fn home_get() -> *mut CGlobals {
+    HOME.get()
+}
+
+#[cfg(miri)]
+fn home_set(g: *mut CGlobals) {
+    HOME.set(g)
 }
 
 #[cfg(miri)]
@@ -327,32 +355,45 @@ pub(crate) fn set_current(g: *mut CGlobals) -> *mut CGlobals {
     old
 }
 
-/// Restore the thread's block (a native entry's end).
+/// Restore the thread's block (a native entry's end). `old` was the home
+/// block when the entry began: the home now, which is null if that
+/// isolate ended meanwhile (dropped from inside the native call).
 #[inline]
-pub(crate) fn restore_current(old: *mut CGlobals, now: *mut CGlobals) {
+pub(crate) fn restore_current(old: *mut CGlobals, was_home: bool, now: *mut CGlobals) {
+    let old = if was_home { home_get() } else { old };
     if old != now {
         tls_set(old);
     }
 }
 
-/// Make `g` the thread's block between native calls too, if no isolate's
-/// block is there: the isolate made on this thread (an `OwnedIsolate` is
-/// `!Send`, so it stays here). GNU R's globals are valid whenever C runs on
-/// its thread, also in a signal handler that interrupts R code (processx's
-/// SIGCHLD handler reads `R_WeakRefKey`); robigo's are while this thread's
-/// block names the isolate. Returns whether `g` became the thread's block.
-pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
-    if tls_get().is_null() {
-        tls_set(g);
-        true
-    } else {
-        false
+/// Whether `g` is the thread's home block.
+#[inline]
+pub(crate) fn is_home(g: *mut CGlobals) -> bool {
+    !g.is_null() && home_get() == g
+}
+
+/// Make `g` the thread's home block, if it has none: the isolate made on
+/// this thread (an `OwnedIsolate` is `!Send`, so it stays here), which the
+/// thread-local names between native calls too. GNU R's globals are valid
+/// whenever C runs on its thread, also in a signal handler that interrupts
+/// R code (processx's SIGCHLD handler reads `R_WeakRefKey`); robigo's are
+/// while the thread-local names the isolate.
+pub(crate) fn adopt_home(g: *mut CGlobals) {
+    if home_get().is_null() {
+        home_set(g);
+        if tls_get().is_null() {
+            tls_set(g);
+        }
     }
 }
 
-/// Undo [`adopt_home`] when the isolate ends, if the thread's block is
-/// still `g`.
+/// Undo [`adopt_home`] when the isolate ends. Inside another isolate's
+/// native call the thread-local names that one: its end restores the home
+/// as it is then ([`restore_current`]), not this freed block.
 pub(crate) fn release_home(g: *mut CGlobals) {
+    if home_get() == g {
+        home_set(std::ptr::null_mut());
+    }
     if tls_get() == g {
         tls_set(std::ptr::null_mut());
     }
@@ -705,6 +746,34 @@ mod tests {
         // the C library decides, not the flag (a non-UTF-8 multibyte locale)
         assert_eq!(locale_pair(false, Some(2)), (1, 2));
         assert_eq!(locale_pair(true, Some(1)), (0, 1));
+    }
+
+    /// The isolate made on a thread names the thread-local between native
+    /// calls, and nothing names its block once it is dropped, also when it
+    /// is dropped inside another isolate's native call.
+    #[test]
+    fn home_block_follows_the_isolate_made_on_the_thread() {
+        std::thread::spawn(|| {
+            let mut a = crate::OwnedIsolate::new();
+            let ga = a.cx().cglobals_ptr();
+            assert_eq!(super::current(), ga);
+            let mut b = crate::OwnedIsolate::new();
+            let gb = b.cx().cglobals_ptr();
+            assert_eq!(super::current(), ga, "a second isolate leaves the home alone");
+            b.cx().call_out(|_| {
+                assert_eq!(super::current(), gb);
+                drop(a);
+            });
+            assert!(super::current().is_null(), "the dropped home is not restored");
+            drop(b);
+            assert!(super::current().is_null());
+            let mut c = crate::OwnedIsolate::new();
+            assert_eq!(super::current(), c.cx().cglobals_ptr());
+            drop(c);
+            assert!(super::current().is_null());
+        })
+        .join()
+        .unwrap();
     }
 
     /// `set_locale` gives the isolate's block and the process statics one

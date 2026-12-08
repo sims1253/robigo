@@ -2,7 +2,7 @@
  * handler, as processx's SIGCHLD handler (src/unix/sigchld.c) reads the
  * key of a weak reference it preserved, R_WeakRefKey, and tests it with
  * isNull. GNU R's globals are there for it whenever it interrupts R. Here
- * an interval timer's SIGALRM interrupts R code three times. */
+ * an interval timer's SIGALRM interrupts R code. */
 #include <R.h>
 #include <Rinternals.h>
 #include <signal.h>

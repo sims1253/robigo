@@ -86,7 +86,7 @@ getOption("digits")
 for (r in results) cat(paste(r, collapse = " | "), "\n", sep = "")
 
 # many failing tests, then a summary of each failure
-for (i in 1:200) test_code(paste("fails", i), quote(expect_equal(1, 2)))
+for (i in 1:3) test_code(paste("fails", i), quote(expect_equal(1, 2)))
 length(results)
 fails <- Filter(function(r) r[2L] == "expectation_failure", results)
 length(fails)

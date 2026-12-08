@@ -665,7 +665,8 @@ impl Cx {
         // runs (docs/g3.md §11), and the previous one again after
         let g = self.cglobals_ptr();
         let cg = crate::capi::set_current(g);
-        let _restore = Suspend { iso: self.iso_ptr(), frame: iso.frame(), cg, g };
+        let was_home = crate::capi::is_home(cg);
+        let _restore = Suspend { iso: self.iso_ptr(), frame: iso.frame(), cg, was_home, g };
         iso.active.set(false);
         f(Reentry { iso: self.iso_ptr(), _c: PhantomData })
     }
@@ -1525,8 +1526,10 @@ impl Default for ReportOptions {
 struct Suspend {
     iso: NonNull<Isolate>,
     frame: Frame,
-    /// the thread-local's value before, and this isolate's block
+    /// the thread-local's value before (whether it was the home block),
+    /// and this isolate's block
     cg: *mut crate::capi::CGlobals,
+    was_home: bool,
     g: *mut crate::capi::CGlobals,
 }
 
@@ -1537,7 +1540,7 @@ impl Drop for Suspend {
         let iso = unsafe { self.iso.as_ref() };
         debug_assert!(!iso.active.get(), "robigo: a callback did not end before its native call returned");
         iso.restore(self.frame);
-        crate::capi::restore_current(self.cg, self.g);
+        crate::capi::restore_current(self.cg, self.was_home, self.g);
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }

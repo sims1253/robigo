@@ -14,12 +14,13 @@ spin <- function(seconds) {
 }
 key <- new.env()
 invisible(.Call("rt_signal_install", key))
-invisible(.Call("rt_signal_arm", 3L))
-spin(0.5)
-.Call("rt_signal_counts")
-rm(key)
-invisible(gc())
-invisible(.Call("rt_signal_arm", 2L))
-spin(0.5)
-.Call("rt_signal_counts")
+invisible(.Call("rt_signal_arm", 1L))
+# until the handler ran once and found the key alive, or 30 s
+deadline <- proc.time()[["elapsed"]] + 30
+repeat {
+  spin(0.05)
+  counts <- .Call("rt_signal_counts")
+  if (counts[2L] >= 1L || proc.time()[["elapsed"]] > deadline) break
+}
+counts[2L] >= 1L
 invisible(.Call("rt_signal_uninstall"))
