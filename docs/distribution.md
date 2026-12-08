@@ -330,3 +330,8 @@ and lifting the platform limits above.
    `publish = false` in dependency order (`robigo-heap-derive`,
    `robigo-heap`, `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`,
    `robigo-rtapi`, `robigo-cli`) and extend `publish.yml`'s list.
+6. **Start image.** A snapshot of the whole session at the end of a
+   deterministic start, mapped at a fixed address and keyed by the
+   start's recorded inputs. It removes an estimated 90–98% of a start's
+   instructions; the lazy-load fetch alone is 23–39%
+   (`docs/namespace-snapshot.md`, #1210).

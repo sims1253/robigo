@@ -1,0 +1,42 @@
+  Time (mean ± σ):      24.6 ms ±   0.5 ms    [User: 18.4 ms, System: 6.0 ms]
+  Range (min … max):    23.8 ms …  25.6 ms    30 runs
+null maxrss_kib minflt s (median of 5): 18176 2042 0.02
+  Time (mean ± σ):      76.2 ms ±   0.8 ms    [User: 59.7 ms, System: 16.4 ms]
+  Range (min … max):    74.5 ms …  78.2 ms    30 runs
+expr1 maxrss_kib minflt s (median of 5): 32512 5467 0.07
+  Time (mean ± σ):     162.2 ms ±   4.5 ms    [User: 135.3 ms, System: 26.7 ms]
+  Range (min … max):   158.3 ms … 183.8 ms    30 runs
+default maxrss_kib minflt s (median of 5): 46088 9385 0.16
+  Time (mean ± σ):     206.6 ms ±   2.1 ms    [User: 178.9 ms, System: 27.6 ms]
+  Range (min … max):   204.1 ms … 215.0 ms    30 runs
+stats4 maxrss_kib minflt s (median of 5): 51280 10590 0.20
+  Time (mean ± σ):     152.0 ms ±   1.6 ms    [User: 126.0 ms, System: 26.0 ms]
+  Range (min … max):   149.2 ms … 155.6 ms    30 runs
+glue maxrss_kib minflt s (median of 5): 49560 9731 0.15
+  Time (mean ± σ):      82.9 ms ±   1.1 ms    [User: 64.9 ms, System: 17.9 ms]
+  Range (min … max):    81.3 ms …  85.2 ms    30 runs
+R6 maxrss_kib minflt s (median of 5): 33536 5668 0.08
+  Time (mean ± σ):     193.0 ms ±   2.5 ms    [User: 163.3 ms, System: 29.5 ms]
+  Range (min … max):   189.8 ms … 200.6 ms    30 runs
+rlang maxrss_kib minflt s (median of 5): 53140 10377 0.19
+  Time (mean ± σ):      64.7 ms ±   0.8 ms    [User: 53.0 ms, System: 11.6 ms]
+  Range (min … max):    63.2 ms …  67.1 ms    30 runs
+nullmethods maxrss_kib minflt s (median of 5): 27832 4248 0.06
+expr1 cow load_us_min=2904.0 load_us_mean=2977.3 reps=20 sink=0
+expr1 cow 1-run: maxrss=12416 minflt=3828
+expr1 read load_us_min=4557.9 load_us_mean=4712.6 reps=20 sink=0
+expr1 read 1-run: maxrss=13696 minflt=4559
+nullmethods cow load_us_min=5298.7 load_us_mean=5352.7 reps=20 sink=0
+nullmethods cow 1-run: maxrss=15488 minflt=4233
+nullmethods read load_us_min=8097.2 load_us_mean=8367.8 reps=20 sink=0
+nullmethods read 1-run: maxrss=17152 minflt=5473
+default1 cow load_us_min=12936.7 load_us_mean=13312.6 reps=20 sink=0
+default1 cow 1-run: maxrss=24960 minflt=5481
+default1 read load_us_min=20275.3 load_us_mean=20604.5 reps=20 sink=0
+default1 read 1-run: maxrss=28884 minflt=8428
+stats4 cow load_us_min=16116.9 load_us_mean=16471.0 reps=20 sink=0
+stats4 cow 1-run: maxrss=28696 minflt=5992
+stats4 read load_us_min=24114.7 load_us_mean=24870.1 reps=20 sink=0
+stats4 read 1-run: maxrss=33592 minflt=9614
+baseline-no-image: maxrss=11264 minflt=3367
+WALL-DONE
