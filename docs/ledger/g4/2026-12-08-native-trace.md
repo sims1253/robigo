@@ -35,10 +35,12 @@ native-trace-dwarf --test native_trace`) and without it.
   the disassembly of api.o (`-O3 -fPIC`) is byte-identical to the build
   without (`cmp` of `objdump -d`), plus 5,880 bytes of `.eh_frame`. Kept.
 - **barrier.c.** With tables, a C++ exception could cross api.c's frames
-  into a package's `catch`. api.c calls package code directly in three
+  into a package's `catch`. api.c calls package code directly in four
   places (`R_withCallingErrorHandler`'s body, `R_UnwindProtect`'s `fun`
-  when `cont` is `R_NilValue`, and its cleanup); they now go through
-  barrier.c, built without tables. Mutation check: with the body called
+  when `cont` is `R_NilValue` and its cleanup, `R_mapAttrib`'s `FUN`,
+  which Sol's first round found); they now go through barrier.c, built
+  without tables. `objdump -d` of api.o shows no indirect call left
+  (before the `R_mapAttrib` fix, its `call *%r14` was the only one). Mutation check: with the body called
   directly again, a C++ `catch` around `R_withCallingErrorHandler` took
   the exception ("Warning: stack imbalance in '.Call', 8 then 9", `[1] 7`).
   With the barrier it terminates (status 134), as it did on main. Pinned by

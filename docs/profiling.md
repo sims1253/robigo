@@ -373,9 +373,9 @@ How it works, and its limits:
   (`entry.rs`). The unwinder therefore starts from the registers the stub
   saved, through a thunk whose unwind table describes the export's caller
   (`native_trace/capture.rs`). It runs before the export's `longjmp`, while
-  the C frames still exist. `api.c` has unwind tables for this. Its three
+  the C frames still exist. `api.c` has unwind tables for this. Its four
   direct calls into package code (`R_UnwindProtect`'s `fun` and cleanup,
-  `R_withCallingErrorHandler`'s body) go through `barrier.c`, which has no
+  `R_withCallingErrorHandler`'s body, `R_mapAttrib`'s `FUN`) go through `barrier.c`, which has no
   tables, so a C++ exception still stops there as before.
 - The crash handler runs on a 1 MiB alternate signal stack. `backtrace` is
   safe there because libgcc_s was loaded at start; `dladdr` takes the

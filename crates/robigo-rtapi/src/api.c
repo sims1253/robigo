@@ -1231,6 +1231,7 @@ void REvprintf(const char *format, va_list arg)
  * a C++ exception it throws stops (this file has tables; build.rs) */
 SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data);
 void robigo_rtapi_barrier_cleanup(void (*f)(void *, Rboolean), void *data, Rboolean jump);
+SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data);
 
 /* errors.c's tryCatchData_t; trycatch.rs reads it (TryCatchData) */
 typedef struct {
@@ -1702,7 +1703,7 @@ SEXP R_mapAttrib(SEXP x, SEXP (*FUN)(SEXP, SEXP, void *), void *data)
     while (a != R_NilValue) {
         SEXP tag = Rf_protect(TAG(a));
         SEXP attr = Rf_protect(CAR(a));
-        val = FUN(tag, attr, data);
+        val = robigo_rtapi_barrier_map(FUN, tag, attr, data);
         Rf_unprotect(2);
         if (val != NULL)
             break;
