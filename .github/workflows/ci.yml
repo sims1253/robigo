@@ -1452,6 +1452,9 @@ jobs:
         if: success() || failure()
         run: |
           python3 scripts/test-rt-startup.py
+          # the trees rt-starts unpacks, on the workspace's bind mount:
+          # rss.py's prepare() refuses files on the container's overlayfs
+          export TMPDIR="$RUNNER_TEMP"
           main_flag=()
           if [ -f dist/robigo-rt-main ]; then
             main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)

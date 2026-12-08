@@ -158,9 +158,14 @@ class Layout(unittest.TestCase):
         def gc(cmd, env):
             seen["gc"] = env
             return None
+
+        def prep(cmd, env, roots):
+            seen["prep"] = (cmd, env["HOME_VAR"], list(roots), len(seen["memory"]))
+            return []
         with tempfile.TemporaryDirectory() as home, \
                 unittest.mock.patch.object(su, "instructions", instr), unittest.mock.patch.object(su, "memory", memory), \
-                unittest.mock.patch.object(su, "malloc_peak", dhat), unittest.mock.patch.object(su, "gc_peak", gc):
+                unittest.mock.patch.object(su, "malloc_peak", dhat), unittest.mock.patch.object(su, "gc_peak", gc), \
+                unittest.mock.patch.object(su, "_prepare_rss", prep):
             v = su.measure(["bin"], {}, 3, "valgrind", "HOME_VAR", home)
         # memory as allocation: one DHAT run and one stats run at the first shift
         n0, pad0 = su.LAYOUT_SHIFTS[0]
@@ -173,11 +178,16 @@ class Layout(unittest.TestCase):
         for h, t in seen["instr"]:
             self.assertEqual(t, f"glibc.malloc.top_pad={pads[len(h)]}")
         self.assertEqual(v["instr"], 1000 + sum(su.LAYOUT_LENGTHS) / 15)
-        # the anonymous peak at every shift, peak RSS at the home itself
+        # the anonymous peak at every shift, peak RSS at the home itself after
+        # _prepare_rss() drops and warms the program's own files (#1105)
         anon = [m for m in seen["memory"] if m[0]]
         self.assertEqual(sorted(len(h) for _, h, _ in anon), list(su.LAYOUT_LENGTHS))
         self.assertEqual(v["anon_kib"], su.ANON_STAT([100 + n for n in su.LAYOUT_LENGTHS]))
+        self.assertEqual(seen["prep"], (["bin"], os.path.abspath(home), [os.path.abspath(home)], len(anon)))
         self.assertEqual([m for m in seen["memory"] if not m[0]], [(False, os.path.abspath(home), None)] * 3)
+        # _rss_roots maps ROBIGO_RT_CHECKOUT to <home>/.robigo and R_HOME to <home>
+        self.assertEqual(su._rss_roots("ROBIGO_RT_CHECKOUT", "/tmp/h"), ["/tmp/h/.robigo"])
+        self.assertEqual(su._rss_roots("R_HOME", "/tmp/r"), ["/tmp/r"])
 
 
 class Boots(unittest.TestCase):

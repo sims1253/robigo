@@ -71,6 +71,8 @@ import argparse
 import concurrent.futures
 import ctypes
 import errno
+import functools
+import importlib.util
 import json
 import os
 import re
@@ -608,6 +610,29 @@ def layout_homes(home):
     return out
 
 
+@functools.cache
+def _rss_module():
+    """scripts/rss.py loaded lazily so --pack-trees (copied standalone to
+    $RUNNER_TEMP in CI) does not need rss.py beside it."""
+    spec = importlib.util.spec_from_file_location("rss", os.path.join(HERE, "rss.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rss_roots(var, home):
+    """The program's own root directories whose mapped files (trees, .rtc
+    cache, or R_HOME / libR.so) rss.py drops and verifies before peak-RSS runs."""
+    h = os.path.abspath(home)
+    return [os.path.join(h, ".robigo")] if var == "ROBIGO_RT_CHECKOUT" else [h]
+
+
+def _prepare_rss(cmd, env, roots):
+    """Bring the program's own files to rss.py's dropped-warmup cache state
+    before peak-RSS runs (#1105)."""
+    return _rss_module().prepare(cmd, env, roots)
+
+
 def measure(cmd, env, runs, valgrind, var, home):
     """One start's numbers: {"instr", "instr_shifts", "anon_kib",
     "anon_shifts", "rss_kib", "rss_runs", "children", "heap_bytes",
@@ -649,7 +674,9 @@ def measure(cmd, env, runs, valgrind, var, home):
     # and is the same at one layout run after run. Peak RSS from runs
     # stopped only at exit, at the home itself (memory())
     anon_shifts = {str(n): run(shifted(n), True) for n in homes}
-    rss = [run(dict(env, **{var: os.path.abspath(home)}), False) for _ in range(runs)]
+    rss_env = dict(env, **{var: os.path.abspath(home)})
+    _prepare_rss(cmd, rss_env, _rss_roots(var, home))
+    rss = [run(rss_env, False) for _ in range(runs)]
     # memory as allocation: one run at the first shift (the figure moves
     # across shifts only by the home path's own strings, so both binaries
     # are held to the same one), and robigo-heap's own peak where the
@@ -944,6 +971,7 @@ def run_gnur(runs=9, valgrind=None):
     home = os.environ.get("R_HOME_DIR", "/usr/lib/R")
     if not os.path.exists(exe):
         raise SystemExit(f"rt-startup: no GNU R at {exe} (set RSCRIPT_BIN to its exec/R and R_HOME_DIR)")
+    _rss_module().check_direct_gnur(exe)
     res = {}
     for n, extra in GNUR_STARTS.items():
         env = dict(clean_env(), **extra)

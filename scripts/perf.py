@@ -132,6 +132,10 @@ RSS_THRESHOLD = 2.0
 # rt-gnur file, the bars file's [gnur] caps) is refused by rt-bars, never
 # compared with one read this way (rt_rss_method_errors()).
 RSS_METHOD = "vmhwm-exit-aslr-off-dropped-warmup"
+# Cold peak RSS (`rss.py --cold`): the program's own files dropped and verified
+# empty before every measured run, with no warm-up run; shared system libraries
+# stay ambient.
+RSS_METHOD_COLD = "vmhwm-exit-aslr-off-dropped-cold"
 # a peak-RSS row this close under a cap (percent of the cap) is warned of,
 # never failed: the next change that grows it would fail the bar
 RSS_MARGIN_WARN = 5.0

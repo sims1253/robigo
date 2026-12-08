@@ -56,7 +56,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from corpus import robigo_path  # noqa: E402
-from perf import RSS_METHOD, BASE_ENV, binary_identity, crate_of, env_pair, report_identity, rt_startup  # noqa: E402
+from perf import RSS_METHOD, RSS_METHOD_COLD, BASE_ENV, binary_identity, crate_of, env_pair, report_identity, rt_startup  # noqa: E402
 
 
 # A program's peak must be at least this many times /bin/true's, measured
@@ -259,16 +259,31 @@ def settle(paths, tries=None, pause=None):
     return left
 
 
-def prepare(cmd, env, roots):
-    """Bring the program's own files to one cache state before its measured
-    runs (the module's docstring): a run that lists what it maps, its own
-    files dropped until they are empty (settle()), and a discarded warm-up
-    run. Returns the files dropped."""
-    mapped = set()
-    _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
-    if status:
-        raise SystemExit(f"{' '.join(cmd)} exited {status}")
-    own = sorted(own_files(resolve(cmd[0], env), mapped, roots))
+def check_direct_gnur(r_bin):
+    """Refuse a GNU R launcher (`Rscript`, or the `bin/R` shell wrapper): gated
+    samples must start `R_HOME/bin/exec/R` directly so the executable whose
+    page cache is dropped and verified is the process that runs (#1105)."""
+    base = os.path.basename(r_bin)
+    if base in ("Rscript", "Rscript.exe"):
+        raise SystemExit(
+            f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
+            "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
+        )
+    try:
+        with open(r_bin, "rb") as f:
+            magic = f.read(2)
+    except OSError as e:
+        raise SystemExit(f"rss.py: cannot read {r_bin}: {e}")
+    if magic == b"#!":
+        raise SystemExit(
+            f"rss.py: {r_bin} is a script launcher, not GNU R's direct binary "
+            "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
+        )
+
+
+def drop_and_verify(own):
+    """Refuse files on overlayfs, then drop `own` from the page cache and
+    verify with cachestat(2) and mincore(2) that none retain resident pages."""
     overlay = [p for p in own if on_overlayfs(p)]
     if overlay:
         # cachestat sees no page of a file on overlayfs, so a read still in
@@ -284,25 +299,45 @@ def prepare(cmd, env, roots):
         raise SystemExit(f"rss.py: these files keep pages in the page cache after {DROP_TRIES} drops "
                          f"{DROP_PAUSE} s apart, so the runs cannot start from one state: "
                          + "; ".join(f"{p} ({n} pages; {held(p)})" for p, n in sorted(left.items())))
-    _, status, _ = peak(cmd, env)  # the warm-up, discarded
+
+
+def prepare(cmd, env, roots, warmup=True):
+    """Bring the program's own files to one cache state before its measured
+    runs (the module's docstring): a run that lists what it maps, its own
+    files dropped until they are empty (drop_and_verify()), and (when
+    `warmup` is true) a discarded warm-up run. When `warmup` is false, the
+    caller gets a verifiably cold page cache. Returns the files dropped."""
+    mapped = set()
+    _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
+    own = sorted(own_files(resolve(cmd[0], env), mapped, roots))
+    drop_and_verify(own)
+    if warmup:
+        _, status, _ = peak(cmd, env)  # the warm-up, discarded
+        if status:
+            raise SystemExit(f"{' '.join(cmd)} exited {status}")
     return own
 
 
-def measure(cmd, env, runs, roots=()):
+def measure(cmd, env, runs, roots=(), cold=False):
     """`runs` measured runs of `cmd`, after prepare() (`roots`: the
-    program's own root directories)."""
-    prepared = prepare(cmd, env, roots)
+    program's own root directories). When `cold` is true, each measured run
+    starts from a verifiably empty page cache (no warm-up run; re-dropped and
+    verified before every run after the first)."""
+    prepared = prepare(cmd, env, roots, warmup=not cold)
     kib, outs = [], set()
-    for _ in range(runs):
+    for i in range(runs):
+        if cold and i > 0:
+            drop_and_verify(prepared)
         k, status, out = peak(cmd, env)
         if status:
             raise SystemExit(f"{' '.join(cmd)} exited {status}")
         kib.append(k)
         outs.add(out)
     return {"median_kib": round(statistics.median(kib)), "min_kib": min(kib), "max_kib": max(kib),
-            "runs_kib": kib, "out": outs.pop() if len(outs) == 1 else None, "prepared": prepared}
+            "runs_kib": kib, "out": outs.pop() if len(outs) == 1 else None, "prepared": prepared,
+            "method": RSS_METHOD_COLD if cold else RSS_METHOD}
 
 
 def floor_kib(env):
@@ -338,6 +373,8 @@ def main():
                     help="environment for robigo's runs only, e.g. ROBIGO_JIT=0")
     ap.add_argument("--no-r", action="store_true", help="measure robigo only")
     ap.add_argument("--no-robigo", action="store_true", help="measure GNU R only")
+    ap.add_argument("--cold", action="store_true",
+                    help="measure each run cold: drop and verify the program's own files before every run")
     ap.add_argument("--json", help="write the results here")
     a = ap.parse_args()
     if a.no_r and a.no_robigo:
@@ -357,6 +394,7 @@ def main():
         robigo = resolve(a.robigo if a.robigo and os.sep not in a.robigo else robigo_path(a.robigo), renv)
     if not a.no_r:
         r_bin = resolve(r_bin, genv)
+        check_direct_gnur(r_bin)
 
     # each runtime's own files (prepare()): robigo's trees, GNU R's R_HOME
     robigo_roots = [os.path.join(renv.get("ROBIGO_RT_CHECKOUT", os.path.dirname(HERE)), ".robigo")]
@@ -366,9 +404,11 @@ def main():
     results = {}
     print("| program | robigo KiB (range) | GNU R KiB (range) | robigo÷GNU R |")
     print("|---|---:|---:|---:|")
+    method = RSS_METHOD_COLD if a.cold else RSS_METHOD
     for f in a.files:
-        r = None if a.no_robigo else measure([robigo, "--vanilla", f], renv, a.runs, robigo_roots)
-        g = None if a.no_r else measure([r_bin, "--vanilla", "--no-echo", "-f", f], genv, a.runs, [r_home])
+        r = None if a.no_robigo else measure([robigo, "--vanilla", f], renv, a.runs, robigo_roots, cold=a.cold)
+        g = None if a.no_r else measure([r_bin, "--vanilla", "--no-echo", "-f", f], genv, a.runs, [r_home],
+                                        cold=a.cold)
         for label, m in (("robigo", r), ("GNU R", g)):
             if m is not None:
                 floor_check(floor, f"{label} on {f}", m)
@@ -388,7 +428,7 @@ def main():
     if a.json:
         meta = {"robigo": robigo, "robigo_identity": ident, "robigo_env": a.robigo_env,
                 "gnur": None if a.no_r else r_bin, "runs": a.runs,
-                "rss_method": RSS_METHOD, "floor_kib": floor}
+                "rss_method": method, "floor_kib": floor}
         with open(a.json, "w") as fh:
             json.dump({"meta": meta, "results": results}, fh, indent=1, sort_keys=True)
     return 1 if any(v["wrong"] for v in results.values()) else 0

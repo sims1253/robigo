@@ -247,7 +247,7 @@ class Prepare(unittest.TestCase):
     def test_main_gives_each_runtime_its_own_root(self):
         roots = []
         saved = rss.measure, rss.floor_kib
-        rss.measure = lambda cmd, env, runs, r=(): roots.append(list(r)) or {
+        rss.measure = lambda cmd, env, runs, r=(), cold=False: roots.append(list(r)) or {
             "median_kib": 9, "min_kib": 9, "max_kib": 9, "runs_kib": [9], "out": "", "prepared": []}
         rss.floor_kib = lambda env: 1
         saved_env = {k: os.environ.get(k) for k in ("RSCRIPT_BIN", "R_HOME_DIR")}
@@ -504,6 +504,88 @@ class FloorCheck(unittest.TestCase):
             _, err = run_main(["--no-r", "--runs", "1", "--robigo", true, __file__])
         self.assertIsNotNone(err)
         self.assertIn("floor", str(err))
+
+
+class ColdAndLaunchers(unittest.TestCase):
+    """#1105: cold samples (drop and verify before every measured run, no
+    warm-up), direct GNU R entry point check (refuse Rscript / bin/R shell
+    wrappers), and shared R libraries under R_HOME vs ambient system libs."""
+
+    def test_cold_measure_drops_before_every_run_with_no_warmup(self):
+        calls = []
+        saved = rss.peak, rss.drop, rss.cached_pages
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            if at_exit:
+                at_exit(os.getpid())
+            return 1000, 0, ""
+
+        rss.peak = peak
+        rss.drop = lambda paths: calls.append(("drop", sorted(paths)))
+        rss.cached_pages = lambda p: calls.append(("check", p)) or 0
+        rss.on_overlayfs = lambda p: False
+        try:
+            m = rss.measure(["/bin/true"], dict(os.environ), 3, cold=True)
+        finally:
+            rss.peak, rss.drop, rss.cached_pages = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        exe = os.path.realpath("/bin/true")
+        self.assertEqual(calls, [
+            "list", ("drop", [exe]), ("check", exe), "run",
+            ("drop", [exe]), ("check", exe), "run",
+            ("drop", [exe]), ("check", exe), "run",
+        ])
+        self.assertEqual(m["runs_kib"], [1000, 1000, 1000])
+        self.assertEqual(m["method"], rss.RSS_METHOD_COLD)
+
+    def test_main_cold_records_cold_method_in_json(self):
+        seen_cold = []
+        saved = rss.measure, rss.floor_kib
+        rss.measure = lambda cmd, env, runs, r=(), cold=False: seen_cold.append(cold) or {
+            "median_kib": 50_000, "min_kib": 50_000, "max_kib": 50_000,
+            "runs_kib": [50_000], "out": "", "prepared": [], "method": rss.RSS_METHOD_COLD if cold else rss.RSS_METHOD}
+        rss.floor_kib = lambda env: 1_000
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "cold.json")
+                status, err = run_main(["--no-r", "--cold", "--runs", "1", "--robigo", "/bin/true",
+                                        "--json", out, __file__])
+                self.assertIsNone(err)
+                self.assertEqual(status, 0)
+                with open(out) as f:
+                    meta = json.load(f)["meta"]
+        finally:
+            rss.measure, rss.floor_kib = saved
+        self.assertEqual(seen_cold, [True])
+        self.assertEqual(meta["rss_method"], rss.RSS_METHOD_COLD)
+
+    def test_direct_gnur_refuses_rscript_and_shell_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rscript = os.path.join(tmp, "Rscript")
+            shutil.copy("/bin/true", rscript)
+            with self.assertRaises(SystemExit) as e:
+                rss.check_direct_gnur(rscript)
+            self.assertIn("exec/R", str(e.exception))
+
+            wrapper = tool(tmp, "R", "exec /usr/lib/R/bin/exec/R \"$@\"")
+            with self.assertRaises(SystemExit) as e2:
+                rss.check_direct_gnur(wrapper)
+            self.assertIn("exec/R", str(e2.exception))
+
+            # direct ELF binary passes
+            direct = os.path.join(tmp, "R_elf")
+            shutil.copy("/bin/true", direct)
+            rss.check_direct_gnur(direct)
+
+    def test_own_files_includes_r_home_shared_libs_and_leaves_system_libs_ambient(self):
+        with tempfile.TemporaryDirectory() as r_home:
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            lib_r = os.path.join(r_home, "lib", "libR.so")
+            lib_blas = os.path.join(r_home, "lib", "libRblas.so")
+            mapped = {exe, lib_r, lib_blas, "/usr/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libm.so.6"}
+            got = rss.own_files(exe, mapped, [r_home])
+            self.assertEqual(got, {os.path.realpath(exe), os.path.realpath(lib_r), os.path.realpath(lib_blas)})
 
 
 if __name__ == "__main__":
