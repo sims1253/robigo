@@ -640,29 +640,18 @@ class VolatileTests(unittest.TestCase):
         m = b"<masked>"
         self.assertEqual(corpus.masked(b"sec 1\nmin 2\nhour 3\n", [], [chain]), b"sec 1\n" + m + b"\n" + m + b"\n")
 
-    def test_the_clock_declarations_keep_each_field_in_its_place(self):
-        conf = corpus.corpus_conf("gnur-tests")
-        rec = corpus.load_expected("gnur-tests", corpus.expected_file(conf, "4.6.2"))["reg-examples1"]
-        want, declared = corpus.dec(rec["out"]), corpus.volatile(conf, "reg-examples1")
-        tomorrow = want.replace(b" $ mday  : int 13\n", b" $ mday  : int 14\n")
-        self.assertNotEqual(tomorrow, want)
-        self.assertEqual(corpus.compared(want, tomorrow, rec.get("mask_out"), declared)[0],
-                         corpus.compared(want, tomorrow, rec.get("mask_out"), declared)[1])
-        for fine in (b" $ sec   : num 1e-05\n", b" $ sec   : num 60\n", b" $ sec   : num 59.9\n"):
-            other = want.replace(b" $ sec   : num 11.9\n", fine)
-            self.assertNotEqual(other, want)
-            x, y = corpus.compared(want, other, rec.get("mask_out"), declared)
-            self.assertEqual(x, y, fine)
-        for wrong in (want.replace(b" $ min   : int 57\n", b" $ hour  : int 57\n"),
-                      want.replace(b" $ sec   : num 11.9\n", b" $ sec   : num 60.5\n"),
-                      want.replace(b" $ min   : int 57\n", b" $ min   : int 99\n"),
-                      want.replace(b" $ mday  : int 13\n", b" $ mday  : int 0\n"),
-                      want.replace(b" $ yday  : int 316\n", b" $ yday  : int 999\n"),
-                      want.replace(b" $ wday  : int 5\n", b" $ wday  : int 9\n"),
-                      want.replace(b" $ year  : int 126\n", b" $ year  : chr 126\n")):
-            self.assertNotEqual(wrong, want)
-            x, y = corpus.compared(want, wrong, rec.get("mask_out"), declared)
-            self.assertNotEqual(x, y)
+    def test_a_clock_chain_keeps_each_field_in_its_place(self):
+        f = [("sec", "num", r"([0-5]?[0-9](\.[0-9]+)?|60|[1-9](\.[0-9]+)?e-[0-9]{2})"), ("min", "int", "([0-5]?[0-9])"),
+             ("hour", "int", "(1?[0-9]|2[0-3])")]
+        line = lambda n, t, r: r" \$ " + n.ljust(6) + ": " + t + " " + r
+        chain = [{"after": "List of 11", "expect": line(*f[0]), "reason": "sec"}] + \
+            [{"after": line(*f[k - 1]), "expect": line(*f[k]), "reason": f[k][0]} for k in (1, 2)]
+        want = b"List of 11\n $ sec   : num 11.9\n $ min   : int 57\n $ hour  : int 8\n"
+        for fine in (b"1e-05", b"60", b"59.9", b"0"):
+            self.assertEqual(corpus.classify(self.rec(want), want.replace(b"11.9", fine), b"", 0, chain), [], fine)
+        for wrong in (want.replace(b"11.9", b"60.5"), want.replace(b" $ min   : int 57", b" $ hour  : int 57"),
+                      want.replace(b"57", b"99"), want.replace(b"int 8", b"int 24")):
+            self.assertEqual(corpus.classify(self.rec(want), wrong, b"", 0, chain), ["stdout"], wrong)
 
     def test_stream_selects_stdout_or_stderr(self):
         err = dict(self.CPU, stream="err")
@@ -734,6 +723,12 @@ class VolatileTests(unittest.TestCase):
             self.assertIn("refusing to record", str(cm.exception))
             self.assertIn("case: stdout has 0 line(s) after /user\\.self /", str(cm.exception))
             self.write.assert_not_called()
+
+    def test_record_refuses_declared_lines_that_move_between_samples(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.record(b"user.self \n 1 \nuser.self \n NA \n", b"user.self \n NA \nuser.self \n 2 \n")
+        self.assertIn("at different lines in the samples", str(cm.exception))
+        self.write.assert_not_called()
 
     def test_record_refuses_to_drop_a_declared_case(self):
         with self.assertRaises(SystemExit) as cm:

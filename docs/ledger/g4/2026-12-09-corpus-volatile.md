@@ -54,18 +54,13 @@ r-strict-tst = [
   nothing there).
 - `count` (default 1): the recording must have exactly that many declared
   lines. reg-examples2 declares 2, so losing one of its two timings fails.
-- reg-examples1's clock gets one entry per field. Each field comes after
-  its own predecessor, with its own label, type and POSIXlt's range (sec
-  below 60 or a rounded `60`, also in `1e-05` form, which str() prints
-  just after a minute). A run that printed two `hour` fields, `sec 60.5`,
-  `min 99`, `mday 0` or `yday 999` still differs.
 - Profiles cannot set `volatile`. A profile that replaced the corpus's
   declarations could otherwise record into the corpus's expected file
   without them.
 - The line before is the anchor, not a line number. Between the 4.5.0
   and 4.6.2 recordings, the timing line of `reg-examples2` moved from
-  line 2488 to 2441, and the clock lines of `reg-examples1` moved from
-  402-409 to 422-429. A number would have to be re-declared each time.
+  line 2488 to 2441, and reg-examples1's clock lines from 402-409 to
+  422-429. A number would have to be re-declared each time.
   r-strict-tst's line stayed at 43.
 - `corpus.py run` and `show` (and `oracle-diff.py`) apply the declarations
   with the recorded masks.
@@ -73,8 +68,9 @@ r-strict-tst = [
   not bear an entry out. That covers a wrong count of lines, and a case
   that is not recorded or is unstable.
 - `record` refuses to write when any sample of GNU R's new output lacks a
-  declared line, or when the recording it would write does not bear a
-  declaration out (a case left out of it, for example). So a re-recording
+  declared line, when the declared lines sit at different lines in
+  different samples, or when the recording it would write does not bear
+  a declaration out (a case left out of it, for example). So a re-recording
   cannot drop the mask. Nothing is written, and the message names the
   case and the entry.
 
@@ -97,16 +93,12 @@ Declared here, volatile by construction:
 |---|---|---|---|---|
 | gnur-tests/r-strict-tst (ratcheted) | 1 | CPU seconds | `    0.001 ` | `        0 ` |
 | gnur-tests/reg-examples2 | 2 | `system.time()` of optimize/optim | `  0.002   0.000   0.002 ` | `  0.003   0.000   0.003 ` (one of the two unmasked) |
-| gnur-tests/reg-examples1 | 8 (one entry each) | `str(unclass(Sys.time()))`: sec … yday | ` $ min   : int 47` | ` $ min   : int 57` (sec masked, min … yday not) |
-
-reg-examples1's mday, wday and yday differ on any day other than the
-recording's. The recording cannot see that, because both of its runs ran
-on the same day.
 
 Not declared, reported to the foreman:
 
 | case | what | 4.5.0 | 4.6.2 |
 |---|---|---|---|
+| gnur-tests/reg-examples1 | the date: about 25 lines unmasked in both recordings, which index masks cannot see (both runs ran on the same day); the lost mask is one of them | ` $ min   : int 47`; `[1] "2026-10-28"` after `Dates> (today <- Sys.Date())`; a 10-row `dt2df(Sys.Date() + 0:9)` table | ` $ min   : int 57`; `[1] "2026-11-13"`; `Timestamp: 2026-11-13 08:47:10 UTC`; `Built: R 4.6.2; ...; 2026-11-13 08:46:24 UTC; unix` |
 | gnur-tests/reg-tests-1c | 49 kmeans `QTRAN()` trace lines | ` QTRAN(): istep=20, icoun=6, NCP[1:3]= 34 34 -1` | ` QTRAN(): istep=20, icoun=6, NCP[1:3]= 34 -1 34` |
 | gnur-tests/reg-tests-1d | 14 (12 timings, 1 address, 1 proc.time) | `  1.642   0.793   2.739 ` | no such line: 4.6.2's recording stops at line 473, status 1, `Error: length(print(uw <- unique(warnings()))) == 2 is not TRUE` |
 | gnur-tests/reg-large | 2 timings | ` 12.362   0.149  12.897 ` | unstable (timeout), not scored |
@@ -121,7 +113,7 @@ without that flag.
 
 ## Verification
 
-- `python3 scripts/test_corpus.py`: 64 tests, 25 new in `VolatileTests`.
+- `python3 scripts/test_corpus.py`: 65 tests, 26 new in `VolatileTests`.
   The new tests cover:
   - masked on both sides; another shape on either side still differs,
     including raw `<masked>`, `\0masked` and `\0masked volatile 0`
@@ -134,10 +126,9 @@ without that flag.
     sequences);
   - whole-line regexes, every occurrence, and lines in IGNORE_RDIFF
     blocks (and their END marker) left alone;
-  - a chain of anchors; the real reg-examples1 clock entries against
-    4.6.2's recording (another day and `sec 1e-05` pass; a duplicated
-    `hour`, `sec 60.5`, `min 99`, `mday 0`, `yday 999`, `wday 9` or a
-    `chr` year differs);
+  - a chain of anchors, and a clock chain in `str()`'s shape (`sec 1e-05`,
+    `60`, `59.9` pass; `sec 60.5`, a duplicated `hour`, `min 99` and
+    `hour 24` differ);
   - the end of the output is not a line (in `run`, the control and
     `record`); a line two declarations match only in robigo's output
     differs; an IGNORE_RDIFF block to the end equals no output;
@@ -146,7 +137,8 @@ without that flag.
   - the run fails on a wrong count, an unstable case or an unrecorded
     case;
   - `record` keeps output with the line and refuses (with no write) when
-    any sample lacks it or when the case would leave the recording;
+    any sample lacks it, when it moves between samples, or when the case
+    would leave the recording;
   - no declaration in corpora.toml fails against any recording.
 - `python3 scripts/test-oracle-diff.py`: 2 tests pass.
 - Mutations, each failing at least one test:
@@ -160,6 +152,7 @@ without that flag.
   - sec 60.x accepted;
   - the min range widened to 0-99, and no `1e-05` seconds;
   - checking the first sample only;
+  - no check that declared lines stay put across samples;
   - no check of the final recording;
   - counting IGNORE_RDIFF lines;
   - `count` as "at least one";
@@ -170,23 +163,23 @@ without that flag.
   `fullmatch`, and unstable records counted.)
 - Every declaration holds in both the 4.5.0 and the 4.6.2 recordings. The
   hits are: r-strict-tst 43 (both); reg-examples2 2484/2488 and
-  2437/2441; reg-examples1 402-409 and 422-429.
-- robigo-rt (release, main's runtime code), two sets of 10 runs per case
-  (with round 1's and with the final comparison). Each run is compared
-  with 4.6.2's recording with and without the declarations:
+  2437/2441.
+- robigo-rt (release, main's runtime code), three sets of 10 runs per
+  case (with rounds 1, 2 and 3's comparison). Each run is compared with
+  4.6.2's recording with and without the declarations:
 
   | case | with | without |
   |---|---|---|
-  | r-strict-tst | 20/20 pass | 17/20 pass, 3 fail on stdout (the flake) |
-  | reg-examples2 | 20/20 pass | 20/20 fail |
+  | r-strict-tst | 30/30 pass | 27/30 pass, 3 fail on stdout (the flake) |
+  | reg-examples2 | 30/30 pass | 30/30 fail |
 
   reg-examples2 failed only on its timing lines. robigo printed
   `      0       0       0 ` there, an all-zero timing that the first
   `expect` (decimals required) did not accept. A run of the first
   version found this. reg-examples2 is now a new pass. Its marker is left
   for a `run --update`, as no marker changes in this PR. reg-examples1
-  still fails on other lines.
+  fails on other lines.
 - `scripts/corpus.py run gnur-tests --runtime rt --filter
   '^(r-strict-tst|reg-examples2|reg-examples1)$'`: 2/3 pass, 0
-  regressions, control passed (both times).
+  regressions, control passed (three times).
 - `scripts/lint-job.sh`: all 12 checks passed.

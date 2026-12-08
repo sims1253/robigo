@@ -70,26 +70,14 @@ exclude = ["internet.R", "internet2.R", "libcurl.R", "download.file.R", "CRANtoo
 net_fixture = { root = "www", files = ["inet-tests/ch11b.dat"], hosts = ["developer.R-project.org", "cran.r-project.org"] }
 
 [gnur-tests.volatile]
-# The recordings' runs can agree on these lines (both took 0 s, or ran in
-# the same minute) and then keep no mask for them: 4.6.2's r-strict-tst
-# showed `0` where robigo printed `0.001` (#1190).
+# The recordings' runs can agree on these lines (both took 0 s) and then
+# keep no mask for them: 4.6.2's r-strict-tst showed `0` where robigo
+# printed `0.001` (#1190).
 r-strict-tst = [
     { after = 'user\.self ', expect = ' *[0-9]+(\.[0-9]+)? ', reason = "system.time(rhyper(...))[1]: CPU seconds" },
 ]
 reg-examples2 = [
     { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
-]
-# str(unclass(now)), now <- Sys.time(): each field after its own
-# predecessor, with its own label, type and range (POSIXlt's).
-reg-examples1 = [
-    { after = 'List of 11', expect = ' \$ sec   : num ([0-5]?[0-9](\.[0-9]+)?|60|[1-9](\.[0-9]+)?e-[0-9]{2})', reason = "the clock's seconds, below 60 (60 rounded; str() prints 1e-05 just after a minute)" },
-    { after = ' \$ sec   : num ([0-5]?[0-9](\.[0-9]+)?|60|[1-9](\.[0-9]+)?e-[0-9]{2})', expect = ' \$ min   : int ([0-5]?[0-9])', reason = "the clock's minute" },
-    { after = ' \$ min   : int ([0-5]?[0-9])', expect = ' \$ hour  : int (1?[0-9]|2[0-3])', reason = "the clock's hour" },
-    { after = ' \$ hour  : int (1?[0-9]|2[0-3])', expect = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', reason = "today's day of the month" },
-    { after = ' \$ mday  : int ([1-9]|[12][0-9]|3[01])', expect = ' \$ mon   : int ([0-9]|1[01])', reason = "today's month, 0-11" },
-    { after = ' \$ mon   : int ([0-9]|1[01])', expect = ' \$ year  : int (1[0-9]{2})', reason = "today's year, 2000-2099 as 100-199" },
-    { after = ' \$ year  : int (1[0-9]{2})', expect = ' \$ wday  : int ([0-6])', reason = "today's day of the week" },
-    { after = ' \$ wday  : int ([0-6])', expect = ' \$ yday  : int ([0-9]|[1-9][0-9]|[12][0-9]{2}|3[0-5][0-9]|36[0-5])', reason = "today's day of the year, 0-365" },
 ]
 
 # Each case of the C API corpus is an R driver (cases/<name>.R) plus its C

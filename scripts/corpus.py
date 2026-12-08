@@ -596,7 +596,14 @@ def cmd_record(a):
         rec = {"id": cid, "sha": sha(src), "out": enc(o), "err": enc(e), "status": s}
         # Every sample must have the declared lines: a sample without one
         # would turn it into a recorded mask that holds whatever is there.
-        missing = sorted({m for r in runs for m in volatile_missing(cid, volatile(conf, cid), r[0], r[1])})
+        declared = volatile(conf, cid)
+        missing = sorted({m for r in runs for m in volatile_missing(cid, declared, r[0], r[1])})
+        # ... at the same lines: one that moved between samples leaves the
+        # other sample's line under a recorded mask
+        for key, idx in (("out", 0), ("err", 1)):
+            where = {tuple(sorted(declared_hits(normalize(r[idx]).split(b"\n"), declared, key).items())) for r in runs}
+            if len(where) > 1:
+                missing.append(f"{cid}: std{key}'s declared lines are at different lines in the samples")
         if missing:
             rec["volatile_missing"] = missing
         # Lines that differ between runs (timings, dates) are masked; if the
