@@ -229,9 +229,17 @@ class Engine:
         self.exports = exports
 
     def key(self):
-        h = hashlib.sha256(f"{self.name}\0{RECIPE}\0".encode())
+        """Everything an install depends on besides the pins and the
+        runtime's behaviour: the inputs and, if any, the export list."""
+        h = hashlib.sha256(self.base_key().encode())
         if self.exports:
             h.update(b"exports\0" + exported(self.exports) + b"\0")
+        return h.hexdigest()
+
+    def base_key(self):
+        """The inputs without the export list: a store entry's part of the
+        engine (the exports are checked per entry, `symbols`)."""
+        h = hashlib.sha256(f"{self.name}\0{RECIPE}\0".encode())
         for path in self.inputs:
             for f in _files(path):
                 h.update(os.path.relpath(f, ROOT).encode() + b"\0")
@@ -239,10 +247,32 @@ class Engine:
                     h.update(hashlib.sha256(fh.read()).digest())
         return h.hexdigest()
 
+    @functools.cached_property
+    def symbols(self):
+        """The set of symbols the executable exports (None: no export list,
+        GNU R's case, whose library is part of its image)."""
+        if not self.exports:
+            return None
+        return set(exported(self.exports).split(b"\n"))
+
     def store_key(self):
         """What names the engine's store in a cache: entries made with other
-        engine inputs are never hits, so a store is kept per input set."""
-        return hashlib.sha256(f"{RECIPE}\0{self.key()}".encode()).hexdigest()[:16]
+        engine inputs are never hits, so a store is kept per input set. The
+        exports are not part of it: a new export keeps the store and
+        rebuilds only the entries it concerns."""
+        return hashlib.sha256(f"{RECIPE}\0{self.base_key()}".encode()).hexdigest()[:16]
+
+
+def imported(path):
+    """The dynamic symbols the shared objects under `path` (an installed
+    package) leave undefined, as bytes: what they need from the runtime,
+    among others."""
+    out = set()
+    for f in _files(path):
+        if f.endswith(".so"):
+            p = subprocess.run(["nm", "-D", "--undefined-only", "--format=just-symbols", f], capture_output=True)
+            out |= set(p.stdout.split())
+    return out
 
 
 def gnur(image=()):
@@ -468,7 +498,24 @@ class Library:
 
     @functools.cached_property
     def _engine_key(self):
-        return self.engine.key()
+        return self.engine.base_key()
+
+    @functools.cached_property
+    def _exports_id(self):
+        syms = self.engine.symbols
+        return None if syms is None else hashlib.sha256(b"\n".join(sorted(syms))).hexdigest()
+
+    def _valid(self, entry):
+        """Whether a store entry holds for this engine's exports: an
+        installed package while every runtime symbol it imported is still
+        exported; a failure while the export list is the one it failed
+        with (any new export may be what it lacked)."""
+        syms = self.engine.symbols
+        if syms is None:
+            return True
+        if entry["state"] == "installed":
+            return "imports" in entry and all(s.encode() in syms for s in entry["imports"])
+        return entry.get("exports") == self._exports_id
 
     def entry_key(self, name, dep_keys):
         """The store key of `name` built on dependencies with entry keys
@@ -686,7 +733,7 @@ class Library:
             self.counts["kept"] += 1
             return had
         entry = None if fresh else self.store.get(key)
-        if entry is None:
+        if entry is None or not self._valid(entry):
             return None
         if os.path.lexists(view):
             shutil.rmtree(view)
@@ -727,25 +774,34 @@ class Library:
             rc, secs = run_limited([self.engine.r, "CMD", "INSTALL", f"--library={os.path.join(staged, 'pkg')}", tar],
                                    env, tmp, log, INSTALL_LIMIT)
             text = _read(log)
+        syms = self.engine.symbols
         if rc == 0:
             out = {"state": "installed", "cause": None, "seconds": round(secs, 1), "version": version}
+            if syms is not None:
+                # (what it takes from the runtime: an entry holds while each is exported)
+                out["imports"] = sorted(s.decode() for s in imported(os.path.join(staged, "pkg", name)) & syms)
         else:
             state = "timeout" if rc is None else "install-failed"
             cause = f"install timed out after {INSTALL_LIMIT}s" if rc is None else first_error(text, name)
             if rc is not None and rc < 0:
                 cause = f"crash (signal {-rc}): {cause}"
             out = {"state": state, "cause": cause, "seconds": round(secs, 1), "version": version}
+            if syms is not None:
+                out["exports"] = self._exports_id
             # (an install that failed leaves its 00LOCK and partial files)
             for d in os.listdir(os.path.join(staged, "pkg")):
                 shutil.rmtree(os.path.join(staged, "pkg", d), ignore_errors=True)
-        old = self.store.publish(key, staged, out, log=None if rc == 0 else text, replace=fresh)
+        # (an entry the exports no longer hold is replaced, as a fresh build's is)
+        held = self.store.get(key)
+        stale = held is not None and not self._valid(held)
+        old = self.store.publish(key, staged, out, log=None if rc == 0 else text, replace=fresh or stale)
         with self._lock:
             if fresh:
                 if old is not None and old["state"] == out["state"]:
                     self.cold_same += 1
                 elif old is not None:
                     self.cold[name] = [old["state"], out["state"]]
-            elif old is not None:
+            elif old is not None and not stale:
                 # (another build published it first: that one is the entry)
                 out = old
             self.counts["built"] += 1
