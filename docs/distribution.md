@@ -2,84 +2,161 @@
 
 How robigo ships, per platform, and how to use it from another project.
 The README shows the short form; this file is the complete reference.
+The work that remains is G6 (standalone distribution, packaging and
+embedding), listed under each heading and collected at the end.
 
 ## Status
 
 Experimental, version `0.0.1`. There are no stable versioned releases
-yet. What exists:
+yet. robigo is the G3 runtime since the M7 flip (`c4940e5be`), gated on GNU
+R 4.6.2. What exists:
 
+- **A standalone `robigo`.** It runs without GNU R installed. Base and the
+  standard packages boot GNU R's way from robigo's own `R_HOME` tree,
+  which holds the lazy-load databases of all 13 base packages (`base`,
+  `tools`, `compiler`, `datasets`, `utils`, `grDevices`, `graphics`,
+  `grid`, `stats`, `methods`, `splines`, `stats4`, `parallel`), built by
+  `scripts/rt-home-db.sh` from GNU R 4.6.2's sources. All 9 native base
+  packages (`tools`, `utils`, `methods`, `graphics`, `grDevices`, `grid`,
+  `splines`, `parallel`, `stats`) are compiled into the binary
+  (`BUILTIN_PKGS`, `crates/robigo-rtapi/src/pkgs/mod.rs`), so no base-package
+  `.so`s are built or loaded — the only optional GNU R C `.so` is
+  `grDevices/libs/cairo.so`, which `scripts/rt-home.sh` compiles from GNU R's
+  `cairoBM.c` and `rbitmap.c` when system Cairo/Pango headers are installed
+  (M8, `docs/ledger/g3/2026-12-07-m8-exit.md`).
 - **Nightly binaries** (rolling `nightly` GitHub release, built daily
-  from `main` when it moved). The Linux ones are profile-guided
-  (`scripts/pgo-build.sh`).
-- **crates.io** for the self-contained leaf crates
-  (`robigo-syntax`, `robigo-numerics`, `robigo-core`).
-- Everything else (the full runtime, `libR.so`, the CLI) via the
-  nightly binary or a git dependency.
+  from `main` when it moved), packaged with that tree. Note: since the M7
+  flip, `nightly.yml`'s `profile` job fails on `aarch64` Linux (`fail-fast:
+  true`), skipping `build` and `release` for all targets (including `x86_64`)
+  until `nightly.yml` drops ARM or the ARM port lands; see Platforms below.
+- **crates.io** for the two self-contained leaf crates, `robigo-syntax`
+  and `robigo-numerics` (`.github/workflows/publish.yml`).
+- Everything else (the runtime crates, the CLI) via the nightly binary or
+  a git dependency.
 
 ## Platforms
 
-| target | runner | status |
+| target | nightly runner | status |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | supported |
-| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | supported |
-| `aarch64-apple-darwin` | `macos-15` | supported |
-| `x86_64-apple-darwin` | `macos-15-intel` | supported |
-| Windows | — | not supported yet |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | supported; the only target CI tests |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | does not build since the flip |
+| `aarch64-apple-darwin` | `macos-15` | does not build since the flip |
+| `x86_64-apple-darwin` | `macos-15-intel` | does not build since the flip |
+| Windows | — | not supported |
 
-Windows needs porting first: the CLI replaces its process for
-`robigo CMD` (`std::os::unix`), the runtime maps its lazy-load cache
-with `mmap` and implements fifos over Unix APIs, and the C build
-(`crates/robigo-capi/build.rs`) assumes an ELF toolchain plus
-libz/libbz2. Linux and macOS share the Unix code paths; the C build
-selects the ELF shape (soname, `--whole-archive`) on Linux and the
-`install_name`/dynamiclib shape on macOS.
+G3's runtime refuses to compile anywhere but x86-64 Linux with glibc,
+on purpose:
 
-Native package loading (`.Call`/`.External` against the exported C
-API) additionally needs the executable's export list, which is wired
-up on Linux only (`--dynamic-list`); on macOS pure-R code runs and
-native loading is a later track.
+- `robigo-rtapi`'s machine entries (`crates/robigo-rtapi/src/entry.rs`),
+  the naked stubs through which every C API export that may collect is
+  entered, exist for the x86-64 SysV calling convention only
+  (`compile_error!` on any other `target_arch`). Each other architecture
+  needs its own stub.
+- `robigo-rtcore`'s C library layer (`crates/robigo-rtcore/src/clib.rs`)
+  relies on glibc (its environment writer's soundness rests on glibc's
+  `getenv`; `bindtextdomain`, `__ctype_get_mb_cur_max`) and refuses any
+  other target (`compile_error!`).
+
+`.github/workflows/nightly.yml` still lists all four targets, and its
+required `profile` job runs both `x86_64` and `aarch64` Linux with
+`fail-fast: true`. Because `aarch64` fails in `profile`, `build` (which
+`needs: [check, profile]`) is skipped for every target — including `x86_64` —
+and `release` uploads nothing until `nightly.yml` drops the unsupported
+targets or the ports land. The rolling `nightly` release therefore still
+holds the last pre-flip build; build from source for G3.
+`.github/workflows/platforms.yml` (on demand) tests the leaf crates there
+(default `robigo-numerics robigo-syntax`).
+
+**Native packages.** On Linux the `robigo` executable itself exports
+GNU R's C API to the shared objects it `dlopen`s (`-rdynamic`, with
+`crates/robigo-rtapi/rtapi-exports.ver` hiding Rust's mangled symbols:
+1,293 exports, M8 ledger); there is no `libR.so`. Packages are compiled
+from source against robigo's headers (source compatibility, not binary
+compatibility with GNU R's builds: `docs/design.md` §5.6). macOS links
+with `-export_dynamic` in `build.rs`, but has never loaded a package.
 
 ## Install
 
-### Nightly binary (recommended)
+### Nightly binary
 
-Download `robigo-<target>.tar.gz` from the
-[rolling nightly release](https://github.com/sims1253/robigo/releases/tag/nightly),
+> **Post-flip note:** Until `.github/workflows/nightly.yml` removes `aarch64`
+> from its required `profile` job (or the ARM port lands), post-flip nightly
+> builds skip `build` and `release`, so the rolling `nightly` tag still holds
+> the last pre-flip binary. Use **From source** below for the G3 runtime.
+
+Once `nightly.yml` publishes G3 builds again, download `robigo-<target>.tar.gz`
+from the [rolling nightly release](https://github.com/sims1253/robigo/releases/tag/nightly),
 which also has `SHA256SUMS.txt`:
 
 ```sh
 curl -LO https://github.com/sims1253/robigo/releases/download/nightly/robigo-x86_64-unknown-linux-gnu.tar.gz
 tar xzf robigo-x86_64-unknown-linux-gnu.tar.gz
-./robigo-x86_64-unknown-linux-gnu/robigo --version
+./robigo-x86_64-unknown-linux-gnu/bin/robigo --version
 ```
+
+The tarball is an install prefix:
+
+| path | what |
+|---|---|
+| `bin/robigo` | the binary |
+| `lib/robigo/` | its `R_HOME`: `.robigo/rt-home-db` as `scripts/rt-home-db.sh` writes it (the 13 packages' databases, `etc/`, `share/`, `include/`, `etc/Makeconf`, and `bin/R`/`bin/Rscript` wrappers that run `bin/robigo`) |
+| `lib/robigo-cache/` | the translation cache: base's and the compiler's closures already translated by this binary (`.rtc`), beside the tree so the `.rdb` files stay GNU R's bytes |
+| `README.md`, `LICENSE` | |
+
+The binary finds `<prefix>/lib/robigo` from its own path
+(`default_r_home` in `crates/robigo-rtapi/src/cli.rs`), so the directory
+can live anywhere; keep `bin/` and `lib/` together. An `R_HOME` in the
+environment, GNU R's say, is ignored with GNU R's own warning
+(`WARNING: ignoring environment value of R_HOME`). The nightly smoke-tests
+each tarball with `env -u R_HOME bin/robigo --vanilla -e 'cat(1+1, "\n")'`.
 
 `robigo --version` reports the build id, e.g. `robigo 0.0.1
-(nightly-2026-10-30-abc1234)`.
+(nightly-2026-12-08-abc1234)`: `ROBIGO_RELEASE` at build time, else
+`dev-<sha>` (`crates/robigo-cli/build.rs`). Through the tree's `bin/R`
+(the R front end) it prints GNU R 4.6.2's banner, as `R --version` does.
 
-### From source / via cargo
+### From source
 
-Prerequisites: Rust 1.100.0 (see `rust-toolchain.toml`), a C compiler,
-and on Linux the zlib/bzip2 headers (`zlib1g-dev libbz2-dev` on
-Debian/Ubuntu; macOS ships both).
+Prerequisites: x86-64 Linux with glibc, Rust 1.100.0 (see
+`rust-toolchain.toml`), a C compiler, and GNU R 4.6.2's sources,
+which `scripts/r-src.sh` fetches and checks against
+`scripts/r-tarballs.sha256` (into `~/.cache/robigo-research/rsrc/`). On
+Debian the release binary links the system's `libpcre2-8` and `liblzma`
+(`pkg-config`, `libpcre2-dev`, `liblzma-dev`); zlib and bzip2 are built in.
 
 ```sh
-cargo install --git https://github.com/sims1253/robigo robigo-cli
-robigo -e 'cat(1+1, "\n")'
+scripts/build.sh                                       # -> .robigo/bin/robigo
+scripts/rt-home-db.sh --robigo-rt .robigo/bin/robigo   # -> .robigo/rt-home-db, .robigo/rt-home-db-cache
+.robigo/bin/robigo -e 'cat(1+1, "\n")'
 ```
 
-From a checkout, `cargo build --release` puts the binary at
-`target/release/robigo` (a shared cargo target directory, if
-configured, changes where that lands — see the README).
+A binary built in a checkout finds that checkout's `.robigo/rt-home-db`
+(the checkout's path is compiled in; `ROBIGO_RT_CHECKOUT` names another),
+and a start without the tree exits 2 naming the command above. To install
+elsewhere, lay it out as the nightly does: `bin/robigo`, the tree as
+`lib/robigo`, its cache as `lib/robigo-cache`. The tree records the binary
+that built it, so rebuild it after rebuilding the binary.
 
-### GNU R alongside robigo
+To install into `~/.cargo/bin`, run `cargo install` from a local checkout
+(`cargo install --git` ignores the checkout's `.cargo/config.toml`, which sets
+`ROBIGO_WORKTREE` required by `crates/robigo-heap/build.rs`), then build the
+`R_HOME` tree and sibling cache at `~/.cargo/lib/robigo`:
 
-The binary runs on its own: the base library's R sources are embedded
-at build time. With a GNU R 4.5 installation present (`R_HOME`), it
-additionally loads the rest of the installed library (`utils`,
-`stats`, `grDevices`, `graphics`, ...) through R's own
-`loadNamespace`, and reads that installation's `etc/` files and
-profiles at startup, like R does. Without one, only base is
-available.
+```sh
+cargo install --locked --path crates/robigo-cli
+scripts/rt-home-db.sh --robigo-rt "$HOME/.cargo/bin/robigo" "$HOME/.cargo/lib/robigo"
+```
+
+### Installing packages
+
+`robigo CMD INSTALL` (and `install.packages()` for source packages)
+compiles a package against the tree's own `include/` and `etc/Makeconf`
+through its `bin/R` wrapper, with the system's C toolchain; no GNU R is
+involved. CI's `cran` job installs `fastmap` and `digest` this way and runs
+their tests (`docs/verification.md`, CRAN packages with compiled code). The
+wrapper handles `CMD INSTALL`, `CMD SHLIB` and `CMD config` only, and
+`etc/Makeconf` is a fixed Debian/gcc configuration with `-lblas`
+(`scripts/rt-home.sh`). Binary packages built for GNU R do not load.
 
 ## Use in your project
 
@@ -108,68 +185,140 @@ cargo add robigo-numerics
 let d = robigo_numerics::norm::dnorm(0.0, 0.0, 1.0, false);
 ```
 
-### Run R (`robigo-runtime`, git dependency for now)
+### Run R
 
-```sh
-cargo add robigo-runtime --git https://github.com/sims1253/robigo
-```
+**As a process (supported).** Run the installed binary as you would
+`Rscript` or `R -f`: `robigo --vanilla SCRIPT.R`, `robigo -e EXPR`,
+`robigo --quiet --no-save -f FILE` (a transcript, as `R -f` writes it), or
+R code on standard input. It is the interface every test of robigo uses.
 
 ```rust
-use robigo_runtime::{bootstrap, Interp};
-
-fn main() -> Result<(), String> {
-    let mut interp = Interp::new();
-    bootstrap::load_base(&mut interp)?;
-    if !interp.run_source("x <- 1 + 1\nprint(x)\n", true) {
-        return Err("evaluation failed".to_string());
-    }
-    Ok(())
-}
+let out = std::process::Command::new("robigo")
+    .args(["--vanilla", "-e", "x <- 1 + 1; print(x)"])
+    .output()?;
+assert_eq!(out.stdout, b"[1] 2\n");
 ```
 
-`Interp::new` + `bootstrap::load_base` is the embedding entry point;
-`run_source` parses and evaluates at top level, printing visible
-values, and reports success. Per-expression control is
-`eval_toplevel` on values built with `robigo_runtime::lang`
-(`crates/robigo-cli/src/main.rs` shows the full startup sequence:
-profiles, `startup::run`, console handling).
+**In process (no stable API yet: G6).** The runtime crates are
+`publish = false` and their entry points are internal: a git dependency on
+`robigo-rtapi` builds, but nothing below is stable, and every step has
+preconditions the binary meets by being the process's only isolate,
+started on its main thread before any other thread exists. The binary's
+whole start is one `unsafe fn`, `robigo_rtapi::cli::run_main(CliMeta)`,
+which never returns (`crates/robigo-cli/src/main.rs`). The sequence it and
+the in-process test sessions follow (`Session::start` in
+`crates/robigo-rtapi/tests/common/mod.rs` is the shortest complete copy):
+
+1. `robigo_rtapi::boot::prepare_env(home, environ)` (`unsafe`: it writes
+   the process environment) with a made tree as `home`: `R_HOME` and its
+   directories, then the Renviron files.
+2. `robigo_rtcore::OwnedIsolate::new()`, then
+   `iso.grant_env_writes(unsafe { robigo_rtcore::clib::EnvWrites::assume() })`
+   (the caller vouches for every other thread), and `let cx = iso.cx()`.
+3. The settings `Rf_initialize_R` makes: the locale
+   (`robigo_rtcore::clib::env_locale()`, `cx.set_locale`,
+   `cx.set_locale_names`), `cx.set_no_echo`, `cx.set_quiet`,
+   `robigo_rtbuiltins::sysutils::seed_rand()` and `init_temp_dir(cx, true)`.
+4. `robigo_rt::install(cx)` (the evaluator, its builtins and the JIT),
+   `robigo_rtbuiltins::sysutils::set_interactive(cx, false)`, then
+   `robigo_rtapi::install(cx)` (the C API).
+5. `robigo_rtapi::boot::start(cx, home, robigo_rtapi::boot::Opts { .. })`:
+   base from its database, the profiles, `.First`; `Started::Ready` means R
+   is up.
+6. Per expression: `robigo_rt::lower::parse(cx, src, out)` and
+   `robigo_rt::eval(cx, expr, env, out)` inside `cx.toplevel(...)`, in a
+   `cx.scope` that roots what they make (the tests' `run_in`).
+
+Making this an API is G6's: one safe entry that owns those preconditions
+(below).
 
 ### crates.io status
 
-| crate | crates.io | notes |
+| crate | crates.io | why not yet |
 |---|---|---|
-| `robigo-syntax` | yes | parser only, no dependencies |
-| `robigo-numerics` | yes | nmath + long double, no R objects |
-| `robigo-core` | yes | object model + GC (`libc`, `cc` only) |
-| `robigo-runtime` | no (`publish = false`) | `build.rs` embeds `../../rlib`, outside the package |
-| `robigo-capi` | no (`publish = false`) | depends on `robigo-runtime` |
-| `robigo-cli` | no (`publish = false`) | depends on `robigo-runtime` |
+| `robigo-syntax` | yes | |
+| `robigo-numerics` | yes | |
+| `robigo-text` | no | depends on `robigo-collate-data` (`publish = false`: ICU's root collation as ICU4X baked data, generated by `scripts/collate-data.sh`) |
+| `robigo-heap`, `robigo-heap-derive` | no (`publish = false`) | the G3 heap; no API promised outside the workspace |
+| `robigo-rtcore` | no (`publish = false`) | depends on `robigo-heap` |
+| `robigo-rtbuiltins` | no (`publish = false`) | depends on `robigo-rtcore`, `robigo-text` |
+| `robigo-rt` | no (`publish = false`) | the evaluator, VM and JIT |
+| `robigo-rtapi` | no (`publish = false`) | the C API and front end |
+| `robigo-cli` | no (`publish = false`) | the `robigo` binary |
+| `robigo-conformance`, `robigo-collate-data` | no (`publish = false`) | test runner; build-time data |
 
-Making the rest publishable means moving the vendored R sources under
-`crates/robigo-runtime/` (or fetching them at build time) so the
-published package is self-contained, then lifting the three
-`publish = false` flags in dependency order. The `publish` workflow
-already publishes the ready crates; extend its crate list when the
-blocker is gone.
+Three G3 crates still read outside their own crate directory at build time:
+`robigo-rt/build.rs` compiles `../../vendor/libdeflate`, `robigo-rtapi/build.rs`
+compiles against `../robigo-rtcore/include`, and `robigo-cli/build.rs` links
+with `../robigo-rtapi/rtapi-exports.ver` and `../robigo-rtapi/rtapi-cold-text.ld`.
+Publishing them to crates.io requires vending or exposing those inputs via
+crate dependencies, in addition to stabilizing the API above `robigo-numerics`
+and lifting the platform limits above.
 
 ## Releases (maintainers)
 
 - **Nightly** (`.github/workflows/nightly.yml`): daily at 02:00 UTC and
-  on manual dispatch (with `force` to rebuild an unchanged `main`). A
-  `check` job compares `origin/main` against the `nightly` tag and
-  skips the run when they match. Each platform builds
-  `cargo build --release --locked -p robigo-cli` with `ROBIGO_RELEASE`
-  set to `nightly-YYYY-MM-DD-<sha>` (baked into `robigo --version`),
-  smoke-tests the binary with no `R_HOME`, and uploads a tarball
-  (`robigo`, `README.md`, `LICENSE`). The `release` job tags
-  `nightly-YYYY-MM-DD`, force-moves the rolling `nightly` tag, and
-  recreates the rolling prerelease with the tarballs plus
-  `SHA256SUMS.txt`.
+  on manual dispatch (`force` rebuilds an unchanged `main`, `dry_run`
+  builds without publishing). A `check` job compares `main` against the
+  `nightly` tag and skips the run when they match. The same run also runs
+  the long rt modes (`rt-full-move`, `rt-boot-move`, `rt-freeze-check`).
+  Linux targets build with PGO (`profile` job, then `scripts/pgo-build.sh
+  use`), the others with `cargo build --release --locked -p robigo-cli`,
+  all with `ROBIGO_RELEASE` set to `nightly-YYYY-MM-DD-<sha>`. Each
+  platform then fetches GNU R 4.6.2's sources (`scripts/r-src.sh`), builds
+  the tree with the built binary (`scripts/rt-home-db.sh --robigo-rt`),
+  stages `bin/robigo`, `lib/robigo`, `lib/robigo-cache`, `README.md` and
+  `LICENSE`, smoke-tests the staged binary with `R_HOME` unset, and
+  uploads the tarball. The `release` job tags `nightly-YYYY-MM-DD`,
+  force-moves the rolling `nightly` tag, and recreates the rolling
+  prerelease with the tarballs plus `SHA256SUMS.txt`. Its release notes
+  and `publish.yml`'s header still describe the old runtime (the vendored
+  base library, GNU R 4.5, `../../rlib`); fix them with G6's first change
+  there.
 - **crates.io** (`.github/workflows/publish.yml`): on tags `crates-v*`
-  or manual dispatch (dry run by default). Publishes the ready crates
-  in dependency order. Needs a `CARGO_REGISTRY_TOKEN` repository
-  secret with publish rights.
+  or manual dispatch (dry run by default). Publishes `robigo-syntax` and
+  `robigo-numerics`. Needs a `CARGO_REGISTRY_TOKEN` repository secret with
+  publish rights.
 - **Versioned releases**: tag the commit, update `[workspace.package]
   version`, and create the GitHub release from the nightly tarballs of
   that commit (re-run nightly with `force`, or build the same matrix
   by hand). Keep the release a prerelease while the version is `0.x`.
+
+## What remains (G6)
+
+1. **Packages from the tarball alone.** The tarball's `lib/robigo` already
+   carries `include/`, `etc/Makeconf` and the `bin/R`/`bin/Rscript`
+   wrappers, but no job installs a package from an unpacked tarball, and
+   the prefix has no top-level `bin/R` or `bin/Rscript` for tools that look
+   for them on `PATH`. G6 adds both, makes `etc/Makeconf` describe the
+   build machine instead of a fixed Debian/gcc setup (compilers, BLAS and
+   LAPACK flags), extends the wrapper beyond `INSTALL`/`SHLIB`/`config`
+   where `install.packages()` needs it, and smoke-tests
+   `install.packages()` of a compiled CRAN package in the nightly with no
+   GNU R on the machine. G4's source-built package library (the paused
+   package suite, `docs/verification.md`, Top CRAN packages) is the larger
+   test of the same path.
+2. **Other platforms.** The aarch64 port of the runtime itself (machine
+   entries for `entry.rs`, the conformance suite passing on
+   `ubuntu-24.04-arm`) is G5's (`docs/briefs/g5-portability.md`). G6
+   builds on it: a `clib` for macOS's libc, and then macOS package loading: the
+   C API exported to `dlopen`ed bundles (`-exported_symbols_list` in place
+   of Linux's version script, or a `libR.dylib` that packages link
+   against, as GNU R's do with `-undefined dynamic_lookup` or
+   `-lR`). Windows needs a port of the `std::os::unix` paths (`robigo
+   CMD`, fifos, `mmap`), a C API entry for its calling convention and a
+   DLL export story.
+3. **Embedding.** `reticulate`, `rpy2` and other hosts load `libR.so` and
+   call `Rf_initEmbeddedR`; robigo has no `libR.so`, since the C API lives
+   in the executable. G3's post-flip shape measurement (M8 ledger, "Post-Flip
+   `libR.so` Shape Re-Measurement": 1,293 exports against GNU R's 1,253,
+   `.rela.dyn` 53× smaller, cold code in `.text.cold`) is the baseline a
+   `libR.so` build must hold. G6 decides between a `cdylib` of
+   `robigo-rtapi` with GNU R's embedding entry points, built beside the
+   executable, and a safe Rust entry (the sequence under Run R, behind one
+   function that owns its preconditions).
+4. **crates.io.** Decide which G3 crates have a public API, publish
+   `robigo-collate-data` so `robigo-text` can follow, then lift
+   `publish = false` in dependency order (`robigo-heap-derive`,
+   `robigo-heap`, `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`,
+   `robigo-rtapi`, `robigo-cli`) and extend `publish.yml`'s list.

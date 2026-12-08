@@ -1,5 +1,16 @@
 # robigo-core and robigo-capi (goalpost G2)
 
+> **Historical status:** `docs/core.md` is the G2 specification for
+> `robigo-core` and `robigo-capi` (GNU R 4.5.0). Both crates and the old
+> bridge were deleted in M7 cleanup (`#1188`); the object model and
+> source-compatible C API specified here were realized directly — without a
+> bridge — in the completed G3 rewrite (`robigo-heap` + `robigo-rtapi`,
+> targeting GNU R 4.6.2; see `docs/g3.md`, `docs/architecture.md`, and
+> `docs/ledger/g3/2026-12-07-m8-exit.md`). §10 (fork-safety, multi-isolate
+> design, frozen segments) remains a forward reference for G4 and G8; §13
+> (`methods` S4 hooks) landed in G3 (`crates/robigo-rtapi/src/pkgs/methods`,
+> `crates/robigo-rt/src/s4.rs`).
+
 The new object model, its memory manager, and GNU R 4.5's C API exported
 over it as a `libR.so`. Spec: `docs/design.md` §3.1, §5.3 (F1–F6), §5.5
 and G2 in §5.6; `docs/architecture.md` "The core object model". The
