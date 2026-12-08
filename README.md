@@ -25,9 +25,10 @@ is `grDevices/libs/cairo.so`, compiled from GNU R's `cairoBM.c` and `rbitmap.c`
 when system Cairo/Pango headers are present).
 
 Native CRAN packages are supported via a source-compatible GNU R 4.6.2 C API
-(`robigo CMD INSTALL`, `dyn.load`, ALTREP): `fastmap` and `digest` run in CI on
-every PR, `glue` and `rlang` are verified from source, and broader CRAN package
-suites (`Rcpp`, `vctrs`, `data.table`, ...) are next in G4.
+(`robigo CMD INSTALL`, `dyn.load`, ALTREP): `fastmap`, `digest` and `Rcpp`
+(its full tinytest suite) match GNU R's test results in CI on every PR, `glue`
+and `rlang` are verified from source, and broader CRAN package suites
+(`vctrs`, `data.table`, ...) are next in G4.
 
 Conformance & performance: **69,289** validated ratchet markers (`629`
 `tests/r`, `897` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
