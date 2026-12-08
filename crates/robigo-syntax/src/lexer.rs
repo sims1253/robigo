@@ -242,11 +242,6 @@ pub struct Lexed<'a> {
     pub line_directives: Vec<LineDirective>,
 }
 
-/// Whether the UTF-8 bytes `a b c` are one of glibc's `iswblank`
-/// characters beyond ASCII (U+1680, U+2000 to U+2006, U+2008 to U+200A,
-/// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
-/// 4.6.2's SkipSpace skips in a UTF-8 session.
-// R: gram.y:SkipSpace
 /// GNU R 4.6.2's `BIDI_CHECK(wc)` (`R: gram.y:2870-2875`): rejects literal
 /// bidirectional formatting controls in strings (`U+202A..=U+202E`,
 /// `U+2066..=U+2069`).
@@ -272,6 +267,11 @@ fn find_bidi_in_slice(bytes: &[u8]) -> Option<(usize, u32)> {
     None
 }
 
+/// Whether the UTF-8 bytes `a b c` are one of glibc's `iswblank`
+/// characters beyond ASCII (U+1680, U+2000 to U+2006, U+2008 to U+200A,
+/// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
+/// 4.6.2's SkipSpace skips in a UTF-8 session.
+// R: gram.y:SkipSpace
 pub(crate) fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
     matches!(
         (a, b, c),
@@ -639,7 +639,13 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
-                    0xe1..=0xe3 if i + 2 < len && is_unicode_blank(bytes[i], bytes[i + 1], bytes[i + 2]) => i += 3,
+                    0xe1..=0xe3
+                        if self.source.utf8_locale
+                            && i + 2 < len
+                            && is_unicode_blank(bytes[i], bytes[i + 1], bytes[i + 2]) =>
+                    {
+                        i += 3;
+                    }
                     _ => break,
                 }
             }

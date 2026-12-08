@@ -121,7 +121,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     if !src.is_empty() && !src.ends_with(b"\n") {
                         src.push(b'\n');
                     }
-                    return parse_text(cx, &src, known_utf8, num, &srcname, srcfile, true, out);
+                    return parse_text(cx, &src, known_utf8, num, &srcname, srcfile, false, out);
                 }
                 parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out)
             })();
