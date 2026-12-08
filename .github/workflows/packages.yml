@@ -42,7 +42,7 @@ env:
 jobs:
   binary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       run: ${{ steps.find.outputs.run }}
       sha: ${{ steps.find.outputs.sha }}
@@ -100,6 +100,20 @@ jobs:
           sweep=false
           if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
           echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
+      # The binary into this run: ci.yml's copy expires 7 days after its
+      # run, possibly while `library` builds for hours; every job below
+      # takes this copy.
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+          run-id: ${{ steps.find.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: robigo
+          path: dist
+          retention-days: 7
 
   unit:
     runs-on: ubuntu-24.04
@@ -110,6 +124,7 @@ jobs:
           python3 scripts/test-pkglib.py
           python3 scripts/test-package-suite.py
           python3 scripts/test-packages-commit.py
+          python3 scripts/test-packages-markers.py
 
   # robigo's library of the pinned tree, built from nothing with
   # `robigo CMD INSTALL` in dependency order, every installed package loaded
@@ -144,8 +159,6 @@ jobs:
         with:
           name: robigo
           path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
@@ -208,8 +221,6 @@ jobs:
         with:
           name: robigo
           path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
@@ -262,8 +273,6 @@ jobs:
         with:
           name: robigo
           path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
@@ -278,16 +287,20 @@ jobs:
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
+          SHA: ${{ needs.binary.outputs.sha }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
           export ROBIGO="$PWD/dist/robigo"
+          # (--commit: a rerun of this workflow may measure another commit;
+          # history and absorb leave out an earlier attempt's shards)
           if [ -z "$PACKAGES" ]; then
-            python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --out "out/packages.shard${SHARD}of${SHARDS}.json" |
-              tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --commit "$SHA" \
+              --out "out/packages.shard${SHARD}of${SHARDS}.json" | tee -a "$GITHUB_STEP_SUMMARY"
           elif [ "$SHARD" = 1 ]; then
             read -ra names <<< "$PACKAGES"
-            python3 scripts/package-suite.py run "${names[@]}" --out out/packages.json | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/package-suite.py run "${names[@]}" --commit "$SHA" --out out/packages.json |
+              tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
@@ -300,17 +313,18 @@ jobs:
   # #488 builds their library from source for GNU R 4.6.2 and robigo; their
   # rv library was GNU R 4.5.0's binaries.
 
-  # #489: the night's matching blocks as ratchet markers, in a pull request
-  # (branch bot/package-markers, rebuilt from main each night: it holds what
-  # the newest whole run matched beyond main's markers). Nothing unless
-  # every shard reported with a sound canary against main's rv.lock
+  # #489: the night's matching blocks as ratchet markers, proposed in one
+  # pull request from bot/package-markers, updated in place each night
+  # (scripts/packages-markers.py): nothing unless the shards are one whole
+  # run of the measured commit, every canary held, against main's rv.lock
   # (`absorb --whole-run`). One marker file per block: no conflicts with
-  # other branches. Two settings only an admin changes: Settings > Actions >
-  # General > "Allow GitHub Actions to create and approve pull requests"
-  # (else `gh pr create` is refused), and a PACKAGES_BOT_TOKEN secret (a
-  # fine-grained token: contents and pull requests, read and write), without
-  # which the pull request gets no CI: GitHub runs no workflow on pushes
-  # made with GITHUB_TOKEN.
+  # other branches. Never a push to main, never a merge. The job's
+  # GITHUB_TOKEN starts no push or pull_request run, so the script dispatches
+  # ci.yml on the branch (ci-select runs every job on a dispatch: all of CI,
+  # at most once a night). When Actions may not open pull requests (Settings
+  # > Actions > General > "Allow GitHub Actions to create and approve pull
+  # requests"), the branch is still pushed and its CI dispatched, and a
+  # warning gives the compare URL to open the pull request by hand.
   markers:
     needs: [binary, measure]
     if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
@@ -319,39 +333,27 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
-          token: ${{ secrets.PACKAGES_BOT_TOKEN || github.token }}
       - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: artifacts
-      - name: Absorb and open the pull request
+      - name: Absorb and propose
         env:
-          GH_TOKEN: ${{ secrets.PACKAGES_BOT_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.binary.outputs.sha }}
         run: |
           mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
           if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
-          python3 scripts/package-suite.py absorb --whole-run "${results[@]}" | tee absorb.txt
-          git add tests/packages/passing-rt
-          if git diff --cached --quiet; then echo "no new markers"; exit 0; fi
-          n=$(git diff --cached --name-only | wc -l)
+          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" "${results[@]}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -q -c bot/package-markers
-          git commit -q -m "test(packages): $n ratchet markers from the nightly at ${SHA::12}" \
-            -m "Absorbed from run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
-          # (the bot's branch: rebuilt from main each night)
-          git push -q --force origin bot/package-markers
-          if [ -z "$(gh pr list --head bot/package-markers --state open --json number --jq '.[].number')" ]; then
-            gh pr create --base main --head bot/package-markers \
-              --title "test(packages): ratchet markers from the nightly package suite" \
-              --body "The blocks the nightly package suite matched beyond main's markers ($n new, measured at $SHA, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Rebuilt from main by each nightly (packages.yml, job markers; #489)."
-          fi
+          python3 scripts/packages-markers.py --commit "$SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   record:
     # Merges into the commit's line of the history and republishes the page.

@@ -196,8 +196,11 @@ def entry_from(d, sha, date, title, run=None):
                         continue
                 if doc.get("kind") == "packages":
                     # (ci.yml's package-gate runs only the ratcheted blocks:
-                    # not a score of the suite)
-                    if not doc.get("ratchet_only"):
+                    # not a score of the suite. A shard of another commit is
+                    # an earlier attempt's of the same workflow run, kept by
+                    # download-artifact where this attempt's is missing: it
+                    # leaves a gap, so the run is incomplete.)
+                    if not doc.get("ratchet_only") and doc.get("commit", sha) == sha:
                         package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":

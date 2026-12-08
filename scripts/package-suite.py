@@ -1312,6 +1312,7 @@ def cmd_run(a):
     print(f"canary {canary[0]}/{canary[1]}" + ("" if valid else ": this run cannot move the ratchet"), flush=True)
     result = {"kind": kind, "snapshot": snapshot(group), "lock": lock_id(group), "canary": canary, "valid": valid,
               "shard": [i, n], "selection": len(sel), "ratchet_only": ratchet_only, "library": built.key,
+              "commit": getattr(a, "commit", None),
               "pkgs": {}, "causes": {}, "regressions": []}
     for pkg in names:
         exp, exp_files = read_expected(pkg, group)
@@ -1377,32 +1378,76 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
+def whole_run(paths, commit):
+    """(the files of `paths` that are one whole nightly run of `commit`, why
+    not or None): the run may move the ratchet only with no why. Checked in full before a marker is
+    written: every shard 1..n exactly once, each a full (not ratchet-only)
+    `packages` result of that commit against this checkout's rv.lock, its
+    canary held, and every matched block a recorded one. Shards of another
+    commit (an earlier attempt of the same workflow run) leave a gap."""
+    docs = []
+    for path in paths:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            return [], f"{path} is unreadable ({e})"
+        if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
+            return [], f"{path} is not a full package-suite run's result"
+        shard = d.get("shard")
+        if not (isinstance(shard, list) and len(shard) == 2 and all(isinstance(x, int) for x in shard)
+                and 1 <= shard[0] <= shard[1]):
+            return [], f"{path} names no shard"
+        if d.get("commit") != commit:
+            continue
+        docs.append((path, d))
+    if not docs:
+        return [], f"no shard result of {commit[:12]}"
+    n = docs[0][1]["shard"][1]
+    seen = {}
+    for path, d in docs:
+        i, m = d["shard"]
+        if m != n:
+            return [], f"{path} is shard {i} of {m}, others of {n}"
+        if i in seen:
+            return [], f"shard {i} of {n} reported twice ({seen[i]}, {path})"
+        seen[i] = path
+    missing = [i for i in range(1, n + 1) if i not in seen]
+    if missing:
+        return [], f"shard(s) {', '.join(map(str, missing))} of {n} of {commit[:12]} did not report"
+    for path, d in docs:
+        canary = d.get("canary")
+        if d.get("valid") is not True or not (isinstance(canary, list) and len(canary) == 2
+                                              and canary[0] == canary[1] and canary[1] > 0):
+            return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
+        # (main's lock moved on since the measured commit: the next nightly
+        # measures it)
+        if d.get("lock") != lock_id():
+            return [], f"{path} was measured against another rv.lock than this checkout's"
+        for pkg, ids in (d.get("matching") or {}).items():
+            exp, _ = read_expected(pkg)
+            unknown = sorted(set(ids) - exp.keys())
+            if unknown:
+                return [], f"{pkg}/{unknown[0]} in {path} is not a recorded block"
+    return [path for path, _ in docs], None
+
+
 def cmd_absorb(a):
     """Markers for what a run matched, from its result files (the nightly's
     `packages-*` artifacts): no need to run the suites again locally. With
     `--whole-run` (the nightly's bot), nothing unless every shard of the
     run reported with a sound canary: a partial run's markers are not
     wrong, but a run that is not whole is no run to trust."""
+    results = a.results
     if getattr(a, "whole_run", False):
-        docs = []
-        for path in a.results:
-            with open(path) as f:
-                docs.append(json.load(f))
-        n = docs[0].get("shard", [1, 1])[1]
-        got = {tuple(d.get("shard", [1, 1])) for d in docs}
-        missing = [i for i in range(1, n + 1) if (i, n) not in got]
-        bad = [d.get("shard", [1, 1])[0] for d in docs if not d.get("valid")]
-        # (main's lock moved on since the measured commit: the next nightly
-        # measures it)
-        other = any(d.get("lock") != lock_id() for d in docs)
-        if missing or bad or other:
-            print("nothing absorbed: " + "; ".join(
-                ([f"shard(s) {', '.join(map(str, missing))} of {n} did not report"] if missing else []) +
-                ([f"the canary failed in shard(s) {', '.join(map(str, bad))}"] if bad else []) +
-                (["measured against another rv.lock than this checkout's"] if other else [])))
+        if not a.commit:
+            die("absorb --whole-run needs --commit")
+        results, why = whole_run(a.results, a.commit)
+        if why:
+            print(f"nothing absorbed: {why}")
             return
     added = 0
-    for path in a.results:
+    for path in results:
         with open(path) as f:
             r = json.load(f)
         kind = r.get("kind")
@@ -1802,10 +1847,13 @@ def main():
                    help="run only packages and test files with passing markers, and fail on REGRESSED markers only")
     p.add_argument("--own", action="store_true")
     p.add_argument("--out", help="the result file (default: results/packages.json or own-packages.json in the cache)")
+    p.add_argument("--commit", help="the commit whose binary runs, recorded in the result (the nightly's)")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("absorb")
     p.add_argument("results", nargs="+")
-    p.add_argument("--whole-run", action="store_true", help="absorb nothing unless every shard reported, valid")
+    p.add_argument("--whole-run", action="store_true",
+                   help="absorb nothing unless the files are every shard of one valid run of --commit")
+    p.add_argument("--commit", help="with --whole-run: the commit the run measured (each result's `commit`)")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")

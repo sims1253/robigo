@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Unit tests of scripts/packages-markers.py: the nightly's markers pull
+request, against a fake git and gh."""
+import importlib.util
+import os
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("packages_markers", os.path.join(HERE, "packages-markers.py"))
+pm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pm)
+
+M = "tests/packages/passing-rt/"
+# what gh prints when the repository does not let Actions open pull requests
+REFUSAL = ("pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve "
+           "pull requests (createPullRequest)\n")
+
+
+class Fake:
+    """git and gh as the script calls them. `main`: main's markers; `index`:
+    the checkout's after absorb; `bot`: the bot branch's (None: no branch);
+    `open_pr`: the open pull request's numbers."""
+
+    def __init__(self, main, index, bot=None, open_pr=(), create=(0, "https://github.com/o/r/pull/9\n", "")):
+        self.main, self.index, self.bot, self.open_pr, self.create = set(main), set(index), bot, open_pr, create
+        self.calls = []
+
+    def __call__(self, argv, check=True):
+        self.calls.append(argv)
+        out = ""
+        if argv[:2] == ["gh", "api"]:
+            out = "".join(f"{n}\n" for n in self.open_pr)
+        elif argv[:2] == ["git", "ls-remote"]:
+            out = f"b0b\trefs/heads/{pm.BRANCH}\n" if self.bot is not None else ""
+        elif argv[:2] == ["git", "ls-tree"]:
+            out = "".join(f"{x}\n" for x in sorted(self.main if argv[4] == "HEAD" else self.bot))
+        elif argv[:2] == ["git", "checkout"]:
+            self.index |= set(self.bot)
+        elif argv[:2] == ["git", "ls-files"]:
+            out = "".join(f"{x}\n" for x in sorted(self.index))
+        elif argv[:3] == ["gh", "pr", "create"]:
+            if self.create[0] and check:
+                raise SystemExit("failed")
+            return self.create
+        return 0, out, ""
+
+    def did(self, *prefix):
+        return [c for c in self.calls if c[:len(prefix)] == list(prefix)]
+
+
+class Propose(unittest.TestCase):
+    def propose(self, fake, summary=None):
+        said = []
+        got = pm.propose("o/r", "c" * 40, "https://run", run=fake, say=said.append, summary=summary)
+        return got, said
+
+    def test_new_markers_open_a_pull_request_with_ci_dispatched(self):
+        fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass", M + "a/2.pass"})
+        got, _ = self.propose(fake)
+        self.assertEqual(got, "created")
+        push, = fake.did("git", "push")
+        # (no branch yet: the lease says it must not exist)
+        self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:", push)
+        self.assertIn(f"HEAD:refs/heads/{pm.BRANCH}", push)
+        self.assertFalse(any("main" == x.split(":")[-1] for x in push[3:]))
+        self.assertEqual(fake.did("gh", "workflow", "run"),
+                         [["gh", "workflow", "run", "ci.yml", "--repo", "o/r", "--ref", pm.BRANCH]])
+        create, = fake.did("gh", "pr", "create")
+        self.assertEqual(create[create.index("--base") + 1], "main")
+        self.assertFalse(fake.did("gh", "pr", "merge"))
+        dispatch = fake.calls.index(fake.did("gh", "workflow", "run")[0])
+        self.assertLess(fake.calls.index(push), dispatch)
+
+    def test_the_pull_request_lookup_is_this_repository_s_branch_into_main(self):
+        fake = Fake(main=set(), index=set())
+        self.propose(fake)
+        lookup, = fake.did("gh", "api")
+        self.assertIn(f"head=o:{pm.BRANCH}&base=main&state=open", lookup[2])
+
+    def test_a_refused_pull_request_leaves_the_branch_and_warns(self):
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(1, "", REFUSAL))
+        with tempfile.TemporaryDirectory() as d:
+            summary = os.path.join(d, "summary.md")
+            got, said = self.propose(fake, summary)
+            with open(summary) as f:
+                text = f.read()
+        self.assertEqual(got, "refused")
+        self.assertTrue(fake.did("git", "push") and fake.did("gh", "workflow", "run"))
+        warning, = [s for s in said if s.startswith("::warning::")]
+        url = f"https://github.com/o/r/compare/main...{pm.BRANCH}?expand=1"
+        for out in (warning, text):
+            self.assertIn(url, out)
+            self.assertIn("Allow GitHub Actions to create and approve pull requests", out)
+
+    def test_any_other_create_failure_fails_the_job(self):
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(1, "", "HTTP 502: Bad Gateway\n"))
+        with self.assertRaises(SystemExit):
+            self.propose(fake)
+
+    def test_an_open_pull_request_keeps_its_markers_and_is_updated(self):
+        fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass", M + "b/1.pass"},
+                    bot={M + "a/1.pass", M + "a/2.pass"}, open_pr=("7",))
+        got, said = self.propose(fake)
+        self.assertEqual(got, "updated")
+        self.assertTrue(fake.did("git", "checkout", "b0b", "--", pm.MARKERS))
+        push, = fake.did("git", "push")
+        self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:b0b", push)
+        edit, = fake.did("gh", "pr", "edit")
+        self.assertEqual(edit[3], "7")
+        self.assertIn("2 ratchet markers", edit[edit.index("--title") + 1])
+        self.assertFalse(fake.did("gh", "pr", "create"))
+        self.assertIn("updated #7: 2 markers, 1 new", said)
+
+    def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
+        fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))
+        self.assertEqual(self.propose(fake)[0], "unchanged")
+        self.assertFalse(fake.did("git", "push") or fake.did("gh", "workflow"))
+
+    def test_nothing_beyond_main_pushes_nothing(self):
+        fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass"}, bot={M + "x/1.pass"})
+        self.assertEqual(self.propose(fake)[0], "nothing")
+        self.assertFalse(fake.did("git", "push"))
+        # (a closed pull request's markers are not carried over)
+        self.assertFalse(fake.did("git", "checkout"))
+
+    def test_a_stale_branch_without_a_pull_request_is_replaced_under_its_lease(self):
+        fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "x/1.pass"})
+        self.assertEqual(self.propose(fake)[0], "created")
+        push, = fake.did("git", "push")
+        self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:b0b", push)
+
+    def test_two_open_pull_requests_stop_the_job(self):
+        with self.assertRaises(SystemExit):
+            self.propose(Fake(main=set(), index={M + "a/1.pass"}, bot=set(), open_pr=("7", "8")))
+
+    def test_a_failed_lookup_fails_the_job(self):
+        def run(argv, check=True):
+            if argv[:2] == ["gh", "api"]:
+                raise SystemExit("gh api failed")
+            return 0, "", ""
+        with self.assertRaises(SystemExit):
+            pm.propose("o/r", "c" * 40, "u", run=run, say=lambda s: None)
+
+    def test_sh_raises_on_failure(self):
+        with self.assertRaises(SystemExit):
+            pm.sh(["false"])
+        self.assertEqual(pm.sh(["false"], check=False)[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

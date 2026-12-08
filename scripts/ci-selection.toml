@@ -55,6 +55,8 @@ paths = [
   "scripts/test-pkglib.py",
   "scripts/packages-commit.py",
   "scripts/test-packages-commit.py",
+  "scripts/packages-markers.py",
+  "scripts/test-packages-markers.py",
   "scripts/ci-select.py",
   "scripts/ci-selection.toml",
   "scripts/test-ci-select.py",

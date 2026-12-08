@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Propose the nightly's new ratchet markers (packages.yml's `markers` job,
+#489), after `package-suite.py absorb --whole-run` wrote them into a
+checkout of main.
+
+The proposal lives on one branch, BRANCH, with at most one open pull request
+into main, updated in place. Each night the branch is rebuilt from main with
+the open pull request's markers kept (a block matched once and not tonight
+is the package gate's to report, not the bot's to drop) plus tonight's. A
+person who closes the pull request without merging drops what it proposed.
+Nothing is pushed when tonight adds nothing to an open pull request. Never a
+push to main, never a merge.
+
+The job's GITHUB_TOKEN starts no `push` or `pull_request` run, so the script
+dispatches ci.yml on the branch (`workflow_dispatch` is the exception); the
+dispatched run's checks report on the branch's head commit. When GitHub
+refuses to let Actions open the pull request (a repository setting), the
+branch is still pushed and CI dispatched: a ::warning and a summary line
+give the compare URL to open it by hand.
+
+  packages-markers.py --commit SHA --run-url URL [--repo OWNER/REPO]
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+BRANCH = "bot/package-markers"
+MARKERS = "tests/packages/passing-rt"
+REFUSED = "not permitted to create or approve pull requests"
+SETTING = ("Settings > Actions > General > Workflow permissions > "
+           "\"Allow GitHub Actions to create and approve pull requests\"")
+
+
+def sh(argv, check=True):
+    """Run `argv`: (exit status, stdout, stderr). A failure raises unless
+    `check` is false."""
+    p = subprocess.run(argv, capture_output=True, text=True)
+    if check and p.returncode:
+        raise SystemExit(f"packages-markers: {' '.join(argv)} failed ({p.returncode}): {p.stderr.strip()}")
+    return p.returncode, p.stdout, p.stderr
+
+
+def lines(text):
+    return {x for x in text.splitlines() if x.strip()}
+
+
+def propose(repo, commit, run_url, run=sh, say=print, summary=None):
+    """What the script does; `run` is sh() (tests pass a fake). Returns what
+    happened: "nothing", "unchanged", "created", "updated" or "refused"."""
+    owner = repo.split("/")[0]
+    _, out, _ = run(["gh", "api", f"repos/{repo}/pulls?head={owner}:{BRANCH}&base=main&state=open",
+                     "--jq", ".[].number"])
+    open_pr = sorted(lines(out))
+    if len(open_pr) > 1:
+        raise SystemExit(f"packages-markers: more than one open pull request from {BRANCH}: {', '.join(open_pr)}")
+    open_pr = open_pr[0] if open_pr else None
+    _, out, _ = run(["git", "ls-remote", "origin", f"refs/heads/{BRANCH}"])
+    remote = out.split()[0] if out.strip() else ""
+    _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", MARKERS])
+    main = lines(out)
+    proposed = set()
+    if open_pr and remote:
+        run(["git", "fetch", "-q", "origin", f"refs/heads/{BRANCH}"])
+        _, out, _ = run(["git", "ls-tree", "-r", "--name-only", remote, "--", MARKERS])
+        proposed = lines(out)
+        # (main's own markers stay; checkout of a path adds, never deletes)
+        run(["git", "checkout", remote, "--", MARKERS])
+    run(["git", "add", "--", MARKERS])
+    _, out, _ = run(["git", "ls-files", "--", MARKERS])
+    total = lines(out) - main
+    fresh = total - proposed
+    if not total:
+        say("no markers beyond main's")
+        return "nothing"
+    if open_pr and not fresh:
+        say(f"nothing new for #{open_pr} ({len(total)} markers proposed)")
+        return "unchanged"
+    run(["git", "switch", "-q", "-c", BRANCH])
+    title = f"test(packages): {len(total)} ratchet markers from the nightly package suite"
+    run(["git", "commit", "-q", "-m", f"test(packages): {len(total)} ratchet markers ({len(fresh)} new) "
+         f"from the nightly at {commit[:12]}", "-m", f"Absorbed from {run_url}."])
+    # (the lease: the branch is what this run saw, or absent)
+    run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{remote}", "origin",
+         f"HEAD:refs/heads/{BRANCH}"])
+    run(["gh", "workflow", "run", "ci.yml", "--repo", repo, "--ref", BRANCH])
+    body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, "
+            f"{len(fresh)} of them new in the run of {commit[:12]} ({run_url}). Rebuilt from main by each "
+            f"nightly, keeping what this pull request already proposed (packages.yml, job `markers`; "
+            f"scripts/packages-markers.py; #489). Its CI is a `workflow_dispatch` run of ci.yml on {BRANCH}.")
+    if open_pr:
+        run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
+        say(f"updated #{open_pr}: {len(total)} markers, {len(fresh)} new")
+        return "updated"
+    status, out, err = run(["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", BRANCH,
+                            "--title", title, "--body", body], check=False)
+    if status == 0:
+        say(f"opened {out.strip()}: {len(total)} markers")
+        return "created"
+    if REFUSED not in err:
+        raise SystemExit(f"packages-markers: gh pr create failed ({status}): {err.strip()}")
+    url = f"https://github.com/{repo}/compare/main...{BRANCH}?expand=1"
+    msg = (f"GitHub Actions may not open pull requests here: {len(total)} markers are on {BRANCH} "
+           f"with CI dispatched; open the pull request at {url}. {SETTING} makes it automatic.")
+    say(f"::warning::{msg}")
+    if summary:
+        with open(summary, "a") as f:
+            f.write(f"**{msg}**\n\n")
+    return "refused"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
+    ap.add_argument("--commit", required=True, help="the commit the nightly measured")
+    ap.add_argument("--run-url", required=True, help="the nightly's run")
+    a = ap.parse_args()
+    if not a.repo:
+        sys.exit("packages-markers: --repo or $GITHUB_REPOSITORY")
+    propose(a.repo, a.commit, a.run_url, summary=os.environ.get("GITHUB_STEP_SUMMARY"))
+
+
+if __name__ == "__main__":
+    main()

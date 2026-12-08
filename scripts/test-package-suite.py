@@ -937,36 +937,73 @@ class OwnRun(unittest.TestCase):
 
 
 class AbsorbWholeRun(unittest.TestCase):
-    """`absorb --whole-run` (the nightly's bot): markers only from a run
-    whose every shard reported, each with a sound canary."""
+    """`absorb --whole-run` (the nightly's bot): markers only from a whole
+    run of the measured commit, checked in full before any is written."""
 
-    def absorb(self, shards, n=2, lock=None):
+    def shard(self, i, n=2, **over):
+        d = {"kind": "packages", "ratchet_only": False, "shard": [i, n], "valid": True, "canary": [3, 3],
+             "lock": suite.lock_id(), "commit": "a" * 40, "matching": {f"p{i}": ["f/1"]}}
+        d.update(over)
+        return {k: v for k, v in d.items() if v is not None}
+
+    def absorb(self, docs, commit="a" * 40):
         with tempfile.TemporaryDirectory() as d:
             paths = []
-            for i, valid in shards:
-                path = os.path.join(d, f"packages.shard{i}of{n}.json")
+            for k, doc in enumerate(docs):
+                path = os.path.join(d, f"r{k}.json")
                 with open(path, "w") as f:
-                    json.dump({"kind": "packages", "shard": [i, n], "valid": valid, "canary": [1, 1],
-                               "lock": lock or suite.lock_id(), "matching": {f"p{i}": ["f/1"]}}, f)
+                    json.dump(doc, f)
                 paths.append(path)
             added = []
             with mock.patch.object(suite, "add_markers", lambda pkg, ids, group="cran": added.append((pkg, ids))), \
                     mock.patch.object(suite, "markers", lambda pkg, group="cran": set()), \
+                    mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})), \
                     mock.patch("builtins.print"):
-                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True))
+                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit))
             return sorted(p for p, ids in added if ids)
 
     def test_a_whole_run_is_absorbed(self):
-        self.assertEqual(self.absorb([(1, True), (2, True)]), ["p1", "p2"])
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2)]), ["p1", "p2"])
 
     def test_a_missing_shard_absorbs_nothing(self):
-        self.assertEqual(self.absorb([(1, True)]), [])
+        self.assertEqual(self.absorb([self.shard(1)]), [])
+
+    def test_a_result_naming_no_shard_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1, shard=None)]), [])
+
+    def test_a_shard_reported_twice_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(1), self.shard(2)]), [])
+
+    def test_shards_of_different_counts_absorb_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, n=3)]), [])
 
     def test_a_run_of_another_lock_absorbs_nothing(self):
-        self.assertEqual(self.absorb([(1, True), (2, True)], lock="0" * 12), [])
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, lock="0" * 12)]), [])
 
     def test_a_failed_canary_absorbs_nothing(self):
-        self.assertEqual(self.absorb([(1, True), (2, False)]), [])
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, valid=False)]), [])
+
+    def test_a_canary_short_of_its_total_absorbs_nothing_even_marked_valid(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, canary=[2, 3])]), [])
+
+    def test_a_ratchet_only_result_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, ratchet_only=True)]), [])
+
+    def test_an_unrecorded_block_absorbs_nothing_not_even_the_shards_before_it(self):
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, matching={"p2": ["f/9"]})]), [])
+
+    def test_an_earlier_attempt_s_shard_does_not_fill_a_gap(self):
+        # (a rerun of the workflow measured another commit; download-artifact
+        # keeps the earlier attempt's shard 2 when this attempt's is missing)
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, commit="b" * 40)]), [])
+
+    def test_an_earlier_attempt_s_shards_are_left_out_of_a_whole_run(self):
+        docs = [self.shard(1), self.shard(2), self.shard(1, commit="b" * 40, matching={"old": ["f/1"]})]
+        self.assertEqual(self.absorb(docs), ["p1", "p2"])
+
+    def test_whole_run_needs_the_commit(self):
+        with self.assertRaises(SystemExit):
+            self.absorb([self.shard(1), self.shard(2)], commit=None)
 
 
 class ServerHosts(unittest.TestCase):

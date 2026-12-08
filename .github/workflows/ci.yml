@@ -1061,6 +1061,7 @@ jobs:
           python3 scripts/test-pkglib.py
           python3 scripts/test-package-suite.py
           python3 scripts/test-packages-commit.py
+          python3 scripts/test-packages-markers.py
       - uses: actions/download-artifact@v8
         with:
           name: robigo

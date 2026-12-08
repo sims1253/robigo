@@ -228,9 +228,9 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
 
-    def nightly(self, d):
-        Path(d, "packages.shard1of1.json").write_text(json.dumps({
-            "kind": "packages", "shard": [1, 1], "valid": True, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None):
+        Path(d, name).write_text(json.dumps({
+            "kind": "packages", "shard": list(shard), "valid": True, **({"commit": commit} if commit else {}), "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
                                                     "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
             "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
 
@@ -253,6 +253,20 @@ class Entry(unittest.TestCase):
         self.assertIn("main CI run ended cancelled", page)
         e["packages"]["ci"] = "success"
         self.assertNotIn("main CI run ended", h.packages_section([e], "https://x"))
+
+    def test_an_earlier_attempt_s_shard_does_not_complete_the_run(self):
+        # (a rerun of the workflow measured abc; download-artifact kept the
+        # first attempt's shard 2, of another commit, where abc's is missing)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "packages.shard2of2.json", (2, 2), commit="old")
+            e = h.entry_from(d, "abc", "2026-12-09", "t")
+        self.assertFalse(e["packages"]["complete"])
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc")
+            self.nightly(d, "packages.shard2of2.json", (2, 2), commit="abc")
+            self.assertTrue(h.entry_from(d, "abc", "2026-12-09", "t")["packages"]["complete"])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,10 @@ into the history with the score. When main's newest fully green run is more
 than a day old, it says so (a ::warning and a line in the job summary):
 then the suite measures commits main's CI has not passed.
 
-  packages-commit.py [--repo OWNER/REPO] [--limit N]
+  packages-commit.py [--repo OWNER/REPO]
+
+It looks at the runs of the last WINDOW (7 days: a binary artifact older
+than that has expired), every page of them, newest first by creation time.
 
 writes run=, sha= and conclusion= to $GITHUB_OUTPUT (or prints them).
 """
@@ -22,14 +25,17 @@ import sys
 
 NEEDS = ("build", "package-gate")
 STALE = datetime.timedelta(days=1)
+WINDOW = datetime.timedelta(days=7)
+TIME = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def pick(runs, now, jobs, live):
     """(the run to measure or None, a warning or None). `runs`: ci.yml's main
-    push runs, newest first ({id, head_sha, status, conclusion, created_at});
+    push runs, in any order ({id, head_sha, status, conclusion, created_at});
     `jobs(id)`: {job name: conclusion}; `live(id)`: its robigo artifact is
     there. A run still going has no conclusion to record: the next night
     takes it."""
+    runs = sorted(runs, key=lambda r: r["created_at"], reverse=True)
     chosen = None
     for r in runs:
         if r["status"] != "completed":
@@ -41,9 +47,9 @@ def pick(runs, now, jobs, live):
     green = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"), None)
     warning = None
     if green is None:
-        warning = f"no fully green ci.yml run on main among the newest {len(runs)}"
+        warning = f"no fully green ci.yml run on main in the last {WINDOW.days} days"
     else:
-        age = now - datetime.datetime.strptime(green["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        age = now - datetime.datetime.strptime(green["created_at"], TIME).replace(
             tzinfo=datetime.timezone.utc)
         if age > STALE:
             warning = (f"main's newest fully green ci.yml run ({green['id']}, {green['head_sha'][:12]}) is "
@@ -52,36 +58,40 @@ def pick(runs, now, jobs, live):
 
 
 def gh(path, jq):
+    """Every page of a GitHub API list, one JSON value per `jq` output."""
     out = subprocess.run(["gh", "api", "--paginate", path, "--jq", jq], check=True, capture_output=True, text=True)
     return [json.loads(x) for x in out.stdout.splitlines() if x.strip()]
+
+
+def choose(repo, now, api=gh):
+    """pick() over the live API: `api(path, jq)` is gh()."""
+    since = (now - WINDOW).strftime(TIME)
+    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&created=>={since}",
+               ".workflow_runs[] | {id, head_sha, status, conclusion, created_at}")
+
+    def jobs(i):
+        return {j["name"]: j["conclusion"] for j in
+                api(f"repos/{repo}/actions/runs/{i}/jobs?per_page=100", ".jobs[] | {name, conclusion}")}
+
+    def live(i):
+        return any(x["name"] == "robigo" and not x["expired"] for x in
+                   api(f"repos/{repo}/actions/runs/{i}/artifacts?per_page=100", ".artifacts[] | {name, expired}"))
+
+    return pick(runs, now, jobs, live)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "sims1253/robigo"))
-    ap.add_argument("--limit", type=int, default=30, help="look at the newest N main push runs")
     a = ap.parse_args()
-    runs = json.loads(subprocess.run(
-        ["gh", "api", f"repos/{a.repo}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page={a.limit}",
-         "--jq", "[.workflow_runs[] | {id, head_sha, status, conclusion, created_at}]"],
-        check=True, capture_output=True, text=True).stdout)
-
-    def jobs(i):
-        return {j["name"]: j["conclusion"] for j in
-                gh(f"repos/{a.repo}/actions/runs/{i}/jobs?per_page=100", ".jobs[] | {name, conclusion}")}
-
-    def live(i):
-        return any(x["name"] == "robigo" and not x["expired"] for x in
-                   gh(f"repos/{a.repo}/actions/runs/{i}/artifacts?per_page=100", ".artifacts[] | {name, expired}"))
-
-    chosen, warning = pick(runs, datetime.datetime.now(datetime.timezone.utc), jobs, live)
+    chosen, warning = choose(a.repo, datetime.datetime.now(datetime.timezone.utc))
     if warning:
         print(f"::warning::{warning}")
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                 f.write(f"**{warning}**\n\n")
     if chosen is None:
-        sys.exit(f"packages-commit: no main run among the newest {len(runs)} has {' and '.join(NEEDS)} green "
+        sys.exit(f"packages-commit: no main run of the last {WINDOW.days} days has {' and '.join(NEEDS)} green "
                  "and its robigo artifact")
     lines = [f"run={chosen['id']}", f"sha={chosen['head_sha']}", f"conclusion={chosen['conclusion']}"]
     print("\n".join(lines))
