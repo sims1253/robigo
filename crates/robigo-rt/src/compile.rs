@@ -391,8 +391,12 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
         let nil = cx.nil().sexp();
         let (formals, body) = (f.car(), source_body(cx, f));
         let mut locals: Vec<Sexp> = Vec::new();
+        // Cap collected locals well below the 65,536-slot frame limit so
+        // pathological ASTs (e.g. massive quoted/generated blocks) can never
+        // make a valid first call fail on slot overflow.
+        const MAX_LOCALS: usize = 4096;
         fn push_unique(locals: &mut Vec<Sexp>, sym: Sexp) {
-            if !locals.contains(&sym) {
+            if locals.len() < MAX_LOCALS && !locals.contains(&sym) {
                 locals.push(sym);
             }
         }
@@ -422,11 +426,16 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
         ) -> Result<(), robigo_heap::NeedGc> {
             // SAFETY: caller ensures `e` is a live object of this isolate.
             unsafe {
-                if depth > 256 || e == nil || e.typ() != LANGSXP {
+                if depth > 256 || locals.len() >= MAX_LOCALS || e == nil || e.typ() != LANGSXP {
                     return Ok(());
                 }
                 let head = e.car();
-                if head == st.syms.function {
+                if head == st.syms.function
+                    || head == st.syms.quote
+                    || head == st.syms.bquote
+                    || head == st.syms.expression
+                    || head == st.syms.tilde
+                {
                     return Ok(());
                 }
                 let args = e.cdr();
@@ -464,6 +473,8 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                             push_unique(locals, st.syms.tmpval);
                         }
                     }
+                } else if (head == st.syms.assign_fn || head == st.syms.delayed_assign) && args != nil {
+                    push_target(cx, locals, args.car())?;
                 }
                 let mut cur = args;
                 while cur != nil {
