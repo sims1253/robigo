@@ -93,6 +93,18 @@ class Build(Fixture):
         self.assertLess(self.installs().index("a"), self.installs().index("b"))
         self.assertNotIn("d", self.installs())
 
+    def test_a_dependent_names_every_failed_dependency(self):
+        # (not the first to finish: the ranking must not follow timing)
+        pins = [self.pkg("a", FAIL="Error: x\n"), self.pkg("b", FAIL="Error: y\n"), self.pkg("c", ["b", "a"])]
+        out = self.library(pins).build(jobs=2, progress=lambda m: None)
+        self.assertEqual(out["c"]["blocked_by"], ["a", "b"])
+
+    def test_a_killed_install_leaves_no_lock_behind(self):
+        lib = self.library([self.pkg("a")])
+        os.makedirs(os.path.join(lib.path, "00LOCK-a"))
+        lib.build(progress=lambda m: None)
+        self.assertFalse(os.path.exists(os.path.join(lib.path, "00LOCK-a")))
+
     def test_outcomes_persist_and_a_failure_is_final_for_its_key(self):
         pins = [self.pkg("a"), self.pkg("b", FAIL="Error: no\n")]
         lib = self.library(pins)

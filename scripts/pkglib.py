@@ -35,6 +35,8 @@ package, so an interrupted build resumes):
 """
 import concurrent.futures
 import contextlib
+import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -90,13 +92,17 @@ class Engine:
     """How one R builds and loads packages: `r` is its command (`R`, or the
     robigo binary), `env` what its processes need on top of ENV, and
     `inputs` the files (or directories) an install's result depends on
-    besides the pins, hashed into the library's key."""
+    besides the pins, hashed into the library's key, with the symbols the
+    executable `exports` (if given) defines for packages to link against."""
 
-    def __init__(self, name, r, inputs, env=None):
+    def __init__(self, name, r, inputs, env=None, exports=None):
         self.name, self.r, self.inputs, self.env = name, r, list(inputs), dict(env or {})
+        self.exports = exports
 
     def key(self):
         h = hashlib.sha256(f"{self.name}\0{RECIPE}\0".encode())
+        if self.exports:
+            h.update(b"exports\0" + exported(self.exports) + b"\0")
         for path in self.inputs:
             for f in _files(path):
                 h.update(os.path.relpath(f, ROOT).encode() + b"\0")
@@ -105,27 +111,41 @@ class Engine:
         return h.hexdigest()
 
 
-def gnur(inputs=()):
-    """GNU R on PATH (the oracle's environment). `inputs`: what defines that
-    environment (the image's definition)."""
-    return Engine("gnur", "R", list(inputs))
+def gnur(image=()):
+    """GNU R on PATH (the oracle's environment). `image`: the files that
+    define that environment (the image's definition)."""
+    return Engine("gnur", "R", list(image))
 
 
 # robigo's install inputs: the headers and Makeconf its R_HOME tree is made
 # with (scripts/rt-home.sh writes both, from these headers and GNU R's pinned
-# sources), the symbols its executable exports to packages, and the tools
-# that make the tree and run the install.
+# sources) and the tools that make the tree and run the install. The symbols
+# its executable exports to packages come from the binary itself (the
+# version script exports everything not Rust-mangled).
 ROBIGO_INPUTS = ("crates/robigo-rtapi/include", "crates/robigo-rtcore/include",
-                 "crates/robigo-rtapi/rtapi-exports.ver", "scripts/rt-home.sh", "scripts/rt-home-db.sh",
-                 "scripts/r-tarballs.sha256")
+                 "scripts/rt-home.sh", "scripts/rt-home-db.sh", "scripts/r-tarballs.sha256")
 
 
-def robigo(binary):
+def robigo(binary, image=()):
     """The robigo binary at `binary`, with its R_HOME tree beside its
-    checkout (`.robigo/rt-home-db`, scripts/rt-home-db.sh)."""
+    checkout (`.robigo/rt-home-db`, scripts/rt-home-db.sh), in the
+    environment `image` defines (the files of its definition)."""
     binary = os.path.abspath(binary)
-    return Engine("robigo", binary, [os.path.join(ROOT, p) for p in ROBIGO_INPUTS],
-                  env={"ROBIGO": binary, "ROBIGO_RT_BIN": binary})
+    return Engine("robigo", binary, [os.path.join(ROOT, p) for p in ROBIGO_INPUTS] + list(image),
+                  env={"ROBIGO": binary, "ROBIGO_RT_BIN": binary}, exports=binary)
+
+
+def exported(binary):
+    """The sorted names of the dynamic symbols `binary` defines (an ELF
+    executable); for anything else, such as a script standing in for one,
+    its bytes."""
+    p = subprocess.run(["nm", "-D", "--defined-only", "--format=just-symbols", binary],
+                       capture_output=True)
+    if p.returncode == 0:
+        return b"\n".join(sorted(set(p.stdout.split())))
+    if b"file format not recognized" in p.stderr:
+        return _sha(binary).encode()
+    raise RuntimeError(f"pkglib: nm cannot read {binary}: {p.stderr.decode(errors='replace').strip()}")
 
 
 def _files(path):
@@ -272,14 +292,24 @@ def _sha(path):
 class Library:
     def __init__(self, engine, pins, cache):
         self.engine, self.pins, self.cache = engine, dict(pins), cache
-        h = hashlib.sha256(engine.key().encode())
-        for name in sorted(self.pins):
-            h.update(self.pins[name].ident().encode() + b"\n")
-        self.key = h.hexdigest()[:16]
-        self.path = os.path.join(cache, "lib", f"{engine.name}-{self.key}")
-        self._meta = os.path.join(self.path, ".pkglib")
         self._lock = threading.Lock()
         self._deps = {}
+
+    # (on first use: reading the pins' dependencies needs no engine)
+    @functools.cached_property
+    def key(self):
+        h = hashlib.sha256(self.engine.key().encode())
+        for name in sorted(self.pins):
+            h.update(self.pins[name].ident().encode() + b"\n")
+        return h.hexdigest()[:16]
+
+    @property
+    def path(self):
+        return os.path.join(self.cache, "lib", f"{self.engine.name}-{self.key}")
+
+    @property
+    def _meta(self):
+        return os.path.join(self.path, ".pkglib")
 
     # ------------------------------------------------------------- sources
 
@@ -360,10 +390,22 @@ class Library:
         """Install `names` (default every pin) and their dependencies; returns
         {package: outcome} for the closure. Up to `jobs` installs at once,
         each as soon as its dependencies are in."""
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # one build of a library at a time, across processes
+        with open(self.path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._build(names, jobs, fresh, retry, progress)
+
+    def _build(self, names, jobs, fresh, retry, progress):
+        import shutil
         if fresh and os.path.isdir(self.path):
-            import shutil
             shutil.rmtree(self.path)
         os.makedirs(self.path, exist_ok=True)
+        # an install killed (timeout, a cancelled job) leaves its lock
+        # directory, and R CMD INSTALL refuses the package while it is there
+        for d in os.listdir(self.path):
+            if d.startswith("00LOCK"):
+                shutil.rmtree(os.path.join(self.path, d))
         order = self.closure(names)
         have = self.outcomes()
         # (a download that failed says nothing about the package: never final)
@@ -380,7 +422,11 @@ class Library:
             while todo or running:
                 for n in list(todo):
                     deps = self.deps(n)
-                    bad = [d for d in deps if done.get(d, {}).get("state") in FAILED]
+                    if not all(d in done for d in deps):
+                        continue
+                    # (every dependency settled: the causes do not depend on
+                    # which failure finished first)
+                    bad = [d for d in deps if done[d]["state"] in FAILED]
                     if bad:
                         out = {"state": "dependency-failed", "cause": f"dependency {bad[0]}", "seconds": 0,
                                "version": self.pins[n].version, "blocked_by": bad}
@@ -388,7 +434,7 @@ class Library:
                         done[n] = out
                         todo.remove(n)
                         progress(f"{n}: dependency-failed ({', '.join(bad)})")
-                    elif all(d in done for d in deps):
+                    else:
                         running[ex.submit(self._install, n)] = n
                         todo.remove(n)
                 if not running:

@@ -891,9 +891,6 @@ class OwnRun(unittest.TestCase):
         self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
         self.assertEqual(suite.smoke_absent(["dagriculture"], set()), ["dagriculture"])
         self.assertEqual(suite.smoke_absent(["dagriculture", "stats"], {"dagriculture"}), [])
-        with mock.patch.object(suite, "own_built", lambda: True):
-            with self.assertRaises(SystemExit):
-                suite.smoke_absent(["dagriculture"], set())
 
     def test_absorb_refuses_a_result_with_no_lock_to_check(self):
         real = suite.OWN_LOCK

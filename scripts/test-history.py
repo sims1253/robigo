@@ -216,6 +216,17 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-11-13", "t")
         self.assertEqual(e["corpora"], {"conformance": [600, 628]})
 
+    def test_the_package_gate_is_not_a_package_score(self):
+        # main's CI uploads package-gate.json (`run --ratchet-only`): a few
+        # blocks of a few packages, which must not read as the suite's score
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "package-gate.json").write_text(json.dumps({
+                "kind": "packages", "ratchet_only": True, "shard": [1, 1], "valid": True, "pkgs": {},
+                "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1],
+                "regressions": []}))
+            e = h.entry_from(d, "abc", "2026-12-08", "t")
+        self.assertNotIn("packages", e)
+
 
 if __name__ == "__main__":
     unittest.main()

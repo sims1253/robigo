@@ -324,11 +324,18 @@ def snapshot(group="cran"):
     return url.rstrip("/").rsplit("/", 1)[1]
 
 
+# What defines the image both engines install in (scripts/ci-image.sh's
+# `packages`: the suite's Dockerfile and packages on the GNU R 4.6.2 oracle).
+IMAGE_INPUTS = (SUITE_DOCKERFILE, os.path.join(DIR, "apt.txt"),
+                os.path.join(ROOT, ".github/ci-image/oracle.Dockerfile"),
+                os.path.join(ROOT, ".github/ci-image/oracle-apt.txt"), os.path.join(ROOT, "scripts/oracle-pins.sh"))
+
+
 def engine(name):
     """GNU R (the oracle's `R`) or robigo ($ROBIGO), as pkglib builds with them."""
     if name == "gnur":
-        return pkglib.gnur([SUITE_DOCKERFILE, os.path.join(DIR, "apt.txt")])
-    return pkglib.robigo(ROBIGO)
+        return pkglib.gnur(IMAGE_INPUTS)
+    return pkglib.robigo(ROBIGO, IMAGE_INPUTS)
 
 
 def pins(group="cran"):
@@ -613,11 +620,11 @@ def source_dir(name, row=None):
     if row and row.get("commit"):
         return own_source_dir(name, row)
     version, digest = sources()[name]
-    dest = os.path.join(CACHE, "tree", f"{name}_{version}")
+    # keyed by the digest: a tarball repinned at the same version is a new tree
+    dest = os.path.join(CACHE, "tree", f"{name}_{version}-{digest[:16]}")
     if not os.path.isdir(dest):
-        tar = source_tarball(name, version)
-        if file_sha(tar) != digest:
-            die(f"{tar} does not match sources.tsv")
+        tar = pkglib.fetch(tarball_url(name, version), os.path.join(CACHE, "src", f"{name}_{version}.tar.gz"),
+                           digest)
         tmp = tempfile.mkdtemp(dir=CACHE)
         with tarfile.open(tar) as t:
             t.extractall(tmp, filter="data")
@@ -1479,20 +1486,10 @@ def run_smoke_case(engine, name, path, lib, limit):
         return status, rc, secs, smoke_mask(out, tmp), smoke_mask(err, tmp)
 
 
-def own_built():
-    """Is the own group part of the libraries? Not before #488."""
-    return False
-
-
 def smoke_absent(needs, installed):
-    """What a case needs that is not installed. Only a package excluded from
-    the own selection (reason_excluded) may be missing; an included one that
-    is missing is a broken install, and an error."""
-    missing = [p for p in needs if p not in installed and p not in BASE_PACKAGES]
-    broken = [p for p in missing if p in own_selection() and own_built()]
-    if broken:
-        die(f"own package(s) {', '.join(broken)} are selected but not installed")
-    return missing
+    """What a case needs that is not installed. Until #488 builds the own
+    group, its packages are among them."""
+    return [p for p in needs if p not in installed and p not in BASE_PACKAGES]
 
 
 def cmd_smoke(a):

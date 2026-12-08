@@ -1,13 +1,19 @@
 # The package suite's source-built library (scripts/pkglib.py) and the
-# pinned source tarballs, cached by the library's key: the pins and what an
-# install depends on besides the runtime's behaviour (for robigo: its R_HOME
-# tree's headers, export list, Makeconf and the install tooling; `python3
-# scripts/package-suite.py key`). A pull request that changes none of those
-# restores main's library and builds nothing; one that changes them builds
-# the library again. Use `restore` before the suite runs and `save` as the
-# job's last step. Only main (pushes and the nightly) saves: a pull
-# request's entry is readable by that pull request alone, and those entries
-# pushed main's out of the 10 GB cache (docs/ledger/test-infra.md).
+# pinned source tarballs, cached by the library's key: the pins, the image's
+# definition and what an install depends on besides the runtime's behaviour
+# (for robigo: its R_HOME tree's headers and Makeconf, the symbols its binary
+# exports and the install tooling; `python3 scripts/package-suite.py key`).
+# A pull request that changes none of those restores main's library and
+# builds nothing; one that changes them builds the library again.
+#
+# Entries are saved under the key plus the run (`<key>-<run id>-<attempt>`)
+# and restored by prefix, newest first: the nightly's library, built from
+# nothing, replaces older builds of the same key for everyone, which bounds
+# how far a cached library can drift from the runtime's behaviour. Use
+# `restore` before the suite runs and `save` as the job's last step. Only
+# main saves, once per key, and `fresh` saves (the nightly's `library` job):
+# a pull request's entry is readable by that pull request alone, and those
+# entries pushed main's out of the 10 GB cache (docs/ledger/test-infra.md).
 name: package-cache
 description: Restore, or on main save, the package suite's source-built library
 inputs:
@@ -17,6 +23,12 @@ inputs:
   engine:
     description: robigo or gnur
     default: robigo
+  fresh:
+    description: (save) the library was built from nothing; save it whatever the cache holds
+    default: "false"
+  this-run:
+    description: (restore) fail unless the library is the one this run's `fresh` save stored
+    default: "false"
 runs:
   using: composite
   steps:
@@ -44,14 +56,29 @@ runs:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
-        key: package-lib-${{ steps.key.outputs.key }}
+        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}
+        restore-keys: |
+          package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-
+          package-lib-${{ steps.key.outputs.key }}-
     - if: inputs.mode == 'restore'
       shell: bash
-      run: echo "ROBIGO_PKG_CACHE_HIT=${{ steps.lib.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'save' && github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true' && steps.key.outputs.key != ''
+      env:
+        MATCHED: ${{ steps.lib.outputs.cache-matched-key }}
+        THIS_RUN: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-
+        REQUIRE: ${{ inputs.this-run }}
+      run: |
+        echo "restored: ${MATCHED:-nothing}"
+        if [ "$REQUIRE" = true ] && [ "${MATCHED#"$THIS_RUN"}" = "$MATCHED" ]; then
+          echo "no library saved by this run ($THIS_RUN*)" >&2
+          exit 1
+        fi
+        hit=false
+        if [ -n "$MATCHED" ]; then hit=true; fi
+        echo "ROBIGO_PKG_CACHE_HIT=$hit" >> "$GITHUB_ENV"
+    - if: inputs.mode == 'save' && steps.key.outputs.key != '' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
       uses: actions/cache/save@v6
       with:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
-        key: package-lib-${{ steps.key.outputs.key }}
+        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

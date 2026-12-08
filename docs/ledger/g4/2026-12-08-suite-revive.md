@@ -18,8 +18,10 @@ the M7 flip none of it ran (`docs/ledger/g3/2026-12-07-m8-exit.md` §6).
   (`installed`, `install-failed` with the normalized first error, `timeout`,
   `dependency-failed`), loads in fresh processes, causes ranked by the
   packages each blocks. Cached by a key over the pins, the engine's install
-  inputs (robigo: headers, export list, `rt-home.sh`, `rt-home-db.sh`, the
-  tarball pin) and the install recipe. `scripts/test-pkglib.py`.
+  inputs (the image's definition; robigo: headers, the symbols its binary
+  exports, `rt-home.sh`, `rt-home-db.sh`, the tarball pin) and the install
+  recipe. One build of a library at a time (a file lock); a dependent is
+  classified once all its dependencies settle. `scripts/test-pkglib.py`.
 - `scripts/package-suite.py` records on GNU R's library and runs robigo on
   its own; a package robigo cannot install fails its blocks with the cause;
   `install` is the install/load triage; `key` prints a library's key.
@@ -30,7 +32,10 @@ the M7 flip none of it ran (`docs/ledger/g3/2026-12-07-m8-exit.md` §6).
   `-dev` packages source builds need); CI's `packages` target.
 - CI: `package-gate` (smoke, then the ratcheted blocks) in `ci.yml`;
   `packages.yml` scheduled again with a `library` job that builds robigo's
-  library from nothing; `.github/actions/package-cache` keyed on the library.
+  library from nothing, which the shards take from the same run;
+  `.github/actions/package-cache` keyed on the library and the run, newest
+  restored. `history.py` leaves the gate's ratchet-only result out of the
+  package score.
 - Ratchets: `passing-rt/`, `smoke/passing-rt/` active and checked by
   `scripts/ratchet.py check`; the 4.5.0 `passing/`, `smoke/passing/`,
   `own-passing/` kept and counted.

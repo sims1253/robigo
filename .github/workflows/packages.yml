@@ -58,19 +58,6 @@ jobs:
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            scripts
-            .github/ci-image
-            tests/packages/apt.txt
-            tests/packages/suite.Dockerfile
-            rust-toolchain.toml
-          sparse-checkout-cone-mode: false
-      # the suite's image (scripts/ci-image.sh's `packages`): main's CI
-      # builds and pushes it, as it does every image of its tree
-      - id: image
-        run: scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,6 +85,23 @@ jobs:
           if [ -n "$PACKAGES" ]; then full=false; fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+      # a full run measures that commit: its pins, recordings, image and
+      # library key, not the workflow's (a spot check tries this tree's
+      # harness on it)
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.find.outputs.full == 'true' && steps.find.outputs.sha || '' }}
+          sparse-checkout: |
+            scripts
+            .github/ci-image
+            tests/packages/apt.txt
+            tests/packages/suite.Dockerfile
+            rust-toolchain.toml
+          sparse-checkout-cone-mode: false
+      # the suite's image (scripts/ci-image.sh's `packages`): main's CI
+      # builds and pushes it, as it does every image of its tree
+      - id: image
+        run: scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
 
   unit:
     runs-on: ubuntu-24.04
@@ -112,8 +116,9 @@ jobs:
   # `robigo CMD INSTALL` in dependency order, every installed package loaded
   # in a process of its own, and the causes of what fails ranked by the
   # packages each blocks (`package-suite.py install`; GNU R installs and
-  # loads them all). Main saves the library under its key: the shards below
-  # and pull requests' package-gate restore it.
+  # loads them all). It saves the library under its key and this run: the
+  # shards below take it, and it replaces older builds of the key for
+  # pull requests' package-gate.
   library:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' }}
@@ -129,6 +134,8 @@ jobs:
       ROBIGO_PKG_ORACLE: "1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sha || '' }}
       - uses: ./.github/actions/setup
         with:
           rust: "false"
@@ -155,9 +162,11 @@ jobs:
           name: packages-install
           path: out
           if-no-files-found: ignore
+      # under this run: the shards take exactly this library
       - uses: ./.github/actions/package-cache
         with:
           mode: save
+          fresh: "true"
 
   measure:
     needs: [binary, unit, library]
@@ -182,6 +191,8 @@ jobs:
       ROBIGO_PKG_ORACLE: "1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sha || '' }}
       - uses: ./.github/actions/setup
         with:
           rust: "false"
@@ -194,11 +205,12 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      # the library the `library` job saved (a spot check builds what its
-      # packages need)
+      # the library the `library` job saved in this run (a spot check
+      # takes main's newest and builds what its packages need)
       - uses: ./.github/actions/package-cache
         with:
           mode: restore
+          this-run: ${{ needs.binary.outputs.full }}
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}

@@ -195,7 +195,10 @@ def entry_from(d, sha, date, title, run=None):
                     except (ValueError, AttributeError):
                         continue
                 if doc.get("kind") == "packages":
-                    package_docs.append(doc)
+                    # (ci.yml's package-gate runs only the ratcheted blocks:
+                    # not a score of the suite)
+                    if not doc.get("ratchet_only"):
+                        package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":
                     own_package_docs.append(doc)

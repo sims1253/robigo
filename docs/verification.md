@@ -575,13 +575,16 @@ the default install (staged, byte-compiled, test-loaded), in dependency
 order, several at once. GNU R records on its library and robigo runs on its
 own, so a difference comes from the runtime or from what robigo built. A
 library is cached under a key that hashes the pins and what an install
-depends on besides the runtime's behaviour: for robigo, the headers
+depends on besides the runtime's behaviour: the image's definition
+(`suite.Dockerfile`, `apt.txt`, the oracle's), the install recipe
+(`pkglib.RECIPE`) and, for robigo, the headers
 (`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`), the
-export list (`rtapi-exports.ver`), `scripts/rt-home.sh` (its `Makeconf` and
-`bin/R`), `scripts/rt-home-db.sh` and the install recipe
-(`pkglib.RECIPE`; `package-suite.py key`). A pull request that changes none of those
-restores main's library and builds nothing; the nightly builds it from
-nothing. Each package's outcome is kept in the library
+symbols its binary exports (`nm -D`), `scripts/rt-home.sh` (its `Makeconf`
+and `bin/R`) and `scripts/rt-home-db.sh` (`package-suite.py key`). A pull
+request that changes none of those restores main's newest library and
+builds nothing; the nightly builds it from nothing and saves it as the
+newest, which bounds how far a cached library drifts from the runtime's
+behaviour. Each package's outcome is kept in the library
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
 first error, normalized), `timeout`, or `dependency-failed`; an outcome is
 final for its key, so a cached failure is not retried. `package-suite.py
@@ -649,8 +652,9 @@ cause it points to is (`docs/workstreams.md`).
 The suites take hours, so they run nightly on the binary of main's newest
 green CI run (`.github/workflows/packages.yml`) and do not gate merges: a
 `library` job builds robigo's library from nothing, loads it and ranks the
-causes (artifact `packages-install`), saves it under its key, and four
-shards run the suites on it. A score is comparable only with scores from the same kind of machine.
+causes (artifact `packages-install`), saves it under its key and the run,
+and four shards run the suites on exactly that library, checked out at the
+commit that built the binary. A score is comparable only with scores from the same kind of machine.
 Time limits scale with GNU R's recorded times, so a faster machine loses fewer
 files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
 5,729 on 8. The nightly always runs on the same runner type, so its trend is
@@ -658,7 +662,8 @@ consistent; compare a local run with a local run. The result merges into that
 commit's line of the history. Every pull request that runs the heavy jobs
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
-from main's cache (`.github/actions/package-cache`), and fails on REGRESSED
+from main's cache (`.github/actions/package-cache`; its result is not a
+score of the suite), and fails on REGRESSED
 markers; a pull request that touches the harness also tries it on magrittr
 (`packages.yml`). Examples and vignettes are not part of
 this metric: examples can follow as a corpus, like `cran-purer`, and vignettes
