@@ -967,10 +967,11 @@ local({
   src <- file.path(bench, "rt", "capi", "crossings.c")
   so <- file.path(tempdir(), paste0("crossings", .Platform$dynlib.ext))
   inc <- R.home("include")
-  # robigo-rt's include holds its own headers only: GNU R 4.6.2's public
-  # ones follow them, as scripts/rt-capi-build.sh builds package C
-  if (!file.exists(file.path(inc, "R.h")))
-    inc <- c(inc, file.path(system2(file.path(bench, "..", "scripts", "r-src.sh"), stdout = TRUE), "src", "include"))
+  # robigo-rt's include holds its own headers and GNU R 4.6.2's public ones
+  # under gnur/ (scripts/rt-home.sh), searched after them as its R CMD
+  # SHLIB does; GNU R's include holds them all
+  gnur <- file.path(inc, "gnur")
+  if (dir.exists(gnur)) inc <- c(inc, gnur)
   st <- system2("cc", c("-O2", "-shared", "-fPIC", paste0("-I", shQuote(inc)), shQuote(src), "-o", shQuote(so)))
   if (st != 0L) stop("capi: cc failed")
   dyn.load(so)

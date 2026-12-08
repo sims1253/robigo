@@ -79,9 +79,11 @@ SEXP capi_eval(SEXP call, SEXP env, SEXP k)
 
 SEXP capi_tryeval(SEXP call, SEXP env, SEXP k)
 {
-    int n = INTEGER(k)[0], err;
+    int n = INTEGER(k)[0], err = 0;
     for (int i = 0; i < n; i++)
         sink_x = R_tryEval(call, env, &err);
+    if (err)
+        error("capi_tryeval: the benchmarked call failed");
     return R_NilValue;
 }
 
