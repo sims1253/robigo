@@ -526,6 +526,29 @@ class Ratchet(unittest.TestCase):
                 suite.PASSING = old
 
 
+class PackageRatchets(unittest.TestCase):
+    """scripts/ratchet.py validates each group's markers against that group's recordings."""
+
+    def test_each_group_s_active_markers_name_its_own_recordings(self):
+        import gzip
+        ratchet = load("ratchet", "ratchet.py")
+        with tempfile.TemporaryDirectory() as d:
+            for sub, bid in (("expected", "f/1"), ("own-expected", "g/2")):
+                os.makedirs(os.path.join(d, sub))
+                with gzip.open(os.path.join(d, sub, "p.jsonl.gz"), "wt") as f:
+                    f.write(json.dumps({"id": bid}) + "\n")
+            ratchet.PACKAGES, ratchet._blocks = d, {}
+            active = {name: (os.path.relpath(path, d), exists)
+                      for name, path, _, exists in ratchet.package_ratchets() if exists}
+            self.assertTrue(active["packages"][1]("p/f/1"))
+            self.assertFalse(active["packages"][1]("p/g/2"))
+            self.assertTrue(active["own packages"][1]("p/g/2"))
+            self.assertFalse(active["own packages"][1]("p/f/1"))
+        # (the directory package-suite.py's absorb writes the own group's markers to)
+        self.assertEqual(active["own packages"][0], os.path.relpath(suite.OWN_PASSING, suite.DIR))
+        self.assertEqual(active["packages"][0], os.path.relpath(suite.PASSING, suite.DIR))
+
+
 class History(unittest.TestCase):
     def doc(self, shard, m=1, n=2, valid=True, pkg="p"):
         return {"kind": "packages", "snapshot": "2026-11-01", "lock": "l", "selection": 2, "valid": valid,
