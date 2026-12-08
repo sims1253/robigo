@@ -28,7 +28,7 @@
 
 #![allow(unsafe_code)]
 
-use super::stream::OutStream;
+use super::stream::{NativeOut, OutStream};
 use super::*;
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
@@ -94,11 +94,33 @@ pub(super) struct Writer<'h> {
     jit: HashMap<usize, usize>,
     seq: usize,
     depth: usize,
+    /// A C API stream's (`R_Serialize(s, stream)`), and how much of the
+    /// output it has been given: the bytes and the writes (`out.chunks`).
+    /// A walk that starts over writes the same bytes again, and the stream
+    /// gets only those past what it has.
+    native: Option<&'h mut dyn NativeOut>,
+    delivered: usize,
+    delivered_chunks: usize,
 }
 
 /// `R_Serialize(s, stream)`: the header and the object, into `out`.
 // R: serialize.c:R_Serialize
 pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<OutStream> {
+    serialize_to(cx, s, out, hook, None)
+}
+
+/// [`serialize_stream`] to a C API stream (`native`), which gets the
+/// bytes, by the writes GNU R makes (`out` is chunked), before each call
+/// of its hook and at the end.
+// R: serialize.c:R_Serialize
+pub(super) fn serialize_to<'h>(
+    cx: &mut Cx,
+    s: Root<'_>,
+    out: OutStream,
+    hook: Option<Root<'h>>,
+    native: Option<&'h mut dyn NativeOut>,
+) -> RResult<OutStream> {
+    debug_assert!(native.is_none() || out.chunks.is_some(), "a C API stream's output is chunked");
     let mut w = Writer {
         out,
         refs: HashMap::new(),
@@ -108,6 +130,9 @@ pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: O
         jit: HashMap::new(),
         seq: 0,
         depth: 0,
+        native,
+        delivered: 0,
+        delivered_chunks: 0,
     };
     // (a walk that starts over starts with `R_compile_pkgs` as the first
     // did: it is off while a closure compiled on write is written)
@@ -137,7 +162,11 @@ pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: O
     for g in w.effects.drain(..) {
         cx.release_global(g);
     }
-    r.map(|()| w.out)
+    // the rest of the output (up to the error: GNU R has streamed it)
+    let d = w.deliver(cx);
+    r?;
+    d?;
+    Ok(w.out)
 }
 
 pub(super) fn serialize(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<Vec<u8>> {
@@ -317,6 +346,22 @@ impl Writer<'_> {
         Ok(self.effects[self.seq - 1].bind(cx).sexp())
     }
 
+    /// Give the C API stream the writes made since it was last given
+    /// some ([`Writer::native`]); a walk that started over and has not yet
+    /// written them again has none to give.
+    fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
+        let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
+        let Some(chunks) = &self.out.chunks else { return Ok(()) };
+        while self.delivered_chunks < chunks.len() {
+            let len = chunks[self.delivered_chunks];
+            let at = self.delivered;
+            self.delivered += len;
+            self.delivered_chunks += 1;
+            native.write(cx, &self.out.buf[at..at + len])?;
+        }
+        Ok(())
+    }
+
     fn hash_add(&mut self, x: Sexp) {
         self.count += 1;
         self.refs.insert(x.addr(), self.count);
@@ -426,7 +471,10 @@ impl Writer<'_> {
     /// `GetPersistentName(stream, s)`: the hook's STRSXP, or R_NilValue.
     // R: serialize.c:GetPersistentName, CallHook
     fn persistent_name(&mut self, cx: &mut Cx, s: Sexp) -> W<Sexp> {
-        let Some(hook) = self.hook else { return Ok(cx.nil().sexp()) };
+        let native_hook = self.native.as_ref().is_some_and(|n| n.has_hook());
+        if self.hook.is_none() && !native_hook {
+            return Ok(cx.nil().sexp());
+        }
         // SAFETY: a live object.
         let t = unsafe { s.typ() };
         match t {
@@ -438,6 +486,32 @@ impl Writer<'_> {
             }
             _ => return Ok(cx.nil().sexp()),
         }
+        if native_hook {
+            // the stream has every byte before the hook's own (a hook
+            // replayed after a restart was given them the first time)
+            if self.seq >= self.effects.len() {
+                let before = cx.gc_stats().collections;
+                self.deliver(cx)?;
+                if cx.gc_stats().collections != before {
+                    return Err(WErr::Restart);
+                }
+            }
+            let obj = cx.global(
+                // SAFETY: live, reachable from the rooted object.
+                unsafe { Ref::from_sexp(s, cx) },
+            );
+            let mut native = self.native.take();
+            let r = self.effect(cx, |cx, out| {
+                cx.scope(|cx, sc| {
+                    let x = sc.root(cx, obj.bind(cx));
+                    native.as_deref_mut().expect("a C API stream").persist(cx, x, out)
+                })
+            });
+            self.native = native;
+            cx.release_global(obj);
+            return r;
+        }
+        let Some(hook) = self.hook else { return Ok(cx.nil().sexp()) };
         let obj = cx.global(
             // SAFETY: live, reachable from the rooted object.
             unsafe { Ref::from_sexp(s, cx) },

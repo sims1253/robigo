@@ -135,6 +135,25 @@ entry! {
         try_eval(cx, s, e, env, err)
     }
 
+    /// `R_tryEvalSilent(e, env, ErrorOccurred)`: `R_tryEval` with
+    /// `R_ShowErrorMessages` off.
+    // R: context.c:R_tryEvalSilent
+    [3] fn R_tryEvalSilent(e: Sexp, env: OrNull, err: *mut c_int) -> Sexp => |cx, s| {
+        let old = cx.report_options().show_error_messages.replace(false);
+        let r = try_eval(cx, s, e, env, err);
+        cx.report_options().show_error_messages.set(old);
+        r
+    }
+
+    /// `R_getAttributes(x)`: `attributes(x)`.
+    // R: attrib.c:R_getAttributes
+    [1] fn R_getAttributes(x: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        robigo_rtbuiltins::attrib::get_attributes(cx, x, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
     /// `R_ParseVector(text, n, status, srcfile)`: robigo-rt is Rscript,
     /// where `keep.source` is FALSE, so `srcfile` adds no references.
     // R: source.c:R_ParseVector

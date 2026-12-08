@@ -166,6 +166,31 @@ fn ns_env_spec(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>
 }
 
 entry! {
+    // ---- an environment's cell fields, as C reads them ---------------------
+
+    /// `CAR(env)`: GNU R keeps an environment's FRAME in its CAR, and C
+    /// code walks it (nanonext's `nano_findVarInFrame`). A snapshot of the
+    /// bindings (`Cx::frame_snapshot`): R_NilValue for a hashed
+    /// environment, as GNU R's.
+    // R: memory.c:CAR (an ENVSXP's frame field)
+    [1] fn robigo_rtapi_env_frame(env: Sexp) -> Sexp => |cx, s| {
+        let o = s.out(cx);
+        let r = o.root();
+        cx.frame_snapshot(env, o)?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    /// `SETCDR(env, enclos)`: an environment's CDR is its ENCLOS (nanonext's
+    /// `NANO_SET_ENCLOS`).
+    // R: memory.c:SETCDR (an ENVSXP's enclos field)
+    [2] fn robigo_rtapi_env_set_enclos(env: Sexp, enclos: Sexp) -> () => |cx, _s| {
+        if !matches!(enclos.bind(cx).sexptype(), ENVSXP | NILSXP) {
+            return Err(crate::errors::not_yet(cx, "SETCDR of an environment to a value that is not an environment"));
+        }
+        cx.set_enclos(env, enclos);
+        Ok(())
+    }
+
     // ---- R 4.6 resizable vectors (memory.c) --------------------------------
 
     /// `R_allocResizableVector(type, maxlen)`.
