@@ -355,12 +355,12 @@ pub(crate) fn set_current(g: *mut CGlobals) -> *mut CGlobals {
     old
 }
 
-/// Restore the thread's block (a native entry's end). `old` was the home
-/// block when the entry began: the home now, which is null if that
-/// isolate ended meanwhile (dropped from inside the native call).
+/// Restore the thread's block (a native entry's end). When `old` was the
+/// home block or none, the home as it is now: null if that isolate ended
+/// inside the native call, the new one if one was made there.
 #[inline]
 pub(crate) fn restore_current(old: *mut CGlobals, was_home: bool, now: *mut CGlobals) {
-    let old = if was_home { home_get() } else { old };
+    let old = if was_home || old.is_null() { home_get() } else { old };
     if old != now {
         tls_set(old);
     }
@@ -765,6 +765,10 @@ mod tests {
                 drop(a);
             });
             assert!(super::current().is_null(), "the dropped home is not restored");
+            let mut c = b.cx().call_out(|_| crate::OwnedIsolate::new());
+            assert_eq!(super::current(), c.cx().cglobals_ptr(), "a home made inside a native call is restored");
+            drop(c);
+            assert!(super::current().is_null());
             drop(b);
             assert!(super::current().is_null());
             let mut c = crate::OwnedIsolate::new();
