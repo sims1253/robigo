@@ -575,9 +575,9 @@ impl Heap {
         self.alloc_fast_class(class_index(size), cells)
     }
 
-    /// [`Heap::alloc_fast`] for a slot of class `ci` ([`class_index`] of
-    /// the size), which a caller that knows its size's class passes
-    /// straight.
+    /// [`Heap::alloc_fast`] for a slot of class `ci`, the [`class_index`]
+    /// of its size, for a caller that has the class already (a wrong `ci`
+    /// is the caller's bug).
     #[inline(always)]
     pub fn alloc_fast_class(&mut self, ci: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
         // the fast path, inlined into the callers: the current block's
