@@ -209,7 +209,17 @@ fn gen_i64(rng: &mut Rng) -> i64 {
 
 /// A slice element for the loop kernels (as ldouble.rs's loop tests draw).
 fn gen_elt(rng: &mut Rng) -> f64 {
-    match rng.below(6) {
+    match rng.below(7) {
+        // R's NA (a signaling NaN), NaN, a signaling NaN, and the infinities:
+        // the loops' NaN rules are the memory operand's (`fadd m64`)
+        6 => [
+            f64::from_bits(0x7ff0_0000_0000_07a2),
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ][rng.below(6) as usize],
         0 => f64::from_bits(rng.next()),
         1 => rng.next() as i32 as f64,
         2 => (rng.next() as f64) / 65536.0 - 32768.0,
