@@ -224,6 +224,17 @@ class Events(unittest.TestCase):
         self.assertEqual([(b["test"], b["open"]) for b in blocks], [("a", False), ("b", True)])
         self.assertFalse(done)
 
+    def test_tinytest_streams_and_ignore_withdraws_the_last_result(self):
+        # runner.R's tinytest stream (#311), as GNU R 4.6.2 wrote it for
+        # expect_true(TRUE); ignore(expect_true)(TRUE); expect_true(ignore(expect_false)(FALSE)); stop()
+        one = ['{"e":"start","test":"line 1: x"}', '{"e":"result","kind":"success"}', '{"e":"end"}']
+        three = ['{"e":"start","test":"line 3: y"}', '{"e":"result","kind":"success"}', '{"e":"end"}']
+        blocks, done, abort = self.parse(['{"e":"begin"}'] + one + three + ['{"e":"drop"}'] + three +
+                                         ['{"e":"drop"}'] + three + ['{"e":"abort","msg":"later"}'])
+        self.assertEqual([(b["test"], b["n"], b["pass"]) for b in blocks],
+                         [("line 1: x", 1, 1), ("line 3: y", 1, 1)])
+        self.assertEqual((done, abort), (False, "later"))
+
     def test_a_repeated_name_gets_its_own_block(self):
         ev = ['{"e":"start","test":"a"}', '{"e":"end"}'] * 2 + ['{"e":"done"}']
         blocks, done, _ = self.parse(ev)
@@ -264,7 +275,7 @@ class Canary(unittest.TestCase):
 
 
 class CanarySourceId(unittest.TestCase):
-    """The installed canary's cache path must change with its complete source."""
+    """The installed canary's library must change with its complete source."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -293,9 +304,13 @@ class CanarySourceId(unittest.TestCase):
         with open(os.path.join(self.canary, rel), "w") as f:
             f.write(text)
 
+    def lib(self):
+        engine = suite.pkglib.Engine("fake", "R", [])
+        return suite.pkglib.Library(engine, {"c": suite.pkglib.Pin.local(self.canary)}, suite.CACHE).path
+
     def test_depends_on_every_source_file(self):
-        base = suite.canary_source_id()
-        self.assertEqual(suite.canary_path(), os.path.join(suite.CACHE, f"canary-{base}"))
+        base = self.lib()
+        self.assertTrue(base.startswith(suite.CACHE))
         # editing the R source, NAMESPACE, DESCRIPTION, test or snapshot must
         # invalidate the install path (a stale cached build must not be reused)
         for rel, text in (
@@ -306,11 +321,11 @@ class CanarySourceId(unittest.TestCase):
             ("tests/testthat/_snaps/canary.md", "# changed\n"),
         ):
             self.mutate(rel, text)
-            self.assertNotEqual(suite.canary_source_id(), base, rel)
+            self.assertNotEqual(self.lib(), base, rel)
             self.mutate(rel, self.files[rel])  # restore
 
     def test_stable_for_the_same_tree(self):
-        self.assertEqual(suite.canary_source_id(), suite.canary_source_id())
+        self.assertEqual(self.lib(), self.lib())
 
 
 class Supervise(unittest.TestCase):
@@ -787,101 +802,98 @@ class OwnRun(unittest.TestCase):
         self.assertNotEqual(suite.result_path("own"), suite.result_path("cran"))
         self.assertTrue(suite.result_path("own").endswith("own-packages.json"))
 
-    def test_an_own_run_after_a_cran_run_keeps_both_results(self):
+    def test_a_cran_run_writes_its_result_and_an_own_run_waits_for_488(self):
         s = {"m": 1, "n": 1, "green": True, "files": {"done": 1}, "s": 1, "gnu_s": 1}
-        stubs = {"in_oracle": lambda: None, "sync": lambda: None, "sync_own": lambda: None,
-                 "library": lambda group="cran": f"/{group}", "check_hosts": lambda names: None,
+
+        class Lib:
+            path, key, pins = "/lib", "k", {}
+
+            def outcomes(self):
+                return {}
+
+        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "install_state": lambda lib, pkg: None,
+                 "check_hosts": lambda names: None,
                  "check_canary": lambda lib: [9, 9], "read_expected": lambda pkg, group="cran": ({}, {}),
                  "run_package": lambda *a, **kw: {}, "summarize": lambda *a: (dict(s), set(), {}, []),
                  "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None}
         with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
             cran = next(iter(suite.selection()))
-            for own, pkg in ((False, cran), (True, "ciecam16")):
-                a = argparse.Namespace(own=own, packages=[pkg], shard=None, out=None, update=False,
-                                       ratchet_only=False)
-                with self.assertRaises(SystemExit) as done:
-                    suite.cmd_run(a)
-                self.assertEqual(done.exception.code, 0)
+            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=None, update=False,
+                                   ratchet_only=False)
+            with self.assertRaises(SystemExit) as done:
+                suite.cmd_run(a)
+            self.assertEqual(done.exception.code, 0)
             with open(os.path.join(d, "results", "packages.json")) as f:
-                self.assertEqual((json.load(f)["kind"]), "packages")
-            with open(os.path.join(d, "results", "own-packages.json")) as f:
-                self.assertEqual(list(json.load(f)["pkgs"]), ["ciecam16"])
+                r = json.load(f)
+            self.assertEqual((r["kind"], r["library"]), ("packages", "k"))
+            a.own = True
+            with self.assertRaises(SystemExit) as done:
+                suite.cmd_run(a)
+            self.assertIn("#488", str(done.exception.code))
+
+    def test_a_package_robigo_cannot_install_fails_every_block_with_its_cause(self):
+        exp = {"f/1": {"file": "f", "test": "t", "n": 1, "outcome": [1, 0, 0, 0, 0, []], "unstable": False}}
+
+        class Lib:
+            path, key, pins = "/lib", "k", {}
+
+        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(),
+                 "install_state": lambda lib, pkg: "install-failed: undefined symbol: R_x",
+                 "check_hosts": lambda names: None, "check_canary": lambda lib: [9, 9],
+                 "read_expected": lambda pkg, group="cran": (exp, {"f": {"seconds": 1}}),
+                 "run_package": lambda *a, **kw: self.fail("a package that did not install must not run"),
+                 "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None,
+                 "own_skips": lambda pkg, version: set()}
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
+            cran = next(iter(suite.selection()))
+            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=os.path.join(d, "r.json"),
+                                   update=False, ratchet_only=False)
+            with self.assertRaises(SystemExit):
+                suite.cmd_run(a)
+            with open(a.out) as f:
+                r = json.load(f)
+        self.assertEqual(r["pkgs"][cran]["m"], 0)
+        self.assertEqual(r["pkgs"][cran]["n"], 1)
+        self.assertEqual(r["causes"][0][0], "install: install-failed: undefined symbol: R_x")
 
     def test_the_canary_runs_against_the_groups_library(self):
         calls = []
         real = (suite.run_file, suite.canary_library)
         suite.run_file = lambda engine, pkg, row, path, lib, limit: calls.append(lib) or ("done", 1, [], None)
-        suite.canary_library = lambda: "/c"
+        suite.canary_library = lambda engine="robigo": f"/c-{engine}"
         try:
-            suite.check_canary("/own-lib")
+            suite.check_canary("/lib")
         finally:
             suite.run_file, suite.canary_library = real
-        self.assertEqual(calls, ["/c:/own-lib"])
+        self.assertEqual(calls, ["/c-robigo:/lib"])
 
-    def test_the_canary_installs_into_an_empty_cache(self):
-        ran = []
-        real = (suite.CACHE, suite.subprocess.run)
+    def test_the_canary_is_installed_by_the_engine_that_runs_it(self):
         with tempfile.TemporaryDirectory() as d:
-            suite.CACHE = d
-            suite.subprocess.run = lambda cmd, **kw: ran.append(cmd)
-            try:
-                lib = suite.canary_library()
-            finally:
-                suite.CACHE, suite.subprocess.run = real
+            fake = os.path.join(d, "R")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1 $2\" = \"CMD INSTALL\" ] && mkdir -p \"${3#--library=}/pkgsuitecanary\" "
+                        "&& echo \"$0\" > \"${3#--library=}/pkgsuitecanary/by\"\n")
+            os.chmod(fake, 0o755)
+            with mock.patch.multiple(suite, CACHE=d, engine=lambda name: suite.pkglib.Engine(name, fake, [])):
+                lib = suite.canary_library("robigo")
             self.assertTrue(lib.startswith(d))
-        self.assertEqual(ran[0][:3], ["R", "CMD", "INSTALL"])
+            with open(os.path.join(lib, "pkgsuitecanary", "by")) as f:
+                self.assertEqual(f.read().strip(), fake)
 
-    def test_a_failed_own_install_fails_sync_own(self):
-        def fail(cmd, **kw):
-            raise suite.subprocess.CalledProcessError(1, cmd)
-        real = (suite.CACHE, suite.subprocess.run)
-        with tempfile.TemporaryDirectory() as d:
-            suite.CACHE = d
-            suite.subprocess.run = fail
-            try:
-                with self.assertRaises(suite.subprocess.CalledProcessError):
-                    suite.sync_own()
-            finally:
-                suite.CACHE, suite.subprocess.run = real
-
-    def test_a_package_rv_did_not_install_fails_sync_own(self):
-        real = (suite.CACHE, suite.subprocess.run)
-        with tempfile.TemporaryDirectory() as d:
-            suite.CACHE = d
-            suite.subprocess.run = lambda cmd, **kw: None  # "succeeds", installs nothing
-            try:
-                with self.assertRaises(SystemExit):
-                    suite.sync_own()
-            finally:
-                suite.CACHE, suite.subprocess.run = real
-
-    def test_a_failed_own_install_fails_the_smoke_run(self):
-        real = (suite.sync, suite.sync_own)
-        suite.sync = lambda: None
-
-        def fail():
-            raise suite.subprocess.CalledProcessError(1, ["rv", "sync"])
-        suite.sync_own = fail
-        try:
-            with self.assertRaises(suite.subprocess.CalledProcessError):
-                suite.smoke_library()
-        finally:
-            suite.sync, suite.sync_own = real
-
-    def test_only_an_excluded_own_package_may_be_absent(self):
-        self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
+    def test_the_own_group_waits_for_its_source_build(self):
+        with self.assertRaises(SystemExit) as done:
+            suite.sync_own()
+        self.assertIn("#488", str(done.exception.code))
         with self.assertRaises(SystemExit):
-            suite.smoke_absent(["dagriculture"], set())
-        self.assertEqual(suite.smoke_absent(["dagriculture", "stats"], {"dagriculture"}), [])
+            suite.pins("own")
 
-    def test_sync_own_without_a_lock_says_how_to_make_one(self):
-        real = suite.OWN_LOCK
-        suite.OWN_LOCK = "/nonexistent/own-rv.lock"
-        try:
+    def test_own_packages_are_absent_until_the_own_group_is_built(self):
+        self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
+        self.assertEqual(suite.smoke_absent(["dagriculture"], set()), ["dagriculture"])
+        self.assertEqual(suite.smoke_absent(["dagriculture", "stats"], {"dagriculture"}), [])
+        with mock.patch.object(suite, "own_built", lambda: True):
             with self.assertRaises(SystemExit):
-                suite.sync_own()
-        finally:
-            suite.OWN_LOCK = real
+                suite.smoke_absent(["dagriculture"], set())
 
     def test_absorb_refuses_a_result_with_no_lock_to_check(self):
         real = suite.OWN_LOCK

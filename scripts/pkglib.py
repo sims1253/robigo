@@ -242,6 +242,11 @@ def fetch(url, dest, sha256):
     return dest
 
 
+def _read(path):
+    with open(path, encoding="utf8", errors="replace") as f:
+        return f.read()
+
+
 def _sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -396,7 +401,7 @@ class Library:
             env["TMPDIR"] = tmp
             rc, secs = run_limited([self.engine.r, "CMD", "INSTALL", f"--library={self.path}", tar],
                                    env, tmp, log, INSTALL_LIMIT)
-            text = open(log, encoding="utf8", errors="replace").read()
+            text = _read(log)
         if rc == 0:
             out = {"state": "installed", "cause": None, "seconds": round(secs, 1), "version": version}
         else:
@@ -424,7 +429,7 @@ class Library:
                 code = f'invisible(loadNamespace("{name}"))'
                 rc, _ = run_limited([self.engine.r, "--vanilla", "--quiet", "--no-echo", "-e", code],
                                     env, tmp, log, limit)
-                text = open(log, encoding="utf8", errors="replace").read()
+                text = _read(log)
             if rc == 0:
                 return name, {"state": "loaded", "cause": None}
             if rc is None:

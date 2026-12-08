@@ -47,17 +47,42 @@ local({
     testthat::test_file(path, reporter = Suite$new(), package = pkg, load_package = "installed")
   }
 
-  # tinytest reports a file at its end, one result per expectation: the
-  # expectation is its test block, named by its line.
+  # tinytest has no reporter: run_test_file() collects every result in an
+  # output object of its own and returns them when the file ends, so a crash
+  # would lose them all (#311). Its constructor, tinytest:::output, is
+  # replaced for this process by one whose `add` also streams the result
+  # (one block per expectation, named by its line), and whose `rm_last`
+  # (ignore()) streams that the last one is withdrawn. tinytest's own
+  # evaluation loop runs the file unchanged.
   run_tinytest <- function() {
-    res <- tinytest::run_test_file(path, at_home = FALSE, verbose = 0, color = FALSE)
-    for (r in res) {
+    ns <- asNamespace("tinytest")
+    make <- get("output", envir = ns)
+    stream <- function(r) {
       a <- attributes(r)
+      ok <- isTRUE(as.logical(r))
       emit("{\"e\":\"start\",\"test\":", js(paste0("line ", a$fst, ": ", deparse(a$call)[1L])), "}")
-      emit("{\"e\":\"result\",\"kind\":\"", if (isTRUE(as.logical(r))) "success" else "failure", "\"",
-           if (!isTRUE(as.logical(r))) paste0(",\"msg\":", js(a$diff)), "}")
+      emit("{\"e\":\"result\",\"kind\":\"", if (ok) "success" else "failure", "\"",
+           if (!ok) paste0(",\"msg\":", js(a$diff)), "}")
       emit("{\"e\":\"end\"}")
     }
+    streaming <- function() {
+      o <- make()
+      add <- o$add
+      rm_last <- o$rm_last
+      o$add <- function(x) {
+        add(x)
+        stream(x)
+      }
+      o$rm_last <- function() {
+        rm_last()
+        emit("{\"e\":\"drop\"}")
+      }
+      o
+    }
+    unlockBinding("output", ns)
+    assign("output", streaming, envir = ns)
+    lockBinding("output", ns)
+    invisible(tinytest::run_test_file(path, at_home = FALSE, verbose = 0, color = FALSE))
   }
 
   emit("{\"e\":\"begin\"}")

@@ -822,6 +822,11 @@ def parse_events(path):
                     b["msg"] = ev.get("msg", "")
                 if cur is None:
                     b["open"] = False
+            elif e == "drop":
+                # tinytest's ignore(): the last expectation is withdrawn
+                if blocks and not blocks[-1]["open"]:
+                    seen[blocks[-1]["test"]] -= 1
+                    blocks.pop()
             elif e == "abort":
                 abort = ev.get("msg", "")
             elif e == "done":
