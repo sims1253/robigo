@@ -11,8 +11,11 @@ then the suite measures commits main's CI has not passed.
 
   packages-commit.py [--repo OWNER/REPO]
 
-It looks at the runs of the last WINDOW (7 days: a binary artifact older
-than that has expired), every page of them, newest first by creation time.
+It reads main's newest runs, at most PAGES pages of 100 (a binary artifact
+expires 7 days after its upload; a rerun uploads a new one, so the run's
+age does not decide), newest first by creation time. Each needed job counts
+as of the latest attempt that ran it: a rerun of another job leaves it as
+it was, and a rerun of it that failed makes the run ineligible.
 
 writes run=, sha= and conclusion= to $GITHUB_OUTPUT (or prints them).
 """
@@ -25,59 +28,85 @@ import sys
 
 NEEDS = ("build", "package-gate")
 STALE = datetime.timedelta(days=1)
-WINDOW = datetime.timedelta(days=7)
+PAGES = 3
+PER_PAGE = 100
 TIME = "%Y-%m-%dT%H:%M:%SZ"
 
 
-def pick(runs, now, jobs, live):
+def needed(jobs):
+    """{needed job: its conclusion in the latest attempt that ran it}, from
+    every attempt's jobs ({name, conclusion, run_attempt}). A job no attempt
+    ran is absent: not green."""
+    out = {}
+    for name in NEEDS:
+        ran = [j for j in jobs if j["name"] == name]
+        if ran:
+            out[name] = max(ran, key=lambda j: j.get("run_attempt") or 1)["conclusion"]
+    return out
+
+
+def pick(runs, now, jobs, live, bounded=False):
     """(the run to measure or None, a warning or None). `runs`: ci.yml's main
     push runs, in any order ({id, head_sha, status, conclusion, created_at});
-    `jobs(id)`: {job name: conclusion}; `live(id)`: its robigo artifact is
-    there. A run still going has no conclusion to record: the next night
-    takes it."""
+    `jobs(id)`: every attempt's jobs ({name, conclusion, run_attempt});
+    `live(id)`: its robigo artifact is there; `bounded`: the listing stopped
+    at its bound, so older runs were not read. A run still going has no
+    conclusion to record: the next night takes it."""
     runs = sorted(runs, key=lambda r: r["created_at"], reverse=True)
     chosen = None
     for r in runs:
         if r["status"] != "completed":
             continue
-        got = jobs(r["id"])
+        got = needed(jobs(r["id"]))
         if all(got.get(n) == "success" for n in NEEDS) and live(r["id"]):
             chosen = r
             break
+    among = f"among main's newest {len(runs)} ci.yml runs" + (" (the listing's bound)" if bounded else "")
     green = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"), None)
-    warning = None
+    warnings = []
+    if chosen is None:
+        warnings.append(f"no run {among} has {' and '.join(NEEDS)} green and its robigo artifact")
     if green is None:
-        warning = f"no fully green ci.yml run on main in the last {WINDOW.days} days"
+        warnings.append(f"no fully green ci.yml run {among}")
     else:
         age = now - datetime.datetime.strptime(green["created_at"], TIME).replace(
             tzinfo=datetime.timezone.utc)
         if age > STALE:
-            warning = (f"main's newest fully green ci.yml run ({green['id']}, {green['head_sha'][:12]}) is "
-                       f"more than a day old ({age.days} d {age.seconds // 3600} h)")
-    return chosen, warning
+            warnings.append(f"main's newest fully green ci.yml run ({green['id']}, {green['head_sha'][:12]}) "
+                            f"is more than a day old ({age.days} d {age.seconds // 3600} h)")
+    return chosen, "; ".join(warnings) or None
 
 
-def gh(path, jq):
-    """Every page of a GitHub API list, one JSON value per `jq` output."""
-    out = subprocess.run(["gh", "api", "--paginate", path, "--jq", jq], check=True, capture_output=True, text=True)
+def gh(path, jq, paginate=True):
+    """A GitHub API list, one JSON value per `jq` output: every page, or
+    only `path`'s own."""
+    out = subprocess.run(["gh", "api", *(["--paginate"] if paginate else []), path, "--jq", jq],
+                         check=True, capture_output=True, text=True)
     return [json.loads(x) for x in out.stdout.splitlines() if x.strip()]
 
 
 def choose(repo, now, api=gh):
-    """pick() over the live API: `api(path, jq)` is gh()."""
-    since = (now - WINDOW).strftime(TIME)
-    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&created=>={since}",
-               ".workflow_runs[] | {id, head_sha, status, conclusion, created_at}")
+    """pick() over the live API: `api(path, jq, paginate)` is gh()."""
+    runs, bounded = [], False
+    for page in range(1, PAGES + 1):
+        got = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push"
+                  f"&per_page={PER_PAGE}&page={page}",
+                  ".workflow_runs[] | {id, head_sha, status, conclusion, created_at}", paginate=False)
+        runs += got
+        if len(got) < PER_PAGE:
+            break
+    else:
+        bounded = True
 
     def jobs(i):
-        return {j["name"]: j["conclusion"] for j in
-                api(f"repos/{repo}/actions/runs/{i}/jobs?per_page=100", ".jobs[] | {name, conclusion}")}
+        return api(f"repos/{repo}/actions/runs/{i}/jobs?filter=all&per_page=100",
+                   ".jobs[] | {name, conclusion, run_attempt}")
 
     def live(i):
         return any(x["name"] == "robigo" and not x["expired"] for x in
                    api(f"repos/{repo}/actions/runs/{i}/artifacts?per_page=100", ".artifacts[] | {name, expired}"))
 
-    return pick(runs, now, jobs, live)
+    return pick(runs, now, jobs, live, bounded)
 
 
 def main():
@@ -91,8 +120,7 @@ def main():
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                 f.write(f"**{warning}**\n\n")
     if chosen is None:
-        sys.exit(f"packages-commit: no main run of the last {WINDOW.days} days has {' and '.join(NEEDS)} green "
-                 "and its robigo artifact")
+        sys.exit(f"packages-commit: {warning}")
     lines = [f"run={chosen['id']}", f"sha={chosen['head_sha']}", f"conclusion={chosen['conclusion']}"]
     print("\n".join(lines))
     if os.environ.get("GITHUB_OUTPUT"):

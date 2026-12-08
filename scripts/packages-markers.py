@@ -27,7 +27,9 @@ identity pushes and opens it decides whether they start by themselves:
   hand, and a pull request a person opens runs CI as usual.
 
 The token reaches git and gh through the environment only, never an
-argument, so no error message carries it.
+argument. Git's and gh's tracing is switched off in their environment (it
+would print the authorization header), and every message the script
+prints or raises has the token and its base64 forms redacted.
 
   packages-markers.py --commit SHA --run-url URL [--repo OWNER/REPO]
 """
@@ -40,6 +42,10 @@ import sys
 BRANCH = "bot/package-markers"
 MARKERS = "tests/packages/passing-rt"
 REFUSED = "not permitted to create or approve pull requests"
+# (each would print the authorization header; empty is off)
+TRACE = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_CURL", "GIT_TRACE_PACKET",
+         "GIT_TRACE_PACKFILE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW", "GIT_CURL_VERBOSE",
+         "GH_DEBUG")
 SETTING = ("Settings > Actions > General > Workflow permissions > "
            "\"Allow GitHub Actions to create and approve pull requests\"")
 
@@ -64,32 +70,63 @@ def credentials(token):
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}", **{k: "" for k in TRACE}}
+
+
+def redactor(token):
+    """A function that blanks `token` out of a text, with its base64 forms
+    (alone and with the `x-access-token:` prefix, padded and unpadded)."""
+    forms = set()
+    for raw in (token, f"x-access-token:{token}"):
+        b = base64.b64encode(raw.encode()).decode()
+        forms |= {raw, b, b.rstrip("=")}
+    forms = sorted((f for f in forms if f), key=len, reverse=True)
+
+    def redact(text):
+        text = str(text)
+        for f in forms:
+            text = text.replace(f, "***")
+        return text
+    return redact
 
 
 def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=None):
     """What the script does, as `token` (`bot`: PACKAGES_BOT_TOKEN's, else
     GITHUB_TOKEN's); `run` is sh() (tests pass a fake). Returns what
-    happened: "nothing", "unchanged", "created", "updated" or "refused"."""
-    owner = repo.split("/")[0]
+    happened: "nothing", "unchanged", "created", "updated" or "refused".
+    Nothing it prints, writes or raises carries the token."""
     env = credentials(token)
-    real = run
+    redact = redactor(token)
 
-    def run(argv, check=True):
-        return real(argv, check=check, env=env)
+    def quiet(argv, check=True):
+        return run(argv, check=check, env=env)
 
-    def note(msg, warn=False):
+    # (the sinks: what is said, the summary, and below what is raised)
+    def note(msg, warn=False, summarize=True):
+        msg = redact(msg)
         say(f"::warning::{msg}" if warn else msg)
-        if summary:
+        if summary and summarize:
             with open(summary, "a") as f:
                 f.write(f"**{msg}**\n\n" if warn else f"{msg}\n\n")
 
+    def tell(msg):
+        note(msg, summarize=False)
+    try:
+        return _propose(repo, commit, run_url, bot, quiet, tell, note)
+    except SystemExit as e:
+        raise SystemExit(redact(e.code)) from None
+    except Exception as e:
+        raise SystemExit(redact(f"packages-markers: {type(e).__name__}: {e}")) from None
+
+
+def _propose(repo, commit, run_url, bot, run, say, note):
+    owner = repo.split("/")[0]
     _, out, _ = run(["gh", "api", f"repos/{repo}/pulls?head={owner}:{BRANCH}&base=main&state=open",
-                     "--jq", ".[].number"])
-    open_pr = sorted(lines(out))
-    if len(open_pr) > 1:
-        raise SystemExit(f"packages-markers: more than one open pull request from {BRANCH}: {', '.join(open_pr)}")
-    open_pr = open_pr[0] if open_pr else None
+                     "--jq", '.[] | "\\(.number)\\t\\(.title)"'])
+    titles = dict(x.split("\t", 1) if "\t" in x else (x, "") for x in sorted(lines(out)))
+    if len(titles) > 1:
+        raise SystemExit(f"packages-markers: more than one open pull request from {BRANCH}: {', '.join(titles)}")
+    open_pr = next(iter(titles), None)
     _, out, _ = run(["git", "ls-remote", "origin", f"refs/heads/{BRANCH}"])
     remote = out.split()[0] if out.strip() else ""
     _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", MARKERS])
@@ -108,25 +145,30 @@ def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=
     if not total:
         say("no markers beyond main's")
         return "nothing"
-    if open_pr and not fresh:
-        say(f"nothing new for #{open_pr} ({len(total)} markers proposed)")
-        return "unchanged"
-    run(["git", "switch", "-q", "-c", BRANCH])
     title = f"test(packages): {len(total)} ratchet markers from the nightly package suite"
-    run(["git", "commit", "-q", "-m", f"test(packages): {len(total)} ratchet markers ({len(fresh)} new) "
-         f"from the nightly at {commit[:12]}", "-m", f"Absorbed from {run_url}."])
-    # (the lease: the branch is what this run saw, or absent)
-    run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{remote}", "origin",
-         f"HEAD:refs/heads/{BRANCH}"])
-    body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, "
-            f"{len(fresh)} of them new in the run of {commit[:12]} ({run_url}). Rebuilt from main by each "
-            f"nightly, keeping what this pull request already proposed (packages.yml, job `markers`; "
-            f"scripts/packages-markers.py; #489). " +
+    body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, last "
+            f"updated by the run of {commit[:12]} ({run_url}). Rebuilt from main by each nightly, keeping what "
+            f"this pull request already proposed (packages.yml, job `markers`; scripts/packages-markers.py; "
+            f"#489). " +
             ("Pushed as PACKAGES_BOT_TOKEN's identity: its CI starts by itself." if bot else
              "The bot pushes with the workflow's token, so this pull request's CI waits for a maintainer: "
              "\"Approve workflows to run\" below. A PACKAGES_BOT_TOKEN secret would start it by itself."))
     approve = ("its CI starts by itself (PACKAGES_BOT_TOKEN)" if bot else
                "its CI waits for a maintainer to select \"Approve workflows to run\" in it")
+    if open_pr and not fresh:
+        if titles[open_pr] == title:
+            say(f"nothing new for #{open_pr} ({len(total)} markers proposed)")
+            return "unchanged"
+        # (an earlier night pushed and then failed to edit: its text is stale)
+        run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
+        note(f"updated #{open_pr}'s text: {len(total)} markers, none new; {approve}")
+        return "updated"
+    run(["git", "switch", "-q", "-c", BRANCH])
+    run(["git", "commit", "-q", "-m", f"test(packages): {len(total)} ratchet markers ({len(fresh)} new) "
+         f"from the nightly at {commit[:12]}", "-m", f"Absorbed from {run_url}."])
+    # (the lease: the branch is what this run saw, or absent)
+    run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{remote}", "origin",
+         f"HEAD:refs/heads/{BRANCH}"])
     if open_pr:
         run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
         note(f"updated #{open_pr}: {len(total)} markers, {len(fresh)} new; {approve}")

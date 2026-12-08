@@ -21,10 +21,12 @@ REFUSAL = ("pull request create failed: GraphQL: GitHub Actions is not permitted
 class Fake:
     """git and gh as the script calls them. `main`: main's markers; `index`:
     the checkout's after absorb; `bot`: the bot branch's (None: no branch);
-    `open_pr`: the open pull request's numbers."""
+    `open_pr`: the open pull requests' numbers, `title` their title."""
 
-    def __init__(self, main, index, bot=None, open_pr=(), create=(0, "https://github.com/o/r/pull/9\n", "")):
+    def __init__(self, main, index, bot=None, open_pr=(), create=(0, "https://github.com/o/r/pull/9\n", ""),
+                 title="test(packages): 1 ratchet markers from the nightly package suite"):
         self.main, self.index, self.bot, self.open_pr, self.create = set(main), set(index), bot, open_pr, create
+        self.title = title
         self.calls, self.envs = [], []
 
     def __call__(self, argv, check=True, env=None):
@@ -32,7 +34,7 @@ class Fake:
         self.envs.append(env)
         out = ""
         if argv[:2] == ["gh", "api"]:
-            out = "".join(f"{n}\n" for n in self.open_pr)
+            out = "".join(f"{n}\t{self.title}\n" for n in self.open_pr)
         elif argv[:2] == ["git", "ls-remote"]:
             out = f"b0b\trefs/heads/{pm.BRANCH}\n" if self.bot is not None else ""
         elif argv[:2] == ["git", "ls-tree"]:
@@ -120,6 +122,18 @@ class Propose(unittest.TestCase):
         fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))
         self.assertEqual(self.propose(fake)[0], "unchanged")
         self.assertFalse(fake.did("git", "push") or fake.did("gh", "workflow"))
+
+    def test_a_stale_text_is_refreshed_without_a_push(self):
+        # (an earlier night pushed 1 marker, then gh pr edit failed: the
+        # title still says the night before's count)
+        fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",),
+                    title="test(packages): 3 ratchet markers from the nightly package suite")
+        got, said = self.propose(fake)
+        self.assertEqual(got, "updated")
+        self.assertFalse(fake.did("git", "push"))
+        edit, = fake.did("gh", "pr", "edit")
+        self.assertEqual(edit[edit.index("--title") + 1],
+                         "test(packages): 1 ratchet markers from the nightly package suite")
 
     def test_nothing_beyond_main_pushes_nothing(self):
         fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass"}, bot={M + "x/1.pass"})
@@ -224,6 +238,78 @@ class Token(unittest.TestCase):
     def test_sh_passes_the_environment_not_arguments(self):
         _, out, _ = pm.sh(["sh", "-c", 'printf %s "$GH_TOKEN"'], env={"GH_TOKEN": "x1"})
         self.assertEqual(out, "x1")
+
+
+class Redaction(unittest.TestCase):
+    """The token and its base64 forms never reach what the script prints,
+    writes or raises; git's and gh's tracing is off in their environment."""
+    TOKEN = "ghs_SECRET0123456789"
+
+    def forms(self):
+        import base64
+        out = []
+        for raw in (self.TOKEN, f"x-access-token:{self.TOKEN}"):
+            b = base64.b64encode(raw.encode()).decode()
+            out += [raw, b, b.rstrip("=")]
+        return out
+
+    def assert_clean(self, text):
+        for f in self.forms():
+            self.assertNotIn(f, text)
+        # (the unpadded forms are prefixes of the padded: check the base)
+        self.assertNotIn("Z2hzX1NFQ1JFVD", text)
+
+    def test_the_forms_include_padding_variants(self):
+        self.assertTrue(any(f.endswith("=") for f in self.forms()), "pick a token whose base64 pads")
+
+    def test_a_failing_child_printing_the_header_is_redacted(self):
+        # (a real child through sh(): git with tracing would print this)
+        forms = " ".join(self.forms())
+
+        def run(argv, check=True, env=None):
+            if argv[:2] == ["git", "push"]:
+                return pm.sh(["sh", "-c", 'printf "Authorization: basic %s\\n" "$X" >&2; exit 128'], check,
+                             env=dict(env, X=forms))
+            return Fake(main=set(), index={M + "a/1.pass"})(argv, check, env)
+        with self.assertRaises(SystemExit) as e:
+            pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=run, say=lambda s: None)
+        self.assertIn("(128)", str(e.exception.code))
+        self.assert_clean(str(e.exception.code))
+        self.assertIn("***", str(e.exception.code))
+
+    def test_an_exception_message_carrying_the_forms_is_redacted(self):
+        forms = " ".join(self.forms())
+
+        def run(argv, check=True, env=None):
+            if argv[:2] == ["git", "ls-remote"]:
+                raise OSError(f"cannot reach origin with {forms}")
+            return Fake(main=set(), index=set())(argv, check, env)
+        with self.assertRaises(SystemExit) as e:
+            pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=run, say=lambda s: None)
+        self.assert_clean(str(e.exception.code))
+
+    def test_a_failed_create_and_what_is_said_are_redacted(self):
+        forms = " ".join(self.forms())
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(1, "", f"HTTP 401 {forms}\n"))
+        said = []
+        with self.assertRaises(SystemExit) as e:
+            pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=fake, say=said.append)
+        self.assert_clean(str(e.exception.code))
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(0, f"https://x/pull/9 {forms}\n", ""))
+        with tempfile.TemporaryDirectory() as d:
+            summary = os.path.join(d, "s.md")
+            pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=fake, say=said.append, summary=summary)
+            with open(summary) as f:
+                self.assert_clean(f.read())
+        self.assert_clean("\n".join(said))
+
+    def test_tracing_is_off_in_the_children(self):
+        env = pm.credentials(self.TOKEN)
+        for k in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE"):
+            self.assertEqual(env[k], "", k)
+        with mock.patch.dict(os.environ, {"GIT_TRACE": "1", "GIT_CURL_VERBOSE": "1"}):
+            _, out, _ = pm.sh(["sh", "-c", 'printf "%s|%s" "$GIT_TRACE" "$GIT_CURL_VERBOSE"'], env=env)
+        self.assertEqual(out, "|")
 
 
 if __name__ == "__main__":

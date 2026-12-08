@@ -20,6 +20,11 @@ def run(i, sha, status="completed", conclusion="success", hours_ago=1):
             "created_at": t.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def attempt(jobs, n=1):
+    """{name: conclusion} as one attempt's jobs, as the API lists them."""
+    return [{"name": k, "conclusion": v, "run_attempt": n} for k, v in jobs.items()]
+
+
 GREEN = {"build": "success", "package-gate": "success", "rt": "success"}
 RED_ELSEWHERE = {"build": "success", "package-gate": "success", "rt-release-crate-tests": "cancelled"}
 BUILD_RED = {"build": "failure", "package-gate": "skipped"}
@@ -31,7 +36,7 @@ GATE_LOOKALIKE = {"build": "success", "package-gate-summary": "success", "packag
 
 class Pick(unittest.TestCase):
     def pick(self, runs, jobs, live=None):
-        return pc.pick(runs, NOW, jobs.__getitem__, (live or (lambda i: True)))
+        return pc.pick(runs, NOW, lambda i: attempt(jobs[i]), (live or (lambda i: True)))
 
     def test_a_green_run_is_taken(self):
         chosen, warning = self.pick([run(1, "a")], {1: GREEN})
@@ -86,37 +91,91 @@ class Pick(unittest.TestCase):
         self.assertIn("more than a day", warning)
 
 
+class Attempts(unittest.TestCase):
+    """A needed job counts as of the latest attempt that ran it."""
+
+    def eligible(self, jobs):
+        chosen, _ = pc.pick([run(1, "a", conclusion="failure")], NOW, lambda i: jobs, lambda i: True)
+        return chosen is not None
+
+    def test_a_rerun_of_another_job_keeps_the_run_eligible(self):
+        # (attempt 2 reran only rt-release-crate-tests, and lists only it)
+        jobs = attempt({"build": "success", "package-gate": "success", "rt": "failure"}) + \
+            attempt({"rt": "failure"}, 2)
+        self.assertTrue(self.eligible(jobs))
+
+    def test_a_rerun_of_a_needed_job_that_failed_makes_it_ineligible(self):
+        jobs = attempt({"build": "success", "package-gate": "success"}) + attempt({"package-gate": "failure"}, 2)
+        self.assertFalse(self.eligible(jobs))
+
+    def test_a_rerun_that_turned_a_needed_job_green_makes_it_eligible(self):
+        jobs = attempt({"build": "success", "package-gate": "failure"}) + attempt({"package-gate": "success"}, 2)
+        self.assertTrue(self.eligible(jobs))
+
+    def test_no_combination_makes_a_commit_eligible_whose_need_last_ran_red(self):
+        # every outcome of up to three attempts of each needed job (absent,
+        # success, failure, cancelled, skipped): eligible exactly when each
+        # needed job's latest attempt that ran it succeeded
+        import itertools
+        outcomes = (None, "success", "failure", "cancelled", "skipped")
+        for build in itertools.product(outcomes, repeat=3):
+            for gate in itertools.product(outcomes, repeat=3):
+                jobs = [{"name": "build", "conclusion": c, "run_attempt": k + 1} for k, c in enumerate(build) if c] + \
+                       [{"name": "package-gate", "conclusion": c, "run_attempt": k + 1}
+                        for k, c in enumerate(gate) if c]
+                last = [next((c for c in reversed(x) if c), None) for x in (build, gate)]
+                self.assertEqual(self.eligible(jobs), last == ["success", "success"], (build, gate))
+
+
 class Choose(unittest.TestCase):
-    """choose() over a fake `gh api --paginate`: what it asks for, and a
-    usable run beyond the first page."""
+    """choose() over a fake `gh api`: what it asks for, pages, and the bound."""
 
     def api(self, runs, jobs, artifacts):
         calls = []
 
-        def api(path, jq):
-            calls.append(path)
+        def api(path, jq, paginate=True):
+            calls.append((path, paginate))
             if "/workflows/ci.yml/runs?" in path:
-                return runs
+                page = int(path.split("&page=")[1])
+                return runs[(page - 1) * pc.PER_PAGE:page * pc.PER_PAGE]
             i = int(path.split("/runs/")[1].split("/")[0])
             if path.split("?")[0].endswith("/jobs"):
-                return [{"name": k, "conclusion": v} for k, v in jobs[i].items()]
+                return attempt(jobs[i])
             return artifacts.get(i, [{"name": "robigo", "expired": False}])
         return api, calls
 
     def test_a_usable_run_past_the_first_page_is_found(self):
-        # (gh --paginate returns every page's runs as one list: 120 newer
-        # runs with a red build, then one usable)
+        # (120 newer runs with a red build, then one usable, created 9 days
+        # ago and rerun since: its artifact is live, its age does not count)
         runs = [run(200 - k, f"r{k}", conclusion="failure", hours_ago=k + 1) for k in range(120)]
-        runs.append(run(1, "a", hours_ago=150))
+        runs.append(run(1, "a", hours_ago=9 * 24))
         jobs = {r["id"]: BUILD_RED for r in runs}
         jobs[1] = GREEN
         api, calls = self.api(runs, jobs, {})
         chosen, warning = pc.choose("o/r", NOW, api)
         self.assertEqual(chosen["head_sha"], "a")
         self.assertIn("more than a day", warning)
-        self.assertIn("per_page=100", calls[0])
-        self.assertIn("created=>=2026-12-02T03:00:00Z", calls[0])
-        self.assertIn("branch=main&event=push", calls[0])
+        lists = [p for p, paged in calls if "/workflows/ci.yml/runs?" in p]
+        self.assertEqual(len(lists), 2)
+        for p in lists:
+            self.assertIn("branch=main&event=push&per_page=100&page=", p)
+            self.assertNotIn("created", p)
+        self.assertTrue(any("/jobs?filter=all&" in p for p, _ in calls))
+
+    def test_the_bound_is_said_when_nothing_was_found(self):
+        runs = [run(1000 - k, f"r{k}", conclusion="failure", hours_ago=k + 1) for k in range(400)]
+        api, calls = self.api(runs, {r["id"]: BUILD_RED for r in runs}, {})
+        chosen, warning = pc.choose("o/r", NOW, api)
+        self.assertIsNone(chosen)
+        self.assertIn("among main's newest 300 ci.yml runs (the listing's bound)", warning)
+        self.assertEqual(len([p for p, _ in calls if "/workflows/ci.yml/runs?" in p]), pc.PAGES)
+
+    def test_a_short_listing_is_not_called_bounded(self):
+        api, _ = self.api([run(1, "a", conclusion="failure")], {1: BUILD_RED}, {})
+        chosen, warning = pc.choose("o/r", NOW, api)
+        self.assertIsNone(chosen)
+        self.assertIn("among main's newest 1 ci.yml runs", warning)
+        self.assertNotIn("bound", warning)
 
     def test_an_expired_artifact_is_read_from_the_api(self):
         runs = [run(2, "b"), run(1, "a", hours_ago=2)]
@@ -125,11 +184,11 @@ class Choose(unittest.TestCase):
         chosen, _ = pc.choose("o/r", NOW, api)
         self.assertEqual(chosen["head_sha"], "a")
 
-    def test_no_green_run_in_the_window_warns(self):
+    def test_no_green_run_listed_warns(self):
         api, _ = self.api([run(1, "a", conclusion="failure")], {1: RED_ELSEWHERE}, {})
         chosen, warning = pc.choose("o/r", NOW, api)
         self.assertEqual(chosen["head_sha"], "a")
-        self.assertIn("no fully green ci.yml run on main in the last 7 days", warning)
+        self.assertIn("no fully green ci.yml run among main's newest 1 ci.yml runs", warning)
 
 
 if __name__ == "__main__":

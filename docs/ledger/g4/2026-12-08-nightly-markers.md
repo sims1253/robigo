@@ -18,15 +18,17 @@ Track S (`g4-packages`, #1190), branch `track/g4-suite-bot`, base `main`.
 
 - `scripts/packages-commit.py` picks the commit: the newest completed
   `ci.yml` push run on main whose `build` and `package-gate` jobs succeeded
-  and whose binary artifact is still there. It reads every page of the
-  last 7 days' runs (an older binary has expired) and orders them by
-  creation time. A run still in progress is skipped, not waited for. When
-  main's newest fully green run is more than a day old (or none is in the
-  window), it writes a `::warning` and a summary line.
-  `scripts/test-packages-commit.py` covers green, red with build and gate
-  green, build red with gate green, gate red, a job named like the gate,
-  list order, still running, artifact expired, nothing usable, a green run
-  a day old, and a usable run past the first page.
+  and whose binary artifact is still there (its own `expired`: a rerun
+  uploads a new one, so the run's age does not decide). Each needed job
+  counts as of the latest attempt that ran it (`jobs?filter=all`): a rerun
+  of another job leaves it as it was; a rerun of it that failed makes the
+  run ineligible. A test runs every combination of up to three attempts of
+  both jobs: a commit is eligible exactly when both last ran green. It reads
+  at most 3 pages of 100 runs, ordered by creation time, and says when it
+  stopped at that bound without finding a commit. A run still in progress
+  is skipped, not waited for. When main's newest fully green run is more
+  than a day old (or none is listed), it writes a `::warning` and a
+  summary line.
 - `binary` copies that run's binary into the nightly's own run, and every
   job takes the copy: the original can expire while `library` builds.
 - `measure` stamps each result with what it measured (`nightly`: the
@@ -93,7 +95,12 @@ Nothing depends on either; without both the job behaves as above.
    (`credentials()`; the checkout persists none), never as an argument or
    in a message; `scripts/test-packages-markers.py` checks which token
    reaches `git push`, `gh api` and `gh pr create` on both paths, and that
-   none is printed.
+   none is printed. Git's and gh's tracing variables (`GIT_TRACE*`,
+   `GIT_CURL_VERBOSE`, `GH_DEBUG`) are emptied in their environment, and
+   everything the script says, writes to the summary or raises has the
+   token and its base64 forms (with and without `x-access-token:`, padded
+   and unpadded) replaced by `***`; tests drive a failing child that prints
+   them and an exception that carries them.
 2. **The create-PR setting** (used only without the token):
    Settings > Actions > General > "Allow GitHub Actions to create and approve
    pull requests" (off here: `can_approve_pull_request_reviews` is false).
