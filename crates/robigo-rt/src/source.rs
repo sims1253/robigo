@@ -94,10 +94,35 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 return Err(cx.error("cannot open the connection"));
             }
             let r = (|| {
-                if !crate::connections::flags(cx, ifile)?.canread {
+                let fl = crate::connections::flags(cx, ifile)?;
+                if !fl.canread {
                     return Err(cx.error("cannot read from this connection"));
                 }
                 let num = if num == i32::MIN { -1 } else { num };
+                // Single-pass fast path for a closed, seekable, text-mode
+                // regular file parsed to EOF: `do_parse` closes it on return
+                // so no post-parse stream position is observable.
+                if !wasopen
+                    && num < 0
+                    && fl.text
+                    && crate::connections::is_file(cx, ifile)?
+                    && !crate::connections::has_inconv(cx, ifile)?
+                    && !crate::connections::has_push_back(cx, ifile)?
+                {
+                    let (given, raw) = crate::connections::read_to_end(cx, ifile)?;
+                    let mapped = map_line_ends(raw);
+                    let mut src = if given.is_empty() {
+                        mapped
+                    } else if mapped.is_empty() {
+                        given
+                    } else {
+                        [given, mapped].concat()
+                    };
+                    if !src.is_empty() && !src.ends_with(b"\n") {
+                        src.push(b'\n');
+                    }
+                    return parse_text(cx, &src, known_utf8, num, &srcname, srcfile, true, out);
+                }
                 parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out)
             })();
             if !wasopen {
