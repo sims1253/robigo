@@ -592,6 +592,10 @@ pub struct RtState {
     /// `R_compile_pkgs` (`compilePKGS`, `_R_COMPILE_PKGS_`): a logical,
     /// NA included.
     pub compile_pkgs: std::cell::Cell<i32>,
+    /// `(R_InitReadItemDepth, R_ReadItemDepth)` (`saveload.c:do_loadFromConn2`):
+    /// `(0, 0)` normally, or `(-verbose, depth)` while `load(verbose = ...)` runs
+    /// (persists if `load` errors, matching GNU R's globals, #1094).
+    pub read_item_depth: std::cell::Cell<(i32, i32)>,
     /// GNU R's JIT cache ([`crate::jitcache`]).
     pub jit_cache: std::cell::RefCell<crate::jitcache::Cache>,
     pub syms: Syms,

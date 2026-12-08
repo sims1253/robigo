@@ -35,14 +35,15 @@ const CONSOLE_BUFFER_SIZE: usize = 4096;
 /// session runs (and its prompts show) before the input ends.
 pub enum Input<'a> {
     Bytes(&'a [u8]),
+    File(Option<std::fs::File>),
     Stdin(StdinBuf),
 }
 
-/// The console's own buffer over fd 0 (stdio's `stdin`, which `fgets`
-/// reads), so that the interactive wait knows whether input is already
-/// buffered before it waits.
+/// The console's own buffer over fd 0 (or an opened `-f` script file), so that
+/// the interactive wait knows whether input is already buffered before it waits.
 #[derive(Default)]
 pub struct StdinBuf {
+    file: Option<std::fs::File>,
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
@@ -57,14 +58,31 @@ impl StdinBuf {
         StdinBuf::default()
     }
 
-    /// A pre-populated buffer (e.g. a script file or `-e` expression) that
-    /// returns EOF once drained without reading fd 0.
+    /// A pre-populated buffer (e.g. `-e` expression) that returns EOF once
+    /// drained without reading fd 0.
     fn from_bytes(bytes: &[u8]) -> StdinBuf {
-        StdinBuf { buf: bytes.to_vec(), pos: 0, eof: true }
+        StdinBuf { file: None, buf: bytes.to_vec(), pos: 0, eof: true }
+    }
+
+    /// A streaming buffer over an opened script file (`-f FILE`, #1087).
+    pub fn from_file(file: std::fs::File) -> StdinBuf {
+        StdinBuf { file: Some(file), buf: Vec::new(), pos: 0, eof: false }
     }
 
     fn buffered(&self) -> bool {
         self.pos < self.buf.len()
+    }
+
+    fn raw_fd(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.file.as_ref().map_or(0, AsRawFd::as_raw_fd)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
     }
 
     /// Read one byte from the buffer, refilling from fd 0 if needed.
@@ -99,15 +117,19 @@ impl StdinBuf {
         (!line.is_empty()).then_some(line)
     }
 
-    /// More bytes from fd 0 (a signal's interruption retried); false at the
-    /// end or on an error (stdio's EOF and error flags).
+    /// More bytes from the opened file or fd 0 (a signal's interruption
+    /// retried); false at the end or on an error (stdio's EOF and error flags).
     fn refill(&mut self) -> bool {
         if self.eof {
             return false;
         }
         let mut b = [0u8; 4096];
         loop {
-            match robigo_rtcore::clib::read_fd(0, &mut b) {
+            let res = match self.file.as_mut() {
+                Some(f) => std::io::Read::read(f, &mut b),
+                None => robigo_rtcore::clib::read_fd(0, &mut b),
+            };
+            match res {
                 Ok(0) => {
                     self.eof = true;
                     return false;
@@ -154,6 +176,7 @@ impl<'a> Input<'a> {
                     r.fgets(len).map(std::borrow::Cow::Owned)
                 }
             }
+            Input::File(_) => unreachable!("run_console wraps Input::File in Input::Stdin"),
         }
     }
 }
@@ -179,6 +202,19 @@ pub fn run_console(cx: &mut Cx, input: &mut Input<'_>) -> bool {
         let prev = cx.ext::<ConsoleStdin>().map(|shared| shared.0.replace(StdinBuf::from_bytes(src)));
         let mut stdin_input =
             if prev.is_some() { Input::Stdin(StdinBuf::new()) } else { Input::Stdin(StdinBuf::from_bytes(src)) };
+        let ok = run_console_inner(cx, &mut stdin_input);
+        if let (Some(shared), Some(prev)) = (cx.ext::<ConsoleStdin>(), prev) {
+            shared.0.replace(prev);
+        }
+        return ok;
+    }
+    if let Input::File(file) = input {
+        let f = file.take().expect("robigo: Input::File already consumed");
+        let buf = StdinBuf::from_file(f);
+        let (prev, mut stdin_input) = match cx.ext::<ConsoleStdin>() {
+            Some(shared) => (Some(shared.0.replace(buf)), Input::Stdin(StdinBuf::new())),
+            None => (None, Input::Stdin(buf)),
+        };
         let ok = run_console_inner(cx, &mut stdin_input);
         if let (Some(shared), Some(prev)) = (cx.ext::<ConsoleStdin>(), prev) {
             shared.0.replace(prev);
@@ -527,16 +563,16 @@ unsafe fn read_console_raw(
             Input::Stdin(r) => Some(match cx.ext::<ConsoleStdin>() {
                 Some(shared) => {
                     let b = shared.0.borrow();
-                    (b.buffered(), b.eof)
+                    (b.buffered(), b.eof, b.raw_fd())
                 }
-                None => (r.buffered(), r.eof),
+                None => (r.buffered(), r.eof, r.raw_fd()),
             }),
             _ => None,
         };
-        if let Some((buffered, eof)) = stdin_state {
+        if let Some((buffered, eof, fd)) = stdin_state {
             let interrupted = if !buffered && !eof {
                 matches!(
-                    robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()),
+                    robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()),
                     Ok(robigo_rtcore::clib::Ready::Interrupt)
                 )
             } else {
@@ -597,15 +633,15 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
     if len <= 1 {
         return Ok(None);
     }
-    let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+    let (buffered, eof, fd) = match cx.ext::<ConsoleStdin>() {
         Some(shared) => {
             let b = shared.0.borrow();
-            (b.buffered(), b.eof)
+            (b.buffered(), b.eof, b.raw_fd())
         }
-        None => (false, true),
+        None => (false, true, 0),
     };
     if !buffered && !eof {
-        match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+        match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
             Ok(robigo_rtcore::clib::Ready::Interrupt) => {
                 return Err(crate::conditions::onintr_no_resume(cx));
             }
@@ -627,15 +663,15 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
 pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
     if interactive {
-        let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+        let (buffered, eof, fd) = match cx.ext::<ConsoleStdin>() {
             Some(shared) => {
                 let b = shared.0.borrow();
-                (b.buffered(), b.eof)
+                (b.buffered(), b.eof, b.raw_fd())
             }
-            None => (false, true),
+            None => (false, true, 0),
         };
         if !buffered && !eof {
-            match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+            match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
                 Ok(robigo_rtcore::clib::Ready::Interrupt) => {
                     return Err(crate::conditions::onintr_no_resume(cx));
                 }
@@ -663,15 +699,15 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
         cx.write_console_out(prompt);
         cx.flush_console();
     }
-    let (buffered, eof) = match cx.ext::<ConsoleStdin>() {
+    let (buffered, eof, fd) = match cx.ext::<ConsoleStdin>() {
         Some(shared) => {
             let b = shared.0.borrow();
-            (b.buffered(), b.eof)
+            (b.buffered(), b.eof, b.raw_fd())
         }
-        None => (false, true),
+        None => (false, true, 0),
     };
     if !buffered && !eof {
-        match robigo_rtcore::clib::wait_readable_or(0, || cx.take_user_interrupt()) {
+        match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
             Ok(robigo_rtcore::clib::Ready::Interrupt) => {
                 return Err(crate::conditions::onintr_no_resume(cx));
             }

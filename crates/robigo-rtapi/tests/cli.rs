@@ -592,3 +592,59 @@ fn the_session_temp_dir_is_removed_at_every_orderly_end() {
         }
     }
 }
+
+/// Regression tests for G3-cleanup Cluster C (#1086, #1091, #1092, #1094).
+#[test]
+fn connections_unserialize_and_startup_sigint_match_gnu_r() {
+    // #1092, #1094 (con->save reset on open, load(verbose) depth after error), #1091 (text unserialize EOF)
+    let script = r#"
+p1 <- tempfile(); writeBin(as.raw(1:10), p1)
+stopifnot(identical(tryCatch(readBin(gzfile(p1), "raw", 10), error = conditionMessage), "can only read from a binary connection"))
+
+p2 <- tempfile(); writeBin(charToRaw("x\r"), p2)
+con2 <- file(p2)
+stopifnot(identical(readLines(con2, 1), "x"), identical(readLines(con2, 1), "x"))
+close(con2)
+
+p3 <- tempfile(); con3 <- file(p3, "w"); serialize(1L, con3, ascii = TRUE); close(con3)
+con3 <- file(p3, "r")
+stopifnot(identical(unserialize(con3), 1L))
+stopifnot(identical(tryCatch(unserialize(con3), error = conditionMessage), "unknown input format"))
+close(con3)
+
+p4 <- tempfile(); writeBin(c(charToRaw("RDX3\nX\n"), as.raw(0)), p4)
+tryCatch(load(p4, new.env(), verbose = TRUE), error = function(e) NULL)
+cat("AFTER_LOAD_HDR\n")
+invisible(unserialize(serialize(list(a = 1L), NULL)))
+p5 <- tempfile(); writeBin(c(charToRaw("RDX2\n"), serialize(as.name("xxx"), NULL, version = 2L)[1:18]), p5)
+tryCatch(load(p5, new.env(), verbose = TRUE), error = function(e) NULL)
+cat("AFTER_LOAD_NESTED\n")
+invisible(unserialize(serialize(list(a = 1L), NULL)))
+cat("OK\n")
+"#;
+    let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(status, 0, "stdout: {out_s}\nstderr: {}", String::from_utf8_lossy(&err));
+    let (_, rest) = out_s.split_once("AFTER_LOAD_HDR\n").expect("AFTER_LOAD_HDR marker");
+    let (after_hdr, after_nested) = rest.split_once("AFTER_LOAD_NESTED\n").expect("AFTER_LOAD_NESTED marker");
+    assert!(after_hdr.contains("  [1]\n"), "header-error unserialize should print [1] trace: {after_hdr:?}");
+    assert!(!after_nested.contains("[1]"), "nested-error unserialize should suppress trace: {after_nested:?}");
+    assert!(after_nested.contains("OK"), "stdout: {out_s}");
+
+    // #1086: SIGINT during startup profile reaches options(interrupt) instead of killing the process
+    let prof = std::env::temp_dir().join(format!("robigo-sigint-prof-{}.R", std::process::id()));
+    std::fs::write(
+        &prof,
+        "options(interrupt = function() cat('CAUGHT_SIGINT\\n'))\ntools::pskill(Sys.getpid(), tools::SIGINT)\n",
+    )
+    .unwrap();
+    let prof_str = prof.to_str().unwrap().to_owned();
+    let (out, err, status) =
+        run_env(&std::env::temp_dir(), &["--no-save", "-e", "cat('NO\\n')"], None, &[("R_PROFILE_USER", &prof_str)]);
+    let _ = std::fs::remove_file(&prof);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 1, "expected halt status 1, got {status}; out={out_s:?} err={err_s:?}");
+    assert!(out_s.contains("CAUGHT_SIGINT"), "interrupt handler did not run: out={out_s:?} err={err_s:?}");
+    assert!(!out_s.contains("NO"), "script should not run after startup interrupt: out={out_s:?}");
+}
