@@ -277,7 +277,7 @@ fn parse_text(
     out: Out<'_>,
 ) -> RResult<()> {
     let text = robigo_syntax::lexable(src);
-    let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8);
+    let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8).utf8_locale(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
     let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
         // the string bytes only for source references (their positions and

@@ -1257,12 +1257,12 @@ stopifnot(grepl("unrecognized escape", tryCatch(parse(rc35, n = 1L), error = con
 stopifnot(identical(readBin(rc35, "raw", 100L), charToRaw('TAIL"\n1\n2\n')))
 close(rc35)
 
-# #1090 (Sol R10 #2): #line with 8192 zeros raises input buffer overflow
+# #1090 (Sol R10 #2 & R11 #5): #line with 8192 zeros raises input buffer overflow at col 8198
 rc36 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8192L), "TAIL\n1\n2\n")), "rb")
-stopifnot(grepl("input buffer overflow", tryCatch(parse(rc36, n = 1L), error = conditionMessage)))
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc36, n = 1L), error = conditionMessage)))
 close(rc36)
 
-# #1090 (Sol R10 #3): embedded NUL in string stops at closing quote without warning
+# #1090 (Sol R10 #3 & R11 #2): embedded NUL in plain string stops at quote; with \u it truncates and continues
 rc37 <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('b" + 1.2L\n2\n')), "rb")
 w37 <- character()
 err37 <- tryCatch(
@@ -1275,6 +1275,36 @@ err37 <- tryCatch(
 stopifnot(length(w37) == 0L, grepl("embedded nul", err37))
 stopifnot(identical(readBin(rc37, "raw", 100L), charToRaw(" + 1.2L\n2\n")))
 close(rc37)
+
+rc37b <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('\\u0042" + 1.2L\n2\n')), "rb")
+w37b <- character()
+expr37b <- withCallingHandlers(parse(rc37b, n = 1L), warning = function(w) {
+  w37b <<- c(w37b, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(w37b) == 1L, length(expr37b) == 1L)
+stopifnot(identical(readBin(rc37b, "raw", 100L), charToRaw("2\n")))
+close(rc37b)
+
+# #1090 (Sol R11 #3): embedded NUL in #line filename raises error at closing quote
+rc37c <- rawConnection(c(charToRaw('#line 10 "a'), as.raw(0L), charToRaw('b"\n1\n2\n')), "rb")
+stopifnot(grepl("embedded nul", tryCatch(parse(rc37c, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc37c, "raw", 100L), charToRaw("\n1\n2\n")))
+close(rc37c)
+
+# #1090 (Sol R11 #4): literal bidi U+202E in string raises bidiNotAllowed immediately
+rc37d <- rawConnection(c(charToRaw('"one'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('two" + 1.2L\n2\n')), "rb")
+w37d <- character()
+err37d <- tryCatch(
+  withCallingHandlers(parse(rc37d, n = 1L), warning = function(w) {
+    w37d <<- c(w37d, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(w37d) == 0L, grepl("bidi formatting not allowed", err37d))
+stopifnot(identical(readBin(rc37d, "raw", 100L), charToRaw('two" + 1.2L\n2\n')))
+close(rc37d)
 
 # #1090 (Sol R10 #4): 0x + 8188 zeros + p!TAIL\n reports unexpected input (not overflow)
 rc38 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p!TAIL\n")), "rb")
@@ -1289,4 +1319,23 @@ cat("CONN_593_1090_OK\n")
     let err_s = String::from_utf8_lossy(&err);
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
+
+    // #1090 (Sol R11 #1): LC_ALL=C parses raw 0xff bytes inside quoted and raw strings
+    let c_locale_script = r#"
+rc1 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('a"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc1, n = 1L)), 1L))
+stopifnot(identical(readBin(rc1, "raw", 100L), charToRaw("2\n")))
+close(rc1)
+rc2 <- rawConnection(c(charToRaw('r"('), as.raw(0xff), charToRaw('a)"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc2, n = 1L)), 1L))
+stopifnot(identical(readBin(rc2, "raw", 100L), charToRaw("2\n")))
+close(rc2)
+cat("C_LOCALE_OK\n")
+"#;
+    let (out2, err2, status2) =
+        run_env(&std::env::temp_dir(), &["--vanilla", "-e", c_locale_script], None, &[("LC_ALL", "C")]);
+    let out2_s = String::from_utf8_lossy(&out2);
+    let err2_s = String::from_utf8_lossy(&err2);
+    assert_eq!(status2, 0, "stdout={out2_s:?}\nstderr={err2_s:?}");
+    assert!(out2_s.contains("C_LOCALE_OK"), "stdout={out2_s:?}\nstderr={err2_s:?}");
 }

@@ -247,6 +247,31 @@ pub struct Lexed<'a> {
 /// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
 /// 4.6.2's SkipSpace skips in a UTF-8 session.
 // R: gram.y:SkipSpace
+/// GNU R 4.6.2's `BIDI_CHECK(wc)` (`R: gram.y:2870-2875`): rejects literal
+/// bidirectional formatting controls in strings (`U+202A..=U+202E`,
+/// `U+2066..=U+2069`).
+#[inline]
+pub(crate) fn is_bidi_control(cp: u32) -> bool {
+    (0x202A..=0x202E).contains(&cp) || (0x2066..=0x2069).contains(&cp)
+}
+
+/// First bidi control `(byte_offset, codepoint)` in a UTF-8 slice, if any.
+fn find_bidi_in_slice(bytes: &[u8]) -> Option<(usize, u32)> {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0xE2 {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if (b1 == 0x80 && (0xAA..=0xAE).contains(&b2)) || (b1 == 0x81 && (0xA6..=0xA9).contains(&b2)) {
+                let cp = (((0xE2 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+                return Some((i, cp));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
     matches!(
         (a, b, c),
@@ -713,7 +738,16 @@ impl<'a> Lexer<'a> {
             let start = self.pos;
             self.pos += 1;
             match self.string_body('"', start, false) {
-                Ok(s) => Some(s.to_vec()),
+                Ok(s) => {
+                    let v = s.to_vec();
+                    if v.contains(&0) {
+                        return Err(ParseError {
+                            style: ErrorStyle::RError,
+                            ..ParseError::new("embedded nul in string", start, self.pos)
+                        });
+                    }
+                    Some(v)
+                }
                 Err(e) if e.style == ErrorStyle::Condition => return Err(e),
                 // INCOMPLETE_STRING, StringValue's return at the end of
                 // input: no file, and the directive's line still applies
@@ -800,6 +834,10 @@ impl<'a> Lexer<'a> {
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             }
             if self.bytes[self.pos] == INVALID_BYTE && self.invalid_at(self.pos).is_some() {
+                if !self.source.utf8_locale {
+                    self.pos += 1;
+                    continue;
+                }
                 // `RawStringValue` reads every character with
                 // `mbcs_get_next`.
                 if let Some((_wc, clen)) = self.mbcs_get_next(self.pos)? {
@@ -807,6 +845,16 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
+            }
+            if self.source.utf8_locale
+                && self.bytes[self.pos] == 0xE2
+                && let Some((0, cp)) = find_bidi_in_slice(&self.bytes[self.pos..])
+            {
+                self.pos += 3;
+                return Err(self.lex_err(
+                    "bidiNotAllowed",
+                    format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
+                ));
             }
             if self.bytes[self.pos] == close {
                 let mut j = self.pos + 1;
@@ -1049,7 +1097,7 @@ impl<'a> Lexer<'a> {
             is_complex = true;
         }
         if pos - start >= 8191 {
-            self.pos = start + 8191;
+            self.pos = (start + 8192).min(pos);
             return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
         }
         self.pos = pos;
@@ -1139,18 +1187,27 @@ impl<'a> Lexer<'a> {
             }
             .unwrap_or(rest.len());
             let end = self.pos + run;
+            if self.source.utf8_locale
+                && let Some((off, cp)) = find_bidi_in_slice(&self.bytes[self.pos..end])
+            {
+                self.pos = self.pos + off + 3;
+                return Err(self.lex_err(
+                    "bidiNotAllowed",
+                    format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
+                ));
+            }
             // Nothing consumed yet, and the run ends at the closing quote
             // with no escape seen: the literal is the source, verbatim
             // (a raw newline inside is kept as-is, so it may lie within).
             if !escaped && out.is_empty() && end < self.bytes.len() && self.bytes[end] == quote as u8 {
                 self.pos = end + 1;
-                return Ok(StrTok::src(&self.bytes[start + 1..end], false));
+                return Ok(StrTok::src(&self.source.raw()[start + 1..end], false));
             }
             if run > 0 {
                 if use_wcs {
                     wide.extend(String::from_utf8_lossy(&self.bytes[self.pos..end]).chars().map(|c| c as u32));
                 } else {
-                    out.extend_from_slice(&self.bytes[self.pos..end]);
+                    out.extend_from_slice(&self.source.raw()[self.pos..end]);
                 }
                 self.pos += run;
             }
@@ -1158,6 +1215,16 @@ impl<'a> Lexer<'a> {
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             };
             if c == INVALID_BYTE as char && self.invalid_at(self.pos).is_some() {
+                if !self.source.utf8_locale {
+                    let raw_b = self.source.raw()[self.pos];
+                    if use_wcs {
+                        wide.push(raw_b as u32);
+                    } else {
+                        out.push(raw_b);
+                    }
+                    self.pos += 1;
+                    continue;
+                }
                 // `StringValue` reads it with `mbcs_get_next`: an error,
                 // a valid extended UTF-8 sequence (>U+10FFFF), or EOF.
                 if let Some((wc, clen)) = self.mbcs_get_next(self.pos)? {

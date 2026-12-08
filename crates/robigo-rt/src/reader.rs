@@ -494,7 +494,7 @@ pub(crate) fn non_ascii_refused(cx: &Cx, src: &[u8]) -> bool {
         return false;
     }
     let text = robigo_syntax::lexable(src);
-    let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(false);
+    let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(false).utf8_locale(false);
     let Ok(lexed) = robigo_syntax::lexer::Lexer::new(source).lex() else { return true };
     let mut toks = lexed.toks.iter().map(|t| (t.span.start as usize, t.span.end as usize, &t.tok)).peekable();
     let mut i = 0;

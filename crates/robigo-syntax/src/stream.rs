@@ -9,7 +9,7 @@
 
 use crate::arena::Arena;
 use crate::ast::{ErrorStyle, ParseError, Span};
-use crate::lexer::{Lexer, MbcsDecode, Tok, Token, decode_glibc_utf8, is_unicode_blank};
+use crate::lexer::{Lexer, MbcsDecode, Tok, Token, decode_glibc_utf8, is_bidi_control, is_unicode_blank};
 use crate::parser::{Parser, TokenFeeder};
 use crate::{Source, lexable};
 
@@ -107,7 +107,7 @@ impl<E> ByteFeeder<'_, E> {
         let raw = arena.bytes(tok_bytes);
         let text_cow = lexable(raw);
         let text = arena.str(&text_cow);
-        let src = Source::new(text, raw).known_to_be_utf8(self.known_utf8);
+        let src = Source::new(text, raw).known_to_be_utf8(self.known_utf8).utf8_locale(self.utf8_locale);
         match Lexer::new(src).lex() {
             Ok(lexed) => {
                 for w in &lexed.warnings {
@@ -182,8 +182,10 @@ impl<E> ByteFeeder<'_, E> {
             if b >= 0x80 && self.utf8_locale {
                 let (bytes, _) = self.read_utf8_char(b)?;
                 tok.extend_from_slice(&bytes);
-                if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
-                    return Ok(self.invalid_tok(start, true));
+                match decode_glibc_utf8(&bytes) {
+                    MbcsDecode::Invalid(_) => return Ok(self.invalid_tok(start, true)),
+                    MbcsDecode::Valid(cp, _) if is_bidi_control(cp) => return Ok(self.invalid_tok(start, true)),
+                    _ => {}
                 }
                 stage = 0;
                 continue;
@@ -219,6 +221,7 @@ impl<E> ByteFeeder<'_, E> {
     fn read_quoted<'a>(&mut self, arena: &'a Arena, start: usize, quote: u8) -> Result<Token<'a>, ParseError> {
         let mut tok = vec![quote];
         let mut has_nul = false;
+        let mut has_unicode_esc = false;
         loop {
             let Some(b) = self.getc_byte()? else {
                 break;
@@ -229,14 +232,16 @@ impl<E> ByteFeeder<'_, E> {
             if b >= 0x80 && self.utf8_locale {
                 let (bytes, _) = self.read_utf8_char(b)?;
                 tok.extend_from_slice(&bytes);
-                if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
-                    return Ok(self.invalid_tok(start, true));
+                match decode_glibc_utf8(&bytes) {
+                    MbcsDecode::Invalid(_) => return Ok(self.invalid_tok(start, true)),
+                    MbcsDecode::Valid(cp, _) if is_bidi_control(cp) => return Ok(self.invalid_tok(start, true)),
+                    _ => {}
                 }
                 continue;
             }
             tok.push(b);
             if b == quote {
-                if has_nul {
+                if has_nul && quote != b'`' && !has_unicode_esc {
                     return Ok(self.invalid_tok(start, true));
                 }
                 break;
@@ -293,6 +298,7 @@ impl<E> ByteFeeder<'_, E> {
                         if quote == b'`' {
                             return Ok(self.invalid_tok(start, true));
                         }
+                        has_unicode_esc = true;
                         let max_digits = if esc == b'u' { 4 } else { 8 };
                         let Some(first_u) = self.getc_byte()? else {
                             return Ok(self.invalid_tok(start, true));
