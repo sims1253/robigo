@@ -198,7 +198,11 @@ pub struct Conn {
     iconv_err: Option<String>,
     /// Unread bytes left by on-demand `parse(con, n = )` on non-file / encoded connections
     /// (internal to the connection, distinct from `pushBack`).
-    unread_buf: std::collections::VecDeque<u8>,
+    /// Unread `(mapped_byte, raw_len)` pairs left by on-demand `parse(con, n = )`
+    /// when `push_back` is empty: invisible to `pushBackLength`/`clearPushBack`
+    /// and drained before `c.save` in `conn_fgetc`. `raw_len` is how many
+    /// leading bytes of `unread_raw` correspond to that mapped byte.
+    unread_buf: std::collections::VecDeque<(u8, u16)>,
     /// Raw (pre-CR-mapping, pre-iconv) unread bytes corresponding to
     /// `unread_buf` for binary reads (`readChar`/`readBin`) after `parse()` (#593).
     unread_raw: std::collections::VecDeque<u8>,
@@ -3454,17 +3458,25 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
     }
     let n = c.push_back_len();
     if n == 0 {
-        if let Some(b) = c.unread_buf.pop_front() {
-            c.unread_raw.clear();
-            c.unread_raw_clears_save = false;
+        if let Some((b, raw_len)) = c.unread_buf.pop_front() {
+            for _ in 0..raw_len {
+                if let Some(rb) = c.unread_raw.pop_front() {
+                    tap_raw(c, rb as c_int);
+                }
+            }
+            if c.unread_raw.is_empty() {
+                c.unread_raw_clears_save = false;
+            }
             return Ok(b as c_int);
         }
         // map CR or CRLF to LF
         if c.c.save != crate::rconn::NO_SAVE {
             let v = c.c.save;
             c.c.save = crate::rconn::NO_SAVE;
-            c.unread_raw.clear();
-            c.unread_raw_clears_save = false;
+            if c.unread_raw_clears_save {
+                c.unread_raw.clear();
+                c.unread_raw_clears_save = false;
+            }
             return Ok(v);
         }
         if !c.is_custom() && c.c.fgetc.map(|f| f as usize) != ours {
@@ -4519,6 +4531,11 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         }
         return Ok(());
     }
+    let pre = drain_unread_raw(c, buf);
+    if pre == buf.len() {
+        return Ok(());
+    }
+    let buf = &mut buf[pre..];
     if !c.c.buff.is_null() {
         let mut k = 0;
         while k < buf.len() {
@@ -4568,6 +4585,7 @@ pub(crate) fn read_raw_buffered(
         return Err("cannot read from this connection".into());
     }
     if c.c.buff.is_null()
+        && c.unread_raw.is_empty()
         && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
     {
         let left = r.oend - r.opos;
@@ -4591,8 +4609,12 @@ pub(crate) fn read_raw_buffered(
         return Err("cannot allocate memory to read from connection".into());
     }
     dst.resize(start + need, 0);
+    let pre = drain_unread_raw(c, &mut dst[start..]);
+    if pre == need {
+        return Ok(0);
+    }
     if !c.c.buff.is_null() {
-        let mut k = 0;
+        let mut k = pre;
         while k < need {
             k += from_buffer(c, &mut dst[start + k..]);
             if k == need {
@@ -4616,8 +4638,8 @@ pub(crate) fn read_raw_buffered(
         }
         return Ok(0);
     }
-    match conn_read_raw_held(c, &mut dst[start..], 0, held, allow_intr) {
-        Ok(k) if k == need => {
+    match conn_read_raw_held(c, &mut dst[start + pre..], 0, held, allow_intr) {
+        Ok(k) if pre + k == need => {
             if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp {
                 let left = r.oend - r.opos;
                 if left > 1 {
@@ -6778,9 +6800,7 @@ pub fn read_line_demand(
     track_raw: bool,
 ) -> RResult<Option<DemandLine>> {
     let ours = our_fgetc(cx);
-    if track_raw {
-        with_conn(cx, n, |c| c.raw_tap = Some(Vec::new()))?;
-    }
+    let prev_tap = if track_raw { with_conn(cx, n, |c| c.raw_tap.replace(Vec::new()))? } else { None };
     let mut mapped = Vec::new();
     let mut raw_offsets = Vec::new();
     let mut quote: u8 = 0;
@@ -6828,7 +6848,7 @@ pub fn read_line_demand(
         }
     })();
     let raw = if track_raw {
-        with_conn_quiet(cx, n, |c| c.raw_tap.take().unwrap_or_default()).unwrap_or_default()
+        with_conn_quiet(cx, n, |c| std::mem::replace(&mut c.raw_tap, prev_tap).unwrap_or_default()).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -6845,9 +6865,10 @@ pub fn read_line_demand(
 /// and records `raw_bytes` in `unread_raw` for subsequent binary reads (#593).
 #[cold]
 #[inline(never)]
-pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8], raw_bytes: &[u8]) -> RResult<()> {
+pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8], raw_bytes: &[u8], raw_lens: &[u16]) -> RResult<()> {
     let err = with_conn(cx, n, |c| {
-        if !c.text() && !raw_bytes.is_empty() {
+        let has_raw = !c.text() && !raw_bytes.is_empty();
+        if has_raw {
             for &b in raw_bytes.iter().rev() {
                 c.unread_raw.push_front(b);
             }
@@ -6875,8 +6896,9 @@ pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8], raw_bytes: &[u8]) ->
             };
             c.push_back_line(body, nl).err()
         } else {
-            for &b in bytes.iter().rev() {
-                c.unread_buf.push_front(b);
+            for (i, &b) in bytes.iter().enumerate().rev() {
+                let rl = if has_raw { raw_lens.get(i).copied().unwrap_or(0) } else { 0 };
+                c.unread_buf.push_front((b, rl));
             }
             None
         }

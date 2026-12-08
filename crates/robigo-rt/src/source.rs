@@ -170,6 +170,24 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+#[derive(Default)]
+enum RawPrefix {
+    #[default]
+    None,
+    /// Saw `r` or `R` not immediately preceded by an identifier character.
+    R,
+    /// Saw `r"` / `R'` followed by `dashes` `-` bytes; waiting for delimiter.
+    Dashes { quote: u8, dashes: usize },
+}
+
+struct RawStr {
+    quote: u8,
+    close: u8,
+    dashes: usize,
+    /// Matching progress against `close`, `dashes` x `-`, `quote`.
+    match_stage: usize,
+}
+
 /// Lightweight incremental scanner tracking whether the lines accumulated for
 /// the current expression in [`parse_conn_demand`] can complete an expression
 /// or hit a delimiter mismatch, so complete expressions stop before reading the
@@ -179,6 +197,9 @@ struct ExprScan {
     quote: u8,
     escape: bool,
     in_comment: bool,
+    prev_ident: bool,
+    raw_prefix: RawPrefix,
+    raw_str: Option<RawStr>,
     delims: Vec<u8>,
     mismatch: bool,
     last_non_ws: u8,
@@ -189,6 +210,9 @@ impl ExprScan {
         self.quote = 0;
         self.escape = false;
         self.in_comment = false;
+        self.prev_ident = false;
+        self.raw_prefix = RawPrefix::None;
+        self.raw_str = None;
         self.delims.clear();
         self.mismatch = false;
         self.last_non_ws = 0;
@@ -199,6 +223,51 @@ impl ExprScan {
             if self.in_comment {
                 if b == b'\n' {
                     self.in_comment = false;
+                }
+                continue;
+            }
+            if let Some(rs) = &mut self.raw_str {
+                if rs.match_stage == 0 {
+                    if b == rs.close {
+                        rs.match_stage = 1;
+                    }
+                } else if rs.match_stage <= rs.dashes {
+                    if b == b'-' {
+                        rs.match_stage += 1;
+                    } else if b == rs.close {
+                        rs.match_stage = 1;
+                    } else {
+                        rs.match_stage = 0;
+                    }
+                } else if b == rs.quote {
+                    self.raw_str = None;
+                    self.last_non_ws = b;
+                    self.prev_ident = false;
+                } else if b == rs.close {
+                    rs.match_stage = 1;
+                } else {
+                    rs.match_stage = 0;
+                }
+                continue;
+            }
+            if let RawPrefix::Dashes { quote, dashes } = self.raw_prefix {
+                if b == b'-' {
+                    self.raw_prefix = RawPrefix::Dashes { quote, dashes: dashes + 1 };
+                    continue;
+                }
+                self.raw_prefix = RawPrefix::None;
+                let close = match b {
+                    b'(' => Some(b')'),
+                    b'[' => Some(b']'),
+                    b'{' => Some(b'}'),
+                    b'|' => Some(b'|'),
+                    _ => None,
+                };
+                if let Some(close) = close {
+                    self.raw_str = Some(RawStr { quote, close, dashes, match_stage: 0 });
+                } else {
+                    // Malformed raw string literal: check immediately.
+                    self.mismatch = true;
                 }
                 continue;
             }
@@ -213,6 +282,15 @@ impl ExprScan {
                 }
                 continue;
             }
+            if matches!(self.raw_prefix, RawPrefix::R) && matches!(b, b'\'' | b'"') {
+                self.raw_prefix = RawPrefix::Dashes { quote: b, dashes: 0 };
+                self.last_non_ws = b;
+                self.prev_ident = false;
+                continue;
+            }
+            let is_ident = b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b >= 0x80;
+            self.raw_prefix = if !self.prev_ident && matches!(b, b'r' | b'R') { RawPrefix::R } else { RawPrefix::None };
+            self.prev_ident = is_ident;
             match b {
                 b'\'' | b'"' | b'`' => {
                     self.quote = b;
@@ -249,7 +327,11 @@ impl ExprScan {
         if self.mismatch {
             return true;
         }
-        if self.quote != 0 || !self.delims.is_empty() {
+        if self.quote != 0
+            || self.raw_str.is_some()
+            || matches!(self.raw_prefix, RawPrefix::Dashes { .. })
+            || !self.delims.is_empty()
+        {
             return false;
         }
         !matches!(
@@ -319,11 +401,14 @@ fn parse_conn_demand(
                 src.extend_from_slice(&line.mapped);
                 read = src.len();
                 lines_in_expr += 1;
-                // Check immediately whenever delimiters balance / mismatch so
-                // complete expressions never read past their closing line, and
-                // use exponential backoff inside long multi-line expressions
-                // to keep total incremental parse work O(N).
-                if !scan.should_check_now() && lines_in_expr < next_check {
+                // Check every line while the current expression is small (so
+                // syntax errors inside open delimiters stop immediately) and
+                // whenever delimiters balance / mismatch (so complete
+                // expressions never read past their closing line). Beyond the
+                // small threshold, use exponential backoff inside long
+                // multi-line expressions to keep total work O(N).
+                let small_expr = lines_in_expr <= 64 && src.len() - expr_start <= 4096;
+                if !small_expr && !scan.should_check_now() && lines_in_expr < next_check {
                     continue;
                 }
                 let tail = &src[expr_start..];
@@ -603,9 +688,21 @@ fn parse_text(
         match &conn {
             Some(c) if c.demand => {
                 let unread_mapped = if consumed < c.read { &src[consumed..c.read] } else { &[] };
-                let unread_raw =
-                    if consumed < c.demand_raw_offsets.len() { &c.raw[c.demand_raw_offsets[consumed]..] } else { &[] };
-                crate::connections::push_unread_bytes(cx, c.ifile, unread_mapped, unread_raw)?;
+                let (unread_raw, raw_lens) = if let Some(&base_off) = c.demand_raw_offsets.get(consumed)
+                    && let Some(raw_slice) = c.raw.get(base_off..)
+                {
+                    let end = c.demand_raw_offsets.len().min(c.read);
+                    let mut lens = Vec::with_capacity(end.saturating_sub(consumed));
+                    for i in consumed..end {
+                        let cur = c.demand_raw_offsets[i];
+                        let next = c.demand_raw_offsets.get(i + 1).copied().unwrap_or(c.raw.len());
+                        lens.push(next.saturating_sub(cur).min(u16::MAX as usize) as u16);
+                    }
+                    (raw_slice, lens)
+                } else {
+                    (&[][..], Vec::new())
+                };
+                crate::connections::push_unread_bytes(cx, c.ifile, unread_mapped, unread_raw, &raw_lens)?;
                 Ok(true)
             }
             Some(c) => match c.rest(src, consumed) {

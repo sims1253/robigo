@@ -935,6 +935,68 @@ err11 <- tryCatch(
 stopifnot(length(warns11) == 0L, grepl("unexpected '\\]'", err11))
 close(c11); unlink(f11)
 
+# #593 (Sol R3 #1): nested parse inside gzip warning handler does not panic
+f12 <- tempfile(fileext = ".gz")
+c12 <- gzfile(f12, "wb"); writeBin(charToRaw("1 abc def\n"), c12); close(c12)
+raw12 <- readBin(f12, "raw", file.info(f12)$size)
+raw12[length(raw12) - 7L] <- as.raw(bitwXor(as.integer(raw12[length(raw12) - 7L]), 1L))
+writeBin(raw12, f12)
+c12 <- gzfile(f12, "rb")
+err12 <- tryCatch(
+  withCallingHandlers(parse(c12, n = 1L), warning = function(w) {
+    tryCatch(suppressWarnings(parse(c12, n = 1L)), error = function(e) NULL)
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(grepl("unexpected symbol", err12))
+close(c12); unlink(f12)
+
+# #1090 (Sol R3 #2): raw string literal and syntax error inside open delimiter stop before corrupt CRC
+f13 <- tempfile(fileext = ".gz")
+c13 <- gzfile(f13, "wb"); writeBin(charToRaw('r"|\na"b\nc|"\n2\n'), c13); close(c13)
+raw13 <- readBin(f13, "raw", file.info(f13)$size)
+raw13[length(raw13) - 7L] <- as.raw(bitwXor(as.integer(raw13[length(raw13) - 7L]), 1L))
+writeBin(raw13, f13)
+c13 <- gzfile(f13, "rb")
+warns13 <- character()
+expr13 <- withCallingHandlers(parse(c13, n = 1L), warning = function(w) {
+  warns13 <<- c(warns13, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns13) == 0L, identical(eval(expr13), "\na\"b\nc"))
+close(c13); unlink(f13)
+
+f14 <- tempfile(fileext = ".gz")
+c14 <- gzfile(f14, "wb"); writeBin(charToRaw("f(\n1,\n2 3\nx\n"), c14); close(c14)
+raw14 <- readBin(f14, "raw", file.info(f14)$size)
+raw14[length(raw14) - 7L] <- as.raw(bitwXor(as.integer(raw14[length(raw14) - 7L]), 1L))
+writeBin(raw14, f14)
+c14 <- gzfile(f14, "rb")
+warns14 <- character()
+err14 <- tryCatch(
+  withCallingHandlers(parse(c14, n = 1L), warning = function(w) {
+    warns14 <<- c(warns14, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns14) == 0L, grepl("unexpected numeric constant", err14))
+close(c14); unlink(f14)
+
+# #593 (Sol R3 #3): two consecutive parse errors preserve remaining binary bytes for readBin
+rc3 <- rawConnection(charToRaw("1 abc 2 def xyz\nnext\n"), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc3, n = 1L), error = conditionMessage)))
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc3, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc3, "raw", 100L), charToRaw("xyz\nnext\n")))
+close(rc3)
+
+# #593 (Sol R3 #4): binary unserialize() reads unread bytes left by parse error
+rc4 <- rawConnection(c(charToRaw("1 abc "), serialize(42L, NULL)), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc4, n = 1L), error = conditionMessage)))
+stopifnot(identical(unserialize(rc4), 42L))
+close(rc4)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
