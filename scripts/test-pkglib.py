@@ -39,6 +39,13 @@ FAKE_R = textwrap.dedent('''\
         if name in os.environ.get("FAKE_R_FAIL", "").split():  # (the engine's behaviour, not the pin)
             print("Error: the engine changed")
             sys.exit(1)
+        exports = os.environ.get("FAKE_R_EXPORTS")
+        if exports and os.path.exists(os.path.join(src, "NEEDS")):
+            have = set(open(exports).read().split())
+            for sym in open(os.path.join(src, "NEEDS")).read().split():
+                if sym not in have:
+                    print("Error: package or namespace load failed: undefined symbol: " + sym)
+                    sys.exit(1)
         if os.path.exists(os.path.join(src, "FAIL")):
             print("* installing *source* package '%s' ..." % name)
             print(open(os.path.join(src, "FAIL")).read().replace("PKG", name), end="")
@@ -278,6 +285,69 @@ class StoreBuild(Fixture):
             store.publish("k" * 64, staged, {"state": state})
         self.assertEqual(store.get("k" * 64)["state"], "installed")
         self.assertEqual(os.listdir(os.path.join(store.root, ".tmp")), [])
+
+
+class ExportKeys(Fixture):
+    """robigo's exports are checked per entry: a successful entry holds while
+    every runtime symbol it imports is exported; a failed one is retried on
+    any change of the export list."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        self.exports = os.path.join(self.root, "exports")
+        self.export("Rf_x", "Rf_y")
+        # (the fake engine's "shared objects": a NEEDS file the install copies)
+        read = lambda p: set(open(p, "rb").read().split())  # noqa: E731
+        for patch in (mock.patch.object(pkglib, "exported", lambda p: b"\n".join(sorted(read(p)))),
+                      mock.patch.object(pkglib, "imported", lambda path: read(os.path.join(path, "NEEDS"))
+                                        if os.path.exists(os.path.join(path, "NEEDS")) else set())):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def export(self, *syms):
+        with open(self.exports, "w") as f:
+            f.write("\n".join(syms) + "\n")
+
+    def library(self, pins):
+        engine = pkglib.Engine("fake", self.fake, [self.input], env={"FAKE_R_EXPORTS": self.exports},
+                               exports=self.exports)
+        return pkglib.Library(engine, {p.name: p for p in pins}, self.cache)
+
+    def build(self, pins):
+        lib = self.library(pins)
+        return lib, lib.build(progress=lambda m: None)
+
+    def pins(self):
+        return [self.pkg("a", NEEDS="Rf_x"), self.pkg("b", NEEDS="Rf_new"), self.pkg("c"),
+                self.pkg("d", ["a"]), self.pkg("e", NEEDS="Rf_y")]
+
+    def test_a_new_export_retries_the_failures_only(self):
+        pins = self.pins()
+        first, out = self.build(pins)
+        self.assertEqual(out["b"]["cause"], "undefined symbol: Rf_new")
+        self.assertEqual(first.store.get(out["a"]["key"])["imports"], ["Rf_x"])
+        self.export("Rf_x", "Rf_y", "Rf_new")
+        second, out = self.build(pins)
+        self.assertNotEqual(second.path, first.path, "a new export list is a new view")
+        self.assertEqual(second.engine.store_key(), first.engine.store_key(), "and the same store")
+        self.assertEqual(self.installs()[5:], ["b"])
+        self.assertEqual(out["b"]["state"], "installed")
+        self.assertEqual(second.counts, {"built": 1, "linked": 4, "kept": 0, "failed": 0})
+
+    def test_a_removed_export_rebuilds_exactly_its_importers(self):
+        pins = self.pins()
+        self.build(pins)
+        self.export("Rf_y")
+        lib, out = self.build(pins)
+        # (a imported Rf_x; b failed with the old list; c, d and e hold)
+        self.assertEqual(sorted(self.installs()[5:]), ["a", "b"])
+        self.assertEqual((out["a"]["state"], out["d"]["state"]), ("install-failed", "dependency-failed"))
+        self.assertEqual({n: out[n]["state"] for n in "ce"}, {"c": "installed", "e": "installed"})
+        # (the replaced entry is the one a later library finds)
+        _, again = self.build(pins + [self.pkg("f")])
+        self.assertEqual(again["a"]["state"], "install-failed")
+        self.assertEqual(self.installs()[7:], ["f"])
 
 
 class Complete(Fixture):
