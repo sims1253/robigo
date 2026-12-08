@@ -31,7 +31,7 @@ package, so an interrupted build resumes):
   timeout            killed after the install time limit
   dependency-failed  not tried: a hard dependency (Depends, Imports,
                      LinkingTo) did not install; `cause` names it
-`load()` adds, per package that installed: loaded, load-error, crash, timeout.
+`load()` adds, per package that installed: loaded, load-error, crash, load-timeout.
 """
 import concurrent.futures
 import contextlib
@@ -482,7 +482,7 @@ class Library:
 
     def load(self, names, jobs=1, limit=LOAD_LIMIT):
         """`loadNamespace(name)` for each installed package, each in a fresh
-        process: {name: {"state": loaded|load-error|crash|timeout, "cause"}}."""
+        process: {name: {"state": loaded|load-error|crash|load-timeout, "cause"}}."""
         def one(name):
             with tempfile.TemporaryDirectory(prefix="pkglib-load-") as tmp:
                 log = os.path.join(tmp, "log")
@@ -495,7 +495,7 @@ class Library:
             if rc == 0:
                 return name, {"state": "loaded", "cause": None}
             if rc is None:
-                return name, {"state": "timeout", "cause": f"load timed out after {limit}s"}
+                return name, {"state": "load-timeout", "cause": f"load timed out after {limit}s"}
             if rc < 0 or rc > 128:
                 return name, {"state": "crash", "cause": f"crash (status {rc}): {first_error(text, name)}"}
             return name, {"state": "load-error", "cause": first_error(text, name)}

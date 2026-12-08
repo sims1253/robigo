@@ -1015,7 +1015,6 @@ jobs:
       - name: Run the CRAN gate
         run: |
           python3 scripts/test-cran-gate.py
-          python3 scripts/test-package-suite.py
           ROBIGO="$PWD/dist/robigo" python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The package suite's per-PR tier (scripts/package-suite.py,

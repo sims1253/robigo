@@ -66,8 +66,8 @@ runs:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
+        # (a key with no exact match restores its newest prefix match)
         key: ${{ inputs.exact || format('package-lib-{0}-', steps.key.outputs.key) }}
-        restore-keys: ${{ inputs.exact == '' && format('package-lib-{0}-', steps.key.outputs.key) || '' }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:
@@ -105,4 +105,12 @@ runs:
       shell: bash
       env:
         SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-lib-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
-      run: echo "saved=$SAVED" >> "$GITHUB_OUTPUT"
+        FRESH: ${{ inputs.fresh }}
+      run: |
+        echo "saved=$SAVED" >> "$GITHUB_OUTPUT"
+        # (a fresh library the shards cannot restore fails here, where a
+        # rerun of the failed jobs saves it again)
+        if [ "$FRESH" = true ] && [ -z "$SAVED" ]; then
+          echo "the library was not saved to the cache" >&2
+          exit 1
+        fi
