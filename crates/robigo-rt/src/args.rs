@@ -2220,11 +2220,12 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
             }
             None => {
                 // Deferred to `check_in_call` inside `function_context_raw`:
-                // build a formals-only shape so no discarded `Eval` code is
-                // compiled (#1110).
+                // build a shape covering formals and body locals without
+                // compiling discarded `Eval` code (#1110), so body locals get
+                // fixed frame slots and native loop compilation works on call 1.
                 let sh = cx.retry_alloc(|cx| {
-                    // SAFETY: `op` is a rooted closure; its formals list is live.
-                    unsafe { crate::code::make_shape(cx, op.bind(cx).sexp().car(), &[]) }
+                    // SAFETY: `op` is a rooted closure of `cx`'s isolate.
+                    unsafe { crate::compile::closure_frame_shape(cx, op.bind(cx).sexp()) }
                 })?;
                 // SAFETY: fresh shape of this isolate.
                 (code, s.root(cx, unsafe { Ref::from_sexp(sh, cx) }))

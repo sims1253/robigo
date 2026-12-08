@@ -375,6 +375,87 @@ pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> 
     .map(|c| c.expect("robigo: the Eval profile always compiles"))
 }
 
+/// Build a frame shape for closure `f` (formals plus body locals assigned by
+/// `<-`, `=`, or `for`) without compiling an `Eval` code object (#1110).
+/// Used when a first call defers JIT compilation to `check_in_call`, so body
+/// locals still get fixed frame slots and native loop compilation can enter on
+/// the first call.
+///
+/// # Safety
+/// `f` is a live closure of `cx`'s isolate, reachable from a root.
+pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robigo_heap::NeedGc> {
+    // SAFETY: the caller's contract; only reads live objects and allocates the
+    // resulting shape.
+    unsafe {
+        let st = prims::state(cx);
+        let nil = cx.nil().sexp();
+        let (formals, body) = (f.car(), source_body(cx, f));
+        let mut locals: Vec<Sexp> = Vec::new();
+        fn push_unique(locals: &mut Vec<Sexp>, sym: Sexp) {
+            if !locals.contains(&sym) {
+                locals.push(sym);
+            }
+        }
+        unsafe fn walk(e: Sexp, nil: Sexp, st: &RtState, locals: &mut Vec<Sexp>, depth: usize) {
+            // SAFETY: caller ensures `e` is a live object of this isolate.
+            unsafe {
+                if depth > 256 || e == nil || e.typ() != LANGSXP {
+                    return;
+                }
+                let head = e.car();
+                if head == st.syms.function {
+                    return;
+                }
+                let args = e.cdr();
+                if head == st.syms.for_ {
+                    if args != nil {
+                        let var = args.car();
+                        if var.typ() == SYMSXP {
+                            push_unique(locals, var);
+                        }
+                        let mut cur = args.cdr();
+                        while cur != nil {
+                            walk(cur.car(), nil, st, locals, depth + 1);
+                            cur = cur.cdr();
+                        }
+                    }
+                    return;
+                }
+                if head == st.syms.assign || head == st.syms.assign_eq {
+                    if args != nil {
+                        let lhs = args.car();
+                        if lhs.typ() == SYMSXP {
+                            push_unique(locals, lhs);
+                        } else if lhs.typ() == LANGSXP {
+                            let mut target = lhs;
+                            let mut steps = 0;
+                            while target.typ() == LANGSXP && steps < 64 {
+                                let t_args = target.cdr();
+                                if t_args == nil {
+                                    break;
+                                }
+                                target = t_args.car();
+                                steps += 1;
+                            }
+                            if target.typ() == SYMSXP {
+                                push_unique(locals, target);
+                            }
+                            push_unique(locals, st.syms.tmpval);
+                        }
+                    }
+                }
+                let mut cur = args;
+                while cur != nil {
+                    walk(cur.car(), nil, st, locals, depth + 1);
+                    cur = cur.cdr();
+                }
+            }
+        }
+        walk(body, nil, st, &mut locals, 0);
+        crate::code::make_shape(cx, formals, &locals)
+    }
+}
+
 /// Compile closure `op`'s body for its formals under the `Eval` profile:
 /// the code object carries the frame shape (the formals, then the locals
 /// the body assigns).
