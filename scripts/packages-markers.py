@@ -11,19 +11,28 @@ person who closes the pull request without merging drops what it proposed.
 Nothing is pushed when tonight adds nothing to an open pull request. Never a
 push to main, never a merge.
 
-The job has only its GITHUB_TOKEN. A pull request it opens or pushes to
-gets `pull_request` runs held for approval: a maintainer starts them with
-"Approve workflows to run" in the pull request, and only those runs can
-satisfy main's required checks (a `workflow_dispatch` run's checks are not
-evaluated for a pull request, and `Agent context budget` runs on
-pull_request only). The job summary says so. When GitHub refuses to let
-Actions open the pull request (a repository setting), the branch is still
-pushed: a ::warning and a summary line give the compare URL to open it by
-hand, and a pull request a person opens runs CI as usual.
+Only the pull request's own `pull_request` runs can satisfy main's required
+checks (a `workflow_dispatch` run's checks are not evaluated for a pull
+request, and `Agent context budget` runs on pull_request only). Which
+identity pushes and opens it decides whether they start by themselves:
+
+- $PACKAGES_BOT_TOKEN, when the repository has that secret (a fine-grained
+  token for this repository with contents and pull requests read and
+  write): the runs start by themselves.
+- Otherwise the job's GITHUB_TOKEN ($GH_TOKEN): GitHub holds the runs until
+  a maintainer selects "Approve workflows to run" in the pull request; the
+  job summary and the pull request say so. When GitHub refuses to let
+  Actions open the pull request (a repository setting), the branch is still
+  pushed: a ::warning and a summary line give the compare URL to open it by
+  hand, and a pull request a person opens runs CI as usual.
+
+The token reaches git and gh through the environment only, never an
+argument, so no error message carries it.
 
   packages-markers.py --commit SHA --run-url URL [--repo OWNER/REPO]
 """
 import argparse
+import base64
 import os
 import subprocess
 import sys
@@ -35,10 +44,10 @@ SETTING = ("Settings > Actions > General > Workflow permissions > "
            "\"Allow GitHub Actions to create and approve pull requests\"")
 
 
-def sh(argv, check=True):
-    """Run `argv`: (exit status, stdout, stderr). A failure raises unless
-    `check` is false."""
-    p = subprocess.run(argv, capture_output=True, text=True)
+def sh(argv, check=True, env=None):
+    """Run `argv` with `env` added to the environment: (exit status, stdout,
+    stderr). A failure raises unless `check` is false."""
+    p = subprocess.run(argv, capture_output=True, text=True, env=dict(os.environ, **(env or {})))
     if check and p.returncode:
         raise SystemExit(f"packages-markers: {' '.join(argv)} failed ({p.returncode}): {p.stderr.strip()}")
     return p.returncode, p.stdout, p.stderr
@@ -48,10 +57,26 @@ def lines(text):
     return {x for x in text.splitlines() if x.strip()}
 
 
-def propose(repo, commit, run_url, run=sh, say=print, summary=None):
-    """What the script does; `run` is sh() (tests pass a fake). Returns what
+def credentials(token):
+    """The environment that makes gh and git's https remote use `token`
+    (what actions/checkout persists, set here instead: the checkout keeps
+    no credentials)."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+
+
+def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=None):
+    """What the script does, as `token` (`bot`: PACKAGES_BOT_TOKEN's, else
+    GITHUB_TOKEN's); `run` is sh() (tests pass a fake). Returns what
     happened: "nothing", "unchanged", "created", "updated" or "refused"."""
     owner = repo.split("/")[0]
+    env = credentials(token)
+    real = run
+
+    def run(argv, check=True):
+        return real(argv, check=check, env=env)
 
     def note(msg, warn=False):
         say(f"::warning::{msg}" if warn else msg)
@@ -96,9 +121,12 @@ def propose(repo, commit, run_url, run=sh, say=print, summary=None):
     body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, "
             f"{len(fresh)} of them new in the run of {commit[:12]} ({run_url}). Rebuilt from main by each "
             f"nightly, keeping what this pull request already proposed (packages.yml, job `markers`; "
-            f"scripts/packages-markers.py; #489). The bot pushes with the workflow's token, so this pull "
-            f"request's CI waits for a maintainer: \"Approve workflows to run\" below.")
-    approve = "its CI waits for a maintainer to select \"Approve workflows to run\" in it"
+            f"scripts/packages-markers.py; #489). " +
+            ("Pushed as PACKAGES_BOT_TOKEN's identity: its CI starts by itself." if bot else
+             "The bot pushes with the workflow's token, so this pull request's CI waits for a maintainer: "
+             "\"Approve workflows to run\" below. A PACKAGES_BOT_TOKEN secret would start it by itself."))
+    approve = ("its CI starts by itself (PACKAGES_BOT_TOKEN)" if bot else
+               "its CI waits for a maintainer to select \"Approve workflows to run\" in it")
     if open_pr:
         run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
         note(f"updated #{open_pr}: {len(total)} markers, {len(fresh)} new; {approve}")
@@ -124,7 +152,11 @@ def main():
     a = ap.parse_args()
     if not a.repo:
         sys.exit("packages-markers: --repo or $GITHUB_REPOSITORY")
-    propose(a.repo, a.commit, a.run_url, summary=os.environ.get("GITHUB_STEP_SUMMARY"))
+    bot = os.environ.get("PACKAGES_BOT_TOKEN", "")
+    token = bot or os.environ.get("GH_TOKEN", "")
+    if not token:
+        sys.exit("packages-markers: neither $PACKAGES_BOT_TOKEN nor $GH_TOKEN is set")
+    propose(a.repo, a.commit, a.run_url, token, bot=bool(bot), summary=os.environ.get("GITHUB_STEP_SUMMARY"))
 
 
 if __name__ == "__main__":

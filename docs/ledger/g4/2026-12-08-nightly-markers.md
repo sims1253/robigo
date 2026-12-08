@@ -74,30 +74,43 @@ how a bot pull request can meet them:
   user with write access starts them with "Approve workflows to run" in the
   pull request (GITHUB_TOKEN, "When GITHUB_TOKEN triggers workflow runs").
 
-So each night's new or updated bot pull request waits for a maintainer to
-approve its runs; the job summary and the pull request's body say so. These
-are pull_request runs, so ci-select narrows them as for any pull request,
-and `rt-release-crate-tests` (push and dispatch only, the job that times
-out on main today) does not run on them. Runs that need no approval would
-take a GitHub App or personal token, which the foreman ruled out.
+So with GITHUB_TOKEN each night's new or updated bot pull request waits for
+a maintainer to approve its runs; the job summary and the pull request's
+body say so. These are pull_request runs, so ci-select narrows them as for
+any pull request, and `rt-release-crate-tests` (push and dispatch only, the
+job that times out on main today) does not run on them.
 
-Opening the pull request needs one repository setting, Max's decision:
-Settings > Actions > General > "Allow GitHub Actions to create and approve
-pull requests" (off here: `can_approve_pull_request_reviews` is false).
-Without it GitHub refuses `gh pr create` ("GitHub Actions is not permitted
-to create or approve pull requests"). The job then does not fail: the
-branch stays pushed, and a `::warning` plus a summary line give the compare
-URL (`/compare/main...bot/package-markers?expand=1`) and the setting; a
-pull request a person opens there runs CI as usual.
-`scripts/test-packages-markers.py` tests that path with the refusal's
-message as a fixture, and the others: a new pull request, an open one
-updated with its markers kept, nothing new, nothing beyond main, a stale
-branch replaced under its lease, two open pull requests, a failed lookup,
-any other create failure.
+## Max's two optional switches
 
-To confirm on the first real bot pull request: that it shows the approval
-banner and that the approved runs report `Check` and `Agent context
-budget` on it.
+Nothing depends on either; without both the job behaves as above.
+
+1. **`PACKAGES_BOT_TOKEN`**, a repository secret: a fine-grained personal
+   access token for this repository only, with
+   Contents and Pull requests read and write. When it is set, the bot
+   pushes and opens the pull request as that identity, so its CI runs
+   start by themselves, with no approval and no need for switch 2. The
+   script passes the token to git and gh through the environment only
+   (`credentials()`; the checkout persists none), never as an argument or
+   in a message; `scripts/test-packages-markers.py` checks which token
+   reaches `git push`, `gh api` and `gh pr create` on both paths, and that
+   none is printed.
+2. **The create-PR setting** (used only without the token):
+   Settings > Actions > General > "Allow GitHub Actions to create and approve
+   pull requests" (off here: `can_approve_pull_request_reviews` is false).
+   Without it GitHub refuses `gh pr create` ("GitHub Actions is not permitted
+   to create or approve pull requests"). The job then does not fail: the
+   branch stays pushed, and a `::warning` plus a summary line give the compare
+   URL (`/compare/main...bot/package-markers?expand=1`) and the setting; a
+   pull request a person opens there runs CI as usual.
+   `scripts/test-packages-markers.py` tests that path with the refusal's
+   message as a fixture, and the others: a new pull request, an open one
+   updated with its markers kept, nothing new, nothing beyond main, a stale
+   branch replaced under its lease, two open pull requests, a failed lookup,
+   any other create failure.
+
+To confirm on the first real bot pull request: without the token, that it
+shows the approval banner and that the approved runs report `Check` and
+`Agent context budget` on it; with it, that those runs start by themselves.
 
 ## Timeouts, by rt-ci's rule
 

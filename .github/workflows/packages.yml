@@ -339,12 +339,15 @@ jobs:
   # run of the measured commit on the library `library` saved, every canary
   # held, against main's rv.lock (`absorb --whole-run`). One marker file per
   # block: no conflicts with other branches. Never a push to main, never a
-  # merge. With the job's GITHUB_TOKEN, the pull request's CI runs are held
-  # until a maintainer selects "Approve workflows to run" (the job summary
-  # says so). When Actions may not open pull requests (Settings > Actions >
-  # General > "Allow GitHub Actions to create and approve pull requests"),
-  # the branch is still pushed, and a warning gives the compare URL to open
-  # the pull request by hand.
+  # merge. Two optional switches, an admin's: a PACKAGES_BOT_TOKEN secret (a
+  # fine-grained token for this repository, contents and pull requests read
+  # and write) pushes and opens the pull request as its identity, so its CI
+  # starts by itself; without it the job's GITHUB_TOKEN does, and GitHub
+  # holds the pull request's CI until a maintainer selects "Approve
+  # workflows to run" (the job summary says so). And with GITHUB_TOKEN,
+  # Settings > Actions > General > "Allow GitHub Actions to create and
+  # approve pull requests" lets it open the pull request; without it the
+  # branch is still pushed and a warning gives the compare URL.
   markers:
     needs: [binary, library, measure]
     if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
@@ -354,9 +357,12 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # (no persisted credentials: packages-markers.py passes the token it
+      # pushes with through git's environment)
       - uses: actions/checkout@v7
         with:
           ref: main
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
@@ -364,6 +370,8 @@ jobs:
       - name: Absorb and propose
         env:
           GH_TOKEN: ${{ github.token }}
+          # (empty when the repository has no such secret)
+          PACKAGES_BOT_TOKEN: ${{ secrets.PACKAGES_BOT_TOKEN }}
           SHA: ${{ needs.binary.outputs.sha }}
           LIBRARY: ${{ needs.library.outputs.saved }}
         run: |

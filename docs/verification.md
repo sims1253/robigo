@@ -686,10 +686,15 @@ ratchet markers (`package-suite.py absorb --whole-run`, which absorbs nothing
 unless the shards, stamped by `measure`, are one whole run of the measured
 commit and library on the current `rv.lock` with every canary held) and proposes them in one pull request from
 the branch `bot/package-markers`, updated in place each night and keeping
-what it already proposed (`scripts/packages-markers.py`). The job has only
-its GITHUB_TOKEN, so the pull request's CI runs wait for a maintainer's
-"Approve workflows to run". When the repository does not let Actions open
-pull requests, the job warns with the compare URL instead. Every pull request that runs the heavy jobs
+what it already proposed (`scripts/packages-markers.py`). Two optional
+switches, both Max's: a `PACKAGES_BOT_TOKEN` secret (a fine-grained token
+for this repository with contents and pull requests read and write) makes
+the bot push and open the pull request as that token's identity, so its CI
+starts by itself. Without it the job's GITHUB_TOKEN does, and the pull
+request's CI waits for a maintainer's "Approve workflows to run". With
+GITHUB_TOKEN, Settings > Actions > General > "Allow GitHub Actions to create
+and approve pull requests" lets it open the pull request; without that the
+branch is still pushed and the job warns with the compare URL. Every pull request that runs the heavy jobs
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a

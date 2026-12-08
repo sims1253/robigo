@@ -5,6 +5,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("packages_markers", os.path.join(HERE, "packages-markers.py"))
@@ -24,10 +25,11 @@ class Fake:
 
     def __init__(self, main, index, bot=None, open_pr=(), create=(0, "https://github.com/o/r/pull/9\n", "")):
         self.main, self.index, self.bot, self.open_pr, self.create = set(main), set(index), bot, open_pr, create
-        self.calls = []
+        self.calls, self.envs = [], []
 
-    def __call__(self, argv, check=True):
+    def __call__(self, argv, check=True, env=None):
         self.calls.append(argv)
+        self.envs.append(env)
         out = ""
         if argv[:2] == ["gh", "api"]:
             out = "".join(f"{n}\n" for n in self.open_pr)
@@ -50,9 +52,9 @@ class Fake:
 
 
 class Propose(unittest.TestCase):
-    def propose(self, fake, summary=None):
+    def propose(self, fake, summary=None, token="ghs_job", bot=False):
         said = []
-        got = pm.propose("o/r", "c" * 40, "https://run", run=fake, say=said.append, summary=summary)
+        got = pm.propose("o/r", "c" * 40, "https://run", token, bot=bot, run=fake, say=said.append, summary=summary)
         return got, said
 
     def test_new_markers_open_a_pull_request(self):
@@ -137,17 +139,91 @@ class Propose(unittest.TestCase):
             self.propose(Fake(main=set(), index={M + "a/1.pass"}, bot=set(), open_pr=("7", "8")))
 
     def test_a_failed_lookup_fails_the_job(self):
-        def run(argv, check=True):
+        def run(argv, check=True, env=None):
             if argv[:2] == ["gh", "api"]:
                 raise SystemExit("gh api failed")
             return 0, "", ""
         with self.assertRaises(SystemExit):
-            pm.propose("o/r", "c" * 40, "u", run=run, say=lambda s: None)
+            pm.propose("o/r", "c" * 40, "u", "t", run=run, say=lambda s: None)
 
     def test_sh_raises_on_failure(self):
         with self.assertRaises(SystemExit):
             pm.sh(["false"])
         self.assertEqual(pm.sh(["false"], check=False)[0], 1)
+
+
+class Token(unittest.TestCase):
+    """Which identity pushes and opens the pull request: PACKAGES_BOT_TOKEN
+    when the secret is set, else the job's GITHUB_TOKEN. The token goes to
+    git and gh through the environment, never an argument or a message."""
+
+    def run_as(self, token, bot, refuse=False):
+        fake = Fake(main=set(), index={M + "a/1.pass"},
+                    create=(1, "", REFUSAL) if refuse else (0, "https://github.com/o/r/pull/9\n", ""))
+        said = []
+        with tempfile.TemporaryDirectory() as d:
+            summary = os.path.join(d, "s.md")
+            pm.propose("o/r", "c" * 40, "https://run", token, bot=bot, run=fake, say=said.append, summary=summary)
+            with open(summary) as f:
+                text = f.read()
+        return fake, said, text
+
+    def env_of(self, fake, *prefix):
+        return fake.envs[fake.calls.index(fake.did(*prefix)[0])]
+
+    def assert_uses(self, fake, token):
+        import base64
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        push = self.env_of(fake, "git", "push")
+        self.assertEqual(push["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
+        self.assertEqual(push["GIT_CONFIG_VALUE_0"], f"AUTHORIZATION: basic {basic}")
+        self.assertEqual(self.env_of(fake, "gh", "pr", "create")["GH_TOKEN"], token)
+        self.assertEqual(self.env_of(fake, "gh", "api")["GH_TOKEN"], token)
+
+    def assert_secret(self, fake, said, text, token):
+        self.assertFalse(any(token in " ".join(c) for c in fake.calls))
+        self.assertFalse(any(token in x for x in said))
+        self.assertNotIn(token, text)
+
+    def test_the_bot_token_pushes_and_opens_when_set(self):
+        fake, said, text = self.run_as("github_pat_SECRET", bot=True)
+        self.assert_uses(fake, "github_pat_SECRET")
+        self.assert_secret(fake, said, text, "github_pat_SECRET")
+        create, = fake.did("gh", "pr", "create")
+        self.assertIn("starts by itself", create[create.index("--body") + 1])
+        self.assertNotIn("Approve workflows to run", text)
+
+    def test_without_it_the_job_s_token_and_an_approval_note(self):
+        fake, said, text = self.run_as("ghs_JOBTOKEN", bot=False)
+        self.assert_uses(fake, "ghs_JOBTOKEN")
+        self.assert_secret(fake, said, text, "ghs_JOBTOKEN")
+        self.assertIn("Approve workflows to run", text)
+
+    def test_the_refusal_warning_does_not_carry_the_token(self):
+        fake, said, text = self.run_as("ghs_JOBTOKEN", bot=False, refuse=True)
+        self.assert_secret(fake, said, text, "ghs_JOBTOKEN")
+        self.assertIn("compare/main...", text)
+
+    def test_main_prefers_the_bot_token_and_needs_one(self):
+        seen = []
+        real = pm.propose
+        pm.propose = lambda repo, commit, url, token, bot=False, **k: seen.append((token, bot))
+        argv = ["packages-markers.py", "--repo", "o/r", "--commit", "c", "--run-url", "u"]
+        try:
+            for env, want in (({"PACKAGES_BOT_TOKEN": "pat", "GH_TOKEN": "ghs"}, ("pat", True)),
+                              ({"PACKAGES_BOT_TOKEN": "", "GH_TOKEN": "ghs"}, ("ghs", False))):
+                with mock.patch.dict(os.environ, env), mock.patch("sys.argv", argv):
+                    pm.main()
+                self.assertEqual(seen.pop(), want)
+            with mock.patch.dict(os.environ, {"PACKAGES_BOT_TOKEN": "", "GH_TOKEN": ""}), \
+                    mock.patch("sys.argv", argv), self.assertRaises(SystemExit):
+                pm.main()
+        finally:
+            pm.propose = real
+
+    def test_sh_passes_the_environment_not_arguments(self):
+        _, out, _ = pm.sh(["sh", "-c", 'printf %s "$GH_TOKEN"'], env={"GH_TOKEN": "x1"})
+        self.assertEqual(out, "x1")
 
 
 if __name__ == "__main__":
