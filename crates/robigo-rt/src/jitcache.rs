@@ -259,6 +259,81 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
 
 // ---- R_cmpfun --------------------------------------------------------------------
 
+/// Pure-Rust half of [`cmpfun`] under [`jit::Compiler::Auto`]: checks the JIT
+/// cache and, on a miss, attempts a routed V2 compile without running any R
+/// code. Returns `Ok(true)` if the compile (or cache hit / `NOJIT` decision)
+/// completed cleanly and cleared `MAYBEJIT`; returns `Ok(false)` without
+/// mutating `op`'s JIT state when the closure requires `cmp.R` hand-off (or
+/// when the bytecode witness is enabled, which runs `cmp.R`), so the caller
+/// can defer to [`jit::check_in_call`] inside the call's context.
+pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool> {
+    assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: compiling an object that is not a closure");
+    if crate::witness::enabled(cx) {
+        return Ok(false);
+    }
+    let cached = strategy != jit::STRATEGY_NO_CACHE;
+    // SAFETY: a rooted closure.
+    let hash = cached.then(|| unsafe { hashfun(cx, op.bind(cx).sexp()) });
+    let clear_maybejit = |cx: &Cx| {
+        // SAFETY: a rooted closure.
+        unsafe {
+            let f = op.bind(cx).sexp();
+            f.set_gp(f.gp() & !jit::MAYBEJIT_MASK);
+        }
+    };
+    if let Some(h) = hash {
+        match lookup(cx, op, h) {
+            Hit::Code(code) => {
+                // SAFETY: a rooted closure and a cache entry's code object.
+                unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
+                clear_maybejit(cx);
+                return Ok(true);
+            }
+            Hit::Reshape(code) => {
+                let code = cx.scope(|cx, s| {
+                    // SAFETY: the code object of an entry of the rooted cache.
+                    let c = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                    cx.retry_alloc(|cx| {
+                        // SAFETY: the rooted code object and closure; nothing
+                        // collects in this interval.
+                        unsafe { crate::code::reshape(cx, c.bind(cx).sexp(), op.bind(cx).sexp().car()) }
+                    })
+                })?;
+                // SAFETY: as above.
+                unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
+                clear_maybejit(cx);
+                return Ok(true);
+            }
+            Hit::Bytecode(code) => {
+                // SAFETY: a rooted closure and a cache entry's BCODESXP.
+                unsafe { set_body(cx, op.bind(cx).sexp(), code) };
+                clear_maybejit(cx);
+                return Ok(true);
+            }
+            Hit::EnvMismatch => {
+                set_nojit(cx, op);
+                clear_maybejit(cx);
+                return Ok(true);
+            }
+            Hit::None => {}
+        }
+    }
+    match crate::compile::compile_closure_routed(cx, op)? {
+        crate::compile::Routed::Code(code) => {
+            jit::count_pure(cx, true);
+            // SAFETY: a rooted closure; a fresh code object, kept by the
+            // closure.
+            unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
+            clear_maybejit(cx);
+            if let Some(h) = hash {
+                enter(cx, op, h)?;
+            }
+            Ok(true)
+        }
+        crate::compile::Routed::Handoff(_) => Ok(false),
+    }
+}
+
 /// `R_cmpfun(fun)`: closure `op` (rooted) is compiled, in place: its body
 /// becomes byte code (the cached code of a matching entry, or compiled
 /// now by the `Bc` profile, then cached); a closure the compiler leaves

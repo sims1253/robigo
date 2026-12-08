@@ -57,7 +57,6 @@
 
 #![allow(unsafe_code)]
 
-use crate::call::closure_code;
 use crate::ir::{NO_SITE, Profile, R_ENV, Reg};
 use crate::prims;
 use crate::vm::{self, Act};
@@ -1855,8 +1854,8 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // SAFETY: the call's `FillData` (`CallState::fill`), which only this
     // function reads or writes until it returns.
     let fill = unsafe { &mut *st.fill.as_ptr() };
-    let code = closure_code(cx, op)?;
-    // SAFETY: a code object of this isolate.
+    let code = crate::call::closure_code_or_defer(cx, op)?;
+    // SAFETY: a code object of this isolate, or R_NilValue when deferred.
     let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
     // the profile of the code making the call: a constant argument of
     // compiled code is a value (PUSHCONSTARG), the promises it makes
@@ -1894,14 +1893,21 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     if rho.bind(cx).sexptype() != ENVSXP {
         return Err(bad_rho(cx, call, rho));
     }
-    // SAFETY: the rooted code object.
-    let stamp = unsafe { crate::code::stamp(code.bind(cx).sexp()) };
+    let stamp = {
+        let c = code.bind(cx).sexp();
+        if c == nil {
+            0
+        } else {
+            // SAFETY: the rooted code object.
+            unsafe { crate::code::stamp(c) }
+        }
+    };
     // a call from compiled code whose site's plan for this callee binds
     // it alone: the call's own arguments to the slot inits, as the plan
     // matched them, without the matcher's buffers
     let mut inits: Buf<SlotInit<'_>> = Buf::new();
     let hit = match (src, caller) {
-        (Source::Site(site, _), Some(a)) if !GENERIC && site != NO_SITE => {
+        (Source::Site(site, _), Some(a)) if !GENERIC && site != NO_SITE && stamp != 0 => {
             // SAFETY: the caller's activation; the rooted call (a site's
             // plan is made only for a call without `...`) and closure;
             // the plan read before anything can collect.
@@ -1989,24 +1995,25 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
             let mut no_early = 0u16;
             // (a method called with its generic's arguments: the plans by
             // callee)
-            let cached = (GENERIC && method_plan_get(cx, stamp, ftags.len(), acts.as_slice(), m))
-                || site.is_some_and(|(site, a)| {
-                    // SAFETY: the caller's live code object; its plans are plain
-                    // data, 8-aligned (a RAWSXP's data, at multiples of
-                    // PLAN_BYTES), read in this interval.
-                    unsafe {
-                        let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) else { return false };
-                        let plan = &*(p as *const Plan);
-                        let hit = plan.stamp == stamp
-                            && plan.nformals as usize == ftags.len()
-                            && plan.nactuals as usize == acts.len();
-                        if hit {
-                            plan.fill(m);
-                            no_early = plan.no_early;
+            let cached = stamp != 0
+                && ((GENERIC && method_plan_get(cx, stamp, ftags.len(), acts.as_slice(), m))
+                    || site.is_some_and(|(site, a)| {
+                        // SAFETY: the caller's live code object; its plans are plain
+                        // data, 8-aligned (a RAWSXP's data, at multiples of
+                        // PLAN_BYTES), read in this interval.
+                        unsafe {
+                            let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) else { return false };
+                            let plan = &*(p as *const Plan);
+                            let hit = plan.stamp == stamp
+                                && plan.nformals as usize == ftags.len()
+                                && plan.nactuals as usize == acts.len();
+                            if hit {
+                                plan.fill(m);
+                                no_early = plan.no_early;
+                            }
+                            hit
                         }
-                        hit
-                    }
-                });
+                    }));
             match cached {
                 true => {}
                 false => {
@@ -2015,17 +2022,19 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
                     if let Err(e) = r {
                         return Err(match_error(cx, s, call, e, acts, m, &ftags));
                     }
-                    if let Some((site, a)) = site
-                        && let Some(plan) = Plan::of(stamp, m, acts.len())
-                    {
-                        // SAFETY: as above.
-                        unsafe {
-                            if let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) {
-                                (p as *mut Plan).write(plan);
+                    if stamp != 0 {
+                        if let Some((site, a)) = site
+                            && let Some(plan) = Plan::of(stamp, m, acts.len())
+                        {
+                            // SAFETY: as above.
+                            unsafe {
+                                if let Some(p) = crate::code::plan_bytes(a.obj(crate::ir::R_CODE), site) {
+                                    (p as *mut Plan).write(plan);
+                                }
                             }
+                        } else if GENERIC {
+                            method_plan_put(cx, stamp, m, acts.as_slice());
                         }
-                    } else if GENERIC {
-                        method_plan_put(cx, stamp, m, acts.as_slice());
                     }
                 }
             }
@@ -2191,12 +2200,19 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
     // byte code's promises are evaluated under a forced `Eval` profile)
     let early = if bytecode && !materialize && forced != Some(Profile::Eval) {
         let (n, never) = early_args(cx, s, inits.as_mut_slice(), rho, no_early)?;
-        if never != 0 {
+        if never != 0 && stamp != 0 {
             learn_no_early(site, stamp, never);
         }
         n
     } else {
         0
+    };
+    let code = if code.bind(cx).sexp() == nil {
+        let resolved = crate::call::resolve_deferred_closure_code(cx, op, supplied.is_none())?;
+        // SAFETY: a code object of this isolate.
+        s.root(cx, unsafe { Ref::from_sexp(resolved, cx) })
+    } else {
+        code
     };
     // SAFETY: the code's shape, a rooted part of the code object.
     let shape = s.root(cx, unsafe { Ref::from_sexp(crate::code::shape(code.bind(cx).sexp()), cx) });
@@ -2222,7 +2238,7 @@ fn prepare<'s: 'r, 'r, 'a, const GENERIC: bool>(
         unsafe { cx.set_early_frame(newrho.bind(cx).sexp(), early) };
     }
     if let Some(outer) = outer_wasted {
-        st.early = Some(EarlyEnd { outer, site, stamp });
+        st.early = Some(EarlyEnd { outer, site: if stamp != 0 { site } else { None }, stamp });
     }
     if GENERIC && let (Source::List, Some(l)) = (src, arglist) {
         st.generic_list = Some(l);
