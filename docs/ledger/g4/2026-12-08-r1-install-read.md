@@ -59,6 +59,7 @@ the connection's read method, which is where the fix is.
 | lubridate 1.9.5 | ERROR: lazydata failed (same) | installs, loads |
 | wk 0.9.5 | ERROR: lazydata failed (same) | past lazydata; the test-load fails: `wk.so: undefined symbol: RAW_GET_REGION` |
 
-wk's remaining failure is a different gap: the C API exports
-`INTEGER_GET_REGION` only, not `REAL_`, `LOGICAL_`, `RAW_` or
-`COMPLEX_GET_REGION`. Reported to the foreman for the C API track.
+wk is past lazydata; the remaining failure is `RAW_GET_REGION`, owned by
+track A. The C API exports `INTEGER_GET_REGION` only, not `REAL_`,
+`LOGICAL_`, `RAW_` or `COMPLEX_GET_REGION`; the foreman put the family in
+A2's first PR, so this PR does not port it.
