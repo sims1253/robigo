@@ -32,6 +32,7 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
         "ROBIGO_GC_STATS",
         "ROBIGO_BOOT_VERBOSE",
         "ROBIGO_RT_BOOT",
+        "ROBIGO_NUMERIC",
     ] {
         cmd.env_remove(v);
     }
@@ -204,6 +205,40 @@ fn unimplemented_start_up_options_are_refused() {
     assert!(err.starts_with("robigo-rt: R_HOME ("), "{err:?}");
     assert_eq!(out.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The numeric policy: `ROBIGO_NUMERIC` or `--numeric=` (which wins and
+/// is exported, so child processes inherit it; it is not in
+/// `commandArgs()`), `exact` unless one says `fast`; an unknown value is a
+/// start-up error naming the accepted ones. `sum(c(1e16, 1, -1e16))` is 1
+/// in long double (exact, GNU R's), 0 in double.
+#[test]
+fn the_numeric_policy_is_chosen_at_start_up() {
+    let run = |env: &[(&str, &str)], args: &[&str]| {
+        let out = front_end(env).args(args).output().expect("running robigo-rt");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let probe = r#"cat(sum(c(1e16, 1, -1e16)), Sys.getenv("ROBIGO_NUMERIC"), any(startsWith(commandArgs(), "--numeric")), "\n")"#;
+    let ok = |s: &str| (s.to_owned(), String::new(), Some(0));
+    assert_eq!(run(&[], &["-e", probe]), ok("1  FALSE \n"));
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "")], &["-e", probe]), ok("1  FALSE \n"));
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "exact")], &["-e", probe]), ok("1 exact FALSE \n"));
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "fast")], &["-e", probe]), ok("0 fast FALSE \n"));
+    assert_eq!(run(&[], &["--numeric=fast", "-e", probe]), ok("0 fast FALSE \n"));
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "fast")], &["--numeric=exact", "-e", probe]), ok("1 exact FALSE \n"));
+    // the option wins over an unknown inherited value
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "bogus")], &["--numeric=fast", "-e", probe]), ok("0 fast FALSE \n"));
+    // a child process inherits it
+    let child = r#"cat(system2(Sys.getenv("ROBIGO_RT_BIN"), c("-e", shQuote("cat(sum(c(1e16, 1, -1e16)))")), stdout = TRUE), "\n")"#;
+    assert_eq!(run(&[], &["--numeric=fast", "-e", child]), ok("0 \n"));
+    let bad = |m: &str| (String::new(), format!("robigo-rt: {m} is neither \"exact\" nor \"fast\"\n"), Some(2));
+    assert_eq!(run(&[], &["--numeric=Fast", "-e", "1"]), bad(r#"--numeric="Fast""#));
+    assert_eq!(run(&[], &["--numeric=", "-e", "1"]), ok("[1] 1\n"));
+    assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="x87""#));
 }
 
 /// The default boot (ROBIGO_RT_BOOT unset or empty: base from its

@@ -44,6 +44,11 @@
 #          Also: arithmetic and sum() on long vectors, `...` forwarding,
 #          `$<-` on a list, while and repeat loops
 #          (docs/ledger/g3/2026-11-18-perf-guard-rows2.md).
+#   numeric
+#          the reductions the numeric policy routes (G5, #1192: sum, prod,
+#          mean, cumsum, colSums/rowSums, the internal %*%), each on 1,000
+#          doubles, reported only; measured under ROBIGO_NUMERIC=exact (the
+#          default) and fast (docs/ledger/g5/2026-12-08-numeric-policy.md).
 #   conditions
 #          the trycatch row split into its branches and neighbours, reported
 #          only (no bar cites them): what X9 (frames, argument matching), X7
@@ -871,3 +876,76 @@ f <- function(a, b) a + b
 '''
 body = 'r <- Map(f, x, x)'
 n = 1000
+
+[[row]]
+name = "num-sum-narm"
+group = "numeric"
+note = "s <- sum(x, na.rm = TRUE): rsum with na.rm, 1,000 doubles"
+setup = '''
+x <- seq_len(1000L) * 0.5
+'''
+body = 's <- sum(x, na.rm = TRUE)'
+n = 2000
+
+[[row]]
+name = "num-prod"
+group = "numeric"
+note = "s <- prod(x): rprod of 1,000 doubles"
+setup = '''
+x <- rep(1.0001, 1000L)
+'''
+body = 's <- prod(x)'
+n = 2000
+
+[[row]]
+name = "num-mean"
+group = "numeric"
+note = "s <- .Internal(mean(x)): real_mean of 1,000 doubles"
+setup = '''
+x <- seq_len(1000L) * 0.5
+'''
+body = 's <- .Internal(mean(x))'
+n = 2000
+
+[[row]]
+name = "num-cumsum"
+group = "numeric"
+note = "y <- cumsum(x): 1,000 doubles"
+setup = '''
+x <- seq_len(1000L) * 0.5
+'''
+body = 'y <- cumsum(x)'
+n = 2000
+heap = { R_VSIZE = "256M" }
+
+[[row]]
+name = "num-colsums"
+group = "numeric"
+note = "s <- .Internal(colSums(m, 100L, 10L, FALSE)): a 100 by 10 double matrix"
+setup = '''
+m <- matrix(seq_len(1000L) * 0.5, 100L, 10L)
+'''
+body = 's <- .Internal(colSums(m, 100L, 10L, FALSE))'
+n = 2000
+
+[[row]]
+name = "num-rowsums"
+group = "numeric"
+note = "s <- .Internal(rowSums(m, 100L, 10L, FALSE)): a 100 by 10 double matrix"
+setup = '''
+m <- matrix(seq_len(1000L) * 0.5, 100L, 10L)
+'''
+body = 's <- .Internal(rowSums(m, 100L, 10L, FALSE))'
+n = 2000
+
+[[row]]
+name = "num-matprod-internal"
+group = "numeric"
+note = "p <- a %*% a under options(matprod = \"internal\"): 10 by 10 doubles"
+setup = '''
+options(matprod = "internal")
+a <- matrix(seq_len(100L) * 0.5, 10L, 10L)
+'''
+body = 'p <- a %*% a'
+n = 2000
+heap = { R_VSIZE = "256M" }

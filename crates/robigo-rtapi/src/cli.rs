@@ -181,7 +181,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         }
     }
     if let Err(m) = select_numeric_policy(&mut args, opts_end) {
-        eprintln!("{m}");
+        eprintln!("{}: {m}", meta.name);
         std::process::exit(2);
     }
     let home = init_r_home();
