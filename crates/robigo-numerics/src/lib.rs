@@ -107,33 +107,62 @@ mod c23 {
     /// `double f(double)`: these functions accept every double.
     pub type F = extern "C" fn(f64) -> f64;
 
+    /// Closed set of C23 `double f(double)` symbols looked up via `dlsym`.
+    #[derive(Clone, Copy)]
+    pub enum Sym {
+        Sinpi,
+        Cospi,
+        Tanpi,
+        Atanpi,
+    }
+
+    impl Sym {
+        const fn name(self) -> &'static CStr {
+            match self {
+                Self::Sinpi => c"sinpi",
+                Self::Cospi => c"cospi",
+                Self::Tanpi => c"tanpi",
+                Self::Atanpi => c"atanpi",
+            }
+        }
+
+        fn cell(self) -> &'static OnceLock<Option<F>> {
+            static SINPI: OnceLock<Option<F>> = OnceLock::new();
+            static COSPI: OnceLock<Option<F>> = OnceLock::new();
+            static TANPI: OnceLock<Option<F>> = OnceLock::new();
+            static ATANPI: OnceLock<Option<F>> = OnceLock::new();
+            match self {
+                Self::Sinpi => &SINPI,
+                Self::Cospi => &COSPI,
+                Self::Tanpi => &TANPI,
+                Self::Atanpi => &ATANPI,
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    fn lookup(name: &CStr) -> Option<F> {
+    fn lookup(sym: Sym) -> Option<F> {
         use std::ffi::{c_char, c_void};
         unsafe extern "C" {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
         // RTLD_DEFAULT is the null handle on glibc.
-        // SAFETY: dlsym with a NUL-terminated name; a non-null result is the
-        // address of the C library's `double f(double)`.
-        let p = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
-        // SAFETY: as above; `F` is that signature.
+        // SAFETY: dlsym with a NUL-terminated C23 math symbol from the closed
+        // `Sym` set; a non-null result is the C library's `double f(double)`.
+        let p = unsafe { dlsym(std::ptr::null_mut(), sym.name().as_ptr()) };
+        // SAFETY: `sym` is restricted to C23 `double(double)` functions, which
+        // match `F`'s ABI and accept every `f64`.
         (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, F>(p) })
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn lookup(_: &CStr) -> Option<F> {
+    fn lookup(_: Sym) -> Option<F> {
         None
     }
 
-    pub fn get(cell: &OnceLock<Option<F>>, name: &CStr) -> Option<F> {
-        *cell.get_or_init(|| lookup(name))
+    pub fn get(sym: Sym) -> Option<F> {
+        *sym.cell().get_or_init(|| lookup(sym))
     }
-
-    pub static SINPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static COSPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static TANPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static ATANPI: OnceLock<Option<F>> = OnceLock::new();
 }
 
 #[allow(unsafe_code)] // an `extern` block; its functions are all `safe`
@@ -154,7 +183,7 @@ mod libm {
 /// `sin(pi * x)`: the C library's `sinpi`, else GNU R's.
 #[inline]
 pub fn sinpi(x: f64) -> f64 {
-    match c23::get(&c23::SINPI, c"sinpi") {
+    match c23::get(c23::Sym::Sinpi) {
         Some(f) => f(x),
         None => r_sinpi(x),
     }
@@ -163,7 +192,7 @@ pub fn sinpi(x: f64) -> f64 {
 /// `cos(pi * x)`: the C library's `cospi`, else GNU R's.
 #[inline]
 pub fn cospi(x: f64) -> f64 {
-    match c23::get(&c23::COSPI, c"cospi") {
+    match c23::get(c23::Sym::Cospi) {
         Some(f) => f(x),
         None => r_cospi(x),
     }
@@ -172,7 +201,7 @@ pub fn cospi(x: f64) -> f64 {
 /// `tan(pi * x)`: the C library's `tanpi`, else GNU R's `Rtanpi`.
 #[inline]
 pub fn tanpi(x: f64) -> f64 {
-    match c23::get(&c23::TANPI, c"tanpi") {
+    match c23::get(c23::Sym::Tanpi) {
         Some(f) => f(x),
         None => r_tanpi(x),
     }
@@ -182,7 +211,7 @@ pub fn tanpi(x: f64) -> f64 {
 /// computes without it.
 #[inline]
 pub fn atanpi(x: f64) -> f64 {
-    match c23::get(&c23::ATANPI, c"atanpi") {
+    match c23::get(c23::Sym::Atanpi) {
         Some(f) => f(x),
         None => x.atan() / std::f64::consts::PI,
     }

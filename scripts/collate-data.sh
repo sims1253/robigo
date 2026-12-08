@@ -60,4 +60,5 @@ gen icuexport-77-1 nfd NormalizerNfdDataV1 NormalizerNfdTablesV1 NormalizerNfdSu
 rm -rf "$out"
 mkdir -p "$out"
 cp "$work"/collation/*.rs.data "$work"/nfd/*.rs.data "$out"/
+(cd "$out" && LC_ALL=C sha256sum *.rs.data > SHA256SUMS)
 ls -l "$out"
