@@ -695,6 +695,68 @@ fn link_regions_left(code: &[BcIns], q: usize) -> usize {
     lo.iter().zip(&hi).take_while(|&(&lo, &hi)| to <= lo || to > hi).count()
 }
 
+/// Whether an unflagged `GOTO` leaving an `INCLNKSTK` region (no enclosing
+/// flagged `STARTLOOPCNTXT`) is provably safe from exposing the leftover
+/// `INCLNKSTK` stack entry to any outer operand-consuming instruction: only
+/// back-edges (`to <= from_at`) whose entire reachable subgraph stays inside
+/// the loop (`to..=loop_end`), never hits `STEPFOR`/`ENDFOR`/`ENDLOOPCNTXT`,
+/// and exits only through `RETURN`/`RETURNJMP`.
+fn unflagged_link_jump_safe(code: &[BcIns], ix: &PosIndex, to: usize, from_at: usize) -> bool {
+    if to > from_at {
+        return false;
+    }
+    let loop_end = code.iter().rev().find(|c| c.op == GOTO && c.a[0] as usize == to).map_or(from_at, |c| c.at);
+    let Some(start) = ix.get(to) else { return false };
+    let mut seen = vec![false; code.len()];
+    let mut work = vec![start];
+    seen[start] = true;
+    let push = |k: usize, seen: &mut [bool], work: &mut Vec<usize>| {
+        if !seen[k] {
+            seen[k] = true;
+            work.push(k);
+        }
+    };
+    while let Some(k) = work.pop() {
+        let c = &code[k];
+        if c.at < to || c.at > loop_end {
+            return false;
+        }
+        match c.op {
+            STEPFOR | ENDFOR | ENDLOOPCNTXT | SWITCH => return false,
+            RETURN | RETURNJMP => {}
+            GOTO => {
+                let Some(t) = ix.get(c.a[0] as usize) else { return false };
+                push(t, &mut seen, &mut work);
+            }
+            BRIFNOT => {
+                let Some(t) = ix.get(c.a[1] as usize) else { return false };
+                push(t, &mut seen, &mut work);
+                if k + 1 >= code.len() {
+                    return false;
+                }
+                push(k + 1, &mut seen, &mut work);
+            }
+            STARTSUBSET | STARTSUBSET_N | STARTSUBSET2 | STARTSUBSET2_N | STARTSUBASSIGN | STARTSUBASSIGN_N
+            | STARTSUBASSIGN2 | STARTSUBASSIGN2_N | STARTC | BASEGUARD => {
+                let Some(t) = ix.get(c.a[1] as usize) else { return false };
+                push(t, &mut seen, &mut work);
+                if k + 1 >= code.len() {
+                    return false;
+                }
+                push(k + 1, &mut seen, &mut work);
+            }
+            op if falls_through(op) => {
+                if k + 1 >= code.len() {
+                    return false;
+                }
+                push(k + 1, &mut seen, &mut work);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The innermost `STARTLOOPCNTXT` whose region holds instruction `q`
 /// (its index): the loop a `break` or `next` there jumps in.
 fn loop_of(code: &[BcIns], q: usize) -> Option<usize> {
@@ -2146,15 +2208,11 @@ impl<'g> Comp<'g> {
                         _ => None,
                     }) {
                         self.link_flag(f, true);
-                    } else if matches!(
-                        t.ix.get(to).and_then(|k| t.code.get(k)).map(|c| c.op),
-                        Some(STEPFOR | ENDFOR | ENDLOOPCNTXT)
-                    ) {
-                        // Jumping out of an `INCLNKSTK` region directly to a
-                        // stack-sensitive loop step/end without a flagged
-                        // `LoopCtx` leaves the link sentinel above GNU R's
-                        // loop state (`STEPFOR` fails with "invalid sequence
-                        // argument in for loop"); refuse rather than diverge.
+                    } else if !unflagged_link_jump_safe(&t.code, &t.ix, to, i.at) {
+                        // Jumping out of an `INCLNKSTK` region without a flagged
+                        // `LoopCtx` to a path that can reach `STEPFOR`/`ENDFOR`
+                        // or leave the loop exposes the leftover link sentinel to
+                        // GNU R's stack-consuming ops; refuse rather than diverge.
                         return Err(Need::Fail);
                     }
                     let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));

@@ -800,8 +800,8 @@ f1_live <- compiler::cmpfun(function() {
 })
 stopifnot(identical(f1_live(), 3L))
 
-# Jumping out of INCLNKSTK directly to STEPFOR without a flagged LoopCtx must
-# fail (matching GNU R's error) rather than silently completing the assignment.
+# Jumping out of INCLNKSTK to STEPFOR or breaking out of the loop without a
+# flagged LoopCtx must fail rather than silently completing the assignment.
 f1_stepfor <- compiler::cmpfun(function() {
   y <- list(1, 2)
   O <- list()
@@ -809,6 +809,14 @@ f1_stepfor <- compiler::cmpfun(function() {
   y
 })
 stopifnot(inherits(tryCatch(f1_stepfor(), error = identity), "error"))
+
+f1_break <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ repeat { O[[1L]] <- for (i in break) 1 }; 1L }]] <- 9
+  y
+})
+stopifnot(inherits(tryCatch(f1_break(), error = identity), "error"))
 
 # #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
 # across vectors, lists, pairlists, and calls.
