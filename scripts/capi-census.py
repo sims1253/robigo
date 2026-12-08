@@ -4,6 +4,7 @@
     scripts/capi-census.py scan             # write the census of the R on PATH
     scripts/capi-census.py coverage [--census 4.5|4.6] [--top N]
     scripts/capi-census.py symbols [--census 4.5|4.6] PATTERN...   # grep a census
+    scripts/capi-census.py libr [--sources GLOB] [--lib DIR]  # write tests/capi/libr-4.6.tsv
 
 One census per R version: `tests/capi/symbols.tsv` is R 4.5's (the frozen
 old runtime's, read by `crates/robigo-capi`), `tests/capi/symbols-4.6.tsv`
@@ -185,6 +186,119 @@ def cmd_scan(a):
           f"(from {n_gnur} GNU R + {n_cran} CRAN packages)")
 
 
+# ------------------------------------------------------------------ libr
+
+LIBR_TSV = os.path.join(CENSUS_DIR, "libr-4.6.tsv")
+
+# Entries another track ports (G4, docs/ledger/g4/2026-12-08-capi-symbols.md):
+# no stub for them here, so that their PR is what defines them.
+LIBR_OWNERS = {
+    "R_tryEvalSilent": "R3", "R_getAttributes": "R3", "R_InitInPStream": "R3",
+    "R_Unserialize": "R3", "R_Serialize": "R3",
+}
+
+F77_DECL = re.compile(r"F77_(?:NAME|SUB|CALL)\(\s*(\w+)\s*\)")
+
+
+def header_names(hdrs):
+    """{name: [headers]}: every identifier an installed header mentions, with
+    the names it maps to libR's: `F77_NAME(x)` is `x_`, and `#define x Rf_x`
+    (Rinternals.h, Rmath.h) makes a mention of `x` one of `Rf_x`."""
+    names = collections.defaultdict(set)
+    for h, text in sorted(hdrs.items()):
+        for w in set(re.findall(r"[A-Za-z_]\w*", text)):
+            names[w].add(h)
+        for w in F77_DECL.findall(text):
+            names[w + "_"].add(h)
+        for w, target in re.findall(r"#\s*define\s+(\w+)\s+(Rf_\w+)\b", text):
+            if target == "Rf_" + w:
+                names[target].add(h)
+    return {k: sorted(v) for k, v in names.items()}
+
+
+def source_uses(pattern, symbols):
+    """{symbol: packages whose src/ or inst/ C, C++ or Fortran sources name it}
+    over the package source tarballs matching `pattern` (the first tarball of
+    a package wins). A symbol `Rf_x` also counts as `x` (the headers' remap),
+    a Fortran `x_` as `x`."""
+    import tarfile
+    keys = collections.defaultdict(set)
+    for sym in symbols:
+        keys[sym].add(sym)
+        if sym.startswith("Rf_"):
+            keys[sym[3:]].add(sym)
+        if sym.endswith("_") and not sym.endswith("__"):
+            keys[sym[:-1]].add(sym)
+    rx = re.compile(r"\b(" + "|".join(sorted(keys, key=len, reverse=True)) + r")\b")
+    tars = {}
+    for t in sorted(glob.glob(pattern)):
+        tars.setdefault(os.path.basename(t).split("_")[0], t)
+    uses = collections.defaultdict(set)
+    src = re.compile(r"\.(c|cc|cpp|cxx|h|hpp|f|f90|f95|for)$", re.I)
+    for pkg, t in sorted(tars.items()):
+        with tarfile.open(t) as tf:
+            for m in tf.getmembers():
+                parts = m.name.split("/")
+                if not (m.isfile() and len(parts) > 2 and parts[1] in ("src", "inst") and src.search(parts[-1])):
+                    continue
+                text = tf.extractfile(m).read().decode("utf-8", "replace")
+                for k in set(rx.findall(text)):
+                    for sym in keys[k]:
+                        uses[sym].add(pkg)
+    return len(tars), uses
+
+
+def lib_imports(lib, exports):
+    """{symbol: packages whose shared libraries under `lib` import it}."""
+    imports = collections.defaultdict(set)
+    sos = sorted(glob.glob(os.path.join(lib, "*", "libs", "*.so")))
+    for so in sos:
+        pkg = so.split(os.sep)[-3]
+        for sym in nm(so, ["--undefined-only"]):
+            if sym in exports:
+                imports[sym].add(pkg)
+    return len({so.split(os.sep)[-3] for so in sos}), imports
+
+
+def cmd_libr(a):
+    """The entries GNU R's libR offers packages: every symbol libR.so defines
+    that its tools:::funAPI() lists or an installed header declares. Rows
+    whose `kind` is function and `owner` empty get a not-implemented stub in
+    robigo when robigo exports nothing of that name (crates/robigo-rtapi's
+    build.rs); data entries need real definitions."""
+    rhome = r_home()
+    version, full = r_version()
+    if version != "4.6":
+        sys.exit(f"R {full} on PATH: libr writes the 4.6 table")
+    libR = os.path.join(rhome, "lib", "libR.so")
+    exports = nm(libR, ["--defined-only"])
+    api = fun_api()
+    names = header_names(headers(rhome))
+    rows = {}
+    for sym, letter in exports.items():
+        kind = "function" if letter in FUNCTION_LETTERS else "data"
+        listed = next((api[n] for n in (sym, sym[3:] if sym.startswith("Rf_") else None,
+                                        sym[:-1] if sym.endswith("_") else None) if n and n in api), "")
+        hdr = names.get(sym, [])
+        if listed or hdr:
+            rows[sym] = [sym, kind, ";".join(hdr), listed]
+    n_src, uses = source_uses(a.sources, rows) if a.sources else (0, {})
+    n_lib, imports = lib_imports(a.lib, exports) if a.lib else (0, {})
+    with open(LIBR_TSV, "w", encoding="utf-8") as f:
+        f.write(f"# R {full}: the entries libR.so offers packages: defined by libR (nm -D) and listed by\n"
+                f"# tools:::funAPI() (api: api|eapi|emb|for) or declared by an installed header (header).\n"
+                f"# src_pkgs: of {n_src} package sources, how many name it; imports: of {n_lib} packages\n"
+                f"# built by GNU R, how many import it (- : not counted). owner: the track porting it.\n"
+                f"# Regenerate: scripts/capi-census.py libr (in the oracle); robigo-rtapi's build.rs reads it.\n")
+        f.write("symbol\tkind\theader\tapi\tsrc_pkgs\timports\towner\n")
+        for sym in sorted(rows):
+            s = str(len(uses.get(sym, ()))) if a.sources else "-"
+            i = str(len(imports.get(sym, ()))) if a.lib else "-"
+            f.write("\t".join(rows[sym] + [s, i, LIBR_OWNERS.get(sym, "")]) + "\n")
+    print(f"{LIBR_TSV}: {len(rows)} entries "
+          f"({sum(r[1] == 'function' for r in rows.values())} functions)")
+
+
 # -------------------------------------------------------------- coverage
 
 def read_census(version):
@@ -274,8 +388,11 @@ def main():
     p = sub.add_parser("symbols")
     p.add_argument("--census", choices=CENSUSES, default="4.5", help="the R version's census")
     p.add_argument("pattern", nargs="+", help="regexes to search for")
+    p = sub.add_parser("libr")
+    p.add_argument("--sources", help="glob of package source tarballs to count uses in")
+    p.add_argument("--lib", help="a library of packages built by that R, to count imports in")
     a = ap.parse_args()
-    {"scan": cmd_scan, "coverage": cmd_coverage, "symbols": cmd_symbols}[a.cmd](a)
+    {"libr": cmd_libr, "scan": cmd_scan, "coverage": cmd_coverage, "symbols": cmd_symbols}[a.cmd](a)
 
 
 if __name__ == "__main__":

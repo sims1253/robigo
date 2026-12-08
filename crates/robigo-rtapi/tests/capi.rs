@@ -23,7 +23,7 @@
 mod common;
 use common::*;
 use robigo_rt::Profile;
-use robigo_rtapi::{EXPORTS, Kind};
+use robigo_rtapi::{EXPORTS, Kind, libr_stubs};
 
 const PROFILES: [Profile; 2] = [Profile::Eval, Profile::Bc];
 
@@ -102,6 +102,70 @@ fn every_export_is_a_dynamic_symbol() {
         let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         assert_eq!(p as *const (), e.addr, "{} is not exported from the binary", e.name);
     }
+}
+
+/// The libR entries GNU R 4.6.2 offers packages (`tests/capi/libr-4.6.tsv`),
+/// the exports and the stubs agree: every function of the table that an
+/// installed header declares and no other track owns is a dynamic symbol,
+/// which is either robigo's export of that name or its "not implemented yet"
+/// stub, and the stubs are exactly those rows. A function no header declares
+/// is never a stub.
+#[test]
+fn libr_table_exports_and_stubs_agree() {
+    let text = std::fs::read_to_string(root().join("tests/capi/libr-4.6.tsv")).unwrap();
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let col = |n: &str| head.iter().position(|h| *h == n).unwrap();
+    let (sym, kind, header, owner) = (col("symbol"), col("kind"), col("header"), col("owner"));
+    let exports: std::collections::HashMap<&str, *const ()> = EXPORTS.iter().map(|e| (e.name, e.addr)).collect();
+    let stubs: std::collections::HashMap<&str, *const ()> = libr_stubs().iter().map(|s| (s.name(), s.stub)).collect();
+    let mut want = std::collections::HashSet::new();
+    let (mut ported, mut stubbed, mut unlisted) = (0, 0, Vec::new());
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f[kind] != "function" || f[header].is_empty() || !f[owner].is_empty() {
+            assert!(
+                !stubs.contains_key(f[sym]),
+                "{} is stubbed, but not a header-declared function of no other track",
+                f[sym]
+            );
+            continue;
+        }
+        want.insert(f[sym]);
+        let name = std::ffi::CString::new(f[sym]).unwrap();
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } as *const ();
+        assert!(!p.is_null(), "{} is not a dynamic symbol", f[sym]);
+        match (exports.get(f[sym]), stubs.get(f[sym])) {
+            (Some(&e), _) => {
+                assert_eq!(p, e, "{} resolves to something other than its export", f[sym]);
+                ported += 1;
+            }
+            (None, Some(&s)) if p == s => stubbed += 1,
+            (None, Some(_)) => unlisted.push(f[sym]),
+            (None, None) => panic!("{} has neither an export nor a stub", f[sym]),
+        }
+    }
+    assert!(unlisted.is_empty(), "defined, but not listed in EXPORTS: {}", unlisted.join(" "));
+    for s in stubs.keys() {
+        assert!(want.contains(s), "{s} is stubbed but not in the table");
+    }
+    assert_eq!(ported + stubbed, want.len());
+    assert!(stubbed > 0 && ported > stubbed, "{ported} ported, {stubbed} stubs");
+}
+
+/// A package calling a libR entry robigo has only a stub of gets robigo's
+/// error at the call, not an undefined symbol at `dyn.load`.
+#[test]
+fn a_libr_stub_raises_not_implemented_yet() {
+    let exported: std::collections::HashSet<&str> = EXPORTS.iter().map(|e| e.name).collect();
+    let stub = libr_stubs().iter().find(|s| !exported.contains(s.name())).expect("no stub left").name();
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(
+            s.err(&format!(".Call(\"rt_call_entry\", \"{stub}\")")),
+            format!("robigo: '{stub}' is not implemented yet")
+        );
+    });
 }
 
 // ---- E8 across a C frame ---------------------------------------------------------

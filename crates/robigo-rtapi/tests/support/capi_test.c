@@ -2,6 +2,8 @@
  * 4.6.2's headers with robigo's Rinternals.h in front, as packages are, and
  * called through .Call. Each routine says which test uses it. State lives
  * in thread-locals: each test runs its own isolate on its own thread. */
+#define _GNU_SOURCE /* RTLD_DEFAULT */
+#include <dlfcn.h>
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
@@ -28,6 +30,17 @@ SEXP rt_log_take(void)
     SEXP s = mkString(logbuf);
     logbuf[0] = '\0';
     return s;
+}
+
+/* a libR entry called by name, as a package calls one robigo has only a
+ * stub of (the libr_stubs tests) */
+SEXP rt_call_entry(SEXP name)
+{
+    void (*f)(void) = (void (*)(void)) dlsym(RTLD_DEFAULT, CHAR(STRING_ELT(name, 0)));
+    if (!f)
+        error("no symbol %s", CHAR(STRING_ELT(name, 0)));
+    f();
+    return R_NilValue;
 }
 
 /* ---- the no-op .Call (its cost per crossing: the ledger) ------------- */
