@@ -1660,7 +1660,13 @@ def run_step(index, title, env, cmd, done):
             r = subprocess.run([*cmd, f"--test-threads={threads}"], cwd=ROOT,
                                env={**os.environ, **env, "ROBIGO_CONF_SLOTS_DIR": ""})
     else:
-        r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env})
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env})
+        except OSError as e:
+            # (a program an earlier step failed to build: the step fails,
+            # and a --keep-going run goes on to the next)
+            print(f"rt: {title}: {e}", flush=True)
+            r = subprocess.CompletedProcess(cmd, 127)
     done.append((title, time.monotonic() - t0, r.returncode == 0))
     print("::endgroup::", flush=True)
     if times:
