@@ -19,7 +19,8 @@ args <- commandArgs(TRUE)
 pkg <- args[1]
 dir <- system.file("tinytest", package = pkg)
 if (!nzchar(dir)) stop("no tinytest directory installed for ", pkg)
-files <- sort(list.files(dir, pattern = "^test.*\\.[rR]$"))
+# byte order, so the order does not depend on the collation
+files <- sort(list.files(dir, pattern = "^test.*\\.[rR]$"), method = "radix")
 library(pkg, character.only = TRUE)
 # as run_test_dir(): files run from the tests directory, and tinytest
 # remembers where it was called from

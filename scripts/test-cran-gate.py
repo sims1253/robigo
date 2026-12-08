@@ -88,11 +88,11 @@ class Timeouts(unittest.TestCase):
         a = SimpleNamespace(pkgs=['hung@1.0', 'next@1.0'], tests='tests', diff=False)
         calls = []
 
-        def test(name, version, tests):
-            calls.append(name)
-            if name == 'hung':
+        def test(pkg):
+            calls.append(pkg.name)
+            if pkg.name == 'hung':
                 raise gate.StepTimeout('test', 600, '')
-            return version, 2, 0, [], None, None, None
+            return gate.Outcome(pkg.version, 2, 0, [], [])
 
         out = io.StringIO()
         with patch.object(gate, 'robigo_test', test), patch.object(gate, 'entry', lambda _: None), \
@@ -109,7 +109,7 @@ class Recordings(unittest.TestCase):
     def test_every_package_is_recorded_by_gnu_r_4_6_2(self):
         """The gate compares with the GNU R robigo targets, nothing older."""
         exp = json.loads(Path(gate.EXPECTED).read_text())
-        names = [n for n, _, _ in gate.manifest()]
+        names = [e.name for e in gate.manifest()]
         self.assertTrue(names)
         for name in names:
             self.assertIn(name, exp)
