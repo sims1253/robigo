@@ -1,5 +1,5 @@
-# The CI image: what .github/actions/setup and .github/actions/package-suite
-# install, baked in once instead of in every job (docs/verification.md, CI).
+# The CI image: what .github/actions/setup installs, baked in once
+# instead of in every job (docs/verification.md, CI).
 # scripts/ci-image.sh tags each target by the hash of its build context
 # (this Dockerfile, apt.txt and rust-toolchain.toml), and builds and pushes a
 # tag only when it is missing, so a change here is tested by the pull

@@ -73,10 +73,7 @@ PACKAGES = os.path.join(ROOT, "tests", "packages")
 
 
 def package_block_exists(cid):
-    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording.
-    One the recording no longer has (a new snapshot changed the test) is
-    stale, not an error: the suite reports it and it cannot regress
-    (tests/packages/README.md), so the marker stays and is noted."""
+    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording."""
     pkg, _, bid = cid.partition("/")
     path = os.path.join(PACKAGES, "expected", f"{pkg}.jsonl.gz")
     if pkg not in _blocks:
@@ -84,13 +81,10 @@ def package_block_exists(cid):
         if os.path.exists(path):
             with gzip.open(path, "rt", encoding="utf8") as f:
                 _blocks[pkg] = {d["id"] for d in map(json.loads, f) if "id" in d}
-    if bid not in _blocks[pkg]:
-        _stale.append(cid)
-    return True
+    return bid in _blocks[pkg]
 
 
 _blocks = {}
-_stale = []
 
 
 def smoke_case_exists(cid):
@@ -106,9 +100,10 @@ def package_ratchets():
     return [
         ("packages", os.path.join(PACKAGES, "passing-rt"), none, package_block_exists),
         ("packages smoke", os.path.join(PACKAGES, "smoke", "passing-rt"), none, smoke_case_exists),
-        ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, lambda cid: True),
-        ("packages smoke (historical 4.5.0)", os.path.join(PACKAGES, "smoke", "passing"), none, lambda cid: True),
-        ("own packages (historical 4.5.0)", os.path.join(PACKAGES, "own-passing"), none, lambda cid: True),
+        # (exists None: counted, never validated, and not in the total)
+        ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, None),
+        ("packages smoke (historical 4.5.0)", os.path.join(PACKAGES, "smoke", "passing"), none, None),
+        ("own packages (historical 4.5.0)", os.path.join(PACKAGES, "own-passing"), none, None),
     ]
 
 
@@ -143,6 +138,9 @@ def check():
             # working until `scripts/ratchet.py migrate` converts the list.
             print(f"note: {rel(legacy)} is a legacy list; run scripts/ratchet.py migrate", file=sys.stderr)
             ids |= read_list(legacy)
+        if exists is None:
+            print(f"{name}: {len(ids)} marker(s), counted only")
+            continue
         for cid in sorted(i for i in ids if not exists(i)):
             problems.append(f"{rel(d)}: marker names no case: {cid}")
         print(f"{name}: {len(ids)} ratcheted case(s)")
@@ -152,9 +150,6 @@ def check():
     # not found (a moved directory, a broken walk), not that nothing passes.
     if not counts.get("conformance"):
         problems.append(f"CONTROL FAILED: no conformance markers found under {rel(CONFORMANCE)}")
-    if _stale:
-        print(f"note: {len(_stale)} package marker(s) name blocks GNU R 4.6.2's recordings no longer have "
-              f"(another snapshot; e.g. {_stale[0]})", file=sys.stderr)
     for p in problems:
         print(f"ratchet: {p}", file=sys.stderr)
     print(f"total: {total} ratcheted case(s)")

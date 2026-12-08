@@ -90,8 +90,10 @@ scripts/package-suite.py run --update
 
 Run the old and the new snapshot on the same robigo commit and put both
 numbers in the pull request, so that the step on the chart is explained.
-Markers of blocks the new recording no longer has are reported as from
-another snapshot and cannot regress.
+Delete `passing-rt/` before the `--update`: its block ids are hashes of the
+old tests, and `scripts/ratchet.py check` fails on a marker that names no
+block of the recording. This is the one case where markers go away; the
+historical 4.5.0 `passing/` is another epoch's and stays untouched.
 
 ## Libraries
 
