@@ -288,3 +288,25 @@ fn no_record_no_file() {
     assert_eq!(r.code, Some(0), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(r.left.is_empty(), "{:?}", r.left);
 }
+
+/// A relative file name is the start's working directory's, whatever
+/// `setwd()` did before the first record.
+#[test]
+fn a_relative_file_is_where_the_run_started() {
+    let so = object();
+    let dir = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "native-trace-rel");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let expr = format!("invisible(dyn.load({})); setwd(\"sub\"); .Call(\"nt_call\", 1L)", common::lit(&so));
+    let o = db_tree::rt_command()
+        .args(["--vanilla", "--quiet", "-e", &expr])
+        .current_dir(&dir)
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .env_remove("R_HOME")
+        .env("ROBIGO_NATIVE_TRACE", "t.log")
+        .output()
+        .expect("running robigo-rt");
+    let t = std::fs::read_to_string(dir.join("t.log")).unwrap_or_default();
+    assert!(t.contains(" in nt_inner+"), "{t}; stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(!dir.join("sub/t.log").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

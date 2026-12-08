@@ -220,9 +220,14 @@ fn stub_block(lo: usize) -> Option<Block> {
 /// The C frames of every export running, innermost first, each after a
 /// [`GAP`].
 pub(crate) fn segments(f: &mut Frames) {
-    let mut los = [0usize; 32];
-    let n = robigo_rtcore::closed_scan_segments(&mut los);
-    for &lo in &los[..n] {
+    let mut segs = [(0usize, 0usize); 32];
+    let n = robigo_rtcore::closed_scan_segments(&mut segs);
+    // (grDevices' run_native closes its segment at the node itself: a
+    // stale word below it could look like a stub's return address)
+    for &(lo, node) in &segs[..n] {
+        if lo == node {
+            continue;
+        }
         if let Some(b) = stub_block(lo) {
             f.gap();
             walk(&b, f);

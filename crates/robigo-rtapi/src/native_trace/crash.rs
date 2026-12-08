@@ -10,9 +10,9 @@
 //!   call loads libgcc_s, which [`super::capture::preload`] did at start;
 //!   libgcc's unwinder then reads unwind tables in place and steps over
 //!   the kernel's signal frame. It also reads the code at a pc it has no
-//!   table for, which faults when the pc is in no object (a call through a
-//!   bad function pointer): then the walk starts from the caller instead,
-//!   whose return address the call left at `rsp`;
+//!   table for, which faults again after a fault fetching that code (a
+//!   call through a bad function pointer): then the walk starts from the
+//!   caller instead, whose return address the call left at `rsp`;
 //! - the frames of the package code around every export running come from
 //!   the isolate's chain of C segments (plain loads; [`capture`]), so a
 //!   fault inside an API function that a package passed a bad object
@@ -146,7 +146,12 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         (pc, (*info).si_addr() as usize)
     };
     let mut frames = Frames::new();
-    if capture::mapped(pc) {
+    // a fault fetching the instruction at pc (si_addr is pc): a call
+    // through a bad pointer, into no object or into data. Otherwise pc's
+    // code was running and is readable (JIT code too, which is in no
+    // object and has no unwind table: the walk ends there).
+    let fetch = sig == libc::SIGSEGV && addr == pc;
+    if !fetch {
         let mut g = Grab::new();
         g.fill();
         match g.from(pc) {
@@ -154,9 +159,9 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
             None => frames.push(pc),
         }
     } else {
-        // a call through a bad pointer: libgcc would read the code at pc
-        // (its signal-frame check) and fault again. The call pushed its
-        // return address at rsp: the walk goes on from the caller.
+        // libgcc would read the code at pc (its signal-frame check) and
+        // fault again. The call pushed its return address at rsp: the walk
+        // goes on from the caller.
         frames.push(pc);
         // SAFETY: the kernel's ucontext; rsp is the thread's stack pointer
         // at the fault (a bad one faults again here, and the second fault

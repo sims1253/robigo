@@ -389,16 +389,23 @@ How it works, and its limits:
   `barrier.c`, which has no tables, so a C++ exception still stops there
   as before.
 - The crash handler runs on a 1 MiB alternate signal stack. `backtrace` is
-  safe there because libgcc_s was loaded at start. The exception is a pc
-  in no object (a call through a bad function pointer): libgcc would read
-  the code there and fault, so the walk starts from the return address the
-  call left. `dladdr` takes the loader's lock, so a crash inside `dlopen`
+  safe there because libgcc_s was loaded at start. The exception is a
+  fault fetching the instruction (a call through a bad function pointer):
+  libgcc would read the code there and fault again, so the walk starts from
+  the return address the call left. `dladdr` takes the loader's lock, so a crash inside `dlopen`
   can hang the report. Source
   lines need allocation, so a child made with `_Fork` reads them, and if it
   takes more than 10 s, the record is written without them. robigo installs
   no other handler of these signals. Its C stack check (`R_CStackLimit`) is
   made before a call deepens the stack, and the JIT uses no signals, so
   neither is affected. A second crash while reporting is not reported.
+- A relative file name is made absolute at start, so `setwd()` does not
+  move the log.
+- The callers of `R_withCallingErrorHandler`, `R_mapAttrib`, and of an
+  `R_UnwindProtect` cleanup are missing from an error raised in the body,
+  `FUN` or cleanup: the walk stops at `barrier.c`'s frame, and no export
+  sits between it and the caller. (`R_UnwindProtect`'s `fun` itself goes
+  through an export and is complete.)
 - With the variable unset, the only cost is one load of a flag when an
   export exits (never when it returns).
 
