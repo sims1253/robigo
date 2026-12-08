@@ -263,6 +263,7 @@ fn attempt_routed_rounds(
         let mut forces = crate::fold::Round::end_forces(cx);
         let ok = reqs.is_empty();
         match r {
+            Err(Need::Gc(_)) if !allow_r_code => return Ok(Routed::Handoff(Reason::Force)),
             Err(Need::Gc(e)) if retried == Some(e) => return Err(cx.refused_again(e)),
             Err(Need::Gc(e)) => {
                 cx.need_gc(e)?;
@@ -581,6 +582,7 @@ fn compile_closure_routed_inner(cx: &mut Cx, op: Root<'_>, allow_r_code: bool) -
             // `names(forms)` and `c(forms, body)` dispatch on it, cmp.R:388)
             crate::purity::scan(cx, &[formals, body])?;
             let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            c.no_r_code = !allow_r_code;
             let mut b = c.root(body)?;
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
@@ -1893,6 +1895,10 @@ struct Comp<'g> {
     /// level (`R_compileAndExecute`: the loop ends, the script goes on).
     // R: cmp.R:setInlineHandler("return"), make.promiseContext; eval.c:bcEval (RETURN, RETURNJMP)
     ret_jmp: bool,
+    /// Pre-context first-call compile (#1110): abort immediately on the first
+    /// constant-fold or lazy-load force request so we never build/index
+    /// discarded code or run R code before the callee's context exists.
+    no_r_code: bool,
     /// This code is part of another that cmp.R compiles as one (an
     /// argument that cmp.R compiles inline: a subassignment's index, a
     /// `pkg::f` head), so a RETURN in it ends that other code, which this
@@ -2079,6 +2085,7 @@ impl<'g> Comp<'g> {
             loops: b.loops,
             vis_all: false,
             ret_jmp: false,
+            no_r_code: false,
             part: false,
             top_loop: false,
             part_returns: 0,
@@ -2660,6 +2667,9 @@ impl<'g> Comp<'g> {
                     match st.folds.lookup(e) {
                         Some(v) => Ok(v.map_or(No, Value)),
                         None if st.folds.may_request(st.forced.is_some()) => {
+                            if self.no_r_code {
+                                return Err(Need::Handoff(crate::purity::Reason::Force));
+                            }
                             Ok(Pending(st.folds.request(crate::fold::FoldReq { call: e, fun: ffun, args })))
                         }
                         None => Ok(No),
@@ -2914,7 +2924,12 @@ impl<'g> Comp<'g> {
                     Ok(Some(def)) => self.check_call(def, e)?,
                     // (notifyLocalFun, notifyUndefFun: suppressed)
                     Ok(None) => {}
-                    Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => st.folds.defer_force(p),
+                    Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => {
+                        if self.no_r_code {
+                            return Err(Need::Handoff(crate::purity::Reason::Force));
+                        }
+                        st.folds.defer_force(p);
+                    }
                     Err(Need::Force(_)) => return Err(Need::Handoff(crate::purity::Reason::Force)),
                     Err(n) => return Err(n),
                 }
@@ -2982,6 +2997,9 @@ impl<'g> Comp<'g> {
             // Ok(Err(())): a lazy-load fetch to force first, deferred
             let read = |env: Sexp, name: &[u8]| match cenv::binding_value(cx, env, name) {
                 Err(Need::Force(p)) if crate::purity::lazy_load_fetch(cx, st, p) => {
+                    if self.no_r_code {
+                        return Err(Need::Handoff(crate::purity::Reason::Force));
+                    }
                     st.folds.defer_force(p);
                     Ok(Err(()))
                 }

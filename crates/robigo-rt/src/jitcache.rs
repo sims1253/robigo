@@ -290,15 +290,13 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
                 return Ok(true);
             }
             Hit::Reshape(code) => {
-                let code = cx.scope(|cx, s| {
-                    // SAFETY: the code object of an entry of the rooted cache.
-                    let c = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
-                    cx.retry_alloc(|cx| {
-                        // SAFETY: the rooted code object and closure; nothing
-                        // collects in this interval.
-                        unsafe { crate::code::reshape(cx, c.bind(cx).sexp(), op.bind(cx).sexp().car()) }
-                    })
-                })?;
+                // Pre-context (#1110): never trigger GC (which could run R
+                // finalizers before the callee's context exists).
+                // SAFETY: `code` is from the rooted JIT cache and `op` is a
+                // rooted closure; nothing collects in this interval.
+                let Ok(code) = (unsafe { crate::code::reshape(cx, code, op.bind(cx).sexp().car()) }) else {
+                    return Ok(false);
+                };
                 // SAFETY: as above.
                 unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
                 clear_maybejit(cx);
@@ -320,14 +318,20 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
     }
     match crate::compile::compile_closure_routed_no_r_code(cx, op)? {
         crate::compile::Routed::Code(code) => {
-            jit::count_pure(cx, true);
             // SAFETY: a rooted closure; a fresh code object, kept by the
             // closure.
             unsafe { jit::set_compiled(op.bind(cx).sexp(), code) };
-            clear_maybejit(cx);
-            if let Some(h) = hash {
-                enter(cx, op, h)?;
+            if let Some(h) = hash
+                && try_enter_no_gc(cx, op, h).is_err()
+            {
+                // Roll back so `check_in_call` handles GC/finalizers inside
+                // the call's context.
+                // SAFETY: a rooted closure.
+                unsafe { jit::decompile(cx, op.bind(cx).sexp()) };
+                return Ok(false);
             }
+            jit::count_pure(cx, true);
+            clear_maybejit(cx);
             Ok(true)
         }
         crate::compile::Routed::Handoff(_) => Ok(false),
@@ -558,6 +562,32 @@ fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
             Hit::Reshape(code)
         }
     }
+}
+
+/// Like [`enter`], but never triggers GC (which could run R finalizers before
+/// the callee's context exists, #1110).
+fn try_enter_no_gc(cx: &mut Cx, op: Root<'_>, h: u64) -> Result<(), NeedGc> {
+    if prims::state(cx).jit_cache.borrow().entries.is_none() {
+        let v = cx.alloc_vector_raw(VECSXP, JIT_CACHE_SIZE)?;
+        // SAFETY: fresh.
+        let g = cx.global(unsafe { Ref::from_sexp(v, cx) });
+        let st = prims::state(cx);
+        let mut c = st.jit_cache.borrow_mut();
+        c.entries = Some(g);
+        c.hashes = vec![0; JIT_CACHE_SIZE];
+    }
+    // SAFETY: the rooted closure and its compiled code; the snapshot's names
+    // are symbols; nothing collects in this interval.
+    let entry = unsafe { make_entry(cx, op.bind(cx).sexp()) }?;
+    let st = prims::state(cx);
+    let mut c = st.jit_cache.borrow_mut();
+    let slot = (h % JIT_CACHE_SIZE as u64) as usize;
+    let v = c.entries.as_ref().unwrap().bind(cx).sexp();
+    // SAFETY: the rooted cache vector and a fresh entry: the store counts
+    // and takes the barrier.
+    unsafe { v.set_elt(slot, entry) };
+    c.hashes[slot] = h;
+    Ok(())
 }
 
 /// `set_jit_cache_entry(hash, fun)` for the compiled closure `op` (V2's
