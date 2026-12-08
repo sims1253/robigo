@@ -818,6 +818,23 @@ f1_break <- compiler::cmpfun(function() {
 })
 stopifnot(inherits(tryCatch(f1_break(), error = identity), "error"))
 
+f1_or_break <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  k <- 0L
+  y[[{
+    repeat {
+      TRUE || return(5L)
+      k <- k + 1L
+      if (k > 2L) break
+      O[[1L]] <- for (i in next) 1
+    }
+    1L
+  }]] <- 9
+  y
+})
+stopifnot(inherits(tryCatch(f1_or_break(), error = identity), "error"))
+
 # #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
 # across vectors, lists, pairlists, and calls.
 for (yinit in list(pairlist(1), quote(a + b), list(1, 2), 1:2)) {

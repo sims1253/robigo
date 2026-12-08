@@ -723,35 +723,28 @@ fn unflagged_link_jump_safe(code: &[BcIns], ix: &PosIndex, to: usize, from_at: u
         }
         match c.op {
             STEPFOR | ENDFOR | ENDLOOPCNTXT | SWITCH => return false,
-            RETURN | RETURNJMP => {}
-            GOTO => {
-                let Some(t) = ix.get(c.a[0] as usize) else { return false };
-                push(t, &mut seen, &mut work);
-            }
-            BRIFNOT => {
-                let Some(t) = ix.get(c.a[1] as usize) else { return false };
-                push(t, &mut seen, &mut work);
-                if k + 1 >= code.len() {
-                    return false;
+            RETURN | RETURNJMP => continue,
+            _ => {}
+        }
+        let jumped = if let Some((label, _)) = jump_of(c.op) {
+            match label {
+                Label::Operand(l) => {
+                    let Some(t) = ix.get(c.a[l] as usize) else { return false };
+                    push(t, &mut seen, &mut work);
                 }
-                push(k + 1, &mut seen, &mut work);
+                Label::Tables => return false,
             }
-            STARTSUBSET | STARTSUBSET_N | STARTSUBSET2 | STARTSUBSET2_N | STARTSUBASSIGN | STARTSUBASSIGN_N
-            | STARTSUBASSIGN2 | STARTSUBASSIGN2_N | STARTC | BASEGUARD => {
-                let Some(t) = ix.get(c.a[1] as usize) else { return false };
-                push(t, &mut seen, &mut work);
-                if k + 1 >= code.len() {
-                    return false;
-                }
-                push(k + 1, &mut seen, &mut work);
+            true
+        } else {
+            false
+        };
+        if falls_through(c.op) {
+            if k + 1 >= code.len() {
+                return false;
             }
-            op if falls_through(op) => {
-                if k + 1 >= code.len() {
-                    return false;
-                }
-                push(k + 1, &mut seen, &mut work);
-            }
-            _ => return false,
+            push(k + 1, &mut seen, &mut work);
+        } else if !jumped {
+            return false;
         }
     }
     true
