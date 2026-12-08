@@ -61,15 +61,16 @@ impl Lines for Resolver {
     }
 }
 
-thread_local! {
-    static RESOLVER: std::cell::RefCell<Resolver> = std::cell::RefCell::new(Resolver::default());
-}
+/// The process's [`Resolver`], kept across records (a diagnostic's cache
+/// of files read, not R state: process-wide, as the trace stream is).
+static RESOLVER: std::sync::Mutex<Option<Resolver>> = std::sync::Mutex::new(None);
 
-/// The thread's [`Resolver`], kept across records.
-pub(crate) struct ThreadLines;
+/// The process's [`Resolver`], kept across records.
+pub(crate) struct SharedLines;
 
-impl Lines for ThreadLines {
+impl Lines for SharedLines {
     fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write) {
-        RESOLVER.with(|r| r.borrow_mut().write(obj, svma, w));
+        let mut r = RESOLVER.lock().unwrap_or_else(|e| e.into_inner());
+        r.get_or_insert_with(Resolver::default).write(obj, svma, w);
     }
 }
