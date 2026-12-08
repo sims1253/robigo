@@ -695,61 +695,6 @@ fn link_regions_left(code: &[BcIns], q: usize) -> usize {
     lo.iter().zip(&hi).take_while(|&(&lo, &hi)| to <= lo || to > hi).count()
 }
 
-/// Whether an unflagged `GOTO` leaving an `INCLNKSTK` region (no enclosing
-/// flagged `STARTLOOPCNTXT`) is provably safe from exposing the leftover
-/// `INCLNKSTK` stack entry to any outer operand-consuming instruction: only
-/// back-edges (`to <= from_at`) whose entire reachable subgraph stays inside
-/// the loop (`to..=loop_end`), never hits `STEPFOR`/`ENDFOR`/`ENDLOOPCNTXT`,
-/// and exits only through `RETURN`/`RETURNJMP`.
-fn unflagged_link_jump_safe(code: &[BcIns], ix: &PosIndex, to: usize, from_at: usize) -> bool {
-    if to > from_at {
-        return false;
-    }
-    let loop_end = code.iter().rev().find(|c| c.op == GOTO && c.a[0] as usize == to).map_or(from_at, |c| c.at);
-    let Some(start) = ix.get(to) else { return false };
-    let mut seen = vec![false; code.len()];
-    let mut work = vec![start];
-    seen[start] = true;
-    let push = |k: usize, seen: &mut [bool], work: &mut Vec<usize>| {
-        if !seen[k] {
-            seen[k] = true;
-            work.push(k);
-        }
-    };
-    while let Some(k) = work.pop() {
-        let c = &code[k];
-        if c.at < to || c.at > loop_end {
-            return false;
-        }
-        match c.op {
-            STEPFOR | ENDFOR | ENDLOOPCNTXT | SWITCH => return false,
-            RETURN | RETURNJMP => continue,
-            _ => {}
-        }
-        let jumped = if let Some((label, _)) = jump_of(c.op) {
-            match label {
-                Label::Operand(l) => {
-                    let Some(t) = ix.get(c.a[l] as usize) else { return false };
-                    push(t, &mut seen, &mut work);
-                }
-                Label::Tables => return false,
-            }
-            true
-        } else {
-            false
-        };
-        if falls_through(c.op) {
-            if k + 1 >= code.len() {
-                return false;
-            }
-            push(k + 1, &mut seen, &mut work);
-        } else if !jumped {
-            return false;
-        }
-    }
-    true
-}
-
 /// The innermost `STARTLOOPCNTXT` whose region holds instruction `q`
 /// (its index): the loop a `break` or `next` there jumps in.
 fn loop_of(code: &[BcIns], q: usize) -> Option<usize> {
@@ -2201,20 +2146,21 @@ impl<'g> Comp<'g> {
                         _ => None,
                     }) {
                         self.link_flag(f, true);
-                    } else if !unflagged_link_jump_safe(&t.code, &t.ix, to, i.at) {
-                        // Jumping out of an `INCLNKSTK` region without a flagged
-                        // `LoopCtx` to a path that can reach `STEPFOR`/`ENDFOR`
-                        // or leave the loop exposes the leftover link sentinel to
-                        // GNU R's stack-consuming ops; refuse rather than diverge.
-                        return Err(Need::Fail);
+                        let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
+                        t.patches.push((at, to));
+                        // (no value carried: the loop's label)
+                        return meet(t, to, st, self.next);
                     }
-                    let mut lk = Ins::new(Op::LeakLink);
-                    lk.a = left.min(u16::MAX as usize) as u16;
-                    lk.fl |= F_LINK;
-                    self.emit(lk);
-                    let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
-                    t.patches.push((at, to));
-                    // (no value carried: the loop's label)
+                    // No enclosing flagged `LoopCtx`: jumping out of an
+                    // `INCLNKSTK` region leaves a stale entry on GNU R's
+                    // `R_BCNodeStackTop` (leaking until `nodeStackOverflowError`
+                    // or corrupting an enclosing `STEPFOR`/`ENDFOR`). Translate
+                    // the site as a runtime refusal rather than failing
+                    // translation or diverging from GNU R's stack semantics.
+                    let nil = self.nil();
+                    self.unimplemented(nil, LINK_REGION_JUMP)?;
+                    let raise = self.pc() - 1;
+                    self.ins[raise].fl |= F_LINK;
                     return meet(t, to, st, self.next);
                 }
                 let op = if to <= i.at { Op::BackJmp } else { Op::Jmp };

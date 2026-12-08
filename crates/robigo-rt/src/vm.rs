@@ -55,9 +55,6 @@ pub struct Act {
     /// minus `depth` (robigo_rtcore's ppacct): an instruction calling out
     /// sets the excess to this plus its offset ([`View::ppk`]).
     e0: i32,
-    /// Leaked `INCLNKSTK` entries accumulated by [`Op::LeakLink`] in this
-    /// activation (matching GNU R's `R_BCNodeStackTop` overflow at 300,000).
-    link_leaks: u32,
 }
 
 /// How a run of instructions ended.
@@ -94,7 +91,7 @@ impl Act {
             nregs >= R_FIRST as usize && nregs <= u32::MAX as usize,
             "robigo: an activation of {nregs} registers"
         );
-        Act { base, nregs: nregs as u32, out, depth, body, unboxed, left_unboxed: false, e0, link_leaks: 0 }
+        Act { base, nregs: nregs as u32, out, depth, body, unboxed, left_unboxed: false, e0 }
     }
 
     /// The registers' first slot (the links walk's view of the frame).
@@ -1084,7 +1081,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::PpRestore => cx.pp_restore_innermost(),
                 // SAFETY: an unboxed value.
                 Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_top())) },
-                Op::LeakLink => leak_link(cx, act, i.a)?,
                 Op::ErrorCall => {
                     // SAFETY: constants of the code.
                     let (call, msg) = unsafe { (v.k(i.e), v.k(i.f)) };
@@ -1110,20 +1106,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
             }
         }
     })()
-}
-
-/// [`Op::LeakLink`]: account for `INCLNKSTK` entries leaked across a loop
-/// jump and raise `"node stack overflow"` at GNU R's `R_BCNODESTACKSIZE`.
-// R: Defn.h:R_BCNODESTACKSIZE, eval.c:bcEval (INCLNKSTK)
-#[cold]
-#[inline(never)]
-fn leak_link(cx: &mut Cx, act: &mut Act, n: u16) -> RResult<()> {
-    const R_BCNODESTACKSIZE: u32 = 300_000;
-    act.link_leaks = act.link_leaks.saturating_add(u32::from(n));
-    if act.link_leaks >= R_BCNODESTACKSIZE {
-        return Err(cx.error("node stack overflow"));
-    }
-    Ok(())
 }
 
 /// [`Op::PpCheck`]'s warning: the primitive `prim`'s site saved C's top

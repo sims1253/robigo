@@ -1166,7 +1166,6 @@ unsafe fn typed_ok(b: &Built) -> bool {
         Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
         Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
         Op::ErrorCall => is(i.f, &[CHARSXP]),
-        Op::LeakLink => true,
         Op::Resume => is(i.e, &[LANGSXP, LISTSXP]),
         Op::BaseGuard => {
             call(i.e, 0) && {

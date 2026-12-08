@@ -138,7 +138,6 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::Dollar => ([W, R, C, C, X, X], false),
         Op::Math1 => ([W, Win, I, C, C0, I], false),
         Op::BreakJump => ([X, X, X, X, X, I], false),
-        Op::LeakLink => ([I, X, X, X, X, X], false),
         _ => ([X; 6], false),
     }
 }
@@ -316,7 +315,6 @@ fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
                 drop[k] = true;
                 drop[k + 1] = true;
             }
-            Op::LeakLink => drop[k] = true,
             _ => continue,
         }
         n += 1;

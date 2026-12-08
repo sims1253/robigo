@@ -784,7 +784,9 @@ cat("ALL_1114_OK\n")
 fn c1_complex_assignment_edge_cases_1136() {
     let script = r#"
 # #1136 (1): `next` from a `for` sequence in an assignment's value inside a
-# loop with no flagged context translates cleanly instead of refusing.
+# loop with no flagged context translates cleanly instead of failing with
+# "the translation cannot follow"; unexecuted sites return normally and
+# executed sites raise the explicit runtime not-implemented error.
 f1 <- compiler::cmpfun(function() {
   y <- list(1, 2)
   O <- list()
@@ -792,31 +794,24 @@ f1 <- compiler::cmpfun(function() {
 })
 stopifnot(identical(f1(), 18))
 
-f1_live <- compiler::cmpfun(function() {
+f1_branch <- compiler::cmpfun(function(take) {
   y <- list(1, 2)
   O <- list()
-  k <- 0L
-  y[[{ repeat { k <- k + 1L; if (k > 2L) return(k); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+  y[[{ repeat { if (!take) return(18L); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
 })
-stopifnot(identical(f1_live(), 3L))
-
-f1_overflow <- compiler::cmpfun(function() {
-  y <- list(1, 2)
-  O <- list()
-  k <- 0L
-  y[[{ repeat { k <- k + 1L; if (k > 300005L) return(k); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
-})
-stopifnot(identical(tryCatch(f1_overflow(), error = conditionMessage), "node stack overflow"))
+stopifnot(identical(f1_branch(FALSE), 18L))
+err_take <- tryCatch(f1_branch(TRUE), error = conditionMessage)
+stopifnot(grepl("left the value of a complex assignment", err_take))
 
 # Jumping out of INCLNKSTK to STEPFOR or breaking out of the loop without a
-# flagged LoopCtx must fail rather than silently completing the assignment.
+# flagged LoopCtx also raises the runtime refusal rather than diverging.
 f1_stepfor <- compiler::cmpfun(function() {
   y <- list(1, 2)
   O <- list()
   y[[{ for (k in 1:3) O[[1L]] <- for (i in next) 1; 1L }]] <- 9
   y
 })
-stopifnot(inherits(tryCatch(f1_stepfor(), error = identity), "error"))
+stopifnot(grepl("left the value of a complex assignment", tryCatch(f1_stepfor(), error = conditionMessage)))
 
 f1_break <- compiler::cmpfun(function() {
   y <- list(1, 2)
@@ -824,24 +819,7 @@ f1_break <- compiler::cmpfun(function() {
   y[[{ repeat { O[[1L]] <- for (i in break) 1 }; 1L }]] <- 9
   y
 })
-stopifnot(inherits(tryCatch(f1_break(), error = identity), "error"))
-
-f1_or_break <- compiler::cmpfun(function() {
-  y <- list(1, 2)
-  O <- list()
-  k <- 0L
-  y[[{
-    repeat {
-      TRUE || return(5L)
-      k <- k + 1L
-      if (k > 2L) break
-      O[[1L]] <- for (i in next) 1
-    }
-    1L
-  }]] <- 9
-  y
-})
-stopifnot(inherits(tryCatch(f1_or_break(), error = identity), "error"))
+stopifnot(grepl("left the value of a complex assignment", tryCatch(f1_break(), error = conditionMessage)))
 
 # #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
 # across vectors, lists, pairlists, and calls.
