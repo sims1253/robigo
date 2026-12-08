@@ -176,6 +176,13 @@ def first_error(log, pkg=None):
         if m:
             return normalize(fmt.format(m[1]))
     lines = text.splitlines()
+    # a crash of the engine (the install's test-load, its lazy loading):
+    # what it was doing is the ERROR: line after it
+    for i, line in enumerate(lines):
+        m = re.match(r"(Segmentation fault|Aborted|Bus error|Illegal instruction|Floating point exception)", line)
+        if m:
+            after = next((ln for ln in lines[i + 1:] if ln.startswith("ERROR:")), "")
+            return _mask_pkg(normalize(f"crash: {m[1]}" + (f" ({after})" if after else "")), pkg)
     for i, line in enumerate(lines):
         if re.match(r"Error\b", line):
             msg = line

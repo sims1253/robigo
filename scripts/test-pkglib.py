@@ -176,6 +176,8 @@ class FirstError(unittest.TestCase):
              "there is no package called 'zz'"),
             ("thread 'main' panicked at crates/a.rs:1:2:\nindex out of bounds\n", "panic: index out of bounds"),
             ("ERROR: lazy loading failed for package 'x'\n", "ERROR: lazy loading failed for package '<pkg>'"),
+            ("installing to /x/libs\nSegmentation fault (core dumped)\nERROR: loading failed\n",
+             "crash: Segmentation fault (ERROR: loading failed)"),
             ("", "no output"),
         ]
         for log, want in cases:
