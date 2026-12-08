@@ -638,6 +638,13 @@ def cmd_record(a):
         return rec
 
     recs = pmap(one, todo, a.jobs, f"record {a.name}")
+    # A declared volatile line is a mask the recording must keep: refuse
+    # output that no longer has it rather than drop it.
+    if lost := stale_volatile({"volatile": {r["id"]: volatile(conf, r["id"]) for r in recs}},
+                              {r["id"]: r for r in recs}):
+        sys.exit("refusing to record, which would drop a declared volatile line: " + "; ".join(lost)
+                 + ". Nothing was written. Find out why GNU R's output changed there, fix the entry in "
+                 "corpora.toml (volatile), then record again")
     keep = {c[0] for c in cases} if not a.filter else None
     exp = {k: v for k, v in old.items() if keep is None or k in keep}
     for r in recs:
@@ -649,42 +656,101 @@ def cmd_record(a):
           f"{unstable} unstable (excluded from scoring)")
 
 
-def masked(b, mask):
+VOLATILE_KEYS = {"after", "expect", "reason", "stream"}
+
+
+def volatile(conf, cid):
+    """The case's declared volatile lines (`volatile` in corpora.toml): each
+    `{ after, expect, reason, stream = "out" }` names a line by the line
+    before it (`after`, a regex for that whole line) and says what it must
+    look like (`expect`, a regex for the whole line). A recording's masks
+    hold only the lines its own runs saw differ; a declaration holds in
+    every recording, and `record` refuses output that no longer has it."""
+    entries = conf.get("volatile", {}).get(cid, [])
+    for v in entries:
+        if (bad := set(v) - VOLATILE_KEYS) or not {"after", "expect", "reason"} <= set(v) \
+                or v.get("stream", "out") not in ("out", "err"):
+            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and reason, "
+                     f"and stream out or err: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
+    return entries
+
+
+def volatile_hits(lines, v):
+    """The lines a declaration masks: each that follows a line matching
+    `after` and itself matches `expect`. Masking one side at a time masks a
+    line only where it has that shape on both sides; where either side's
+    line does not, the two still differ there."""
+    after, expect = re.compile(v["after"].encode()), re.compile(v["expect"].encode())
+    return [i for i in range(1, len(lines)) if after.fullmatch(lines[i - 1]) and expect.fullmatch(lines[i])]
+
+
+def masked(b, mask, declared=(), stream="out"):
     """What is compared: normalized, recorded masks applied (their line
-    numbers count the normalized output), IGNORE_RDIFF blocks dropped."""
+    numbers count the normalized output), declared volatile lines of
+    `stream` masked, IGNORE_RDIFF blocks dropped."""
     b = normalize(b)
-    if not mask:
+    declared = [v for v in declared if v.get("stream", "out") == stream]
+    if not mask and not declared:
         return rdiff_ignore(b)
     lines = b.split(b"\n")
-    for i in mask:
+    hits = {i for v in declared for i in volatile_hits(lines, v)}
+    for i in mask or ():
         if i < len(lines):
             lines[i] = b"<masked>"
+    # the token of a recorded mask: a line masked by index on one side
+    # and declared on the other compares equal
+    for i in hits:
+        lines[i] = b"<masked>"
     return rdiff_ignore(b"\n".join(lines))
 
 
-def classify(exp, o, e, s):
+def classify(exp, o, e, s, declared=()):
     """Which of stdout/stderr/status differ."""
     kinds = []
-    if masked(o, exp.get("mask_out")) != masked(dec(exp["out"]), exp.get("mask_out")):
+    if masked(o, exp.get("mask_out"), declared) != masked(dec(exp["out"]), exp.get("mask_out"), declared):
         kinds.append("stdout")
-    if masked(e, exp.get("mask_err")) != masked(dec(exp["err"]), exp.get("mask_err")):
+    if masked(e, exp.get("mask_err"), declared, "err") != masked(dec(exp["err"]), exp.get("mask_err"), declared, "err"):
         kinds.append("stderr")
     if s != exp["status"]:
         kinds.append("status")
     return kinds
 
 
-def control(name, exp, cases, passing):
+def stale_volatile(conf, exp):
+    """Declarations that mask nothing in the recording, as "<case>: <why>":
+    a case that is not recorded or is unstable, or whose recorded output has
+    no such line. One that masks nothing protects nothing and would mask the
+    line again only once its shape changed back, so it is an error."""
+    out = []
+    for cid in conf.get("volatile", {}):
+        for v in volatile(conf, cid):
+            rec = exp.get(cid)
+            what = f"line after /{v['after']}/ matching /{v['expect']}/ ({v['reason']})"
+            if rec is None:
+                out.append(f"{cid}: not recorded, so its {what} masks nothing")
+            elif rec.get("unstable"):
+                out.append(f"{cid}: unstable (not scored), so its {what} masks nothing")
+            elif not volatile_hits(normalize(dec(rec[v.get("stream", "out")])).split(b"\n"), v):
+                out.append(f"{cid}: std{v.get('stream', 'out')} has no {what}")
+    return out
+
+
+def control(name, exp, cases, passing, conf=None):
     """Positive controls before a run counts anything: a changed stdout
-    must be noticed, and no ratcheted case may compare nothing (masks that erase all of a non-empty stdout).
+    must be noticed, no ratcheted case may compare nothing (masks that erase all of a non-empty stdout),
+    and every declared volatile line must be in the recording.
     Without them a broken comparison looks like a clean run."""
+    conf = conf or {}
     probes = [cid for cid, _ in cases if dec(exp[cid]["out"]).strip()][:20]
     if probes:
         if not any(classify(exp[c], dec(exp[c]["out"]) + b"\nrobigo corpus control\n", dec(exp[c]["err"]),
-                            exp[c]["status"]) for c in probes):
+                            exp[c]["status"], volatile(conf, c)) for c in probes):
             sys.exit(f"{name}: CONTROL FAILED: a changed stdout compares equal ({probes[0]}); the comparison is broken")
+    if stale := stale_volatile(conf, exp):
+        sys.exit(f"{name}: CONTROL FAILED: {len(stale)} declared volatile line(s) mask nothing in the recording: "
+                 + "; ".join(stale) + ". Fix or remove the entry in corpora.toml (volatile)")
     vacuous = sorted(cid for cid, _ in cases if cid in passing and dec(exp[cid]["out"]).strip()
-                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out")).strip())
+                     and not masked(dec(exp[cid]["out"]), exp[cid].get("mask_out"), volatile(conf, cid)).strip())
     if vacuous:
         sys.exit(f"{name}: CONTROL FAILED: {len(vacuous)} ratcheted case(s) compare nothing (their masks erase "
                  f"all of stdout), e.g. {vacuous[0]}")
@@ -817,7 +883,7 @@ def cmd_run(a):
                  f"run: scripts/corpus.py record {a.name}{vflag}")
     # A run against another version only reports: each ratchet holds its pin's.
     passing = load_passing(a.name, runtime) if gated else set()
-    control(a.name, exp, cases, passing)
+    control(a.name, exp, cases, passing, conf)
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(c[0])]
@@ -829,7 +895,7 @@ def cmd_run(a):
         cid, src = c
         t = time.time()
         o, e, s = run_case(a.name, conf, cid, src, "rt" if rt else "robigo", robigo, a.tier)
-        kinds = classify(exp[cid], o, e, s)
+        kinds = classify(exp[cid], o, e, s, volatile(conf, cid))
         r = {"id": cid, "pass": not kinds, "differs": kinds, "secs": round(time.time() - t, 3)}
         if rt and kinds and (b := blocked(e)):
             r["blocked"] = b
@@ -904,7 +970,8 @@ def cmd_show(a):
     o, e, s = run_case(a.name, conf, a.id, src, "rt" if rt else "robigo", robigo, a.tier)
     if exp:
         for label, key, want, got in (("stdout", "out", dec(exp["out"]), o), ("stderr", "err", dec(exp["err"]), e)):
-            if masked(want, exp.get("mask_" + key)) == masked(got, exp.get("mask_" + key)):
+            declared = volatile(conf, a.id)
+            if masked(want, exp.get("mask_" + key), declared, key) == masked(got, exp.get("mask_" + key), declared, key):
                 print(f"== {label}: same")
                 continue
             import difflib

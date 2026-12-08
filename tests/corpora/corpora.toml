@@ -15,6 +15,18 @@
 #                     re-recording on the oracle platform with
 #                     `record --mask-against-previous`, which keeps the case
 #                     scored with the machine-dependent lines masked
+#   volatile          per case id, lines whose value changes by construction
+#                     (a timing, the clock, a pid, an address, a tempfile
+#                     name) and which a recording may not show changing:
+#                     `{ after, expect, reason, stream = "out" }` masks each
+#                     line that matches `expect` and follows a line matching
+#                     `after` (regexes for the whole normalized line). Since
+#                     each side is masked on its own, a line is masked only
+#                     where it has that shape on both sides. An entry that
+#                     masks nothing in the recording fails the run, and
+#                     `record` refuses output without it. Anchored on the
+#                     line before, not a line number: the 4.6.2 recordings
+#                     moved such lines by 20-50 lines from 4.5.0's.
 
 # GNU R suites attach methods. FastR defaults and records match GNU R.
 # cran-purer awaits separate re-recording.
@@ -53,6 +65,21 @@ exclude = ["internet.R", "internet2.R", "libcurl.R", "download.file.R", "CRANtoo
 # real server went unanswered for the whole connect timeout (~130 s) in 4
 # of 200 small-corpus jobs, a REGRESSION each time.
 net_fixture = { root = "www", files = ["inet-tests/ch11b.dat"], hosts = ["developer.R-project.org", "cran.r-project.org"] }
+
+[gnur-tests.volatile]
+# The recordings' runs can agree on these lines (both took 0 s, or ran in
+# the same minute) and then keep no mask for them: 4.6.2's r-strict-tst
+# showed `0` where robigo printed `0.001` (#1190).
+r-strict-tst = [
+    { after = 'user\.self ', expect = ' *[0-9]+(\.[0-9]+)? ', reason = "system.time(rhyper(...))[1]: CPU seconds" },
+]
+reg-examples2 = [
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() of optimize() and optim(): seconds" },
+]
+reg-examples1 = [
+    { after = 'List of 11', expect = ' \$ sec   : num [0-9.]+', reason = "str(unclass(now)), now <- Sys.time(): the clock" },
+    { after = ' \$ (sec|min|hour|mday|mon|year|wday) +: (num|int) [0-9.]+', expect = ' \$ (min|hour|mday|mon|year|wday|yday) +: int [0-9]+', reason = "the same: the clock and the day" },
+]
 
 # Each case of the C API corpus is an R driver (cases/<name>.R) plus its C
 # source (support/<name>.c), compiled by build.sh with R CMD SHLIB before

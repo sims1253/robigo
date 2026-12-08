@@ -503,6 +503,103 @@ class GcNormalization(unittest.TestCase):
             self.assertEqual(corpus.normalize(output), output)
 
 
+class VolatileTests(unittest.TestCase):
+    """Declared volatile lines (`volatile` in corpora.toml): masked only
+    where both sides have the declared shape after the declared line."""
+    CPU = {"after": "user\\.self ", "expect": " *[0-9]+(\\.[0-9]+)? ", "reason": "CPU seconds"}
+    WANT = b"> x\nuser.self \n        0 \n> y\n"
+
+    def rec(self, out, **kw):
+        return dict({"id": "case", "out": corpus.enc(out), "err": corpus.enc(b""), "status": 0}, **kw)
+
+    def test_a_declared_line_compares_equal_when_both_sides_have_its_shape(self):
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [self.CPU]), [])
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0), ["stdout"])
+
+    def test_a_declared_line_of_another_shape_still_differs(self):
+        for got in (self.WANT.replace(b"        0 ", b"       NA "),            # robigo's side
+                    self.WANT.replace(b"        0 ", b"Error: no CPU time"),
+                    self.WANT.replace(b"user.self ", b"sys.self "),             # the anchor
+                    self.WANT.replace(b"> y\n", b"> z\n")):                     # another line
+            self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [self.CPU]), ["stdout"], got)
+        odd = self.WANT.replace(b"        0 ", b"  <none> ")                     # GNU R's side
+        self.assertEqual(corpus.classify(self.rec(odd), self.WANT, b"", 0, [self.CPU]), ["stdout"])
+
+    def test_the_regexes_match_whole_lines_and_every_occurrence(self):
+        two = b"user.self \n 1 \nuser.self \n 2 \n"
+        self.assertEqual(corpus.masked(two, [], [self.CPU]), b"user.self \n<masked>\nuser.self \n<masked>\n")
+        self.assertEqual(corpus.masked(b"xuser.self \n 1 \n", [], [self.CPU]), b"xuser.self \n 1 \n")
+        self.assertEqual(corpus.masked(b"user.self \n 1 x\n", [], [self.CPU]), b"user.self \n 1 x\n")
+
+    def test_a_line_masked_by_index_compares_equal_to_a_declared_one(self):
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT, mask_out=[2]), got, b"", 0, [self.CPU]), [])
+        self.assertEqual(corpus.classify(self.rec(got, mask_out=[2]), self.WANT, b"", 0, [self.CPU]), [])
+
+    def test_a_chain_matches_the_output_not_the_masked_lines(self):
+        chain = {"after": "[a-z]+ [0-9]+", "expect": "[a-z]+ [0-9]+", "reason": "clock"}
+        self.assertEqual(corpus.masked(b"sec 1\nmin 2\nhour 3\n", [], [chain]), b"sec 1\n<masked>\n<masked>\n")
+
+    def test_stream_selects_stdout_or_stderr(self):
+        err = dict(self.CPU, stream="err")
+        got = self.WANT.replace(b"        0 ", b"    0.001 ")
+        self.assertEqual(corpus.classify(self.rec(self.WANT), got, b"", 0, [err]), ["stdout"])
+        rec = self.rec(b"", err=corpus.enc(self.WANT))
+        self.assertEqual(corpus.classify(rec, b"", got, 0, [err]), [])
+
+    def test_an_entry_needs_after_expect_and_reason(self):
+        for v in ({"after": "a", "expect": "b"}, dict(self.CPU, stream="both"), dict(self.CPU, line=43)):
+            with self.assertRaises(SystemExit):
+                corpus.volatile({"volatile": {"case": [v]}}, "case")
+        self.assertEqual(corpus.volatile({}, "case"), [])
+
+    def test_an_entry_that_masks_nothing_fails_the_run(self):
+        conf = {"volatile": {"case": [self.CPU]}}
+        exp = {"case": self.rec(self.WANT)}
+        cases = [("case", b"src")]
+        corpus.control("fixture", exp, cases, set(), conf)
+        for exp, why in (({"case": self.rec(b"> x\nuser.self \n  NA \n")}, "has no"),
+                         ({"case": self.rec(self.WANT, unstable=True)}, "unstable"),
+                         ({"other": self.rec(self.WANT)}, "not recorded")):
+            with self.assertRaises(SystemExit) as cm:
+                corpus.control("fixture", exp, [(c, b"src") for c in exp], set(), conf)
+            self.assertIn("mask nothing", str(cm.exception))
+            self.assertIn(why, str(cm.exception))
+
+    def record(self, out):
+        args = argparse.Namespace(name="fixture", profile=None, filter=None, all=True, repeat=2,
+                                  mask_against_previous=False, jobs=1)
+        with patch.object(corpus, "corpus_conf", return_value={"volatile": {"case": [self.CPU]}}), \
+             patch.object(corpus, "build_corpus"), \
+             patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
+             patch.object(corpus, "load_expected", return_value={}), \
+             patch.object(corpus.subprocess, "run") as version, \
+             patch.object(corpus, "run_case", return_value=(out, b"", 0)), \
+             patch.object(corpus, "write_expected") as write:
+            version.return_value.stdout = "R version 4.5.0\n"
+            corpus.cmd_record(args)
+        return write
+
+    def test_record_keeps_output_with_the_declared_line(self):
+        write = self.record(self.WANT)
+        self.assertEqual(corpus.dec(write.call_args.args[1]["case"]["out"]), self.WANT)
+
+    def test_record_refuses_output_without_the_declared_line(self):
+        with patch.object(corpus, "write_expected") as write, self.assertRaises(SystemExit) as cm:
+            self.record(b"> x\nuser.self \n   NA \n")
+        self.assertIn("refusing to record", str(cm.exception))
+        self.assertIn("case: stdout has no line after /user\\.self /", str(cm.exception))
+        write.assert_not_called()
+
+    def test_the_declarations_mask_something_in_every_recording(self):
+        for name, conf in corpus.manifest().items():
+            for version in corpus.oracle_versions():
+                exp = corpus.load_expected(name, corpus.expected_file(conf, version))
+                if exp:
+                    self.assertEqual(corpus.stale_volatile(conf, exp), [], (name, version))
+
+
 class PerCaseExpectedTests(unittest.TestCase):
     def test_per_case_directory_round_trips_and_drops_removed_cases(self):
         with tempfile.TemporaryDirectory() as tmp:
