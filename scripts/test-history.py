@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check scripts/history.py's `check`: slow perf creep on main."""
+import argparse
 import importlib.util
 import json
 import os
@@ -226,6 +227,32 @@ class Entry(unittest.TestCase):
                 "regressions": []}))
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
+
+    def nightly(self, d):
+        Path(d, "packages.shard1of1.json").write_text(json.dumps({
+            "kind": "packages", "shard": [1, 1], "valid": True, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+                                                    "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
+            "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
+
+    def test_the_nightly_records_its_commit_s_ci_conclusion(self):
+        # (packages-commit.py may pick a commit whose ci.yml run was red elsewhere)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d)
+            history = os.path.join(d, "history.jsonl")
+            h.save(history, [])
+            real = h.commit_meta
+            h.commit_meta = lambda sha, repo: ("2026-12-09", "t")
+            try:
+                h.cmd_add(argparse.Namespace(history=history, dir=d, commit="abc", run="7", repo="o/r",
+                                             ci_conclusion="cancelled"))
+            finally:
+                h.commit_meta = real
+            e = h.load(history)[0]
+        self.assertEqual(e["packages"]["ci"], "cancelled")
+        page = h.packages_section([e], "https://x")
+        self.assertIn("main CI run ended cancelled", page)
+        e["packages"]["ci"] = "success"
+        self.assertNotIn("main CI run ended", h.packages_section([e], "https://x"))
 
 
 if __name__ == "__main__":

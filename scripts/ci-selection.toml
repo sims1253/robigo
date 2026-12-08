@@ -53,6 +53,8 @@ paths = [
   "scripts/test-package-suite.py",
   "scripts/pkglib.py",
   "scripts/test-pkglib.py",
+  "scripts/packages-commit.py",
+  "scripts/test-packages-commit.py",
   "scripts/ci-select.py",
   "scripts/ci-selection.toml",
   "scripts/test-ci-select.py",

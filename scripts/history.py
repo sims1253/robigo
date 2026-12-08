@@ -274,6 +274,10 @@ def cmd_add(a):
     entries = load(a.history)
     date, title = commit_meta(a.commit, a.repo)
     e = entry_from(a.dir, a.commit, date, title, a.run)
+    if getattr(a, "ci_conclusion", None) and "packages" in e:
+        # (the nightly measures a commit whose build and package-gate
+        # passed: its ci.yml run as a whole may not have)
+        e["packages"]["ci"] = a.ci_conclusion
     if not ({"perf", "corpora", "builtins", "packages", "own_packages", "smoke"} & e.keys()):
         sys.exit(f"nothing to record in {a.dir}")
     old = next((x for x in entries if x["sha"] == a.commit), None)
@@ -1008,6 +1012,9 @@ recorded one, and a package is green when every block does (see
         if previous:
             notes.append(f" The packages moved from snapshot {E(previous)} to {E(last['snapshot'])}: "
                          "new versions bring new tests, so the score is not comparable across that step.")
+        if last.get("ci", "success") != "success":
+            notes.append(f" Measured on a commit whose main CI run ended {E(last['ci'])} (its build and "
+                         "package-gate passed).")
         cran = suite_panel(entries, "packages", "Top CRAN packages", "behave as under GNU R", notes)
     return cran + own_packages_section(entries, repo_url) + smoke_section(entries, repo_url)
 
@@ -1133,6 +1140,7 @@ def main():
     p.add_argument("--commit", required=True)
     p.add_argument("--run")
     p.add_argument("--repo", default=DEFAULT_REPO)
+    p.add_argument("--ci-conclusion", help="the ci.yml run's conclusion of the commit the package suite measured")
     p = sub.add_parser("sync")
     p.add_argument("history")
     p.add_argument("--repo", default=DEFAULT_REPO)

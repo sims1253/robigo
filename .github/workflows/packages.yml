@@ -46,30 +46,28 @@ jobs:
     outputs:
       run: ${{ steps.find.outputs.run }}
       sha: ${{ steps.find.outputs.sha }}
+      conclusion: ${{ steps.find.outputs.conclusion }}
       full: ${{ steps.find.outputs.full }}
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
       sweep: ${{ steps.image.outputs.sweep }}
     steps:
+      # (main's picker: the commit to measure is not known yet)
+      - uses: actions/checkout@v7
+        with:
+          path: picker
+          sparse-checkout: scripts/packages-commit.py
+          sparse-checkout-cone-mode: false
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGES: ${{ inputs.packages }}
         run: |
-          # The newest main commit whose CI finished builds what gets measured.
-          read -r run sha < <(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-            --jq '.workflow_runs[0] | "\(.id) \(.head_sha)"')
-          if [ -z "$run" ] || [ "$run" = null ]; then
-            echo "no successful CI run on main" >&2
-            exit 1
-          fi
-          # ci.yml keeps the binary for 7 days: fail here, not hours in
-          live=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name == "robigo" and .expired == false)] | length')
-          if [ "$live" = 0 ]; then echo "CI run $run has no live robigo artifact" >&2; exit 1; fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # The newest main commit whose ci.yml run has `build` and
+          # `package-gate` green and its binary still there (7 days); the
+          # run's overall conclusion goes into the history
+          # (scripts/packages-commit.py)
+          python3 picker/scripts/packages-commit.py
           # all of them (an empty list), or a few with no history recorded
           full=true
           PACKAGES=$(printf '%s' "$PACKAGES" | tr -s '\n\r\t' '   ')  # one line in GITHUB_OUTPUT
@@ -94,7 +92,7 @@ jobs:
         run: |
           # (a commit before the suite's revival has no source-built libraries)
           if [ ! -f scripts/pkglib.py ]; then
-            echo "the newest green main commit predates scripts/pkglib.py" >&2
+            echo "the commit picked predates scripts/pkglib.py" >&2
             exit 1
           fi
           scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
@@ -111,6 +109,7 @@ jobs:
       - run: |
           python3 scripts/test-pkglib.py
           python3 scripts/test-package-suite.py
+          python3 scripts/test-packages-commit.py
 
   # robigo's library of the pinned tree, built from nothing with
   # `robigo CMD INSTALL` in dependency order, every installed package loaded
@@ -331,6 +330,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.binary.outputs.sha }}
+          CI_CONCLUSION: ${{ needs.binary.outputs.conclusion }}
         run: |
           git config --global --add safe.directory '*'
           git config --global user.name "github-actions[bot]"
@@ -341,7 +341,7 @@ jobs:
             git worktree add -q --detach data origin/progress-data
             # a failure is not "nothing new": it must not deploy the old page green
             python3 scripts/history.py add data/history.jsonl artifacts --commit "$SHA" \
-              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" || exit 1
+              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --ci-conclusion "$CI_CONCLUSION" || exit 1
             git -C data add history.jsonl
             if git -C data diff --cached --quiet; then break; fi
             git -C data commit -q -m "history: packages at ${SHA::12}"
