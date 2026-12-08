@@ -936,6 +936,39 @@ class OwnRun(unittest.TestCase):
 
 
 
+class AbsorbWholeRun(unittest.TestCase):
+    """`absorb --whole-run` (the nightly's bot): markers only from a run
+    whose every shard reported, each with a sound canary."""
+
+    def absorb(self, shards, n=2, lock=None):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, valid in shards:
+                path = os.path.join(d, f"packages.shard{i}of{n}.json")
+                with open(path, "w") as f:
+                    json.dump({"kind": "packages", "shard": [i, n], "valid": valid, "canary": [1, 1],
+                               "lock": lock or suite.lock_id(), "matching": {f"p{i}": ["f/1"]}}, f)
+                paths.append(path)
+            added = []
+            with mock.patch.object(suite, "add_markers", lambda pkg, ids, group="cran": added.append((pkg, ids))), \
+                    mock.patch.object(suite, "markers", lambda pkg, group="cran": set()), \
+                    mock.patch("builtins.print"):
+                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True))
+            return sorted(p for p, ids in added if ids)
+
+    def test_a_whole_run_is_absorbed(self):
+        self.assertEqual(self.absorb([(1, True), (2, True)]), ["p1", "p2"])
+
+    def test_a_missing_shard_absorbs_nothing(self):
+        self.assertEqual(self.absorb([(1, True)]), [])
+
+    def test_a_run_of_another_lock_absorbs_nothing(self):
+        self.assertEqual(self.absorb([(1, True), (2, True)], lock="0" * 12), [])
+
+    def test_a_failed_canary_absorbs_nothing(self):
+        self.assertEqual(self.absorb([(1, True), (2, False)]), [])
+
+
 class ServerHosts(unittest.TestCase):
     # the jobs that run test blocks: ci.yml's package-gate, packages.yml's measure
     WORKFLOWS = ["ci.yml", "packages.yml"]

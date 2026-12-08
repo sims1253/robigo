@@ -177,15 +177,17 @@ jobs:
   # fails by the packages each blocks, through their dependents: which fix
   # unlocks the most (artifact `load-sweep`, a line per cause in the
   # summary). The binary and commit are `binary`'s, as for the suite: the
-  # newest main commit whose CI finished, so a commit still in CI is swept
-  # the next night, not skipped.
+  # newest main commit whose CI run passed build and package-gate, so a
+  # commit still in CI is swept the next night, not skipped.
   sweep:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sweep == 'true' }}
-    # rt-ci's rule: a fresh sweep measured 11.8 min (436 packages, 4 jobs;
-    # docs/ledger/g4/2026-12-08-load-sweep.md), plus the tarballs on a cold
-    # cache, 104 s: 13.6 min, budget ceil(13.6 x 1.2) = 17, timeout 2 x 17
-    timeout-minutes: 34
+    # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
+    # the full list: a fresh sweep took 11.8 min with 239 of 436 installing
+    # (4 jobs; docs/ledger/g4/2026-12-08-load-sweep.md), every one
+    # installing 11.8 x 436/239 = 21.5 min, plus the tarballs on a cold cache
+    # (104 s for 221, so 205 s for 436): 24.9 min, budget 30, timeout 60.
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.binary.outputs.image }}
@@ -297,6 +299,59 @@ jobs:
   # The user's own packages (tests/packages/own-selection.tsv) return when
   # #488 builds their library from source for GNU R 4.6.2 and robigo; their
   # rv library was GNU R 4.5.0's binaries.
+
+  # #489: the night's matching blocks as ratchet markers, in a pull request
+  # (branch bot/package-markers, rebuilt from main each night: it holds what
+  # the newest whole run matched beyond main's markers). Nothing unless
+  # every shard reported with a sound canary against main's rv.lock
+  # (`absorb --whole-run`). One marker file per block: no conflicts with
+  # other branches. Two settings only an admin changes: Settings > Actions >
+  # General > "Allow GitHub Actions to create and approve pull requests"
+  # (else `gh pr create` is refused), and a PACKAGES_BOT_TOKEN secret (a
+  # fine-grained token: contents and pull requests, read and write), without
+  # which the pull request gets no CI: GitHub runs no workflow on pushes
+  # made with GITHUB_TOKEN.
+  markers:
+    needs: [binary, measure]
+    if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.PACKAGES_BOT_TOKEN || github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: artifacts
+      - name: Absorb and open the pull request
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_BOT_TOKEN || github.token }}
+          SHA: ${{ needs.binary.outputs.sha }}
+        run: |
+          mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
+          if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
+          python3 scripts/package-suite.py absorb --whole-run "${results[@]}" | tee absorb.txt
+          git add tests/packages/passing-rt
+          if git diff --cached --quiet; then echo "no new markers"; exit 0; fi
+          n=$(git diff --cached --name-only | wc -l)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -q -c bot/package-markers
+          git commit -q -m "test(packages): $n ratchet markers from the nightly at ${SHA::12}" \
+            -m "Absorbed from run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          # (the bot's branch: rebuilt from main each night)
+          git push -q --force origin bot/package-markers
+          if [ -z "$(gh pr list --head bot/package-markers --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head bot/package-markers \
+              --title "test(packages): ratchet markers from the nightly package suite" \
+              --body "The blocks the nightly package suite matched beyond main's markers ($n new, measured at $SHA, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Rebuilt from main by each nightly (packages.yml, job markers; #489)."
+          fi
 
   record:
     # Merges into the commit's line of the history and republishes the page.

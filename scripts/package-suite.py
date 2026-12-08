@@ -1379,7 +1379,28 @@ def add_markers(pkg, ids, group="cran"):
 
 def cmd_absorb(a):
     """Markers for what a run matched, from its result files (the nightly's
-    `packages-*` artifacts): no need to run the suites again locally."""
+    `packages-*` artifacts): no need to run the suites again locally. With
+    `--whole-run` (the nightly's bot), nothing unless every shard of the
+    run reported with a sound canary: a partial run's markers are not
+    wrong, but a run that is not whole is no run to trust."""
+    if getattr(a, "whole_run", False):
+        docs = []
+        for path in a.results:
+            with open(path) as f:
+                docs.append(json.load(f))
+        n = docs[0].get("shard", [1, 1])[1]
+        got = {tuple(d.get("shard", [1, 1])) for d in docs}
+        missing = [i for i in range(1, n + 1) if (i, n) not in got]
+        bad = [d.get("shard", [1, 1])[0] for d in docs if not d.get("valid")]
+        # (main's lock moved on since the measured commit: the next nightly
+        # measures it)
+        other = any(d.get("lock") != lock_id() for d in docs)
+        if missing or bad or other:
+            print("nothing absorbed: " + "; ".join(
+                ([f"shard(s) {', '.join(map(str, missing))} of {n} did not report"] if missing else []) +
+                ([f"the canary failed in shard(s) {', '.join(map(str, bad))}"] if bad else []) +
+                (["measured against another rv.lock than this checkout's"] if other else [])))
+            return
     added = 0
     for path in a.results:
         with open(path) as f:
@@ -1784,6 +1805,7 @@ def main():
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("absorb")
     p.add_argument("results", nargs="+")
+    p.add_argument("--whole-run", action="store_true", help="absorb nothing unless every shard reported, valid")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")

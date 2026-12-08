@@ -1030,8 +1030,15 @@ jobs:
   package-gate:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    # minutes on a cache hit; a rebuild of the library is most of this
-    timeout-minutes: 150
+    # Minutes on a cache hit; a rebuild of the library is most of this.
+    # rt-ci's rule (budget = ceil(measured x 1.2), timeout = 2 x budget) on
+    # the full tree, from the slower of two cold runs (ae8ee57d2: library
+    # 396 s for 132 installs, smoke 3 s, ratcheted blocks 159 s for 2,833,
+    # the rest 55 s; a1652ca9b on main: 345, 2, 137, 63): every pin
+    # installing, 396 x 221/132 = 663 s, and every recorded block ratcheted,
+    # 159 x 8,694/2,833 = 488 s: 663 + 488 + 3 + 55 = 1,209 s = 20.1 min,
+    # budget 25, timeout 50.
+    timeout-minutes: 50
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_packages }}
