@@ -9,7 +9,7 @@ crashes. Off by default. Base: `main` at `2b3cfff9c`.
 
 Not a hill climb: the property is "frames name the package function and,
 with `native-trace-dwarf`, its file and line; output unchanged otherwise".
-`crates/robigo-rtapi/tests/native_trace.rs`, 8 cases, all pass with the
+`crates/robigo-rtapi/tests/native_trace.rs`, 13 cases, all pass with the
 feature (`cargo test --profile quick -p robigo-rtapi --features
 native-trace-dwarf --test native_trace`) and without it.
 
@@ -25,10 +25,11 @@ native-trace-dwarf --test native_trace`) and without it.
 - **Unwinding out of an export.** libgcc stops at the naked stubs, which
   have no unwind tables, and `backtrace()` from inside the body gets
   nothing above them. Fix: a thunk (`capture.rs`, `global_asm!`) whose CFI
-  is DWARF expressions over `rbx` = `lo`. It describes the stub's caller:
-  RA at `lo+48`, CFA `lo+56`, callee-saved registers in the stub's slots.
-  libgcc walks from the grabbing function through the thunk into C and only
-  reads the C frames. Kept.
+  is DWARF expressions over `rbx` = an 8-word register block (r15..rbp, the
+  return address, the CFA read from the last word). For an export the
+  block is the stub's pushes at `lo` (CFA `lo + 56`). libgcc walks from the
+  grabbing function through the thunk into C and only reads the C frames.
+  Kept.
 - **api.c needed unwind tables**: the first frame above an `Rf_error`
   export is `Rf_error` itself, in api.c, built without tables, and the walk
   stopped there. Measured on the quick build: with `-fasynchronous-unwind-tables`
@@ -87,7 +88,22 @@ native-trace-dwarf --test native_trace`) and without it.
 - S6 (kept): the tests select trace files by name (core files).
 - S7 (kept): `si_code <= 0` alone (abort's tgkill is `SI_TKILL`).
 
+## Review, round 2 (Fable 5.2 high)
+
+- S1, S2, S4-S7 resolved. S3 still open (nit) for the calls through
+  barrier.c: no export sits between the barrier and its caller. Documented
+  in docs/profiling.md as a limit, not fixed.
+- S8 (should, kept): a relative path was opened at the first record, after
+  `setwd()`; now made absolute at start. Test `a_relative_file_is_where_the_run_started`.
+- S9 (nit, kept): a grDevices `run_native` segment (lo = its node) is
+  skipped before the epilogue check (a stale word could match).
+- S10 (nit, kept): the walk from the caller is taken on a fault fetching
+  the instruction (`si_addr == pc`), not on "pc in no object" (JIT code).
+- S11 (nit, kept): this ledger's stale text.
+
 ## Open
+
+- The S3 limit above (barrier calls' callers).
 
 - A `tryCatch`-caught `Rf_error` is reported as a `jump` without its
   message (the exit record of a handler's jump carries no message string).

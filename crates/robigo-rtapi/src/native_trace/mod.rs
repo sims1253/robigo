@@ -149,6 +149,16 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
         Sink::Default => format!("robigo-native-trace.{}.log", std::process::id()).into_bytes(),
         Sink::File(p) => p.clone(),
     };
+    // absolute now: the file is opened at the first record, after R code
+    // may have changed the working directory (setwd(tempdir()), which goes
+    // at exit)
+    let path = if path.starts_with(b"/") {
+        path
+    } else {
+        let cwd =
+            std::env::current_dir().map_err(|e| format!("cannot open '{}': {e}", String::from_utf8_lossy(&path)))?;
+        [cwd.as_os_str().as_bytes(), b"/", &path].concat()
+    };
     let shown = String::from_utf8_lossy(&path).into_owned();
     let dir = match path.iter().rposition(|&b| b == b'/') {
         Some(0) => b"/".to_vec(),
