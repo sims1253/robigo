@@ -207,6 +207,9 @@ unsafe extern "C" {
     fn R_altrep_class_name();
     fn R_altrep_class_package();
     fn DATAPTR_RW();
+    fn IS_SCALAR();
+    fn R_strtod();
+    fn R_atof();
     fn INTEGER_ELT();
     fn REAL_ELT();
     fn LOGICAL_ELT();
@@ -391,9 +394,9 @@ exports! {
         R_altrep_data1 R_altrep_data2 R_set_altrep_data1 R_set_altrep_data2 INTEGER_ELT REAL_ELT LOGICAL_ELT RAW_ELT
         COMPLEX_ELT SET_LOGICAL_ELT SET_INTEGER_ELT SET_REAL_ELT SET_COMPLEX_ELT SET_RAW_ELT STRING_PTR_RO
         VECTOR_PTR_RO LOGICAL_OR_NULL INTEGER_OR_NULL REAL_OR_NULL COMPLEX_OR_NULL RAW_OR_NULL DATAPTR_OR_NULL
-        R_getAttribCount Rf_ScalarLogical R_altrep_class_name R_altrep_class_package;
+        R_getAttribCount Rf_ScalarLogical R_altrep_class_name R_altrep_class_package IS_SCALAR;
     // C over entries that allocate (DATAPTR: an ALTREP class's Dataptr)
-    (c), true => DATAPTR DATAPTR_RO DATAPTR_RW INTEGER_GET_REGION REAL_GET_REGION LOGICAL_GET_REGION RAW_GET_REGION COMPLEX_GET_REGION
+    (c), true => R_strtod R_atof DATAPTR DATAPTR_RO DATAPTR_RW INTEGER_GET_REGION REAL_GET_REGION LOGICAL_GET_REGION RAW_GET_REGION COMPLEX_GET_REGION
         INTEGER_IS_SORTED REAL_IS_SORTED STRING_IS_SORTED INTEGER_NO_NA REAL_NO_NA LOGICAL_NO_NA
         STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
@@ -452,6 +455,7 @@ exports! {
     (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
+    (entry 1), true => R_RunWeakRefFinalizer;
     (entry 5), true => Rf_list5 Rf_lang5;
     // attrib.rs (attrib.c, objects.c, coerce.c, util.c, identical.c, unique.c, sort.c)
     (entry 1), true => Rf_type2char Rf_type2str Rf_type2rstr Rf_asChar Rf_asCharacterFactor
@@ -459,6 +463,7 @@ exports! {
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
         Rf_copyMostAttribNoTs Rf_duplicated Rf_any_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class
         R_check_class_etc Rf_copyVector Rf_sortVector;
+    (entry 3), true => Rf_copyMatrix;
     (entry 3), true => R_compute_identical Rf_any_duplicated3 Rf_match;
     (entry 4), true => Rf_matchE;
     // hashtab.rs (unique.c)
@@ -486,7 +491,8 @@ exports! {
     (entry 4), true => R_subassign3_dflt;
     (entry 1), true => Rf_asBool;
     (leaf), false => Rf_isInteger;
-    (entry 3), true => R_tryEval R_NewEnv Rf_defineVar Rf_setAttrib R_getVar;
+    (entry 3), true => R_tryEval R_NewEnv Rf_defineVar Rf_setAttrib R_getVar R_forceAndCall Rf_setVar;
+    (entry 0), true => Rf_GetOptionWidth;
     (entry 4), true => R_getVarEx;
     (entry 4), true => R_ParseVector;
     (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal robigo_rtapi_length_slow;
@@ -561,8 +567,9 @@ exports! {
     // nmath.rs (Rmath.h + RNG.c)
     (leaf), false => unif_rand norm_rand exp_rand R_unif_index Rf_sign Rf_fsign Rf_fround Rf_fprec Rf_ftrunc
         Rf_pythag R_log1pexp Rf_log1pexp R_log1pmx Rf_log1pmx R_lgamma1p Rf_lgamma1p signrank_free wilcox_free
+        Rf_logspace_add Rf_logspace_sub Rf_log1mexp Rf_pow1p Rf_dpois_raw Rf_dpsifn
         robigo_rtapi_num_math_threads;
-    (entry 0), true => GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
+    (entry 0), true => Rtanpi GetRNGstate PutRNGstate Rf_choose Rf_lchoose Rf_beta Rf_lbeta Rf_gammafn Rf_lgammafn
         Rf_digamma Rf_trigamma Rf_tetragamma Rf_pentagamma Rf_psigamma Rf_bessel_i Rf_bessel_j Rf_bessel_k Rf_bessel_y
         Rf_rbeta Rf_rbinom Rf_rcauchy Rf_rchisq Rf_rexp Rf_rf Rf_rgamma Rf_rgeom Rf_rhyper Rf_rlnorm Rf_rlogis
         Rf_rnbinom Rf_rnbinom_mu Rf_rnchisq Rf_rnorm Rf_rpois Rf_rsignrank Rf_rt Rf_runif Rf_rweibull Rf_rwilcox;

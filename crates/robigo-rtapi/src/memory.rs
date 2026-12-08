@@ -738,6 +738,16 @@ entry! {
         new_weak_ref(cx, s, key, val, fin, onexit != 0)
     }
 
+    /// `R_RunWeakRefFinalizer(w)`: clear the reference and run its
+    /// finalizer now.
+    // R: memory.c:R_RunWeakRefFinalizer
+    [1] fn R_RunWeakRefFinalizer(w: Sexp) -> () => |cx, _s| {
+        if w.bind(cx).sexptype() != WEAKREFSXP {
+            return Err(cx.error("not a weak reference"));
+        }
+        robigo_rt::fin::run_weak_ref_finalizer(cx, w)
+    }
+
     /// `R_MakeWeakRefC(key, val, fin, onexit)`.
     // R: memory.c:R_MakeWeakRefC
     [4] fn R_MakeWeakRefC(key: Sexp, val: Sexp, fin: *const c_void, onexit: c_int) -> Sexp => |cx, s| {

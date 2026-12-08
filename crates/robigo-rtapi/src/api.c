@@ -793,6 +793,14 @@ NO_NA(STRING)
 #undef IS_SORTED
 #undef NO_NA
 
+/* R: memory.c:IS_SCALAR */
+int (IS_SCALAR)(SEXP x, int type) { return RB_TYPE(x) == type && XLENGTH(x) == 1; }
+
+/* R: util.c:R_strtod, R_atof */
+double R_strtod5(const char *str, char **endptr, char dec, Rboolean NA, int exact);
+double (R_strtod)(const char *str, char **endptr) { return R_strtod5(str, endptr, '.', 0, 0); }
+double (R_atof)(const char *str) { return R_strtod5(str, NULL, '.', 0, 0); }
+
 /* R: memory.c:DATAPTR_RW */
 void *(DATAPTR_RW)(SEXP x) { return DATAPTR(x); }
 

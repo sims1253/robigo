@@ -700,41 +700,13 @@ entry! {
     /// `nrows(s)`.
     // R: util.c:nrows
     [1] fn Rf_nrows(x: Sexp) -> c_int => |cx, _s| {
-        let r = x.bind(cx);
-        let t = r.sexptype();
-        if robigo_rtbuiltins::attrib::is_vector(r) || t == NILSXP || t == LISTSXP {
-            if let Some(d) = robigo_rtbuiltins::attrib::get_value(r, b"dim") {
-                if let Some(iv) = d.as_vector::<i32>()
-                    && !iv.is_empty()
-                {
-                    return Ok(iv.get(0));
-                }
-                return Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"));
-            }
-            return Ok(match t {
-                NILSXP => 0,
-                LISTSXP => std::iter::successors(r.as_cons(), |c| c.cdr().as_cons()).count() as c_int,
-                _ => r.len().unwrap_or(0) as c_int,
-            });
-        }
-        Err(cx.error("object is not a matrix"))
+        nrows(cx, x)
     }
 
     /// `ncols(s)`.
     // R: util.c:ncols
     [1] fn Rf_ncols(x: Sexp) -> c_int => |cx, _s| {
-        let r = x.bind(cx);
-        let t = r.sexptype();
-        if robigo_rtbuiltins::attrib::is_vector(r) || t == NILSXP || t == LISTSXP {
-            if let Some(d) = robigo_rtbuiltins::attrib::get_value(r, b"dim") {
-                if let Some(iv) = d.as_vector::<i32>() {
-                    return Ok(if iv.len() >= 2 { iv.get(1) } else { 1 });
-                }
-                return Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"));
-            }
-            return Ok(1);
-        }
-        Err(cx.error("object is not a matrix"))
+        ncols(cx, x)
     }
 
     /// `nlevels(f)`.
@@ -762,7 +734,19 @@ entry! {
     /// `Rf_copyVector(s, t)`: copy elements from `t` into `s` (of the same type).
     // R: duplicate.c:copyVector
     [2] fn Rf_copyVector(dst: Sexp, src: Sexp) -> () => |cx, _s| {
-        copy_vector_impl(cx, dst, src)
+        copy_vector_impl(cx, dst, src, None)
+    }
+
+    /// `Rf_copyMatrix(s, t, byrow)`: `t`'s elements into the matrix `s`,
+    /// recycled, by column (copyVector) or by row.
+    // R: duplicate.c:copyMatrix
+    [3] fn Rf_copyMatrix(dst: Sexp, src: Sexp, byrow: c_int) -> () => |cx, _s| {
+        if byrow == 0 {
+            return copy_vector_impl(cx, dst, src, None);
+        }
+        let nr = nrows(cx, dst)?;
+        let nc = ncols(cx, dst)?;
+        copy_vector_impl(cx, dst, src, Some((nr.max(0) as usize, nc.max(0) as usize)))
     }
 
     /// `Rf_csduplicated(x)`: logical vector marking duplicate `CHARSXP` pointers in a `STRSXP`.
@@ -924,7 +908,7 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
 /// Copy elements from `src` into `dst` (same SEXPTYPE), recycling `src` to
 /// `length(dst)` and handling self-copy / ALTREP sources.
 // R: duplicate.c:copyVector
-fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
+fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(usize, usize)>) -> RResult<()> {
     let (dt, st, ns, nt, ds, ss, dst_alt) = {
         let d = dst.bind(cx);
         let s = src.bind(cx);
@@ -936,9 +920,17 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
     if src.bind(cx).is_altrep() && src.bind(cx).own_class().is_none() {
         return Err(not_yet(cx, "copyVector from package ALTREP"));
     }
-    if ns == 0 || nt == 0 || (ds == ss && ns == nt) {
+    if ns == 0 || nt == 0 || (byrow.is_none() && ds == ss && ns == nt) {
         return Ok(());
     }
+    // the k-th element written: copyVector's s[k] = t[k % nt], or
+    // copyMatrix's by row, FILL_MATRIX_BYROW_ITERATE(0, nr, nc, nt): the
+    // source index runs on across the rows
+    let ns = byrow.map_or(ns, |(nr, nc)| (nr * nc).min(ns));
+    let at = |k: usize| match byrow {
+        None => (k, k % nt),
+        Some((nr, nc)) => (k / nc + (k % nc) * nr, k % nt),
+    };
     let ds = if dst_alt {
         if dst.bind(cx).own_class().is_none() {
             return Err(not_yet(cx, "copyVector into package ALTREP"));
@@ -960,8 +952,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard LGLSXP of length `ns`.
             let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<i32>(), ns) };
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = vals[i % nt];
+            for k in 0..ns {
+                let (d, s) = at(k);
+                out[d] = vals[s];
             }
         }
         INTSXP => {
@@ -971,8 +964,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard INTSXP of length `ns`.
             let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<i32>(), ns) };
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = vals[i % nt];
+            for k in 0..ns {
+                let (d, s) = at(k);
+                out[d] = vals[s];
             }
         }
         REALSXP => {
@@ -982,8 +976,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard REALSXP of length `ns`.
             let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<f64>(), ns) };
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = vals[i % nt];
+            for k in 0..ns {
+                let (d, s) = at(k);
+                out[d] = vals[s];
             }
         }
         CPLXSXP => {
@@ -993,8 +988,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard CPLXSXP of length `ns`.
             let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<robigo_rtcore::Rcomplex>(), ns) };
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = vals[i % nt];
+            for k in 0..ns {
+                let (d, s) = at(k);
+                out[d] = vals[s];
             }
         }
         RAWSXP => {
@@ -1004,8 +1000,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard RAWSXP of length `ns`.
             let out = unsafe { std::slice::from_raw_parts_mut(ds.std_data().cast::<u8>(), ns) };
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = vals[i % nt];
+            for k in 0..ns {
+                let (d, s) = at(k);
+                out[d] = vals[s];
             }
         }
         STRSXP => {
@@ -1015,9 +1012,10 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard STRSXP of length `ns`.
             let ddata = unsafe { ds.std_data().cast::<Sexp>() };
-            for i in 0..ns {
-                // SAFETY: `i < ns` and `vals[i % nt]` is a live CHARSXP of this isolate.
-                unsafe { ds.store(ddata.add(i), vals[i % nt]) };
+            for k in 0..ns {
+                let (d, s) = at(k);
+                // SAFETY: `d < ns` and `vals[s]` is a live CHARSXP of this isolate.
+                unsafe { ds.store(ddata.add(d), vals[s]) };
             }
         }
         VECSXP | EXPRSXP => {
@@ -1027,14 +1025,55 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
             };
             // SAFETY: live standard VECSXP/EXPRSXP of length `ns`.
             let ddata = unsafe { ds.std_data().cast::<Sexp>() };
-            for i in 0..ns {
-                // SAFETY: `i < ns` and `vals[i % nt]` is a live object of this isolate.
-                unsafe { ds.store(ddata.add(i), vals[i % nt]) };
+            for k in 0..ns {
+                let (d, s) = at(k);
+                // SAFETY: `d < ns` and `vals[s]` is a live object of this isolate.
+                unsafe { ds.store(ddata.add(d), vals[s]) };
             }
         }
         _ => return Err(cx.error("unimplemented type in copyVector")),
     }
     Ok(())
+}
+
+/// `nrows(s)`.
+// R: util.c:nrows
+fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
+    let r = x.bind(cx);
+    let t = r.sexptype();
+    if robigo_rtbuiltins::attrib::is_vector(r) || t == NILSXP || t == LISTSXP {
+        if let Some(d) = robigo_rtbuiltins::attrib::get_value(r, b"dim") {
+            if let Some(iv) = d.as_vector::<i32>()
+                && !iv.is_empty()
+            {
+                return Ok(iv.get(0));
+            }
+            return Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"));
+        }
+        return Ok(match t {
+            NILSXP => 0,
+            LISTSXP => std::iter::successors(r.as_cons(), |c| c.cdr().as_cons()).count() as c_int,
+            _ => r.len().unwrap_or(0) as c_int,
+        });
+    }
+    Err(cx.error("object is not a matrix"))
+}
+
+/// `ncols(s)`.
+// R: util.c:ncols
+fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
+    let r = x.bind(cx);
+    let t = r.sexptype();
+    if robigo_rtbuiltins::attrib::is_vector(r) || t == NILSXP || t == LISTSXP {
+        if let Some(d) = robigo_rtbuiltins::attrib::get_value(r, b"dim") {
+            if let Some(iv) = d.as_vector::<i32>() {
+                return Ok(if iv.len() >= 2 { iv.get(1) } else { 1 });
+            }
+            return Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"));
+        }
+        return Ok(1);
+    }
+    Err(cx.error("object is not a matrix"))
 }
 
 // ---- pure leaf predicates & helpers (no allocation, no exit) ----------------
