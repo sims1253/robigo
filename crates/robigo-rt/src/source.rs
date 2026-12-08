@@ -314,19 +314,29 @@ fn parse_text(
     let (exprs, end) = match parsed {
         Ok(r) => r,
         Err(e) => {
-            if e.style != robigo_syntax::ErrorStyle::RError {
+            if !matches!(e.style, robigo_syntax::ErrorStyle::RError | robigo_syntax::ErrorStyle::Condition) {
                 crate::reader::check_non_ascii_locale(cx, src)?;
             }
             signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             return Err(match e.style {
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),
                 robigo_syntax::ErrorStyle::RError => {
-                    if e.subclass == "embeddedNul"
+                    if matches!(e.subclass, "embeddedNul" | "embeddedNulBytes")
                         && let robigo_syntax::ConditionValue::Str(ref bytes) = e.value
                     {
-                        let enc =
-                            if known_utf8 { robigo_rtcore::Encoding::Utf8 } else { robigo_rtcore::Encoding::Native };
-                        cx.error(&format!("embedded nul in string: '{}'", cx.encode_char(bytes, enc)))
+                        let enc = if e.subclass == "embeddedNulBytes" || !known_utf8 {
+                            robigo_rtcore::Encoding::Native
+                        } else {
+                            robigo_rtcore::Encoding::Utf8
+                        };
+                        // R: printutils.c:EncodeString converts CE_UTF8 in a non-UTF-8
+                        // locale via utf8towcs, which stops at the first NUL byte.
+                        let slice = if enc == robigo_rtcore::Encoding::Utf8 && !cx.locale().utf8 {
+                            &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
+                        } else {
+                            bytes.as_slice()
+                        };
+                        cx.error(&format!("embedded nul in string: '{}'", cx.encode_char(slice, enc)))
                     } else {
                         cx.error(&e.message)
                     }

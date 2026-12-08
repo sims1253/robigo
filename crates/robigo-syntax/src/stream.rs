@@ -396,6 +396,7 @@ impl<E> ByteFeeder<'_, E> {
         start: usize,
         first: u8,
         second: Option<u8>,
+        in_line_directive: bool,
     ) -> Result<Token<'a>, ParseError> {
         let mut tok = vec![first];
         let mut seendot = u8::from(first == b'.');
@@ -479,7 +480,7 @@ impl<E> ByteFeeder<'_, E> {
                             return Ok(self.invalid_tok(start, false));
                         };
                         if !d.is_ascii_digit() && d != b'+' && d != b'-' {
-                            if d >= 0x80 && self.utf8_locale {
+                            if !in_line_directive && d >= 0x80 && self.utf8_locale {
                                 let (bytes, _) = self.read_utf8_char(d)?;
                                 tok.extend_from_slice(&bytes);
                             }
@@ -494,7 +495,7 @@ impl<E> ByteFeeder<'_, E> {
                                 return Ok(self.invalid_tok(start, false));
                             };
                             if !d2.is_ascii_digit() {
-                                if d2 >= 0x80 && self.utf8_locale {
+                                if !in_line_directive && d2 >= 0x80 && self.utf8_locale {
                                     let (bytes, _) = self.read_utf8_char(d2)?;
                                     tok.extend_from_slice(&bytes);
                                 }
@@ -535,7 +536,7 @@ impl<E> ByteFeeder<'_, E> {
                             }
                         }
                     } else if hex_nd == 0 {
-                        if h >= 0x80 {
+                        if !in_line_directive && h >= 0x80 {
                             let (bytes, _) = self.read_utf8_char(h)?;
                             tok.extend_from_slice(&bytes);
                         }
@@ -580,8 +581,10 @@ impl<E> ByteFeeder<'_, E> {
                     return Ok(self.invalid_tok(start, false));
                 };
                 if d >= 0x80 {
-                    let (bytes, _) = self.read_utf8_char(d)?;
-                    tok.extend_from_slice(&bytes);
+                    if !in_line_directive {
+                        let (bytes, _) = self.read_utf8_char(d)?;
+                        tok.extend_from_slice(&bytes);
+                    }
                     return Ok(self.invalid_tok(start, false));
                 }
                 if d == b'+' || d == b'-' {
@@ -593,8 +596,10 @@ impl<E> ByteFeeder<'_, E> {
                         return Ok(self.invalid_tok(start, false));
                     };
                     if d2 >= 0x80 {
-                        let (bytes, _) = self.read_utf8_char(d2)?;
-                        tok.extend_from_slice(&bytes);
+                        if !in_line_directive {
+                            let (bytes, _) = self.read_utf8_char(d2)?;
+                            tok.extend_from_slice(&bytes);
+                        }
                         return Ok(self.invalid_tok(start, false));
                     }
                     if !d2.is_ascii_digit() {
@@ -749,7 +754,7 @@ impl<E> ByteFeeder<'_, E> {
                     && d0.is_ascii_digit()
                 {
                     let num_start = self.cur_offset().saturating_sub(1);
-                    let ntok = self.read_number(arena, num_start, d0, None)?;
+                    let ntok = self.read_number(arena, num_start, d0, None, true)?;
                     if let Tok::Invalid(ref e) = ntok.tok
                         && e.style == ErrorStyle::Condition
                     {
@@ -958,9 +963,9 @@ impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
             },
             b'%' => self.read_special(arena, start),
             b'"' | b'\'' | b'`' => self.read_quoted(arena, start, first),
-            b'0'..=b'9' => self.read_number(arena, start, first, None),
+            b'0'..=b'9' => self.read_number(arena, start, first, None, false),
             b'.' => match self.getc_byte()? {
-                Some(d @ b'0'..=b'9') => self.read_number(arena, start, b'.', Some(d)),
+                Some(d @ b'0'..=b'9') => self.read_number(arena, start, b'.', Some(d), false),
                 Some(b) => {
                     self.unget_byte(b);
                     self.read_ident(arena, start, vec![b'.'])

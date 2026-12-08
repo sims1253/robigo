@@ -452,6 +452,10 @@ impl<'a> Lexer<'a> {
     #[cold]
     #[inline(never)]
     fn invalid_token_start(&mut self, start: usize) -> Result<Token<'a>, ParseError> {
+        if !self.source.utf8_locale {
+            self.pos = start + 1;
+            return Err(self.lex_err("invalidMBCS", "invalid multibyte character in parser"));
+        }
         if let Some((_wc, clen)) = self.mbcs_get_next(start)? {
             self.pos = start + clen;
             return Err(self.error_token(start));
@@ -875,7 +879,7 @@ impl<'a> Lexer<'a> {
                     let body = &self.source.raw()[body_start..self.pos];
                     self.pos = j + 1;
                     if body.contains(&0) {
-                        return Err(self.embedded_nul_err(body, start));
+                        return Err(self.embedded_nul_err(body, start, false));
                     }
                     return Ok(StrTok::src(body, false));
                 }
@@ -1170,7 +1174,7 @@ impl<'a> Lexer<'a> {
 
     /// `mkCharLenCE` rejects any string literal containing an embedded NUL
     /// byte inside `StringValue` / `RawStringValue` (`// R: envir.c:mkCharLenCE`).
-    fn embedded_nul_err(&self, bytes: &[u8], start: usize) -> ParseError {
+    fn embedded_nul_err(&self, bytes: &[u8], start: usize, byte_escape: bool) -> ParseError {
         let mut s = String::from("embedded nul in string: '");
         for chunk in bytes.utf8_chunks() {
             for ch in chunk.valid().chars() {
@@ -1200,7 +1204,7 @@ impl<'a> Lexer<'a> {
         ParseError {
             offset: start,
             end: self.pos,
-            subclass: "embeddedNul",
+            subclass: if byte_escape { "embeddedNulBytes" } else { "embeddedNul" },
             value: ConditionValue::Str(bytes.to_vec()),
             ..ParseError::r_error(s)
         }
@@ -1252,7 +1256,7 @@ impl<'a> Lexer<'a> {
                 let body = &self.source.raw()[start + 1..end];
                 self.pos = end + 1;
                 if !for_symbol && body.contains(&0) {
-                    return Err(self.embedded_nul_err(body, start));
+                    return Err(self.embedded_nul_err(body, start, false));
                 }
                 return Ok(StrTok::src(body, false));
             }
@@ -1326,7 +1330,7 @@ impl<'a> Lexer<'a> {
                     return Ok(StrTok::own_utf8(bytes));
                 }
                 if !for_symbol && out.contains(&0) {
-                    return Err(self.embedded_nul_err(&out, start));
+                    return Err(self.embedded_nul_err(&out, start, byte_escape));
                 }
                 return Ok(StrTok::own(out, byte_escape));
             }
