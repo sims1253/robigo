@@ -40,7 +40,7 @@ const MIN_NSIZE: usize = 50_000;
 const MIN_VSIZE: usize = 262_144;
 
 /// `sizeof(VECREC)`: memory.c's `vsfac` once initialized.
-const VSFAC: usize = 8;
+pub(crate) const VSFAC: usize = 8;
 
 // R: memory.c:BYTE2VEC
 fn byte2vec(n: usize) -> usize {

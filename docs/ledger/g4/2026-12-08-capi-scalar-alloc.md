@@ -143,6 +143,19 @@ instructions.
   LGLSXP path is 3 instructions shorter than its INTSXP one). None of them is
   served by the quiet path. `mkString`'s `mkChar` may allocate, so its
   vector needs the export's root.
+- api.c reads an `OWN_ALTREP` vector as a compact sequence without
+  reading its class, as robigo-rt's other readers do. That holds while every
+  own class is one: `OwnClass::reads_as_compact_seq` (an exhaustive match,
+  asserted at compile time over every class) and the layout's
+  `own_seq::INFO_*` pin it. The first new own class (`deferred_string`,
+  `wrapper_integer`, ...) decides between "is a compact sequence" and "takes
+  its own header bit".
+- The quiet path needs an open C segment, as the export it declines to
+  does (`enter_export` aborts without one); debug builds assert it. A
+  library initializer that `dlopen` runs inside a bare `Cx::call_out` has
+  none, so until the loader entry (track R2) gives `dlopen` a record and a
+  segment, an initializer's export call aborts, and so does its first
+  declined allocation.
 - `as.double(1:1e6)` is an expanded vector in robigo and a compact real
   sequence in GNU R 4.6.2 (`compact_intseq_Coerce`). The realseq row uses
   `2147483648:2148483647`, compact in both, so it measures the sequence

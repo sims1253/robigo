@@ -67,6 +67,11 @@ typedef void *(*DL_FUNC)(void);
 #define RB_EXTDATA ROBIGO_FLAG_EXTDATA
 #define RB_SEEN_BY_C ROBIGO_EXTRA_SEEN_BY_C
 #define RB_OWN_ALTREP ROBIGO_EXTRA_VEC_OWN_ALTREP
+/* an own ALTREP vector is a compact sequence (altrep/own.rs:
+ * OwnClass::reads_as_compact_seq): data1 is the info, a REALSXP of three */
+#define RB_SEQ_LEN ROBIGO_OWN_SEQ_INFO_LENGTH
+#define RB_SEQ_FIRST ROBIGO_OWN_SEQ_INFO_FIRST
+#define RB_SEQ_INC ROBIGO_OWN_SEQ_INFO_INCREMENT
 
 #define RB_LAYOUT_ENTRY(name) (unsigned long long) (name),
 const unsigned long long robigo_rtapi_layout[] = { ROBIGO_LAYOUT_TABLE(RB_LAYOUT_ENTRY) };
@@ -213,8 +218,11 @@ void vmaxset(const void *);
 typedef struct R_allocator R_allocator_t;
 #endif
 SEXP robigo_rtapi_scalar_complex(double r, double i);
-/* allocVector's paths (memory.rs): with no machine entry, null when the
- * export must make the call; the export */
+/* allocVector's two paths (memory.rs). The quiet leaf has no machine
+ * entry and returns null when it cannot make the vector (a collection due,
+ * the moving debug collector or ROBIGO_RETRY_TORTURE on, not a small
+ * vector, no free slot); the export then makes it, collecting first when
+ * one is due, and reports a bad type or length. */
 SEXP robigo_rtapi_alloc_vector_quiet(struct robigo_cglobals *g, SEXPTYPE t, R_xlen_t n);
 SEXP robigo_rtapi_alloc_vector(SEXPTYPE t, R_xlen_t n);
 SEXP robigo_rtapi_scalar_integer(int x);
@@ -263,9 +271,9 @@ static inline int own_intseq_elt(SEXP x, R_xlen_t i)
 {
     const double *info = own_seq_info(x);
     SEXP ex = RB_WORD(x, RB_OFF_CDR);
-    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[0])
+    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[RB_SEQ_LEN])
         return ((const int *) RB_DATA(ex))[i];
-    return (int) ((long long) (int) info[1] + (long long) (int) info[2] * i);
+    return (int) ((long long) (int) info[RB_SEQ_FIRST] + (long long) (int) info[RB_SEQ_INC] * i);
 }
 
 /* R: altclasses.c:compact_realseq_Elt */
@@ -273,9 +281,9 @@ static inline double own_realseq_elt(SEXP x, R_xlen_t i)
 {
     const double *info = own_seq_info(x);
     SEXP ex = RB_WORD(x, RB_OFF_CDR);
-    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[0])
+    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[RB_SEQ_LEN])
         return ((const double *) RB_DATA(ex))[i];
-    return info[1] + info[2] * (double) i;
+    return info[RB_SEQ_FIRST] + info[RB_SEQ_INC] * (double) i;
 }
 
 /* LENGTH of a vector (GNU R's CHK2 accepts vectors only); a compact
@@ -283,7 +291,7 @@ static inline double own_realseq_elt(SEXP x, R_xlen_t i)
 static inline R_xlen_t xlength(SEXP x)
 {
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[0] : robigo_rtapi_length_slow(x);
+        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : robigo_rtapi_length_slow(x);
     return RB_LEN(x);
 }
 
@@ -297,7 +305,7 @@ int (LENGTH)(SEXP x)
     if (x == R_NilValue)
         return 0;
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[0] : robigo_rtapi_length_slow(x));
+        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[RB_SEQ_LEN] : robigo_rtapi_length_slow(x));
     return (int) RB_LEN(x);
 }
 

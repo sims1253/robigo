@@ -2154,15 +2154,17 @@ impl Core {
     /// do: a vector of an atomic type, or a character vector or list, whose
     /// payload is at most 224 bytes (a slot of at most 256: the scalars and
     /// short vectors packages make most), from the current block of its
-    /// size class, below the trigger. `t` and `n` are C's: any value. None, with nothing changed, otherwise (another type or
-    /// length, the trigger reached: a collection due, gctorture, the
-    /// statistics, a limit; no free slot in the current block), and the
-    /// caller takes the full path. Never collects. C's `allocVector` takes
+    /// size class, below the trigger. `t` and `n` are C's: any value. The
+    /// vector when all of that holds. Otherwise None, with nothing changed
+    /// (another type or length; the trigger reached: a collection due,
+    /// gctorture, the statistics, a limit; no free slot in the current
+    /// block), and the caller takes the full path. Never collects. C's `allocVector` takes
     /// it before its machine entry, as GNU R's `allocVector3` takes a node
     /// of its page's free list.
     // R: memory.c:allocVector3 (the small-vector branch, `CLASS_GET_FREE_NODE`)
     #[inline(always)]
     pub fn alloc_vector_quiet(&mut self, t: u32, n: usize) -> Option<Sexp> {
+        use crate::heapsize::VSFAC;
         // the element size of each type this path makes (0: not one)
         const ESZ: [u8; 32] = {
             let mut e = [0u8; 32];
@@ -2178,17 +2180,20 @@ impl Core {
         // (the largest payload whose slot is a small class's at most 256
         // bytes: class_index's first branch)
         const MAX_BYTES: usize = 256 - crate::layout::vector::OFF_DATA;
+        // (CELLS below has an entry for every VECREC count up to
+        // MAX_BYTES's, which its length covers only while this holds)
+        const _: () = assert!(MAX_BYTES.is_multiple_of(VSFAC));
         let esz = *ESZ.get(t as usize)? as usize;
         // (n * esz cannot wrap: esz is at most 16 and n at most 224 here)
         if esz == 0 || n > MAX_BYTES || n * esz > MAX_BYTES {
             return None;
         }
         // payload_cells of a payload of up to MAX_BYTES, by its VECRECs
-        const CELLS: [u8; MAX_BYTES / 8 + 1] = {
-            let mut c = [0u8; MAX_BYTES / 8 + 1];
+        const CELLS: [u8; MAX_BYTES / VSFAC + 1] = {
+            let mut c = [0u8; MAX_BYTES / VSFAC + 1];
             let mut i = 0;
             while i < c.len() {
-                c[i] = crate::heapsize::payload_cells(i * 8) as u8;
+                c[i] = crate::heapsize::payload_cells(i * VSFAC) as u8;
                 i += 1;
             }
             c
@@ -2196,7 +2201,7 @@ impl Core {
         let (t, bytes) = (t as u8, n * esz);
         // (none of these types is a CHARSXP: data_off(t) is a vector's)
         let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
-        let cells = CELLS[bytes.div_ceil(8)] as usize;
+        let cells = CELLS[bytes.div_ceil(VSFAC)] as usize;
         debug_assert_eq!(cells, vec_cells(t, n));
         // a small class's slots are its size's granules: class_index's
         // first branch
