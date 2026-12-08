@@ -433,52 +433,59 @@ pub fn do_colsum<const CODE: i32>(
     if x.is_package_altrep() {
         return Err(not_yet(cx, Some(call), "colSums() of a package ALTREP vector"));
     }
-    match cx.numeric_policy() {
-        NumericPolicy::Exact => colsums::<LDouble, CODE>(cx, args, n, p, keep_na, out),
-        NumericPolicy::Fast => colsums::<f64, CODE>(cx, args, n, p, keep_na, out),
-    }
+    let na_real = robigo_numerics::NA_REAL;
+    let data = match x.view() {
+        View::Real(v) => ColData::Real(v.as_slice().unwrap()),
+        View::Int(v) => ColData::Int(v.as_slice().unwrap()),
+        View::Lgl(v) => ColData::Lgl(v.as_slice().unwrap()),
+        View::Cplx(v) => ColData::Cplx(v.as_slice().unwrap()),
+        _ => unreachable!(),
+    };
+    let (re, im) = match cx.numeric_policy() {
+        NumericPolicy::Exact => colsums::<LDouble, CODE>(&data, n, p, keep_na, na_real),
+        NumericPolicy::Fast => colsums::<f64, CODE>(&data, n, p, keep_na, na_real),
+    };
+    cx.build(out, |cx| {
+        Ok(if t == CPLXSXP {
+            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
+            cx.alloc_copy(&z)?.finish().into()
+        } else {
+            cx.alloc_copy(&re)?.finish().into()
+        })
+    })
 }
 
-/// [`do_colsum`]'s sums, accumulated in `A` (the numeric policy's; GNU R's
-/// `LDOUBLE` is exact's), over `args`' checked `x`.
+/// A column (or row) of values as the C reads it.
+enum ColData<'a> {
+    Real(&'a [f64]),
+    Int(&'a [i32]),
+    Lgl(&'a [Lgl]),
+    Cplx(&'a [Rcomplex]),
+}
+
+/// [`do_colsum`]'s sums of `data` (`n` by `p`), accumulated in `A` (the
+/// numeric policy's; GNU R's `LDOUBLE` is exact's): the real parts and,
+/// for complex data, the imaginary parts.
 // R: array.c:do_colsum
 fn colsums<A: Accumulator, const CODE: i32>(
-    cx: &mut Cx,
-    args: Args<'_>,
+    data: &ColData<'_>,
     n: usize,
     p: usize,
     keep_na: bool,
-    out: Out<'_>,
-) -> RResult<()> {
-    let x = args.get(cx, 0);
-    let t = x.sexptype();
-    let na_real = robigo_numerics::NA_REAL;
+    na_real: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let mean = CODE == 1 || CODE == 3;
-    // a column (or row) of values as the C reads it: (real, imaginary or
-    // None, is NA)
-    enum Data<'a> {
-        Real(&'a [f64]),
-        Int(&'a [i32]),
-        Lgl(&'a [Lgl]),
-        Cplx(&'a [Rcomplex]),
-    }
-    let data = match x.view() {
-        View::Real(v) => Data::Real(v.as_slice().unwrap()),
-        View::Int(v) => Data::Int(v.as_slice().unwrap()),
-        View::Lgl(v) => Data::Lgl(v.as_slice().unwrap()),
-        View::Cplx(v) => Data::Cplx(v.as_slice().unwrap()),
-        _ => unreachable!(),
-    };
+    let cplx = matches!(data, ColData::Cplx(_));
     let (mut re, mut im): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     if CODE <= 1 {
         re.reserve(p);
-        if t == CPLXSXP {
+        if cplx {
             im.reserve(p);
         }
         for j in 0..p {
             let off = n * j;
-            match &data {
-                Data::Real(x) => {
+            match data {
+                ColData::Real(x) => {
                     let (mut sum, mut cnt) = (A::ZERO, n);
                     if keep_na {
                         sum = A::ZERO.sum_from(&x[off..off + n]);
@@ -496,7 +503,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Int(x) => {
+                ColData::Int(x) => {
                     let (mut sum, mut cnt) = (A::ZERO, 0usize);
                     for &v in &x[off..off + n] {
                         if v != i32::MIN {
@@ -512,7 +519,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Lgl(x) => {
+                ColData::Lgl(x) => {
                     let (mut sum, mut cnt) = (A::ZERO, 0usize);
                     for &l in &x[off..off + n] {
                         let v = l.0;
@@ -529,7 +536,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Cplx(x) => {
+                ColData::Cplx(x) => {
                     let (mut sr, mut si, mut cnt) = (A::ZERO, A::ZERO, n);
                     if keep_na {
                         for z in &x[off..off + n] {
@@ -557,15 +564,15 @@ fn colsums<A: Accumulator, const CODE: i32>(
         }
     } else {
         let mut rans = vec![A::ZERO; n];
-        let mut ians = if t == CPLXSXP { vec![A::ZERO; n] } else { Vec::new() };
+        let mut ians = if cplx { vec![A::ZERO; n] } else { Vec::new() };
         let mut cnt = if !keep_na { vec![0usize; n] } else { Vec::new() };
         for j in 0..p {
             let off = n * j;
-            match &data {
-                Data::Real(x) if keep_na => {
+            match data {
+                ColData::Real(x) if keep_na => {
                     A::add_each(&mut rans, &x[off..off + n]);
                 }
-                Data::Real(x) => {
+                ColData::Real(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
@@ -575,7 +582,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         }
                     }
                 }
-                Data::Int(x) if keep_na => {
+                ColData::Int(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
@@ -586,7 +593,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         }
                     }
                 }
-                Data::Int(x) => {
+                ColData::Int(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
@@ -596,7 +603,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         }
                     }
                 }
-                Data::Lgl(x) if keep_na => {
+                ColData::Lgl(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i].0;
@@ -607,7 +614,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         }
                     }
                 }
-                Data::Lgl(x) => {
+                ColData::Lgl(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i].0;
@@ -617,7 +624,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         }
                     }
                 }
-                Data::Cplx(x) if keep_na => {
+                ColData::Cplx(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let z = col[i];
@@ -625,7 +632,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
                         ians[i] += z.i;
                     }
                 }
-                Data::Cplx(x) => {
+                ColData::Cplx(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let z = col[i];
@@ -642,38 +649,14 @@ fn colsums<A: Accumulator, const CODE: i32>(
             for i in 0..n {
                 let d = if keep_na { p as f64 } else { cnt[i] as f64 };
                 rans[i] /= A::from_f64(d);
-                if t == CPLXSXP {
+                if cplx {
                     ians[i] /= A::from_f64(d);
                 }
             }
         }
-        if t == CPLXSXP {
-            return cx.build(out, |cx| {
-                let mut v = cx.alloc_vector::<Rcomplex>(n)?;
-                let dst = v.as_mut_slice();
-                for i in 0..n {
-                    dst[i] = Rcomplex { r: rans[i].to_f64(), i: ians[i].to_f64() };
-                }
-                Ok(v.finish().into())
-            });
-        }
-        return cx.build(out, |cx| {
-            let mut v = cx.alloc_vector::<f64>(n)?;
-            let dst = v.as_mut_slice();
-            for i in 0..n {
-                dst[i] = rans[i].to_f64();
-            }
-            Ok(v.finish().into())
-        });
+        return (rans.iter().map(|v| v.to_f64()).collect(), ians.iter().map(|v| v.to_f64()).collect());
     }
-    cx.build(out, |cx| {
-        Ok(if t == CPLXSXP {
-            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
-            cx.alloc_copy(&z)?.finish().into()
-        } else {
-            cx.alloc_copy(&re)?.finish().into()
-        })
-    })
+    (re, im)
 }
 
 /// `DropDims(x)`: `x` (fresh, or a copy) without its extents of length
