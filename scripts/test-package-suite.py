@@ -913,6 +913,36 @@ class OwnRun(unittest.TestCase):
 
 
 
+class FailureLog(unittest.TestCase):
+    class Lib:
+        def __init__(self, outcomes):
+            self._o = outcomes
+
+        def outcomes(self):
+            return self._o
+
+        def log(self, name):
+            return f"/logs/{name}.log"
+
+    def test_only_states_that_write_a_log_cite_one(self):
+        lib = self.Lib({
+            "a": {"state": "install-failed", "cause": "undefined symbol: R_x"},
+            "t": {"state": "timeout", "cause": "install timed out after 1800s"},
+            "f": {"state": "install-failed", "cause": "fetch: HTTP Error 404: Not Found"},
+            "b": {"state": "dependency-failed", "cause": "dependency c", "blocked_by": ["c", "a"]},
+            "c": {"state": "dependency-failed", "cause": "dependency a", "blocked_by": ["a"]},
+            "g": {"state": "dependency-failed", "cause": "dependency f", "blocked_by": ["f"]},
+            "ok": {"state": "installed", "cause": None},
+        })
+        self.assertEqual(suite.failure_log(lib, "a"), "log: /logs/a.log")
+        self.assertEqual(suite.failure_log(lib, "t"), "log: /logs/t.log")
+        self.assertEqual(suite.failure_log(lib, "f"), "no log: the download failed")
+        # (through c, which never ran, to the package that did)
+        self.assertEqual(suite.failure_log(lib, "b"), "blocked by a, log: /logs/a.log")
+        self.assertEqual(suite.failure_log(lib, "g"), "blocked by f, no log: the download failed")
+        self.assertEqual(suite.failure_log(lib, "nope"), "not built: no log")
+
+
 class Sweep(unittest.TestCase):
     INDEX = "\n\n".join([
         "Package: a\nVersion: 1\nImports: c",

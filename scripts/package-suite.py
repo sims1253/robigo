@@ -717,6 +717,24 @@ def install_state(lib, pkg):
     return f"{o['state']}: {o['cause']}"
 
 
+def failure_log(lib, pkg):
+    """Where to read why `pkg` did not install: its install log for the
+    states that write one, for dependency-failed the log of the package
+    that blocked it (pkglib never ran this one's install)."""
+    o, via = lib.outcomes().get(pkg), None
+    while o and o["state"] == "dependency-failed" and o.get("blocked_by"):
+        via = o["blocked_by"][0]
+        o = lib.outcomes().get(via)
+    where = f"blocked by {via}, " if via else ""
+    if o is None:
+        return f"{where}not built: no log"
+    if (o["cause"] or "").startswith("fetch:"):
+        return f"{where}no log: the download failed"
+    if o["state"] in ("install-failed", "timeout"):
+        return f"{where}log: {lib.log(via or pkg)}"
+    return f"{where}no log"
+
+
 # ------------------------------------------------------------------- workers
 
 # Tests run without a network, with a working loopback: the results must not
@@ -1364,7 +1382,7 @@ def cmd_show(a):
     lib = built.path
     broken = install_state(built, a.package)
     if broken:
-        die(f"robigo cannot install {a.package}: {broken} (log: {built.log(a.package)})")
+        die(f"robigo cannot install {a.package}: {broken} ({failure_log(built, a.package)})")
     check_hosts({a.package: sel[a.package]})
     exp, exp_files = read_expected(a.package, group)
     limits = {f: d["seconds"] for f, d in exp_files.items()}
