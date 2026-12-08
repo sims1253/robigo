@@ -671,7 +671,7 @@ pub(crate) fn compile_closure_routed_in_frame(cx: &mut Cx, op: Root<'_>, frame: 
     compile_closure_routed_inner(cx, op, true, frame)
 }
 
-/// Like [`compile_closure_routed`], but refuses to force any promise or run
+/// Like [`compile_closure_routed_in_frame`], but refuses to force any promise or run
 /// any constant-fold evaluation in R (`allow_r_code = false`), for pre-context
 /// first-call JIT compilation (#1110).
 pub(crate) fn compile_closure_routed_no_r_code(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
@@ -735,7 +735,7 @@ fn compile_closure_routed_inner(
 }
 
 /// [`compile_top_loop`]'s compile under `ROBIGO_RT_COMPILER=auto`, routed
-/// as [`compile_closure_routed`] is.
+/// as [`compile_closure_routed_in_frame`] is.
 // R: eval.c:R_compileExpr; cmp.R:tryCompile, compile
 fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Routed> {
     attempt_routed(cx, |cx| {
