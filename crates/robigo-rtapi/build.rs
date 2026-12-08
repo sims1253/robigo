@@ -24,8 +24,10 @@ fn main() {
     println!("cargo:rerun-if-changed={layout}/robigo_layout.h");
     // for the tests that compile C against robigo's headers
     println!("cargo:rustc-env=ROBIGO_LAYOUT_INCLUDE={layout}");
+    let stubs = libr_stubs();
     cc::Build::new()
         .file("src/api.c")
+        .file(&stubs)
         .include("../robigo-rtcore/include")
         .include(&layout)
         .flag_if_supported("-std=gnu11")
@@ -60,6 +62,72 @@ fn main() {
             "cargo:warning=robigo-rtapi: no flag to export the C API from executables on this target; packages will not load"
         ),
     }
+}
+
+/// `libr_stubs.c` in OUT_DIR: a "not implemented yet" stub for every
+/// function GNU R 4.6.2's libR offers packages (`tests/capi/libr-4.6.tsv`:
+/// a row of kind function that an installed header declares and no other
+/// track owns), so that a package using one that robigo has not ported loads
+/// and fails at the call, with robigo's message, not at `dyn.load` with an
+/// undefined symbol. Each name is a weak alias of its stub
+/// (`robigo_libr_stub_NAME`): a real export of that name, Rust or `api.c`,
+/// is a strong definition and replaces it at link time. `robigo_libr_stubs`
+/// lists them all ({name, stub}), which keeps them linked
+/// (`robigo_rtapi::libr_stubs`) and lets the tests tell a stub from a port.
+/// No header is included: a stub's type is never the declared one, and no
+/// caller in robigo sees it.
+fn libr_stubs() -> std::path::PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
+    let table = std::path::Path::new(&manifest).join("../../tests/capi/libr-4.6.tsv");
+    println!("cargo:rerun-if-changed={}", table.display());
+    let text = std::fs::read_to_string(&table)
+        .unwrap_or_else(|e| panic!("robigo-rtapi: {}: {e} (scripts/capi-census.py libr writes it)", table.display()));
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let head: Vec<&str> = lines.next().expect("robigo-rtapi: libr-4.6.tsv has no column header").split('\t').collect();
+    let col = |name: &str| {
+        head.iter()
+            .position(|h| *h == name)
+            .unwrap_or_else(|| panic!("robigo-rtapi: libr-4.6.tsv has no column {name}"))
+    };
+    let (sym, kind, header, owner) = (col("symbol"), col("kind"), col("header"), col("owner"));
+    let mut names = Vec::new();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        assert!(f.len() == head.len(), "robigo-rtapi: libr-4.6.tsv: {line:?} has {} columns", f.len());
+        if f[kind] == "function" && !f[header].is_empty() && f[owner].is_empty() {
+            let n = f[sym];
+            assert!(
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "robigo-rtapi: libr-4.6.tsv: {n:?} is not a C name"
+            );
+            names.push(n);
+        }
+    }
+    let mut c = String::from(
+        "/* Written by robigo-rtapi's build.rs from tests/capi/libr-4.6.tsv: do not edit. */\n\
+         #include <stddef.h>\n\
+         __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what);\n\
+         struct robigo_libr_stub { const char *name; void (*stub)(void); };\n",
+    );
+    for n in &names {
+        c.push_str(&format!(
+            "void robigo_libr_stub_{n}(void) {{ robigo_rtapi_not_yet(\"{n}\"); }}\n\
+             #ifdef __ELF__\n\
+             void {n}(void) __attribute__((weak, alias(\"robigo_libr_stub_{n}\")));\n\
+             #else\n\
+             __attribute__((weak)) void {n}(void) {{ robigo_rtapi_not_yet(\"{n}\"); }}\n\
+             #endif\n"
+        ));
+    }
+    c.push_str("const struct robigo_libr_stub robigo_libr_stubs[] = {\n");
+    for n in &names {
+        c.push_str(&format!("    {{\"{n}\", robigo_libr_stub_{n}}},\n"));
+    }
+    c.push_str(&format!("}};\nconst size_t robigo_libr_stubs_len = {};\n", names.len()));
+    let out =
+        std::path::Path::new(&std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR")).join("libr_stubs.c");
+    std::fs::write(&out, c).unwrap_or_else(|e| panic!("robigo-rtapi: {}: {e}", out.display()));
+    out
 }
 
 fn build_id(sha: Option<&str>) {

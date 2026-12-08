@@ -587,7 +587,7 @@ exports! {
         Rf_nextDevice Rf_prevDevice GEgetDevice GEfreeDD R_GE_checkVersionOrDie GEdirtyDevice GErecording
         GEMode GENewPage GESetClip GECircle GELine GERect GEPolygon GEPolyline GEPath GERaster GECap
         GEStrWidth GEStrHeight GEText GESymbol R_GE_rasterInterpolate
-        GEExpressionWidth GEExpressionHeight GEMathText;
+        GEExpressionWidth GEExpressionHeight GEMathText GEExpressionMetric GEStrMetric GEGlyph GEdeviceDirty;
     (entry 0), true => R_CheckDeviceAvailable GEcreateDD GEcurrentDevice;
     (entry 1), true => GEcreateDevDesc Rf_selectDevice Rf_killDevice GEkillDevice Rf_NewFrameConfirm
         GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget GE_LTYget GEstring_to_pch
@@ -642,6 +642,7 @@ pub fn install(cx: &mut Cx) {
         R_NilValue.store(cx.nil().sexp().as_ptr().cast(), std::sync::atomic::Ordering::Release);
     });
     std::hint::black_box(EXPORTS.as_ptr());
+    std::hint::black_box(libr_stubs().as_ptr());
     std::hint::black_box([
         &R_NaReal as *const f64 as usize,
         &R_NaInt as *const i32 as usize,
@@ -672,6 +673,40 @@ pub fn install(cx: &mut Cx) {
     trycatch::install(cx);
     support::install(cx);
     graphics::state::install(cx);
+}
+
+/// One "not implemented yet" stub of a libR entry (build.rs's
+/// `libr_stubs.c`): its name, and the stub's address. The name resolves to
+/// the stub unless robigo exports a real function of that name.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LibrStub {
+    name: *const std::ffi::c_char,
+    pub stub: *const (),
+}
+
+// SAFETY: a static string and a function's address, both immutable.
+unsafe impl Sync for LibrStub {}
+
+impl LibrStub {
+    pub fn name(&self) -> &'static str {
+        // SAFETY: build.rs writes each name as a C string literal of a C name
+        // (ASCII), which lives as long as the program.
+        unsafe { std::ffi::CStr::from_ptr(self.name) }.to_str().expect("robigo-rtapi: a stub name is ASCII")
+    }
+}
+
+/// The stubs of the libR entries GNU R 4.6.2 offers packages
+/// (`tests/capi/libr-4.6.tsv`), one per function an installed header
+/// declares; [`install`] touches the table so that every stub is linked.
+pub fn libr_stubs() -> &'static [LibrStub] {
+    #[allow(clashing_extern_declarations)]
+    unsafe extern "C" {
+        static robigo_libr_stubs: [LibrStub; 0];
+        static robigo_libr_stubs_len: usize;
+    }
+    // SAFETY: a constant of libr_stubs.c, which has `n` entries.
+    unsafe { std::slice::from_raw_parts((&raw const robigo_libr_stubs).cast::<LibrStub>(), robigo_libr_stubs_len) }
 }
 
 /// The layout `api.c` was compiled with (the table of its
