@@ -697,6 +697,8 @@ jobs:
       # implemented yet" refusals, against the baseline (with its controls)
       - name: Builtin coverage drift
         run: python3 scripts/builtin-coverage.py --check dist/robigo | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: README counts against live binary
+        run: python3 scripts/readme-claims.py --robigo dist/robigo
       - uses: actions/upload-artifact@v7
         with:
           name: robigo
