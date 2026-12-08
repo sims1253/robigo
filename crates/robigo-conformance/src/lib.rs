@@ -661,9 +661,48 @@ pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
 /// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
 /// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
 /// so too).
+/// Ambient R start-up variables cleared before every conformance run and every
+/// host-oracle recording (`scripts/regen-expected.sh` keeps the same list,
+/// verified by `scripts/test-rt-ci.py`). A step or test that wants one of
+/// these variables (e.g. `R_ENABLE_JIT=0` in `rt_conformance_nojit`) sets it
+/// explicitly after calling [`command`].
+pub const STARTUP_VARS: &[&str] = &[
+    "R_HOME",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
+    "R_DEFAULT_PACKAGES",
+    "R_SCRIPT_DEFAULT_PACKAGES",
+    "R_HISTFILE",
+    "R_HISTSIZE",
+    "R_KEEP_PKG_SOURCE",
+    "R_DEFAULT_SAVE_VERSION",
+    "R_DEFAULT_SERIALIZE_VERSION",
+    "R_TRANSLATIONS",
+    "R_BATCH",
+    "R_TESTS",
+    "R_JIT_STRATEGY",
+    "R_ENABLE_JIT",
+    "R_MIN_JIT_SCORE",
+    "R_DISABLE_BYTECODE",
+    "R_COMPILE_PKGS",
+    "_R_COMPILE_PKGS_",
+    "R_COMPILER_OPTIMIZE",
+    "R_COMPILER_SUPPRESS_ALL",
+    "R_COMPILER_SUPPRESS_UNDEFINED",
+    "R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR",
+];
+
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
-    command.arg(script);
+    command.arg("--vanilla").arg(script);
+    for v in STARTUP_VARS {
+        command.env_remove(v);
+    }
     command.env("R_DEFAULT_PACKAGES", "NULL");
     command.env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("TZ", "UTC");
     command.env_remove("TZDIR");

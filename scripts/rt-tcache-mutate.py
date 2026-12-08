@@ -22,6 +22,7 @@ outcome.
 import argparse
 import os
 import random
+import re
 import resource
 import shutil
 import subprocess
@@ -137,10 +138,34 @@ def mutate_rehashed(data, table, rng):
     return bytes(b), kind + " rehashed"
 
 
-def swap_runs(runs, rng, tmp, home, env, cmd):
-    """--swap: swap two records of equal stored length that both have
-    entries, start, and require the start to see stale records (a miss for
-    each entry of the swapped records) and to end as a start ends."""
+def parse_stale_count(err):
+    """Return the integer `stale record N` from the last `translation cache:`
+    stats line in `err`, or None if the stats line or field is absent or malformed."""
+    lines = [l for l in err.splitlines() if l.startswith("translation cache: hit ")]
+    if not lines:
+        return None
+    for field in lines[-1].split(", "):
+        m = re.fullmatch(r"stale record (\d+)", field)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def non_negative_int(value):
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
+
+
+def swap_runs(runs, seed, tree, tmp, home, env, cmd, ref):
+    """--swap / --swap-runs: swap two records of equal stored length that both
+    have entries, start each swapped database both with the cache and without
+    it (each with its own fresh HOME and isolated R_HOME checkout so
+    filesystem writes do not leak between them, requiring identical exit status
+    and stdout), require at least one start to report a stale-record miss, and
+    verify the unswapped tree still matches the reference output afterward
+    (#1116)."""
     rdb = os.path.join(tmp, ".robigo", "rt-home-db", "library", "base", "R", "base.rdb")
     keys = start(cmd[:2] + ["-e", 'k <- readRDS(file.path(R.home(), "library/base/R/base.rdx"))$variables; '
                             'for (x in k) cat(x[1], x[2], "\\n")'],
@@ -158,32 +183,97 @@ def swap_runs(runs, rng, tmp, home, env, cmd):
     pairs = [(v[i], v[j], n) for n, v in by_len.items() for i in range(len(v)) for j in range(i + 1, len(v))]
     if not pairs:
         sys.exit("rt-tcache-mutate: no two keyed records of equal length to swap")
+    # Dedicated RNG stream shuffled once so --swap and --swap-runs replay
+    # identically for the same --seed and never repeat a pair.
+    swap_rng = random.Random(seed)
+    swap_rng.shuffle(pairs)
+    chosen = pairs[:runs]
+    # Snapshot the untouched tree inside `tmp` once so each uncached control
+    # starts from an identical, writable copy of the pristine database tree.
+    pristine_db = os.path.join(tmp, "pristine-rt-home-db")
+    shutil.copytree(tree, pristine_db, symlinks=True)
     orig = open(rdb, "rb").read()
-    stale_runs, bad = 0, []
-    for k in range(runs):
-        x, y, n = rng.choice(pairs)
-        b = bytearray(orig)
-        b[x:x + n], b[y:y + n] = orig[y:y + n], orig[x:x + n]
-        open(rdb, "wb").write(bytes(b))
-        try:
-            p = start(cmd, home, dict(env, ROBIGO_TRANSLATION_CACHE_STATS="1"))
-        except subprocess.TimeoutExpired:
-            bad.append((k, f"a hang ({START_LIMIT} s)"))
-            break
-        err = p.stderr.decode(errors="replace")
-        if p.returncode < 0 or p.returncode > 1 or "panicked" in err:
-            bad.append((k, f"exit {p.returncode}: {err[-300:]}"))
-        line = [l for l in err.splitlines() if l.startswith("translation cache: hit ")]
-        if line and " stale record 0" not in line[-1]:
-            stale_runs += 1
-    open(rdb, "wb").write(orig)
-    print(f"rt-tcache-mutate: {runs} starts with two records of base.rdb swapped ({len(pairs)} pairs to choose "
-          f"from): {stale_runs} saw stale records, crashed {len(bad)}")
+    outcomes = {"stale": 0, "clean": 0, "no stats": 0, "mismatch": 0, "crashed": 0}
+    bad = []
+    samples = []
+    try:
+        for k, (x, y, n) in enumerate(chosen):
+            b = bytearray(orig)
+            b[x:x + n], b[y:y + n] = orig[y:y + n], orig[x:x + n]
+            swapped = bytes(b)
+            open(rdb, "wb").write(swapped)
+            with (
+                tempfile.TemporaryDirectory(dir=tmp, prefix=f"swap-c-{k}-") as h_cached,
+                tempfile.TemporaryDirectory(dir=tmp, prefix=f"swap-u-{k}-") as u_root,
+            ):
+                # Give the uncached control its own writable R_HOME copy (not
+                # hardlinked, so in-place writes cannot mutate `pristine_db`
+                # across draws) and its own HOME.
+                u_db = os.path.join(u_root, ".robigo", "rt-home-db")
+                shutil.copytree(pristine_db, u_db, symlinks=True)
+                u_rdb = os.path.join(u_db, "library", "base", "R", "base.rdb")
+                open(u_rdb, "wb").write(swapped)
+                h_uncached = os.path.join(u_root, "home")
+                os.mkdir(h_uncached)
+                try:
+                    p = start(cmd, h_cached, dict(env, HOME=h_cached, ROBIGO_TRANSLATION_CACHE_STATS="1"))
+                    p_nocache = start(
+                        cmd,
+                        h_uncached,
+                        dict(env, HOME=h_uncached, ROBIGO_RT_CHECKOUT=u_root, ROBIGO_TRANSLATION_CACHE="0"),
+                    )
+                except subprocess.TimeoutExpired:
+                    outcomes["crashed"] += 1
+                    bad.append((k, f"swap ({x}, {y}, len {n}): a hang ({START_LIMIT} s)"))
+                    break
+            err = p.stderr.decode(errors="replace")
+            if len(samples) < 5:
+                samples.append((k, x, y, n, p.returncode, err[-200:]))
+            if p.returncode < 0 or p.returncode > 1 or "panicked" in err:
+                outcomes["crashed"] += 1
+                bad.append((k, f"swap ({x}, {y}, len {n}): exit {p.returncode}: {err[-300:]}"))
+                continue
+            if p.returncode != p_nocache.returncode or p.stdout != p_nocache.stdout:
+                outcomes["mismatch"] += 1
+                detail = (
+                    f"exit {p.returncode} != uncached exit {p_nocache.returncode}"
+                    if p.returncode != p_nocache.returncode
+                    else f"stdout differed (exit {p.returncode}): "
+                         f"cached={p.stdout[:120]!r} vs uncached={p_nocache.stdout[:120]!r}"
+                )
+                bad.append((k, f"swap ({x}, {y}, len {n}): {detail}; stderr: {err[-200:]}"))
+                continue
+            stale = parse_stale_count(err)
+            if stale is None:
+                outcomes["no stats"] += 1
+            elif stale > 0:
+                outcomes["stale"] += 1
+            else:
+                outcomes["clean"] += 1
+    finally:
+        open(rdb, "wb").write(orig)
+
+    # Verify no swapped start damaged the scratch tree copy (e.g. file.exists/file.remove swap).
+    try:
+        after = start(cmd, home, env)
+    except subprocess.TimeoutExpired:
+        bad.append((-1, f"post-swap unswapped check timed out ({START_LIMIT} s)"))
+    else:
+        if after.returncode != 0 or after.stdout != ref.stdout:
+            bad.append((-1, f"post-swap unswapped check failed (exit {after.returncode}): "
+                            f"stdout={after.stdout[:120]!r}, stderr={after.stderr.decode(errors='replace')[-200:]!r}"))
+
+    summary = ", ".join(f"{k} {v}" for k, v in outcomes.items())
+    print(f"rt-tcache-mutate: {len(chosen)} starts with two records of base.rdb swapped "
+          f"({len(pairs)} pairs, seed {seed}): {summary}")
     for k, why in bad[:5]:
         print(f"  run {k}: {why}")
-    if stale_runs == 0:
+    if not bad and outcomes["stale"] == 0:
         print("  no start saw a stale record: the swap reached no record a start fetches (raise --runs)")
-    return 1 if bad or stale_runs == 0 else 0
+    if bad or outcomes["stale"] == 0:
+        for k, x, y, n, rc, tail in samples:
+            print(f"  sample {k} ({x}, {y}, len {n}, exit {rc}): {tail!r}")
+    return 1 if bad or outcomes["stale"] == 0 else 0
 
 
 def refused_entry(tmp, home, env, cmd, ref):
@@ -274,9 +364,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--robigo-rt", required=True)
     ap.add_argument("--pkg", action="append", help="the package whose cache is damaged (again for more; default base)")
-    ap.add_argument("--runs", type=int, default=200, help="damaged starts per package")
+    ap.add_argument("--runs", type=non_negative_int, default=200, help="damaged starts per package")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--swap-runs", type=int, default=0,
+    ap.add_argument("--swap-runs", type=non_negative_int, default=0,
                     help="then this many starts with two records of the same stored length swapped in the copy's "
                          "base.rdb, the cache as it is (each key position then holds another, well-formed "
                          "function): every entry for them must miss as a stale record, never run")
@@ -314,7 +404,7 @@ def main():
             sys.exit(f"rt-tcache-mutate: the unmutated start does not use the cache (rebuild the tree with this "
                      f"binary: scripts/rt-home-db.sh): {hit[-1] if hit else stats[-300:]}")
         if a.swap:
-            return swap_runs(a.runs, rng, tmp, home, env, cmd)
+            return swap_runs(a.runs, a.seed, tree, tmp, home, env, cmd, ref)
         status = refused_entry(tmp, home, env, cmd, ref)
         if status:
             return status
@@ -323,7 +413,7 @@ def main():
             if status:
                 return status
         if a.swap_runs:
-            status |= swap_runs(a.swap_runs, rng, tmp, home, env, cmd)
+            status |= swap_runs(a.swap_runs, a.seed, tree, tmp, home, env, cmd, ref)
         return status
 
 
