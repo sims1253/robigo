@@ -769,6 +769,8 @@ class RtCi(unittest.TestCase):
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
         ".github/workflows/ci.yml": "rt-ci's shards; perf-rt boots --trees dist/rt-trees.tar",
+        ".github/workflows/platforms.yml": "suite full: rt-ci's plans (their trees), and the corpora's binary "
+                                           "boots dist/rt-trees.tar (rt-startup.py --pack-trees), as ci.yml's build",
         ".github/workflows/nightly.yml": "builds .robigo/rt-home-db with scripts/rt-home-db.sh --robigo-rt and stages lib/robigo beside bin/robigo",
     }
 
@@ -949,10 +951,13 @@ class RtCi(unittest.TestCase):
         # failure's status)
         import contextlib, io
         from unittest import mock
-        plan = [("a", {}, ["true"]), ("b", {}, ["false"]), ("c", {}, ["true"]), ("d", {}, ["fail3"])]
-        codes = {"true": 0, "false": 1, "fail3": 3}
+        # (d's program does not exist: an earlier step did not build it)
+        plan = [("a", {}, ["true"]), ("b", {}, ["false"]), ("c", {}, ["true"]), ("d", {}, ["missing"])]
+        codes = {"true": 0, "false": 1}
 
         def run(cmd, **_kw):
+            if cmd[0] not in codes:
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
             return mock.Mock(returncode=codes[cmd[0]])
 
         for keep_going, status, ran in ((False, 1, ["a", "b"]), (True, 1, ["a", "b", "c", "d"])):
