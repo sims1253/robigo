@@ -221,7 +221,7 @@ fn the_variable_names_the_stream() {
 
 /// api.c's unwind tables let no C++ exception cross its frames: one thrown
 /// by the package code api.c calls (R_withCallingErrorHandler's body,
-/// R_UnwindProtect's cleanup) ends in std::terminate at barrier.c's frame,
+/// R_UnwindProtect's cleanup, R_mapAttrib's FUN) ends in std::terminate at barrier.c's frame,
 /// even under a package `catch` (without the barrier that catch takes it,
 /// past robigo's handler stack); a package's own throw and catch, and an R
 /// error through R_UnwindProtect, are unaffected. With traces on or off.
@@ -233,8 +233,9 @@ fn cxx_exceptions_stop_at_the_barrier() {
         assert_eq!(String::from_utf8_lossy(&r.stdout), "[1] 3\n", "{trace:?}");
         let r = run_expr(&so, "cat(tryCatch(.Call(\"nx_unwind_error\"), error = conditionMessage), \"\\n\")", trace);
         assert_eq!(String::from_utf8_lossy(&r.stdout), "an R error under R_UnwindProtect \n", "{trace:?}");
-        for f in ["nx_body_throws", "nx_cleanup_throws"] {
-            let r = run_expr(&so, &format!("print(.Call(\"{f}\"))"), trace);
+        for (f, args) in [("nx_body_throws", ""), ("nx_cleanup_throws", ""), ("nx_map_throws", ", structure(1, a = 2)")]
+        {
+            let r = run_expr(&so, &format!("print(.Call(\"{f}\"{args}))"), trace);
             let err = String::from_utf8_lossy(&r.stderr);
             assert_eq!(r.signal, Some(libc::SIGABRT), "{f}, {trace:?}: {err}");
             assert!(err.contains("terminate called after throwing an instance of 'int'"), "{f}, {trace:?}: {err}");

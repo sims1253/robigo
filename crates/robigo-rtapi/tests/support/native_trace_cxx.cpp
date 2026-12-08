@@ -44,3 +44,14 @@ extern "C" SEXP nx_cleanup_throws(void)
         return Rf_ScalarInteger(i);
     }
 }
+
+static SEXP map_throw(SEXP, SEXP, void *) { throw 9; }
+
+extern "C" SEXP nx_map_throws(SEXP x)
+{
+    try {
+        return R_mapAttrib(x, map_throw, nullptr);
+    } catch (int i) {
+        return Rf_ScalarInteger(i);
+    }
+}

@@ -4,7 +4,9 @@
  * package code that called the API (src/native_trace); a C++ exception
  * thrown by the package code called here must still not cross api.c's
  * frames into the package's caller, past robigo's state (R_UnwindProtect's
- * continuation, R_withCallingErrorHandler's handler stack). libgcc's search
+ * continuation, R_withCallingErrorHandler's handler stack, R_mapAttrib's
+ * protections). These are all of api.c's indirect calls: `objdump -d` of
+ * its object shows no `call *` outside this file. libgcc's search
  * stops at a frame without tables, so it ends in std::terminate here, as
  * it ended at api.c's own frames before they had tables.
  *
@@ -25,4 +27,11 @@ void robigo_rtapi_barrier_cleanup(void (*f)(void *, int), void *data, int jump)
 {
     f(data, jump);
     __asm__ volatile("" : : : "memory");
+}
+
+SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data)
+{
+    SEXP r = f(tag, attr, data);
+    __asm__ volatile("" : "+r"(r) : : "memory");
+    return r;
 }
