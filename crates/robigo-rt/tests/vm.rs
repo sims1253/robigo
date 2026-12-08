@@ -322,6 +322,11 @@ fn for_loop_over_list_does_not_saturate_element_refcnt() {
     r.val("l <- list(f); for (e in l) NULL; l[[1]] <- 0; e <- 0");
     r.val("invisible(.Internal(\"comment<-\"(f, \"written in place\")))");
     r.val("invisible(.Internal(\"comment<-\"(g, \"written in place\")))");
-    assert_eq!(r.val(".Internal(comment(f))"), Val::Str(vec!["written in place".into()]));
-    assert_eq!(r.val(".Internal(comment(g))"), Val::Str(vec!["written in place".into()]));
+    let want = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") {
+        Val::Null
+    } else {
+        Val::Str(vec!["written in place".into()])
+    };
+    assert_eq!(r.val(".Internal(comment(f))"), want);
+    assert_eq!(r.val(".Internal(comment(g))"), want);
 }
