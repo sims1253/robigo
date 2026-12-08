@@ -251,7 +251,7 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::Resume => {
                 if i.e == NO_CONST {
                     reg(i.a) && i.b == 0 && (i.c == 0 || i.c == 1) && tgt(i.target())
-                } else if i.c == 2 {
+                } else if i.c == 2 || i.c == 3 {
                     i.a == 0 && (i.b == 0 || i.b == 1) && k(i.e) && tgt(i.target())
                 } else {
                     reg(i.a)
@@ -261,12 +261,7 @@ fn check(b: &Built) -> Result<(), Malformed> {
                         && tgt(i.target())
                 }
             }
-            Op::LoopResume => {
-                ((i.c == NO_CONST && i.a == 0) || reg(i.a))
-                    && k(i.e)
-                    && (i.c == NO_CONST || (k(i.c) && k(i.b)))
-                    && tgt(i.target() + 1)
-            }
+            Op::LoopResume => reg(i.a) && k(i.e) && (i.c == NO_CONST || (k(i.c) && k(i.b))) && tgt(i.target() + 1),
             Op::Switch => {
                 if !(reg(i.b) && k(i.e) && k(i.c) && i.f >= 1) {
                     false
@@ -442,7 +437,22 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
         Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
         Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
         Op::ErrorCall => is(i.f, &[CHARSXP]),
-        Op::Resume => i.e == NO_CONST || i.c == 2 || is(i.e, &[LANGSXP, LISTSXP]),
+        Op::Resume => {
+            if i.e == NO_CONST {
+                true
+            } else if i.c == 2 || i.c == 3 {
+                i.b == 0 || is(i.e, &[LANGSXP, LISTSXP])
+            } else if i.c == 4 || i.c == 5 {
+                is(i.e, &[LANGSXP, LISTSXP]) && {
+                    // SAFETY: checked cons cell just above; its car is `prev`.
+                    let prev = unsafe { k(i.e).unwrap().car() };
+                    // SAFETY: as above.
+                    matches!(unsafe { prev.typ() }, LANGSXP | LISTSXP)
+                }
+            } else {
+                is(i.e, &[LANGSXP, LISTSXP])
+            }
+        }
         Op::BaseGuard => {
             call(i.e, 0) && {
                 // SAFETY: a call, checked above.
@@ -472,7 +482,7 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
 /// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
 fn check_cfg(b: &Built) -> Result<(), Malformed> {
     use crate::compile::FOR_STATE;
-    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RegState {
@@ -482,39 +492,94 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         Srcref,
     }
 
+    // Ops that cannot evaluate R code and therefore cannot signal `NEXT`/`BREAK`
+    // into an enclosing `Op::Loop`'s `loop_region`.
+    let may_signal_loop = |op: Op| {
+        !matches!(
+            op,
+            Op::Nop
+                | Op::LdConst
+                | Op::LdScalar
+                | Op::Quote
+                | Op::Jmp
+                | Op::BackJmp
+                | Op::BrFalse
+                | Op::Return
+                | Op::Ret
+                | Op::Loop
+                | Op::LoopEnd
+                | Op::ForDone
+                | Op::Clear
+                | Op::ClearRange
+                | Op::Move
+                | Op::PpSave
+                | Op::PpCheck
+                | Op::PpRestore
+                | Op::SetVis
+                | Op::SetSrcref
+                | Op::BreakJump
+                | Op::ErrorCall
+        )
+    };
+
     let n = b.ins.len();
     let nregs = b.nregs as usize;
     let slots = nregs - R_FIRST as usize;
     let bad = |at: usize, why: &'static str| Err(Malformed { at, why });
     let idx = |r: u16| (r - R_FIRST) as usize;
 
+    let mut loops: Vec<usize> = Vec::new();
+    let mut loop_id: Vec<Option<usize>> = vec![None; n];
+    for (pc, ins) in b.ins.iter().enumerate() {
+        if ins.op == Op::Loop {
+            loop_id[pc] = Some(loops.len());
+            loops.push(pc);
+        }
+    }
+    let nloops = loops.len();
+
     let mut in_st: Vec<Option<Vec<RegState>>> = vec![None; n];
+    let mut in_loops: Vec<Vec<bool>> = vec![vec![false; nloops]; n];
     let mut work: Vec<usize> = Vec::with_capacity(n);
     in_st[0] = Some(vec![RegState::Any; slots]);
     work.push(0);
 
-    let edge =
-        |to: usize, st: &[RegState], in_st: &mut [Option<Vec<RegState>>], work: &mut Vec<usize>| match &mut in_st[to] {
+    let edge = |to: usize,
+                st: &[RegState],
+                act_loops: &[bool],
+                in_st: &mut [Option<Vec<RegState>>],
+                in_loops: &mut [Vec<bool>],
+                work: &mut Vec<usize>| {
+        let mut changed = false;
+        match &mut in_st[to] {
             None => {
                 in_st[to] = Some(st.to_vec());
-                work.push(to);
+                changed = true;
             }
             Some(cur) => {
-                let mut changed = false;
                 for (c, &s) in cur.iter_mut().zip(st) {
                     if *c != s && *c != RegState::Any {
                         *c = RegState::Any;
                         changed = true;
                     }
                 }
-                if changed {
-                    work.push(to);
-                }
             }
-        };
+        }
+        for (c, &l) in in_loops[to].iter_mut().zip(act_loops) {
+            if l && !*c {
+                *c = true;
+                changed = true;
+            }
+        }
+        if changed {
+            work.push(to);
+        }
+    };
 
     while let Some(at) = work.pop() {
-        let mut st = in_st[at].clone().unwrap();
+        let st_before = in_st[at].clone().unwrap();
+        let active = in_loops[at].clone();
+        let mut st = st_before.clone();
         let i = &b.ins[at];
 
         // 1. Check stateful register preconditions.
@@ -535,6 +600,43 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 return bad(at, "SetSrcref restore register not initialized by SetSrcref save");
             }
             _ => {}
+        }
+
+        // 1b. Propagate dynamic exits/re-entries into enclosing `Op::Loop`s.
+        if nloops > 0 {
+            for (k, &lp) in loops.iter().enumerate() {
+                if !active[k] {
+                    continue;
+                }
+                let end = b.ins[lp].target();
+                let regs = b.ins[lp].a as usize;
+                let outer = in_loops[lp].clone();
+                if matches!(i.op, Op::LoopEnd | Op::Ret) {
+                    // `loop_region` returns without clearing `regs..nregs` and resumes at `end + 1`.
+                    edge(end + 1, &st_before, &outer, &mut in_st, &mut in_loops, &mut work);
+                } else if i.op == Op::BreakJump {
+                    let mut st_clr = st_before.clone();
+                    for r in regs..nregs {
+                        st_clr[r - R_FIRST as usize] = RegState::Any;
+                    }
+                    if i.g == 2 {
+                        edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                    } else {
+                        let mut reenter = outer;
+                        reenter[k] = true;
+                        edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
+                    }
+                } else if may_signal_loop(i.op) {
+                    let mut st_clr = st_before.clone();
+                    for r in regs..nregs {
+                        st_clr[r - R_FIRST as usize] = RegState::Any;
+                    }
+                    let mut reenter = outer.clone();
+                    reenter[k] = true;
+                    edge(lp + 1, &st_clr, &reenter, &mut in_st, &mut in_loops, &mut work);
+                    edge(end + 1, &st_clr, &outer, &mut in_st, &mut in_loops, &mut work);
+                }
+            }
         }
 
         // 2. Apply register writes/clears.
@@ -632,10 +734,16 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
             | Op::Dollar => {
                 st[idx(i.a)] = RegState::Any;
             }
-            Op::Resume | Op::LoopResume => {
+            Op::Resume => {
                 if i.a >= R_FIRST {
                     st[idx(i.a)] = RegState::Any;
                 }
+                if i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG {
+                    st[idx(i.b)] = RegState::Any;
+                }
+            }
+            Op::LoopResume => {
+                st[idx(i.a)] = RegState::Any;
             }
             Op::SpecialFn => {
                 if i.a != NO_REG {
@@ -661,44 +769,42 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         // 3. Propagate to CFG successors.
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
-            Op::Jmp | Op::BackJmp => edge(i.target(), &st, &mut in_st, &mut work),
+            Op::Jmp | Op::BackJmp => edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work),
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
                 // SAFETY: checked NILSXP or STRSXP above.
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
-                    edge(j, &st, &mut in_st, &mut work);
+                    edge(j, &st, &active, &mut in_st, &mut in_loops, &mut work);
                 }
             }
             Op::Guard => {
                 // Jump taken: `i.a` was NOT written.
-                edge(i.target(), &st, &mut in_st, &mut work);
+                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                 if i.a != 0 {
                     st[idx(i.a)] = RegState::PpSaved;
                 }
-                edge(at + 1, &st, &mut in_st, &mut work);
+                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
             }
             Op::Loop => {
-                // Enter loop body with current state.
-                edge(at + 1, &st, &mut in_st, &mut work);
-                // After loop exits: `loop_region` may have cleared `i.a..nregs`.
-                for r in i.a as usize..nregs {
-                    st[r - R_FIRST as usize] = RegState::Any;
-                }
-                edge(i.target() + 1, &st, &mut in_st, &mut work);
+                // Enter loop body with this loop active. Exits to `end + 1`
+                // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
+                let mut body_loops = active;
+                body_loops[loop_id[at].unwrap()] = true;
+                edge(at + 1, &st, &body_loops, &mut in_st, &mut in_loops, &mut work);
             }
             Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
-                edge(i.target(), &st, &mut in_st, &mut work);
-                edge(at + 1, &st, &mut in_st, &mut work);
+                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
             }
             Op::LoopResume => {
-                edge(i.target(), &st, &mut in_st, &mut work);
-                edge(i.target() + 1, &st, &mut in_st, &mut work);
-                edge(at + 1, &st, &mut in_st, &mut work);
+                edge(i.target(), &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(i.target() + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
+                edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work);
             }
-            _ => edge(at + 1, &st, &mut in_st, &mut work),
+            _ => edge(at + 1, &st, &active, &mut in_st, &mut in_loops, &mut work),
         }
     }
     Ok(())
@@ -1527,5 +1633,36 @@ mod tests {
         bad_lp.a = r;
         bad_lp.set_target(1);
         assert_eq!(why(built(vec![bad_lp, Ins::new(Op::Nop), ret], r + 1, 0)), Some("an operand out of range"));
+
+        // Clobbering a pre-loop stateful register (`< Op::Loop.a`) inside the loop
+        // body must invalidate it at `end + 1` on LoopEnd, BreakJump, and Ret.
+        let mut lp = Ins::new(Op::Loop);
+        lp.a = r + 1;
+        lp.set_target(3);
+        let clr = ins(Op::Clear, r, 0, 0);
+        assert_eq!(
+            why(built(vec![save, lp, clr, Ins::new(Op::LoopEnd), restore, ret], r + 2, 0)),
+            Some("SetSrcref restore register not initialized by SetSrcref save")
+        );
+        let mut brk = Ins::new(Op::BreakJump);
+        brk.g = 2;
+        lp.set_target(4);
+        assert_eq!(
+            why(built(vec![save, lp, clr, brk, Ins::new(Op::LoopEnd), restore, ret], r + 2, 0)),
+            Some("SetSrcref restore register not initialized by SetSrcref save")
+        );
+        lp.set_target(4);
+        assert_eq!(
+            why(built(vec![save, lp, clr, ret, Ins::new(Op::LoopEnd), restore, ret], r + 2, 0)),
+            Some("SetSrcref restore register not initialized by SetSrcref save")
+        );
+
+        // Op::LoopResume targeting fixed register R_ENV (0) is refused.
+        let mut lr = Ins::new(Op::LoopResume);
+        lr.a = 0;
+        lr.c = crate::ir::NO_CONST;
+        lr.e = FIRST_CONST as u16;
+        lr.set_target(0);
+        assert_eq!(why(built(vec![lr, ret], r + 1, 1)), Some("an operand out of range"));
     }
 }
