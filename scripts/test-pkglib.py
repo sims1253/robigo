@@ -2,8 +2,10 @@
 """Unit tests of scripts/pkglib.py, with a fake engine: a script that stands
 in for `R CMD INSTALL` and `R -e 'loadNamespace(...)'` and does what marker
 files in each package's source tell it to (FAIL, HANG, LOADFAIL, CRASH)."""
+import http.client
 import http.server
 import io
+import json
 import os
 import stat
 import tarfile
@@ -209,8 +211,14 @@ class Complete(Fixture):
         def dies(name):
             raise KeyboardInterrupt  # (a cancelled job, an OOM kill: build never returns)
         again._install = dies
+        # (b's outcome lost: the stamped library has work again, not fresh)
+        with open(os.path.join(again.path, ".pkglib", "outcomes.json")) as f:
+            o = json.load(f)
+        del o["b"]
+        with open(os.path.join(again.path, ".pkglib", "outcomes.json"), "w") as f:
+            json.dump(o, f)
         with self.assertRaises(KeyboardInterrupt):
-            again.build(fresh=True, progress=lambda m: None)
+            again.build(progress=lambda m: None)
         self.assertFalse(self.stamp(again))
 
     def test_a_named_build_is_not_the_whole_library(self):
@@ -224,8 +232,9 @@ class Complete(Fixture):
 
 class Mirror(http.server.BaseHTTPRequestHandler):
     """Serves `files` ({path: bytes}); a path in `cut` sends a tenth of its
-    body and closes (a mirror that drops the connection mid-transfer)."""
-    files, cut = {}, set()
+    body and closes (a mirror that drops the connection mid-transfer), `cut`
+    times (default every time)."""
+    files, cut = {}, {}
 
     def do_GET(self):
         body = self.files.get(self.path)
@@ -235,7 +244,10 @@ class Mirror(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body[:len(body) // 10] if self.path in self.cut else body)
+        left = self.cut.get(self.path, 0)
+        if left:
+            self.cut[self.path] = left - 1
+        self.wfile.write(body[:len(body) // 10] if left else body)
 
     def log_message(self, *args):
         pass
@@ -244,7 +256,7 @@ class Mirror(http.server.BaseHTTPRequestHandler):
 class Download(Fixture):
     def setUp(self):
         super().setUp()
-        Mirror.files, Mirror.cut = {}, set()
+        Mirror.files, Mirror.cut = {}, {}
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mirror)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.sleep, pkglib.time.sleep = pkglib.time.sleep, lambda s: None  # (fetch's back-off)
@@ -268,7 +280,7 @@ class Download(Fixture):
 
     def test_a_transfer_cut_mid_body_is_a_fetch_outcome_not_a_traceback(self):
         pin = self.served("a")
-        Mirror.cut.add("/a.tar.gz")
+        Mirror.cut["/a.tar.gz"] = 99
         out = self.library([pin]).build(progress=lambda m: None)
         self.assertEqual(out["a"]["state"], "install-failed")
         self.assertTrue(out["a"]["cause"].startswith("fetch:"), out["a"]["cause"])
@@ -287,6 +299,23 @@ class Download(Fixture):
         self.assertEqual({n: o["state"] for n, o in out.items()},
                          {"a": "installed", "b": "installed", "x": "installed"})
         self.assertEqual(sorted(self.installs()), ["a", "b", "x"])
+
+    def test_a_cut_transfer_is_retried(self):
+        pin = self.served("a")
+        Mirror.cut["/a.tar.gz"] = 1
+        out = self.library([pin]).build(progress=lambda m: None)
+        self.assertEqual(out["a"]["state"], "installed")
+
+    def test_a_cut_transfer_at_install_is_a_fetch_outcome(self):
+        # (after the scheduler read the DESCRIPTIONs: _install's own fetch)
+        lib = self.library([self.served("a")])
+        lib.deps("a")
+
+        def cut(name):
+            raise http.client.IncompleteRead(b"", 10)
+        lib.tarball = cut
+        out = lib.build(progress=lambda m: None)
+        self.assertTrue(out["a"]["cause"].startswith("fetch:"), out["a"]["cause"])
 
     def dead(self):
         x = self.served("x")
