@@ -509,8 +509,8 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     if c > 1023 {
-        poll(cx)?;
         cx.bc_evalcount().set(0);
+        poll(cx)?;
         return Ok(true);
     }
     Ok(false)
@@ -529,16 +529,16 @@ pub fn bc_tick_backjmp(
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
-    // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
-    // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
-    // 1024. Checking `c > 1023` also preserves overdue polls after an erroring
-    // `poll(cx)?` leaves `bc_evalcount` >= 1024.
-    let enter = match jit_state {
-        crate::ir::BACKJMP_HOT => true,
-        crate::ir::BACKJMP_REJECTED => c > 1023,
-        _ => c > 1023 || (c & cx.native_loop_mask()) == 0,
-    };
-    if enter {
+    // Branchless mask from `jit_state` (`BACKJMP_DEFAULT = 0`, `BACKJMP_HOT = 1`,
+    // `BACKJMP_REJECTED = 2`):
+    // - DEFAULT  -> `native_loop_mask()` (`(1 << k) - 1`, `k <= 10`)
+    // - HOT      -> `0` (always enter slow path)
+    // - REJECTED -> `1023` (poll every 1024 ticks, never probe JIT)
+    // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
+    // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
+    let st = jit_state as i32;
+    let mask = (cx.native_loop_mask() | ((st >> 1) * 1023)) & -((st & 1) ^ 1);
+    if (c & mask) == 0 {
         return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_state)?, true));
     }
     Ok((tgt, false))
@@ -554,13 +554,11 @@ fn bc_tick_backjmp_slow(
     backjmp_pc: usize,
     jit_state: u16,
 ) -> RResult<usize> {
-    // The fast path's `c > 1023` check keeps `poll` reachable on every path
-    // so hot loops stay interruptible on SIGINT.
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
     if c > 1023 {
-        poll(cx)?;
         cx.bc_evalcount().set(0);
+        poll(cx)?;
     }
     if jit_state == crate::ir::BACKJMP_REJECTED {
         return Ok(tgt);

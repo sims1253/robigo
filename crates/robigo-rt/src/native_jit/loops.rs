@@ -325,7 +325,6 @@ fn enter_loop(
             Some(LoopEntry::Compiled(cl)) => {
                 // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
                 if cl.deopts > 16 && cl.deopts > cl.entries / 2 {
-                    patch_backjmp_hot(v, end, false);
                     crate::prims::state(cx).native_hot.reject(hot_key);
                     mark_loop_rejected(act, v, end);
                     return Ok(None);
