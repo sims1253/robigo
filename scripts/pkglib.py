@@ -319,7 +319,7 @@ class Library:
     def __init__(self, engine, pins, cache):
         self.engine, self.pins, self.cache = engine, dict(pins), cache
         self._lock = threading.Lock()
-        self._deps = {}
+        self._deps, self._unfetched = {}, {}
 
     # (on first use: reading the pins' dependencies needs no engine)
     @functools.cached_property
@@ -355,9 +355,18 @@ class Library:
             return parse_description(member.read().decode("utf8", "replace"))
 
     def deps(self, name):
-        """The pinned hard dependencies of `name` (base packages left out)."""
+        """The pinned hard dependencies of `name` (base packages left out).
+        A download that failed raises again without a second attempt: one
+        try per pin and Library, the build's."""
         if name not in self._deps:
-            self._deps[name] = sorted(d for d in depends(self.description(name)) if d in self.pins)
+            if name in self._unfetched:
+                raise self._unfetched[name]
+            try:
+                fields = self.description(name)
+            except FETCH_ERRORS as e:
+                self._unfetched[name] = e
+                raise
+            self._deps[name] = sorted(d for d in depends(fields) if d in self.pins)
         return self._deps[name]
 
     def closure(self, names=None, unfetched=None):
@@ -558,17 +567,21 @@ class Library:
         with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
             return dict(ex.map(one, names))
 
-    def triage(self, loads=None):
-        """{package: {"state", "cause", "deps"}} over the built closure:
-        the install outcome, or for an installed package its load outcome."""
-        out = {}
-        for n, o in self.outcomes().items():
-            if n not in self.pins:
+    def triage(self, loads=None, names=None):
+        """{package: {"state", "cause", "deps"}} over the built closure (of
+        `names`, default every pin): the install outcome, or for an
+        installed package its load outcome. `deps` is None for a package
+        whose tarball could not be fetched (no DESCRIPTION to read)."""
+        unfetched = {}
+        order = self.closure(names, unfetched)
+        have, out = self.outcomes(), {}
+        for n in order:
+            if n not in have:
                 continue
-            row = dict(o)
-            if o["state"] == "installed" and loads and n in loads:
+            row = dict(have[n])
+            if row["state"] == "installed" and loads and n in loads:
                 row.update(loads[n])
-            row["deps"] = self.deps(n)
+            row["deps"] = None if n in unfetched else self.deps(n)
             out[n] = row
         return out
 
@@ -585,7 +598,7 @@ def rank(triage):
             return set()
         if row["state"] == "dependency-failed":
             out = set()
-            for d in row.get("blocked_by") or row.get("deps", []):
+            for d in row.get("blocked_by") or row.get("deps") or []:
                 out |= root_causes(d, seen + (n,))
             return out
         if row["state"] in ("installed", "loaded"):

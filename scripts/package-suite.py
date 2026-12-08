@@ -1235,10 +1235,9 @@ def check_loads(lib, names=None):
     """Every package of `lib`'s closure (of `names`' if given): installed and
     loaded in a fresh process, or why not ({package: {"state", "cause",
     ...}}, pkglib.triage)."""
-    keep = set(lib.closure(names)) if names else set(lib.pins)
+    keep = set(lib.closure(names, {}))
     installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in keep]
-    triage = lib.triage(lib.load(sorted(installed), jobs=jobs()))
-    return {k: v for k, v in triage.items() if k in keep}
+    return lib.triage(lib.load(sorted(installed), jobs=jobs()), names)
 
 
 def shard_of(packages, shard, group="cran"):

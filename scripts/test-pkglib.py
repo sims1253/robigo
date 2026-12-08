@@ -288,6 +288,37 @@ class Download(Fixture):
                          {"a": "installed", "b": "installed", "x": "installed"})
         self.assertEqual(sorted(self.installs()), ["a", "b", "x"])
 
+    def dead(self):
+        x = self.served("x")
+        return pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256)
+
+    def test_the_report_after_a_failed_download_does_not_fetch_again(self):
+        pins = [self.dead(), self.pkg("a"), self.pkg("b", ["x"])]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        gets = []
+        real = pkglib.fetch
+        pkglib.fetch = lambda *a: gets.append(a) or real(*a)
+        try:
+            rows = lib.triage(lib.load(["a"]))
+        finally:
+            pkglib.fetch = real
+        self.assertEqual(gets, [], "the build's failure stands for this run")
+        self.assertIsNone(rows["x"]["deps"], "unknown: no DESCRIPTION")
+        self.assertEqual(rows["b"]["deps"], ["x"])
+        ranked = pkglib.rank(rows)
+        self.assertEqual([(n, own, blocked) for _, n, own, blocked in ranked], [(2, ["x"], ["b", "x"])])
+
+    def test_a_later_run_reports_without_the_dead_pin_s_tarball(self):
+        pins = [self.dead(), self.pkg("a"), self.pkg("b", ["x"])]
+        self.library(pins).build(progress=lambda m: None)
+        lib = self.library(pins)  # (another process: the mirror is still down)
+        lib.build(["a"], progress=lambda m: None)
+        self.assertEqual(set(lib.triage(names=["a"])), {"a"})
+        rows = lib.triage()
+        self.assertIsNone(rows["x"]["deps"])
+        self.assertEqual(rows["b"]["state"], "dependency-failed")
+
     def test_a_failed_download_leaves_the_library_unstamped(self):
         x = self.served("x")
         pins = [pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256), self.pkg("a")]
