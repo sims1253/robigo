@@ -962,6 +962,24 @@ pub unsafe fn symbol_value_as(
     })
 }
 
+/// Whether `R_findVar` from `rho` reaches the base frame: the global
+/// environment (whose search ends at base), base or its namespace before
+/// the empty environment.
+// R: envir.c:R_findVar (findGlobalVar, findVarInFrame3's IS_BASE)
+fn reaches_base(cx: &Cx, mut rho: Ref<'_>) -> bool {
+    let (glob, base, base_ns, empty) = (cx.global_env(), cx.base_env(), cx.base_namespace(), cx.empty_env());
+    while rho != empty {
+        if rho == glob || rho == base || rho == base_ns {
+            return true;
+        }
+        match rho.view() {
+            robigo_rtcore::View::Env(e) => rho = e.enclos(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The rest of `eval`'s SYMSXP case once the value is in `res`: an unbound
 /// or missing value is GNU R's error, a promise is forced.
 fn finish_value(
@@ -973,9 +991,11 @@ fn finish_value(
     subclass: &'static str,
 ) -> RResult<()> {
     let mut v = res.bind(cx).sexp();
-    if v == cx.unbound().sexp() && sym == cx.missing_arg().sexp() {
-        // the empty symbol R_MissingArg is its own value (names.c:
-        // mkSymMarker): evaluating it is the missing-argument error
+    if v == cx.unbound().sexp() && sym == cx.missing_arg().sexp() && reaches_base(cx, rho.bind(cx)) {
+        // the empty symbol R_MissingArg is its own value in the base frame
+        // (names.c: mkSymMarker sets its SYMVALUE): a lookup that gets
+        // there finds it, and evaluating it is the missing-argument error;
+        // one that ends at the empty environment does not
         v = sym;
     }
     if v == cx.unbound().sexp() {
