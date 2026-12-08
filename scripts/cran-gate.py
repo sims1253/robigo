@@ -61,7 +61,8 @@ MANIFEST = os.path.join(ROOT, "tests", "cran", "packages.tsv")
 EXPECTED = os.path.join(ROOT, "tests", "cran", "expected.json")
 SHIM = os.path.join(ROOT, "tests", "cran", "shim.R")
 TINYTEST = os.path.join(ROOT, "tests", "cran", "tinytest.R")
-RUNNERS = ("shim", "tinytest")
+DATATABLE = os.path.join(ROOT, "tests", "cran", "datatable.R")
+RUNNERS = ("shim", "tinytest", "datatable")
 CACHE = os.environ.get("ROBIGO_CRAN_CACHE", os.path.expanduser("~/.cache/robigo-cran"))
 REPO = os.environ.get("ROBIGO_CRAN_REPO", "https://cran.r-project.org/src/contrib")
 ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.6.2")
@@ -339,6 +340,8 @@ def install_into(pkg, lib, install):
 
 def test_argv(r_bin, pkg, tree, lib, path=lambda p: p):
     """The test run's command line for runner `pkg.runner`, by `r_bin`."""
+    if pkg.runner == "datatable":
+        return [r_bin, "--vanilla", "--quiet", "-f", path(DATATABLE), "--args", pkg.name]
     if pkg.runner == "tinytest":
         # the installed copy: the tarball's inst/X is installed as X
         installed = pkg.tests.removeprefix("inst/")

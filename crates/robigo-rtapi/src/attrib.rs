@@ -815,6 +815,27 @@ entry! {
         robigo_rtbuiltins::unique::do_match(cx, nil, args, env, out)?;
         Ok(res.bind(cx).sexp())
     }
+
+    /// `Rf_match(itable, ix, nmatch)`: matchE in the base environment.
+    /// TEMPORARY (track R2's data.table probe): track A ships the real one.
+    // R: unique.c:match
+    [3] fn Rf_match(itable: Sexp, ix: Sexp, nmatch: c_int) -> Sexp => |cx, s| {
+        safepoint(cx)?;
+        let nil = s.root(cx, cx.nil());
+        let nm = alloc(cx, s, |cx| {
+            let mut v = cx.alloc_vector::<i32>(1)?;
+            v.as_mut_slice()[0] = nmatch;
+            Ok(v.finish().into())
+        })?;
+        // SAFETY: freshly allocated live INTSXP of this isolate.
+        let nm_root = s.root(cx, unsafe { Ref::from_sexp(nm, cx) });
+        let args = s.args(cx, &[ix.bind(cx), itable.bind(cx), nm_root.bind(cx), nil.bind(cx)], None);
+        let base = s.root(cx, cx.base_env());
+        let out = s.out(cx);
+        let res = out.root();
+        robigo_rtbuiltins::unique::do_match(cx, nil, args, base, out)?;
+        Ok(res.bind(cx).sexp())
+    }
 }
 
 /// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
