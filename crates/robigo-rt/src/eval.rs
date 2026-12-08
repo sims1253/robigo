@@ -525,22 +525,21 @@ pub fn bc_tick_backjmp(
     act: &mut crate::vm::Act,
     tgt: usize,
     backjmp_pc: usize,
-    jit_hot: u8,
+    jit_state: u16,
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     // `native_loop_mask()` is always `(1 << k) - 1` with `k <= 10` (0 = eager,
     // 127 = default, 1023 = loops disabled), and `bc_evalcount` is reset at
-    // 1024, so `c == 1024` always satisfies `(c & mask) == 0`.
-    // `jit_hot`: 0 = uncompiled (`native_loop_mask`), 1 = compiled hot loop
-    // (0, enter immediately), 2 = permanently rejected (1023, poll at 1024 only).
-    let mask = match jit_hot {
-        1 => 0,
-        2 => 1023,
-        _ => cx.native_loop_mask(),
+    // 1024. Checking `c > 1023` also preserves overdue polls after an erroring
+    // `poll(cx)?` leaves `bc_evalcount` >= 1024.
+    let enter = match jit_state {
+        crate::ir::BACKJMP_HOT => true,
+        crate::ir::BACKJMP_REJECTED => c > 1023,
+        _ => c > 1023 || (c & cx.native_loop_mask()) == 0,
     };
-    if (c & mask) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_hot)?, true));
+    if enter {
+        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_state)?, true));
     }
     Ok((tgt, false))
 }
@@ -553,19 +552,17 @@ fn bc_tick_backjmp_slow(
     c: i32,
     tgt: usize,
     backjmp_pc: usize,
-    jit_hot: u8,
+    jit_state: u16,
 ) -> RResult<usize> {
-    // The fast path's single `(c & mask) == 0` branch keeps `poll` reachable
-    // only while the mask is `(1 << k) - 1` with `k <= 10`
-    // (`native_jit::loop_mask`, the `Contexts` default): any other value could
-    // leave hot loops uninterruptible on SIGINT.
+    // The fast path's `c > 1023` check keeps `poll` reachable on every path
+    // so hot loops stay interruptible on SIGINT.
     let mask = cx.native_loop_mask();
     debug_assert!(mask == 0 || (mask > 0 && mask <= 1023 && ((mask as u32) + 1).is_power_of_two()));
     if c > 1023 {
         poll(cx)?;
         cx.bc_evalcount().set(0);
     }
-    if jit_hot == 2 {
+    if jit_state == crate::ir::BACKJMP_REJECTED {
         return Ok(tgt);
     }
     crate::native_jit::loops::on_backjmp(cx, act, tgt, backjmp_pc)

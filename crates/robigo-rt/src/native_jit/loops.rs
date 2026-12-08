@@ -191,31 +191,33 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     Ok(enter_loop(cx, act, &v, stamp, target, backjmp_pc, hot_key, cfg)?.unwrap_or(target))
 }
 
-/// Set or clear the `jit_hot` flag (`fl = 1` / `0`) on an `Op::BackJmp` in
-/// the isolate-private code blob so compiled hot loops re-enter immediately.
+/// Set or clear `BACKJMP_HOT` in `Ins::c` on an `Op::BackJmp` in the
+/// isolate-private code blob so compiled hot loops re-enter immediately
+/// without touching `Ins::fl` (`F_TICK` / `F_DEPTH`).
 fn patch_backjmp_hot(v: &View, backjmp_pc: usize, hot: bool) {
     // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
     // and no other reference to this instruction is live while `&mut Cx` is held.
     unsafe {
         let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
         if (*p).op == Op::BackJmp {
-            (*p).fl = u8::from(hot);
+            (*p).c = if hot { crate::ir::BACKJMP_HOT } else { crate::ir::BACKJMP_DEFAULT };
         }
     }
 }
 
-/// Mark an `Op::BackJmp` permanently rejected (`fl = 2`) in the isolate-private
-/// code blob so future iterations only poll at 1024 and skip `on_backjmp`
-/// without relying on the fixed-size `HotTable` (avoiding hash-collision
-/// thrashing between loops in the same function). Also sets `MARK_LOOP_REJECT`
-/// on `act.obj(R_CODE)`'s header when `backjmp_pc` is the only `Op::BackJmp`.
+/// Mark an `Op::BackJmp` permanently rejected (`BACKJMP_REJECTED` in `Ins::c`)
+/// in the isolate-private code blob so future iterations only poll when
+/// `bc_evalcount > 1023` and skip `on_backjmp` without relying on the
+/// fixed-size `HotTable` (avoiding hash-collision thrashing between loops in
+/// the same function). Also sets `MARK_LOOP_REJECT` on `act.obj(R_CODE)`'s
+/// header when `backjmp_pc` is the only `Op::BackJmp`.
 fn mark_loop_rejected(act: &Act, v: &View, backjmp_pc: usize) {
     // SAFETY: `v.ins` points to this isolate's mutable code blob, `backjmp_pc < v.nins`,
     // and no other reference to this instruction is live while `&mut Cx` is held.
     unsafe {
         let p = v.ins.add(backjmp_pc) as *mut crate::ir::Ins;
         if (*p).op == Op::BackJmp {
-            (*p).fl = 2;
+            (*p).c = crate::ir::BACKJMP_REJECTED;
         }
     }
     // SAFETY: `v` is the live view of `act.obj(R_CODE)`.
