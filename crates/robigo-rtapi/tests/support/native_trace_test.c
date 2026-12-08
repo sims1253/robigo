@@ -14,6 +14,18 @@ __attribute__((noinline)) int nt_deep(int n)
     return nt_deep(n + 1) + pad[0];
 }
 
+static SEXP nt_up_body(void *data)
+{
+    (void) data;
+    Rf_error("nt_up_body: failing under R_UnwindProtect"); /* NT_UP_BODY */
+}
+
+static void nt_up_clean(void *data, Rboolean jump)
+{
+    (void) data;
+    (void) jump;
+}
+
 __attribute__((noinline)) void nt_inner(int code)
 {
     if (code == 1)
@@ -29,6 +41,14 @@ __attribute__((noinline)) void nt_inner(int code)
         (void) INTEGER(R_NilValue); /* NT_ACCESSOR */
     if (code == 5)
         (void) nt_deep(0);
+    if (code == 6) /* a bad object handed to the API: the fault is in robigo */
+        (void) Rf_getAttrib((SEXP) (intptr_t) 16, R_NamesSymbol); /* NT_BAD_SEXP */
+    if (code == 7) { /* a call through a null function pointer */
+        void (*volatile f)(void) = (void (*)(void)) (intptr_t) (code - 7);
+        f(); /* NT_NULL_CALL */
+    }
+    if (code == 8) /* an error in a callback of the API */
+        (void) R_UnwindProtect(nt_up_body, NULL, nt_up_clean, NULL, NULL); /* NT_UNWIND */
 }
 
 SEXP nt_call(SEXP code)

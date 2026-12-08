@@ -641,6 +641,34 @@ pub unsafe fn enter_export<R>(
     r
 }
 
+/// The `lo` of each closed C segment of the thread's isolate, innermost
+/// first, into `out`; how many. A diagnostic walks the C frames of every
+/// native call on the stack from them (robigo-rtapi's
+/// `ROBIGO_NATIVE_TRACE`). Plain loads only, so a fault handler may call
+/// it, best effort: a fault in the middle of an export's entry or return
+/// can leave the chain half updated.
+pub fn closed_scan_segments(out: &mut [usize]) -> usize {
+    let g = crate::capi::current();
+    if g.is_null() {
+        return 0;
+    }
+    // SAFETY: as in `enter_export`: a non-null block names a live isolate;
+    // the chain's segments live in the frames of exports still running
+    // (`ScanState`'s contract), and only their fields are read.
+    unsafe {
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        let mut seg = (*iso).core().scan_state().chain;
+        let mut n = 0;
+        while !seg.is_null() && n < out.len() {
+            let (lo, prev) = (*seg).lo_and_prev();
+            out[n] = lo;
+            n += 1;
+            seg = prev;
+        }
+        n
+    }
+}
+
 /// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
 /// `R_ReleaseObject`).
 ///

@@ -1093,6 +1093,13 @@ impl ScanSegment {
         ScanSegment { lo: 0, hi: 0, prev: std::ptr::null(), routine: 0, regs: [0; 12] }
     }
 
+    /// The segment's low end (its export's `lo`) and the next outer closed
+    /// segment: for a diagnostic that walks the chain (robigo-rtapi's
+    /// `ROBIGO_NATIVE_TRACE`).
+    pub fn lo_and_prev(&self) -> (usize, *const ScanSegment) {
+        (self.lo, self.prev)
+    }
+
     /// Store the callee-saved registers into the node, for an export whose
     /// machine entry did not push them below its return address: first
     /// thing in the export, before it changes one (registers its prologue

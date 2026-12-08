@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 
 /// The objects read so far (`None`: no DWARF could be read from it).
 #[derive(Default)]
 pub(crate) struct Resolver {
-    objects: HashMap<Vec<u8>, Option<addr2line::Loader>>,
+    objects: HashMap<(Vec<u8>, (u64, u64, i64, i64)), Option<addr2line::Loader>>,
 }
 
 impl Lines for Resolver {
@@ -20,8 +21,11 @@ impl Lines for Resolver {
     /// `        function at file:line`. Nothing when the object has no
     /// DWARF for it.
     fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write) {
-        let loader =
-            self.objects.entry(obj.to_vec()).or_insert_with(|| addr2line::Loader::new(OsStr::from_bytes(obj)).ok());
+        let path = OsStr::from_bytes(obj);
+        // (by file identity too: dyn.unload, a rebuild and dyn.load of the
+        // same path in one session is another object)
+        let id = std::fs::metadata(path).map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec())).unwrap_or_default();
+        let loader = self.objects.entry((obj.to_vec(), id)).or_insert_with(|| addr2line::Loader::new(path).ok());
         let Some(loader) = loader else { return };
         let Ok(mut frames) = loader.find_frames(svma) else { return };
         let mut first = true;

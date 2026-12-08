@@ -322,8 +322,10 @@ to a stream of their own.
 
 The default is a file, not stderr, because stderr is GNU R's (tests and
 scripts compare it). The working directory is where the script's other
-output and a core file land. The pid keeps runs apart, and so are a
-forked child's records in its parent's file (each record names its pid).
+output and a core file land. The pid keeps runs apart, and a forked
+child's records go into its parent's file (each record names its pid). A
+file is opened at the first record, so a run that records nothing leaves
+none; at start robigo only checks that it could be created.
 
 It writes a record when:
 
@@ -332,11 +334,16 @@ It writes a record when:
   `NULL`), or an R error from R code C called with `Rf_eval`. The head names
   the exit's kind (`error`, or `jump` for a `tryCatch` handler's jump, a
   restart, an interrupt) and an error's message. The frames start at the C
-  code that called the API and stop at robigo's native trampoline or at 64.
+  code that called the API and go up to the `.Call` that ran it. Then
+  comes the C code around each API call further out, for example the
+  code that called `R_UnwindProtect` when the error came from its
+  callback. A `..` line marks where robigo's own frames were left out. A
+  record shows at most 64 frames.
 - **the process crashes**: `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`. The
-  frames start at the faulting instruction; then the signal does what it
-  would have done without the trace (the default action, or Rust's
-  stack-overflow report).
+  frames start at the faulting instruction. That includes robigo's own
+  frames when a package passed a bad object to the API; the package's
+  frames follow. Then the signal does what it would have done without the
+  trace (the default action, or Rust's stack-overflow report).
 
 ```
 robigo native trace (pid 4242): error leaving C code through the C API: nt_inner: failing on purpose
@@ -373,13 +380,20 @@ How it works, and its limits:
   (`entry.rs`). The unwinder therefore starts from the registers the stub
   saved, through a thunk whose unwind table describes the export's caller
   (`native_trace/capture.rs`). It runs before the export's `longjmp`, while
-  the C frames still exist. `api.c` has unwind tables for this. Its four
+  the C frames still exist. The heap's trampoline into C has no tables
+  either. The C code of each native call on the stack is therefore walked
+  separately, from the registers of each export still running, which the
+  isolate's chain of C segments records. `api.c` has unwind tables for this. Its four
   direct calls into package code (`R_UnwindProtect`'s `fun` and cleanup,
-  `R_withCallingErrorHandler`'s body, `R_mapAttrib`'s `FUN`) go through `barrier.c`, which has no
-  tables, so a C++ exception still stops there as before.
+  `R_withCallingErrorHandler`'s body, `R_mapAttrib`'s `FUN`) go through
+  `barrier.c`, which has no tables, so a C++ exception still stops there
+  as before.
 - The crash handler runs on a 1 MiB alternate signal stack. `backtrace` is
-  safe there because libgcc_s was loaded at start; `dladdr` takes the
-  loader's lock, so a crash inside `dlopen` can hang the report. Source
+  safe there because libgcc_s was loaded at start. The exception is a pc
+  in no object (a call through a bad function pointer): libgcc would read
+  the code there and fault, so the walk starts from the return address the
+  call left. `dladdr` takes the loader's lock, so a crash inside `dlopen`
+  can hang the report. Source
   lines need allocation, so a child made with `_Fork` reads them, and if it
   takes more than 10 s, the record is written without them. robigo installs
   no other handler of these signals. Its C stack check (`R_CStackLimit`) is
