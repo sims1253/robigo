@@ -316,9 +316,19 @@ the file instead of running the start.
 
 ### What the image is
 
-- **Blocks:** the boot heap's blocks as they are after the boot freeze:
-  every object frozen, the CHARSXP cache's table, the symbol arena's
-  segments and its name table, and the shared constants' segment.
+- **Frozen blocks:** the boot heap's blocks as they are after the boot
+  freeze: every object frozen, the CHARSXP cache's table, the symbol
+  arena's segments and its name table, and the shared constants' segment.
+- **Ordinary objects:** the frozen boot heap is not the whole session.
+  The freeze leaves out the global environment, objects seen by C, and
+  what only the session's roots hold (`gc/freeze.rs`,
+  `Roots::trace_freeze_roots`: the `Globals`, the C API's constants, a
+  symbol's global cache). Every object reachable from the persisted state
+  that is not frozen is written too, in a second segment of ordinary
+  blocks. A load restores them as ordinary old-generation objects: marked
+  and swept as today, with their `SEEN_BY_C` and reference-count bits as
+  written. The freeze's exclusions stay as they are; the image does not
+  freeze more than the boot freeze does.
 - **The isolate's state:** every field of `OwnedIsolate`/`Cx` and its
   extensions that survives the start, written by a derived `Persist`.
   - The derive sits beside the existing `#[derive(Trace)]`, so a field
@@ -355,6 +365,12 @@ an image records them:
 - every environment variable read (name and value, unset included);
 - every file read: path, size, mtime, inode, and for the tree's files its
   stamp;
+- every file the start looked for and did not find: a failed open, an
+  existence test (`file.exists`, the front end's `is_file()`, which is how
+  `base::after_profile` picks the local or the home profile), a directory
+  listing. Boundary 2's conditions (no site or user profile, no `.RData`)
+  are such entries, so a `.Rprofile` made later is a miss;
+- the working directory, for every relative path among those;
 - the command-line options that the start reads;
 - the locale categories;
 - `R_HOME`;
@@ -385,8 +401,17 @@ As `.rtc` and the native-code cache (`docs/code-cache.md`):
   - Never from a package library or a tarball. `ROBIGO_START_IMAGE=0|1|verify`
     turns it off or on, or verifies.
 - **Writing:**
-  - after a start that missed and is snapshottable, at the session's
-    exit, so the start is not slowed;
+  - the state is captured at the boundary, not at the session's exit: by
+    then the script has changed the heap (frozen objects are writable
+    through the barrier) and the isolate's state;
+  - a start that missed and is snapshottable `fork`s at the boundary. The
+    child holds the boundary's state copy-on-write, writes and publishes
+    the image, and `_exit`s. The parent goes on at once. The start has one
+    thread at the boundary (the JIT engine does not exist yet); a process
+    that has more (an embedding host) writes no image;
+  - the capture's cost (the `fork`, and the parent's copy-on-write faults
+    while the child lives) is part of every stage's cold-start gate, in
+    wall time as well as instructions. It is not measured yet (stage 2);
   - into a temporary file in the same directory, then `rename`d. A file
     is never written in place, so a mapping never sees it change.
   - Two writers of one key write the same state.
@@ -413,7 +438,8 @@ As `.rtc` and the native-code cache (`docs/code-cache.md`):
 ### Interaction with what exists
 
 - **The boot freeze:**
-  - the image *is* the frozen boot heap. Its objects are immortal and
+  - the image's frozen blocks *are* the frozen boot heap (its ordinary
+    segment is ordinary heap). Their objects are immortal and
     frozen, the barrier logs stores into them, and the frozen-reachability
     pass and the late freeze work on them as they do now;
   - image blocks are never swept;
@@ -458,9 +484,9 @@ of them.
 | stage | content | gate |
 |---|---|---|
 | 0 | The input record: `ROBIGO_START_INPUTS=FILE` writes every input the start reads, with its value and whether it can be compared, and the test that keeps the list complete. | For the three canonical starts (NULL, utils + stats, the default six), under `--vanilla`: the record lists 0 inputs that cannot be compared, or names each one and the change that removes it. |
-| 1 | Heap image in `robigo-heap`: write the frozen boot heap, arena and shared segment; map at the fixed range, relocate on collision; image blocks frozen and never swept. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
+| 1 | Heap image in `robigo-heap`: write the frozen boot heap, the ordinary objects the persisted state reaches, arena and shared segment; map at the fixed range, relocate on collision; image blocks frozen and never swept. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
 | 2 | `Persist` for the isolate state; start image at boundary 1 for `R_DEFAULT_PACKAGES=NULL`; `ROBIGO_START_IMAGE=verify`. | `rt-startup.py` NULL start, warm: 66.4M → ≤ 15M instructions. Cold: within 0.5%. rdb-boot conformance identical with images on, off and under `verify`. |
-| 3 | Boundary 1 with methods, boundary 2 for starts with no profiles; images in the user cache, written at exit; pruning of other build IDs. | Warm default start (six packages): 578.5M → ≤ 60M instructions, wall ≤ 30 ms on the ledger's VM (162.2 ms today). Warm utils + stats start: 221.6M → ≤ 30M. Peak RSS not above today's (46.1 MB and 32.5 MB). Conformance as in stage 2. |
+| 3 | Boundary 1 with methods, boundary 2 for starts with no profiles; images in the user cache, captured at the boundary by a forked writer; pruning of other build IDs. | Warm default start (six packages): 578.5M → ≤ 60M instructions, wall ≤ 30 ms on the ledger's VM (162.2 ms today). Warm utils + stats start: 221.6M → ≤ 30M. Peak RSS not above today's (46.1 MB and 32.5 MB). Conformance as in stage 2. |
 | 4 | Tree-built images in `<R_HOME>-cache/start/` for the canonical configurations, the nightly tarball's included. | A fresh unpack runs its first default start from the tree's image when its path matches, else from the user cache's after one run. |
 
 ## When to revisit per-record images and the cheaper steps
