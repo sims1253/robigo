@@ -218,10 +218,25 @@ def first_error(log, pkg=None):
             msg = re.sub(r"^Error in .*? : ", "", msg)
             msg = re.sub(r"^Error ?: ", "", msg)
             return _mask_pkg(normalize(msg), pkg)
+    for i, line in enumerate(lines):
+        m = re.search(r"\bconfigure: error: (.*)", line)
+        if m:
+            msg = m[1].strip()
+            # a terse error ("absent") with the reason on the next line: up to its sentence end
+            if len(msg.split()) < 3 and i + 1 < len(lines) and not lines[i + 1].startswith("ERROR:"):
+                msg += ": " + re.match(r"[^.?!]*[.?!]?", lines[i + 1].strip())[0]
+            return _mask_pkg(normalize("configure error: " + msg), pkg)
     for line in lines:
         m = re.search(r"\berror: (.*)", line)
         if m:
             return _mask_pkg(normalize("compile error: " + m[1]), pkg)
+    for line in lines:
+        # a source file that no rule compiles: the object's name differs, the cause does not
+        m = re.match(r"make: \*\*\* (No rule to make target .*?)\.?\s+Stop\.", line)
+        if m:
+            msg = re.sub(r"target [‘'][^‘'’]*\.o[’']", "target '<file>.o'", m[1])
+            msg = re.sub(r"needed by [‘'][^‘'’]*\.so[’']", "needed by '<pkg>.so'", msg)
+            return normalize("make: " + msg)
     for line in lines:
         if line.startswith("ERROR:"):
             return _mask_pkg(normalize(line), pkg)

@@ -213,6 +213,18 @@ class FirstError(unittest.TestCase):
             ("installing to /x/libs\nSegmentation fault (core dumped)\nERROR: loading failed\n",
              "crash: Segmentation fault (ERROR: loading failed)"),
             ("", "no output"),
+            # rJava's configure: the error is one word, the next line says why
+            ("checking Java support in R... configure: error: absent\n"
+             "R was configured without Java support. Please run\nR CMD javareconf\n"
+             "ERROR: configuration failed for package 'x'\n",
+             "configure error: absent: R was configured without Java support."),
+            ("checking for gsl-config... no\nconfigure: error: gsl-config not found, is GSL installed?\n"
+             "ERROR: configuration failed for package 'x'\n",
+             "configure error: gsl-config not found, is GSL installed?"),
+            # a source file no rule of Makeconf compiles (deldir's .f90)
+            ("** libs\nmake: *** No rule to make target 'acchk.o', needed by 'x.so'.  Stop.\n"
+             "ERROR: compilation failed for package 'x'\n",
+             "make: No rule to make target '<file>.o', needed by '<pkg>.so'"),
         ]
         for log, want in cases:
             self.assertEqual(pkglib.first_error(log, "x"), want, log)
