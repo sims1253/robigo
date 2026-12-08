@@ -13,10 +13,11 @@
 //!   with `3>trace.log` in the shell);
 //! - anything else: a file of that name, appended to.
 //!
-//! `0` or an empty value is off. The file is opened once, at start, with
-//! `O_APPEND`, and every record is one `write`, so the records of forked
-//! children (`parallel::mcparallel`) land whole in the parent's file, each
-//! naming its pid.
+//! `0` or an empty value is off. A file is opened at the first record (a
+//! run that records nothing leaves none; that it could be created is
+//! checked at start), with `O_APPEND`, and every record is one `write`, so
+//! the records of forked children (`parallel::mcparallel`) land whole in
+//! the parent's file, each naming its pid.
 //!
 //! What is traced:
 //!
@@ -24,11 +25,12 @@
 //!   `Rf_error`, `Rf_errorcall`, `R_signal_protect_error`, an accessor's
 //!   type error, or an R error from `Rf_eval` of R code that C called; any
 //!   exit (error, a handler's jump, a restart, an interrupt), labelled with
-//!   its kind. The frames start at the C code that called the export and
-//!   end where unwinding ends (robigo's own native trampoline, which has no
-//!   unwind tables) or at [`MAX_FRAMES`]. They are taken before the
-//!   export's `longjmp`, while the C frames are still there
-//!   ([`capture::from_export`]).
+//!   its kind. The frames start at the C code that called the export, up to
+//!   the native call that runs it, then the C code around each export
+//!   further out (an `R_UnwindProtect` callback's caller, say), robigo's own
+//!   frames between left out, at most [`MAX_FRAMES`]. They are taken before
+//!   the export's `longjmp`, while the C frames are still there
+//!   ([`capture`]).
 //! - **A crash** ([`crash`]): `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`,
 //!   on an alternate signal stack, then the signal's previous disposition.
 //!
@@ -52,6 +54,7 @@ mod render;
 use robigo_rtcore::{Cx, ExitKind, RError};
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// The most frames a record shows.
@@ -62,8 +65,11 @@ pub(crate) const MAX_FRAMES: usize = 64;
 /// nothing when it returns.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// The trace stream's file descriptor (-1 before [`init`]).
+/// The trace stream's file descriptor (-1 until a file is opened).
 static FD: AtomicI32 = AtomicI32::new(-1);
+
+/// The file to open at the first record.
+static PATH: OnceLock<CString> = OnceLock::new();
 
 /// Where `ROBIGO_NATIVE_TRACE`'s value sends the records.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,24 +111,32 @@ pub(crate) fn armed() -> bool {
 /// the crash signals.
 pub unsafe fn init() {
     let sink = parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref());
-    let fd = match open(&sink) {
-        Ok(Some(fd)) => fd,
+    match prepare(&sink) {
+        Ok(Some(Stream::Fd(fd))) => FD.store(fd, Ordering::Relaxed),
+        Ok(Some(Stream::File(path))) => {
+            let _ = PATH.set(path);
+        }
         Ok(None) => return,
         Err(m) => {
             eprintln!("robigo: ROBIGO_NATIVE_TRACE: {m}; native traces are off");
             return;
         }
-    };
-    FD.store(fd, Ordering::Relaxed);
+    }
     capture::preload();
     // SAFETY: the caller's contract.
     unsafe { crash::install() };
     ARMED.store(true, Ordering::Relaxed);
 }
 
-/// The stream's descriptor, opened (`O_APPEND`, close-on-exec for a file
-/// robigo opened, so that `system()`'s commands do not inherit it).
-fn open(sink: &Sink) -> Result<Option<i32>, String> {
+/// The stream a sink names, checked.
+enum Stream {
+    Fd(i32),
+    File(CString),
+}
+
+/// The sink's stream: a descriptor that is open, or a file that can be
+/// opened for writing (it exists and is writable, or its directory is).
+fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     let path = match sink {
         Sink::Off => return Ok(None),
         Sink::Fd(n) => {
@@ -130,26 +144,64 @@ fn open(sink: &Sink) -> Result<Option<i32>, String> {
             if unsafe { libc::fcntl(*n, libc::F_GETFD) } < 0 {
                 return Err(format!("file descriptor {n} is not open"));
             }
-            return Ok(Some(*n));
+            return Ok(Some(Stream::Fd(*n)));
         }
         Sink::Default => format!("robigo-native-trace.{}.log", std::process::id()).into_bytes(),
         Sink::File(p) => p.clone(),
     };
     let shown = String::from_utf8_lossy(&path).into_owned();
-    let c = CString::new(path).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
-    // SAFETY: a NUL-terminated name; the flags and mode are plain values.
-    let fd = unsafe {
-        libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o644 as libc::c_uint)
+    let dir = match path.iter().rposition(|&b| b == b'/') {
+        Some(0) => b"/".to_vec(),
+        Some(i) => path[..i].to_vec(),
+        None => b".".to_vec(),
     };
-    if fd < 0 {
+    let c = CString::new(path).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
+    let d = CString::new(dir).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
+    // SAFETY: NUL-terminated names.
+    let ok = unsafe {
+        libc::access(c.as_ptr(), libc::W_OK) == 0
+            || (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+                && libc::access(d.as_ptr(), libc::W_OK | libc::X_OK) == 0)
+    };
+    if !ok {
         return Err(format!("cannot open '{shown}': {}", std::io::Error::last_os_error()));
     }
-    Ok(Some(fd))
+    Ok(Some(Stream::File(c)))
 }
 
-/// Write one record whole (async-signal-safe: `write` only).
+/// The stream's descriptor, the file opened at the first record
+/// (`O_APPEND`; close-on-exec, so that `system()`'s commands do not inherit
+/// it). Async-signal-safe: `open`, and atomics.
+fn stream() -> i32 {
+    let fd = FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        return fd;
+    }
+    let Some(path) = PATH.get() else { return -1 };
+    // SAFETY: a NUL-terminated name; the flags and mode are plain values.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+            0o644 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return -1;
+    }
+    match FD.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => fd,
+        Err(other) => {
+            // SAFETY: our own descriptor, unused.
+            unsafe { libc::close(fd) };
+            other
+        }
+    }
+}
+
+/// Write one record whole (async-signal-safe: [`stream`] and `write`).
 pub(crate) fn emit(bytes: &[u8]) {
-    let fd = FD.load(Ordering::Relaxed);
+    let fd = stream();
     let mut rest = bytes;
     while !rest.is_empty() && fd >= 0 {
         // SAFETY: a valid buffer of rest.len() bytes.
@@ -169,10 +221,22 @@ pub(crate) fn emit(bytes: &[u8]) {
 ///
 /// `lo` is the export's `lo` ([`crate::entry::run`]): the callee-saved
 /// registers its machine entry pushed, then the return address into C.
+/// Its segment is the innermost closed one, which [`capture::segments`]
+/// walks with the outer ones.
 #[cold]
 #[inline(never)]
 pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
-    let frames = capture::from_export(lo);
+    // every export running (the chain's innermost is this one), so a
+    // callback's error shows the package code around the API call that
+    // ran it (R_UnwindProtect's, R_ToplevelExec's) too
+    let mut frames = capture::Frames::new();
+    capture::segments(&mut frames);
+    if frames.as_slice().is_empty() {
+        // (no chain to read: the caller's return address alone)
+        // SAFETY: lo + 48 is the stub's return address slot, in the C
+        // frame above the export (entry::run_export's contract).
+        frames.push(unsafe { *((lo + 48) as *const usize) });
+    }
     let info = cx.exit_info(e);
     let kind = match info.kind {
         ExitKind::Error => "error",

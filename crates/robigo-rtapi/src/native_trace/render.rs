@@ -5,6 +5,8 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write;
 
+use super::capture::GAP;
+
 /// Source lines for a frame: `obj` is the object's file, `svma` the
 /// address in it (the pc less the object's load bias).
 pub(crate) trait Lines {
@@ -92,11 +94,16 @@ pub(crate) fn bytes(w: &mut dyn Write, b: &[u8]) {
 }
 
 /// `head`, then each frame: `#i  pc in symbol+off (object+off)` and its
-/// source lines. Every pc is a return address, whose call is the byte
+/// source lines, and a line where [`GAP`] left robigo's frames out. Every pc is a return address, whose call is the byte
 /// before it, except a fault's first (`first_exact`).
 pub(crate) fn record(w: &mut dyn Write, head: &str, pcs: &[usize], first_exact: bool, lines: &mut dyn Lines) {
     let _ = writeln!(w, "{head}");
-    for (i, &pc) in pcs.iter().enumerate() {
+    let mut i = 0;
+    for &pc in pcs {
+        if pc == GAP {
+            let _ = writeln!(w, "  ..  (robigo's own frames)");
+            continue;
+        }
         let probe = if i == 0 && first_exact { pc } else { pc.saturating_sub(1) };
         let _ = write!(w, "  #{i:<2} 0x{pc:016x}");
         match place(probe) {
@@ -115,6 +122,7 @@ pub(crate) fn record(w: &mut dyn Write, head: &str, pcs: &[usize], first_exact: 
                 let _ = writeln!(w, " (in no loaded object)");
             }
         }
+        i += 1;
     }
 }
 

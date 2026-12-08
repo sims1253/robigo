@@ -9,7 +9,14 @@
 //! - glibc's `backtrace` is not async-signal-safe only because its first
 //!   call loads libgcc_s, which [`super::capture::preload`] did at start;
 //!   libgcc's unwinder then reads unwind tables in place and steps over
-//!   the kernel's signal frame;
+//!   the kernel's signal frame. It also reads the code at a pc it has no
+//!   table for, which faults when the pc is in no object (a call through a
+//!   bad function pointer): then the walk starts from the caller instead,
+//!   whose return address the call left at `rsp`;
+//! - the frames of the package code around every export running come from
+//!   the isolate's chain of C segments (plain loads; [`capture`]), so a
+//!   fault inside an API function that a package passed a bad object
+//!   shows the package's call;
 //! - `dladdr1` takes the dynamic loader's lock: a crash inside the loader
 //!   (in `dlopen`, say) can hang the report;
 //! - the text is formatted on the handler's stack (`core::fmt`, no
@@ -30,7 +37,7 @@
 //! A second crash while reporting is not reported. Forked children inherit
 //! the handlers and report with their own pid.
 
-use super::capture::Grab;
+use super::capture::{self, Block, Frames, Grab};
 use super::render::{self, Fixed};
 use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
@@ -138,9 +145,41 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         let pc = (*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
         (pc, (*info).si_addr() as usize)
     };
-    let mut g = Grab::new();
-    g.fill();
-    let frames = g.from(pc);
+    let mut frames = Frames::new();
+    if capture::mapped(pc) {
+        let mut g = Grab::new();
+        g.fill();
+        match g.from(pc) {
+            Some(pcs) => frames.extend(pcs),
+            None => frames.push(pc),
+        }
+    } else {
+        // a call through a bad pointer: libgcc would read the code at pc
+        // (its signal-frame check) and fault again. The call pushed its
+        // return address at rsp: the walk goes on from the caller.
+        frames.push(pc);
+        // SAFETY: the kernel's ucontext; rsp is the thread's stack pointer
+        // at the fault (a bad one faults again here, and the second fault
+        // is not reported: BUSY).
+        let b = unsafe {
+            let r = &(*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+            let rsp = r[libc::REG_RSP as usize] as usize;
+            Block {
+                r15: r[libc::REG_R15 as usize] as usize,
+                r14: r[libc::REG_R14 as usize] as usize,
+                r13: r[libc::REG_R13 as usize] as usize,
+                r12: r[libc::REG_R12 as usize] as usize,
+                rbx: r[libc::REG_RBX as usize] as usize,
+                rbp: r[libc::REG_RBP as usize] as usize,
+                ra: *(rsp as *const usize),
+                cfa: rsp + 8,
+            }
+        };
+        capture::walk(&b, &mut frames);
+    }
+    // a fault inside an export's Rust code ends the walk at its stub: the
+    // package code around every export running follows
+    capture::segments(&mut frames);
     let mut hb = [0u8; 256];
     let mut head = Fixed::new(&mut hb);
     let _ = write!(head, "robigo native trace (pid {}): caught {} ({sig})", std::process::id(), name(sig));
@@ -202,7 +241,7 @@ fn with_lines(head: &str, pcs: &[usize]) -> bool {
 }
 
 /// Put the signal's previous disposition back and, for a signal that
-/// returning does not raise again (one sent by `kill`/`raise`, `abort`'s),
+/// returning does not raise again (one sent by `kill`, `raise`, `abort`),
 /// raise it: it is blocked until the handler returns, then delivered there.
 ///
 /// # Safety
@@ -214,7 +253,8 @@ unsafe fn chain(sig: c_int, info: *mut libc::siginfo_t) {
     unsafe {
         let old = (*OLD.0.get())[i].assume_init_ref();
         libc::sigaction(sig, old, std::ptr::null_mut());
-        if (*info).si_code <= 0 || sig == libc::SIGABRT {
+        // (abort's raise is a tgkill: SI_TKILL, below 0)
+        if (*info).si_code <= 0 {
             libc::raise(sig);
         }
     }

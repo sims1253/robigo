@@ -40,7 +40,7 @@ struct Run {
     signal: Option<i32>,
     /// The trace file's text, or None if there is none.
     trace: Option<String>,
-    /// The files the run left in its working directory.
+    /// The trace files the run left in its working directory.
     left: Vec<String>,
 }
 
@@ -70,6 +70,8 @@ fn run_expr(so: &Path, expr: &str, trace: Option<&str>) -> Run {
     let mut left: Vec<String> =
         std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
+    // (only the trace files: a core file may be there too)
+    left.retain(|f| f.starts_with("robigo-native-trace."));
     let file = match trace {
         Some("1") => left.first().map(|f| dir.join(f)),
         Some(t) if !t.starts_with("fd:") => Some(PathBuf::from(t)),
@@ -242,4 +244,47 @@ fn cxx_exceptions_stop_at_the_barrier() {
             assert_eq!(r.stdout, b"", "{f}, {trace:?}");
         }
     }
+}
+
+/// A segfault inside an API function, from a bad object a package passed:
+/// the walk out of robigo's code ends at the export's stub, and the
+/// package's frames follow from the segment chain.
+#[test]
+fn a_fault_inside_the_api_shows_the_package_call() {
+    let (r, t) = traced(6);
+    assert_eq!(r.signal, Some(libc::SIGSEGV), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(t.contains("\n  ..  (robigo's own frames)\n"), "{t}");
+    check_frames(&t, None, "NT_BAD_SEXP");
+}
+
+/// A call through a null function pointer: the pc is in no object, and the
+/// walk starts from the caller.
+#[test]
+fn a_call_through_a_null_pointer_is_traced() {
+    let (r, t) = traced(7);
+    assert_eq!(r.signal, Some(libc::SIGSEGV), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(t.lines().nth(1).unwrap().ends_with("0x0000000000000000 (in no loaded object)"), "{t}");
+    check_frames(&t, None, "NT_NULL_CALL");
+}
+
+/// An error in an R_UnwindProtect callback: its record has the callback's
+/// frames and, past robigo's, the package code that called
+/// R_UnwindProtect.
+#[test]
+fn a_callbacks_error_shows_the_code_around_the_api_call() {
+    let (r, t) = traced(8);
+    assert_eq!(r.code, Some(1), "{}", String::from_utf8_lossy(&r.stderr));
+    let first = t.split("\nrobigo native trace").next().unwrap();
+    assert!(first.contains("failing under R_UnwindProtect"), "{t}");
+    assert!(first.contains(" in Rf_error+"), "{first}");
+    assert!(first.contains("\n  ..  (robigo's own frames)\n"), "{first}");
+    check_frames(first, None, "NT_UNWIND");
+}
+
+/// A run that records nothing leaves no file.
+#[test]
+fn no_record_no_file() {
+    let r = run(0, Some("1"));
+    assert_eq!(r.code, Some(0), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(r.left.is_empty(), "{:?}", r.left);
 }

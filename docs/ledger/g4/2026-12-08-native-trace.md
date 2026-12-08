@@ -62,6 +62,31 @@ native-trace-dwarf --test native_trace`) and without it.
   adds gimli, object, ruzstd and others. CI's lint job compiles and lints
   it with `--all-features`.
 
+## Review, round 1 (Sol twice cut off by its content filter; Fable 5.2 high)
+
+- S1 (kept): a call through a bad function pointer gave the handler's own
+  frames (null pc) or no record (libgcc's signal-frame check read the code
+  at a pc in no object and faulted). Now: if the pc is in no object, the
+  walk starts from the return address at `rsp`; if the pc is not among
+  the walked frames, the pc alone. Test `a_call_through_a_null_pointer_is_traced`.
+- S2 (kept): a fault inside an export (a bad `SEXP` passed to
+  `Rf_getAttrib`) ended at the stub; S3 (kept): an error in an
+  `R_UnwindProtect` callback ended at the heap trampoline, so the
+  package code around the API call was missing (cpp11's pattern). One fix
+  for both: the thunk takes an 8-word register block (CFA from a slot), and
+  `capture::segments` walks every export running from the isolate's chain
+  of closed C segments (`robigo_rtcore::closed_scan_segments`, a read-only
+  getter on `ScanSegment`), an `entry!` stub recognised by its epilogue
+  bytes at `lo - 16` (stats' and grDevices' own natives lay `lo` out
+  otherwise and are skipped). Tests `a_fault_inside_the_api_shows_the_package_call`,
+  `a_callbacks_error_shows_the_code_around_the_api_call`.
+- S4 (kept): the DWARF cache is keyed by path and file identity (dev,
+  inode, mtime), for a `dyn.unload`, rebuild and `dyn.load` loop.
+- S5 (kept): the file is opened at the first record; start only checks it
+  could be created. Test `no_record_no_file`.
+- S6 (kept): the tests select trace files by name (core files).
+- S7 (kept): `si_code <= 0` alone (abort's tgkill is `SI_TKILL`).
+
 ## Open
 
 - A `tryCatch`-caught `Rf_error` is reported as a `jump` without its
