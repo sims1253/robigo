@@ -886,18 +886,28 @@ SEXP rt_any_duplicated3(SEXP x, SEXP incomp, SEXP from_last)
     return ScalarInteger((int) Rf_any_duplicated3(x, incomp, asLogical(from_last)));
 }
 
+static void check_cons_like(SEXP x, const char *who)
+{
+    int t = TYPEOF(x);
+    if (t != LISTSXP && t != LANGSXP && t != CLOSXP && t != DOTSXP)
+        error("%s: x must be a pairlist, language object, closure or dots", who);
+}
+
 SEXP rt_setcar(SEXP x, SEXP v)
 {
+    check_cons_like(x, "rt_setcar");
     return SETCAR(x, v);
 }
 
 SEXP rt_setcdr(SEXP x, SEXP v)
 {
+    check_cons_like(x, "rt_setcdr");
     return SETCDR(x, v);
 }
 
 SEXP rt_set_tag(SEXP x, SEXP v)
 {
+    check_cons_like(x, "rt_set_tag");
     SET_TAG(x, v);
     return v;
 }

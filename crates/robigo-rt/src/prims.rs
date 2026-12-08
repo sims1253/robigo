@@ -911,9 +911,9 @@ mod tests {
     }
 
     /// Issue #1119: GNU R's `PrimCache` holds a counted reference to every
-    /// primitive (`SET_VECTOR_ELT`, dstruct.c:62), so each primitive in the
-    /// table has at least 2 counted references (the table + its binding in
-    /// base or `INTERNAL`).
+    /// primitive (`SET_VECTOR_ELT`, dstruct.c:62). Every primitive keeps that
+    /// one count; base-bound primitives get a second count from their base
+    /// `SYMVALUE` binding.
     #[test]
     fn primitive_table_holds_counted_reference() {
         let mut iso = robigo_rtcore::OwnedIsolate::new();

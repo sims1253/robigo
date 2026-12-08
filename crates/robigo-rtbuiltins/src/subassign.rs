@@ -194,7 +194,7 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
         // LARGE whose total allocation size reaches LARGE still uses
         // alloc_rooted (docs/g3.md §3 item 3).
         if cap.saturating_mul(elem_bytes).saturating_add(64) >= robigo_rtcore::LARGE {
-            enlarge_rooted(cx, s, x, len, newlen, cap, names, o)?;
+            enlarge_rooted(cx, s, x, st, len, newlen, cap, names, o)?;
         } else {
             cx.build(o, |cx| {
                 let xv = x.bind(cx);
@@ -215,10 +215,12 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
 /// replacement vector through [`Cx::alloc_rooted`] (or
 /// [`Cx::alloc_rooted_expression`]) so any due collection runs first, then
 /// copies elements, fills the tail, and applies attributes.
+#[allow(clippy::too_many_arguments)]
 fn enlarge_rooted(
     cx: &mut Cx,
-    s: robigo_rtcore::Scope<'_>,
+    s: Scope<'_>,
     x: Root<'_>,
+    st: u8,
     len: usize,
     newlen: usize,
     cap: usize,
@@ -226,7 +228,6 @@ fn enlarge_rooted(
     out: Out<'_>,
 ) -> RResult<()> {
     let res = out.root();
-    let st = x.bind(cx).sexptype();
     macro_rules! plain_rooted {
         ($ty:ty, $na:expr) => {{
             let mut r = cx.alloc_rooted::<$ty>(cap)?;

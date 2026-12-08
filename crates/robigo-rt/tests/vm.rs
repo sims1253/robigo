@@ -317,16 +317,18 @@ fn a_slot_read_of_an_object_frame_takes_the_full_lookup() {
 /// mark elements not mutable (`ENSURE_NAMEDMAX` is a no-op under REFCNT).
 #[test]
 fn for_loop_over_list_does_not_saturate_element_refcnt() {
-    let mut r = Session::new(Profile::Bc);
-    r.val("f <- function(x) x; g <- function(x) x");
-    r.val("l <- list(f); for (e in l) NULL; l[[1]] <- 0; e <- 0");
-    r.val("invisible(.Internal(\"comment<-\"(f, \"written in place\")))");
-    r.val("invisible(.Internal(\"comment<-\"(g, \"written in place\")))");
     let want = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") {
         Val::Null
     } else {
         Val::Str(vec!["written in place".into()])
     };
-    assert_eq!(r.val(".Internal(comment(f))"), want);
-    assert_eq!(r.val(".Internal(comment(g))"), want);
+    for profile in [Profile::Bc, Profile::Eval] {
+        let mut r = Session::new(profile);
+        r.val("f <- function(x) x; g <- function(x) x");
+        r.val("l <- list(f); for (e in l) NULL; l[[1]] <- 0; e <- 0");
+        r.val("invisible(.Internal(\"comment<-\"(f, \"written in place\")))");
+        r.val("invisible(.Internal(\"comment<-\"(g, \"written in place\")))");
+        assert_eq!(r.val(".Internal(comment(f))"), want);
+        assert_eq!(r.val(".Internal(comment(g))"), want);
+    }
 }
