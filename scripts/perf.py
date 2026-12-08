@@ -670,7 +670,7 @@ def robigo_env_args(env):
     return [x for k, v in sorted((env or {}).items()) for x in ("--robigo-env", f"{k}={v}")]
 
 
-def rt_rss(binary, files, runs, outdir, tag, renv=None):
+def rt_rss(binary, files, runs, outdir, tag, renv=None, cold=False):
     """Peak RSS of each program in KiB, scripts/rss.py's median of `runs`:
     robigo-rt's (`binary`), or GNU R's (`binary` None). `renv`: robigo-rt's
     run environment, rt_instr's, so the RSS rows run under the boot and the
@@ -680,7 +680,8 @@ def rt_rss(binary, files, runs, outdir, tag, renv=None):
         return {}
     out = os.path.join(outdir, f"{tag}-rss.json")
     side = ["--robigo", binary, "--no-r", *robigo_env_args(renv)] if binary else ["--no-robigo"]
-    cmd = [sys.executable, os.path.join(ROOT, "scripts", "rss.py"), "--runs", str(runs), *side,
+    cold_flag = ["--cold"] if cold else []
+    cmd = [sys.executable, os.path.join(ROOT, "scripts", "rss.py"), "--runs", str(runs), *cold_flag, *side,
            "--json", out, *files]
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     if p.returncode:
@@ -742,13 +743,15 @@ def cmd_rt_gnur(a):
     work = scratch_dir("rt-gnur-")
     version = gnur_version()
     instr, cycles = rt_instr(None, rows, a.jobs, work, "gnur", cycles=True)
-    rss = rt_rss(None, files, a.runs, work, "gnur")
+    cold = bool(getattr(a, "cold", False))
+    method = RSS_METHOD_COLD if cold else RSS_METHOD
+    rss = rt_rss(None, files, a.runs, work, "gnur", cold=cold)
     # GNU R's starts, shown beside robigo-rt's (report-only)
     startup = rt_startup().run_gnur(valgrind=valgrind_path()) if spec.get("startup") else {}
     model, sig = cpu_signature()
     doc = {"version": version, "cpu": model, "cpu_signature": sig, "cache_model": PINNED_CACHE,
            "valgrind": subprocess.run([valgrind_path(), "--version"], capture_output=True, text=True).stdout.strip(),
-           "instr": instr, "cycles": cycles, "rss": rss, "rss_method": RSS_METHOD, "startup": startup}
+           "instr": instr, "cycles": cycles, "rss": rss, "rss_method": method, "startup": startup}
     with open(a.out, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
     print(f"GNU R {version} on {model} (signature {sig}): {len(instr)} rows, {len(rss)} programs -> {a.out}")
@@ -763,7 +766,7 @@ def rt_with_gnur(spec, doc):
                              "rss": {**spec["gnur"].get("rss", {}), **doc.get("rss", {})}}}
 
 
-def rt_gnur_errors(doc, pin, sig):
+def rt_gnur_errors(doc, pin, sig, method=RSS_METHOD):
     """Why a GNU R file (`rt-gnur`'s) cannot gate here: measured for another
     GNU R than the rt pin, or on another CPU signature (a bar would mix
     CPUs)."""
@@ -775,22 +778,22 @@ def rt_gnur_errors(doc, pin, sig):
                       f"and this machine's is {sig}")
     if doc.get("cache_model") != PINNED_CACHE:
         errors.append(f"its cycles were counted under {doc.get('cache_model')}, not {PINNED_CACHE}")
-    if doc.get("rss") and doc.get("rss_method") != RSS_METHOD:
+    if doc.get("rss") and doc.get("rss_method") != method:
         errors.append(f"its peak RSS was read by {doc.get('rss_method') or 'an older rss.py (wait4 ru_maxrss)'}, "
-                      f"not {RSS_METHOD}: measure GNU R again (rt-gnur)")
+                      f"not {method}: measure GNU R again (rt-gnur)")
     return errors
 
 
-def rt_rss_method_errors(spec, measured=()):
+def rt_rss_method_errors(spec, measured=(), method=RSS_METHOD):
     """Why the bars file's own GNU R peak-RSS caps ([gnur.rss]) cannot gate:
-    read another way than rss.py reads robigo-rt's (RSS_METHOD). A cap is
+    read another way than rss.py reads robigo-rt's (`method`). A cap is
     used for each program held against GNU R that no rt-gnur file measured
     (`measured`, its programs)."""
     against = {r["program"] for r in spec.get("rss", []) if "gnur" in r["against"]} - set(measured)
-    if not against or spec["gnur"].get("rss_method") == RSS_METHOD:
+    if not against or spec["gnur"].get("rss_method") == method:
         return []
     return [f"its [gnur.rss] caps were read by {spec['gnur'].get('rss_method') or 'wait4 ru_maxrss'}, not "
-            f"{RSS_METHOD}: re-record them with scripts/rss.py, or give an rt-gnur file (--gnur)"]
+            f"{method}: re-record them with scripts/rss.py, or give an rt-gnur file (--gnur)"]
 
 
 def pct(new, base):
@@ -966,19 +969,21 @@ def cmd_rt_bars(a):
         for e in errors:
             print(f"rt-bars: {os.path.relpath(a.bars, ROOT)}: {e}")
         return 1
+    cold = bool(getattr(a, "cold", False))
+    method = RSS_METHOD_COLD if cold else RSS_METHOD
     model, sig = cpu_signature()
     gnur_source = f"{spec['gnur']['source']} (measured on another machine)"
     doc = None
     if a.gnur:
         with open(a.gnur) as f:
             doc = json.load(f)
-        errors = rt_gnur_errors(doc, pin, sig)
+        errors = rt_gnur_errors(doc, pin, sig, method=method)
         if errors:
             for e in errors:
                 print(f"rt-bars: {a.gnur}: {e}")
             return 1
     # (rt_gnur_errors lets a file without RSS pass: the caps then gate every program)
-    errors = rt_rss_method_errors(spec, doc.get("rss", {}) if doc else ())
+    errors = rt_rss_method_errors(spec, doc.get("rss", {}) if doc else (), method=method)
     if errors:
         for e in errors:
             print(f"rt-bars: {os.path.relpath(a.bars, ROOT)}: {e}")
@@ -1011,7 +1016,7 @@ def cmd_rt_bars(a):
         got = rt_instr(binary, rows, a.jobs, work, tag, cycles=a.cycles, ranges=ranges[tag], colls=colls[tag],
                        renv=renv)
         instr, cyc = got if a.cycles else (got, None)
-        return instr, cyc, rt_rss(binary, files, a.runs, work, tag, renv=renv)
+        return instr, cyc, rt_rss(binary, files, a.runs, work, tag, renv=renv, cold=cold)
 
     # which binaries these are: printed in the header and kept in the JSON.
     # main's is another commit by design, so only robigo-rt is checked
@@ -1199,6 +1204,7 @@ def main():
     p.add_argument("--bars", default=RT_BARS)
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--runs", type=int, default=3, help="peak RSS: scripts/rss.py runs per program")
+    p.add_argument("--cold", action="store_true", help="measure peak RSS cold (scripts/rss.py --cold)")
     p.add_argument("--out", help="this run's numbers (default .robigo/perf/rt-bars.json)")
     p.add_argument("--gnur", help="GNU R's side, measured on this machine by `rt-gnur` (default: the bars file's)")
     p.add_argument("--cycles", action="store_true", help="also estimated cycles (PINNED_CACHE), reported only")
@@ -1221,6 +1227,7 @@ def main():
     p.add_argument("--bars", default=RT_BARS)
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--runs", type=int, default=3, help="peak RSS: scripts/rss.py runs per program")
+    p.add_argument("--cold", action="store_true", help="measure peak RSS cold (scripts/rss.py --cold)")
     p.add_argument("--out", required=True)
     a = ap.parse_args()
     fn = {"list": cmd_list, "fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare, "recheck": cmd_recheck,

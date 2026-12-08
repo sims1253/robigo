@@ -159,13 +159,17 @@ class Layout(unittest.TestCase):
             seen["gc"] = env
             return None
 
-        def prep(cmd, env, roots, direct=False):
-            seen["prep"] = (cmd, env["HOME_VAR"], list(roots), len(seen["memory"]))
-            return []
+        def prep(cmd, env, roots, warmup=False, direct=False):
+            seen["prep"] = (cmd, env["HOME_VAR"], list(roots), warmup, len(seen["memory"]))
+            return ["prepared-file"]
+
+        def drop(prepared, roots):
+            seen.setdefault("drops", []).append((list(prepared), list(roots), len(seen["memory"])))
+            return prepared
         with tempfile.TemporaryDirectory() as home, \
                 unittest.mock.patch.object(su, "instructions", instr), unittest.mock.patch.object(su, "memory", memory), \
                 unittest.mock.patch.object(su, "malloc_peak", dhat), unittest.mock.patch.object(su, "gc_peak", gc), \
-                unittest.mock.patch.object(su, "_prepare_rss", prep):
+                unittest.mock.patch.object(su, "_prepare_rss", prep), unittest.mock.patch.object(su, "_drop_rss", drop):
             v = su.measure(["bin"], {}, 3, "valgrind", "HOME_VAR", home)
         # memory as allocation: one DHAT run and one stats run at the first shift
         n0, pad0 = su.LAYOUT_SHIFTS[0]
@@ -178,12 +182,16 @@ class Layout(unittest.TestCase):
         for h, t in seen["instr"]:
             self.assertEqual(t, f"glibc.malloc.top_pad={pads[len(h)]}")
         self.assertEqual(v["instr"], 1000 + sum(su.LAYOUT_LENGTHS) / 15)
-        # the anonymous peak at every shift, peak RSS at the home itself after
-        # _prepare_rss() drops and warms the program's own files (#1105)
+        # the anonymous peak at every shift, peak RSS cold at the home itself
+        # (_prepare_rss with warmup=False, then _drop_rss before runs 1 and 2)
         anon = [m for m in seen["memory"] if m[0]]
         self.assertEqual(sorted(len(h) for _, h, _ in anon), list(su.LAYOUT_LENGTHS))
         self.assertEqual(v["anon_kib"], su.ANON_STAT([100 + n for n in su.LAYOUT_LENGTHS]))
-        self.assertEqual(seen["prep"], (["bin"], os.path.abspath(home), [os.path.abspath(home)], len(anon)))
+        self.assertEqual(seen["prep"], (["bin"], os.path.abspath(home), [os.path.abspath(home)], False, len(anon)))
+        self.assertEqual(seen["drops"], [
+            (["prepared-file"], [os.path.abspath(home)], len(anon) + 1),
+            (["prepared-file"], [os.path.abspath(home)], len(anon) + 2),
+        ])
         self.assertEqual([m for m in seen["memory"] if not m[0]], [(False, os.path.abspath(home), None)] * 3)
         # _rss_roots maps ROBIGO_RT_CHECKOUT to <home>/.robigo and R_HOME to <home>
         self.assertEqual(su._rss_roots("ROBIGO_RT_CHECKOUT", "/tmp/h"), ["/tmp/h/.robigo"])

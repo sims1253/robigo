@@ -113,26 +113,46 @@ def mapped_files(pid):
     return out
 
 
+# GNU R's own shared libraries under R_HOME/lib (#1105): evicted and verified
+# alongside exec/R even when R_HOME/lib or the library entry is a symlink
+# pointing outside R_HOME; system libraries (e.g. libc.so.6) stay ambient.
+R_OWN_LIB_PREFIXES = ("libR.so", "libRblas.so", "libRlapack.so")
+
+
+def _r_shared_libs(roots):
+    """Resolved paths of GNU R's own shared libraries (`libR.so*`,
+    `libRblas.so*`, `libRlapack.so*`) found in `<root>/lib/` (following a
+    symlinked `lib` directory or library symlink, while never pulling in
+    system libraries such as `libc.so.6`)."""
+    libs = set()
+    for r in roots:
+        if not r:
+            continue
+        lib_dir = os.path.join(os.path.realpath(r), "lib")
+        if not os.path.isdir(lib_dir):
+            continue
+        try:
+            names = os.listdir(lib_dir)
+        except OSError:
+            continue
+        for name in names:
+            if any(name == p or name.startswith(p + ".") for p in R_OWN_LIB_PREFIXES):
+                p = os.path.realpath(os.path.join(lib_dir, name))
+                if os.path.isfile(p):
+                    libs.add(p)
+    return libs
+
+
 def own_files(exe, mapped, roots):
     """Of the files a run mapped, the program's own: its executable, the
-    files under one of `roots` (its trees, its R_HOME), and any shared
-    libraries linked from `<root>/lib/` (e.g. `R_HOME/lib/libR.so` symlinked
-    outside `R_HOME`)."""
+    files under one of `roots` (its trees, its R_HOME), and GNU R's own shared
+    libraries under `<root>/lib/` (`libR.so*`, `libRblas.so*`,
+    `libRlapack.so*`, even when symlinked outside `R_HOME`)."""
     real_roots = [os.path.realpath(r) for r in roots]
     prefixes = [r + os.sep for r in real_roots]
-    linked_libs = set()
-    for r in real_roots:
-        lib_dir = os.path.join(r, "lib")
-        if os.path.isdir(lib_dir):
-            try:
-                for name in os.listdir(lib_dir):
-                    p = os.path.join(lib_dir, name)
-                    if os.path.islink(p):
-                        linked_libs.add(os.path.realpath(p))
-            except OSError:
-                pass
+    r_libs = _r_shared_libs(roots)
     return {os.path.realpath(exe)} | {
-        p for p in mapped if any(p.startswith(pref) for pref in prefixes) or p in linked_libs
+        p for p in mapped if any(p.startswith(pref) for pref in prefixes) or p in r_libs
     }
 
 
@@ -335,6 +355,8 @@ def cached_under_roots(roots):
                 p = os.path.join(dirpath, name)
                 if os.path.islink(p):
                     p = os.path.realpath(p)
+                    if not p.startswith(real_root + os.sep):
+                        continue
                 try:
                     st = os.stat(p)
                 except FileNotFoundError:
@@ -343,6 +365,13 @@ def cached_under_roots(roots):
                     continue
                 if cached_pages(p) > 0:
                     found.add(p)
+    for p in _r_shared_libs(roots):
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            continue
+        if st.st_size > 0 and cached_pages(p) > 0:
+            found.add(p)
     return found
 
 

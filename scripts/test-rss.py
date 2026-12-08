@@ -714,6 +714,39 @@ class ColdAndLaunchers(unittest.TestCase):
             self.assertIn(os.path.realpath(ext_lib), m["prepared"])
             self.assertEqual(rss.cached_pages(ext_lib), 0)
 
+    def test_symlinked_lib_dir_includes_lib_r_and_keeps_system_libc_ambient(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext_lib_dir, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as sys_lib_dir, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            ext_lib_r = os.path.join(ext_lib_dir, "libR.so")
+            with open(ext_lib_r, "wb") as f:
+                f.write(b"r" * (64 << 10))
+            sys_libc = os.path.join(sys_lib_dir, "libc.so.6")
+            with open(sys_libc, "wb") as f:
+                f.write(b"c" * (64 << 10))
+            os.symlink(sys_libc, os.path.join(ext_lib_dir, "libc.so.6"))
+            # R_HOME/lib itself is a symlink to ext_lib_dir
+            os.symlink(ext_lib_dir, os.path.join(r_home, "lib"))
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            mapped = {os.path.realpath(ext_lib_r), os.path.realpath(sys_libc)}
+            got = rss.own_files(exe, mapped, [r_home])
+            self.assertIn(os.path.realpath(ext_lib_r), got)
+            self.assertNotIn(os.path.realpath(sys_libc), got)
+            # Cold scan evicts libR.so but never touches external libc.so.6
+            with open(ext_lib_r, "rb") as f:
+                _ = f.read()
+            with open(sys_libc, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(ext_lib_r), 0)
+            self.assertGreater(rss.cached_pages(sys_libc), 0)
+            fake = os.path.join(r_home, "fake-bin")
+            shutil.copy("/bin/true", fake)
+            m = rss.measure([fake], dict(os.environ), 2, roots=[r_home], cold=True)
+            self.assertIn(os.path.realpath(ext_lib_r), m["prepared"])
+            self.assertNotIn(os.path.realpath(sys_libc), m["prepared"])
+            self.assertEqual(rss.cached_pages(ext_lib_r), 0)
+            self.assertGreater(rss.cached_pages(sys_libc), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
