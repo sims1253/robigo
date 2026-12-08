@@ -12,24 +12,30 @@
  *
  * The empty asm after each call keeps it from being a tail call (a jump
  * would leave no frame of this file on the stack). The types are GNU R's
- * (SEXP a pointer, Rboolean an int-sized enum), which api.c passes. */
+ * (SEXP a pointer, Rboolean an int-sized enum), which api.c passes.
+ *
+ * Hidden: robigo's executable exports every C symbol to packages, and
+ * these are not part of the API (nor of package-suite.py's library key,
+ * which hashes the exported names). */
 
 typedef struct SEXPREC *SEXP;
 
-SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data)
+#define BARRIER __attribute__((visibility("hidden")))
+
+BARRIER SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data)
 {
     SEXP r = f(data);
     __asm__ volatile("" : "+r"(r) : : "memory");
     return r;
 }
 
-void robigo_rtapi_barrier_cleanup(void (*f)(void *, int), void *data, int jump)
+BARRIER void robigo_rtapi_barrier_cleanup(void (*f)(void *, int), void *data, int jump)
 {
     f(data, jump);
     __asm__ volatile("" : : : "memory");
 }
 
-SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data)
+BARRIER SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data)
 {
     SEXP r = f(tag, attr, data);
     __asm__ volatile("" : "+r"(r) : : "memory");
