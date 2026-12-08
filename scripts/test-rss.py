@@ -691,6 +691,29 @@ class ColdAndLaunchers(unittest.TestCase):
             got = rss.own_files(exe, mapped, [r_home])
             self.assertEqual(got, {os.path.realpath(exe), os.path.realpath(lib_r), os.path.realpath(lib_blas)})
 
+    def test_symlinked_lib_r_outside_r_home_is_evicted_and_verified(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            ext_lib = os.path.join(ext, "libR.so")
+            with open(ext_lib, "wb") as f:
+                f.write(b"r" * (64 << 10))
+            lib_dir = os.path.join(r_home, "lib")
+            os.makedirs(lib_dir)
+            os.symlink(ext_lib, os.path.join(lib_dir, "libR.so"))
+            # own_files includes the resolved target when mapped
+            exe = os.path.join(r_home, "bin", "exec", "R")
+            got = rss.own_files(exe, {os.path.realpath(ext_lib), "/usr/lib/libc.so.6"}, [r_home])
+            self.assertEqual(got, {os.path.realpath(exe), os.path.realpath(ext_lib)})
+            # cold measure evicts and verifies the symlinked libR.so target
+            with open(ext_lib, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(ext_lib), 0)
+            fake = os.path.join(r_home, "fake-bin")
+            shutil.copy("/bin/true", fake)
+            m = rss.measure([fake], dict(os.environ), 2, roots=[r_home], cold=True)
+            self.assertIn(os.path.realpath(ext_lib), m["prepared"])
+            self.assertEqual(rss.cached_pages(ext_lib), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

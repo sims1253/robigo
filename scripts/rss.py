@@ -114,10 +114,26 @@ def mapped_files(pid):
 
 
 def own_files(exe, mapped, roots):
-    """Of the files a run mapped, the program's own: its executable and the
-    files under one of `roots` (its trees, its R_HOME)."""
-    roots = [os.path.realpath(r) + os.sep for r in roots]
-    return {os.path.realpath(exe)} | {p for p in mapped if any(p.startswith(r) for r in roots)}
+    """Of the files a run mapped, the program's own: its executable, the
+    files under one of `roots` (its trees, its R_HOME), and any shared
+    libraries linked from `<root>/lib/` (e.g. `R_HOME/lib/libR.so` symlinked
+    outside `R_HOME`)."""
+    real_roots = [os.path.realpath(r) for r in roots]
+    prefixes = [r + os.sep for r in real_roots]
+    linked_libs = set()
+    for r in real_roots:
+        lib_dir = os.path.join(r, "lib")
+        if os.path.isdir(lib_dir):
+            try:
+                for name in os.listdir(lib_dir):
+                    p = os.path.join(lib_dir, name)
+                    if os.path.islink(p):
+                        linked_libs.add(os.path.realpath(p))
+            except OSError:
+                pass
+    return {os.path.realpath(exe)} | {
+        p for p in mapped if any(p.startswith(pref) for pref in prefixes) or p in linked_libs
+    }
 
 
 def drop(paths):
@@ -319,8 +335,6 @@ def cached_under_roots(roots):
                 p = os.path.join(dirpath, name)
                 if os.path.islink(p):
                     p = os.path.realpath(p)
-                    if not p.startswith(real_root + os.sep):
-                        continue
                 try:
                     st = os.stat(p)
                 except FileNotFoundError:
