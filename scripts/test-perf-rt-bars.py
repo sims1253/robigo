@@ -190,6 +190,7 @@ class Guards(unittest.TestCase):
             "grow-dbl", "scalars", "d0-attr", "d0-attributes", "d0-names",
             "d0-unlist", "d0-paste", "d0-paste0",
             "guard-vec-arith", "guard-vec-sum", "guard-dots", "guard-dollar-assign", "guard-while", "guard-repeat",
+            "capi-call-noop3", "capi-scalar-logical", "capi-real-elt-realseq", "capi-integer-elt-plain",
         ])
         # every row of the guard group is one
         self.assertLessEqual({n for n, r in rows.items() if r["group"] == "guard"}, set(guards))
@@ -884,13 +885,19 @@ class RowCollections(unittest.TestCase):
             perf.rt_instr("rt", ["jit-safe"], 1, tmp, "new", colls=colls)
         self.assertEqual(colls, {"jit-safe": [8, 16]})
 
-    def test_the_committed_rows_mark_the_jit_rows_and_size_guard_vec_arith(self):
+    def test_the_committed_rows_mark_the_jit_rows_and_size_the_allocating_ones(self):
         import tomllib
         with open(perf.RT_ROWS, "rb") as f:
             rows = tomllib.load(f)["row"]
         self.assertEqual(sorted(r["name"] for r in rows if r.get("collects")),
                          sorted(r["name"] for r in rows if r.get("group") == "jit"))
-        self.assertEqual({r["name"]: r["heap"] for r in rows if "heap" in r}, {"guard-vec-arith": {"R_VSIZE": "256M"}})
+        # guard-vec-arith, and the capi rows that allocate (#1191: 1,000
+        # small vectors per iteration)
+        capi = {"R_VSIZE": "256M", "R_NSIZE": "4M"}
+        self.assertEqual({r["name"]: r["heap"] for r in rows if "heap" in r}, {
+            "guard-vec-arith": {"R_VSIZE": "256M"},
+            **{n: capi for n in ("capi-alloc-real1", "capi-alloc-int1", "capi-alloc-lgl1", "capi-alloc-str1",
+                                 "capi-scalar-real", "capi-scalar-integer", "capi-mkstring")}})
         self.assertEqual([e for r in rows for e in ivr.row_errors(r)], [])
 
 

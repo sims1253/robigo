@@ -146,7 +146,9 @@ def programs(tmp, report=None):
 
 def run(bin_, name, path, profile, libs):
     env = dict(os.environ, ROBIGO_GC_STATS="1", ROBIGO_RT_PROFILE=profile, RT_CAPI_LIBS=libs,
-               R_DEFAULT_PACKAGES="NULL", LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC")
+               R_DEFAULT_PACKAGES="NULL", LANGUAGE="en", LC_ALL="C.UTF-8", TZ="UTC",
+               # (where the capi rows' setup finds its C: idiom-vs-r.py's RUN_ENV)
+               ROBIGO_BENCHMARKS=os.path.join(ROOT, "benchmarks"))
     # (the default boot, pinned: an exported ROBIGO_RT_BOOT would choose
     # another)
     env["ROBIGO_RT_BOOT"] = "rdb"

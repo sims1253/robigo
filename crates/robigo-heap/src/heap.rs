@@ -554,7 +554,14 @@ impl Heap {
     #[inline(always)]
     pub fn alloc_fast(&mut self, size: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
         debug_assert!((GRANULE..=MAX_MEDIUM).contains(&size));
-        let ci = class_index(size);
+        self.alloc_fast_class(class_index(size), cells)
+    }
+
+    /// [`Heap::alloc_fast`] for a slot of class `ci` ([`class_index`] of
+    /// the size), which a caller that knows its size's class passes
+    /// straight.
+    #[inline(always)]
+    pub fn alloc_fast_class(&mut self, ci: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
         // the fast path, inlined into the callers: the current block's
         // free list, then its bump region
         let cs = &mut self.classes[ci];

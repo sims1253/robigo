@@ -1,0 +1,171 @@
+10 0 logical 0 TRUE 
+13 0 integer 0 TRUE 
+14 0 double 0 TRUE 
+15 0 complex 0 TRUE 
+16 0 character 0 TRUE 
+19 0 list 0 TRUE 
+24 0 raw 0 TRUE 
+10 1 logical 1 TRUE FALSE 0
+13 1 integer 1 TRUE 1 1
+14 1 double 1 TRUE 1 1
+15 1 complex 1 TRUE 1+0i 1+0i
+16 1 character 1 TRUE  0
+19 1 list 1 TRUE TRUE 0
+24 1 raw 1 TRUE 01 1
+10 2 logical 2 TRUE TRUE 1
+13 2 integer 2 TRUE 2 3
+14 2 double 2 TRUE 2 3
+15 2 complex 2 TRUE 2+0i 3+0i
+16 2 character 2 TRUE  0
+19 2 list 2 TRUE TRUE 0
+24 2 raw 2 TRUE 02 3
+10 14 logical 14 TRUE TRUE 7
+13 14 integer 14 TRUE 14 105
+14 14 double 14 TRUE 14 105
+15 14 complex 14 TRUE 14+0i 105+0i
+16 14 character 14 TRUE  0
+19 14 list 14 TRUE TRUE 0
+24 14 raw 14 TRUE 0e 105
+10 15 logical 15 TRUE FALSE 7
+13 15 integer 15 TRUE 15 120
+14 15 double 15 TRUE 15 120
+15 15 complex 15 TRUE 15+0i 120+0i
+16 15 character 15 TRUE  0
+19 15 list 15 TRUE TRUE 0
+24 15 raw 15 TRUE 0f 120
+10 28 logical 28 TRUE TRUE 14
+13 28 integer 28 TRUE 28 406
+14 28 double 28 TRUE 28 406
+15 28 complex 28 TRUE 28+0i 406+0i
+16 28 character 28 TRUE  0
+19 28 list 28 TRUE TRUE 0
+24 28 raw 28 TRUE 1c 406
+10 29 logical 29 TRUE FALSE 14
+13 29 integer 29 TRUE 29 435
+14 29 double 29 TRUE 29 435
+15 29 complex 29 TRUE 29+0i 435+0i
+16 29 character 29 TRUE  0
+19 29 list 29 TRUE TRUE 0
+24 29 raw 29 TRUE 1d 435
+10 56 logical 56 TRUE TRUE 28
+13 56 integer 56 TRUE 56 1596
+14 56 double 56 TRUE 56 1596
+15 56 complex 56 TRUE 56+0i 1596+0i
+16 56 character 56 TRUE  0
+19 56 list 56 TRUE TRUE 0
+24 56 raw 56 TRUE 38 1596
+10 57 logical 57 TRUE FALSE 28
+13 57 integer 57 TRUE 57 1653
+14 57 double 57 TRUE 57 1653
+15 57 complex 57 TRUE 57+0i 1653+0i
+16 57 character 57 TRUE  0
+19 57 list 57 TRUE TRUE 0
+24 57 raw 57 TRUE 39 1653
+10 224 logical 224 TRUE TRUE 112
+13 224 integer 224 TRUE 224 25200
+14 224 double 224 TRUE 224 25200
+15 224 complex 224 TRUE 224+0i 25200+0i
+16 224 character 224 TRUE  0
+19 224 list 224 TRUE TRUE 0
+24 224 raw 224 TRUE e0 25200
+10 225 logical 225 TRUE FALSE 112
+13 225 integer 225 TRUE 225 25425
+14 225 double 225 TRUE 225 25425
+15 225 complex 225 TRUE 225+0i 25425+0i
+16 225 character 225 TRUE  0
+19 225 list 225 TRUE TRUE 0
+24 225 raw 225 TRUE e1 25425
+10 1000 logical 1000 TRUE TRUE 500
+13 1000 integer 1000 TRUE 1000 500500
+14 1000 double 1000 TRUE 1000 500500
+15 1000 complex 1000 TRUE 1000+0i 500500+0i
+16 1000 character 1000 TRUE  0
+19 1000 list 1000 TRUE TRUE 0
+24 1000 raw 1000 TRUE e8 124948
+[1] "" "" ""
+[1] ""  "b" "" 
+[[1]]
+NULL
+
+[[2]]
+NULL
+
+NULL
+[[1]]
+NULL
+
+[[2]]
+NULL
+
+[[1]]
+[1] 0
+
+[[2]]
+[1] 0
+
+[[3]]
+[1] FALSE
+
+[[4]]
+[1] 1
+
+[[5]]
+[1] 1
+
+[[6]]
+[1] TRUE
+
+[[7]]
+[1] -7
+
+[[8]]
+[1] -7
+
+[[9]]
+[1] TRUE
+
+[[10]]
+[1] 2
+
+[[11]]
+[1] 2.5
+
+[[12]]
+[1] TRUE
+
+[[13]]
+[1] NA
+
+[[14]]
+[1] NA
+
+[[15]]
+[1] NA
+
+[[16]]
+[1] NA
+
+[[17]]
+[1] NaN
+
+[[18]]
+[1] NA
+
+[[19]]
+[1] 1000000000
+
+[[20]]
+[1] 1e+09
+
+[[21]]
+[1] TRUE
+
+[1] TRUE TRUE TRUE
+[1] "negative length vectors are not allowed"
+[1] "invalid type/length (unknown type #99/1) in vector allocation"
+[1] "invalid type/length (closure/1) in vector allocation"
+[1] "use of allocVector(CHARSXP ...) is defunct\n"
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE

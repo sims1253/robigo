@@ -70,6 +70,16 @@ pub fn vec_cells(t: u8, n: usize) -> usize {
     NODE_CLASS_SIZE[2..].iter().copied().find(|&c| size <= c).unwrap_or(size)
 }
 
+/// [`vec_cells`] of a vector of an atomic type, a character vector or a
+/// list whose payload is `bytes` bytes, at most 16 VECRECs' worth or not:
+/// the same count with no type dispatch, for the allocation fast path
+/// ([`crate::Core::alloc_vector_quiet`]). Not for a CHARSXP (its NUL).
+#[inline(always)]
+pub const fn payload_cells(bytes: usize) -> usize {
+    let c = bytes.div_ceil(VSFAC);
+    if c <= NODE_CLASS_SIZE[5] { c.next_power_of_two() } else { c }
+}
+
 /// The vector heap a live object takes: what its allocation counted (a
 /// slot frame's too, which GNU R does not have). External data (zero-copy vectors) and ALTREP instances
 /// are nodes without heap data (GNU R's custom allocator is not counted
@@ -565,6 +575,15 @@ impl Default for HeapSizes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_cells_is_vec_cells() {
+        for (t, esz) in [(LGLSXP, 4), (INTSXP, 4), (REALSXP, 8), (CPLXSXP, 16), (STRSXP, 8), (VECSXP, 8), (RAWSXP, 1)] {
+            for n in 0..=1024 {
+                assert_eq!(payload_cells(n * esz), vec_cells(t, n), "type {t}, length {n}");
+            }
+        }
+    }
 
     #[test]
     fn vector_cells_follow_allocvector3() {
