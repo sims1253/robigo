@@ -141,9 +141,10 @@ give the boundaries.
 - `tests/parse/passing/<corpus>/` is the parser's ratchet.
 - Packages: `tests/cran/packages.tsv` is the per-PR source-install gate
   (`scripts/cran-gate.py`); `tests/packages/` holds the package-suite
-  selection, pins and recordings (`scripts/package-suite.py`). Its
-  `passing/` and `smoke/passing/` markers are preserved while the suite is
-  paused (G4 revives it against 4.6.2).
+  selection, pins and recordings (`scripts/package-suite.py`), run against
+  GNU R 4.6.2 on libraries built from source (`scripts/pkglib.py`). Its
+  active ratchets are `passing-rt/` and `smoke/passing-rt/`; the 4.5.0
+  `passing/`, `smoke/passing/` and `own-passing/` markers are history.
 
 ### Machines and builds
 
@@ -197,14 +198,15 @@ any, is in `docs/briefs/`.
 
 - **Goal:** the most used CRAN packages install from source against
   robigo's `R_HOME` and pass their own tests as under GNU R 4.6.2.
-  (1) Revive the package suite against 4.6.2: the `smoke` and
-  `package-gate` jobs in `ci.yml` and the scheduled `packages.yml`, with a
-  4.6.2 source-built library in place of the paused 4.5.0 PPM binaries.
+  (1) The package suite runs against 4.6.2 again (`package-gate` in
+  `ci.yml`, the scheduled `packages.yml`) on source-built libraries
+  (`scripts/pkglib.py`); the nightly's `packages-install` artifact ranks
+  the causes of what robigo cannot install or load.
   (2) Gate `Rcpp`, `rlang`, `vctrs`, `data.table`, then `dplyr` and
   `testthat`. (3) The parallelism packages `nanonext`, `mirai`, `mori`
   and `future`: ALTREP serialization and a fork-safe GC.
 - **Owns:** `tests/packages/`, `tests/cran/`, `scripts/package-suite.py`,
-  `scripts/cran-gate.py`, `.github/workflows/packages.yml`, the package
+  `scripts/pkglib.py`, `scripts/cran-gate.py`, `.github/workflows/packages.yml`, the package
   jobs of `ci.yml`, the package section of `scripts/history.py`; C API
   gaps in `robigo-rtapi` (minimal, called out).
 - **Metric:** packages in the `tests/cran` gate; the share of scored test

@@ -1,23 +1,26 @@
 # The package suite
 
-The most used CRAN packages' own test suites, on robigo, against GNU R. See
-`docs/verification.md` for the metric; `scripts/package-suite.py` is the
-tool.
+The most used CRAN packages' own test suites, on robigo, against GNU R
+4.6.2. Both run on a library built from the same pinned sources, each with
+its own `CMD INSTALL` (`scripts/pkglib.py`). See `docs/verification.md` for
+the metric; `scripts/package-suite.py` is the tool.
 
 | file | what | written by |
 |---|---|---|
 | `selection.tsv` | the packages, with the figures that selected them; `framework`, `filter` and `env` mirror each package's own test entry point, and `server` names the local test server its tests talk to | `select`, plus hand edits of those four columns |
-| `rproject.toml`, `rv.lock` | the selection and its Suggests, pinned to one PPM snapshot | `lock` |
-| `sources.tsv` | the selection's source tarballs, with checksums (rv's binaries carry no tests and `rv.lock` no checksums) | `lock` |
-| `expected/<pkg>.jsonl.gz` | GNU R's outcome of every test file and block, recorded three times | `record`, which runs GNU R only |
-| `passing/<pkg>/<file>/<id>.pass` | the ratchet: one empty marker per block that matches | `run --update` |
+| `rproject.toml`, `rv.lock` | the selection and its Suggests, resolved at one PPM snapshot: the versions of the tree | `lock` |
+| `sources.tsv` | every locked package's source tarball at the snapshot, with its sha256: what both libraries are built from (`rv.lock` carries no checksums) | `lock` |
+| `expected/<pkg>.jsonl.gz` | GNU R 4.6.2's outcome of every test file and block, recorded three times | `record`, which runs GNU R only |
+| `passing-rt/<pkg>/<file>/<id>.pass` | the ratchet: one empty marker per block that matches | `run --update`, `absorb` |
+| `passing/`, `smoke/passing/`, `own-passing/` | the historical 4.5.0 ratchets of the old runtime on PPM binaries: kept, never written | |
 | `own-skips.tsv` | skip reasons a package's own code always takes, each citing its source line; such blocks leave the green floor's denominator | by hand |
 | `smoke/cases/*.R` | user-level scripts, transcript-checked (`package-suite.py smoke`) | by hand |
-| `smoke/expected/<case>.{stdout,stderr,status}` | GNU R's transcript of a smoke case, masked as runs compare | `smoke --record`, GNU R only |
-| `smoke/passing/<case>.pass` | the smoke ratchet | `smoke --update` |
-| `runner.R` | runs one test file in one process and streams events | |
+| `smoke/expected/<case>.{stdout,stderr,status}` | GNU R 4.6.2's transcript of a smoke case, masked as runs compare | `smoke --record`, GNU R only |
+| `smoke/passing-rt/<case>.pass` | the smoke ratchet | `smoke --update` |
+| `runner.R` | runs one test file in one process and streams events (tinytest's too, one per expectation as it is collected) | |
 | `canary/` | a package with one test per outcome, to check the harness on robigo | |
-| `Dockerfile`, `apt.txt` | `robigo-oracle:4.5.0` and the system libraries the pinned packages link against, and the pinned test servers | |
+| `suite.Dockerfile`, `apt.txt` | `robigo-packages:4.6.2`: the GNU R 4.6.2 oracle image with the system libraries the pinned packages build against, and the pinned test servers (CI's `packages` image) | |
+| `Dockerfile` | `robigo-oracle:4.5.0`, the historical oracle of the 4.5.0 recordings | |
 
 A package enters the selection above 900,000 downloads in 30 days and 500
 packages using it (distinct packages naming it under Depends, Imports or
@@ -90,7 +93,26 @@ numbers in the pull request, so that the step on the chart is explained.
 Delete `passing/` before the `--update`: its block ids are hashes of the
 old tests. This is the one case where markers go away.
 
+## Libraries
+
+`scripts/package-suite.py sync` builds robigo's library (`--engine gnur`:
+GNU R's) under `~/.cache/robigo-packages/lib/<engine>-<key>`; `install`
+also loads every package and ranks the causes of what fails. The key covers
+the pins and what an install depends on besides the runtime's behaviour
+(`package-suite.py key`), so a library is built once per key: CI restores
+main's, and the nightly builds it from nothing. Locally, robigo must be a
+build that runs on Debian trixie's glibc, with its R_HOME tree:
+
+```sh
+ROBIGO=/path/to/trixie/robigo ROBIGO_RT_CHECKOUT=/its/checkout scripts/package-suite.py sync
+```
+
 ## Own R packages (dogfooding)
+
+The own group waits for #488, which builds its library from source for GNU
+R 4.6.2 and robigo as the CRAN group's is built; its rv library was GNU R
+4.5.0's binaries, which robigo cannot load. What follows describes it as it
+ran before.
 
 The user's own R packages (github.com/sims1253) run as a separate group
 (`--own`), scored and ratcheted like the CRAN selection but never mixed into
