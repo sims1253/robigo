@@ -86,18 +86,13 @@ class ReadmeClaims(unittest.TestCase):
         self.assertEqual(new, self.equal)
         self.assertEqual(len(changes), 3, changes)
         self.assertTrue(any(c.startswith(RATCHET) for c in changes), changes)
+        self.assertRegex(new, r"\*\*\d{1,3}(,\d{3})+\*\*\s+validated ratchet markers")
         # Outside the three numbers nothing moved.
         strip = lambda t: re.sub(r"\d[\d,]*", "#", t)  # noqa: E731
         self.assertEqual(strip(new), strip(stale))
         # Idempotent, and then the exact check passes.
         self.assertEqual(rc.update_readme(new), (new, []))
         self.assertEqual(rc.check_readme(new, exact=True), ([], []))
-
-    def test_update_keeps_thousands_separators(self):
-        stale = shift(self.equal, RATCHET, -1)
-        self.assertRegex(stale, r"\*\*\d{1,3}(,\d{3})+\*\*\s+validated ratchet markers")
-        new, _ = rc.update_readme(stale)
-        self.assertRegex(new, r"\*\*\d{1,3}(,\d{3})+\*\*\s+validated ratchet markers")
 
     def test_main_update_writes_the_file(self):
         stale = shift(self.equal, TESTS_RT, -5)

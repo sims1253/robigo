@@ -17,7 +17,7 @@ letting it pass silently.
 
     python3 scripts/readme-claims.py [--robigo BIN]           # floors; exit 1 if README claims too much
     python3 scripts/readme-claims.py [--robigo BIN] --exact   # every count must equal its measurement
-    python3 scripts/readme-claims.py [--robigo BIN] --update  # rewrite README's counts to the measurements
+    python3 scripts/readme-claims.py --update                # rewrite README's counts to the measurements
 """
 
 import argparse
@@ -222,9 +222,9 @@ def check_readme(text, robigo_bin=None, exact=False):
     return errors, behind
 
 
-def update_readme(text, robigo_bin=None):
-    """-> (text with every claimed count set to its measurement, [changes])."""
-    readings = read_claims(text, robigo_bin)
+def update_readme(text):
+    """-> (text with every claimed count set to its measurement in the tree, [changes])."""
+    readings = read_claims(text)
     changes = []
     for r in sorted(readings, key=lambda r: r.span[0], reverse=True):
         if r.claimed == r.measured:
@@ -243,10 +243,14 @@ def main():
     mode.add_argument("--exact", action="store_true", help="every count must equal its measurement")
     mode.add_argument("--update", action="store_true", help="rewrite README.md's counts to the measurements")
     args = ap.parse_args()
+    if args.update and args.robigo:
+        # The lint job judges README against the tree (the builtin baseline,
+        # which may lag the binary), so --update writes what the tree measures.
+        ap.error("--update measures the tree; it does not take --robigo")
     try:
         text = README.read_text(encoding="utf-8")
         if args.update:
-            new, changes = update_readme(text, robigo_bin=args.robigo)
+            new, changes = update_readme(text)
             if new != text:
                 README.write_text(new, encoding="utf-8")
             for c in changes:
