@@ -441,16 +441,50 @@ pub fn do_colsum<const CODE: i32>(
         View::Cplx(v) => ColData::Cplx(v.as_slice().unwrap()),
         _ => unreachable!(),
     };
-    let (re, im) = match cx.numeric_policy() {
-        NumericPolicy::Exact => colsums::<LDouble, CODE>(&data, n, p, keep_na, na_real),
-        NumericPolicy::Fast => colsums::<f64, CODE>(&data, n, p, keep_na, na_real),
-    };
+    match cx.numeric_policy() {
+        NumericPolicy::Exact => {
+            let sums = colsums::<LDouble, CODE>(&data, n, p, keep_na, na_real);
+            build_sums(cx, out, sums, t == CPLXSXP)
+        }
+        NumericPolicy::Fast => {
+            let sums = colsums::<f64, CODE>(&data, n, p, keep_na, na_real);
+            build_sums(cx, out, sums, t == CPLXSXP)
+        }
+    }
+}
+
+/// [`colsums`]' result: the column sums (or means) as doubles, or the row
+/// sums (or means) in the accumulator's precision; each with the imaginary
+/// parts of complex data (else empty). Row sums are converted where the
+/// result is written, as array.c converts its `rans` buffer.
+enum Sums<A> {
+    Cols(Vec<f64>, Vec<f64>),
+    Rows(Vec<A>, Vec<A>),
+}
+
+/// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
+fn build_sums<A: Accumulator>(cx: &mut Cx, out: Out<'_>, sums: Sums<A>, cplx: bool) -> RResult<()> {
     cx.build(out, |cx| {
-        Ok(if t == CPLXSXP {
-            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
-            cx.alloc_copy(&z)?.finish().into()
-        } else {
-            cx.alloc_copy(&re)?.finish().into()
+        Ok(match &sums {
+            Sums::Cols(re, im) if cplx => {
+                let z: Vec<Rcomplex> = re.iter().zip(im).map(|(&r, &i)| Rcomplex { r, i }).collect();
+                cx.alloc_copy(&z)?.finish().into()
+            }
+            Sums::Cols(re, _) => cx.alloc_copy(re)?.finish().into(),
+            Sums::Rows(re, im) if cplx => {
+                let mut v = cx.alloc_vector::<Rcomplex>(re.len())?;
+                for (d, (r, i)) in v.as_mut_slice().iter_mut().zip(re.iter().zip(im)) {
+                    *d = Rcomplex { r: r.to_f64(), i: i.to_f64() };
+                }
+                v.finish().into()
+            }
+            Sums::Rows(re, _) => {
+                let mut v = cx.alloc_vector::<f64>(re.len())?;
+                for (d, r) in v.as_mut_slice().iter_mut().zip(re) {
+                    *d = r.to_f64();
+                }
+                v.finish().into()
+            }
         })
     })
 }
@@ -473,7 +507,7 @@ fn colsums<A: Accumulator, const CODE: i32>(
     p: usize,
     keep_na: bool,
     na_real: f64,
-) -> (Vec<f64>, Vec<f64>) {
+) -> Sums<A> {
     let mean = CODE == 1 || CODE == 3;
     let cplx = matches!(data, ColData::Cplx(_));
     let (mut re, mut im): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
@@ -654,9 +688,9 @@ fn colsums<A: Accumulator, const CODE: i32>(
                 }
             }
         }
-        return (rans.iter().map(|v| v.to_f64()).collect(), ians.iter().map(|v| v.to_f64()).collect());
+        return Sums::Rows(rans, ians);
     }
-    (re, im)
+    Sums::Cols(re, im)
 }
 
 /// `DropDims(x)`: `x` (fresh, or a copy) without its extents of length
