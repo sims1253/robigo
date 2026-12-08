@@ -1515,22 +1515,42 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             Some(GzIo::Read(r)) => r.read(buf),
             _ => Ok(GzStep::Done(0)),
         },
+        // R: connections.c:bzfile_read (BZ2 uses 'int' for len). It fills
+        // the buffer: one BZ2_bzRead stops at the end of a block, and a
+        // short read is an error to serialize.c:InBytesConn.
         Imp::Bz(b) => match &mut b.io {
-            Some(BzIo::Read(r)) => match std::io::Read::read(r, buf) {
-                Ok(n) => Ok(GzStep::Done(n)),
-                Err(e) => {
-                    b.io = None;
-                    if e.to_string().contains("bz2 header missing") {
-                        let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
-                        Ok(GzStep::WarnOwned(
-                            format!("file '{shown}' appears not to be compressed by bzip2"),
-                            Cont::Ret(0),
-                        ))
-                    } else {
-                        Ok(GzStep::Done(0))
+            Some(BzIo::Read(_)) if buf.len() as u64 > i32::MAX as u64 => {
+                Err(std::io::Error::other("too large a block specified"))
+            }
+            Some(BzIo::Read(r)) => {
+                let mut got = 0;
+                let failed = loop {
+                    if got == buf.len() {
+                        break None;
+                    }
+                    match std::io::Read::read(r, &mut buf[got..]) {
+                        Ok(0) => break None,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => break Some(e),
+                    }
+                };
+                match failed {
+                    None => Ok(GzStep::Done(got)),
+                    Some(e) => {
+                        b.io = None;
+                        if e.to_string().contains("bz2 header missing") {
+                            let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
+                            Ok(GzStep::WarnOwned(
+                                format!("file '{shown}' appears not to be compressed by bzip2"),
+                                Cont::Ret(got),
+                            ))
+                        } else {
+                            Ok(GzStep::Done(got))
+                        }
                     }
                 }
-            },
+            }
             _ => Ok(GzStep::Done(0)),
         },
         Imp::Xz(x) => match &mut x.io {
