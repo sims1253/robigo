@@ -105,6 +105,30 @@ class Build(Fixture):
         lib.build(progress=lambda m: None)
         self.assertFalse(os.path.exists(os.path.join(lib.path, "00LOCK-a")))
 
+    def test_a_dependent_of_a_failed_download_is_built_once_it_arrives(self):
+        pins = [self.pkg("a"), self.pkg("b", ["a"])]
+        lib = self.library(pins)
+        real = lib.tarball
+
+        def down(name):
+            if name == "a":
+                raise OSError("mirror down")
+            return real(name)
+        lib.deps("b")  # (read before the mirror goes down)
+        lib.tarball = down
+        out = lib.build(progress=lambda m: None)
+        self.assertEqual((out["a"]["state"], out["b"]["state"]), ("install-failed", "dependency-failed"))
+        self.assertTrue(out["a"]["cause"].startswith("fetch:"))
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual((out["a"]["state"], out["b"]["state"]), ("installed", "installed"))
+
+    def test_a_dependent_of_a_final_failure_is_recorded_again_not_installed(self):
+        pins = [self.pkg("a", FAIL="Error: no\n"), self.pkg("b", ["a"])]
+        self.library(pins).build(progress=lambda m: None)
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual(out["b"]["state"], "dependency-failed")
+        self.assertEqual(self.installs(), ["a"], "neither a (final) nor b (blocked) ran again")
+
     def test_outcomes_persist_and_a_failure_is_final_for_its_key(self):
         pins = [self.pkg("a"), self.pkg("b", FAIL="Error: no\n")]
         lib = self.library(pins)

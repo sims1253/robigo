@@ -206,6 +206,8 @@ jobs:
       - uses: ./.github/actions/package-cache
         with:
           mode: restore
+          # ('not-saved' cannot happen while `library` fails on an unsaved
+          # build; if it ever does, the restore fails instead of taking another)
           exact: ${{ needs.binary.outputs.full == 'true' && (needs.library.outputs.saved || 'not-saved') || '' }}
       - name: Run
         env:

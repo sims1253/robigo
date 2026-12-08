@@ -55,7 +55,11 @@ runs:
           echo "ROBIGO_PKG_LIB_KEY=$key" >> "$GITHUB_ENV"
           echo "library key: $key"
         else
-          key=$ROBIGO_PKG_LIB_KEY
+          key=${ROBIGO_PKG_LIB_KEY:-}
+          if [ -z "$key" ]; then
+            echo "mode: save needs a mode: restore earlier in the job (it computes the key)" >&2
+            exit 1
+          fi
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
         echo "hit=${ROBIGO_PKG_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
@@ -66,8 +70,9 @@ runs:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
-        # (a key with no exact match restores its newest prefix match)
+        # (no exact entry: the newest whose key starts with the library's)
         key: ${{ inputs.exact || format('package-lib-{0}-', steps.key.outputs.key) }}
+        restore-keys: ${{ inputs.exact == '' && format('package-lib-{0}-', steps.key.outputs.key) || '' }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:

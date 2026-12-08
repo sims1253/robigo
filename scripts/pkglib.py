@@ -408,10 +408,13 @@ class Library:
                 shutil.rmtree(os.path.join(self.path, d))
         order = self.closure(names)
         have = self.outcomes()
-        # (a download that failed says nothing about the package: never final)
+        # (a download that failed says nothing about the package: never
+        # final; nor is dependency-failed, which the scheduler derives again
+        # once the dependencies settle, without running the install)
         done = {n: have[n] for n in order if n in have and
                 (have[n]["state"] == "installed" or
-                 (have[n]["state"] in FAILED and not (have[n]["cause"] or "").startswith("fetch:")))
+                 (have[n]["state"] in ("install-failed", "timeout")
+                  and not (have[n]["cause"] or "").startswith("fetch:")))
                 and have[n].get("version") == self.pins[n].version}
         todo = [n for n in order if n not in done]
         if todo:

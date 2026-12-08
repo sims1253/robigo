@@ -9,7 +9,7 @@
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
 mode). The result is `full` (run every job the event would normally run) or
 `light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
-perf, and the `rt` jobs). lint and miri run on every non-stacked selection.
+package-gate, perf, and the `rt` jobs). lint and miri run on every non-stacked selection.
 The pass/fail rules of every gate are unchanged.
 
 Fail-safe: the run is `full` unless this is a pull request AND the changed

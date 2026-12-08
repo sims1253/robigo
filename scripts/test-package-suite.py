@@ -811,8 +811,9 @@ class OwnRun(unittest.TestCase):
             def outcomes(self):
                 return {}
 
+        # (test_needs reads DESCRIPTIONs from PPM: the build list, which the sync stub ignores)
         stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "install_state": lambda lib, pkg: None,
-                 "check_hosts": lambda names: None,
+                 "test_needs": lambda names: names, "check_hosts": lambda names: None,
                  "check_canary": lambda lib: [9, 9], "read_expected": lambda pkg, group="cran": ({}, {}),
                  "run_package": lambda *a, **kw: {}, "summarize": lambda *a: (dict(s), set(), {}, []),
                  "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None}
@@ -837,7 +838,7 @@ class OwnRun(unittest.TestCase):
         class Lib:
             path, key, pins = "/lib", "k", {}
 
-        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(),
+        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "test_needs": lambda names: names,
                  "install_state": lambda lib, pkg: "install-failed: undefined symbol: R_x",
                  "check_hosts": lambda names: None, "check_canary": lambda lib: [9, 9],
                  "read_expected": lambda pkg, group="cran": (exp, {"f": {"seconds": 1}}),

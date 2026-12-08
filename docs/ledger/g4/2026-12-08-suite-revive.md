@@ -91,6 +91,13 @@ Libraries built before the key took the image definition and RECIPE 2
 rebuilt: in the suite image the user and site library paths are empty, so
 the change does not alter what was built there.
 
+CI's `package-gate` on ae8ee57d2 (#1203's first run, cold cache, 4-vCPU
+runner): 10.2 min in all. Library from nothing 396 s (132 installs), smoke
+3 s, ratcheted blocks 159 s, checkout/setup/unit tests/upload about 55 s.
+With every one of the 221 installing (the install step × 221/132, 663 s)
+it is about 14.7 min: by the rt-ci budget rule a budget of 18 min and a
+timeout of 36, under the job's 150, which stays.
+
 Canary: 12 tests, adding #214 (a failure, then the test goes on) and #190
 (`setClass`/`new` inside `describe()`/`it()`). Both engines score 12/12;
 `describe()` reports as an empty block of its own and the `it()` block as

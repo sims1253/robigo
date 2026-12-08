@@ -228,9 +228,14 @@ def in_oracle():
     # .robigo/rt-home-db is its R_HOME (ROBIGO_RT_CHECKOUT, or the binary's
     # own build checkout), at their own paths. It must run on the oracle's
     # glibc: build it in CI's rust image or on a trixie machine.
-    extra = {os.path.dirname(os.path.abspath(ROBIGO))}
+    bindir = os.path.dirname(os.path.abspath(ROBIGO))
+    extra = {bindir}
     if os.environ.get("ROBIGO_RT_CHECKOUT"):
         extra.add(os.path.abspath(os.environ["ROBIGO_RT_CHECKOUT"]))
+    elif os.path.basename(bindir) == "bin":
+        # (a checkout's build: its R_HOME is that checkout's .robigo/rt-home-db,
+        # the path built into it)
+        extra.add(os.path.dirname(bindir))
     # where --out writes, so the result outlives the container
     for i, arg in enumerate(sys.argv):
         out = arg.split("=", 1)[1] if arg.startswith("--out=") else \
@@ -1193,11 +1198,14 @@ def canary_score(status, blocks):
     return [len(CANARY) - len(bad), len(CANARY)]
 
 
-def check_loads(lib):
-    """Every package of `lib`'s closure: installed and loaded in a fresh
-    process, or why not ({package: {"state", "cause", ...}}, pkglib.triage)."""
-    installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in lib.pins]
-    return lib.triage(lib.load(sorted(installed), jobs=jobs()))
+def check_loads(lib, names=None):
+    """Every package of `lib`'s closure (of `names`' if given): installed and
+    loaded in a fresh process, or why not ({package: {"state", "cause",
+    ...}}, pkglib.triage)."""
+    keep = set(lib.closure(names)) if names else set(lib.pins)
+    installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in keep]
+    triage = lib.triage(lib.load(sorted(installed), jobs=jobs()))
+    return {k: v for k, v in triage.items() if k in keep}
 
 
 def shard_of(packages, shard, group="cran"):
@@ -1368,10 +1376,7 @@ def cmd_install(a):
     in_oracle()
     lib = library("cran", a.engine)
     lib.build(a.packages or None, jobs=jobs(), fresh=a.fresh)
-    triage = check_loads(lib)
-    if a.packages:
-        keep = set(lib.closure(a.packages))
-        triage = {k: v for k, v in triage.items() if k in keep}
+    triage = check_loads(lib, a.packages)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
