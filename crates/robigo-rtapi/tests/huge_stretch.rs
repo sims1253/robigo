@@ -9,11 +9,12 @@
 //! R's recorded output and GNU R has none to match: its own C overflows on
 //! these subscripts (4.6.2 reports "attempt to set index
 //! 9223372036854775807/-9223372036854775808 in SET_VECTOR_ELT" for the
-//! list, gives the double vector length 0, and reports "[[ ]] subscript out
-//! of bounds" for `[[<-`; #1114 records these). robigo-rt raises its
-//! allocation error instead, "cannot allocate vector of size …". Where GNU
-//! R defines the result, past 2^52, its message is "cannot allocate vector
-//! of length …", a separate gap, so the test checks only the common prefix.
+//! list and gives the double vector length 0; for `[[<-` GNU R's `get1index`
+//! rejects `d >= 2^63` with "[[ ]] subscript out of bounds", which robigo-rt
+//! matches since #1114). For `[<-`, robigo-rt raises its allocation error
+//! instead, "cannot allocate vector of size …". Where GNU R defines the
+//! result, past 2^52, its message is "cannot allocate vector of length …",
+//! a separate gap, so the test checks only the common prefix.
 
 #[path = "common/db_tree.rs"]
 mod db_tree;
@@ -100,7 +101,11 @@ fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
             assert!(o.status.success(), "{what}: robigo-rt failed: {err}");
             let lines: Vec<&str> = out.lines().collect();
             assert_eq!(lines.len(), 2, "{what}: {out:?}");
-            assert!(lines[0].starts_with("cannot allocate vector of "), "{what}: no allocation error: {out:?}");
+            if name.contains("[[") {
+                assert_eq!(lines[0], "[[ ]] subscript out of bounds", "{what}: wrong [[<- error: {out:?}");
+            } else {
+                assert!(lines[0].starts_with("cannot allocate vector of "), "{what}: no allocation error: {out:?}");
+            }
             assert_eq!(lines[1], format!("102 {last}"), "{what}: the vector changed: {out:?}");
         }
     }
