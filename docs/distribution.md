@@ -317,7 +317,15 @@ and lifting the platform limits above.
    `robigo-rtapi` with GNU R's embedding entry points, built beside the
    executable, and a safe Rust entry (the sequence under Run R, behind one
    function that owns its preconditions).
-4. **crates.io.** Decide which G3 crates have a public API, publish
+4. **Start time across runs.** `docs/code-cache.md` (#377) measured what a
+   cache could skip. Startup, scripts and package loads compile no native
+   code, so no native-code cache is built now; the design and its revisit
+   triggers are there. The repeated work is lazy-load unserialize (23% of
+   startup, 47% of `library(glue)`) and byte-code translation that
+   `lib/robigo-cache` does not cover (parallel, splines, stats4 and
+   installed packages): a namespace snapshot and a `.rtc` written by
+   `robigo CMD INSTALL`.
+5. **crates.io.** Decide which G3 crates have a public API, publish
    `robigo-collate-data` so `robigo-text` can follow, then lift
    `publish = false` in dependency order (`robigo-heap-derive`,
    `robigo-heap`, `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`,

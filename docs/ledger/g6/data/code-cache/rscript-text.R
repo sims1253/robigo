@@ -1,0 +1,13 @@
+# A typical text-processing script: build lines, split, count, format.
+set.seed(3)
+words <- c("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
+lines <- vapply(1:3000, function(i) paste(sample(words, 6, TRUE), collapse = " "), "")
+toks <- unlist(strsplit(lines, " ", fixed = TRUE))
+tab <- sort(table(toks), decreasing = TRUE)
+print(head(tab, 5))
+up <- toupper(substr(lines, 1, 1))
+print(table(up))
+m <- regmatches(lines, regexpr("[a-z]+a\\b", lines))
+print(length(m))
+cat(sprintf("%-8s %5d\n", names(tab), as.integer(tab)), sep = "")
+print(nchar(gsub("[aeiou]", "", lines[1:5])))
