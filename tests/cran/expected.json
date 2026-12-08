@@ -2,6 +2,7 @@
  "digest": {
   "version": "0.6.39",
   "tests": "inst/tinytest",
+  "oracle": "R version 4.6.2 (2026-10-29)",
   "passed": 325,
   "failed": 0,
   "failures": []
@@ -9,6 +10,7 @@
  "fastmap": {
   "version": "1.2.0",
   "tests": "tests/testthat",
+  "oracle": "R version 4.6.2 (2026-10-29)",
   "passed": 341,
   "failed": 0,
   "failures": []
