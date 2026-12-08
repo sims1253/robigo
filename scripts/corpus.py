@@ -681,16 +681,22 @@ def volatile(conf, cid):
     return entries
 
 
-def ignored_lines(lines):
-    """The indices of lines in IGNORE_RDIFF blocks, markers included."""
+def rdiff_kept(lines):
+    """The indices of the lines `rdiff_ignore` keeps."""
     begins = ends = 0
     out = set()
     for n, line in enumerate(lines):
         begins += line == IGNORE_BEGIN
         ends += line == IGNORE_END
-        if begins > ends or line in (IGNORE_BEGIN, IGNORE_END):
+        if begins <= ends:
             out.add(n)
     return out
+
+
+def ignored_lines(lines):
+    """The indices of lines in IGNORE_RDIFF blocks, markers included."""
+    kept = rdiff_kept(lines)
+    return {n for n, line in enumerate(lines) if n not in kept or line in (IGNORE_BEGIN, IGNORE_END)}
 
 
 def volatile_hits(lines, v):
@@ -703,44 +709,46 @@ def volatile_hits(lines, v):
             and after.fullmatch(lines[i - 1]) and expect.fullmatch(lines[i])]
 
 
-# What masked lines become. A NUL, which R's printed output does not hold,
-# keeps a line of output from passing for one.
-MASKED = b"\0masked"
-
-
 def declared_hits(lines, declared, stream):
-    """{line: the declaration that masks it} for `stream`'s declarations."""
-    return {i: k for k, v in enumerate(declared) if v.get("stream", "out") == stream
-            for i in volatile_hits(lines, v)}
+    """{line: the declaration that masks it} for `stream`'s declarations
+    (where two match one line, the first; volatile_missing rejects that)."""
+    hits = {}
+    for k, v in enumerate(declared):
+        if v.get("stream", "out") == stream:
+            for i in volatile_hits(lines, v):
+                hits.setdefault(i, k)
+    return hits
+
+
+def comparable(b, mask, hits):
+    """One side as it is compared, a tuple of lines: ("text", line),
+    ("masked",) for a recorded mask, ("volatile", k) for a line declaration
+    k masks. Typed, so no output passes for a masked line. IGNORE_RDIFF
+    blocks are dropped by the output's own markers before any mask, so a
+    mask cannot open or close one."""
+    lines = normalize(b).split(b"\n")
+    kept = rdiff_kept(lines)
+    mask = set(mask or ())
+    return tuple(("volatile", hits[i]) if i in hits else ("masked",) if i in mask else ("text", line)
+                 for i, line in enumerate(lines) if i in kept)
 
 
 def masked(b, mask, declared=(), stream="out"):
-    """One side as it is compared: normalized, each declared volatile line
-    of `stream` replaced by its declaration's token, the recorded masks
-    applied (their line numbers count the normalized output), IGNORE_RDIFF
-    blocks dropped."""
-    b = normalize(b)
-    lines = b.split(b"\n")
-    hits = declared_hits(lines, declared, stream)
-    if not mask and not hits:
-        return rdiff_ignore(b)
-    for i, k in hits.items():
-        lines[i] = MASKED + b" volatile %d" % k
-    for i in mask or ():
-        if i < len(lines):
-            lines[i] = MASKED
-    return rdiff_ignore(b"\n".join(lines))
+    """One side as `comparable` sees it, as bytes (for display and the
+    vacuous-mask control): masked lines become `<masked>`."""
+    lines = normalize(b).split(b"\n")
+    return b"\n".join(x[1] if x[0] == "text" else b"<masked>"
+                      for x in comparable(b, mask, declared_hits(lines, declared, stream)))
 
 
 def compared(want, got, mask, declared=(), stream="out"):
     """GNU R's recorded output (`want`) and another (`got`) as they are
     compared. Each side's declared lines are masked on their own, so a line
-    is masked only where both sides have its declared shape (and the same
-    declaration's). A recorded mask does not apply where the recording has
-    a declared line: there the declaration decides."""
-    hits = declared_hits(normalize(want).split(b"\n"), declared, stream)
-    mask = [i for i in mask or () if i not in hits]
-    return masked(want, mask, declared, stream), masked(got, mask, declared, stream)
+    is masked only where both sides have the same declaration's shape. A
+    declared line is never a recorded mask (`comparable`): where a side has
+    one, the declaration decides, and the other side's line must match it."""
+    return (comparable(want, mask, declared_hits(normalize(want).split(b"\n"), declared, stream)),
+            comparable(got, mask, declared_hits(normalize(got).split(b"\n"), declared, stream)))
 
 
 def classify(exp, o, e, s, declared=()):
@@ -757,14 +765,21 @@ def classify(exp, o, e, s, declared=()):
 
 def volatile_missing(cid, entries, out, err):
     """How output `out`/`err` of case `cid` falls short of its declarations:
-    one "<case>: <why>" per entry without exactly `count` such lines."""
+    one "<case>: <why>" per entry without exactly `count` such lines, and
+    per line two entries match (the second would mask nothing there)."""
     res = []
-    for v in entries:
+    seen = {}
+    for k, v in enumerate(entries):
         stream = v.get("stream", "out")
-        n = len(volatile_hits(normalize(out if stream == "out" else err).split(b"\n"), v))
-        if n != v.get("count", 1):
-            res.append(f"{cid}: std{stream} has {n} line(s) after /{v['after']}/ matching /{v['expect']}/, "
+        hits = volatile_hits(normalize(out if stream == "out" else err).split(b"\n"), v)
+        if len(hits) != v.get("count", 1):
+            res.append(f"{cid}: std{stream} has {len(hits)} line(s) after /{v['after']}/ matching /{v['expect']}/, "
                        f"declared {v.get('count', 1)} ({v['reason']})")
+        for i in hits:
+            if (stream, i) in seen:
+                res.append(f"{cid}: std{stream} line {i + 1} matches entries {seen[stream, i] + 1} and {k + 1}; "
+                           "make them exclusive")
+            seen.setdefault((stream, i), k)
     return res
 
 

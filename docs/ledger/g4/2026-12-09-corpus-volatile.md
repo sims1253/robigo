@@ -34,18 +34,26 @@ r-strict-tst = [
   the same declared shape. If either side's line has another shape (`NA`,
   an error, a different label before it), the two sides still differ
   there and the case fails on its own diff.
-- A recorded (index) mask does not apply to a line that the recording
-  declares. The declaration decides there, so the other side's line must
-  have the declared shape too. Before this, an index mask accepted
-  anything (`NA NA NA` for reg-examples2's timing).
-- Masked lines become `\0masked` tokens (index masks as well as
-  declarations). R's printed output holds no NUL, so a printed
-  `<masked>` no longer passes for one.
+- Each side is compared as a tuple of typed lines: `("text", line)`,
+  `("masked",)` for an index mask, and `("volatile", k)` for declaration
+  k. No output, however printed (`writeBin` can write NUL), passes for a
+  masked line.
+- On each side, a declared line is never an index mask, so the
+  declaration decides there and the other side's line must match it.
+  Before this, an index mask accepted anything (`NA NA NA` for
+  reg-examples2's timing).
+- IGNORE_RDIFF blocks are dropped by each side's own markers before any
+  mask, with `rdiff_ignore`'s rule. A mask on a marker cannot move a
+  block.
+- Two entries that match one line are an error (the second would mask
+  nothing there).
 - `count` (default 1): the recording must have exactly that many declared
   lines. reg-examples2 declares 2, so losing one of its two timings fails.
 - reg-examples1's clock gets one entry per field. Each field comes after
-  its own predecessor, with its own label, type and range, so a run that
-  printed two `hour` fields still differs.
+  its own predecessor, with its own label, type and POSIXlt's range (sec
+  also in `1e-05` form, which str() prints just after a minute). A run
+  that printed two `hour` fields, `min 99`, `mday 0` or `yday 999` still
+  differs.
 - Profiles cannot set `volatile`. A profile that replaced the corpus's
   declarations could otherwise record into the corpus's expected file
   without them.
@@ -108,17 +116,23 @@ without that flag.
 
 ## Verification
 
-- `python3 scripts/test_corpus.py`: 56 tests, 17 new in `VolatileTests`.
+- `python3 scripts/test_corpus.py`: 61 tests, 22 new in `VolatileTests`.
   The new tests cover:
   - masked on both sides; another shape on either side still differs,
-    including a printed `<masked>`;
-  - a recorded mask does not lift the shape check, and two declarations
-    must match the same line;
+    including raw `<masked>`, `\0masked` and `\0masked volatile 0`
+    lines;
+  - a recorded mask does not lift the shape check on either side, and
+    two declarations must match the same line; two entries on one line
+    are rejected;
+  - a mask on an IGNORE_RDIFF marker does not move the block, and the
+    comparison drops what `rdiff_ignore` drops (2,000 random marker
+    sequences);
   - whole-line regexes, every occurrence, and lines in IGNORE_RDIFF
     blocks (and their END marker) left alone;
   - a chain of anchors; the real reg-examples1 clock entries against
-    4.6.2's recording (another day passes; a duplicated `hour`, `wday 9`
-    or `chr` year differs);
+    4.6.2's recording (another day and `sec 1e-05` pass; a duplicated
+    `hour`, `min 99`, `mday 0`, `yday 999`, `wday 9` or a `chr` year
+    differs);
   - stdout or stderr; entry validation (count included); profiles cannot
     set `volatile`;
   - the run fails on a wrong count, an unstable case or an unrecorded
@@ -128,27 +142,31 @@ without that flag.
   - no declaration in corpora.toml fails against any recording.
 - `python3 scripts/test-oracle-diff.py`: 2 tests pass.
 - Mutations, each failing at least one test:
-  - a recorded mask overriding a declared line;
-  - one token for all declarations;
+  - an index mask before a declared line on a side;
+  - byte tokens instead of typed lines;
+  - IGNORE_RDIFF blocks decided after masking;
+  - no check for two entries on one line;
+  - the min range widened to 0-99, and no `1e-05` seconds;
   - checking the first sample only;
   - no check of the final recording;
   - counting IGNORE_RDIFF lines;
   - `count` as "at least one";
   - profiles allowed to set `volatile`.
 
-  (An earlier round also checked: not masking, not refusing, no stale
-  check in `control`, `search` for `fullmatch`, and unstable records
-  counted.)
+  (Earlier rounds also checked: one token for all declarations, not
+  masking, not refusing, no stale check in `control`, `search` for
+  `fullmatch`, and unstable records counted.)
 - Every declaration holds in both the 4.5.0 and the 4.6.2 recordings. The
   hits are: r-strict-tst 43 (both); reg-examples2 2484/2488 and
   2437/2441; reg-examples1 402-409 and 422-429.
-- robigo-rt (release, main's runtime code), 10 runs per case. Each run
-  is compared with 4.6.2's recording with and without the declarations:
+- robigo-rt (release, main's runtime code), two sets of 10 runs per case
+  (with round 1's and with the final comparison). Each run is compared
+  with 4.6.2's recording with and without the declarations:
 
   | case | with | without |
   |---|---|---|
-  | r-strict-tst | 10/10 pass | 8/10 pass, 2 fail on stdout (the flake) |
-  | reg-examples2 | 10/10 pass | 10/10 fail |
+  | r-strict-tst | 20/20 pass | 17/20 pass, 3 fail on stdout (the flake) |
+  | reg-examples2 | 20/20 pass | 20/20 fail |
 
   reg-examples2 failed only on its timing lines. robigo printed
   `      0       0       0 ` there, an all-zero timing that the first
@@ -158,4 +176,5 @@ without that flag.
   still fails on other lines.
 - `scripts/corpus.py run gnur-tests --runtime rt --filter
   '^(r-strict-tst|reg-examples2|reg-examples1)$'`: 2/3 pass, 0
-  regressions, control passed.
+  regressions, control passed (both times).
+- `scripts/lint-job.sh`: all 12 checks passed.
