@@ -139,7 +139,10 @@ def run(work, robigo, valgrind, keep, timeout):
         if not m:
             return name, {"error": "valgrind: " + p.stderr[-300:]}
         res = {"instr": int(m.group(1).replace(",", "")), "status": p.returncode}
-        res.update(attribute(inclusive(cg)))
+        try:
+            res.update(attribute(inclusive(cg)))
+        except (OSError, subprocess.CalledProcessError) as e:
+            return name, {"error": f"callgrind_annotate: {e}"}
         res["stats"] = stats_lines(p.stderr)
         res["loops"], res["closures"] = report_counts(res["stats"])
         return name, res
