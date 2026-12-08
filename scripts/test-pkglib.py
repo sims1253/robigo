@@ -188,6 +188,40 @@ class Build(Fixture):
         self.assertNotIn("z", self.installs())
 
 
+class Complete(Fixture):
+    """`complete` (the stamp the package cache saves on): a full build that
+    returned with every package settled for good."""
+
+    def stamp(self, lib):
+        return os.path.exists(os.path.join(lib.path, pkglib.COMPLETE))
+
+    def test_a_full_build_stamps_the_library_failures_and_all(self):
+        lib = self.library([self.pkg("a"), self.pkg("b", ["a"], FAIL="Error: no\n")])
+        lib.build(progress=lambda m: None)
+        self.assertTrue(self.stamp(lib))
+
+    def test_a_build_that_dies_leaves_no_stamp_even_over_an_earlier_one(self):
+        pins = [self.pkg("a"), self.pkg("b")]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        again = self.library(pins)
+
+        def dies(name):
+            raise KeyboardInterrupt  # (a cancelled job, an OOM kill: build never returns)
+        again._install = dies
+        with self.assertRaises(KeyboardInterrupt):
+            again.build(fresh=True, progress=lambda m: None)
+        self.assertFalse(self.stamp(again))
+
+    def test_a_named_build_is_not_the_whole_library(self):
+        lib = self.library([self.pkg("a"), self.pkg("b")])
+        lib.build(["a"], progress=lambda m: None)
+        self.assertFalse(self.stamp(lib))
+        lib.build(progress=lambda m: None)
+        lib.build(["a"], progress=lambda m: None)
+        self.assertTrue(self.stamp(lib), "a named build keeps a full build's stamp")
+
+
 class Mirror(http.server.BaseHTTPRequestHandler):
     """Serves `files` ({path: bytes}); a path in `cut` sends a tenth of its
     body and closes (a mirror that drops the connection mid-transfer)."""
@@ -253,6 +287,13 @@ class Download(Fixture):
         self.assertEqual({n: o["state"] for n, o in out.items()},
                          {"a": "installed", "b": "installed", "x": "installed"})
         self.assertEqual(sorted(self.installs()), ["a", "b", "x"])
+
+    def test_a_failed_download_leaves_the_library_unstamped(self):
+        x = self.served("x")
+        pins = [pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256), self.pkg("a")]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        self.assertFalse(os.path.exists(os.path.join(lib.path, pkglib.COMPLETE)), "x is retried, not final")
 
 
 class Load(Fixture):

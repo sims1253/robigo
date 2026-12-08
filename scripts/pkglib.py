@@ -266,6 +266,11 @@ def run_limited(cmd, env, cwd, log, limit):
     return rc, time.time() - start
 
 
+# in a library: its full build returned with every package settled for good
+# (no download left to retry). .github/actions/package-cache saves only a
+# library that has it, so a build that died is never cached as a hit.
+COMPLETE = os.path.join(".pkglib", "complete")
+
 # what a download that failed raises: the mirror (OSError, a transfer cut
 # mid-body), or a tarball that is not the pinned one (ValueError)
 FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
@@ -435,6 +440,9 @@ class Library:
         for d in os.listdir(self.path):
             if d.startswith("00LOCK"):
                 shutil.rmtree(os.path.join(self.path, d))
+        stamp = os.path.join(self.path, COMPLETE)
+        if names is None and os.path.exists(stamp):
+            os.remove(stamp)
         unfetched = {}
         order = self.closure(names, unfetched)
         have = self.outcomes()
@@ -485,6 +493,9 @@ class Library:
                     done[n] = fut.result()
                     o = done[n]
                     progress(f"{n}: {o['state']} ({o['seconds']:.0f}s)" + (f": {o['cause']}" if o.get("cause") else ""))
+        if names is None and not any((done[n]["cause"] or "").startswith("fetch:") for n in order):
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            open(stamp, "w").close()
         return {n: done[n] for n in order}
 
     def _fetch_failed(self, name, error):

@@ -961,6 +961,46 @@ class ServerHosts(unittest.TestCase):
             suite.SERVERS = real
 
 
+class CacheSavesFinishedBuilds(unittest.TestCase):
+    """.github/actions/package-cache saves a library only with pkglib.COMPLETE.
+    What runs offline: the key step's shell, and the save step's condition
+    naming its output (the cache steps themselves need GitHub)."""
+    ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
+
+    def key_step(self):
+        lines = open(self.ACTION).read().splitlines()
+        start = lines.index("    - id: key")
+        run = lines.index("      run: |", start)
+        body = []
+        for line in lines[run + 1:]:
+            if line.strip() and not line.startswith("        "):
+                break
+            body.append(line[8:])
+        return "\n".join(body) + "\n"
+
+    def save(self, stamped):
+        import subprocess
+        with tempfile.TemporaryDirectory() as home:
+            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
+            os.makedirs(os.path.join(lib, ".pkglib"))
+            if stamped:
+                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
+            out = os.path.join(home, "out")
+            env = dict(os.environ, HOME=home, MODE="save", ROBIGO_PKG_LIB_KEY="robigo-k",
+                       GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"))
+            subprocess.run(["bash", "-e", "-c", self.key_step()], env=env, check=True, capture_output=True)
+            return dict(line.split("=", 1) for line in open(out).read().split())
+
+    def test_the_stamp_decides(self):
+        self.assertEqual(self.save(True)["complete"], "true")
+        self.assertEqual(self.save(False)["complete"], "false")
+
+    def test_the_save_step_requires_it(self):
+        text = open(self.ACTION).read()
+        save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
+        self.assertIn("steps.key.outputs.complete == 'true'", save)
+
+
 class FailureLog(unittest.TestCase):
     class Lib:
         def __init__(self, outcomes):
