@@ -1,0 +1,18 @@
+after the failing test
+inner saw expectation_failure 
+[1] 7
+pass then fail | expectation_success | 1 is not 1
+pass then fail | expectation_failure | 1 is not 2
+pass then fail | expectation_success | "a" is not "a"
+error ends the test | expectation_success | 2 is not 2
+error ends the test | simpleError | boom
+warning is recorded | simpleWarning | careful
+warning is recorded | expectation_failure | TRUE is not FALSE
+nested functions | expectation_failure | 0 is not 1
+nested functions | expectation_success | 3L is not 3L
+an inner error handler sees the failure first | expectation_failure | 1 is not 3
+[1] 210
+[1] 204
+fails 198: 1 is not 2
+fails 199: 1 is not 2
+fails 200: 1 is not 2

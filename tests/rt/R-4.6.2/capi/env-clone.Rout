@@ -1,0 +1,34 @@
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] 55
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] TRUE
+[1] "stats"
+[1] TRUE
+forcing fz
+        v         d        fz         a    nosuch 
+  "value" "delayed"  "forced"  "active" "unbound" 
+        v         d        fz         a    nosuch 
+  "value" "delayed"  "forced"  "active" "unbound" 
+[1] TRUE
+[1] "a"  "d"  "fz" "v" 
+[1] TRUE
+forcing d
+[1] "d's value"
+       d 
+"forced" 
+        d 
+"delayed" 
+forcing d
+[1] "d's value"
+[1] 42
+[1] 1 2 3
+[1] TRUE
+        m 
+"missing" 
+[1] TRUE
+[1] "argument \"m\" is missing, with no default"
+[1] 99  1  2  3
