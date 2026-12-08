@@ -568,6 +568,13 @@ class ColdAndLaunchers(unittest.TestCase):
                 rss.check_direct_gnur(rscript)
             self.assertIn("exec/R", str(e.exception))
 
+            # symlink alias pointing to Rscript must also be refused
+            alias = os.path.join(tmp, "r-bench")
+            os.symlink(rscript, alias)
+            with self.assertRaises(SystemExit) as e_alias:
+                rss.check_direct_gnur(alias)
+            self.assertIn("exec/R", str(e_alias.exception))
+
             wrapper = tool(tmp, "R", "exec /usr/lib/R/bin/exec/R \"$@\"")
             with self.assertRaises(SystemExit) as e2:
                 rss.check_direct_gnur(wrapper)
@@ -577,6 +584,26 @@ class ColdAndLaunchers(unittest.TestCase):
             direct = os.path.join(tmp, "R_elf")
             shutil.copy("/bin/true", direct)
             rss.check_direct_gnur(direct)
+
+    def test_cold_evicts_transient_root_file_unmapped_before_exit(self):
+        # A file under `roots` loaded and unloaded before exit (not in
+        # /proc/PID/maps at exit) still holds cached pages and must be evicted
+        # and verified empty before a cold run.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            lib_dir = os.path.join(root, "library", "stats", "libs")
+            os.makedirs(lib_dir)
+            transient = os.path.join(lib_dir, "stats.so")
+            with open(transient, "wb") as f:
+                f.write(b"x" * (64 << 10))
+            # Fault pages into the page cache, then close (not mapped at exit)
+            with open(transient, "rb") as f:
+                _ = f.read()
+            self.assertGreater(rss.cached_pages(transient), 0)
+            exe = os.path.join(root, "fake-bin")
+            shutil.copy("/bin/true", exe)
+            m = rss.measure([exe], dict(os.environ), 2, roots=[root], cold=True)
+            self.assertIn(os.path.realpath(transient), m["prepared"])
+            self.assertEqual(rss.cached_pages(transient), 0)
 
     def test_own_files_includes_r_home_shared_libs_and_leaves_system_libs_ambient(self):
         with tempfile.TemporaryDirectory() as r_home:

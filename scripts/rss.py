@@ -260,11 +260,12 @@ def settle(paths, tries=None, pause=None):
 
 
 def check_direct_gnur(r_bin):
-    """Refuse a GNU R launcher (`Rscript`, or the `bin/R` shell wrapper): gated
-    samples must start `R_HOME/bin/exec/R` directly so the executable whose
-    page cache is dropped and verified is the process that runs (#1105)."""
-    base = os.path.basename(r_bin)
-    if base in ("Rscript", "Rscript.exe"):
+    """Refuse a GNU R launcher (`Rscript`, a symlink to `Rscript`, or the
+    `bin/R` shell wrapper): gated samples must start `R_HOME/bin/exec/R`
+    directly so the executable whose page cache is dropped and verified is the
+    process that runs (#1105)."""
+    names = {os.path.basename(r_bin), os.path.basename(os.path.realpath(r_bin))}
+    if names & {"Rscript", "Rscript.exe"}:
         raise SystemExit(
             f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
             "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
@@ -279,6 +280,33 @@ def check_direct_gnur(r_bin):
             f"rss.py: {r_bin} is a script launcher, not GNU R's direct binary "
             "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
         )
+
+
+def cached_under_roots(roots):
+    """Regular files under `roots` that currently hold pages in the page cache.
+    Catches files transiently mapped or read during a run and unmapped before
+    exit (e.g. a shared library loaded and unloaded with dyn.load/dyn.unload)."""
+    found = set()
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        real_root = os.path.realpath(root)
+        for dirpath, _, filenames in os.walk(real_root):
+            for name in filenames:
+                p = os.path.join(dirpath, name)
+                if os.path.islink(p):
+                    p = os.path.realpath(p)
+                    if not p.startswith(real_root + os.sep):
+                        continue
+                try:
+                    st = os.stat(p)
+                except FileNotFoundError:
+                    continue
+                if not os.path.isfile(p) or st.st_size == 0:
+                    continue
+                if cached_pages(p) > 0:
+                    found.add(p)
+    return found
 
 
 def drop_and_verify(own):
@@ -311,7 +339,7 @@ def prepare(cmd, env, roots, warmup=True):
     _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
-    own = sorted(own_files(resolve(cmd[0], env), mapped, roots))
+    own = sorted(own_files(resolve(cmd[0], env), mapped, roots) | cached_under_roots(roots))
     drop_and_verify(own)
     if warmup:
         _, status, _ = peak(cmd, env)  # the warm-up, discarded
@@ -329,6 +357,9 @@ def measure(cmd, env, runs, roots=(), cold=False):
     kib, outs = [], set()
     for i in range(runs):
         if cold and i > 0:
+            extra = cached_under_roots(roots)
+            if extra:
+                prepared = sorted(set(prepared) | extra)
             drop_and_verify(prepared)
         k, status, out = peak(cmd, env)
         if status:
