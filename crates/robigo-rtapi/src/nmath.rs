@@ -210,6 +210,63 @@ pub extern "C" fn Rf_lgamma1p(a: f64) -> f64 {
     pgamma::lgamma1p(a)
 }
 
+/// `Rf_logspace_add(logx, logy)`: `log(exp(logx) + exp(logy))`.
+// R: nmath/pgamma.c:logspace_add
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_logspace_add(logx: f64, logy: f64) -> f64 {
+    pgamma::logspace_add(logx, logy)
+}
+
+/// `Rf_logspace_sub(logx, logy)`: `log(exp(logx) - exp(logy))`.
+// R: nmath/pgamma.c:logspace_sub
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_logspace_sub(logx: f64, logy: f64) -> f64 {
+    pgamma::logspace_sub(logx, logy)
+}
+
+/// `Rf_log1mexp(x)`: `log(1 - exp(-x))`.
+// R: nmath/plogis.c:log1mexp
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_log1mexp(x: f64) -> f64 {
+    robigo_numerics::r_log1_exp(-x)
+}
+
+/// `Rf_pow1p(x, y)`: `(1 + x)^y`.
+// R: nmath/pow1p.c:pow1p
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_pow1p(x: f64, y: f64) -> f64 {
+    binom::pow1p(x, y)
+}
+
+/// `Rf_dpois_raw(x, lambda, give_log)`.
+// R: nmath/dpois.c:dpois_raw
+#[unsafe(no_mangle)]
+pub extern "C" fn Rf_dpois_raw(x: f64, lambda: f64, give_log: c_int) -> f64 {
+    pgamma::dpois_raw(x, lambda, give_log != 0)
+}
+
+/// `Rf_dpsifn(x, n, kode, m, ans, nz, ierr)`: the derivatives of the
+/// digamma function, `m` of them into `ans`; it neither warns nor errs
+/// (`ierr` says what went wrong), so a leaf.
+///
+/// # Safety
+/// `ans` holds `m` doubles, `nz` and `ierr` one int each.
+// R: nmath/polygamma.c:dpsifn
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Rf_dpsifn(
+    x: f64,
+    n: c_int,
+    kode: c_int,
+    m: c_int,
+    ans: *mut f64,
+    nz: *mut c_int,
+    ierr: *mut c_int,
+) {
+    // SAFETY: the caller's contract.
+    let (ans, nz, ierr) = unsafe { (std::slice::from_raw_parts_mut(ans, m.max(0) as usize), &mut *nz, &mut *ierr) };
+    *ierr = polygamma::dpsifn(x, n, kode, m, ans, nz);
+}
+
 /// `signrank_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
 // R: nmath/signrank.c:signrank_free
 #[unsafe(no_mangle)]
@@ -257,6 +314,14 @@ entry! {
 
     [0] fn Rf_lbeta(a: f64, b: f64) -> f64 => |cx, _s| {
         let r = gamma::lbeta(a, b);
+        flush_nmath(cx)?;
+        Ok(r)
+    }
+
+    /// `Rtanpi(x)`: GNU R's own `tan(pi * x)` (not the C library's).
+    // R: nmath/cospi.c:Rtanpi
+    [0] fn Rtanpi(x: f64) -> f64 => |cx, _s| {
+        let r = robigo_numerics::r_tanpi(x);
         flush_nmath(cx)?;
         Ok(r)
     }

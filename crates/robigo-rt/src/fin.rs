@@ -82,7 +82,7 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
 /// `R_RunWeakRefFinalizer(w)`: clear the reference, then call the
 /// finalizer on the key in the global environment.
 // R: memory.c:R_RunWeakRefFinalizer
-fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
+pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let ws = w.bind(cx).sexp();
         let nil = cx.nil().sexp();
