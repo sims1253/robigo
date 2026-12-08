@@ -10,6 +10,7 @@
 tests/rt/args/plan-hit.R	check-call	1
 tests/rt/arith/mod-accuracy.R	fold-condition	2
 tests/rt/capi/closure-mutation.R	browser	5
+tests/rt/capi/env-clone.R	dispatch	3
 tests/rt/capi/plan-call-mutation.R	browser	2
 tests/rt/capi/ppacct-loop-resume.R	browser	3
 tests/rt/capi/ppacct-resume.R	browser	1
