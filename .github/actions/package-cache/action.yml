@@ -1,48 +1,57 @@
-# The package suite's caches: rv and the pinned library (~/.cache/robigo-packages).
-# Use `restore` before ./.github/actions/package-suite and `save` as the job's
-# last step. Only main saves: a pull request's cache entry is readable by that
-# pull request alone, and before this every PR's copy (261 MB each) pushed
-# main's entries out of the 10 GB cache (docs/ledger/test-infra.md).
+# The package suite's source-built library (scripts/pkglib.py) and the
+# pinned source tarballs, cached by the library's key: the pins and what an
+# install depends on besides the runtime's behaviour (for robigo: its R_HOME
+# tree's headers, export list, Makeconf and the install tooling; `python3
+# scripts/package-suite.py key`). A pull request that changes none of those
+# restores main's library and builds nothing; one that changes them builds
+# the library again. Use `restore` before the suite runs and `save` as the
+# job's last step. Only main (pushes and the nightly) saves: a pull
+# request's entry is readable by that pull request alone, and those entries
+# pushed main's out of the 10 GB cache (docs/ledger/test-infra.md).
 name: package-cache
-description: Restore, or on main save, the rv binary and the pinned package library
+description: Restore, or on main save, the package suite's source-built library
 inputs:
   mode:
     description: restore or save
     required: true
+  engine:
+    description: robigo or gnur
+    default: robigo
 runs:
   using: composite
   steps:
-    - if: inputs.mode == 'restore'
-      id: rv
-      uses: actions/cache/restore@v6
-      with:
-        path: /usr/local/bin/rv
-        key: rv-${{ hashFiles('.github/actions/package-suite/action.yml') }}
+    # GITHUB_ENV reaches the shell, not a composite step's `if` or `with`:
+    # each mode reads what it needs into this step's outputs.
+    - id: key
+      shell: bash
+      env:
+        ENGINE: ${{ inputs.engine }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        if [ "$MODE" = restore ]; then
+          key=$(python3 scripts/package-suite.py key --engine "$ENGINE")
+          echo "ROBIGO_PKG_LIB_KEY=$key" >> "$GITHUB_ENV"
+          echo "library key: $key"
+        else
+          key=$ROBIGO_PKG_LIB_KEY
+        fi
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "hit=${ROBIGO_PKG_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
     - if: inputs.mode == 'restore'
       id: lib
       uses: actions/cache/restore@v6
       with:
-        path: ~/.cache/robigo-packages
-        key: robigo-packages-${{ hashFiles('tests/packages/rv.lock', 'tests/packages/rproject.toml', 'tests/packages/sources.tsv', 'tests/packages/apt.txt', 'tests/packages/canary/**') }}
+        path: |
+          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/src
+        key: package-lib-${{ steps.key.outputs.key }}
     - if: inputs.mode == 'restore'
       shell: bash
-      run: |
-        echo "ROBIGO_RV_CACHE_HIT=${{ steps.rv.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-        echo "ROBIGO_PKG_CACHE_HIT=${{ steps.lib.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
-    # GITHUB_ENV reaches the shell, not a composite step's `if`: read it here.
-    - if: inputs.mode == 'save' && github.ref == 'refs/heads/main'
-      id: hit
-      shell: bash
-      run: |
-        echo "rv=${ROBIGO_RV_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
-        echo "lib=${ROBIGO_PKG_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
-    - if: inputs.mode == 'save' && github.ref == 'refs/heads/main' && steps.hit.outputs.rv != 'true'
+      run: echo "ROBIGO_PKG_CACHE_HIT=${{ steps.lib.outputs.cache-hit == 'true' }}" >> "$GITHUB_ENV"
+    - if: inputs.mode == 'save' && github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true' && steps.key.outputs.key != ''
       uses: actions/cache/save@v6
       with:
-        path: /usr/local/bin/rv
-        key: rv-${{ hashFiles('.github/actions/package-suite/action.yml') }}
-    - if: inputs.mode == 'save' && github.ref == 'refs/heads/main' && steps.hit.outputs.lib != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: ~/.cache/robigo-packages
-        key: robigo-packages-${{ hashFiles('tests/packages/rv.lock', 'tests/packages/rproject.toml', 'tests/packages/sources.tsv', 'tests/packages/apt.txt', 'tests/packages/canary/**') }}
+        path: |
+          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/src
+        key: package-lib-${{ steps.key.outputs.key }}

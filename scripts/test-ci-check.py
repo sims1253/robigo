@@ -14,7 +14,7 @@ chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
 JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "build", "perf-base", "release-tests", "test",
-        "corpora", "fuzz", "cran", "perf", "perf-rt-build", "perf-rt"]
+        "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt-build", "perf-rt"]
 
 
 def needs(heavy="true", runtime="true", rt_sel="true", **results):

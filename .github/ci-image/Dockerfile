@@ -1,14 +1,14 @@
 # The CI image: what .github/actions/setup and .github/actions/package-suite
 # install, baked in once instead of in every job (docs/verification.md, CI).
 # scripts/ci-image.sh tags each target by the hash of its build context
-# (this Dockerfile, apt.txt, the package suite's apt.txt and
-# rust-toolchain.toml), and builds and pushes a
+# (this Dockerfile, apt.txt and rust-toolchain.toml), and builds and pushes a
 # tag only when it is missing, so a change here is tested by the pull
 # request that makes it.
 #
 #   base      GNU R 4.5.0 and the harnesses' tools (corpora, fuzz, cran, perf)
 #   rust      base + the pinned Rust toolchain (lint, build, test)
-#   packages  base + the package suite's system libraries (smoke, package-gate)
+# The package suite's image (`packages`) is tests/packages/suite.Dockerfile
+# on the GNU R 4.6.2 oracle (oracle.Dockerfile), not a target of this file.
 FROM debian:trixie AS base
 ARG DEBIAN_FRONTEND=noninteractive
 LABEL org.opencontainers.image.source=https://github.com/sims1253/robigo
@@ -33,10 +33,3 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile mini
  && rustc --version && cargo clippy --version && cargo fmt --version \
  && echo rust > /etc/robigo-ci-image
 
-FROM base AS packages
-ARG DEBIAN_FRONTEND=noninteractive
-COPY packages-apt.txt /tmp/robigo-ci/packages-apt.txt
-RUN apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends $(sed -e 's/#.*//' /tmp/robigo-ci/packages-apt.txt) > /dev/null \
- && rm -rf /var/lib/apt/lists/* \
- && echo packages > /etc/robigo-ci-image

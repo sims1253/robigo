@@ -120,7 +120,7 @@ def changed_paths(base, head):
 def summary(mode, why, rows, stacked=None):
     """The step summary. `stacked`: the pull request's base, when it is not
     main (only lint and rt run)."""
-    heavy = "build, test, corpora, fuzz, cran, perf"
+    heavy = "build, test, corpora, fuzz, cran, package-gate, perf"
     always = "lint and miri"
     if stacked:
         rt = mode != "light"

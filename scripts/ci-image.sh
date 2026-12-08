@@ -22,8 +22,13 @@ cd "$root"
 # one (`image_oracle_4_6_2`; scripts/test_corpus.py checks the names agree).
 . scripts/oracle-pins.sh
 oracles=("$rt")
-targets=(base rust packages)
+targets=(base rust)
 for v in "${oracles[@]}"; do targets+=("oracle-$v"); done
+# packages: the package suite's image, tests/packages/suite.Dockerfile on
+# robigo-rt's oracle (GNU R 4.6.2) with tests/packages/apt.txt. Its hash
+# covers the oracle's reference, so a new oracle gives it a new tag; it comes
+# after the oracle so that `ensure` builds the oracle first.
+targets+=(packages)
 owner=${GITHUB_REPOSITORY_OWNER:-sims1253}
 repo=${CI_IMAGE_REPO:-ghcr.io/${owner,,}/robigo-ci}
 
@@ -36,7 +41,6 @@ hash_dir() { (cd "$1" && LC_ALL=C && for f in *; do printf '%s\0' "$f"; sha256su
 
 mkdir "$tmp/ci"
 cp .github/ci-image/Dockerfile .github/ci-image/apt.txt rust-toolchain.toml "$tmp/ci/"
-cp tests/packages/apt.txt "$tmp/ci/packages-apt.txt"
 declare -A hash=([ci]=$(hash_dir "$tmp/ci"))
 for v in "${oracles[@]}"; do
   d=$tmp/oracle-$v
@@ -50,8 +54,14 @@ for v in "${oracles[@]}"; do
   hash[oracle-$v]=$(hash_dir "$d")
 done
 
-ctx() { case "$1" in oracle-*) echo "$1" ;; *) echo ci ;; esac; }
+ctx() { case "$1" in oracle-*|packages) echo "$1" ;; *) echo ci ;; esac; }
 ref() { printf '%s:%s-%s\n' "$repo" "$1" "${hash[$(ctx "$1")]}"; }
+
+mkdir "$tmp/packages"
+cp tests/packages/suite.Dockerfile "$tmp/packages/Dockerfile"
+cp tests/packages/apt.txt "$tmp/packages/"
+echo "ORACLE=$(ref "oracle-$rt")" > "$tmp/packages/build-args"
+hash[packages]=$(hash_dir "$tmp/packages")
 # The output key, an identifier: oracle-4.6.2 is oracle_4_6_2.
 key() { printf "%s\n" "${1//[.-]/_}"; }
 

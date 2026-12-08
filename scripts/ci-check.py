@@ -13,7 +13,7 @@ import os
 import sys
 
 # Skipped when `select` reports heavy=false: the change cannot affect the binary.
-HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "perf"}
+HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf"}
 
 
 # Skipped on a stacked pull request (select's `stacked`), beside HEAVY:

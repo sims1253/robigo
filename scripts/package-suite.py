@@ -4,6 +4,7 @@
     scripts/package-suite.py select --snapshot DATE  # regenerate selection.tsv
     scripts/package-suite.py lock                    # rv.lock and sources.tsv
     scripts/package-suite.py sync [--engine gnur]    # the pinned library, built from source
+    scripts/package-suite.py key [--engine gnur]     # that library's key (what its build depends on)
     scripts/package-suite.py record [PKG...]         # GNU R, three times
     scripts/package-suite.py run [PKG...]            # robigo, compare, ratchet
     scripts/package-suite.py absorb RESULT...        # markers from a run's results (CI's)
@@ -523,10 +524,25 @@ def sync_own():
 
 
 def setup(a, engine_name):
-    """(group, selection rows, built library) of a command's group."""
+    """(group, selection rows, built library) of a command's group. Named
+    packages build only what their tests need; no names build everything."""
     if getattr(a, "own", False):
         sync_own()
-    return "cran", selection(), sync(engine_name)
+    names = getattr(a, "packages", None) or ([a.package] if getattr(a, "package", None) else None)
+    return "cran", selection(), sync(engine_name, names=test_needs(names) if names else None)
+
+
+def test_needs(names):
+    """What running `names`' tests needs installed: each package, its test
+    framework (the canary's too) and its Suggests, as far as they are pinned
+    (pkglib adds their hard dependencies)."""
+    lib = library("cran", "robigo")
+    sel = selection()
+    want = {"testthat"}
+    for n in names:
+        want |= {n, sel.get(n, {}).get("framework") or "testthat"}
+        want |= pkglib.depends(lib.description(n), ("Suggests",))
+    return sorted(w for w in want if w in lib.pins)
 
 
 def cmd_lock(a):
@@ -1230,14 +1246,6 @@ def cmd_run(a):
               (f", {len(lost)} REGRESSED" if lost else ""), flush=True)
         if a.update and valid:
             add_markers(pkg, matching, group)
-    if group == "cran" and i == 1 and not a.packages and not ratchet_only:
-        # the load sweep is a nightly measurement, not a ratchet: the PR
-        # gate (--ratchet-only) leaves it out
-        triage = check_loads(built)
-        result["loads"] = sorted(k for k, v in triage.items() if v["state"] == "loaded")
-        result["closure"] = sorted(built.pins)
-        result["triage"] = {k: {"state": v["state"], "cause": v["cause"]} for k, v in triage.items()}
-        print(f"loads {len(result['loads'])}/{len(result['closure'])}", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     result["causes"] = sorted(([k, v[0], sorted(v[1])] for k, v in result["causes"].items()), key=lambda c: -c[1])
     with open(a.out, "w") as f:
@@ -1567,6 +1575,9 @@ def main():
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.set_defaults(fn=lambda a: (in_oracle(), cmd_sync(a)))
+    p = sub.add_parser("key", help="the library's cache key (CI's actions/cache key)")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    p.set_defaults(fn=lambda a: print(f"{a.engine}-{library('cran', a.engine).key}"))
     p = sub.add_parser("record")
     p.add_argument("packages", nargs="*")
     p.add_argument("--runs", type=int, default=GNU_RUNS)

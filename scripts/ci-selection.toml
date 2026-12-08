@@ -40,7 +40,8 @@ name = "package-gate-inputs"
 #
 #   build.sh: produces the robigo binary (defines the release build used by
 #     tooling).
-#   package-suite.py, test-package-suite.py: the package suite and its tests.
+#   package-suite.py, pkglib.py and their tests: the package suite and its
+#     source-built libraries.
 #   ci-select.py, ci-selection.toml, test-ci-select.py: CI job selection.
 #   .github/actions/setup/**: toolchain, R and system libraries.
 #   .github/ci-image/**, scripts/ci-image.sh: the CI container images;
@@ -50,10 +51,11 @@ paths = [
   "scripts/build.sh",
   "scripts/package-suite.py",
   "scripts/test-package-suite.py",
+  "scripts/pkglib.py",
+  "scripts/test-pkglib.py",
   "scripts/ci-select.py",
   "scripts/ci-selection.toml",
   "scripts/test-ci-select.py",
-  ".github/actions/package-suite/**",
   ".github/actions/package-cache/**",
   ".github/actions/setup/**",
   ".github/ci-image/**",

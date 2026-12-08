@@ -19,7 +19,8 @@ oracle's definition, for robigo the R_HOME tree's headers, export list,
 `Makeconf` and the install tooling (`Engine.inputs`). A tree that changes
 none of them reuses the library; anything that does gets a new one. Every
 outcome is final for its key: an install that failed is not retried (the
-same inputs fail the same way) unless `build(retry=True)`; a fresh build
+same inputs fail the same way) unless `build(retry=True)`, except a failed
+download, which says nothing about the package; a fresh build
 (`fresh=True`) starts from nothing, as the nightly does.
 
 Outcomes (`.pkglib/outcomes.json` in the library, written after every
@@ -352,8 +353,10 @@ class Library:
         os.makedirs(self.path, exist_ok=True)
         order = self.closure(names)
         have = self.outcomes()
+        # (a download that failed says nothing about the package: never final)
         done = {n: have[n] for n in order if n in have and
-                (have[n]["state"] == "installed" or (not retry and have[n]["state"] in FAILED))
+                (have[n]["state"] == "installed" or
+                 (not retry and have[n]["state"] in FAILED and not (have[n]["cause"] or "").startswith("fetch:")))
                 and have[n].get("version") == self.pins[n].version}
         todo = [n for n in order if n not in done]
         if todo:

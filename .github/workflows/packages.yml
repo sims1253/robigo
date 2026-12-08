@@ -1,14 +1,25 @@
-# The most used CRAN packages' own test suites on robigo, against GNU R's
-# recorded outcomes (scripts/package-suite.py, docs/verification.md). Hours of
-# compute, so nightly on the binary main's CI built, and it does not gate
-# merges. A pull request touching the harness tries it on one small package.
+# The most used CRAN packages' own test suites on robigo, against GNU R
+# 4.6.2's recorded outcomes (scripts/package-suite.py, docs/verification.md).
+# Hours of compute, so nightly on the binary main's CI built, and it does not
+# gate merges. The nightly builds robigo's library of the pinned tree from
+# nothing (`library`: every package installed with `robigo CMD INSTALL`,
+# loaded, and the causes of what fails ranked), then the shards run the
+# suites on it. A pull request touching the harness tries it on one small
+# package.
 name: packages
 
-# Paused at the M7 flip pending G4's R 4.6.2 source-built package library
-# (docs/design.md §5.6: G3 targets source compatibility, not binary
-# compatibility with pre-compiled GNU R 4.5.0 PPM .so files). Re-enable
-# schedule and pull_request triggers once G4 lands.
 on:
+  schedule:
+    - cron: "30 2 * * *" # daily 02:30 UTC
+  pull_request:
+    paths:
+      - tests/packages/**
+      - scripts/package-suite.py
+      - scripts/test-package-suite.py
+      - scripts/pkglib.py
+      - scripts/test-pkglib.py
+      - .github/workflows/packages.yml
+      - .github/actions/package-cache/**
   workflow_dispatch:
     inputs:
       packages:
@@ -23,6 +34,8 @@ concurrency:
 permissions:
   contents: read
   actions: read
+  # the CI image's `packages` target, on ghcr.io
+  packages: read
 
 defaults:
   run:
@@ -43,7 +56,21 @@ jobs:
       sha: ${{ steps.find.outputs.sha }}
       full: ${{ steps.find.outputs.full }}
       packages: ${{ steps.find.outputs.packages }}
+      image: ${{ steps.image.outputs.packages }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts
+            .github/ci-image
+            tests/packages/apt.txt
+            tests/packages/suite.Dockerfile
+            rust-toolchain.toml
+          sparse-checkout-cone-mode: false
+      # the suite's image (scripts/ci-image.sh's `packages`): main's CI
+      # builds and pushes it, as it does every image of its tree
+      - id: image
+        run: scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,10 +104,64 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: python3 scripts/test-package-suite.py
+      - run: |
+          python3 scripts/test-pkglib.py
+          python3 scripts/test-package-suite.py
+
+  # robigo's library of the pinned tree, built from nothing with
+  # `robigo CMD INSTALL` in dependency order, every installed package loaded
+  # in a process of its own, and the causes of what fails ranked by the
+  # packages each blocks (`package-suite.py install`; GNU R installs and
+  # loads them all). Main saves the library under its key: the shards below
+  # and pull requests' package-gate restore it.
+  library:
+    needs: [binary, unit]
+    if: ${{ needs.binary.outputs.full == 'true' }}
+    timeout-minutes: 330
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.binary.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --security-opt seccomp=unconfined
+    env:
+      ROBIGO_PKG_ORACLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          rust: "false"
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+          run-id: ${{ needs.binary.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
+      # for the key and the tarballs; the build below starts from nothing
+      - uses: ./.github/actions/package-cache
+        with:
+          mode: restore
+      - name: Build, load and rank
+        run: |
+          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
+            --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: packages-install
+          path: out
+          if-no-files-found: ignore
+      - uses: ./.github/actions/package-cache
+        with:
+          mode: save
 
   measure:
-    needs: [binary, unit]
+    needs: [binary, unit, library]
+    if: ${{ !cancelled() && needs.unit.result == 'success' && needs.library.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix:
@@ -89,43 +170,42 @@ jobs:
     timeout-minutes: 240
     runs-on: ubuntu-24.04
     container:
-      image: debian:trixie
+      image: ${{ needs.binary.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
       # Tests run in a network namespace of their own (unshare -n). The test
       # servers' names lead to its loopback: this --add-host list is kept by
       # hand and must name every host of SERVERS in scripts/package-suite.py.
-      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --add-host=httpbin.org:127.0.0.1
+      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --add-host=httpbin.org:127.0.0.1 --security-opt seccomp=unconfined
+    env:
+      ROBIGO_PKG_ORACLE: "1"
     steps:
-      - run: apt-get update -qq && apt-get install -y -qq git > /dev/null
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           rust: "false"
-      # The pinned library, sources and rv, keyed by the lock and the
-      # system libraries: sync() is idempotent, and a 504 on the rv
-      # download used to flake every job that installs it. Main saves them
-      # at the end of the job (package-cache mode: save).
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: restore
-      - uses: ./.github/actions/package-suite
       - uses: actions/download-artifact@v8
         with:
           name: robigo
           path: dist
           run-id: ${{ needs.binary.outputs.run }}
           github-token: ${{ github.token }}
-      - run: chmod +x dist/robigo
-      - name: robigo's R_HOME
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
+      # the library the `library` job saved (a spot check builds what its
+      # packages need)
+      - uses: ./.github/actions/package-cache
+        with:
+          mode: restore
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives" ROBIGO_RDBFLAT="$PWD/dist/rdbflat" ROBIGO="$PWD/dist/robigo"
+          export ROBIGO="$PWD/dist/robigo"
           if [ -z "$PACKAGES" ]; then
             python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --out "out/packages.shard${SHARD}of${SHARDS}.json" |
               tee -a "$GITHUB_STEP_SUMMARY"
@@ -139,102 +219,15 @@ jobs:
           name: packages-${{ matrix.shard }}
           path: out
           if-no-files-found: ignore
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: save
 
-  own:
-    # The user's own packages (tests/packages/own-selection.tsv), a group of
-    # their own: its result (kind own-packages) goes to the history beside the
-    # CRAN one and never into its score. A pull request spot-checks ciecam16.
-    # All six took 9.6 min locally with two jobs on a synced library; the
-    # first sync of the 152-package closure comes on top, hence 60.
-    needs: [binary, unit]
-    if: ${{ needs.binary.outputs.full == 'true' || github.event_name == 'pull_request' }}
-    timeout-minutes: 60
-    runs-on: ubuntu-24.04
-    container:
-      image: debian:trixie
-      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --add-host=httpbin.org:127.0.0.1
-    steps:
-      - run: apt-get update -qq && apt-get install -y -qq git > /dev/null
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      - uses: ./.github/actions/package-suite
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
-      - run: chmod +x dist/robigo
-      - name: Run
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives" ROBIGO_RDBFLAT="$PWD/dist/rdbflat" ROBIGO="$PWD/dist/robigo"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
-          names=()
-          if [ "$EVENT" = pull_request ]; then names=(ciecam16); fi
-          python3 scripts/package-suite.py run --own "${names[@]}" --out out/own-packages.json |
-            tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: packages-own
-          path: out
-          if-no-files-found: ignore
-
-  install:
-    # The other half of a package's compatibility: the suites above run on
-    # GNU R's binaries, this builds the same tree from source with robigo.
-    needs: [binary, unit]
-    if: ${{ needs.binary.outputs.full == 'true' }}
-    timeout-minutes: 240
-    runs-on: ubuntu-24.04
-    container: debian:trixie
-    steps:
-      - run: apt-get update -qq && apt-get install -y -qq git > /dev/null
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      # The pinned library, sources and rv, keyed by the lock and the
-      # system libraries: sync() is idempotent, and a 504 on the rv
-      # download used to flake every job that installs it. Main saves them
-      # at the end of the job (package-cache mode: save).
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: restore
-      - uses: ./.github/actions/package-suite
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-          run-id: ${{ needs.binary.outputs.run }}
-          github-token: ${{ github.token }}
-      - run: chmod +x dist/robigo
-      - name: Install from source
-        run: |
-          export ROBIGO_NATIVES="$PWD/dist/natives" ROBIGO_RDBFLAT="$PWD/dist/rdbflat" ROBIGO="$PWD/dist/robigo"
-          scripts/robigo-home.sh "$(R RHOME)" dist/robigo home
-          python3 scripts/package-suite.py install --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: packages-install
-          path: out
-          if-no-files-found: ignore
-      - uses: ./.github/actions/package-cache
-        with:
-          mode: save
+  # The user's own packages (tests/packages/own-selection.tsv) return when
+  # #488 builds their library from source for GNU R 4.6.2 and robigo; their
+  # rv library was GNU R 4.5.0's binaries.
 
   record:
     # Merges into the commit's line of the history and republishes the page.
     # An incomplete run is recorded too: it sets no score, and says so.
-    needs: [binary, measure, install, own]
+    needs: [binary, library, measure]
     if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
     runs-on: ubuntu-24.04
     container: debian:trixie

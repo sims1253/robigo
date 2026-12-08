@@ -152,7 +152,15 @@ def packages_from(docs, install):
     for d in docs:
         if "loads" in d:
             out["loads"] = [len(d["loads"]), len(d["closure"])]
-    if install:
+    if install and "packages" in install:
+        # package-suite.py install: robigo's source-built library, each
+        # package installed and then loaded in a process of its own
+        rows = install["packages"].values()
+        out["installs"] = [sum(1 for v in rows if v["state"] not in ("install-failed", "timeout", "dependency-failed")),
+                           len(install["packages"])]
+        out["loads"] = [sum(1 for v in rows if v["state"] == "loaded"), len(install["packages"])]
+    elif install:
+        # (before the 4.6.2 revival: GNU R 4.5.0's binaries, installs only)
         out["installs"] = [sum(1 for v in install["state"].values() if v == "ok"), len(install["state"])]
     return out
 

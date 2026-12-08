@@ -100,7 +100,7 @@ class Selection(unittest.TestCase):
     def test_gate_definition_runs_the_package_gate(self):
         # a change to the gate or its workflow/action must run the gate
         for p in ("scripts/package-suite.py", "scripts/test-package-suite.py",
-                  ".github/actions/package-suite/action.yml",
+                  "scripts/pkglib.py", "scripts/test-pkglib.py",
                   ".github/actions/setup/action.yml",
                   ".github/actions/package-cache/action.yml",
                   ".github/ci-image/Dockerfile", ".github/ci-image/apt.txt", "scripts/ci-image.sh",
@@ -205,7 +205,7 @@ class Cli(unittest.TestCase):
         self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "scripts/package-suite.py")
         self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
-        o, _ = self.outputs("--changed", ".github/actions/package-suite/action.yml")
+        o, _ = self.outputs("--changed", "scripts/pkglib.py")
         self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "crates/x/README.md")
         self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
