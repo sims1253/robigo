@@ -5,10 +5,8 @@
 //! open connection that is not a file or has pushed-back input, and
 //! `encoding = "latin1"` in a single-byte locale.
 
-use crate::connections::R_EOF;
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
-use std::ffi::c_int;
 
 /// `getParseFilename`: the srcfile's name, a string's first element or an
 /// environment's `filename` (keep.source = TRUE: srcfilecopy's), "" when
@@ -99,46 +97,8 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 if !crate::connections::flags(cx, ifile)?.canread {
                     return Err(cx.error("cannot read from this connection"));
                 }
-                let is_file = crate::connections::is_file(cx, ifile)?;
-                let has_inconv = crate::connections::has_inconv(cx, ifile)?;
-                let has_pb = crate::connections::has_push_back(cx, ifile)?;
-                if wasopen || has_inconv || has_pb || !is_file {
-                    let num = if num == i32::MIN { -1 } else { num };
-                    return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out);
-                }
-                let give_back = wasopen;
-                let snap = if give_back { crate::connections::snapshot_buff(cx, ifile)? } else { None };
-                // what Rconn_fgetc gives before the stream (a held
-                // character), then the stream with its line ends mapped
-                let (given, raw) = crate::connections::read_to_end(cx, ifile)?;
-                let raw_saved = if snap.is_some() { raw.clone() } else { Vec::new() };
-                let raw_len = raw.len();
-                let (mapped, line_ends) = map_line_ends(raw);
-                let given_len = given.len();
-                let mut src = if given.is_empty() {
-                    mapped
-                } else if mapped.is_empty() {
-                    given
-                } else {
-                    [given, mapped].concat()
-                };
-                let read = src.len();
-                debug_assert!(line_ends.as_ref().is_none_or(|m| m.behind.len() == read - given_len));
-                // con_getc: a final newline for an incomplete last line
-                if !src.is_empty() && !src.ends_with(b"\n") {
-                    src.push(b'\n');
-                }
                 let num = if num == i32::MIN { -1 } else { num };
-                let conn = give_back.then_some(ConnRead {
-                    ifile,
-                    read,
-                    given: given_len,
-                    raw_len,
-                    line_ends,
-                    raw: raw_saved,
-                    snap,
-                });
-                parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, false, out)
+                parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out)
             })();
             if !wasopen {
                 crate::connections::close_only(cx, ifile)?;
@@ -164,7 +124,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             }
         }
         let known = if all_known { utf8 } else { known_utf8 };
-        parse_text(cx, &src, known, num, &srcname, srcfile, None, false, out)
+        parse_text(cx, &src, known, num, &srcname, srcfile, false, out)
     })
 }
 
@@ -187,7 +147,7 @@ fn parse_conn_demand(
 ) -> RResult<()> {
     let limit = if num < 0 { usize::MAX } else { num as usize };
     if limit == 0 {
-        return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, false, out);
+        return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, false, out);
     }
     let arena = robigo_syntax::Arena::new();
     let stack_ok = cx.c_stack_headroom_checker(crate::lower::PARSE_STACK_HEADROOM);
@@ -202,109 +162,30 @@ fn parse_conn_demand(
     if hit_eof && !src.is_empty() && !src.ends_with(b"\n") {
         src.push(b'\n');
     }
-    parse_text(cx, &src, known_utf8, num, srcname, srcfile, None, true, out)
+    parse_text(cx, &src, known_utf8, num, srcname, srcfile, true, out)
 }
 
-/// What a parse read from an open file connection: the first `read` bytes
-/// of its text, of which the first `given` are what Rconn_fgetc gave
-/// before the stream (a held character) and the rest came from the
-/// stream's next `raw_len` bytes, with their line ends mapped as
-/// `line_ends` records ([`map_line_ends`]) when they had a CR.
-struct ConnRead {
-    ifile: i32,
-    read: usize,
-    given: usize,
-    raw_len: usize,
-    line_ends: Option<LineEnds>,
-    raw: Vec<u8>,
-    snap: Option<crate::connections::FileBuffSnap>,
-}
-
-/// [`map_line_ends`]'s record of each byte of its result: `behind[i]`
-/// stream bytes had been read when it gave its first `i + 1` bytes, and
-/// after those in `held` (ascending) it held a character (`con->save`).
-struct LineEnds {
-    behind: Vec<usize>,
-    held: Vec<(usize, c_int)>,
-}
-
-impl ConnRead {
-    /// The stream bytes to give back when the parse read the text's first
-    /// `consumed` bytes, and the character Rconn_fgetc then holds; None
-    /// when that cannot be given back: the parse stopped inside pushed-back
-    /// input (with `n`, refused before; without, an error inside it).
-    fn rest(&self, text: &[u8], consumed: usize) -> Option<(usize, Option<c_int>)> {
-        // (past the text: the newline con_getc adds at the end)
-        if consumed > self.read {
-            return Some((0, None));
-        }
-        if consumed < self.given {
-            // inside what was held before the stream: the stream unread and
-            // the held character again, when that is all it was (one byte)
-            return (self.given == 1).then(|| (self.raw_len, Some(text[consumed] as c_int)));
-        }
-        let (behind, held) = match (&self.line_ends, consumed - self.given) {
-            (_, 0) => (0, None),
-            (Some(m), k) => {
-                let held = m.held.binary_search_by_key(&(k - 1), |h| h.0).ok().map(|j| m.held[j].1);
-                (m.behind[k - 1], held)
-            }
-            (None, k) => (k, None),
-        };
-        Some((self.raw_len - behind, held))
-    }
-}
-
-/// `Rconn_fgetc`'s line ends over the stream bytes `raw`, as `con_getc`
-/// (R_ParseConn's) reads them: a CR is a newline, and Rconn_fgetc reads
-/// the character after it at once. A LF is taken with it (CR LF is one
-/// newline); anything else is held (`con->save`) and given next as it is:
-/// a second CR as a newline, the end of input as the end. With a CR in
-/// `raw`, also how many stream bytes are behind each byte of the result
-/// and what is held after it.
+/// `Rconn_fgetc`'s line ends over the stream bytes `raw`: CR or CRLF -> LF.
 // R: connections.c:Rconn_fgetc
-fn map_line_ends(raw: Vec<u8>) -> (Vec<u8>, Option<LineEnds>) {
+fn map_line_ends(raw: Vec<u8>) -> Vec<u8> {
     if !raw.contains(&b'\r') {
-        return (raw, None);
+        return raw;
     }
     let mut out = Vec::with_capacity(raw.len());
-    let mut behind = Vec::with_capacity(raw.len());
-    let mut held = Vec::new();
     let mut i = 0;
     while i < raw.len() {
-        let c = raw[i];
-        i += 1;
-        if c != b'\r' {
-            out.push(c);
-            behind.push(i);
-            continue;
-        }
-        let next = raw.get(i).copied();
-        if next == Some(b'\n') {
-            i += 1;
+        if raw[i] == b'\r' {
             out.push(b'\n');
-            behind.push(i);
-            continue;
-        }
-        // the newline, with the next character read and held
-        let h = match next {
-            Some(b'\r') => b'\n' as c_int,
-            Some(b) => b as c_int,
-            None => R_EOF,
-        };
-        if next.is_some() {
             i += 1;
-        }
-        held.push((out.len(), h));
-        out.push(b'\n');
-        behind.push(i);
-        // and the held character, given next as it is
-        if next.is_some() {
-            out.push(h as u8);
-            behind.push(i);
+            if i < raw.len() && raw[i] == b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(raw[i]);
+            i += 1;
         }
     }
-    (out, Some(LineEnds { behind, held }))
+    out
 }
 
 /// `.Internal(str2lang(s))`: the one expression the string `s` parses to.
@@ -361,7 +242,7 @@ fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let res = o.root();
-        parse_text(cx, &src, known, -1, "<text>", None, None, false, o)?;
+        parse_text(cx, &src, known, -1, "<text>", None, false, o)?;
         let ans = res.bind(cx);
         if !to_lang {
             out.set(cx, ans);
@@ -390,7 +271,6 @@ fn parse_text(
     num: i32,
     srcname: &str,
     srcfile: Option<Root<'_>>,
-    conn: Option<ConnRead>,
     warnings_already_signaled: bool,
     out: Out<'_>,
 ) -> RResult<()> {
@@ -406,37 +286,12 @@ fn parse_text(
         }
         Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
     };
-    // `conn`: the open file connection the text came from ([`ConnRead`]).
-    // R_ParseConn reads it through con_getc, so whatever the parse signals
-    // (a lexer warning, the error, a classed condition) finds the
-    // connection where the parse stopped reading: the rest is given back
-    // first. (A lexer warning is raised in GNU R
-    // while the lexer is at its token, before the rest of the statement is
-    // read; here it comes after the statement, so a handler that reads the
-    // connection finds it at the statement's end.) False when the rest
-    // could not be given back: that is reported after the lexer's warnings,
-    // in place of the parse error ([`lost_rest`]).
-    // R: gram.y:R_ParseConn, con_getc
-    let give_back = |cx: &mut Cx, consumed: usize| -> RResult<bool> {
-        match &conn {
-            Some(c) => match c.rest(src, consumed) {
-                Some((0, None)) if c.snap.is_none() => Ok(true),
-                Some((k, held)) => crate::connections::unread(cx, c.ifile, k, held, &c.raw, c.snap.as_ref()),
-                None => Ok(false),
-            },
-            None => Ok(true),
-        }
-    };
-    let lost_rest = |cx: &mut Cx| cx.error("robigo: parse() could not leave the rest of the connection unread");
     let signal = |cx: &mut Cx, upto: usize| -> RResult<()> {
         if warnings_already_signaled {
             return Ok(());
         }
         for w in warnings.iter().filter(|w| (w.at as usize) <= upto) {
-            if let Err(e) = cx.warning(&w.message) {
-                let _ = give_back(cx, w.end as usize);
-                return Err(e);
-            }
+            cx.warning(&w.message)?;
         }
         Ok(())
     };
@@ -459,16 +314,6 @@ fn parse_text(
         Err(e) => {
             crate::reader::check_non_ascii_locale(cx, src)?;
             signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
-            let mut gave = true;
-            if !e.incomplete {
-                let consumed = frontier.map_or(e.end.max(e.offset).min(src.len()), |f| f.1);
-                gave = give_back(cx, consumed)?;
-            }
-            // (raised in place of the parse error: raising that signals it,
-            // and an exiting handler is on its way)
-            if !gave {
-                return Err(lost_rest(cx));
-            }
             return Err(match e.style {
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),
                 robigo_syntax::ErrorStyle::RError => cx.error(&e.message),
@@ -484,15 +329,7 @@ fn parse_text(
     crate::reader::check_non_ascii_locale(cx, src)?;
     // the lexer's warnings up to the last expression's terminator
     let consumed = if num < 0 { src.len() } else { end };
-    // with fewer than `n` expressions (or no `n`), R_Parse read on to the
-    // end of input: a held end (a final CR's) was read too, and nothing is
-    // left to give back
-    let ran_out = num < 0 || exprs.len() < num as usize;
     signal(cx, if num < 0 { usize::MAX } else { end.saturating_sub(1) })?;
-    let gave = give_back(cx, if ran_out { usize::MAX } else { consumed })?;
-    if !gave {
-        return Err(lost_rest(cx));
-    }
     match srcfile {
         // what the parse read, no further: R_Parse stops after the n-th
         // expression, so its wholeSrcref ends there and a later `#line` is
@@ -711,7 +548,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
             None
         };
         let bytes = std::fs::read(&expanded).map_err(|_| cx.error_call(Some(call), "unable to open file to read"))?;
-        let (mut src, _) = map_line_ends(bytes);
+        let mut src = map_line_ends(bytes);
         if !src.is_empty() && !src.ends_with(b"\n") {
             src.push(b'\n');
         }

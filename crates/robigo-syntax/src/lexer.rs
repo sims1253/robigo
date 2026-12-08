@@ -313,13 +313,13 @@ pub fn is_valid_name(name: &str) -> bool {
 /// overlong forms, UTF-16 surrogates, and `0xFE`/`0xFF`), so 4..=6-byte
 /// sequences above `U+10FFFF` (e.g. `f4 90 80 80`) are valid here even though
 /// Rust's `std::str::from_utf8` rejects them.
-enum MbcsDecode {
+pub(crate) enum MbcsDecode {
     Valid(u32, usize),
     Eof,
     Invalid(usize),
 }
 
-fn decode_glibc_utf8(bytes: &[u8]) -> MbcsDecode {
+pub(crate) fn decode_glibc_utf8(bytes: &[u8]) -> MbcsDecode {
     let Some(&b0) = bytes.first() else { return MbcsDecode::Eof };
     let clen = utf8clen(b0);
     if bytes.len() < clen {
@@ -955,6 +955,10 @@ impl<'a> Lexer<'a> {
                     return Err(self.error_token(start));
                 }
                 if c == b'p' || c == b'P' {
+                    if pos - start > 8191 {
+                        self.pos = pos;
+                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                    }
                     seenexp = true;
                     let d = byte(pos);
                     pos += 1;
@@ -992,6 +996,10 @@ impl<'a> Lexer<'a> {
                 if seenexp {
                     pos -= 1;
                     break;
+                }
+                if pos - start > 8191 {
+                    self.pos = pos;
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                 }
                 seenexp = true;
                 seendot = if seendot == 1 { seendot } else { 2 };

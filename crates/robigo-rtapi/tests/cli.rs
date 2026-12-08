@@ -1175,6 +1175,47 @@ stopifnot(grepl("unexpected input", tryCatch(parse(rc23, n = 1L), error = condit
 stopifnot(identical(readBin(rc23, "raw", 100L), charToRaw("TAIL\n")))
 close(rc23)
 
+# #1090 (Sol R8 #1): closed file(path) warning handler sees seek(con) == 4
+f18 <- tempfile()
+writeBin(charToRaw("1.2L + 3\n4\n"), f18)
+c18 <- file(f18)
+seen_seek18 <- NA_real_
+expr18 <- withCallingHandlers(parse(c18, n = 1L), warning = function(w) {
+  seen_seek18 <<- seek(c18)
+  invokeRestart("muffleWarning")
+})
+stopifnot(identical(seen_seek18, 4), identical(eval(expr18), 4.2))
+unlink(f18)
+
+# #1090 (Sol R8 #2): #line 10L with multi-line filename
+rc24 <- rawConnection(charToRaw('#line 10L "foo\n)\nbar"\n1\n2\n'), "rb")
+stopifnot(identical(eval(parse(rc24, n = 1L)), 1))
+stopifnot(identical(readBin(rc24, "raw", 100L), charToRaw("2\n")))
+close(rc24)
+
+# #1090 (Sol R8 #3): raw string invalid UTF-8 stops early; extended UTF-8 f4 90 80 80 in quotes parses
+rc25 <- rawConnection(c(charToRaw('r"('), as.raw(c(0xc3, 0x61)), charToRaw('TAIL)"\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc25, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc25, "raw", 100L), charToRaw('TAIL)"\n')))
+close(rc25)
+
+rc26 <- rawConnection(c(charToRaw('"'), as.raw(c(0xf4, 0x90, 0x80, 0x80)), charToRaw('"\n2\n')), "rb")
+stopifnot(identical(length(parse(rc26, n = 1L)), 1L))
+stopifnot(identical(readBin(rc26, "raw", 100L), charToRaw("2\n")))
+close(rc26)
+
+# #1090 (Sol R8 #4): 1eπTAIL\n reports unexpected input and leaves TAIL\n
+rc27 <- rawConnection(c(charToRaw("1e"), as.raw(c(0xcf, 0x80)), charToRaw("TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc27, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc27, "raw", 100L), charToRaw("TAIL\n")))
+close(rc27)
+
+# #1090 (Sol R8 #5): 8191 zeros + e!TAIL\n raises buffer overflow and leaves !TAIL\n
+rc28 <- rawConnection(charToRaw(paste0(strrep("0", 8191L), "e!TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc28, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc28, "raw", 100L), charToRaw("!TAIL\n")))
+close(rc28)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);

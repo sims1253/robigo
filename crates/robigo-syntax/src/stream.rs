@@ -9,7 +9,7 @@
 
 use crate::arena::Arena;
 use crate::ast::{ErrorStyle, ParseError, Span};
-use crate::lexer::{Lexer, Tok, Token, is_unicode_blank};
+use crate::lexer::{Lexer, MbcsDecode, Tok, Token, decode_glibc_utf8, is_unicode_blank};
 use crate::parser::{Parser, TokenFeeder};
 use crate::{Source, lexable};
 
@@ -172,6 +172,15 @@ impl<E> ByteFeeder<'_, E> {
             let Some(b) = self.getc_byte()? else {
                 return Ok(self.invalid_tok(start, false));
             };
+            if b >= 0x80 {
+                let (bytes, _) = self.read_utf8_char(b)?;
+                tok.extend_from_slice(&bytes);
+                if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
+                    return Ok(self.invalid_tok(start, true));
+                }
+                stage = 0;
+                continue;
+            }
             tok.push(b);
             if stage == 0 {
                 if b == close {
@@ -204,9 +213,9 @@ impl<E> ByteFeeder<'_, E> {
                 break;
             };
             if b >= 0x80 {
-                let (bytes, ch) = self.read_utf8_char(b)?;
+                let (bytes, _) = self.read_utf8_char(b)?;
                 tok.extend_from_slice(&bytes);
-                if ch.is_none() {
+                if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
                     return Ok(self.invalid_tok(start, true));
                 }
                 continue;
@@ -434,11 +443,21 @@ impl<E> ByteFeeder<'_, E> {
                         let Some(d) = self.getc_byte()? else {
                             return Ok(self.invalid_tok(start, false));
                         };
+                        if d >= 0x80 {
+                            let (bytes, _) = self.read_utf8_char(d)?;
+                            tok.extend_from_slice(&bytes);
+                            return Ok(self.invalid_tok(start, false));
+                        }
                         tok.push(d);
                         if d == b'+' || d == b'-' {
                             let Some(d2) = self.getc_byte()? else {
                                 return Ok(self.invalid_tok(start, false));
                             };
+                            if d2 >= 0x80 {
+                                let (bytes, _) = self.read_utf8_char(d2)?;
+                                tok.extend_from_slice(&bytes);
+                                return Ok(self.invalid_tok(start, false));
+                            }
                             tok.push(d2);
                             if !d2.is_ascii_digit() {
                                 return Ok(self.invalid_tok(start, false));
@@ -447,39 +466,66 @@ impl<E> ByteFeeder<'_, E> {
                             return Ok(self.invalid_tok(start, false));
                         }
                         loop {
-                            if tok.len() >= MAX_YYTEXT {
+                            if tok.len() > MAX_YYTEXT {
                                 return Ok(self.invalid_tok(start, true));
                             }
                             let Some(d3) = self.getc_byte()? else {
+                                if tok.len() >= MAX_YYTEXT {
+                                    return Ok(self.invalid_tok(start, true));
+                                }
                                 return self.lex_single(arena, &tok, start);
                             };
                             if d3.is_ascii_digit() {
+                                if tok.len() >= MAX_YYTEXT {
+                                    return Ok(self.invalid_tok(start, true));
+                                }
                                 tok.push(d3);
                             } else if d3 == b'L' || d3 == b'i' {
+                                if tok.len() >= MAX_YYTEXT {
+                                    return Ok(self.invalid_tok(start, true));
+                                }
                                 tok.push(d3);
                                 return self.lex_single(arena, &tok, start);
                             } else {
                                 self.unget_byte(d3);
+                                if tok.len() >= MAX_YYTEXT {
+                                    return Ok(self.invalid_tok(start, true));
+                                }
                                 return self.lex_single(arena, &tok, start);
                             }
                         }
                     } else if h == b'L' || h == b'i' {
+                        if tok.len() >= MAX_YYTEXT {
+                            return Ok(self.invalid_tok(start, true));
+                        }
                         tok.push(h);
                         return self.lex_single(arena, &tok, start);
                     } else {
                         self.unget_byte(h);
+                        if tok.len() >= MAX_YYTEXT {
+                            return Ok(self.invalid_tok(start, true));
+                        }
                         return self.lex_single(arena, &tok, start);
                     }
                 }
             }
             if c == b'x' || c == b'X' {
                 self.unget_byte(c);
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
+                }
                 return self.lex_single(arena, &tok, start);
             }
             if c == b'e' || c == b'E' {
                 if seenexp {
                     self.unget_byte(c);
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     return self.lex_single(arena, &tok, start);
+                }
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
                 }
                 seenexp = true;
                 seendot = if seendot == 1 { 1 } else { 2 };
@@ -487,11 +533,27 @@ impl<E> ByteFeeder<'_, E> {
                 let Some(d) = self.getc_byte()? else {
                     return Ok(self.invalid_tok(start, false));
                 };
+                if d >= 0x80 {
+                    let (bytes, _) = self.read_utf8_char(d)?;
+                    tok.extend_from_slice(&bytes);
+                    return Ok(self.invalid_tok(start, false));
+                }
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
+                }
                 tok.push(d);
                 if d == b'+' || d == b'-' {
                     let Some(d2) = self.getc_byte()? else {
                         return Ok(self.invalid_tok(start, false));
                     };
+                    if d2 >= 0x80 {
+                        let (bytes, _) = self.read_utf8_char(d2)?;
+                        tok.extend_from_slice(&bytes);
+                        return Ok(self.invalid_tok(start, false));
+                    }
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     tok.push(d2);
                     if !d2.is_ascii_digit() {
                         return Ok(self.invalid_tok(start, false));
@@ -507,9 +569,15 @@ impl<E> ByteFeeder<'_, E> {
             if c == b'.' {
                 if seendot > 0 {
                     self.unget_byte(c);
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     return self.lex_single(arena, &tok, start);
                 }
                 seendot = 1;
+            }
+            if tok.len() >= MAX_YYTEXT {
+                return Ok(self.invalid_tok(start, true));
             }
             tok.push(c);
             last = c;
@@ -623,29 +691,25 @@ impl<E> ByteFeeder<'_, E> {
                     return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
                 }
                 if let Some(d0) = after_ws
-                    && (d0.is_ascii_digit() || d0 == b'+' || d0 == b'-')
+                    && d0.is_ascii_digit()
                 {
-                    let after_num = loop {
+                    let num_start = self.cur_offset().saturating_sub(1);
+                    let ntok = self.read_number(arena, num_start, d0, None)?;
+                    if matches!(ntok.tok, Tok::Invalid(_)) {
+                        return Ok(ntok);
+                    }
+                    let after_ws2 = loop {
                         match self.getc_byte()? {
-                            Some(d) if d.is_ascii_digit() => continue,
+                            Some(b' ' | b'\t' | b'\x0c') => continue,
+                            Some(b) if b >= 0x80 => {
+                                let (bytes, _) = self.read_utf8_char(b)?;
+                                if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
+                                    continue;
+                                }
+                                break Some(b);
+                            }
                             other => break other,
                         }
-                    };
-                    let after_ws2 = match after_num {
-                        Some(b' ' | b'\t' | b'\x0c') => loop {
-                            match self.getc_byte()? {
-                                Some(b' ' | b'\t' | b'\x0c') => continue,
-                                Some(b) if b >= 0x80 => {
-                                    let (bytes, _) = self.read_utf8_char(b)?;
-                                    if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
-                                        continue;
-                                    }
-                                    break Some(b);
-                                }
-                                other => break other,
-                            }
-                        },
-                        other => other,
                     };
                     match after_ws2 {
                         Some(b'\n') => {
