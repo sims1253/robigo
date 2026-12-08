@@ -646,14 +646,19 @@ pub unsafe fn enter_export<R>(
 /// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when no
 /// safepoint is due (the poll word is clear, so the entry's safepoint would
 /// do nothing), the moving debug collector is off (an object handed to C
-/// is then marked, which the export does) and so is `ROBIGO_RETRY_TORTURE`. None otherwise, with nothing
-/// changed: the caller makes the export's call. The result is C's, as an
-/// export's result is: it never collects, so nothing needs a root.
+/// is then marked, which the export does) and so is `ROBIGO_RETRY_TORTURE`.
+/// None otherwise, with nothing changed: the caller makes the export's
+/// call. The result is C's, as an export's result is: it never collects,
+/// so nothing needs a root.
 ///
 /// # Safety
 /// `g` is the thread's block (`robigo_cg`), not null, of an isolate whose
 /// native code runs C on this thread: no capability of it is live (the
-/// native entry that runs the C caller suspended it).
+/// native entry that runs the C caller suspended it), and that entry opened
+/// a C segment (`Core::scan_top` is not 0), as the export this declines to
+/// requires ([`enter_export`]): a bare [`crate::Cx::call_out`] does not, so
+/// a quiet allocation there would succeed where the export would abort.
+/// Debug builds check it.
 #[inline(always)]
 pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
     // SAFETY: the caller's contract: a live isolate's block, whose
@@ -664,6 +669,10 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
             return None;
         }
         let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        debug_assert!(
+            (*iso).core().scan_top() != 0,
+            "robigo: allocVector from C outside a native entry (no open C segment)"
+        );
         if (*iso).poll.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             return None;
         }
