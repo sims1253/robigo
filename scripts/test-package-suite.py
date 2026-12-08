@@ -1106,6 +1106,28 @@ class Sweep(unittest.TestCase):
                 self.assertIn("/2020-01-02/src/contrib/a_1.0.tar.gz", suite.pins("sweep")["a"].url)
                 self.assertNotEqual(suite.snapshot(), "2020-01-02")
 
+    def test_an_empty_snapshot_line_is_no_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# snapshot:   \n")
+            with mock.patch.object(suite, "SWEEP", sweep), self.assertRaises(SystemExit):
+                suite.snapshot("sweep")
+
+    def test_an_install_whose_lock_changes_while_read_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# snapshot: 2020-01-02\n")
+
+            def rewritten(group, engine):
+                with open(sweep, "a") as f:
+                    f.write("a\t1.0\t" + "0" * 64 + "\n")
+            a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=os.path.join(d, "o"))
+            with mock.patch.multiple(suite, SWEEP=sweep, in_oracle=lambda: None, library=rewritten), \
+                    self.assertRaises(SystemExit):
+                suite.cmd_install(a)
+
     def test_what_needs_a_dropped_package_is_dropped_with_it(self):
         # (b links to a: it loads without it, but cannot install again)
         triage = {"a": {"state": "load-error", "cause": "no libfoo", "deps": []},

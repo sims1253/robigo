@@ -337,7 +337,7 @@ def snapshot(group="cran"):
     if group == "sweep":
         # (lock-sweep's own: the suite's snapshot may move on without it)
         for line in open(SWEEP):
-            if line.startswith("# snapshot: "):
+            if line.startswith("# snapshot:") and line.split(":", 1)[1].strip():
                 return line.split(":", 1)[1].strip()
         die(f"{SWEEP} names no snapshot: scripts/package-suite.py lock-sweep")
     with open(PROJECT, "rb") as f:
@@ -1414,7 +1414,11 @@ def cmd_install(a):
     loads every one of them."""
     in_oracle()
     group = "sweep" if a.sweep else "cran"
+    # (the report names the lock the pins came from: one copy of it)
+    lock, snap = lock_id(group), snapshot(group)
     lib = library(group, a.engine)
+    if lock_id(group) != lock:
+        die("the lock changed while it was read (a lock or lock-sweep running?): run again")
     names = a.packages or None  # (none named: the whole library)
     lib.build(names, jobs=jobs(), fresh=a.fresh)
     triage = check_loads(lib, names)
@@ -1422,7 +1426,7 @@ def cmd_install(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
         json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
-                   "lock": lock_id(group), "snapshot": snapshot(group), "library": lib.key,
+                   "lock": lock, "snapshot": snap, "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
@@ -1503,7 +1507,9 @@ def cmd_lock_sweep(a):
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
                                      jobs=jobs()))
         dropped = sweep_dropped(triage)
-        with open(SWEEP, "w") as f:
+        # (whole or not at all: install --sweep may be reading it)
+        tmp = f"{SWEEP}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
                     f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
                     f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
@@ -1516,6 +1522,7 @@ def cmd_lock_sweep(a):
             for n, (v, d) in rows.items():
                 if n not in dropped:
                     f.write(f"{n}\t{v}\t{d}\n")
+        os.replace(tmp, SWEEP)
     hand_back(SWEEP, CACHE)
     print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
           f"dependencies); {len(dropped)} left out because GNU R does not load them")
