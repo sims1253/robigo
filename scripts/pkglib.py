@@ -37,6 +37,7 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -218,10 +219,25 @@ def first_error(log, pkg=None):
             msg = re.sub(r"^Error in .*? : ", "", msg)
             msg = re.sub(r"^Error ?: ", "", msg)
             return _mask_pkg(normalize(msg), pkg)
+    for i, line in enumerate(lines):
+        m = re.search(r"\bconfigure: error: (.*)", line)
+        if m:
+            msg = m[1].strip()
+            # a terse error ("absent") with the reason on the next line: up to its sentence end
+            if len(msg.split()) < 3 and i + 1 < len(lines) and not lines[i + 1].startswith("ERROR:"):
+                msg += ": " + re.match(r"[^.?!]*[.?!]?", lines[i + 1].strip())[0]
+            return _mask_pkg(normalize("configure error: " + msg), pkg)
     for line in lines:
         m = re.search(r"\berror: (.*)", line)
         if m:
             return _mask_pkg(normalize("compile error: " + m[1]), pkg)
+    for line in lines:
+        # a source file that no rule compiles: the object's name differs, the cause does not
+        m = re.match(r"make(?:\[\d+\])?: \*\*\* (No rule to make target .*?)\.?\s+Stop\.", line)
+        if m:
+            msg = re.sub(r"target [‘'][^‘'’]*\.o[’']", "target '<file>.o'", m[1])
+            msg = re.sub(r"needed by [‘'][^‘'’]*\.so[’']", "needed by '<pkg>.so'", msg)
+            return normalize("make: " + msg)
     for line in lines:
         if line.startswith("ERROR:"):
             return _mask_pkg(normalize(line), pkg)
@@ -250,6 +266,16 @@ def run_limited(cmd, env, cwd, log, limit):
     return rc, time.time() - start
 
 
+# in a library: its full build returned with every package settled for good
+# (no download left to retry). .github/actions/package-cache saves only a
+# library that has it, so a build that died is never cached as a hit.
+COMPLETE = os.path.join(".pkglib", "complete")
+
+# what a download that failed raises: the mirror (OSError, a transfer cut
+# mid-body), or a tarball that is not the pinned one (ValueError)
+FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
+
+
 def fetch(url, dest, sha256):
     """The tarball at `url`, checked against `sha256`, cached at `dest`."""
     if os.path.exists(dest) and _sha(dest) == sha256:
@@ -261,7 +287,7 @@ def fetch(url, dest, sha256):
             with urllib.request.urlopen(req, timeout=120) as r:
                 data = r.read()
             break
-        except OSError:
+        except (OSError, http.client.HTTPException):  # (a cut transfer: IncompleteRead)
             if attempt == 3:
                 raise
             time.sleep(5 * attempt)
@@ -293,7 +319,7 @@ class Library:
     def __init__(self, engine, pins, cache):
         self.engine, self.pins, self.cache = engine, dict(pins), cache
         self._lock = threading.Lock()
-        self._deps = {}
+        self._deps, self._unfetched = {}, {}
 
     # (on first use: reading the pins' dependencies needs no engine)
     @functools.cached_property
@@ -329,14 +355,25 @@ class Library:
             return parse_description(member.read().decode("utf8", "replace"))
 
     def deps(self, name):
-        """The pinned hard dependencies of `name` (base packages left out)."""
+        """The pinned hard dependencies of `name` (base packages left out).
+        A download that failed raises again without a second attempt: one
+        try per pin and Library, the build's."""
         if name not in self._deps:
-            self._deps[name] = sorted(d for d in depends(self.description(name)) if d in self.pins)
+            if name in self._unfetched:
+                raise self._unfetched[name]
+            try:
+                fields = self.description(name)
+            except FETCH_ERRORS as e:
+                self._unfetched[name] = e
+                raise
+            self._deps[name] = sorted(d for d in depends(fields) if d in self.pins)
         return self._deps[name]
 
-    def closure(self, names=None):
+    def closure(self, names=None, unfetched=None):
         """`names` (default every pin) and what they need to install, in
-        dependency order."""
+        dependency order. With `unfetched` (a dict), a package whose tarball
+        cannot be fetched goes in it ({name: error}) with no dependencies,
+        instead of raising."""
         order, seen = [], set()
 
         def visit(n, path=()):
@@ -344,7 +381,13 @@ class Library:
                 return
             if n in path:
                 raise ValueError(f"pkglib: dependency cycle {' -> '.join(path + (n,))}")
-            for d in self.deps(n):
+            try:
+                deps = self.deps(n)
+            except FETCH_ERRORS as e:
+                if unfetched is None:
+                    raise
+                unfetched[n], deps = e, []
+            for d in deps:
                 visit(d, path + (n,))
             seen.add(n)
             order.append(n)
@@ -406,7 +449,14 @@ class Library:
         for d in os.listdir(self.path):
             if d.startswith("00LOCK"):
                 shutil.rmtree(os.path.join(self.path, d))
-        order = self.closure(names)
+        stamp = os.path.join(self.path, COMPLETE)
+        if names is None and os.path.exists(stamp):
+            os.remove(stamp)
+        # (each build tries every download again: the failures it finds
+        # stand until the next build, for its report)
+        self._unfetched.clear()
+        unfetched = {}
+        order = self.closure(names, unfetched)
         have = self.outcomes()
         # (a download that failed says nothing about the package: never
         # final; nor is dependency-failed, which the scheduler derives again
@@ -416,6 +466,11 @@ class Library:
                  (have[n]["state"] in ("install-failed", "timeout")
                   and not (have[n]["cause"] or "").startswith("fetch:")))
                 and have[n].get("version") == self.pins[n].version}
+        # (no tarball, no DESCRIPTION: its dependents derive from this outcome)
+        for n, e in unfetched.items():
+            if n not in done:
+                done[n] = self._fetch_failed(n, e)
+                progress(f"{n}: {done[n]['state']}: {done[n]['cause']}")
         todo = [n for n in order if n not in done]
         if todo:
             progress(f"{self.engine.name} library {self.key}: {len(done)} of {len(order)} done, "
@@ -450,16 +505,25 @@ class Library:
                     done[n] = fut.result()
                     o = done[n]
                     progress(f"{n}: {o['state']} ({o['seconds']:.0f}s)" + (f": {o['cause']}" if o.get("cause") else ""))
+        if names is None and not any((done[n]["cause"] or "").startswith("fetch:") for n in order):
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            open(stamp, "w").close()
         return {n: done[n] for n in order}
+
+    def _fetch_failed(self, name, error):
+        """The outcome of a package whose tarball could not be fetched: not
+        final, the next build tries the download again."""
+        out = {"state": "install-failed", "cause": normalize(f"fetch: {error}"),
+               "seconds": 0, "version": self.pins[name].version}
+        self._record(name, out)
+        return out
 
     def _install(self, name):
         version = self.pins[name].version
         try:
             tar = self.tarball(name)
-        except (OSError, ValueError) as e:
-            out = {"state": "install-failed", "cause": normalize(f"fetch: {e}"), "seconds": 0, "version": version}
-            self._record(name, out)
-            return out
+        except FETCH_ERRORS as e:
+            return self._fetch_failed(name, e)
         with tempfile.TemporaryDirectory(prefix="pkglib-") as tmp:
             log = os.path.join(tmp, "log")
             env = self.env()
@@ -506,17 +570,21 @@ class Library:
         with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
             return dict(ex.map(one, names))
 
-    def triage(self, loads=None):
-        """{package: {"state", "cause", "deps"}} over the built closure:
-        the install outcome, or for an installed package its load outcome."""
-        out = {}
-        for n, o in self.outcomes().items():
-            if n not in self.pins:
+    def triage(self, loads=None, names=None):
+        """{package: {"state", "cause", "deps"}} over the built closure (of
+        `names`, default every pin): the install outcome, or for an
+        installed package its load outcome. `deps` is None for a package
+        whose tarball could not be fetched (no DESCRIPTION to read)."""
+        unfetched = {}
+        order = self.closure(names, unfetched)
+        have, out = self.outcomes(), {}
+        for n in order:
+            if n not in have:
                 continue
-            row = dict(o)
-            if o["state"] == "installed" and loads and n in loads:
+            row = dict(have[n])
+            if row["state"] == "installed" and loads and n in loads:
                 row.update(loads[n])
-            row["deps"] = self.deps(n)
+            row["deps"] = None if n in unfetched else self.deps(n)
             out[n] = row
         return out
 
@@ -533,7 +601,7 @@ def rank(triage):
             return set()
         if row["state"] == "dependency-failed":
             out = set()
-            for d in row.get("blocked_by") or row.get("deps", []):
+            for d in row.get("blocked_by") or row.get("deps") or []:
                 out |= root_causes(d, seen + (n,))
             return out
         if row["state"] in ("installed", "loaded"):

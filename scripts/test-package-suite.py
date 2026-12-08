@@ -526,6 +526,29 @@ class Ratchet(unittest.TestCase):
                 suite.PASSING = old
 
 
+class PackageRatchets(unittest.TestCase):
+    """scripts/ratchet.py validates each group's markers against that group's recordings."""
+
+    def test_each_group_s_active_markers_name_its_own_recordings(self):
+        import gzip
+        ratchet = load("ratchet", "ratchet.py")
+        with tempfile.TemporaryDirectory() as d:
+            for sub, bid in (("expected", "f/1"), ("own-expected", "g/2")):
+                os.makedirs(os.path.join(d, sub))
+                with gzip.open(os.path.join(d, sub, "p.jsonl.gz"), "wt") as f:
+                    f.write(json.dumps({"id": bid}) + "\n")
+            ratchet.PACKAGES, ratchet._blocks = d, {}
+            active = {name: (os.path.relpath(path, d), exists)
+                      for name, path, _, exists in ratchet.package_ratchets() if exists}
+            self.assertTrue(active["packages"][1]("p/f/1"))
+            self.assertFalse(active["packages"][1]("p/g/2"))
+            self.assertTrue(active["own packages"][1]("p/g/2"))
+            self.assertFalse(active["own packages"][1]("p/f/1"))
+        # (the directory package-suite.py's absorb writes the own group's markers to)
+        self.assertEqual(active["own packages"][0], os.path.relpath(suite.OWN_PASSING, suite.DIR))
+        self.assertEqual(active["packages"][0], os.path.relpath(suite.PASSING, suite.DIR))
+
+
 class History(unittest.TestCase):
     def doc(self, shard, m=1, n=2, valid=True, pkg="p"):
         return {"kind": "packages", "snapshot": "2026-11-01", "lock": "l", "selection": 2, "valid": valid,
@@ -911,6 +934,237 @@ class OwnRun(unittest.TestCase):
                 suite.OWN_LOCK, suite.add_markers = real, real_add
             self.assertEqual(added, [])
 
+
+
+class ServerHosts(unittest.TestCase):
+    # the jobs that run test blocks: ci.yml's package-gate, packages.yml's measure
+    WORKFLOWS = ["ci.yml", "packages.yml"]
+
+    def test_every_workflow_maps_every_server_host_to_the_loopback(self):
+        import re
+        want = {h for s in suite.SERVERS.values() for h in s["hosts"]}
+        for wf in self.WORKFLOWS:
+            text = open(os.path.join(HERE, "..", ".github", "workflows", wf)).read()
+            lists = [set(re.findall(r"--add-host=([^:\s]+):127\.0\.0\.1", line))
+                     for line in text.splitlines() if "--add-host" in line and "options:" in line]
+            self.assertTrue(lists, f"{wf}: no container with --add-host")
+            for got in lists:
+                self.assertLessEqual(want, got, f"{wf}: --add-host lacks {sorted(want - got)}")
+
+    def test_a_missing_host_is_caught(self):
+        real = suite.SERVERS
+        suite.SERVERS = dict(real, extra={"hosts": ["example.invalid"]})
+        try:
+            with self.assertRaises(AssertionError):
+                self.test_every_workflow_maps_every_server_host_to_the_loopback()
+        finally:
+            suite.SERVERS = real
+
+
+class CacheSavesFinishedBuilds(unittest.TestCase):
+    """.github/actions/package-cache saves a library only with pkglib.COMPLETE.
+    What runs offline: the key step's shell, and the save step's condition
+    naming its output (the cache steps themselves need GitHub)."""
+    ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
+
+    def run_block(self, marker):
+        """The `run: |` script of the action's step whose script has `marker`."""
+        lines = open(self.ACTION).read().splitlines()
+        at = next(i for i, ln in enumerate(lines) if marker in ln)
+        run = max(i for i in range(at) if lines[i] == "      run: |")
+        body = []
+        for line in lines[run + 1:]:
+            if line.strip() and not line.startswith("        "):
+                break
+            body.append(line[8:])
+        return "\n".join(body) + "\n"
+
+    def save(self, stamped):
+        import subprocess
+        with tempfile.TemporaryDirectory() as home:
+            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
+            os.makedirs(os.path.join(lib, ".pkglib"))
+            if stamped:
+                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
+            out = os.path.join(home, "out")
+            env = dict(os.environ, HOME=home, MODE="save", ROBIGO_PKG_LIB_KEY="robigo-k",
+                       GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"))
+            subprocess.run(["bash", "-e", "-c", self.run_block("complete=false")], env=env, check=True,
+                           capture_output=True)
+            return dict(line.split("=", 1) for line in open(out).read().split())
+
+    def test_the_stamp_decides(self):
+        self.assertEqual(self.save(True)["complete"], "true")
+        self.assertEqual(self.save(False)["complete"], "false")
+
+    def restore(self, stamped, matched="package-lib-robigo-k-1-1"):
+        import subprocess
+        with tempfile.TemporaryDirectory() as home:
+            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
+            os.makedirs(os.path.join(lib, ".pkglib"))
+            if stamped:
+                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
+            env = dict(os.environ, HOME=home, MATCHED=matched, EXACT="", KEY="robigo-k",
+                       GITHUB_ENV=os.path.join(home, "env"))
+            subprocess.run(["bash", "-e", "-c", self.run_block('echo "restored:')], env=env, check=True,
+                           capture_output=True)
+            return open(os.path.join(home, "env")).read().strip()
+
+    def test_a_restored_entry_without_the_stamp_is_no_hit(self):
+        self.assertEqual(self.restore(True), "ROBIGO_PKG_CACHE_HIT=true")
+        self.assertEqual(self.restore(False), "ROBIGO_PKG_CACHE_HIT=false")
+        self.assertEqual(self.restore(True, matched=""), "ROBIGO_PKG_CACHE_HIT=false")
+
+    def test_the_save_step_requires_it(self):
+        text = open(self.ACTION).read()
+        save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
+        self.assertIn("steps.key.outputs.complete == 'true'", save)
+
+
+class InstallReport(unittest.TestCase):
+    """`install` (and `install --sweep`) without names reports the whole
+    library: what loads and why the rest does not."""
+
+    def test_an_unnamed_install_reports_every_package(self):
+        import stat
+        from unittest import mock
+        fake = load("test_pkglib", "test-pkglib.py").FAKE_R
+        with tempfile.TemporaryDirectory() as d:
+            r = os.path.join(d, "R")
+            with open(r, "w") as f:
+                f.write(fake)
+            os.chmod(r, os.stat(r).st_mode | stat.S_IEXEC)
+            pins = {}
+            for name, fail in (("a", None), ("b", "Error: boom\n")):
+                src = os.path.join(d, "src", name)
+                os.makedirs(src)
+                with open(os.path.join(src, "DESCRIPTION"), "w") as f:
+                    f.write(f"Package: {name}\nVersion: 1.0\n")
+                if fail:
+                    with open(os.path.join(src, "FAIL"), "w") as f:
+                        f.write(fail)
+                pins[name] = suite.pkglib.Pin.local(src)
+            lib = suite.pkglib.Library(suite.pkglib.Engine("fake", r, []), pins, os.path.join(d, "cache"))
+            out = os.path.join(d, "report.json")
+            stubs = {"in_oracle": lambda: None, "read_lock": lambda group: ("lock", "snap", pins),
+                     "library": lambda group, engine, pinned: lib, "jobs": lambda: 1, "hand_back": lambda *p: None}
+            a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=out)
+            with mock.patch.multiple(suite, **stubs), mock.patch("builtins.print"):
+                suite.cmd_install(a)
+            report = json.load(open(out))
+        self.assertEqual({n: p["state"] for n, p in report["packages"].items()}, {"a": "loaded", "b": "install-failed"})
+        self.assertEqual([c["cause"] for c in report["causes"]], ["boom"])
+
+
+class FailureLog(unittest.TestCase):
+    class Lib:
+        def __init__(self, outcomes):
+            self._o = outcomes
+
+        def outcomes(self):
+            return self._o
+
+        def log(self, name):
+            return f"/logs/{name}.log"
+
+    def test_only_states_that_write_a_log_cite_one(self):
+        lib = self.Lib({
+            "a": {"state": "install-failed", "cause": "undefined symbol: R_x"},
+            "t": {"state": "timeout", "cause": "install timed out after 1800s"},
+            "f": {"state": "install-failed", "cause": "fetch: HTTP Error 404: Not Found"},
+            "b": {"state": "dependency-failed", "cause": "dependency c", "blocked_by": ["c", "a"]},
+            "c": {"state": "dependency-failed", "cause": "dependency a", "blocked_by": ["a"]},
+            "g": {"state": "dependency-failed", "cause": "dependency f", "blocked_by": ["f"]},
+            "ok": {"state": "installed", "cause": None},
+        })
+        self.assertEqual(suite.failure_log(lib, "a"), "log: /logs/a.log")
+        self.assertEqual(suite.failure_log(lib, "t"), "log: /logs/t.log")
+        self.assertEqual(suite.failure_log(lib, "f"), "no log: the download failed")
+        # (through c, which never ran, to the package that did)
+        self.assertEqual(suite.failure_log(lib, "b"), "blocked by a, log: /logs/a.log")
+        self.assertEqual(suite.failure_log(lib, "g"), "blocked by f, no log: the download failed")
+        self.assertEqual(suite.failure_log(lib, "nope"), "not built: no log")
+
+
+class Sweep(unittest.TestCase):
+    INDEX = "\n\n".join([
+        "Package: a\nVersion: 1\nImports: c",
+        "Package: b\nVersion: 1\nDepends: R (>= 4.0), a,\n    stats",
+        "Package: c\nVersion: 1",
+        "Package: d\nVersion: 1\nImports: a, b\nLinkingTo: c",
+        "Package: e\nVersion: 1\nSuggests: d\nImports: b",
+    ])
+
+    def test_the_sweep_keeps_its_own_snapshot(self):
+        # (the suite's snapshot moved on; the sweep's pins are the old one's)
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# The load sweep's list\n# snapshot: 2020-01-02\na\t1.0\t" + "0" * 64 + "\n")
+            with mock.patch.object(suite, "SWEEP", sweep):
+                self.assertEqual(suite.snapshot("sweep"), "2020-01-02")
+                self.assertIn("/2020-01-02/src/contrib/a_1.0.tar.gz", suite.pins("sweep")["a"].url)
+                self.assertNotEqual(suite.snapshot(), "2020-01-02")
+
+    def test_an_empty_snapshot_line_is_no_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# snapshot:   \n")
+            with mock.patch.object(suite, "SWEEP", sweep), self.assertRaises(SystemExit):
+                suite.snapshot("sweep")
+
+    def test_the_sweep_s_lock_snapshot_and_pins_come_from_one_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# snapshot: 2020-01-02\na\t1.0\t" + "0" * 64 + "\n")
+            reads = []
+            real = open
+
+            def counting(path, *a, **kw):
+                if path == sweep:
+                    reads.append(path)
+                return real(path, *a, **kw)
+            with mock.patch.object(suite, "SWEEP", sweep), mock.patch("builtins.open", counting):
+                lock, snap, pins = suite.read_lock("sweep")
+            self.assertEqual(len(reads), 1)
+            self.assertEqual((lock, snap, list(pins)), (suite.file_sha(sweep, 12), "2020-01-02", ["a"]))
+
+    def test_a_cran_lock_that_changes_while_read_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "rv.lock")
+            with open(lock, "w") as f:
+                f.write("one\n")
+
+            def rewritten(group):
+                with open(lock, "a") as f:
+                    f.write("two\n")
+                return {}
+            with mock.patch.multiple(suite, LOCK=lock, snapshot=lambda group="cran": "s", pins=rewritten), \
+                    self.assertRaises(SystemExit):
+                suite.read_lock("cran")
+
+    def test_what_needs_a_dropped_package_is_dropped_with_it(self):
+        # (b links to a: it loads without it, but cannot install again)
+        triage = {"a": {"state": "load-error", "cause": "no libfoo", "deps": []},
+                  "b": {"state": "loaded", "cause": None, "deps": ["a"]},
+                  "c": {"state": "loaded", "cause": None, "deps": ["b"]},
+                  "d": {"state": "loaded", "cause": None, "deps": []},
+                  "x": {"state": "install-failed", "cause": "fetch: gone", "deps": None}}
+        dropped = suite.sweep_dropped(triage)
+        self.assertEqual(sorted(dropped), ["a", "b", "c", "x"])
+        self.assertEqual(dropped["b"], "needs a, left out")
+        self.assertEqual(dropped["c"], "needs b, left out")
+        self.assertEqual(dropped["a"], "load-error: no libfoo")
+
+    def test_the_most_depended_on_and_their_hard_dependencies(self):
+        # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c
+        fields, cut, want = suite.sweep_list(self.INDEX, 1)
+        self.assertEqual(sorted(fields), ["a", "b", "c", "d", "e"])
+        self.assertEqual((cut, sorted(want)), (2, ["a", "c"]))
+        # top 2 adds b, which needs a; Suggests and base packages are not deps
+        self.assertEqual(sorted(suite.sweep_list(self.INDEX, 2)[2]), ["a", "b", "c"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,21 +70,25 @@ def conformance_exists(cid):
 
 
 PACKAGES = os.path.join(ROOT, "tests", "packages")
+_blocks = {}  # {(recordings directory, package): block ids}
 
 
-def package_block_exists(cid):
-    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording."""
+def package_block_exists(cid, expected="expected"):
+    """`<pkg>/<file>/<block id>` names a block of GNU R's recording of a
+    group: `expected` (CRAN) or `own-expected` (the own group)."""
     pkg, _, bid = cid.partition("/")
-    path = os.path.join(PACKAGES, "expected", f"{pkg}.jsonl.gz")
-    if pkg not in _blocks:
-        _blocks[pkg] = set()
+    path = os.path.join(PACKAGES, expected, f"{pkg}.jsonl.gz")
+    if (expected, pkg) not in _blocks:
+        ids = set()
         if os.path.exists(path):
             with gzip.open(path, "rt", encoding="utf8") as f:
-                _blocks[pkg] = {d["id"] for d in map(json.loads, f) if "id" in d}
-    return bid in _blocks[pkg]
+                ids = {d["id"] for d in map(json.loads, f) if "id" in d}
+        _blocks[expected, pkg] = ids
+    return bid in _blocks[expected, pkg]
 
 
-_blocks = {}
+def own_block_exists(cid):
+    return package_block_exists(cid, "own-expected")
 
 
 def smoke_case_exists(cid):
@@ -100,6 +104,8 @@ def package_ratchets():
     return [
         ("packages", os.path.join(PACKAGES, "passing-rt"), none, package_block_exists),
         ("packages smoke", os.path.join(PACKAGES, "smoke", "passing-rt"), none, smoke_case_exists),
+        # (scripts/package-suite.py's passing_dir("own"); empty until #488 runs the group again)
+        ("own packages", os.path.join(PACKAGES, "own-passing-rt"), none, own_block_exists),
         # (exists None: counted, never validated, and not in the total)
         ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, None),
         ("packages smoke (historical 4.5.0)", os.path.join(PACKAGES, "smoke", "passing"), none, None),

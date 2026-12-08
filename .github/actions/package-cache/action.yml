@@ -15,6 +15,10 @@
 # main saves, once per key, and `fresh` saves (the nightly's `library` job):
 # a pull request's entry is readable by that pull request alone, and those
 # entries pushed main's out of the 10 GB cache (docs/ledger/test-infra.md).
+# A library is saved only when its full build returned (pkglib.COMPLETE,
+# which `sync` writes): a build that died would otherwise be every later
+# run's hit, with its missing installs redone each time. Failed smoke or
+# blocks after a finished build still save.
 name: package-cache
 description: Restore, or on main save, the package suite's source-built library
 inputs:
@@ -60,6 +64,13 @@ runs:
             echo "mode: save needs a mode: restore earlier in the job (it computes the key)" >&2
             exit 1
           fi
+          complete=false
+          if [ -f "$HOME/.cache/robigo-packages/lib/$key/.pkglib/complete" ]; then
+            complete=true
+          else
+            echo "the library's build did not finish (no .pkglib/complete): not saved"
+          fi
+          echo "complete=$complete" >> "$GITHUB_OUTPUT"
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
         echo "hit=${ROBIGO_PKG_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
@@ -78,16 +89,23 @@ runs:
       env:
         MATCHED: ${{ steps.lib.outputs.cache-matched-key }}
         EXACT: ${{ inputs.exact }}
+        KEY: ${{ steps.key.outputs.key }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
           echo "the library $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
+        # (an entry without the stamp, saved before it existed, is no hit:
+        # main saves the library this job completes in its place)
         hit=false
-        if [ -n "$MATCHED" ]; then hit=true; fi
+        if [ -n "$MATCHED" ] && [ -f "$HOME/.cache/robigo-packages/lib/$KEY/.pkglib/complete" ]; then
+          hit=true
+        elif [ -n "$MATCHED" ]; then
+          echo "the restored library has no .pkglib/complete: its build did not finish"
+        fi
         echo "ROBIGO_PKG_CACHE_HIT=$hit" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'save' && steps.key.outputs.key != '' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
+    - if: inputs.mode == 'save' && steps.key.outputs.complete == 'true' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
       id: cache-save
       uses: actions/cache/save@v6
       with:
