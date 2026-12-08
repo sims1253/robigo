@@ -1229,9 +1229,9 @@ void REvprintf(const char *format, va_list arg)
 
 /* barrier.c: package code called from a frame without unwind tables, where
  * a C++ exception it throws stops (this file has tables; build.rs) */
-SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data);
-void robigo_rtapi_barrier_cleanup(void (*f)(void *, Rboolean), void *data, Rboolean jump);
-SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data);
+__attribute__((visibility("hidden"))) SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data);
+__attribute__((visibility("hidden"))) void robigo_rtapi_barrier_cleanup(void (*f)(void *, Rboolean), void *data, Rboolean jump);
+__attribute__((visibility("hidden"))) SEXP robigo_rtapi_barrier_map(SEXP (*f)(SEXP, SEXP, void *), SEXP tag, SEXP attr, void *data);
 
 /* errors.c's tryCatchData_t; trycatch.rs reads it (TryCatchData) */
 typedef struct {

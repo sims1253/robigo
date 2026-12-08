@@ -101,6 +101,15 @@ native-trace-dwarf --test native_trace`) and without it.
   the instruction (`si_addr == pc`), not on "pc in no object" (JIT code).
 - S11 (nit, kept): this ledger's stale text.
 
+## Gate
+
+- rt-ci's `pool.R` (rt-bc-mutate's fixed start under gctorture, 120 s
+  limit) ran past its limit on the Colab VM while the other slot ran a gate:
+  103 s alone on the quick binary locally, so close to the limit under load.
+- `scripts/package-suite.py key` hashes the executable's dynamic symbols;
+  barrier.c's three functions were exported, so they are hidden
+  (`visibility("hidden")`), and the export list is main's.
+
 ## Open
 
 - The S3 limit above (barrier calls' callers).
