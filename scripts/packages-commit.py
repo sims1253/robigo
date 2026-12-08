@@ -36,12 +36,16 @@ TIME = "%Y-%m-%dT%H:%M:%SZ"
 def needed(jobs):
     """{needed job: its conclusion in the latest attempt that ran it}, from
     every attempt's jobs ({name, conclusion, run_attempt}). A job no attempt
-    ran is absent: not green."""
+    ran is absent: not green. A row of it without an attempt number (the
+    API's schema allows that) leaves its latest attempt unknown: None, not
+    green."""
     out = {}
     for name in NEEDS:
         ran = [j for j in jobs if j["name"] == name]
-        if ran:
-            out[name] = max(ran, key=lambda j: j.get("run_attempt") or 1)["conclusion"]
+        if any(type(j.get("run_attempt")) is not int for j in ran):
+            out[name] = None
+        elif ran:
+            out[name] = max(ran, key=lambda j: j["run_attempt"])["conclusion"]
     return out
 
 

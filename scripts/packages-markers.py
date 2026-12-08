@@ -27,9 +27,12 @@ identity pushes and opens it decides whether they start by themselves:
   hand, and a pull request a person opens runs CI as usual.
 
 The token reaches git and gh through the environment only, never an
-argument. Git's and gh's tracing is switched off in their environment (it
-would print the authorization header), and every message the script
-prints or raises has the token and its base64 forms redacted.
+argument. Their environment is built from an allow-list (KEEP), so no
+inherited variable can switch tracing on, and git's trace targets are
+pinned off over any git config (TRACE: "0"; an empty GIT_TRACE2 target
+falls back to trace2.* config, and GIT_CURL_VERBOSE traces when merely
+set). Every message the script prints, writes or raises has the token and
+its base64 forms redacted.
 
   packages-markers.py --commit SHA --run-url URL [--repo OWNER/REPO]
 """
@@ -42,20 +45,24 @@ import sys
 BRANCH = "bot/package-markers"
 MARKERS = "tests/packages/passing-rt"
 REFUSED = "not permitted to create or approve pull requests"
-# (each would print the authorization header; empty is off)
+# what git and gh get of this process's environment; nothing else
+KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "GITHUB_REPOSITORY", "GH_REPO")
+# git's trace targets, each pinned off ("0") over what git config sets
 TRACE = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_CURL", "GIT_TRACE_PACKET",
-         "GIT_TRACE_PACKFILE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW", "GIT_CURL_VERBOSE",
-         "GH_DEBUG")
+         "GIT_TRACE_PACKFILE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW")
 SETTING = ("Settings > Actions > General > Workflow permissions > "
            "\"Allow GitHub Actions to create and approve pull requests\"")
 
 
-def sh(argv, check=True, env=None):
-    """Run `argv` with `env` added to the environment: (exit status, stdout,
-    stderr). A failure raises unless `check` is false."""
-    p = subprocess.run(argv, capture_output=True, text=True, env=dict(os.environ, **(env or {})))
+def sh(argv, check=True, env=None, redact=str):
+    """Run `argv` in KEEP's part of this environment plus `env`: (exit
+    status, stdout, stderr). A failure raises unless `check` is false, its
+    message passed through `redact`."""
+    child = {k: os.environ[k] for k in KEEP if k in os.environ}
+    child.update(env or {})
+    p = subprocess.run(argv, capture_output=True, text=True, env=child)
     if check and p.returncode:
-        raise SystemExit(f"packages-markers: {' '.join(argv)} failed ({p.returncode}): {p.stderr.strip()}")
+        raise SystemExit(redact(f"packages-markers: {' '.join(argv)} failed ({p.returncode}): {p.stderr.strip()}"))
     return p.returncode, p.stdout, p.stderr
 
 
@@ -63,14 +70,14 @@ def lines(text):
     return {x for x in text.splitlines() if x.strip()}
 
 
-def credentials(token):
-    """The environment that makes gh and git's https remote use `token`
-    (what actions/checkout persists, set here instead: the checkout keeps
-    no credentials)."""
+def credentials(token, url="https://github.com/"):
+    """The environment that makes gh and git's remotes under `url` use
+    `token` (what actions/checkout persists, set here instead: the checkout
+    keeps no credentials), with git's tracing pinned off."""
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}", **{k: "" for k in TRACE}}
+            "GIT_CONFIG_KEY_0": f"http.{url}.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}", **{k: "0" for k in TRACE}}
 
 
 def redactor(token):
@@ -99,7 +106,7 @@ def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=
     redact = redactor(token)
 
     def quiet(argv, check=True):
-        return run(argv, check=check, env=env)
+        return run(argv, check=check, env=env, redact=redact)
 
     # (the sinks: what is said, the summary, and below what is raised)
     def note(msg, warn=False, summarize=True):
@@ -186,16 +193,26 @@ def _propose(repo, commit, run_url, bot, run, say, note):
     return "refused"
 
 
+class Parser(argparse.ArgumentParser):
+    """argparse, its error messages (which echo arguments) redacted."""
+    redact = str
+
+    def error(self, message):
+        super().error(self.redact(message))
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    bot = os.environ.get("PACKAGES_BOT_TOKEN", "")
+    token = bot or os.environ.get("GH_TOKEN", "")
+    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if token:
+        ap.redact = redactor(token)
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     ap.add_argument("--commit", required=True, help="the commit the nightly measured")
     ap.add_argument("--run-url", required=True, help="the nightly's run")
     a = ap.parse_args()
     if not a.repo:
         sys.exit("packages-markers: --repo or $GITHUB_REPOSITORY")
-    bot = os.environ.get("PACKAGES_BOT_TOKEN", "")
-    token = bot or os.environ.get("GH_TOKEN", "")
     if not token:
         sys.exit("packages-markers: neither $PACKAGES_BOT_TOKEN nor $GH_TOKEN is set")
     propose(a.repo, a.commit, a.run_url, token, bot=bool(bot), summary=os.environ.get("GITHUB_STEP_SUMMARY"))

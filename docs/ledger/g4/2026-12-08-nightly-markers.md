@@ -22,8 +22,10 @@ Track S (`g4-packages`, #1190), branch `track/g4-suite-bot`, base `main`.
   uploads a new one, so the run's age does not decide). Each needed job
   counts as of the latest attempt that ran it (`jobs?filter=all`): a rerun
   of another job leaves it as it was; a rerun of it that failed makes the
-  run ineligible. A test runs every combination of up to three attempts of
-  both jobs: a commit is eligible exactly when both last ran green. It reads
+  run ineligible, and so does a row of either without an attempt number
+  (the API's schema allows one). A test runs every combination of up to
+  three attempts of both jobs, in both row orders: a commit is eligible
+  exactly when both last ran green. It reads
   at most 3 pages of 100 runs, ordered by creation time, and says when it
   stopped at that bound without finding a commit. A run still in progress
   is skipped, not waited for. When main's newest fully green run is more
@@ -95,12 +97,20 @@ Nothing depends on either; without both the job behaves as above.
    (`credentials()`; the checkout persists none), never as an argument or
    in a message; `scripts/test-packages-markers.py` checks which token
    reaches `git push`, `gh api` and `gh pr create` on both paths, and that
-   none is printed. Git's and gh's tracing variables (`GIT_TRACE*`,
-   `GIT_CURL_VERBOSE`, `GH_DEBUG`) are emptied in their environment, and
-   everything the script says, writes to the summary or raises has the
-   token and its base64 forms (with and without `x-access-token:`, padded
-   and unpadded) replaced by `***`; tests drive a failing child that prints
-   them and an exception that carries them.
+   none is printed. Git and gh get an environment built from an
+   allow-list (PATH, HOME, LANG, LC_ALL, GITHUB_REPOSITORY, GH_REPO, plus
+   the injected token and header), so no inherited variable such as
+   `GIT_CURL_VERBOSE` (which traces when merely set) or `GH_DEBUG` reaches
+   them, and git's trace targets (`GIT_TRACE*`, `GIT_TRACE2*`) are pinned
+   to `0`, which overrides `trace2.*Target` in git config (an empty value
+   falls back to it). Everything the script says, writes to the summary or
+   raises, `sh()`'s failures and argparse's errors included, has the token
+   and its base64 forms (with and without `x-access-token:`, padded and
+   unpadded) replaced by `***`. Tests: real git against a local HTTP server
+   with tracing switched on in the environment and in its HOME's git config
+   (a control run shows that tracing writes the header), asserting on its
+   output and every file it could write; a failing child and an exception
+   carrying each form, each replaced whole.
 2. **The create-PR setting** (used only without the token):
    Settings > Actions > General > "Allow GitHub Actions to create and approve
    pull requests" (off here: `can_approve_pull_request_reviews` is false).

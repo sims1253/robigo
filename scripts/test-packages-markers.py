@@ -29,11 +29,13 @@ class Fake:
         self.title = title
         self.calls, self.envs = [], []
 
-    def __call__(self, argv, check=True, env=None):
+    def __call__(self, argv, check=True, env=None, redact=str):
         self.calls.append(argv)
         self.envs.append(env)
         out = ""
         if argv[:2] == ["gh", "api"]:
+            # (the lookup's projection: number, tab, title, as gh prints it)
+            assert argv[-2:] == ["--jq", '.[] | "\\(.number)\\t\\(.title)"'], argv
             out = "".join(f"{n}\t{self.title}\n" for n in self.open_pr)
         elif argv[:2] == ["git", "ls-remote"]:
             out = f"b0b\trefs/heads/{pm.BRANCH}\n" if self.bot is not None else ""
@@ -153,7 +155,7 @@ class Propose(unittest.TestCase):
             self.propose(Fake(main=set(), index={M + "a/1.pass"}, bot=set(), open_pr=("7", "8")))
 
     def test_a_failed_lookup_fails_the_job(self):
-        def run(argv, check=True, env=None):
+        def run(argv, check=True, env=None, redact=str):
             if argv[:2] == ["gh", "api"]:
                 raise SystemExit("gh api failed")
             return 0, "", ""
@@ -242,7 +244,7 @@ class Token(unittest.TestCase):
 
 class Redaction(unittest.TestCase):
     """The token and its base64 forms never reach what the script prints,
-    writes or raises; git's and gh's tracing is off in their environment."""
+    writes or raises; git's tracing cannot be switched on in its children."""
     TOKEN = "ghs_SECRET0123456789"
 
     def forms(self):
@@ -256,46 +258,57 @@ class Redaction(unittest.TestCase):
     def assert_clean(self, text):
         for f in self.forms():
             self.assertNotIn(f, text)
-        # (the unpadded forms are prefixes of the padded: check the base)
-        self.assertNotIn("Z2hzX1NFQ1JFVD", text)
+        self.assertNotIn("Z2hzX1NFQ1JFVD", text)  # (any prefix of a base64 form)
+
+    def tagged(self):
+        """Each form on a line of its own, tagged: redaction must leave
+        exactly F:***| for every one (not ***= or a tail)."""
+        return "".join(f"F:{f}|\n" for f in self.forms())
+
+    def assert_each_replaced(self, text):
+        import re
+        got = re.findall(r"F:[^|\n]*\|", text)
+        self.assertEqual(got, ["F:***|"] * len(self.forms()), text)
 
     def test_the_forms_include_padding_variants(self):
         self.assertTrue(any(f.endswith("=") for f in self.forms()), "pick a token whose base64 pads")
 
-    def test_a_failing_child_printing_the_header_is_redacted(self):
-        # (a real child through sh(): git with tracing would print this)
-        forms = " ".join(self.forms())
+    def test_each_form_is_replaced_whole(self):
+        self.assert_each_replaced(pm.redactor(self.TOKEN)(self.tagged()))
 
-        def run(argv, check=True, env=None):
+    def test_a_failing_child_printing_the_forms_is_redacted_where_it_is_raised(self):
+        # (sh() itself, given the redactor: not only propose's wrapper)
+        with self.assertRaises(SystemExit) as e:
+            pm.sh(["sh", "-c", 'printf "%s" "$X" >&2; exit 128'], env={"X": self.tagged()},
+                  redact=pm.redactor(self.TOKEN))
+        self.assertIn("(128)", e.exception.code)
+        self.assert_each_replaced(e.exception.code)
+
+    def test_a_failing_child_through_propose_is_redacted(self):
+        def run(argv, check=True, env=None, redact=str):
             if argv[:2] == ["git", "push"]:
-                return pm.sh(["sh", "-c", 'printf "Authorization: basic %s\\n" "$X" >&2; exit 128'], check,
-                             env=dict(env, X=forms))
+                return pm.sh(["sh", "-c", 'printf "%s" "$X" >&2; exit 128'], check, dict(env, X=self.tagged()))
             return Fake(main=set(), index={M + "a/1.pass"})(argv, check, env)
         with self.assertRaises(SystemExit) as e:
             pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=run, say=lambda s: None)
-        self.assertIn("(128)", str(e.exception.code))
-        self.assert_clean(str(e.exception.code))
-        self.assertIn("***", str(e.exception.code))
+        self.assert_each_replaced(str(e.exception.code))
 
     def test_an_exception_message_carrying_the_forms_is_redacted(self):
-        forms = " ".join(self.forms())
-
-        def run(argv, check=True, env=None):
+        def run(argv, check=True, env=None, redact=str):
             if argv[:2] == ["git", "ls-remote"]:
-                raise OSError(f"cannot reach origin with {forms}")
+                raise OSError(f"cannot reach origin:\n{self.tagged()}")
             return Fake(main=set(), index=set())(argv, check, env)
         with self.assertRaises(SystemExit) as e:
             pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=run, say=lambda s: None)
-        self.assert_clean(str(e.exception.code))
+        self.assert_each_replaced(str(e.exception.code))
 
     def test_a_failed_create_and_what_is_said_are_redacted(self):
-        forms = " ".join(self.forms())
-        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(1, "", f"HTTP 401 {forms}\n"))
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(1, "", f"HTTP 401\n{self.tagged()}"))
         said = []
         with self.assertRaises(SystemExit) as e:
             pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=fake, say=said.append)
-        self.assert_clean(str(e.exception.code))
-        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(0, f"https://x/pull/9 {forms}\n", ""))
+        self.assert_each_replaced(str(e.exception.code))
+        fake = Fake(main=set(), index={M + "a/1.pass"}, create=(0, f"https://x/pull/9 {' '.join(self.forms())}\n", ""))
         with tempfile.TemporaryDirectory() as d:
             summary = os.path.join(d, "s.md")
             pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=fake, say=said.append, summary=summary)
@@ -303,13 +316,109 @@ class Redaction(unittest.TestCase):
                 self.assert_clean(f.read())
         self.assert_clean("\n".join(said))
 
-    def test_tracing_is_off_in_the_children(self):
-        env = pm.credentials(self.TOKEN)
-        for k in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE"):
-            self.assertEqual(env[k], "", k)
-        with mock.patch.dict(os.environ, {"GIT_TRACE": "1", "GIT_CURL_VERBOSE": "1"}):
-            _, out, _ = pm.sh(["sh", "-c", 'printf "%s|%s" "$GIT_TRACE" "$GIT_CURL_VERBOSE"'], env=env)
-        self.assertEqual(out, "|")
+    def test_an_argument_echoed_by_the_parser_is_redacted(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        argv = ["packages-markers.py", "--commit", "c", "--run-url", "u", f"--{self.TOKEN}"]
+        with mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN, "PACKAGES_BOT_TOKEN": ""}), \
+                mock.patch("sys.argv", argv), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            pm.main()
+        self.assertIn("unrecognized arguments", err.getvalue())
+        self.assert_clean(err.getvalue())
+
+    def test_only_the_allow_list_reaches_the_children(self):
+        with mock.patch.dict(os.environ, {"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GH_DEBUG": "api",
+                                          "GIT_CONFIG_GLOBAL": "/x", "SOMETHING_NEW": "1"}):
+            _, out, _ = pm.sh(["sh", "-c", "env"], env=pm.credentials(self.TOKEN))
+        names = {x.split("=", 1)[0] for x in out.splitlines() if "=" in x}
+        # (sh itself may add PWD, SHLVL and _)
+        allowed = set(pm.KEEP) | set(pm.credentials(self.TOKEN)) | {"PWD", "SHLVL", "_", "OLDPWD"}
+        self.assertLessEqual(names, allowed, names - allowed)
+        self.assertNotIn("GIT_CURL_VERBOSE", names)
+        for k in pm.TRACE:
+            self.assertIn(f"{k}=0", out.splitlines())
+
+
+class RealGit(unittest.TestCase):
+    """Git itself, against a local HTTP server, with every way of tracing
+    switched on around it: in this process's environment, and in the git
+    config of its HOME. Nothing the child prints or any file it could write
+    holds the token; a control run without the script's environment shows
+    the tracing is real."""
+    TOKEN = "ghs_SECRET0123456789"
+
+    def setUp(self):
+        import http.server
+        import shutil
+        import threading
+        if not shutil.which("git"):
+            self.skipTest("no git")
+        self.seen = seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+        self.traces = os.path.join(self.home, "traces")
+        os.makedirs(self.traces)
+        with open(os.path.join(self.home, ".gitconfig"), "w") as f:
+            f.write("[trace2]\n"
+                    f"\tnormalTarget = {self.traces}/cfg-normal\n"
+                    f"\teventTarget = {self.traces}/cfg-event\n"
+                    f"\tperfTarget = {self.traces}/cfg-perf\n")
+        self.loud = {"HOME": self.home, "GIT_CURL_VERBOSE": "1", "GIT_TRACE_REDACT": "0",
+                     **{k: os.path.join(self.traces, k) for k in ("GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET",
+                                                                  "GIT_TRACE_SETUP", "GIT_TRACE_PERFORMANCE")}}
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def written(self):
+        out = ""
+        for top, _, files in os.walk(self.home):
+            for fn in files:
+                with open(os.path.join(top, fn), errors="replace") as f:
+                    out += f.read()
+        return out
+
+    def forms(self):
+        return Redaction.forms(self)
+
+    def test_no_trace_holds_the_token(self):
+        env = pm.credentials(self.TOKEN, url=self.url)
+        with mock.patch.dict(os.environ, self.loud):
+            status, out, err = pm.sh(["git", "ls-remote", self.url + "r.git"], check=False, env=env)
+        self.assertNotEqual(status, 0)
+        # (the header did go out: the server saw it)
+        self.assertTrue(any(a and a.startswith("AUTHORIZATION: basic") or (a or "").lower().startswith("basic")
+                            for a in self.seen), self.seen)
+        text = out + err + self.written()
+        for f in self.forms():
+            self.assertNotIn(f, text)
+        self.assertEqual(sorted(os.listdir(self.traces)), [])
+
+    def test_the_control_run_traces(self):
+        # (the same git with this process's environment and the header
+        # given by config: the trace files appear and hold the header)
+        env = dict(os.environ, **self.loud, **{k: v for k, v in pm.credentials(self.TOKEN, url=self.url).items()
+                                              if k.startswith("GIT_CONFIG")})
+        import subprocess
+        p = subprocess.run(["git", "ls-remote", self.url + "r.git"], env=env, capture_output=True, text=True)
+        self.assertTrue(os.listdir(self.traces))
+        text = p.stdout + p.stderr + self.written()
+        self.assertTrue(any(f in text for f in self.forms()), "the control run did not trace the header")
 
 
 if __name__ == "__main__":

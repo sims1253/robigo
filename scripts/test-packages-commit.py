@@ -95,8 +95,11 @@ class Attempts(unittest.TestCase):
     """A needed job counts as of the latest attempt that ran it."""
 
     def eligible(self, jobs):
-        chosen, _ = pc.pick([run(1, "a", conclusion="failure")], NOW, lambda i: jobs, lambda i: True)
-        return chosen is not None
+        # (the API's row order is not promised: either way, the same answer)
+        got = [pc.pick([run(1, "a", conclusion="failure")], NOW, lambda i: rows, lambda i: True)[0] is not None
+               for rows in (jobs, list(reversed(jobs)))]
+        self.assertEqual(got[0], got[1], jobs)
+        return got[0]
 
     def test_a_rerun_of_another_job_keeps_the_run_eligible(self):
         # (attempt 2 reran only rt-release-crate-tests, and lists only it)
@@ -110,6 +113,18 @@ class Attempts(unittest.TestCase):
 
     def test_a_rerun_that_turned_a_needed_job_green_makes_it_eligible(self):
         jobs = attempt({"build": "success", "package-gate": "failure"}) + attempt({"package-gate": "success"}, 2)
+        self.assertTrue(self.eligible(jobs))
+
+    def test_a_needed_row_without_an_attempt_number_makes_it_ineligible(self):
+        # (build green in attempt 2; a failed row of it without run_attempt
+        # must not count as attempt 1)
+        jobs = attempt({"build": "success", "package-gate": "success"}, 2) + \
+            [{"name": "build", "conclusion": "failure"}]
+        self.assertFalse(self.eligible(jobs))
+        jobs = attempt({"package-gate": "success"}) + [{"name": "build", "conclusion": "success", "run_attempt": None}]
+        self.assertFalse(self.eligible(jobs))
+        # (another job's row without one does not matter)
+        jobs = attempt({"build": "success", "package-gate": "success"}) + [{"name": "rt", "conclusion": "failure"}]
         self.assertTrue(self.eligible(jobs))
 
     def test_no_combination_makes_a_commit_eligible_whose_need_last_ran_red(self):
@@ -134,13 +149,18 @@ class Choose(unittest.TestCase):
         calls = []
 
         def api(path, jq, paginate=True):
+            # (each listing's projection and paging, as the code must ask)
             calls.append((path, paginate))
             if "/workflows/ci.yml/runs?" in path:
+                assert (jq, paginate) == (".workflow_runs[] | {id, head_sha, status, conclusion, created_at}",
+                                          False), (jq, paginate)
                 page = int(path.split("&page=")[1])
                 return runs[(page - 1) * pc.PER_PAGE:page * pc.PER_PAGE]
             i = int(path.split("/runs/")[1].split("/")[0])
             if path.split("?")[0].endswith("/jobs"):
+                assert (jq, paginate) == (".jobs[] | {name, conclusion, run_attempt}", True), (jq, paginate)
                 return attempt(jobs[i])
+            assert (jq, paginate) == (".artifacts[] | {name, expired}", True), (jq, paginate)
             return artifacts.get(i, [{"name": "robigo", "expired": False}])
         return api, calls
 

@@ -1289,7 +1289,8 @@ class Sweep(unittest.TestCase):
         self.assertEqual(dropped["a"], "load-error: no libfoo")
 
     def test_a_top_below_one_is_refused_not_an_index_error(self):
-        for top in (0, -3):
+        # (-1 slices all but the last: only the --top guard stops it)
+        for top in (0, -1, -3):
             with self.assertRaises(SystemExit):
                 suite.sweep_list(self.INDEX, top)
             with mock.patch.object(suite, "in_oracle", lambda: self.fail("checked after the oracle")), \
@@ -1308,6 +1309,15 @@ class Sweep(unittest.TestCase):
             with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
                 suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
             with mock.patch("os.chmod", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            # (a write that fails: the disk filled mid-file)
+            real = os.fdopen
+
+            def failing(fd, *a, **k):
+                f = real(fd, *a, **k)
+                f.write = mock.Mock(side_effect=OSError("no space"))
+                return f
+            with mock.patch("os.fdopen", failing), self.assertRaises(OSError):
                 suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
             self.assertEqual(os.listdir(d), ["sweep.tsv"])
             with open(path) as f:
@@ -1340,6 +1350,30 @@ class Sweep(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", lambda req, timeout: Body()), mock.patch("time.sleep"):
             self.assertEqual(suite.fetch("http://x/PACKAGES.gz"), b"data")
         self.assertEqual(len(calls), 2)
+
+    def test_the_download_budget_is_three_tries_of_either_failure(self):
+        import http.client
+        failures = [OSError("reset"), http.client.IncompleteRead(b"", 10)]
+
+        def opener(outcomes):
+            outcomes = list(outcomes)
+
+            def urlopen(req, timeout):
+                got = outcomes.pop(0)
+                if isinstance(got, Exception):
+                    raise got
+                body = mock.MagicMock()
+                body.__enter__.return_value.read.return_value = got
+                return body
+            return urlopen
+        with mock.patch("time.sleep"):
+            # an OSError, then a cut transfer, then the bytes: the third try
+            with mock.patch("urllib.request.urlopen", opener(failures + [b"data"])):
+                self.assertEqual(suite.fetch("http://x/a"), b"data")
+            # three failures: the third is raised
+            with mock.patch("urllib.request.urlopen", opener(failures + [OSError("third")] + [b"late"])):
+                with self.assertRaisesRegex(OSError, "third"):
+                    suite.fetch("http://x/a")
 
     def test_the_most_depended_on_and_their_hard_dependencies(self):
         # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c
