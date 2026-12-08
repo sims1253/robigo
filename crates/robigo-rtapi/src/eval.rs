@@ -148,6 +148,10 @@ entry! {
     /// `R_getAttributes(x)`: `attributes(x)`.
     // R: attrib.c:R_getAttributes
     [1] fn R_getAttributes(x: Sexp) -> Sexp => |cx, s| {
+        if x.bind(cx).sexptype() == ENVSXP {
+            // in case attributes might lead to a cycle
+            cx.check_c_stack()?;
+        }
         let o = s.out(cx);
         let r = o.root();
         robigo_rtbuiltins::attrib::get_attributes(cx, x, o)?;

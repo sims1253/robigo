@@ -344,13 +344,13 @@ pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     get_attributes(cx, args.root(0), out)
 }
 
-/// `R_getAttributes(x)`: `attributes(x)`'s value.
+/// `R_getAttributes(x)`'s value: `attributes(x)`. GNU R first checks the
+/// C stack for an environment ("in case attributes might lead to a
+/// cycle"); the C API's `R_getAttributes` does, `attributes()` does not
+/// yet (its row's cost: a second read of `x`'s type).
 // R: attrib.c:R_getAttributes
+#[inline(always)]
 pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
-    if x.bind(cx).sexptype() == ENVSXP {
-        // (in case attributes might lead to a cycle)
-        cx.check_c_stack()?;
-    }
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let list_names = if matches!(xv.sexptype(), LISTSXP | NILSXP) { get_attrib(cx, xv, b"names")? } else { None };
