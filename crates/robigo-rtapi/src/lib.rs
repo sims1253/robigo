@@ -431,7 +431,7 @@ exports! {
     (entry 2), true => Rf_namesgets Rf_classgets Rf_dimgets Rf_dimnamesgets Rf_copyMostAttrib
         Rf_copyMostAttribNoTs Rf_duplicated Rf_any_duplicated SHALLOW_DUPLICATE_ATTRIB DUPLICATE_ATTRIB R_data_class
         R_check_class_etc Rf_copyVector Rf_sortVector;
-    (entry 3), true => R_compute_identical Rf_any_duplicated3;
+    (entry 3), true => R_compute_identical Rf_any_duplicated3 Rf_match;
     (entry 4), true => Rf_matchE;
     // hashtab.rs (unique.c)
     (entry 1), true => R_asHashtable R_HashtabSEXP R_isHashtable R_numhash R_typhash R_clrhash;
