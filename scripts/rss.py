@@ -260,12 +260,24 @@ def settle(paths, tries=None, pause=None):
 
 
 def check_direct_gnur(r_bin):
-    """Refuse a GNU R launcher (`Rscript`, a symlink to `Rscript`, or the
-    `bin/R` shell wrapper): gated samples must start `R_HOME/bin/exec/R`
+    """Refuse a GNU R launcher (`Rscript`, a symlink chain through `Rscript`,
+    or the `bin/R` shell wrapper): gated samples must start `R_HOME/bin/exec/R`
     directly so the executable whose page cache is dropped and verified is the
     process that runs (#1105)."""
-    names = {os.path.basename(r_bin), os.path.basename(os.path.realpath(r_bin))}
-    if names & {"Rscript", "Rscript.exe"}:
+    cur = r_bin
+    seen = set()
+    for _ in range(40):
+        if os.path.basename(cur) in ("Rscript", "Rscript.exe"):
+            raise SystemExit(
+                f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
+                "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
+            )
+        if not os.path.islink(cur) or cur in seen:
+            break
+        seen.add(cur)
+        target = os.readlink(cur)
+        cur = target if os.path.isabs(target) else os.path.join(os.path.dirname(cur), target)
+    if os.path.basename(os.path.realpath(r_bin)) in ("Rscript", "Rscript.exe"):
         raise SystemExit(
             f"rss.py: {r_bin} is a launcher, not GNU R's direct binary "
             "(point RSCRIPT_BIN at R_HOME/bin/exec/R)"
@@ -285,13 +297,17 @@ def check_direct_gnur(r_bin):
 def cached_under_roots(roots):
     """Regular files under `roots` that currently hold pages in the page cache.
     Catches files transiently mapped or read during a run and unmapped before
-    exit (e.g. a shared library loaded and unloaded with dyn.load/dyn.unload)."""
+    exit (e.g. a shared library loaded and unloaded with dyn.load/dyn.unload).
+    Refuses if any directory under `roots` cannot be listed."""
+    def on_walk_error(err):
+        raise SystemExit(f"rss.py: cannot scan {err.filename} for cached files: {err.strerror}")
+
     found = set()
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
         real_root = os.path.realpath(root)
-        for dirpath, _, filenames in os.walk(real_root):
+        for dirpath, _, filenames in os.walk(real_root, onerror=on_walk_error):
             for name in filenames:
                 p = os.path.join(dirpath, name)
                 if os.path.islink(p):
@@ -339,7 +355,10 @@ def prepare(cmd, env, roots, warmup=True):
     _, status, _ = peak(cmd, env, at_exit=lambda pid: mapped.update(mapped_files(pid)))
     if status:
         raise SystemExit(f"{' '.join(cmd)} exited {status}")
-    own = sorted(own_files(resolve(cmd[0], env), mapped, roots) | cached_under_roots(roots))
+    own_set = own_files(resolve(cmd[0], env), mapped, roots)
+    if not warmup:
+        own_set |= cached_under_roots(roots)
+    own = sorted(own_set)
     drop_and_verify(own)
     if warmup:
         _, status, _ = peak(cmd, env)  # the warm-up, discarded

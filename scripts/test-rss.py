@@ -575,6 +575,19 @@ class ColdAndLaunchers(unittest.TestCase):
                 rss.check_direct_gnur(alias)
             self.assertIn("exec/R", str(e_alias.exception))
 
+            # Rscript in the middle of a symlink chain must also be refused
+            real_launcher = os.path.join(tmp, "r-script.real")
+            shutil.copy("/bin/true", real_launcher)
+            mid_dir = os.path.join(tmp, "chain")
+            os.mkdir(mid_dir)
+            mid_rscript = os.path.join(mid_dir, "Rscript")
+            os.symlink(real_launcher, mid_rscript)
+            chain_alias = os.path.join(mid_dir, "r-bench")
+            os.symlink(mid_rscript, chain_alias)
+            with self.assertRaises(SystemExit) as e_chain:
+                rss.check_direct_gnur(chain_alias)
+            self.assertIn("exec/R", str(e_chain.exception))
+
             wrapper = tool(tmp, "R", "exec /usr/lib/R/bin/exec/R \"$@\"")
             with self.assertRaises(SystemExit) as e2:
                 rss.check_direct_gnur(wrapper)
@@ -604,6 +617,39 @@ class ColdAndLaunchers(unittest.TestCase):
             m = rss.measure([exe], dict(os.environ), 2, roots=[root], cold=True)
             self.assertIn(os.path.realpath(transient), m["prepared"])
             self.assertEqual(rss.cached_pages(transient), 0)
+
+    def test_cold_refuses_unlistable_directory_under_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can list chmod 0o111 directories")
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            hidden = os.path.join(root, "hidden")
+            os.mkdir(hidden)
+            os.chmod(hidden, 0o111)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    rss.cached_under_roots([root])
+                self.assertIn("cannot scan", str(e.exception))
+            finally:
+                os.chmod(hidden, 0o700)
+
+    def test_warm_prepare_does_not_fail_on_unrelated_mapped_file_under_root(self):
+        # Warm preparation only drops files the measured run itself mapped, so
+        # an unrelated file mapped by another process under the root does not
+        # break warm measurements.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as root:
+            unrelated = os.path.join(root, "unrelated.bin")
+            with open(unrelated, "wb") as f:
+                f.write(b"z" * (64 << 10))
+            with open(unrelated, "rb") as f:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    _ = mm[0]
+                    exe = os.path.join(root, "fake-bin")
+                    shutil.copy("/bin/true", exe)
+                    prepared = rss.prepare([exe], dict(os.environ), [root], warmup=True)
+                    self.assertNotIn(os.path.realpath(unrelated), prepared)
+                finally:
+                    mm.close()
 
     def test_own_files_includes_r_home_shared_libs_and_leaves_system_libs_ambient(self):
         with tempfile.TemporaryDirectory() as r_home:
