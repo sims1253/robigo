@@ -287,21 +287,41 @@ jobs:
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
-          SHA: ${{ needs.binary.outputs.sha }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
           export ROBIGO="$PWD/dist/robigo"
-          # (--commit: a rerun of this workflow may measure another commit;
-          # history and absorb leave out an earlier attempt's shards)
           if [ -z "$PACKAGES" ]; then
-            python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --commit "$SHA" \
-              --out "out/packages.shard${SHARD}of${SHARDS}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --out "out/packages.shard${SHARD}of${SHARDS}.json" |
+              tee -a "$GITHUB_STEP_SUMMARY"
           elif [ "$SHARD" = 1 ]; then
             read -ra names <<< "$PACKAGES"
-            python3 scripts/package-suite.py run "${names[@]}" --commit "$SHA" --out out/packages.json |
-              tee -a "$GITHUB_STEP_SUMMARY"
+            python3 scripts/package-suite.py run "${names[@]}" --out out/packages.json | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+      # Each result stamped with what it measured: a rerun of this workflow
+      # may pick another commit, or rebuild the library, and download-artifact
+      # then keeps an earlier attempt's shard where this attempt's is
+      # missing; absorb --whole-run and the history leave such shards out.
+      # Stamped here, not by the harness, so a commit of any age is stamped
+      # alike (test-package-suite.py runs this step).
+      - name: Stamp the results
+        if: ${{ !cancelled() }}
+        env:
+          SHA: ${{ needs.binary.outputs.sha }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
+          FULL: ${{ needs.binary.outputs.full }}
+        run: |
+          python3 - out/*.json <<'PY'
+          import json, os, sys
+          stamp = {"commit": os.environ["SHA"], "library": os.environ["LIBRARY"], "full": os.environ["FULL"] == "true"}
+          for path in sys.argv[1:]:
+              if os.path.exists(path):
+                  with open(path) as f:
+                      doc = json.load(f)
+                  doc["nightly"] = stamp
+                  with open(path, "w") as f:
+                      json.dump(doc, f)
+          PY
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -316,24 +336,23 @@ jobs:
   # #489: the night's matching blocks as ratchet markers, proposed in one
   # pull request from bot/package-markers, updated in place each night
   # (scripts/packages-markers.py): nothing unless the shards are one whole
-  # run of the measured commit, every canary held, against main's rv.lock
-  # (`absorb --whole-run`). One marker file per block: no conflicts with
-  # other branches. Never a push to main, never a merge. The job's
-  # GITHUB_TOKEN starts no push or pull_request run, so the script dispatches
-  # ci.yml on the branch (ci-select runs every job on a dispatch: all of CI,
-  # at most once a night). When Actions may not open pull requests (Settings
-  # > Actions > General > "Allow GitHub Actions to create and approve pull
-  # requests"), the branch is still pushed and its CI dispatched, and a
-  # warning gives the compare URL to open the pull request by hand.
+  # run of the measured commit on the library `library` saved, every canary
+  # held, against main's rv.lock (`absorb --whole-run`). One marker file per
+  # block: no conflicts with other branches. Never a push to main, never a
+  # merge. With the job's GITHUB_TOKEN, the pull request's CI runs are held
+  # until a maintainer selects "Approve workflows to run" (the job summary
+  # says so). When Actions may not open pull requests (Settings > Actions >
+  # General > "Allow GitHub Actions to create and approve pull requests"),
+  # the branch is still pushed, and a warning gives the compare URL to open
+  # the pull request by hand.
   markers:
-    needs: [binary, measure]
+    needs: [binary, library, measure]
     if: ${{ !cancelled() && needs.binary.outputs.full == 'true' && needs.measure.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
-      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -346,10 +365,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.binary.outputs.sha }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
         run: |
           mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
           if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
-          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" "${results[@]}"
+          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 scripts/packages-markers.py --commit "$SHA" \
@@ -388,6 +408,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.binary.outputs.sha }}
           CI_CONCLUSION: ${{ needs.binary.outputs.conclusion }}
+          LIBRARY: ${{ needs.library.outputs.saved }}
         run: |
           git config --global --add safe.directory '*'
           git config --global user.name "github-actions[bot]"
@@ -398,7 +419,7 @@ jobs:
             git worktree add -q --detach data origin/progress-data
             # a failure is not "nothing new": it must not deploy the old page green
             python3 scripts/history.py add data/history.jsonl artifacts --commit "$SHA" \
-              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --ci-conclusion "$CI_CONCLUSION" || exit 1
+              --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --ci-conclusion "$CI_CONCLUSION" --library "$LIBRARY" || exit 1
             git -C data add history.jsonl
             if git -C data diff --cached --quiet; then break; fi
             git -C data commit -q -m "history: packages at ${SHA::12}"

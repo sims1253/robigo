@@ -228,9 +228,10 @@ class Entry(unittest.TestCase):
             e = h.entry_from(d, "abc", "2026-12-08", "t")
         self.assertNotIn("packages", e)
 
-    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None):
+    def nightly(self, d, name="packages.shard1of1.json", shard=(1, 1), commit=None, library="L1"):
+        stamp = {"nightly": {"commit": commit, "library": library, "full": True}} if commit else {}
         Path(d, name).write_text(json.dumps({
-            "kind": "packages", "shard": list(shard), "valid": True, **({"commit": commit} if commit else {}), "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
+            "kind": "packages", "shard": list(shard), "valid": True, **stamp, "pkgs": {"a": {"m": 1, "n": 2, "green": False, "files": {"done": 1},
                                                     "s": 1.0, "gnu_s": 1.0, "v": "1.0"}},
             "causes": [], "snapshot": "s", "lock": "l", "selection": 20, "canary": [1, 1], "regressions": []}))
 
@@ -266,7 +267,17 @@ class Entry(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc")
             self.nightly(d, "packages.shard2of2.json", (2, 2), commit="abc")
-            self.assertTrue(h.entry_from(d, "abc", "2026-12-09", "t")["packages"]["complete"])
+            self.assertTrue(h.entry_from(d, "abc", "2026-12-09", "t", library="L1")["packages"]["complete"])
+
+    def test_a_shard_of_another_library_does_not_complete_the_run(self):
+        # (a full rerun of the same commit rebuilt the library; this
+        # attempt's shard 2 timed out before it uploaded)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc", library="L2")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "packages.shard2of2.json", (2, 2), commit="abc", library="L1")
+            e = h.entry_from(d, "abc", "2026-12-09", "t", library="L2")
+        self.assertFalse(e["packages"]["complete"])
 
 
 if __name__ == "__main__":

@@ -1312,7 +1312,6 @@ def cmd_run(a):
     print(f"canary {canary[0]}/{canary[1]}" + ("" if valid else ": this run cannot move the ratchet"), flush=True)
     result = {"kind": kind, "snapshot": snapshot(group), "lock": lock_id(group), "canary": canary, "valid": valid,
               "shard": [i, n], "selection": len(sel), "ratchet_only": ratchet_only, "library": built.key,
-              "commit": getattr(a, "commit", None),
               "pkgs": {}, "causes": {}, "regressions": []}
     for pkg in names:
         exp, exp_files = read_expected(pkg, group)
@@ -1378,13 +1377,18 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
-def whole_run(paths, commit):
-    """(the files of `paths` that are one whole nightly run of `commit`, why
-    not or None): the run may move the ratchet only with no why. Checked in full before a marker is
+def whole_run(paths, commit, library):
+    """(the files of `paths` that are one whole nightly run of `commit` on the
+    library the `library` job saved as `library`, why not or None): the run
+    may move the ratchet only with no why. packages.yml's `measure` stamps
+    each result with that (`nightly`: commit, library, full), so a harness
+    of any age is stamped alike. Checked in full before a marker is
     written: every shard 1..n exactly once, each a full (not ratchet-only)
-    `packages` result of that commit against this checkout's rv.lock, its
-    canary held, and every matched block a recorded one. Shards of another
-    commit (an earlier attempt of the same workflow run) leave a gap."""
+    `packages` result of the whole selection (not a spot check), of that
+    commit and library, against this checkout's rv.lock, its canary held,
+    and every matched block a recorded one. Shards of another commit or
+    library (an earlier attempt of the same workflow run, which
+    download-artifact keeps where this attempt's is missing) leave a gap."""
     docs = []
     for path in paths:
         try:
@@ -1398,11 +1402,11 @@ def whole_run(paths, commit):
         if not (isinstance(shard, list) and len(shard) == 2 and all(isinstance(x, int) for x in shard)
                 and 1 <= shard[0] <= shard[1]):
             return [], f"{path} names no shard"
-        if d.get("commit") != commit:
+        if d.get("nightly") != {"commit": commit, "library": library, "full": True}:
             continue
         docs.append((path, d))
     if not docs:
-        return [], f"no shard result of {commit[:12]}"
+        return [], f"no full shard result of {commit[:12]} on {library}"
     n = docs[0][1]["shard"][1]
     seen = {}
     for path, d in docs:
@@ -1414,7 +1418,7 @@ def whole_run(paths, commit):
         seen[i] = path
     missing = [i for i in range(1, n + 1) if i not in seen]
     if missing:
-        return [], f"shard(s) {', '.join(map(str, missing))} of {n} of {commit[:12]} did not report"
+        return [], f"shard(s) {', '.join(map(str, missing))} of {n} of {commit[:12]} on {library} did not report"
     for path, d in docs:
         canary = d.get("canary")
         if d.get("valid") is not True or not (isinstance(canary, list) and len(canary) == 2
@@ -1442,7 +1446,9 @@ def cmd_absorb(a):
     if getattr(a, "whole_run", False):
         if not a.commit:
             die("absorb --whole-run needs --commit")
-        results, why = whole_run(a.results, a.commit)
+        if not a.library:
+            die("absorb --whole-run needs --library")
+        results, why = whole_run(a.results, a.commit, a.library)
         if why:
             print(f"nothing absorbed: {why}")
             return
@@ -1847,13 +1853,13 @@ def main():
                    help="run only packages and test files with passing markers, and fail on REGRESSED markers only")
     p.add_argument("--own", action="store_true")
     p.add_argument("--out", help="the result file (default: results/packages.json or own-packages.json in the cache)")
-    p.add_argument("--commit", help="the commit whose binary runs, recorded in the result (the nightly's)")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("absorb")
     p.add_argument("results", nargs="+")
     p.add_argument("--whole-run", action="store_true",
                    help="absorb nothing unless the files are every shard of one valid run of --commit")
-    p.add_argument("--commit", help="with --whole-run: the commit the run measured (each result's `commit`)")
+    p.add_argument("--commit", help="with --whole-run: the commit the run measured")
+    p.add_argument("--library", help="with --whole-run: the library cache entry it ran on (`library`'s `saved`)")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")

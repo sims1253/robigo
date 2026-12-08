@@ -940,13 +940,16 @@ class AbsorbWholeRun(unittest.TestCase):
     """`absorb --whole-run` (the nightly's bot): markers only from a whole
     run of the measured commit, checked in full before any is written."""
 
-    def shard(self, i, n=2, **over):
+    LIB = "package-lib-robigo-k-7-1"
+
+    def shard(self, i, n=2, commit="a" * 40, library=LIB, full=True, **over):
         d = {"kind": "packages", "ratchet_only": False, "shard": [i, n], "valid": True, "canary": [3, 3],
-             "lock": suite.lock_id(), "commit": "a" * 40, "matching": {f"p{i}": ["f/1"]}}
+             "lock": suite.lock_id(), "matching": {f"p{i}": ["f/1"]},
+             "nightly": {"commit": commit, "library": library, "full": full}}
         d.update(over)
         return {k: v for k, v in d.items() if v is not None}
 
-    def absorb(self, docs, commit="a" * 40):
+    def absorb(self, docs, commit="a" * 40, library=LIB):
         with tempfile.TemporaryDirectory() as d:
             paths = []
             for k, doc in enumerate(docs):
@@ -959,7 +962,7 @@ class AbsorbWholeRun(unittest.TestCase):
                     mock.patch.object(suite, "markers", lambda pkg, group="cran": set()), \
                     mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})), \
                     mock.patch("builtins.print"):
-                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit))
+                suite.cmd_absorb(argparse.Namespace(results=paths, whole_run=True, commit=commit, library=library))
             return sorted(p for p, ids in added if ids)
 
     def test_a_whole_run_is_absorbed(self):
@@ -1001,9 +1004,66 @@ class AbsorbWholeRun(unittest.TestCase):
         docs = [self.shard(1), self.shard(2), self.shard(1, commit="b" * 40, matching={"old": ["f/1"]})]
         self.assertEqual(self.absorb(docs), ["p1", "p2"])
 
-    def test_whole_run_needs_the_commit(self):
+    def test_a_shard_of_another_library_does_not_fill_a_gap(self):
+        # (a full rerun of the same commit rebuilt the library; this
+        # attempt's shard 2 timed out before it uploaded)
+        self.assertEqual(self.absorb([self.shard(1), self.shard(2, library="package-lib-robigo-k-7-0")]), [])
+
+    def test_a_spot_check_absorbs_nothing(self):
+        # (a manual run of a few packages: shard 1 of 1, not ratchet-only)
+        self.assertEqual(self.absorb([self.shard(1, n=1, full=False)]), [])
+
+    def test_an_unstamped_result_absorbs_nothing(self):
+        self.assertEqual(self.absorb([self.shard(1, n=1, nightly=None)]), [])
+
+    def test_whole_run_needs_the_commit_and_the_library(self):
         with self.assertRaises(SystemExit):
             self.absorb([self.shard(1), self.shard(2)], commit=None)
+        with self.assertRaises(SystemExit):
+            self.absorb([self.shard(1), self.shard(2)], library=None)
+
+
+class StampResults(unittest.TestCase):
+    """packages.yml's measure step "Stamp the results": what absorb
+    --whole-run and the history check, written into a result of any age."""
+    WORKFLOW = os.path.join(HERE, "..", ".github", "workflows", "packages.yml")
+
+    def step(self):
+        lines = open(self.WORKFLOW).read().splitlines()
+        at = lines.index("      - name: Stamp the results")
+        run = next(i for i in range(at, len(lines)) if lines[i] == "        run: |")
+        body = []
+        for line in lines[run + 1:]:
+            if line.strip() and not line.startswith("          "):
+                break
+            body.append(line[10:])
+        return "\n".join(body) + "\n"
+
+    def test_a_shard_is_stamped_and_absorbable(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "out"))
+            path = os.path.join(d, "out", "packages.shard1of1.json")
+            with open(path, "w") as f:
+                json.dump({"kind": "packages", "ratchet_only": False, "shard": [1, 1], "valid": True,
+                           "canary": [2, 2], "lock": suite.lock_id(), "matching": {"p": ["f/1"]}}, f)
+            env = dict(os.environ, SHA="a" * 40, LIBRARY="package-lib-robigo-k-7-1", FULL="true")
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
+            with open(path) as f:
+                doc = json.load(f)
+            self.assertEqual(doc["nightly"], {"commit": "a" * 40, "library": "package-lib-robigo-k-7-1", "full": True})
+            with mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})):
+                self.assertEqual(suite.whole_run([path], "a" * 40, "package-lib-robigo-k-7-1"), ([path], None))
+            env["FULL"] = "false"
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
+            with mock.patch.object(suite, "read_expected", lambda pkg, group="cran": ({"f/1": {}}, {})):
+                self.assertIsNotNone(suite.whole_run([path], "a" * 40, "package-lib-robigo-k-7-1")[1])
+
+    def test_no_result_is_no_failure(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, SHA="a", LIBRARY="", FULL="true")
+            subprocess.run(["bash", "-e", "-c", self.step()], cwd=d, env=env, check=True, capture_output=True)
 
 
 class ServerHosts(unittest.TestCase):

@@ -165,8 +165,9 @@ def packages_from(docs, install):
     return out
 
 
-def entry_from(d, sha, date, title, run=None):
-    """One history line from a directory of CI artifacts (any layout)."""
+def entry_from(d, sha, date, title, run=None, library=None):
+    """One history line from a directory of CI artifacts (any layout).
+    `library`: the package library cache entry the nightly's shards ran on."""
     e = {"sha": sha, "date": date, "title": title}
     if run:
         e["run"] = int(run)
@@ -196,11 +197,14 @@ def entry_from(d, sha, date, title, run=None):
                         continue
                 if doc.get("kind") == "packages":
                     # (ci.yml's package-gate runs only the ratcheted blocks:
-                    # not a score of the suite. A shard of another commit is
-                    # an earlier attempt's of the same workflow run, kept by
+                    # not a score of the suite. A shard stamped with another
+                    # commit or library (packages.yml's `measure`) is an
+                    # earlier attempt's of the same workflow run, kept by
                     # download-artifact where this attempt's is missing: it
                     # leaves a gap, so the run is incomplete.)
-                    if not doc.get("ratchet_only") and doc.get("commit", sha) == sha:
+                    stamp = doc.get("nightly") or {}
+                    ours = stamp.get("commit", sha) == sha and (library is None or stamp.get("library") == library)
+                    if not doc.get("ratchet_only") and ours:
                         package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":
@@ -276,7 +280,7 @@ def merge_entry(old, new):
 def cmd_add(a):
     entries = load(a.history)
     date, title = commit_meta(a.commit, a.repo)
-    e = entry_from(a.dir, a.commit, date, title, a.run)
+    e = entry_from(a.dir, a.commit, date, title, a.run, getattr(a, "library", None))
     if getattr(a, "ci_conclusion", None) and "packages" in e:
         # (the nightly measures a commit whose build and package-gate
         # passed: its ci.yml run as a whole may not have)
@@ -1144,6 +1148,7 @@ def main():
     p.add_argument("--run")
     p.add_argument("--repo", default=DEFAULT_REPO)
     p.add_argument("--ci-conclusion", help="the ci.yml run's conclusion of the commit the package suite measured")
+    p.add_argument("--library", help="the package library cache entry the nightly's shards ran on: others are left out")
     p = sub.add_parser("sync")
     p.add_argument("history")
     p.add_argument("--repo", default=DEFAULT_REPO)

@@ -29,18 +29,23 @@ Track S (`g4-packages`, #1190), branch `track/g4-suite-bot`, base `main`.
   a day old, and a usable run past the first page.
 - `binary` copies that run's binary into the nightly's own run, and every
   job takes the copy: the original can expire while `library` builds.
-- The shards record the commit they measured (`run --commit`). A rerun of
-  the workflow may pick another commit, and `download-artifact` then keeps
-  an earlier attempt's shard where this attempt's is missing; the history
-  and `absorb` leave out shards of another commit, so such a run is
-  incomplete, not mixed.
+- `measure` stamps each result with what it measured (`nightly`: the
+  commit, the library cache entry `library` saved, and whether it is the
+  whole selection). A rerun of the workflow may pick another commit or
+  rebuild the library, and `download-artifact` then keeps an earlier
+  attempt's shard where this attempt's is missing; the history and `absorb`
+  leave out shards stamped otherwise, so such a run is incomplete, not
+  mixed. A rerun of failed shards only keeps `library`'s output, so its
+  shards still count. The workflow stamps, not the harness: the picked
+  commit may predate this change.
 - The history line records the run's conclusion (`history.py add
   --ci-conclusion`), and the page says when the commit's run was not green.
-- `package-suite.py absorb --whole-run --commit SHA` checks the whole set
-  before it writes a marker: every shard 1..n exactly once, each a full
-  (not ratchet-only) run of SHA on the current `rv.lock`, its canary held
-  (`valid` and every canary block passing), every matched block a recorded
-  one. Otherwise it absorbs nothing and says why.
+- `package-suite.py absorb --whole-run --commit SHA --library KEY` checks
+  the whole set before it writes a marker: every shard 1..n exactly once,
+  each stamped as a run of the whole selection on SHA and KEY, not
+  ratchet-only, on the current `rv.lock`, its canary held (`valid` and
+  every canary block passing), every matched block a recorded one.
+  Otherwise it absorbs nothing and says why.
 - `scripts/packages-markers.py` (`packages.yml`'s `markers` job) proposes
   the markers from one branch, `bot/package-markers`, with at most one open
   pull request into main, updated in place. Each night it rebuilds the
@@ -52,33 +57,47 @@ Track S (`g4-packages`, #1190), branch `track/g4-suite-bot`, base `main`.
 
 ## CI of the markers pull request, with GITHUB_TOKEN only
 
-The job uses only the run's GITHUB_TOKEN (contents, pull requests and
-actions write). Pushes made with it start no `push` or `pull_request` run;
-`workflow_dispatch` is the documented exception, so after each push the
-script runs `gh workflow run ci.yml --ref bot/package-markers`. That run's
-`Check` reports on the branch's head commit, which is what the required
-check reads. ci-select runs every job on a dispatch (only `pull_request`
-narrows), so a markers-only change runs all of CI, at most once a night; it
-is not special-cased. A dispatched run is main-shaped: the pull-request-only
-jobs and steps (`perf-base` and perf's comparison with it, the PR-only steps
-of `Check`) do not run. A markers-only change moves neither.
+The job uses only the run's GITHUB_TOKEN (contents and pull requests
+write). Main's ruleset requires `Check` and `Agent context budget`
+(`gh api repos/sims1253/robigo/rules/branches/main`). GitHub's docs settle
+how a bot pull request can meet them:
 
-To confirm on the first real bot pull request: that the required check is
-satisfied by the dispatched run. If it is not, a person closes and reopens
-the pull request, which starts a `pull_request` run as that person.
+- A push made with GITHUB_TOKEN starts no run.
+- A `workflow_dispatch` run on the branch does start, but "checks reported
+  by its jobs do not appear in the pull request's checks section ... they
+  do not satisfy a required status check in a branch ruleset" (Troubleshooting
+  required status checks, "Checks from some workflow jobs are not
+  evaluated"). `Agent context budget` runs on `pull_request` only anyway.
+  So the job dispatches nothing.
+- A pull request that GITHUB_TOKEN opens or pushes to (`opened`,
+  `synchronize`) gets `pull_request` runs "in an approval-required state"; a
+  user with write access starts them with "Approve workflows to run" in the
+  pull request (GITHUB_TOKEN, "When GITHUB_TOKEN triggers workflow runs").
+
+So each night's new or updated bot pull request waits for a maintainer to
+approve its runs; the job summary and the pull request's body say so. These
+are pull_request runs, so ci-select narrows them as for any pull request,
+and `rt-release-crate-tests` (push and dispatch only, the job that times
+out on main today) does not run on them. Runs that need no approval would
+take a GitHub App or personal token, which the foreman ruled out.
 
 Opening the pull request needs one repository setting, Max's decision:
 Settings > Actions > General > "Allow GitHub Actions to create and approve
 pull requests" (off here: `can_approve_pull_request_reviews` is false).
 Without it GitHub refuses `gh pr create` ("GitHub Actions is not permitted
 to create or approve pull requests"). The job then does not fail: the
-branch stays pushed with CI dispatched, and a `::warning` plus a summary
-line give the compare URL (`/compare/main...bot/package-markers?expand=1`)
-and the setting. `scripts/test-packages-markers.py` tests that path with
-the refusal's message as a fixture, and the others: a new pull request, an
-open one updated with its markers kept, nothing new, nothing beyond main, a
-stale branch replaced under its lease, two open pull requests, a failed
-lookup, any other create failure.
+branch stays pushed, and a `::warning` plus a summary line give the compare
+URL (`/compare/main...bot/package-markers?expand=1`) and the setting; a
+pull request a person opens there runs CI as usual.
+`scripts/test-packages-markers.py` tests that path with the refusal's
+message as a fixture, and the others: a new pull request, an open one
+updated with its markers kept, nothing new, nothing beyond main, a stale
+branch replaced under its lease, two open pull requests, a failed lookup,
+any other create failure.
+
+To confirm on the first real bot pull request: that it shows the approval
+banner and that the approved runs report `Check` and `Agent context
+budget` on it.
 
 ## Timeouts, by rt-ci's rule
 

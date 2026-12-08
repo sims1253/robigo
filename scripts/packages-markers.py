@@ -11,12 +11,15 @@ person who closes the pull request without merging drops what it proposed.
 Nothing is pushed when tonight adds nothing to an open pull request. Never a
 push to main, never a merge.
 
-The job's GITHUB_TOKEN starts no `push` or `pull_request` run, so the script
-dispatches ci.yml on the branch (`workflow_dispatch` is the exception); the
-dispatched run's checks report on the branch's head commit. When GitHub
-refuses to let Actions open the pull request (a repository setting), the
-branch is still pushed and CI dispatched: a ::warning and a summary line
-give the compare URL to open it by hand.
+The job has only its GITHUB_TOKEN. A pull request it opens or pushes to
+gets `pull_request` runs held for approval: a maintainer starts them with
+"Approve workflows to run" in the pull request, and only those runs can
+satisfy main's required checks (a `workflow_dispatch` run's checks are not
+evaluated for a pull request, and `Agent context budget` runs on
+pull_request only). The job summary says so. When GitHub refuses to let
+Actions open the pull request (a repository setting), the branch is still
+pushed: a ::warning and a summary line give the compare URL to open it by
+hand, and a pull request a person opens runs CI as usual.
 
   packages-markers.py --commit SHA --run-url URL [--repo OWNER/REPO]
 """
@@ -49,6 +52,13 @@ def propose(repo, commit, run_url, run=sh, say=print, summary=None):
     """What the script does; `run` is sh() (tests pass a fake). Returns what
     happened: "nothing", "unchanged", "created", "updated" or "refused"."""
     owner = repo.split("/")[0]
+
+    def note(msg, warn=False):
+        say(f"::warning::{msg}" if warn else msg)
+        if summary:
+            with open(summary, "a") as f:
+                f.write(f"**{msg}**\n\n" if warn else f"{msg}\n\n")
+
     _, out, _ = run(["gh", "api", f"repos/{repo}/pulls?head={owner}:{BRANCH}&base=main&state=open",
                      "--jq", ".[].number"])
     open_pr = sorted(lines(out))
@@ -83,29 +93,26 @@ def propose(repo, commit, run_url, run=sh, say=print, summary=None):
     # (the lease: the branch is what this run saw, or absent)
     run(["git", "push", "-q", f"--force-with-lease=refs/heads/{BRANCH}:{remote}", "origin",
          f"HEAD:refs/heads/{BRANCH}"])
-    run(["gh", "workflow", "run", "ci.yml", "--repo", repo, "--ref", BRANCH])
     body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, "
             f"{len(fresh)} of them new in the run of {commit[:12]} ({run_url}). Rebuilt from main by each "
             f"nightly, keeping what this pull request already proposed (packages.yml, job `markers`; "
-            f"scripts/packages-markers.py; #489). Its CI is a `workflow_dispatch` run of ci.yml on {BRANCH}.")
+            f"scripts/packages-markers.py; #489). The bot pushes with the workflow's token, so this pull "
+            f"request's CI waits for a maintainer: \"Approve workflows to run\" below.")
+    approve = "its CI waits for a maintainer to select \"Approve workflows to run\" in it"
     if open_pr:
         run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
-        say(f"updated #{open_pr}: {len(total)} markers, {len(fresh)} new")
+        note(f"updated #{open_pr}: {len(total)} markers, {len(fresh)} new; {approve}")
         return "updated"
     status, out, err = run(["gh", "pr", "create", "--repo", repo, "--base", "main", "--head", BRANCH,
                             "--title", title, "--body", body], check=False)
     if status == 0:
-        say(f"opened {out.strip()}: {len(total)} markers")
+        note(f"opened {out.strip()}: {len(total)} markers; {approve}")
         return "created"
     if REFUSED not in err:
         raise SystemExit(f"packages-markers: gh pr create failed ({status}): {err.strip()}")
     url = f"https://github.com/{repo}/compare/main...{BRANCH}?expand=1"
-    msg = (f"GitHub Actions may not open pull requests here: {len(total)} markers are on {BRANCH} "
-           f"with CI dispatched; open the pull request at {url}. {SETTING} makes it automatic.")
-    say(f"::warning::{msg}")
-    if summary:
-        with open(summary, "a") as f:
-            f.write(f"**{msg}**\n\n")
+    note(f"GitHub Actions may not open pull requests here: {len(total)} markers are on {BRANCH}; "
+         f"open the pull request at {url}. {SETTING} makes it automatic.", warn=True)
     return "refused"
 
 

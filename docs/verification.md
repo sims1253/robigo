@@ -683,13 +683,13 @@ files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
 consistent; compare a local run with a local run. The result merges into that
 commit's line of the history. The `markers` job turns the night's matches into
 ratchet markers (`package-suite.py absorb --whole-run`, which absorbs nothing
-unless the shards are one whole run of the measured commit on the current
-`rv.lock` with every canary held) and proposes them in one pull request from
+unless the shards, stamped by `measure`, are one whole run of the measured
+commit and library on the current `rv.lock` with every canary held) and proposes them in one pull request from
 the branch `bot/package-markers`, updated in place each night and keeping
-what it already proposed (`scripts/packages-markers.py`). Its CI is a
-dispatched `ci.yml` run, since pushes made with the job's token start none.
-When the repository does not let Actions open pull requests, the job warns
-with the compare URL instead. Every pull request that runs the heavy jobs
+what it already proposed (`scripts/packages-markers.py`). The job has only
+its GITHUB_TOKEN, so the pull request's CI runs wait for a maintainer's
+"Approve workflows to run". When the repository does not let Actions open
+pull requests, the job warns with the compare URL instead. Every pull request that runs the heavy jobs
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a

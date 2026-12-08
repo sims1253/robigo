@@ -55,22 +55,24 @@ class Propose(unittest.TestCase):
         got = pm.propose("o/r", "c" * 40, "https://run", run=fake, say=said.append, summary=summary)
         return got, said
 
-    def test_new_markers_open_a_pull_request_with_ci_dispatched(self):
+    def test_new_markers_open_a_pull_request(self):
         fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass", M + "a/2.pass"})
-        got, _ = self.propose(fake)
+        got, said = self.propose(fake)
         self.assertEqual(got, "created")
         push, = fake.did("git", "push")
         # (no branch yet: the lease says it must not exist)
         self.assertIn(f"--force-with-lease=refs/heads/{pm.BRANCH}:", push)
         self.assertIn(f"HEAD:refs/heads/{pm.BRANCH}", push)
         self.assertFalse(any("main" == x.split(":")[-1] for x in push[3:]))
-        self.assertEqual(fake.did("gh", "workflow", "run"),
-                         [["gh", "workflow", "run", "ci.yml", "--repo", "o/r", "--ref", pm.BRANCH]])
         create, = fake.did("gh", "pr", "create")
         self.assertEqual(create[create.index("--base") + 1], "main")
+        self.assertLess(fake.calls.index(push), fake.calls.index(create))
         self.assertFalse(fake.did("gh", "pr", "merge"))
-        dispatch = fake.calls.index(fake.did("gh", "workflow", "run")[0])
-        self.assertLess(fake.calls.index(push), dispatch)
+        # (a workflow_dispatch run's checks do not count for a pull request:
+        # its own pull_request runs, held for approval, do)
+        self.assertFalse(fake.did("gh", "workflow"))
+        self.assertIn("Approve workflows to run", create[create.index("--body") + 1])
+        self.assertTrue(any("Approve workflows to run" in s for s in said))
 
     def test_the_pull_request_lookup_is_this_repository_s_branch_into_main(self):
         fake = Fake(main=set(), index=set())
@@ -86,7 +88,7 @@ class Propose(unittest.TestCase):
             with open(summary) as f:
                 text = f.read()
         self.assertEqual(got, "refused")
-        self.assertTrue(fake.did("git", "push") and fake.did("gh", "workflow", "run"))
+        self.assertTrue(fake.did("git", "push"))
         warning, = [s for s in said if s.startswith("::warning::")]
         url = f"https://github.com/o/r/compare/main...{pm.BRANCH}?expand=1"
         for out in (warning, text):
@@ -110,7 +112,7 @@ class Propose(unittest.TestCase):
         self.assertEqual(edit[3], "7")
         self.assertIn("2 ratchet markers", edit[edit.index("--title") + 1])
         self.assertFalse(fake.did("gh", "pr", "create"))
-        self.assertIn("updated #7: 2 markers, 1 new", said)
+        self.assertTrue(any(s.startswith("updated #7: 2 markers, 1 new; ") for s in said))
 
     def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
         fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))
