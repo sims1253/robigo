@@ -112,7 +112,7 @@ fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp
     Ok(match e {
         ErrorExpr::Atom(c) => crate::lower::constant(cx, *c, known)?,
         ErrorExpr::String(s, mark) => crate::lower::constant(cx, ErrorExpr::string_const(s, *mark), known)?,
-        ErrorExpr::Symbol(s) => cx.install(s.as_bytes())?.as_ref().sexp(),
+        ErrorExpr::Symbol(s) => cx.install(s)?.as_ref().sexp(),
         ErrorExpr::Call(fun, args, pipe) => {
             let mut list = nil;
             for (i, (name, value)) in args.iter().enumerate().rev() {
@@ -121,7 +121,7 @@ fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp
                     None => cx.missing_arg().sexp(),
                 };
                 let tag = match name {
-                    Some(n) => cx.install(n.as_bytes())?.as_ref().sexp(),
+                    Some(n) => cx.install(n)?.as_ref().sexp(),
                     None => nil,
                 };
                 // the native pipe's first argument is held by a LANGSXP cell
@@ -142,7 +142,7 @@ fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp
                     Some(d) => error_expr(cx, d, known)?,
                     None => cx.missing_arg().sexp(),
                 };
-                let tag = cx.install(name.as_bytes())?.as_ref().sexp();
+                let tag = cx.install(name)?.as_ref().sexp();
                 // SAFETY: as above.
                 fl = unsafe { cx.alloc_node_raw(LISTSXP, v, fl, tag)? };
             }

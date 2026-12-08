@@ -99,7 +99,7 @@ fn usage(name: &str, front: FrontEnd) -> String {
             "Usage: {name} [--vanilla] [options] file [args]\n\
              \x20  or: {name} [--vanilla] [options] -e expr [-e expr2 ...] [args]\n\
              \x20  or: {name} --quiet [options] -f file [--args args]\n\
-             \x20  or: {name} parse file\n\
+             \x20  or: {name} parse [--check] file\n\
              \x20  or: {name} --list-builtins\n\
              \x20  or: {name} CMD command [args]\n"
         ),
@@ -201,9 +201,28 @@ fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
     args.len()
 }
 
-/// `robigo parse FILE`: print the parse tree in the oracle dump format.
+/// `robigo parse [--check] FILE`: print the parse tree in the oracle dump
+/// format, or with `--check` exit 0/1 without printing the tree.
 fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
-    let Some(path) = args.first() else {
+    let mut check = false;
+    let mut after_sep = false;
+    let mut path: Option<&std::ffi::OsString> = None;
+    for a in args {
+        if !after_sep && a == "--" {
+            after_sep = true;
+        } else if !after_sep && a == "--check" {
+            check = true;
+        } else if !after_sep && a.as_encoded_bytes().starts_with(b"-") && a.len() > 1 {
+            eprint!("{}", usage(name, FrontEnd::Robigo));
+            return 2;
+        } else if path.is_none() {
+            path = Some(a);
+        } else {
+            eprint!("{}", usage(name, FrontEnd::Robigo));
+            return 2;
+        }
+    }
+    let Some(path) = path else {
         eprint!("{}", usage(name, FrontEnd::Robigo));
         return 2;
     };
@@ -215,10 +234,20 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
             return 1;
         }
     };
-    let src = String::from_utf8_lossy(&robigo_syntax::text_connection_lines(&raw)).into_owned();
+    let mut lines = robigo_syntax::text_connection_lines(&raw);
+    if !lines.is_empty() && !lines.ends_with(b"\n") {
+        // R: gram.y:con_getc appends a trailing newline when a connection
+        // ends without one, completing any pending multibyte read.
+        lines.to_mut().push(b'\n');
+    }
+    let text = robigo_syntax::lexable(&lines);
+    let src = robigo_syntax::Source::new(&text, &lines);
     let arena = robigo_syntax::Arena::new();
-    match robigo_syntax::parse_program(&arena, &src) {
+    match robigo_syntax::parse_program(&arena, src) {
         Ok(exprs) => {
+            if check {
+                return 0;
+            }
             use std::io::Write;
             // a parse dump: no isolate and no robigo lock while it is held
             #[allow(clippy::disallowed_methods)]
@@ -231,8 +260,15 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
             0
         }
         Err(e) => {
-            let (line, col) = robigo_syntax::error_line_col(&src, &e);
-            eprintln!("{}:{}:{}: {}", path.to_string_lossy(), line, col, e.message);
+            if !check {
+                use std::io::Write;
+                let (line, col) = robigo_syntax::error_line_col(src, &e);
+                #[allow(clippy::disallowed_methods)]
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "{}:{}:{}: ", path.to_string_lossy(), line, col);
+                let _ = err.write_all(e.message_bytes());
+                let _ = err.write_all(b"\n");
+            }
             1
         }
     }

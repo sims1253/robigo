@@ -182,7 +182,7 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
     let nil = cx.nil().sexp();
     Ok(match *e {
         Expr::Const(c, _) => constant(cx, c, known)?,
-        Expr::Sym(name, _) => cx.install(name.as_bytes())?.as_ref().sexp(),
+        Expr::Sym(name, _) => cx.install(name)?.as_ref().sexp(),
         Expr::Placeholder(_) => cx.install(b"_")?.as_ref().sexp(),
         Expr::Call { fun, args, pipe, .. } => {
             // build the argument list from the end
@@ -193,7 +193,7 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
                     None => cx.missing_arg().sexp(),
                 };
                 let tag = match a.name {
-                    Some(n) => cx.install(n.as_bytes())?.as_ref().sexp(),
+                    Some(n) => cx.install(n)?.as_ref().sexp(),
                     None => nil,
                 };
                 // the native pipe's first argument is held by a LANGSXP cell:
@@ -211,7 +211,7 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
             // brace's syntax: a call of `` `{` `` written as one is a
             // funcall, xxfuncall, and keeps none)
             // R: gram.y:xxexprlist, xxexprlist0, xxexprlist1, xxexprlist2
-            if let (Some(sr), Expr::Call { fun: Expr::Sym("{", _), span, .. }) = (sr.ctx(), e)
+            if let (Some(sr), Expr::Call { fun: Expr::Sym(b"{", _), span, .. }) = (sr.ctx(), e)
                 && sr.src.get(span.start as usize) == Some(&b'{')
             {
                 let n = args.len();
@@ -243,7 +243,7 @@ pub(crate) fn lower_in<S: Src>(cx: &Cx, e: &Expr<'_>, known: bool, sr: S) -> Res
                     Some(d) => lower_in(cx, d, known, sr)?,
                     None => cx.missing_arg().sexp(),
                 };
-                let tag = cx.install(f.name.as_bytes())?.as_ref().sexp();
+                let tag = cx.install(f.name)?.as_ref().sexp();
                 // SAFETY: as above.
                 fl = unsafe { cx.alloc_node_raw(LISTSXP, v, fl, tag)? };
             }

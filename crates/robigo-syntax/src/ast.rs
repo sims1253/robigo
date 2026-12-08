@@ -55,21 +55,21 @@ pub enum Const<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Arg<'a> {
-    pub name: Option<&'a str>,
+    pub name: Option<&'a [u8]>,
     /// `None` is the empty argument, as in `x[, 1]`.
     pub value: Option<Expr<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Formal<'a> {
-    pub name: &'a str,
+    pub name: &'a [u8],
     pub default: Option<Expr<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Expr<'a> {
     Const(Const<'a>, Span),
-    Sym(&'a str, Span),
+    Sym(&'a [u8], Span),
     /// The pipe placeholder `_`, the string constant `"_"` in GNU R's
     /// trees (`R_PlaceholderToken`). Kept distinct so that only real
     /// placeholders trigger GNU R's post-statement check, and so pipes can
@@ -101,7 +101,7 @@ impl<'a> Expr<'a> {
     }
 
     /// The function name, if this is a call to a symbol.
-    pub fn call_name(&self) -> Option<&str> {
+    pub fn call_name(&self) -> Option<&[u8]> {
         match self {
             Expr::Call { fun: Expr::Sym(s, _), .. } => Some(s),
             _ => None,
@@ -281,11 +281,11 @@ pub enum ErrorExpr {
     Atom(Const<'static>),
     /// A string constant (None: NA) and its mark.
     String(Option<Vec<u8>>, StrMark),
-    Symbol(String),
+    Symbol(Vec<u8>),
     /// A call; `pipe`: the native pipe's, whose first argument cell is a
     /// LANGSXP (gram.y's xxpipe), as [`Expr::Call`]'s `pipe`.
-    Call(Box<ErrorExpr>, Vec<(Option<String>, Option<ErrorExpr>)>, bool),
-    Function(Vec<(String, Option<ErrorExpr>)>, Box<ErrorExpr>),
+    Call(Box<ErrorExpr>, Vec<(Option<Vec<u8>>, Option<ErrorExpr>)>, bool),
+    Function(Vec<(Vec<u8>, Option<ErrorExpr>)>, Box<ErrorExpr>),
 }
 impl ErrorExpr {
     /// The [`Const`] a [`ErrorExpr::String`] stands for, its mark kept.
@@ -301,8 +301,8 @@ impl ErrorExpr {
     pub fn from_expr(root: &Expr<'_>) -> Self {
         enum Frame<'a> {
             Visit(&'a Expr<'a>),
-            BuildCall { names: Vec<Option<String>>, present: Vec<bool>, pipe: bool },
-            BuildFunction { names: Vec<String>, present: Vec<bool> },
+            BuildCall { names: Vec<Option<Vec<u8>>>, present: Vec<bool>, pipe: bool },
+            BuildFunction { names: Vec<Vec<u8>>, present: Vec<bool> },
         }
         let mut work = vec![Frame::Visit(root)];
         let mut vals: Vec<ErrorExpr> = Vec::new();
@@ -322,10 +322,10 @@ impl ErrorExpr {
                         Const::CplxNa => Const::CplxNa,
                         Const::Str(_) | Const::StrNative(_) | Const::StrUtf8(_) => unreachable!(),
                     })),
-                    Expr::Sym(s, _) => vals.push(Self::Symbol((*s).to_string())),
+                    Expr::Sym(s, _) => vals.push(Self::Symbol(s.to_vec())),
                     Expr::Placeholder(_) => vals.push(Self::String(Some(b"_".to_vec()), StrMark::Unmarked)),
                     Expr::Call { fun, args, pipe, .. } => {
-                        let names = args.iter().map(|a| a.name.map(str::to_string)).collect();
+                        let names = args.iter().map(|a| a.name.map(<[u8]>::to_vec)).collect();
                         let present = args.iter().map(|a| a.value.is_some()).collect();
                         work.push(Frame::BuildCall { names, present, pipe: *pipe });
                         for a in args.iter().rev() {
@@ -336,7 +336,7 @@ impl ErrorExpr {
                         work.push(Frame::Visit(fun));
                     }
                     Expr::Function { formals, body, .. } => {
-                        let names = formals.iter().map(|f| f.name.to_string()).collect();
+                        let names = formals.iter().map(|f| f.name.to_vec()).collect();
                         let present = formals.iter().map(|f| f.default.is_some()).collect();
                         work.push(Frame::BuildFunction { names, present });
                         work.push(Frame::Visit(body));

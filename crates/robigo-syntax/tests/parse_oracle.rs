@@ -4,13 +4,19 @@
 use std::path::{Path, PathBuf};
 
 use robigo_syntax::dump::{dump, dump_error};
-use robigo_syntax::{Arena, parse_program};
+use robigo_syntax::{Arena, Source, lexable, parse_program};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-fn our_dump(src: &str) -> Vec<u8> {
+fn our_dump(raw: &[u8]) -> Vec<u8> {
+    let mut lines = robigo_syntax::text_connection_lines(raw);
+    if !lines.is_empty() && !lines.ends_with(b"\n") {
+        lines.to_mut().push(b'\n');
+    }
+    let text = lexable(&lines);
+    let src = Source::new(&text, &lines);
     let arena = Arena::new();
     match parse_program(&arena, src) {
         Ok(exprs) => {
@@ -43,10 +49,10 @@ fn check_dir(dir: &Path) -> Vec<String> {
         if path.extension().is_none_or(|e| e != "R") {
             continue;
         }
-        let src = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        let raw = std::fs::read(&path).unwrap();
         let expected = std::fs::read(path.with_extension("dump"))
             .unwrap_or_else(|_| panic!("missing oracle dump for {}", path.display()));
-        let ours = our_dump(&src);
+        let ours = our_dump(&raw);
         if expected != ours {
             let expected = String::from_utf8_lossy(&expected);
             let ours = String::from_utf8_lossy(&ours);
@@ -108,9 +114,8 @@ fn external_corpus_matches_gnu_r() {
             let dump_path = Path::new(&dumps).join(format!("{}.dump", rel.display()));
             let Ok(expected) = std::fs::read(&dump_path) else { continue };
             let Ok(bytes) = std::fs::read(&path) else { continue };
-            let src_text = String::from_utf8_lossy(&bytes).into_owned();
             total += 1;
-            let ours = our_dump(&src_text);
+            let ours = our_dump(&bytes);
             if expected != ours {
                 let expected = String::from_utf8_lossy(&expected);
                 let ours = String::from_utf8_lossy(&ours);

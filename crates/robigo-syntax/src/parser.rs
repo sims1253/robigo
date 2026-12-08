@@ -1197,12 +1197,12 @@ impl<'a, 's> Parser<'a, 's> {
                         let rhs = self.expr(rbp)?;
                         let span = lhs.span().to(rhs.span());
                         let (name, a, b) = match &t.tok {
-                            Tok::RightAssign(op) => ((if *op == "->" { "<-" } else { "<<-" }), rhs, lhs),
-                            // `%op%` names are source slices; the rest are static.
+                            Tok::RightAssign(op) => ((if *op == "->" { &b"<-"[..] } else { &b"<<-"[..] }), rhs, lhs),
+                            // `%op%` names are raw source slices; the rest are static.
                             Tok::Special(op) => (*op, lhs, rhs),
-                            _ => (binary_name(&t.tok), lhs, rhs),
+                            _ => (binary_name(&t.tok).as_bytes(), lhs, rhs),
                         };
-                        let e = call2(arena, name, t.span, vec![Arg::positional(a), Arg::positional(b)], span);
+                        let e = call2_bytes(arena, name, t.span, vec![Arg::positional(a), Arg::positional(b)], span);
                         // Comparisons do not associate: `a < b < c` is an error.
                         if matches!(t.tok, Tok::Cmp(_))
                             && cur_min_bp < BP_CMP
@@ -1300,12 +1300,14 @@ impl<'a, 's> Parser<'a, 's> {
                 // Syntactically special functions cannot be piped into
                 // (`check_rhs`, IS_SPECIAL_SYMBOL in names.c).
                 if let Expr::Sym(name, _) = fun {
-                    if is_special_symbol(name) {
+                    if let Ok(name_s) = std::str::from_utf8(name)
+                        && is_special_symbol(name_s)
+                    {
                         return Err(err(
                             "unsupportedInPipe",
-                            &format!("function '{name}' not supported in RHS call of a pipe"),
+                            &format!("function '{name_s}' not supported in RHS call of a pipe"),
                         )
-                        .with_value(ConditionValue::Str(name.as_bytes().to_vec())));
+                        .with_value(ConditionValue::Str(name.to_vec())));
                     }
                 }
                 let mut all = Vec::with_capacity(args.len() + 1);
@@ -1486,8 +1488,11 @@ impl<'a, 's> Parser<'a, 's> {
             // `xxaddformal1`, runs when the formal (and its default) is
             // reduced, and only with GenerateCode on.
             if out.iter().any(|f| f.name == &*name) {
+                let mut encoded = Vec::new();
+                crate::dump::encode_bare(&name, &mut encoded);
+                let enc_str = String::from_utf8_lossy(&encoded);
                 let e = ParseError {
-                    message: format!("repeated formal argument '{}'", name),
+                    message: format!("repeated formal argument '{enc_str}'"),
                     offset: formal_span.start as usize,
                     end: formal_span.end as usize,
                     incomplete: false,
@@ -1495,7 +1500,7 @@ impl<'a, 's> Parser<'a, 's> {
                     style: ErrorStyle::Condition,
                     call: None,
                     subclass: "repeatedFormal",
-                    value: ConditionValue::Str(name.as_bytes().to_vec()),
+                    value: ConditionValue::Str(name.to_vec()),
                     raw_message: None,
                     fixed_line_col: None,
                 };
@@ -1573,7 +1578,7 @@ impl<'a, 's> Parser<'a, 's> {
                             if name.is_empty() {
                                 self.codegen(self.zero_length_name_error())?;
                             }
-                            Expr::Sym(arena.str(&String::from_utf8_lossy(name)), sp)
+                            Expr::Sym(name, sp)
                         }
                         other => other,
                     };
@@ -1616,8 +1621,8 @@ impl<'a, 's> Parser<'a, 's> {
                 if matches!(self.peek()?.tok, Tok::EqAssign) {
                     let name = match t.tok {
                         Tok::Sym(s) => sym_name(arena, &s),
-                        Tok::Str(s) => arena.str(&String::from_utf8_lossy(str_bytes(arena, &s))),
-                        Tok::Const(Const::Null) => "NULL",
+                        Tok::Str(s) => str_bytes(arena, &s),
+                        Tok::Const(Const::Null) => b"NULL",
                         _ => unreachable!("checked above"),
                     };
                     self.take();
@@ -1667,6 +1672,10 @@ impl<'a, 's> Parser<'a, 's> {
 /// A call node: the function symbol, its span, the argument list (copied
 /// into the arena) and the call's full span.
 fn call2<'a>(arena: &'a Arena, name: &'a str, name_span: Span, args: Vec<Arg<'a>>, span: Span) -> Expr<'a> {
+    call2_bytes(arena, name.as_bytes(), name_span, args, span)
+}
+
+fn call2_bytes<'a>(arena: &'a Arena, name: &'a [u8], name_span: Span, args: Vec<Arg<'a>>, span: Span) -> Expr<'a> {
     let fun = arena.alloc(Expr::Sym(name, name_span));
     let args = arena.alloc_slice(&args);
     Expr::Call { fun, args, span, pipe: false }
@@ -1674,10 +1683,10 @@ fn call2<'a>(arena: &'a Arena, name: &'a str, name_span: Span, args: Vec<Arg<'a>
 
 /// A symbol name: source slices pass through untouched, escaped names
 /// are copied into the arena.
-fn sym_name<'a>(arena: &'a Arena, s: &SymStr<'a>) -> &'a str {
+fn sym_name<'a>(arena: &'a Arena, s: &SymStr<'a>) -> &'a [u8] {
     match s.src() {
         Some(src) => src,
-        None => arena.str(s),
+        None => arena.bytes(s),
     }
 }
 
@@ -1833,12 +1842,12 @@ fn substitute_extraction_placeholder<'a>(
     args: &'a [Arg<'a>],
     lhs: &Expr<'a>,
 ) -> Option<Result<Expr<'a>, ()>> {
-    let mut chain: Vec<(&'a str, Span, &'a [Arg<'a>])> = Vec::new();
+    let mut chain: Vec<(&'a [u8], Span, &'a [Arg<'a>])> = Vec::new();
     let mut cur_fun = fun;
     let mut cur_args = args;
     loop {
         let Expr::Sym(name, name_span) = cur_fun else { return None };
-        if !matches!(*name, "$" | "@" | "[[" | "[") || cur_args.is_empty() {
+        if !matches!(*name, b"$" | b"@" | b"[[" | b"[") || cur_args.is_empty() {
             return None;
         }
         chain.push((*name, *name_span, cur_args));

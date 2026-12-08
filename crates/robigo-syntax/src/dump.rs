@@ -18,7 +18,8 @@ pub fn dump(e: &Expr) -> Vec<u8> {
 /// The canonical one-line text of a parse failure: `ERROR <line> <col>
 /// <message>`, with GNU R's `(<input>:<line>:<col>)` suffix on messages
 /// raised from parser actions.
-pub fn dump_error(src: &str, e: &ParseError) -> Vec<u8> {
+pub fn dump_error<'a>(src: impl Into<crate::Source<'a>>, e: &ParseError) -> Vec<u8> {
+    let src = src.into();
     let (line, col) = error_line_col(src, e);
     let mut out = format!("ERROR {} {} ", line, col).into_bytes();
     match e.style {
@@ -363,7 +364,7 @@ fn dump_into(e: &Expr, s: &mut Vec<u8>) {
         Expr::Const(c, _) => dump_const(c, s),
         Expr::Sym(name, _) => {
             s.push(b'`');
-            encode_bare(name.as_bytes(), s);
+            encode_bare(name, s);
             s.push(b'`');
         }
         // GNU R's tree holds the string constant `"_"` here.
@@ -392,9 +393,9 @@ fn dump_into(e: &Expr, s: &mut Vec<u8>) {
     }
 }
 
-fn dump_arg(name: Option<&str>, value: Option<&Expr>, s: &mut Vec<u8>) {
+fn dump_arg(name: Option<&[u8]>, value: Option<&Expr>, s: &mut Vec<u8>) {
     if let Some(n) = name {
-        encode_bare(n.as_bytes(), s);
+        encode_bare(n, s);
         s.push(b'=');
     }
     match value {
