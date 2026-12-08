@@ -935,6 +935,12 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     }
     // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
     install_sigint();
+    // SAFETY: the main thread, which runs R, before any other thread exists
+    // (run_main's contract).
+    #[allow(unsafe_code)]
+    unsafe {
+        crate::native_trace::init()
+    };
     let o = crate::boot::Opts {
         site_file: st.site_file,
         init_file: st.init_file,

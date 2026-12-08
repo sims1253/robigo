@@ -1,0 +1,221 @@
+//! The crash handler: `SIGSEGV`, `SIGBUS`, `SIGILL` and `SIGABRT` print
+//! the frames, then the signal's previous disposition takes over.
+//!
+//! Best effort, and what it relies on:
+//!
+//! - it runs on an alternate signal stack (1 MiB, mapped at [`install`]),
+//!   so a C stack overflow, whose fault comes with no stack left, is still
+//!   reported;
+//! - glibc's `backtrace` is not async-signal-safe only because its first
+//!   call loads libgcc_s, which [`super::capture::preload`] did at start;
+//!   libgcc's unwinder then reads unwind tables in place and steps over
+//!   the kernel's signal frame;
+//! - `dladdr1` takes the dynamic loader's lock: a crash inside the loader
+//!   (in `dlopen`, say) can hang the report;
+//! - the text is formatted on the handler's stack (`core::fmt`, no
+//!   allocation) and written with one `write`;
+//! - file and line (the `native-trace-dwarf` feature) need allocation,
+//!   which a handler must not do: a child made with `_Fork`, which is
+//!   async-signal-safe, reads the DWARF and writes the record; the handler
+//!   waits for it at most [`CHILD_WAIT_MS`] and writes the record without
+//!   source lines if it fails or hangs (a lock the crash left held is held
+//!   in the child too).
+//!
+//! It disturbs nothing else: robigo installs no other handler of these
+//! signals (its C stack check is `R_CStackLimit`'s, made before each call
+//! deepens the stack, and the JIT uses no signals); the previous handler,
+//! Rust's own stack-overflow report for `SIGSEGV`/`SIGBUS` or the default,
+//! is put back before the handler returns, so a fault re-executed, or a
+//! signal sent again, gets exactly what it would have got without traces.
+//! A second crash while reporting is not reported. Forked children inherit
+//! the handlers and report with their own pid.
+
+use super::capture::Grab;
+use super::render::{self, Fixed};
+use std::cell::UnsafeCell;
+use std::ffi::{c_int, c_void};
+use std::fmt::Write;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The signals handled.
+const SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT];
+
+/// The alternate signal stack's size (pages are touched only as used).
+const ALT_STACK: usize = 1 << 20;
+
+/// The longest the handler waits for the child that reads the DWARF.
+#[cfg(feature = "native-trace-dwarf")]
+const CHILD_WAIT_MS: u32 = 10_000;
+
+/// Each signal's disposition before [`install`].
+struct Old(UnsafeCell<[MaybeUninit<libc::sigaction>; 4]>);
+
+// SAFETY: written only by install, each slot before its handler is set;
+// read only by the handler afterwards.
+unsafe impl Sync for Old {}
+
+static OLD: Old = Old(UnsafeCell::new([MaybeUninit::uninit(); 4]));
+
+/// A report is being (or was) written: a later crash only chains.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Map an alternate signal stack for this thread unless it has one as big,
+/// and handle the crash signals that are not ignored.
+///
+/// # Safety
+/// As [`super::init`]'s.
+pub(super) unsafe fn install() {
+    // SAFETY: stack_t and sigaction are plain C data; the calls get valid
+    // pointers; the mapping is never unmapped (the stack serves the thread
+    // until the process ends).
+    unsafe {
+        let mut cur: libc::stack_t = std::mem::zeroed();
+        libc::sigaltstack(std::ptr::null(), &mut cur);
+        if cur.ss_flags & libc::SS_DISABLE != 0 || cur.ss_size < ALT_STACK {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                ALT_STACK,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+                -1,
+                0,
+            );
+            if p != libc::MAP_FAILED {
+                let ss = libc::stack_t { ss_sp: p, ss_flags: 0, ss_size: ALT_STACK };
+                libc::sigaltstack(&ss, std::ptr::null_mut());
+            }
+        }
+        let old = &mut *OLD.0.get();
+        for (i, &sig) in SIGNALS.iter().enumerate() {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut prev);
+            old[i].write(prev);
+            if prev.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
+    // SAFETY: errno is the thread's; restored before returning.
+    let errno = unsafe { *libc::__errno_location() };
+    if !BUSY.swap(true, Ordering::SeqCst) {
+        // SAFETY: the kernel's siginfo and ucontext for this signal.
+        unsafe { report(sig, info, uc) };
+    }
+    // SAFETY: as above.
+    unsafe { chain(sig, info) };
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() = errno };
+}
+
+/// The signal's name, as `kill -l` has it.
+fn name(sig: c_int) -> &'static str {
+    match sig {
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGILL => "SIGILL",
+        libc::SIGABRT => "SIGABRT",
+        _ => "signal",
+    }
+}
+
+/// Write the record: the signal, the fault address, the frames from the
+/// interrupted pc up.
+///
+/// # Safety
+/// `info` and `uc` are the kernel's for this delivery.
+unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
+    // SAFETY: the caller's contract; x86-64 Linux's ucontext_t.
+    let (pc, addr) = unsafe {
+        let pc = (*uc.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+        (pc, (*info).si_addr() as usize)
+    };
+    let mut g = Grab::new();
+    g.fill();
+    let frames = g.from(pc);
+    let mut hb = [0u8; 256];
+    let mut head = Fixed::new(&mut hb);
+    let _ = write!(head, "robigo native trace (pid {}): caught {} ({sig})", std::process::id(), name(sig));
+    if sig == libc::SIGSEGV || sig == libc::SIGBUS {
+        let _ = write!(head, ", fault address 0x{addr:x}");
+    }
+    let head = std::str::from_utf8(head.bytes()).unwrap_or("robigo native trace: caught a signal");
+    #[cfg(feature = "native-trace-dwarf")]
+    if with_lines(head, frames.as_slice()) {
+        return;
+    }
+    let mut buf = [0u8; 32 * 1024];
+    let mut w = Fixed::new(&mut buf);
+    render::record(&mut w, head, frames.as_slice(), true, &mut render::NoLines);
+    super::emit(w.bytes());
+}
+
+/// The record with source lines, by a child of `_Fork` (see the module
+/// docs); false if it did not write it.
+#[cfg(feature = "native-trace-dwarf")]
+fn with_lines(head: &str, pcs: &[usize]) -> bool {
+    unsafe extern "C" {
+        /// glibc's async-signal-safe `fork` (unistd.h, glibc 2.34).
+        fn _Fork() -> libc::pid_t;
+    }
+    // SAFETY: _Fork is async-signal-safe; the child only reads what this
+    // process had, allocates in its own copy, and leaves by _exit.
+    let pid = unsafe { _Fork() };
+    if pid == 0 {
+        let mut out = String::with_capacity(16 * 1024);
+        render::record(&mut out, head, pcs, true, &mut super::dwarf::Resolver::default());
+        super::emit(out.as_bytes());
+        // SAFETY: ends the child without running the parent's exit code.
+        unsafe { libc::_exit(0) };
+    }
+    if pid < 0 {
+        return false;
+    }
+    let mut st: c_int = 0;
+    for _ in 0..CHILD_WAIT_MS / 10 {
+        // SAFETY: waitpid and nanosleep are async-signal-safe; valid pointers.
+        let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        if r == pid {
+            return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+        }
+        if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+        // SAFETY: as above.
+        unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+    }
+    // SAFETY: our own child, killed and reaped.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, &mut st, 0);
+    }
+    false
+}
+
+/// Put the signal's previous disposition back and, for a signal that
+/// returning does not raise again (one sent by `kill`/`raise`, `abort`'s),
+/// raise it: it is blocked until the handler returns, then delivered there.
+///
+/// # Safety
+/// `info` is the kernel's for this delivery; [`install`] ran.
+unsafe fn chain(sig: c_int, info: *mut libc::siginfo_t) {
+    let Some(i) = SIGNALS.iter().position(|&s| s == sig) else { return };
+    // SAFETY: install wrote the slot before setting this handler; the
+    // caller's contract for info.
+    unsafe {
+        let old = (*OLD.0.get())[i].assume_init_ref();
+        libc::sigaction(sig, old, std::ptr::null_mut());
+        if (*info).si_code <= 0 || sig == libc::SIGABRT {
+            libc::raise(sig);
+        }
+    }
+}

@@ -56,6 +56,7 @@ mod hashtab;
 mod internet;
 mod linpack;
 mod memory;
+mod native_trace;
 mod nmath;
 mod pkgs;
 mod rdynload;

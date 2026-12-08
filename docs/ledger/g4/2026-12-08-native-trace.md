@@ -1,0 +1,68 @@
+# 2026-12-08: native backtraces for package C code (#202, track D)
+
+`ROBIGO_NATIVE_TRACE` (`crates/robigo-rtapi/src/native_trace`,
+`docs/profiling.md`, "Native backtraces"): native frames, to a stream of
+their own, when an exit leaves C code through the C API or the process
+crashes. Off by default. Base: `main` at `2b3cfff9c`.
+
+## Metric
+
+Not a hill climb: the property is "frames name the package function and,
+with `native-trace-dwarf`, its file and line; output unchanged otherwise".
+`crates/robigo-rtapi/tests/native_trace.rs`, 8 cases, all pass with the
+feature (`cargo test --profile quick -p robigo-rtapi --features
+native-trace-dwarf --test native_trace`) and without it.
+
+## Design and experiments
+
+- **Capture point: one, in `entry::run_export`** (the `entry!` stubs'
+  `run`), on the `Err` path only. Kept: every way an exit leaves C through
+  an export (`Rf_error`, accessor type errors, `R_signal_protect_error`,
+  R errors from `Rf_eval`) passes there; one load of a flag when an export
+  exits, none when it returns. `entry::run`'s other callers (grDevices',
+  stats' own natives) lay `lo` out otherwise and are robigo's code, so they
+  keep plain `run`.
+- **Unwinding out of an export.** libgcc stops at the naked stubs, which
+  have no unwind tables, and `backtrace()` from inside the body gets
+  nothing above them. Fix: a thunk (`capture.rs`, `global_asm!`) whose CFI
+  is DWARF expressions over `rbx` = `lo`. It describes the stub's caller:
+  RA at `lo+48`, CFA `lo+56`, callee-saved registers in the stub's slots.
+  libgcc walks from the grabbing function through the thunk into C and only
+  reads the C frames. Kept.
+- **api.c needed unwind tables**: the first frame above an `Rf_error`
+  export is `Rf_error` itself, in api.c, built without tables, and the walk
+  stopped there. Measured on the quick build: with `-fasynchronous-unwind-tables`
+  the disassembly of api.o (`-O3 -fPIC`) is byte-identical to the build
+  without (`cmp` of `objdump -d`), plus 5,880 bytes of `.eh_frame`. Kept.
+- **barrier.c.** With tables, a C++ exception could cross api.c's frames
+  into a package's `catch`. api.c calls package code directly in three
+  places (`R_withCallingErrorHandler`'s body, `R_UnwindProtect`'s `fun`
+  when `cont` is `R_NilValue`, and its cleanup); they now go through
+  barrier.c, built without tables. Mutation check: with the body called
+  directly again, a C++ `catch` around `R_withCallingErrorHandler` took
+  the exception ("Warning: stack imbalance in '.Call', 8 then 9", `[1] 7`).
+  With the barrier it terminates (status 134), as it did on main. Pinned by
+  `cxx_exceptions_stop_at_the_barrier`.
+- **Crash handler**: SEGV/BUS/ILL/ABRT on a 1 MiB alternate stack, then
+  the previous disposition is put back and the signal re-raised where
+  returning would not re-raise it. robigo installs no other handler of
+  these signals. Rust's std SIGSEGV handler (the stack-overflow report) is
+  the previous one and still runs: a package C stack overflow prints its
+  64 frames, then "thread 'main' has overflowed its stack", status 134, the
+  same as with the variable unset.
+- **File and line in a crash**: allocation is not allowed in a handler, so
+  a `_Fork` child reads the DWARF; the parent waits at most 10 s and falls
+  back to the `dladdr` record. Kept.
+- **Default stream**: `1` = `robigo-native-trace.<pid>.log` in the working
+  directory (stderr is GNU R's); `fd:N`; or a path. O_APPEND, one `write`
+  per record.
+- **The feature stays off in CI and release builds**: `addr2line` (0.27.1)
+  adds gimli, object, ruzstd and others. CI's lint job compiles and lints
+  it with `--all-features`.
+
+## Open
+
+- A `tryCatch`-caught `Rf_error` is reported as a `jump` without its
+  message (the exit record of a handler's jump carries no message string).
+- Without the feature, names come from the dynamic symbol table only, so a
+  `static` function shows as the preceding export.

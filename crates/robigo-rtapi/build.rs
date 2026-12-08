@@ -13,8 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=rtapi-cold-text.ld");
     println!("cargo:rerun-if-changed=../robigo-rtcore/include/robigo_capi.h");
     println!("cargo:rerun-if-changed=../robigo-rtcore/include/Defn.h");
-    // No unwind tables, as the heap's shim: nothing may unwind through C
-    // frames of the API.
+    println!("cargo:rerun-if-changed=src/barrier.c");
     // robigo_layout.h, which robigo-heap's build writes (its `links`)
     let layout = std::env::var("DEP_ROBIGO_HEAP_INCLUDE").unwrap_or_else(|e| {
         panic!(
@@ -29,9 +28,22 @@ fn main() {
         .include("../robigo-rtcore/include")
         .include(&layout)
         .flag_if_supported("-std=gnu11")
+        // Unwind tables (only .eh_frame: the code is the same), so that
+        // ROBIGO_NATIVE_TRACE's unwinder walks out of an export's caller
+        // here into the package code above it (src/native_trace). No C++
+        // exception can cross these frames: api.c calls package code only
+        // through barrier.c, and everything else it calls is libc or an
+        // export's naked stub, which has no tables.
+        .flag_if_supported("-fasynchronous-unwind-tables")
+        .compile("robigo_rtapi_c");
+    // No unwind tables, as the heap's shim: a C++ exception thrown by the
+    // package code barrier.c calls stops at its frame (std::terminate).
+    cc::Build::new()
+        .file("src/barrier.c")
+        .flag_if_supported("-std=gnu11")
         .flag_if_supported("-fno-unwind-tables")
         .flag_if_supported("-fno-asynchronous-unwind-tables")
-        .compile("robigo_rtapi_c");
+        .compile("robigo_rtapi_barrier");
     // The API's symbols in the executables' dynamic symbol table, which a
     // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
     // with an anonymous version script hiding Rust-mangled internal symbols

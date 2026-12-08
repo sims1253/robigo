@@ -1,0 +1,71 @@
+//! File and line of a frame from its object's DWARF (`addr2line`), with
+//! the `native-trace-dwarf` feature. An object's debug information is read
+//! once, on its first frame, and kept for the process.
+
+use super::render::{Lines, bytes};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
+
+/// The objects read so far (`None`: no DWARF could be read from it).
+#[derive(Default)]
+pub(crate) struct Resolver {
+    objects: HashMap<Vec<u8>, Option<addr2line::Loader>>,
+}
+
+impl Lines for Resolver {
+    /// A line per function at `svma`, innermost first (an inlined call's
+    /// own, then each caller it was inlined into):
+    /// `        function at file:line`. Nothing when the object has no
+    /// DWARF for it.
+    fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write) {
+        let loader =
+            self.objects.entry(obj.to_vec()).or_insert_with(|| addr2line::Loader::new(OsStr::from_bytes(obj)).ok());
+        let Some(loader) = loader else { return };
+        let Ok(mut frames) = loader.find_frames(svma) else { return };
+        let mut first = true;
+        while let Ok(Some(f)) = frames.next() {
+            let _ = w.write_str(if first { "        " } else { "        inlined into " });
+            first = false;
+            match f.function.as_ref().and_then(|n| n.demangle().ok()) {
+                Some(n) => {
+                    let _ = w.write_str(&n);
+                }
+                None => {
+                    let _ = w.write_str("??");
+                }
+            }
+            match f.location {
+                Some(l) => {
+                    let _ = w.write_str(" at ");
+                    bytes(w, l.file.unwrap_or("??").as_bytes());
+                    match l.line {
+                        Some(n) => {
+                            let _ = writeln!(w, ":{n}");
+                        }
+                        None => {
+                            let _ = writeln!(w);
+                        }
+                    }
+                }
+                None => {
+                    let _ = writeln!(w);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static RESOLVER: std::cell::RefCell<Resolver> = std::cell::RefCell::new(Resolver::default());
+}
+
+/// The thread's [`Resolver`], kept across records.
+pub(crate) struct ThreadLines;
+
+impl Lines for ThreadLines {
+    fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write) {
+        RESOLVER.with(|r| r.borrow_mut().write(obj, svma, w));
+    }
+}
