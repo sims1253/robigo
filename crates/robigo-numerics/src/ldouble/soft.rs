@@ -23,7 +23,7 @@ pub use libm::{expl, log1pl, logl};
 pub use pow::powl;
 // The ports on another microcode: the property tests run them on the
 // x87's own instructions.
-#[cfg(all(test, target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
 pub(crate) use {
     libm::{expl_with, log1pl_with, logl_with},
     microcode::Microcode,

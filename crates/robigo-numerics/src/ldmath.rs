@@ -9,7 +9,7 @@
 
 use crate::ldouble::LDouble;
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
 mod imp {
     use super::LDouble;
     use std::arch::asm;
@@ -59,7 +59,7 @@ mod imp {
     unary!(log1pl, c_log1pl);
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(any(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")), feature = "soft-ldouble"))]
 mod imp {
     pub use crate::ldouble::soft::{expl, log1pl, logl};
 }
