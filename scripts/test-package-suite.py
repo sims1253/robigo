@@ -1040,6 +1040,19 @@ class Sweep(unittest.TestCase):
         "Package: e\nVersion: 1\nSuggests: d\nImports: b",
     ])
 
+    def test_what_needs_a_dropped_package_is_dropped_with_it(self):
+        # (b links to a: it loads without it, but cannot install again)
+        triage = {"a": {"state": "load-error", "cause": "no libfoo", "deps": []},
+                  "b": {"state": "loaded", "cause": None, "deps": ["a"]},
+                  "c": {"state": "loaded", "cause": None, "deps": ["b"]},
+                  "d": {"state": "loaded", "cause": None, "deps": []},
+                  "x": {"state": "install-failed", "cause": "fetch: gone", "deps": None}}
+        dropped = suite.sweep_dropped(triage)
+        self.assertEqual(sorted(dropped), ["a", "b", "c", "x"])
+        self.assertEqual(dropped["b"], "needs a, left out")
+        self.assertEqual(dropped["c"], "needs b, left out")
+        self.assertEqual(dropped["a"], "load-error: no libfoo")
+
     def test_the_most_depended_on_and_their_hard_dependencies(self):
         # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c
         fields, cut, want = suite.sweep_list(self.INDEX, 1)

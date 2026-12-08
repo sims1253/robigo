@@ -1453,6 +1453,22 @@ def sweep_list(index, top):
     return fields, rev[first[-1]], want
 
 
+def sweep_dropped(triage):
+    """{package: why} of what leaves the sweep's list: what GNU R does not
+    install and load, and what needs one of those through any hard
+    dependency. (A package that only links to a dropped one, LinkingTo,
+    loads in the control build, but its next source install fails.)"""
+    dropped = {n: f"{t['state']}: {t['cause']}" for n, t in triage.items() if t["state"] != "loaded"}
+    grew = True
+    while grew:
+        grew = False
+        for n, t in sorted(triage.items()):
+            gone = [d for d in t["deps"] or [] if d in dropped]
+            if n not in dropped and gone:
+                dropped[n], grew = f"needs {gone[0]}, left out", True
+    return dropped
+
+
 def cmd_lock_sweep(a):
     """sweep.tsv: the `--top` CRAN packages by reverse dependencies (Depends,
     Imports, LinkingTo) at the suite's snapshot, and their hard
@@ -1468,8 +1484,8 @@ def cmd_lock_sweep(a):
         rows = {}
         for n in sorted(want, key=str.lower):
             v = fields[n]["Version"]
-            tar = os.path.join(CACHE, "src", f"{n}_{v}.tar.gz")
-            fetch(tarball_url(n, v), tar)  # (from this snapshot, whatever the cache holds)
+            # (where the control library below looks for it: fetched once, from this snapshot)
+            tar = pkglib.fetch(tarball_url(n, v), os.path.join(work, "src", f"{n}_{v}.tar.gz"), None)
             rows[n] = (v, file_sha(tar))
         # GNU R's control build, in a library of its own
         lib = pkglib.Library(engine("gnur"), {n: pkglib.Pin(n, v, tarball_url(n, v), d) for n, (v, d) in rows.items()},
@@ -1477,15 +1493,15 @@ def cmd_lock_sweep(a):
         lib.build(jobs=jobs())
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
                                      jobs=jobs()))
-        dropped = {n: t for n, t in triage.items() if t["state"] != "loaded"}
+        dropped = sweep_dropped(triage)
         with open(SWEEP, "w") as f:
             f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
                     f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
                     f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
                     "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
                     "# left out because it does not:\n")
-            for n, t in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
-                f.write(f"#   {n}: {t['state']}: {t['cause']}\n")
+            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
+                f.write(f"#   {n}: {why}\n")
             for n, (v, d) in rows.items():
                 if n not in dropped:
                     f.write(f"{n}\t{v}\t{d}\n")
