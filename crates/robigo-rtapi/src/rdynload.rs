@@ -1301,8 +1301,17 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
 #[cold]
 #[inline(never)]
 pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResult<Result<*const DllInfo, String>> {
+    /// What the table says to do with `path`.
+    enum Plan {
+        /// A record is in the list: at this index if loaded already, or
+        /// `usize::MAX` for a built-in package's record just pushed.
+        Listed(usize),
+        /// AddDLL refuses the path with this message.
+        Refused(String),
+        /// Open this object with dlopen.
+        Open { cpath: CString, flags: libc::c_int },
+    }
     let builtin_pkg = lookup_builtin_pkg(cx, path.as_bytes());
-    // what the table says to do: a record found or refused, or an object to open
     let plan = {
         let d = dlls(cx);
         d.found.borrow_mut().clear();
@@ -1311,24 +1320,28 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         if let Some(k) = list.iter().position(|i| i.path == path) {
             let info = list.remove(k);
             list.push(info);
-            Err(Ok(list.len() - 1))
+            Plan::Listed(list.len() - 1)
         } else if list.len() == MAX_NUM_DLLS {
-            Err(Err("`maximal number of DLLs reached...".to_owned()))
+            Plan::Refused("`maximal number of DLLs reached...".to_owned())
         } else if let Some(pkg) = builtin_pkg {
             let mut info = DllInfo::new(pkg.name.to_owned(), path.to_owned(), std::ptr::null_mut(), false, true);
             info.on_unload = pkg.unload;
             list.push(Box::new(info));
-            Err(Ok(usize::MAX))
+            Plan::Listed(usize::MAX)
         } else {
             // R: unix/dynload.c:computeDLOpenFlag
             let mut flags = if local { libc::RTLD_LOCAL } else { libc::RTLD_GLOBAL };
             flags |= if now { libc::RTLD_NOW } else { libc::RTLD_LAZY };
-            CString::new(path).map(|c| (c, flags)).map_err(|_| Err("embedded nul in the path".to_owned()))
+            match CString::new(path) {
+                Ok(cpath) => Plan::Open { cpath, flags },
+                Err(_) => Plan::Refused("embedded nul in the path".to_owned()),
+            }
         }
     };
     let loaded = match plan {
-        Err(done) => done,
-        Ok((cpath, flags)) => {
+        Plan::Listed(k) => Ok(k),
+        Plan::Refused(m) => Err(m),
+        Plan::Open { cpath, flags } => {
             // SAFETY: a NUL-terminated path. The library's initializers
             // run inside dlopen as GNU R runs them: with the C API's
             // thread-local naming this isolate (a C++ package's static

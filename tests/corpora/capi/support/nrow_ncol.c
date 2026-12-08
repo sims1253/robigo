@@ -12,3 +12,7 @@ SEXP capi_nrow_ncol(SEXP x) {
     UNPROTECT(1);
     return out;
 }
+
+SEXP capi_ncol(SEXP x) {
+    return ScalarReal((double) R_ncol(x));
+}

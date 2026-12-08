@@ -104,6 +104,17 @@ class Timeouts(unittest.TestCase):
         self.assertIn('hung 1.0: TIMEOUT (test after 600s)', out.getvalue())
         self.assertIn(' - hung: timeout (test after 600s)', out.getvalue())
 
+    def test_run_needs_a_tests_directory(self):
+        """An unlisted package without --tests stops before anything runs,
+        as record does, instead of testing the tarball's root."""
+        def test(pkg):
+            self.fail(f'ran {pkg}')
+
+        with patch.object(gate, 'robigo_test', test), patch.object(gate, 'entry', lambda _: None), \
+                patch('json.load', lambda _: {}), self.assertRaises(SystemExit) as e:
+            gate.cmd_run(SimpleNamespace(pkgs=['x@1.0'], tests=None, diff=False))
+        self.assertEqual(str(e.exception), 'cran-gate: x: pass --tests')
+
 
 class Manifest(unittest.TestCase):
     def test_optional_fields(self):

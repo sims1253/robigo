@@ -556,6 +556,9 @@ def cmd_run(a):
     ok, bad = [], []
     for spec in specs:
         e = resolve(spec, a.tests)
+        if not e.tests:
+            # an unlisted package: the tarball's root is no tests directory
+            die(f"{e.name}: pass --tests")
         name, version = e.name, e.version
         want = exp.get(name)
         try:
