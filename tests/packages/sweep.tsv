@@ -4,10 +4,11 @@
 # each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;
 # left out because it does not:
 #   copula: dependency-failed: dependency gsl
-#   gsl: install-failed: compile error: <pkg>-config not found, is GSL installed?
+#   gsl: install-failed: configure error: <pkg>-config not found, is GSL installed?
 #   magick: install-failed: compile error: Magick++.h: No such file or directory
-#   rjags: install-failed: compile error: 'automatic detection of JAGS failed. Please use pkg-config to locate the JAGS library. See the INSTALL file for details.'
-#   rJava: install-failed: compile error: absent
+#   rjags: install-failed: configure error: 'automatic detection of JAGS failed. Please use pkg-config to locate the JAGS library. See the INSTALL file for details.'
+#   rJava: install-failed: configure error: absent: R was configured without Java support.
+# snapshot: 2026-11-01
 abind	1.4-8	aa184bb3856aee9106b8bf5dceb0ff8ffd4565cf73cbdc621a5f2b428b7a0c83
 ade4	1.7-24	3b20ff9ba8b0fd3a4ad049fef43b590293e0ba8a8bc2368723bd0884ce8692d1
 ADGofTest	0.3	9ad9815d6d0c2e998c97ceeb0798d189003977494ff6a31b3f5967a0ff392898
