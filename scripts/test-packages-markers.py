@@ -285,12 +285,22 @@ class Redaction(unittest.TestCase):
         self.assert_each_replaced(e.exception.code)
 
     def test_a_failing_child_through_propose_is_redacted(self):
+        # (propose hands sh() its redactor: sh's own exception, caught
+        # before propose's wrapper, is already clean)
+        raised = []
+
         def run(argv, check=True, env=None, redact=str):
             if argv[:2] == ["git", "push"]:
-                return pm.sh(["sh", "-c", 'printf "%s" "$X" >&2; exit 128'], check, dict(env, X=self.tagged()))
+                try:
+                    return pm.sh(["sh", "-c", 'printf "%s" "$X" >&2; exit 128'], check, dict(env, X=self.tagged()),
+                                 redact=redact)
+                except SystemExit as e:
+                    raised.append(e.code)
+                    raise
             return Fake(main=set(), index={M + "a/1.pass"})(argv, check, env)
         with self.assertRaises(SystemExit) as e:
             pm.propose("o/r", "c" * 40, "u", self.TOKEN, run=run, say=lambda s: None)
+        self.assert_each_replaced(raised[0])
         self.assert_each_replaced(str(e.exception.code))
 
     def test_an_exception_message_carrying_the_forms_is_redacted(self):
@@ -317,27 +327,52 @@ class Redaction(unittest.TestCase):
         self.assert_clean("\n".join(said))
 
     def test_an_argument_echoed_by_the_parser_is_redacted(self):
+        # (the selected token: the bot's when set, else the job's)
+        import contextlib
+        import io
+        for env in ({"GH_TOKEN": self.TOKEN, "PACKAGES_BOT_TOKEN": ""},
+                    {"GH_TOKEN": "ghs_other_job_token", "PACKAGES_BOT_TOKEN": self.TOKEN}):
+            err = io.StringIO()
+            argv = ["anything", "--commit", "c", "--run-url", "u", f"--{self.TOKEN}"]
+            with mock.patch.dict(os.environ, env), mock.patch("sys.argv", argv), contextlib.redirect_stderr(err), \
+                    self.assertRaises(SystemExit):
+                pm.main()
+            self.assertIn("unrecognized arguments", err.getvalue())
+            self.assert_clean(err.getvalue())
+
+    def test_the_program_name_is_fixed(self):
+        # (argparse would print argv[0], whatever a caller named it)
         import contextlib
         import io
         err = io.StringIO()
-        argv = ["packages-markers.py", "--commit", "c", "--run-url", "u", f"--{self.TOKEN}"]
-        with mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN, "PACKAGES_BOT_TOKEN": ""}), \
-                mock.patch("sys.argv", argv), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN}), \
+                mock.patch("sys.argv", [f"/tmp/{self.TOKEN}", "--bogus"]), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
             pm.main()
-        self.assertIn("unrecognized arguments", err.getvalue())
-        self.assert_clean(err.getvalue())
+        self.assertTrue(err.getvalue().startswith("usage: packages-markers.py"), err.getvalue())
 
     def test_only_the_allow_list_reaches_the_children(self):
-        with mock.patch.dict(os.environ, {"GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1", "GH_DEBUG": "api",
-                                          "GIT_CONFIG_GLOBAL": "/x", "SOMETHING_NEW": "1"}):
-            _, out, _ = pm.sh(["sh", "-c", "env"], env=pm.credentials(self.TOKEN))
-        names = {x.split("=", 1)[0] for x in out.splitlines() if "=" in x}
-        # (sh itself may add PWD, SHLVL and _)
-        allowed = set(pm.KEEP) | set(pm.credentials(self.TOKEN)) | {"PWD", "SHLVL", "_", "OLDPWD"}
-        self.assertLessEqual(names, allowed, names - allowed)
-        self.assertNotIn("GIT_CURL_VERBOSE", names)
-        for k in pm.TRACE:
-            self.assertIn(f"{k}=0", out.splitlines())
+        # (a parent environment of known content; the expectation is
+        # written out here, not derived from the code under test)
+        import json
+        import sys
+        parent = {"PATH": os.environ["PATH"], "HOME": "/h", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                  "GITHUB_REPOSITORY": "o/r", "GH_REPO": "o/r", "GIT_CURL_VERBOSE": "1", "GIT_TRACE": "1",
+                  "GH_DEBUG": "api", "GIT_CONFIG_GLOBAL": "/x", "HTTPS_PROXY": "http://p", "SOMETHING_NEW": "1"}
+        with mock.patch.dict(os.environ, parent, clear=True):
+            _, out, _ = pm.sh([sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+                              env=pm.credentials(self.TOKEN))
+        got = json.loads(out)
+        import base64
+        basic = base64.b64encode(f"x-access-token:{self.TOKEN}".encode()).decode()
+        want = {"PATH": os.environ["PATH"], "HOME": "/h", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                "GITHUB_REPOSITORY": "o/r", "GH_REPO": "o/r", "GH_TOKEN": self.TOKEN, "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+                **{k: "0" for k in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_CURL",
+                                    "GIT_TRACE_PACKET", "GIT_TRACE_PACKFILE", "GIT_TRACE_PERFORMANCE",
+                                    "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW")}}
+        self.assertEqual(got, want)
 
 
 class RealGit(unittest.TestCase):
@@ -401,9 +436,10 @@ class RealGit(unittest.TestCase):
         with mock.patch.dict(os.environ, self.loud):
             status, out, err = pm.sh(["git", "ls-remote", self.url + "r.git"], check=False, env=env)
         self.assertNotEqual(status, 0)
-        # (the header did go out: the server saw it)
-        self.assertTrue(any(a and a.startswith("AUTHORIZATION: basic") or (a or "").lower().startswith("basic")
-                            for a in self.seen), self.seen)
+        # (the header did go out: the server saw exactly it)
+        import base64
+        basic = base64.b64encode(f"x-access-token:{self.TOKEN}".encode()).decode()
+        self.assertIn(f"basic {basic}", self.seen)
         text = out + err + self.written()
         for f in self.forms():
             self.assertNotIn(f, text)
@@ -412,11 +448,16 @@ class RealGit(unittest.TestCase):
     def test_the_control_run_traces(self):
         # (the same git with this process's environment and the header
         # given by config: the trace files appear and hold the header)
-        env = dict(os.environ, **self.loud, **{k: v for k, v in pm.credentials(self.TOKEN, url=self.url).items()
-                                              if k.startswith("GIT_CONFIG")})
+        # (a minimal environment: no proxy or git config of the caller's)
+        env = {"PATH": os.environ["PATH"], **self.loud,
+               **{k: v for k, v in pm.credentials(self.TOKEN, url=self.url).items() if k.startswith("GIT_CONFIG")}}
         import subprocess
-        p = subprocess.run(["git", "ls-remote", self.url + "r.git"], env=env, capture_output=True, text=True)
-        self.assertTrue(os.listdir(self.traces))
+        p = subprocess.run(["git", "ls-remote", self.url + "r.git"], env=env, capture_output=True, text=True,
+                           cwd=self.home, timeout=60)
+        made = set(os.listdir(self.traces))
+        # (the three trace2 targets of HOME's git config; curl's trace goes
+        # to stderr, GIT_CURL_VERBOSE winning over GIT_TRACE_CURL)
+        self.assertLessEqual({"cfg-normal", "cfg-event", "cfg-perf"}, made, made)
         text = p.stdout + p.stderr + self.written()
         self.assertTrue(any(f in text for f in self.forms()), "the control run did not trace the header")
 

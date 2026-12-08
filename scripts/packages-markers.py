@@ -204,7 +204,7 @@ class Parser(argparse.ArgumentParser):
 def main():
     bot = os.environ.get("PACKAGES_BOT_TOKEN", "")
     token = bot or os.environ.get("GH_TOKEN", "")
-    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = Parser(prog="packages-markers.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     if token:
         ap.redact = redactor(token)
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))

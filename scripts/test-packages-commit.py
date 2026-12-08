@@ -123,6 +123,11 @@ class Attempts(unittest.TestCase):
         self.assertFalse(self.eligible(jobs))
         jobs = attempt({"package-gate": "success"}) + [{"name": "build", "conclusion": "success", "run_attempt": None}]
         self.assertFalse(self.eligible(jobs))
+        # (an attempt number that is not an int: a boolean, a string)
+        for bad in (True, "2"):
+            jobs = attempt({"build": "success", "package-gate": "success"}) + \
+                [{"name": "package-gate", "conclusion": "success", "run_attempt": bad}]
+            self.assertFalse(self.eligible(jobs), bad)
         # (another job's row without one does not matter)
         jobs = attempt({"build": "success", "package-gate": "success"}) + [{"name": "rt", "conclusion": "failure"}]
         self.assertTrue(self.eligible(jobs))
