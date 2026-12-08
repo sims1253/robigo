@@ -1286,25 +1286,52 @@ stopifnot(length(w37b) == 1L, length(expr37b) == 1L)
 stopifnot(identical(readBin(rc37b, "raw", 100L), charToRaw("2\n")))
 close(rc37b)
 
-# #1090 (Sol R11 #3): embedded NUL in #line filename raises error at closing quote
+# #1090 (Sol R11 #3 & R12 #6): embedded NUL in #line filename & 1 "a\0b" raises error with 'a\0b' suffix
 rc37c <- rawConnection(c(charToRaw('#line 10 "a'), as.raw(0L), charToRaw('b"\n1\n2\n')), "rb")
-stopifnot(grepl("embedded nul", tryCatch(parse(rc37c, n = 1L), error = conditionMessage)))
+stopifnot(grepl("embedded nul in string: 'a\\\\0b'", tryCatch(parse(rc37c, n = 1L), error = conditionMessage)))
 stopifnot(identical(readBin(rc37c, "raw", 100L), charToRaw("\n1\n2\n")))
 close(rc37c)
 
-# #1090 (Sol R11 #4): literal bidi U+202E in string raises bidiNotAllowed immediately
+rc37e <- rawConnection(c(charToRaw('1 "a'), as.raw(0L), charToRaw('b"\n2\n')), "rb")
+stopifnot(grepl("embedded nul in string: 'a\\\\0b'", tryCatch(parse(rc37e, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc37e, "raw", 100L), charToRaw("\n2\n")))
+close(rc37e)
+
+# #1090 (Sol R11 #4 & R12 #5): literal bidi U+202E reports col 5 and condition$value == "\u202e"
 rc37d <- rawConnection(c(charToRaw('"one'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('two" + 1.2L\n2\n')), "rb")
 w37d <- character()
-err37d <- tryCatch(
+cond37d <- tryCatch(
   withCallingHandlers(parse(rc37d, n = 1L), warning = function(w) {
     w37d <<- c(w37d, conditionMessage(w))
     invokeRestart("muffleWarning")
   }),
-  error = conditionMessage
+  error = identity
 )
-stopifnot(length(w37d) == 0L, grepl("bidi formatting not allowed", err37d))
+stopifnot(length(w37d) == 0L, grepl("bidi formatting not allowed.*:1:5", conditionMessage(cond37d)))
+stopifnot(identical(cond37d$value, "\u202e"))
 stopifnot(identical(readBin(rc37d, "raw", 100L), charToRaw('two" + 1.2L\n2\n')))
 close(rc37d)
+
+# #1090 (Sol R12 #2): #line with 8190 zeros + e+!TAIL and 8191 zeros + TAIL report bufferOverflow at :1:8198
+rc39 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8190L), "e+!TAIL\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc39, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc39, "raw", 100L), charToRaw("!TAIL\n2\n")))
+close(rc39)
+
+rc40 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8191L), "TAIL\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc40, n = 1L), error = conditionMessage)))
+close(rc40)
+
+# #1090 (Sol R12 #3): backtick NUL truncates (`a\0b` -> a; `\0a` -> zero-length variable name at closing backtick)
+rc41 <- rawConnection(c(charToRaw("`a"), as.raw(0L), charToRaw("b`\n2\n")), "rb")
+stopifnot(identical(parse(rc41, n = 1L)[[1L]], as.name("a")))
+stopifnot(identical(readBin(rc41, "raw", 100L), charToRaw("2\n")))
+close(rc41)
+
+rc42 <- rawConnection(c(charToRaw("`"), as.raw(0L), charToRaw("a` + 1.2L\n2\n")), "rb")
+stopifnot(grepl("zero-length variable name", tryCatch(parse(rc42, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc42, "raw", 100L), charToRaw(" + 1.2L\n2\n")))
+close(rc42)
 
 # #1090 (Sol R10 #4): 0x + 8188 zeros + p!TAIL\n reports unexpected input (not overflow)
 rc38 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p!TAIL\n")), "rb")
@@ -1320,7 +1347,7 @@ cat("CONN_593_1090_OK\n")
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 
-    // #1090 (Sol R11 #1): LC_ALL=C parses raw 0xff bytes inside quoted and raw strings
+    // #1090 (Sol R11 #1 & R12 #1, #7): LC_ALL=C parses raw 0xff bytes, keep.parse.data with bidi, and \u + 0xff -> U+FFFD
     let c_locale_script = r#"
 rc1 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('a"\n2\n')), "rb")
 stopifnot(identical(length(parse(rc1, n = 1L)), 1L))
@@ -1330,6 +1357,15 @@ rc2 <- rawConnection(c(charToRaw('r"('), as.raw(0xff), charToRaw('a)"\n2\n')), "
 stopifnot(identical(length(parse(rc2, n = 1L)), 1L))
 stopifnot(identical(readBin(rc2, "raw", 100L), charToRaw("2\n")))
 close(rc2)
+options(keep.parse.data = TRUE)
+rc3 <- rawConnection(c(charToRaw('"a'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('b"\n')), "rb")
+e3 <- parse(rc3, n = 1L, keep.source = TRUE)
+stopifnot(identical(length(e3), 1L))
+close(rc3)
+rc4 <- rawConnection(c(charToRaw('"\\u0042'), as.raw(0xff), charToRaw('a"\n')), "rb")
+s4 <- eval(parse(rc4, n = 1L))
+stopifnot(identical(charToRaw(s4), as.raw(c(0x42, 0xef, 0xbf, 0xbd, 0x61))))
+close(rc4)
 cat("C_LOCALE_OK\n")
 "#;
     let (out2, err2, status2) =

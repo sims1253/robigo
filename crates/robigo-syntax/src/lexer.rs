@@ -663,7 +663,19 @@ impl<'a> Lexer<'a> {
                 // the backticks, verbatim; with them it is the unescaped
                 // bytes (e.g. `\`` is a name that is one backtick).
                 let raw = &self.source.raw()[start + 1..self.pos - 1];
-                let name = if raw.contains(&b'\\') { SymStr::Own(body.to_vec()) } else { SymStr::Src(raw) };
+                let name = if raw.contains(&b'\\') {
+                    let mut v = body.to_vec();
+                    if let Some(z) = v.iter().position(|&b| b == 0) {
+                        v.truncate(z);
+                    }
+                    SymStr::Own(v)
+                } else {
+                    let raw = match raw.iter().position(|&b| b == 0) {
+                        Some(z) => &raw[..z],
+                        None => raw,
+                    };
+                    SymStr::Src(raw)
+                };
                 if name.is_empty() {
                     // `SymbolValue` installs the name right in the lexer
                     // (`// R: gram.y:SymbolValue`, `names.c:install`), and
@@ -738,17 +750,8 @@ impl<'a> Lexer<'a> {
             let start = self.pos;
             self.pos += 1;
             match self.string_body('"', start, false) {
-                Ok(s) => {
-                    let v = s.to_vec();
-                    if v.contains(&0) {
-                        return Err(ParseError {
-                            style: ErrorStyle::RError,
-                            ..ParseError::new("embedded nul in string", start, self.pos)
-                        });
-                    }
-                    Some(v)
-                }
-                Err(e) if e.style == ErrorStyle::Condition => return Err(e),
+                Ok(s) => Some(s.to_vec()),
+                Err(e) if matches!(e.style, ErrorStyle::Condition | ErrorStyle::RError) => return Err(e),
                 // INCOMPLETE_STRING, StringValue's return at the end of
                 // input: no file, and the directive's line still applies
                 Err(_) => {
@@ -848,13 +851,18 @@ impl<'a> Lexer<'a> {
             }
             if self.source.utf8_locale
                 && self.bytes[self.pos] == 0xE2
-                && let Some((0, cp)) = find_bidi_in_slice(&self.bytes[self.pos..])
+                && let Some((0, cp)) = find_bidi_in_slice(&self.bytes[self.pos..(self.pos + 3).min(self.bytes.len())])
             {
                 self.pos += 3;
-                return Err(self.lex_err(
+                let mut e = self.lex_err(
                     "bidiNotAllowed",
                     format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
-                ));
+                );
+                // R: gram.y:BIDI_CHECK fires after xxgetc read the lead byte,
+                // before the two continuation bytes advance xxcolno.
+                e.fixed_line_col = Some(self.source.r_line_col(self.pos - 2));
+                e.value = ConditionValue::Str(char::from_u32(cp).unwrap().to_string().into_bytes());
+                return Err(e);
             }
             if self.bytes[self.pos] == close {
                 let mut j = self.pos + 1;
@@ -866,6 +874,9 @@ impl<'a> Lexer<'a> {
                 if n == dashes && self.byte_at(j) == quote {
                     let body = &self.source.raw()[body_start..self.pos];
                     self.pos = j + 1;
+                    if body.contains(&0) {
+                        return Err(self.embedded_nul_err(body, start));
+                    }
                     return Ok(StrTok::src(body, false));
                 }
             }
@@ -1069,12 +1080,20 @@ impl<'a> Lexer<'a> {
                     self.pos = pos;
                     return Err(self.error_token(start));
                 }
+                if pos - start > 8191 {
+                    self.pos = pos;
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                }
                 if d == b'+' || d == b'-' {
                     let d2 = byte(pos);
                     pos += 1;
                     if !d2.is_ascii_digit() {
                         self.pos = pos;
                         return Err(self.error_token(start));
+                    }
+                    if pos - start > 8191 {
+                        self.pos = pos;
+                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                     }
                 }
                 c = d; // the validated digit is pushed at the loop bottom
@@ -1097,7 +1116,7 @@ impl<'a> Lexer<'a> {
             is_complex = true;
         }
         if pos - start >= 8191 {
-            self.pos = (start + 8192).min(pos);
+            self.pos = (start + 8192).min(self.bytes.len());
             return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
         }
         self.pos = pos;
@@ -1162,6 +1181,38 @@ impl<'a> Lexer<'a> {
         decimal_to_f64(text)
     }
 
+    /// `mkCharLenCE` rejects any string literal containing an embedded NUL
+    /// byte inside `StringValue` / `RawStringValue` (`// R: envir.c:mkCharLenCE`).
+    fn embedded_nul_err(&self, bytes: &[u8], start: usize) -> ParseError {
+        let mut s = String::from("embedded nul in string: '");
+        for chunk in bytes.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                match ch {
+                    '\0' => s.push_str("\\0"),
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    '\x07' => s.push_str("\\a"),
+                    '\x08' => s.push_str("\\b"),
+                    '\x0c' => s.push_str("\\f"),
+                    '\x0b' => s.push_str("\\v"),
+                    c if c.is_ascii_control() => {
+                        use std::fmt::Write;
+                        let _ = write!(s, "\\x{:02x}", c as u32);
+                    }
+                    c => s.push(c),
+                }
+            }
+            for &b in chunk.invalid() {
+                use std::fmt::Write;
+                let _ = write!(s, "\\x{b:02x}");
+            }
+        }
+        s.push('\'');
+        ParseError { offset: start, end: self.pos, ..ParseError::r_error(s) }
+    }
+
     /// String constants and backtick symbols, a port of `StringValue` in
     /// gram.y (`// R: gram.y:StringValue`). Produces raw bytes: the
     /// source slice when no escape changed them, owned bytes otherwise.
@@ -1191,17 +1242,26 @@ impl<'a> Lexer<'a> {
                 && let Some((off, cp)) = find_bidi_in_slice(&self.bytes[self.pos..end])
             {
                 self.pos = self.pos + off + 3;
-                return Err(self.lex_err(
+                let mut e = self.lex_err(
                     "bidiNotAllowed",
                     format!("bidi formatting not allowed, use escapes instead (\\u{cp:04x})"),
-                ));
+                );
+                // R: gram.y:BIDI_CHECK fires after xxgetc read the lead byte,
+                // before the two continuation bytes advance xxcolno.
+                e.fixed_line_col = Some(self.source.r_line_col(self.pos - 2));
+                e.value = ConditionValue::Str(char::from_u32(cp).unwrap().to_string().into_bytes());
+                return Err(e);
             }
             // Nothing consumed yet, and the run ends at the closing quote
             // with no escape seen: the literal is the source, verbatim
             // (a raw newline inside is kept as-is, so it may lie within).
             if !escaped && out.is_empty() && end < self.bytes.len() && self.bytes[end] == quote as u8 {
+                let body = &self.source.raw()[start + 1..end];
                 self.pos = end + 1;
-                return Ok(StrTok::src(&self.source.raw()[start + 1..end], false));
+                if !for_symbol && body.contains(&0) {
+                    return Err(self.embedded_nul_err(body, start));
+                }
+                return Ok(StrTok::src(body, false));
             }
             if run > 0 {
                 if use_wcs {
@@ -1218,7 +1278,9 @@ impl<'a> Lexer<'a> {
                 if !self.source.utf8_locale {
                     let raw_b = self.source.raw()[self.pos];
                     if use_wcs {
-                        wide.push(raw_b as u32);
+                        // R: gram.y:StringValue in C locale passes raw non-ASCII
+                        // bytes through mbrtowc/wcstoutf8 -> U+FFFD replacement.
+                        wide.push(0xFFFD);
                     } else {
                         out.push(raw_b);
                     }
@@ -1263,6 +1325,9 @@ impl<'a> Lexer<'a> {
                         self.warn(w, false);
                     }
                     return Ok(StrTok::own_utf8(bytes));
+                }
+                if !for_symbol && out.contains(&0) {
+                    return Err(self.embedded_nul_err(&out, start));
                 }
                 return Ok(StrTok::own(out, byte_escape));
             }

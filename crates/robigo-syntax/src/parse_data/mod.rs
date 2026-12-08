@@ -64,6 +64,13 @@ struct Recorder<'a> {
 /// Record a validated complete program. Errors identify unsupported metadata
 /// input rather than returning a partial or invented reduction history.
 pub fn record_parse_data(src: &str) -> Result<Vec<Record>, String> {
+    record_parse_data_with_locale(src, true)
+}
+
+/// Like [`record_parse_data`], using the caller's active `utf8_locale` setting
+/// so non-UTF-8 locales (e.g. `LC_ALL=C`) do not reject raw bytes or bidi
+/// sequences inside string literals.
+pub fn record_parse_data_with_locale(src: &str, utf8_locale: bool) -> Result<Vec<Record>, String> {
     // R: gram.c:con_getc supplies a final newline on unterminated input.
     let terminated;
     let src = if !src.is_empty() && !src.ends_with('\n') {
@@ -72,7 +79,8 @@ pub fn record_parse_data(src: &str) -> Result<Vec<Record>, String> {
     } else {
         src
     };
-    let (tokens, _) = Lexer::new(src).tokenize().map_err(|e| e.message)?;
+    let (tokens, _) =
+        Lexer::new(crate::Source::from(src).utf8_locale(utf8_locale)).tokenize().map_err(|e| e.message)?;
     let mut input = Vec::new();
     let mut end = 0;
     for t in tokens {

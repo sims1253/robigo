@@ -363,7 +363,7 @@ fn attach_parse_data(cx: &mut Cx, read: &[u8], srcfile: Root<'_>) -> RResult<()>
         return Ok(());
     }
     let src_str = String::from_utf8_lossy(read);
-    let records = match robigo_syntax::parse_data::record_parse_data(&src_str) {
+    let records = match robigo_syntax::parse_data::record_parse_data_with_locale(&src_str, cx.locale().utf8) {
         Ok(r) => r,
         Err(msg) => return Err(cx.error(&msg)),
     };

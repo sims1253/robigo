@@ -372,7 +372,7 @@ fn lex_error_of(toks: &[Token<'_>]) -> Option<LexError> {
             debug_assert!(le.style != ErrorStyle::Condition || !le.incomplete);
             Some(LexError {
                 at: span.start as usize,
-                raised: (le.style == ErrorStyle::Condition).then_some(le.end),
+                raised: matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError).then_some(le.end),
                 incomplete: le.incomplete,
             })
         }
@@ -623,7 +623,9 @@ impl<'a, 's> Parser<'a, 's> {
         self.pulled = Some(i);
         match &self.toks[i].tok {
             Tok::Eof => {}
-            Tok::Invalid(le) if le.style == ErrorStyle::Condition => return Err(self.raised(i)),
+            Tok::Invalid(le) if matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError) => {
+                return Err(self.raised(i));
+            }
             _ => self.raw += 1,
         }
         Ok(i)
@@ -715,7 +717,7 @@ impl<'a, 's> Parser<'a, 's> {
             match self.toks[i].tok {
                 // (the end is read again and again)
                 Tok::Eof => self.raw = i,
-                Tok::Invalid(ref le) if le.style == ErrorStyle::Condition => {
+                Tok::Invalid(ref le) if matches!(le.style, ErrorStyle::Condition | ErrorStyle::RError) => {
                     self.raw = i;
                     return Err(self.raised(i));
                 }

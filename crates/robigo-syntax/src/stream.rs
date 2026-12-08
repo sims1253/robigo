@@ -241,7 +241,9 @@ impl<E> ByteFeeder<'_, E> {
             }
             tok.push(b);
             if b == quote {
-                if has_nul && quote != b'`' && !has_unicode_esc {
+                if (has_nul && quote != b'`' && !has_unicode_esc)
+                    || (quote == b'`' && (tok.len() == 2 || tok.get(1) == Some(&0)))
+                {
                     return Ok(self.invalid_tok(start, true));
                 }
                 break;
