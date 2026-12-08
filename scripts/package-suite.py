@@ -46,7 +46,6 @@ import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.request
 
 import pkglib
 
@@ -169,17 +168,8 @@ def file_sha(path, n=64):
 
 
 def fetch(url, dest=None):
-    """Bytes of `url`, or the path `dest`; CRAN mirrors drop connections now and then."""
-    for attempt in range(1, 4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "robigo-package-suite"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            break
-        except OSError:
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
+    """Bytes of `url`, or the path `dest` (pkglib.download: its retries)."""
+    data = pkglib.download(url, "robigo-package-suite")
     if dest is None:
         return data
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1536,6 +1526,8 @@ def sweep_list(index, top):
     """From a repository's PACKAGES index: ({name: fields}, the reverse
     dependency count of the last of the `top` packages most depended on,
     those packages and their hard dependencies)."""
+    if top < 1:
+        die(f"--top {top}: the sweep needs at least one package")
     fields = {}
     for rec in index.split("\n\n"):
         f = pkglib.parse_description(rec)
@@ -1547,6 +1539,8 @@ def sweep_list(index, top):
         for d in ds:
             rev[d] = rev.get(d, 0) + 1
     first = sorted(rev, key=lambda n: (-rev[n], n))[:top]
+    if not first:
+        die("no package in the index has a reverse dependency")
     want, stack = set(), list(first)
     while stack:
         n = stack.pop()
@@ -1572,6 +1566,32 @@ def sweep_dropped(triage):
     return dropped
 
 
+def write_sweep(path, top, cut, snap, rows, dropped):
+    """sweep.tsv at `path`, whole or not at all: install --sweep may be
+    reading it, another lock-sweep writing it. Written under a name of this
+    call's own beside it, then renamed; removed if anything fails first."""
+    fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {top} CRAN\n"
+                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
+                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
+                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
+                    "# left out because it does not:\n")
+            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
+                f.write(f"#   {n}: {why}\n")
+            # (the snapshot the pins download from: the suite's may move on)
+            f.write(f"# snapshot: {snap}\n")
+            for n, (v, d) in rows.items():
+                if n not in dropped:
+                    f.write(f"{n}\t{v}\t{d}\n")
+        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def cmd_lock_sweep(a):
     """sweep.tsv: the `--top` CRAN packages by reverse dependencies (Depends,
     Imports, LinkingTo) at the suite's snapshot, and their hard
@@ -1579,6 +1599,8 @@ def cmd_lock_sweep(a):
     one in the suite's image: a package it cannot (a system library the
     image lacks) leaves the list with its dependents, and the file says
     why, so robigo's failures are robigo's."""
+    if a.top < 1:
+        die(f"--top {a.top}: the sweep needs at least one package")
     in_oracle()
     snap = snapshot()
     fields, cut, want = sweep_list(gzip.decompress(fetch(f"{PPM}/{snap}/src/contrib/PACKAGES.gz")).decode("utf8"),
@@ -1598,24 +1620,7 @@ def cmd_lock_sweep(a):
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
                                      jobs=jobs()))
         dropped = sweep_dropped(triage)
-        # (whole or not at all: install --sweep may be reading it, another
-        # lock-sweep writing it; a name of this run's own, beside it)
-        fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(SWEEP))
-        with os.fdopen(fd, "w") as f:
-            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
-                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
-                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
-                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
-                    "# left out because it does not:\n")
-            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
-                f.write(f"#   {n}: {why}\n")
-            # (the snapshot the pins download from: the suite's may move on)
-            f.write(f"# snapshot: {snap}\n")
-            for n, (v, d) in rows.items():
-                if n not in dropped:
-                    f.write(f"{n}\t{v}\t{d}\n")
-        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
-        os.replace(tmp, SWEEP)
+        write_sweep(SWEEP, a.top, cut, snap, rows, dropped)
     hand_back(SWEEP, CACHE)
     print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
           f"dependencies); {len(dropped)} left out because GNU R does not load them")

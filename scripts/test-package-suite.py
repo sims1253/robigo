@@ -1288,6 +1288,59 @@ class Sweep(unittest.TestCase):
         self.assertEqual(dropped["c"], "needs b, left out")
         self.assertEqual(dropped["a"], "load-error: no libfoo")
 
+    def test_a_top_below_one_is_refused_not_an_index_error(self):
+        for top in (0, -3):
+            with self.assertRaises(SystemExit):
+                suite.sweep_list(self.INDEX, top)
+            with mock.patch.object(suite, "in_oracle", lambda: self.fail("checked after the oracle")), \
+                    self.assertRaises(SystemExit):
+                suite.cmd_lock_sweep(argparse.Namespace(top=top))
+
+    def test_an_index_with_no_reverse_dependency_is_refused(self):
+        with self.assertRaises(SystemExit):
+            suite.sweep_list("Package: a\nVersion: 1", 5)
+
+    def test_a_failed_write_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sweep.tsv")
+            with open(path, "w") as f:
+                f.write("old\n")
+            with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            with mock.patch("os.chmod", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64)}, {})
+            self.assertEqual(os.listdir(d), ["sweep.tsv"])
+            with open(path) as f:
+                self.assertEqual(f.read(), "old\n")
+            suite.write_sweep(path, 1, 2, "s", {"a": ("1", "0" * 64), "b": ("2", "1" * 64)}, {"b": "x"})
+            self.assertEqual(os.listdir(d), ["sweep.tsv"])
+            with open(path) as f:
+                text = f.read()
+            self.assertIn("#   b: x\n# snapshot: s\na\t1\t" + "0" * 64 + "\n", text)
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o644")
+
+    def test_the_suite_s_fetch_retries_a_cut_transfer(self):
+        # (one retry loop, pkglib.download's: http.client.IncompleteRead is
+        # not an OSError)
+        import http.client
+        calls = []
+
+        class Body:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise http.client.IncompleteRead(b"", 10)
+                return b"data"
+        with mock.patch("urllib.request.urlopen", lambda req, timeout: Body()), mock.patch("time.sleep"):
+            self.assertEqual(suite.fetch("http://x/PACKAGES.gz"), b"data")
+        self.assertEqual(len(calls), 2)
+
     def test_the_most_depended_on_and_their_hard_dependencies(self):
         # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c
         fields, cut, want = suite.sweep_list(self.INDEX, 1)
