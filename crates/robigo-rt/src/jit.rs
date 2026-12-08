@@ -393,13 +393,36 @@ pub(crate) fn count_unrouted(cx: &Cx, site: &'static str) {
     debug_assert!(false, "robigo: an unrouted V2 compile ({site}) under ROBIGO_RT_COMPILER=auto");
 }
 
+/// The script path passed to this process (the first non-option argument, or
+/// the argument after `--`), for diagnostic reports.
+pub(crate) fn script_arg() -> std::ffi::OsString {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        let b = a.as_encoded_bytes();
+        if b == b"--args" {
+            return std::ffi::OsString::new();
+        }
+        if b == b"-e" || b == b"-f" {
+            let _ = args.next();
+            continue;
+        }
+        if b == b"--" {
+            return args.next().unwrap_or_default();
+        }
+        if !b.starts_with(b"-") {
+            return a;
+        }
+    }
+    std::ffi::OsString::new()
+}
+
 /// A line of `ROBIGO_JIT_HANDOFF_REPORT`'s file, when it is set: the script
-/// (the process's first argument) and `what`, tab-separated, appended in
-/// one write.
+/// (the process's first non-option argument) and `what`, tab-separated,
+/// appended in one write.
 fn report_line(s: &Stats, what: &str) {
     if let Some(path) = &s.report {
         use std::io::Write;
-        let script = std::env::args_os().nth(1).unwrap_or_default();
+        let script = script_arg();
         let mut line = script.as_encoded_bytes().to_vec();
         line.push(b'\t');
         line.extend_from_slice(what.as_bytes());

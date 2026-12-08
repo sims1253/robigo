@@ -99,41 +99,99 @@ pub const ML_NEGINF: f64 = f64::NEG_INFINITY;
 // in nmath/cospi.c otherwise. robigo does the same at run time, so one
 // binary runs on any glibc and matches GNU R built for that system.
 
-#[allow(unsafe_code)] // looks up functions of the C library by name
+#[allow(unsafe_code)] // looks up functions of the C math library by name
 mod c23 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     use std::ffi::CStr;
     use std::sync::OnceLock;
 
     /// `double f(double)`: these functions accept every double.
     pub type F = extern "C" fn(f64) -> f64;
 
-    #[cfg(target_os = "linux")]
-    fn lookup(name: &CStr) -> Option<F> {
+    /// Closed set of C23 `double f(double)` symbols looked up in `libm.so.6`.
+    #[derive(Clone, Copy)]
+    pub enum Sym {
+        Sinpi,
+        Cospi,
+        Tanpi,
+        Atanpi,
+    }
+
+    impl Sym {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        const fn name(self) -> &'static CStr {
+            match self {
+                Self::Sinpi => c"sinpi",
+                Self::Cospi => c"cospi",
+                Self::Tanpi => c"tanpi",
+                Self::Atanpi => c"atanpi",
+            }
+        }
+
+        fn cell(self) -> &'static OnceLock<Option<F>> {
+            static SINPI: OnceLock<Option<F>> = OnceLock::new();
+            static COSPI: OnceLock<Option<F>> = OnceLock::new();
+            static TANPI: OnceLock<Option<F>> = OnceLock::new();
+            static ATANPI: OnceLock<Option<F>> = OnceLock::new();
+            match self {
+                Self::Sinpi => &SINPI,
+                Self::Cospi => &COSPI,
+                Self::Tanpi => &TANPI,
+                Self::Atanpi => &ATANPI,
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn libm_handle() -> *mut std::ffi::c_void {
+        use std::ffi::{c_char, c_int, c_void};
+        // glibc <bits/dlfcn.h>: RTLD_LAZY = 0x1, RTLD_NOLOAD = 0x4, RTLD_LOCAL = 0.
+        const RTLD_LAZY: c_int = 0x1;
+        const RTLD_NOLOAD: c_int = 0x4;
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        }
+        // Retained for the process lifetime (never `dlclose`d) so resolved
+        // function pointers remain valid. `libm.so.6` is already linked via
+        // `mod libm`; `RTLD_NOLOAD` avoids loading any new library, and using
+        // `libm.so.6`'s handle avoids resolving an unrelated export from the
+        // host executable or an `RTLD_GLOBAL` DSO.
+        static LIBM: OnceLock<usize> = OnceLock::new();
+        *LIBM.get_or_init(|| {
+            // SAFETY: NUL-terminated SONAME and valid glibc `dlopen` flags;
+            // the returned handle is either null or retained for `'static`.
+            let h = unsafe { dlopen(c"libm.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
+            h as usize
+        }) as *mut c_void
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn lookup(sym: Sym) -> Option<F> {
         use std::ffi::{c_char, c_void};
         unsafe extern "C" {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
-        // RTLD_DEFAULT is the null handle on glibc.
-        // SAFETY: dlsym with a NUL-terminated name; a non-null result is the
-        // address of the C library's `double f(double)`.
-        let p = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
-        // SAFETY: as above; `F` is that signature.
+        let handle = libm_handle();
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is the retained `libm.so.6` handle and `sym.name()`
+        // is a NUL-terminated C23 math symbol from the closed `Sym` set.
+        let p = unsafe { dlsym(handle, sym.name().as_ptr()) };
+        // SAFETY: `sym` is restricted to glibc `libm.so.6`'s C23
+        // `double(double)` functions, which match `F`'s ABI and accept every
+        // `f64`.
         (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, F>(p) })
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn lookup(_: &CStr) -> Option<F> {
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    fn lookup(_: Sym) -> Option<F> {
         None
     }
 
-    pub fn get(cell: &OnceLock<Option<F>>, name: &CStr) -> Option<F> {
-        *cell.get_or_init(|| lookup(name))
+    pub fn get(sym: Sym) -> Option<F> {
+        *sym.cell().get_or_init(|| lookup(sym))
     }
-
-    pub static SINPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static COSPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static TANPI: OnceLock<Option<F>> = OnceLock::new();
-    pub static ATANPI: OnceLock<Option<F>> = OnceLock::new();
 }
 
 #[allow(unsafe_code)] // an `extern` block; its functions are all `safe`
@@ -154,7 +212,7 @@ mod libm {
 /// `sin(pi * x)`: the C library's `sinpi`, else GNU R's.
 #[inline]
 pub fn sinpi(x: f64) -> f64 {
-    match c23::get(&c23::SINPI, c"sinpi") {
+    match c23::get(c23::Sym::Sinpi) {
         Some(f) => f(x),
         None => r_sinpi(x),
     }
@@ -163,7 +221,7 @@ pub fn sinpi(x: f64) -> f64 {
 /// `cos(pi * x)`: the C library's `cospi`, else GNU R's.
 #[inline]
 pub fn cospi(x: f64) -> f64 {
-    match c23::get(&c23::COSPI, c"cospi") {
+    match c23::get(c23::Sym::Cospi) {
         Some(f) => f(x),
         None => r_cospi(x),
     }
@@ -172,7 +230,7 @@ pub fn cospi(x: f64) -> f64 {
 /// `tan(pi * x)`: the C library's `tanpi`, else GNU R's `Rtanpi`.
 #[inline]
 pub fn tanpi(x: f64) -> f64 {
-    match c23::get(&c23::TANPI, c"tanpi") {
+    match c23::get(c23::Sym::Tanpi) {
         Some(f) => f(x),
         None => r_tanpi(x),
     }
@@ -182,7 +240,7 @@ pub fn tanpi(x: f64) -> f64 {
 /// computes without it.
 #[inline]
 pub fn atanpi(x: f64) -> f64 {
-    match c23::get(&c23::ATANPI, c"atanpi") {
+    match c23::get(c23::Sym::Atanpi) {
         Some(f) => f(x),
         None => x.atan() / std::f64::consts::PI,
     }

@@ -48,12 +48,13 @@ fn fakes() -> &'static (PathBuf, PathBuf, PathBuf, PathBuf) {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cat = write("cat", "#!/bin/sh\nexec cat \"$1\"\n");
+        let cat = write("cat", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\nexec cat \"$1\"\n");
         let stub = write("stub", "#!/bin/sh\necho 'robigo-rt: the G3 runtime is not implemented yet' >&2\nexit 1\n");
-        let slow = write("slow", "#!/bin/sh\nsleep 1\nexec cat \"$1\"\n");
+        let slow = write("slow", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\nsleep 1\nexec cat \"$1\"\n");
         // `cat`, noting each case's path as it starts in a log beside
         // itself (`order_log`): one test uses it
-        let order = write("order", "#!/bin/sh\necho \"$1\" >> \"$0.log\"\nexec cat \"$1\"\n");
+        let order =
+            write("order", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho \"$1\" >> \"$0.log\"\nexec cat \"$1\"\n");
         (cat, stub, slow, order)
     })
 }
@@ -521,7 +522,10 @@ fn a_cases_slot_is_released_when_its_process_ends() {
     let fake = f.root().join("lingering-fake");
     std::fs::write(
         &fake,
-        format!("#!/bin/sh\necho \"$1 start $(date +%s.%N)\" >> {}\necho 1\nsleep 3 &\n", log.display()),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho \"$1 start $(date +%s.%N)\" >> {}\necho 1\nsleep 3 &\n",
+            log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -582,7 +586,7 @@ fn stamping_fake(root: &Path, log: &Path, secs: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let fake = root.join(format!("stamp-fake-{secs}"));
     let body = format!(
-        "#!/bin/sh\necho \"$1 start $(date +%s.%N)\" >> {log}\nsleep {secs}\necho \"$1 end $(date +%s.%N)\" >> {log}\nexec cat \"$1\"\n",
+        "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho \"$1 start $(date +%s.%N)\" >> {log}\nsleep {secs}\necho \"$1 end $(date +%s.%N)\" >> {log}\nexec cat \"$1\"\n",
         log = log.display()
     );
     std::fs::write(&fake, body).unwrap();
@@ -693,7 +697,7 @@ fn a_cases_clock_starts_when_it_takes_its_slot() {
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\necho \"$1 start $(date +%s.%N)\" >> {log}\nsleep {secs}\nexec cat \"$1\"\n",
+                "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho \"$1 start $(date +%s.%N)\" >> {log}\nsleep {secs}\nexec cat \"$1\"\n",
                 log = log.display()
             ),
         )
@@ -1058,7 +1062,7 @@ fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
     let fake = f.root().join("unwritten-fake");
     std::fs::write(
         &fake,
-        "#!/bin/sh\necho 'robigo: bc crosscheck: record lost: cannot write the report /x (Permission denied) nor \
+        "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho 'robigo: bc crosscheck: record lost: cannot write the report /x (Permission denied) nor \
          /x.lost (Permission denied)' >&2\nexec cat \"$1\"\n",
     )
     .unwrap();
@@ -1080,7 +1084,7 @@ fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
     let lost_made = f.root().join("lost-made-fake");
     std::fs::write(
         &lost_made,
-        "#!/bin/sh\necho 'robigo: bc crosscheck: cannot write the report /x: Permission denied' >&2\nexec cat \"$1\"\n",
+        "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho 'robigo: bc crosscheck: cannot write the report /x: Permission denied' >&2\nexec cat \"$1\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&lost_made, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -944,14 +944,21 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     let started = match crate::boot::start(cx, home.path(), o) {
         Ok(s) => s,
         Err(e) => {
+            robigo_rt::report_translation_cache();
             eprintln!("{bin_name}: stage 0: {e}");
             return 2;
         }
     };
     match started {
         crate::boot::Started::Ready => {}
-        crate::boot::Started::Halt => halt(cx),
-        crate::boot::Started::Suicide => suicide(cx),
+        crate::boot::Started::Halt => {
+            robigo_rt::report_translation_cache();
+            halt(cx);
+        }
+        crate::boot::Started::Suicide => {
+            robigo_rt::report_translation_cache();
+            suicide(cx);
+        }
     }
     // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1) runs .Last; after an
     // error, check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0) does not

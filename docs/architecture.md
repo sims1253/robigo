@@ -166,15 +166,19 @@ ENVSXP              slot frames (inline fixed-slot arrays with stamps and
   `robigo-heap-derive`, `robigo-rtbuiltins`, and `robigo-rtapi::stats_kernels`
   (including all 15 ported Fortran files from `stats`) contain zero `unsafe`.
 - **Deny (`#![deny(unsafe_code)]`):** `robigo-numerics`, `robigo-collate-data`,
-  `robigo-rtcore`, `robigo-rt`, and `robigo-cli` deny `unsafe_code` at the
-  crate root, so every use must name itself with `#[allow(unsafe_code)]` on a
-  module or statement and state the reason (`rg -n 'allow\(unsafe_code\)' crates`
-  is the complete inventory):
-  - `robigo-numerics`: x87 assembly (`ldouble.rs`, `ldmath.rs`) and `dlsym`
-    lookups of glibc `long double` functions.
+  `robigo-conformance`, `robigo-rtcore`, `robigo-rt`, and `robigo-cli` deny
+  `unsafe_code` at the crate root, so every use must name itself with
+  `#[allow(unsafe_code)]` on a module or statement and state the reason
+  (`rg -n 'allow\([^)]*unsafe_code' crates` is the complete inventory):
+  - `robigo-numerics`: x87 assembly (`ldouble.rs`, `ldmath.rs`) and `libm.so.6`
+    `dlsym` lookups of glibc C23 `*pi` functions (`sinpi`, `cospi`, `tanpi`,
+    `atanpi`) from a closed symbol set.
   - `robigo-collate-data`: ICU4X generated data payloads built over
     datagen-validated bytes (`ZeroVec::from_bytes_unchecked`, ...), confined
-    to one module.
+    to one module, with `icu_*` and `zerovec` pinned to their minor versions
+    and `data/SHA256SUMS` checked by unit tests.
+  - `robigo-conformance`: POSIX `pre_exec` (`SIG_DFL` for `SIGINT` in child
+    processes) and `libc::getuid()` when checking slot-pool directory ownership.
   - `robigo-rtcore`: the audited safe facade over `robigo-heap` so that
     `robigo-rtbuiltins` can forbid `unsafe`. Includes `RCNTXT` records
     (`context.rs`, `native.rs`, chunked arena in `records.rs`), per-isolate C
@@ -201,6 +205,12 @@ ENVSXP              slot frames (inline fixed-slot arrays with stamps and
     low end; hot accessors, variadic functions, and `R_UnwindProtect` live in
     C (`src/api.c`) over robigo's generated layout header (`robigo_layout.h`),
     so no Rust frame is ever in a C segment.
+
+**Supported targets:** `x86_64-unknown-linux-gnu` is the primary CI-gated
+target (x87 `long double`, Cranelift Tier 1 JIT, naked C-API entry stubs,
+glibc `dlsym`). `aarch64` (Linux and macOS) and `wasm32` are scoped in G5;
+target-specific `unsafe` blocks are gated behind `#[cfg(...)]` with portable
+fallbacks where implemented.
 
 Every `unsafe` block has a `// SAFETY:` comment giving the reason, not a
 restatement (`clippy::undocumented_unsafe_blocks`), and every `unsafe fn` a

@@ -15,6 +15,44 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export LANGUAGE=en LC_ALL=C.UTF-8 TZ=UTC R_DEFAULT_PACKAGES=NULL
+# Ambient R start-up variables cleared before calling Rscript (must match
+# `STARTUP_VARS` in crates/robigo-conformance/src/lib.rs; checked by
+# scripts/test-rt-ci.py). Note: unlike the container path (`oracle-run.sh`),
+# a host-built oracle on PATH is clean only through this list.
+STARTUP_VARS=(
+  R_HOME
+  R_ENVIRON
+  R_ENVIRON_USER
+  R_PROFILE
+  R_PROFILE_USER
+  R_LIBS
+  R_LIBS_USER
+  R_LIBS_SITE
+  R_DEFAULT_PACKAGES
+  R_SCRIPT_DEFAULT_PACKAGES
+  R_HISTFILE
+  R_HISTSIZE
+  R_KEEP_PKG_SOURCE
+  R_DEFAULT_SAVE_VERSION
+  R_DEFAULT_SERIALIZE_VERSION
+  R_TRANSLATIONS
+  R_BATCH
+  R_TESTS
+  R_JIT_STRATEGY
+  R_ENABLE_JIT
+  R_MIN_JIT_SCORE
+  R_DISABLE_BYTECODE
+  R_COMPILE_PKGS
+  _R_COMPILE_PKGS_
+  R_COMPILER_OPTIMIZE
+  R_COMPILER_SUPPRESS_ALL
+  R_COMPILER_SUPPRESS_UNDEFINED
+  R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR
+)
+unset_startup=()
+for v in "${STARTUP_VARS[@]}"; do
+  unset_startup+=(-u "$v")
+done
 # The pinned versions (scripts/oracle-versions): `gated`, the old runtime's,
 # whose recordings sit beside each script, and `rt`, robigo-rt's, the only
 # one that records tests/rt.
@@ -27,7 +65,7 @@ fi
 # Only that version is the oracle: another would silently record its own
 # behaviour. scripts/build-oracle.sh builds one if the system's differs.
 # Ask the interpreter. The last line: R warns on stdout about a stale R_HOME.
-version=$(Rscript --vanilla -e 'cat(format(getRversion()))' 2>/dev/null | tail -1)
+version=$(env "${unset_startup[@]}" R_DEFAULT_PACKAGES=NULL Rscript --vanilla -e 'cat(format(getRversion()))' 2>/dev/null | tail -1)
 if [ "$version" != "$want" ]; then
   echo "error: Rscript runs R ${version:-(none found)}, not $want; see scripts/build-oracle.sh" >&2
   exit 1
@@ -97,7 +135,7 @@ for f in "${files[@]}"; do
   base="${f%.R}"
   out=$(target "$f")
   mkdir -p "$(dirname "$out")"
-  tz_env=(env -u TZDIR)
+  tz_env=(env "${unset_startup[@]}" -u TZDIR R_DEFAULT_PACKAGES=NULL)
   if [ -f "$base.tzdir" ]; then
     IFS= read -r tzdir < "$base.tzdir"
     tzdir=$(cd "$(dirname "$f")/$tzdir" && pwd -P) || exit 1

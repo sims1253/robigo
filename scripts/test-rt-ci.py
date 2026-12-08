@@ -641,6 +641,29 @@ class RtCi(unittest.TestCase):
             copies = sorted(modes & set(re.findall(r'env_remove\("([A-Z_0-9]+)"\)', src)))
             self.assertEqual(copies, [], f"{f}: removes modes by hand (db_tree::without_modes drops them)")
 
+    def test_startup_vars_match_between_conformance_and_recorder(self):
+        # #1106: robigo-conformance::STARTUP_VARS and scripts/regen-expected.sh's
+        # STARTUP_VARS stay identical, and cover every entry of db_tree::USER_VARS.
+        import re
+        conf = (HERE.parent / "crates" / "robigo-conformance" / "src" / "lib.rs").read_text()
+        conf_block = re.search(r"pub const STARTUP_VARS: &\[&str\] = &\[(.*?)\];", conf, re.S)
+        self.assertIsNotNone(conf_block, "robigo-conformance: missing STARTUP_VARS")
+        conf_vars = re.findall(r'"([A-Z_0-9]+)"', conf_block.group(1))
+        self.assertTrue(conf_vars, "robigo-conformance: empty STARTUP_VARS")
+
+        regen = (HERE / "regen-expected.sh").read_text()
+        regen_block = re.search(r"STARTUP_VARS=\((.*?)\)", regen, re.S)
+        self.assertIsNotNone(regen_block, "regen-expected.sh: missing STARTUP_VARS")
+        regen_vars = re.findall(r"[A-Z_][A-Z_0-9]+", regen_block.group(1))
+        self.assertEqual(conf_vars, regen_vars, "STARTUP_VARS drifted between robigo-conformance and regen-expected.sh")
+
+        db_tree = (HERE.parent / "crates" / "robigo-rtapi" / "tests" / "common" / "db_tree.rs").read_text()
+        user_block = re.search(r"pub const USER_VARS: &\[&str\] = &\[(.*?)\];", db_tree, re.S)
+        self.assertIsNotNone(user_block, "db_tree.rs: missing USER_VARS")
+        user_vars = set(re.findall(r'"([A-Z_0-9]+)"', user_block.group(1)))
+        missing = sorted(user_vars - set(conf_vars))
+        self.assertEqual(missing, [], f"USER_VARS missing from STARTUP_VARS: {missing}")
+
     def test_every_step_that_can_boot_rdb_has_its_binarys_tree_before_it(self):
         # base's database tree is written by one binary (rt-home-db.sh's
         # stamp names it); a step that runs the release binary with no boot
