@@ -169,10 +169,10 @@ ENVSXP              slot frames (inline fixed-slot arrays with stamps and
   `robigo-conformance`, `robigo-rtcore`, `robigo-rt`, and `robigo-cli` deny
   `unsafe_code` at the crate root, so every use must name itself with
   `#[allow(unsafe_code)]` on a module or statement and state the reason
-  (`rg -n 'allow\(unsafe_code\)' crates` is the complete inventory):
-  - `robigo-numerics`: x87 assembly (`ldouble.rs`, `ldmath.rs`) and `dlsym`
-    lookups of glibc C23 `*pi` functions (`sinpi`, `cospi`, `tanpi`, `atanpi`)
-    from a closed symbol set.
+  (`rg -n 'allow\([^)]*unsafe_code' crates` is the complete inventory):
+  - `robigo-numerics`: x87 assembly (`ldouble.rs`, `ldmath.rs`) and `libm.so.6`
+    `dlsym` lookups of glibc C23 `*pi` functions (`sinpi`, `cospi`, `tanpi`,
+    `atanpi`) from a closed symbol set.
   - `robigo-collate-data`: ICU4X generated data payloads built over
     datagen-validated bytes (`ZeroVec::from_bytes_unchecked`, ...), confined
     to one module, with `icu_*` and `zerovec` pinned to their minor versions
