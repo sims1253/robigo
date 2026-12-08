@@ -16,7 +16,8 @@ between them is the engine's.
 A library lives in `<cache>/lib/<engine>-<key>`. The key hashes the pins and
 what an install depends on besides the runtime's behaviour: for GNU R the
 oracle's definition, for robigo the R_HOME tree's headers, export list,
-`Makeconf` and the install tooling (`Engine.inputs`). A tree that changes
+`Makeconf` and the install tooling (`Engine.inputs`), and the install
+recipe (`RECIPE`). A tree that changes
 none of them reuses the library; anything that does gets a new one. Every
 outcome is final for its key: an install that failed is not retried (the
 same inputs fail the same way) unless `build(retry=True)`, except a failed
@@ -56,6 +57,11 @@ LOAD_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_LOAD_TIMEOUT", 120))
 ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "R_LIBS_USER": "", "R_LIBS_SITE": "",
        "NOT_CRAN": "true"}
 FAILED = ("install-failed", "timeout", "dependency-failed")
+# The install recipe: the command, ENV and the order Library.build runs
+# installs in. Part of every library's key; bump it when any of them changes
+# (an edit elsewhere in this file, such as the cause normalizer, rebuilds
+# nothing).
+RECIPE = 1
 
 
 class Pin:
@@ -90,7 +96,7 @@ class Engine:
         self.name, self.r, self.inputs, self.env = name, r, list(inputs), dict(env or {})
 
     def key(self):
-        h = hashlib.sha256(self.name.encode() + b"\0")
+        h = hashlib.sha256(f"{self.name}\0{RECIPE}\0".encode())
         for path in self.inputs:
             for f in _files(path):
                 h.update(os.path.relpath(f, ROOT).encode() + b"\0")
@@ -102,7 +108,7 @@ class Engine:
 def gnur(inputs=()):
     """GNU R on PATH (the oracle's environment). `inputs`: what defines that
     environment (the image's definition)."""
-    return Engine("gnur", "R", [os.path.join(ROOT, "scripts", "pkglib.py"), *inputs])
+    return Engine("gnur", "R", list(inputs))
 
 
 # robigo's install inputs: the headers and Makeconf its R_HOME tree is made
@@ -111,7 +117,7 @@ def gnur(inputs=()):
 # that make the tree and run the install.
 ROBIGO_INPUTS = ("crates/robigo-rtapi/include", "crates/robigo-rtcore/include",
                  "crates/robigo-rtapi/rtapi-exports.ver", "scripts/rt-home.sh", "scripts/rt-home-db.sh",
-                 "scripts/r-tarballs.sha256", "scripts/pkglib.py")
+                 "scripts/r-tarballs.sha256")
 
 
 def robigo(binary):

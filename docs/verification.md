@@ -578,8 +578,8 @@ library is cached under a key that hashes the pins and what an install
 depends on besides the runtime's behaviour: for robigo, the headers
 (`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`), the
 export list (`rtapi-exports.ver`), `scripts/rt-home.sh` (its `Makeconf` and
-`bin/R`), `scripts/rt-home-db.sh` and `pkglib.py` itself
-(`package-suite.py key`). A pull request that changes none of those
+`bin/R`), `scripts/rt-home-db.sh` and the install recipe
+(`pkglib.RECIPE`; `package-suite.py key`). A pull request that changes none of those
 restores main's library and builds nothing; the nightly builds it from
 nothing. Each package's outcome is kept in the library
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
