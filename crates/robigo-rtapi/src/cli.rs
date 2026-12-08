@@ -779,14 +779,19 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             crate::renviron::process_user_renviron();
         }
     }
-    let src = if !exprs.is_empty() {
+    enum ScriptInput {
+        Bytes(Vec<u8>),
+        File(std::fs::File),
+        Stdin,
+    }
+    let script_input = if !exprs.is_empty() {
         // R -e: the expressions, one per line
         let mut s = Vec::new();
         for e in exprs {
             s.extend_from_slice(&e);
             s.push(b'\n');
         }
-        s
+        ScriptInput::Bytes(s)
     } else if stdin {
         // non-interactive R needs the save action named, which a FILE
         // implies (`if (ifp && ...) SaveAction = SA_NOSAVE`) and stdin does
@@ -798,13 +803,14 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             return 2;
         }
         // the console input is stdin, read as the session goes (below)
-        Vec::new()
+        ScriptInput::Stdin
     } else {
         // (a start with neither -e nor a FILE reads stdin: the console
-        // branch above made it `stdin`)
+        // branch above made it `stdin`). Open the file here (matching GNU R's
+        // Rf_initialize_R) and stream it once the session begins (#1087).
         let f = file.expect("robigo: a start with no -e and no FILE is the console's");
-        match std::fs::read(&f) {
-            Ok(s) => s,
+        match std::fs::File::open(&f) {
+            Ok(file) => ScriptInput::File(file),
             Err(e) => {
                 // R: unix/system.c:Rf_initialize_R, R_INIT_TREAT_F's
                 // R_Suicide (to stdout this early)
@@ -891,6 +897,8 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
         eprintln!("{bin_name}: {e}");
         return 2;
     }
+    // R: main.c:setup_Rmainloop installs SIGINT before startup R code runs (#1086)
+    install_sigint();
     let o = crate::boot::Opts {
         site_file: st.site_file,
         init_file: st.init_file,
@@ -909,15 +917,13 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
         crate::boot::Started::Halt => halt(cx),
         crate::boot::Started::Suicide => suicide(cx),
     }
-    // the isolate's console is the process's stdout and stderr
-    install_sigint();
     // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1) runs .Last; after an
     // error, check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0) does not
     // (end_Rmainloop's newline unless R_NoEcho, then .Last: run_session)
-    let mut ok = if stdin {
-        run_session(cx, &mut robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new()))
-    } else {
-        run_session(cx, &mut robigo_rt::repl::Input::Bytes(&src))
+    let mut ok = match script_input {
+        ScriptInput::Stdin => run_session(cx, &mut robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new())),
+        ScriptInput::Bytes(src) => run_session(cx, &mut robigo_rt::repl::Input::Bytes(&src)),
+        ScriptInput::File(file) => run_session(cx, &mut robigo_rt::repl::Input::File(Some(file))),
     };
     // the translation cache's writer (scripts/rt-home-db.sh): every closure
     // of base's and the compiler's databases translated, then the files

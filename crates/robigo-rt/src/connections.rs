@@ -1263,17 +1263,13 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8local
 
 /// `con->open(con)`: false with the warning GNU R gives.
 fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> OpenResult {
+    // R: connections.c:file_open/gzfile_open/text_open/etc.: reset con->save on open (#1094).
+    c.c.save = crate::rconn::NO_SAVE;
     let r = match c.imp {
         Imp::Std => Ok(()),
         // text_open: nothing saved
-        Imp::Text(_) => {
-            c.c.save = crate::rconn::NO_SAVE;
-            return Ok(());
-        }
-        Imp::OutText(_) => {
-            c.c.save = crate::rconn::NO_SAVE;
-            return Ok(());
-        }
+        Imp::Text(_) => return Ok(()),
+        Imp::OutText(_) => return Ok(()),
         Imp::Raw(_) => return Ok(()),
         Imp::File(_) => file_open(c, temp_dir),
         Imp::Fifo(_) => fifo_open(c),
@@ -4401,6 +4397,42 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
     if !c.canread() {
         return Err("cannot read from this connection".into());
     }
+    if c.text() {
+        // R: serialize.c:InCharConn: text-mode unserialize reads through
+        // Rconn_fgetc (CR look-ahead, and R_EOF (-1) becomes 0xFF) (#1091).
+        let ours = our_fgetc(cx);
+        for dst in buf.iter_mut() {
+            loop {
+                match conn_fgetc(c, ours) {
+                    Ok(v) => {
+                        *dst = v as u8;
+                        break;
+                    }
+                    Err(FgetcErr::Warn(m)) => held.push(Held::WarnOwned(m)),
+                    Err(FgetcErr::Msg(m)) => return Err(m),
+                    Err(FgetcErr::Need) => {
+                        if !c.c.buff.is_null() {
+                            match buff_fill_held(c, held, allow_intr) {
+                                Ok(0) => c.ready = Some(R_EOF),
+                                Ok(_) => {}
+                                Err(e) if e.raw_os_error().is_none() => return Err(e.to_string()),
+                                Err(_) => return Err("error reading from the connection".into()),
+                            }
+                        } else {
+                            let mut one = [0u8; 1];
+                            match conn_read_raw_held(c, &mut one, 0, held, allow_intr) {
+                                Ok(0) => c.ready = Some(R_EOF),
+                                Ok(_) => c.ready = Some(one[0] as c_int),
+                                Err(e) if e.raw_os_error().is_none() => return Err(e.to_string()),
+                                Err(_) => return Err("error reading from the connection".into()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     if !c.c.buff.is_null() {
         let mut k = 0;
         while k < buf.len() {
@@ -5508,27 +5540,24 @@ fn new_file(desc: &[u8], mode: &str, raw: bool) -> Conn {
     c
 }
 
-// R: connections.c:newgzfile
+// R: connections.c:newgzfile (init_con leaves text = TRUE until gzfile_open; #1092)
 fn new_gzfile(desc: &[u8], mode: &str, compress: u32) -> Conn {
     let mut c = Conn::new("gzfile", desc, mode, Imp::Gz(GzFile { compress, io: None }));
     c.set_canseek(true);
-    c.set_text(!mode.contains('b'));
     c
 }
 
-// R: connections.c:newbzfile
+// R: connections.c:newbzfile (init_con leaves text = TRUE until bzfile_open; #1092)
 fn new_bzfile(desc: &[u8], mode: &str, compress: u32) -> Conn {
     let mut c = Conn::new("bzfile", desc, mode, Imp::Bz(BzFile { compress, io: None }));
     c.set_canseek(false);
-    c.set_text(!mode.contains('b'));
     c
 }
 
-// R: connections.c:newxzfile
+// R: connections.c:newxzfile (init_con leaves text = TRUE until xzfile_open; #1092)
 fn new_xzfile(desc: &[u8], mode: &str, compress: i32, alone: bool) -> Conn {
     let mut c = Conn::new("xzfile", desc, mode, Imp::Xz(XzFile { compress, alone, io: None }));
     c.set_canseek(false);
-    c.set_text(!mode.contains('b'));
     c
 }
 

@@ -248,7 +248,11 @@ fn decode_version(packed: i32) -> (i32, i32, i32) {
 /// `R_Unserialize(stream)`: the object, written to `out`.
 // R: serialize.c:R_Unserialize
 pub(super) fn unserialize(cx: &mut Cx, inp: InStream, hook: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
-    unserialize_at::<false>(cx, inp, hook, None, 0, out)
+    let (init_depth, depth) = crate::prims::state(cx).read_item_depth.get();
+    if init_depth < 0 {
+        return unserialize_at::<true>(cx, inp, hook, None, init_depth, depth, out);
+    }
+    unserialize_at::<false>(cx, inp, hook, None, 0, 0, out)
 }
 
 /// [`unserialize`] of a lazy-load database's record, with the translation
@@ -270,16 +274,23 @@ pub(super) fn unserialize_keyed(
     // records are memory and take the reader with no sync points; inlined
     // here rather than through `unserialize_at`, whose extra call the
     // lazy-load path paid at every value)
+    let (init_depth, depth) = crate::prims::state(cx).read_item_depth.get();
+    if init_depth < 0 {
+        if inp.is_conn() {
+            return unserialize_with::<true, true>(cx, inp, hook, tkey, init_depth, depth, out);
+        }
+        return unserialize_with::<true, false>(cx, inp, hook, tkey, init_depth, depth, out);
+    }
     if inp.is_conn() {
-        unserialize_with::<false, true>(cx, inp, hook, tkey, 0, out)
+        unserialize_with::<false, true>(cx, inp, hook, tkey, 0, 0, out)
     } else {
-        unserialize_with::<false, false>(cx, inp, hook, tkey, 0, out)
+        unserialize_with::<false, false>(cx, inp, hook, tkey, 0, 0, out)
     }
 }
 
 /// The reader's entry: [`unserialize_keyed`] with `R_InitReadItemDepth =
-/// R_ReadItemDepth = init_depth` (`loadFromConn2`'s `-verbose`; `V` when
-/// that is below 0, the reader that prints).
+/// init_depth` and `R_ReadItemDepth = depth` (`loadFromConn2`'s `-verbose`;
+/// `V` when `init_depth` is below 0, the reader that prints).
 // R: serialize.c:R_Unserialize, saveload.c:do_loadFromConn2
 pub(super) fn unserialize_at<const V: bool>(
     cx: &mut Cx,
@@ -287,12 +298,13 @@ pub(super) fn unserialize_at<const V: bool>(
     hook: Option<Root<'_>>,
     tkey: Option<crate::tcache::RecordKey>,
     init_depth: i32,
+    depth: i32,
     out: Out<'_>,
 ) -> RResult<()> {
     if inp.is_conn() {
-        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, out).map(|_| ())
+        unserialize_with::<V, true>(cx, inp, hook, tkey, init_depth, depth, out).map(|_| ())
     } else {
-        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, out).map(|_| ())
+        unserialize_with::<V, false>(cx, inp, hook, tkey, init_depth, depth, out).map(|_| ())
     }
 }
 
@@ -306,6 +318,7 @@ fn unserialize_with<const V: bool, const C: bool>(
     hook: Option<Root<'_>>,
     tkey: Option<crate::tcache::RecordKey>,
     init_depth: i32,
+    depth: i32,
     out: Out<'_>,
 ) -> RResult<bool> {
     cx.scope(|cx, s| {
@@ -317,7 +330,7 @@ fn unserialize_with<const V: bool, const C: bool>(
             refs: refs_root,
             nrefs: 0,
             hook,
-            depth: init_depth,
+            depth,
             init_depth,
             lastname: b"<unknown>".to_vec(),
             native: Vec::new(),
@@ -370,6 +383,9 @@ fn unserialize_with<const V: bool, const C: bool>(
         })();
         if C {
             rd.inp.return_buffered(cx);
+        }
+        if V && res.is_err() {
+            crate::prims::state(cx).read_item_depth.set((init_depth, rd.depth));
         }
         res
     })
@@ -632,9 +648,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     #[inline]
     fn read_deeper(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         self.depth += 1;
-        let v = self.read_item(cx);
+        let v = self.read_item(cx)?;
         self.depth -= 1;
-        v
+        Ok(v)
     }
 
     // R: serialize.c:GetReadRef
@@ -969,9 +985,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 }
             }
             self.depth += 1;
-            let v = self.read_item_recursive(cx, flags);
+            let v = self.read_item_recursive(cx, flags)?;
             self.depth -= 1;
-            let v = v?;
             // SAFETY: rooted cell, just-read value.
             unsafe { last.bind(cx).sexp().set_cdr(v) };
             Ok(first.bind(cx).sexp())
@@ -2111,9 +2126,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             let a = if hasattr {
                 self.depth += 1;
-                let a = self.read_item(cx);
+                let a = self.read_item(cx)?;
                 self.depth -= 1;
-                a?
+                a
             } else {
                 nil
             };
@@ -2291,48 +2306,33 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                             // SAFETY: the rooted list, `i` in range, the rooted cell.
                             unsafe { reps.bind(cx).sexp().set_elt(i, cur_root.bind(cx).sexp()) };
                         }
+                        self.depth += 1;
                         if hasattr {
-                            self.depth += 1;
-                            let a = self.read_item(cx);
-                            self.depth -= 1;
-                            let a = a?;
+                            let a = self.read_item(cx)?;
                             // SAFETY: the rooted cell, `a` just read.
                             unsafe { cur_root.bind(cx).sexp().set_attrib(a) };
                         }
                         self.sync(cx)?;
                         let tag_flags = self.int(cx)?;
                         if tag_flags != NILVALUE_SXP {
-                            self.depth += 1;
                             let tag = if (tag_flags & 0xff) == REFSXP && (tag_flags >> 8) != 0 {
-                                self.get_read_ref(cx, tag_flags >> 8)
+                                self.get_read_ref(cx, tag_flags >> 8)?
                             } else {
-                                self.read_item_recursive(cx, tag_flags)
+                                self.read_item_recursive(cx, tag_flags)?
                             };
-                            self.depth -= 1;
-                            let tag = tag?;
                             // SAFETY: as above.
                             unsafe { cur_root.bind(cx).sexp().set_tag(tag) };
                         }
+                        self.depth -= 1;
                         let a = self.int(cx)?;
                         let car = if a == 0 { self.read_deeper(cx)? } else { self.read_bc_lang(cx, a, reps)? };
                         // SAFETY: the rooted cell, `car` just read.
                         unsafe { cur_root.bind(cx).sexp().set_car(car) };
                         let d = self.int(cx)?;
                         if d == 0 {
-                            self.sync(cx)?;
-                            let d_flags = self.int(cx)?;
-                            if d_flags != NILVALUE_SXP {
-                                self.depth += 1;
-                                let cdr = if (d_flags & 0xff) == REFSXP && (d_flags >> 8) != 0 {
-                                    self.get_read_ref(cx, d_flags >> 8)
-                                } else {
-                                    self.read_item_recursive(cx, d_flags)
-                                };
-                                self.depth -= 1;
-                                let cdr = cdr?;
-                                // SAFETY: the rooted cell, `cdr` just read.
-                                unsafe { cur_root.bind(cx).sexp().set_cdr(cdr) };
-                            }
+                            let cdr = self.read_deeper(cx)?;
+                            // SAFETY: the rooted cell, `cdr` just read.
+                            unsafe { cur_root.bind(cx).sexp().set_cdr(cdr) };
                             break;
                         } else if d == BCREPDEF
                             || d == LANGSXP as i32

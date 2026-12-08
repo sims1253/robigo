@@ -205,12 +205,18 @@ fn load_from_conn2(cx: &mut Cx, args: Args<'_>, _env: Root<'_>, out: Out<'_>, in
         cx.scope(|cx, s| {
             let o = s.out(cx);
             let ans = o.root();
+            // R: saveload.c:2488-2493: R_InitReadItemDepth = R_ReadItemDepth = -verbose,
+            // restored only on normal return (an error longjmps past the restore, #1094).
+            let st_rt = crate::prims::state(cx);
+            let old_depth = st_rt.read_item_depth.replace((-verbose, -verbose));
             if verbose == 0 {
-                read::unserialize_at::<false>(cx, st, None, None, 0, o)?;
+                read::unserialize_at::<false>(cx, st, None, None, 0, 0, o)?;
             } else {
-                read::unserialize_at::<true>(cx, st, None, None, -verbose, o)?;
+                read::unserialize_at::<true>(cx, st, None, None, -verbose, -verbose, o)?;
             }
-            restore_to_env(cx, ans, args.root(1), out)
+            restore_to_env(cx, ans, args.root(1), out)?;
+            crate::prims::state(cx).read_item_depth.set(old_depth);
+            Ok(())
         })
     })();
     if !wasopen {
