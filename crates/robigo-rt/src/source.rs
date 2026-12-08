@@ -170,6 +170,111 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+/// Lightweight incremental scanner tracking whether the lines accumulated for
+/// the current expression in [`parse_conn_demand`] can complete an expression
+/// or hit a delimiter mismatch, so complete expressions stop before reading the
+/// next line while long multi-line expressions stay O(N).
+#[derive(Default)]
+struct ExprScan {
+    quote: u8,
+    escape: bool,
+    in_comment: bool,
+    delims: Vec<u8>,
+    mismatch: bool,
+    last_non_ws: u8,
+}
+
+impl ExprScan {
+    fn reset(&mut self) {
+        self.quote = 0;
+        self.escape = false;
+        self.in_comment = false;
+        self.delims.clear();
+        self.mismatch = false;
+        self.last_non_ws = 0;
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.in_comment {
+                if b == b'\n' {
+                    self.in_comment = false;
+                }
+                continue;
+            }
+            if self.quote != 0 {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == self.quote {
+                    self.quote = 0;
+                    self.last_non_ws = b;
+                }
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => {
+                    self.quote = b;
+                    self.last_non_ws = b;
+                }
+                b'#' => self.in_comment = true,
+                b'(' => {
+                    self.delims.push(b')');
+                    self.last_non_ws = b;
+                }
+                b'[' => {
+                    self.delims.push(b']');
+                    self.last_non_ws = b;
+                }
+                b'{' => {
+                    self.delims.push(b'}');
+                    self.last_non_ws = b;
+                }
+                b')' | b']' | b'}' => {
+                    if self.delims.pop() != Some(b) {
+                        self.mismatch = true;
+                    }
+                    self.last_non_ws = b;
+                }
+                _ if !b.is_ascii_whitespace() => {
+                    self.last_non_ws = b;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn should_check_now(&self) -> bool {
+        if self.mismatch {
+            return true;
+        }
+        if self.quote != 0 || !self.delims.is_empty() {
+            return false;
+        }
+        !matches!(
+            self.last_non_ws,
+            b',' | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'^'
+                | b'='
+                | b'<'
+                | b'>'
+                | b'&'
+                | b'|'
+                | b'~'
+                | b':'
+                | b'$'
+                | b'@'
+                | b'%'
+                | b'!'
+                | b'?'
+        )
+    }
+}
+
 /// Read a connection on demand (line by line through `conn_fgetc`) for
 /// non-file, encoded, or pushed-back connections, stopping as soon as `num`
 /// expressions are complete or a syntax error is reached.
@@ -200,6 +305,7 @@ fn parse_conn_demand(
     let mut n_done = 0usize;
     let mut lines_in_expr = 0usize;
     let mut next_check = 1usize;
+    let mut scan = ExprScan::default();
     loop {
         let at_expr_start = expr_start == src.len();
         match crate::connections::read_line_demand(cx, ifile, stop_semi, at_expr_start, wasopen)? {
@@ -209,13 +315,15 @@ fn parse_conn_demand(
                     raw_all.extend_from_slice(&line.raw);
                     raw_offsets.extend(line.raw_offsets.into_iter().map(|o| base + o));
                 }
+                scan.feed(&line.mapped);
                 src.extend_from_slice(&line.mapped);
                 read = src.len();
                 lines_in_expr += 1;
-                // Exponential check backoff within a single multi-line
-                // expression keeps total incremental parse work O(N) while
-                // checking single-line errors immediately (lines_in_expr == 1).
-                if lines_in_expr < next_check {
+                // Check immediately whenever delimiters balance / mismatch so
+                // complete expressions never read past their closing line, and
+                // use exponential backoff inside long multi-line expressions
+                // to keep total incremental parse work O(N).
+                if !scan.should_check_now() && lines_in_expr < next_check {
                     continue;
                 }
                 let tail = &src[expr_start..];
@@ -243,6 +351,7 @@ fn parse_conn_demand(
                             expr_start = src.len();
                             lines_in_expr = 0;
                             next_check = 1;
+                            scan.reset();
                             if n_done >= limit {
                                 break;
                             }

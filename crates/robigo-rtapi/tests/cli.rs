@@ -886,6 +886,55 @@ stopifnot(identical(suppressWarnings(readChar(c8, 10, useBytes = TRUE)), charact
 stopifnot(identical(readLines(c8), c("abc", "next")))
 close(c8); unlink(f8)
 
+# #1090 (Sol R2 #1): multi-line expression stops at closing line without reading next line
+f9 <- tempfile(fileext = ".gz")
+c9 <- gzfile(f9, "wb"); writeBin(charToRaw("c(\n1,\n)\n2\n"), c9); close(c9)
+raw9 <- readBin(f9, "raw", file.info(f9)$size)
+raw9[length(raw9) - 7L] <- as.raw(bitwXor(as.integer(raw9[length(raw9) - 7L]), 1L))
+writeBin(raw9, f9)
+c9 <- gzfile(f9, "rb")
+warns9 <- character()
+expr9 <- withCallingHandlers(parse(c9, n = 1), warning = function(w) {
+  warns9 <<- c(warns9, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns9) == 0L, length(expr9) == 1L)
+close(c9); unlink(f9)
+
+# #593 (Sol R2 #2): partial binary read does not reorder remaining unread data for readLines
+rc2 <- rawConnection(charToRaw("1 abc def\nnext\n"), "rb")
+stopifnot(grepl("unexpected symbol", tryCatch(parse(rc2, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(rc2, "raw", 1L), charToRaw("d")))
+stopifnot(identical(readLines(rc2), c("ef", "next")))
+stopifnot(identical(readBin(rc2, "raw", 10L), raw(0)))
+close(rc2)
+
+# #593 (Sol R2 #3): binary read after bare-CR parse does not replay saved text lookahead
+f10 <- tempfile(fileext = ".gz")
+c10 <- gzfile(f10, "wb"); writeBin(charToRaw("1\r2\n"), c10); close(c10)
+c10 <- gzfile(f10, "rb")
+stopifnot(identical(as.character(parse(c10, n = 1)), "1"))
+stopifnot(identical(readBin(c10, "raw", 10L), as.raw(0x0a)))
+close(c10); unlink(f10)
+
+# #1090 (Sol R2 #4): mismatched delimiter "(]\n" stops before corrupt gzip CRC with 0 warnings
+f11 <- tempfile(fileext = ".gz")
+c11 <- gzfile(f11, "wb"); writeBin(charToRaw("(]\n"), c11); close(c11)
+raw11 <- readBin(f11, "raw", file.info(f11)$size)
+raw11[length(raw11) - 7L] <- as.raw(bitwXor(as.integer(raw11[length(raw11) - 7L]), 1L))
+writeBin(raw11, f11)
+c11 <- gzfile(f11, "rb")
+warns11 <- character()
+err11 <- tryCatch(
+  withCallingHandlers(parse(c11), warning = function(w) {
+    warns11 <<- c(warns11, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns11) == 0L, grepl("unexpected '\\]'", err11))
+close(c11); unlink(f11)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
