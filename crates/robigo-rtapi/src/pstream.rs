@@ -102,19 +102,20 @@ impl NativeOut for COut {
     // R: serialize.c:OutBytes callers, OutString (ascii: the final '\n' by OutChar)
     fn write(&mut self, cx: &mut Cx, bytes: &[u8]) -> RResult<()> {
         // SAFETY: the caller's stream, valid for the call.
-        let st = unsafe { &*self.0 };
-        let ascii = matches!(st.kind, 1 | 4);
-        if ascii && bytes == b"\n" && st.out_char.is_some() {
+        let (kind, out_char, out_bytes) = unsafe { ((*self.0).kind, (*self.0).out_char, (*self.0).out_bytes) };
+        if matches!(kind, 1 | 4)
+            && bytes == b"\n"
+            && let Some(f) = out_char
+        {
             // the one write GNU R makes by OutChar: a string's end (every
             // other write of a lone '\n' is part of a number's line)
-            let f = st.out_char.unwrap();
             // SAFETY: `f` is `void (*)(R_outpstream_t, int)`.
             unsafe {
                 cx.call_native6(f as *const c_void, [self.0 as usize, b'\n' as usize, 0, 0, 0, 0], 0, Ret6::Word)
             }?;
             return Ok(());
         }
-        let Some(f) = st.out_bytes else {
+        let Some(f) = out_bytes else {
             return Err(not_yet(cx, "R_Serialize to a stream without OutBytes"));
         };
         // (a write of no bytes is a call all the same: OutString's of "")
