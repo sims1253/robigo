@@ -10,6 +10,7 @@ the metric; `scripts/package-suite.py` is the tool.
 | `selection.tsv` | the packages, with the figures that selected them; `framework`, `filter` and `env` mirror each package's own test entry point, and `server` names the local test server its tests talk to | `select`, plus hand edits of those four columns |
 | `rproject.toml`, `rv.lock` | the selection and its Suggests, resolved at one PPM snapshot: the versions of the tree | `lock` |
 | `sources.tsv` | every locked package's source tarball at the snapshot, with its sha256: what both libraries are built from (`rv.lock` carries no checksums) | `lock` |
+| `sweep.tsv` | the load sweep's list (#201): the 250 most depended-on packages at the snapshot and their hard dependencies, with sha256s, less what GNU R does not load (listed with the reason) | `lock-sweep` |
 | `expected/<pkg>.jsonl.gz` | GNU R 4.6.2's outcome of every test file and block, recorded three times | `record`, which runs GNU R only |
 | `passing-rt/<pkg>/<file>/<id>.pass` | the ratchet: one empty marker per block that matches | `run --update`, `absorb` |
 | `passing/`, `smoke/passing/`, `own-passing/` | the historical 4.5.0 ratchets of the old runtime on PPM binaries: kept, never written | |

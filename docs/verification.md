@@ -531,6 +531,7 @@ scripts/package-suite.py run magrittr R6      # some of them
 scripts/package-suite.py show R6 --file 'test-finalizer'   # what differs, ranked
 scripts/package-suite.py sync [--engine gnur]  # the pinned library, built from source
 scripts/package-suite.py install              # robigo's library: installs, loads, causes ranked
+scripts/package-suite.py install --sweep      # the load sweep: the most depended-on packages, triage
 scripts/package-suite.py record [PKG...]      # GNU R, three times
 scripts/package-suite.py smoke                # user scripts, transcript-checked
 scripts/package-suite.py smoke --record       # GNU R: smoke expected transcripts
@@ -593,6 +594,19 @@ final for its key, so a cached failure is not retried. `package-suite.py
 install` loads every installed package in a process of its own and ranks
 the causes of what fails by the packages each blocks, through its
 dependents.
+
+The load sweep (#201) does the same over a wider list, for triage: the 250
+CRAN packages most depended on (Depends, Imports, LinkingTo) at the suite's
+snapshot and their hard dependencies, pinned by sha256 in
+`tests/packages/sweep.tsv` (`package-suite.py lock-sweep`, which leaves out
+what GNU R itself does not install and load in the suite's image, and says
+why). `install --sweep` builds robigo's library of it, loads each package in
+a process of its own, and ranks the causes (`install-failed`, `timeout`,
+`dependency-failed`, `load-error`, `crash`, `load-timeout`) by the packages
+each blocks, transitively. Loaded is not passing: a package passes when its
+tests match GNU R's. `nightly.yml`'s `load-sweep` job runs it on main's CI
+binary of the nightly's commit and publishes the ranked list (artifact
+`load-sweep`, a line per cause in the job summary).
 
 A package robigo cannot install is never unscored: GNU R has it. Its
 blocks count as not run, with the install's cause; a smoke case that needs
