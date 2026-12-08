@@ -26,6 +26,10 @@ use crate::{Sexp, flags, gp};
 /// in VECRECs.
 const NODE_CLASS_SIZE: [usize; 6] = [0, 1, 2, 4, 8, 16];
 
+/// The VECRECs of the largest small class (`NodeClassSize`'s last entry):
+/// a payload up to it takes a power of two of them.
+const LARGEST_SMALL_CLASS: usize = NODE_CLASS_SIZE[NODE_CLASS_SIZE.len() - 1];
+
 // R: Defn.h:R_NSIZE, R_VSIZE (bytes)
 const R_NSIZE: usize = 350_000;
 const R_VSIZE: usize = 67_108_864;
@@ -77,7 +81,7 @@ pub fn vec_cells(t: u8, n: usize) -> usize {
 #[inline(always)]
 pub const fn payload_cells(bytes: usize) -> usize {
     let c = bytes.div_ceil(VSFAC);
-    if c <= NODE_CLASS_SIZE[5] { c.next_power_of_two() } else { c }
+    if c <= LARGEST_SMALL_CLASS { c.next_power_of_two() } else { c }
 }
 
 /// The vector heap a live object takes: what its allocation counted (a
