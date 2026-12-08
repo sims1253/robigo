@@ -2,6 +2,7 @@
 """Unit tests of scripts/packages-markers.py: the nightly's markers pull
 request, against a fake git and gh."""
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -24,9 +25,10 @@ class Fake:
     `open_pr`: the open pull requests' numbers, `title` their title."""
 
     def __init__(self, main, index, bot=None, open_pr=(), create=(0, "https://github.com/o/r/pull/9\n", ""),
-                 title="test(packages): 1 ratchet markers from the nightly package suite"):
+                 title="test(packages): 1 ratchet markers from the nightly package suite", body=None):
         self.main, self.index, self.bot, self.open_pr, self.create = set(main), set(index), bot, open_pr, create
-        self.title = title
+        # (the body the script writes for 1 marker of Propose's run, unless given)
+        self.title, self.body = title, body if body is not None else pm.pr_text(1, "c" * 40, "https://run", False)[1]
         self.calls, self.envs = [], []
 
     def __call__(self, argv, check=True, env=None, redact=str):
@@ -34,9 +36,10 @@ class Fake:
         self.envs.append(env)
         out = ""
         if argv[:2] == ["gh", "api"]:
-            # (the lookup's projection: number, tab, title, as gh prints it)
-            assert argv[-2:] == ["--jq", '.[] | "\\(.number)\\t\\(.title)"'], argv
-            out = "".join(f"{n}\t{self.title}\n" for n in self.open_pr)
+            # (the lookup's projection: a JSON text per pull request, as gh prints @json)
+            assert argv[-2:] == ["--jq", ".[] | {number, title, body} | @json"], argv
+            out = "".join(json.dumps({"number": int(n), "title": self.title, "body": self.body}) + "\n"
+                          for n in self.open_pr)
         elif argv[:2] == ["git", "ls-remote"]:
             out = f"b0b\trefs/heads/{pm.BRANCH}\n" if self.bot is not None else ""
         elif argv[:2] == ["git", "ls-tree"]:
@@ -136,6 +139,17 @@ class Propose(unittest.TestCase):
         edit, = fake.did("gh", "pr", "edit")
         self.assertEqual(edit[edit.index("--title") + 1],
                          "test(packages): 1 ratchet markers from the nightly package suite")
+
+    def test_a_body_citing_an_older_run_is_refreshed_without_a_push(self):
+        # (the same count as last night, nothing new: the title matches, the
+        # body names last night's run)
+        old = pm.pr_text(1, "b" * 40, "https://older-run", False)[1]
+        fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",), body=old)
+        got, _ = self.propose(fake)
+        self.assertEqual(got, "updated")
+        self.assertFalse(fake.did("git", "push"))
+        edit, = fake.did("gh", "pr", "edit")
+        self.assertIn("https://run", edit[edit.index("--body") + 1])
 
     def test_nothing_beyond_main_pushes_nothing(self):
         fake = Fake(main={M + "a/1.pass"}, index={M + "a/1.pass"}, bot={M + "x/1.pass"})

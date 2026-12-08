@@ -13,7 +13,9 @@ then the suite measures commits main's CI has not passed.
 
 It reads main's newest runs, at most PAGES pages of 100 (a binary artifact
 expires 7 days after its upload; a rerun uploads a new one, so the run's
-age does not decide), newest first by creation time. Each needed job counts
+age does not decide), newest first by creation time, and probes at most
+PROBES of the completed ones (each probe is an API call or two: a main red
+for days must not spend the token's hourly budget). Each needed job counts
 as of the latest attempt that ran it: a rerun of another job leaves it as
 it was, and a rerun of it that failed makes the run ineligible.
 
@@ -30,6 +32,10 @@ NEEDS = ("build", "package-gate")
 STALE = datetime.timedelta(days=1)
 PAGES = 3
 PER_PAGE = 100
+# completed runs probed per night: main's busiest days had about 20 pushes
+# (2026-12-05..07), so two such days. The day-old warning reads the listing,
+# not the probes, so it holds whatever the bound.
+PROBES = 40
 TIME = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -57,10 +63,13 @@ def pick(runs, now, jobs, live, bounded=False):
     at its bound, so older runs were not read. A run still going has no
     conclusion to record: the next night takes it."""
     runs = sorted(runs, key=lambda r: r["created_at"], reverse=True)
-    chosen = None
+    chosen, probed = None, 0
     for r in runs:
         if r["status"] != "completed":
             continue
+        if probed == PROBES:
+            break
+        probed += 1
         got = needed(jobs(r["id"]))
         if all(got.get(n) == "success" for n in NEEDS) and live(r["id"]):
             chosen = r
@@ -69,7 +78,8 @@ def pick(runs, now, jobs, live, bounded=False):
     green = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"), None)
     warnings = []
     if chosen is None:
-        warnings.append(f"no run {among} has {' and '.join(NEEDS)} green and its robigo artifact")
+        warnings.append(f"no run {among} has {' and '.join(NEEDS)} green and its robigo artifact "
+                        f"(probed {probed}" + (f", the bound of {PROBES}" if probed == PROBES else "") + ")")
     if green is None:
         warnings.append(f"no fully green ci.yml run {among}")
     else:
@@ -84,8 +94,11 @@ def pick(runs, now, jobs, live, bounded=False):
 def gh(path, jq, paginate=True):
     """A GitHub API list, one JSON value per `jq` output: every page, or
     only `path`'s own."""
-    out = subprocess.run(["gh", "api", *(["--paginate"] if paginate else []), path, "--jq", jq],
-                         check=True, capture_output=True, text=True)
+    cmd = ["gh", "api", *(["--paginate"] if paginate else []), path, "--jq", jq]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode:
+        # (gh's own message, a rate limit say, not a bare CalledProcessError)
+        sys.exit(f"packages-commit: gh api {path} failed ({out.returncode}): {out.stderr.strip()}")
     return [json.loads(x) for x in out.stdout.splitlines() if x.strip()]
 
 

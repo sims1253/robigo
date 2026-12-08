@@ -27,7 +27,11 @@ Track S (`g4-packages`, #1190), branch `track/g4-suite-bot`, base `main`.
   three attempts of both jobs, in both row orders: a commit is eligible
   exactly when both last ran green. It reads
   at most 3 pages of 100 runs, ordered by creation time, and says when it
-  stopped at that bound without finding a commit. A run still in progress
+  stopped at that bound without finding a commit. It probes (jobs, then
+  artifacts) at most 40 completed runs: main's busiest days had about 20
+  pushes (2026-12-05..07), and a main red for days must not spend the
+  token's 1,000 calls an hour; the warning says how many it probed. A
+  failed `gh` exits with gh's own message (a rate limit, say). A run still in progress
   is skipped, not waited for. When main's newest fully green run is more
   than a day old (or none is listed), it writes a `::warning` and a
   summary line.

@@ -91,6 +91,49 @@ class Pick(unittest.TestCase):
         self.assertIn("more than a day", warning)
 
 
+class Probes(unittest.TestCase):
+    """At most PROBES completed runs are probed, and the warning says so."""
+
+    def test_the_probe_bound_holds_and_is_said(self):
+        runs = [run(i, f"{i:040x}", conclusion="failure", hours_ago=i) for i in range(1, 61)]
+        asked = []
+
+        def jobs(i):
+            asked.append(i)
+            return attempt(BUILD_RED)
+        chosen, warning = pc.pick(runs, NOW, jobs, lambda i: True)
+        self.assertIsNone(chosen)
+        self.assertEqual(asked, list(range(1, pc.PROBES + 1)))
+        self.assertIn(f"(probed {pc.PROBES}, the bound of {pc.PROBES})", warning)
+
+    def test_runs_still_going_do_not_count_against_it(self):
+        runs = [run(i, f"{i:040x}", status="in_progress", hours_ago=i) for i in range(1, 51)]
+        runs.append(run(99, "f" * 40, hours_ago=60))
+        chosen, _ = pc.pick(runs, NOW, lambda i: attempt(GREEN), lambda i: True)
+        self.assertEqual(chosen["id"], 99)
+
+    def test_fewer_than_the_bound_says_how_many(self):
+        runs = [run(i, f"{i:040x}", hours_ago=i) for i in (1, 2)]
+        _, warning = pc.pick(runs, NOW, lambda i: attempt(BUILD_RED), lambda i: True)
+        self.assertIn("(probed 2)", warning)
+
+
+class GhFailure(unittest.TestCase):
+    def test_a_failed_gh_says_what_gh_said(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            gh = os.path.join(d, "gh")
+            with open(gh, "w") as f:
+                f.write("#!/bin/sh\necho 'API rate limit exceeded for installation' >&2\nexit 1\n")
+            os.chmod(gh, 0o755)
+            with mock.patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ["PATH"]}), \
+                    self.assertRaises(SystemExit) as e:
+                pc.gh("repos/o/r/actions/runs/1/jobs", ".jobs[]")
+        self.assertIn("API rate limit exceeded for installation", str(e.exception.code))
+        self.assertIn("repos/o/r/actions/runs/1/jobs", str(e.exception.code))
+
+
 class Attempts(unittest.TestCase):
     """A needed job counts as of the latest attempt that ran it."""
 
@@ -170,9 +213,11 @@ class Choose(unittest.TestCase):
         return api, calls
 
     def test_a_usable_run_past_the_first_page_is_found(self):
-        # (120 newer runs with a red build, then one usable, created 9 days
-        # ago and rerun since: its artifact is live, its age does not count)
-        runs = [run(200 - k, f"r{k}", conclusion="failure", hours_ago=k + 1) for k in range(120)]
+        # (120 newer runs, 100 still queued and 20 with a red build, then one
+        # usable, created 9 days ago and rerun since: its artifact is live,
+        # its age does not count; the queued ones cost no probe)
+        runs = [run(200 - k, f"r{k}", status="queued" if k < 100 else "completed", conclusion="failure",
+                    hours_ago=k + 1) for k in range(120)]
         runs.append(run(1, "a", hours_ago=9 * 24))
         jobs = {r["id"]: BUILD_RED for r in runs}
         jobs[1] = GREEN

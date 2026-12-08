@@ -255,6 +255,21 @@ class Entry(unittest.TestCase):
         e["packages"]["ci"] = "success"
         self.assertNotIn("main CI run ended", h.packages_section([e], "https://x"))
 
+    def test_a_re_add_without_a_conclusion_keeps_the_commit_s(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d)
+            history = os.path.join(d, "history.jsonl")
+            h.save(history, [])
+            real = h.commit_meta
+            h.commit_meta = lambda sha, repo: ("2026-12-09", "t")
+            try:
+                for conclusion in ("cancelled", None):
+                    h.cmd_add(argparse.Namespace(history=history, dir=d, commit="abc", run="7", repo="o/r",
+                                                 ci_conclusion=conclusion))
+            finally:
+                h.commit_meta = real
+            self.assertEqual(h.load(history)[0]["packages"]["ci"], "cancelled")
+
     def test_an_earlier_attempt_s_shard_does_not_complete_the_run(self):
         # (a rerun of the workflow measured abc; download-artifact kept the
         # first attempt's shard 2, of another commit, where abc's is missing)

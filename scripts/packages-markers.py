@@ -38,6 +38,7 @@ its base64 forms redacted.
 """
 import argparse
 import base64
+import json
 import os
 import subprocess
 import sys
@@ -126,14 +127,29 @@ def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=
         raise SystemExit(redact(f"packages-markers: {type(e).__name__}: {e}")) from None
 
 
+def pr_text(count, commit, run_url, bot):
+    """The bot pull request's (title, body) for `count` markers, last
+    updated by the run at `run_url` of `commit`."""
+    title = f"test(packages): {count} ratchet markers from the nightly package suite"
+    body = (f"Blocks the nightly package suite matches beyond main's markers: {count} markers, last "
+            f"updated by the run of {commit[:12]} ({run_url}). Rebuilt from main by each nightly, keeping what "
+            f"this pull request already proposed (packages.yml, job `markers`; scripts/packages-markers.py; "
+            f"#489). " +
+            ("Pushed as PACKAGES_BOT_TOKEN's identity: its CI starts by itself." if bot else
+             "The bot pushes with the workflow's token, so this pull request's CI waits for a maintainer: "
+             "\"Approve workflows to run\" below. A PACKAGES_BOT_TOKEN secret would start it by itself."))
+    return title, body
+
+
 def _propose(repo, commit, run_url, bot, run, say, note):
     owner = repo.split("/")[0]
+    # (one JSON text per open pull request: a body has tabs and newlines)
     _, out, _ = run(["gh", "api", f"repos/{repo}/pulls?head={owner}:{BRANCH}&base=main&state=open",
-                     "--jq", '.[] | "\\(.number)\\t\\(.title)"'])
-    titles = dict(x.split("\t", 1) if "\t" in x else (x, "") for x in sorted(lines(out)))
-    if len(titles) > 1:
-        raise SystemExit(f"packages-markers: more than one open pull request from {BRANCH}: {', '.join(titles)}")
-    open_pr = next(iter(titles), None)
+                     "--jq", ".[] | {number, title, body} | @json"])
+    prs = {str(p["number"]): p for p in map(json.loads, sorted(lines(out)))}
+    if len(prs) > 1:
+        raise SystemExit(f"packages-markers: more than one open pull request from {BRANCH}: {', '.join(prs)}")
+    open_pr = next(iter(prs), None)
     _, out, _ = run(["git", "ls-remote", "origin", f"refs/heads/{BRANCH}"])
     remote = out.split()[0] if out.strip() else ""
     _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", MARKERS])
@@ -152,21 +168,16 @@ def _propose(repo, commit, run_url, bot, run, say, note):
     if not total:
         say("no markers beyond main's")
         return "nothing"
-    title = f"test(packages): {len(total)} ratchet markers from the nightly package suite"
-    body = (f"Blocks the nightly package suite matches beyond main's markers: {len(total)} markers, last "
-            f"updated by the run of {commit[:12]} ({run_url}). Rebuilt from main by each nightly, keeping what "
-            f"this pull request already proposed (packages.yml, job `markers`; scripts/packages-markers.py; "
-            f"#489). " +
-            ("Pushed as PACKAGES_BOT_TOKEN's identity: its CI starts by itself." if bot else
-             "The bot pushes with the workflow's token, so this pull request's CI waits for a maintainer: "
-             "\"Approve workflows to run\" below. A PACKAGES_BOT_TOKEN secret would start it by itself."))
+    title, body = pr_text(len(total), commit, run_url, bot)
     approve = ("its CI starts by itself (PACKAGES_BOT_TOKEN)" if bot else
                "its CI waits for a maintainer to select \"Approve workflows to run\" in it")
     if open_pr and not fresh:
-        if titles[open_pr] == title:
+        # (the body names the run: an equal title alone is not current text)
+        if (prs[open_pr]["title"], prs[open_pr]["body"]) == (title, body):
             say(f"nothing new for #{open_pr} ({len(total)} markers proposed)")
             return "unchanged"
-        # (an earlier night pushed and then failed to edit: its text is stale)
+        # (an earlier night pushed and then failed to edit, or a later night
+        # matched nothing new: its text is stale)
         run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
         note(f"updated #{open_pr}'s text: {len(total)} markers, none new; {approve}")
         return "updated"

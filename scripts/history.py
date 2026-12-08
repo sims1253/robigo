@@ -274,6 +274,10 @@ def merge_entry(old, new):
     if "own_packages" in old and "own_packages" in new and old["own_packages"].get("valid") and old["own_packages"].get("complete") \
             and not (new["own_packages"].get("valid") and new["own_packages"].get("complete")):
         out["own_packages"] = old["own_packages"]
+    # the commit's CI conclusion describes the commit, not a measurement: a
+    # re-add without --ci-conclusion keeps it
+    if "ci" in old.get("packages", {}) and "packages" in out and "ci" not in out["packages"]:
+        out["packages"] = {**out["packages"], "ci": old["packages"]["ci"]}
     return out
 
 
