@@ -1,7 +1,7 @@
-# System packages of the suite's oracle: the compilers and headers `R CMD
-# INSTALL` needs, and the shared libraries the pinned binary packages link
-# against (without them sf, units, igraph, gert and V8 fail to load and their
-# tests skip or error under GNU R too).
+# System packages of the suite's oracle: the compilers, and the headers and
+# shared libraries the pinned packages build against from source (`R CMD
+# INSTALL` and `robigo CMD INSTALL` alike; without them sf, s2, units,
+# igraph, gert, fs and V8 fail to install, and their dependents with them).
 build-essential
 ca-certificates
 cmake
@@ -14,19 +14,23 @@ libcurl4-openssl-dev
 libfontconfig1-dev
 libfreetype-dev
 libfribidi-dev
-libgdal36
-libgeos-c1t64
-libgit2-1.9
-libglpk40
+libgdal-dev
+libgeos-dev
+libgit2-dev
+libglpk-dev
 libharfbuzz-dev
+# s2
+libabsl-dev
 libicu-dev
 libjpeg-dev
-libnode115
+libnode-dev
 libpng-dev
-libproj25
+libproj-dev
+libsqlite3-dev
 libssl-dev
 libtiff-dev
-libudunits2-0
+libudunits2-dev
+libuv1-dev
 libwebp-dev
 libxml2-dev
 pkg-config
@@ -35,7 +39,6 @@ python3
 # pinned, since its responses are part of the recorded outcomes
 python3-httpbin=0.10.2+dfsg-2
 util-linux
-# crates/robigo-capi/bench/bench.py runs callgrind in this image
 valgrind
 xz-utils
 zlib1g-dev

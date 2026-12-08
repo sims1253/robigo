@@ -1,0 +1,480 @@
+"""A pinned package library built from source for one engine.
+
+    lib = pkglib.Library(pkglib.robigo(binary), pins, cache)
+    lib.build()                     # R CMD INSTALL / robigo CMD INSTALL, in dependency order
+    lib.path                        # R_LIBS for the runs
+    lib.outcomes()                  # {package: {"state", "cause", "seconds"}}
+    lib.load(names)                 # loadNamespace, each in a process of its own
+    pkglib.rank(lib.triage(loads))  # causes, by the packages each blocks
+
+`pins` are `Pin`s: a package name, its version, where its source tarball is
+and the tarball's sha256. GNU R's library and robigo's are built from the
+same pins with the same command (`CMD INSTALL --library=LIB TARBALL`, the
+default install: staged, byte-compiled, test-loaded), so a difference
+between them is the engine's.
+
+A library lives in `<cache>/lib/<engine>-<key>`. The key hashes the pins and
+what an install depends on besides the runtime's behaviour: for GNU R the
+oracle's definition, for robigo the R_HOME tree's headers, export list,
+`Makeconf` and the install tooling (`Engine.inputs`). A tree that changes
+none of them reuses the library; anything that does gets a new one. Every
+outcome is final for its key: an install that failed is not retried (the
+same inputs fail the same way) unless `build(retry=True)`; a fresh build
+(`fresh=True`) starts from nothing, as the nightly does.
+
+Outcomes (`.pkglib/outcomes.json` in the library, written after every
+package, so an interrupted build resumes):
+  installed          CMD INSTALL exited 0
+  install-failed     it did not; `cause` is the log's first error, normalized
+  timeout            killed after the install time limit
+  dependency-failed  not tried: a hard dependency (Depends, Imports,
+                     LinkingTo) did not install; `cause` names it
+`load()` adds, per package that installed: loaded, load-error, crash, timeout.
+"""
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_PACKAGES = frozenset("base compiler datasets graphics grDevices grid methods parallel splines stats "
+                          "stats4 tcltk tools utils".split())
+HARD = ("Depends", "Imports", "LinkingTo")
+INSTALL_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_INSTALL_TIMEOUT", 3600))
+LOAD_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_LOAD_TIMEOUT", 120))
+# The environment of every install and load, GNU R's and robigo's alike.
+ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "R_LIBS_USER": "", "R_LIBS_SITE": "",
+       "NOT_CRAN": "true"}
+FAILED = ("install-failed", "timeout", "dependency-failed")
+
+
+class Pin:
+    """One package's pinned source: a tarball by URL and sha256, or a
+    source directory (`path`; `sha256` then hashes the whole tree)."""
+
+    def __init__(self, name, version, url, sha256, path=None):
+        self.name, self.version, self.url, self.sha256, self.path = name, version, url, sha256, path
+
+    @classmethod
+    def local(cls, path):
+        """A package source tree of this checkout (the canary)."""
+        fields = parse_description(open(os.path.join(path, "DESCRIPTION"), encoding="utf8").read())
+        h = hashlib.sha256()
+        for f in _files(path):
+            h.update(os.path.relpath(f, path).encode() + b"\0")
+            with open(f, "rb") as fh:
+                h.update(fh.read() + b"\0")
+        return cls(fields["Package"], fields["Version"], None, h.hexdigest(), path=path)
+
+    def ident(self):
+        return f"{self.name}\t{self.version}\t{self.sha256}"
+
+
+class Engine:
+    """How one R builds and loads packages: `r` is its command (`R`, or the
+    robigo binary), `env` what its processes need on top of ENV, and
+    `inputs` the files (or directories) an install's result depends on
+    besides the pins, hashed into the library's key."""
+
+    def __init__(self, name, r, inputs, env=None):
+        self.name, self.r, self.inputs, self.env = name, r, list(inputs), dict(env or {})
+
+    def key(self):
+        h = hashlib.sha256(self.name.encode() + b"\0")
+        for path in self.inputs:
+            for f in _files(path):
+                h.update(os.path.relpath(f, ROOT).encode() + b"\0")
+                with open(f, "rb") as fh:
+                    h.update(hashlib.sha256(fh.read()).digest())
+        return h.hexdigest()
+
+
+def gnur(inputs=()):
+    """GNU R on PATH (the oracle's environment). `inputs`: what defines that
+    environment (the image's definition)."""
+    return Engine("gnur", "R", [os.path.join(ROOT, "scripts", "pkglib.py"), *inputs])
+
+
+# robigo's install inputs: the headers and Makeconf its R_HOME tree is made
+# with (scripts/rt-home.sh writes both, from these headers and GNU R's pinned
+# sources), the symbols its executable exports to packages, and the tools
+# that make the tree and run the install.
+ROBIGO_INPUTS = ("crates/robigo-rtapi/include", "crates/robigo-rtcore/include",
+                 "crates/robigo-rtapi/rtapi-exports.ver", "scripts/rt-home.sh", "scripts/rt-home-db.sh",
+                 "scripts/r-tarballs.sha256", "scripts/pkglib.py")
+
+
+def robigo(binary):
+    """The robigo binary at `binary`, with its R_HOME tree beside its
+    checkout (`.robigo/rt-home-db`, scripts/rt-home-db.sh)."""
+    binary = os.path.abspath(binary)
+    return Engine("robigo", binary, [os.path.join(ROOT, p) for p in ROBIGO_INPUTS],
+                  env={"ROBIGO": binary, "ROBIGO_RT_BIN": binary})
+
+
+def _files(path):
+    if os.path.isdir(path):
+        for d, subdirs, names in sorted(os.walk(path)):
+            subdirs.sort()
+            for n in sorted(names):
+                yield os.path.join(d, n)
+    elif os.path.exists(path):
+        yield path
+    else:
+        raise FileNotFoundError(f"pkglib: library input {path} does not exist")
+
+
+def parse_description(text):
+    f, key = {}, None
+    for line in text.split("\n"):
+        if line[:1] in (" ", "\t") and key:
+            f[key] += " " + line.strip()
+        elif ":" in line:
+            key, v = line.split(":", 1)
+            f[key] = v.strip()
+    return f
+
+
+def depends(fields, which=HARD):
+    """Package names a DESCRIPTION's fields name (no R, no versions)."""
+    out = set()
+    for field in which:
+        for item in fields.get(field, "").split(","):
+            m = re.match(r"\s*([A-Za-z][A-Za-z0-9.]*)", item)
+            if m and m[1] != "R":
+                out.add(m[1])
+    return out
+
+
+def normalize(text):
+    """A message without what differs from run to run or machine to machine."""
+    m = re.sub(r"0x[0-9a-fA-F]+", "0x", text or "")
+    m = re.sub(r"/[\w./+-]*/(Rtmp\w+|tmp\w*|file\w+|00LOCK-[\w.]+|pkgsuite-\w+)\S*", "<tmp>", m)
+    m = re.sub(r"/\S*/(?=[\w.+-]+\.(so|o|c|cc|cpp|h|hpp|R)\b)", "", m)
+    m = re.sub(r"[‘’'\"]", "'", m)
+    return re.sub(r"\s+", " ", m).strip()[:300]
+
+
+def first_error(log, pkg=None):
+    """The cause a failed install or load log shows first, normalized so
+    that the same cause in two packages reads the same."""
+    text = log or ""
+    for pattern, fmt in ((r"undefined symbol: (\S+)", "undefined symbol: {}"),
+                         (r"(robigo: .*? is not implemented yet)", "{}"),
+                         (r"panicked at [^\n]*:\n([^\n]+)", "panic: {}")):
+        m = re.search(pattern, text)
+        if m:
+            return normalize(fmt.format(m[1]))
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"Error\b", line):
+            msg = line
+            if re.match(r"Error in .* :\s*$", line) or line.rstrip().endswith(":"):
+                msg += " " + (lines[i + 1].strip() if i + 1 < len(lines) else "")
+            # the call is the package's own: the message is the cause
+            msg = re.sub(r"^Error in .*? : ", "", msg)
+            msg = re.sub(r"^Error ?: ", "", msg)
+            return _mask_pkg(normalize(msg), pkg)
+    for line in lines:
+        m = re.search(r"\berror: (.*)", line)
+        if m:
+            return _mask_pkg(normalize("compile error: " + m[1]), pkg)
+    for line in lines:
+        if line.startswith("ERROR:"):
+            return _mask_pkg(normalize(line), pkg)
+    tail = [ln for ln in lines if ln.strip()]
+    return _mask_pkg(normalize(tail[-1] if tail else "no output"), pkg)
+
+
+def _mask_pkg(msg, pkg):
+    return re.sub(rf"(?<![\w.]){re.escape(pkg)}(?![\w.])", "<pkg>", msg) if pkg else msg
+
+
+def run_limited(cmd, env, cwd, log, limit):
+    """`cmd` as a process group, killed whole after `limit` seconds;
+    (returncode or None on timeout, seconds)."""
+    start = time.time()
+    with open(log, "wb") as out:
+        p = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            rc = p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            rc = None
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)  # the timeout, or what the step left behind
+        p.wait()
+    return rc, time.time() - start
+
+
+def fetch(url, dest, sha256):
+    """The tarball at `url`, checked against `sha256`, cached at `dest`."""
+    if os.path.exists(dest) and _sha(dest) == sha256:
+        return dest
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "robigo-pkglib"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+            break
+        except OSError:
+            if attempt == 3:
+                raise
+            time.sleep(5 * attempt)
+    tmp = f"{dest}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    got = _sha(tmp)
+    if sha256 and got != sha256:
+        os.remove(tmp)
+        raise ValueError(f"pkglib: {url} has sha256 {got}, pinned {sha256}")
+    os.replace(tmp, dest)
+    return dest
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Library:
+    def __init__(self, engine, pins, cache):
+        self.engine, self.pins, self.cache = engine, dict(pins), cache
+        h = hashlib.sha256(engine.key().encode())
+        for name in sorted(self.pins):
+            h.update(self.pins[name].ident().encode() + b"\n")
+        self.key = h.hexdigest()[:16]
+        self.path = os.path.join(cache, "lib", f"{engine.name}-{self.key}")
+        self._meta = os.path.join(self.path, ".pkglib")
+        self._lock = threading.Lock()
+        self._deps = {}
+
+    # ------------------------------------------------------------- sources
+
+    def tarball(self, name):
+        """The package's source: its tarball, fetched and checked, or its tree."""
+        pin = self.pins[name]
+        if pin.path:
+            return pin.path
+        return fetch(pin.url, os.path.join(self.cache, "src", f"{name}_{pin.version}.tar.gz"), pin.sha256)
+
+    def description(self, name):
+        if self.pins[name].path:
+            with open(os.path.join(self.pins[name].path, "DESCRIPTION"), encoding="utf8") as f:
+                return parse_description(f.read())
+        with tarfile.open(self.tarball(name)) as t:
+            member = t.extractfile(f"{name}/DESCRIPTION")
+            return parse_description(member.read().decode("utf8", "replace"))
+
+    def deps(self, name):
+        """The pinned hard dependencies of `name` (base packages left out)."""
+        if name not in self._deps:
+            self._deps[name] = sorted(d for d in depends(self.description(name)) if d in self.pins)
+        return self._deps[name]
+
+    def closure(self, names=None):
+        """`names` (default every pin) and what they need to install, in
+        dependency order."""
+        order, seen = [], set()
+
+        def visit(n, path=()):
+            if n in seen:
+                return
+            if n in path:
+                raise ValueError(f"pkglib: dependency cycle {' -> '.join(path + (n,))}")
+            for d in self.deps(n):
+                visit(d, path + (n,))
+            seen.add(n)
+            order.append(n)
+
+        for n in sorted(names if names is not None else self.pins):
+            if n not in self.pins:
+                raise KeyError(f"pkglib: {n} is not pinned")
+            visit(n)
+        return order
+
+    # ------------------------------------------------------------ outcomes
+
+    def outcomes(self):
+        try:
+            with open(os.path.join(self._meta, "outcomes.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def _record(self, name, outcome):
+        with self._lock:
+            all_ = self.outcomes()
+            all_[name] = outcome
+            os.makedirs(self._meta, exist_ok=True)
+            tmp = os.path.join(self._meta, f"outcomes.json.{os.getpid()}")
+            with open(tmp, "w") as f:
+                json.dump(all_, f, indent=1, sort_keys=True)
+            os.replace(tmp, os.path.join(self._meta, "outcomes.json"))
+
+    def log(self, name):
+        """The install log of a package that failed (`.pkglib/logs`)."""
+        return os.path.join(self._meta, "logs", f"{name}.log")
+
+    # --------------------------------------------------------------- build
+
+    def env(self):
+        env = dict(os.environ, **ENV, **self.engine.env, R_LIBS=self.path)
+        env.setdefault("MAKEFLAGS", "-j1")
+        env.pop("R_HOME", None)
+        return env
+
+    def build(self, names=None, jobs=1, fresh=False, retry=False, progress=print):
+        """Install `names` (default every pin) and their dependencies; returns
+        {package: outcome} for the closure. Up to `jobs` installs at once,
+        each as soon as its dependencies are in."""
+        if fresh and os.path.isdir(self.path):
+            import shutil
+            shutil.rmtree(self.path)
+        os.makedirs(self.path, exist_ok=True)
+        order = self.closure(names)
+        have = self.outcomes()
+        done = {n: have[n] for n in order if n in have and
+                (have[n]["state"] == "installed" or (not retry and have[n]["state"] in FAILED))
+                and have[n].get("version") == self.pins[n].version}
+        todo = [n for n in order if n not in done]
+        if todo:
+            progress(f"{self.engine.name} library {self.key}: {len(done)} of {len(order)} done, "
+                     f"building {len(todo)} with {jobs} job(s)")
+        running = {}
+        with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
+            while todo or running:
+                for n in list(todo):
+                    deps = self.deps(n)
+                    bad = [d for d in deps if done.get(d, {}).get("state") in FAILED]
+                    if bad:
+                        out = {"state": "dependency-failed", "cause": f"dependency {bad[0]}", "seconds": 0,
+                               "version": self.pins[n].version, "blocked_by": bad}
+                        self._record(n, out)
+                        done[n] = out
+                        todo.remove(n)
+                        progress(f"{n}: dependency-failed ({', '.join(bad)})")
+                    elif all(d in done for d in deps):
+                        running[ex.submit(self._install, n)] = n
+                        todo.remove(n)
+                if not running:
+                    if todo:
+                        raise RuntimeError(f"pkglib: nothing can start: {todo}")
+                    break
+                finished, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in finished:
+                    n = running.pop(fut)
+                    done[n] = fut.result()
+                    o = done[n]
+                    progress(f"{n}: {o['state']} ({o['seconds']:.0f}s)" + (f": {o['cause']}" if o.get("cause") else ""))
+        return {n: done[n] for n in order}
+
+    def _install(self, name):
+        version = self.pins[name].version
+        try:
+            tar = self.tarball(name)
+        except (OSError, ValueError) as e:
+            out = {"state": "install-failed", "cause": normalize(f"fetch: {e}"), "seconds": 0, "version": version}
+            self._record(name, out)
+            return out
+        with tempfile.TemporaryDirectory(prefix="pkglib-") as tmp:
+            log = os.path.join(tmp, "log")
+            env = self.env()
+            env["TMPDIR"] = tmp
+            rc, secs = run_limited([self.engine.r, "CMD", "INSTALL", f"--library={self.path}", tar],
+                                   env, tmp, log, INSTALL_LIMIT)
+            text = open(log, encoding="utf8", errors="replace").read()
+        if rc == 0:
+            out = {"state": "installed", "cause": None, "seconds": round(secs, 1), "version": version}
+        else:
+            state = "timeout" if rc is None else "install-failed"
+            cause = f"install timed out after {INSTALL_LIMIT}s" if rc is None else first_error(text, name)
+            if rc is not None and rc < 0:
+                cause = f"crash (signal {-rc}): {cause}"
+            out = {"state": state, "cause": cause, "seconds": round(secs, 1), "version": version}
+            os.makedirs(os.path.dirname(self.log(name)), exist_ok=True)
+            with open(self.log(name), "w", encoding="utf8") as f:
+                f.write(text[-20000:])
+        self._record(name, out)
+        return out
+
+    # ---------------------------------------------------------------- load
+
+    def load(self, names, jobs=1, limit=LOAD_LIMIT):
+        """`loadNamespace(name)` for each installed package, each in a fresh
+        process: {name: {"state": loaded|load-error|crash|timeout, "cause"}}."""
+        def one(name):
+            with tempfile.TemporaryDirectory(prefix="pkglib-load-") as tmp:
+                log = os.path.join(tmp, "log")
+                env = self.env()
+                env.update(TMPDIR=tmp, HOME=tmp)
+                code = f'invisible(loadNamespace("{name}"))'
+                rc, _ = run_limited([self.engine.r, "--vanilla", "--quiet", "--no-echo", "-e", code],
+                                    env, tmp, log, limit)
+                text = open(log, encoding="utf8", errors="replace").read()
+            if rc == 0:
+                return name, {"state": "loaded", "cause": None}
+            if rc is None:
+                return name, {"state": "timeout", "cause": f"load timed out after {limit}s"}
+            if rc < 0 or rc > 128:
+                return name, {"state": "crash", "cause": f"crash (status {rc}): {first_error(text, name)}"}
+            return name, {"state": "load-error", "cause": first_error(text, name)}
+
+        with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
+            return dict(ex.map(one, names))
+
+    def triage(self, loads=None):
+        """{package: {"state", "cause", "deps"}} over the built closure:
+        the install outcome, or for an installed package its load outcome."""
+        out = {}
+        for n, o in self.outcomes().items():
+            if n not in self.pins:
+                continue
+            row = dict(o)
+            if o["state"] == "installed" and loads and n in loads:
+                row.update(loads[n])
+            row["deps"] = self.deps(n)
+            out[n] = row
+        return out
+
+
+def rank(triage):
+    """Causes ranked by the packages each blocks, itself included and
+    transitively through `dependency-failed`: [(cause, blocked count,
+    [packages that fail with it themselves], [all packages blocked])]."""
+    roots = {}
+
+    def root_causes(n, seen=()):
+        row = triage.get(n)
+        if row is None or n in seen:
+            return set()
+        if row["state"] == "dependency-failed":
+            out = set()
+            for d in row.get("blocked_by") or row.get("deps", []):
+                out |= root_causes(d, seen + (n,))
+            return out
+        if row["state"] in ("installed", "loaded"):
+            return set()
+        return {row["cause"] or row["state"]}
+
+    for n in triage:
+        for c in root_causes(n):
+            roots.setdefault(c, set()).add(n)
+    out = []
+    for cause, blocked in roots.items():
+        own = sorted(n for n in blocked if triage[n]["state"] != "dependency-failed")
+        out.append((cause, len(blocked), own, sorted(blocked)))
+    return sorted(out, key=lambda c: (-c[1], c[0]))
