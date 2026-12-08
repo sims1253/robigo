@@ -90,7 +90,7 @@ impl NumericPolicy {
     /// The error a setting `what` (`ROBIGO_NUMERIC`, `--numeric`) with an
     /// unknown value `v` reports, naming the accepted values.
     pub fn unknown(what: &str, v: &[u8]) -> String {
-        format!("robigo: {what}={:?} is neither \"exact\" nor \"fast\"", String::from_utf8_lossy(v))
+        format!("{what}={:?} is neither \"exact\" nor \"fast\"", String::from_utf8_lossy(v))
     }
 }
 
