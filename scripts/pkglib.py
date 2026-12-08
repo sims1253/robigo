@@ -37,6 +37,7 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -265,6 +266,11 @@ def run_limited(cmd, env, cwd, log, limit):
     return rc, time.time() - start
 
 
+# what a download that failed raises: the mirror (OSError, a transfer cut
+# mid-body), or a tarball that is not the pinned one (ValueError)
+FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
+
+
 def fetch(url, dest, sha256):
     """The tarball at `url`, checked against `sha256`, cached at `dest`."""
     if os.path.exists(dest) and _sha(dest) == sha256:
@@ -276,7 +282,7 @@ def fetch(url, dest, sha256):
             with urllib.request.urlopen(req, timeout=120) as r:
                 data = r.read()
             break
-        except OSError:
+        except (OSError, http.client.HTTPException):  # (a cut transfer: IncompleteRead)
             if attempt == 3:
                 raise
             time.sleep(5 * attempt)
@@ -349,9 +355,11 @@ class Library:
             self._deps[name] = sorted(d for d in depends(self.description(name)) if d in self.pins)
         return self._deps[name]
 
-    def closure(self, names=None):
+    def closure(self, names=None, unfetched=None):
         """`names` (default every pin) and what they need to install, in
-        dependency order."""
+        dependency order. With `unfetched` (a dict), a package whose tarball
+        cannot be fetched goes in it ({name: error}) with no dependencies,
+        instead of raising."""
         order, seen = [], set()
 
         def visit(n, path=()):
@@ -359,7 +367,13 @@ class Library:
                 return
             if n in path:
                 raise ValueError(f"pkglib: dependency cycle {' -> '.join(path + (n,))}")
-            for d in self.deps(n):
+            try:
+                deps = self.deps(n)
+            except FETCH_ERRORS as e:
+                if unfetched is None:
+                    raise
+                unfetched[n], deps = e, []
+            for d in deps:
                 visit(d, path + (n,))
             seen.add(n)
             order.append(n)
@@ -421,7 +435,8 @@ class Library:
         for d in os.listdir(self.path):
             if d.startswith("00LOCK"):
                 shutil.rmtree(os.path.join(self.path, d))
-        order = self.closure(names)
+        unfetched = {}
+        order = self.closure(names, unfetched)
         have = self.outcomes()
         # (a download that failed says nothing about the package: never
         # final; nor is dependency-failed, which the scheduler derives again
@@ -431,6 +446,11 @@ class Library:
                  (have[n]["state"] in ("install-failed", "timeout")
                   and not (have[n]["cause"] or "").startswith("fetch:")))
                 and have[n].get("version") == self.pins[n].version}
+        # (no tarball, no DESCRIPTION: its dependents derive from this outcome)
+        for n, e in unfetched.items():
+            if n not in done:
+                done[n] = self._fetch_failed(n, e)
+                progress(f"{n}: {done[n]['state']}: {done[n]['cause']}")
         todo = [n for n in order if n not in done]
         if todo:
             progress(f"{self.engine.name} library {self.key}: {len(done)} of {len(order)} done, "
@@ -467,14 +487,20 @@ class Library:
                     progress(f"{n}: {o['state']} ({o['seconds']:.0f}s)" + (f": {o['cause']}" if o.get("cause") else ""))
         return {n: done[n] for n in order}
 
+    def _fetch_failed(self, name, error):
+        """The outcome of a package whose tarball could not be fetched: not
+        final, the next build tries the download again."""
+        out = {"state": "install-failed", "cause": normalize(f"fetch: {error}"),
+               "seconds": 0, "version": self.pins[name].version}
+        self._record(name, out)
+        return out
+
     def _install(self, name):
         version = self.pins[name].version
         try:
             tar = self.tarball(name)
-        except (OSError, ValueError) as e:
-            out = {"state": "install-failed", "cause": normalize(f"fetch: {e}"), "seconds": 0, "version": version}
-            self._record(name, out)
-            return out
+        except FETCH_ERRORS as e:
+            return self._fetch_failed(name, e)
         with tempfile.TemporaryDirectory(prefix="pkglib-") as tmp:
             log = os.path.join(tmp, "log")
             env = self.env()

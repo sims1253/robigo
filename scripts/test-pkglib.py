@@ -2,8 +2,12 @@
 """Unit tests of scripts/pkglib.py, with a fake engine: a script that stands
 in for `R CMD INSTALL` and `R -e 'loadNamespace(...)'` and does what marker
 files in each package's source tell it to (FAIL, HANG, LOADFAIL, CRASH)."""
+import http.server
+import io
 import os
 import stat
+import tarfile
+import threading
 import sys
 import tempfile
 import textwrap
@@ -18,6 +22,11 @@ FAKE_R = textwrap.dedent('''\
     a = sys.argv[1:]
     if a[:2] == ["CMD", "INSTALL"]:
         lib, src = a[2].split("=", 1)[1], a[3]
+        if os.path.isfile(src):  # a fetched tarball
+            import tarfile, tempfile
+            t = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+            tarfile.open(src).extractall(t, filter="data")
+            src = os.path.join(t, os.listdir(t)[0])
         name = re.search(r"Package: (\\S+)", open(os.path.join(src, "DESCRIPTION")).read())[1]
         log = os.environ.get("FAKE_R_LOG")
         if log:
@@ -177,6 +186,73 @@ class Build(Fixture):
         out = self.library(pins).build(["b"], progress=lambda m: None)
         self.assertEqual(list(out), ["a", "b"])
         self.assertNotIn("z", self.installs())
+
+
+class Mirror(http.server.BaseHTTPRequestHandler):
+    """Serves `files` ({path: bytes}); a path in `cut` sends a tenth of its
+    body and closes (a mirror that drops the connection mid-transfer)."""
+    files, cut = {}, set()
+
+    def do_GET(self):
+        body = self.files.get(self.path)
+        if body is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body[:len(body) // 10] if self.path in self.cut else body)
+
+    def log_message(self, *args):
+        pass
+
+
+class Download(Fixture):
+    def setUp(self):
+        super().setUp()
+        Mirror.files, Mirror.cut = {}, set()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mirror)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.sleep, pkglib.time.sleep = pkglib.time.sleep, lambda s: None  # (fetch's back-off)
+
+    def tearDown(self):
+        pkglib.time.sleep = self.sleep
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def served(self, name):
+        """A URL pin of a package `pkg` made, its tarball on the mirror."""
+        local = self.pkg(name)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            t.add(local.path, arcname=name)
+        Mirror.files[f"/{name}.tar.gz"] = body = buf.getvalue()
+        import hashlib
+        url = f"http://127.0.0.1:{self.server.server_address[1]}/{name}.tar.gz"
+        return pkglib.Pin(name, "1.0", url, hashlib.sha256(body).hexdigest())
+
+    def test_a_transfer_cut_mid_body_is_a_fetch_outcome_not_a_traceback(self):
+        pin = self.served("a")
+        Mirror.cut.add("/a.tar.gz")
+        out = self.library([pin]).build(progress=lambda m: None)
+        self.assertEqual(out["a"]["state"], "install-failed")
+        self.assertTrue(out["a"]["cause"].startswith("fetch:"), out["a"]["cause"])
+
+    def test_a_dead_pin_fails_alone_and_the_next_build_retries_it(self):
+        x = self.served("x")
+        dead = pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256)
+        pins = [dead, self.pkg("a"), self.pkg("b", ["x"])]
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()},
+                         {"a": "installed", "b": "dependency-failed", "x": "install-failed"})
+        self.assertTrue(out["x"]["cause"].startswith("fetch:"), out["x"]["cause"])
+        # (the mirror is back: same pins, same key, x and b are tried again)
+        Mirror.files["/gone.tar.gz"] = Mirror.files["/x.tar.gz"]
+        out = self.library(pins).build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()},
+                         {"a": "installed", "b": "installed", "x": "installed"})
+        self.assertEqual(sorted(self.installs()), ["a", "b", "x"])
 
 
 class Load(Fixture):
