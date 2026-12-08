@@ -5,6 +5,7 @@
     scripts/package-suite.py lock                    # rv.lock and sources.tsv
     scripts/package-suite.py sync [--engine gnur]    # the pinned library, built from source
     scripts/package-suite.py key [--engine gnur]     # that library's key (what its build depends on)
+    scripts/package-suite.py store --key|--manifest|--prune DAYS  # the engine's package store (CI's cache)
     scripts/package-suite.py record [PKG...]         # GNU R, three times
     scripts/package-suite.py run [PKG...]            # robigo, compare, ratchet
     scripts/package-suite.py absorb RESULT...        # markers from a run's results (CI's)
@@ -705,6 +706,38 @@ def own_source_dir(name, row):
             shutil.rmtree(tmp, ignore_errors=True)
             raise
     return dest
+
+
+def cmd_store(a):
+    eng = engine(a.engine)
+    store = pkglib.Store(os.path.join(CACHE, "store", eng.name))
+    if a.key:
+        print(f"{eng.name}-{eng.store_key()}")
+    elif a.manifest:
+        print(store.manifest())
+    else:
+        if a.prune < 1:
+            die("store --prune needs at least one day")
+        print(f"pruned {store.prune(a.prune)} entr(ies) no build used for {a.prune} days")
+
+
+def cmd_cache_delete(a):
+    """DELETE /repos/{repo}/actions/caches?key=KEY with $GH_TOKEN (the runner
+    images and containers have no gh to rely on)."""
+    import urllib.parse
+    import urllib.request
+    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GH_TOKEN")
+    if not repo or not token:
+        die("cache-delete needs GITHUB_REPOSITORY and GH_TOKEN")
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    req = urllib.request.Request(f"{api}/repos/{repo}/actions/caches?key={urllib.parse.quote(a.key, safe='')}",
+                                 method="DELETE", headers={"Authorization": f"Bearer {token}",
+                                                           "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            print(f"deleted cache entry {a.key} ({r.status})")
+    except OSError as e:
+        die(f"cannot delete cache entry {a.key}: {getattr(e, 'code', '')} {getattr(e, 'reason', e)}")
 
 
 def cmd_sync(a):
@@ -1844,6 +1877,16 @@ def main():
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.set_defaults(fn=lambda a: (in_oracle(), cmd_sync(a)))
+    p = sub.add_parser("store", help="the engine's package store, which CI caches (.github/actions/package-cache)")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--key", action="store_true", help="the store's cache key")
+    what.add_argument("--manifest", action="store_true", help="a hash of its entries and their outcomes")
+    what.add_argument("--prune", type=int, metavar="DAYS", help="drop the entries no build used for DAYS days")
+    p.set_defaults(fn=cmd_store)
+    p = sub.add_parser("cache-delete", help="delete one GitHub Actions cache entry by key (needs actions: write)")
+    p.add_argument("key")
+    p.set_defaults(fn=cmd_cache_delete)
     p = sub.add_parser("key", help="the library's cache key (CI's actions/cache key)")
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.set_defaults(fn=lambda a: print(f"{a.engine}-{library('cran', a.engine).key}"))

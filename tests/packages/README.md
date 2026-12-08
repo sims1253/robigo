@@ -99,11 +99,14 @@ historical 4.5.0 `passing/` is another epoch's and stays untouched.
 ## Libraries
 
 `scripts/package-suite.py sync` builds robigo's library (`--engine gnur`:
-GNU R's) under `~/.cache/robigo-packages/lib/<engine>-<key>`; `install`
-also loads every package and ranks the causes of what fails. The key covers
-the pins and what an install depends on besides the runtime's behaviour
-(`package-suite.py key`), so a library is built once per key: CI restores
-main's, and the nightly builds it from nothing. Locally, robigo must be a
+GNU R's) under `~/.cache/robigo-packages/lib/<engine>-<key>`, a view of the
+engine's store (`store/<engine>`: each package built once, under a key of
+its pin, its dependencies' keys and what an install depends on besides the
+runtime's behaviour); `install` also loads every package and ranks the
+causes of what fails. A build links what the store has, installs only what
+it lacks, and says which (`built N, linked M from the store`). CI restores
+main's store (`package-suite.py store --key`), and the nightly builds every
+package again and reports where that differs from the store. Locally, robigo must be a
 build that runs on Debian trixie's glibc, with its R_HOME tree:
 
 ```sh
