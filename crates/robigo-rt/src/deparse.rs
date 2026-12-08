@@ -808,9 +808,9 @@ impl<'g> State<'g> {
     /// `quotify(name, quote)`: the name if it is syntactic (or empty), else
     /// `EncodeString(name, 0, quote, Rprt_adj_none)`.
     // R: deparse.c:quotify
-    fn quotify(&mut self, name: Char<'_>, quote: u8) {
+    fn quotify(&mut self, name: Char<'_>, quote: u8) -> Result<(), Fail> {
         let b = name.bytes();
-        if b.is_empty() || is_valid_name(b) {
+        if b.is_empty() || robigo_rtbuiltins::character::check_valid_name(self.cx.locale(), b)? {
             self.print(b);
         } else {
             let mut e = Vec::new();
@@ -825,6 +825,7 @@ impl<'g> State<'g> {
             );
             self.print(&e);
         }
+        Ok(())
     }
 
     /// `translateChar(s)`.
@@ -984,9 +985,9 @@ impl<'g> State<'g> {
                     self.print(b"quote(");
                 }
                 if d_opts_in & S_COMPAT != 0 {
-                    self.quotify(name, b'"');
+                    self.quotify(name, b'"')?;
                 } else if self.backtick {
-                    self.quotify(name, b'`');
+                    self.quotify(name, b'`')?;
                 } else {
                     self.print(name.bytes());
                 }
@@ -1321,9 +1322,9 @@ impl<'g> State<'g> {
                     PpKind::Funcall | PpKind::Return => {
                         let name = sym_name(self.cx, op);
                         if self.backtick {
-                            self.quotify(name, b'`');
+                            self.quotify(name, b'`')?;
                         } else {
-                            self.quotify(name, b'"');
+                            self.quotify(name, b'"')?;
                         }
                         self.print(b"(");
                         self.inlist += 1;
@@ -1529,9 +1530,9 @@ impl<'g> State<'g> {
                 // a closure, or unbound in base: a regular call (`::` and
                 // `:::`, the special cases here, are primitives in 4.6.2)
                 if d_opts_in & S_COMPAT != 0 {
-                    self.quotify(sym_name(self.cx, op), b'\'');
+                    self.quotify(sym_name(self.cx, op), b'\'')?;
                 } else {
-                    self.quotify(sym_name(self.cx, op), b'`');
+                    self.quotify(sym_name(self.cx, op), b'`')?;
                 }
                 self.print(b"(");
                 self.args2buff(s0.as_cons().unwrap().cdr(), false, false)?;
@@ -1938,9 +1939,9 @@ impl<'g> State<'g> {
                 if name.bytes() == b"..." {
                     self.print(b"...");
                 } else if self.backtick {
-                    self.quotify(name, b'`');
+                    self.quotify(name, b'`')?;
                 } else {
-                    self.quotify(name, b'"');
+                    self.quotify(name, b'"')?;
                 }
                 if formals {
                     if c.car().sexp() != cx.missing_arg().sexp() {

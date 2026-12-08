@@ -4622,11 +4622,12 @@ pub fn dispatch_special_tagged(
                     rp
                 }
             };
+            let p0_expr = if matches!(s4_rest, S4Rest::Evaled(_)) { x } else { first };
             let p0 = s.out(cx).root();
             let o = p0.reset(cx);
             cx.build(o, |cx| {
-                // SAFETY: rooted promise and environment of this heap.
-                let p = unsafe { crate::args::mk_promise(cx, first.bind(cx).sexp(), rho.bind(cx).sexp())? };
+                // SAFETY: rooted expression/object and environment of this heap.
+                let p = unsafe { crate::args::mk_promise(cx, p0_expr.bind(cx).sexp(), rho.bind(cx).sexp())? };
                 // SAFETY: fresh.
                 Ok(unsafe { Ref::from_sexp(p, cx) })
             })?;
