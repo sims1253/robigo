@@ -19,3 +19,17 @@ test_that("pass: the edition survives an earlier test", {
 })
 test_that("pass: snapshot match", expect_snapshot(cat("matches\n")))
 test_that("fail: snapshot mismatch", expect_snapshot(cat("differs\n")))
+# #214: a failure is recorded and the test goes on; the run is not ended
+test_that("fail: then the test goes on", {
+  expect_equal(1 + 1, 3)
+  expect_true(TRUE)
+})
+# #190: setClass/new inside describe()/it(), new() reached as a promise
+describe("S4 in a test", {
+  it("pass: setClass and new inside it()", {
+    methods::setClass("CanaryS4", slots = c(env = "environment"))
+    on.exit(methods::removeClass("CanaryS4"), add = TRUE)
+    check <- function(x) if (isS4(x[[1]])) stop("S4") else "ok"
+    expect_error(check(list(methods::new("CanaryS4", env = new.env()))), "S4")
+  })
+})

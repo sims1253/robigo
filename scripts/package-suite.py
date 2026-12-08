@@ -142,6 +142,10 @@ CANARY = {
     "pass: the edition survives an earlier test": (1, 0, 0, 0, 0),
     "pass: snapshot match": (1, 0, 0, 0, 0),
     "fail: snapshot mismatch": (0, 1, 0, 0, 0),
+    "fail: then the test goes on": (1, 1, 0, 0, 0),
+    # (describe() reports as a block of its own, with nothing in it)
+    "S4 in a test": (0, 0, 0, 0, 0),
+    "S4 in a test / pass: setClass and new inside it()": (1, 0, 0, 0, 0),
 }
 
 

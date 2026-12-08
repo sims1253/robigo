@@ -60,6 +60,42 @@ source packages" (2), `R_InitInPStream` (2), `R_atof` (2),
 `STRING_IS_SORTED` (2), `GEaddDevice2`, `R_InputHandlers`,
 `R_tryEvalSilent` (1 each). Sent to the foreman, routed to tracks A, R2, R3.
 
+The same tree locally (robigo-packages:4.6.2 in docker, 6 CPUs, tarballs
+cached), robigo binary from the worker (trixie build of 66dee73c7):
+
+| step | result | wall |
+|---|---|---|
+| GNU R library (`sync --engine gnur`) | 221 installed | 13.5 min |
+| GNU R recording (`record`, 3 runs, 20 packages) | 8,694 blocks | 17.4 min |
+| smoke recording | 8 cases, transcripts unchanged from 4.5.0's | 8 s |
+| robigo library (`install`) | 132 install and load | 4.1 min |
+| robigo `run --update` | canary 9/9; 2,797 of 8,694 blocks; 4 of 20 green | 3.0 min |
+| robigo `smoke --update` | 2 of 8 (6 pending on failed installs) | 3 s |
+| `run --ratchet-only` (the gate) | 2,796 of 2,833; 0 regressed | 2.5 min |
+
+Ranked with every failed dependency counted (a dependent names all of its
+blocked dependencies): `Rf_match` 46, lazydata connection 21, Rcpp 15,
+Matrix 9, `GEfromDeviceWidth` 5, `STRING_IS_SORTED` 3, the rest as above.
+Packages at 0 blocks are install failures, scored with their cause:
+ggplot2, Rcpp, dplyr, tibble, RcppEigen, purrr, stringr, tidyr, tidyselect.
+
+One seeded marker was dropped before commit: `cli/test-progress-c/232ab54ab310`
+("c api #1") matched in the seeding run and failed in both runs of the next
+one. Its file compiles C against cli's progress API and crashes under
+robigo in some runs (7 crashed files in one run, 4 in the next), so a single
+match was luck. The markers come from one seeding run; the gate's two-run
+check is what separates flakiness from a regression afterwards.
+
+Libraries built before the key took the image definition and RECIPE 2
+(`R_LIBS_USER`/`R_LIBS_SITE` = `NULL`) were renamed to the new keys, not
+rebuilt: in the suite image the user and site library paths are empty, so
+the change does not alter what was built there.
+
+Canary: 12 tests, adding #214 (a failure, then the test goes on) and #190
+(`setClass`/`new` inside `describe()`/`it()`). Both engines score 12/12;
+`describe()` reports as an empty block of its own and the `it()` block as
+`"S4 in a test / pass: setClass and new inside it()"`.
+
 ## Experiments
 
 - Key over `pkglib.py`'s text: rejected. Any edit of the module (the cause
