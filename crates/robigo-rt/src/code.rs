@@ -221,7 +221,8 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::AndOr2 => reg(i.a) && reg(i.b) && k(i.e),
             Op::MkClosure => reg(i.a) && k(i.e) && k(i.f) && (i.c == 0 || k(i.c)) && (i.b == 0 || k(i.b)),
             Op::Missing => reg(i.a) && k(i.e) && k(i.f),
-            Op::Return | Op::Ret => reg(i.b),
+            Op::Return => reg(i.b) && (i.e == 0 || k(i.e)),
+            Op::Ret => reg(i.b),
             Op::PpCheck => reg(i.b) && k(i.e),
             // (the VM goes on after the region's end, its target)
             Op::Loop => i.a as usize <= nregs && tgt(i.target() + 1),

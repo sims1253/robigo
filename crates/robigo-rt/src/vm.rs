@@ -937,6 +937,20 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     if i.g != 0 {
                         return Err(part_return(cx, act, i.b));
                     }
+                    if v.profile == Profile::Bc && i.e != 0 {
+                        // SAFETY: `i.e` is a verified constant index of `v`.
+                        let call_s = unsafe { v.k(i.e) };
+                        return Err(cx.scope(|cx, s| {
+                            // SAFETY: `call_s` is a live constant of the rooted code object.
+                            let call_r = s.root(cx, unsafe { Ref::from_sexp(call_s, cx) });
+                            cx.find_context_call(
+                                ctxt::BROWSER | ctxt::FUNCTION,
+                                act.root(R_ENV),
+                                Some(act.root(i.b)),
+                                Some(call_r),
+                            )
+                        }));
+                    }
                     // R: eval.c:do_return, findcontext(CTXT_BROWSER | CTXT_FUNCTION, rho, v)
                     return Err(cx.find_context(ctxt::BROWSER | ctxt::FUNCTION, act.root(R_ENV), Some(act.root(i.b))));
                 }

@@ -779,3 +779,79 @@ cat("ALL_1114_OK\n")
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 }
+
+#[test]
+fn c1_complex_assignment_edge_cases_1136() {
+    let script = r#"
+# #1136 (1): `next` from a `for` sequence in an assignment's value inside a
+# loop with no flagged context translates cleanly instead of refusing.
+f1 <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ return(18); repeat { O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+})
+stopifnot(identical(f1(), 18))
+
+f1_live <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  k <- 0L
+  y[[{ repeat { k <- k + 1L; if (k > 2L) return(k); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+})
+stopifnot(identical(f1_live(), 3L))
+
+# #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
+# across vectors, lists, pairlists, and calls.
+for (yinit in list(pairlist(1), quote(a + b), list(1, 2), 1:2)) {
+  f3 <- compiler::cmpfun(function(y) { y[[function() return(45)]] <- 1 })
+  msg <- tryCatch(f3(yinit), error = conditionMessage)
+  stopifnot(identical(msg, "invalid subscript type 'closure'"))
+}
+
+# #1136 (4): active-binding call counts in complex assignments match GNU R
+# (STARTASSIGN routes active bindings through EnsureLocal).
+e4 <- new.env(parent = emptyenv())
+reads <- 0L; writes <- 0L; val <- list(a = 1L)
+makeActiveBinding("x", function(v) {
+  if (missing(v)) { reads <<- reads + 1L; val } else { writes <<- writes + 1L; val <<- v }
+}, e4)
+eval(compiler::compile(quote({ x$a <- 2L; x[["a"]] <- 3L })), envir = e4)
+stopifnot(identical(reads, 4L), identical(writes, 4L))
+
+e4s <- new.env(parent = baseenv())
+r2 <- 0L; w2 <- 0L; val2 <- list(a = 1L)
+makeActiveBinding("shared", function(v) {
+  if (missing(v)) { r2 <<- r2 + 1L; val2 } else { w2 <<- w2 + 1L; val2 <<- v }
+}, e4s)
+f4s <- compiler::cmpfun(function() { shared$a <<- 2L; shared[["a"]] <<- 3L })
+environment(f4s) <- e4s
+f4s()
+stopifnot(identical(r2, 2L), identical(w2, 2L))
+
+cat("ALL_1136_OK\n")
+"#;
+    for mode in ["auto", "always"] {
+        let (out, err, status) =
+            run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[("ROBIGO_RT_COMPILER", mode)]);
+        let out_s = String::from_utf8_lossy(&out);
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(status, 0, "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+        assert!(out_s.contains("ALL_1136_OK"), "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
+    }
+
+    // #1136 (2): top-level RETURNJMP reports `Error in return(i) : ...`
+    for mode in ["auto", "always"] {
+        let (_out, err, status) = run_env(
+            &std::env::temp_dir(),
+            &["--vanilla", "-e", "for (i in 1:2) { eval(quote(1)); return(i) }"],
+            None,
+            &[("ROBIGO_RT_COMPILER", mode)],
+        );
+        let err_s = String::from_utf8_lossy(&err);
+        assert_ne!(status, 0);
+        assert!(
+            err_s.contains("Error in return(i) : no function to return from, jumping to top level"),
+            "mode={mode} stderr={err_s:?}"
+        );
+    }
+}
