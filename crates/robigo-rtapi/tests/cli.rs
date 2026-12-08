@@ -1425,6 +1425,12 @@ close(rc7b)
 rc7c <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0xa9, 0x00)), charToRaw('"\n')), "rb")
 stopifnot(identical(tryCatch(parse(rc7c, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: '<U+00E9>'"))
 close(rc7c)
+rc7d <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('b"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7d, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: 'a\\0b'"))
+close(rc7d)
+rc7e <- rawConnection(c(charToRaw('r"(a'), as.raw(0L), charToRaw('b)"\n')), "rb")
+stopifnot(identical(tryCatch(parse(rc7e, n = 1L, encoding = "UTF-8"), error = conditionMessage), "embedded nul in string: 'a\\0b'"))
+close(rc7e)
 cat("C_LOCALE_OK\n")
 "##;
     let (out2, err2, status2) =

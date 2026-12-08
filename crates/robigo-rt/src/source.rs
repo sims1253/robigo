@@ -329,9 +329,10 @@ fn parse_text(
                         } else {
                             robigo_rtcore::Encoding::Utf8
                         };
-                        // R: printutils.c:EncodeString converts CE_UTF8 in a non-UTF-8
-                        // locale via utf8towcs, which stops at the first NUL byte.
-                        let slice = if enc == robigo_rtcore::Encoding::Utf8 && !cx.locale().utf8 {
+                        // R: envir.c:mkCharLenCE marks ASCII strings CE_NATIVE, while
+                        // printutils.c:EncodeString converts non-ASCII CE_UTF8 in a
+                        // non-UTF-8 locale via utf8towcs, which stops at the first NUL.
+                        let slice = if enc == robigo_rtcore::Encoding::Utf8 && !cx.locale().utf8 && !bytes.is_ascii() {
                             &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
                         } else {
                             bytes.as_slice()
