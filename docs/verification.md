@@ -977,7 +977,7 @@ size classes, the symbol arena and the boot heap's freeze.
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
-   test-scratch, test-rt-bc-mutate, test-readme-claims).
+   test-scratch, test-rt-bc-mutate, test-readme-claims, test-platform-report).
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
@@ -1411,10 +1411,17 @@ markers called out), Rust and Python tests (`scripts/pr-delta.py`).
 **platforms** is an on-demand lane on macOS and arm64 Linux, which `ci.yml`
 does not test: `gh workflow run platforms.yml --ref BRANCH -f
 runner=macos-15 -f packages="robigo-numerics robigo-syntax"` (its default
-crates). The G3 runtime crates do not build there yet: `robigo-rtcore`'s
-`clib` requires Linux with glibc and `robigo-rtapi`'s machine entries
-x86-64 (`compile_error!`s in `crates/robigo-rtcore/src/clib.rs` and
-`crates/robigo-rtapi/src/entry.rs`; `docs/distribution.md`).
+crates). The G3 runtime crates do not build on macOS yet: `robigo-rtcore`'s
+`clib` requires Linux with glibc (`crates/robigo-rtcore/src/clib.rs`;
+`docs/distribution.md`). On a Linux runner `-f suite=full` runs CI's
+checks in one job, in CI's platform (Debian trixie, set up as
+`.github/actions/setup` does): `scripts/rt-ci.py --keep-going` (every step
+to its end), its debug-assertions and release-crate-tests shards, the
+workspace's tests and the corpora in both tiers (`-f parts=...` picks
+some). Its artifact `platform-report-<runner>` holds each part's log and
+`scripts/platform-report.py`'s report: per step the conformance cases
+passing, the failing cases ranked by how many steps they fail in, the
+failing crate tests, and each failing case's diff in a file of its own.
 
 Every job runs in a `debian:trixie` container on GitHub's `ubuntu-24.04`
 runners. In `ci.yml` that container is the CI image,
