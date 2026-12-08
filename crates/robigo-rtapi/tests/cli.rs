@@ -1122,15 +1122,58 @@ rc17 <- rawConnection(charToRaw(paste0("1 %", strrep("a", 8190L), "% 2\n")), "rb
 stopifnot(grepl("input buffer overflow", tryCatch(parse(rc17, n = 1L), error = conditionMessage)))
 close(rc17)
 
-# #1090 (Sol R6 #5): seekable open binary file with options(warn = 2L) leaves tail after warning token unread
+# #1090 (Sol R6 #5 & Sol R7 #2): open binary file warning handler sees exact seek position (4)
 f17 <- tempfile()
 writeBin(charToRaw("1.2L + 3\n4\n"), f17)
 c17 <- file(f17, "rb")
+seen_seek <- NA_real_
+expr17 <- withCallingHandlers(parse(c17, n = 1L), warning = function(w) {
+  seen_seek <<- seek(c17)
+  invokeRestart("muffleWarning")
+})
+stopifnot(identical(seen_seek, 4), identical(eval(expr17), 4.2))
+stopifnot(identical(readBin(c17, "raw", 100L), charToRaw("4\n")))
+close(c17)
+c17b <- file(f17, "rb")
 old_w2 <- options(warn = 2L)
-stopifnot(grepl("integer literal", tryCatch(parse(c17, n = 1L), error = conditionMessage)))
+stopifnot(grepl("integer literal", tryCatch(parse(c17b, n = 1L), error = conditionMessage)))
 options(old_w2)
-stopifnot(identical(readBin(c17, "raw", 100L), charToRaw(" + 3\n4\n")))
-close(c17); unlink(f17)
+stopifnot(identical(readBin(c17b, "raw", 100L), charToRaw(" + 3\n4\n")))
+close(c17b); unlink(f17)
+
+# #1090 (Sol R7 #1): #line10 at col 1 works; inline `1 #line 10 "foo` is an ordinary comment
+rc18 <- rawConnection(charToRaw('#line10 "foo\n)\nbar"\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc18, n = 1L)), 2))
+stopifnot(identical(readBin(rc18, "raw", 100L), charToRaw("3\n")))
+close(rc18)
+
+rc19 <- rawConnection(charToRaw('1 #line 10 "foo\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc19, n = 1L)), 1))
+stopifnot(identical(readBin(rc19, "raw", 100L), charToRaw("2\n3\n")))
+close(rc19)
+
+# #1090 (Sol R7 #3): 0x.p1 is valid (0)
+rc20 <- rawConnection(charToRaw("0x.p1\n2\n"), "rb")
+stopifnot(identical(eval(parse(rc20, n = 1L)), 0))
+stopifnot(identical(readBin(rc20, "raw", 100L), charToRaw("2\n")))
+close(rc20)
+
+# #1090 (Sol R7 #4): malformed UTF-8 inside quotes stops immediately without consuming tail
+rc21 <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0x61)), charToRaw('TAIL"\n3\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc21, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc21, "raw", 100L), charToRaw('TAIL"\n3\n')))
+close(rc21)
+
+# #1090 (Sol R7 #5): 8191-byte ident consumes space before overflow; 1 % + 8190 a + \n reports unexpected input
+rc22 <- rawConnection(charToRaw(paste0(strrep("a", 8191L), " TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc22, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc22, "raw", 100L), charToRaw("TAIL\n")))
+close(rc22)
+
+rc23 <- rawConnection(charToRaw(paste0("1 %", strrep("a", 8190L), "\nTAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc23, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc23, "raw", 100L), charToRaw("TAIL\n")))
+close(rc23)
 
 cat("CONN_593_1090_OK\n")
 "#;

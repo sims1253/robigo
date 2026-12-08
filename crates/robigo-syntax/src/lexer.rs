@@ -1599,19 +1599,29 @@ impl<'a> Lexer<'a> {
                 loop {
                     match self.bytes.get(i) {
                         None => break,
-                        Some(b'%') => {
-                            i += 1;
-                            break;
-                        }
                         Some(b'\n') => {
                             self.pos = i;
                             return Err(self.error_token(start));
                         }
-                        Some(_) => i += 1,
+                        Some(b'%') => {
+                            if i - start >= 8191 {
+                                self.pos = i + 1;
+                                return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                            }
+                            i += 1;
+                            break;
+                        }
+                        Some(_) => {
+                            if i - start >= 8191 {
+                                self.pos = i + 1;
+                                return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                            }
+                            i += 1;
+                        }
                     }
                 }
                 if i - start >= 8191 {
-                    self.pos = start + 8191;
+                    self.pos = i;
                     return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                 }
                 self.pos = i;

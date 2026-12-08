@@ -102,7 +102,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 let is_file = crate::connections::is_file(cx, ifile)?;
                 let has_inconv = crate::connections::has_inconv(cx, ifile)?;
                 let has_pb = crate::connections::has_push_back(cx, ifile)?;
-                if has_inconv || has_pb || !is_file {
+                if wasopen || has_inconv || has_pb || !is_file {
                     let num = if num == i32::MIN { -1 } else { num };
                     return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out);
                 }

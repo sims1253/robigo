@@ -203,6 +203,14 @@ impl<E> ByteFeeder<'_, E> {
             let Some(b) = self.getc_byte()? else {
                 break;
             };
+            if b >= 0x80 {
+                let (bytes, ch) = self.read_utf8_char(b)?;
+                tok.extend_from_slice(&bytes);
+                if ch.is_none() {
+                    return Ok(self.invalid_tok(start, true));
+                }
+                continue;
+            }
             tok.push(b);
             if b == quote {
                 break;
@@ -316,23 +324,32 @@ impl<E> ByteFeeder<'_, E> {
     fn read_special<'a>(&mut self, arena: &'a Arena, start: usize) -> Result<Token<'a>, ParseError> {
         let mut tok = vec![b'%'];
         loop {
-            if tok.len() >= MAX_YYTEXT {
-                return Ok(self.invalid_tok(start, true));
-            }
             match self.getc_byte()? {
+                Some(b'\n') => {
+                    return Ok(self.invalid_tok(start, false));
+                }
                 Some(b'%') => {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     tok.push(b'%');
                     if tok.len() >= MAX_YYTEXT {
                         return Ok(self.invalid_tok(start, true));
                     }
                     break;
                 }
-                Some(b'\n') => {
-                    self.unget_byte(b'\n');
+                Some(b) => {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
+                    tok.push(b);
+                }
+                None => {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     return Ok(self.invalid_tok(start, false));
                 }
-                Some(b) => tok.push(b),
-                None => return Ok(self.invalid_tok(start, false)),
             }
         }
         self.lex_single(arena, &tok, start)
@@ -355,47 +372,63 @@ impl<E> ByteFeeder<'_, E> {
             last = s;
         }
         loop {
-            if tok.len() >= MAX_YYTEXT {
+            if tok.len() > MAX_YYTEXT {
                 return Ok(self.invalid_tok(start, true));
             }
             let Some(c) = self.getc_byte()? else {
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
+                }
                 return self.lex_single(arena, &tok, start);
             };
             if !(c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'x' | b'X' | b'L')) {
                 if c == b'i' {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     tok.push(b'i');
                 } else {
                     self.unget_byte(c);
                 }
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
+                }
                 return self.lex_single(arena, &tok, start);
             }
             if c == b'L' {
+                if tok.len() >= MAX_YYTEXT {
+                    return Ok(self.invalid_tok(start, true));
+                }
                 tok.push(b'L');
                 break;
             }
             if (c == b'x' || c == b'X') && tok.len() == 1 && last == b'0' {
                 tok.push(c);
                 let mut hex_dot = false;
-                let mut hex_digits = 0usize;
+                let mut hex_nd = 0usize;
                 loop {
-                    if tok.len() >= MAX_YYTEXT {
+                    if tok.len() > MAX_YYTEXT {
                         return Ok(self.invalid_tok(start, true));
                     }
                     let Some(h) = self.getc_byte()? else {
+                        if tok.len() >= MAX_YYTEXT {
+                            return Ok(self.invalid_tok(start, true));
+                        }
                         return self.lex_single(arena, &tok, start);
                     };
                     if h.is_ascii_hexdigit() {
-                        hex_digits += 1;
+                        hex_nd += 1;
                         tok.push(h);
                     } else if h == b'.' {
                         if hex_dot {
                             return Ok(self.invalid_tok(start, false));
                         }
                         hex_dot = true;
+                        hex_nd += 1;
                         tok.push(h);
                     } else if h == b'p' || h == b'P' {
                         tok.push(h);
-                        if hex_digits == 0 {
+                        if hex_nd == 0 {
                             return Ok(self.invalid_tok(start, false));
                         }
                         let Some(d) = self.getc_byte()? else {
@@ -514,7 +547,7 @@ impl<E> ByteFeeder<'_, E> {
 
     fn read_ident<'a>(&mut self, arena: &'a Arena, start: usize, mut tok: Vec<u8>) -> Result<Token<'a>, ParseError> {
         loop {
-            if tok.len() >= MAX_YYTEXT {
+            if tok.len() > MAX_YYTEXT {
                 return Ok(self.invalid_tok(start, true));
             }
             let Some(b) = self.getc_byte()? else {
@@ -537,47 +570,37 @@ impl<E> ByteFeeder<'_, E> {
                 break;
             }
         }
+        if tok.len() >= MAX_YYTEXT {
+            return Ok(self.invalid_tok(start, true));
+        }
         self.lex_single(arena, &tok, start)
     }
-    /// Skip a `#` comment, handling `#line <n> "<file>"` directives whose
-    /// quoted filename may span newlines or contain invalid escapes
+
+    /// Skip a `#` comment, handling column-1 `#line <n> "<file>"` directives
+    /// whose quoted filename may span newlines or contain invalid escapes
     /// (`R: gram.y:processLineDirective`).
-    fn skip_comment_or_line_directive<'a>(&mut self, arena: &'a Arena) -> Result<Token<'a>, ParseError> {
-        let mut saw_line = true;
-        for &want in b"line" {
-            match self.getc_byte()? {
-                Some(b'\n') => {
-                    let end = self.cur_offset();
-                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
-                }
-                Some(b) if b == want => {}
-                Some(_) => {
-                    saw_line = false;
-                    break;
-                }
-                None => {
-                    let end = self.cur_offset();
-                    return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+    fn skip_comment_or_line_directive<'a>(&mut self, arena: &'a Arena, at_col1: bool) -> Result<Token<'a>, ParseError> {
+        if at_col1 {
+            let mut saw_line = true;
+            for &want in b"line" {
+                match self.getc_byte()? {
+                    Some(b'\n') => {
+                        let end = self.cur_offset();
+                        return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                    }
+                    Some(b) if b == want => {}
+                    Some(_) => {
+                        saw_line = false;
+                        break;
+                    }
+                    None => {
+                        let end = self.cur_offset();
+                        return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                    }
                 }
             }
-        }
-        if saw_line {
-            // Check for horizontal space after `#line`.
-            let next = match self.getc_byte()? {
-                Some(b' ' | b'\t' | b'\x0c') => Some(true),
-                Some(b'\n') => {
-                    let end = self.cur_offset();
-                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
-                }
-                Some(b) if b >= 0x80 => {
-                    let (bytes, _) = self.read_utf8_char(b)?;
-                    Some(bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]))
-                }
-                Some(_) => Some(false),
-                None => None,
-            };
-            if next == Some(true) {
-                // Skip spaces, then line number, then spaces; if `"`, read quoted filename.
+            if saw_line {
+                // Skip optional horizontal space (GNU R accepts `#line10 "..."` too).
                 let after_ws = loop {
                     match self.getc_byte()? {
                         Some(b' ' | b'\t' | b'\x0c') => continue,
@@ -643,9 +666,6 @@ impl<E> ByteFeeder<'_, E> {
                         Some(_) => {}
                     }
                 }
-            } else if next.is_none() {
-                let end = self.cur_offset();
-                return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
             }
         }
         loop {
@@ -670,7 +690,11 @@ impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
         let first = loop {
             match self.getc_byte()? {
                 Some(b' ' | b'\t' | b'\x0c') => continue,
-                Some(b'#') => return self.skip_comment_or_line_directive(arena),
+                Some(b'#') => {
+                    let hash_off = self.cur_offset().saturating_sub(1);
+                    let at_col1 = hash_off == 0 || self.buf.get(hash_off - 1) == Some(&b'\n');
+                    return self.skip_comment_or_line_directive(arena, at_col1);
+                }
                 Some(b) if b >= 0x80 => {
                     let (bytes, ch) = self.read_utf8_char(b)?;
                     if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
