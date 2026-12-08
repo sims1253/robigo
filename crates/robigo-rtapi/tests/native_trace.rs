@@ -190,10 +190,16 @@ fn output_is_unchanged_by_the_variable() {
         let (on, _) = traced(code);
         for r in [&zero, &on] {
             assert_eq!(r.stdout, off.stdout, "stdout, code {code}");
-            assert_eq!(r.stderr, off.stderr, "stderr, code {code}");
+            assert_eq!(without_gc_report(&r.stderr), without_gc_report(&off.stderr), "stderr, code {code}");
             assert_eq!((r.code, r.signal), (off.code, off.signal), "status, code {code}");
         }
     }
+}
+
+/// `stderr` without `ROBIGO_GC_STATS`'s report (rt-ci's gctorture step sets
+/// it): its collection times differ from run to run.
+fn without_gc_report(stderr: &[u8]) -> Vec<u8> {
+    stderr.split_inclusive(|&b| b == b'\n').filter(|l| !l.starts_with(b"robigo gc: ")).flatten().copied().collect()
 }
 
 /// A named file is appended to; `fd:N` writes to that descriptor (here
