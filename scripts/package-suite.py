@@ -523,12 +523,13 @@ def sync_own():
     die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
 
 
-def setup(a, engine_name):
+def setup(a, engine_name, names=None):
     """(group, selection rows, built library) of a command's group. Named
-    packages build only what their tests need; no names build everything."""
+    packages (`names`, else the command's) build only what their tests need;
+    no names build everything."""
     if getattr(a, "own", False):
         sync_own()
-    names = getattr(a, "packages", None) or ([a.package] if getattr(a, "package", None) else None)
+    names = names or getattr(a, "packages", None) or ([a.package] if getattr(a, "package", None) else None)
     return "cran", selection(), sync(engine_name, names=test_needs(names) if names else None)
 
 
@@ -1182,16 +1183,22 @@ def ratchet_files(pkg, group="cran"):
 
 def cmd_run(a):
     in_oracle()
-    group, sel, built = setup(a, "robigo")
-    lib = built.path
-    kind = "packages"
-    names = a.packages or list(sel)
+    if getattr(a, "own", False):
+        sync_own()
+    group = "cran"
+    names = a.packages or list(selection())
     ratchet_only = a.ratchet_only
     if ratchet_only:
         # an empty shard is not a failure: it has nothing that can regress
         names = [p for p in names if markers(p, group)]
     if a.shard:
         names = shard_of(names, a.shard, group)
+    # a whole run builds everything (its library is the nightly's); a part
+    # of one what its packages' tests need (the canary's testthat at least)
+    whole = not (a.packages or ratchet_only or a.shard)
+    _, sel, built = setup(a, "robigo", names=None if whole else (names or ["testthat"]))
+    lib = built.path
+    kind = "packages"
     check_hosts({p: sel[p] for p in names})
     i, n = (int(x) for x in a.shard.split("/")) if a.shard else (1, 1)
     a.out = a.out or result_path(group)
@@ -1479,10 +1486,12 @@ def cmd_smoke(a):
     if getattr(a, "keep_logs", None):
         os.environ["ROBIGO_PKG_KEEP_LOGS"] = a.keep_logs
     in_oracle()
-    built = sync("gnur" if a.record else "robigo")
+    cases = smoke_cases()
+    needs = sorted({p for name in (a.cases or cases) if name in cases for p in cases[name][1]})
+    built = library("cran", "gnur" if a.record else "robigo")
+    built = sync("gnur" if a.record else "robigo", names=[p for p in needs if p in built.pins])
     lib = built.path
     installed = {n for n, o in built.outcomes().items() if o["state"] == "installed"}
-    cases = smoke_cases()
     names = a.cases or list(cases)
     unknown = [n for n in names if n not in cases]
     if unknown:
