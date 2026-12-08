@@ -642,6 +642,64 @@ pub unsafe fn enter_export<R>(
     r
 }
 
+/// A small vector for C's `allocVector` with no machine entry: the heap's
+/// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when no
+/// safepoint is due (the poll word is clear, so the entry's safepoint would
+/// do nothing), the moving debug collector is off (an object handed to C
+/// is then marked, which the export does) and so is `ROBIGO_RETRY_TORTURE`. None otherwise, with nothing
+/// changed: the caller makes the export's call. The result is C's, as an
+/// export's result is: it never collects, so nothing needs a root.
+///
+/// # Safety
+/// `g` is the thread's block (`robigo_cg`), not null, of an isolate whose
+/// native code runs C on this thread: no capability of it is live (the
+/// native entry that runs the C caller suspended it).
+#[inline(always)]
+pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize) -> Option<Sexp> {
+    // SAFETY: the caller's contract: a live isolate's block, whose
+    // capability is suspended, so this is the only reference into its core
+    // while the call runs (and the core calls nothing of ours).
+    unsafe {
+        if (*g).gc_move.get() != 0 {
+            return None;
+        }
+        let iso = (*g).isolate.cast::<crate::isolate::Isolate>();
+        if (*iso).poll.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return None;
+        }
+        // ROBIGO_RETRY_TORTURE refuses each build's first allocation in
+        // the export's build (`Cx::build_with`): the export makes them all
+        #[cfg(feature = "retry-torture")]
+        if (*iso).retry_torture.get() {
+            return None;
+        }
+        (*iso).core().alloc_vector_quiet(t, n)
+    }
+}
+
+/// GNU R's `ScalarLogical(x)` for C: the isolate's shared `R_FalseValue`,
+/// `R_TrueValue` or `R_LogicalNAValue`, allocating nothing, with no
+/// capability (a leaf: it reads two words), marked as handed to C under the
+/// moving debug collector as an export's result is.
+///
+/// # Safety
+/// As [`alloc_vector_for_c`].
+// R: Rinlinedfuns.h:ScalarLogical
+#[inline(always)]
+pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
+    let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
+    // SAFETY: the caller's contract: a live isolate's block; the values are
+    // rooted by its C API state, never freed, and the mark is sticky
+    // header state.
+    unsafe {
+        let v = (*(*g).isolate.cast::<crate::isolate::Isolate>()).capi_logicals()[i];
+        if (*g).gc_move.get() != 0 {
+            v.mark_seen_by_c();
+        }
+        v
+    }
+}
+
 /// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
 /// `R_ReleaseObject`).
 ///

@@ -66,6 +66,7 @@ typedef void *(*DL_FUNC)(void);
 #define RB_ALTREP ROBIGO_FLAG_ALTREP
 #define RB_EXTDATA ROBIGO_FLAG_EXTDATA
 #define RB_SEEN_BY_C ROBIGO_EXTRA_SEEN_BY_C
+#define RB_OWN_ALTREP ROBIGO_EXTRA_VEC_OWN_ALTREP
 
 #define RB_LAYOUT_ENTRY(name) (unsigned long long) (name),
 const unsigned long long robigo_rtapi_layout[] = { ROBIGO_LAYOUT_TABLE(RB_LAYOUT_ENTRY) };
@@ -212,6 +213,13 @@ void vmaxset(const void *);
 typedef struct R_allocator R_allocator_t;
 #endif
 SEXP robigo_rtapi_scalar_complex(double r, double i);
+/* allocVector's paths (memory.rs): with no machine entry, null when the
+ * export must make the call; the export */
+SEXP robigo_rtapi_alloc_vector_quiet(struct robigo_cglobals *g, SEXPTYPE t, R_xlen_t n);
+SEXP robigo_rtapi_alloc_vector(SEXPTYPE t, R_xlen_t n);
+SEXP robigo_rtapi_scalar_integer(int x);
+SEXP robigo_rtapi_scalar_real(double x);
+SEXP robigo_rtapi_scalar_logical(struct robigo_cglobals *g, int x);
 
 /* ---- types and lengths --------------------------------------------- */
 
@@ -231,12 +239,57 @@ static inline int is_vector_type(int t)
     }
 }
 
-/* LENGTH of a vector (GNU R's CHK2 accepts vectors only) */
-R_xlen_t (XLENGTH)(SEXP x)
+/* robigo-rt's own ALTREP classes (robigo-rtcore's altrep::own), the
+ * compact integer and real sequences: an ALTREP INTSXP or REALSXP with the
+ * OWN_ALTREP extra bit, read here as GNU R's altclasses.c methods read them,
+ * without the class's method table. data1 (CAR) is the info, a standard
+ * REALSXP of (length, first, increment); data2 (CDR) R_NilValue or the
+ * expanded vector. */
+static inline int own_seq(SEXP x)
+{
+    return RB_IS_ALTREP(x) && (RB_EXTRA(x) & RB_OWN_ALTREP);
+}
+
+static inline const double *own_seq_info(SEXP x)
+{
+    return (const double *) ((char *) RB_WORD(x, RB_OFF_CAR) + ROBIGO_VEC_OFF_DATA);
+}
+
+/* GNU R's bounds check lets i == XLENGTH(x) through (check_bounds_elt),
+ * where compact_*_Elt computes the formula one step past the end, or reads
+ * past an expansion's end; here that element is the formula's either way */
+/* R: altclasses.c:compact_intseq_Elt */
+static inline int own_intseq_elt(SEXP x, R_xlen_t i)
+{
+    const double *info = own_seq_info(x);
+    SEXP ex = RB_WORD(x, RB_OFF_CDR);
+    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[0])
+        return ((const int *) RB_DATA(ex))[i];
+    return (int) ((long long) (int) info[1] + (long long) (int) info[2] * i);
+}
+
+/* R: altclasses.c:compact_realseq_Elt */
+static inline double own_realseq_elt(SEXP x, R_xlen_t i)
+{
+    const double *info = own_seq_info(x);
+    SEXP ex = RB_WORD(x, RB_OFF_CDR);
+    if (RB_TYPE(ex) != NILSXP && i < (R_xlen_t) info[0])
+        return ((const double *) RB_DATA(ex))[i];
+    return info[1] + info[2] * (double) i;
+}
+
+/* LENGTH of a vector (GNU R's CHK2 accepts vectors only); a compact
+ * sequence's is its info's (R: altclasses.c:compact_intseq_Length) */
+static inline R_xlen_t xlength(SEXP x)
 {
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return robigo_rtapi_length_slow(x);
+        return own_seq(x) ? (R_xlen_t) own_seq_info(x)[0] : robigo_rtapi_length_slow(x);
     return RB_LEN(x);
+}
+
+R_xlen_t (XLENGTH)(SEXP x)
+{
+    return xlength(x);
 }
 
 int (LENGTH)(SEXP x)
@@ -244,7 +297,7 @@ int (LENGTH)(SEXP x)
     if (x == R_NilValue)
         return 0;
     if (!is_vector_type(RB_TYPE(x)) || RB_IS_ALTREP(x))
-        return (int) robigo_rtapi_length_slow(x);
+        return (int) (own_seq(x) ? (R_xlen_t) own_seq_info(x)[0] : robigo_rtapi_length_slow(x));
     return (int) RB_LEN(x);
 }
 
@@ -374,6 +427,67 @@ void (CLEAR_ATTRIB)(SEXP x)
     UNSET_S4_OBJECT(x);
 }
 
+/* ---- allocation ----------------------------------------------------- */
+
+/* allocVector(type, length): a small vector straight from the heap when its
+ * export would neither collect nor fail (no safepoint due, the moving debug
+ * collector off, a free slot in the current block below the trigger:
+ * robigo_rtapi_alloc_vector_quiet, a leaf), as GNU R's allocVector3 takes a
+ * node of its page's free list; else the export, which collects first when
+ * a collection is due (#1191). Both allocate the same vector. */
+/* R: memory.c:allocVector3 */
+SEXP Rf_allocVector(SEXPTYPE t, R_xlen_t n)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (__builtin_expect(g != NULL, 1)) {
+        SEXP x = robigo_rtapi_alloc_vector_quiet(g, t, n);
+        if (__builtin_expect(x != NULL, 1))
+            return x;
+    }
+    return robigo_rtapi_alloc_vector(t, n);
+}
+
+/* R: Rinlinedfuns.h:ScalarInteger */
+SEXP Rf_ScalarInteger(int v)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (__builtin_expect(g != NULL, 1)) {
+        SEXP x = robigo_rtapi_alloc_vector_quiet(g, INTSXP, 1);
+        if (__builtin_expect(x != NULL, 1)) {
+            ((int *) RB_DATA(x))[0] = v;
+            return x;
+        }
+    }
+    return robigo_rtapi_scalar_integer(v);
+}
+
+/* GNU R's shared R_TrueValue, R_FalseValue or R_LogicalNAValue: a leaf */
+/* R: Rinlinedfuns.h:ScalarLogical */
+SEXP Rf_ScalarLogical(int v)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (__builtin_expect(g == NULL, 0)) {
+        /* (robigo-rtcore's native.rs:no_isolate) */
+        fputs("robigo: a C API function was called on a thread where no isolate runs C code\n", stderr);
+        abort();
+    }
+    return robigo_rtapi_scalar_logical(g, v);
+}
+
+/* R: Rinlinedfuns.h:ScalarReal */
+SEXP Rf_ScalarReal(double v)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (__builtin_expect(g != NULL, 1)) {
+        SEXP x = robigo_rtapi_alloc_vector_quiet(g, REALSXP, 1);
+        if (__builtin_expect(x != NULL, 1)) {
+            ((double *) RB_DATA(x))[0] = v;
+            return x;
+        }
+    }
+    return robigo_rtapi_scalar_real(v);
+}
+
 /* ---- vectors ------------------------------------------------------- */
 
 /* GNU R builds memory.c with CATCH_ZERO_LENGTH_ACCESS (Rinlinedfuns.h): a
@@ -470,10 +584,11 @@ const void *(DATAPTR_OR_NULL)(SEXP x)
     return seen_payload(x, RB_DATA(x));
 }
 
-/* CHECK_BOUNDS_ELT: GNU R's test is i > XLENGTH(x) */
+/* CHECK_BOUNDS_ELT: GNU R's test is i > XLENGTH(x) (inline here: the
+ * exported XLENGTH is not, under -fPIC) */
 static inline void check_bounds_elt(SEXP x, R_xlen_t i)
 {
-    if (i < 0 || i > XLENGTH(x))
+    if (i < 0 || i > xlength(x))
         robigo_rtapi_error("subscript out of bounds");
 }
 
@@ -482,7 +597,9 @@ int (INTEGER_ELT)(SEXP x, R_xlen_t i)
     if (RB_TYPE(x) != INTSXP && RB_TYPE(x) != LGLSXP)
         robigo_rtapi_error("bad INTSXP vector");
     check_bounds_elt(x, i);
-    return RB_IS_ALTREP(x) ? robigo_rtapi_altinteger_elt(x, i) : ((int *) RB_DATA(x))[i];
+    if (!RB_IS_ALTREP(x))
+        return ((int *) RB_DATA(x))[i];
+    return (RB_EXTRA(x) & RB_OWN_ALTREP) ? own_intseq_elt(x, i) : robigo_rtapi_altinteger_elt(x, i);
 }
 
 double (REAL_ELT)(SEXP x, R_xlen_t i)
@@ -490,7 +607,9 @@ double (REAL_ELT)(SEXP x, R_xlen_t i)
     if (RB_TYPE(x) != REALSXP)
         robigo_rtapi_error("bad REALSXP vector");
     check_bounds_elt(x, i);
-    return RB_IS_ALTREP(x) ? robigo_rtapi_altreal_elt(x, i) : ((double *) RB_DATA(x))[i];
+    if (!RB_IS_ALTREP(x))
+        return ((double *) RB_DATA(x))[i];
+    return (RB_EXTRA(x) & RB_OWN_ALTREP) ? own_realseq_elt(x, i) : robigo_rtapi_altreal_elt(x, i);
 }
 
 int (LOGICAL_ELT)(SEXP x, R_xlen_t i)
