@@ -291,11 +291,11 @@ def oracle_run(argv, env=()):
     return subprocess.run(cmd + argv, capture_output=True, text=True)
 
 
-def oracle_lib():
-    """GNU R's library: one per image, so a package built by another GNU R
-    is never reused."""
-    tag = "native" if NATIVE_ORACLE else re.sub(r"[^A-Za-z0-9._-]", "_", ORACLE_IMAGE)
-    return os.path.join(CACHE, "lib-oracle", tag)
+def oracle_lib(oracle):
+    """GNU R's library: one per image (natively, per R version), so a
+    package built by another GNU R is never reused."""
+    tag = f"native-{oracle}" if NATIVE_ORACLE else ORACLE_IMAGE
+    return os.path.join(CACHE, "lib-oracle", re.sub(r"[^A-Za-z0-9._-]", "_", tag))
 
 
 def oracle_install(src, lib):
@@ -317,11 +317,22 @@ def oracle_version():
     return p.stdout.strip()
 
 
+def installed_version(lib, name):
+    """The Version of `name` installed in `lib`, None if it is not."""
+    if not os.path.isfile(os.path.join(lib, name, "Meta", "package.rds")):
+        return None
+    with open(os.path.join(lib, name, "DESCRIPTION"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("Version:"):
+                return line.split(":", 1)[1].strip()
+    return None
+
+
 def install_into(pkg, lib, install):
     """Install `pkg`'s needs, then `pkg`, into `lib` with `install(src, lib)`,
-    each one unless it is there already."""
+    each one unless that version is there already."""
     for name, version in pkg.needs + ((pkg.name, pkg.version),):
-        if not os.path.isfile(os.path.join(lib, name, "Meta", "package.rds")):
+        if installed_version(lib, name) != version:
             src, _ = fetch(name, version)
             install(src, lib)
 
@@ -329,7 +340,9 @@ def install_into(pkg, lib, install):
 def test_argv(r_bin, pkg, tree, lib, path=lambda p: p):
     """The test run's command line for runner `pkg.runner`, by `r_bin`."""
     if pkg.runner == "tinytest":
-        return [r_bin, "--vanilla", "--quiet", "-f", path(TINYTEST), "--args", pkg.name]
+        # the installed copy: the tarball's inst/X is installed as X
+        installed = pkg.tests.removeprefix("inst/")
+        return [r_bin, "--vanilla", "--quiet", "-f", path(TINYTEST), "--args", pkg.name, installed]
     tdir = os.path.join(tree, pkg.tests)
     if not os.path.isdir(tdir):
         die(f"{pkg.name}: no tests directory {pkg.tests} in {tree}")
@@ -345,8 +358,12 @@ class Outcome(NamedTuple):
     files: list   # tinytest runner: one `FILE: ...` line per test file
 
 
-def report(out):
-    """The runner's verdict as an Outcome."""
+def report(out, status=0):
+    """The runner's verdict as an Outcome; a run that did not exit 0 has
+    none, whatever it printed (a crash at shutdown after the summary)."""
+    if status != 0:
+        tail = "\n".join(out.strip().splitlines()[-25:])
+        die(f"the test run exited with status {status}:\n{tail}")
     m = None
     fails, files = [], []
     for line in out.splitlines():
@@ -371,6 +388,11 @@ def rt_lib_dir(pkg):
         sig = f"{pkg.version}\t{pkg.needs}\t{bin_path}\t{st.st_size}:{st.st_mtime_ns}"
     except OSError:
         sig = f"{pkg.version}\t{pkg.needs}\t{bin_path}\tmissing"
+    # the R_HOME tree beside the binary (its headers, Makeconf) by its stamp
+    tree_stamp = os.path.join(os.path.dirname(bin_path), "..", "rt-home-db", ".rt-home-db")
+    if os.path.isfile(tree_stamp):
+        with open(tree_stamp) as f:
+            sig += "\t" + f.read().strip()
     key = hashlib.sha256(sig.encode()).hexdigest()[:12]
     return os.path.join(CACHE, "lib-rt", f"{pkg.name}-{pkg.version}-{key}")
 
@@ -385,7 +407,7 @@ def robigo_test(pkg):
         install_into(pkg, lib, robigo_install)
     env = dict(ENV, R_LIBS=lib, **dict(pkg.env))
     p = run_step("test", test_argv(robigo_bin(), pkg, tree, lib), TEST_TIMEOUT, env=env)
-    return report(p.stdout + p.stderr)
+    return report(p.stdout + p.stderr, p.returncode)
 
 
 def cmd_list(_):
@@ -427,7 +449,8 @@ def show(name, got, note=""):
 
 def cmd_test(a):
     for spec in a.pkgs:
-        got = robigo_test(resolve(spec, a.tests))
+        e = resolve(spec, a.tests)
+        got = robigo_test(e if e.tests else e._replace(tests="tests/testthat"))
         show(spec, got)
         for f in got.fails:
             print(f" - {f}")
@@ -465,7 +488,7 @@ def cmd_record(a):
     exp = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
     specs = a.pkgs or [f"{e.name}@{e.version}" for e in manifest()]
     oracle = oracle_version()
-    lib = oracle_lib()
+    lib = oracle_lib(oracle)
     for spec in specs:
         e = resolve(spec, a.tests)
         if not e.tests:
@@ -474,7 +497,9 @@ def cmd_record(a):
         install_into(e, lib, oracle_install)
         argv = test_argv("R", e, tree, lib, path=oracle_path)
         p = oracle_run(argv, env=(("R_LIBS", oracle_path(lib)),) + e.env)
-        got = report((p.stdout or "") + (p.stderr or ""))
+        got = report((p.stdout or "") + (p.stderr or ""), p.returncode)
+        if got.version != e.version:
+            die(f"{e.name}: GNU R ran version {got.version}, not {e.version}")
         rec = {"version": got.version, "tests": e.tests, "oracle": oracle,
                "passed": got.passed, "failed": got.failed, "failures": got.fails}
         if e.runner != "shim":
@@ -522,8 +547,10 @@ def cmd_run(a):
                 print(ex.output)
             continue
         except SystemExit as ex:
-            bad.append((name, "install failed"))
-            print(f"{name} {version}: FAIL (install)")
+            # an install that failed, or a test run that exited nonzero
+            why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0]
+            bad.append((name, why))
+            print(f"{name} {version}: FAIL ({why})")
             if a.diff:
                 print(ex)
             continue

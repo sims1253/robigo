@@ -1,12 +1,13 @@
 # A package's own tinytest suite, run by the real tinytest.
 #
-#   R --vanilla --quiet -f tinytest.R --args PKG
+#   R --vanilla --quiet -f tinytest.R --args PKG [DIR]
 #
 # The package and tinytest come from R_LIBS, which the caller sets so the
 # R processes the tests start themselves (Rcpp's sourceCpp and
 # `R CMD SHLIB`) find them too. Does what tinytest::test_package() does
 # (attach PKG, then run_test_dir() on its installed tests with
-# at_home = FALSE), but one file at a time, and prints what
+# at_home = FALSE) on its installed tests directory DIR (default
+# "tinytest"), but one file at a time, and prints what
 # scripts/cran-gate.py compares with GNU R's recording:
 #
 #   PKG VERSION: N expectations passed, M failed
@@ -17,14 +18,13 @@
 # next file still runs (run_test_dir() would stop the whole suite there).
 args <- commandArgs(TRUE)
 pkg <- args[1]
-dir <- system.file("tinytest", package = pkg)
-if (!nzchar(dir)) stop("no tinytest directory installed for ", pkg)
+sub <- if (length(args) >= 2) args[2] else "tinytest"
+dir <- system.file(sub, package = pkg)
+if (!nzchar(dir)) stop("no ", sub, " directory installed for ", pkg)
 # byte order, so the order does not depend on the collation
 files <- sort(list.files(dir, pattern = "^test.*\\.[rR]$"), method = "radix")
 library(pkg, character.only = TRUE)
-# as run_test_dir(): files run from the tests directory, and tinytest
-# remembers where it was called from
-tinytest:::set_call_wd(getwd())
+# as run_test_dir(): files run from the tests directory
 setwd(dir)
 pass <- 0L; fail <- character(); per <- character()
 for (f in files) {

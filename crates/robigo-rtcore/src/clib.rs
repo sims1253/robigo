@@ -873,13 +873,15 @@ pub fn env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// depends on it, so no robigo-rt path reaches that loader.
 ///
 /// **Nothing of robigo's can run inside `f`.** An initializer reaches
-/// robigo only through the C API, and every export of it refuses a call
-/// that no native entry of an isolate on this thread made: it aborts
-/// (rtcore's native.rs, `enter_export`: `no_isolate` on a thread without
-/// an isolate, `no_native_entry` outside a native call; and
-/// `isolate::enter_raw`'s `reentered_while_active` for a callback into an
-/// isolate already running). `dyn.load` and `dyn.unload` call `dlopen` and
-/// `dlclose` from Rust, outside every native entry. So an initializer
+/// robigo only through the C API. `dyn.load` and `dyn.unload` call
+/// `dlopen` and `dlclose` inside `Cx::call_out`, so the C API's
+/// thread-local names the isolate and its globals and leaf accessors work
+/// (a C++ static initializer's `R_NilValue`, as GNU R's globals allow), but
+/// outside every native entry: every export that allocates or runs R
+/// refuses the call and aborts (rtcore's native.rs, `enter_export`:
+/// `no_isolate` on a thread without an isolate, `no_native_entry` outside a
+/// native call; and `isolate::enter_raw`'s `reentered_while_active` for a
+/// callback into an isolate already running). So an initializer
 /// cannot take `FORK` or `LIVE_ISOLATES` through robigo (an isolate's start
 /// or end, `Sys.setenv`, a lazy process global such as the glibc version
 /// or the C locales); only its own native code could, by forking. GNU R's
