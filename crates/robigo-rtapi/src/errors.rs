@@ -260,6 +260,20 @@ pub unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: Sexp) {
         // `w` live objects of its heap (the caller's contract).
         unsafe { robigo_rtcore::enter_leaf(|cx| cx.note_code_write(Ref::from_sexp(x, cx), Ref::from_sexp(w, cx))) };
     }
+    // Modifying a closure's FORMALS (CAR), BODY (CDR), or CLOENV (TAG)
+    // invalidates any compiled/translated code attached in `aux` and the
+    // `extra::closure::BYTECODE` mark (issue #1107).
+    // SAFETY: the caller's contract: a live object's header.
+    if unsafe { x.typ() == CLOSXP && !x.is_attrib_slot(slot) } {
+        // SAFETY: called from C code of the thread's isolate, with `x` a live
+        // closure; `set_aux` keeps counts and the barrier.
+        unsafe {
+            robigo_rtcore::enter_leaf(|cx| {
+                x.set_extra(x.extra() & !robigo_heap::extra::closure::BYTECODE);
+                x.set_aux(cx.nil().sexp());
+            });
+        }
+    }
     // SAFETY: the caller's contract.
     unsafe { x.store(slot, v) }
 }

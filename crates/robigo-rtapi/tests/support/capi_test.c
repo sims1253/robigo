@@ -808,6 +808,8 @@ SEXP rt_extptr_prot(SEXP p)
 /* SET_VECTOR_ELT(x, 0, v) */
 SEXP rt_set_first(SEXP x, SEXP v)
 {
+    if (TYPEOF(x) != VECSXP || XLENGTH(x) < 1)
+        error("rt_set_first: x must be a non-empty list");
     SET_VECTOR_ELT(x, 0, v);
     return R_NilValue;
 }
@@ -882,4 +884,20 @@ SEXP rt_any_duplicated(SEXP x, SEXP from_last)
 SEXP rt_any_duplicated3(SEXP x, SEXP incomp, SEXP from_last)
 {
     return ScalarInteger((int) Rf_any_duplicated3(x, incomp, asLogical(from_last)));
+}
+
+SEXP rt_setcar(SEXP x, SEXP v)
+{
+    return SETCAR(x, v);
+}
+
+SEXP rt_setcdr(SEXP x, SEXP v)
+{
+    return SETCDR(x, v);
+}
+
+SEXP rt_set_tag(SEXP x, SEXP v)
+{
+    SET_TAG(x, v);
+    return v;
 }

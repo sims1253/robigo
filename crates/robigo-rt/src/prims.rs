@@ -841,6 +841,13 @@ pub(crate) fn make_prims(
                 Err(e) => cx.need_gc(e).expect("robigo: no room for the primitives"),
             }
         };
+        // R: dstruct.c:62 (mkPRIMSXP): GNU R stores every primitive in
+        // `PrimCache` via `SET_VECTOR_ELT`, adding one counted reference.
+        // (`Global` roots do not count, so add the cache's count here;
+        // base-bound primitives are later saturated by `LOCK_BINDING`,
+        // Defn.h:1318.)
+        // SAFETY: fresh, of this heap.
+        unsafe { x.incref() };
         // SAFETY: fresh, of this heap.
         let g = cx.global(unsafe { Ref::from_sexp(x, cx) });
         let sym = cx.install(d.name.as_bytes()).expect("robigo: no room for the primitives' symbols");
@@ -901,5 +908,25 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "rows that are not names.c's:\n{}", bad.join("\n"));
+    }
+
+    /// Issue #1119: GNU R's `PrimCache` holds a counted reference to every
+    /// primitive (`SET_VECTOR_ELT`, dstruct.c:62), so each primitive in the
+    /// table has at least 2 counted references (the table + its binding in
+    /// base or `INTERNAL`).
+    #[test]
+    fn primitive_table_holds_counted_reference() {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        let mut by_sym = BySym::default();
+        let defs = base_defs();
+        let (objs, _) = make_prims(cx, &defs, 0, &mut by_sym, Policy::Replace);
+        for (d, g) in defs.iter().zip(&objs) {
+            let r = g.bind(cx);
+            assert!(r.refcnt() >= 1, "{} refcnt should include PrimCache, got {}", d.name, r.refcnt());
+            if d.name == "sum" {
+                assert!(r.refcnt() >= 2, "base-bound primitive sum should have refcnt >= 2, got {}", r.refcnt());
+            }
+        }
     }
 }

@@ -312,3 +312,16 @@ fn a_slot_read_of_an_object_frame_takes_the_full_lookup() {
     let m = r.err("f(42)");
     assert!(m.contains("user-defined database environments (R_ObjectTable) are not implemented yet"), "{m}");
 }
+
+/// Issue #1118: iterating over a list or pairlist in the bytecode VM must not
+/// mark elements not mutable (`ENSURE_NAMEDMAX` is a no-op under REFCNT).
+#[test]
+fn for_loop_over_list_does_not_saturate_element_refcnt() {
+    let mut r = Session::new(Profile::Bc);
+    r.val("f <- function(x) x; g <- function(x) x");
+    r.val("l <- list(f); for (e in l) NULL; l[[1]] <- 0; e <- 0");
+    r.val("invisible(.Internal(\"comment<-\"(f, \"written in place\")))");
+    r.val("invisible(.Internal(\"comment<-\"(g, \"written in place\")))");
+    assert_eq!(r.val(".Internal(comment(f))"), Val::Str(vec!["written in place".into()]));
+    assert_eq!(r.val(".Internal(comment(g))"), Val::Str(vec!["written in place".into()]));
+}

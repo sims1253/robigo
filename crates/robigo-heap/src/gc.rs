@@ -1151,17 +1151,24 @@ fn spill_callee_saved(buf: &mut [usize; 12]) {
 /// is empty and unlimited but for `R_MAX_VSIZE`, whose minimum fits them).
 const CONSTANTS: &str = "robigo: cannot allocate R's constants";
 
+/// Strict boolean environment switch defaulting to on: unset, empty or `"1"`
+/// is `true`, `"0"` is `false`, and anything else panics so a typo never
+/// silently leaves the switch in the wrong state.
+pub fn env_bool_default_on(var: &str, on_desc: &str) -> bool {
+    match std::env::var(var) {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(v) if v.is_empty() || v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Ok(v) => panic!("robigo: {var} is 1 ({on_desc}) or 0, not {v:?}"),
+        Err(e) => panic!("robigo: {var}: {e}"),
+    }
+}
+
 /// `ROBIGO_GC_FREEZE`: the boot heap's freeze (`gc/freeze.rs`), on by
 /// default (unset, empty or `1`; step 2, docs/ledger/g3/2026-11-23-h-freeze-fold.md),
 /// off with `0`. Anything else is refused.
 fn freeze_from_env() -> bool {
-    match std::env::var("ROBIGO_GC_FREEZE") {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok(v) if v.is_empty() || v == "1" => true,
-        Ok(v) if v == "0" => false,
-        Ok(v) => panic!("robigo: ROBIGO_GC_FREEZE is 1 (the boot heap's freeze on) or 0, not {v:?}"),
-        Err(e) => panic!("robigo: ROBIGO_GC_FREEZE: {e}"),
-    }
+    env_bool_default_on("ROBIGO_GC_FREEZE", "the boot heap's freeze on")
 }
 
 /// `ROBIGO_GC_FREEZE_CHECK`'s rates (read only with the freeze on): unset

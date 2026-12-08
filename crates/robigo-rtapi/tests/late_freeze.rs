@@ -35,16 +35,7 @@ fn session(env: &[(&str, &str)]) -> Session {
     // SAFETY: the booted child runs this test alone, on its one test
     // thread, before the isolate reads the variables
     unsafe {
-        for k in [
-            "R_GCTORTURE",
-            "ROBIGO_GCTORTURE",
-            "ROBIGO_TORTURE_AFTER_START",
-            "ROBIGO_RETRY_TORTURE",
-            "ROBIGO_FAIL_ALLOC_AT",
-            "ROBIGO_GC_MOVE",
-            "ROBIGO_GC_FREEZE",
-            "ROBIGO_GC_LATE_FREEZE",
-        ] {
+        for &k in db_tree::MODE_VARS {
             std::env::remove_var(k);
         }
         for (k, v) in env {
@@ -65,31 +56,37 @@ fn r(cx: &mut Cx, src: &str) -> Val {
 /// Base's lazy binding of `name`: its promise, not yet forced.
 fn lazy_promise<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     let base = s.root(cx, cx.base_env());
-    let sym = cx.install_rooted(s, name.as_bytes()).unwrap();
+    let sym = cx.install_rooted(s, name.as_bytes()).unwrap_or_else(|e| panic!("install {name:?}: {e:?}"));
     let o = s.out(cx);
     let p = o.root();
-    cx.find_var_in_frame3(base, sym, true, o).unwrap();
+    cx.find_var_in_frame3(base, sym, true, o).unwrap_or_else(|e| panic!("find {name:?} in base: {e:?}"));
     assert_eq!(p.bind(cx).sexptype(), PROMSXP, "{name}: base binds a promise");
     let o = s.out(cx);
-    assert!(!cx.promise_value(p, o).unwrap(), "{name}: not forced by the start");
+    assert!(
+        !cx.promise_value(p, o).unwrap_or_else(|e| panic!("promise_value({name:?}): {e:?}")),
+        "{name}: not forced by the start"
+    );
     p
 }
 
-/// The value of the forced promise `p`.
-fn value_of<'s>(cx: &mut Cx, s: Scope<'s>, p: Root<'_>) -> Root<'s> {
+/// The value of the forced promise `p` bound to `name`.
+fn value_of<'s>(cx: &mut Cx, s: Scope<'s>, p: Root<'_>, name: &str) -> Root<'s> {
     let o = s.out(cx);
     let v = o.root();
-    assert!(cx.promise_value(p, o).unwrap(), "forced");
+    assert!(
+        cx.promise_value(p, o).unwrap_or_else(|e| panic!("promise_value({name:?}) on forced promise: {e:?}")),
+        "{name}: forced"
+    );
     v
 }
 
 /// The global environment's binding of `name`.
 fn global<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     let g = s.root(cx, cx.global_env());
-    let sym = cx.install_rooted(s, name.as_bytes()).unwrap();
+    let sym = cx.install_rooted(s, name.as_bytes()).unwrap_or_else(|e| panic!("install {name:?}: {e:?}"));
     let o = s.out(cx);
     let x = o.root();
-    cx.find_var_in_frame3(g, sym, true, o).unwrap();
+    cx.find_var_in_frame3(g, sym, true, o).unwrap_or_else(|e| panic!("find {name:?} in globalenv: {e:?}"));
     x
 }
 
@@ -140,7 +137,7 @@ fn a_fetched_base_value_freezes_at_the_next_collection_unless_switched_off() {
                 assert!(cx.is_frozen(p.bind(cx)), "base's promise froze at the boundary");
                 let before = cx.late_freeze_stats();
                 r(cx, "invisible(bitwAnd)");
-                let v = value_of(cx, s, p);
+                let v = value_of(cx, s, p, "bitwAnd");
                 let View::Closure(c) = v.bind(cx).view() else { panic!("bitwAnd is a closure") };
                 let formals = s.root(cx, c.formals());
                 let st = cx.late_freeze_stats();
@@ -208,7 +205,7 @@ fn with_the_freeze_off_a_fetched_value_moves_and_nothing_registers() {
         cx.scope(|cx, s| {
             let p = lazy_promise(cx, s, "bitwAnd");
             r(cx, "invisible(bitwAnd)");
-            let v = value_of(cx, s, p);
+            let v = value_of(cx, s, p, "bitwAnd");
             let View::Closure(c) = v.bind(cx).view() else { panic!("bitwAnd is a closure") };
             let formals = s.root(cx, c.formals());
             let at = formals.bind(cx).sexp();
@@ -245,7 +242,7 @@ fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_
             let passes = cx.frozen_passes();
             let batches = cx.late_freeze_stats().batches;
             r(cx, ".Call(\"rt_slot_store\", bitwAnd)");
-            let v = value_of(cx, s, p);
+            let v = value_of(cx, s, p, "bitwAnd");
             assert_eq!(cx.capi_symbol(DEVICE_SLOT).sexp(), v.bind(cx).sexp(), "the slot holds the closure");
             cx.collect();
             assert!(cx.is_frozen(v.bind(cx)), "late-frozen through its binding");
@@ -285,7 +282,7 @@ fn dataptr_before_the_promotion_keeps_a_fetched_value_ordinary() {
             let p = lazy_promise(cx, s, "month.name");
             let before = cx.late_freeze_stats();
             r(cx, ".Call(\"rt_dataptr_touch\", month.name)");
-            let v = value_of(cx, s, p);
+            let v = value_of(cx, s, p, "month.name");
             let st = cx.late_freeze_stats();
             assert_eq!((st.registrations - before.registrations, st.queued - before.queued), (1, 1));
             cx.collect();

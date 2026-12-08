@@ -757,6 +757,16 @@ impl Sexp {
         // SAFETY: the attribute slot of every non-CHARSXP header.
         unsafe { self.store(self.field(header::OFF_ATTRIB), v) }
     }
+
+    /// True if `slot` points to this object's attribute header slot.
+    ///
+    /// # Safety
+    /// `self` is a live object.
+    #[inline(always)]
+    pub unsafe fn is_attrib_slot(self, slot: *const Sexp) -> bool {
+        // SAFETY: header attribute slot address comparison only.
+        std::ptr::eq(slot, unsafe { self.field(header::OFF_ATTRIB) })
+    }
     /// A symbol is immutable once installed (H5): the barriered node stores
     /// never take one.
     ///

@@ -186,13 +186,7 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
     // (read as ROBIGO_GC_FREEZE is, robigo-heap gc.rs's freeze_from_env:
     // anything but unset, empty, 1 or 0 is refused, so a typo never leaves
     // the late freeze on unseen)
-    let late = match std::env::var("ROBIGO_GC_LATE_FREEZE") {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok(v) if v.is_empty() || v == "1" => true,
-        Ok(v) if v == "0" => false,
-        Ok(v) => panic!("robigo: ROBIGO_GC_LATE_FREEZE is 1 (the late freeze on) or 0, not {v:?}"),
-        Err(e) => panic!("robigo: ROBIGO_GC_LATE_FREEZE: {e}"),
-    };
+    let late = robigo_heap::env_bool_default_on("ROBIGO_GC_LATE_FREEZE", "the late freeze on");
     if late {
         cx.enable_late_freeze();
     }

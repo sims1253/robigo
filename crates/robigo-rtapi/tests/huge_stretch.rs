@@ -105,3 +105,63 @@ fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
         }
     }
 }
+
+/// #1123: `x[[2^63]] <- 1` on a language object or pairlist raises an R error
+/// and leaves `x` intact rather than consing without bound until OOM abort.
+#[test]
+fn language_and_pairlist_huge_stretch_is_an_r_error() {
+    let src = r#"
+x <- quote(f(a))
+m1 <- tryCatch({ x[[2^63]] <- 1; "assigned" }, error = conditionMessage)
+cat(m1, "\n", deparse(x), "\n", sep = "")
+m1b <- tryCatch({ x[[2^31]] <- 1; "assigned" }, error = conditionMessage)
+cat(m1b, "\n", deparse(x), "\n", sep = "")
+p <- pairlist(1L, 2L)
+m2 <- tryCatch({ p[[2^40]] <- 3L; "assigned" }, error = conditionMessage)
+cat(m2, "\n", length(p), "\n", sep = "")
+"#;
+    let mut cmd = db_tree::rt_command();
+    db_tree::without_modes(&mut cmd);
+    cmd.args(["-e", src]).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("R_DEFAULT_PACKAGES", "NULL");
+    let o = cmd.output().expect("run robigo-rt");
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.signal(), None, "died of signal: {err}");
+    assert!(o.status.success(), "failed: {err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{out:?}");
+    assert!(lines[0].starts_with("cannot allocate vector of length "), "{out:?}");
+    assert_eq!(lines[1], "f(a)", "{out:?}");
+    assert!(lines[2].starts_with("cannot allocate vector of length "), "{out:?}");
+    assert_eq!(lines[3], "f(a)", "{out:?}");
+    assert!(lines[4].starts_with("cannot allocate vector of length "), "{out:?}");
+    assert_eq!(lines[5], "2", "{out:?}");
+}
+
+/// #1124: `enlarge_vector` allocates `LARGE` vectors through `alloc_rooted`,
+/// so stretching a vector past `LARGE` succeeds under gctorture with
+/// `ROBIGO_GC_STATS=check`.
+#[test]
+fn large_enlarge_vector_uses_alloc_rooted_under_gctorture_check() {
+    // Cover both a 32 MiB stretch (2^22) and the exact 1 MiB LARGE boundary
+    // (where payload < LARGE but header + payload >= LARGE).
+    let src = r#"f <- function() {
+    y <- numeric(100); y[2^22] <- 3; cat(length(y), "\n")
+    z <- numeric(100); z[124827] <- 1; cat(length(z), "\n")
+}
+f()"#;
+    let mut cmd = db_tree::rt_command();
+    db_tree::without_modes(&mut cmd);
+    cmd.args(["-e", src])
+        .env("LANGUAGE", "en")
+        .env("LC_ALL", "C.UTF-8")
+        .env("R_DEFAULT_PACKAGES", "NULL")
+        .env("R_EXPAND_FRAC", "1.05")
+        .env("ROBIGO_TORTURE_AFTER_START", "1")
+        .env("ROBIGO_GCTORTURE", "1")
+        .env("ROBIGO_GC_STATS", "check");
+    let o = cmd.output().expect("run robigo-rt");
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.signal(), None, "died of signal: {err}");
+    assert!(o.status.success(), "failed: {err}");
+    assert_eq!(out.trim(), "4194304 \n124827", "{out:?}");
+}
