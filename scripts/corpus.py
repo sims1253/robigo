@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test corpora: R code whose expected behaviour is GNU R's (4.5.0 by default).
+"""Test corpora: R code whose expected behaviour is GNU R's (pinned in scripts/oracle-versions).
 
     scripts/corpus.py list
     scripts/corpus.py import NAME             # (re)vendor cases from upstream
@@ -12,41 +12,34 @@
     scripts/corpus.py absorb ... --dry-run    # list what would be added (run those here first)
 
 `record`, `run` and `show` take `--r-version V` (default $ROBIGO_R_VERSION,
-else 4.5.0): the GNU R version whose recordings they write or compare with.
-4.5.0's are the corpus's `expected_file`, which the ratchet (`passing/`)
-holds the old runtime to; another version's are `R-V/<expected_file>`,
-with the same case ids. A run against another version only reports: it
-writes NAME.R-V.json and cannot update the ratchet.
+else the `rt` pin in scripts/oracle-versions for `run`/`show` and the `gated`
+pin for `record`): the GNU R version whose recordings they write or compare
+with. Historical 4.5.0 recordings live at `expected_file` (with their
+historical `passing/` markers preserved); versioned recordings live at
+`R-V/<expected_file>`, with the same case ids. A run against a non-pinned
+version only reports: it writes NAME.R-V.json and cannot update the ratchet.
 
 A corpus lives in tests/corpora/NAME/ (see tests/corpora/README.md):
-cases (cases/*.R or cases.jsonl), expected.jsonl.gz (GNU R's stdout,
-stderr and exit status per case), passing/ (the ratchet: one empty marker
-file per case, `<id>.pass`). `run` compares robigo's output with the
+cases (cases/*.R or cases.jsonl), R-V/expected.jsonl.gz (GNU R's stdout,
+stderr and exit status per case), passing-rt/ (the active ratchet: one empty
+marker file per case, `<id>.pass`). `run` compares robigo's output with the
 expected bytes; a case passes only if stdout, stderr and the exit status
 all match. Cases in the ratchet that fail are regressions and make `run`
 exit with status 1. `--update` ratchets new passes (it never removes any).
 Results of the last run are written to .robigo/results/NAME.json.
 
-`run` and `show` take `--runtime robigo|rt` (default robigo). `rt` runs
-robigo-rt, G3's runtime (`--robigo`, else $ROBIGO_RT_BIN, else the target's
-release robigo-rt), against the recordings of its own pin (`rt` in
-scripts/oracle-versions), with its own ratchet, `passing-rt/`. It refuses,
-with the reason, the corpora robigo-rt cannot run yet: those with a build
-step. Each
-failing case records the first thing it found missing (`blocked`: a
-primitive or `.Internal` stub, another "not implemented yet", or a function
-base does not bind), and the run prints them ranked by the cases each
-blocks.
+`run` and `show` take `--runtime robigo|rt` (default robigo; both use the G3
+runtime, the `rt` pin in scripts/oracle-versions, and the `passing-rt/`
+ratchet; `rt` is retained as a compatibility alias for existing tooling). With
+`--runtime rt`, each failing case records the first thing it found missing
+(`blocked`: a primitive or `.Internal` stub, another "not implemented yet",
+or a function base does not bind), and the run prints them ranked by the
+cases each blocks.
 
-`--tier interp|vm|jit` runs every case in one execution tier (the AST
-interpreter, the bytecode VM without the JIT, or both; unset is `jit`).
-The VM and the JIT must not change behaviour, so a ratcheted case that
-fails with `--tier vm` is a regression (CI runs it: the VM is the top
-tier on wasm32). `interp` is a diagnostic: GNU R's own AST interpreter
-differs from its bytecode in a few places robigo reproduces (the
-`value =` argument of a complex assignment's error call, what `trace()`
-prints), and GNU R never runs base's code in it. `--update` and `absorb`
-only take default runs.
+`--tier vm|jit` runs every case in one execution tier (the bytecode VM
+without the native JIT, or with it; unset is `jit`). The VM and the JIT must
+not change behaviour, so a ratcheted case that fails with `--tier vm` is a
+regression. `--update` and `absorb` only take default runs.
 
 `--net-fixture` (CI) serves a corpus's `net_fixture` (corpora.toml: a
 directory, the files it must hold and the hosts it stands in for) on
@@ -123,11 +116,11 @@ def oracle_versions():
         return [m.group(1) for m in (re.fullmatch(r"[0-9a-f]{64}  R-(.+)\.tar\.gz", l.strip()) for l in f) if m]
 
 
-def r_version(arg=None):
+def r_version(arg=None, default=GATED_R_VERSION):
     """The GNU R version to record or compare with: `--r-version`, else
-    $ROBIGO_R_VERSION, else 4.5.0. Only pinned oracle versions qualify: a
+    $ROBIGO_R_VERSION, else `default`. Only pinned oracle versions qualify: a
     host's R of another version must never record."""
-    v = arg or os.environ.get("ROBIGO_R_VERSION") or GATED_R_VERSION
+    v = arg or os.environ.get("ROBIGO_R_VERSION") or default
     if v not in oracle_versions():
         sys.exit(f"R {v} is not an oracle version (have: {', '.join(oracle_versions())}; {os.path.relpath(R_TARBALLS, ROOT)})")
     return v
@@ -237,19 +230,11 @@ MARKER = ".pass"
 
 # The runtimes `run` and `show` compare with GNU R: post-flip `robigo` is G3
 # (held to the rt pin's 4.6.2 recordings by `passing-rt/`); `rt` is kept as an
-# alias for compatibility with `rt-corpora` and existing tooling.
+# alias for compatibility with existing tooling.
 RUNTIMES = {
     "robigo": {"ratchet": "passing-rt", "pin": "rt"},
     "rt": {"ratchet": "passing-rt", "pin": "rt"},
 }
-
-
-def ensure_natives():
-    """GNU R's base-package natives built from the R sources
-    (scripts/build-natives.sh) serve the base packages when present."""
-    natives = os.path.join(STATE, "natives")
-    if "ROBIGO_NATIVES" not in os.environ and os.path.isdir(natives):
-        os.environ["ROBIGO_NATIVES"] = natives
 
 
 def build_corpus(name, conf, version, gnur=False, rt=False):
@@ -795,7 +780,7 @@ def cmd_run(a):
     runtime = getattr(a, "runtime", None) or "robigo"
     rt = runtime == "rt"
     pinned = pins()[RUNTIMES[runtime]["pin"]]
-    version = r_version(getattr(a, "r_version", None) or pinned)
+    version = r_version(getattr(a, "r_version", None), default=pinned)
     # the ratchet holds runs against its runtime's pin only
     gated = version == pinned
     if (why := rt_unsupported(a.name, conf)):
@@ -899,7 +884,7 @@ def cmd_show(a):
     conf = corpus_conf(a.name, a.profile)
     runtime = getattr(a, "runtime", None) or "robigo"
     rt = runtime == "rt"
-    version = r_version(getattr(a, "r_version", None) or pins()[RUNTIMES[runtime]["pin"]])
+    version = r_version(getattr(a, "r_version", None), default=pins()[RUNTIMES[runtime]["pin"]])
     if (why := rt_unsupported(a.name, conf)):
         sys.exit(f"--runtime {runtime}: {why}")
     os.environ.pop("R_HOME", None)
@@ -934,27 +919,22 @@ def cmd_show(a):
 
 def cmd_score(a):
     rows = []
+    rt_ver = pins()["rt"]
     for name, conf in manifest().items():
         if not os.path.isdir(cdir(name)):
             continue
-        exp = load_expected(name, expected_file(conf, GATED_R_VERSION))
         skip = host_dependent(conf)
+        exp = load_expected(name, expected_file(conf, rt_ver))
         ids = {k for k, e in exp.items() if not e.get("unstable") and k not in skip}
-        # robigo-rt's column: its ratchet against its pin's recordings
-        rt_exp = load_expected(name, expected_file(conf, pins()["rt"]))
-        rt_ids = {k for k, e in rt_exp.items() if not e.get("unstable") and k not in skip}
-        rt = (len(load_passing(name, "rt") & rt_ids), len(rt_ids)) if rt_ids else None
-        rows.append((name, len(load_passing(name) & ids), len(ids), rt, conf.get("description", "")))
+        rows.append((name, len(load_passing(name) & ids), len(ids), conf.get("description", "")))
     pct = lambda p, t: f"{100 * p / max(t, 1):.1f}%"
     if a.markdown:
-        print("| corpus | passing | cases | | robigo-rt | rt cases | |\n|---|---|---|---|---|---|---|")
-        for n, p, t, rt, d in rows:
-            rt_s = f"{rt[0]} | {rt[1]} | {pct(*rt)}" if rt else "not recorded | | "
-            print(f"| {n} | {p} | {t} | {pct(p, t)} | {rt_s} |")
+        print("| corpus | passing | cases | |\n|---|---|---|---|")
+        for n, p, t, _ in rows:
+            print(f"| {n} | {p} | {t} | {pct(p, t)} |")
     else:
-        for n, p, t, rt, d in rows:
-            rt_s = f"rt {rt[0]:6}/{rt[1]:<6} {pct(*rt):>6}" if rt else f"rt {'not recorded':>21}"
-            print(f"{n:16} {p:6}/{t:<6} {pct(p, t):>6}  {rt_s}  {d}")
+        for n, p, t, d in rows:
+            print(f"{n:16} {p:6}/{t:<6} {pct(p, t):>6}  {d}")
 
 
 def gh(*args):
@@ -1054,13 +1034,15 @@ def cmd_absorb(a):
         if doc["summary"].get("r_version", pinned) != pinned:
             sys.exit(f"{fn}: results against GNU R {doc['summary']['r_version']} cannot update the "
                      f"{RUNTIMES[runtime]['ratchet']}/ ratchet, which records runs against {pinned}")
-        by.setdefault((doc["summary"]["corpus"], runtime), set()).update(r["id"] for r in doc["results"] if r["pass"])
-    for (name, runtime), ok in sorted(by.items()):
+        by.setdefault((doc["summary"]["corpus"], RUNTIMES[runtime]["ratchet"], pinned), set()).update(
+            r["id"] for r in doc["results"] if r["pass"]
+        )
+    for (name, _ratchet, pinned), ok in sorted(by.items()):
         conf = corpus_conf(name)
-        exp = load_expected(name, expected_file(conf, pins()[RUNTIMES[runtime]["pin"]]))
+        exp = load_expected(name, expected_file(conf, pinned))
         ok = {i for i in ok if i in exp}
-        old = load_passing(name, runtime)
-        label = f"{name}{' (rt)' if runtime == 'rt' else ''}"
+        old = load_passing(name)
+        label = name
         if getattr(a, "dry_run", False):
             # what would be added, to run here before ratcheting (a pass on CI
             # can depend on CI's environment)
@@ -1069,7 +1051,7 @@ def cmd_absorb(a):
             for cid in new:
                 print(f"  {cid}")
             continue
-        added = add_passing(name, ok - old, runtime)
+        added = add_passing(name, ok - old)
         print(f"{label}: {len(added)} new pass(es) added")
 
 
@@ -1177,7 +1159,8 @@ def main():
     p.add_argument("--filter")
     p.add_argument("--mask-against-previous", action="store_true",
                    help="also mask lines that differ from the existing recording (made on another machine)")
-    p.add_argument("--r-version", help="the GNU R version recording (default $ROBIGO_R_VERSION, else 4.5.0)")
+    p.add_argument("--r-version", help="the GNU R version recording (default $ROBIGO_R_VERSION, "
+                   "else the gated pin in scripts/oracle-versions)")
     p = sub.add_parser("run")
     p.add_argument("name")
     p.add_argument("--profile", help="named corpus configuration and oracle recording")
@@ -1191,9 +1174,9 @@ def main():
     p.add_argument("--net-fixture", action="store_true",
                    help="serve the corpus's net_fixture on 127.0.0.1:80 for its hosts (root in a container: CI's)")
     p.add_argument("--r-version", help="compare with this GNU R version's recordings (default $ROBIGO_R_VERSION, "
-                   "else 4.5.0; with --runtime rt, the rt pin)")
+                   "else the rt pin in scripts/oracle-versions)")
     p.add_argument("--runtime", choices=sorted(RUNTIMES), default="robigo",
-                   help="robigo (today's, ratchet passing/) or rt (robigo-rt, ratchet passing-rt/)")
+                   help="runtime selector: robigo or rt (both run G3 against passing-rt/)")
     p.add_argument("--quiet", action="store_true")
     p = sub.add_parser("show")
     p.add_argument("name")
@@ -1201,9 +1184,10 @@ def main():
     p.add_argument("id")
     p.add_argument("--robigo")
     p.add_argument("--tier", choices=sorted(TIERS), help="execution tier to run the case in (default: robigo's)")
-    p.add_argument("--r-version", help="show this GNU R version's recording (default $ROBIGO_R_VERSION, else 4.5.0; "
-                   "with --runtime rt, the rt pin)")
-    p.add_argument("--runtime", choices=sorted(RUNTIMES), default="robigo")
+    p.add_argument("--r-version", help="show this GNU R version's recording (default $ROBIGO_R_VERSION, "
+                   "else the rt pin in scripts/oracle-versions)")
+    p.add_argument("--runtime", choices=sorted(RUNTIMES), default="robigo",
+                   help="runtime selector: robigo or rt (both run G3 against passing-rt/)")
     p = sub.add_parser("score")
     p.add_argument("--markdown", action="store_true")
     p = sub.add_parser("absorb")

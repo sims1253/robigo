@@ -12,7 +12,7 @@ The metric is `tests/cran/packages.tsv`: one package per line (name,
 version, the directory of its test files inside the tarball). `run`
 installs each one with `robigo CMD INSTALL` from source — robigo's own
 `R_HOME`, its headers, its `libR.so` — runs its test files through
-`crates/robigo-capi/gate/shim.R` (a minimal tinytest/testthat that counts
+`tests/cran/shim.R` (a minimal tinytest/testthat that counts
 expectations), and compares the count with GNU R 4.5.0's, recorded in
 `tests/cran/expected.json` by `record` inside the `robigo-oracle:4.5.0`
 docker image. A package that installs and matches is a pass; the ratchet
@@ -45,7 +45,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "tests", "cran", "packages.tsv")
 EXPECTED = os.path.join(ROOT, "tests", "cran", "expected.json")
-SHIM = os.path.join(ROOT, "crates", "robigo-capi", "gate", "shim.R")
+SHIM = os.path.join(ROOT, "tests", "cran", "shim.R")
 CACHE = os.environ.get("ROBIGO_CRAN_CACHE", os.path.expanduser("~/.cache/robigo-cran"))
 REPO = os.environ.get("ROBIGO_CRAN_REPO", "https://cran.r-project.org/src/contrib")
 ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.5.0")
@@ -347,7 +347,7 @@ def cmd_record(a):
         cmd = ["docker", "run", "--rm", "--memory", "3g", "--memory-swap", "3g",
                "-v", f"{CACHE}:/cache", "-v", f"{ROOT}:/repo:ro",
                "-e", "LANGUAGE=en", "-e", "LC_ALL=C.UTF-8", "-e", "TZ=UTC",
-               ORACLE_IMAGE, "R", "--vanilla", "--quiet", "-f", "/repo/crates/robigo-capi/gate/shim.R",
+               ORACLE_IMAGE, "R", "--vanilla", "--quiet", "-f", "/repo/tests/cran/shim.R",
                "--args", name, "/cache/" + os.path.relpath(tdir, CACHE),
                "/cache/" + os.path.relpath(lib, CACHE)]
         p = subprocess.run(cmd, capture_output=True, text=True)

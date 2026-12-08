@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CI's `rt` job: G3's runtime crates (docs/g3.md §14.1, §16).
 
-    scripts/rt-ci.py            # premise check, the crates' tests, the conformance and its
+    scripts/rt-ci.py            # the rt crates' tests, the conformance and its
                                 # modes: every step (the crates' tests in the quick profile)
     scripts/rt-ci.py --shard NAME  # one CI job's steps (SHARDS); CI runs each in parallel
     scripts/rt-ci.py --shard debug-assertions  # the crates' tests and the conformance with
@@ -11,20 +11,15 @@
     scripts/rt-ci.py --shard release-crate-tests  # the crates' tests on the full release
                                 # profile, as main's push runs do (not in the plain run)
     scripts/rt-ci.py --list     # the rt crates, one per line
-    scripts/rt-ci.py --check    # the premise check alone
+    scripts/rt-ci.py --check    # verify RT_CRATES match the workspace and stop
     scripts/rt-ci.py --full-move  # the nightly's run: every collection moves everything
     scripts/rt-ci.py --boot-move  # the nightly's run: the same with the freeze off (the boot objects move)
     scripts/rt-ci.py --freeze-check  # the nightly's run: gctorture, the freeze's direct check at every collection
 
-The rt crates are the workspace members under the `rt` rule of
-scripts/ci-selection.toml, so the selection and this job cannot drift apart.
-
-The premise behind that rule's skipped heavy jobs is that the robigo binary
-cannot change when only rt crates do. It holds while no other workspace
-member depends on an rt crate in any way (normal, build or dev: the skipped
-`test` job would miss a dev-dependency too). This script fails first if one
-does. At the flip (M7) the CLI depends on robigo-rt, this check fails, and
-the `rt` rule has to go.
+The rt crates are listed in `RT_CRATES` (matching
+`crates/robigo-rt/tests/isolate_state.rs`). After the M7 flip, `robigo`
+(`robigo-cli`) links `robigo-rtapi` directly, and this script drives G3's
+runtime test shards and verification modes.
 
 Then `cargo test --release` on the rt crates; the `robigo-rt` binary's
 conformance (`tests/rt` and the `tests/r` cases it has ratcheted, against GNU
@@ -67,9 +62,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-_spec = importlib.util.spec_from_file_location("ci_select", os.path.join(ROOT, "scripts", "ci-select.py"))
-ci_select = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ci_select)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import conf_slots  # noqa: E402
 
@@ -88,12 +80,8 @@ RT_CRATES = (
     "robigo-rtcore",
 )
 
-# Pre-flip old-runtime crates (kept untouched during M7 PR 1 for bisectability;
-# they must not depend on G3's runtime crates).
-OLD_RUNTIME_CRATES = ("robigo-runtime", "robigo-core", "robigo-capi")
 
-
-def rt_crates(meta, root=ROOT):
+def rt_crates(meta):
     """Names of the workspace members in RT_CRATES."""
     members = set(meta["workspace_members"])
     want = set(RT_CRATES)
@@ -103,21 +91,6 @@ def rt_crates(meta, root=ROOT):
             continue
         if p["name"] in want:
             out.append(p["name"])
-    return sorted(out)
-
-
-def leaks(meta, crates):
-    """(member, rt dependency) for any old-runtime crate depending on an rt crate."""
-    members = set(meta["workspace_members"])
-    rt = set(crates)
-    old = set(OLD_RUNTIME_CRATES)
-    out = []
-    for p in meta["packages"]:
-        if p["id"] not in members or p["name"] not in old:
-            continue
-        for d in p["dependencies"]:
-            if d["name"] in rt:
-                out.append((p["name"], d["name"]))
     return sorted(out)
 
 
@@ -1411,7 +1384,7 @@ def main(argv):
         os.environ["ROBIGO_CONF_SLOTS_DIR"] = conf_slots.absolute(os.environ["ROBIGO_CONF_SLOTS_DIR"])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true", help="print the rt crates and stop")
-    ap.add_argument("--check", action="store_true", help="check the premise and stop")
+    ap.add_argument("--check", action="store_true", help="verify RT_CRATES match the workspace and stop")
     ap.add_argument("--full-move", action="store_true",
                     help="only the conformance slice with every collection moving everything (the nightly's run)")
     ap.add_argument("--freeze-check", action="store_true",
@@ -1438,11 +1411,6 @@ def main(argv):
     if a.list:
         print("\n".join(crates))
         return 0
-    bad = leaks(meta, crates)
-    if bad:
-        for member, dep in bad:
-            print(f"::error::{member} depends on {dep}: old-runtime crates must stay isolated from G3")
-        return 1
     print(f"rt crates: {' '.join(crates)}")
     if a.check:
         return 0

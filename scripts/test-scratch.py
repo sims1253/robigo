@@ -536,23 +536,6 @@ class Tools(unittest.TestCase):
             p.close()
             """)
 
-    def test_capi_bench(self):
-        self.both(f"""
-            import importlib.util, sys, subprocess
-            from unittest import mock
-            s = importlib.util.spec_from_file_location("bench", {str(ROOT / 'crates/robigo-capi/bench/bench.py')!r})
-            bench = importlib.util.module_from_spec(s); s.loader.exec_module(bench)
-            def docker(args, cwd):
-                print("DIR=" + cwd, flush=True)
-                return subprocess.CompletedProcess(args, 1 if FAIL else 0, "", "SHLIB failed")
-            sys.argv = ["bench.py"]
-            with mock.patch.object(bench, "docker", docker), mock.patch.object(bench, "run", lambda *a, **k: {{}}):
-                try:
-                    bench.main()
-                except SystemExit as e:
-                    sys.exit(1 if e.code else 0)
-            """)
-
 
 if __name__ == "__main__":
     unittest.main()

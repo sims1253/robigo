@@ -2,13 +2,13 @@
 # The capi corpus's build step (corpora.toml key `build`): compile every
 # C case source. The .so files land next to the sources in support/
 # (gitignored) and are linked into each case's working directory by
-# scripts/corpus.py. With a robigo binary ($ROBIGO, else
-# .robigo/bin/robigo) the cases are built by `robigo CMD SHLIB` against
-# robigo's headers and R_HOME (docs/core.md §8; the home is made by
-# scripts/robigo-home.sh when missing), otherwise by GNU R's
-# `R CMD SHLIB`. Either links against libR, so the undefined symbols of a
-# built .so are exactly the libR API its case exercises;
-# scripts/capi-census.py coverage measures them.
+# scripts/corpus.py. When ROBIGO_RUNTIME=rt or a robigo binary ($ROBIGO, else
+# .robigo/bin/robigo) is present, the cases are compiled directly with `$cc`
+# against G3's headers (crates/robigo-rtapi/include, crates/robigo-rtcore/include,
+# pinned GNU R 4.6.2 headers, and generated rt-home headers when present);
+# otherwise they are built by GNU R's `R CMD SHLIB`. Either links against libR,
+# so the undefined symbols of a built .so are exactly the libR API its case
+# exercises; scripts/capi-census.py coverage measures them.
 set -e
 cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)

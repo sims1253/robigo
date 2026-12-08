@@ -88,6 +88,7 @@ pub mod repl;
 pub mod s4;
 pub mod search;
 pub mod serialize;
+pub use serialize::fuzz_decode as rds_fuzz_decode;
 pub mod source;
 mod specials;
 pub mod task_callbacks;

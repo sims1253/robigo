@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check scripts/rt-ci.py: which crates the `rt` job tests, and its premise check."""
+"""Check scripts/rt-ci.py: which crates the `rt` job tests and its step planning."""
 import importlib.util
 import os
 import re
@@ -66,17 +66,8 @@ class RtCi(unittest.TestCase):
     def test_crates_follow_rt_crates_list(self):
         m = meta(pkg("robigo-rt", "crates/robigo-rt"), pkg("robigo-rtcore", "crates/robigo-rtcore"),
                  pkg("robigo-heap", "crates/robigo-heap"), pkg("robigo-heap-derive", "crates/robigo-heap-derive"),
-                 pkg("robigo-core", "crates/robigo-core"), pkg("robigo-runtime", "crates/robigo-runtime"))
+                 pkg("robigo-cli", "crates/robigo-cli"), pkg("robigo-syntax", "crates/robigo-syntax"))
         self.assertEqual(rt.rt_crates(m), ["robigo-heap", "robigo-heap-derive", "robigo-rt", "robigo-rtcore"])
-
-    def test_old_runtime_dependency_on_rt_is_rejected(self):
-        m = meta(pkg("robigo-rt", "crates/robigo-rt", ["robigo-rtcore"]), pkg("robigo-rtcore", "crates/robigo-rtcore"),
-                 pkg("robigo-cli", "crates/robigo-cli", ["robigo-rtapi", "robigo-rt"]),
-                 pkg("robigo-runtime", "crates/robigo-runtime", ["robigo-rt"]))
-        crates = rt.rt_crates(m)
-        self.assertEqual(rt.leaks(m, crates), [("robigo-runtime", "robigo-rt")])
-        m["packages"][3]["dependencies"] = []
-        self.assertEqual(rt.leaks(m, crates), [])
 
     def test_the_shards_cover_every_step_once(self):
         # CI's three rt jobs run the shards; together they are every step,
@@ -402,11 +393,10 @@ class RtCi(unittest.TestCase):
         from unittest import mock
         import collections, contextlib, io
         usage = collections.namedtuple("usage", "total used free")
-        # main's premise mocked: no `cargo metadata` run, whatever the workspace
+        # main's metadata mocked: no `cargo metadata` run, whatever the workspace
         hermetic = contextlib.ExitStack()
         hermetic.enter_context(mock.patch.object(rt, "metadata", return_value={"target_directory": "/x"}))
         hermetic.enter_context(mock.patch.object(rt, "rt_crates", return_value=["robigo-rt"]))
-        hermetic.enter_context(mock.patch.object(rt, "leaks", return_value=[]))
         hermetic.enter_context(mock.patch.object(rt, "steps", return_value=[]))
         with hermetic, mock.patch("shutil.disk_usage", return_value=usage(100e9, 95e9, 5e9)):
             self.assertIn("5.0 GB free", rt.free_space_problem(["/x"], 8))
@@ -755,8 +745,7 @@ class RtCi(unittest.TestCase):
         "scripts/rt-srcref-tcache.sh": "writes its own tree with the binary it is given (R_KEEP_PKG_SOURCE=yes "
                                        "scripts/rt-home-db.sh --robigo-rt BIN) and boots it at ROBIGO_RT_BOOT=rdb "
                                        "through the install layout",
-        ".github/workflows/ci.yml": "rt-ci's shards; rt-corpora unpacks dist/rt-trees.tar; perf-rt boots "
-                                   "--trees dist/rt-trees.tar",
+        ".github/workflows/ci.yml": "rt-ci's shards; perf-rt boots --trees dist/rt-trees.tar",
         ".github/workflows/nightly.yml": "builds .robigo/rt-home-db with scripts/rt-home-db.sh --robigo-rt and stages lib/robigo beside bin/robigo",
     }
 
@@ -773,10 +762,6 @@ class RtCi(unittest.TestCase):
                 found.add(rel)
         self.assertEqual(sorted(found - set(self.TREE_CALLERS)), [], "a robigo-rt caller with no tree listed")
         self.assertEqual(sorted(set(self.TREE_CALLERS) - found), [], "a listed caller that no longer runs one")
-        # rt-corpora's binary comes with its trees, unpacked before any run
-        yml = (root / ".github" / "workflows" / "ci.yml").read_text()
-        job = re.search(r"\n  rt-corpora:\n(.*?)\n  [a-z0-9-]+:\n", yml, re.S).group(1)
-        self.assertLess(job.index("tar -xf dist/rt-trees.tar"), job.index("corpus.py run"))
 
     def test_rt_trees_makes_the_tree_only_when_it_is_not_this_binarys_whole_tree(self):
         import importlib.util, shutil, subprocess, tempfile
@@ -1727,12 +1712,11 @@ class RtCi(unittest.TestCase):
         self.assertEqual(cmd, ["conformance"])
         self.assertIn(rt.JIT_HANDOFFS, title)
 
-    def test_this_workspace_holds_the_premise(self):
+    def test_this_workspace_lists_all_rt_crates(self):
         m = rt.metadata()
         crates = rt.rt_crates(m)
-        self.assertIn("robigo-rt", crates)
+        self.assertEqual(crates, sorted(rt.RT_CRATES))
         self.assertNotIn("robigo-cli", crates)
-        self.assertEqual(rt.leaks(m, crates), [])
 
 
 def rust_src_snippets(root):

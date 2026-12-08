@@ -31,10 +31,10 @@ class Selection(unittest.TestCase):
             self.assertEqual((mode, runtime, rows[0][1]), ("light", False, "no-binary-effect"), p)
         self.assertEqual(pick(".githooks/pre-push")[:2], ("light", False))
 
-    def test_markdown_under_crates_and_rlib_is_runtime(self):
-        # a markdown file under crates/ or rlib/ can be build/runtime input
+    def test_markdown_under_crates_is_runtime(self):
+        # a markdown file under crates/ can be build/runtime input
         # (e.g. include_str!), so the runtime rule must win over a light *.md rule
-        for p in ("crates/x/README.md", "crates/robigo-runtime/src/note.md", "rlib/base/README.md"):
+        for p in ("crates/x/README.md", "crates/robigo-rt/src/note.md"):
             mode, runtime, rows = pick(p)
             self.assertEqual((mode, runtime, rows[0][1]), ("full", True, "runtime"), p)
 
@@ -87,17 +87,13 @@ class Selection(unittest.TestCase):
             self.assertEqual((mode, runtime, rows[0][1]), ("full", False, "gates-and-infra"), p)
 
     def test_runtime_changes_run_everything_and_mark_runtime(self):
-        for p in ("crates/robigo-runtime/src/interp.rs", "crates/robigo-syntax/src/lib.rs",
-                  "rlib/base/R/apply.R", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        for p in ("crates/robigo-rt/src/eval.rs", "crates/robigo-syntax/src/lib.rs",
+                  "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
             mode, runtime, rows = pick(p)
             self.assertEqual((mode, runtime, rows[0][1]), ("full", True, "runtime"), p)
 
-    def test_runtime_producing_scripts_run_the_package_gate(self):
-        # produce the runtime/natives/R_HOME/rdbflat the package gate runs in
-        for p in ("scripts/build-natives.sh", "scripts/natives-layout.h",
-                  "scripts/robigo-home.sh", "scripts/build.sh",
-                  "scripts/build-rdbflat.sh", "scripts/build-rdbflat.py",
-                  "scripts/build-rdbflat-force.R", "scripts/build-rdbflat-index.R"):
+    def test_runtime_producing_scripts_run_full_ci(self):
+        for p in ("scripts/build.sh",):
             mode, runtime, rows = pick(p)
             self.assertEqual((mode, runtime, rows[0][1]), ("full", True, "package-gate-inputs"), p)
 
@@ -121,11 +117,11 @@ class Selection(unittest.TestCase):
             self.assertEqual((mode, runtime, rows[0][1]), ("full", False, "gates-and-infra"), p)
 
     def test_mixed_paths(self):
-        self.assertEqual(pick("docs/verification.md", "crates/robigo-runtime/src/vm.rs")[:2], ("full", True))
+        self.assertEqual(pick("docs/verification.md", "crates/robigo-rt/src/vm.rs")[:2], ("full", True))
         self.assertEqual(pick("tests/r/x.R", "scripts/corpus.py")[:2], ("full", False))
-        # a package-gate input mixed with light files still runs the gate
+        # a package-gate input mixed with light files still runs full
         self.assertEqual(pick("docs/foo.md", "tests/packages/rv.lock")[:2], ("full", True))
-        self.assertEqual(pick("tests/r/x.R", "scripts/build-natives.sh")[:2], ("full", True))
+        self.assertEqual(pick("tests/r/x.R", "scripts/build.sh")[:2], ("full", True))
 
     def test_unknown_path_runs_everything(self):
         mode, runtime, rows = pick("something-new.txt")
@@ -149,7 +145,7 @@ class Selection(unittest.TestCase):
 
 class Config(unittest.TestCase):
     def test_rule_modes_are_ordered(self):
-        self.assertEqual(sel.MODES, ("light", "rt", "full"))
+        self.assertEqual(sel.MODES, ("light", "full"))
         self.assertEqual(pick("docs/a.md", "README.md")[0], "light")
 
     def test_every_rule_pattern_matches_a_tracked_file(self):
@@ -193,36 +189,37 @@ class Cli(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             return dict(l.split("=", 1) for l in out.read_text().splitlines() if "=" in l), p.stdout
 
-    def test_outputs_for_light_tests_runtime_and_gate_inputs(self):
+    def test_outputs_for_light_tests_and_full_inputs(self):
         o, _ = self.outputs("--changed", "docs/verification.md")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("light", "false", "false"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("light", "false", "false"))
+        self.assertNotIn("runtime", o)
         o, _ = self.outputs("--changed", "tests/r/strings/escape.R")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "false"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "tests/packages/rv.lock")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "tests/cran/expected.json")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "false"))
-        o, _ = self.outputs("--changed", "crates/robigo-runtime/src/vm.rs")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
-        o, _ = self.outputs("--changed", "scripts/build-natives.sh")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
+        o, _ = self.outputs("--changed", "crates/robigo-rt/src/vm.rs")
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
+        o, _ = self.outputs("--changed", "scripts/build.sh")
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "scripts/package-suite.py")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", ".github/actions/package-suite/action.yml")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "crates/x/README.md")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "docs/foo.md")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("light", "false", "false"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("light", "false", "false"))
         o, _ = self.outputs("--changed", "scripts/corpus.py")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "false"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "unknown/x")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
 
     def test_stacked_pull_request(self):
-        o, out = self.outputs("--changed", "crates/robigo-runtime/src/vm.rs", "--base-ref", "g3/other")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"], o["stacked"]),
-                         ("full", "false", "false", "true", "true"))
+        o, out = self.outputs("--changed", "crates/robigo-rt/src/vm.rs", "--base-ref", "g3/other")
+        self.assertEqual((o["mode"], o["heavy"], o["rt"], o["stacked"]),
+                         ("full", "false", "true", "true"))
         self.assertIn("Stacked on `g3/other`", out)
         run = next(l for l in out.splitlines() if l.startswith("- **run:**"))
         self.assertEqual(run, "- **run:** lint and rt (with rdb-data)")
@@ -231,7 +228,7 @@ class Cli(unittest.TestCase):
         o, out = self.outputs("--changed", "docs/g3.md", "--base-ref", "g3/other")
         self.assertEqual((o["rt"], o["stacked"]), ("false", "true"))
         self.assertIn("- **run:** lint\n", out)
-        o, _ = self.outputs("--changed", "crates/robigo-runtime/src/vm.rs", "--base-ref", "main")
+        o, _ = self.outputs("--changed", "crates/robigo-rt/src/vm.rs", "--base-ref", "main")
         self.assertEqual((o["heavy"], o["stacked"]), ("true", "false"))
         # only a pull request is stacked (main's push has no base)
         o, _ = self.outputs("--event", "push", "--base-ref", "g3/other")
@@ -239,16 +236,13 @@ class Cli(unittest.TestCase):
 
     def test_rt_output(self):
         o, _ = self.outputs("--changed", "crates/robigo-rt/src/lib.rs", "docs/g3.md")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("full", "true", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         o, _ = self.outputs("--changed", "docs/g3.md")
         self.assertEqual(o["rt"], "false")
-        o, _ = self.outputs("--changed", "crates/robigo-runtime/src/vm.rs")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("full", "true", "true", "true"))
         for crate in ("robigo-rt", "robigo-rtcore", "robigo-rtbuiltins", "robigo-rtapi", "robigo-heap",
                       "robigo-heap-derive"):
             o, _ = self.outputs("--changed", f"crates/{crate}/src/lib.rs")
-            self.assertEqual((o["mode"], o["heavy"], o["runtime"], o["rt"]), ("full", "true", "true", "true"),
-                             crate)
+            self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"), crate)
         o, _ = self.outputs("--event", "push")
         self.assertEqual(o["rt"], "true")
 
@@ -259,21 +253,21 @@ class Cli(unittest.TestCase):
             o, _ = self.outputs("--paths-from", str(f))
             self.assertEqual(o["mode"], "light")
         p = subprocess.run([sys.executable, str(HERE / "ci-select.py"), "--paths-from", "-"],
-                           input="docs/a.md\ncrates/robigo-runtime/src/vm.rs\n",
+                           input="docs/a.md\ncrates/robigo-rt/src/vm.rs\n",
                            capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("crates/robigo-runtime/src/vm.rs", p.stdout)
+        self.assertIn("crates/robigo-rt/src/vm.rs", p.stdout)
 
-    def test_summary_lists_the_package_gate_only_when_it_runs(self):
+    def test_summary_lists_run_and_skip(self):
         _, out = self.outputs("--event", "pull_request", "--changed", "tests/r/strings/escape.R")
-        self.assertIn("- **skip:** the package regression gate", out)
-        _, out = self.outputs("--event", "pull_request", "--changed", "crates/robigo-runtime/src/vm.rs")
-        self.assertIn("perf, the package regression gate, rt, lint", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt, lint and miri", out)
+        self.assertIn("- **skip:** nothing", out)
+        _, out = self.outputs("--event", "pull_request", "--changed", "crates/robigo-rt/src/vm.rs")
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt, lint and miri", out)
         self.assertIn("- **skip:** nothing", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "docs/a.md")
-        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf, rt and the package regression gate", out)
-        _, out = self.outputs("--event", "pull_request", "--changed", "tests/rt/x.R")
-        self.assertIn("- **skip:** the package regression gate", out)
+        self.assertIn("- **run:** lint and miri", out)
+        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf and rt", out)
 
     def test_other_events_run_everything(self):
         for ev in ("push", "workflow_dispatch", "schedule"):
@@ -286,7 +280,7 @@ class Cli(unittest.TestCase):
 
     def test_unreadable_diff_runs_everything(self):
         o, out = self.outputs("--event", "pull_request", "--base", "no-such-ref-xyz")
-        self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+        self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
         self.assertIn("Selection failed", out)
 
     def test_broken_mapping_runs_everything(self):
@@ -294,7 +288,7 @@ class Cli(unittest.TestCase):
             p = Path(t) / "s.toml"
             p.write_text("not toml [")
             o, _ = self.outputs("--config", str(p), "--changed", "docs/a.md")
-            self.assertEqual((o["mode"], o["heavy"], o["runtime"]), ("full", "true", "true"))
+            self.assertEqual((o["mode"], o["heavy"], o["rt"]), ("full", "true", "true"))
 
 
 if __name__ == "__main__":

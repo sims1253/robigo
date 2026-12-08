@@ -111,20 +111,20 @@ paths = [
   "rust-toolchain*",
   "crates/*/Cargo.toml",
   "crates/*/build.rs",
-  "rlib/**",
 ]
 select = ["all"]
 
 [[rules]]
 name = "vm"
-# Every closure body runs on the bytecode VM (interp.rs calls vm::code_for and
-# vm::run_closure for each closure call), base R's own code included, so the
+# Every closure body runs on the bytecode VM, base R's own code included, so the
 # VM and its compiler affect every program.
 paths = [
-  "crates/robigo-runtime/src/vm.rs",
-  "crates/robigo-runtime/src/vm/**",
-  "crates/robigo-runtime/src/compile.rs",
-  "crates/robigo-runtime/src/vm_setter_*",
+  "crates/robigo-rt/src/vm.rs",
+  "crates/robigo-rt/src/compile.rs",
+  "crates/robigo-rt/src/compile/**",
+  "crates/robigo-rt/src/ir.rs",
+  "crates/robigo-rt/src/lower.rs",
+  "crates/robigo-rt/src/bcassign.rs",
 ]
 select = ["all"]
 
@@ -133,8 +133,9 @@ name = "jit"
 # The native JIT compiles hot loops and closure trees; the idiom programs
 # compile nothing (docs/ledger/spare-cores.md, Q1).
 paths = [
-  "crates/robigo-runtime/src/jit.rs",
-  "crates/robigo-runtime/src/jit/**",
+  "crates/robigo-rt/src/jit.rs",
+  "crates/robigo-rt/src/jitcache.rs",
+  "crates/robigo-rt/src/native_jit/**",
 ]
 select = ["loops", "apply", "s4"]
 
@@ -143,16 +144,15 @@ name = "evaluator"
 # The tree-walking evaluator and the intrinsics also run base R's own R code
 # (table, factor, read.csv, ...), which the idiom programs spend their time in.
 paths = [
-  "crates/robigo-runtime/src/interp.rs",
-  "crates/robigo-runtime/src/intrinsic.rs",
+  "crates/robigo-rt/src/eval.rs",
+  "crates/robigo-rt/src/intrinsic.rs",
 ]
 select = ["loops", "apply", "s4", "idioms"]
 
 [[rules]]
 name = "s4"
 paths = [
-  "crates/robigo-runtime/src/s4.rs",
-  "crates/robigo-runtime/src/builtins/s4.rs",
+  "crates/robigo-rt/src/s4.rs",
 ]
 select = ["s4"]
 
@@ -160,37 +160,39 @@ select = ["s4"]
 name = "hot-builtins"
 # Builtins the loops call per element or per iteration.
 paths = [
-  "crates/robigo-runtime/src/builtins/arith*",
-  "crates/robigo-runtime/src/builtins/subset.rs",
-  "crates/robigo-runtime/src/builtins/subassign.rs",
-  "crates/robigo-runtime/src/builtins/subscript.rs",
-  "crates/robigo-runtime/src/builtins/seq.rs",
-  "crates/robigo-runtime/src/builtins/apply.rs",
-  "crates/robigo-runtime/src/builtins/math.rs",
-  "crates/robigo-runtime/src/builtins/summary.rs",
-  "crates/robigo-runtime/src/builtins/summary/**",
-  "crates/robigo-runtime/src/builtins/bind.rs",
-  "crates/robigo-runtime/src/builtins/attrib.rs",
-  "crates/robigo-runtime/src/builtins/coerce.rs",
-  "crates/robigo-runtime/src/builtins/mod.rs",
-  "crates/robigo-runtime/src/builtins/util.rs",
-  "crates/robigo-runtime/src/builtins/funs.rs",
-  "crates/robigo-runtime/src/builtins/envir.rs",
-  "crates/robigo-runtime/src/builtins/lang.rs",
+  "crates/robigo-rtbuiltins/src/arith.rs",
+  "crates/robigo-rtbuiltins/src/kernel/**",
+  "crates/robigo-rtbuiltins/src/subset.rs",
+  "crates/robigo-rtbuiltins/src/subassign.rs",
+  "crates/robigo-rtbuiltins/src/subscript.rs",
+  "crates/robigo-rtbuiltins/src/seq.rs",
+  "crates/robigo-rtbuiltins/src/apply.rs",
+  "crates/robigo-rtbuiltins/src/math.rs",
+  "crates/robigo-rtbuiltins/src/summary.rs",
+  "crates/robigo-rtbuiltins/src/bind.rs",
+  "crates/robigo-rtbuiltins/src/bind/**",
+  "crates/robigo-rtbuiltins/src/attrib.rs",
+  "crates/robigo-rtbuiltins/src/attrib/**",
+  "crates/robigo-rtbuiltins/src/coerce.rs",
+  "crates/robigo-rtbuiltins/src/coerce/**",
+  "crates/robigo-rtbuiltins/src/lib.rs",
+  "crates/robigo-rtbuiltins/src/util.rs",
+  "crates/robigo-rtbuiltins/src/envir.rs",
 ]
 select = ["idioms", "loops", "s4"]
 
 [[rules]]
 name = "builtins"
-paths = ["crates/robigo-runtime/src/builtins/**"]
+paths = ["crates/robigo-rtbuiltins/src/**"]
 select = ["idioms"]
 
 [[rules]]
 name = "formatting"
 paths = [
-  "crates/robigo-runtime/src/print.rs",
-  "crates/robigo-runtime/src/format.rs",
-  "crates/robigo-runtime/src/deparse.rs",
+  "crates/robigo-rt/src/print.rs",
+  "crates/robigo-rt/src/printarray.rs",
+  "crates/robigo-rt/src/format.rs",
+  "crates/robigo-rt/src/deparse.rs",
 ]
 select = ["printing", "idioms"]
 

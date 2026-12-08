@@ -10,7 +10,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 robigo-syntax = { path = "../crates/robigo-syntax" }
-robigo-runtime = { path = "../crates/robigo-runtime" }
 robigo-rt = { path = "../crates/robigo-rt" }
 
 [[bin]]

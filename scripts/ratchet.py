@@ -32,7 +32,9 @@ spec.loader.exec_module(corpus)
 
 SUFFIX = corpus.MARKER
 CONFORMANCE = os.path.join(ROOT, "tests", "r", "passing")
+CONFORMANCE_RT = os.path.join(ROOT, "tests", "r", "passing-rt")
 CONFORMANCE_LEGACY = os.path.join(ROOT, "tests", "r", "passing.txt")
+CONFORMANCE_RT_LEGACY = os.path.join(ROOT, "tests", "r", "passing-rt.txt")
 
 
 def rel(p):
@@ -65,16 +67,20 @@ def conformance_exists(cid):
 
 def ratchets():
     """(name, marker directory, legacy list, does the case exist) of every ratchet."""
-    out = [("conformance", CONFORMANCE, CONFORMANCE_LEGACY, conformance_exists)]
+    out = [
+        ("conformance", CONFORMANCE_RT, CONFORMANCE_RT_LEGACY, conformance_exists),
+        ("conformance (historical 4.5.0)", CONFORMANCE, CONFORMANCE_LEGACY, conformance_exists),
+    ]
     for name in sorted(corpus.manifest()):
         if not os.path.isdir(corpus.cdir(name)):
             continue
         known = {cid for cid, _ in corpus.load_cases(name)}
-        out.append((name, corpus.passing_dir(name),
-                    os.path.join(corpus.cdir(name), "passing.txt"), known.__contains__))
-        # robigo-rt's column (`corpus.py run --runtime rt`), which never had a list
-        out.append((name + " (rt)", corpus.passing_dir(name, "rt"),
-                    os.path.join(corpus.cdir(name), "passing-rt.txt"), known.__contains__))
+        active = corpus.passing_dir(name)
+        out.append((name, active, os.path.join(corpus.cdir(name), "passing-rt.txt"), known.__contains__))
+        historical = os.path.join(corpus.cdir(name), "passing")
+        if os.path.isdir(historical) and os.path.normpath(historical) != os.path.normpath(active):
+            out.append((name + " (historical 4.5.0)", historical,
+                        os.path.join(corpus.cdir(name), "passing.txt"), known.__contains__))
     return out
 
 
@@ -83,7 +89,7 @@ def check():
     total = 0
     counts = {}
     for name, d, legacy, exists in ratchets():
-        prefix = "tests/r/" if d == CONFORMANCE else ""
+        prefix = "tests/r/" if d in (CONFORMANCE, CONFORMANCE_RT) else ""
         ids = markers(d, prefix)
         if os.path.exists(legacy):
             # Read, not an error: branches that predate the markers keep
@@ -144,7 +150,7 @@ def migrate(dry_run):
         return 0
     ok = True
     for _name, d, legacy, exists in legacy_lists:
-        prefix = "tests/r/" if d == CONFORMANCE else ""
+        prefix = "tests/r/" if d in (CONFORMANCE, CONFORMANCE_RT) else ""
         ok &= convert(d, read_list(legacy), exists, legacy, dry_run, prefix)
     return 0 if ok else 1
 
