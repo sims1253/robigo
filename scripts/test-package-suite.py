@@ -6,8 +6,6 @@ ran must not pass, a skip must not improve the score, and a partial run must
 not look like a smaller denominator.
 """
 import argparse
-import contextlib
-import io
 import importlib.util
 import json
 import os
@@ -1105,8 +1103,8 @@ class ServerHosts(unittest.TestCase):
 
 class CacheSavesTheStore(unittest.TestCase):
     """.github/actions/package-cache saves the engine's store when it changed
-    (or after a fresh build), prunes it first, and deletes the entry it
-    replaced. What runs offline: the steps' shell (the cache steps
+    (or after a fresh build) and prunes it first; nothing in it deletes a
+    cache entry (the jobs that save run package code). What runs offline: the steps' shell (the cache steps
     themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
@@ -1165,12 +1163,11 @@ class CacheSavesTheStore(unittest.TestCase):
             self.assertIn("pruned 1", out)
             self.assertEqual(outs["changed"], "true")
 
-    def test_a_restore_records_what_it_matched_and_the_store_s_manifest(self):
+    def test_a_restore_records_the_store_s_manifest(self):
         with tempfile.TemporaryDirectory() as home:
             store = self.entry(home, "a" * 64)
             self.step(home, 'echo "restored:', MATCHED="package-store-robigo-k-1-1", EXACT="")
             env = open(os.path.join(home, "env")).read()
-            self.assertIn("ROBIGO_PKG_STORE_MATCHED=package-store-robigo-k-1-1\n", env)
             self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
 
     def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
@@ -1178,39 +1175,6 @@ class CacheSavesTheStore(unittest.TestCase):
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
         self.assertIn("inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && "
                       "steps.key.outputs.changed == 'true')", save)
-
-    def test_the_entry_a_save_replaces_is_deleted_or_warned_about(self):
-        with tempfile.TemporaryDirectory() as home:
-            # (no token: the delete fails, and the save does not)
-            env = dict(SAVED="package-store-robigo-k-2-1", MATCHED="package-store-robigo-k-1-1", FRESH="false",
-                       GH_TOKEN="", GITHUB_REPOSITORY="o/r")
-            _, out = self.step(home, "one entry per store key", **env)
-            self.assertIn("::warning::could not delete the replaced cache entry package-store-robigo-k-1-1", out)
-            _, out = self.step(home, "one entry per store key", **dict(env, MATCHED=env["SAVED"]))
-            self.assertNotIn("delete", out)
-
-    def test_cache_delete_asks_github_to_delete_that_key(self):
-        import http.server
-        import threading
-        seen = []
-
-        class API(http.server.BaseHTTPRequestHandler):
-            def do_DELETE(self):
-                seen.append((self.path, self.headers["Authorization"]))
-                self.send_response(200)
-                self.end_headers()
-
-            def log_message(self, *a):
-                pass
-        srv = http.server.HTTPServer(("127.0.0.1", 0), API)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            env = dict(GITHUB_API_URL=f"http://127.0.0.1:{srv.server_port}", GITHUB_REPOSITORY="o/r", GH_TOKEN="t0k")
-            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
-                suite.cmd_cache_delete(argparse.Namespace(key="package-store-robigo-k-1-1"))
-        finally:
-            srv.shutdown()
-        self.assertEqual(seen, [("/repos/o/r/actions/caches?key=package-store-robigo-k-1-1", "Bearer t0k")])
 
 
 class InstallReport(unittest.TestCase):

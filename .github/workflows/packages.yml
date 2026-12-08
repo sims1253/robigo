@@ -137,11 +137,6 @@ jobs:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' }}
     timeout-minutes: 330
-    # (actions: write: the store's save deletes the entry it replaces)
-    permissions:
-      contents: read
-      actions: write
-      packages: read
     outputs:
       saved: ${{ steps.save.outputs.saved }}
     runs-on: ubuntu-24.04

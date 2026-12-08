@@ -721,25 +721,6 @@ def cmd_store(a):
         print(f"pruned {store.prune(a.prune)} entr(ies) no build used for {a.prune} days")
 
 
-def cmd_cache_delete(a):
-    """DELETE /repos/{repo}/actions/caches?key=KEY with $GH_TOKEN (the runner
-    images and containers have no gh to rely on)."""
-    import urllib.parse
-    import urllib.request
-    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GH_TOKEN")
-    if not repo or not token:
-        die("cache-delete needs GITHUB_REPOSITORY and GH_TOKEN")
-    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    req = urllib.request.Request(f"{api}/repos/{repo}/actions/caches?key={urllib.parse.quote(a.key, safe='')}",
-                                 method="DELETE", headers={"Authorization": f"Bearer {token}",
-                                                           "Accept": "application/vnd.github+json"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            print(f"deleted cache entry {a.key} ({r.status})")
-    except OSError as e:
-        die(f"cannot delete cache entry {a.key}: {getattr(e, 'code', '')} {getattr(e, 'reason', e)}")
-
-
 def cmd_sync(a):
     if getattr(a, "own", False):
         return cmd_sync_own(a)
@@ -1884,9 +1865,6 @@ def main():
     what.add_argument("--manifest", action="store_true", help="a hash of its entries and their outcomes")
     what.add_argument("--prune", type=int, metavar="DAYS", help="drop the entries no build used for DAYS days")
     p.set_defaults(fn=cmd_store)
-    p = sub.add_parser("cache-delete", help="delete one GitHub Actions cache entry by key (needs actions: write)")
-    p.add_argument("key")
-    p.set_defaults(fn=cmd_cache_delete)
     p = sub.add_parser("key", help="the library's cache key (CI's actions/cache key)")
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.set_defaults(fn=lambda a: print(f"{a.engine}-{library('cran', a.engine).key}"))

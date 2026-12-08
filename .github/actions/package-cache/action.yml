@@ -9,9 +9,12 @@
 #
 # The cache entry is `package-store-<engine>-<store key>-<run id>-<attempt>`
 # (`python3 scripts/package-suite.py store --key`), restored by prefix,
-# newest first. One entry per engine and store key: a save deletes the entry
-# it replaced (the job needs `actions: write`; without it the older entry
-# stays for LRU to evict, with a warning). Only main saves, and only when
+# newest first. Nothing deletes the entry a save replaces: the jobs that
+# save run package code (configure scripts, install-time R code), so their
+# token stays read-only. A replaced entry is never restored again, so it is
+# the least recently used and GitHub's eviction takes it first when the
+# 10 GB limit presses (or after 7 days unused); see docs/verification.md
+# for the arithmetic. Only main saves, and only when
 # its store changed (`store --manifest`), and `fresh` saves (the nightly's
 # `library` job, which builds every package again and replaces the entries:
 # a store hit never re-runs an install, so this bounds how long the cache
@@ -76,7 +79,6 @@ runs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
-        echo "matched=${ROBIGO_PKG_STORE_MATCHED:-}" >> "$GITHUB_OUTPUT"
     - if: inputs.mode == 'restore'
       id: store
       uses: actions/cache/restore@v6
@@ -101,7 +103,6 @@ runs:
           exit 1
         fi
         export ROBIGO="$PWD/$ROBIGO_BIN"
-        echo "ROBIGO_PKG_STORE_MATCHED=$MATCHED" >> "$GITHUB_ENV"
         echo "ROBIGO_PKG_STORE_MANIFEST=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")" >> "$GITHUB_ENV"
     - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
       id: cache-save
@@ -126,9 +127,7 @@ runs:
       shell: bash
       env:
         SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-store-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
-        MATCHED: ${{ steps.key.outputs.matched }}
         FRESH: ${{ inputs.fresh }}
-        GH_TOKEN: ${{ github.token }}
       run: |
         echo "saved=$SAVED" >> "$GITHUB_OUTPUT"
         # (a fresh store the shards cannot restore fails here, where a
@@ -136,9 +135,4 @@ runs:
         if [ "$FRESH" = true ] && [ -z "$SAVED" ]; then
           echo "the store was not saved to the cache" >&2
           exit 1
-        fi
-        # one entry per store key: the one this save replaces goes
-        if [ -n "$SAVED" ] && [ -n "$MATCHED" ] && [ "$MATCHED" != "$SAVED" ]; then
-          python3 scripts/package-suite.py cache-delete "$MATCHED" ||
-            echo "::warning::could not delete the replaced cache entry $MATCHED (the job needs actions: write); LRU will evict it"
         fi

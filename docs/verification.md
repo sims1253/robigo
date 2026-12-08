@@ -606,10 +606,24 @@ is kept in its entry and in the view (`.pkglib/outcomes.json`):
 `installed`, `install-failed` (with the log's first error, normalized),
 `timeout`, or `dependency-failed` (derived each build, never stored); an
 outcome is final for its entry key, so a cached failure is not retried.
-CI caches the store (`.github/actions/package-cache`, one entry per engine
-and store key, `package-suite.py store --key`): main saves it when it
-changed and deletes the entry it replaced; entries no build used for 14
-days are pruned. A store hit never re-runs an install, so the nightly
+CI caches the store (`.github/actions/package-cache`, entries named by
+engine and store key, `package-suite.py store --key`, restored newest
+first): main saves it when it changed, the nightly after its fresh build,
+and entries no build used for 14 days are pruned inside it. Nothing deletes
+a replaced cache entry: the jobs that save run package code (configure
+scripts, install-time R code, a pull request's tree), so their token stays
+read-only. A replaced entry is never restored again, so GitHub's eviction
+(least recently used first once the repository passes 10 GB, and anything
+unused for 7 days) takes it before any entry in use. The arithmetic
+(2026-12-09): a robigo store with the suite's 221 packages and the own
+packages' 59 more is about 380 MB compressed (the suite's library entry
+was 257 MB, the own-only packages 122 MB under GNU R); the nightly saves one
+a night and main one per change of the store (a pin bump, a new export:
+a few a day), so at most about 2.5 GB of replaced entries a day, all gone
+within 7 days. Entries in use are the newest of each cache: the Rust
+caches' (about 2.3 GB) and the store's, about 2.7 GB of the 10 GB, so the
+replaced store entries compete only with the Rust caches' older generations,
+which are just as unused, and evict those, not anything a job restores. A store hit never re-runs an install, so the nightly
 builds every package again (`install --fresh`), replaces the entries, and
 reports where its outcome differs from the store's (`fresh build against
 the store: N the same, M differ`, `.pkglib/cold.json`): a cached package
