@@ -164,8 +164,9 @@ pub(super) fn serialize_to<'h>(
     }
     // the rest of the output (up to the error: GNU R has streamed it)
     let d = w.deliver(cx);
-    r?;
+    // (what is still to deliver precedes the walk's error in the stream)
     d?;
+    r?;
     Ok(w.out)
 }
 

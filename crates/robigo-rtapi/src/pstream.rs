@@ -171,7 +171,8 @@ impl NativeIn for CIn {
             Native6::Word(w) => w as c_int,
             _ => unreachable!(),
         };
-        Ok(u8::try_from(c).ok())
+        // EOF, or the byte (`(char) c`)
+        Ok((c != -1).then_some(c as u8))
     }
 
     fn set_format(&mut self, fmt: Format) {

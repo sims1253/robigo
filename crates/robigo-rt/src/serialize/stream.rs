@@ -449,10 +449,10 @@ impl InStream {
     }
 
     /// `stream->InChar(stream)` of a C API stream, into the buffer: GNU R
-    /// reads an ascii stream's words and strings by it. Its EOF is GNU R's
-    /// "read error" (InWord).
+    /// reads an ascii stream's words and strings by it. False for its EOF,
+    /// which [`InStream::in_char`] gives as GNU R's callers take it.
     #[cold]
-    fn native_fill_char(&mut self, cx: &mut Cx) -> InResult<()> {
+    fn native_fill_char(&mut self, cx: &mut Cx) -> InResult<bool> {
         let st = self.native.as_mut().expect("a C API stream");
         if st.error.is_some() {
             return Err(NATIVE_READ_FAILED.into());
@@ -464,9 +464,9 @@ impl InStream {
         match st.io.read_char(cx) {
             Ok(Some(b)) => {
                 self.data.push(b);
-                Ok(())
+                Ok(true)
             }
-            Ok(None) => Err("read error".into()),
+            Ok(None) => Ok(false),
             Err(e) => {
                 st.error = Some(e);
                 Err(NATIVE_READ_FAILED.into())
@@ -690,8 +690,8 @@ impl InStream {
     /// stream for GNU R's EOF.
     #[inline]
     pub fn in_char(&mut self, cx: &mut Cx) -> InResult<Option<u8>> {
-        if self.pos >= self.data.len() && matches!(self.src, Source::Native) {
-            self.native_fill_char(cx)?;
+        if self.pos >= self.data.len() && matches!(self.src, Source::Native) && !self.native_fill_char(cx)? {
+            return Ok(None);
         }
         match self.fill(cx, 1) {
             Ok(()) => {
