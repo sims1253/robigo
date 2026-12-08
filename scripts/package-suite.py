@@ -563,19 +563,21 @@ def cmd_lock(a):
     sel = selection()
     url = f"{PPM}/__linux__/trixie/{a.snapshot}"
     deps = ",\n".join(f'  {{ name = "{p}", install_suggestions = true }}' for p in sel)
+    project = ('# Written by `scripts/package-suite.py lock`: the selection and its Suggests,\n'
+               '# so that tests run instead of skipping for lack of a package.\n'
+               f'[project]\nname = "robigo-package-suite"\nr_version = "4.6"\n'
+               f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps},\n]\n')
+    # resolved in a workspace of its own (rv resolves for the R on PATH, the
+    # image's 4.6.2): the pins change only once resolution succeeded
+    with tempfile.TemporaryDirectory(prefix="package-suite-lock") as work:
+        with open(os.path.join(work, "rproject.toml"), "w") as f:
+            f.write(project)
+        subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
+        shutil.copy(os.path.join(work, "rv.lock"), LOCK)
     with open(PROJECT, "w") as f:
-        f.write('# Written by `scripts/package-suite.py lock`: the selection and its Suggests,\n'
-                '# so that tests run instead of skipping for lack of a package.\n'
-                f'[project]\nname = "robigo-package-suite"\nr_version = "4.5"\n'
-                f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps},\n]\n')
-    work = tempfile.mkdtemp(prefix="package-suite-lock")
-    shutil.copy(PROJECT, work)
-    if os.path.exists(LOCK):
-        os.remove(LOCK)
-    subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-    shutil.copy(os.path.join(work, "rv.lock"), LOCK)
+        f.write(project)
     write_sources()
     hand_back(CACHE, PROJECT, LOCK, SOURCES)
     print(f"{len(locked()['packages'])} packages locked at snapshot {a.snapshot}")

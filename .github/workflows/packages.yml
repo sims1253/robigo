@@ -4,22 +4,13 @@
 # gate merges. The nightly builds robigo's library of the pinned tree from
 # nothing (`library`: every package installed with `robigo CMD INSTALL`,
 # loaded, and the causes of what fails ranked), then the shards run the
-# suites on it. A pull request touching the harness tries it on one small
-# package.
+# suites on it. Pull requests run the smoke tier and the ratcheted blocks
+# in ci.yml's package-gate; a manual run can spot-check a few packages.
 name: packages
 
 on:
   schedule:
     - cron: "30 2 * * *" # daily 02:30 UTC
-  pull_request:
-    paths:
-      - tests/packages/**
-      - scripts/package-suite.py
-      - scripts/test-package-suite.py
-      - scripts/pkglib.py
-      - scripts/test-pkglib.py
-      - .github/workflows/packages.yml
-      - .github/actions/package-cache/**
   workflow_dispatch:
     inputs:
       packages:
@@ -28,8 +19,8 @@ on:
 
 # A spot check of a few packages does not queue behind the nightly.
 concurrency:
-  group: packages-${{ github.event_name == 'pull_request' && github.ref || inputs.packages || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: packages-${{ inputs.packages || 'main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -61,7 +52,6 @@ jobs:
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
           PACKAGES: ${{ inputs.packages }}
         run: |
           # The newest main commit whose CI finished builds what gets measured.
@@ -80,14 +70,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           # all of them (an empty list), or a few with no history recorded
           full=true
-          if [ "$EVENT" = pull_request ]; then PACKAGES=magrittr; fi
           PACKAGES=$(printf '%s' "$PACKAGES" | tr -s '\n\r\t' '   ')  # one line in GITHUB_OUTPUT
           if [ -n "$PACKAGES" ]; then full=false; fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
           echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
-      # the image of the commit measured, which main's CI published (a
-      # pull request's own image may not be published yet: ci.yml's
-      # package-gate tests that one)
+      # the image of the commit measured, which main's CI published
       - uses: actions/checkout@v7
         with:
           ref: ${{ steps.find.outputs.sha }}
@@ -101,7 +88,13 @@ jobs:
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
       # builds and pushes it, as it does every image of its tree
       - id: image
-        run: scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
+        run: |
+          # (a commit before the suite's revival has no source-built libraries)
+          if [ ! -f scripts/pkglib.py ]; then
+            echo "the newest green main commit predates scripts/pkglib.py" >&2
+            exit 1
+          fi
+          scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
 
   unit:
     runs-on: ubuntu-24.04
@@ -208,8 +201,8 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      # the library the `library` job saved in this run (a spot check
-      # takes main's newest and builds what its packages need)
+      # the library the `library` job saved in this run (a manual spot
+      # check takes main's newest and builds what its packages need)
       - uses: ./.github/actions/package-cache
         with:
           mode: restore

@@ -50,8 +50,6 @@ import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASE_PACKAGES = frozenset("base compiler datasets graphics grDevices grid methods parallel splines stats "
-                          "stats4 tcltk tools utils".split())
 HARD = ("Depends", "Imports", "LinkingTo")
 INSTALL_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_INSTALL_TIMEOUT", 3600))
 LOAD_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_LOAD_TIMEOUT", 120))

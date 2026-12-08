@@ -664,8 +664,7 @@ runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a
 score of the suite), and fails on REGRESSED
-markers; a pull request that touches the harness also tries it on magrittr
-(`packages.yml`). Examples and vignettes are not part of
+markers; a manual run of `packages.yml` can spot-check a few packages. Examples and vignettes are not part of
 this metric: examples can follow as a corpus, like `cran-purer`, and vignettes
 mostly test pandoc and knitr.
 
