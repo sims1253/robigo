@@ -14,6 +14,11 @@
 /// so the property tests can prove it agrees with the FPU bit for bit.
 pub mod soft;
 
+#[cfg(test)]
+mod digest;
+#[cfg(test)]
+mod testgen;
+
 /// An 80-bit x87 extended-precision value (stored in 16 bytes).
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
@@ -786,131 +791,14 @@ mod x87_vs_soft {
     use super::LDouble;
     use super::imp;
     use super::soft;
+    use super::testgen::*;
 
     fn n_random() -> u64 {
         std::env::var("ROBIGO_LDPROP_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000)
     }
 
-    struct Rng(u64);
-    impl Rng {
-        fn new(seed: u64) -> Self {
-            Rng(seed | 1)
-        }
-        fn next(&mut self) -> u64 {
-            // xorshift64*
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545F4914F6CDD1D)
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
-
-    fn ld(se: u16, m: u64) -> LDouble {
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&m.to_le_bytes());
-        b[8..10].copy_from_slice(&se.to_le_bytes());
-        LDouble(b)
-    }
-
     fn bits(x: &LDouble) -> [u8; 16] {
         x.0
-    }
-
-    fn hex(x: &LDouble) -> String {
-        let (se, m) = (u16::from_le_bytes([x.0[8], x.0[9]]), u64::from_le_bytes(x.0[..8].try_into().unwrap()));
-        format!("{se:04x}:{m:016x}")
-    }
-
-    /// Random 80-bit patterns from every class, weighted to the edges.
-    fn gen_ld80(rng: &mut Rng) -> LDouble {
-        let m = rng.next();
-        let se = match rng.below(12) {
-            0 => rng.next() as u16, // fully random
-            1 => 0x0000,            // denormal / zero
-            2 => 0x0001,
-            3 => 0x7ffe,                       // max exponent
-            4 => 0x7fff,                       // inf / nan
-            5 => 0x03ff + rng.below(8) as u16, // near 1
-            6 => 0x3ffe + rng.below(4) as u16,
-            7 => 0x43ff + rng.below(8) as u16,  // near 2^64
-            8 => 0x403e + rng.below(4) as u16,  // near 2^63
-            9 => (rng.next() % 0x7fff) as u16,  // random exponent
-            10 => 0xc000 + rng.below(2) as u16, // tiny denormal exponents unused; near-zero normals
-            _ => 0x0000,
-        };
-        let mant = match rng.below(4) {
-            0 => m,
-            1 => m | 0x8000_0000_0000_0000,                           // integer bit set
-            2 => 0x8000_0000_0000_0000 | (m & 0xffff_ffff_ffff_f000), // trailing zeros (ties)
-            _ => 0x8000_0000_0000_0000 | (m & 1) | (m & 0xff00_0000_0000_0000),
-        };
-        ld(se | ((m >> 63) as u16) << 15, mant)
-    }
-
-    /// Interesting 80-bit values: class edges, rounding boundaries.
-    fn edges() -> Vec<LDouble> {
-        let mut v = vec![
-            ld(0x0000, 0),
-            ld(0x8000, 0),
-            ld(0x7fff, 0x8000_0000_0000_0000),
-            ld(0xffff, 0x8000_0000_0000_0000),
-            ld(0x7fff, 0xc000_0000_0000_0000), // indefinite
-            ld(0x7fff, 0x8000_0000_0000_0001),
-            ld(0x7fff, 0x8000_0000_0000_07a2), // NA_real_-like payload
-            ld(0x7fff, 0xa000_0000_0000_07a2),
-            ld(0x3fff, 0x8000_0000_0000_0000), // 1
-            ld(0xbfff, 0x8000_0000_0000_0000), // -1
-            ld(0x0000, 1),                     // min denormal
-            ld(0x8000, 1),
-            ld(0x0000, 0xffff_ffff_ffff_ffff), // max denormal
-            ld(0x0000, 0x8000_0000_0000_0000), // pseudo-denormal = 2^-16382
-            ld(0x0001, 0x8000_0000_0000_0000), // min normal
-            ld(0x7ffe, 0xffff_ffff_ffff_ffff), // max finite
-            ld(0x7ffe, 0x8000_0000_0000_0000), // 2^16383
-            ld(0x43ff, 0x8000_0000_0000_0000), // 2^64
-            ld(0x43fe, 0xffff_ffff_ffff_ffff), // 2^64 - 1
-            ld(0x403e, 0x8000_0000_0000_0000), // 2^63
-            ld(0x3ffe, 0x8000_0000_0000_0000), // 0.5
-            ld(0x0002, 0x8000_0000_0000_0000), // 2^-16381
-            ld(0x0001, 0x8000_0000_0000_0001),
-            ld(0x0001, 0xc000_0000_0000_0000),
-            ld(0x0001, 0xffff_ffff_ffff_ffff),
-        ];
-        // every exponent with round-to-even-stressing mantissas
-        for e in [0u16, 1, 2, 3, 0x3fbf, 0x3fc0, 0x43fe, 0x43ff, 0x4400, 0x7ffd, 0x7ffe] {
-            for m in [
-                0x8000_0000_0000_0000u64,
-                0x8000_0000_0000_0001,
-                0xffff_ffff_ffff_ffff,
-                0x8000_0000_0000_0002,
-                0x8000_7fff_ffff_ffff,
-                0x8000_0000_0000_0000 | 1,
-            ] {
-                v.push(ld(e, m));
-                v.push(ld(e | 0x8000, m));
-            }
-        }
-        v
-    }
-
-    /// Random f64s from every class.
-    fn gen_f64(rng: &mut Rng) -> f64 {
-        let b = match rng.below(8) {
-            0 => rng.next(),
-            1 => (rng.next() & 0x800f_ffff_ffff_ffff) | 0x0010_0000_0000_0000, // tiny exponent
-            2 => rng.next() & 0x800f_ffff_ffff_ffff,                           // denormals
-            3 => (rng.next() & 0x800f_ffff_ffff_ffff) | 0x7fe0_0000_0000_0000, // huge
-            4 => (rng.next() & 0x8010_ffff_ffff_ffff) | 0x7ff0_0000_0000_0000, // NaN
-            5 => rng.next() & 0x7fff_ffff_ffff_ffff,                           // [0, 2)
-            6 => (rng.next() & 0x8007_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000, // near 1
-            _ => (rng.next() & 0x800f_ffff_ffff_ffff) | 0x43e0_0000_0000_0000, // near 2^63
-        };
-        f64::from_bits(b)
     }
 
     fn check_one(name: &str, i: u64, a: &LDouble, want: &LDouble, got: &LDouble, fails: &mut u64) {
