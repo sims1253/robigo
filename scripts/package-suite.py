@@ -334,6 +334,12 @@ def snapshot(group="cran"):
         pins = own_pins()
         commits = ",".join(f"{k}@{v['commit'][:12]}" for k, v in sorted(pins.items()))
         return f"own:{sha(commits) if commits else 'unlocked'}"
+    if group == "sweep":
+        # (lock-sweep's own: the suite's snapshot may move on without it)
+        for line in open(SWEEP):
+            if line.startswith("# snapshot: "):
+                return line.split(":", 1)[1].strip()
+        die(f"{SWEEP} names no snapshot: scripts/package-suite.py lock-sweep")
     with open(PROJECT, "rb") as f:
         url = tomllib.load(f)["project"]["repositories"][0]["url"]
     return url.rstrip("/").rsplit("/", 1)[1]
@@ -362,11 +368,11 @@ def pins(group="cran"):
     if group == "sweep":
         if not os.path.exists(SWEEP):
             die("no sweep list: scripts/package-suite.py lock-sweep")
-        out = {}
+        out, snap = {}, snapshot("sweep")
         for line in open(SWEEP):
             if line.strip() and not line.startswith("#"):
                 name, version, digest = line.split()
-                out[name] = pkglib.Pin(name, version, tarball_url(name, version), digest)
+                out[name] = pkglib.Pin(name, version, tarball_url(name, version, snap), digest)
         return out
     digests = sources()
     out = {}
@@ -627,8 +633,8 @@ def write_sources(lock, out, snap):
             os.remove(tar)
 
 
-def tarball_url(name, version):
-    return f"{PPM}/{snapshot()}/src/contrib/{name}_{version}.tar.gz"
+def tarball_url(name, version, snap=None):
+    return f"{PPM}/{snap or snapshot()}/src/contrib/{name}_{version}.tar.gz"
 
 
 def sources():
@@ -1416,7 +1422,7 @@ def cmd_install(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
         json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
-                   "lock": lock_id(group), "snapshot": snapshot(), "library": lib.key,
+                   "lock": lock_id(group), "snapshot": snapshot(group), "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
@@ -1482,15 +1488,16 @@ def cmd_lock_sweep(a):
     snap = snapshot()
     fields, cut, want = sweep_list(gzip.decompress(fetch(f"{PPM}/{snap}/src/contrib/PACKAGES.gz")).decode("utf8"),
                                    a.top)
+    os.makedirs(CACHE, exist_ok=True)  # (an oracle with no cache yet)
     with tempfile.TemporaryDirectory(prefix="sweep-lock", dir=CACHE) as work:
         rows = {}
         for n in sorted(want, key=str.lower):
             v = fields[n]["Version"]
             # (where the control library below looks for it: fetched once, from this snapshot)
-            tar = pkglib.fetch(tarball_url(n, v), os.path.join(work, "src", f"{n}_{v}.tar.gz"), None)
+            tar = pkglib.fetch(tarball_url(n, v, snap), os.path.join(work, "src", f"{n}_{v}.tar.gz"), None)
             rows[n] = (v, file_sha(tar))
         # GNU R's control build, in a library of its own
-        lib = pkglib.Library(engine("gnur"), {n: pkglib.Pin(n, v, tarball_url(n, v), d) for n, (v, d) in rows.items()},
+        lib = pkglib.Library(engine("gnur"), {n: pkglib.Pin(n, v, tarball_url(n, v, snap), d) for n, (v, d) in rows.items()},
                              work)
         lib.build(jobs=jobs())
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
@@ -1504,6 +1511,8 @@ def cmd_lock_sweep(a):
                     "# left out because it does not:\n")
             for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
                 f.write(f"#   {n}: {why}\n")
+            # (the snapshot the pins download from: the suite's may move on)
+            f.write(f"# snapshot: {snap}\n")
             for n, (v, d) in rows.items():
                 if n not in dropped:
                     f.write(f"{n}\t{v}\t{d}\n")

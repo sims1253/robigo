@@ -1047,7 +1047,7 @@ class InstallReport(unittest.TestCase):
             lib = suite.pkglib.Library(suite.pkglib.Engine("fake", r, []), pins, os.path.join(d, "cache"))
             out = os.path.join(d, "report.json")
             stubs = {"in_oracle": lambda: None, "library": lambda group, engine: lib, "jobs": lambda: 1,
-                     "lock_id": lambda group="cran": "lock", "snapshot": lambda: "snap", "hand_back": lambda *p: None}
+                     "lock_id": lambda group="cran": "lock", "snapshot": lambda group="cran": "snap", "hand_back": lambda *p: None}
             a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=out)
             with mock.patch.multiple(suite, **stubs), mock.patch("builtins.print"):
                 suite.cmd_install(a)
@@ -1094,6 +1094,17 @@ class Sweep(unittest.TestCase):
         "Package: d\nVersion: 1\nImports: a, b\nLinkingTo: c",
         "Package: e\nVersion: 1\nSuggests: d\nImports: b",
     ])
+
+    def test_the_sweep_keeps_its_own_snapshot(self):
+        # (the suite's snapshot moved on; the sweep's pins are the old one's)
+        with tempfile.TemporaryDirectory() as d:
+            sweep = os.path.join(d, "sweep.tsv")
+            with open(sweep, "w") as f:
+                f.write("# The load sweep's list\n# snapshot: 2020-01-02\na\t1.0\t" + "0" * 64 + "\n")
+            with mock.patch.object(suite, "SWEEP", sweep):
+                self.assertEqual(suite.snapshot("sweep"), "2020-01-02")
+                self.assertIn("/2020-01-02/src/contrib/a_1.0.tar.gz", suite.pins("sweep")["a"].url)
+                self.assertNotEqual(suite.snapshot(), "2020-01-02")
 
     def test_what_needs_a_dropped_package_is_dropped_with_it(self):
         # (b links to a: it loads without it, but cannot install again)
