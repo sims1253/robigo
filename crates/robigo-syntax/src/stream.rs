@@ -1,0 +1,582 @@
+//! Incremental, token-by-token streaming driver for [`crate::parser::Parser`].
+//!
+//! Pulls bytes one at a time through a caller-supplied `getc` callback (matching
+//! GNU R's `gram.y:R_ParseConn` / `con_getc`), stopping at the exact byte where
+//! `n` statements finish, EOF is reached, or the first lexical/syntax error
+//! occurs — never reading past that point and never buffering unread bytes back
+//! onto the connection.
+
+use crate::arena::Arena;
+use crate::ast::{ErrorStyle, ParseError, Span};
+use crate::lexer::{Lexer, Tok, Token};
+use crate::parser::{Parser, TokenFeeder};
+use crate::{Source, lexable};
+
+/// Pull bytes from `getc` one token at a time while driving [`Parser::program_n`]
+/// for up to `n` statements, stopping at the exact byte where `n` statements
+/// finish, EOF is reached, or the first lexical/syntax error occurs.
+///
+/// Returns `(bytes_read, hit_eof)`, or `Err(e)` if `getc` itself fails.
+// R: gram.y:R_ParseConn, con_getc
+pub fn stream_program_n<E>(
+    arena: &Arena,
+    n: usize,
+    known_utf8: bool,
+    stack_ok: &dyn Fn() -> bool,
+    getc: &mut dyn FnMut() -> Result<Option<u8>, E>,
+) -> Result<(Vec<u8>, bool), E> {
+    if n == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let mut feeder = ByteFeeder { getc, err: None, buf: Vec::new(), unget: Vec::new(), eof: false, known_utf8 };
+    {
+        let mut p = Parser::new_streaming(arena, known_utf8, stack_ok, &mut feeder);
+        let _ = p.program_n(n);
+    }
+    if let Some(e) = feeder.err {
+        return Err(e);
+    }
+    Ok((feeder.buf, feeder.eof))
+}
+
+struct ByteFeeder<'g, E> {
+    getc: &'g mut dyn FnMut() -> Result<Option<u8>, E>,
+    err: Option<E>,
+    buf: Vec<u8>,
+    unget: Vec<u8>,
+    eof: bool,
+    known_utf8: bool,
+}
+
+impl<E> ByteFeeder<'_, E> {
+    #[inline]
+    fn getc_byte(&mut self) -> Result<Option<u8>, ParseError> {
+        if let Some(b) = self.unget.pop() {
+            return Ok(Some(b));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        match (self.getc)() {
+            Ok(Some(b)) => {
+                self.buf.push(b);
+                Ok(Some(b))
+            }
+            Ok(None) => {
+                self.eof = true;
+                Ok(None)
+            }
+            Err(e) => {
+                self.err = Some(e);
+                Err(ParseError::new("", 0, 0))
+            }
+        }
+    }
+
+    #[inline]
+    fn unget_byte(&mut self, b: u8) {
+        self.unget.push(b);
+    }
+
+    #[inline]
+    fn cur_offset(&self) -> usize {
+        self.buf.len().saturating_sub(self.unget.len())
+    }
+
+    fn lex_single<'a>(&self, arena: &'a Arena, tok_bytes: &[u8], start: usize) -> Token<'a> {
+        let end = start.saturating_add(tok_bytes.len());
+        let span = Span::new(start, end);
+        let raw = arena.bytes(tok_bytes);
+        let text_cow = lexable(raw);
+        let text = arena.str(&text_cow);
+        let src = Source::new(text, raw).known_to_be_utf8(self.known_utf8);
+        match Lexer::new(src).lex() {
+            Ok(lexed) => match lexed.toks.into_iter().next() {
+                Some(mut t) => {
+                    t.span = Span::new(
+                        start.saturating_add(t.span.start as usize),
+                        start.saturating_add(t.span.end as usize),
+                    );
+                    t
+                }
+                None => Token { tok: Tok::Eof, span },
+            },
+            Err(e) => Token { tok: Tok::Invalid(Box::new(e)), span },
+        }
+    }
+
+    fn invalid_tok<'a>(&self, start: usize, cond: bool) -> Token<'a> {
+        let end = self.cur_offset();
+        let mut e = ParseError::new("", start, end);
+        if cond {
+            e.style = ErrorStyle::Condition;
+        }
+        Token { tok: Tok::Invalid(Box::new(e)), span: Span::new(start, end) }
+    }
+
+    fn read_raw_string<'a>(
+        &mut self,
+        arena: &'a Arena,
+        start: usize,
+        r_byte: u8,
+        quote: u8,
+    ) -> Result<Token<'a>, ParseError> {
+        let mut tok = vec![r_byte, quote];
+        let mut dashes = 0usize;
+        let delim = loop {
+            match self.getc_byte()? {
+                Some(b'-') => {
+                    tok.push(b'-');
+                    dashes += 1;
+                }
+                other => break other,
+            }
+        };
+        let Some(d) = delim else {
+            return Ok(self.invalid_tok(start, true));
+        };
+        tok.push(d);
+        let close = match d {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'|' => b'|',
+            _ => return Ok(self.invalid_tok(start, true)),
+        };
+        // Match `close`, `dashes` x `'-'`, `quote` with zero lookahead past `quote`.
+        let mut stage = 0usize;
+        loop {
+            let Some(b) = self.getc_byte()? else {
+                return Ok(self.invalid_tok(start, false));
+            };
+            tok.push(b);
+            if stage == 0 {
+                if b == close {
+                    stage = 1;
+                }
+            } else if stage <= dashes {
+                if b == b'-' {
+                    stage += 1;
+                } else if b == close {
+                    stage = 1;
+                } else {
+                    stage = 0;
+                }
+            } else if b == quote {
+                break;
+            } else if b == close {
+                stage = 1;
+            } else {
+                stage = 0;
+            }
+        }
+        Ok(self.lex_single(arena, &tok, start))
+    }
+
+    fn read_quoted<'a>(&mut self, arena: &'a Arena, start: usize, quote: u8) -> Result<Token<'a>, ParseError> {
+        let mut tok = vec![quote];
+        let mut escape = false;
+        loop {
+            let Some(b) = self.getc_byte()? else {
+                break;
+            };
+            tok.push(b);
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == quote {
+                break;
+            }
+        }
+        Ok(self.lex_single(arena, &tok, start))
+    }
+
+    fn read_special<'a>(&mut self, arena: &'a Arena, start: usize) -> Result<Token<'a>, ParseError> {
+        let mut tok = vec![b'%'];
+        loop {
+            match self.getc_byte()? {
+                Some(b'%') => {
+                    tok.push(b'%');
+                    break;
+                }
+                Some(b'\n') => {
+                    self.unget_byte(b'\n');
+                    return Ok(self.invalid_tok(start, false));
+                }
+                Some(b) => tok.push(b),
+                None => return Ok(self.invalid_tok(start, false)),
+            }
+        }
+        Ok(self.lex_single(arena, &tok, start))
+    }
+
+    fn read_number<'a>(
+        &mut self,
+        arena: &'a Arena,
+        start: usize,
+        first: u8,
+        second: Option<u8>,
+    ) -> Result<Token<'a>, ParseError> {
+        let mut tok = vec![first];
+        let mut seendot = u8::from(first == b'.');
+        let mut seenexp = false;
+        let mut last = first;
+        if let Some(s) = second {
+            tok.push(s);
+            last = s;
+        }
+        loop {
+            let Some(c) = self.getc_byte()? else {
+                return Ok(self.lex_single(arena, &tok, start));
+            };
+            if !(c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'x' | b'X' | b'L')) {
+                if c == b'i' {
+                    tok.push(b'i');
+                } else {
+                    self.unget_byte(c);
+                }
+                return Ok(self.lex_single(arena, &tok, start));
+            }
+            if c == b'L' {
+                tok.push(b'L');
+                break;
+            }
+            if (c == b'x' || c == b'X') && tok.len() == 1 && last == b'0' {
+                tok.push(c);
+                let mut hex_dot = false;
+                loop {
+                    let Some(h) = self.getc_byte()? else {
+                        return Ok(self.lex_single(arena, &tok, start));
+                    };
+                    if h.is_ascii_hexdigit() {
+                        tok.push(h);
+                    } else if h == b'.' && !hex_dot {
+                        hex_dot = true;
+                        tok.push(h);
+                    } else if h == b'p' || h == b'P' {
+                        tok.push(h);
+                        let Some(d) = self.getc_byte()? else {
+                            return Ok(self.invalid_tok(start, false));
+                        };
+                        tok.push(d);
+                        if d == b'+' || d == b'-' {
+                            let Some(d2) = self.getc_byte()? else {
+                                return Ok(self.invalid_tok(start, false));
+                            };
+                            tok.push(d2);
+                            if !d2.is_ascii_digit() {
+                                return Ok(self.invalid_tok(start, false));
+                            }
+                        } else if !d.is_ascii_digit() {
+                            return Ok(self.invalid_tok(start, false));
+                        }
+                        loop {
+                            let Some(d3) = self.getc_byte()? else {
+                                return Ok(self.lex_single(arena, &tok, start));
+                            };
+                            if d3.is_ascii_digit() {
+                                tok.push(d3);
+                            } else if d3 == b'L' || d3 == b'i' {
+                                tok.push(d3);
+                                return Ok(self.lex_single(arena, &tok, start));
+                            } else {
+                                self.unget_byte(d3);
+                                return Ok(self.lex_single(arena, &tok, start));
+                            }
+                        }
+                    } else if h == b'L' || h == b'i' {
+                        tok.push(h);
+                        return Ok(self.lex_single(arena, &tok, start));
+                    } else {
+                        self.unget_byte(h);
+                        return Ok(self.lex_single(arena, &tok, start));
+                    }
+                }
+            }
+            if c == b'x' || c == b'X' {
+                self.unget_byte(c);
+                return Ok(self.lex_single(arena, &tok, start));
+            }
+            if c == b'e' || c == b'E' {
+                if seenexp {
+                    self.unget_byte(c);
+                    return Ok(self.lex_single(arena, &tok, start));
+                }
+                seenexp = true;
+                seendot = if seendot == 1 { 1 } else { 2 };
+                tok.push(c);
+                let Some(d) = self.getc_byte()? else {
+                    return Ok(self.invalid_tok(start, false));
+                };
+                tok.push(d);
+                if d == b'+' || d == b'-' {
+                    let Some(d2) = self.getc_byte()? else {
+                        return Ok(self.invalid_tok(start, false));
+                    };
+                    tok.push(d2);
+                    if !d2.is_ascii_digit() {
+                        return Ok(self.invalid_tok(start, false));
+                    }
+                    last = d2;
+                } else if d.is_ascii_digit() {
+                    last = d;
+                } else {
+                    return Ok(self.invalid_tok(start, false));
+                }
+                continue;
+            }
+            if c == b'.' {
+                if seendot > 0 {
+                    self.unget_byte(c);
+                    return Ok(self.lex_single(arena, &tok, start));
+                }
+                seendot = 1;
+            }
+            tok.push(c);
+            last = c;
+        }
+        Ok(self.lex_single(arena, &tok, start))
+    }
+
+    fn read_utf8_char(&mut self, first: u8) -> Result<(Vec<u8>, Option<char>), ParseError> {
+        let len = if first < 0xC0 {
+            1
+        } else if first < 0xE0 {
+            2
+        } else if first < 0xF0 {
+            3
+        } else if first < 0xF8 {
+            4
+        } else if first < 0xFC {
+            5
+        } else if first < 0xFE {
+            6
+        } else {
+            1
+        };
+        let mut bytes = Vec::with_capacity(len);
+        bytes.push(first);
+        for _ in 1..len {
+            match self.getc_byte()? {
+                Some(b) => bytes.push(b),
+                None => break,
+            }
+        }
+        let ch = std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next());
+        Ok((bytes, ch))
+    }
+
+    fn read_ident<'a>(&mut self, arena: &'a Arena, start: usize, mut tok: Vec<u8>) -> Result<Token<'a>, ParseError> {
+        loop {
+            let Some(b) = self.getc_byte()? else {
+                break;
+            };
+            if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' {
+                tok.push(b);
+            } else if b >= 0x80 {
+                let (bytes, ch) = self.read_utf8_char(b)?;
+                if ch.is_some_and(|c| c.is_alphanumeric()) {
+                    tok.extend_from_slice(&bytes);
+                } else {
+                    for &ub in bytes.iter().rev() {
+                        self.unget_byte(ub);
+                    }
+                    break;
+                }
+            } else {
+                self.unget_byte(b);
+                break;
+            }
+        }
+        Ok(self.lex_single(arena, &tok, start))
+    }
+}
+
+impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
+    fn pull(&mut self, arena: &'a Arena) -> Result<Token<'a>, ParseError> {
+        let first = loop {
+            match self.getc_byte()? {
+                Some(b' ' | b'\t' | b'\x0c') => continue,
+                Some(b'#') => loop {
+                    match self.getc_byte()? {
+                        Some(b'\n') => {
+                            let end = self.cur_offset();
+                            return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                        }
+                        Some(_) => continue,
+                        None => {
+                            let end = self.cur_offset();
+                            return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                        }
+                    }
+                },
+                Some(b) => break b,
+                None => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                }
+            }
+        };
+        let start = self.cur_offset().saturating_sub(1);
+        let one = |tok: Tok<'a>| Token { tok, span: Span::new(start, start + 1) };
+        match first {
+            b'\n' => Ok(one(Tok::Newline)),
+            b';' => Ok(one(Tok::Semi)),
+            b',' => Ok(one(Tok::Comma)),
+            b'(' => Ok(one(Tok::LParen)),
+            b')' => Ok(one(Tok::RParen)),
+            b'{' => Ok(one(Tok::LBrace)),
+            b'}' => Ok(one(Tok::RBrace)),
+            b']' => Ok(one(Tok::RBracket)),
+            b'~' => Ok(one(Tok::Tilde)),
+            b'?' => Ok(one(Tok::Question)),
+            b'+' => Ok(one(Tok::Plus)),
+            b'/' => Ok(one(Tok::Slash)),
+            b'^' => Ok(one(Tok::Caret)),
+            b'$' => Ok(one(Tok::Dollar)),
+            b'@' => Ok(one(Tok::At)),
+            b'\\' => Ok(one(Tok::Lambda)),
+            b'[' => match self.getc_byte()? {
+                Some(b'[') => Ok(Token { tok: Tok::LBB, span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::LBracket))
+                }
+                None => Ok(one(Tok::LBracket)),
+            },
+            b'*' => match self.getc_byte()? {
+                Some(b'*') => Ok(Token { tok: Tok::Caret, span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Star))
+                }
+                None => Ok(one(Tok::Star)),
+            },
+            b'=' => match self.getc_byte()? {
+                Some(b'=') => Ok(Token { tok: Tok::Cmp("=="), span: Span::new(start, start + 2) }),
+                Some(b'>') => Ok(Token { tok: Tok::PipeBind, span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::EqAssign))
+                }
+                None => Ok(one(Tok::EqAssign)),
+            },
+            b'!' => match self.getc_byte()? {
+                Some(b'=') => Ok(Token { tok: Tok::Cmp("!="), span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Not))
+                }
+                None => Ok(one(Tok::Not)),
+            },
+            b'&' => match self.getc_byte()? {
+                Some(b'&') => Ok(Token { tok: Tok::And2, span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::And))
+                }
+                None => Ok(one(Tok::And)),
+            },
+            b'|' => match self.getc_byte()? {
+                Some(b'|') => Ok(Token { tok: Tok::Or2, span: Span::new(start, start + 2) }),
+                Some(b'>') => Ok(Token { tok: Tok::Pipe, span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Or))
+                }
+                None => Ok(one(Tok::Or)),
+            },
+            b'>' => match self.getc_byte()? {
+                Some(b'=') => Ok(Token { tok: Tok::Cmp(">="), span: Span::new(start, start + 2) }),
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Cmp(">")))
+                }
+                None => Ok(one(Tok::Cmp(">"))),
+            },
+            b':' => match self.getc_byte()? {
+                Some(b'=') => Ok(Token { tok: Tok::LeftAssign(":="), span: Span::new(start, start + 2) }),
+                Some(b':') => match self.getc_byte()? {
+                    Some(b':') => Ok(Token { tok: Tok::NsGet(":::"), span: Span::new(start, start + 3) }),
+                    Some(b) => {
+                        self.unget_byte(b);
+                        Ok(Token { tok: Tok::NsGet("::"), span: Span::new(start, start + 2) })
+                    }
+                    None => Ok(Token { tok: Tok::NsGet("::"), span: Span::new(start, start + 2) }),
+                },
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Colon))
+                }
+                None => Ok(one(Tok::Colon)),
+            },
+            b'<' => match self.getc_byte()? {
+                Some(b'=') => Ok(Token { tok: Tok::Cmp("<="), span: Span::new(start, start + 2) }),
+                Some(b'-') => Ok(Token { tok: Tok::LeftAssign("<-"), span: Span::new(start, start + 2) }),
+                Some(b'<') => match self.getc_byte()? {
+                    Some(b'-') => Ok(Token { tok: Tok::LeftAssign("<<-"), span: Span::new(start, start + 3) }),
+                    Some(b) => {
+                        self.unget_byte(b);
+                        self.unget_byte(b'<');
+                        Ok(one(Tok::Cmp("<")))
+                    }
+                    None => {
+                        self.unget_byte(b'<');
+                        Ok(one(Tok::Cmp("<")))
+                    }
+                },
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Cmp("<")))
+                }
+                None => Ok(one(Tok::Cmp("<"))),
+            },
+            b'-' => match self.getc_byte()? {
+                Some(b'>') => match self.getc_byte()? {
+                    Some(b'>') => Ok(Token { tok: Tok::RightAssign("->>"), span: Span::new(start, start + 3) }),
+                    Some(b) => {
+                        self.unget_byte(b);
+                        Ok(Token { tok: Tok::RightAssign("->"), span: Span::new(start, start + 2) })
+                    }
+                    None => Ok(Token { tok: Tok::RightAssign("->"), span: Span::new(start, start + 2) }),
+                },
+                Some(b) => {
+                    self.unget_byte(b);
+                    Ok(one(Tok::Minus))
+                }
+                None => Ok(one(Tok::Minus)),
+            },
+            b'%' => self.read_special(arena, start),
+            b'"' | b'\'' | b'`' => self.read_quoted(arena, start, first),
+            b'0'..=b'9' => self.read_number(arena, start, first, None),
+            b'.' => match self.getc_byte()? {
+                Some(d @ b'0'..=b'9') => self.read_number(arena, start, b'.', Some(d)),
+                Some(b) => {
+                    self.unget_byte(b);
+                    self.read_ident(arena, start, vec![b'.'])
+                }
+                None => Ok(self.lex_single(arena, b".", start)),
+            },
+            b'r' | b'R' => match self.getc_byte()? {
+                Some(q @ (b'"' | b'\'')) => self.read_raw_string(arena, start, first, q),
+                Some(b) => {
+                    self.unget_byte(b);
+                    self.read_ident(arena, start, vec![first])
+                }
+                None => Ok(self.lex_single(arena, &[first], start)),
+            },
+            b'a'..=b'z' | b'A'..=b'Z' => self.read_ident(arena, start, vec![first]),
+            b'_' => Ok(one(Tok::Placeholder)),
+            b if b >= 0x80 => {
+                let (bytes, ch) = self.read_utf8_char(b)?;
+                if ch.is_some_and(|c| c.is_alphabetic()) {
+                    self.read_ident(arena, start, bytes)
+                } else {
+                    Ok(self.lex_single(arena, &bytes, start))
+                }
+            }
+            other => Ok(self.lex_single(arena, &[other], start)),
+        }
+    }
+}

@@ -229,6 +229,23 @@ impl Cx {
         isize::try_from(bytes).ok().and_then(|b| usage.checked_add(b)).is_some_and(|u| u <= limit as isize)
     }
 
+    /// Snapshot the current C-stack headroom predicate into a closure that does
+    /// not borrow `self` (for streaming parsers whose `getc` callback borrows
+    /// `&mut Cx`).
+    pub fn c_stack_headroom_checker(&self, bytes: usize) -> impl Fn() -> bool + 'static {
+        let st = self.ctxs();
+        let limit = st.cstack_limit.get();
+        let start = st.cstack_start;
+        let dir = st.cstack_dir;
+        move || {
+            if limit == usize::MAX {
+                return true;
+            }
+            let usage = c_stack_usage(start, dir);
+            isize::try_from(bytes).ok().and_then(|b| usage.checked_add(b)).is_some_and(|u| u <= limit as isize)
+        }
+    }
+
     /// `R_CheckStack2(extra)`: [`Cx::check_c_stack`] for a caller about to
     /// use `extra` more bytes.
     pub fn check_c_stack_extra(&mut self, extra: usize) -> RResult<()> {

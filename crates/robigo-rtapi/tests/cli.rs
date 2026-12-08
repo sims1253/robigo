@@ -997,6 +997,60 @@ stopifnot(grepl("unexpected symbol", tryCatch(parse(rc4, n = 1L), error = condit
 stopifnot(identical(unserialize(rc4), 42L))
 close(rc4)
 
+# #1090 (Sol R4 #1): pipe writing "1 2 x" with no newline errors immediately without blocking
+p1 <- pipe("sh -c 'printf \"1 2 x\"; sleep 5'", "r")
+t0 <- proc.time()[["elapsed"]]
+err_p1 <- tryCatch(parse(p1, n = 1L), error = conditionMessage)
+dt <- proc.time()[["elapsed"]] - t0
+stopifnot(grepl("unexpected numeric constant", err_p1), dt < 3.0)
+tryCatch(close(p1), error = function(e) NULL)
+
+# #1090 (Sol R4 #2): >64-line syntax error inside open delimiter and %[inside% after 4 KiB
+f15 <- tempfile(fileext = ".gz")
+c15 <- gzfile(f15, "wb"); writeBin(charToRaw(paste0("f(\n", strrep("1,\n", 63L), "2 3\nx\n")), c15); close(c15)
+raw15 <- readBin(f15, "raw", file.info(f15)$size)
+raw15[length(raw15) - 7L] <- as.raw(bitwXor(as.integer(raw15[length(raw15) - 7L]), 1L))
+writeBin(raw15, f15)
+c15 <- gzfile(f15, "rb")
+warns15 <- character()
+err15 <- tryCatch(
+  withCallingHandlers(parse(c15, n = 1L), warning = function(w) {
+    warns15 <<- c(warns15, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns15) == 0L, grepl("unexpected numeric constant", err15))
+close(c15); unlink(f15)
+
+f16 <- tempfile(fileext = ".gz")
+c16 <- gzfile(f16, "wb"); writeBin(charToRaw(paste0(strrep(" ", 4100L), "1 %[inside% 2\n3\n")), c16); close(c16)
+raw16 <- readBin(f16, "raw", file.info(f16)$size)
+raw16[length(raw16) - 7L] <- as.raw(bitwXor(as.integer(raw16[length(raw16) - 7L]), 1L))
+writeBin(raw16, f16)
+c16 <- gzfile(f16, "rb")
+warns16 <- character()
+expr16 <- withCallingHandlers(parse(c16, n = 1L), warning = function(w) {
+  warns16 <<- c(warns16, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(length(warns16) == 0L, length(expr16) == 1L)
+close(c16); unlink(f16)
+
+# #1090 (Sol R4 #3): last pushed-back line retains pushback status after parse error
+tc <- textConnection("after")
+pushBack("1 abc def", tc)
+stopifnot(grepl("unexpected symbol", tryCatch(parse(tc, n = 1L), error = conditionMessage)))
+stopifnot(identical(pushBackLength(tc), 1L))
+clearPushBack(tc)
+stopifnot(identical(readLines(tc), "after"))
+close(tc)
+
+# #1090 (Sol R4 #4): if (TRUE) followed by many blank lines stays O(N)
+tc2 <- textConnection(paste0("if (TRUE)", strrep("\n", 2000L), "42L\n"))
+stopifnot(identical(eval(parse(tc2, n = 1L)), 42L))
+close(tc2)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);

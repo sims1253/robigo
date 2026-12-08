@@ -104,7 +104,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                 let has_pb = crate::connections::has_push_back(cx, ifile)?;
                 if has_inconv || has_pb || !is_file {
                     let num = if num == i32::MIN { -1 } else { num };
-                    return parse_conn_demand(cx, ifile, wasopen, known_utf8, num, &srcname, srcfile, out);
+                    return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, out);
                 }
                 let give_back = wasopen;
                 let snap = if give_back { crate::connections::snapshot_buff(cx, ifile)? } else { None };
@@ -137,8 +137,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     line_ends,
                     raw: raw_saved,
                     snap,
-                    demand: false,
-                    demand_raw_offsets: Vec::new(),
                 });
                 parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, out)
             })();
@@ -170,196 +168,10 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-#[derive(Default)]
-enum RawPrefix {
-    #[default]
-    None,
-    /// Saw `r` or `R` not immediately preceded by an identifier character.
-    R,
-    /// Saw `r"` / `R'` followed by `dashes` `-` bytes; waiting for delimiter.
-    Dashes { quote: u8, dashes: usize },
-}
-
-struct RawStr {
-    quote: u8,
-    close: u8,
-    dashes: usize,
-    /// Matching progress against `close`, `dashes` x `-`, `quote`.
-    match_stage: usize,
-}
-
-/// Lightweight incremental scanner tracking whether the lines accumulated for
-/// the current expression in [`parse_conn_demand`] can complete an expression
-/// or hit a delimiter mismatch, so complete expressions stop before reading the
-/// next line while long multi-line expressions stay O(N).
-#[derive(Default)]
-struct ExprScan {
-    quote: u8,
-    escape: bool,
-    in_comment: bool,
-    prev_ident: bool,
-    raw_prefix: RawPrefix,
-    raw_str: Option<RawStr>,
-    delims: Vec<u8>,
-    mismatch: bool,
-    last_non_ws: u8,
-}
-
-impl ExprScan {
-    fn reset(&mut self) {
-        self.quote = 0;
-        self.escape = false;
-        self.in_comment = false;
-        self.prev_ident = false;
-        self.raw_prefix = RawPrefix::None;
-        self.raw_str = None;
-        self.delims.clear();
-        self.mismatch = false;
-        self.last_non_ws = 0;
-    }
-
-    fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.in_comment {
-                if b == b'\n' {
-                    self.in_comment = false;
-                }
-                continue;
-            }
-            if let Some(rs) = &mut self.raw_str {
-                if rs.match_stage == 0 {
-                    if b == rs.close {
-                        rs.match_stage = 1;
-                    }
-                } else if rs.match_stage <= rs.dashes {
-                    if b == b'-' {
-                        rs.match_stage += 1;
-                    } else if b == rs.close {
-                        rs.match_stage = 1;
-                    } else {
-                        rs.match_stage = 0;
-                    }
-                } else if b == rs.quote {
-                    self.raw_str = None;
-                    self.last_non_ws = b;
-                    self.prev_ident = false;
-                } else if b == rs.close {
-                    rs.match_stage = 1;
-                } else {
-                    rs.match_stage = 0;
-                }
-                continue;
-            }
-            if let RawPrefix::Dashes { quote, dashes } = self.raw_prefix {
-                if b == b'-' {
-                    self.raw_prefix = RawPrefix::Dashes { quote, dashes: dashes + 1 };
-                    continue;
-                }
-                self.raw_prefix = RawPrefix::None;
-                let close = match b {
-                    b'(' => Some(b')'),
-                    b'[' => Some(b']'),
-                    b'{' => Some(b'}'),
-                    b'|' => Some(b'|'),
-                    _ => None,
-                };
-                if let Some(close) = close {
-                    self.raw_str = Some(RawStr { quote, close, dashes, match_stage: 0 });
-                } else {
-                    // Malformed raw string literal: check immediately.
-                    self.mismatch = true;
-                }
-                continue;
-            }
-            if self.quote != 0 {
-                if self.escape {
-                    self.escape = false;
-                } else if b == b'\\' {
-                    self.escape = true;
-                } else if b == self.quote {
-                    self.quote = 0;
-                    self.last_non_ws = b;
-                }
-                continue;
-            }
-            if matches!(self.raw_prefix, RawPrefix::R) && matches!(b, b'\'' | b'"') {
-                self.raw_prefix = RawPrefix::Dashes { quote: b, dashes: 0 };
-                self.last_non_ws = b;
-                self.prev_ident = false;
-                continue;
-            }
-            let is_ident = b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b >= 0x80;
-            self.raw_prefix = if !self.prev_ident && matches!(b, b'r' | b'R') { RawPrefix::R } else { RawPrefix::None };
-            self.prev_ident = is_ident;
-            match b {
-                b'\'' | b'"' | b'`' => {
-                    self.quote = b;
-                    self.last_non_ws = b;
-                }
-                b'#' => self.in_comment = true,
-                b'(' => {
-                    self.delims.push(b')');
-                    self.last_non_ws = b;
-                }
-                b'[' => {
-                    self.delims.push(b']');
-                    self.last_non_ws = b;
-                }
-                b'{' => {
-                    self.delims.push(b'}');
-                    self.last_non_ws = b;
-                }
-                b')' | b']' | b'}' => {
-                    if self.delims.pop() != Some(b) {
-                        self.mismatch = true;
-                    }
-                    self.last_non_ws = b;
-                }
-                _ if !b.is_ascii_whitespace() => {
-                    self.last_non_ws = b;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn should_check_now(&self) -> bool {
-        if self.mismatch {
-            return true;
-        }
-        if self.quote != 0
-            || self.raw_str.is_some()
-            || matches!(self.raw_prefix, RawPrefix::Dashes { .. })
-            || !self.delims.is_empty()
-        {
-            return false;
-        }
-        !matches!(
-            self.last_non_ws,
-            b',' | b'+'
-                | b'-'
-                | b'*'
-                | b'/'
-                | b'^'
-                | b'='
-                | b'<'
-                | b'>'
-                | b'&'
-                | b'|'
-                | b'~'
-                | b':'
-                | b'$'
-                | b'@'
-                | b'%'
-                | b'!'
-                | b'?'
-        )
-    }
-}
-
-/// Read a connection on demand (line by line through `conn_fgetc`) for
-/// non-file, encoded, or pushed-back connections, stopping as soon as `num`
-/// expressions are complete or a syntax error is reached.
+/// Read a connection on demand (byte by byte through `Rconn_fgetc`) for
+/// non-file, encoded, or pushed-back connections, stopping at the exact byte
+/// where `num` expressions finish, EOF is reached, or the first lexical/syntax
+/// error occurs.
 // R: gram.y:R_ParseConn, con_getc
 #[cold]
 #[inline(never)]
@@ -367,7 +179,6 @@ impl ExprScan {
 fn parse_conn_demand(
     cx: &mut Cx,
     ifile: i32,
-    wasopen: bool,
     known_utf8: bool,
     num: i32,
     srcname: &str,
@@ -378,98 +189,14 @@ fn parse_conn_demand(
     if limit == 0 {
         return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, out);
     }
-    let stop_semi = limit != usize::MAX || wasopen;
-    let mut src = Vec::new();
-    let mut raw_all = Vec::new();
-    let mut raw_offsets = Vec::new();
-    let mut read = 0usize;
-    let mut expr_start = 0usize;
-    let mut n_done = 0usize;
-    let mut lines_in_expr = 0usize;
-    let mut next_check = 1usize;
-    let mut scan = ExprScan::default();
-    loop {
-        let at_expr_start = expr_start == src.len();
-        match crate::connections::read_line_demand(cx, ifile, stop_semi, at_expr_start, wasopen)? {
-            Some(line) => {
-                if wasopen {
-                    let base = raw_all.len();
-                    raw_all.extend_from_slice(&line.raw);
-                    raw_offsets.extend(line.raw_offsets.into_iter().map(|o| base + o));
-                }
-                scan.feed(&line.mapped);
-                src.extend_from_slice(&line.mapped);
-                read = src.len();
-                lines_in_expr += 1;
-                // Check every line while the current expression is small (so
-                // syntax errors inside open delimiters stop immediately) and
-                // whenever delimiters balance / mismatch (so complete
-                // expressions never read past their closing line). Beyond the
-                // small threshold, use exponential backoff inside long
-                // multi-line expressions to keep total work O(N).
-                let small_expr = lines_in_expr <= 64 && src.len() - expr_start <= 4096;
-                if !small_expr && !scan.should_check_now() && lines_in_expr < next_check {
-                    continue;
-                }
-                let tail = &src[expr_start..];
-                let text = robigo_syntax::lexable(tail);
-                let source = robigo_syntax::Source::new(&text, tail).known_to_be_utf8(known_utf8);
-                let arena = robigo_syntax::Arena::new();
-                let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
-                let rem = if limit == usize::MAX { usize::MAX } else { limit.saturating_sub(n_done) };
-                match robigo_syntax::parser::Parser::new(&arena, source)
-                    .and_then(|p| p.with_stack_check(&stack_ok).program_n(rem))
-                {
-                    Ok(exprs) => {
-                        // If we stopped at `;` (not `\n`), only accept if `;` was an actual
-                        // statement-terminating token (not inside a `# ...;` comment).
-                        let terminated = src.ends_with(b"\n")
-                            || robigo_syntax::lexer::Lexer::new(source).lex().ok().is_some_and(|l| {
-                                l.toks
-                                    .iter()
-                                    .rev()
-                                    .find(|t| !matches!(t.tok, robigo_syntax::lexer::Tok::Eof))
-                                    .is_some_and(|t| matches!(t.tok, robigo_syntax::lexer::Tok::Semi))
-                            });
-                        if terminated {
-                            n_done += exprs.len();
-                            expr_start = src.len();
-                            lines_in_expr = 0;
-                            next_check = 1;
-                            scan.reset();
-                            if n_done >= limit {
-                                break;
-                            }
-                        } else {
-                            next_check = next_check.saturating_mul(2);
-                        }
-                    }
-                    Err(e) if !e.incomplete => break,
-                    _ => {
-                        next_check = next_check.saturating_mul(2);
-                    }
-                }
-            }
-            None => {
-                if !src.is_empty() && !src.ends_with(b"\n") {
-                    src.push(b'\n');
-                }
-                break;
-            }
-        }
+    let arena = robigo_syntax::Arena::new();
+    let stack_ok = cx.c_stack_headroom_checker(crate::lower::PARSE_STACK_HEADROOM);
+    let mut getc = || crate::connections::fgetc_demand(cx, ifile);
+    let (mut src, hit_eof) = robigo_syntax::stream_program_n(&arena, limit, known_utf8, &stack_ok, &mut getc)?;
+    if hit_eof && !src.is_empty() && !src.ends_with(b"\n") {
+        src.push(b'\n');
     }
-    let conn = wasopen.then_some(ConnRead {
-        ifile,
-        read,
-        given: 0,
-        raw_len: 0,
-        line_ends: None,
-        raw: raw_all,
-        snap: None,
-        demand: true,
-        demand_raw_offsets: raw_offsets,
-    });
-    parse_text(cx, &src, known_utf8, num, srcname, srcfile, conn, out)
+    parse_text(cx, &src, known_utf8, num, srcname, srcfile, None, out)
 }
 
 /// What a parse read from an open file connection: the first `read` bytes
@@ -485,8 +212,6 @@ struct ConnRead {
     line_ends: Option<LineEnds>,
     raw: Vec<u8>,
     snap: Option<crate::connections::FileBuffSnap>,
-    demand: bool,
-    demand_raw_offsets: Vec<usize>,
 }
 
 /// [`map_line_ends`]'s record of each byte of its result: `behind[i]`
@@ -686,25 +411,6 @@ fn parse_text(
     // R: gram.y:R_ParseConn, con_getc
     let give_back = |cx: &mut Cx, consumed: usize| -> RResult<bool> {
         match &conn {
-            Some(c) if c.demand => {
-                let unread_mapped = if consumed < c.read { &src[consumed..c.read] } else { &[] };
-                let (unread_raw, raw_lens) = if let Some(&base_off) = c.demand_raw_offsets.get(consumed)
-                    && let Some(raw_slice) = c.raw.get(base_off..)
-                {
-                    let end = c.demand_raw_offsets.len().min(c.read);
-                    let mut lens = Vec::with_capacity(end.saturating_sub(consumed));
-                    for i in consumed..end {
-                        let cur = c.demand_raw_offsets[i];
-                        let next = c.demand_raw_offsets.get(i + 1).copied().unwrap_or(c.raw.len());
-                        lens.push(next.saturating_sub(cur).min(u16::MAX as usize) as u16);
-                    }
-                    (raw_slice, lens)
-                } else {
-                    (&[][..], Vec::new())
-                };
-                crate::connections::push_unread_bytes(cx, c.ifile, unread_mapped, unread_raw, &raw_lens)?;
-                Ok(true)
-            }
             Some(c) => match c.rest(src, consumed) {
                 Some((0, None)) if c.snap.is_none() => Ok(true),
                 Some((k, held)) => crate::connections::unread(cx, c.ifile, k, held, &c.raw, c.snap.as_ref()),

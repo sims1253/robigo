@@ -196,21 +196,6 @@ pub struct Conn {
     outconv: Option<robigo_rtcore::clib::Iconv>,
     /// Error from `set_iconv` (`set_iconv_error`), handled by `finish_open`/`checked_open`.
     iconv_err: Option<String>,
-    /// Unread bytes left by on-demand `parse(con, n = )` on non-file / encoded connections
-    /// (internal to the connection, distinct from `pushBack`).
-    /// Unread `(mapped_byte, raw_len)` pairs left by on-demand `parse(con, n = )`
-    /// when `push_back` is empty: invisible to `pushBackLength`/`clearPushBack`
-    /// and drained before `c.save` in `conn_fgetc`. `raw_len` is how many
-    /// leading bytes of `unread_raw` correspond to that mapped byte.
-    unread_buf: std::collections::VecDeque<(u8, u16)>,
-    /// Raw (pre-CR-mapping, pre-iconv) unread bytes corresponding to
-    /// `unread_buf` for binary reads (`readChar`/`readBin`) after `parse()` (#593).
-    unread_raw: std::collections::VecDeque<u8>,
-    /// Whether draining `unread_raw` should also clear `c.save` (which holds a
-    /// CR lookahead byte already captured in `unread_raw`).
-    unread_raw_clears_save: bool,
-    /// Active raw-byte tap during on-demand `parse(con)` (`read_line_demand`).
-    raw_tap: Option<Vec<u8>>,
     /// What the gzip read an fgetc asked for gave ([`FgetcErr::Need`],
     /// [`drive_need`]): the character, or `R_EOF`, the next fgetc returns.
     ready: Option<c_int>,
@@ -744,10 +729,6 @@ impl Conn {
             inconv: None,
             outconv: None,
             iconv_err: None,
-            unread_buf: std::collections::VecDeque::new(),
-            unread_raw: std::collections::VecDeque::new(),
-            unread_raw_clears_save: false,
-            raw_tap: None,
             ready: None,
             cr_pending: false,
         };
@@ -1314,10 +1295,6 @@ fn close_conn(c: &mut Conn) -> Option<String> {
     c.inconv = None;
     c.outconv = None;
     c.iconv_err = None;
-    c.unread_buf.clear();
-    c.unread_raw.clear();
-    c.unread_raw_clears_save = false;
-    c.raw_tap = None;
     buff_free(c);
     match &mut c.imp {
         Imp::Std | Imp::Text(_) | Imp::OutText(_) | Imp::Raw(_) | Imp::Custom => {}
@@ -1665,29 +1642,6 @@ fn deeper(h: Held, depth: u8) -> Held {
     }
 }
 
-/// Drain raw unread bytes left by on-demand `parse(con)` into `buf` (up to
-/// `buf.len()`), clearing the companion text `unread_buf` and absorbed `save`
-/// byte (#593). Only applies to binary-mode connections (`!c.text()`), and is
-/// skipped while `raw_tap` is active so `read_line_demand`'s own stream reads
-/// never consume `unread_raw`.
-fn drain_unread_raw(c: &mut Conn, buf: &mut [u8]) -> usize {
-    if c.text() || c.raw_tap.is_some() || c.unread_raw.is_empty() || buf.is_empty() {
-        return 0;
-    }
-    c.unread_buf.clear();
-    if c.unread_raw_clears_save {
-        c.c.save = crate::rconn::NO_SAVE;
-        c.unread_raw_clears_save = false;
-    }
-    let mut k = 0;
-    while k < buf.len() {
-        let Some(b) = c.unread_raw.pop_front() else { break };
-        buf[k] = b;
-        k += 1;
-    }
-    k
-}
-
 /// The bytes the connection's buffer holds, up to `buf.len()`, taken.
 fn from_buffer(c: &mut Conn, buf: &mut [u8]) -> usize {
     let unread = c.c.buff_stored_len - c.c.buff_pos;
@@ -1736,17 +1690,6 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
 /// are ([`GzStep::Whole`]).
 // R: connections.c:file_read, gzfile_read, gzcon_read
 pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RResult<std::io::Result<usize>> {
-    let pre = with_conn(cx, n, |c| drain_unread_raw(c, buf))?;
-    if pre == buf.len() {
-        return Ok(Ok(pre.checked_div(size).unwrap_or(0)));
-    }
-    if pre > 0 {
-        let rest = read_items(cx, n, &mut buf[pre..], 1)?;
-        return Ok(rest.map(|m| {
-            let total = after_buffer(pre, m, buf.len() - pre);
-            if size <= 1 { total } else { total / size }
-        }));
-    }
     if let Some((con_ptr, canread, read_fn)) =
         with_conn(cx, n, |c| if c.is_custom() { Some((&mut c.c as *mut RconnC, c.canread(), c.c.read)) } else { None })?
     {
@@ -2136,24 +2079,9 @@ impl From<String> for FgetcErr {
 
 /// `buff_fgetc(con)`.
 // R: connections.c:buff_fgetc
-#[inline(always)]
-fn tap_raw(c: &mut Conn, v: c_int) -> c_int {
-    if v != R_EOF
-        && let Some(tap) = &mut c.raw_tap
-    {
-        tap.push(v as u8);
-    }
-    v
-}
-
 fn buff_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
     if let Some(v) = c.ready.take() {
-        return Ok(tap_raw(c, v));
-    }
-    if c.unread_buf.is_empty()
-        && let Some(b) = c.unread_raw.pop_front()
-    {
-        return Ok(tap_raw(c, b as c_int));
+        return Ok(v);
     }
     if c.c.buff_stored_len == c.c.buff_pos {
         if c.needs_cx_read() {
@@ -2167,19 +2095,14 @@ fn buff_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
     }
     let v = c.buff[c.c.buff_pos];
     c.c.buff_pos += 1;
-    Ok(tap_raw(c, v as c_int))
+    Ok(v as c_int)
 }
 
 /// `con->fgetc_internal(con)`: one byte of the stream, `R_EOF` at its end.
 // R: connections.c:file_fgetc_internal (and the other classes')
 fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
     if let Some(v) = c.ready.take() {
-        return Ok(tap_raw(c, v));
-    }
-    if c.unread_buf.is_empty()
-        && let Some(b) = c.unread_raw.pop_front()
-    {
-        return Ok(tap_raw(c, b as c_int));
+        return Ok(v);
     }
     // R: connections.c:file_fgetc_internal
     if let Imp::File(f) = &mut c.imp
@@ -2196,14 +2119,14 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
                 R_EOF
             }
         };
-        return Ok(tap_raw(c, v));
+        return Ok(v);
     }
     if c.needs_cx_read() {
         return Err(FgetcErr::Need);
     }
     let mut b = [0u8; 1];
     match conn_read_raw_held(c, &mut b, 0, &mut Vec::new(), false) {
-        Ok(1) => Ok(tap_raw(c, b[0] as c_int)),
+        Ok(1) => Ok(b[0] as c_int),
         Ok(_) => Ok(R_EOF),
         Err(e) => Err(FgetcErr::Msg(e.to_string())),
     }
@@ -2292,17 +2215,12 @@ fn dummy_fgetc(c: &mut Conn) -> Result<c_int, FgetcErr> {
         if !canread {
             return Err(FgetcErr::Msg("'getc' not enabled for this connection".to_owned()));
         }
-        if c.unread_buf.is_empty()
-            && let Some(b) = c.unread_raw.pop_front()
-        {
-            return Ok(tap_raw(c, b as c_int));
-        }
         let b = r.data.get(r.pos).copied();
         if b.is_some() {
             r.pos += 1;
         }
         return Ok(match b {
-            Some(b) => tap_raw(c, b as c_int),
+            Some(b) => b as c_int,
             None => R_EOF,
         });
     }
@@ -2734,11 +2652,6 @@ fn file_seek(c: &mut Conn, where_: f64, origin: c_int, rw: c_int) -> Result<f64,
 /// it from the current position).
 // R: connections.c:Rconn_seek, buff_seek
 pub(crate) fn rconn_seek(c: &mut Conn, mut where_: f64, origin: c_int, rw: c_int) -> Result<f64, String> {
-    if !r_is_na(where_) {
-        c.unread_buf.clear();
-        c.unread_raw.clear();
-        c.unread_raw_clears_save = false;
-    }
     if c.c.buff.is_null() || rw == 2 {
         return file_seek(c, where_, origin, rw);
     }
@@ -3047,13 +2960,6 @@ pub fn c_push_back(cx: &mut Cx, con: *mut RconnC, new_line: bool, line: &[u8]) -
 /// via `buff_seek`, then delegates to `conn_seek_inner`.
 // R: connections.c:Rconn_seek, buff_seek
 fn rconn_seek_cx(cx: &mut Cx, n: i32, mut where_pos: f64, origin: i32, rw: i32) -> RResult<f64> {
-    if !robigo_text::is_na(where_pos) {
-        with_conn(cx, n, |c| {
-            c.unread_buf.clear();
-            c.unread_raw.clear();
-            c.unread_raw_clears_save = false;
-        })?;
-    }
     let (buffered, buff_pos, unread_len) =
         with_conn(cx, n, |c| (!c.c.buff.is_null(), c.c.buff_pos, (c.c.buff_stored_len - c.c.buff_pos) as f64))?;
     if !buffered || rw == 2 {
@@ -3365,8 +3271,6 @@ impl Conn {
         self.cr_pending
             || self.c.save2 != crate::rconn::NO_SAVE
             || self.push_back_len() > 0
-            || !self.unread_buf.is_empty()
-            || !self.unread_raw.is_empty()
             || self.c.save != crate::rconn::NO_SAVE
     }
 
@@ -3458,25 +3362,10 @@ pub(crate) fn conn_fgetc(c: &mut Conn, ours: Option<usize>) -> Result<c_int, Fge
     }
     let n = c.push_back_len();
     if n == 0 {
-        if let Some((b, raw_len)) = c.unread_buf.pop_front() {
-            for _ in 0..raw_len {
-                if let Some(rb) = c.unread_raw.pop_front() {
-                    tap_raw(c, rb as c_int);
-                }
-            }
-            if c.unread_raw.is_empty() {
-                c.unread_raw_clears_save = false;
-            }
-            return Ok(b as c_int);
-        }
         // map CR or CRLF to LF
         if c.c.save != crate::rconn::NO_SAVE {
             let v = c.c.save;
             c.c.save = crate::rconn::NO_SAVE;
-            if c.unread_raw_clears_save {
-                c.unread_raw.clear();
-                c.unread_raw_clears_save = false;
-            }
             return Ok(v);
         }
         if !c.is_custom() && c.c.fgetc.map(|f| f as usize) != ours {
@@ -4531,11 +4420,6 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
         }
         return Ok(());
     }
-    let pre = drain_unread_raw(c, buf);
-    if pre == buf.len() {
-        return Ok(());
-    }
-    let buf = &mut buf[pre..];
     if !c.c.buff.is_null() {
         let mut k = 0;
         while k < buf.len() {
@@ -4585,7 +4469,6 @@ pub(crate) fn read_raw_buffered(
         return Err("cannot read from this connection".into());
     }
     if c.c.buff.is_null()
-        && c.unread_raw.is_empty()
         && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
     {
         let left = r.oend - r.opos;
@@ -4609,12 +4492,8 @@ pub(crate) fn read_raw_buffered(
         return Err("cannot allocate memory to read from connection".into());
     }
     dst.resize(start + need, 0);
-    let pre = drain_unread_raw(c, &mut dst[start..]);
-    if pre == need {
-        return Ok(0);
-    }
     if !c.c.buff.is_null() {
-        let mut k = pre;
+        let mut k = 0;
         while k < need {
             k += from_buffer(c, &mut dst[start + k..]);
             if k == need {
@@ -4638,8 +4517,8 @@ pub(crate) fn read_raw_buffered(
         }
         return Ok(0);
     }
-    match conn_read_raw_held(c, &mut dst[start + pre..], 0, held, allow_intr) {
-        Ok(k) if pre + k == need => {
+    match conn_read_raw_held(c, &mut dst[start..], 0, held, allow_intr) {
+        Ok(k) if k == need => {
             if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp {
                 let left = r.oend - r.opos;
                 if left > 1 {
@@ -6779,134 +6658,14 @@ pub fn has_inconv(cx: &mut Cx, n: i32) -> RResult<bool> {
     with_conn(cx, n, |c| c.inconv.is_some())
 }
 
-/// Read one statement chunk (up to `\n`, or `;` when `stop_semi` is true) on
-/// demand through `conn_fgetc`. Returns `Ok(None)` on immediate EOF.
-/// One line read on demand from a connection during `parse(con)`, together
-/// with the raw (pre-CR-mapping, pre-iconv) bytes consumed from the underlying
-/// stream and the starting raw offset of each mapped byte (#593).
-pub struct DemandLine {
-    pub mapped: Vec<u8>,
-    pub raw: Vec<u8>,
-    pub raw_offsets: Vec<usize>,
-}
-
-#[cold]
-#[inline(never)]
-pub fn read_line_demand(
-    cx: &mut Cx,
-    n: i32,
-    stop_semi: bool,
-    stop_unmatched_close: bool,
-    track_raw: bool,
-) -> RResult<Option<DemandLine>> {
+/// Read one byte from connection `n` through `Rconn_fgetc` (with CR/CRLF
+/// mapping, pushback, iconv, and warning/error handling), returning `None` at
+/// EOF.
+// R: gram.y:con_getc
+pub fn fgetc_demand(cx: &mut Cx, n: i32) -> RResult<Option<u8>> {
     let ours = our_fgetc(cx);
-    let prev_tap = if track_raw { with_conn(cx, n, |c| c.raw_tap.replace(Vec::new()))? } else { None };
-    let mut mapped = Vec::new();
-    let mut raw_offsets = Vec::new();
-    let mut quote: u8 = 0;
-    let mut escape = false;
-    let mut in_comment = false;
-    let mut delims: Vec<u8> = Vec::new();
-    let res = (|| -> RResult<bool> {
-        loop {
-            let off = if track_raw { with_conn(cx, n, |c| c.raw_tap.as_ref().map_or(0, Vec::len))? } else { 0 };
-            let ch = fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))?;
-            if ch == R_EOF {
-                return Ok(!mapped.is_empty());
-            }
-            let b = ch as u8;
-            if track_raw {
-                raw_offsets.push(off);
-            }
-            mapped.push(b);
-            if b == b'\n' || (stop_semi && b == b';') {
-                return Ok(true);
-            }
-            if stop_unmatched_close && !in_comment {
-                if quote != 0 {
-                    if escape {
-                        escape = false;
-                    } else if b == b'\\' {
-                        escape = true;
-                    } else if b == quote {
-                        quote = 0;
-                    }
-                } else {
-                    match b {
-                        b'\'' | b'"' | b'`' => quote = b,
-                        b'#' => in_comment = true,
-                        b'(' => delims.push(b')'),
-                        b'[' => delims.push(b']'),
-                        b'{' => delims.push(b'}'),
-                        b')' | b']' | b'}' if delims.pop() != Some(b) => {
-                            return Ok(true);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    })();
-    let raw = if track_raw {
-        with_conn_quiet(cx, n, |c| std::mem::replace(&mut c.raw_tap, prev_tap).unwrap_or_default()).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    match res? {
-        true => Ok(Some(DemandLine { mapped, raw, raw_offsets })),
-        false => Ok(None),
-    }
-}
-
-/// Push unread bytes from on-demand `parse(con, n = )` back onto the connection.
-/// If `push_back` still has lines queued, pushes onto `push_back` so they are
-/// read before the remaining pushed-back lines; otherwise prepends to `unread_buf`
-/// (internal to the connection, invisible to `pushBackLength`/`clearPushBack`),
-/// and records `raw_bytes` in `unread_raw` for subsequent binary reads (#593).
-#[cold]
-#[inline(never)]
-pub fn push_unread_bytes(cx: &mut Cx, n: i32, bytes: &[u8], raw_bytes: &[u8], raw_lens: &[u16]) -> RResult<()> {
-    let err = with_conn(cx, n, |c| {
-        let has_raw = !c.text() && !raw_bytes.is_empty();
-        if has_raw {
-            for &b in raw_bytes.iter().rev() {
-                c.unread_raw.push_front(b);
-            }
-            c.unread_raw_clears_save = c.c.save != crate::rconn::NO_SAVE;
-        }
-        if bytes.is_empty() {
-            return None;
-        }
-        if c.push_back_len() > 0 {
-            if c.c.pos_push_back > 0 {
-                let pos = c.c.pos_push_back as usize;
-                let rem =
-                    c.push_back.pop().map(|top| top.as_bytes().get(pos..).unwrap_or(&[]).to_vec()).unwrap_or_default();
-                c.sync_push_back();
-                if !rem.is_empty() {
-                    let mut merged = Vec::with_capacity(bytes.len() + rem.len());
-                    merged.extend_from_slice(bytes);
-                    merged.extend_from_slice(&rem);
-                    return c.push_back_line(&merged, false).err();
-                }
-            }
-            let (body, nl) = match bytes.strip_suffix(b"\n") {
-                Some(b) => (b, true),
-                None => (bytes, false),
-            };
-            c.push_back_line(body, nl).err()
-        } else {
-            for (i, &b) in bytes.iter().enumerate().rev() {
-                let rl = if has_raw { raw_lens.get(i).copied().unwrap_or(0) } else { 0 };
-                c.unread_buf.push_front((b, rl));
-            }
-            None
-        }
-    })?;
-    if let Some(m) = err {
-        return Err(cx.error(&m));
-    }
-    Ok(())
+    let ch = fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))?;
+    Ok((ch != R_EOF).then_some(ch as u8))
 }
 
 /// Whether connection `n` has pushed-back input, which Rconn_fgetc gives

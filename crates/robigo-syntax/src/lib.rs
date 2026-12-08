@@ -18,6 +18,7 @@ pub mod dump;
 pub mod lexer;
 pub mod parse_data;
 pub mod parser;
+pub mod stream;
 
 pub use lexer::{LineDirective, is_valid_name};
 
@@ -27,6 +28,7 @@ pub use parser::{
     ConnStatus, ConsoleStatus, parse_conn_statement, parse_console, parse_console_checked, parse_program,
     parse_program_checked, parse_program_with_warnings,
 };
+pub use stream::stream_program_n;
 
 /// The byte that stands in, in [`Source::text`], for each byte of the raw
 /// source that is not part of valid UTF-8 (ASCII SUB, "substitute").
