@@ -233,7 +233,7 @@ def first_error(log, pkg=None):
             return _mask_pkg(normalize("compile error: " + m[1]), pkg)
     for line in lines:
         # a source file that no rule compiles: the object's name differs, the cause does not
-        m = re.match(r"make: \*\*\* (No rule to make target .*?)\.?\s+Stop\.", line)
+        m = re.match(r"make(?:\[\d+\])?: \*\*\* (No rule to make target .*?)\.?\s+Stop\.", line)
         if m:
             msg = re.sub(r"target [‘'][^‘'’]*\.o[’']", "target '<file>.o'", m[1])
             msg = re.sub(r"needed by [‘'][^‘'’]*\.so[’']", "needed by '<pkg>.so'", msg)

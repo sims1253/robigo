@@ -402,6 +402,9 @@ class FirstError(unittest.TestCase):
             ("** libs\nmake: *** No rule to make target 'acchk.o', needed by 'x.so'.  Stop.\n"
              "ERROR: compilation failed for package 'x'\n",
              "make: No rule to make target '<file>.o', needed by '<pkg>.so'"),
+            # (a recursive make names its level)
+            ("make[1]: *** No rule to make target 'b.o', needed by 'x.so'.  Stop.\n",
+             "make: No rule to make target '<file>.o', needed by '<pkg>.so'"),
         ]
         for log, want in cases:
             self.assertEqual(pkglib.first_error(log, "x"), want, log)
