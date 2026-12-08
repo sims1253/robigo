@@ -663,6 +663,17 @@ class ColdAndLaunchers(unittest.TestCase):
             finally:
                 os.chmod(hidden, 0o700)
 
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as ext_lib, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as r_home:
+            os.symlink(ext_lib, os.path.join(r_home, "lib"))
+            os.chmod(ext_lib, 0o111)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    rss.cached_under_roots([r_home])
+                self.assertIn("cannot scan", str(e.exception))
+            finally:
+                os.chmod(ext_lib, 0o700)
+
     def test_warm_prepare_does_not_fail_on_unrelated_mapped_file_under_root(self):
         # Warm preparation only drops files the measured run itself mapped, so
         # an unrelated file mapped by another process under the root does not

@@ -133,8 +133,8 @@ def _r_shared_libs(roots):
             continue
         try:
             names = os.listdir(lib_dir)
-        except OSError:
-            continue
+        except OSError as e:
+            raise SystemExit(f"rss.py: cannot scan {lib_dir} for shared libraries: {e.strerror}")
         for name in names:
             if any(name == p or name.startswith(p + ".") for p in R_OWN_LIB_PREFIXES):
                 p = os.path.realpath(os.path.join(lib_dir, name))
