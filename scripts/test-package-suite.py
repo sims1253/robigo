@@ -401,7 +401,7 @@ class Server(unittest.TestCase):
         server = {"port": port, "cmd": server_cmd, "log": os.path.join(d, "server.log"), "limit": 20}
         if userns():
             cmd = suite.offline(worker, server)
-            self.assertEqual(cmd[:2], ["unshare", "-n"])
+            self.assertIn(cmd[:2], (["unshare", "-n"], ["unshare", "-rn"]))
             cmd[1] = "-rn"  # the oracle's `unshare -n`, without root
         else:
             cmd = suite.in_namespace(worker, server)

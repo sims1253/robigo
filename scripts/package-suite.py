@@ -719,10 +719,33 @@ def engine_cmd(engine):
     return [r, "--vanilla", "--quiet", "--no-echo", "-f", RUNNER]
 
 
+_UNSHARE = []
+
+
+def unshare():
+    """How to make a network namespace with a loopback the worker can bring
+    up: `unshare -n` where this process has CAP_NET_ADMIN (the oracle image,
+    CI's container), else in a user namespace of its own, `unshare -rn` (a
+    chroot without it, such as the Colab workers). Probed once."""
+    if not _UNSHARE:
+        up = ("import fcntl, socket, struct; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+              "fcntl.ioctl(s, 0x8914, struct.pack('16sh', b'lo', 0x1 | 0x8 | 0x40))")
+        for flags in ("-n", "-rn"):
+            try:
+                if subprocess.run(["unshare", flags, "python3", "-I", "-c", up], capture_output=True).returncode == 0:
+                    _UNSHARE.append(["unshare", flags])
+                    break
+            except OSError:
+                break
+        if not _UNSHARE:
+            die("cannot make a network namespace with a working loopback (unshare -n or -rn)")
+    return _UNSHARE[0]
+
+
 def offline(cmd, server=None):
     """`cmd` in a network namespace of its own, after `server` is listening on
     its loopback."""
-    return ["unshare", "-n"] + in_namespace(cmd, server)
+    return unshare() + in_namespace(cmd, server)
 
 
 def in_namespace(cmd, server=None):
