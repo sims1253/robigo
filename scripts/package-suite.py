@@ -1235,6 +1235,7 @@ def check_loads(lib, names=None):
     """Every package of `lib`'s closure (of `names`' if given): installed and
     loaded in a fresh process, or why not ({package: {"state", "cause",
     ...}}, pkglib.triage)."""
+    names = names or None
     keep = set(lib.closure(names, {}))
     installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in keep]
     return lib.triage(lib.load(sorted(installed), jobs=jobs()), names)
@@ -1408,8 +1409,9 @@ def cmd_install(a):
     in_oracle()
     group = "sweep" if a.sweep else "cran"
     lib = library(group, a.engine)
-    lib.build(a.packages or None, jobs=jobs(), fresh=a.fresh)
-    triage = check_loads(lib, a.packages)
+    names = a.packages or None  # (none named: the whole library)
+    lib.build(names, jobs=jobs(), fresh=a.fresh)
+    triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:

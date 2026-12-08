@@ -49,6 +49,7 @@ jobs:
       full: ${{ steps.find.outputs.full }}
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
+      sweep: ${{ steps.image.outputs.sweep }}
     steps:
       - id: find
         env:
@@ -84,6 +85,7 @@ jobs:
             .github/ci-image
             tests/packages/apt.txt
             tests/packages/suite.Dockerfile
+            tests/packages/sweep.tsv
             rust-toolchain.toml
           sparse-checkout-cone-mode: false
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
@@ -96,6 +98,10 @@ jobs:
             exit 1
           fi
           scripts/ci-image.sh refs | grep '^packages=' >> "$GITHUB_OUTPUT"
+          # (the load sweep, #201, from the commit that brought its list)
+          sweep=false
+          if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
+          echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
 
   unit:
     runs-on: ubuntu-24.04
@@ -176,7 +182,7 @@ jobs:
   # the next night, not skipped.
   sweep:
     needs: [binary, unit]
-    if: ${{ needs.binary.outputs.full == 'true' }}
+    if: ${{ needs.binary.outputs.full == 'true' && needs.binary.outputs.sweep == 'true' }}
     timeout-minutes: 240
     runs-on: ubuntu-24.04
     container:

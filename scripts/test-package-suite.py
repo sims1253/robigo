@@ -1021,6 +1021,41 @@ class CacheSavesFinishedBuilds(unittest.TestCase):
         self.assertIn("steps.key.outputs.complete == 'true'", save)
 
 
+class InstallReport(unittest.TestCase):
+    """`install` (and `install --sweep`) without names reports the whole
+    library: what loads and why the rest does not."""
+
+    def test_an_unnamed_install_reports_every_package(self):
+        import stat
+        from unittest import mock
+        fake = load("test_pkglib", "test-pkglib.py").FAKE_R
+        with tempfile.TemporaryDirectory() as d:
+            r = os.path.join(d, "R")
+            with open(r, "w") as f:
+                f.write(fake)
+            os.chmod(r, os.stat(r).st_mode | stat.S_IEXEC)
+            pins = {}
+            for name, fail in (("a", None), ("b", "Error: boom\n")):
+                src = os.path.join(d, "src", name)
+                os.makedirs(src)
+                with open(os.path.join(src, "DESCRIPTION"), "w") as f:
+                    f.write(f"Package: {name}\nVersion: 1.0\n")
+                if fail:
+                    with open(os.path.join(src, "FAIL"), "w") as f:
+                        f.write(fail)
+                pins[name] = suite.pkglib.Pin.local(src)
+            lib = suite.pkglib.Library(suite.pkglib.Engine("fake", r, []), pins, os.path.join(d, "cache"))
+            out = os.path.join(d, "report.json")
+            stubs = {"in_oracle": lambda: None, "library": lambda group, engine: lib, "jobs": lambda: 1,
+                     "lock_id": lambda group="cran": "lock", "snapshot": lambda: "snap", "hand_back": lambda *p: None}
+            a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=out)
+            with mock.patch.multiple(suite, **stubs), mock.patch("builtins.print"):
+                suite.cmd_install(a)
+            report = json.load(open(out))
+        self.assertEqual({n: p["state"] for n, p in report["packages"].items()}, {"a": "loaded", "b": "install-failed"})
+        self.assertEqual([c["cause"] for c in report["causes"]], ["boom"])
+
+
 class FailureLog(unittest.TestCase):
     class Lib:
         def __init__(self, outcomes):

@@ -452,6 +452,9 @@ class Library:
         stamp = os.path.join(self.path, COMPLETE)
         if names is None and os.path.exists(stamp):
             os.remove(stamp)
+        # (each build tries every download again: the failures it finds
+        # stand until the next build, for its report)
+        self._unfetched.clear()
         unfetched = {}
         order = self.closure(names, unfetched)
         have = self.outcomes()

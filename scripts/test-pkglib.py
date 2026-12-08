@@ -348,6 +348,15 @@ class Download(Fixture):
         self.assertIsNone(rows["x"]["deps"])
         self.assertEqual(rows["b"]["state"], "dependency-failed")
 
+    def test_the_same_library_retries_in_its_next_build(self):
+        pins = [self.dead(), self.pkg("b", ["x"])]
+        lib = self.library(pins)
+        lib.build(progress=lambda m: None)
+        Mirror.files["/gone.tar.gz"] = Mirror.files["/x.tar.gz"]
+        out = lib.build(progress=lambda m: None)
+        self.assertEqual({n: o["state"] for n, o in out.items()}, {"b": "installed", "x": "installed"})
+        self.assertEqual(lib.triage()["x"]["deps"], [])
+
     def test_a_failed_download_leaves_the_library_unstamped(self):
         x = self.served("x")
         pins = [pkglib.Pin("x", "1.0", x.url.replace("/x.tar.gz", "/gone.tar.gz"), x.sha256), self.pkg("a")]
