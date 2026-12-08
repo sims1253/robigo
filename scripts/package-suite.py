@@ -3,24 +3,30 @@
 
     scripts/package-suite.py select --snapshot DATE  # regenerate selection.tsv
     scripts/package-suite.py lock                    # rv.lock and sources.tsv
-    scripts/package-suite.py sync                    # pinned library and sources
+    scripts/package-suite.py sync [--engine gnur]    # the pinned library, built from source
+    scripts/package-suite.py key [--engine gnur]     # that library's key (what its build depends on)
     scripts/package-suite.py record [PKG...]         # GNU R, three times
     scripts/package-suite.py run [PKG...]            # robigo, compare, ratchet
     scripts/package-suite.py absorb RESULT...        # markers from a run's results (CI's)
     scripts/package-suite.py show PKG [--all]        # one package's differences
-    scripts/package-suite.py install [PKG...]        # robigo CMD INSTALL from source
+    scripts/package-suite.py install [PKG...]        # robigo's library: installs, loads, causes ranked
     scripts/package-suite.py smoke [CASE...]         # user scripts, transcript-checked
     scripts/package-suite.py smoke --record [CASE...]  # GNU R: smoke expected transcripts
 
 docs/verification.md describes the metric and tests/packages/README.md the
 files. In short: `tests/packages/selection.tsv` pins the packages, `rv.lock`
-pins their whole dependency tree, and every test file runs under its real
-framework in a process of its own, supervised from here, so a crash, a memory
-blow-up or a hang costs one file. GNU R's outcome of each test block is
-recorded in `expected/`; a block counts when robigo gives the same outcome.
+pins their whole dependency tree and `sources.tsv` its source tarballs. Two
+libraries are built from those sources (scripts/pkglib.py): GNU R 4.6.2's
+with `R CMD INSTALL`, robigo's with `robigo CMD INSTALL`. Every test file
+runs under its real framework in a process of its own, supervised from here,
+so a crash, a memory blow-up or a hang costs one file. GNU R's outcome of
+each test block is recorded in `expected/`; a block counts when robigo gives
+the same outcome.
 
-Everything runs in the oracle's environment: the `robigo-oracle:4.5.0` image
-locally, the debian:trixie job on CI ($ROBIGO_PKG_ORACLE set).
+Everything runs in the oracle's environment: the `robigo-packages:4.6.2`
+image locally (tests/packages/suite.Dockerfile on `robigo-oracle:4.6.2`), the
+CI image's `packages` target on CI, or a machine that is that environment
+($ROBIGO_PKG_ORACLE set).
 """
 import argparse
 import concurrent.futures
@@ -42,6 +48,8 @@ import time
 import tomllib
 import urllib.request
 
+import pkglib
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIR = os.path.join(ROOT, "tests", "packages")
 SELECTION = os.path.join(DIR, "selection.tsv")
@@ -50,12 +58,14 @@ OWN_SKIPS = os.path.join(DIR, "own-skips.tsv")
 PROJECT = os.path.join(DIR, "rproject.toml")
 LOCK = os.path.join(DIR, "rv.lock")
 EXPECTED = os.path.join(DIR, "expected")
-PASSING = os.path.join(DIR, "passing")
+# The active ratchets against GNU R 4.6.2. `passing/`, `smoke/passing/` and
+# `own-passing/` are the historical 4.5.0 ratchets: kept, never written.
+PASSING = os.path.join(DIR, "passing-rt")
 RUNNER = os.path.join(DIR, "runner.R")
 SMOKE_DIR = os.path.join(DIR, "smoke")
 SMOKE_CASES = os.path.join(SMOKE_DIR, "cases")
 SMOKE_EXPECTED = os.path.join(SMOKE_DIR, "expected")
-SMOKE_PASSING = os.path.join(SMOKE_DIR, "passing")
+SMOKE_PASSING = os.path.join(SMOKE_DIR, "passing-rt")
 SMOKE_DEFAULT_PACKAGES = "datasets,utils,grDevices,graphics,stats,methods"
 SMOKE_LIMIT = 120
 
@@ -66,10 +76,14 @@ OWN_PROJECT = os.path.join(DIR, "own-rproject.toml")
 OWN_LOCK = os.path.join(DIR, "own-rv.lock")
 OWN_PINS = os.path.join(DIR, "own-pins.tsv")  # package, commit, version
 OWN_EXPECTED = os.path.join(DIR, "own-expected")
-OWN_PASSING = os.path.join(DIR, "own-passing")
+OWN_PASSING = os.path.join(DIR, "own-passing-rt")
 CANARY_SRC = os.path.join(DIR, "canary")
 CACHE = os.environ.get("ROBIGO_PKG_CACHE", os.path.expanduser("~/.cache/robigo-packages"))
-IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.5.0")
+# The suite's image: the GNU R 4.6.2 oracle image with apt.txt's system
+# libraries on top (suite.Dockerfile), built here on demand.
+ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.6.2")
+IMAGE = os.environ.get("ROBIGO_PKG_IMAGE", "robigo-packages:4.6.2")
+SUITE_DOCKERFILE = os.path.join(DIR, "suite.Dockerfile")
 ROBIGO = os.environ.get("ROBIGO", os.path.join(ROOT, ".robigo", "bin", "robigo"))
 PPM = "https://packagemanager.posit.co/cran"
 CRANLOGS = "https://cranlogs.r-pkg.org/top/last-month/100"
@@ -87,7 +101,7 @@ LEAVE = {"downloads": 810_000, "used_by": 450}
 # run skips: over a quarter of all blocks. The memory cap and time limits are
 # part of the metric: changing them changes what gets scored.
 ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "NOT_CRAN": "true", "CI": "true",
-       "TESTTHAT_PARALLEL": "false", "TESTTHAT_CPUS": "1", "R_LIBS_USER": "", "R_LIBS_SITE": ""}
+       "TESTTHAT_PARALLEL": "false", "TESTTHAT_CPUS": "1", "R_LIBS_USER": "NULL", "R_LIBS_SITE": "NULL"}
 MEMORY_CAP = 3 << 30
 MIN_FILE_LIMIT = 60
 FILE_LIMIT_FACTOR = 20
@@ -128,6 +142,10 @@ CANARY = {
     "pass: the edition survives an earlier test": (1, 0, 0, 0, 0),
     "pass: snapshot match": (1, 0, 0, 0, 0),
     "fail: snapshot mismatch": (0, 1, 0, 0, 0),
+    "fail: then the test goes on": (1, 1, 0, 0, 0),
+    # (describe() reports as a block of its own, with nothing in it)
+    "S4 in a test": (0, 0, 0, 0, 0),
+    "S4 in a test / pass: setClass and new inside it()": (1, 0, 0, 0, 0),
 }
 
 
@@ -167,36 +185,57 @@ def fetch(url, dest=None):
 
 # ---------------------------------------------------------------- the oracle
 
+def suite_image():
+    """IMAGE, built from suite.Dockerfile on ORACLE_IMAGE when its definition
+    or the oracle image changed (the label holds both)."""
+    base = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", ORACLE_IMAGE],
+                          capture_output=True, text=True).stdout.strip()
+    if not base:
+        die(f"no {ORACLE_IMAGE} image: scripts/build-oracle.sh --pull 4.6.2 (or --image 4.6.2)")
+    want = sha(open(SUITE_DOCKERFILE).read() + open(os.path.join(DIR, "apt.txt")).read() + base)
+    have = subprocess.run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "robigo.packages"}}', IMAGE],
+                          capture_output=True, text=True).stdout.strip()
+    if have != want:
+        print(f"building {IMAGE} on {ORACLE_IMAGE}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="package-suite-image") as ctx:
+            shutil.copy(SUITE_DOCKERFILE, os.path.join(ctx, "Dockerfile"))
+            shutil.copy(os.path.join(DIR, "apt.txt"), ctx)
+            subprocess.run(["docker", "build", "-q", "--build-arg", f"ORACLE={ORACLE_IMAGE}",
+                            "--build-arg", f"SUITE_ID={want}", "-t", IMAGE, ctx], check=True)
+    return IMAGE
+
+
 def in_oracle():
     if os.environ.get("ROBIGO_PKG_ORACLE"):
         return
     if not shutil.which("docker"):
         die("needs docker, or $ROBIGO_PKG_ORACLE set inside an equivalent environment")
-    # the image is rebuilt when its definition changes (an apt.txt edit)
-    want = sha(open(os.path.join(DIR, "Dockerfile")).read() + open(os.path.join(DIR, "apt.txt")).read())
-    have = subprocess.run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "robigo.oracle"}}', IMAGE],
-                          capture_output=True, text=True).stdout.strip()
-    if have != want:
-        print(f"building {IMAGE}", flush=True)
-        subprocess.run(["docker", "build", "-q", "--build-arg", f"ORACLE_ID={want}", "-t", IMAGE, DIR], check=True)
+    image = suite_image()
     os.makedirs(CACHE, exist_ok=True)
     rv = shutil.which("rv")
     cmd = ["docker", "run", "--rm", "--memory", os.environ.get("ROBIGO_DOCKER_MEMORY", "3g"),
            "--memory-swap", os.environ.get("ROBIGO_DOCKER_MEMORY_SWAP", "3g"),
+           "--security-opt", "seccomp=unconfined",
            "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", "-e", "ROBIGO_PKG_ORACLE=1",
            *[f"--add-host={h}:127.0.0.1" for s in SERVERS.values() for h in s["hosts"]],
            "-e", f"ROBIGO_PKG_CACHE={CACHE}", "-e", f"ROBIGO_PKG_CHOWN={os.getuid()}:{os.getgid()}",
            "-e", f"ROBIGO={os.path.abspath(ROBIGO)}", "-v", f"{ROOT}:{ROOT}", "-v", f"{CACHE}:{CACHE}", "-w", ROOT]
+    if os.environ.get("ROBIGO_PKG_CPUS"):
+        cmd += ["--cpuset-cpus", os.environ["ROBIGO_PKG_CPUS"]]
     if rv:
         cmd += ["-v", f"{os.path.realpath(rv)}:/usr/local/bin/rv:ro"]
-    # a robigo built in another checkout: its binary, its R_HOME beside it
-    # (<exe>/../home) and its natives, at their own paths
-    robigo_dir = os.path.dirname(os.path.dirname(os.path.abspath(ROBIGO)))
-    extra = {robigo_dir}
-    # its R_HOME's headers are a link into that checkout (scripts/robigo-home.sh)
-    include = os.path.join(robigo_dir, "home", "include")
-    if os.path.islink(include):
-        extra.add(os.path.realpath(include))
+    # a robigo built elsewhere: its binary, and the checkout whose
+    # .robigo/rt-home-db is its R_HOME (ROBIGO_RT_CHECKOUT, or the binary's
+    # own build checkout), at their own paths. It must run on the oracle's
+    # glibc: build it in CI's rust image or on a trixie machine.
+    bindir = os.path.dirname(os.path.abspath(ROBIGO))
+    extra = {bindir}
+    if os.environ.get("ROBIGO_RT_CHECKOUT"):
+        extra.add(os.path.abspath(os.environ["ROBIGO_RT_CHECKOUT"]))
+    elif os.path.basename(bindir) == "bin":
+        # (a checkout's build: its R_HOME is that checkout's .robigo/rt-home-db,
+        # the path built into it)
+        extra.add(os.path.dirname(bindir))
     # where --out writes, so the result outlives the container
     for i, arg in enumerate(sys.argv):
         out = arg.split("=", 1)[1] if arg.startswith("--out=") else \
@@ -205,21 +244,21 @@ def in_oracle():
             d = os.path.dirname(os.path.abspath(out))
             os.makedirs(d, exist_ok=True)
             extra.add(d)
-    for k in ("ROBIGO_NATIVES", "ROBIGO_PKG_KEEP_LOGS"):
-        if os.environ.get(k):
-            os.makedirs(os.environ[k], exist_ok=True)
-            extra.add(os.path.abspath(os.environ[k]))
+    if os.environ.get("ROBIGO_PKG_KEEP_LOGS"):
+        os.makedirs(os.environ["ROBIGO_PKG_KEEP_LOGS"], exist_ok=True)
+        extra.add(os.path.abspath(os.environ["ROBIGO_PKG_KEEP_LOGS"]))
     for d in sorted(extra):
         if os.path.isdir(d) and not (d + "/").startswith(ROOT + "/") and not (d + "/").startswith(CACHE + "/"):
             cmd += ["-v", f"{d}:{d}"]
-    for k in ("ROBIGO_NATIVES", "ROBIGO_RDBFLAT", "ROBIGO_PKG_BUDGET", "ROBIGO_PKG_JOBS", "ROBIGO_PKG_KEEP_LOGS"):
+    for k in ("ROBIGO_RT_CHECKOUT", "ROBIGO_PKG_BUDGET", "ROBIGO_PKG_JOBS", "ROBIGO_PKG_KEEP_LOGS",
+              "ROBIGO_PKGLIB_INSTALL_TIMEOUT", "ROBIGO_PKGLIB_LOAD_TIMEOUT", "MAKEFLAGS"):
         if k in os.environ:
             cmd += ["-e", f"{k}={os.environ[k]}"]
     # the collector's diagnostic switches (docs/g3.md §15.1) and gctorture
     for k in sorted(os.environ):
         if k.startswith(("ROBIGO_GC", "ROBIGO_CALL65_", "ROBIGO_CAPI_", "R_GCTORTURE")):
             cmd += ["-e", f"{k}={os.environ[k]}"]
-    os.execvp("docker", cmd + [IMAGE, "python3", os.path.abspath(__file__)] + sys.argv[1:])
+    os.execvp("docker", cmd + [image, "python3", os.path.abspath(__file__)] + sys.argv[1:])
 
 
 def hand_back(*paths):
@@ -294,47 +333,50 @@ def snapshot(group="cran"):
     return url.rstrip("/").rsplit("/", 1)[1]
 
 
-def library(group="cran"):
-    lock = OWN_LOCK if group == "own" else LOCK
-    prefix = "own" if group == "own" else "project"
-    return os.path.join(CACHE, f"{prefix}-{file_sha(lock, 12)}", "rv", "library", "4.5", "x86_64", "trixie")
+# What defines the image both engines install in (scripts/ci-image.sh's
+# `packages`: the suite's Dockerfile and packages on the GNU R 4.6.2 oracle).
+IMAGE_INPUTS = (SUITE_DOCKERFILE, os.path.join(DIR, "apt.txt"),
+                os.path.join(ROOT, ".github/ci-image/oracle.Dockerfile"),
+                os.path.join(ROOT, ".github/ci-image/oracle-apt.txt"), os.path.join(ROOT, "scripts/oracle-pins.sh"),
+                os.path.join(ROOT, "scripts/oracle-versions"), os.path.join(ROOT, "scripts/r-tarballs.sha256"))
 
 
-def canary_source_id():
-    """Stable id of the complete canary source tree.
-
-    The canary is installed into the shared package cache; hashing every file
-    (path and contents) means a change to R code, NAMESPACE, DESCRIPTION or
-    snapshots gets a new install path and is never validated against a stale
-    build.
-    """
-    h = hashlib.sha256()
-    for path in sorted(
-        os.path.join(root, name)
-        for root, _, names in os.walk(CANARY_SRC)
-        for name in names
-    ):
-        h.update(os.path.relpath(path, CANARY_SRC).encode())
-        h.update(b"\0")
-        with open(path, "rb") as f:
-            h.update(f.read())
-        h.update(b"\0")
-    return h.hexdigest()[:12]
+def engine(name):
+    """GNU R (the oracle's `R`) or robigo ($ROBIGO), as pkglib builds with them."""
+    if name == "gnur":
+        return pkglib.gnur(IMAGE_INPUTS)
+    return pkglib.robigo(ROBIGO, IMAGE_INPUTS)
 
 
-def canary_path():
-    """Where the canary is installed: a new path for every source change."""
-    return os.path.join(CACHE, f"canary-{canary_source_id()}")
+def pins(group="cran"):
+    """{name: pkglib.Pin} of a group's closure: rv.lock's versions, sources.tsv's
+    checksums, the snapshot's source tarballs."""
+    if group == "own":
+        die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+    digests = sources()
+    out = {}
+    for p in locked()["packages"]:
+        version, digest = digests.get(p["name"], (None, None))
+        if version != p["version"]:
+            die(f"sources.tsv has no checksum for {p['name']} {p['version']}: scripts/package-suite.py lock")
+        out[p["name"]] = pkglib.Pin(p["name"], version, tarball_url(p["name"], version), digest)
+    return out
 
 
-def canary_library():
-    """The canary package's library, installed on first use. It has no
-    dependencies, so one install serves every group's run."""
-    lib = canary_path()
-    if not os.path.isdir(os.path.join(lib, "pkgsuitecanary")):
-        os.makedirs(lib, exist_ok=True)
-        subprocess.run(["R", "CMD", "INSTALL", f"--library={lib}", CANARY_SRC], check=True, capture_output=True)
-    return lib
+def library(group="cran", engine_name="robigo"):
+    """The group's pinned library for an engine (pkglib.Library), not built yet."""
+    return pkglib.Library(engine(engine_name), pins(group), CACHE)
+
+
+def canary_library(engine_name="robigo"):
+    """The canary package's library for an engine, installed on first use
+    with that engine's CMD INSTALL (robigo loads only what robigo built). It
+    has no dependencies, so one install serves every group's run."""
+    lib = pkglib.Library(engine(engine_name), {"pkgsuitecanary": pkglib.Pin.local(CANARY_SRC)}, CACHE)
+    out = lib.build(progress=lambda msg: None)["pkgsuitecanary"]
+    if out["state"] != "installed":
+        print(f"canary: {engine_name} cannot install it: {out['state']}: {out['cause']}", flush=True)
+    return lib.path
 
 
 def result_path(group="cran"):
@@ -492,23 +534,33 @@ def cmd_sync_own(_):
 
 
 def sync_own():
-    """The own packages' library and every own package's git checkout."""
-    if not (os.path.exists(OWN_PROJECT) and os.path.exists(OWN_LOCK)):
-        die("no own-rv.lock: scripts/package-suite.py lock --own")
-    sel = own_selection()
-    project = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(library("own"))))))
-    os.makedirs(project, exist_ok=True)
-    shutil.copy(OWN_PROJECT, os.path.join(project, "rproject.toml"))
-    shutil.copy(OWN_LOCK, os.path.join(project, "rv.lock"))
-    subprocess.run(["rv", "sync", "--locked"], cwd=project, check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-    # every selected package or a hard failure: a package that silently did
-    # not install would score as absent and the run would look clean
-    missing = [n for n in sel if not os.path.isdir(os.path.join(library("own"), n))]
-    if missing:
-        die(f"own packages not installed by rv sync: {', '.join(missing)}")
-    for name, row in sel.items():
-        own_source_dir(name, row)
+    """The own packages' library. Until #488 builds it from source (pinned
+    commits, for both engines), there is none: its rv library was GNU R
+    4.5.0's binaries, which robigo cannot load."""
+    die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+
+
+def setup(a, engine_name, names=None):
+    """(group, selection rows, built library) of a command's group. Named
+    packages (`names`, else the command's) build only what their tests need;
+    no names build everything."""
+    if getattr(a, "own", False):
+        sync_own()
+    names = names or getattr(a, "packages", None) or ([a.package] if getattr(a, "package", None) else None)
+    return "cran", selection(), sync(engine_name, names=test_needs(names) if names else None)
+
+
+def test_needs(names):
+    """What running `names`' tests needs installed: each package, its test
+    framework (the canary's too) and its Suggests, as far as they are pinned
+    (pkglib adds their hard dependencies)."""
+    lib = library("cran", "robigo")
+    sel = selection()
+    want = {"testthat"}
+    for n in names:
+        want |= {n, sel.get(n, {}).get("framework") or "testthat"}
+        want |= pkglib.depends(lib.description(n), ("Suggests",))
+    return sorted(w for w in want if w in lib.pins)
 
 
 def cmd_lock(a):
@@ -520,41 +572,54 @@ def cmd_lock(a):
     sel = selection()
     url = f"{PPM}/__linux__/trixie/{a.snapshot}"
     deps = ",\n".join(f'  {{ name = "{p}", install_suggestions = true }}' for p in sel)
-    with open(PROJECT, "w") as f:
-        f.write('# Written by `scripts/package-suite.py lock`: the selection and its Suggests,\n'
-                '# so that tests run instead of skipping for lack of a package.\n'
-                f'[project]\nname = "robigo-package-suite"\nr_version = "4.5"\n'
-                f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps},\n]\n')
-    work = tempfile.mkdtemp(prefix="package-suite-lock")
-    shutil.copy(PROJECT, work)
-    if os.path.exists(LOCK):
-        os.remove(LOCK)
-    subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-    shutil.copy(os.path.join(work, "rv.lock"), LOCK)
-    versions = {p["name"]: p["version"] for p in locked()["packages"]}
-    with open(SOURCES, "w") as f:
-        f.write("# Source tarballs of the selection at the snapshot: rv's binaries carry no\n"
-                "# tests, and rv.lock no checksums. Written by `scripts/package-suite.py lock`.\n")
-        for name in sel:
-            tar = source_tarball(name, versions[name])
-            f.write(f"{name}\t{versions[name]}\t{file_sha(tar)}\n")
+    project = ('# Written by `scripts/package-suite.py lock`: the selection and its Suggests,\n'
+               '# so that tests run instead of skipping for lack of a package.\n'
+               f'[project]\nname = "robigo-package-suite"\nr_version = "4.6"\n'
+               f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps},\n]\n')
+    # resolved and checksummed in a workspace of its own (rv resolves for the
+    # R on PATH, the image's 4.6.2): the pins change only once all of it
+    # succeeded
+    with tempfile.TemporaryDirectory(prefix="package-suite-lock") as work:
+        with open(os.path.join(work, "rproject.toml"), "w") as f:
+            f.write(project)
+        subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
+        write_sources(os.path.join(work, "rv.lock"), os.path.join(work, "sources.tsv"), a.snapshot)
+        for name, dest in (("rproject.toml", PROJECT), ("rv.lock", LOCK), ("sources.tsv", SOURCES)):
+            shutil.copy(os.path.join(work, name), dest)
     hand_back(CACHE, PROJECT, LOCK, SOURCES)
-    print(f"{len(versions)} packages locked at snapshot {a.snapshot}")
+    print(f"{len(locked()['packages'])} packages locked at snapshot {a.snapshot}")
 
 
-def source_tarball(name, version):
-    dest = os.path.join(CACHE, "src", f"{name}_{version}.tar.gz")
-    if not os.path.exists(dest):
-        fetch(f"{PPM}/{snapshot()}/src/contrib/{name}_{version}.tar.gz", dest)
-    return dest
+def write_sources(lock, out, snap):
+    """sources.tsv (`out`): every package of `lock`'s source tarball at the
+    snapshot `snap`, with its sha256. Both libraries are built from these
+    (rv.lock carries no checksums), and the selection's tests are read from
+    them."""
+    with open(lock, "rb") as f:
+        versions = {p["name"]: p["version"] for p in tomllib.load(f)["packages"]}
+    with open(out, "w") as f:
+        f.write("# Source tarballs of the locked packages at the snapshot, with their sha256:\n"
+                "# what GNU R's and robigo's libraries are built from (rv.lock carries no\n"
+                "# checksums). Written by `scripts/package-suite.py lock`.\n")
+        for name in sorted(versions, key=str.lower):
+            # (from this snapshot: a cached tarball of the same version may
+            # be another snapshot's)
+            tar = os.path.join(os.path.dirname(os.path.abspath(out)), f"{name}_{versions[name]}.tar.gz")
+            fetch(f"{PPM}/{snap}/src/contrib/{name}_{versions[name]}.tar.gz", tar)
+            f.write(f"{name}\t{versions[name]}\t{file_sha(tar)}\n")
+            os.remove(tar)
+
+
+def tarball_url(name, version):
+    return f"{PPM}/{snapshot()}/src/contrib/{name}_{version}.tar.gz"
 
 
 def sources():
     out = {}
     for line in open(SOURCES):
-        if not line.startswith("#"):
+        if line.strip() and not line.startswith("#"):
             name, version, digest = line.split()
             out[name] = (version, digest)
     return out
@@ -566,17 +631,24 @@ def source_dir(name, row=None):
     if row and row.get("commit"):
         return own_source_dir(name, row)
     version, digest = sources()[name]
-    dest = os.path.join(CACHE, "tree", f"{name}_{version}")
+    # keyed by the digest: a tarball repinned at the same version is a new tree
+    dest = os.path.join(CACHE, "tree", f"{name}_{version}-{digest[:16]}")
     if not os.path.isdir(dest):
-        tar = source_tarball(name, version)
-        if file_sha(tar) != digest:
-            die(f"{tar} does not match sources.tsv")
+        tar = pkglib.fetch(tarball_url(name, version), os.path.join(CACHE, "src", f"{name}_{version}.tar.gz"),
+                           digest)
         tmp = tempfile.mkdtemp(dir=CACHE)
-        with tarfile.open(tar) as t:
-            t.extractall(tmp, filter="data")
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        os.replace(os.path.join(tmp, name), dest)
-        shutil.rmtree(tmp)
+        try:
+            with tarfile.open(tar) as t:
+                t.extractall(tmp, filter="data")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.replace(os.path.join(tmp, name), dest)
+            except OSError:
+                # another process extracted it first: its tree is the same
+                if not os.path.isdir(dest):
+                    raise
+        finally:
+            shutil.rmtree(tmp)
     return dest
 
 
@@ -605,21 +677,30 @@ def own_source_dir(name, row):
 def cmd_sync(a):
     if getattr(a, "own", False):
         return cmd_sync_own(a)
-    sync()
+    sync(a.engine, fresh=a.fresh)
     hand_back(CACHE)
 
 
-def sync():
-    """The pinned library, the canary, and every selected package's sources."""
-    project = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(library())))))
-    os.makedirs(project, exist_ok=True)
-    shutil.copy(PROJECT, project)
-    shutil.copy(LOCK, project)
-    subprocess.run(["rv", "sync", "--locked"], cwd=project, check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-    canary_library()
+def sync(engine_name="robigo", fresh=False, names=None):
+    """The group's library for an engine, built from source (what is already
+    built for the same key is kept), the canary, and every selected package's
+    sources. Returns the library (pkglib.Library)."""
+    lib = library("cran", engine_name)
+    lib.build(names, jobs=jobs(), fresh=fresh)
+    canary_library(engine_name)
     for name in selection():
         source_dir(name)
+    return lib
+
+
+def install_state(lib, pkg):
+    """None when `pkg` installed in `lib`, else "<state>: <cause>"."""
+    o = lib.outcomes().get(pkg)
+    if o is None:
+        return "not built"
+    if o["state"] == "installed":
+        return None
+    return f"{o['state']}: {o['cause']}"
 
 
 # ------------------------------------------------------------------- workers
@@ -663,10 +744,33 @@ def engine_cmd(engine):
     return [r, "--vanilla", "--quiet", "--no-echo", "-f", RUNNER]
 
 
+_UNSHARE = []
+
+
+def unshare():
+    """How to make a network namespace with a loopback the worker can bring
+    up: `unshare -n` where this process has CAP_NET_ADMIN (the oracle image,
+    CI's container), else in a user namespace of its own, `unshare -rn` (a
+    chroot without it, such as the Colab workers). Probed once."""
+    if not _UNSHARE:
+        up = ("import fcntl, socket, struct; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+              "fcntl.ioctl(s, 0x8914, struct.pack('16sh', b'lo', 0x1 | 0x8 | 0x40))")
+        for flags in ("-n", "-rn"):
+            try:
+                if subprocess.run(["unshare", flags, "python3", "-I", "-c", up], capture_output=True).returncode == 0:
+                    _UNSHARE.append(["unshare", flags])
+                    break
+            except OSError:
+                break
+        if not _UNSHARE:
+            die("cannot make a network namespace with a working loopback (unshare -n or -rn)")
+    return _UNSHARE[0]
+
+
 def offline(cmd, server=None):
     """`cmd` in a network namespace of its own, after `server` is listening on
     its loopback."""
-    return ["unshare", "-n"] + in_namespace(cmd, server)
+    return unshare() + in_namespace(cmd, server)
 
 
 def in_namespace(cmd, server=None):
@@ -783,6 +887,11 @@ def parse_events(path):
                     b["msg"] = ev.get("msg", "")
                 if cur is None:
                     b["open"] = False
+            elif e == "drop":
+                # tinytest's ignore(): the last expectation is withdrawn
+                if blocks and not blocks[-1]["open"]:
+                    seen[blocks[-1]["test"]] -= 1
+                    blocks.pop()
             elif e == "abort":
                 abort = ev.get("msg", "")
             elif e == "done":
@@ -903,29 +1012,18 @@ def expected_path(pkg, group="cran"):
     return os.path.join(expected_dir(group), f"{pkg}.jsonl.gz")
 
 
-def own_row(row):
-    """An own-selection row enriched with its pinned version for reporting."""
-    r = dict(row)
-    pin = own_pins().get(row["package"])
-    if pin and "version" not in r:
-        r["version"] = pin["version"]
-    return r
 
 
 def cmd_record(a):
     in_oracle()
-    group = "own" if getattr(a, "own", False) else "cran"
-    if group == "own":
-        sync_own()
-        sel = {k: own_row(v) for k, v in own_selection().items()}
-        lib = library("own")
-    else:
-        sync()
-        sel = selection()
-        lib = library()
+    group, sel, built = setup(a, "gnur")
+    lib = built.path
     names = a.packages or list(sel)
     check_hosts({p: sel[p] for p in names})
     for pkg in names:
+        broken = install_state(built, pkg)
+        if broken:
+            die(f"GNU R cannot install {pkg} ({broken}): fix the oracle's environment, then record")
         runs = []
         for i in range(a.runs):
             runs.append(run_package("gnur", pkg, sel[pkg], lib))
@@ -1080,7 +1178,7 @@ def check_canary(lib):
     `lib` (the group's library, for its testthat)."""
     row = {"framework": "testthat", "filter": "", "env": ""}
     path = os.path.join(CANARY_SRC, "tests", "testthat", "test-canary.R")
-    status, _, blocks, abort = run_file("robigo", "pkgsuitecanary", row, path, f"{canary_library()}:{lib}", 300)
+    status, _, blocks, abort = run_file("robigo", "pkgsuitecanary", row, path, f"{canary_library('robigo')}:{lib}", 300)
     if abort:
         print(f"canary: {status}: {normalize(abort)}", flush=True)
     return canary_score(status, blocks)
@@ -1100,35 +1198,14 @@ def canary_score(status, blocks):
     return [len(CANARY) - len(bad), len(CANARY)]
 
 
-def closure():
-    """The selection and everything it needs to install."""
-    by_name = {p["name"]: p for p in locked()["packages"]}
-    seen, stack = set(), list(selection())
-    while stack:
-        n = stack.pop()
-        if n in seen or n not in by_name:
-            continue
-        seen.add(n)
-        for d in by_name[n].get("dependencies", []):
-            stack.append(d["name"] if isinstance(d, dict) else d)
-    return sorted(seen)
-
-
-def check_loads(lib):
-    """Packages of `closure()` robigo loads, each in a fresh process."""
-    def one(name):
-        env = dict(os.environ, **ENV, R_LIBS=lib)
-        env.pop("R_HOME", None)
-        code = f'loadNamespace("{name}")'
-        try:
-            p = subprocess.run([ROBIGO, "--vanilla", "--quiet", "--no-echo", "-e", code], env=env,
-                               capture_output=True, timeout=120)
-            return name, p.returncode == 0
-        except subprocess.TimeoutExpired:
-            return name, False
-
-    with concurrent.futures.ThreadPoolExecutor(jobs()) as ex:
-        return dict(ex.map(one, closure()))
+def check_loads(lib, names=None):
+    """Every package of `lib`'s closure (of `names`' if given): installed and
+    loaded in a fresh process, or why not ({package: {"state", "cause",
+    ...}}, pkglib.triage)."""
+    keep = set(lib.closure(names)) if names else set(lib.pins)
+    installed = [n for n, o in lib.outcomes().items() if o["state"] == "installed" and n in keep]
+    triage = lib.triage(lib.load(sorted(installed), jobs=jobs()))
+    return {k: v for k, v in triage.items() if k in keep}
 
 
 def shard_of(packages, shard, group="cran"):
@@ -1150,24 +1227,22 @@ def ratchet_files(pkg, group="cran"):
 
 def cmd_run(a):
     in_oracle()
-    group = "own" if getattr(a, "own", False) else "cran"
-    if group == "own":
+    if getattr(a, "own", False):
         sync_own()
-        sel = {k: own_row(v) for k, v in own_selection().items()}
-        lib = library("own")
-        kind = "own-packages"
-    else:
-        sync()
-        sel = selection()
-        lib = library()
-        kind = "packages"
-    names = a.packages or list(sel)
+    group = "cran"
+    names = a.packages or list(selection())
     ratchet_only = a.ratchet_only
     if ratchet_only:
         # an empty shard is not a failure: it has nothing that can regress
         names = [p for p in names if markers(p, group)]
     if a.shard:
         names = shard_of(names, a.shard, group)
+    # a whole run builds everything (its library is the nightly's); a part
+    # of one what its packages' tests need (the canary's testthat at least)
+    whole = not (a.packages or ratchet_only or a.shard)
+    _, sel, built = setup(a, "robigo", names=None if whole else (names or ["testthat"]))
+    lib = built.path
+    kind = "packages"
     check_hosts({p: sel[p] for p in names})
     i, n = (int(x) for x in a.shard.split("/")) if a.shard else (1, 1)
     a.out = a.out or result_path(group)
@@ -1175,16 +1250,18 @@ def cmd_run(a):
     valid = canary[0] == canary[1]
     print(f"canary {canary[0]}/{canary[1]}" + ("" if valid else ": this run cannot move the ratchet"), flush=True)
     result = {"kind": kind, "snapshot": snapshot(group), "lock": lock_id(group), "canary": canary, "valid": valid,
-              "shard": [i, n], "selection": len(sel), "ratchet_only": ratchet_only,
+              "shard": [i, n], "selection": len(sel), "ratchet_only": ratchet_only, "library": built.key,
               "pkgs": {}, "causes": {}, "regressions": []}
-    if group == "own":
-        result["excluded"] = {k: v.get("reason_excluded", "") for k, v in own_selection(all_rows=True).items()
-                              if v.get("reason_excluded")}
     for pkg in names:
         exp, exp_files = read_expected(pkg, group)
         limits = {f: d["seconds"] for f, d in exp_files.items()}
         only = ratchet_files(pkg, group) if ratchet_only else None
-        got = run_package("robigo", pkg, sel[pkg], lib, limits, only)
+        broken = install_state(built, pkg)
+        if broken:
+            # GNU R has it: every block robigo cannot run is a failure, with its cause
+            got = {f: ("install", 0.0, [], broken) for f in exp_files if only is None or f in only}
+        else:
+            got = run_package("robigo", pkg, sel[pkg], lib, limits, only)
         if only is not None:
             # score only the files that ran, as cmd_show does: the rest would
             # count as notrun and understate every package in the summary
@@ -1197,7 +1274,7 @@ def cmd_run(a):
         if stale:
             print(f"{pkg}: {len(stale)} markers have no recorded block (another snapshot?)", flush=True)
         lost = sorted(b for b in markers(pkg, group) - matching if b in exp)
-        if lost:
+        if lost and not broken:
             # Twice before it counts: a difference that does not repeat is
             # flakiness, itself worth a look, not a regression.
             again = run_package("robigo", pkg, sel[pkg], lib, limits, {exp[b]["file"] for b in lost})
@@ -1217,22 +1294,14 @@ def cmd_run(a):
               (f", {len(lost)} REGRESSED" if lost else ""), flush=True)
         if a.update and valid:
             add_markers(pkg, matching, group)
-    if group == "cran" and i == 1 and not a.packages and not ratchet_only:
-        # the load sweep is a nightly measurement, not a ratchet: the PR
-        # gate (--ratchet-only) leaves it out
-        loads = check_loads(library())
-        result["loads"] = sorted(k for k, v in loads.items() if v)
-        result["closure"] = sorted(loads)
-        print(f"loads {len(result['loads'])}/{len(loads)}", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     result["causes"] = sorted(([k, v[0], sorted(v[1])] for k, v in result["causes"].items()), key=lambda c: -c[1])
     with open(a.out, "w") as f:
         json.dump(result, f, indent=1, sort_keys=True)
     hand_back(a.out, passing_dir(group), CACHE)
     total = [sum(p[k] for p in result["pkgs"].values()) for k in ("m", "n")]
-    label = "own packages" if group == "own" else "packages"
     print(f"{total[0]:,} of {total[1]:,} blocks match GNU R; "
-          f"{sum(p['green'] for p in result['pkgs'].values())} of {len(result['pkgs'])} {label} green")
+          f"{sum(p['green'] for p in result['pkgs'].values())} of {len(result['pkgs'])} packages green")
     for b in result["regressions"][:50]:
         print(f"REGRESSED {b}")
     sys.exit(1 if result["regressions"] or not valid else 0)
@@ -1277,15 +1346,11 @@ def cmd_absorb(a):
 def cmd_show(a):
     """One package's differences; `--file` narrows, `--all` lists matches too."""
     in_oracle()
-    group = "own" if getattr(a, "own", False) else "cran"
-    if group == "own":
-        sync_own()
-        sel = {k: own_row(v) for k, v in own_selection().items()}
-        lib = library("own")
-    else:
-        sync()
-        sel = selection()
-        lib = library()
+    group, sel, built = setup(a, "robigo")
+    lib = built.path
+    broken = install_state(built, a.package)
+    if broken:
+        die(f"robigo cannot install {a.package}: {broken} (log: {built.log(a.package)})")
     check_hosts({a.package: sel[a.package]})
     exp, exp_files = read_expected(a.package, group)
     limits = {f: d["seconds"] for f, d in exp_files.items()}
@@ -1303,53 +1368,31 @@ def cmd_show(a):
 
 
 def cmd_install(a):
-    """Tier two: the closure from source through `robigo CMD INSTALL`.
-
-    What the test score does not cover: the binaries the suites run on are
-    GNU R's builds. Installs in dependency order; a package whose dependency
-    failed counts as failed without being tried.
-    """
+    """The closure built from source with an engine (robigo by default), each
+    installed package loaded in a process of its own, and the causes of what
+    failed ranked by the packages each blocks, itself included and through
+    its dependents (pkglib.rank). Triage, not a score: GNU R installs and
+    loads every one of them."""
     in_oracle()
-    sync()
-    by_name = {p["name"]: p for p in locked()["packages"]}
-    names = a.packages or closure()
-    lib = os.path.join(CACHE, f"source-{lock_id()}")
-    os.makedirs(lib, exist_ok=True)
-    state, order = {}, []
-
-    def visit(n):
-        if n in order or n not in by_name:
-            return
-        for d in by_name[n].get("dependencies", []):
-            visit(d["name"] if isinstance(d, dict) else d)
-        order.append(n)
-
-    for n in names:
-        visit(n)
-    for n in order:
-        dep_names = [d["name"] if isinstance(d, dict) else d for d in by_name[n].get("dependencies", [])]
-        bad = [d for d in dep_names if state.get(d) not in (None, "ok")]
-        if bad:
-            state[n] = f"dependency {bad[0]}"
-        else:
-            tar = source_tarball(n, by_name[n]["version"])
-            env = dict(os.environ, **ENV, MAKEFLAGS=f"-j{jobs()}", R_LIBS=lib,
-                       ROBIGO=os.path.abspath(ROBIGO), ROBIGO_RT_BIN=os.path.abspath(ROBIGO))
-            env.pop("R_HOME", None)
-            env.pop("ROBIGO_NATIVES", None)
-            with tempfile.TemporaryDirectory(prefix="pkgsuite-") as tmp:
-                log = os.path.join(tmp, "log")
-                status, rc, secs = supervise([ROBIGO, "CMD", "INSTALL", f"--library={lib}", tar], env, tmp, log, 3600)
-                if status is None and rc == 0:
-                    state[n] = "ok"
-                else:
-                    state[n] = status or normalize(open(log, errors="replace").read()[-300:])
-        print(f"{n}: {state[n]}", flush=True)
+    lib = library("cran", a.engine)
+    lib.build(a.packages or None, jobs=jobs(), fresh=a.fresh)
+    triage = check_loads(lib, a.packages)
+    ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
-        json.dump({"kind": "package-install", "lock": lock_id(), "state": state}, f, indent=1, sort_keys=True)
+        json.dump({"kind": "package-install", "engine": a.engine, "lock": lock_id(), "library": lib.key,
+                   "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
+                                for k, v in sorted(triage.items())},
+                   "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
+                  f, indent=1, sort_keys=True)
     hand_back(a.out, CACHE)
-    print(f"{sum(v == 'ok' for v in state.values())} of {len(state)} install from source")
+    states = {}
+    for v in triage.values():
+        states[v["state"]] = states.get(v["state"], 0) + 1
+    print(f"{a.engine}: {states.get('loaded', 0)} of {len(triage)} packages install and load; "
+          + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
+    for cause, n, own, _ in ranked:
+        print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
 
 
 # ------------------------------------------------------------ smoke scripts
@@ -1450,27 +1493,10 @@ def run_smoke_case(engine, name, path, lib, limit):
         return status, rc, secs, smoke_mask(out, tmp), smoke_mask(err, tmp)
 
 
-def smoke_library():
-    """The libraries smoke cases run against: the CRAN group's, and the own
-    group's once it is locked. A failed install fails the run: the own
-    cases would otherwise turn `absent` and the run stay green."""
-    sync()
-    libs = [library()]
-    if os.path.exists(OWN_LOCK):
-        sync_own()
-        libs.append(library("own"))
-    return ":".join(libs)
-
-
 def smoke_absent(needs, installed):
-    """What a case needs that is not installed. Only a package excluded from
-    the own selection (reason_excluded) may be missing; an included one that
-    is missing is a broken install, and an error."""
-    missing = [p for p in needs if p not in installed and p not in BASE_PACKAGES]
-    broken = [p for p in missing if p in own_selection()]
-    if broken:
-        die(f"own package(s) {', '.join(broken)} are selected but not installed")
-    return missing
+    """What a case needs that is not installed. Until #488 builds the own
+    group, its packages are among them."""
+    return [p for p in needs if p not in installed and p not in BASE_PACKAGES]
 
 
 def cmd_smoke(a):
@@ -1487,12 +1513,12 @@ def cmd_smoke(a):
     if getattr(a, "keep_logs", None):
         os.environ["ROBIGO_PKG_KEEP_LOGS"] = a.keep_logs
     in_oracle()
-    lib = smoke_library()
-    installed = set()
-    for part in lib.split(":"):
-        if os.path.isdir(part):
-            installed.update(os.listdir(part))
     cases = smoke_cases()
+    needs = sorted({p for name in (a.cases or cases) if name in cases for p in cases[name][1]})
+    built = library("cran", "gnur" if a.record else "robigo")
+    built = sync("gnur" if a.record else "robigo", names=[p for p in needs if p in built.pins])
+    lib = built.path
+    installed = {n for n, o in built.outcomes().items() if o["state"] == "installed"}
     names = a.cases or list(cases)
     unknown = [n for n in names if n not in cases]
     if unknown:
@@ -1502,6 +1528,18 @@ def cmd_smoke(a):
     for name in names:
         path, needs, limit = cases[name]
         missing = smoke_absent(needs, installed)
+        # a pinned package the engine could not install is the engine's
+        # failure, not an absent case: GNU R has it
+        failed = [p for p in missing if p in built.pins]
+        if failed and a.record:
+            die(f"{name}: GNU R cannot install {', '.join(failed)}: {install_state(built, failed[0])}")
+        if failed:
+            states[name] = "install"
+            why = install_state(built, failed[0])
+            print(f"{name}: install ({failed[0]}: {why})", flush=True)
+            result["cases"][name] = {"state": "install", "seconds": 0, "why": f"{failed[0]}: {why}",
+                                      "marked": os.path.exists(smoke_marker(name))}
+            continue
         if missing:
             states[name] = "absent"
             print(f"{name}: absent (needs {', '.join(missing)})", flush=True)
@@ -1570,7 +1608,12 @@ def main():
     p.set_defaults(fn=lambda a: (in_oracle(), cmd_lock(a)))
     p = sub.add_parser("sync")
     p.add_argument("--own", action="store_true")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.set_defaults(fn=lambda a: (in_oracle(), cmd_sync(a)))
+    p = sub.add_parser("key", help="the library's cache key (CI's actions/cache key)")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    p.set_defaults(fn=lambda a: print(f"{a.engine}-{library('cran', a.engine).key}"))
     p = sub.add_parser("record")
     p.add_argument("packages", nargs="*")
     p.add_argument("--runs", type=int, default=GNU_RUNS)
@@ -1596,6 +1639,8 @@ def main():
     p.set_defaults(fn=cmd_show)
     p = sub.add_parser("install")
     p.add_argument("packages", nargs="*")
+    p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
+    p.add_argument("--fresh", action="store_true", help="build the library from nothing")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "package-install.json"))
     p.set_defaults(fn=cmd_install)
     p = sub.add_parser("smoke")

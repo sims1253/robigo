@@ -988,12 +988,6 @@ jobs:
   # CRAN packages with compiled code (tests/cran/packages.tsv), installed
   # from source with `robigo CMD INSTALL` against G3's R_HOME (.robigo/rt-home-db)
   # and compared with GNU R's recorded result (scripts/cran-gate.py; docs/verification.md).
-  #
-  # Note: `smoke` and `package-gate` are paused at the M7 flip pending G4's
-  # R 4.6.2 source-built package library (docs/design.md §5.6: G3 targets source
-  # compatibility, not binary compatibility with pre-compiled GNU R 4.5.0 PPM .so
-  # files; tests/packages/passing/ and tests/packages/smoke/passing/ markers are
-  # preserved untouched).
   cran:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
@@ -1021,8 +1015,79 @@ jobs:
       - name: Run the CRAN gate
         run: |
           python3 scripts/test-cran-gate.py
-          python3 scripts/test-package-suite.py
           ROBIGO="$PWD/dist/robigo" python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The package suite's per-PR tier (scripts/package-suite.py,
+  # docs/verification.md "Top CRAN packages"), against GNU R 4.6.2's
+  # recordings: the smoke scripts, transcript-checked, then every test block
+  # the ratchet covers (tests/packages/passing-rt/), failing on REGRESSED
+  # markers only. Both run on robigo's own library of the pinned tree, built
+  # from source with `robigo CMD INSTALL` (scripts/pkglib.py) and restored
+  # from main's cache by its key; a pull request that changes the headers,
+  # the export list, Makeconf or the install tooling builds it again (one
+  # job, so it is built once). The block suites themselves are nightly
+  # (packages.yml). `smoke` is the artifact progress records.
+  package-gate:
+    needs: [select, build]
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
+    # minutes on a cache hit; a rebuild of the library is most of this
+    timeout-minutes: 150
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_packages }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # Workers run in a network namespace of their own (unshare -n). The test
+      # servers' names lead to its loopback: this --add-host list is kept by
+      # hand and must name every host of SERVERS in scripts/package-suite.py.
+      options: --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --add-host=httpbin.org:127.0.0.1 --security-opt seccomp=unconfined
+    env:
+      ROBIGO_PKG_ORACLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          rust: "false"
+      - name: Harness unit tests
+        run: |
+          python3 scripts/test-pkglib.py
+          python3 scripts/test-package-suite.py
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
+      - uses: ./.github/actions/package-cache
+        with:
+          mode: restore
+      - name: robigo's library of the pinned tree
+        run: ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py sync | tail -40
+      - name: Smoke scripts
+        run: ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py smoke --out out/smoke/smoke.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Ratcheted test blocks
+        if: ${{ !cancelled() }}
+        run: |
+          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py run --ratchet-only \
+            --out out/gate/package-gate.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: smoke
+          path: out/smoke
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: package-gate
+          path: out/gate
+          if-no-files-found: ignore
+      - uses: ./.github/actions/package-cache
+        if: ${{ !cancelled() }}
+        with:
+          mode: save
 
   perf:
     needs: [select, build, perf-base]
@@ -1410,7 +1475,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, corpora, fuzz, cran, perf, perf-rt-build, perf-rt]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1434,7 +1499,7 @@ jobs:
     # branch progress-data and publish the README's charts and badges on
     # GitHub Pages (scripts/history.py, docs/verification.md). `sync`
     # also records earlier main runs the history lacks.
-    needs: [build, test, corpora, perf]
+    needs: [build, test, corpora, perf, package-gate]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     container: debian:trixie

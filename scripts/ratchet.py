@@ -10,6 +10,8 @@ nothing else:
     tests/r/passing/<script path relative to tests/r>.pass
     tests/corpora/<name>/passing/<case id>.pass
     tests/corpora/<name>/passing-rt/<case id>.pass   (robigo-rt's column)
+    tests/packages/passing-rt/<pkg>/<file>/<block id>.pass   (scripts/package-suite.py)
+    tests/packages/smoke/passing-rt/<case>.pass
 
 One file per case means two branches that ratchet different cases add
 different files, so merging them never conflicts; the single
@@ -20,7 +22,9 @@ crates/robigo-conformance/src/lib.rs (also robigo-rt's column,
 converts the old lists and checks the result.
 """
 import argparse
+import gzip
 import importlib.util
+import json
 import os
 import sys
 
@@ -65,6 +69,44 @@ def conformance_exists(cid):
     return os.path.isfile(os.path.join(ROOT, cid))
 
 
+PACKAGES = os.path.join(ROOT, "tests", "packages")
+
+
+def package_block_exists(cid):
+    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording."""
+    pkg, _, bid = cid.partition("/")
+    path = os.path.join(PACKAGES, "expected", f"{pkg}.jsonl.gz")
+    if pkg not in _blocks:
+        _blocks[pkg] = set()
+        if os.path.exists(path):
+            with gzip.open(path, "rt", encoding="utf8") as f:
+                _blocks[pkg] = {d["id"] for d in map(json.loads, f) if "id" in d}
+    return bid in _blocks[pkg]
+
+
+_blocks = {}
+
+
+def smoke_case_exists(cid):
+    return os.path.isfile(os.path.join(PACKAGES, "smoke", "cases", cid + ".R"))
+
+
+def package_ratchets():
+    """The package suite's (scripts/package-suite.py): the active ratchets
+    against GNU R 4.6.2's recordings, and the historical 4.5.0 ones, kept as
+    they were and counted only (their blocks were GNU R 4.5.0's: the
+    recordings that named them are replaced)."""
+    none = os.path.join(PACKAGES, "no-legacy-list")
+    return [
+        ("packages", os.path.join(PACKAGES, "passing-rt"), none, package_block_exists),
+        ("packages smoke", os.path.join(PACKAGES, "smoke", "passing-rt"), none, smoke_case_exists),
+        # (exists None: counted, never validated, and not in the total)
+        ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, None),
+        ("packages smoke (historical 4.5.0)", os.path.join(PACKAGES, "smoke", "passing"), none, None),
+        ("own packages (historical 4.5.0)", os.path.join(PACKAGES, "own-passing"), none, None),
+    ]
+
+
 def ratchets():
     """(name, marker directory, legacy list, does the case exist) of every ratchet."""
     out = [
@@ -81,7 +123,7 @@ def ratchets():
         if os.path.isdir(historical) and os.path.normpath(historical) != os.path.normpath(active):
             out.append((name + " (historical 4.5.0)", historical,
                         os.path.join(corpus.cdir(name), "passing.txt"), known.__contains__))
-    return out
+    return out + package_ratchets()
 
 
 def check():
@@ -96,6 +138,9 @@ def check():
             # working until `scripts/ratchet.py migrate` converts the list.
             print(f"note: {rel(legacy)} is a legacy list; run scripts/ratchet.py migrate", file=sys.stderr)
             ids |= read_list(legacy)
+        if exists is None:
+            print(f"{name}: {len(ids)} marker(s), counted only")
+            continue
         for cid in sorted(i for i in ids if not exists(i)):
             problems.append(f"{rel(d)}: marker names no case: {cid}")
         print(f"{name}: {len(ids)} ratcheted case(s)")

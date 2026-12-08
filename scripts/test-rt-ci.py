@@ -744,7 +744,7 @@ class RtCi(unittest.TestCase):
                                    "planted binary boots the plain one's tree; both with ROBIGO_TRANSLATION_CACHE=0",
         "scripts/corpus.py": "rt_trees.ensure in robigo_path / robigo_rt_path; CI unpacks dist/rt-trees.tar",
         "scripts/cran-gate.py": "CI unpacks dist/rt-trees.tar; --rt calls corpus.robigo_rt_path; local runs use .robigo/rt-home-db",
-        "scripts/package-suite.py": "invokes robigo CMD INSTALL against .robigo/rt-home-db (paused in PR CI pending G4)",
+        "scripts/pkglib.py": "robigo CMD INSTALL and loads; package-suite.py hands it the CI artifact's rt-trees.tar, or ROBIGO_RT_CHECKOUT's .robigo/rt-home-db",
         "scripts/wall13.py": "rt_trees.ensure before the first run (local only)",
         "scripts/rt-build-gaps.py": "rt_trees.ensure before its probes (local only)",
         "scripts/rt-startup.py": "make_trees / --pack-trees / --trees-from: perf's rows and starts boot its trees",

@@ -274,7 +274,8 @@ sha256; a version not listed there cannot record.
 | version | image | built from |
 |---|---|---|
 | 4.6.2 | the CI image's `oracle-4.6.2` (`select` output `image_oracle_4_6_2`); locally `robigo-oracle:4.6.2` | the pinned tarball, compiled on Debian trixie as Debian's `debian/rules` configures r-base (`.github/ci-image/oracle.Dockerfile`) |
-| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; still the GNU R of the paused package suite |
+| 4.6.2, package suite | the CI image's `packages` (`image_packages`); locally `robigo-packages:4.6.2` | the 4.6.2 image with the system libraries the pinned packages build against (`tests/packages/suite.Dockerfile`, `apt.txt`) |
+| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; the GNU R of the package suite's historical 4.5.0 recordings |
 
 The 4.6.2 image is a source build because Debian ships 4.6.2 only in
 unstable. Unstable moves: a superseded package leaves the archive. It also
@@ -509,18 +510,14 @@ Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 
 ### Top CRAN packages
 
-**Paused since the M7 flip.** The suite, its smoke tier, CI's `smoke` and
-`package-gate` jobs and the scheduled `.github/workflows/packages.yml` ran
-the old runtime against GNU R 4.5.0's pinned PPM binaries. G3 is source
-compatible with GNU R's C API, not binary compatible with packages built
-for GNU R 4.5.0 (`docs/design.md` §5.6), so none of it runs now: `ci.yml`
-has no `smoke` or `package-gate` job, and `packages.yml` keeps only
-`workflow_dispatch` until G4 builds the pinned library from source for R
-4.6.2 with `robigo CMD INSTALL`. The `tests/packages/passing/` and
-`tests/packages/smoke/passing/` markers are kept untouched for that
-restart. Until then compiled-code packages are gated by the `cran` job
-(§ CRAN packages with compiled code). What follows describes the suite as
-it ran before the flip, and what G4 restores.
+The suite runs against GNU R 4.6.2 on libraries built from source. Until
+the M7 flip it ran the old runtime on GNU R 4.5.0's PPM binaries; G3 is
+source compatible with GNU R's C API, not binary compatible (per-isolate
+TLS `robigo_cg`, `docs/g3.md` §11), so robigo loads only what it built
+itself. The 4.5.0 ratchets (`tests/packages/passing/`, `smoke/passing/`,
+`own-passing/`) are kept as history; the active ratchets are `passing-rt/`
+and `smoke/passing-rt/`. The user's own packages (`--own`) wait for #488 to
+build their library the same way.
 
 `scripts/package-suite.py` runs the own test suites of the most used CRAN
 packages, the ones with over 900,000 downloads in 30 days and over 500
@@ -532,7 +529,8 @@ on the progress page. `tests/packages/README.md` lists the files.
 scripts/package-suite.py run                  # all of them, compare, ratchet
 scripts/package-suite.py run magrittr R6      # some of them
 scripts/package-suite.py show R6 --file 'test-finalizer'   # what differs, ranked
-scripts/package-suite.py install              # the tree from source, with robigo
+scripts/package-suite.py sync [--engine gnur]  # the pinned library, built from source
+scripts/package-suite.py install              # robigo's library: installs, loads, causes ranked
 scripts/package-suite.py record [PKG...]      # GNU R, three times
 scripts/package-suite.py smoke                # user scripts, transcript-checked
 scripts/package-suite.py smoke --record       # GNU R: smoke expected transcripts
@@ -541,41 +539,73 @@ scripts/package-suite.py smoke --record       # GNU R: smoke expected transcript
 The smoke tier (`tests/packages/smoke/cases/*.R`) is the block score's
 complement: whole user scripts — attach packages, do representative
 work, print results — whose stdout, stderr and exit status must equal
-GNU R 4.5.0's recorded transcript byte for byte (addresses and temp
-paths masked) on the same pinned library. A script whose point is
+GNU R 4.6.2's recorded transcript byte for byte (addresses and temp
+paths masked) on the same pinned sources. A script whose point is
 that it errors passes by erroring identically; one that hangs where
 GNU R exits is a `timeout`, never a pass. Header directives:
 `# needs: pkg ...` makes a case `absent` (unscored) where a package
 is not in the library — that is how the user's own GitHub-only
 packages are carried until they are pinned — and `# timeout: N`.
 `smoke --record` runs GNU R only and is the only writer of
-`tests/packages/smoke/expected/`; `passing/` markers work as
+`tests/packages/smoke/expected/`; `passing-rt/` markers work as
 everywhere else, an unmarked failure is a pending gap listed on the
 progress page under "Package scripts as users run them". The tier
 runs in minutes on every pull request (`.github/workflows/ci.yml`
-job `smoke`), where the block suites are nightly: PRs get smoke plus
+job `package-gate`), where the block suites are nightly: PRs get smoke plus
 the conformance and corpus ratchets, the nightly keeps the full
 blocks. Case budget: keep scripts small and tightly packed — a case
 earns its CI minutes by forcing variable contents across the C
 bridge (mask indices, loop counters) or by pinning state that must
 survive across calls, not by exercising API breadth.
 
-It runs in `robigo-oracle:4.5.0` (`ROBIGO_ORACLE_IMAGE`), built on demand
-from `tests/packages/Dockerfile`, and finds robigo in `.robigo/bin` with
-`$ROBIGO`. Its old-runtime set-up (`.robigo/home` from the deleted
-`scripts/robigo-home.sh`, `$ROBIGO_NATIVES`) is what G4 replaces with the
-G3 `R_HOME` tree (`.robigo/rt-home-db`).
+It runs in the suite's image, `robigo-packages:4.6.2`
+(`tests/packages/suite.Dockerfile` on `robigo-oracle:4.6.2`, which
+`ROBIGO_ORACLE_IMAGE` names), built on demand; CI's jobs run in the same
+definition, the CI image's `packages` target. robigo is `$ROBIGO`
+(default `.robigo/bin/robigo`) with its R_HOME tree
+(`.robigo/rt-home-db`, or the checkout `ROBIGO_RT_CHECKOUT` names), and it
+must run on the image's glibc: build it in CI's `rust` image or on a
+Debian trixie machine (the Colab workers are one). `ROBIGO_PKG_ORACLE=1`
+runs everything in place, on a machine that is that environment.
+
+**Two libraries from one set of sources.** `tests/packages/rv.lock` pins
+the 221 packages of the tree (the selection, its Suggests, their
+dependencies) at one PPM snapshot, and `sources.tsv` pins each one's source
+tarball by sha256. `scripts/pkglib.py` builds a library from those pins for
+one engine: `R CMD INSTALL` for GNU R's, `robigo CMD INSTALL` for robigo's,
+the default install (staged, byte-compiled, test-loaded), in dependency
+order, several at once. GNU R records on its library and robigo runs on its
+own, so a difference comes from the runtime or from what robigo built. A
+library is cached under a key that hashes the pins and what an install
+depends on besides the runtime's behaviour: the image's definition
+(`suite.Dockerfile`, `apt.txt`, the oracle's), the install recipe
+(`pkglib.RECIPE`) and, for robigo, the headers
+(`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`), the
+symbols its binary exports (`nm -D`), `scripts/rt-home.sh` (its `Makeconf`
+and `bin/R`) and `scripts/rt-home-db.sh` (`package-suite.py key`). A pull
+request that changes none of those restores main's newest library and
+builds nothing; the nightly builds it from nothing and saves it as the
+newest, which bounds how far a cached library drifts from the runtime's
+behaviour. Each package's outcome is kept in the library
+(`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
+first error, normalized), `timeout`, or `dependency-failed`; an outcome is
+final for its key, so a cached failure is not retried. `package-suite.py
+install` loads every installed package in a process of its own and ranks
+the causes of what fails by the packages each blocks, through its
+dependents.
+
+A package robigo cannot install is never unscored: GNU R has it. Its
+blocks count as not run, with the install's cause; a smoke case that needs
+it fails with state `install`. The canary is installed by the engine that
+runs it.
 
 What is measured:
 
 - **Real frameworks.** The tests run under real testthat and tinytest, not the
   counting shim of `tests/cran`, so the numbers of the two are not comparable.
-- **Same library.** `tests/packages/rv.lock` pins the 221 packages of the tree
-  (the selection, its Suggests, their dependencies) at one PPM snapshot. GNU R
-  and robigo load the same GNU-built binaries, so a difference can only come
-  from the runtime. Whether those packages also build from source with robigo
-  is the second number, `install`; rv does not build them, because a source
-  install has to go through `robigo CMD INSTALL`.
+- **Same sources.** Both libraries are built from the pinned tarballs, each
+  with its own engine (above). How many packages robigo installs and loads is
+  the second number, `install`.
 - **One process per test file.** `tests/packages/runner.R` streams events as
   they happen and uses no package that is under test, and a supervisor kills a
   file at 3 GB or at `max(60 s, 20 × GNU R's time)`. A crash costs one file. The
@@ -615,25 +645,28 @@ snapshot both ways. If it fails, the run is invalid: it cannot update the
 ratchet, it sets no score, and the page says so. A bug in how robigo runs
 testthat must not look like thousands of failing packages.
 
-`passing/` is a ratchet like the corpora's. A lost marker is retried once, so
+`passing-rt/` is a ratchet like the corpora's (`scripts/ratchet.py check`
+checks that each marker names a recorded block). A lost marker is retried once, so
 a difference that does not repeat is reported as `flaky`, not as a regression.
 A failing block is not a gap to record under protocol rule 8 by itself; the
 cause it points to is (`docs/workstreams.md`).
 
 The suites take hours, so they run nightly on the binary of main's newest
-green CI run (`.github/workflows/packages.yml`, four shards) and do not gate
-merges. The nightly installs `rv` and the pinned package library with retries
-and caches them across runs (keyed on `tests/packages/rv.lock` and
-`tests/packages/apt.txt`), so a transient download failure does not turn the
-run red. A score is comparable only with scores from the same kind of machine.
+green CI run (`.github/workflows/packages.yml`) and do not gate merges: a
+`library` job builds robigo's library from nothing, loads it and ranks the
+causes (artifact `packages-install`), saves it under its key and the run,
+and four shards run the suites on exactly that library, checked out at the
+commit that built the binary. A score is comparable only with scores from the same kind of machine.
 Time limits scale with GNU R's recorded times, so a faster machine loses fewer
 files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
 5,729 on 8. The nightly always runs on the same runner type, so its trend is
 consistent; compare a local run with a local run. The result merges into that
-commit's line of the history. A pull request that changes the binary runs the
-ratcheted blocks only (`package-suite.py run --ratchet-only`, sharded) and
-fails on REGRESSED markers; a pull request that touches the harness tries the
-harness on magrittr (`packages.yml`). Examples and vignettes are not part of
+commit's line of the history. Every pull request that runs the heavy jobs
+runs the smoke tier and the ratcheted blocks (`package-suite.py run
+--ratchet-only`) in one job, `package-gate`, on robigo's library restored
+from main's cache (`.github/actions/package-cache`; its result is not a
+score of the suite), and fails on REGRESSED
+markers; a manual run of `packages.yml` can spot-check a few packages. Examples and vignettes are not part of
 this metric: examples can follow as a corpus, like `cran-purer`, and vignettes
 mostly test pandoc and knitr.
 
@@ -816,8 +849,9 @@ from path globs to groups; the first rule matching a file wins).
   record of the old runtime against GNU R 4.5.0. Nothing gates on them or
   adds to them any more, but `scripts/ratchet.py check` still requires each
   marker to name a case, and they are never deleted. The same holds for the
-  paused package suite's `tests/packages/passing/` and
-  `tests/packages/smoke/passing/` (§ Top CRAN packages).
+  package suite's historical 4.5.0 `tests/packages/passing/`,
+  `smoke/passing/` and `own-passing/`, which are counted, not checked
+  against the 4.6.2 recordings (§ Top CRAN packages).
 - A failing ratcheted case is a regression and fails CI. Never remove a
   marker to make a run pass; fix the regression.
 - New passes are added with `--update` (locally) or `scripts/corpus.py
@@ -928,7 +962,7 @@ size classes, the symbol arena and the boot heap's freeze.
    to a mode (`scripts/ci-selection.toml`; the first rule matching a file
    wins). `light` covers only files no CI job reads: docs, top-level
    `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
-   (build, test, corpora, fuzz, cran, perf) and the `rt` jobs; lint and miri
+   (build, test, corpora, fuzz, cran, package-gate, perf) and the `rt` jobs; lint and miri
    still run. Everything else is `full`: the runtime (`crates/**`,
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
    ratchet markers and expected outputs (`tests/**`, because a wrong marker
@@ -1216,12 +1250,12 @@ size classes, the symbol arena and the boot heap's freeze.
    `scripts/test-reduce.py` (the reducer, the parse-tree mutator and EMI
    with a robigo stand-in; its oracle test needs a GNU R 4.5.0 `Rscript`,
    which the job's `base` image has, and is skipped without one).
-7. **cran:** `scripts/test-cran-gate.py`, `scripts/test-package-suite.py`,
-   then the manifest `tests/cran/packages.tsv` (`fastmap`, `digest`)
-   installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
+7. **cran:** `scripts/test-cran-gate.py`, then the manifest
+   `tests/cran/packages.tsv` (`fastmap`, `digest`) installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
    tree and compared with GNU R's recorded result (§ CRAN packages with
-   compiled code). The `smoke` and `package-gate` jobs that used to follow
-   are paused with the package suite (§ Top CRAN packages).
+   compiled code).
+   **package-gate:** the package suite's smoke scripts and ratcheted blocks
+   on robigo's source-built library (§ Top CRAN packages).
 8. **perf:** instruction counts of every benchmark; on pull requests only
     the benchmarks the changed paths can affect (§ Path-scoped perf gate),
     compared with the merge's base measured beside them (fails if slower by
@@ -1386,10 +1420,11 @@ Every job runs in a `debian:trixie` container on GitHub's `ubuntu-24.04`
 runners. In `ci.yml` that container is the CI image,
 `ghcr.io/sims1253/robigo-ci` (`.github/ci-image/Dockerfile`): `base`
 (Debian's `r-base-core 4.5.0-3`, the historical oracle, and the harnesses'
-tools), `rust` (base and the pinned toolchain) and `packages` (base and
-`tests/packages/apt.txt`), plus the GNU R 4.6.2 oracle image
-(`oracle-4.6.2`, § Oracles) that rdb-data, builtin-diff-data, perf and
-perf-rt run in. All of them share trixie's C library (GNU R uses glibc's
+tools) and `rust` (base and the pinned toolchain), plus the GNU R 4.6.2
+oracle image (`oracle-4.6.2`, § Oracles) that rdb-data, builtin-diff-data,
+perf and perf-rt run in, and `packages` (`tests/packages/suite.Dockerfile`
+on that oracle, with `tests/packages/apt.txt`) that package-gate and
+`packages.yml` run in. All of them share trixie's C library (GNU R uses glibc's
 `sinpi` and friends when they exist, so builds on another glibc can differ
 in the last bit). `scripts/ci-image.sh` tags
 each by a hash of its inputs and `select` builds and pushes a missing tag,

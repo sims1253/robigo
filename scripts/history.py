@@ -152,7 +152,15 @@ def packages_from(docs, install):
     for d in docs:
         if "loads" in d:
             out["loads"] = [len(d["loads"]), len(d["closure"])]
-    if install:
+    if install and "packages" in install:
+        # package-suite.py install: robigo's source-built library, each
+        # package installed and then loaded in a process of its own
+        rows = install["packages"].values()
+        out["installs"] = [sum(1 for v in rows if v["state"] not in ("install-failed", "timeout", "dependency-failed")),
+                           len(install["packages"])]
+        out["loads"] = [sum(1 for v in rows if v["state"] == "loaded"), len(install["packages"])]
+    elif install:
+        # (before the 4.6.2 revival: GNU R 4.5.0's binaries, installs only)
         out["installs"] = [sum(1 for v in install["state"].values() if v == "ok"), len(install["state"])]
     return out
 
@@ -187,7 +195,10 @@ def entry_from(d, sha, date, title, run=None):
                     except (ValueError, AttributeError):
                         continue
                 if doc.get("kind") == "packages":
-                    package_docs.append(doc)
+                    # (ci.yml's package-gate runs only the ratcheted blocks:
+                    # not a score of the suite)
+                    if not doc.get("ratchet_only"):
+                        package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":
                     own_package_docs.append(doc)
@@ -989,8 +1000,8 @@ def packages_section(entries, repo_url):
             notes.append(f"; {last['installs'][0]} of {last['installs'][1]} install from source")
         notes.append(f""".
 Packages with over 900,000 downloads a month and over 500 packages using them, at PPM snapshot {E(last["snapshot"])}.
-Their own test suites run nightly under real testthat and tinytest. A block counts when its outcome matches GNU R 4.5.0's
-recording, and a package is green when every block does (see
+Their own test suites run nightly under real testthat and tinytest. A block counts when its outcome matches GNU R's
+recorded one, and a package is green when every block does (see
 <a href="{repo_url}/blob/main/docs/verification.md#top-cran-packages">docs/verification.md</a>).""")
         previous = next((e["packages"]["snapshot"] for e in reversed(entries)
                          if "packages" in e and e["packages"]["snapshot"] != last["snapshot"]), None)
@@ -1012,8 +1023,8 @@ def smoke_section(entries, repo_url):
                    for name, state in sorted(sm["cases"].items()))
     return f"""
 <h3>Package scripts as users run them</h3>
-<p><strong>{sm["pass"]} of {sm["scored"]}</strong> smoke scripts produce GNU R 4.5.0's exact stdout, stderr
-and exit status on the same pinned library. They run on every pull request in minutes, where the suites
+<p><strong>{sm["pass"]} of {sm["scored"]}</strong> smoke scripts produce GNU R's recorded stdout, stderr
+and exit status on the same pinned packages. They run on every pull request in minutes, where the suites
 above are nightly; a script counts only when the whole transcript matches, so this is the
 "can I just use it" number. Cases that have never passed are pending gaps, not regressions
 (see <a href="{repo_url}/blob/main/docs/verification.md#top-cran-packages">docs/verification.md</a>).</p>
