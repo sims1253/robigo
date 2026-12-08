@@ -4,11 +4,14 @@
 //! A double sum or product accumulates in `long double` (x87 extended
 //! precision, robigo-numerics' `LDouble`), each step rounded to double, as
 //! GNU R's `LDOUBLE` loop does; integer and logical input stays integer
-//! (but for `cumprod`), with NA from the first NA or overflow on.
+//! (but for `cumprod`), with NA from the first NA or overflow on. Under
+//! the fast numeric policy a double sum or product accumulates in double
+//! (`robigo_numerics::policy`); the scan stays sequential either way.
 
 use crate::attrib::{Attr, Attrs};
 use crate::util::not_yet;
 use robigo_numerics::ldouble::LDouble as LD;
+use robigo_numerics::policy::{Accumulator, NumericPolicy};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Cx, Dispatched, Generic, Out, RResult, RSym, Rcomplex, Root};
 
@@ -80,6 +83,7 @@ pub fn do_cum<const CODE: i32>(
         if t.bind(cx).is_package_altrep() {
             return Err(not_yet(cx, Some(call), &format!("{}() of a package ALTREP vector", NAME[k])));
         }
+        let policy = cx.numeric_policy();
         let overflow = cx.build_with(out, |cx| {
             let tv = t.bind(cx);
             let names = crate::attrib::names(tv);
@@ -107,8 +111,14 @@ pub fn do_cum<const CODE: i32>(
                 if !xs.is_empty() {
                     let rs = s.as_mut_slice();
                     match CODE {
-                        1 => cumsum(xs, rs),
-                        2 => cumprod(xs, rs),
+                        1 => match policy {
+                            NumericPolicy::Exact => cumsum::<LD>(xs, rs),
+                            NumericPolicy::Fast => cumsum::<f64>(xs, rs),
+                        },
+                        2 => match policy {
+                            NumericPolicy::Exact => cumprod::<LD>(xs, rs),
+                            NumericPolicy::Fast => cumprod::<f64>(xs, rs),
+                        },
                         3 => cummax(xs, rs),
                         _ => cummin(xs, rs),
                     }
@@ -141,8 +151,8 @@ fn handle_nan(x: &[f64], s: &mut [f64]) {
 }
 
 // R: cum.c:cumsum
-fn cumsum(x: &[f64], s: &mut [f64]) {
-    let sum = LD::cumsum_from(LD::ZERO, x, s);
+fn cumsum<A: Accumulator>(x: &[f64], s: &mut [f64]) {
+    let sum = A::ZERO.cumsum_from(x, s);
     if sum.is_nan() {
         handle_nan(x, s);
     }
@@ -200,8 +210,8 @@ fn ccumprod(x: &[Rcomplex], s: &mut [Rcomplex]) {
 }
 
 // R: cum.c:cumprod
-fn cumprod(x: &[f64], s: &mut [f64]) {
-    let prod = LD::cumprod_from(LD::ONE, x, s);
+fn cumprod<A: Accumulator>(x: &[f64], s: &mut [f64]) {
+    let prod = A::ONE.cumprod_from(x, s);
     if prod.is_nan() {
         handle_nan(x, s);
     }

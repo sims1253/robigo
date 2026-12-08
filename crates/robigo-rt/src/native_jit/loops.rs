@@ -41,13 +41,16 @@ use robigo_rtcore::{Cx, Lgl, Lookup, RResult, RawBinding, Ref, Scalar, Slot};
 use std::collections::HashMap;
 
 /// Cache key for a compiled loop: code stamp (never bare pointer, §9.3),
-/// loop header PC, back-edge PC, and the entry type signature of its variables.
+/// loop header PC, back-edge PC, the entry type signature of its variables,
+/// and the numeric policy it was compiled under ([`Cx::numeric_policy`]:
+/// code compiled under one never runs under the other).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LoopKey {
     pub stamp: u64,
     pub head: usize,
     pub end: usize,
     pub var_types: Vec<JType>,
+    pub policy: robigo_rtcore::NumericPolicy,
 }
 
 /// Native function signature for compiled loops:
@@ -265,7 +268,7 @@ fn enter_loop(
     // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
     let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
-        let key = inner.loop_sites.get(&(stamp, head, end))?;
+        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
         match inner.loops.get(key) {
             Some(LoopEntry::Compiled(cl))
                 if cl.watched == cx.watched_changes() && !(cl.deopts > 16 && cl.deopts > cl.entries / 2) =>
@@ -297,7 +300,7 @@ fn enter_loop(
         }
     };
 
-    let key = LoopKey { stamp, head, end, var_types: plan.vars.iter().map(|vs| vs.ty).collect() };
+    let key = LoopKey { stamp, head, end, var_types: plan.vars.iter().map(|vs| vs.ty).collect(), policy: cx.numeric_policy() };
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
     ensure_engine(cx);
@@ -333,7 +336,7 @@ fn enter_loop(
                     eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
                 }
                 inner.loops.insert(key.clone(), LoopEntry::Compiled(compiled));
-                inner.loop_sites.insert((stamp, head, end), key.clone());
+                inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
             }
             None => {
                 inner.stats.loops_rejected += 1;

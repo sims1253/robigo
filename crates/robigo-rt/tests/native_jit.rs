@@ -36,6 +36,40 @@ fn zero_startup_engine_overhead() {
 }
 
 #[test]
+fn compiled_code_keys_on_the_numeric_policy() {
+    // A reduction loop compiled under one numeric policy never runs under
+    // the other: switching compiles it again, switching back reuses the
+    // first policy's code.
+    use robigo_rtcore::NumericPolicy::{Exact, Fast};
+    let mut s = jit_session(eager_verify_cfg());
+    s.val("f <- function(n) { k <- 0L; t <- 0; while (k < n) { k <- k + 1L; t <- t + k * 0.5 }; t }");
+    let compiled = |s: &mut Session| {
+        let st = native_jit::stats(s.cx());
+        st.loops_compiled + st.closures_compiled
+    };
+    let entries = |s: &mut Session| {
+        let st = native_jit::stats(s.cx());
+        st.loop_entries + st.closure_entries
+    };
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    let exact = compiled(&mut s);
+    assert!(exact >= 1);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), exact, "reused under the same policy");
+    s.cx().set_numeric_policy(Fast);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    let fast = compiled(&mut s);
+    assert!(fast > exact, "exact's code ran under fast");
+    let e = entries(&mut s);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), fast, "reused under the same policy");
+    assert!(entries(&mut s) > e, "fast's code ran");
+    s.cx().set_numeric_policy(Exact);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), fast, "exact's code again, not fast's and not a new compile");
+}
+
+#[test]
 fn hot_while_and_repeat_loops() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());

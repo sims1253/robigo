@@ -12,7 +12,9 @@
 //!   is lazily installed via `Cx::ext` ONLY when a loop or closure first
 //!   crosses its compilation threshold — never during startup!
 //! - Compiled entries are keyed by code-object stamps (`code::stamp`) rather
-//!   than bare pointers, and validated against `Cx::watched_changes()` and
+//!   than bare pointers, and by the numeric policy (`Cx::numeric_policy`;
+//!   no compiled code depends on it today, the key keeps it so when one
+//!   does), and validated against `Cx::watched_changes()` and
 //!   `Cx::code_is_current()` before every entry (`docs/g3.md` §9.3).
 
 use super::{Config, Stats, abi, apply, closures, loops};
@@ -124,7 +126,8 @@ pub(crate) struct EngineInner {
     pub(crate) helpers: Helpers,
     pub(crate) next_fn: u64,
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
-    pub(crate) loop_sites: HashMap<(u64, usize, usize), loops::LoopKey>,
+    /// A loop site's most recent key per numeric policy.
+    pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) stats: Stats,
 }

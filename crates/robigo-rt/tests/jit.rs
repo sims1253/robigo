@@ -222,6 +222,39 @@ fn constant_folds_share_the_pools_identical_constants() {
 }
 
 #[test]
+fn the_jit_cache_keys_on_the_numeric_policy() {
+    // Code compiled under one numeric policy is never another closure's
+    // under the other: cmp.R folds `sum` of constants into the code, and
+    // the fold's value depends on the policy (`sum(c(1e16, 1, -1e16))`).
+    // Which code a closure got shows as in the test above: compiled before
+    // `+` is shadowed, the cached code adds; compiled after, it calls the
+    // shadowing `+`.
+    use robigo_rtcore::NumericPolicy::{Exact, Fast};
+    let mut r = Session::jit();
+    r.val("f <- function(x) x + 1");
+    r.val("f(1)");
+    r.val("f(1)");
+    assert_eq!(r.val("jitstate(f)"), s("compiled"));
+    r.val("`+` <- function(e1, e2) 99");
+    // under fast: compiled now, not exact's entry
+    r.cx().set_numeric_policy(Fast);
+    r.val("g <- function(x) x + 1");
+    assert_eq!(r.val("g(1)"), real(99.0));
+    assert_eq!(r.val("g(1)"), real(99.0));
+    assert_eq!(r.val("jitstate(g)"), s("compiled"));
+    // under exact again: exact's entry, not fast's
+    r.cx().set_numeric_policy(Exact);
+    r.val("h <- function(x) x + 1");
+    assert_eq!(r.val("h(1)"), real(99.0));
+    assert_eq!(r.val("h(1)"), real(2.0));
+    // and under fast, fast's
+    r.cx().set_numeric_policy(Fast);
+    r.val("k <- function(x) x + 1");
+    assert_eq!(r.val("k(1)"), real(99.0));
+    assert_eq!(r.val("k(1)"), real(99.0));
+}
+
+#[test]
 fn switch_compiles_as_cmp_r_does() {
     let mut r = Session::jit();
     r.val("f <- function(x) { for (i in 1) NULL; switch(x, a = \"A\", b = , c = \"BC\", \"other\") }");
@@ -284,3 +317,4 @@ fn compiled_complex_assignment_binds_no_tmp() {
     assert_eq!(r.val("h()"), Val::Real(vec![1.0, 7.0]));
     assert_eq!(r.val("y"), Val::Real(vec![1.0, 7.0]));
 }
+

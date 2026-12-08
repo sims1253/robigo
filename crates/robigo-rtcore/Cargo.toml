@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 robigo-heap = { path = "../robigo-heap" }
+robigo-numerics = { path = "../robigo-numerics" }
 libc = "0.2"
 
 [build-dependencies]
