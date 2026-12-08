@@ -783,9 +783,9 @@ impl<'a> Lexer<'a> {
         }
         while let Some(c) = self.peek_char() {
             let b = |k: usize| self.byte_at(self.pos + k);
-            if matches!(c, ' ' | '\t' | '\x0c') || is_unicode_blank(b(0), b(1), b(2)) {
+            if matches!(c, ' ' | '\t' | '\x0c') || (self.source.utf8_locale && is_unicode_blank(b(0), b(1), b(2))) {
                 self.pos += c.len_utf8();
-            } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
+            } else if self.source.utf8_locale && c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
                 // non-RFC-3629 UTF-8: mbcs_get_next raises, runs out of input
                 // (EOF), or accepts a code point > U+10FFFF (not a blank).
                 if self.mbcs_get_next(self.pos)?.is_none() {
@@ -980,23 +980,35 @@ impl<'a> Lexer<'a> {
         let mut last = c;
         let mut count = 1usize;
         let mut ended_with_l = false;
+        // Number of bytes pushed into `yytext` (R: gram.y:NumericValue / YYTEXT_PUSH).
+        let mut len = 1usize;
+        macro_rules! yytext_push {
+            ($p:expr) => {
+                if len >= 8191 {
+                    self.pos = ($p).min(bytes.len());
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                }
+                len += 1;
+            };
+        }
         loop {
             c = byte(pos);
+            pos += 1; // the `while` condition consumes in C
             if !(c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'x' | b'X' | b'L')) {
                 break;
             }
-            pos += 1; // the `while` condition consumes in C
             count += 1;
             if c == b'L' {
                 // "must be at the end. Won't allow 1Le3."
+                yytext_push!(pos);
                 ended_with_l = true;
                 break;
             }
             if c == b'x' || c == b'X' {
                 if count > 2 || last != b'0' {
-                    pos -= 1; // `xxungetc` in the final else
                     break;
                 }
+                yytext_push!(pos);
                 let mut nd = 0;
                 loop {
                     c = byte(pos);
@@ -1011,6 +1023,7 @@ impl<'a> Lexer<'a> {
                         }
                         seendot = 1;
                     }
+                    yytext_push!(pos);
                     nd += 1;
                 }
                 if nd == 0 {
@@ -1018,108 +1031,82 @@ impl<'a> Lexer<'a> {
                     return Err(self.error_token(start));
                 }
                 if c == b'p' || c == b'P' {
-                    if pos - start > 8191 {
-                        self.pos = pos;
-                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                    }
                     seenexp = true;
-                    let d = byte(pos);
+                    yytext_push!(pos);
+                    c = byte(pos);
                     pos += 1;
-                    if !d.is_ascii_digit() && d != b'+' && d != b'-' {
+                    if !c.is_ascii_digit() && c != b'+' && c != b'-' {
                         self.pos = pos;
                         return Err(self.error_token(start));
                     }
-                    if pos - start > 8191 {
-                        self.pos = pos;
-                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                    }
-                    if d == b'+' || d == b'-' {
-                        let d2 = byte(pos);
+                    if c == b'+' || c == b'-' {
+                        yytext_push!(pos);
+                        c = byte(pos);
                         pos += 1;
-                        if !d2.is_ascii_digit() {
-                            self.pos = pos;
-                            return Err(self.error_token(start));
-                        }
-                        if pos - start > 8191 {
-                            self.pos = pos;
-                            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                        }
                     }
-                    // The first digit is validated and consumed above; count
-                    // it, then scan the rest.
-                    let mut nd = 1;
-                    while byte(pos).is_ascii_digit() {
-                        pos += 1;
+                    let mut nd = 0;
+                    while c.is_ascii_digit() {
+                        yytext_push!(pos);
                         nd += 1;
+                        c = byte(pos);
+                        pos += 1;
                     }
-                    let _ = nd;
-                    c = byte(pos);
-                    pos += 1; // the `for` increment consumes in C
+                    if nd == 0 {
+                        self.pos = pos;
+                        return Err(self.error_token(start));
+                    }
                 }
                 if c == b'L' {
+                    yytext_push!(pos);
                     ended_with_l = true;
-                } else {
-                    pos -= 1; // terminator is not part of the literal
                 }
                 break;
             }
             if c == b'e' || c == b'E' {
                 if seenexp {
-                    pos -= 1;
                     break;
-                }
-                if pos - start > 8191 {
-                    self.pos = pos;
-                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                 }
                 seenexp = true;
                 seendot = if seendot == 1 { seendot } else { 2 };
-                let d = byte(pos);
+                yytext_push!(pos);
+                c = byte(pos);
                 pos += 1;
-                if !d.is_ascii_digit() && d != b'+' && d != b'-' {
+                if !c.is_ascii_digit() && c != b'+' && c != b'-' {
                     self.pos = pos;
                     return Err(self.error_token(start));
                 }
-                if pos - start > 8191 {
-                    self.pos = pos;
-                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                }
-                if d == b'+' || d == b'-' {
-                    let d2 = byte(pos);
+                if c == b'+' || c == b'-' {
+                    yytext_push!(pos);
+                    c = byte(pos);
                     pos += 1;
-                    if !d2.is_ascii_digit() {
+                    if !c.is_ascii_digit() {
                         self.pos = pos;
                         return Err(self.error_token(start));
                     }
-                    if pos - start > 8191 {
-                        self.pos = pos;
-                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                    }
                 }
-                c = d; // the validated digit is pushed at the loop bottom
-                last = c;
-                continue;
             }
             if c == b'.' {
                 if seendot > 0 {
-                    pos -= 1;
                     break;
                 }
                 seendot = 1;
             }
+            yytext_push!(pos);
             last = c;
         }
-        let c = byte(pos);
         let mut is_complex = false;
         if c == b'i' && !ended_with_l {
-            pos += 1;
+            yytext_push!(pos);
             is_complex = true;
         }
-        if pos - start >= 8191 {
-            self.pos = (start + 8192).min(self.bytes.len());
+        if len >= 8191 {
+            self.pos = pos.min(bytes.len());
             return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
         }
-        self.pos = pos;
+        if !ended_with_l && !is_complex {
+            pos -= 1; // xxungetc(c) in C
+        }
+        self.pos = pos.min(bytes.len());
         // `yytext` includes a trailing `L` but not `i`.
         let text_end = pos - if is_complex || ended_with_l { 1 } else { 0 };
         let text = &self.src[start..text_end];
@@ -1199,18 +1186,24 @@ impl<'a> Lexer<'a> {
                     '\x0b' => s.push_str("\\v"),
                     c if c.is_ascii_control() => {
                         use std::fmt::Write;
-                        let _ = write!(s, "\\x{:02x}", c as u32);
+                        let _ = write!(s, "\\{:03o}", c as u32);
                     }
                     c => s.push(c),
                 }
             }
             for &b in chunk.invalid() {
                 use std::fmt::Write;
-                let _ = write!(s, "\\x{b:02x}");
+                let _ = write!(s, "\\{b:03o}");
             }
         }
         s.push('\'');
-        ParseError { offset: start, end: self.pos, ..ParseError::r_error(s) }
+        ParseError {
+            offset: start,
+            end: self.pos,
+            subclass: "embeddedNul",
+            value: ConditionValue::Str(bytes.to_vec()),
+            ..ParseError::r_error(s)
+        }
     }
 
     /// String constants and backtick symbols, a port of `StringValue` in
@@ -1265,7 +1258,13 @@ impl<'a> Lexer<'a> {
             }
             if run > 0 {
                 if use_wcs {
-                    wide.extend(String::from_utf8_lossy(&self.bytes[self.pos..end]).chars().map(|c| c as u32));
+                    if !self.source.utf8_locale {
+                        wide.extend(
+                            self.source.raw()[self.pos..end].iter().map(|&b| if b < 0x80 { b as u32 } else { 0xFFFD }),
+                        );
+                    } else {
+                        wide.extend(String::from_utf8_lossy(&self.bytes[self.pos..end]).chars().map(|c| c as u32));
+                    }
                 } else {
                     out.extend_from_slice(&self.source.raw()[self.pos..end]);
                 }
@@ -1636,16 +1635,20 @@ impl<'a> Lexer<'a> {
                     // byte escape would fail the mixing check at the
                     // closing quote; decode with glibc's UTF-8 rules so
                     // sequences above U+10FFFF keep their code points).
-                    let mut k = 0;
-                    while k < out.len() {
-                        match decode_glibc_utf8(&out[k..]) {
-                            MbcsDecode::Valid(wc, clen) => {
-                                wide.push(wc);
-                                k += clen;
-                            }
-                            _ => {
-                                wide.push(0xFFFD);
-                                k += 1;
+                    if !self.source.utf8_locale {
+                        wide.extend(out.iter().map(|&b| if b < 0x80 { b as u32 } else { 0xFFFD }));
+                    } else {
+                        let mut k = 0;
+                        while k < out.len() {
+                            match decode_glibc_utf8(&out[k..]) {
+                                MbcsDecode::Valid(wc, clen) => {
+                                    wide.push(wc);
+                                    k += clen;
+                                }
+                                _ => {
+                                    wide.push(0xFFFD);
+                                    k += 1;
+                                }
                             }
                         }
                     }

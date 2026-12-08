@@ -190,13 +190,19 @@ pub fn lower_all_src(
                 Ok(v)
             }
         })?;
-        attach_parse_data(cx, s, src, srcfile)
+        attach_parse_data(cx, s, src, known, srcfile)
     })
 }
 
 /// R: gram.y:finalizeData — attach `parseData` matrix to `srcfile` when
 /// `getOption("keep.parse.data")` is TRUE so `utils::getParseData` works.
-fn attach_parse_data(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, src: &[u8], srcfile: Root<'_>) -> RResult<()> {
+fn attach_parse_data(
+    cx: &mut Cx,
+    s: robigo_rtcore::Scope<'_>,
+    src: &[u8],
+    known_utf8: bool,
+    srcfile: Root<'_>,
+) -> RResult<()> {
     if srcfile.bind(cx).sexptype() != ENVSXP {
         return Ok(());
     }
@@ -204,10 +210,7 @@ fn attach_parse_data(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, src: &[u8], srcfi
     if robigo_rtbuiltins::util::as_logical(cx, opt.bind(cx)) != 1 {
         return Ok(());
     }
-    let Ok(src_str) = std::str::from_utf8(src) else {
-        return Ok(());
-    };
-    let Ok(records) = robigo_syntax::parse_data::record_parse_data(src_str) else {
+    let Ok(records) = robigo_syntax::parse_data::record_parse_data_bytes(src, known_utf8, cx.locale().utf8) else {
         return Ok(());
     };
     let n = records.len();
@@ -234,8 +237,8 @@ fn attach_parse_data(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, src: &[u8], srcfi
                 let tn = rec.token_name().as_bytes();
                 let enc_tn = if tn.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
                 tokens.set(i, cx.mk_char(tn, enc_tn)?);
-                let tb = rec.text.as_bytes();
-                let enc_tb = if tb.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
+                let tb: &[u8] = &rec.text;
+                let enc_tb = if tb.is_ascii() || !known_utf8 { Encoding::Native } else { Encoding::Utf8 };
                 text.set(i, cx.mk_char(tb, enc_tb)?);
             }
             let tokens = tokens.finish();
@@ -247,6 +250,7 @@ fn attach_parse_data(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, src: &[u8], srcfi
             attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"text")?, value: text.into() });
             attrs.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Class), value: cls });
             attrs.apply(cx, &mut v)?;
+            v.set_object(true);
             Ok(v.finish().into())
         })
     })?;

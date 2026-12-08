@@ -314,11 +314,23 @@ fn parse_text(
     let (exprs, end) = match parsed {
         Ok(r) => r,
         Err(e) => {
-            crate::reader::check_non_ascii_locale(cx, src)?;
+            if e.style != robigo_syntax::ErrorStyle::RError {
+                crate::reader::check_non_ascii_locale(cx, src)?;
+            }
             signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             return Err(match e.style {
                 robigo_syntax::ErrorStyle::Grammar => cx.error(&robigo_syntax::format_parse_error(source, srcname, &e)),
-                robigo_syntax::ErrorStyle::RError => cx.error(&e.message),
+                robigo_syntax::ErrorStyle::RError => {
+                    if e.subclass == "embeddedNul"
+                        && let robigo_syntax::ConditionValue::Str(ref bytes) = e.value
+                    {
+                        let enc =
+                            if known_utf8 { robigo_rtcore::Encoding::Utf8 } else { robigo_rtcore::Encoding::Native };
+                        cx.error(&format!("embedded nul in string: '{}'", cx.encode_char(bytes, enc)))
+                    } else {
+                        cx.error(&e.message)
+                    }
+                }
                 robigo_syntax::ErrorStyle::Condition => {
                     // getFilename at the raise: where the lexer has read to
                     let at = frontier.map_or(e.offset, |f| f.0).max(e.offset);
@@ -339,80 +351,10 @@ fn parse_text(
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)?;
-            attach_parse_data(cx, read, f)?;
-            Ok(())
+            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)
         }
         None => crate::reader::lower_all(cx, &exprs, known_utf8, out),
     }
-}
-
-/// R: gram.y:finalizeData — attach `parseData` to `srcfile` when
-/// `getOption("keep.parse.data")` is TRUE.
-#[cold]
-#[inline(never)]
-fn attach_parse_data(cx: &mut Cx, read: &[u8], srcfile: Root<'_>) -> RResult<()> {
-    if srcfile.bind(cx).sexptype() != ENVSXP {
-        return Ok(());
-    }
-    let keep = cx.scope(|cx, s| -> RResult<i32> {
-        let opt = robigo_rtbuiltins::options::get_option(cx, s, b"keep.parse.data")?;
-        Ok(robigo_rtbuiltins::coerce::vector::as_logical(cx, opt.bind(cx)))
-    })?;
-    if keep != 1 {
-        return Ok(());
-    }
-    let src_str = String::from_utf8_lossy(read);
-    let records = match robigo_syntax::parse_data::record_parse_data_with_locale(&src_str, cx.locale().utf8) {
-        Ok(r) => r,
-        Err(msg) => return Err(cx.error(&msg)),
-    };
-    let n = records.len();
-    let mut data = Vec::with_capacity(n * 8);
-    for r in &records {
-        data.extend([
-            r.line1 as i32,
-            r.col1 as i32,
-            r.line2 as i32,
-            r.col2 as i32,
-            i32::from(r.terminal()),
-            r.token as i32,
-            r.id as i32,
-            r.parent,
-        ]);
-    }
-    cx.scope(|cx, s| {
-        let obj = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let mut v = cx.alloc_copy(&data)?;
-                let dim = cx.alloc_copy(&[8i32, n as i32])?.finish();
-                let mut toks = cx.alloc_vector::<Char<'_>>(n)?;
-                let mut texts = cx.alloc_vector::<Char<'_>>(n)?;
-                let enc =
-                    if cx.locale().utf8 { robigo_rtcore::Encoding::Utf8 } else { robigo_rtcore::Encoding::Native };
-                for (i, r) in records.iter().enumerate() {
-                    toks.set(i, cx.mk_char(r.token_name().as_bytes(), robigo_rtcore::Encoding::Native)?);
-                    let t_enc = if r.text.is_ascii() { robigo_rtcore::Encoding::Native } else { enc };
-                    texts.set(i, cx.mk_char(r.text.as_bytes(), t_enc)?);
-                }
-                let mut cls = cx.alloc_vector::<Char<'_>>(1)?;
-                cls.set(0, cx.mk_char(b"parseData", robigo_rtcore::Encoding::Native)?);
-                let mut a = robigo_rtbuiltins::attrib::Attrs::new();
-                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.sym(robigo_rtcore::RSym::Dim), value: dim.into() });
-                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"tokens")?, value: toks.finish().into() });
-                a.install(robigo_rtbuiltins::attrib::Attr { tag: cx.install(b"text")?, value: texts.finish().into() });
-                a.install(robigo_rtbuiltins::attrib::Attr {
-                    tag: cx.sym(robigo_rtcore::RSym::Class),
-                    value: cls.finish().into(),
-                });
-                a.apply(cx, &mut v)?;
-                v.set_object(true);
-                Ok(v.finish().into())
-            })
-        })?;
-        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"parseData")?.into())))?;
-        cx.define_var(sym, obj, srcfile)
-    })
 }
 
 /// `do_edit(call, op, args, rho)` (`src/main/edit.c`; called via `.External2(C_edit, ...)`).
@@ -604,8 +546,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         let parsed_exprs = s.capture(cx, |cx, o| match srcfile {
             Some(f) => {
                 let dirs = &directives[..directives.partition_point(|d| d.at <= src.len())];
-                crate::reader::lower_all_src(cx, &src, &exprs, known_utf8, f, &in_string[..src.len()], dirs, o)?;
-                attach_parse_data(cx, &src, f)
+                crate::reader::lower_all_src(cx, &src, &exprs, known_utf8, f, &in_string[..src.len()], dirs, o)
             }
             None => crate::reader::lower_all(cx, &exprs, known_utf8, o),
         })?;

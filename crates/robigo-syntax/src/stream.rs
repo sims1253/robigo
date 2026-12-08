@@ -451,11 +451,17 @@ impl<E> ByteFeeder<'_, E> {
                         return self.lex_single(arena, &tok, start);
                     };
                     if h.is_ascii_hexdigit() {
+                        if tok.len() >= MAX_YYTEXT {
+                            return Ok(self.invalid_tok(start, true));
+                        }
                         hex_nd += 1;
                         tok.push(h);
                     } else if h == b'.' {
                         if hex_dot {
                             return Ok(self.invalid_tok(start, false));
+                        }
+                        if tok.len() >= MAX_YYTEXT {
+                            return Ok(self.invalid_tok(start, true));
                         }
                         hex_dot = true;
                         hex_nd += 1;
@@ -578,11 +584,11 @@ impl<E> ByteFeeder<'_, E> {
                     tok.extend_from_slice(&bytes);
                     return Ok(self.invalid_tok(start, false));
                 }
-                if tok.len() >= MAX_YYTEXT {
-                    return Ok(self.invalid_tok(start, true));
-                }
-                tok.push(d);
                 if d == b'+' || d == b'-' {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
+                    tok.push(d);
                     let Some(d2) = self.getc_byte()? else {
                         return Ok(self.invalid_tok(start, false));
                     };
@@ -591,15 +597,19 @@ impl<E> ByteFeeder<'_, E> {
                         tok.extend_from_slice(&bytes);
                         return Ok(self.invalid_tok(start, false));
                     }
+                    if !d2.is_ascii_digit() {
+                        return Ok(self.invalid_tok(start, false));
+                    }
                     if tok.len() >= MAX_YYTEXT {
                         return Ok(self.invalid_tok(start, true));
                     }
                     tok.push(d2);
-                    if !d2.is_ascii_digit() {
-                        return Ok(self.invalid_tok(start, false));
-                    }
                     last = d2;
                 } else if d.is_ascii_digit() {
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
+                    tok.push(d);
                     last = d;
                 } else {
                     return Ok(self.invalid_tok(start, false));
@@ -626,6 +636,9 @@ impl<E> ByteFeeder<'_, E> {
     }
 
     fn read_utf8_char(&mut self, first: u8) -> Result<(Vec<u8>, Option<char>), ParseError> {
+        if !self.utf8_locale {
+            return Ok((vec![first], None));
+        }
         let len = if first < 0xC0 {
             1
         } else if first < 0xE0 {
@@ -710,7 +723,7 @@ impl<E> ByteFeeder<'_, E> {
                 let after_ws = loop {
                     match self.getc_byte()? {
                         Some(b' ' | b'\t' | b'\x0c') => continue,
-                        Some(b) if b >= 0x80 => {
+                        Some(b) if b >= 0x80 && self.utf8_locale => {
                             let ws_start = self.cur_offset().saturating_sub(1);
                             let (bytes, _) = self.read_utf8_char(b)?;
                             if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
@@ -745,7 +758,7 @@ impl<E> ByteFeeder<'_, E> {
                     let after_ws2 = loop {
                         match self.getc_byte()? {
                             Some(b' ' | b'\t' | b'\x0c') => continue,
-                            Some(b) if b >= 0x80 => {
+                            Some(b) if b >= 0x80 && self.utf8_locale => {
                                 let ws_start = self.cur_offset().saturating_sub(1);
                                 let (bytes, _) = self.read_utf8_char(b)?;
                                 if matches!(decode_glibc_utf8(&bytes), MbcsDecode::Invalid(_)) {
@@ -807,7 +820,7 @@ impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
                     let at_col1 = hash_off == 0 || self.buf.get(hash_off - 1) == Some(&b'\n');
                     return self.skip_comment_or_line_directive(arena, at_col1);
                 }
-                Some(b) if b >= 0x80 => {
+                Some(b) if b >= 0x80 && self.utf8_locale => {
                     let (bytes, ch) = self.read_utf8_char(b)?;
                     if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
                         continue;

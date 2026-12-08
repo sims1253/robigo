@@ -1308,15 +1308,35 @@ cond37d <- tryCatch(
   error = identity
 )
 stopifnot(length(w37d) == 0L, grepl("bidi formatting not allowed.*:1:5", conditionMessage(cond37d)))
-stopifnot(identical(cond37d$value, "\u202e"))
+stopifnot(identical(cond37d$value, "\u202e"), identical(Encoding(cond37d$value), "UTF-8"))
 stopifnot(identical(readBin(rc37d, "raw", 100L), charToRaw('two" + 1.2L\n2\n')))
 close(rc37d)
 
-# #1090 (Sol R12 #2): #line with 8190 zeros + e+!TAIL and 8191 zeros + TAIL report bufferOverflow at :1:8198
+# #1090 (Sol R13 #4): raw-string bidi condition also marks Encoding(value) == "UTF-8"
+rc37f <- rawConnection(c(charToRaw('r"(a'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('b)"\n')), "rb")
+cond37f <- tryCatch(parse(rc37f, n = 1L), error = identity)
+stopifnot(identical(cond37f$value, "\u202e"), identical(Encoding(cond37f$value), "UTF-8"))
+close(rc37f)
+
+# #1090 (Sol R13 #5): embedded-NUL uses EncodeString octal (\001\0\177)
+rc37g <- rawConnection(c(charToRaw('"'), as.raw(c(0x01, 0x00, 0x7f)), charToRaw('"\n')), "rb")
+err37g <- tryCatch(parse(rc37g, n = 1L), error = conditionMessage)
+stopifnot(grepl("embedded nul in string: '\\\\001\\\\0\\\\177'", err37g))
+close(rc37g)
+
+# #1090 (Sol R12 #2 & R13 #2): numeric buffer overflow boundaries
 rc39 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8190L), "e+!TAIL\n2\n")), "rb")
 stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc39, n = 1L), error = conditionMessage)))
 stopifnot(identical(readBin(rc39, "raw", 100L), charToRaw("!TAIL\n2\n")))
 close(rc39)
+
+rc39b <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8190L), "e!TAIL\n2\n")), "rb")
+stopifnot(identical(eval(parse(rc39b, n = 1L)), 2))
+close(rc39b)
+
+stopifnot(grepl("input buffer overflow.*:1:8197", tryCatch(parse(text = paste0("#line ", strrep("0", 8190L), "LTAIL")), error = conditionMessage)))
+stopifnot(grepl("input buffer overflow.*:1:8197", tryCatch(parse(text = paste0("#line ", strrep("0", 8190L), "iTAIL")), error = conditionMessage)))
+stopifnot(grepl("input buffer overflow", tryCatch(parse(text = paste0("#line 0x", strrep("0", 8190L), "..\n2\n")), error = conditionMessage)))
 
 rc40 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8191L), "TAIL\n2\n")), "rb")
 stopifnot(grepl("input buffer overflow.*:1:8198", tryCatch(parse(rc40, n = 1L), error = conditionMessage)))
@@ -1348,7 +1368,7 @@ cat("CONN_593_1090_OK\n")
     assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 
     // #1090 (Sol R11 #1 & R12 #1, #7): LC_ALL=C parses raw 0xff bytes, keep.parse.data with bidi, and \u + 0xff -> U+FFFD
-    let c_locale_script = r#"
+    let c_locale_script = r##"
 rc1 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('a"\n2\n')), "rb")
 stopifnot(identical(length(parse(rc1, n = 1L)), 1L))
 stopifnot(identical(readBin(rc1, "raw", 100L), charToRaw("2\n")))
@@ -1359,15 +1379,39 @@ stopifnot(identical(readBin(rc2, "raw", 100L), charToRaw("2\n")))
 close(rc2)
 options(keep.parse.data = TRUE)
 rc3 <- rawConnection(c(charToRaw('"a'), as.raw(c(0xe2, 0x80, 0xae)), charToRaw('b"\n')), "rb")
-e3 <- parse(rc3, n = 1L, keep.source = TRUE)
-stopifnot(identical(length(e3), 1L))
+e3 <- parse(rc3, n = 1L, keep.source = TRUE, srcfile = srcfile("test.R"))
+stopifnot(identical(length(e3), 1L), nrow(utils::getParseData(e3)) > 0L)
 close(rc3)
+rc3b <- rawConnection(c(charToRaw('"a'), as.raw(0xff), charToRaw('b"\n')), "rb")
+e3b <- parse(rc3b, n = 1L, keep.source = TRUE, srcfile = srcfile("test.R"))
+pd3b <- utils::getParseData(e3b)
+str_row <- pd3b[pd3b$token == "STR_CONST", "text"]
+stopifnot(identical(charToRaw(str_row), c(charToRaw('"a'), as.raw(0xff), charToRaw('b"'))))
+close(rc3b)
 rc4 <- rawConnection(c(charToRaw('"\\u0042'), as.raw(0xff), charToRaw('a"\n')), "rb")
 s4 <- eval(parse(rc4, n = 1L))
 stopifnot(identical(charToRaw(s4), as.raw(c(0x42, 0xef, 0xbf, 0xbd, 0x61))))
 close(rc4)
+rc4b <- rawConnection(c(charToRaw('"\\u0042'), as.raw(c(0xc3, 0xa9)), charToRaw('"\n')), "rb")
+s4b <- eval(parse(rc4b, n = 1L))
+stopifnot(identical(charToRaw(s4b), as.raw(c(0x42, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd))))
+close(rc4b)
+rc4c <- rawConnection(c(charToRaw('"'), as.raw(c(0xc3, 0xa9)), charToRaw('\\u0042"\n')), "rb")
+s4c <- eval(parse(rc4c, n = 1L))
+stopifnot(identical(charToRaw(s4c), as.raw(c(0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0x42))))
+close(rc4c)
+rc5 <- rawConnection(c(as.raw(0xff), charToRaw("TAIL\n2\n")), "rb")
+stopifnot(inherits(tryCatch(parse(rc5, n = 1L), error = identity), "error"))
+stopifnot(identical(readBin(rc5, "raw", 100L), charToRaw("TAIL\n2\n")))
+close(rc5)
+rc6 <- rawConnection(c(charToRaw("#line "), as.raw(0xff), charToRaw("TAIL\n2\n")), "rb")
+stopifnot(identical(eval(parse(rc6, n = 1L)), 2))
+close(rc6)
+rc7 <- rawConnection(c(charToRaw('"'), as.raw(c(0xff, 0x00)), charToRaw('"\n')), "rb")
+stopifnot(grepl("embedded nul in string", tryCatch(parse(rc7, n = 1L), error = conditionMessage)))
+close(rc7)
 cat("C_LOCALE_OK\n")
-"#;
+"##;
     let (out2, err2, status2) =
         run_env(&std::env::temp_dir(), &["--vanilla", "-e", c_locale_script], None, &[("LC_ALL", "C")]);
     let out2_s = String::from_utf8_lossy(&out2);
