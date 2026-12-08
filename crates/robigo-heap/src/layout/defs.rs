@@ -802,6 +802,7 @@ pub const TABLE: &[(&str, u64)] = &[
     ("FLAG_BARRIER", flags::BARRIER as u64),
     ("FLAG_FROZEN", flags::FROZEN as u64),
     ("EXTRA_SEEN_BY_C", extra::SEEN_BY_C as u64),
+    ("EXTRA_VEC_OWN_ALTREP", extra::vector::OWN_ALTREP as u64),
     ("GP_S4", gp::S4 as u64),
     ("GP_CHAR_HASHASH", gp::charsxp::HASHASH as u64),
     ("GP_CHAR_BYTES", gp::charsxp::BYTES as u64),

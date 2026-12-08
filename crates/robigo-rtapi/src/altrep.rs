@@ -416,34 +416,20 @@ entry! {
         }
     }
 
-    /// `ALTINTEGER_ELT(x, i)` (`compact_intseq_Elt`); api.c has checked the
-    /// type and the bounds as `CHECK_VECTOR_INT_ELT` does.
-    // R: altrep.c:ALTINTEGER_ELT, altclasses.c:compact_intseq_Elt
+    /// `ALTINTEGER_ELT(x, i)` of a package's ALTREP class; api.c has checked
+    /// the type and the bounds as `CHECK_VECTOR_INT_ELT` does and reads
+    /// robigo's own compact sequences itself (`compact_intseq_Elt`).
+    // R: altrep.c:ALTINTEGER_ELT
     [2] fn robigo_rtapi_altinteger_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
-        let r = x.bind(cx);
-        if r.own_class() != Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq) {
-            return cx.altinteger_elt(x, i as usize);
-        }
-        Ok(match in_range(r, i) {
-            // SAFETY: a live compact integer sequence, `k` below its length.
-            Ok(k) => unsafe { robigo_rtcore::altrep::own::intseq_elt(r.sexp(), k) },
-            Err((n1, inc)) => (n1 as i64 + inc as i64 * i as i64) as i32,
-        })
+        cx.altinteger_elt(x, i as usize)
     }
 
-    /// `ALTREAL_ELT(x, i)` (`compact_realseq_Elt`); api.c has checked the
-    /// type and the bounds as `CHECK_VECTOR_REAL_ELT` does.
-    // R: altrep.c:ALTREAL_ELT, altclasses.c:compact_realseq_Elt
+    /// `ALTREAL_ELT(x, i)` of a package's ALTREP class; api.c has checked
+    /// the type and the bounds as `CHECK_VECTOR_REAL_ELT` does and reads
+    /// robigo's own compact sequences itself (`compact_realseq_Elt`).
+    // R: altrep.c:ALTREAL_ELT
     [2] fn robigo_rtapi_altreal_elt(x: Sexp, i: isize) -> f64 => |cx, _s| {
-        let r = x.bind(cx);
-        if r.own_class() != Some(robigo_rtcore::altrep::own::OwnClass::CompactRealseq) {
-            return cx.altreal_elt(x, i as usize);
-        }
-        Ok(match in_range(r, i) {
-            // SAFETY: a live compact real sequence, `k` below its length.
-            Ok(k) => unsafe { robigo_rtcore::altrep::own::realseq_elt(r.sexp(), k) },
-            Err((n1, inc)) => n1 + inc * i as f64,
-        })
+        cx.altreal_elt(x, i as usize)
     }
 
     /// `ALTLOGICAL_ELT(x, i)`.
@@ -514,16 +500,4 @@ entry! {
     [4] fn robigo_rtapi_inspect_subtree(x: Sexp, pre: c_int, deep: c_int, pvec: c_int) -> () => |cx, _s| {
         robigo_rt::inspect::inspect_subtree_entry(cx, x, pre, deep, pvec)
     }
-}
-
-/// Index `i` of one of robigo's compact sequences when it is below the
-/// length, for the class's `Elt`; past the end, the first element and the
-/// increment, for the formula. GNU R's bounds check lets `i == XLENGTH(x)` through
-/// (`CHECK_BOUNDS_ELT` tests `i > XLENGTH(x)`), where `Elt` computes the
-/// formula one step past the end, or reads past an expansion's end; here
-/// that element is the formula's either way.
-// R: Rinlinedfuns.h:CHECK_BOUNDS_ELT, altclasses.c:compact_intseq_Elt
-fn in_range(r: Ref<'_>, i: isize) -> Result<usize, (f64, f64)> {
-    let (n, n1, inc) = r.compact_info();
-    if (i as usize) < n { Ok(i as usize) } else { Err((n1, inc)) }
 }

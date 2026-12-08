@@ -78,6 +78,11 @@ rss_method = "vmhwm-exit-aslr-off-dropped-warmup"
 "e7-paste" = 177076.3
 "e7-match" = 203414.4
 "e7-unique" = 157942.3
+# #1191's C-boundary rows (calls-rows.toml's capi group), measured
+# 2026-12-08 on the stock build in robigo-oracle:4.6.2 with valgrind
+# (idiom-vs-r.py --no-robigo; docs/ledger/g4/2026-12-08-capi-scalar-alloc.md)
+"capi-alloc-real1" = 86709.0
+"capi-integer-elt-intseq" = 57745.0
 
 [gnur.rss]
 # Re-measured 2026-12-02 with the fixed scripts/rss.py (RSS_METHOD
@@ -197,6 +202,22 @@ row = "e7-unique"
 against = "today"
 max = 1.0
 
+[[bar]]
+# #1191: allocVector(REALSXP, 1) from package C, 1,000 per iteration: at
+# most 1.5x GNU R (3.62x before its quiet path; 1.48x with it,
+# docs/ledger/g4/2026-12-08-capi-scalar-alloc.md)
+row = "capi-alloc-real1"
+against = "gnur"
+max = 1.5
+
+[[bar]]
+# #1191: INTEGER_ELT of the compact 1:1e6 from package C, 1,000 per
+# iteration: at most 1.5x GNU R (5.89x before api.c read robigo's own
+# compact sequences; 0.68x with it)
+row = "capi-integer-elt-intseq"
+against = "gnur"
+max = 1.5
+
 [[rss]]
 # E2 and E4
 program = "benchmarks/suite/binarytrees.R"
@@ -275,6 +296,14 @@ row = "guard-dollar-assign" # l$a <- i on a list
 row = "guard-while" # a while loop
 [[guard]]
 row = "guard-repeat" # a repeat loop left by break
+[[guard]]
+row = "capi-call-noop3" # a .Call of a 3-argument no-op (#1191's neighbours)
+[[guard]]
+row = "capi-scalar-logical" # ScalarLogical from C
+[[guard]]
+row = "capi-real-elt-realseq" # REAL_ELT of a compact real sequence from C
+[[guard]]
+row = "capi-integer-elt-plain" # INTEGER_ELT of a standard vector from C
 
 [[startup]]
 name = "rdb-jit"

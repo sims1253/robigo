@@ -345,9 +345,11 @@ pub(crate) fn r_alloc_bytes(cx: &mut Cx, s: Scope<'_>, bytes: &[u8]) -> RResult<
 }
 
 entry! {
-    /// `allocVector(type, length)`.
+    /// `allocVector(type, length)`'s full path: api.c's `Rf_allocVector`
+    /// calls it when [`robigo_rtapi_alloc_vector_quiet`] cannot make the
+    /// vector.
     // R: memory.c:allocVector3
-    [2] fn Rf_allocVector(t: c_uint, n: isize) -> Sexp => |cx, s| {
+    [2] fn robigo_rtapi_alloc_vector(t: c_uint, n: isize) -> Sexp => |cx, s| {
         alloc_vector(cx, s, t, n)
     }
 
@@ -458,13 +460,15 @@ entry! {
         })
     }
 
-    /// `ScalarInteger(x)`.
+    /// `ScalarInteger(x)`'s full path (api.c's `Rf_ScalarInteger`, as for
+    /// `allocVector`).
     // R: Rinlinedfuns.h:ScalarInteger
-    [1] fn Rf_ScalarInteger(x: c_int) -> Sexp => |cx, s| { scalar(cx, s, x) }
+    [1] fn robigo_rtapi_scalar_integer(x: c_int) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
-    /// `ScalarReal(x)`.
+    /// `ScalarReal(x)`'s full path (api.c's `Rf_ScalarReal`, as for
+    /// `allocVector`).
     // R: Rinlinedfuns.h:ScalarReal
-    [0] fn Rf_ScalarReal(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
+    [0] fn robigo_rtapi_scalar_real(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
     /// `ScalarRaw(x)`.
     // R: Rinlinedfuns.h:ScalarRaw
@@ -592,13 +596,6 @@ entry! {
         })?;
         robigo_rtbuiltins::attrib::set::set_attrib(cx, vr, b"names", nmsr)?;
         Ok(vr.bind(cx).sexp())
-    }
-
-    /// `ScalarLogical(x)`: GNU R's shared `R_TrueValue`, `R_FalseValue` or
-    /// `R_LogicalNAValue`, allocating nothing.
-    // R: Rinlinedfuns.h:ScalarLogical
-    [1] fn Rf_ScalarLogical(x: c_int) -> Sexp => |cx, _s| {
-        Ok(cx.logical_value(x).sexp())
     }
 
     /// `ScalarString(x)` of a CHARSXP.
@@ -896,6 +893,38 @@ fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
     let x = cx.alloc_vector_raw(t, n)?;
     // SAFETY: fresh, of this heap.
     Ok(unsafe { Ref::from_sexp(x, cx) })
+}
+
+/// `allocVector(t, n)` with no machine entry, for api.c's `Rf_allocVector`,
+/// `Rf_ScalarInteger` and `Rf_ScalarReal`: a small vector straight from the
+/// heap when its export would neither collect nor fail
+/// ([`robigo_rtcore::alloc_vector_for_c`]), else null, and api.c calls the
+/// export. It allocates as the export does (the same vector, counted the
+/// same way) and never collects.
+///
+/// # Safety
+/// `g` is the thread's block (`robigo_cg`), not null, and C code a native
+/// entry of its isolate runs calls this.
+// R: memory.c:allocVector3
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(g: *mut robigo_rtcore::CGlobals, t: c_uint, n: isize) -> Sexp {
+    // (a negative length is a huge one, which the quiet path refuses, and
+    // the export reports)
+    // SAFETY: the caller's contract is alloc_vector_for_c's.
+    unsafe { robigo_rtcore::alloc_vector_for_c(g, t, n as usize) }.unwrap_or(Sexp::NULL)
+}
+
+/// `ScalarLogical(x)` for api.c's `Rf_ScalarLogical`: GNU R's shared
+/// `R_TrueValue`, `R_FalseValue` or `R_LogicalNAValue`, allocating nothing
+/// ([`robigo_rtcore::logical_for_c`]).
+///
+/// # Safety
+/// As [`robigo_rtapi_alloc_vector_quiet`].
+// R: Rinlinedfuns.h:ScalarLogical
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn robigo_rtapi_scalar_logical(g: *mut robigo_rtcore::CGlobals, x: c_int) -> Sexp {
+    // SAFETY: the caller's contract is logical_for_c's.
+    unsafe { robigo_rtcore::logical_for_c(g, x) }
 }
 
 /// `R_ReleaseObject(x)`: cannot collect (GNU R's `DeleteFromList` allocates
