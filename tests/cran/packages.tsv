@@ -1,13 +1,19 @@
 # CRAN packages with compiled code that must install from source on robigo
 # and whose own tests must give GNU R's result (scripts/cran-gate.py).
-# One per line: name, version, tests directory inside the tarball.
+# One per line: name, version, tests directory inside the tarball, then
+# optional key=value fields:
+#   runner=shim|tinytest   how the tests run (default shim: tests/cran/shim.R;
+#                          tinytest: the real tinytest, tests/cran/tinytest.R)
+#   needs=PKG@VER,...      installed from source first, into the same library
+#   env=NAME=VALUE         set for the test run (repeatable)
 #
 # Record GNU R 4.6.2's result for these (robigo-oracle:4.6.2) with
 #   scripts/cran-gate.py record
 # and check robigo against it with
 #   scripts/cran-gate.py run
 #
-# The sources are downloaded into ~/.cache/robigo-cran, never committed.
+# The sources are downloaded into $ROBIGO_CRAN_CACHE (~/.cache/robigo-cran),
+# never committed.
 fastmap	1.2.0	tests/testthat
 digest	0.6.39	inst/tinytest
 Rcpp	1.1.2	inst/tinytest	runner=tinytest needs=tinytest@1.4.3 env=RunAllRcppTests=yes
