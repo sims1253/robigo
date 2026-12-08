@@ -75,6 +75,13 @@ Lessons:
 
 ## 2. How we build it: lessons from AI-assisted ports
 
+> **Historical context (§2–§4):** Sections 2–4 below document the pre-G3
+> `robigo-runtime` (GNU R 4.5.0) architecture and its initial performance
+> ledger prior to the G3 rewrite. For the completed G3 runtime (GNU R 4.6.2,
+> `robigo-heap` / `robigo-rtcore` / `robigo-rtbuiltins` / `robigo-rt` /
+> `robigo-rtapi`), see `docs/g3.md`, `docs/architecture.md`, and
+> `docs/ledger/g3/2026-12-07-m8-exit.md`.
+
 Recent large ports (the TypeScript 7 rewrites in Rust, oxc-project/tsrs
 (type checker) and pingdotgg/ts-rust (compiler), vercel-labs/tsc-ts,
 aardappel/goose, t3dotgg/lust-lang)
@@ -214,6 +221,8 @@ tsrs's keeps us honest). Planned tiers:
    ALTREP-like lazy vectors so it composes with the C API.
 
 ### 4.1 Types from ry
+
+*(Historical note: `ry` fact consumption is planned for G8; see `docs/ry-integration.md`.)*
 
 [ry](https://github.com/sims1253/ry) statically infers types for R code and
 exports them (`ry dump-facts`, versioned JSON keyed by source spans). robigo
@@ -559,35 +568,32 @@ measure.
 ### 5.6 Goalposts
 
 In order; the conformance gate stays byte-identical in every tier
-throughout, and robigo must not get slower on the benchmark and idiom
-tables (§4.2).
+throughout, and robigo must not regress on the benchmark and memory bars.
 
-| | Goalpost | Exit gate |
+| | Goalpost | Status & Exit gate |
 |---|---|---|
-| G0 | Gate on stdout, stderr and exact status, as bytes, in all tiers | done |
-| G1 | VM by default; the AST interpreter for bootstrap, `eval` and deopt; `Eval` share tracked | done |
-| G2 | New core, from scratch: header'd thin objects (S4 bit, encoding bits), storage variants (owned, compact, foreign, ALTREP), interned CHARSXPs, cons cells, the mark-region memory manager (§5.5), exported as `libR.so` with GNU R's C API at the source level (robigo's headers, Makeconf, `robigo CMD INSTALL`), `PROTECT` and unwind trampolines (`docs/core.md`) | inside robigo, `install.packages("fastmap")` builds it from source against robigo and its tests pass; then `digest`, a small cpp11 and a small Rcpp package; GNU R's base-package natives (`stats` first) built from source against robigo's headers; memory-manager bake-off decided |
-| G3 | Rebuild the runtime on the core: evaluator, VM, JIT, builtins (rewrite allowed) | the full conformance suite; `1:2e8` in constant memory; byte strings round-trip; leak tests bounded |
-| G4 | Real packages: Rcpp, rlang, vctrs, data.table built from source against robigo | their own tests pass; packages passing becomes a ratchet |
-| G5 | Numeric policy and portability (F7, F8) | wasm32 (JIT off) and aarch64 pass the suite byte for byte in CI; fast mode passes a tolerance suite |
-| G6 | `methods`/S4, default packages without `R_HOME`, a startup snapshot | `library(methods)`, `setClass`, `new` work; robigo runs without GNU R installed |
-| G7 | REPL: line editing, history, interrupts; panics become R errors | an interactive session survives errors and Ctrl-C |
-| G8 | Optimizing tier: whole-closure native code by sampling, contextual dispatch, LLVM where it pays | fib and binarytrees at or below GNU R; `match.arg`, `stopifnot`, `seq` ≤ 1.0x GNU R's instructions |
+| G0 | Gate on stdout, stderr and exact status, as bytes, in all tiers | **done** |
+| G1 | VM by default; the AST interpreter for bootstrap, `eval` and deopt; `Eval` share tracked | **done** |
+| G2 | New core, from scratch: header'd thin objects (S4 bit, encoding bits), storage variants (owned, compact, foreign, ALTREP), interned CHARSXPs, cons cells, mark-region GC (§5.5), source-compatible C API (`docs/core.md`) | **done (folded into G3)** — realized directly in `robigo-heap` + `robigo-rtapi` under G3 (without the old bridge) |
+| G3 | Rebuild the runtime on the core (GNU R 4.6.2): evaluator (`Eval`/`Bc` VM), Tier 1 Cranelift JIT, builtins, zero GNU R base `.so`s, sticky-mark generational GC, boot-heap freeze (`docs/g3.md`) | **done (2026-12-07, M0–M8; `docs/ledger/g3/2026-12-07-m8-exit.md`)** — 93/93 benchmarks faster than GNU R 4.6.2 (2.65× geomean), 0 base `.so`s (all 9 native base packages incl. `methods`/S4 in pure Rust), `1:2e8` in O(1) memory, byte strings round-trip, `66,491` validated ratchet markers. ~25 remaining `robigo-rt` bug/hardening issues and 2 C-boundary perf items run as G3 polish alongside G4 |
+| G4 | **Real packages:** build & test major CRAN packages from source on GNU R 4.6.2 (`Rcpp`, `rlang`, `vctrs`, `data.table`, plus `dplyr`, `testthat`); revive `smoke`/`package-gate`/`packages.yml` on R 4.6.2 source builds; parallelism parity (`nanonext`, `mirai`, `mori`, `future`: ALTREP serialization hooks + fork-safe GC) | flagship packages build from source and pass their test suites as a ratchet (`tests/cran/packages.tsv` / `tests/packages/`); package-suite aggregate time below GNU R's with bounded memory |
+| G5 | **Numeric policy and portability (F7, F8):** wire `NumericPolicy` (`exact`/`fast`) from `robigo-numerics` through `robigo-rt`, `robigo-rtbuiltins`, and JIT cache keys (per-isolate state from F8 already landed in G3); feature-gate Cranelift & x87 cleanly for `wasm32` (VM top tier) | `wasm32` (JIT off) and `aarch64` pass the full conformance suite byte-for-byte in CI; fast mode passes a tolerance suite |
+| G6 | **Standalone distribution, packaging & embedding:** *(original G6 items — `methods`/S4, 13 self-contained base packages with no `R_HOME`, boot-heap freeze, and nightly standalone tarball — already landed in G3)*; standalone release tarballs supporting `install.packages()` out of the box (`include/`, `etc/Makeconf`, `bin/R`/`bin/Rscript`), macOS/Windows native package loading, `libR.so` embedding story (`reticulate`/`rpy2`), cross-run compiled-code cache (`#377`), and crates.io publishing | a downloaded release tarball installs source CRAN packages without GNU R installed on Linux/macOS (and Windows when ported) |
+| G7 | **Interactive REPL, debugging & robustness:** line editing & history, early `SIGINT` handling (`#1086`), `catch_unwind` converting Rust panics to R errors, CLI/connection streaming parity (`#1084`, `#1087`, `#1090`), `Rprof`/`Rprofmem` (`#138`), and single-target debugger/DAP (`#148`) | an interactive session survives errors, panics, and Ctrl-C cleanly, with working line editing/history and profiling |
+| G8 | **Speculative optimizing tier & spare cores:** *(original `fib`/`binarytrees` exit bar already beaten in G3: `fib` 0.29×, `binarytrees` 0.94× GNU R instructions; 93/93 faster)*; whole-closure speculative optimizing JIT + contextual dispatch (LLVM only where measured to pay), Spare Cores (`#373`: background JIT `#375`, parallel elementwise kernels in `robigo-kernels` `#378`, vector fusion `#380`, parallel GC mark `#381`), closing default-package startup / idiom (`match.arg`, `stopifnot`, `seq`) / vector AVX2 & x87 (`#512`, `#515`) ceilings, and `ry` static type hints only if G8 JIT rejection data meets `#286`'s reopen condition (`docs/ry-integration.md`) | measurable wall-time and instruction wins over G3 Tier 1 on closure-heavy, idiom (`match.arg`/`stopifnot`/`seq` ≤ 1.0× GNU R), and CRAN package workloads without regressing startup or memory |
 
 **Lead's decision (2026-10-28): source compatibility, not binary.**
-robigo does not load GNU R's pre-compiled binaries; packages (and GNU R's
-own base-package natives) are built from source against robigo's headers
-through GNU R's own install code (`install.packages()` → `R CMD INSTALL`
-→ `R CMD SHLIB` with robigo's Makeconf), as users reinstall after an R
-major-version upgrade. The object layout is therefore robigo's, chosen
-for speed; robigo's headers map GNU R's macros (including `Defn.h`'s
-`USE_RINTERNALS` level, which 39 base-package source files use) onto it.
-Binary repositories are out of scope; a robigo binary cache can come
-later (`docs/core.md` §1, §8).
+robigo does not load GNU R's pre-compiled binaries; packages are built from
+source against robigo's headers through GNU R's own install code
+(`install.packages()` → `R CMD INSTALL` → `R CMD SHLIB` with robigo's
+Makeconf), as users reinstall after an R major-version upgrade. The object
+layout is therefore robigo's, chosen for speed; robigo's headers map GNU R's
+macros onto it. Binary repositories are out of scope; a robigo binary cache
+can come later (`docs/core.md` §1, §8).
 
-Until G3 lands, new builtins and stats ports wait; they would be written
-twice. Afterwards: GNU R's own `tests/*.R`, ry facts for guarded
-specialization (§4.1), vector fusion over ALTREP-style lazy vectors.
+With G3 complete, active focus moves to G4 (CRAN source builds and
+parallelism parity) alongside G3 polish (remaining hardening bugs and the
+two C-boundary hotspots), followed by G5–G8.
 
 ## 6. Decisions to revisit
 
@@ -595,11 +601,11 @@ specialization (§4.1), vector fusion over ALTREP-style lazy vectors.
   is GPL-2.0-or-later like R. A permissively licensed runtime would have to
   be a clean-room design and could not reuse base R's R code.
 - **Locale.** robigo implements the C.UTF-8 locale (English messages;
-  strings collate with the system's ICU, as GNU R's do, else `strcoll`);
-  the oracle runs with `LC_ALL=C.UTF-8`. In C.UTF-8, whose ICU collation
-  is the root one, ASCII comparisons use ICU's weights from a table and
-  ICU is loaded only for a comparison the table cannot answer, so a
-  process that never needs ICU never pays for loading it.
-- **Strings** are always valid UTF-8 (`Rc<str>`); R's Latin-1/bytes
-  encodings are not supported yet. Interned CHARSXPs with encodings
-  replace them (§5.3, F3).
+  strings collate with ICU4X over baked ICU 76.1 root collator data in
+  `robigo-collate-data`, matching GNU R in `C.UTF-8`); the oracle runs with
+  `LC_ALL=C.UTF-8`. Non-UTF-8 / locale-specific collation beyond `C.UTF-8`
+  and `C` remains a future decision.
+- **Strings (resolved in G3).** Interned `CHARSXP`s with UTF-8, Latin-1,
+  bytes, and ASCII encoding bits landed in G3 (`robigo-heap`), replacing the
+  pre-G3 UTF-8-only `Rc<str>` representation; arbitrary byte strings
+  round-trip identically to GNU R 4.6.2.

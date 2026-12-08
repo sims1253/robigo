@@ -1,9 +1,15 @@
 # robigo: verification
 
-Everything robigo does is checked against GNU R by a machine: the old
-runtime against GNU R 4.5.0, `robigo-rt` against 4.6.2 (docs/g3.md L3,
-§ Oracles below). This document lists the checks, how to run them, and the
-rules that keep results from sliding back.
+Everything robigo does is checked against GNU R by a machine. There is one
+runtime, G3 (`robigo-heap`, `robigo-rtcore`, `robigo-rtbuiltins`,
+`robigo-rt`, `robigo-rtapi`), and one gating oracle, GNU R 4.6.2
+(docs/g3.md L3, § Oracles below). `robigo` (`crates/robigo-cli`) and
+`robigo-rt` (`-p robigo-rtapi --bin robigo-rt`) are two binaries over the
+same front end (`robigo_rtapi::cli::run_main`). Both boot GNU R's way from
+an `R_HOME` tree with base's lazy-load database, `.robigo/rt-home-db`, which
+`scripts/rt-home-db.sh --robigo-rt BIN` writes; without it a start exits 2
+naming that command. This document lists the checks, how to run them, and
+the rules that keep results from sliding back.
 
 ## Build
 
@@ -53,8 +59,8 @@ swept by process id.
 | parser oracle | `cargo test --release -p robigo-syntax` | parse trees against GNU R's `parse()` |
 | text oracle | `cargo test -p robigo-text` | number and string formatting against GNU R 4.6.2's `format.info()`, `format()`, `encodeString()`, `print()` and `as.character()` in C.UTF-8 and C, and collation against its ICU root collator (`order()` of 10,000 generated strings and the signs of 20,000 pairs, recorded in the oracle image) (`crates/robigo-text/oracle/record.sh` records them) |
 | parse corpus | `scripts/parse-corpus.py check` | parse trees and parse errors of the fastr/gnur-tests/gnur-examples corpora and GNU R's own sources against GNU R's dumps (`tests/parse/passing/` ratchets) |
-| conformance | `cargo test --release -p robigo-cli --test conformance` | `tests/r/**/*.R`: stdout, stderr, exit status as bytes, under the interpreter, the VM and the VM with JIT |
-| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | `robigo-rt` on `tests/rt/**/*.R` and its ratcheted `tests/r` cases, against GNU R 4.6.2 (§ Oracles, "Ratchet columns"), under its default boot: base from the database tree (`.robigo/rt-home-db`, which the default boot needs: without it a start exits 2 naming the script). The cases that load tools' native code (`.requires` `r-home-tools`) run when `robigo-rt`'s `R_HOME` tree has it: `scripts/rt-home.sh` builds `library/tools/libs/tools.so` from GNU R's sources against robigo's headers for the natives (`crates/robigo-rtapi/internal`), and `scripts/rt-home-db.sh`'s tree copies it, as the rt job does before its conformance steps |
+| conformance | `cargo test --release -p robigo-cli --test conformance` | the `robigo` binary on `tests/rt/**/*.R` and the ratcheted `tests/r` cases against GNU R 4.6.2's recordings (`<suite>/R-4.6.2/`), stdout, stderr and exit status as bytes (§ Oracles). The same file's `compiled_matches_interpreted` runs `tests/r/jit`, `tests/r/basics` and `benchmarks/suite/nbody.R` with the native JIT on and off (`ROBIGO_JIT=1` and `0`) and requires the same output. The tests make the binary's database tree themselves (`crates/robigo-rtapi/tests/common/db_tree.rs`) |
+| rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | the same cases with the `robigo-rt` binary (`ROBIGO_RT_BIN`), the one `scripts/rt-ci.py`'s conformance steps and modes run, under the default boot (base from `.robigo/rt-home-db`). All 9 base packages with native code (`tools`, `utils`, `methods`, `graphics`, `grDevices`, `grid`, `splines`, `parallel`, `stats`) are compiled into the binary (`BUILTIN_PKGS`, `crates/robigo-rtapi/src/pkgs/mod.rs`); the tree's `library/*/libs/` hold no base-package `.so` (`scripts/rt-home.sh`; an optional `grDevices/libs/cairo.so` is built only where cairo is installed) |
 | rt boot from base's database | `scripts/rt-home-db.sh --robigo-rt "$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/release/robigo-rt" && ROBIGO_RT_HOME_DB=1 cargo test --release -p robigo-rtapi --test boot_db` | robigo-rt's default boot (`ROBIGO_RT_BOOT` unset, or `rdb`): `scripts/rt-home-db.sh` runs base's database rule (`makebasedb.R`, robigo-rt booted from base's source) into a copy of the `R_HOME` tree and installs `baseloader.R` as its base file; the test boots from it (byte-code closures, baseloader.R's symbols and S3 table, base's 1407 names) and pins the system profile's lines that still stop. The rt job runs both after the `R_HOME` tree |
 | rt translation cache with source references | `scripts/rt-srcref-tcache.sh --robigo-rt BIN` | a tree built with `R_KEEP_PKG_SOURCE=yes` (about 35 s with its cache): the compiler's functions keep their srcrefs through its database, and the closures `compiler:::make.codeBuf` makes (MAKECLOSURE) get the srcref that is their pool constant (`identical()`), with the translation cache on (hits), off and in verify mode (none differing). The cache reads only the tree's own databases, so no smaller database stands in. A release check, not yet in CI |
 | corpora | `scripts/corpus.py run NAME` | below |
@@ -63,9 +69,10 @@ swept by process id.
 | builtin coverage | `scripts/builtin-coverage.py --check BIN` | the names.c builtins robigo lacks or registers as the wrong kind, and the "not implemented yet" / "not supported" refusals in the sources, against `scripts/builtin-coverage.baseline`: one that is not listed fails (`--update` lists it, and the review sees the diff) |
 
 Everything beyond the gate — valgrind's other tools (memcheck, massif),
-sampling (`scripts/samply.sh`), the cargo-fuzz harnesses, differential
-eval fuzzing (`scripts/fuzz-eval.py`: against GNU R, `--tiers` for the
-interpreter, the VM and the JIT, `--emi` for dead code), test-case reduction
+sampling (`scripts/samply.sh`), the cargo-fuzz harnesses (`fuzz/`:
+`parse`, `rds`, `rtc`), differential eval fuzzing (`scripts/fuzz-eval.py`,
+which still carries the old runtime's oracle and tier matrix: see
+`docs/profiling.md`), test-case reduction
 (`scripts/reduce.py`) and compiler-output inspection — is documented in
 `docs/profiling.md`, with
 the local-machine setup and this round's findings in
@@ -234,30 +241,40 @@ A conformance script can have a `.tzdir` sidecar, for example
 `tests/r/datetime/zones.tzdir`. It contains one directory path relative to
 the script. `scripts/regen-expected.sh` and the conformance runner resolve
 it to an absolute path and set `TZDIR` before starting GNU R or robigo,
-including interpreter, VM and JIT runs. Both clear inherited `TZDIR` for
-scripts without a sidecar. A missing fixture directory fails the run.
+in every tier and mode. Both clear inherited `TZDIR` for scripts without a
+sidecar. A missing fixture directory fails the run.
 
 Named-zone tests use `tests/r/datetime/zoneinfo`, pinned to Debian tzdata
-2026e. Its README documents provenance and regeneration. Record with
-Debian's GNU R 4.5.0, never the host's newer R. The fixture keeps timezone
-rule updates from changing expected output or masking runtime regressions.
+2026e. Its README documents provenance and regeneration. Record in the
+4.6.2 oracle image (`scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh
+FILE.R`), never with the host's R. The fixture keeps timezone rule updates
+from changing expected output or masking runtime regressions.
 
 ### Oracles
 
-Two GNU R versions are oracles (docs/g3.md L3, §14.3). The old runtime
-(`robigo-runtime`, frozen) is gated on 4.5.0 and `robigo-rt` on 4.6.2:
-`scripts/oracle-versions` (`gated=`, `rt=`, in the format its header states)
-is the one list of those pins, which the conformance runner, `scripts/corpus.py`,
-`scripts/regen-expected.sh` and `scripts/ci-image.sh`
-read (`scripts/test_corpus.py` checks the shell's reading and CI's references
-to them).
-`scripts/r-tarballs.sha256` pins each version's upstream tarball by sha256; a
-version not listed there cannot record.
+GNU R 4.6.2 is the oracle every gate compares with (docs/g3.md L3,
+§14.3). `scripts/oracle-versions` is the one list of the pins, in the
+format its header states, which `crates/robigo-conformance` (at compile
+time), `scripts/corpus.py`, `scripts/regen-expected.sh` and
+`scripts/ci-image.sh` read (`scripts/test_corpus.py` checks the readers and
+CI's references to them). It holds two names:
+
+- `rt=4.6.2`: the gate. The conformance runner's column `RT` (the one both
+  conformance tests use), `scripts/corpus.py run`/`show` and the `passing-rt/`
+  ratchets compare with it.
+- `gated=4.5.0`: the old runtime's pin, kept as the name of the historical
+  recordings that sit beside each script and each corpus's `expected_file`,
+  and of the `passing/` markers recorded against them. It is still the
+  default of `scripts/regen-expected.sh` and `scripts/corpus.py record`, so
+  pass the version when recording (below).
+
+`scripts/r-tarballs.sha256` pins each version's upstream tarball by
+sha256; a version not listed there cannot record.
 
 | version | image | built from |
 |---|---|---|
-| 4.5.0 | the CI image's `base`; locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian trixie's `r-base-core 4.5.0-3` |
 | 4.6.2 | the CI image's `oracle-4.6.2` (`select` output `image_oracle_4_6_2`); locally `robigo-oracle:4.6.2` | the pinned tarball, compiled on Debian trixie as Debian's `debian/rules` configures r-base (`.github/ci-image/oracle.Dockerfile`) |
+| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; still the GNU R of `scripts/cran-gate.py record` and the paused package suite |
 
 The 4.6.2 image is a source build because Debian ships 4.6.2 only in
 unstable. Unstable moves: a superseded package leaves the archive. It also
@@ -271,14 +288,15 @@ recompiles R.
 
 ```sh
 scripts/build-oracle.sh --image 4.6.2   # robigo-oracle:4.6.2 + ~/.cache/robigo-oracle/4.6.2/bin/{R,Rscript}
-scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh tests/r/strings/x.R
-scripts/oracle-run.sh 4.6.2 python3 scripts/corpus.py record gnur-tests --jobs 8
+scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh tests/rt/strings/chartr.R
+scripts/oracle-run.sh 4.6.2 python3 scripts/corpus.py record gnur-tests --jobs 2
 scripts/build-oracle.sh 4.6.2           # a source build on the host, ~/.cache/robigo-research/R-4.6.2
 ```
 
 `scripts/oracle-run.sh` runs a command in the image, in this checkout,
-with `ROBIGO_R_VERSION` set. Record corpora this way. The `R`/`Rscript`
-wrappers are for `tests/r` only: they mount `$HOME`, which
+with `ROBIGO_R_VERSION` set, so `regen-expected.sh` and `corpus.py record`
+write 4.6.2's recordings. Record corpora this way. The `R`/`Rscript`
+wrappers are for `tests/r` and `tests/rt` only: they mount `$HOME`, which
 `scripts/corpus.py` points at each case's temporary directory, so a
 corpus case's support files would not be found (and a container per call
 is slow). Record `gnur-tests` with `--jobs 2`: its `reg-large` allocates
@@ -289,60 +307,46 @@ that errno, and `system(..., intern = TRUE)` results gain an `errmsg`
 attribute (`tests/r/cli/system-intern.R`) that GNU R does not show on a
 host. A host build uses the host's glibc, so record with an image.
 
-**Layout.** A case has the same id in every version. 4.5.0's recordings
-stay where they were. Another version V's recordings mirror them under
-`R-V/`, so adding a version never touches a 4.5.0 file:
+**Layout.** A case has the same id in every version. The historical
+4.5.0 recordings stay where they were; 4.6.2's mirror them under
+`R-4.6.2/`:
 
-| suite | 4.5.0 | version V |
+| suite | 4.6.2 (gated) | 4.5.0 (historical) |
 |---|---|---|
-| conformance | `tests/r/<area>/<name>.{Rout,Rerr,Rstatus}` | `tests/r/R-V/<area>/<name>.{Rout,Rerr,Rstatus,Rsha}` (`.Rsha`: the script's sha256 when recorded) |
-| rt conformance | none: `tests/rt` is `robigo-rt`'s and records 4.6.2 only | `tests/rt/R-V/<area>/<name>.{Rout,Rerr,Rstatus,Rsha}` |
-| corpus | `tests/corpora/NAME/<expected_file>` | `tests/corpora/NAME/R-V/<expected_file>` |
+| conformance, `tests/r` | `tests/r/R-4.6.2/<area>/<name>.{Rout,Rerr,Rstatus,Rsha}` (`.Rsha`: the script's sha256 when recorded) | `tests/r/<area>/<name>.{Rout,Rerr,Rstatus}` |
+| conformance, `tests/rt` | `tests/rt/R-4.6.2/<area>/<name>.{Rout,Rerr,Rstatus,Rsha}` | none: `tests/rt` records 4.6.2 only |
+| corpus | `tests/corpora/NAME/R-4.6.2/<expected_file>` | `tests/corpora/NAME/<expected_file>` |
 
 A recording under `R-V/` counts only when all four files are there and
 `.Rsha` matches the script: a partial set is an interrupted recording and
 another hash a stale one. 4.5.0's recordings predate the rule and need only
 `.Rout` (no `.Rerr` means empty, no `.Rstatus` means 0).
-`scripts/regen-expected.sh` records `tests/rt` only for 4.6.2:
+
+**Selecting a version.** `ROBIGO_R_VERSION=V` (also `--r-version V` for
+`scripts/corpus.py record|run|show`) selects the recordings. The
+conformance runner and `corpus.py run`/`show` default to the `rt` pin,
+4.6.2; `regen-expected.sh` and `corpus.py record` default to `gated`, so
+record through `scripts/oracle-run.sh 4.6.2` or with
+`ROBIGO_R_VERSION=4.6.2` (`regen-expected.sh` also requires the `Rscript`
+on `PATH` to be that version, and records `tests/rt` only for 4.6.2). A run
+against another version only reports: it checks no ratchet, cannot add
+markers (`--update`, `ROBIGO_CONF_UPDATE`, `absorb` refuse), and writes
+`NAME.R-V.json`.
 
 ```sh
-scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh tests/rt/smoke/one.R
+ROBIGO_R_VERSION=4.5.0 ROBIGO_CONF_FILTER=tests/r/strings cargo test -p robigo-cli --test conformance -- --nocapture   # report only
+scripts/corpus.py run gnur-tests --r-version 4.5.0                                                                   # report only
 ```
 
-**Selecting a version.** `ROBIGO_R_VERSION=V` (default 4.5.0) selects the
-recordings for `scripts/regen-expected.sh` (which also requires the
-`Rscript` on `PATH` to be V), for the conformance test, and for
-`scripts/corpus.py record|run|show` (also `--r-version V`). A run against
-a version other than 4.5.0 only reports. It checks no ratchet, cannot
-add markers (`--update`, `ROBIGO_CONF_UPDATE`, `absorb` refuse), and
-writes `NAME.R-V.json`. What robigo itself loads (cran-purer's library)
-is still built by 4.5.0.
+**The ratchet.** One column, `RT` in `crates/robigo-conformance` (the
+crate still defines the old runtime's `OLD`, which no test uses): GNU R
+4.6.2's recordings and the `passing-rt/` markers. Both conformance tests
+run it, each with its own binary:
 
-```sh
-ROBIGO_R_VERSION=4.6.2 ROBIGO_CONF_FILTER=tests/r/strings cargo test -p robigo-cli --test conformance -- --nocapture
-scripts/corpus.py run gnur-tests --r-version 4.6.2
-```
-
-**Ratchet columns.** `passing/` holds the old runtime against 4.5.0;
-`passing-rt/`, its sibling, holds `robigo-rt` against 4.6.2, one marker
-per case. A case can pass in either column or both, and the two never
-touch the same file. The corpora have the same two columns:
-`scripts/corpus.py run NAME --runtime rt` runs robigo-rt against the rt
-pin's recordings into `tests/corpora/NAME/passing-rt/`, ranks what blocks
-its failing cases (the first stub, "not implemented yet" or unbound
-function each one hit), and refuses the corpora robigo-rt cannot run yet
-(a build step). CI's `rt-corpora` job runs fastr that way on every rt
-pull request, a rotating quarter of it, and all of it on main
-(`docs/ledger/g3/2026-11-17-rc-rt-corpora.md`), and the four corpora in
-echo mode (`robigo-rt --quiet --no-save -f FILE`, R's transcript) whole
-(`docs/ledger/g3/2026-11-17-rc-echo-front-end.md`). One runner serves both (`crates/robigo-conformance`,
-columns `OLD` and `RT`); `robigo-cli`'s conformance test runs `OLD`,
-`robigo-rt`'s runs `RT`:
-
-| column | binary | gated on | runs | ratchet |
+| test | binary | binary variable | runs | ratchet |
 |---|---|---|---|---|
-| `OLD` | `robigo` | 4.5.0 | all of `tests/r` | `tests/r/passing/` |
-| `RT` | `robigo-rt` | 4.6.2 | all of `tests/rt`; the `tests/r` cases it has ratcheted | `tests/rt/passing-rt/`, `tests/r/passing-rt/` |
+| `cargo test -p robigo-cli --test conformance` | `robigo` | `ROBIGO_CONF_BIN` (CI's `test` job points it at `dist/robigo`) | all of `tests/rt`; the `tests/r` cases with a `passing-rt/` marker | `tests/rt/passing-rt/`, `tests/r/passing-rt/` |
+| `cargo test -p robigo-rtapi --test conformance` | `robigo-rt` | `ROBIGO_RT_BIN` | the same | the same |
 
 ```sh
 cargo test --release -p robigo-rtapi --test conformance -- --nocapture
@@ -351,17 +355,26 @@ ROBIGO_CONF_UPDATE=1 cargo test ...  # add markers for the cases that pass
 ```
 
 `ROBIGO_CONF_FILTER`, `ROBIGO_CONF_DIFF`, `ROBIGO_CONF_UPDATE` and
-`ROBIGO_R_VERSION` mean the same in both. Each test names its binary
-variable: `ROBIGO_CONF_BIN` for `robigo` (CI's `test` job sets it for the
-whole workspace), `ROBIGO_RT_BIN` for `robigo-rt`. A gated case without a
-complete, current recording fails the run; so does a run against another
-version that compared nothing; so does an unfiltered gated run whose
-ratchet lists nothing. `robigo-rt` boots base from its own `R_HOME` tree,
-base's database (`scripts/rt-home-db.sh`), and reads no GNU R sources at
-start-up; making the tree does (`scripts/rt-home.sh` extracts them through
+`ROBIGO_R_VERSION` mean the same in both (`crates/robigo-conformance/src/lib.rs`
+documents every variable). A gated case without a complete, current
+recording fails the run; so does a run against another version that
+compared nothing; so does an unfiltered gated run whose ratchet lists
+nothing. The binary boots base from its own `R_HOME` tree, base's database
+(`scripts/rt-home-db.sh`), and reads no GNU R sources at start-up; making
+the tree does (`scripts/rt-home.sh` extracts them through
 `scripts/r-src.sh`), and so do the C API cases' support objects, compiled
 against the sources' headers (`ROBIGO_RSRC` points at another extracted
 tree).
+
+The corpora have the same column: `scripts/corpus.py run NAME` compares
+with the `rt` pin's recordings and ratchets into
+`tests/corpora/NAME/passing-rt/`. `--runtime rt` (an alias kept for
+tooling; both values run G3) runs the `robigo-rt` binary and ranks what
+blocks the failing cases (the first stub, "not implemented yet" or unbound
+function each one hit). The `passing/` directories beside each
+`passing-rt/` are the old runtime's historical markers against 4.5.0:
+nothing adds to them, `scripts/ratchet.py check` still checks that each
+names a case, and they are never deleted (§ The ratchets).
 
 **What changed between versions.** `scripts/oracle-diff.py` lists the
 cases whose recorded output differs between two versions (default 4.5.0
@@ -380,8 +393,8 @@ compiler's and tools' `.rdb`/`.rdx` out of the 4.6.2 oracle image, with
 GNU R's round trip of each record (unserialize, serialize, the
 persistent names kept), and runs `crates/robigo-rt/tests/rdb_roundtrip.rs`:
 every record must come back from robigo-rt's unserialize and serialize as
-GNU R's round trip has it (M3's L1 bar). It reports the records with byte
-code apart while robigo-rt has no BCODESXP. With `ROBIGO_BC_CROSSCHECK=1` it
+GNU R's round trip has it (M3's L1 bar), byte code and base's compact
+sequences included. With `ROBIGO_BC_CROSSCHECK=1` it
 also runs `crates/robigo-rtapi/tests/rdb_crosscheck.rs`: V3's crosscheck of
 every closure of GNU R's base.rdb against the from-source compiler, in a
 session with base started GNU R's way (at least 1100 compared).
@@ -395,8 +408,8 @@ second after a merge that adds builtins.
 
 The parse oracle (`tests/parse`, the corpora's `parse-dumps.tsv.gz`) has
 no per-version files. 4.6.2's `parse()` gives the same dumps as 4.5.0's
-for every recorded source (`docs/ledger/g3.md`), so `robigo-syntax`
-serves both runtimes.
+for every recorded source (`docs/ledger/g3.md`), so the parse ratchets
+(`tests/parse/passing/<corpus>/`) hold for the gated version too.
 
 ### Corpora
 
@@ -411,13 +424,13 @@ output (`scripts/corpus.py`, manifest `tests/corpora/corpora.toml`):
 | `gnur-demos` | 16 | echo | every `demo()` of GNU R's base packages, as `demo(..., echo = TRUE)` runs it |
 | `r-intro` | 13 | echo | the runnable code of "An Introduction to R", one script per chapter |
 | `cran-purer` | 41 | script | pure-R CRAN examples, demos and standalone tests from five pinned packages |
-| `capi` | 20 | script | C cases compiled by each case's `build.sh` (`R CMD SHLIB`), driven from R; GNU R's output is `robigo-capi`'s (G2) target, weighted coverage measured by `scripts/capi-census.py coverage` |
+| `capi` | 20 | script | C cases compiled by each case's `build.sh` (`R CMD SHLIB`), driven from R; built against robigo's headers for `robigo` (`build_corpus`'s `rt`), weighted coverage measured by `scripts/capi-census.py coverage` |
 
 ```sh
 scripts/corpus.py run fastr --filter 'builtins/TestBuiltin_paste/'   # a slice
 scripts/corpus.py show fastr builtins/TestBuiltin_paste/0aefed6423ab410d
-scripts/corpus.py run gnur-tests --update   # also record new passes
-scripts/corpus.py run fastr --runtime rt     # robigo-rt against 4.6.2, ratchet passing-rt/
+scripts/corpus.py run gnur-tests --update   # also record new passes (passing-rt/)
+scripts/corpus.py run fastr --runtime rt     # the robigo-rt binary; ranks what blocks the failures
 scripts/corpus.py score
 scripts/triage.py gnur-demos                # first difference per failing case
 scripts/reduce.py --corpus gnur-demos --case ID   # shrink one (triage prints the command)
@@ -430,46 +443,49 @@ FILE`, the transcript R CMD check compares. Cases whose GNU R output
 differs between two runs (time, randomness without a seed) are marked
 unstable and not scored.
 
-`--tier vm` runs the cases in the bytecode VM without the JIT (the top
-tier on wasm32) against the same expected output and ratchet, so a VM
-or JIT change that a corpus case can tell apart fails there; CI runs
-every corpus this way too. It extends `compiled_matches_interpreted`
-(`tests/r` only) to the corpora. `--tier interp` (the AST interpreter
-alone) is a diagnostic, not a gate: GNU R's own AST interpreter differs
-from its bytecode in a few places robigo reproduces (the `value =`
-argument of a complex assignment's error call, what `trace()` prints),
-and GNU R never runs base's code in it. On 2026-11-08 the VM tier
-matched the default on every case of every corpus measured (all but
-`capi` and `cran-purer`); the interpreter differed on four ratcheted
-cases, all of that kind. Tier runs write `NAME.TIER.json` and never
-add markers.
+`--tier vm` runs the cases in the bytecode VM without the native
+Cranelift JIT (`ROBIGO_JIT=0`) against the same expected output and
+ratchet, so a VM or JIT change that a corpus case can tell apart fails
+there; CI runs every corpus this way too. It extends
+`compiled_matches_interpreted` (`tests/r/jit`, `tests/r/basics`) to the
+corpora. `--tier jit` is the default made explicit (`ROBIGO_JIT=1`); the
+tiers are `corpus.py`'s `TIERS`, the switches
+`crates/robigo-rt/src/native_jit/config.rs` reads (the old runtime's
+`--tier interp` is gone with it). Tier runs
+write `NAME.TIER.json` and never add markers.
 
 ```sh
 scripts/corpus.py run fastr --tier vm --filter 'TestSimpleVectors'
-scripts/corpus.py show fastr library/base/TestSimpleVectors/0b6df291325c0b6c --tier interp
+scripts/corpus.py show fastr library/base/TestSimpleVectors/0b6df291325c0b6c --tier vm
 ```
 
-Run `scripts/corpus.py record NAME` (needs GNU R 4.5.0) after adding or
-changing cases; `scripts/corpus.py import NAME` re-imports a corpus from
-upstream.
+After adding or changing cases, record GNU R 4.6.2's output with
+`scripts/oracle-run.sh 4.6.2 python3 scripts/corpus.py record NAME`
+(`record` alone defaults to the historical `gated` pin);
+`scripts/corpus.py import NAME` re-imports a corpus from upstream.
 
 ### CRAN packages with compiled code
 
 `scripts/cran-gate.py` installs real CRAN packages from source into
-robigo — `robigo CMD INSTALL`, robigo's `R_HOME`, headers and
-`libR.so` — and runs their own test files (`docs/core.md` §8). The
-manifest `tests/cran/packages.tsv` is the ratchet: one line per package
-(name, version, its tests directory), and `tests/cran/expected.json`
-holds GNU R 4.5.0's result for each, recorded in the oracle image.
+robigo — `robigo CMD INSTALL` through the `R_HOME` tree's `bin/R`, its
+`include/` and `etc/Makeconf`, against the C API the `robigo` executable
+exports itself (`-rdynamic` and `crates/robigo-rtapi/rtapi-exports.ver`; there
+is no `libR.so`) — and runs their own test files. The manifest
+`tests/cran/packages.tsv` is the ratchet: one line per package (name,
+version, its tests directory); today `fastmap` 1.2.0 and `digest` 0.6.39.
+`tests/cran/expected.json` holds GNU R's result for each, recorded in the
+oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.5.0`:
+the counts were recorded before the flip, and `record` has not been moved
+to 4.6.2 yet).
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
 scripts/cran-gate.py run fastmap --diff      # one package, differing expectations
 scripts/cran-gate.py try glue@1.8.1          # explore where a package stops
-scripts/cran-gate.py record                  # GNU R in robigo-oracle:4.5.0
+scripts/cran-gate.py record                  # GNU R in $ROBIGO_ORACLE_IMAGE
 ```
 
-The tests run through `crates/robigo-capi/gate/shim.R`, a base-R-only
+The tests run through `tests/cran/shim.R`, a base-R-only
 reimplementation of the tinytest/testthat API that counts expectations
 and prints `PKG VERSION: N expectations passed, M failed`. It must
 behave the same under both implementations — it is plain R, so it runs
@@ -490,6 +506,19 @@ Package sources are downloaded into `~/.cache/robigo-cran` (`src/`,
 committed.
 
 ### Top CRAN packages
+
+**Paused since the M7 flip.** The suite, its smoke tier, CI's `smoke` and
+`package-gate` jobs and the scheduled `.github/workflows/packages.yml` ran
+the old runtime against GNU R 4.5.0's pinned PPM binaries. G3 is source
+compatible with GNU R's C API, not binary compatible with packages built
+for GNU R 4.5.0 (`docs/design.md` §5.6), so none of it runs now: `ci.yml`
+has no `smoke` or `package-gate` job, and `packages.yml` keeps only
+`workflow_dispatch` until G4 builds the pinned library from source for R
+4.6.2 with `robigo CMD INSTALL`. The `tests/packages/passing/` and
+`tests/packages/smoke/passing/` markers are kept untouched for that
+restart. Until then compiled-code packages are gated by the `cran` job
+(§ CRAN packages with compiled code). What follows describes the suite as
+it ran before the flip, and what G4 restores.
 
 `scripts/package-suite.py` runs the own test suites of the most used CRAN
 packages, the ones with over 900,000 downloads in 30 days and over 500
@@ -529,10 +558,11 @@ earns its CI minutes by forcing variable contents across the C
 bridge (mask indices, loop counters) or by pinning state that must
 survive across calls, not by exercising API breadth.
 
-It runs in `robigo-oracle:4.5.0`, built on demand from
-`tests/packages/Dockerfile`. It finds robigo in `.robigo/bin` with `$ROBIGO`
-and the natives in `$ROBIGO_NATIVES`, as CI does, and it needs `.robigo/home`
-built inside the image (`scripts/robigo-home.sh`).
+It runs in `robigo-oracle:4.5.0` (`ROBIGO_ORACLE_IMAGE`), built on demand
+from `tests/packages/Dockerfile`, and finds robigo in `.robigo/bin` with
+`$ROBIGO`. Its old-runtime set-up (`.robigo/home` from the deleted
+`scripts/robigo-home.sh`, `$ROBIGO_NATIVES`) is what G4 replaces with the
+G3 `R_HOME` tree (`.robigo/rt-home-db`).
 
 What is measured:
 
@@ -734,11 +764,13 @@ from path globs to groups; the first rule matching a file wins).
   benchmark that vanished is still reported.
 - **Fail-safe.** The full suite runs unless the event is `pull_request`, the
   diff could be listed and *every* changed file matches a rule. An unmatched
-  path (a new directory, `value.rs`, `dispatch.rs`, `robigo-core`, ...), an
-  unreadable diff, an empty diff or a malformed mapping runs everything.
-  Build, toolchain, `rlib/`, `benchmarks/`, the perf scripts, `ci.yml`, the
-  bytecode VM and its compiler (every closure runs on it) and the numerics
-  core (`%%`, long double sums, the RNG) are explicit `all` rules. Only paths that cannot change an instruction
+  path (a new directory, a new crate, ...), an unreadable diff, an empty diff
+  or a malformed mapping runs everything. Build (`crates/*/Cargo.toml`,
+  `crates/*/build.rs`), toolchain, `benchmarks/`, the perf scripts,
+  `ci.yml`, the bytecode VM and its compiler (`crates/robigo-rt/src/vm.rs`,
+  `compile.rs`, `compile/**`, `ir.rs`, `lower.rs`: every closure runs on
+  it) and the numerics core (`%%`, long double sums, the RNG) are explicit
+  `all` rules. Only paths that cannot change an instruction
   count (docs, tests, the other workflows) select `none`: the job then
   records that in its summary, skips both measurements, and passes.
 - **`main`** (and `workflow_dispatch`) always runs the full suite and
@@ -748,7 +780,7 @@ from path globs to groups; the first rule matching a file wins).
 - **Dry run.** Nothing needs CI to see a decision:
 
   ```sh
-  scripts/perf-select.py --list --changed crates/robigo-runtime/src/jit/closure.rs
+  scripts/perf-select.py --list --changed crates/robigo-rt/src/native_jit/closures.rs
   git diff --name-only origin/main... | scripts/perf-select.py --paths-from - --list
   scripts/perf-select.py --base origin/main --head HEAD       # your branch's diff
   ```
@@ -766,47 +798,24 @@ from path globs to groups; the first rule matching a file wins).
   callgrind time, so a rule that keeps them out saves far more than one
   that trims many small programs.
 
-### Counter gate
-
-A whole benchmark's instruction total can hide a path that got ten times
-worse. `scripts/counters.py` counts the work a loop should not do and holds
-it, per iteration, on fixed fixtures (`tests/counters/*.R`):
-
-```sh
-scripts/counters.py build      # quick profile, --features counters -> .robigo/bin/robigo-counters
-scripts/counters.py check -v   # every fixture in the ast, vm and jit tiers
-```
-
-- **The counters** (`crates/robigo-runtime/src/counters.rs`): vector
-  copies (copy-on-modify), promises, environments, allocator calls, VM ops
-  (by kind too, as `op:<Op>`) and JIT loops, rejects and deopts. They exist
-  only with `--features counters`; a release build has no code for them.
-  The counted binary prints a `robigo-counters: {...}` line to stderr at exit.
-- **Bounds** are header lines of each fixture, per iteration, in every tier
-  or the ones named: `#| vector_copies <= 0`, `#| jit vm_ops <= 0`,
-  `#| ast,vm allocs <= 2`. The gate runs each fixture at two loop lengths
-  (`n` is defined for it) and divides the difference, so startup and
-  warm-up cancel; counts are deterministic, so bounds are exact.
-- **Known failures** (`tests/counters/known.toml`): a bound that fails today,
-  the number measured and its cause. A listed bound may fail by no more than
-  what is recorded; one listed that passes fails the run until it is taken
-  out; one not listed that fails fails the run. The list only shrinks
-  (`check --record` rewrites it, keeping causes; the diff is the review).
-- **Adding a counter** is one line in `counters!` and a `count(...)` call;
-  adding a check is a header line. CI's `counters` job runs
-  `scripts/test-counters.py` and the gate.
-
 ## The ratchets
 
-- `tests/r/passing/`, `tests/corpora/*/passing/` and
-  `tests/parse/passing/<corpus>/` hold the ratchets: one
-  empty marker file per case that must keep passing, named `<case>.pass`
-  (`tests/r/passing/<path relative to tests/r>.pass`,
-  `tests/corpora/NAME/passing/<case id>.pass`). One file per case means
+- The active ratchets are `tests/r/passing-rt/`, `tests/rt/passing-rt/`,
+  `tests/corpora/*/passing-rt/` (G3 against GNU R 4.6.2) and
+  `tests/parse/passing/<corpus>/` (parse trees): one empty marker file per
+  case that must keep passing, named `<case>.pass`
+  (`tests/r/passing-rt/<path relative to tests/r>.pass`,
+  `tests/corpora/NAME/passing-rt/<case id>.pass`). One file per case means
   two branches that ratchet different cases add different files and never
   conflict; the single `passing.txt` lists they replaced conflicted on
   every addition. A marker that names no script or case fails the run
   (the old lists let a dangling entry do nothing, silently).
+- `tests/r/passing/` and `tests/corpora/*/passing/` are the historical
+  record of the old runtime against GNU R 4.5.0. Nothing gates on them or
+  adds to them any more, but `scripts/ratchet.py check` still requires each
+  marker to name a case, and they are never deleted. The same holds for the
+  paused package suite's `tests/packages/passing/` and
+  `tests/packages/smoke/passing/` (§ Top CRAN packages).
 - A failing ratcheted case is a regression and fails CI. Never remove a
   marker to make a run pass; fix the regression.
 - New passes are added with `--update` (locally) or `scripts/corpus.py
@@ -831,8 +840,10 @@ scripts/counters.py check -v   # every fixture in the ast, vm and jit tiers
   check` on a ratchet it has no records to check, and
   `scripts/builtin-coverage.py --check` when it does not see `c` and
   `paste0` on both sides or extracts no refusal message.
-- Performance: CI compares every pull request with `main`'s instruction
-  counts for the commit it is built on (the benchmarks its paths select).
+- Performance: CI compares every pull request's instruction counts with
+  those of the merge's base, built and measured beside it (`perf-base`; the
+  benchmarks its paths select), and `perf-rt`'s rows with main's binary
+  of that base.
 
 ### `.requires` tags: what each case needs and why
 
@@ -850,8 +861,7 @@ The tags with no table yet (`volume`, `default-vsize`, `promise-identity`,
 `robigo_conformance::KNOWN_FEATURES`.
 
 **`inplace-identity`**: the recording depends on GNU R writing an object in
-place. The case is not run under `ROBIGO_NO_INPLACE=1`; the old runtime,
-which has no such mode, always runs it.
+place. The case is not run under `ROBIGO_NO_INPLACE=1`.
 
 | case | why the recording needs in-place writes |
 |---|---|
@@ -879,8 +889,7 @@ assertions still run under the mode.
 **`collection-schedule`**: the recording depends on where collections
 happen. The case is not run under gctorture (`ROBIGO_GCTORTURE=1`, a
 collection at every allocation) or retry torture
-(`ROBIGO_RETRY_TORTURE=1`, one at every build); the old runtime, which has
-neither, always runs it.
+(`ROBIGO_RETRY_TORTURE=1`, one at every build).
 
 | case | why the recording depends on collections |
 |---|---|
@@ -892,44 +901,42 @@ neither, always runs it.
 ## Unsafe code
 
 `docs/architecture.md` has the rules; the compiler and clippy enforce them
-through `scripts/lint.sh`. `RString` and the `Rc` alias writes run under Miri:
+through `scripts/lint.sh`, and `scripts/check-sexp-safety.py` keeps raw
+`Sexp`s out of the runtime crates' safe public functions. CI's `miri` job
+runs G3's object API and the heap's layout under Miri, on the pinned
+nightly `.github/workflows/ci.yml` installs:
 
 ```
-rustup component add --toolchain nightly miri
-cargo +nightly miri test -p robigo-runtime --lib -- value::
+rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
+cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore
+cargo +nightly-2026-11-02 miri test --locked -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze'
 ```
+
+The first covers the isolate's cells, scopes, roots, re-entry and the
+heap's allocation (not the value stack's mmap, for which an allocator
+stands in, or collections); the second the heap's tests that call no C:
+the layout's definitions and `#[repr(C)]` views, the block bitmaps, the
+size classes, the symbol arena and the boot heap's freeze.
 
 ## CI
 
 `.github/workflows/ci.yml`, on every push and pull request:
 
 1. **select** (pull requests): `scripts/ci-select.py` maps the changed paths
-   to the jobs to run (`scripts/ci-selection.toml`). Only files no CI job reads
-   skip the build-dependent heavy jobs: docs, top-level `*.md`, repo metadata
-   and hooks (markdown under `crates/` or `rlib/` counts as runtime, not docs).
-   Test scripts, corpora, ratchet markers and expected outputs (`tests/**`)
-   run every heavy job, because a wrong marker or expectation can pass CI and
-   break `main`. Changes that can affect the binary's behaviour or the package
-   regression gate's inputs also run the **package-gate**: `crates/`, `rlib/`,
-   `Cargo.*`, `rust-toolchain*`; `tests/packages/**`; runtime-producing scripts
-   (`scripts/build-natives.sh`, `scripts/natives-layout.h`,
-   `scripts/robigo-home.sh`, `scripts/build.sh`, `scripts/build-rdbflat*.{sh,py,R}`);
-   and the gate itself (`scripts/package-suite.py`, `scripts/test-package-suite.py`,
-   `.github/actions/package-suite/**`, `.github/actions/setup/**`, `.github/workflows/ci.yml`,
-   `.github/workflows/packages.yml`), plus the selection itself (`scripts/ci-select.py`,
-   `scripts/ci-selection.toml`, `scripts/test-ci-select.py`). Other gate scripts, benchmarks and CI run
-   every heavy job conservatively but do not run the package gate. G3's
-   runtime crates (`robigo-rt`, `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rtapi`,
-   and `robigo-heap` when it lands), their cases (`tests/rt/**`), the 4.6.2
-   recordings of `tests/r` (`tests/r/R-4.6.2/**`) and its `passing-rt/`
-   markers select `rt` mode: the robigo binary does not link them, so
-   such a pull request runs lint, miri, bytecode-fidelity and the **rt** job
-   and skips the heavy jobs and the package gate; the workspace manifests
-   (`Cargo.toml`, `Cargo.lock`) still run everything. `main` and
-   other events always run everything. Fail-safe: an unmatched path or an
-   unreadable diff runs everything. `scripts/test-ci-select.py` checks the mapping.
-   It also makes sure the CI image for this tree exists (below) and hands
-   its references to the other jobs.
+   to a mode (`scripts/ci-selection.toml`; the first rule matching a file
+   wins). `light` covers only files no CI job reads: docs, top-level
+   `*.md`, repo metadata and hooks. It skips the build-dependent heavy jobs
+   (build, test, corpora, fuzz, cran, perf) and the `rt` jobs; lint and miri
+   still run. Everything else is `full`: the runtime (`crates/**`,
+   `Cargo.toml`, `Cargo.lock`, `rust-toolchain*`), test scripts, corpora,
+   ratchet markers and expected outputs (`tests/**`, because a wrong marker
+   or expectation can pass CI and break `main`), the scripts, benchmarks and
+   CI. `main` and other events always run everything. Fail-safe: an
+   unmatched path or an unreadable diff runs everything.
+   `scripts/test-ci-select.py` checks the mapping. A stacked pull request
+   (base not `main`) runs only select, lint, rt (with rdb-data) and
+   agent-context. `select` also makes sure the CI image for this tree
+   exists (below) and hands its references to the other jobs.
 2. **lint:** `scripts/lint-job.sh`, the job's only command: `cargo fmt
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
@@ -938,16 +945,17 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
-   **miri:** `RString` and the `Rc` alias writes (§ Unsafe code).
-   **bytecode-fidelity:** bytecode metadata and GNU bytecode fixtures. These
-   jobs do not depend on the release binary and still run when a pull request
-   skips the heavy jobs.
-   **counters:** its own quick build with `--features counters` and the
-   counter gate (§ Counter gate); a heavy job, skipped with the others.
-   **rt, rt-gctorture, rt-feature-builds, rt-builtin-diff,
+   **miri:** G3's object API and the heap's layout (§ Unsafe code). Lint
+   and miri do not depend on the release binary and run whenever a pull
+   request is not stacked.
+   **rdb-data, builtin-diff-data:** GNU R 4.6.2's side, made in the oracle
+   image and cached by key: its own base, compiler and tools databases with
+   their round trip (`scripts/rt-rdb-roundtrip.sh --data-only`) and the
+   builtin differential's records (§ Builtin differential).
+   **rt, rt-jit, rt-gctorture, rt-feature-builds, rt-builtin-diff,
    rt-debug-assertions, rt-release-crate-tests:** G3's runtime crates
-   (`scripts/rt-ci.py`), its steps in six parallel jobs, one shard each
-   (`--shard modes|gctorture|feature-builds|builtin-diff|debug-assertions|release-crate-tests`,
+   (`scripts/rt-ci.py`), its steps in seven parallel jobs, one shard each
+   (`--shard modes|jit|gctorture|feature-builds|builtin-diff|debug-assertions|release-crate-tests`,
    rt-ci.py's `SHARDS`, which says what each runs). Without `--shard` a
    local run is every step but those two last shards', which build apart:
    `--shard debug-assertions` (debug assertions on, in the target directory
@@ -964,7 +972,8 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    within one main run of its merge. Each job builds what its steps need
    and prints its steps' times at the end of its log, against its budget
    (rt-ci.py's `BUDGETS`: a measured time plus 20%, with a warning at 90%);
-   its timeout is twice the budget, and `Check` needs all six. Every
+   its timeout is twice the budget (at least `TIMEOUT_FLOOR`), and `Check`
+   needs all seven. Every
    conformance step also writes each case's wall time (the runner's
    `ROBIGO_CONF_TIMES_REPORT`, a file per step under `RT_CI_TIMES_DIR`, kept
    as the job's `rt-case-times-*` artifact) and lists the cases over half
@@ -985,11 +994,9 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    (rt-ci.py's `CRATE_TEST_MIN_THREADS`; it does not wait for more slots). Not pooled: builtin-diff's
    GNU R side (in its container), perf.py,
    corpus.py, and cargo tests run by hand. Together
-   they run every step: rt-ci.py checks that no other
-   workspace member depends on them (the premise of `rt` mode; it fails at
-   the flip, when the rule must go), then runs their `cargo test`
+   they run every step: the crates' `cargo test`
    and the same under `ROBIGO_GCTORTURE=1`, with robigo-rt's conformance
-   (`RT` column, § Oracles) as a step of its own between them, and again
+   (§ Oracles) as a step of its own between them, and again
    under each observation mode (`docs/g3.md` §15.3 E5, §16):
    `ROBIGO_NO_INPLACE=1` (every in-place write copies) and
    `ROBIGO_MATERIALIZE=1` (every argument a PROMSXP at call entry, GNU R's
@@ -1175,38 +1182,45 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
    E4's `benchmarks/rt/mem/strings1e6.R` ran under M1's loader as well
    until paste0's string loop collected (#1038).
 
-3. **build:** release build, base-package natives, the binary the heavy
-   jobs use; the ratchet markers, the parse-corpus ratchet and the builtin
-   coverage baseline (`scripts/builtin-coverage.py --check`) are checked
-   against it.
-4. **test:** all `cargo test`s (unit, parser oracle, conformance in all
-   tiers). The harnesses build in the quick profile and conformance tests
-   the release binary (`ROBIGO_CONF_BIN`).
-5. **corpora:** each corpus against its ratchet, once as robigo runs by
-   default and once with `--tier vm`: FastR in four shards, the six small
-   corpora together in one job per tier (`group: small`; each alone spent
-   as long on setup as on its cases). Results are artifacts; the summary
-   shows pass counts. FastR's shards split by a hash of the case id: on
+3. **build:** `cargo build --release --locked --workspace`, then the
+   `R_HOME` trees for the `robigo` binary (`scripts/rt-startup.py
+   --pack-trees dist/rt-trees.tar`: `.robigo/rt-home` and
+   `.robigo/rt-home-db`, unpacked by the later jobs in a fraction of a
+   second), uploaded with the binary as the `robigo` artifact. The ratchet
+   markers (`scripts/ratchet.py check`), the parse-corpus ratchet and the
+   builtin coverage baseline (`scripts/builtin-coverage.py --check`) are
+   checked against it. **perf-base** (pull requests) builds the merge's
+   base, `HEAD^1`, and its trees the same way; **release-tests** runs
+   `robigo-heap`'s tests on the release profile (the conservative stack
+   scan depends on frame layout).
+4. **test:** `cargo test --profile quick --workspace` (unit tests, the
+   parser oracle, both conformance tests and `compiled_matches_interpreted`),
+   with the release binary as `ROBIGO_CONF_BIN` and the tests' own database
+   tree made first (`scripts/rt-test-tree.sh`); then `robigo-heap` under
+   `ROBIGO_GCTORTURE=1` and the bytecode fixtures
+   (`tests/r/serialize/bytecode_*`) under `ROBIGO_JIT=0`. The conformance
+   results go to the progress page.
+5. **corpora:** each corpus against its `passing-rt/` ratchet with the
+   `robigo` binary, once as robigo runs by default and once with `--tier
+   vm`: FastR in four shards, the six small corpora together in one job
+   per tier (`group: small`; each alone spent as long on setup as on its
+   cases), with `--net-fixture`. Results are artifacts; the summary shows
+   pass counts. FastR's shards split by a hash of the case id: on
    2026-11-12 they held 7,754-7,919 cases each and the slowest 1% of cases
    took 2% of a shard's time, so a split by recorded duration would gain
    nothing (docs/ledger/test-infra.md).
-6. **fuzz:** `scripts/fuzz.py` on the parser and on unserialize, one
-   minute each with a fixed seed, and `scripts/test-reduce.py` (the
-   reducer, the parse-tree mutator and EMI against GNU R 4.5.0).
-7. **cran:** the manifest `tests/cran/packages.tsv` — CRAN packages with
-   compiled code — installed from source with robigo and compared with
-   GNU R's recorded result (§ CRAN packages with compiled code).
-8. **smoke:** user-level package scripts
-   (`scripts/package-suite.py smoke`), transcript-checked against GNU R on
-   the pinned package library.
-9. **package-gate** (pull requests that change the binary): every block the
-   package ratchet already covers (`tests/packages/passing/`), sharded,
-   with the pinned library and `rv` restored from cache
-   (`package-suite.py run --ratchet-only`). It fails on REGRESSED markers
-   only and runs in parallel with perf, so it must not lengthen the
-   critical path. The full suites remain nightly
-   (`.github/workflows/packages.yml`).
-10. **perf:** instruction counts of every benchmark; on pull requests only
+6. **fuzz:** `scripts/fuzz.py parse` and `rds` against the `robigo` binary,
+   one minute each, seed 0 on pull requests and the run id on main, and
+   `scripts/test-reduce.py` (the reducer, the parse-tree mutator and EMI
+   with a robigo stand-in; its oracle test needs a GNU R 4.5.0 `Rscript`,
+   which the job's `base` image has, and is skipped without one).
+7. **cran:** `scripts/test-cran-gate.py`, `scripts/test-package-suite.py`,
+   then the manifest `tests/cran/packages.tsv` (`fastmap`, `digest`)
+   installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
+   tree and compared with GNU R's recorded result (§ CRAN packages with
+   compiled code). The `smoke` and `package-gate` jobs that used to follow
+   are paused with the package suite (§ Top CRAN packages).
+8. **perf:** instruction counts of every benchmark; on pull requests only
     the benchmarks the changed paths can affect (§ Path-scoped perf gate),
     compared with the merge's base measured beside them (fails if slower by
     more than 0.5% or newly wrong); on `main` all of them, and also GNU R's
@@ -1311,7 +1325,7 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
       has a `ceiling`, a ratio to the bar's reference, and the gate fails
       above it: e7-paste holds at or below 2.0x today's robigo. The gate
       refuses a bars file whose acceptance is incomplete or inconsistent.
-11. **progress** (main only): appends the commit's numbers (instruction
+9. **progress** (main only): appends the commit's numbers (instruction
     counts of every benchmark, passing cases of every corpus and of the
     `tests/r` conformance scripts, the failing case ids of every corpus
     with at most a few hundred — the open gaps —, builtins implemented)
@@ -1323,18 +1337,24 @@ cargo +nightly miri test -p robigo-runtime --lib -- value::
     per merge. `scripts/history.py sync` also records main runs the
     history lacks (a cancelled run, a failed push) from their artifacts,
     for as long as those exist; `scripts/history.py render HISTORY --out
-    DIR` draws the site locally. Main always runs every job and still
-    records everything it records today. Then it checks for slow perf
+    DIR` draws the site locally. The charts render one continuous series
+    across the M7 flip (pre-flip points against GNU R 4.5.0, post-flip
+    against GNU R 4.6.2); `scripts/history.py` still prints GNU R 4.5.0
+    chart/page labels and counts builtins against `scripts/names-4.5.0.tsv`
+    until the dashboard script is updated. Main always runs every job and
+    still records everything it records today. Then it checks for slow perf
     creep (§ Performance) and opens or comments on a `perf-regression`
     issue; that never fails the run.
-12. **Check:** the one check the `main` ruleset requires (with
+10. **Check:** the one check the `main` ruleset requires (with
     `agent-context`'s, below). `scripts/ci-check.py` passes when every job
     above passed or was skipped for a reason `select` gave, and fails on a
     failure, a cancel or any other skip (GitHub counts a skipped required
-    check as passing), so it runs `always()`, in a cancelled run too. Pull
-    request runs share no concurrency group, so that `Check` blocks no
-    other run: `select`'s first step cancels the pull request's older runs
-    through the API instead. On a stacked pull request (base not `main`)
+    check as passing), so it runs `always()`, in a cancelled run too. A
+    pull request's runs share the concurrency group `ci-pr-<number>` with
+    `cancel-in-progress`, so a new push cancels the older run at once (the
+    cancelled run's `Check` fails); main's push runs share `ci-main`, which
+    keeps the run in progress and at most one pending (the workflow's
+    header says why). On a stacked pull request (base not `main`)
     only select, lint and rt (with rdb-data) run, and `Check` fails: a
     retarget starts no run. A new gating
     job goes into its `needs`; `scripts/test-ci-check.py` fails until it
@@ -1354,16 +1374,22 @@ its test delta: conformance scripts, ratchet markers per suite (removed
 markers called out), Rust and Python tests (`scripts/pr-delta.py`).
 **platforms** is an on-demand lane on macOS and arm64 Linux, which `ci.yml`
 does not test: `gh workflow run platforms.yml --ref BRANCH -f
-runner=macos-15 -f packages=robigo-runtime -f conformance=tests/r/strings`.
+runner=macos-15 -f packages="robigo-numerics robigo-syntax"` (its default
+crates). The G3 runtime crates do not build there yet: `robigo-rtcore`'s
+`clib` requires Linux with glibc and `robigo-rtapi`'s machine entries
+x86-64 (`compile_error!`s in `crates/robigo-rtcore/src/clib.rs` and
+`crates/robigo-rtapi/src/entry.rs`; `docs/distribution.md`).
 
-Every job runs in a `debian:trixie` container with Debian's `r-base-core
-4.5.0-3`: the GNU R the corpora were recorded with, on the same C library
-(GNU R uses glibc's `sinpi` and friends when they exist, so other builds
-of GNU R 4.5.0 can differ in the last bit). The host runner is GitHub's
-`ubuntu-24.04`. In `ci.yml` that container is the CI image,
-`ghcr.io/sims1253/robigo-ci` (`.github/ci-image/Dockerfile`): `base` (R and
-the harnesses' tools), `rust` (base and the pinned toolchain) and
-`packages` (base and `tests/packages/apt.txt`). `scripts/ci-image.sh` tags
+Every job runs in a `debian:trixie` container on GitHub's `ubuntu-24.04`
+runners. In `ci.yml` that container is the CI image,
+`ghcr.io/sims1253/robigo-ci` (`.github/ci-image/Dockerfile`): `base`
+(Debian's `r-base-core 4.5.0-3`, the historical oracle, and the harnesses'
+tools), `rust` (base and the pinned toolchain) and `packages` (base and
+`tests/packages/apt.txt`), plus the GNU R 4.6.2 oracle image
+(`oracle-4.6.2`, § Oracles) that rdb-data, builtin-diff-data, perf and
+perf-rt run in. All of them share trixie's C library (GNU R uses glibc's
+`sinpi` and friends when they exist, so builds on another glibc can differ
+in the last bit). `scripts/ci-image.sh` tags
 each by a hash of its inputs and `select` builds and pushes a missing tag,
 so a pull request that changes an input tests its own image.
 `.github/actions/setup` installs nothing inside it and stays the way the

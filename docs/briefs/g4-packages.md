@@ -1,0 +1,13 @@
+## Your track: `g4-packages` (real packages from source)
+
+G4's goalpost (`docs/design.md` §5.6): Rcpp, rlang, vctrs and data.table built from source against robigo pass their own tests, and packages passing becomes a ratchet. G3 left the ground ready: `robigo CMD INSTALL` builds packages from source against `robigo-rtapi`'s GNU R 4.6.2 C API, the per-PR `cran` gate passes `fastmap` and `digest` (`tests/cran/packages.tsv`, `scripts/cran-gate.py`), and `glue` and `rlang` were installed, loaded and smoke-tested by hand (#1185). The package suite is paused: `smoke`, `package-gate` (`ci.yml`) and the scheduled `packages.yml` ran GNU R 4.5.0's PPM binaries, which robigo cannot load, because it is source-compatible with GNU R, not binary-compatible (per-isolate TLS `robigo_cg`; `docs/g3.md` §11).
+
+Work in this order:
+
+1. **Revive the suite on 4.6.2.** Build the selection's dependency tree from source for robigo and for the 4.6.2 oracle (`tests/packages/selection.tsv`, `rv.lock`, `Dockerfile`; `scripts/package-suite.py`), re-record the expected results under 4.6.2, and turn `smoke`, `package-gate` and `packages.yml` back on. Keep the old `tests/packages/passing/` and `smoke/passing/` markers. Long runs can go to a remote worker (`docs/workstreams.md`, "Machines and builds"); bring back verdicts, not timings.
+2. **Gate the core packages.** `Rcpp`, `rlang`, `vctrs`, `data.table`, then `dplyr` and `testthat`: install, load, run their tests, and add each to `tests/cran/packages.tsv` once it matches GNU R.
+3. **Parallelism packages.** `nanonext`, `mirai`, `mori`, `future`: ALTREP serialization (class registration and `serialize`/`unserialize` of ALTREP objects as GNU R does, `src/main/serialize.c`, `altrep.c`) and a GC that is safe across `fork()` (`crates/robigo-heap/src/fork.rs`, `parallel`'s `mcfork`).
+
+A failing package is not a gap; its cause is. Reduce each cause to a `tests/rt/<area>/<name>.R` case or a capi corpus case (`tests/corpora/capi/`) with GNU R 4.6.2's output and fix it at the source: a missing or wrong C API entry point in `crates/robigo-rtapi/src/` (port it from GNU R's `src/main/`; check the symbol census, `scripts/capi-census.py`), a builtin, or the install tooling. Rank causes by the number of blocks or packages each blocks; fix from the top.
+
+You own `tests/packages/`, `tests/cran/`, `scripts/package-suite.py`, `scripts/cran-gate.py`, `.github/workflows/packages.yml`, the package jobs in `ci.yml`, the package section of `scripts/history.py`, and C API fixes in `crates/robigo-rtapi` (`api.c`, `entry.rs` and `pkgs/mod.rs` are shared: minimal, called out). Metric: packages in the `tests/cran` gate; scored test blocks matching GNU R (`scripts/package-suite.py run`); packages that install from source and load.

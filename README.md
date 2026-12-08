@@ -12,26 +12,32 @@ interpreter, vector fusion, and type information from
 for the research behind it, the architecture and the roadmap, and
 [AGENTS.md](AGENTS.md) for the porting contract.
 
-Status: early, but it runs real R code. The parser matches GNU R's on R's
-own library sources. robigo boots all of GNU R's base-package R code on top of
-627 of R's 760 `.Primitive`/`.Internal` functions, starts up like R
-(Renviron, profiles, a locked base namespace), and loads installed
-packages from a GNU R 4.5.0 library through R's own `loadNamespace`:
-`utils`, `stats`, `grDevices` and `graphics` work today. robigo cannot load
-packages' compiled code, so native routines are ported to Rust (75 of
-stats' distribution functions plus 33 others, including R's formula
-engine, LINPACK QR, `cov`, `glm` families, `read.csv`/`write.csv`); a
-routine without a port raises an error saying so. `lm`, `glm`,
-`summary`, `anova`, `predict`, `read.csv` and `write.csv` give output
-identical to GNU R, and all 157 conformance scripts match byte for byte.
+Status: the G3 runtime rewrite is complete (targeting **GNU R 4.6.2**; see
+[docs/ledger/g3/2026-12-07-m8-exit.md](docs/ledger/g3/2026-12-07-m8-exit.md)).
+The parser matches GNU R's on R's own library sources. robigo implements **750
+of GNU R 4.6.2's 773** `.Primitive`/`.Internal` `names.c` entries (`0` kind
+mismatches) and boots all 13 base packages from `.robigo/rt-home-db` with no
+GNU R installation needed at runtime. All 9 native base packages (`tools`,
+`utils`, `methods` including S4, `graphics`, `grDevices`, `grid`, `splines`,
+`parallel`, and `stats` including all 15 Fortran files) are pure Rust — zero
+GNU R base-package `.so`s are built or loaded (the only optional GNU R C `.so`
+is `grDevices/libs/cairo.so`, compiled from GNU R's `cairoBM.c` and `rbitmap.c`
+when system Cairo/Pango headers are present).
 
-Not yet: S4 (`methods`), many stats routines (`optim`, `integrate`,
-`fft`, `splines`, ...), packages with compiled code beyond base R's, and
-locale-aware string collation. Closures and loops run in a register
-bytecode VM, hot loops as Cranelift native code; `ROBIGO_COMPILE=0` runs
-everything in the AST interpreter and `ROBIGO_JIT=0` turns off native code.
-`ROBIGO_TYPE_PROFILE=out.json` records observed types for comparison with
-ry ([docs/ry-integration.md](docs/ry-integration.md)).
+Native CRAN packages are supported via a source-compatible GNU R 4.6.2 C API
+(`robigo CMD INSTALL`, `dyn.load`, ALTREP): `fastmap` and `digest` run in CI on
+every PR, `glue` and `rlang` are verified from source, and broader CRAN package
+suites (`Rcpp`, `vctrs`, `data.table`, ...) are next in G4.
+
+Conformance & performance: **66,491** validated ratchet markers (`629`
+`tests/r`, `897` `tests/rt`, `31,354` `fastr`, `1,113` `gnur-examples`
+including `48/50` `methods`, `40` `gnur-tests`, `43` `capi`), **93/93**
+benchmarks faster than GNU R 4.6.2 (**2.65×** geometric mean), and startup at
+**−21.9%** instructions and **−13.0%** peak RSS. Execution runs on a single
+bytecode VM (`Eval` and `Bc` profiles matching GNU R's compiler) plus a Tier 1
+Cranelift JIT for hot loops and closures; `ROBIGO_JIT=0` disables native code
+and `ROBIGO_REF_EVAL=1` selects the naive AST reference evaluator for
+differential checks.
 
 ## Progress
 
@@ -44,40 +50,51 @@ ry ([docs/ry-integration.md](docs/ry-integration.md)).
 Measured by CI on every merge to `main` (see
 [docs/verification.md](docs/verification.md)); every benchmark and corpus
 over time is on the [progress page](https://sims1253.github.io/robigo/).
+The charts plot one continuous series across the G3 flip (pre-flip runs
+against GNU R 4.5.0, post-flip against GNU R 4.6.2); `scripts/history.py`
+still renders GNU R 4.5.0 labels and counts builtins against
+`scripts/names-4.5.0.tsv` until the dashboard script is updated.
 
 <a href="https://sims1253.github.io/robigo/"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://sims1253.github.io/robigo/speed-dark.svg">
-  <img alt="Speed of robigo relative to GNU R 4.5.0 over time" src="https://sims1253.github.io/robigo/speed.svg">
+  <img alt="Speed of robigo relative to GNU R over time" src="https://sims1253.github.io/robigo/speed.svg">
 </picture></a>
 
 <a href="https://sims1253.github.io/robigo/"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://sims1253.github.io/robigo/compat-dark.svg">
-  <img alt="Share of each test corpus that matches GNU R 4.5.0 over time" src="https://sims1253.github.io/robigo/compat.svg">
+  <img alt="Share of each test corpus that matches GNU R over time" src="https://sims1253.github.io/robigo/compat.svg">
 </picture></a>
 
 ## Install
 
-Nightly binaries for Linux (x86_64, aarch64) and macOS (aarch64,
-x86_64) are on the [rolling nightly
-release](https://github.com/sims1253/robigo/releases/tag/nightly)
-(with `SHA256SUMS.txt`). Or install from git (Rust 1.99+, a C
-compiler; on Linux also `zlib1g-dev libbz2-dev`):
+Build from source on Linux `x86_64` (Rust 1.100+, a C compiler,
+`libpcre2-dev`, `liblzma-dev`; `aarch64` and macOS ports are tracked in
+G5/G6). The [rolling nightly
+release](https://github.com/sims1253/robigo/releases/tag/nightly) (with
+`SHA256SUMS.txt`) currently still holds the last pre-flip build because
+`.github/workflows/nightly.yml`'s required `profile` job fails on `aarch64`
+Linux and skips `build`/`release` for all targets until the workflow is
+updated. To install into `~/.cargo/bin`, run from a local checkout (then build
+its `R_HOME` tree under `~/.cargo/lib/robigo`; see
+[docs/distribution.md](docs/distribution.md)):
 
 ```sh
-cargo install --git https://github.com/sims1253/robigo robigo-cli
+cargo install --locked --path crates/robigo-cli
+scripts/rt-home-db.sh --robigo-rt "$HOME/.cargo/bin/robigo" "$HOME/.cargo/lib/robigo"
 ```
 
-Platforms, checksums, and the GNU R interplay are in
+Platforms, checksums, and standalone packaging are in
 [docs/distribution.md](docs/distribution.md).
 
 ## Try it
 
 ```sh
-cargo build --release
-target/release/robigo -e 'f <- function(n) if (n < 2) n else f(n - 1) + f(n - 2); f(20)'
-target/release/robigo script.R        # like Rscript script.R
-target/release/robigo                 # REPL
-target/release/robigo parse file.R    # parse tree in the oracle dump format
+scripts/build.sh
+scripts/rt-home-db.sh --robigo-rt .robigo/bin/robigo
+.robigo/bin/robigo -e 'f <- function(n) if (n < 2) n else f(n - 1) + f(n - 2); f(20)'
+.robigo/bin/robigo script.R        # like Rscript script.R
+.robigo/bin/robigo                 # REPL
+.robigo/bin/robigo parse file.R    # parse tree in the oracle dump format
 ```
 
 (The workspace may build into `~/.cache/cargo-target` if your cargo config

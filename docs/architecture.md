@@ -1,13 +1,15 @@
 # robigo: architecture
 
-The target architecture, what exists today, and the boundaries along which
-work is split. `docs/design.md` records how we got here (lessons from
-other R implementations, the council review); `docs/verification.md` how
-everything is checked; `docs/workstreams.md` who works on what.
+The current G3 runtime architecture and the boundaries along which work is
+split. `docs/design.md` records how we got here (lessons from other R
+implementations, the council review, and the G0–G8 roadmap); `docs/g3.md`
+and `docs/ledger/g3/2026-12-07-m8-exit.md` record the completed G3
+specification and exit measurements; `docs/verification.md` how everything
+is checked; `docs/workstreams.md` who works on what.
 
 ## Principles
 
-1. **GNU R 4.5.0 is the oracle.** Same output, errors, warnings and
+1. **GNU R 4.6.2 is the oracle.** Same output, errors, warnings and
    numbers, byte for byte. Its C sources are the spec.
 2. **Anything that can be verified is solved.** Every part of the system
    has a metric that a machine checks (`docs/verification.md`). Work
@@ -21,201 +23,228 @@ everything is checked; `docs/workstreams.md` who works on what.
 ## The shape of the system
 
 ```text
-                       robigo-cli (binary, REPL, -f/-e, harness)
+                       robigo-cli (the `robigo` binary)
                                      │
-        ┌────────────────────────────┼─────────────────────────────┐
-        │                     robigo-runtime                        │
-        │  evaluator · contexts · conditions · S3/S4 dispatch       │
-        │  builtins (.Primitive/.Internal) · VM · Cranelift JIT     │
-        └──────┬──────────────────┬────────────────┬───────────────┘
-               │                  │                │
-        robigo-capi          robigo-core       robigo-syntax
-        libR.so ABI    ───►  objects, memory,   lexer, parser
-        (dlopen, Rf_*,       strings, symbols,
-         PROTECT, unwind)    envs, ALTREP
-               │                  │
-               │            robigo-numerics      robigo-text        
-               │            nmath, long double,  number formatting,
-               │            numeric policy       sprintf, regex, encodings
-               ▼
-   package .so files: GNU R's own (stats, utils, methods, grDevices,
-   graphics, tools) and CRAN binaries, loaded unmodified
+                 robigo-rtapi (GNU R 4.6.2 C API, `-rdynamic`,
+                  pure-Rust base-pkg natives, `robigo-rt`, CLI)
+                                     │
+                   robigo-rt (evaluator, `Eval`/`Bc` bytecode VM,
+                    Tier 1 Cranelift JIT, compiler, serializer,
+                           connections, S3/S4 dispatch)
+                                     │
+              robigo-rtbuiltins (`.Primitive`/`.Internal` kernels)
+                                     │
+              robigo-rtcore (OwnedIsolate, Cx, scopes/roots, object
+                     API, slot frames, contexts, C API state)
+                                     │
+             robigo-heap (+ robigo-heap-derive `#[derive(Trace)]`)
+             (32B/48B SEXP heap, sticky-mark generational GC, symbols)
+                                     │
+   ┌──────────────────┬──────────────┴──────────────┬───────────────────┐
+   ▼                  ▼                             ▼                   ▼
+robigo-syntax    robigo-numerics               robigo-text      robigo-collate-data
+(lexer, parser)  (nmath, x87 long double,      (formatting,     (ICU4X root
+                  NumericPolicy, `%%`/`%/%`)    regex, collate)  collator data)
 ```
 
-Dependencies point down only. `robigo-numerics`, `robigo-text` and
-`robigo-syntax` know nothing about R objects: they work on `f64`, `&[u8]`,
-`&str` and plain Rust types, so they can be developed, tested and
-optimized on their own.
+Core runtime dependency direction is strictly downward:
+`robigo-heap → robigo-rtcore → robigo-rtbuiltins → robigo-rt → robigo-rtapi → robigo-cli`.
+`robigo-syntax`, `robigo-numerics`, `robigo-text`, and `robigo-collate-data`
+know nothing about R objects: they work on `f64`, `&[u8]`, `&str`, and plain
+Rust types, so they can be developed, tested, and optimized on their own.
+`robigo-conformance` is a workspace dev-dependency crate providing the
+conformance test runner.
 
-| crate | status | contents |
+| crate | safety | contents |
 |---|---|---|
-| `robigo-syntax` | exists | lexer and parser reproducing gram.y; checked against GNU R's `parse()` |
-| `robigo-numerics` | exists | nmath (d/p/q/r, special functions, RNG), x87 long double, `%%`/`%/%` |
-| `robigo-runtime` | exists, to be rebuilt on `robigo-core` | object model (today: `value.rs`), evaluator, builtins, VM, JIT |
-| `robigo-cli` | exists | the `robigo` binary, REPL, conformance tests |
-| `robigo-core` | exists (G2) | the object model and memory manager below |
-| `robigo-capi` | exists (G2) | GNU R 4.5's C API over `robigo-core`, linked into the `robigo` executable, which exports it to package objects (docs/core.md §6 "Loading") |
-| `robigo-text` | exists (G3) | formatting and string algorithms over bytes and doubles: today format.c's `formatReal`/`formatInteger`/`formatLogical` and printutils.c's encoders, `Rstrlen`, `EncodeString`; the rest moves from `robigo-runtime` |
+| `robigo-syntax` | `#![forbid(unsafe_code)]` | lexer and parser reproducing `gram.y`; checked against GNU R 4.6.2's `parse()` |
+| `robigo-numerics` | `#![deny(unsafe_code)]` | nmath (d/p/q/r, special functions, RNG), x87 long double, `NumericPolicy`, `%%`/`%/%` |
+| `robigo-text` | `#![forbid(unsafe_code)]` | number formatting (`formatReal`/`formatInteger`/`formatLogical`), `printutils`, encodings, regex, ICU4X collation |
+| `robigo-collate-data` | `#![deny(unsafe_code)]` | baked ICU4X 76.1 root collator data for `robigo-text` |
+| `robigo-heap` | unsafe heap | G3 header'd SEXP heap, sticky-mark generational mark-sweep GC + debug moving collector, symbol arena, boot-heap freeze |
+| `robigo-heap-derive` | `#![forbid(unsafe_code)]` | `#[derive(Trace)]` proc-macro for `robigo_heap::Trace` |
+| `robigo-rtcore` | `#![deny(unsafe_code)]` | audited safe facade over `robigo-heap`: `OwnedIsolate`, `Cx`, `Ref<'g>`/`Root<'s>`, slot frames, contexts (`RCNTXT`), C API state |
+| `robigo-rtbuiltins` | `#![forbid(unsafe_code)]` | `.Primitive`/`.Internal` builtin kernels in safe Rust over `robigo-rtcore` |
+| `robigo-rt` | `#![deny(unsafe_code)]` | evaluator, `Eval`/`Bc` bytecode VM, Tier 1 Cranelift JIT (`loops.rs`, `closures.rs`), compiler, serializer, connections, S3/S4 dispatch |
+| `robigo-rtapi` | `#![allow(unsafe_code)]` (`stats_kernels`: `forbid`) | GNU R 4.6.2 source-compatible C API (`-rdynamic`, 1,293 exports), pure-Rust base-package natives (`BUILTIN_PKGS`), `robigo-rt` binary, CLI driver |
+| `robigo-cli` | `#![deny(unsafe_code)]` | the `robigo` binary (thin wrapper over `robigo-rtapi`) and CLI/conformance integration tests |
+| `robigo-conformance` | dev-only | conformance test harness shared by integration tests |
 
-## Native code: robigo is a `libR.so`
+## Native code: source-compatible C API
 
-Package binaries built for GNU R 4.5 reach R objects only through
-exported functions and a few global pointers (`INTEGER`, `STRING_ELT`,
-`Rf_allocVector`, `R_NilValue`, ...): `fastmap.so` imports 27 such
-symbols, `Rcpp.so` 73, `vctrs.so` 153, and GNU R's own `stats.so` 293.
-So robigo exports those symbols from a `libR.so` over its own objects and
-loads the binaries users already have, unmodified:
+robigo implements **source-level compatibility** with GNU R 4.6.2's C API
+(`docs/design.md` §5.6, `docs/g3.md` §11), rather than loading pre-compiled
+GNU R binaries:
 
-- **CRAN packages** load from their installed binaries (goal: any package
-  GNU R can load).
-- **GNU R's own base packages' C and Fortran code** (`stats.so`,
-  `utils.so`, `methods.so`, `grDevices.so`, `graphics.so`, `tools.so`)
-  loads the same way, so `optim`, `fft`, `loess`, LAPACK calls, S4 dispatch
-  helpers and graphics are GNU R's own code, bit-identical by construction,
-  instead of ports. For a robigo that runs without GNU R installed, the
-  same C sources are compiled against robigo's headers.
-- **Rust ports of native routines are overrides**, kept only where they
-  are faster and produce identical results (checked by the corpora and
-  `scripts/perf.py`).
-- What must be ported is libR itself: `src/main` (evaluator, builtins,
-  printing, ...), `src/nmath` (done, `robigo-numerics`), `src/appl`
-  (LINPACK and friends: ported or compiled), and the API surface in
-  `src/include/R_ext`.
+- **Direct executable exports (`-rdynamic`):** `robigo` links `robigo-rtapi`
+  and exports 1,293 C API symbols directly from its main executable (no
+  `libR.so` indirection, 53× smaller `.rela.dyn` than GNU R's `libR.so`).
+  Cold subsystems (Cranelift, `pkgs`, `stats_kernels`, C API, ICU4X,
+  `robigo-numerics`) are grouped into `.text.cold` via
+  `crates/robigo-rtapi/rtapi-cold-text.ld` to keep startup pages hot.
+- **Per-isolate TLS (`robigo_cg`):** mutable C globals (`R_NilValue`,
+  `R_PPStack`, `R_GlobalEnv`, ...) live in the isolate's `capi.rs` block and
+  are reached through a single thread-local pointer (`robigo_cg`) mapped by
+  robigo's `include/Rinternals.h` and `include/robigo_capi.h`. Multiple
+  isolates can coexist in one process (`docs/g3.md` L6).
+- **CRAN packages built from source:** packages compile against robigo's
+  headers and `Makeconf` via `robigo CMD INSTALL` / `R CMD SHLIB` and load
+  via `dyn.load` (`R_init_*`, registered `.Call`/`.External`/`.C`/`.Fortran`
+  routines, ALTREP classes). `fastmap` and `digest` are gated in CI; `glue`
+  and `rlang` are verified from source; broader CRAN suites are G4.
+- **Zero GNU R base-package `.so`s:** all 9 native base packages (`tools`,
+  `utils`, `methods`, `graphics`, `grDevices`, `grid`, `splines`, `parallel`,
+  and `stats` including all 15 Fortran files) are pure Rust registered
+  statically via `BUILTIN_PKGS` in `crates/robigo-rtapi/src/pkgs/mod.rs`. All
+  13 base packages boot from `.robigo/rt-home-db` with no GNU R installation
+  needed at runtime (only an optional external `grDevices/libs/cairo.so` when
+  system Cairo/Pango headers are present).
 
-The ABI fixes one thing about the object model: a `SEXP` is one pointer
-to an object whose type, attributes and length the API functions can
-reach. Everything else about the layout is ours.
+Because compatibility is at the source level, the object layout behind a
+`SEXP` pointer is robigo's own, chosen for speed, with robigo's headers
+mapping GNU R's macros onto it.
 
-## The core object model (`robigo-core`, G2)
+## The G3 object model and heap (`robigo-heap`, `robigo-rtcore`)
 
-Every R value is a heap object that starts with a header; a `Sexp` is a
-non-null pointer to it (8 bytes), the same value C code sees.
+Every R value is a 16-byte-aligned heap object starting with a 16-byte common
+header; a raw `robigo_heap::Sexp` is an 8-byte non-null pointer to it — the
+same value C code sees as `SEXP` (`crates/robigo-heap/src/layout/mod.rs`,
+layout `h32-n48`):
 
 ```text
-header (16 bytes)   type u8 (GNU R's SEXPTYPE numbers) · flags u8 (object,
-                    S4, ALTREP, immutable, GC bits) · gp u16 (GNU R's
-                    LEVELS: encodings, missing, active/locked bindings)
-                    · refcount u32 · attributes Sexp
-vectors             + length · capacity (truelength), payload inline,
-                    16-byte aligned; or a pointer for foreign/ALTREP storage
-CHARSXP             interned (bytes, encoding) in a weak global cache;
-                    NUL-terminated; cached hash; ASCII/UTF-8 bits
-SYMSXP              interned, immortal; pointer equality
-LISTSXP/LANGSXP     cons cells: car · cdr · tag
-ENVSXP              frame (small inline / hashed), enclosure, binding
-                    flags, version counters for the VM's guards
-CLOSXP · PROMSXP    formals/body/env (+ compiled code) · value/expr/env
-EXTPTRSXP · WEAKREFSXP · OBJSXP (S4) · BUILTINSXP/SPECIALSXP
+common header (16B) type u8 (GNU R SEXPTYPE) · flags u8 (OBJECT, ALTREP,
+                    EXTDATA, IMMORTAL, BARRIER, ...) · gp u16 (GNU R LEVELS:
+                    encodings, S4, CACHED, ASCII, MISSING, active/locked)
+                    · refcnt u16 · extra u16 · attrib Sexp (CHARSXP: u32 hash)
+vectors (32B hdr)   + len (8B) · truelength (8B) · inline payload at +32B,
+                    16-byte aligned; or EXTDATA / ALTREP descriptor
+nodes (48B)         + car · cdr · tag · aux (SYMSXP, LISTSXP, LANGSXP,
+                    CLOSXP, ENVSXP, PROMSXP, DOTSXP, EXTPTRSXP, BCODESXP, OBJSXP)
+CHARSXP             interned (bytes, encoding) in a weak cache; NUL-terminated;
+                    cached u32 hash; UTF-8 / Latin-1 / bytes / ASCII bits
+SYMSXP              interned in the shared symbol arena, immortal; pointer eq
+ENVSXP              slot frames (inline fixed-slot arrays with stamps and
+                    overflow hash tables) + pairlist/hashed frames, enclosure,
+                    binding flags
 ```
 
-- **Storage variants** for vectors: owned inline payload, compact
-  sequences (`1:n`), foreign buffers (Arrow, NumPy, mmap: zero-copy
-  interop where the formats agree, `docs/core.md` §2), and ALTREP classes. `DATAPTR` materializes; element and region
-  access does not have to.
-- **Copy-on-modify** by reference counts, as in GNU R since 4.0.
-- **Memory manager** (decided by measurement, `docs/design.md` §5.5,
-  `experiments/memory`): a non-moving mark-region heap with conservative
-  scanning of the Rust stack, a precise root stack for `PROTECT` and
-  `R_PreserveObject`, reference counts kept only for copy-on-modify
-  (heap-to-heap references and bindings, like GNU R's REFCNT), GNU R's
-  collection trigger (memory.c's R_NSize/R_VSize, AdjustHeapSize) and
-  skip-clean sweeps. Rust code holds `Sexp`s as plain
-  `Copy` pointers. Objects stay at fixed addresses (C holds pointers);
-  finalizers and weak references build on the same tracing.
-- **Instance state:** symbol and string tables, epochs and caches belong
-  to a runtime instance, not to `thread_local!`s, so several runtimes can
-  live in one process (embedding). Values are single-threaded.
+- **Storage variants** for vectors: owned inline payload, compact sequences
+  (`1:n` in O(1) memory), external/foreign buffers (`EXTDATA`), and ALTREP
+  classes. `DATAPTR` materializes when required; element and region access
+  does not have to.
+- **Copy-on-modify (`REFCNT`):** reference counts are maintained exclusively
+  for copy-on-modify semantics (heap-to-heap edges and bindings, matching GNU
+  R 4.x `REFCNT`), not for deallocation.
+- **Garbage collection:** a sticky-mark-bits generational mark-sweep
+  collector (adopted in M8, `#1164`, default on) with minor collections over
+  young allocations, precise roots in the isolate's value stack, conservative
+  scanning restricted to active C segments (`R_PPStack` holds C's
+  `PROTECT`s only), GNU R's collection trigger (`R_NSize`/`R_VSize`), and
+  finalizers/weak references. A debug moving collector (`ROBIGO_GC_MOVE=1`)
+  verifies rooting discipline in CI.
+- **Boot-heap freeze:** after base R boots, immutable boot objects are frozen
+  into a read-only segment skipped by minor and major GC traces, cutting
+  startup and steady-state GC pause time.
+- **Three-layer safe object API (`robigo-rtcore`):**
+  1. *Raw* (`robigo_heap::Sexp`) — heap, `robigo-rtapi`, and the evaluator
+     core under audited `unsafe`.
+  2. *Branded* (`Ref<'g>`, `View<'g>`, typed views, `FreshVec`, `Unique`) —
+     8-byte `Copy` pointers branded by `&'g Cx`; any operation that can
+     collect, run R/C code, or mutate takes `&mut Cx` and ends `'g`.
+  3. *Rooted* (`Root<'s>`, `Out<'s>`, `Args<'a>`, `Global`) — precise roots
+     in the isolate's value stack, valid across safepoints.
+- **Isolate state (`OwnedIsolate`, `Cx`):** mutable runtime state (heap,
+  string cache, environments, contexts, connections, C API globals) belongs
+  to `OwnedIsolate`, accessed through the `!Send + !Sync` `Cx` capability.
+  Values are single-threaded; multiple isolates can live in one process.
 
 ## Unsafe code
 
 `unsafe` is limited to where the language has no other way to say it:
 
-- `robigo-syntax` forbids it. `robigo-numerics`, `robigo-runtime` and
-  `robigo-cli` deny it (`#![deny(unsafe_code)]`), so a new use has to name
-  itself with `#[allow(unsafe_code)]` on a module or statement and give the
-  reason. `grep -rn 'allow(unsafe_code)' crates` is the complete list:
-  - the C library behind safe functions (`robigo-runtime/src/sys.rs`), which
-    is where builtins go for anything POSIX offers and `std` does not;
-  - dynamically loaded LAPACK, libcurl and ICU (`builtins/lapack.rs`,
-    `builtins/internet.rs`, `collate.rs`), and generated machine code
-    (`jit.rs`);
-  - x87 and SSE2 assembly, which fixes `long double` bits and NaN payloads
-    (`ldouble.rs`, `ldmath.rs`, `builtins/complex.rs`);
-  - `RString`'s refcounted allocation and the C-level writes through `Rc`
-    aliases (`value.rs`);
-  - hot paths where a safe version was measured slower: uninitialized register
-    files and spare-capacity kernels (`vm`, `arith_exact.rs`), the fixed-width
-    readers of `serialize.rs`.
-- `robigo-core` and `robigo-capi` are unsafe by nature: a SEXP is a raw pointer
-  into memory C shares, and the API is `extern "C"` functions over such
-  pointers. Rust's aliasing model does not describe that heap, so the rules are
-  the ones in `docs/core.md`.
-- G3's crates (`docs/g3.md` §2): `robigo-heap`, robigo-core's fork, is unsafe
-  in the same way. `robigo-rtcore` is the audited safe facade over it: it
-  denies `unsafe_code` at its root and names each module that needs it
-  (`grep -rn 'allow(unsafe_code)' crates/robigo-rtcore`), so that
-  `robigo-rtbuiltins` and the crates above can forbid `unsafe`. Its contexts
-  (`context.rs`, `native.rs`) are GNU R's `RCNTXT` records, linked by raw
-  pointer and read by C, with the layout `include/Defn.h` declares (checked
-  against `src/context.c`'s table); the heap's shim sets and jumps to their
-  jump records. The Rust drivers' records live in the isolate's record stack
-  (`records.rs`), a chunked arena used last in, first out, not in the frames
-  that push them, so that an R call keeps no record on the C stack. The
-  conservative scan reads other frames' stack words, which can be
-  uninitialized or exclusively borrowed: those loads are the shim's
-  (`robigo_heap_scan_words`), and Rust sees only the values that may be
-  object addresses. Its C API state
-  (`capi.rs`) is the per-isolate block of GNU R's C globals that C reads
-  through the one isolate thread-local (`src/capi.c`, `include/robigo_capi.h`,
-  layout checked the same way).
-- `robigo-rtapi`, GNU R's C API over robigo-rt, is unsafe by nature like
-  `robigo-capi`: `extern "C"` exports over raw SEXPs. Those that may collect
-  or exit are entered through naked machine-entry stubs (`entry.rs`'s
-  `entry!`, per argument-count class) that hand the Rust body the C
-  segment's exact low end; its hot accessors, variadic functions and
-  `R_UnwindProtect` are C (`src/api.c`), over robigo's object layout
-  (checked against robigo-heap's), so that no Rust frame is ever in a C
-  segment.
-- `robigo-collate-data` holds ICU4X's generated data for the root collator
-  (`scripts/collate-data.sh`), whose payloads are built over their bytes
-  unchecked (`ZeroVec::from_bytes_unchecked`, ...): datagen validated them.
-  It denies `unsafe_code` and names the one module that expands that code,
-  without `SAFETY:` comments it cannot carry.
+- **Forbid (`#![forbid(unsafe_code)]`):** `robigo-syntax`, `robigo-text`,
+  `robigo-heap-derive`, `robigo-rtbuiltins`, and `robigo-rtapi::stats_kernels`
+  (including all 15 ported Fortran files from `stats`) contain zero `unsafe`.
+- **Deny (`#![deny(unsafe_code)]`):** `robigo-numerics`, `robigo-collate-data`,
+  `robigo-rtcore`, `robigo-rt`, and `robigo-cli` deny `unsafe_code` at the
+  crate root, so every use must name itself with `#[allow(unsafe_code)]` on a
+  module or statement and state the reason (`rg -n 'allow\(unsafe_code\)' crates`
+  is the complete inventory):
+  - `robigo-numerics`: x87 assembly (`ldouble.rs`, `ldmath.rs`) and `dlsym`
+    lookups of glibc `long double` functions.
+  - `robigo-collate-data`: ICU4X generated data payloads built over
+    datagen-validated bytes (`ZeroVec::from_bytes_unchecked`, ...), confined
+    to one module.
+  - `robigo-rtcore`: the audited safe facade over `robigo-heap` so that
+    `robigo-rtbuiltins` can forbid `unsafe`. Includes `RCNTXT` records
+    (`context.rs`, `native.rs`, chunked arena in `records.rs`), per-isolate C
+    API state (`capi.rs`, `src/capi.c`, `include/robigo_capi.h`), slot-frame
+    layout and value-stack rooting (`env/`, `vstack.rs`, `root.rs`,
+    `handle.rs`), POSIX/C-library wrappers (`sys.rs`, `clib.rs`), and
+    dynamically loaded LAPACK/ICU (`lapack.rs`, `icu.rs`). Conservative stack
+    loads happen in the C shim (`robigo_heap_scan_words`), never directly in
+    Rust.
+  - `robigo-rt`: the evaluator/VM hot loop (`vm.rs`, `eval.rs`, `call.rs`,
+    `apply.rs`, `compile/`), Cranelift native-code emission and entry
+    (`native_jit/`), raw-socket/compression/libcurl I/O (`connections/`), and
+    fixed-width binary serialization (`serialize/`).
+  - `robigo-cli`: minimal entrypoint wiring into `robigo-rtapi::cli`.
+- **Unsafe by nature:**
+  - `robigo-heap`: owns the raw SEXP memory layout, allocator, generational
+    mark-sweep GC, and C shims. Rust's aliasing model does not describe memory
+    shared with C, so the heap follows the rules in `docs/g3.md` §3 and
+    `docs/core.md`.
+  - `robigo-rtapi`: `extern "C"` C API exports over raw SEXPs (except
+    `#[forbid(unsafe_code)] pub mod stats_kernels`). Exports that may collect
+    or exit enter through naked machine-entry stubs (`entry.rs`'s `entry!`,
+    per argument-count class) that hand the Rust body the C segment's exact
+    low end; hot accessors, variadic functions, and `R_UnwindProtect` live in
+    C (`src/api.c`) over robigo's generated layout header (`robigo_layout.h`),
+    so no Rust frame is ever in a C segment.
 
 Every `unsafe` block has a `// SAFETY:` comment giving the reason, not a
 restatement (`clippy::undocumented_unsafe_blocks`), and every `unsafe fn` a
 `# Safety` section giving its contract, so a block's reason can be "the
-caller's contract". A safe function must be safe to call from any safe code: if
-a caller has to know something for it to be sound, it is an `unsafe fn`.
-`Value::*_through_alias` is the example: `Rc` aliases see the write as C does,
-but a live reference into the object would dangle. In G3's crates the raw
-object handle, `robigo_heap::Sexp`, has a private field: safe code gets one
-only from the heap or a `Ref`. Two `unsafe` constructors make one from a
-word: `Sexp::from_ptr` for an object's address (read through only while the
-object is live), and `Sexp::from_word` for a word that is only compared,
-kept or stored where nothing reads it as an object (a primitive's or an
-external pointer's car). No safe public function of the runtime crates takes one
-(`scripts/check-sexp-safety.py`, run by `scripts/lint.sh`): each is an
-`unsafe fn`, or takes a `Ref`/`Root`.
+caller's contract". A safe function must be safe to call from any safe code:
+if a caller has to know something for it to be sound, it is an `unsafe fn`.
 
-Miri runs `value.rs`, `robigo-rtcore`'s tests (with the heap's allocation) and
-the heap's own layout and bitmap tests in CI. It cannot run the rest: FFI, assembly, the conservative stack scan.
+The raw object handle, `robigo_heap::Sexp`, has a private field: safe code
+gets one only from the heap or a `Ref`. Two `unsafe` constructors make one
+from a word: `Sexp::from_ptr` for an object's address (read through only
+while the object is live), and `Sexp::from_word` for a word that is only
+compared, kept or stored where nothing reads it as an object (a primitive's
+or an external pointer's car). No safe public function of the runtime crates
+takes a raw `Sexp` (`scripts/check-sexp-safety.py`, run by `scripts/lint.sh`):
+each is an `unsafe fn`, or takes a `Ref`/`Root`.
+
+Miri runs `robigo-rtcore`'s tests (with the heap's allocation) and
+`robigo-heap`'s layout and bitmap tests in CI. It cannot run the rest: FFI,
+assembly, and the conservative stack scan.
 
 ## Execution
 
-- **AST interpreter:** bootstrap, `eval` of arbitrary language objects,
-  and what the compiler hands back (`Op::Eval`).
-- **Register VM (default):** closures and loops compiled to bytecode with
-  guards against rebound functions, unboxed scalars, inline caches.
-- **Native code:** Cranelift for hot loops and for hot call trees of
-  closures that compute without touching anything outside (`jit/closure.rs`,
-  specialized on argument types); LLVM for the hottest code if it pays.
-  Loops deoptimize to the VM at op granularity; a call tree is abandoned and
-  replayed by the VM, which nothing can observe. Results, warnings and errors
-  are therefore always the VM's. On wasm32 the VM is the top tier.
-- **Non-local exits** are `Result<_, Flow>` inside robigo; at the C
-  boundary, trampolines translate between `Flow` and `Rf_error`/
-  `R_ContinueUnwind`/C++ exceptions.
+- **Single bytecode VM (`robigo-rt`, default):** one register/stack-hybrid
+  bytecode VM executes both uncompiled expressions (`Eval` profile, matching
+  GNU R's AST evaluator's exact semantics, reflection, and stack-balance
+  observables) and compiled closures/loops (`Bc` profile, matching GNU R's
+  `compiler` package and `BCODESXP` translation). A naive AST reference
+  evaluator (`ROBIGO_REF_EVAL=1`, `ref_eval.rs`) exists solely for
+  differential verification.
+- **Tier 1 Cranelift JIT (`crates/robigo-rt/src/native_jit/`):** compiles hot
+  scalar/vector loops (`loops.rs`) and hot closure call trees (`closures.rs`,
+  specialized on argument types) to native machine code once their counters
+  trip. Native code deoptimizes back to the VM on any slow path (overflow,
+  NA condition, out-of-range index, guard failure, reflection), so results,
+  warnings, and errors are always the VM's. `ROBIGO_JIT=0` disables native
+  code. On `wasm32` (G5), the VM is the top tier.
+- **Optimizing tier (G8):** whole-closure speculative optimizing JIT,
+  contextual dispatch, LLVM where measured to pay, spare-core parallelism,
+  and `ry` static type hints only if G8 JIT rejection data meets `#286`'s
+  reopen condition (`docs/ry-integration.md`, `docs/design.md` §5.6 G8).
+- **Non-local exits:** `RResult` (a zero-sized error token backed by the
+  isolate's pending-exit stack) inside Rust; at the C boundary, trampolines
+  translate between `RResult` and `Rf_error` / `R_ContinueUnwind` / C++
+  exceptions (`docs/g3.md` §6.5).
 
 ## Numerics
 
@@ -224,51 +253,37 @@ One seam for every operation whose result depends on the numeric mode
 power-of-ten scaling, long-double nmath sites): *exact* (x87 long double
 on x86_64, software 80-bit elsewhere; never a silent `f64` fallback) or
 *fast* (`f64`, SIMD, reassociation). The mode is a runtime setting and
-part of the compiled-code cache key. Lives in `robigo-numerics`.
+part of the compiled-code cache key.
 
-`Interp::numerics` owns the mode for each interpreter. It starts in exact
-mode unless `ROBIGO_NUMERICS=fast` is set when that interpreter is created;
-unset, `exact`, and unrecognized values select exact. Embedders can set the
-field directly. The environment is read once, never inside a kernel.
-
-`robigo_numerics::policy::Accumulator` supplies the reduction kernels for
-`LDouble` and `f64`. Callers match the mode at operation entry, then run the
-same generic algorithm with a statically selected accumulator. Exact state
-stays in `LDouble` across chunks, missing-value runs, and matrix columns,
-with conversion to `f64` only at the original GNU R conversion sites. Fast
-reductions use four lanes that LLVM can vectorize; prefix scans remain
-sequential. There is no per-element mode branch. Current coverage is
-`sum`, `prod`, `mean`, `cumsum`, `cumprod`, column and row sums and means,
-and the Rust covariance/correlation routines. Other numeric sites listed
-above still use their existing exact implementations.
-
-Fast mode uses binary64's exponent range, so cancellation, overflow,
-underflow, infinities, NaN payloads, and signed zero can differ as well as
-rounding. Operation-specific error bounds and their finite-input conditions
-are in `crates/robigo-numerics/src/policy.rs`; generated tests check those
-bounds against exact kernels. `scripts/ldouble-callgrind.sh` measures each
-kernel's instructions and wall time. The VM and JIT currently call these
-builtins at runtime and do not specialize them by mode. Future compiled
-kernels must include `NumericPolicy` in their cache key.
+`robigo_numerics::policy::NumericPolicy` and `Accumulator` already exist in
+`robigo-numerics` (`crates/robigo-numerics/src/policy.rs`), supplying generic
+`LDouble` and 4-lane vectorizable `f64` reduction kernels (`sum`, `prod`,
+`mean`, `cumsum`, `cumprod`, column/row sums and means, covariance/correlation)
+with generated tolerance tests against exact kernels. Wiring `NumericPolicy`
+through `OwnedIsolate`, `robigo-rt`, `robigo-rtbuiltins`, and JIT cache keys —
+alongside `aarch64` and `wasm32` CI gates — is **G5** (`docs/design.md` §5.6);
+per-isolate runtime state (F8) already landed in G3.
 
 ## Text
 
 Number formatting (`formatReal`, `scientific`, `encodeReal`), `sprintf`,
 `formatC`, regular expressions (POSIX ERE via a DFA, PCRE-compatible
 engine for `perl = TRUE`), encodings (UTF-8, Latin-1, bytes) and
-collation. Pure functions over bytes and numbers, verified against GNU R
-on generated inputs; moves to `robigo-text`. Collation is ICU's root
+collation. Pure functions over bytes and numbers in `robigo-text`
+(`#![forbid(unsafe_code)]`), verified against GNU R 4.6.2 on generated
+inputs (`crates/robigo-text/oracle/record.sh`). Collation is ICU's root
 collator, the one GNU R opens in `C.UTF-8`, through ICU4X over the oracle's
-ICU 76.1 data (`robigo_text::collate`, data in `robigo-collate-data`): no
-libicu, no port of ICU. `robigo-text` takes the
-locale as a value (`Locale`: UTF-8 or C) and the CHARSXP's bytes and
-mark as a `Str`; its expected values are recorded from GNU R 4.6.2 by
-`crates/robigo-text/oracle/record.sh`.
+ICU 76.1 data (`robigo_text::collate`, baked data in `robigo-collate-data`):
+no `libicu`, no port of ICU. `robigo-text` takes the locale as a value
+(`Locale`: UTF-8 or C) and the `CHARSXP`'s bytes and mark as a `Str`.
 
 ## Interop and embedding
 
-- C: the `libR.so` ABI, both directions (packages call robigo; hosts embed
-  robigo like `libR`).
-- Zero-copy buffers: foreign vector storage for Arrow, NumPy, Polars.
-- A Rust embedding API over `robigo-core` with explicit ownership.
-- WebAssembly: `wasm32` build without the JIT.
+- **C API:** source-compatible GNU R 4.6.2 C API exported by `robigo-rtapi`
+  (`robigo CMD INSTALL`, `dyn.load`); `libR.so` host embedding (`reticulate`,
+  `rpy2`) is scoped in G6.
+- **Zero-copy buffers:** `EXTDATA` foreign vector storage and ALTREP classes
+  for Arrow, NumPy, Polars.
+- **Rust embedding:** `OwnedIsolate` and `Cx` in `robigo-rtcore` with
+  explicit ownership and multiple isolates per process.
+- **WebAssembly:** `wasm32` build without Cranelift/x87 (G5).
