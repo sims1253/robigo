@@ -604,9 +604,10 @@ why). `install --sweep` builds robigo's library of it, loads each package in
 a process of its own, and ranks the causes (`install-failed`, `timeout`,
 `dependency-failed`, `load-error`, `crash`, `load-timeout`) by the packages
 each blocks, transitively. Loaded is not passing: a package passes when its
-tests match GNU R's. `nightly.yml`'s `load-sweep` job runs it on main's CI
-binary of the nightly's commit and publishes the ranked list (artifact
-`load-sweep`, a line per cause in the job summary).
+tests match GNU R's. `packages.yml`'s `sweep` job runs it nightly on the
+binary the suite measures (the newest main commit whose CI finished) and
+publishes the ranked list (artifact `load-sweep`, a line per cause in the
+job summary).
 
 A package robigo cannot install is never unscored: GNU R has it. Its
 blocks count as not run, with the install's cause; a smoke case that needs

@@ -4,7 +4,8 @@
 # gate merges. The nightly builds robigo's library of the pinned tree from
 # nothing (`library`: every package installed with `robigo CMD INSTALL`,
 # loaded, and the causes of what fails ranked), then the shards run the
-# suites on it. Pull requests run the smoke tier and the ratcheted blocks
+# suites on it; `sweep` installs and loads a wider list for triage (#201).
+# Pull requests run the smoke tier and the ratcheted blocks
 # in ci.yml's package-gate; a manual run can spot-check a few packages.
 name: packages
 
@@ -163,6 +164,61 @@ jobs:
         with:
           mode: save
           fresh: "true"
+
+  # #201: the load sweep, triage rather than a score. robigo installs the
+  # most depended-on CRAN packages and their dependencies from source
+  # (tests/packages/sweep.tsv, all of which GNU R installs and loads), loads
+  # each installed one in a process of its own, and ranks the causes of what
+  # fails by the packages each blocks, through their dependents: which fix
+  # unlocks the most (artifact `load-sweep`, a line per cause in the
+  # summary). The binary and commit are `binary`'s, as for the suite: the
+  # newest main commit whose CI finished, so a commit still in CI is swept
+  # the next night, not skipped.
+  sweep:
+    needs: [binary, unit]
+    if: ${{ needs.binary.outputs.full == 'true' }}
+    timeout-minutes: 240
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.binary.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --security-opt seccomp=unconfined
+    env:
+      ROBIGO_PKG_ORACLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.binary.outputs.sha }}
+      - uses: ./.github/actions/setup
+        with:
+          rust: "false"
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+          run-id: ${{ needs.binary.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/robigo-packages/src
+          key: load-sweep-src-${{ hashFiles('tests/packages/sweep.tsv') }}
+      - name: Install, load and rank
+        run: |
+          mkdir -p out
+          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --sweep \
+            --out out/load-sweep.json | tee out/load-sweep.txt
+          { echo '### Load sweep'; echo; echo '```'; cat out/load-sweep.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: load-sweep
+          path: out
+          if-no-files-found: ignore
 
   measure:
     needs: [binary, unit, library]
