@@ -328,7 +328,8 @@ def snapshot(group="cran"):
 # `packages`: the suite's Dockerfile and packages on the GNU R 4.6.2 oracle).
 IMAGE_INPUTS = (SUITE_DOCKERFILE, os.path.join(DIR, "apt.txt"),
                 os.path.join(ROOT, ".github/ci-image/oracle.Dockerfile"),
-                os.path.join(ROOT, ".github/ci-image/oracle-apt.txt"), os.path.join(ROOT, "scripts/oracle-pins.sh"))
+                os.path.join(ROOT, ".github/ci-image/oracle-apt.txt"), os.path.join(ROOT, "scripts/oracle-pins.sh"),
+                os.path.join(ROOT, "scripts/oracle-versions"), os.path.join(ROOT, "scripts/r-tarballs.sha256"))
 
 
 def engine(name):
@@ -626,11 +627,18 @@ def source_dir(name, row=None):
         tar = pkglib.fetch(tarball_url(name, version), os.path.join(CACHE, "src", f"{name}_{version}.tar.gz"),
                            digest)
         tmp = tempfile.mkdtemp(dir=CACHE)
-        with tarfile.open(tar) as t:
-            t.extractall(tmp, filter="data")
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        os.replace(os.path.join(tmp, name), dest)
-        shutil.rmtree(tmp)
+        try:
+            with tarfile.open(tar) as t:
+                t.extractall(tmp, filter="data")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.replace(os.path.join(tmp, name), dest)
+            except OSError:
+                # another process extracted it first: its tree is the same
+                if not os.path.isdir(dest):
+                    raise
+        finally:
+            shutil.rmtree(tmp)
     return dest
 
 
@@ -994,13 +1002,6 @@ def expected_path(pkg, group="cran"):
     return os.path.join(expected_dir(group), f"{pkg}.jsonl.gz")
 
 
-def own_row(row):
-    """An own-selection row enriched with its pinned version for reporting."""
-    r = dict(row)
-    pin = own_pins().get(row["package"])
-    if pin and "version" not in r:
-        r["version"] = pin["version"]
-    return r
 
 
 def cmd_record(a):
@@ -1238,9 +1239,6 @@ def cmd_run(a):
     result = {"kind": kind, "snapshot": snapshot(group), "lock": lock_id(group), "canary": canary, "valid": valid,
               "shard": [i, n], "selection": len(sel), "ratchet_only": ratchet_only, "library": built.key,
               "pkgs": {}, "causes": {}, "regressions": []}
-    if group == "own":
-        result["excluded"] = {k: v.get("reason_excluded", "") for k, v in own_selection(all_rows=True).items()
-                              if v.get("reason_excluded")}
     for pkg in names:
         exp, exp_files = read_expected(pkg, group)
         limits = {f: d["seconds"] for f, d in exp_files.items()}
@@ -1289,9 +1287,8 @@ def cmd_run(a):
         json.dump(result, f, indent=1, sort_keys=True)
     hand_back(a.out, passing_dir(group), CACHE)
     total = [sum(p[k] for p in result["pkgs"].values()) for k in ("m", "n")]
-    label = "own packages" if group == "own" else "packages"
     print(f"{total[0]:,} of {total[1]:,} blocks match GNU R; "
-          f"{sum(p['green'] for p in result['pkgs'].values())} of {len(result['pkgs'])} {label} green")
+          f"{sum(p['green'] for p in result['pkgs'].values())} of {len(result['pkgs'])} packages green")
     for b in result["regressions"][:50]:
         print(f"REGRESSED {b}")
     sys.exit(1 if result["regressions"] or not valid else 0)

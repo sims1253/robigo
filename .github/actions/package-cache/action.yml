@@ -9,7 +9,8 @@
 # Entries are saved under the key plus the run (`<key>-<run id>-<attempt>`)
 # and restored by prefix, newest first: the nightly's library, built from
 # nothing, replaces older builds of the same key for everyone, which bounds
-# how far a cached library can drift from the runtime's behaviour. Use
+# how far a cached library can drift from the runtime's behaviour; its
+# shards restore the very entry it saved (output `saved`, input `exact`). Use
 # `restore` before the suite runs and `save` as the job's last step. Only
 # main saves, once per key, and `fresh` saves (the nightly's `library` job):
 # a pull request's entry is readable by that pull request alone, and those
@@ -23,12 +24,19 @@ inputs:
   engine:
     description: robigo or gnur
     default: robigo
+  robigo:
+    description: (restore) the robigo executable, whose exported symbols are part of the key
+    default: dist/robigo
   fresh:
     description: (save) the library was built from nothing; save it whatever the cache holds
     default: "false"
-  this-run:
-    description: (restore) fail unless the library is the one this run's `fresh` save stored
-    default: "false"
+  exact:
+    description: (restore) the entry to restore, a `saved` output; anything else fails
+    default: ""
+outputs:
+  saved:
+    description: (save) the key the library was saved under, if it was
+    value: ${{ steps.save.outputs.saved }}
 runs:
   using: composite
   steps:
@@ -39,8 +47,10 @@ runs:
       env:
         ENGINE: ${{ inputs.engine }}
         MODE: ${{ inputs.mode }}
+        ROBIGO_BIN: ${{ inputs.robigo }}
       run: |
         if [ "$MODE" = restore ]; then
+          export ROBIGO="$PWD/$ROBIGO_BIN"
           key=$(python3 scripts/package-suite.py key --engine "$ENGINE")
           echo "ROBIGO_PKG_LIB_KEY=$key" >> "$GITHUB_ENV"
           echo "library key: $key"
@@ -56,29 +66,43 @@ runs:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
-        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}
-        restore-keys: |
-          package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-
-          package-lib-${{ steps.key.outputs.key }}-
+        key: ${{ inputs.exact || format('package-lib-{0}-', steps.key.outputs.key) }}
+        restore-keys: ${{ inputs.exact == '' && format('package-lib-{0}-', steps.key.outputs.key) || '' }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:
         MATCHED: ${{ steps.lib.outputs.cache-matched-key }}
-        THIS_RUN: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-
-        REQUIRE: ${{ inputs.this-run }}
+        EXACT: ${{ inputs.exact }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
-        if [ "$REQUIRE" = true ] && [ "${MATCHED#"$THIS_RUN"}" = "$MATCHED" ]; then
-          echo "no library saved by this run ($THIS_RUN*)" >&2
+        if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
+          echo "the library $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
         hit=false
         if [ -n "$MATCHED" ]; then hit=true; fi
         echo "ROBIGO_PKG_CACHE_HIT=$hit" >> "$GITHUB_ENV"
     - if: inputs.mode == 'save' && steps.key.outputs.key != '' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
+      id: cache-save
       uses: actions/cache/save@v6
       with:
         path: |
           ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
           ~/.cache/robigo-packages/src
         key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+    # (cache/save only warns when it cannot save: look the entry up)
+    - if: steps.cache-save.outcome == 'success'
+      id: check
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/src
+        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        lookup-only: true
+    - if: inputs.mode == 'save'
+      id: save
+      shell: bash
+      env:
+        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-lib-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
+      run: echo "saved=$SAVED" >> "$GITHUB_OUTPUT"

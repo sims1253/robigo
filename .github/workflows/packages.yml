@@ -123,6 +123,8 @@ jobs:
     needs: [binary, unit]
     if: ${{ needs.binary.outputs.full == 'true' }}
     timeout-minutes: 330
+    outputs:
+      saved: ${{ steps.save.outputs.saved }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.binary.outputs.image }}
@@ -163,7 +165,8 @@ jobs:
           path: out
           if-no-files-found: ignore
       # under this run: the shards take exactly this library
-      - uses: ./.github/actions/package-cache
+      - id: save
+        uses: ./.github/actions/package-cache
         with:
           mode: save
           fresh: "true"
@@ -210,7 +213,7 @@ jobs:
       - uses: ./.github/actions/package-cache
         with:
           mode: restore
-          this-run: ${{ needs.binary.outputs.full }}
+          exact: ${{ needs.binary.outputs.full == 'true' && (needs.library.outputs.saved || 'not-saved') || '' }}
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
