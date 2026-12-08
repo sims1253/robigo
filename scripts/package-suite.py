@@ -101,7 +101,7 @@ LEAVE = {"downloads": 810_000, "used_by": 450}
 # run skips: over a quarter of all blocks. The memory cap and time limits are
 # part of the metric: changing them changes what gets scored.
 ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "NOT_CRAN": "true", "CI": "true",
-       "TESTTHAT_PARALLEL": "false", "TESTTHAT_CPUS": "1", "R_LIBS_USER": "", "R_LIBS_SITE": ""}
+       "TESTTHAT_PARALLEL": "false", "TESTTHAT_CPUS": "1", "R_LIBS_USER": "NULL", "R_LIBS_SITE": "NULL"}
 MEMORY_CAP = 3 << 30
 MIN_FILE_LIMIT = 60
 FILE_LIMIT_FACTOR = 20
@@ -567,45 +567,42 @@ def cmd_lock(a):
                '# so that tests run instead of skipping for lack of a package.\n'
                f'[project]\nname = "robigo-package-suite"\nr_version = "4.6"\n'
                f'repositories = [{{ alias = "ppm", url = "{url}" }}]\ndependencies = [\n{deps},\n]\n')
-    # resolved in a workspace of its own (rv resolves for the R on PATH, the
-    # image's 4.6.2): the pins change only once resolution succeeded
+    # resolved and checksummed in a workspace of its own (rv resolves for the
+    # R on PATH, the image's 4.6.2): the pins change only once all of it
+    # succeeded
     with tempfile.TemporaryDirectory(prefix="package-suite-lock") as work:
         with open(os.path.join(work, "rproject.toml"), "w") as f:
             f.write(project)
         subprocess.run(["rv", "plan"], cwd=work, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["rv", "sync"], cwd=work, check=True, stdout=subprocess.DEVNULL,
                        env=dict(os.environ, RV_CACHE_DIR=os.path.join(CACHE, "rv")))
-        shutil.copy(os.path.join(work, "rv.lock"), LOCK)
-    with open(PROJECT, "w") as f:
-        f.write(project)
-    write_sources()
+        write_sources(os.path.join(work, "rv.lock"), os.path.join(work, "sources.tsv"), a.snapshot)
+        for name, dest in (("rproject.toml", PROJECT), ("rv.lock", LOCK), ("sources.tsv", SOURCES)):
+            shutil.copy(os.path.join(work, name), dest)
     hand_back(CACHE, PROJECT, LOCK, SOURCES)
     print(f"{len(locked()['packages'])} packages locked at snapshot {a.snapshot}")
 
 
-def write_sources():
-    """sources.tsv: every locked package's source tarball at the snapshot,
-    with its sha256. Both libraries are built from these (rv.lock carries no
-    checksums), and the selection's tests are read from them."""
-    versions = {p["name"]: p["version"] for p in locked()["packages"]}
-    with open(SOURCES, "w") as f:
+def write_sources(lock, out, snap):
+    """sources.tsv (`out`): every package of `lock`'s source tarball at the
+    snapshot `snap`, with its sha256. Both libraries are built from these
+    (rv.lock carries no checksums), and the selection's tests are read from
+    them."""
+    with open(lock, "rb") as f:
+        versions = {p["name"]: p["version"] for p in tomllib.load(f)["packages"]}
+    with open(out, "w") as f:
         f.write("# Source tarballs of the locked packages at the snapshot, with their sha256:\n"
                 "# what GNU R's and robigo's libraries are built from (rv.lock carries no\n"
                 "# checksums). Written by `scripts/package-suite.py lock`.\n")
         for name in sorted(versions, key=str.lower):
-            tar = source_tarball(name, versions[name])
+            tar = os.path.join(CACHE, "src", f"{name}_{versions[name]}.tar.gz")
+            if not os.path.exists(tar):
+                fetch(f"{PPM}/{snap}/src/contrib/{name}_{versions[name]}.tar.gz", tar)
             f.write(f"{name}\t{versions[name]}\t{file_sha(tar)}\n")
 
 
 def tarball_url(name, version):
     return f"{PPM}/{snapshot()}/src/contrib/{name}_{version}.tar.gz"
-
-
-def source_tarball(name, version):
-    dest = os.path.join(CACHE, "src", f"{name}_{version}.tar.gz")
-    if not os.path.exists(dest):
-        fetch(tarball_url(name, version), dest)
-    return dest
 
 
 def sources():

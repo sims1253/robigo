@@ -20,8 +20,7 @@ oracle's definition, for robigo the R_HOME tree's headers, export list,
 recipe (`RECIPE`). A tree that changes
 none of them reuses the library; anything that does gets a new one. Every
 outcome is final for its key: an install that failed is not retried (the
-same inputs fail the same way) unless `build(retry=True)`, except a failed
-download, which says nothing about the package; a fresh build
+same inputs fail the same way), except a failed download, which says nothing about the package; a fresh build
 (`fresh=True`) starts from nothing, as the nightly does.
 
 Outcomes (`.pkglib/outcomes.json` in the library, written after every
@@ -54,14 +53,17 @@ HARD = ("Depends", "Imports", "LinkingTo")
 INSTALL_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_INSTALL_TIMEOUT", 3600))
 LOAD_LIMIT = int(os.environ.get("ROBIGO_PKGLIB_LOAD_TIMEOUT", 120))
 # The environment of every install and load, GNU R's and robigo's alike.
-ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "R_LIBS_USER": "", "R_LIBS_SITE": "",
+# No user or site library: R's Renviron replaces an empty R_LIBS_USER or
+# R_LIBS_SITE with the default paths, a directory that does not exist
+# (`NULL`) drops them.
+ENV = {"LANGUAGE": "en", "LC_ALL": "C.UTF-8", "TZ": "UTC", "R_LIBS_USER": "NULL", "R_LIBS_SITE": "NULL",
        "NOT_CRAN": "true"}
 FAILED = ("install-failed", "timeout", "dependency-failed")
 # The install recipe: the command, ENV and the order Library.build runs
 # installs in. Part of every library's key; bump it when any of them changes
 # (an edit elsewhere in this file, such as the cause normalizer, rebuilds
 # nothing).
-RECIPE = 1
+RECIPE = 2
 
 
 class Pin:
@@ -384,7 +386,7 @@ class Library:
         env.pop("R_HOME", None)
         return env
 
-    def build(self, names=None, jobs=1, fresh=False, retry=False, progress=print):
+    def build(self, names=None, jobs=1, fresh=False, progress=print):
         """Install `names` (default every pin) and their dependencies; returns
         {package: outcome} for the closure. Up to `jobs` installs at once,
         each as soon as its dependencies are in."""
@@ -392,9 +394,9 @@ class Library:
         # one build of a library at a time, across processes
         with open(self.path + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return self._build(names, jobs, fresh, retry, progress)
+            return self._build(names, jobs, fresh, progress)
 
-    def _build(self, names, jobs, fresh, retry, progress):
+    def _build(self, names, jobs, fresh, progress):
         import shutil
         if fresh and os.path.isdir(self.path):
             shutil.rmtree(self.path)
@@ -409,7 +411,7 @@ class Library:
         # (a download that failed says nothing about the package: never final)
         done = {n: have[n] for n in order if n in have and
                 (have[n]["state"] == "installed" or
-                 (not retry and have[n]["state"] in FAILED and not (have[n]["cause"] or "").startswith("fetch:")))
+                 (have[n]["state"] in FAILED and not (have[n]["cause"] or "").startswith("fetch:")))
                 and have[n].get("version") == self.pins[n].version}
         todo = [n for n in order if n not in done]
         if todo:

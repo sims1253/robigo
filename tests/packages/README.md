@@ -90,8 +90,8 @@ scripts/package-suite.py run --update
 
 Run the old and the new snapshot on the same robigo commit and put both
 numbers in the pull request, so that the step on the chart is explained.
-Delete `passing/` before the `--update`: its block ids are hashes of the
-old tests. This is the one case where markers go away.
+Markers of blocks the new recording no longer has are reported as from
+another snapshot and cannot regress.
 
 ## Libraries
 

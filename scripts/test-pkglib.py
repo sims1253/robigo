@@ -114,10 +114,8 @@ class Build(Fixture):
         self.assertEqual(again.path, lib.path)
         again.build(progress=lambda m: None)
         self.assertEqual(sorted(self.installs()), ["a", "b"], "nothing rebuilt or retried")
-        again.build(retry=True, progress=lambda m: None)
-        self.assertEqual(sorted(self.installs()), ["a", "b", "b"], "retry tries the failure only")
         again.build(fresh=True, progress=lambda m: None)
-        self.assertEqual(len(self.installs()), 5, "fresh rebuilds everything")
+        self.assertEqual(len(self.installs()), 4, "fresh rebuilds everything")
 
     def test_the_key_follows_the_engine_inputs_and_the_pins(self):
         a = self.pkg("a")

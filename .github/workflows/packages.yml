@@ -166,7 +166,7 @@ jobs:
 
   measure:
     needs: [binary, unit, library]
-    if: ${{ !cancelled() && needs.unit.result == 'success' && needs.library.result != 'failure' }}
+    if: ${{ !cancelled() && needs.binary.result == 'success' && needs.unit.result == 'success' && needs.library.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix:
