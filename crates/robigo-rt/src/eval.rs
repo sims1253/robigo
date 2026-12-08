@@ -529,15 +529,13 @@ pub fn bc_tick_backjmp(
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
-    // Branchless mask from `jit_state` (`BACKJMP_DEFAULT = 0`, `BACKJMP_HOT = 1`,
-    // `BACKJMP_REJECTED = 2`):
-    // - DEFAULT  -> `native_loop_mask()` (`(1 << k) - 1`, `k <= 10`)
-    // - HOT      -> `0` (always enter slow path)
-    // - REJECTED -> `1023` (poll every 1024 ticks, never probe JIT)
+    // `jit_state` encodes the non-default mask directly in its low 10 bits:
+    // - `BACKJMP_DEFAULT` (0)     -> `native_loop_mask()` (`(1 << k) - 1`, `k <= 10`)
+    // - `BACKJMP_HOT` (2048)      -> `0` (always enter slow path)
+    // - `BACKJMP_REJECTED` (1023) -> `1023` (poll every 1024 ticks, skip JIT)
     // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
     // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
-    let st = jit_state as i32;
-    let mask = (cx.native_loop_mask() | ((st >> 1) * 1023)) & -((st & 1) ^ 1);
+    let mask = if jit_state == crate::ir::BACKJMP_DEFAULT { cx.native_loop_mask() } else { (jit_state & 1023) as i32 };
     if (c & mask) == 0 {
         return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, jit_state)?, true));
     }
