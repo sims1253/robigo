@@ -170,6 +170,8 @@ def main():
     if not a.no_suites:
         work += [(n, [("bench.R", text)], k) for n, _, text, k in programs(conf(), a.suite, a.filter)]
     if a.keep:
+        # valgrind runs in each workload's temporary directory
+        a.keep = os.path.abspath(a.keep)
         os.makedirs(a.keep, exist_ok=True)
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
