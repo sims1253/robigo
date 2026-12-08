@@ -1222,7 +1222,9 @@ pub fn do_capabilities(
         (b"profmem", false),
         (b"cairo", has_cairo),
         (b"ICU", true),
-        (b"long.double", cfg!(target_arch = "x86_64")),
+        // R: platform.c:do_capabilities, sizeof(LDOUBLE) > sizeof(double):
+        // robigo's long double is the x87 format on every target (LDouble).
+        (b"long.double", true),
         (b"libcurl", true),
     ];
     let vals: Vec<robigo_rtcore::Lgl> = caps.iter().map(|&(_, v)| robigo_rtcore::Lgl(v as i32)).collect();
