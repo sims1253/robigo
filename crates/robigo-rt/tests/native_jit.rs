@@ -56,7 +56,7 @@ fn compiled_code_keys_on_the_numeric_policy() {
     assert!(exact >= 1);
     assert_eq!(s.val("f(100L)"), real(2525.0));
     assert_eq!(compiled(&mut s), exact, "reused under the same policy");
-    s.cx().set_numeric_policy(Fast);
+    s.cx().switch_numeric_policy_for_tests(Fast);
     assert_eq!(s.val("f(100L)"), real(2525.0));
     let fast = compiled(&mut s);
     assert!(fast > exact, "exact's code ran under fast");
@@ -64,7 +64,7 @@ fn compiled_code_keys_on_the_numeric_policy() {
     assert_eq!(s.val("f(100L)"), real(2525.0));
     assert_eq!(compiled(&mut s), fast, "reused under the same policy");
     assert!(entries(&mut s) > e, "fast's code ran");
-    s.cx().set_numeric_policy(Exact);
+    s.cx().switch_numeric_policy_for_tests(Exact);
     assert_eq!(s.val("f(100L)"), real(2525.0));
     assert_eq!(compiled(&mut s), fast, "exact's code again, not fast's and not a new compile");
 }
