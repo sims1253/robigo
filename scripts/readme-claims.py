@@ -59,7 +59,7 @@ def measure_ratchet_total():
 def measure_names_total():
     """Count GNU R 4.6.2 names.c entries in scripts/names-4.6.2.tsv."""
     tsv = ROOT / "scripts" / "names-4.6.2.tsv"
-    n = sum(1 for line in tsv.read_text().splitlines() if line.strip())
+    n = sum(1 for line in tsv.read_text(encoding="utf-8").splitlines() if line.strip())
     if n == 0:
         raise ValueError(f"positive control failed: {tsv} is empty")
     return n
@@ -71,7 +71,16 @@ def measure_baseline_builtins():
     against the live binary."""
     total = measure_names_total()
     baseline = ROOT / "scripts" / "builtin-coverage.baseline"
-    missing = sum(1 for line in baseline.read_text().splitlines() if line.startswith("missing "))
+    lines = [
+        line for line in baseline.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    unknown = [line for line in lines if not line.startswith(("missing ", "kind ", "gap "))]
+    if unknown:
+        raise ValueError(
+            f"positive control failed: unrecognized builtin-coverage.baseline lines: {unknown[:3]}"
+        )
+    missing = sum(1 for line in lines if line.startswith("missing "))
     have = total - missing
     if have <= 0:
         raise ValueError(f"positive control failed: baseline reports {have}/{total} builtins")

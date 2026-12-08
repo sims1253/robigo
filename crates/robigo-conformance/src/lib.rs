@@ -654,18 +654,11 @@ pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// The command that runs `script` with `bin` as GNU R was recorded: base
-/// packages only, `LANGUAGE=en`, `C.UTF-8`, UTC, in the script's directory.
-/// A `.tzdir` sidecar names a directory relative to the script, which also
-/// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
-/// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
-/// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
-/// so too).
 /// Ambient R start-up variables cleared before every conformance run and every
 /// host-oracle recording (`scripts/regen-expected.sh` keeps the same list,
 /// verified by `scripts/test-rt-ci.py`). A step or test that wants one of
-/// these variables (e.g. `R_ENABLE_JIT=0` in `rt_conformance_nojit`) sets it
-/// explicitly after calling [`command`].
+/// these variables (e.g. `R_ENABLE_JIT=0`) sets it explicitly after calling
+/// [`command`].
 pub const STARTUP_VARS: &[&str] = &[
     "R_HOME",
     "R_ENVIRON",
@@ -697,6 +690,13 @@ pub const STARTUP_VARS: &[&str] = &[
     "R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR",
 ];
 
+/// The command that runs `script` with `bin` as GNU R was recorded: base
+/// packages only, `LANGUAGE=en`, `C.UTF-8`, UTC, in the script's directory.
+/// A `.tzdir` sidecar names a directory relative to the script, which also
+/// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
+/// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
+/// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
+/// so too).
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
     command.arg("--vanilla").arg(script);

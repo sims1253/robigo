@@ -398,10 +398,18 @@ pub(crate) fn count_unrouted(cx: &Cx, site: &'static str) {
 pub(crate) fn script_arg() -> std::ffi::OsString {
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
-        if a == "--" {
+        let b = a.as_encoded_bytes();
+        if b == b"--args" {
+            return std::ffi::OsString::new();
+        }
+        if b == b"-e" || b == b"-f" {
+            let _ = args.next();
+            continue;
+        }
+        if b == b"--" {
             return args.next().unwrap_or_default();
         }
-        if !a.as_encoded_bytes().starts_with(b"-") {
+        if !b.starts_with(b"-") {
             return a;
         }
     }
