@@ -233,9 +233,17 @@ pub(crate) enum Routed {
 /// defer_force`]) is forced when it is a lazy-load fetch
 /// ([`crate::purity::lazy_load_fetch`]) whose read runs no R code
 /// ([`crate::purity::fetch_runs_code`]); any other hands off.
-fn attempt_routed(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
+fn attempt_routed(cx: &mut Cx, f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
+    attempt_routed_with(cx, true, f)
+}
+
+fn attempt_routed_with(
+    cx: &mut Cx,
+    allow_r_code: bool,
+    mut f: impl FnMut(&Cx) -> Result<Sexp, Need>,
+) -> RResult<Routed> {
     let mut round = crate::fold::Round::default();
-    let r = attempt_routed_rounds(cx, &mut round, &mut f);
+    let r = attempt_routed_rounds(cx, &mut round, allow_r_code, &mut f);
     round.release(cx);
     r
 }
@@ -243,6 +251,7 @@ fn attempt_routed(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> 
 fn attempt_routed_rounds(
     cx: &mut Cx,
     round: &mut crate::fold::Round,
+    allow_r_code: bool,
     f: &mut impl FnMut(&Cx) -> Result<Sexp, Need>,
 ) -> RResult<Routed> {
     use crate::purity::Reason;
@@ -263,6 +272,7 @@ fn attempt_routed_rounds(
             Ok(code) if ok && forces.is_empty() => return Ok(Routed::Code(code)),
             Err(Need::Handoff(why)) if ok => return Ok(Routed::Handoff(why)),
             Err(Need::Fail | Need::Malformed) if ok => return Ok(Routed::Handoff(Reason::Stop)),
+            Err(Need::Force(_)) if !allow_r_code => return Ok(Routed::Handoff(Reason::Force)),
             Err(Need::Force(p)) => {
                 // SAFETY: the try's promise, live: nothing allocated since.
                 if unsafe { crate::purity::lazy_load_fetch(cx, prims::state(cx), p) } {
@@ -272,6 +282,13 @@ fn attempt_routed_rounds(
                 }
             }
             _ => {}
+        }
+        // Pre-context first-call compiles (#1110) must never enter the R
+        // evaluator (constant folds) or force lazy-load promises (whose
+        // envhook may run R code): defer those to `check_in_call`, where the
+        // callee's context exists and `R_jit_enabled` is 0.
+        if !allow_r_code {
+            return Ok(Routed::Handoff(Reason::Force));
         }
         retried = None;
         // SAFETY: the try's promises, live: nothing allocated since. Rooting
@@ -528,7 +545,18 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
 /// one cmp.R would not catch either (an exit of a lazy-load fetch).
 // R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
 pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
-    attempt_routed(cx, |cx| {
+    compile_closure_routed_inner(cx, op, true)
+}
+
+/// Like [`compile_closure_routed`], but refuses to force any promise or run
+/// any constant-fold evaluation in R (`allow_r_code = false`), for pre-context
+/// first-call JIT compilation (#1110).
+pub(crate) fn compile_closure_routed_no_r_code(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
+    compile_closure_routed_inner(cx, op, false)
+}
+
+fn compile_closure_routed_inner(cx: &mut Cx, op: Root<'_>, allow_r_code: bool) -> RResult<Routed> {
+    attempt_routed_with(cx, allow_r_code, |cx| {
         let f = op.bind(cx).sexp();
         let st = prims::state(cx);
         st.compile_warnings.clear();

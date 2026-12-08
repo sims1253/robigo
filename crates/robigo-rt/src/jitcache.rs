@@ -318,7 +318,7 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
             Hit::None => {}
         }
     }
-    match crate::compile::compile_closure_routed(cx, op)? {
+    match crate::compile::compile_closure_routed_no_r_code(cx, op)? {
         crate::compile::Routed::Code(code) => {
             jit::count_pure(cx, true);
             // SAFETY: a rooted closure; a fresh code object, kept by the
