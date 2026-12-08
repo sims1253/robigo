@@ -222,6 +222,8 @@ impl<E> ByteFeeder<'_, E> {
         let mut tok = vec![quote];
         let mut has_nul = false;
         let mut has_unicode_esc = false;
+        let mut has_escape = false;
+        let mut closed = false;
         loop {
             let Some(b) = self.getc_byte()? else {
                 break;
@@ -246,9 +248,11 @@ impl<E> ByteFeeder<'_, E> {
                 {
                     return Ok(self.invalid_tok(start, true));
                 }
+                closed = true;
                 break;
             }
             if b == b'\\' {
+                has_escape = true;
                 let Some(esc) = self.getc_byte()? else {
                     break;
                 };
@@ -351,6 +355,16 @@ impl<E> ByteFeeder<'_, E> {
                     _ => return Ok(self.invalid_tok(start, true)),
                 }
             }
+        }
+        if closed && !has_escape && !has_nul {
+            let span = Span::new(start, self.cur_offset());
+            let inner = tok[1..tok.len() - 1].to_vec();
+            let t = if quote == b'`' {
+                Tok::Sym(crate::lexer::SymStr::Own(inner))
+            } else {
+                Tok::Str(crate::lexer::StrTok::own(inner, false))
+            };
+            return Ok(Token { tok: t, span });
         }
         self.lex_single(arena, &tok, start)
     }
@@ -696,6 +710,32 @@ impl<E> ByteFeeder<'_, E> {
         }
         if tok.len() >= MAX_YYTEXT {
             return Ok(self.invalid_tok(start, true));
+        }
+        if tok.is_ascii() {
+            let span = Span::new(start, self.cur_offset());
+            let t = match tok.as_slice() {
+                b"if" => Tok::If,
+                b"else" => Tok::Else,
+                b"repeat" => Tok::Repeat,
+                b"while" => Tok::While,
+                b"function" => Tok::Function,
+                b"for" => Tok::For,
+                b"in" => Tok::In,
+                b"next" => Tok::Next,
+                b"break" => Tok::Break,
+                b"TRUE" => Tok::Const(crate::ast::Const::Lgl(Some(true))),
+                b"FALSE" => Tok::Const(crate::ast::Const::Lgl(Some(false))),
+                b"NULL" => Tok::Const(crate::ast::Const::Null),
+                b"Inf" => Tok::Const(crate::ast::Const::Dbl(f64::INFINITY)),
+                b"NaN" => Tok::Const(crate::ast::Const::Dbl(f64::NAN)),
+                b"NA" => Tok::Const(crate::ast::Const::Lgl(None)),
+                b"NA_integer_" => Tok::Const(crate::ast::Const::Int(None)),
+                b"NA_real_" => Tok::Const(crate::ast::Const::DblNa),
+                b"NA_complex_" => Tok::Const(crate::ast::Const::CplxNa),
+                b"NA_character_" => Tok::Const(crate::ast::Const::Str(None)),
+                _ => Tok::Sym(crate::lexer::SymStr::Own(tok)),
+            };
+            return Ok(Token { tok: t, span });
         }
         self.lex_single(arena, &tok, start)
     }

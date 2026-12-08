@@ -1814,6 +1814,22 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// On macOS, probe `__mb_cur_max_l(l)` (mangled to `___mb_cur_max_l` on Mach-O)
+/// when `nl_langinfo_l(CODESET, l)` returns `""` so `normalize_codeset` can
+/// identify UTF-8 locales (`MB_CUR_MAX == 4 | 6`).
+///
+/// # Safety
+/// `l` must be a valid, non-null `libc::locale_t` owned by the caller;
+/// `__mb_cur_max_l` only reads the locale object and does not retain it.
+#[cfg(target_os = "macos")]
+unsafe fn macos_mb_cur_max_l(l: libc::locale_t) -> Option<usize> {
+    unsafe extern "C" {
+        fn __mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
+    }
+    // SAFETY: caller guarantees `l` is a valid, live `locale_t`.
+    usize::try_from(unsafe { __mb_cur_max_l(l) }).ok()
+}
+
 /// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)
 /// treats an empty `CODESET` with `MB_CUR_MAX == 4` or `6` as UTF-8.
 // R: platform.c:R_check_locale
@@ -1831,9 +1847,10 @@ pub fn env_locale() -> EnvLocale {
     let _env = env_read();
     for (name, cat, mask) in STARTUP_CATEGORIES {
         // SAFETY: newlocale makes a new object from a NUL-terminated name
-        // (the environment's, "") and no base; nl_langinfo_l reads its
-        // codeset and name, each string copied before the object is freed,
-        // once.
+        // (the environment's, "") and no base; nl_langinfo_l and (on macOS)
+        // macos_mb_cur_max_l read its codeset, max multibyte width, and name
+        // while `l` is alive, each string copied before `freelocale(l)` frees
+        // it once.
         unsafe {
             let l = libc::newlocale(mask, c"".as_ptr(), std::ptr::null_mut());
             if l.is_null() {
@@ -1845,14 +1862,7 @@ pub fn env_locale() -> EnvLocale {
                 if !p.is_null() {
                     let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
                     #[cfg(target_os = "macos")]
-                    let mb = if cs.is_empty() {
-                        unsafe extern "C" {
-                            fn ___mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
-                        }
-                        usize::try_from(___mb_cur_max_l(l)).ok()
-                    } else {
-                        None
-                    };
+                    let mb = if cs.is_empty() { macos_mb_cur_max_l(l) } else { None };
                     #[cfg(not(target_os = "macos"))]
                     let mb = None;
                     codeset = Some(normalize_codeset(cs, mb));
@@ -1866,7 +1876,8 @@ pub fn env_locale() -> EnvLocale {
         }
     }
     let codeset = codeset.unwrap_or_else(|| {
-        // SAFETY: "C" always exists; read and freed as above.
+        // SAFETY: "C" always exists; read (including macOS `macos_mb_cur_max_l`
+        // while `l` is alive) and freed as above.
         unsafe {
             let l = libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut());
             if l.is_null() {
@@ -1878,8 +1889,12 @@ pub fn env_locale() -> EnvLocale {
                 } else {
                     std::ffi::CStr::from_ptr(p).to_bytes().to_vec()
                 };
+                #[cfg(target_os = "macos")]
+                let mb = if v.is_empty() { macos_mb_cur_max_l(l) } else { None };
+                #[cfg(not(target_os = "macos"))]
+                let mb = None;
                 libc::freelocale(l);
-                v
+                normalize_codeset(v, mb)
             }
         }
     });

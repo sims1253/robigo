@@ -55,7 +55,7 @@ impl<'a> StrTok<'a> {
         Self { bytes: StrBytes::Src(bytes), byte_escape, unicode_escape: false }
     }
 
-    fn own(bytes: Vec<u8>, byte_escape: bool) -> Self {
+    pub(crate) fn own(bytes: Vec<u8>, byte_escape: bool) -> Self {
         Self { bytes: StrBytes::Own(bytes), byte_escape, unicode_escape: false }
     }
 

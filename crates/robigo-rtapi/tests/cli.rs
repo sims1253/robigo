@@ -997,12 +997,13 @@ stopifnot(grepl("unexpected symbol", tryCatch(parse(rc4, n = 1L), error = condit
 stopifnot(identical(unserialize(rc4), 42L))
 close(rc4)
 
-# #1090 (Sol R4 #1): pipe writing "1 2 x" with no newline errors immediately without blocking
-p1 <- pipe("sh -c 'printf \"1 2 x\"; sleep 5'", "r")
+# #1090 (Sol R4 #1): pipe writing "1 2 x" with no newline errors immediately without blocking.
+# Timing bound is the regression detector: over-reading would block until the child's sleep(3) closes the pipe.
+p1 <- pipe("sh -c 'printf \"1 2 x\"; sleep 3'", "r")
 t0 <- proc.time()[["elapsed"]]
 err_p1 <- tryCatch(parse(p1, n = 1L), error = conditionMessage)
 dt <- proc.time()[["elapsed"]] - t0
-stopifnot(grepl("unexpected numeric constant", err_p1), dt < 3.0)
+stopifnot(grepl("unexpected numeric constant", err_p1), dt < 2.0)
 tryCatch(close(p1), error = function(e) NULL)
 
 # #1090 (Sol R4 #2): >64-line syntax error inside open delimiter and %[inside% after 4 KiB

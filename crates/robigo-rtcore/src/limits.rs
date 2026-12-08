@@ -220,18 +220,14 @@ impl Cx {
     /// probe that signals nothing (a caller choosing a path that uses less
     /// stack than one that checks).
     pub fn c_stack_headroom(&self, bytes: usize) -> bool {
-        let st = self.ctxs();
-        let limit = st.cstack_limit.get();
-        if limit == usize::MAX {
-            return true;
-        }
-        let usage = c_stack_usage(st.cstack_start, st.cstack_dir);
-        isize::try_from(bytes).ok().and_then(|b| usage.checked_add(b)).is_some_and(|u| u <= limit as isize)
+        self.c_stack_headroom_checker(bytes)()
     }
 
     /// Snapshot the current C-stack headroom predicate into a closure that does
     /// not borrow `self` (for streaming parsers whose `getc` callback borrows
-    /// `&mut Cx`).
+    /// `&mut Cx`). Note that `cstack_limit` is snapshotted at creation time;
+    /// if a warning handler raises and handles a C-stack overflow mid-parse,
+    /// the checker retains the conservative pre-raise limit.
     pub fn c_stack_headroom_checker(&self, bytes: usize) -> impl Fn() -> bool + 'static {
         let st = self.ctxs();
         let limit = st.cstack_limit.get();
