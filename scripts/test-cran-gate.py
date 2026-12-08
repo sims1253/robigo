@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Check that a hung package times out, with its whole process tree killed."""
+"""Check that a hung package times out, with its whole process tree killed,
+and that every gated package is recorded by GNU R 4.6.2."""
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import shutil
 import stat
@@ -31,7 +33,8 @@ def alive(pid):
     """A zombie is dead: a container without an init never reaps orphans."""
     try:
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # gone between open() and read(): reading a vanished task's stat is ESRCH
         return False
 
 
@@ -100,6 +103,18 @@ class Timeouts(unittest.TestCase):
         self.assertEqual(e.exception.code, 1)
         self.assertIn('hung 1.0: TIMEOUT (test after 600s)', out.getvalue())
         self.assertIn(' - hung: timeout (test after 600s)', out.getvalue())
+
+
+class Recordings(unittest.TestCase):
+    def test_every_package_is_recorded_by_gnu_r_4_6_2(self):
+        """The gate compares with the GNU R robigo targets, nothing older."""
+        exp = json.loads(Path(gate.EXPECTED).read_text())
+        names = [n for n, _, _ in gate.manifest()]
+        self.assertTrue(names)
+        for name in names:
+            self.assertIn(name, exp)
+            self.assertTrue(exp[name].get('oracle', '').startswith('R version 4.6.2 '),
+                            f'{name}: recorded by {exp[name].get("oracle")!r}')
 
 
 if __name__ == '__main__':

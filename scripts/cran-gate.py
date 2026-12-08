@@ -13,15 +13,15 @@ version, the directory of its test files inside the tarball). `run`
 installs each one with `robigo CMD INSTALL` from source — robigo's own
 `R_HOME`, its headers, its `libR.so` — runs its test files through
 `tests/cran/shim.R` (a minimal tinytest/testthat that counts
-expectations), and compares the count with GNU R 4.5.0's, recorded in
-`tests/cran/expected.json` by `record` inside the `robigo-oracle:4.5.0`
-docker image. A package that installs and matches is a pass; the ratchet
+expectations), and compares the count with GNU R 4.6.2's, recorded in
+`tests/cran/expected.json` by `record` inside the `robigo-oracle:4.6.2`
+docker image (GNU R built from source; `$ROBIGO_ORACLE_IMAGE` overrides). A package that installs and matches is a pass; the ratchet
 is the manifest, so it never shrinks by accident: `record` is the only
 writer of expected.json and it runs GNU R, never robigo.
 
 Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
 `~/.cache/robigo-cran`, never committed): `src/` the tarballs, `build/`
-the unpacked trees, `lib/` robigo's installs, `lib-oracle/` GNU R's.
+the unpacked trees, `lib-rt/` robigo's installs, `lib-oracle/IMAGE/` GNU R's.
 
 A C API bug can show up as a hang, not a failure, so each robigo step has a
 time limit (`$ROBIGO_CRAN_INSTALL_TIMEOUT`, `$ROBIGO_CRAN_TEST_TIMEOUT`, in
@@ -48,7 +48,14 @@ EXPECTED = os.path.join(ROOT, "tests", "cran", "expected.json")
 SHIM = os.path.join(ROOT, "tests", "cran", "shim.R")
 CACHE = os.environ.get("ROBIGO_CRAN_CACHE", os.path.expanduser("~/.cache/robigo-cran"))
 REPO = os.environ.get("ROBIGO_CRAN_REPO", "https://cran.r-project.org/src/contrib")
-ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.5.0")
+ORACLE_IMAGE = os.environ.get("ROBIGO_ORACLE_IMAGE", "robigo-oracle:4.6.2")
+# `docker run` options every oracle container gets: the memory cap, the
+# caller's uid (so the shared cache never holds root-owned files) and, on a
+# shared machine, `$ROBIGO_ORACLE_CPUSET` (e.g. "18-23").
+DOCKER_RUN = ["docker", "run", "--rm", "--memory", "3g", "--memory-swap", "3g",
+              "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+if os.environ.get("ROBIGO_ORACLE_CPUSET"):
+    DOCKER_RUN += ["--cpuset-cpus", os.environ["ROBIGO_ORACLE_CPUSET"]]
 ROBIGO = os.environ.get("ROBIGO", os.path.join(ROOT, ".robigo", "bin", "robigo"))
 USE_RT = False
 _RT_BIN = None
@@ -205,17 +212,25 @@ def robigo_install(src, lib):
 
 
 def oracle_install(src, lib):
-    """Install with GNU R 4.5.0 in the oracle image (the same sources)."""
+    """Install with GNU R in the oracle image (the same sources)."""
     os.makedirs(lib, exist_ok=True)
     src_rel = os.path.relpath(src, CACHE)
     lib_rel = os.path.relpath(lib, CACHE)
-    cmd = ["docker", "run", "--rm", "--memory", "3g", "--memory-swap", "3g",
-           "-v", f"{CACHE}:/cache", "-w", "/cache", ORACLE_IMAGE,
+    cmd = DOCKER_RUN + ["-v", f"{CACHE}:/cache", "-w", "/cache", ORACLE_IMAGE,
            "sh", "-c",
            f"R CMD INSTALL --library=/cache/{lib_rel} /cache/{src_rel} >/dev/null 2>&1"]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         die(f"GNU R could not install {os.path.basename(src)}: {p.stdout}{p.stderr}")
+
+
+def oracle_version():
+    """The GNU R that records, as `R.version.string` (stored with each result)."""
+    p = subprocess.run(DOCKER_RUN + [ORACLE_IMAGE, "Rscript", "-e", "cat(R.version.string)"],
+                       capture_output=True, text=True)
+    if p.returncode != 0 or not p.stdout.startswith("R version "):
+        die(f"cannot run GNU R in {ORACLE_IMAGE}: {p.stdout}{p.stderr}")
+    return p.stdout.strip()
 
 
 def shim_cmd(pkg, tests, lib):
@@ -331,9 +346,10 @@ def cmd_try(a):
 
 
 def cmd_record(a):
-    """GNU R 4.5.0 in the oracle image: what the packages' tests do there."""
+    """GNU R in the oracle image: what the packages' tests do there."""
     exp = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
     specs = a.pkgs or [f"{n}@{v}" for n, v, _ in manifest()]
+    oracle = oracle_version()
     for spec in specs:
         name, version = split_spec(spec)
         e = entry(name)
@@ -341,10 +357,11 @@ def cmd_record(a):
         if tests is None:
             die(f"{name}: pass --tests")
         src, tree = fetch(name, version)
-        lib = os.path.join(CACHE, "lib-oracle")
+        # one library per image: a package built by another GNU R never loads
+        lib = os.path.join(CACHE, "lib-oracle", re.sub(r"[^A-Za-z0-9._-]", "_", ORACLE_IMAGE))
         oracle_install(src, lib)
         tdir = os.path.join(tree, tests)
-        cmd = ["docker", "run", "--rm", "--memory", "3g", "--memory-swap", "3g",
+        cmd = DOCKER_RUN + [
                "-v", f"{CACHE}:/cache", "-v", f"{ROOT}:/repo:ro",
                "-e", "LANGUAGE=en", "-e", "LC_ALL=C.UTF-8", "-e", "TZ=UTC",
                ORACLE_IMAGE, "R", "--vanilla", "--quiet", "-f", "/repo/tests/cran/shim.R",
@@ -353,7 +370,7 @@ def cmd_record(a):
         p = subprocess.run(cmd, capture_output=True, text=True)
         out = (p.stdout or "") + (p.stderr or "")
         (_, got_version, passed, failed), fails = report(out)
-        exp[name] = {"version": got_version, "tests": tests,
+        exp[name] = {"version": got_version, "tests": tests, "oracle": oracle,
                      "passed": passed, "failed": failed, "failures": fails}
         print(f"{name} {got_version}: {passed} passed, {failed} failed  (GNU R)")
         for f in fails:

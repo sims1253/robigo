@@ -823,16 +823,26 @@ impl<'a> Lexer<'a> {
         let mut i = start;
         while i < bytes.len() {
             let b = bytes[i];
-            if matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_') {
-                i += 1;
+            let step = if matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_') {
+                1
             } else if b >= 0x80 {
                 match self.src[i..].chars().next() {
-                    Some(c) if is_ident_char(c) => i += c.len_utf8(),
+                    Some(c) if is_ident_char(c) => c.len_utf8(),
                     _ => break,
                 }
             } else {
                 break;
+            };
+            // R: gram.y:YYTEXT_PUSH (`MAXELTSIZE = 8192`): pushing a byte that
+            // would reach or pass index 8191 overflows `yytext`.
+            if (i - start) + step > 8191 {
+                let end = (start + 8192).min(bytes.len());
+                self.pos = end;
+                let mut e = ParseError::condition("bufferOverflow", "input buffer overflow", end - 1, end, None);
+                e.fixed_line_col = Some(self.source.r_line_col(end));
+                return Err(e);
             }
+            i += step;
         }
         self.pos = i;
         if bytes.get(i) == Some(&INVALID_BYTE) && self.invalid_at(i).is_some() {
@@ -842,6 +852,14 @@ impl<'a> Lexer<'a> {
             if self.mbcs_get_next(i)?.is_none() {
                 self.after_ident = i;
             }
+        }
+        // R: gram.y:SymbolValue — pushing the terminating NUL into `yytext`
+        // (size MAXELTSIZE = 8192) overflows when `i - start == 8191`, AFTER
+        // the lookahead character has been validated by `mbcs_get_next`.
+        if i - start == 8191 {
+            let mut e = ParseError::condition("bufferOverflow", "input buffer overflow", i - 1, i, None);
+            e.fixed_line_col = Some(self.source.r_line_col(i));
+            return Err(e);
         }
         let s = &self.source.raw()[start..i];
         Ok(self.ident_tok(s))

@@ -389,7 +389,10 @@ pub fn get1index(
             let d = v.get(pos);
             if !d.is_nan() {
                 if d >= 1.0 {
-                    if d.is_finite() {
+                    // On x86-64 C, `(R_xlen_t)(d - 1)` for Inf or d >= 2^63 wraps to
+                    // INT64_MIN (< 0 -> out of bounds), whereas Rust `as i64` saturates
+                    // to i64::MAX. Keep indx = -1 when out of i64 range.
+                    if d.is_finite() && d < 9223372036854775808.0 {
                         indx = (d - 1.0) as i64;
                     }
                 } else if d > -1.0 || len < 2 {
@@ -530,7 +533,10 @@ pub fn one_index<'g>(
             let d = v.get(pos);
             if !d.is_nan() {
                 if d >= 1.0 {
-                    indx = (d - 1.0) as i64;
+                    // R: subscript.c:OneIndex — avoid saturating Inf / >= 2^63 to i64::MAX.
+                    if d.is_finite() && d < 9223372036854775808.0 {
+                        indx = (d - 1.0) as i64;
+                    }
                 } else if d > -1.0 || nx < 2 {
                     return Err("attempt to select less than one element in OneIndex <real>".into());
                 } else if nx == 2 && d > -3.0 {

@@ -60,9 +60,6 @@ VALUE = "2"
 # (id pattern, the runtime gap): GNU R's stops robigo-rt's cmp.R does not
 # make, in either mode (C1's round 8 follow-ups)
 KNOWN_STOPS = [
-    (r"/(tagbad|symbad[23])$", "deparse() of a call with a name not valid in UTF-8: GNU R's errors (\"invalid "
-     "multibyte string at '<ff>'\"), robigo-rt's prints it; cmp.R's checkCall deparses the call into its "
-     "message"),
     (r"^(strfun:bytes/|<-/placefun:bytes$)", "switch() on a \"bytes\" string: GNU R's translateChar errors "
      "(\"translating strings with \"bytes\" encoding is not allowed\"), robigo-rt's does not; cmp.R's "
      "findLocals1 switches on the head's name"),

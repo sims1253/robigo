@@ -275,7 +275,7 @@ sha256; a version not listed there cannot record.
 |---|---|---|
 | 4.6.2 | the CI image's `oracle-4.6.2` (`select` output `image_oracle_4_6_2`); locally `robigo-oracle:4.6.2` | the pinned tarball, compiled on Debian trixie as Debian's `debian/rules` configures r-base (`.github/ci-image/oracle.Dockerfile`) |
 | 4.6.2, package suite | the CI image's `packages` (`image_packages`); locally `robigo-packages:4.6.2` | the 4.6.2 image with the system libraries the pinned packages build against (`tests/packages/suite.Dockerfile`, `apt.txt`) |
-| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; still the GNU R of `scripts/cran-gate.py record` and of the package suite's historical 4.5.0 recordings |
+| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; the GNU R of the package suite's historical 4.5.0 recordings |
 
 The 4.6.2 image is a source build because Debian ships 4.6.2 only in
 unstable. Unstable moves: a superseded package leaves the archive. It also
@@ -475,9 +475,11 @@ is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
 version, its tests directory); today `fastmap` 1.2.0 and `digest` 0.6.39.
 `tests/cran/expected.json` holds GNU R's result for each, recorded in the
-oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.5.0`:
-the counts were recorded before the flip, and `record` has not been moved
-to 4.6.2 yet).
+oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.6.2`,
+GNU R built from source, which compiles the packages too). `record` runs
+the container as the caller's uid, installs into `lib-oracle/IMAGE/` (one
+library per image, so a package built by another GNU R is never reused)
+and takes `ROBIGO_ORACLE_CPUSET` for `--cpuset-cpus` on a shared machine.
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
@@ -502,9 +504,9 @@ whole process group killed; the package's outcome is `timeout`, distinct
 from a mismatch or a crash, and the run goes on to the next package.
 `scripts/test-cran-gate.py` checks this.
 
-Package sources are downloaded into `~/.cache/robigo-cran` (`src/`,
-`build/`, `lib/` for robigo, `lib-oracle/` for GNU R) and are never
-committed.
+Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
+`~/.cache/robigo-cran`: `src/`, `build/`, `lib-rt/` for robigo,
+`lib-oracle/IMAGE/` for GNU R) and are never committed.
 
 ### Top CRAN packages
 
@@ -1248,9 +1250,8 @@ size classes, the symbol arena and the boot heap's freeze.
    `scripts/test-reduce.py` (the reducer, the parse-tree mutator and EMI
    with a robigo stand-in; its oracle test needs a GNU R 4.5.0 `Rscript`,
    which the job's `base` image has, and is skipped without one).
-7. **cran:** `scripts/test-cran-gate.py`, `scripts/test-package-suite.py`,
-   then the manifest `tests/cran/packages.tsv` (`fastmap`, `digest`)
-   installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
+7. **cran:** `scripts/test-cran-gate.py`, then the manifest
+   `tests/cran/packages.tsv` (`fastmap`, `digest`) installed from source with `robigo CMD INSTALL` against the G3 `R_HOME`
    tree and compared with GNU R's recorded result (§ CRAN packages with
    compiled code).
    **package-gate:** the package suite's smoke scripts and ratcheted blocks
@@ -1419,10 +1420,11 @@ Every job runs in a `debian:trixie` container on GitHub's `ubuntu-24.04`
 runners. In `ci.yml` that container is the CI image,
 `ghcr.io/sims1253/robigo-ci` (`.github/ci-image/Dockerfile`): `base`
 (Debian's `r-base-core 4.5.0-3`, the historical oracle, and the harnesses'
-tools), `rust` (base and the pinned toolchain) and `packages` (base and
-`tests/packages/apt.txt`), plus the GNU R 4.6.2 oracle image
-(`oracle-4.6.2`, § Oracles) that rdb-data, builtin-diff-data, perf and
-perf-rt run in. All of them share trixie's C library (GNU R uses glibc's
+tools) and `rust` (base and the pinned toolchain), plus the GNU R 4.6.2
+oracle image (`oracle-4.6.2`, § Oracles) that rdb-data, builtin-diff-data,
+perf and perf-rt run in, and `packages` (`tests/packages/suite.Dockerfile`
+on that oracle, with `tests/packages/apt.txt`) that package-gate and
+`packages.yml` run in. All of them share trixie's C library (GNU R uses glibc's
 `sinpi` and friends when they exist, so builds on another glibc can differ
 in the last bit). `scripts/ci-image.sh` tags
 each by a hash of its inputs and `select` builds and pushes a missing tag,
