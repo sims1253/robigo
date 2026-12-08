@@ -243,7 +243,7 @@ def main():
     mode.add_argument("--exact", action="store_true", help="every count must equal its measurement")
     mode.add_argument("--update", action="store_true", help="rewrite README.md's counts to the measurements")
     args = ap.parse_args()
-    if args.update and args.robigo:
+    if args.update and args.robigo is not None:
         # The lint job judges README against the tree (the builtin baseline,
         # which may lag the binary), so --update writes what the tree measures.
         ap.error("--update measures the tree; it does not take --robigo")
