@@ -1,9 +1,10 @@
-# Pinned versions of the own packages at their git commits.
-# Written by `scripts/package-suite.py lock --own`.
-package	commit	version
-bayesfam	3b5b8953cbbb755bcf8b21f901596e7c8e6832ee	0.3.2
-bayesgrove	b105232389a45f51865ff7cd69c6826b784829c9	0.7.0.9000
-bayesim	352f082adaa896761cce39aa078a26b9a198f841	2.0.0
-ciecam16	e167c954a258e68e9e0207a6084a237107abe1de	0.1.0
-dagriculture	d00f3e11023cc43bc07dfa07daebbf3b19e35512	0.3.0
-huerd	0d21d3a22282f530b9bf4e192b65eb84114f2055	0.6.2.9000
+# The own packages at their pinned commits: the commit's date (how old
+# the pin is), the version, and the sha256 of the commit's source tree,
+# checked whenever it is built. Written by `scripts/package-suite.py lock --own`.
+package	commit	date	version	tree
+bayesfam	3b5b8953cbbb755bcf8b21f901596e7c8e6832ee	2026-10-23	0.3.2	80eed89519e3fbea9add615f4c9cedc03961b977a52f826c13d5505e92eaddc3
+bayesgrove	b105232389a45f51865ff7cd69c6826b784829c9	2026-10-12	0.7.0.9000	be8479b3e86ab8ca3cbe3e03781ffb39088868a01dfa0dd7e21d1b0432231f00
+bayesim	352f082adaa896761cce39aa078a26b9a198f841	2026-09-08	2.0.0	6fd46a0601477d23ddbbcb91bf98233cb39e30e81a603507783162cfe4bf17a5
+ciecam16	e167c954a258e68e9e0207a6084a237107abe1de	2025-01-04	0.1.0	4bf899591594c2855252b166883552408e4171877a784ef12c072b3fe9ea5c99
+dagriculture	d00f3e11023cc43bc07dfa07daebbf3b19e35512	2026-09-20	0.3.0	056650ee92ebf2500d710524e6ae1d7ffaa5f3e8b09a7d78eaa3552f84fbeef9
+huerd	0d21d3a22282f530b9bf4e192b65eb84114f2055	2026-08-28	0.6.2.9000	558e9105d9796e03ea8f27c2f38e2bbcedadc5276a2b5dcc2f96f8faa5d5533b
