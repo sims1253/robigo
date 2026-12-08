@@ -785,7 +785,7 @@ cat("ALL_1114_OK\n")
 /// `parse(n=)` / parse error return raw pre-CR-mapping, pre-iconv bytes).
 #[test]
 fn parse_conn_streaming_and_raw_binary_unread() {
-    let script = r#"
+    let script = r##"
 # #1090: closed gzfile with corrupt CRC32 stops at first syntax error with 0 warnings
 f <- tempfile(fileext = ".gz")
 con <- gzfile(f, "wb")
@@ -1216,8 +1216,43 @@ stopifnot(grepl("input buffer overflow", tryCatch(parse(rc28, n = 1L), error = c
 stopifnot(identical(readBin(rc28, "raw", 100L), charToRaw("!TAIL\n")))
 close(rc28)
 
+# #1090 (Sol R9 #1): #line 1e\n1\n2\n returns expression(2)
+rc29 <- rawConnection(charToRaw("#line 1e\n1\n2\n"), "rb")
+stopifnot(identical(eval(parse(rc29, n = 1L)), 2))
+close(rc29)
+
+# #1090 (Sol R9 #2): 0xff in quoted string reads 6 bytes and leaves TAIL"\n
+rc30 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('abcdeTAIL"\n')), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc30, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc30, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc30)
+
+# #1090 (Sol R9 #3): invalid UTF-8 in #line whitespace stops at byte 8
+rc31 <- rawConnection(c(charToRaw("#line "), as.raw(c(0xc3, 0x61)), charToRaw("TAIL\n1\n2\n")), "rb")
+stopifnot(grepl("invalid multibyte", tryCatch(parse(rc31, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc31, "raw", 100L), charToRaw("TAIL\n1\n2\n")))
+close(rc31)
+
+# #1090 (Sol R9 #4): 0x + 8188 zeros + p-!TAIL\n raises buffer overflow and leaves !TAIL\n
+rc32 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p-!TAIL\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc32, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc32, "raw", 100L), charToRaw("!TAIL\n")))
+close(rc32)
+
+# #1090 (Sol R9 #5): 0xπTAIL\n reports unexpected input and leaves TAIL\n
+rc33 <- rawConnection(c(charToRaw("0x"), as.raw(c(0xcf, 0x80)), charToRaw("TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc33, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc33, "raw", 100L), charToRaw("TAIL\n")))
+close(rc33)
+
+# #1090 (Sol R9 #6): 1<<<TAIL\n leaves TAIL\n unread
+rc34 <- rawConnection(charToRaw("1<<<TAIL\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc34, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc34, "raw", 100L), charToRaw("TAIL\n")))
+close(rc34)
+
 cat("CONN_593_1090_OK\n")
-"#;
+"##;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
     let out_s = String::from_utf8_lossy(&out);
     let err_s = String::from_utf8_lossy(&err);

@@ -962,6 +962,10 @@ impl<'a> Lexer<'a> {
                     seenexp = true;
                     let d = byte(pos);
                     pos += 1;
+                    if pos - start > 8191 {
+                        self.pos = pos;
+                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                    }
                     if !d.is_ascii_digit() && d != b'+' && d != b'-' {
                         self.pos = pos;
                         return Err(self.error_token(start));
@@ -969,6 +973,10 @@ impl<'a> Lexer<'a> {
                     if d == b'+' || d == b'-' {
                         let d2 = byte(pos);
                         pos += 1;
+                        if pos - start > 8191 {
+                            self.pos = pos;
+                            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                        }
                         if !d2.is_ascii_digit() {
                             self.pos = pos;
                             return Err(self.error_token(start));
