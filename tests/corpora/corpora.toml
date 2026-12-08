@@ -18,15 +18,18 @@
 #   volatile          per case id, lines whose value changes by construction
 #                     (a timing, the clock, a pid, an address, a tempfile
 #                     name) and which a recording may not show changing:
-#                     `{ after, expect, reason, stream = "out" }` masks each
-#                     line that matches `expect` and follows a line matching
-#                     `after` (regexes for the whole normalized line). Since
-#                     each side is masked on its own, a line is masked only
-#                     where it has that shape on both sides. An entry that
-#                     masks nothing in the recording fails the run, and
-#                     `record` refuses output without it. Anchored on the
+#                     `{ after, expect, reason, stream = "out", count = 1 }`
+#                     masks each line that matches `expect` and follows a
+#                     line matching `after` (regexes for the whole
+#                     normalized line, outside IGNORE_RDIFF blocks). Each
+#                     side is masked on its own, so a line is masked only
+#                     where both sides have that shape; a recorded mask
+#                     does not apply to a declared line. The recording must
+#                     have exactly `count` such lines: otherwise the run
+#                     fails, and `record` refuses to write. Anchored on the
 #                     line before, not a line number: the 4.6.2 recordings
 #                     moved such lines by 20-50 lines from 4.5.0's.
+#                     Profiles cannot set it.
 
 # GNU R suites attach methods. FastR defaults and records match GNU R.
 # cran-purer awaits separate re-recording.
@@ -74,11 +77,19 @@ r-strict-tst = [
     { after = 'user\.self ', expect = ' *[0-9]+(\.[0-9]+)? ', reason = "system.time(rhyper(...))[1]: CPU seconds" },
 ]
 reg-examples2 = [
-    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', reason = "system.time() of optimize() and optim(): seconds" },
+    { after = '   user  system elapsed ', expect = '( +[0-9]+(\.[0-9]+)?){3} ', count = 2, reason = "system.time() of optimize() and optim(): seconds" },
 ]
+# str(unclass(now)), now <- Sys.time(): each field after its own
+# predecessor, with its own label, type and range.
 reg-examples1 = [
-    { after = 'List of 11', expect = ' \$ sec   : num [0-9.]+', reason = "str(unclass(now)), now <- Sys.time(): the clock" },
-    { after = ' \$ (sec|min|hour|mday|mon|year|wday) +: (num|int) [0-9.]+', expect = ' \$ (min|hour|mday|mon|year|wday|yday) +: int [0-9]+', reason = "the same: the clock and the day" },
+    { after = 'List of 11', expect = ' \$ sec   : num [0-9]{1,2}(\.[0-9]+)?', reason = "the clock's seconds" },
+    { after = ' \$ sec   : num [0-9.]+', expect = ' \$ min   : int [0-9]{1,2}', reason = "the clock's minute" },
+    { after = ' \$ min   : int [0-9]+', expect = ' \$ hour  : int [0-9]{1,2}', reason = "the clock's hour" },
+    { after = ' \$ hour  : int [0-9]+', expect = ' \$ mday  : int [0-9]{1,2}', reason = "today's day of the month" },
+    { after = ' \$ mday  : int [0-9]+', expect = ' \$ mon   : int [0-9]{1,2}', reason = "today's month" },
+    { after = ' \$ mon   : int [0-9]+', expect = ' \$ year  : int [0-9]{3}', reason = "today's year" },
+    { after = ' \$ year  : int [0-9]+', expect = ' \$ wday  : int [0-6]', reason = "today's day of the week" },
+    { after = ' \$ wday  : int [0-9]+', expect = ' \$ yday  : int [0-9]{1,3}', reason = "today's day of the year" },
 ]
 
 # Each case of the C API corpus is an R driver (cases/<name>.R) plus its C
