@@ -4,7 +4,7 @@
 # it does not change the CRAN selection or its numbers.
 [project]
 name = "robigo-own-package-suite"
-r_version = "4.5"
+r_version = "4.6"
 repositories = [{ alias = "ppm", url = "https://packagemanager.posit.co/cran/__linux__/trixie/2026-11-01" }]
 dependencies = [
   { name = "dagriculture", git = "https://github.com/sims1253/dagriculture.git", commit = "d00f3e11023cc43bc07dfa07daebbf3b19e35512" },
