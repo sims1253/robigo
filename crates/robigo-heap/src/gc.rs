@@ -2118,16 +2118,20 @@ impl Core {
     #[inline(always)]
     pub fn alloc_vector_quiet(&mut self, t: u32, n: usize) -> Option<Sexp> {
         use crate::heapsize::VSFAC;
-        // the element size of each type this path makes (0: not one)
+        // the element size of each type this path makes (0: not one; not
+        // CHARSXP, EXPRSXP or WEAKREFSXP), the allocator's own `elt_size`,
+        // so that the two cannot drift
         const ESZ: [u8; 32] = {
+            const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
             let mut e = [0u8; 32];
-            e[LGLSXP as usize] = 4;
-            e[INTSXP as usize] = 4;
-            e[REALSXP as usize] = 8;
-            e[CPLXSXP as usize] = 16;
-            e[STRSXP as usize] = 8;
-            e[VECSXP as usize] = 8;
-            e[RAWSXP as usize] = 1;
+            let mut i = 0;
+            while i < MADE.len() {
+                let size = crate::elt_size(MADE[i]);
+                // (what the overflow note below relies on)
+                assert!(size >= 1 && size <= 16);
+                e[MADE[i] as usize] = size as u8;
+                i += 1;
+            }
             e
         };
         // (the largest payload whose slot is a small class's at most 256
@@ -2136,6 +2140,9 @@ impl Core {
         // (CELLS below has an entry for every VECREC count up to
         // MAX_BYTES's, which its length covers only while this holds)
         const _: () = assert!(MAX_BYTES.is_multiple_of(VSFAC));
+        // (and each of its entries fits a u8: the count grows with the
+        // payload, so MAX_BYTES's bounds the rest)
+        const _: () = assert!(crate::heapsize::payload_cells(MAX_BYTES) <= u8::MAX as usize);
         let esz = *ESZ.get(t as usize)? as usize;
         // (n * esz cannot wrap: esz is at most 16 and n at most 224 here)
         if esz == 0 || n > MAX_BYTES || n * esz > MAX_BYTES {
