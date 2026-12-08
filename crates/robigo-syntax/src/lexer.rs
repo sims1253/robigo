@@ -694,7 +694,11 @@ impl<'a> Lexer<'a> {
             self.pos = save;
             return Ok(Ok(hash));
         }
-        let _ = self.number();
+        if let Err(e) = self.number()
+            && e.style == ErrorStyle::Condition
+        {
+            return Err(e);
+        }
         let digits = self.bytes[num..].iter().take_while(|b| b.is_ascii_digit()).count();
         // atoi, glibc's `(int) strtol(s, NULL, 10)`: strtol saturates at
         // LONG_MAX, the cast keeps the low 32 bits
@@ -962,24 +966,24 @@ impl<'a> Lexer<'a> {
                     seenexp = true;
                     let d = byte(pos);
                     pos += 1;
-                    if pos - start > 8191 {
-                        self.pos = pos;
-                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                    }
                     if !d.is_ascii_digit() && d != b'+' && d != b'-' {
                         self.pos = pos;
                         return Err(self.error_token(start));
                     }
+                    if pos - start > 8191 {
+                        self.pos = pos;
+                        return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+                    }
                     if d == b'+' || d == b'-' {
                         let d2 = byte(pos);
                         pos += 1;
-                        if pos - start > 8191 {
-                            self.pos = pos;
-                            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-                        }
                         if !d2.is_ascii_digit() {
                             self.pos = pos;
                             return Err(self.error_token(start));
+                        }
+                        if pos - start > 8191 {
+                            self.pos = pos;
+                            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                         }
                     }
                     // The first digit is validated and consumed above; count

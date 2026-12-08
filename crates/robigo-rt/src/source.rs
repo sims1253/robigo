@@ -150,6 +150,7 @@ fn parse_conn_demand(
         return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, false, out);
     }
     let arena = robigo_syntax::Arena::new();
+    let utf8_locale = cx.locale().utf8;
     let stack_ok = cx.c_stack_headroom_checker(crate::lower::PARSE_STACK_HEADROOM);
     let mut on_event = |ev: robigo_syntax::StreamEvent<'_>| match ev {
         robigo_syntax::StreamEvent::Getc => crate::connections::fgetc_demand(cx, ifile),
@@ -158,7 +159,8 @@ fn parse_conn_demand(
             Ok(None)
         }
     };
-    let (mut src, hit_eof) = robigo_syntax::stream_program_n(&arena, limit, known_utf8, &stack_ok, &mut on_event)?;
+    let (mut src, hit_eof) =
+        robigo_syntax::stream_program_n(&arena, limit, known_utf8, utf8_locale, &stack_ok, &mut on_event)?;
     if hit_eof && !src.is_empty() && !src.ends_with(b"\n") {
         src.push(b'\n');
     }

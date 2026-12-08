@@ -1251,6 +1251,37 @@ stopifnot(grepl("unexpected input", tryCatch(parse(rc34, n = 1L), error = condit
 stopifnot(identical(readBin(rc34, "raw", 100L), charToRaw("TAIL\n")))
 close(rc34)
 
+# #1090 (Sol R10 #1): #line 1e "\qTAIL"\n1\n2\n raises unrecognizedEscape and leaves TAIL"\n1\n2\n
+rc35 <- rawConnection(charToRaw('#line 1e "\\qTAIL"\n1\n2\n'), "rb")
+stopifnot(grepl("unrecognized escape", tryCatch(parse(rc35, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc35, "raw", 100L), charToRaw('TAIL"\n1\n2\n')))
+close(rc35)
+
+# #1090 (Sol R10 #2): #line with 8192 zeros raises input buffer overflow
+rc36 <- rawConnection(charToRaw(paste0("#line ", strrep("0", 8192L), "TAIL\n1\n2\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc36, n = 1L), error = conditionMessage)))
+close(rc36)
+
+# #1090 (Sol R10 #3): embedded NUL in string stops at closing quote without warning
+rc37 <- rawConnection(c(charToRaw('"a'), as.raw(0L), charToRaw('b" + 1.2L\n2\n')), "rb")
+w37 <- character()
+err37 <- tryCatch(
+  withCallingHandlers(parse(rc37, n = 1L), warning = function(w) {
+    w37 <<- c(w37, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(w37) == 0L, grepl("embedded nul", err37))
+stopifnot(identical(readBin(rc37, "raw", 100L), charToRaw(" + 1.2L\n2\n")))
+close(rc37)
+
+# #1090 (Sol R10 #4): 0x + 8188 zeros + p!TAIL\n reports unexpected input (not overflow)
+rc38 <- rawConnection(charToRaw(paste0("0x", strrep("0", 8188L), "p!TAIL\n")), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc38, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc38, "raw", 100L), charToRaw("TAIL\n")))
+close(rc38)
+
 cat("CONN_593_1090_OK\n")
 "##;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
