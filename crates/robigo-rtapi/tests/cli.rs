@@ -1051,6 +1051,36 @@ tc2 <- textConnection(paste0("if (TRUE)", strrep("\n", 2000L), "42L\n"))
 stopifnot(identical(eval(parse(tc2, n = 1L)), 42L))
 close(tc2)
 
+# #1090 (Sol R5 #1): invalid string escape stops immediately without consuming tail or blocking
+rc5 <- rawConnection(charToRaw('"\\qTAIL"\n2\n'), "rb")
+stopifnot(grepl("unrecognized escape", tryCatch(parse(rc5, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc5, "raw", 100L), charToRaw('TAIL"\n2\n')))
+close(rc5)
+
+# #1090 (Sol R5 #2): Unicode whitespace U+2003 does not terminate expression early
+rc6 <- rawConnection(charToRaw("1\u2003+ 2\n3\n"), "rb")
+stopifnot(identical(eval(parse(rc6, n = 1L)), 3))
+stopifnot(identical(readBin(rc6, "raw", 100L), charToRaw("3\n")))
+close(rc6)
+
+# #1090 (Sol R5 #4): lexer warning under options(warn = 2L) stops before consuming rest of statement
+rc7 <- rawConnection(charToRaw("1.2L + 3\n4\n"), "rb")
+old_w <- options(warn = 2L)
+stopifnot(grepl("integer literal", tryCatch(parse(rc7, n = 1L), error = conditionMessage)))
+options(old_w)
+stopifnot(identical(readBin(rc7, "raw", 100L), charToRaw(" + 3\n4\n")))
+close(rc7)
+
+# #1090 (Sol R5 #5): malformed hex 0x.1.2 stops at second dot; 9000-byte ident hits buffer overflow
+rc8 <- rawConnection(charToRaw("0x.1.2TAIL\n3\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc8, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc8, "raw", 100L), charToRaw("2TAIL\n3\n")))
+close(rc8)
+
+rc9 <- rawConnection(charToRaw(paste0(strrep("a", 9000L), "\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc9, n = 1L), error = conditionMessage)))
+close(rc9)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);

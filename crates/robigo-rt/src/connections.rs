@@ -6674,9 +6674,17 @@ pub fn has_push_back(cx: &mut Cx, n: i32) -> RResult<bool> {
     with_conn(cx, n, |c| c.c.save2 != crate::rconn::NO_SAVE || c.push_back_len() > 0)
 }
 
-/// Whether connection `n` is a file connection.
+/// Whether connection `n` is a seekable file connection (safe for the
+/// `read_to_end` + rewind fast path in `parse()`). Non-seekable files such as
+/// `file(path, raw = TRUE)` or PTYs/FIFOs return `false` and use streaming.
 pub fn is_file(cx: &mut Cx, n: i32) -> RResult<bool> {
-    with_conn(cx, n, |c| matches!(c.imp, Imp::File(_)))
+    with_conn(cx, n, |c| {
+        if !c.canseek() {
+            return false;
+        }
+        let Imp::File(f) = &mut c.imp else { return false };
+        f.fp.as_mut().is_some_and(|fp| fp.ftello() >= 0)
+    })
 }
 
 #[cfg(test)]

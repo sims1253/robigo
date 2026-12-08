@@ -138,7 +138,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     raw: raw_saved,
                     snap,
                 });
-                parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, out)
+                parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, false, out)
             })();
             if !wasopen {
                 crate::connections::close_only(cx, ifile)?;
@@ -164,7 +164,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             }
         }
         let known = if all_known { utf8 } else { known_utf8 };
-        parse_text(cx, &src, known, num, &srcname, srcfile, None, out)
+        parse_text(cx, &src, known, num, &srcname, srcfile, None, false, out)
     })
 }
 
@@ -187,16 +187,22 @@ fn parse_conn_demand(
 ) -> RResult<()> {
     let limit = if num < 0 { usize::MAX } else { num as usize };
     if limit == 0 {
-        return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, out);
+        return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, false, out);
     }
     let arena = robigo_syntax::Arena::new();
     let stack_ok = cx.c_stack_headroom_checker(crate::lower::PARSE_STACK_HEADROOM);
-    let mut getc = || crate::connections::fgetc_demand(cx, ifile);
-    let (mut src, hit_eof) = robigo_syntax::stream_program_n(&arena, limit, known_utf8, &stack_ok, &mut getc)?;
+    let mut on_event = |ev: robigo_syntax::StreamEvent<'_>| match ev {
+        robigo_syntax::StreamEvent::Getc => crate::connections::fgetc_demand(cx, ifile),
+        robigo_syntax::StreamEvent::Warn(msg) => {
+            cx.warning(msg)?;
+            Ok(None)
+        }
+    };
+    let (mut src, hit_eof) = robigo_syntax::stream_program_n(&arena, limit, known_utf8, &stack_ok, &mut on_event)?;
     if hit_eof && !src.is_empty() && !src.ends_with(b"\n") {
         src.push(b'\n');
     }
-    parse_text(cx, &src, known_utf8, num, srcname, srcfile, None, out)
+    parse_text(cx, &src, known_utf8, num, srcname, srcfile, None, true, out)
 }
 
 /// What a parse read from an open file connection: the first `read` bytes
@@ -355,7 +361,7 @@ fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let res = o.root();
-        parse_text(cx, &src, known, -1, "<text>", None, None, o)?;
+        parse_text(cx, &src, known, -1, "<text>", None, None, false, o)?;
         let ans = res.bind(cx);
         if !to_lang {
             out.set(cx, ans);
@@ -376,6 +382,7 @@ fn str2lang(cx: &mut Cx, call: Root<'_>, text: Root<'_>, to_lang: bool, out: Out
 /// expression's terminator, the offending token, or all of `src`) is given
 /// back to that connection.
 // R: gram.y:R_Parse, source.c:parseError
+#[allow(clippy::too_many_arguments)]
 fn parse_text(
     cx: &mut Cx,
     src: &[u8],
@@ -384,6 +391,7 @@ fn parse_text(
     srcname: &str,
     srcfile: Option<Root<'_>>,
     conn: Option<ConnRead>,
+    warnings_already_signaled: bool,
     out: Out<'_>,
 ) -> RResult<()> {
     let text = robigo_syntax::lexable(src);
@@ -421,6 +429,9 @@ fn parse_text(
     };
     let lost_rest = |cx: &mut Cx| cx.error("robigo: parse() could not leave the rest of the connection unread");
     let signal = |cx: &mut Cx, upto: usize| -> RResult<()> {
+        if warnings_already_signaled {
+            return Ok(());
+        }
         for w in warnings.iter().filter(|w| (w.at as usize) <= upto) {
             cx.warning(&w.message)?;
         }

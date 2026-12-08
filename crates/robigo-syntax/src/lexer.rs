@@ -244,7 +244,7 @@ pub struct Lexed<'a> {
 /// U+205F, U+3000; not U+00A0 or U+2007, the no-break spaces), which GNU R
 /// 4.6.2's SkipSpace skips in a UTF-8 session.
 // R: gram.y:SkipSpace
-fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
+pub(crate) fn is_unicode_blank(a: u8, b: u8, c: u8) -> bool {
     matches!(
         (a, b, c),
         (0xe1, 0x9a, 0x80)
@@ -844,6 +844,10 @@ impl<'a> Lexer<'a> {
             }
             i += step;
         }
+        if i - start >= 8192 {
+            self.pos = start + 8192;
+            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
+        }
         self.pos = i;
         if bytes.get(i) == Some(&INVALID_BYTE) && self.invalid_at(i).is_some() {
             // `SymbolValue` reads the character with `mbcs_get_next`:
@@ -1023,6 +1027,10 @@ impl<'a> Lexer<'a> {
         if c == b'i' && !ended_with_l {
             pos += 1;
             is_complex = true;
+        }
+        if pos - start >= 8192 {
+            self.pos = start + 8192;
+            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
         }
         self.pos = pos;
         // `yytext` includes a trailing `L` but not `i`.
