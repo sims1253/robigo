@@ -648,3 +648,65 @@ cat("OK\n")
     assert!(out_s.contains("CAUGHT_SIGINT"), "interrupt handler did not run: out={out_s:?} err={err_s:?}");
     assert!(!out_s.contains("NO"), "script should not run after startup interrupt: out={out_s:?}");
 }
+
+/// `robigo parse [--check] FILE` matches GNU R on rejections (pipe `[`,
+/// bare `_`, contextstack overflow, invalid multibyte bytes) and accepts
+/// valid inputs including glibc-valid UTF-8 > U+10FFFF (#4, #559).
+#[test]
+fn parse_subcommand_oracle_parity_and_check_mode() {
+    let dir = std::env::temp_dir().join(format!("robigo-parse-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let ok = write("ok.R", b"x <- 1 + 2\n");
+    let utf8hi = write("utf8hi.R", b"x <- \"\xf4\x90\x80\x80\"\n");
+    let special_hi = write("special_hi.R", b"a %\xf4\x90\x80\x80% b\n");
+    let backtick_hi = write("backtick_hi.R", b"`\xf4\x90\x80\x80`\n");
+    let pipe_bad = write("pipe.R", b"x |> f()[1]\n");
+    let under_bad = write("under.R", b"_\n");
+    let nest_bad = write("nest.R", format!("{}1{}\n", "(".repeat(60), ")".repeat(60)).as_bytes());
+    let latin1_bad = write("latin1.R", b"x <- \"\xe9\"\n");
+    let trunc_no_nl = write("trunc_no_nl.R", b"\xf4\x90\x80");
+    let raw_esc_bad = write("raw_esc.R", b"\"\\\xf4\x90\x80\x80\"\n");
+
+    // Valid files: dump mode prints tree, --check prints nothing and exits 0.
+    for p in [&ok, &utf8hi, &special_hi, &backtick_hi] {
+        let ps = p.to_str().unwrap();
+        let (out, err, status) = run_env(&dir, &["parse", ps], None, &[]);
+        assert_eq!(status, 0, "{ps}: err={:?}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty(), "{ps}: expected parse dump");
+        assert!(!out.windows(4).any(|w| w == b"\\032"), "{ps}: leaked \\032 in {:?}", String::from_utf8_lossy(&out));
+        let (out, err, status) = run_env(&dir, &["parse", "--check", ps], None, &[]);
+        assert_eq!(status, 0, "{ps} --check: err={:?}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty() && err.is_empty(), "{ps} --check: expected quiet exit 0");
+    }
+
+    // Rejected files: dump mode prints error and exits 1, --check is silent and exits 1.
+    for (p, needle) in [
+        (&pipe_bad, "function '[' not supported in RHS call of a pipe"),
+        (&under_bad, "invalid use of pipe placeholder"),
+        (&nest_bad, "contextstack overflow"),
+        (&latin1_bad, "invalid multibyte character in parser"),
+        (&trunc_no_nl, "invalid multibyte character in parser"),
+    ] {
+        let ps = p.to_str().unwrap();
+        let (out, err, status) = run_env(&dir, &["parse", ps], None, &[]);
+        assert_eq!(status, 1, "{ps}: expected exit 1, out={:?}", String::from_utf8_lossy(&out));
+        let err_s = String::from_utf8_lossy(&err);
+        assert!(err_s.contains(needle), "{ps}: expected {needle:?} in {err_s:?}");
+        let (out, err, status) = run_env(&dir, &["parse", "--check", ps], None, &[]);
+        assert_eq!(status, 1, "{ps} --check: expected exit 1");
+        assert!(out.is_empty() && err.is_empty(), "{ps} --check: expected quiet exit 1");
+    }
+
+    // S6: unrecognized escape preserves raw byte 0xf4 on stderr (not U+FFFD).
+    let ps = raw_esc_bad.to_str().unwrap();
+    let (_out, err, status) = run_env(&dir, &["parse", ps], None, &[]);
+    assert_eq!(status, 1);
+    assert!(err.windows(4).any(|w| w == b"'\\\xf4'"), "expected raw 0xf4 in stderr: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

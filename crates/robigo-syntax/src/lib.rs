@@ -227,12 +227,8 @@ fn physical_line_col(src: Source<'_>, e: &ParseError) -> (usize, usize) {
         }
         return (line, 0);
     }
-    if src.known_to_be_utf8 {
-        line_col(src.text, e.offset)
-    } else {
-        let (line, col) = src.r_line_col(e.offset);
-        (line, col + 1)
-    }
+    let (line, col) = src.r_line_col(e.offset);
+    (line, col + 1)
 }
 
 /// A file's bytes as `R_fgetc` reads them for R_ReplFile, R_ParseFile and
@@ -600,5 +596,99 @@ mod tests {
         assert_eq!(parse(b"zz \xff\n").unwrap_err().message, "unexpected end of input");
         assert_eq!(parse(b"\xc3\xa9\xff\n").unwrap_err().message, "unexpected end of input");
         assert_eq!(parse(b"\t\xff\n").ok(), Some(0));
+    }
+
+    /// GNU R's `mbcs_get_next` calls glibc's UTF-8 `mbrtowc` (RFC 2279),
+    /// which accepts 4..=6-byte UTF-8 sequences above U+10FFFF (up to
+    /// 0x7FFFFFFF) while rejecting overlong forms, surrogates, and 0xFE/0xFF.
+    #[test]
+    fn utf8_above_u10ffff_parses_like_glibc_mbrtowc() {
+        let parse_str = |raw: &[u8]| -> Result<Vec<u8>, ParseError> {
+            let text = lexable(raw);
+            let arena = Arena::new();
+            let exprs = parse_program(&arena, Source::new(&text, raw))?;
+            match &exprs[0] {
+                Expr::Const(Const::Str(Some(b)) | Const::StrUtf8(b), _) => Ok(b.to_vec()),
+                other => panic!("expected Str, got {other:?}"),
+            }
+        };
+        // 4-byte > U+10FFFF (U+110000 and U+1FFFFF)
+        assert_eq!(parse_str(b"\"\xf4\x90\x80\x80\"").unwrap(), b"\xf4\x90\x80\x80");
+        assert_eq!(parse_str(b"\"\xf7\xbf\xbf\xbf\"").unwrap(), b"\xf7\xbf\xbf\xbf");
+        // 5-byte and 6-byte RFC 2279
+        assert_eq!(parse_str(b"\"\xf8\x88\x80\x80\x80\"").unwrap(), b"\xf8\x88\x80\x80\x80");
+        assert_eq!(parse_str(b"\"\xfc\x84\x80\x80\x80\x80\"").unwrap(), b"\xfc\x84\x80\x80\x80\x80");
+        // Raw string preserves the raw bytes
+        assert_eq!(parse_str(b"r\"(\xf4\x90\x80\x80)\"").unwrap(), b"\xf4\x90\x80\x80");
+        // Mixed with \u escape (switches to wide buffer and re-encodes via Rwcrtomb32)
+        assert_eq!(parse_str(b"\"\xf4\x90\x80\x80\\u00e9\"").unwrap(), b"\xf4\x90\x80\x80\xc3\xa9");
+        // Outside a string: not a blank or letter, so "unexpected input" (not invalidMBCS)
+        let bare = b"\xf4\x90\x80\x80\n";
+        let text = lexable(bare);
+        let err = parse_program(&Arena::new(), Source::new(&text, bare)).unwrap_err();
+        assert_eq!(err.message, "unexpected input");
+        assert_eq!(err.subclass, "");
+        // S2: %op% preserves raw bytes (SpecialValue installs byte-for-byte)
+        let spec = b"a %\xf4\x90\x80\x80% b\n";
+        let text = lexable(spec);
+        let arena = Arena::new();
+        let exprs = parse_program(&arena, Source::new(&text, spec)).unwrap();
+        assert_eq!(exprs[0].call_name(), Some(&b"%\xf4\x90\x80\x80%"[..]));
+        // S3: backtick names (plain and escaped) and quoted tags preserve raw bytes
+        for raw in
+            [&b"`\xf4\x90\x80\x80`\n"[..], &b"`\xf4\x90\x80\x80\\n`\n"[..], &b"f(\"\xf4\x90\x80\x80\" = 1)\n"[..]]
+        {
+            let text = lexable(raw);
+            let arena = Arena::new();
+            let exprs = parse_program(&arena, Source::new(&text, raw)).unwrap();
+            let dumped = dump::dump(&exprs[0]);
+            assert!(
+                dumped.windows(4).any(|w| w == b"\\xf4") || dumped.windows(4).any(|w| w == b"\xf4\x90\x80\x80"),
+                "lost raw bytes in dump for {raw:?}: {:?}",
+                String::from_utf8_lossy(&dumped)
+            );
+            assert!(
+                !dumped.windows(4).any(|w| w == b"\\032"),
+                "leaked INVALID_BYTE in dump for {raw:?}: {:?}",
+                String::from_utf8_lossy(&dumped)
+            );
+        }
+        // S4: grammar error column after extended UTF-8 counts 1 char, not 4 bytes
+        let col_case = b"\"\xf4\x90\x80\x80\" + )\n";
+        let text = lexable(col_case);
+        let src = Source::new(&text, col_case);
+        let err = parse_program(&Arena::new(), src).unwrap_err();
+        assert_eq!(error_line_col(src, &err), (1, 7));
+        // S5: wide string with 9998 chars + \u00e9 (+ NUL = 10000) raises UnicodeTooLong
+        let mut long_u = Vec::with_capacity(1 + 9998 * 6 + 6 + 2);
+        long_u.push(b'"');
+        for _ in 0..9998 {
+            long_u.extend_from_slice(b"\xfc\x84\x80\x80\x80\x80");
+        }
+        long_u.extend_from_slice(b"\\u00e9\"\n");
+        let e = parse_str(&long_u).unwrap_err();
+        assert_eq!(e.subclass, "UnicodeTooLong");
+        // Repeated formal with non-UTF-8 bytes: EncodeChar-formatted message, raw bytes in value.
+        let rep = b"function(`\\xff`, `\\xff`) 1\n";
+        let text = lexable(rep);
+        let err = parse_program(&Arena::new(), Source::new(&text, rep)).unwrap_err();
+        assert_eq!(err.subclass, "repeatedFormal");
+        assert_eq!(err.message, "repeated formal argument '\\xff'");
+        assert!(err.raw_message.is_none());
+        assert_eq!(err.value, ConditionValue::Str(vec![0xff]));
+        // Overlong, surrogate, and 0xFE/0xFF still raise invalidMBCS
+        for bad in [
+            &b"\"\xc0\xaf\"\n"[..],
+            &b"\"\xe0\x80\xaf\"\n"[..],
+            &b"\"\xf0\x80\x80\xaf\"\n"[..],
+            &b"\"\xf8\x87\xbf\xbf\xbf\"\n"[..],
+            &b"\"\xfc\x83\xbf\xbf\xbf\xbf\"\n"[..],
+            &b"\"\xed\xa0\x80\"\n"[..],
+            &b"\"\xfe12345\"\n"[..],
+            &b"\"\xff12345\"\n"[..],
+        ] {
+            let e = parse_str(bad).unwrap_err();
+            assert_eq!(e.subclass, "invalidMBCS", "expected invalidMBCS for {bad:?}");
+        }
     }
 }

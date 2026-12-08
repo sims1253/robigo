@@ -3,17 +3,17 @@
 use crate::ast::{ConditionValue, Const, ErrorStyle, ParseError, Span};
 use crate::{INVALID_BYTE, Source, utf8clen};
 
-/// A symbol name: a source slice, or an owned string when escapes made
-/// it differ from the source (backtick names only).
+/// A symbol name as raw bytes: a source slice, or owned bytes when escapes
+/// made it differ from the source (backtick names only).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SymStr<'a> {
-    Src(&'a str),
-    Own(String),
+    Src(&'a [u8]),
+    Own(Vec<u8>),
 }
 
 impl<'a> SymStr<'a> {
     /// The source slice, when the name is verbatim from the source.
-    pub fn src(&self) -> Option<&'a str> {
+    pub fn src(&self) -> Option<&'a [u8]> {
         match self {
             SymStr::Src(s) => Some(s),
             SymStr::Own(_) => None,
@@ -21,15 +21,9 @@ impl<'a> SymStr<'a> {
     }
 }
 
-impl<'a> std::fmt::Display for SymStr<'a> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self)
-    }
-}
-
 impl<'a> std::ops::Deref for SymStr<'a> {
-    type Target = str;
-    fn deref(&self) -> &str {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
         match self {
             SymStr::Src(s) => s,
             SymStr::Own(s) => s,
@@ -150,8 +144,8 @@ pub enum Tok<'a> {
     Minus,
     Star,
     Slash,
-    /// `%op%`, including `%%`, `%/%` and `%in%` (a source slice)
-    Special(&'a str),
+    /// `%op%`, including `%%`, `%/%` and `%in%` (a raw source slice)
+    Special(&'a [u8]),
     Pipe,
     PipeBind,
     Colon,
@@ -310,6 +304,67 @@ pub fn is_valid_name(name: &str) -> bool {
     name == "..." || !KEYWORDS.contains(&name)
 }
 
+/// Result of glibc's UTF-8 `mbrtowc` on the bytes starting at `at`, after
+/// `mbcs_get_next` reads `utf8clen(b0)` bytes (R: gram.y:mbcs_get_next).
+/// Glibc implements RFC 2279 (1..=6-byte UTF-8 up to `0x7FFFFFFF`, rejecting
+/// overlong forms, UTF-16 surrogates, and `0xFE`/`0xFF`), so 4..=6-byte
+/// sequences above `U+10FFFF` (e.g. `f4 90 80 80`) are valid here even though
+/// Rust's `std::str::from_utf8` rejects them.
+enum MbcsDecode {
+    Valid(u32, usize),
+    Eof,
+    Invalid(usize),
+}
+
+fn decode_glibc_utf8(bytes: &[u8]) -> MbcsDecode {
+    let Some(&b0) = bytes.first() else { return MbcsDecode::Eof };
+    let clen = utf8clen(b0);
+    if bytes.len() < clen {
+        return MbcsDecode::Eof;
+    }
+    if bytes[1..clen].iter().any(|&b| (b & 0xC0) != 0x80) {
+        return MbcsDecode::Invalid(clen);
+    }
+    let (cp, min) = match clen {
+        1 if b0 < 0x80 => return MbcsDecode::Valid(b0 as u32, 1),
+        1 => return MbcsDecode::Invalid(1),
+        2 => ((((b0 & 0x1F) as u32) << 6) | (bytes[1] & 0x3F) as u32, 0x80),
+        3 => {
+            let cp = (((b0 & 0x0F) as u32) << 12) | (((bytes[1] & 0x3F) as u32) << 6) | (bytes[2] & 0x3F) as u32;
+            if (0xD800..=0xDFFF).contains(&cp) {
+                return MbcsDecode::Invalid(3);
+            }
+            (cp, 0x800)
+        }
+        4 => (
+            (((b0 & 0x07) as u32) << 18)
+                | (((bytes[1] & 0x3F) as u32) << 12)
+                | (((bytes[2] & 0x3F) as u32) << 6)
+                | (bytes[3] & 0x3F) as u32,
+            0x10000,
+        ),
+        5 => (
+            (((b0 & 0x03) as u32) << 24)
+                | (((bytes[1] & 0x3F) as u32) << 18)
+                | (((bytes[2] & 0x3F) as u32) << 12)
+                | (((bytes[3] & 0x3F) as u32) << 6)
+                | (bytes[4] & 0x3F) as u32,
+            0x200000,
+        ),
+        6 if b0 < 0xFE => (
+            (((b0 & 0x01) as u32) << 30)
+                | (((bytes[1] & 0x3F) as u32) << 24)
+                | (((bytes[2] & 0x3F) as u32) << 18)
+                | (((bytes[3] & 0x3F) as u32) << 12)
+                | (((bytes[4] & 0x3F) as u32) << 6)
+                | (bytes[5] & 0x3F) as u32,
+            0x4000000,
+        ),
+        _ => return MbcsDecode::Invalid(clen),
+    };
+    if cp < min { MbcsDecode::Invalid(clen) } else { MbcsDecode::Valid(cp, clen) }
+}
+
 impl<'a> Lexer<'a> {
     pub fn new(source: impl Into<Source<'a>>) -> Self {
         let source = source.into();
@@ -337,34 +392,42 @@ impl<'a> Lexer<'a> {
     }
 
     /// `mbcs_get_next` (R: gram.y, its `utf8locale` branch) on the
-    /// invalid byte at `at`: it reads the rest of the character that the
-    /// byte announces (`utf8clen`). If the input ends first, the bytes are
-    /// pushed back and the caller sees end of input (`Ok(())`). Otherwise
-    /// `mbrtowc` rejects them, and the error is reported where reading
-    /// stopped, after the last of them.
+    /// non-RFC-3629 byte at `at`: it reads the rest of the character that
+    /// the byte announces (`utf8clen`). If the input ends first, the bytes
+    /// are pushed back and the caller sees end of input (`Ok(None)`). If
+    /// glibc's UTF-8 `mbrtowc` accepts the sequence (4..=6-byte UTF-8 above
+    /// `U+10FFFF`), returns `Ok(Some((wc, clen)))`. Otherwise `mbrtowc`
+    /// rejects them, and the error is reported where reading stopped.
     #[cold]
     #[inline(never)]
-    fn mbcs_get_next(&self, at: usize) -> Result<(), ParseError> {
+    fn mbcs_get_next(&self, at: usize) -> Result<Option<(u32, usize)>, ParseError> {
         let raw = self.source.raw();
-        let end = at + utf8clen(raw[at]);
-        if end > raw.len() {
-            return Ok(());
+        match decode_glibc_utf8(&raw[at..]) {
+            MbcsDecode::Valid(wc, clen) => Ok(Some((wc, clen))),
+            MbcsDecode::Eof => Ok(None),
+            MbcsDecode::Invalid(clen) => {
+                let end = at + clen;
+                let mut e =
+                    ParseError::condition("invalidMBCS", "invalid multibyte character in parser", end - 1, end, None);
+                e.fixed_line_col = Some(self.source.r_line_col(end));
+                Err(e)
+            }
         }
-        let mut e = ParseError::condition("invalidMBCS", "invalid multibyte character in parser", end - 1, end, None);
-        e.fixed_line_col = Some(self.source.r_line_col(end));
-        Err(e)
     }
 
-    /// An invalid byte where a token starts: `SkipSpace` reads it with
-    /// `mbcs_get_next`, which either raises the error or runs out of
-    /// input, and then `token()` returns `END_OF_INPUT`. Its position is
-    /// the column after the byte (the pushback ring is one entry off after
-    /// `xxgetc` returned EOF), one further when `SymbolValue` had already
-    /// read the byte and pushed it back the same way.
+    /// A non-RFC-3629 byte where a token starts: `SkipSpace` reads it with
+    /// `mbcs_get_next`. If glibc's `mbrtowc` accepts it (`wc > U+10FFFF`),
+    /// it is neither blank nor alphabetic so `token()` returns `ERROR`
+    /// ("unexpected input"). If `mbcs_get_next` runs out of input, `token()`
+    /// returns `END_OF_INPUT` at the column after the byte (one further when
+    /// `SymbolValue` had already read the byte and pushed it back).
     #[cold]
     #[inline(never)]
     fn invalid_token_start(&mut self, start: usize) -> Result<Token<'a>, ParseError> {
-        self.mbcs_get_next(start)?;
+        if let Some((_wc, clen)) = self.mbcs_get_next(start)? {
+            self.pos = start + clen;
+            return Err(self.error_token(start));
+        }
         let (line, col) = self.source.r_line_col(start + 1);
         let col = if self.after_ident == start { col + 1 } else { col };
         self.eof_line_col = Some((line, col));
@@ -567,15 +630,11 @@ impl<'a> Lexer<'a> {
             '`' => {
                 self.pos += 1;
                 let body = self.string_body('`', start, true)?;
-                // Without escapes the name is the source between the
-                // backticks, verbatim; with them it is the unescaped
+                // Without escapes the name is the raw source bytes between
+                // the backticks, verbatim; with them it is the unescaped
                 // bytes (e.g. `\`` is a name that is one backtick).
-                let raw = &self.src[start + 1..self.pos - 1];
-                let name = if raw.contains('\\') {
-                    SymStr::Own(String::from_utf8_lossy(&body[..]).into_owned())
-                } else {
-                    SymStr::Src(raw)
-                };
+                let raw = &self.source.raw()[start + 1..self.pos - 1];
+                let name = if raw.contains(&b'\\') { SymStr::Own(body.to_vec()) } else { SymStr::Src(raw) };
                 if name.is_empty() {
                     // `SymbolValue` installs the name right in the lexer
                     // (`// R: gram.y:SymbolValue`, `names.c:install`), and
@@ -682,10 +741,12 @@ impl<'a> Lexer<'a> {
             if matches!(c, ' ' | '\t' | '\x0c') || is_unicode_blank(b(0), b(1), b(2)) {
                 self.pos += c.len_utf8();
             } else if c == '\u{1a}' && self.invalid_at(self.pos).is_some() {
-                // invalid UTF-8: mbcs_get_next raises, or runs out of input
-                // (EOF)
-                self.mbcs_get_next(self.pos)?;
-                return Ok(true);
+                // non-RFC-3629 UTF-8: mbcs_get_next raises, runs out of input
+                // (EOF), or accepts a code point > U+10FFFF (not a blank).
+                if self.mbcs_get_next(self.pos)?.is_none() {
+                    return Ok(true);
+                }
+                break;
             } else {
                 break;
             }
@@ -733,7 +794,10 @@ impl<'a> Lexer<'a> {
             if self.bytes[self.pos] == INVALID_BYTE && self.invalid_at(self.pos).is_some() {
                 // `RawStringValue` reads every character with
                 // `mbcs_get_next`.
-                self.mbcs_get_next(self.pos)?;
+                if let Some((_wc, clen)) = self.mbcs_get_next(self.pos)? {
+                    self.pos += clen;
+                    continue;
+                }
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             }
             if self.bytes[self.pos] == close {
@@ -744,7 +808,7 @@ impl<'a> Lexer<'a> {
                     j += 1;
                 }
                 if n == dashes && self.byte_at(j) == quote {
-                    let body = &self.bytes[body_start..self.pos];
+                    let body = &self.source.raw()[body_start..self.pos];
                     self.pos = j + 1;
                     return Ok(StrTok::src(body, false));
                 }
@@ -772,19 +836,21 @@ impl<'a> Lexer<'a> {
         }
         self.pos = i;
         if bytes.get(i) == Some(&INVALID_BYTE) && self.invalid_at(i).is_some() {
-            // `SymbolValue` reads the invalid character with
-            // `mbcs_get_next`: an error, or the end of the name.
-            self.mbcs_get_next(i)?;
-            self.after_ident = i;
+            // `SymbolValue` reads the character with `mbcs_get_next`:
+            // an error, a valid >U+10FFFF character (not alphanumeric, ends
+            // the name cleanly), or EOF (ends the name and records after_ident).
+            if self.mbcs_get_next(i)?.is_none() {
+                self.after_ident = i;
+            }
         }
-        let s = &self.src[start..i];
+        let s = &self.source.raw()[start..i];
         Ok(self.ident_tok(s))
     }
 
-    fn ident_tok(&self, s: &'a str) -> Tok<'a> {
+    fn ident_tok(&self, s: &'a [u8]) -> Tok<'a> {
         // Slice patterns compile to length and byte tests (no string
         // comparisons per keyword).
-        match s.as_bytes() {
+        match s {
             [b'N', b'U', b'L', b'L'] => Tok::Const(Const::Null),
             [b'N', b'A'] => Tok::Const(Const::Lgl(None)),
             [b'T', b'R', b'U', b'E'] => Tok::Const(Const::Lgl(Some(true))),
@@ -1047,9 +1113,16 @@ impl<'a> Lexer<'a> {
             };
             if c == INVALID_BYTE as char && self.invalid_at(self.pos).is_some() {
                 // `StringValue` reads it with `mbcs_get_next`: an error,
-                // or end of input inside the string (the context stops
-                // before the byte).
-                self.mbcs_get_next(self.pos)?;
+                // a valid extended UTF-8 sequence (>U+10FFFF), or EOF.
+                if let Some((wc, clen)) = self.mbcs_get_next(self.pos)? {
+                    if use_wcs {
+                        wide.push(wc);
+                    } else {
+                        out.extend_from_slice(&self.source.raw()[self.pos..self.pos + clen]);
+                    }
+                    self.pos += clen;
+                    continue;
+                }
                 return Err(self.err("unexpected INCOMPLETE_STRING", start, true));
             }
             self.pos += c.len_utf8();
@@ -1061,6 +1134,14 @@ impl<'a> Lexer<'a> {
                     );
                 }
                 if use_wcs {
+                    // R: gram.y:StringValue — WTEXT_PUSH(0) includes the NUL
+                    // terminator, and `wcnt < 10000` rejects >= 9999 chars.
+                    if wide.len() >= 9999 {
+                        return Err(self.lex_err(
+                            "UnicodeTooLong",
+                            "string containing Unicode escapes not in this locale\nis too long (max 10000 chars)",
+                        ));
+                    }
                     // wcstoutf8's warning is not GenerateCode-guarded: it
                     // fires on every parse of the token (the REPL's trial
                     // parse included).
@@ -1138,7 +1219,7 @@ impl<'a> Lexer<'a> {
             }
             // R: util.c:Rwcrtomb32 — plain UTF-8 encoding of the value,
             // whatever it is (only the terminator ends the string).
-            let mut buf = [0u8; 4];
+            let mut buf = [0u8; 6];
             let len = match v {
                 0..=0x7F => {
                     buf[0] = v as u8;
@@ -1155,12 +1236,29 @@ impl<'a> Lexer<'a> {
                     buf[2] = (0x80 | (v & 0x3F)) as u8;
                     3
                 }
-                _ => {
+                0x10000..=0x1FFFFF => {
                     buf[0] = (0xF0 | (v >> 18)) as u8;
                     buf[1] = (0x80 | ((v >> 12) & 0x3F)) as u8;
                     buf[2] = (0x80 | ((v >> 6) & 0x3F)) as u8;
                     buf[3] = (0x80 | (v & 0x3F)) as u8;
                     4
+                }
+                0x200000..=0x3FFFFFF => {
+                    buf[0] = (0xF8 | (v >> 24)) as u8;
+                    buf[1] = (0x80 | ((v >> 18) & 0x3F)) as u8;
+                    buf[2] = (0x80 | ((v >> 12) & 0x3F)) as u8;
+                    buf[3] = (0x80 | ((v >> 6) & 0x3F)) as u8;
+                    buf[4] = (0x80 | (v & 0x3F)) as u8;
+                    5
+                }
+                _ => {
+                    buf[0] = (0xFC | ((v >> 30) & 0x01)) as u8;
+                    buf[1] = (0x80 | ((v >> 24) & 0x3F)) as u8;
+                    buf[2] = (0x80 | ((v >> 18) & 0x3F)) as u8;
+                    buf[3] = (0x80 | ((v >> 12) & 0x3F)) as u8;
+                    buf[4] = (0x80 | ((v >> 6) & 0x3F)) as u8;
+                    buf[5] = (0x80 | (v & 0x3F)) as u8;
+                    6
                 }
             };
             out.extend_from_slice(&buf[..len]);
@@ -1358,8 +1456,21 @@ impl<'a> Lexer<'a> {
                     // once a Unicode escape sets use_wcs; seed the buffer
                     // with the prefix read so far (plain text only: a
                     // byte escape would fail the mixing check at the
-                    // closing quote).
-                    wide.extend(String::from_utf8_lossy(out).chars().map(|c| c as u32));
+                    // closing quote; decode with glibc's UTF-8 rules so
+                    // sequences above U+10FFFF keep their code points).
+                    let mut k = 0;
+                    while k < out.len() {
+                        match decode_glibc_utf8(&out[k..]) {
+                            MbcsDecode::Valid(wc, clen) => {
+                                wide.push(wc);
+                                k += clen;
+                            }
+                            _ => {
+                                wide.push(0xFFFD);
+                                k += 1;
+                            }
+                        }
+                    }
                     out.clear();
                     *use_wcs = true;
                 }
@@ -1474,11 +1585,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 self.pos = i;
-                if self.has_invalid && (start..i).any(|k| self.invalid_at(k).is_some()) {
-                    // SpecialValue installs the raw bytes as the name.
-                    return Err(ParseError::r_error("robigo: invalid UTF-8 in a %op% name is not implemented yet"));
-                }
-                return Ok(Tok::Special(&self.src[start..i]));
+                return Ok(Tok::Special(&self.source.raw()[start..i]));
             }
             // a NUL is the C string's end: token() returns 0, bison's end of
             // file

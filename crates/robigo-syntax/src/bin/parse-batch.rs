@@ -57,8 +57,8 @@ fn hash_bytes(h: u64, bytes: &[u8]) -> u64 {
 
 fn hash_arg(h: u64, a: &Arg) -> u64 {
     let mut h = h;
-    if let Some(n) = &a.name {
-        h = hash_bytes(h, n.as_bytes());
+    if let Some(n) = a.name {
+        h = hash_bytes(h, n);
         h ^= 0x5a;
     }
     match &a.value {
@@ -84,7 +84,7 @@ fn hash_expr(mut h: u64, e: &Expr) -> u64 {
                 Const::Str(Some(s)) | Const::StrNative(s) | Const::StrUtf8(s) => h = hash_bytes(h, s),
             }
         }
-        Expr::Sym(name, _) => h = hash_bytes(h ^ 0x73, name.as_bytes()),
+        Expr::Sym(name, _) => h = hash_bytes(h ^ 0x73, name),
         Expr::Placeholder(_) => h ^= 0x70,
         Expr::Call { fun, args, .. } => {
             h ^= 0x28;
@@ -96,7 +96,7 @@ fn hash_expr(mut h: u64, e: &Expr) -> u64 {
         Expr::Function { formals, body, .. } => {
             h ^= 0x66;
             for f in *formals {
-                h = hash_bytes(h, f.name.as_bytes());
+                h = hash_bytes(h, f.name);
                 h ^= 0x3d;
                 if let Some(d) = &f.default {
                     h = hash_expr(h, d);
