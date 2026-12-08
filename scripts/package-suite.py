@@ -120,8 +120,9 @@ GREEN_FLOOR = 0.8
 # namespace before R, for GNU R and robigo alike, so the tests still never
 # reach the internet. `hosts` resolve to 127.0.0.1 in the whole oracle (an
 # /etc/hosts of the worker's own would need a mount, which the container's
-# AppArmor profile refuses): `docker run --add-host` here, the container's
-# options in .github/workflows/packages.yml. In a worker without the server
+# AppArmor profile refuses): `docker run --add-host` here, the containers'
+# options of ci.yml's package-gate and packages.yml's measure
+# (test-package-suite.py checks both). In a worker without the server
 # nothing listens there, so those names still lead nowhere. `env` is what
 # the tests read to find the server.
 #

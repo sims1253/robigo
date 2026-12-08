@@ -913,6 +913,31 @@ class OwnRun(unittest.TestCase):
 
 
 
+class ServerHosts(unittest.TestCase):
+    # the jobs that run test blocks: ci.yml's package-gate, packages.yml's measure
+    WORKFLOWS = ["ci.yml", "packages.yml"]
+
+    def test_every_workflow_maps_every_server_host_to_the_loopback(self):
+        import re
+        want = {h for s in suite.SERVERS.values() for h in s["hosts"]}
+        for wf in self.WORKFLOWS:
+            text = open(os.path.join(HERE, "..", ".github", "workflows", wf)).read()
+            lists = [set(re.findall(r"--add-host=([^:\s]+):127\.0\.0\.1", line))
+                     for line in text.splitlines() if "--add-host" in line and "options:" in line]
+            self.assertTrue(lists, f"{wf}: no container with --add-host")
+            for got in lists:
+                self.assertLessEqual(want, got, f"{wf}: --add-host lacks {sorted(want - got)}")
+
+    def test_a_missing_host_is_caught(self):
+        real = suite.SERVERS
+        suite.SERVERS = dict(real, extra={"hosts": ["example.invalid"]})
+        try:
+            with self.assertRaises(AssertionError):
+                self.test_every_workflow_maps_every_server_host_to_the_loopback()
+        finally:
+            suite.SERVERS = real
+
+
 class FailureLog(unittest.TestCase):
     class Lib:
         def __init__(self, outcomes):
