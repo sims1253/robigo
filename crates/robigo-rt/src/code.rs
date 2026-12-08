@@ -92,13 +92,12 @@ pub struct Built {
 /// **What it does not check**, and the VM also relies on: the type of any
 /// other constant (a symbol where `GetVar` reads one, a call where `Call`
 /// walks one, ...), and the state the stateful operations keep in
-/// registers: that `for`'s state window is written only by `ForPrep` and
-/// `ForStep` and that every `ForStep` and `ForDone` comes after its
-/// `ForPrep`; the same for a subset's (`StartSubset`, `DfltSubset`) and a
-/// loop region's. Those hold because robigo-rt's own translator and
-/// compiler made the code, by construction: so [`Verified::new`] is for
-/// their code only, and code from anywhere else comes in through
-/// [`Verified::from_cached_translation`], whose caller promises the rest.
+/// Verified code: every register is in range (and outside the fixed
+/// registers `0..R_FIRST`), every constant index is in range and has the
+/// type the VM reads raw ([`typed_ok`]), every jump target is an instruction,
+/// and every stateful register invariant (`ForPrep`/`ForStep`/`ForDone`,
+/// `PpSave`/`Guard`/`PpCheck`, `SetSrcref`, `Loop`/`LoopEnd`, `Switch`) holds
+/// along all reachable CFG paths ([`check_cfg`]).
 pub struct Verified(Built);
 
 /// Why [`Verified::new`] refused code: the instruction and the check.
@@ -115,8 +114,8 @@ impl std::fmt::Display for Malformed {
 }
 
 impl Verified {
-    /// Check `b`, code this process's translator or compiler just made, in
-    /// one pass over its instructions (#738).
+    /// Check `b` in full (operand ranges, constant types, and CFG
+    /// register-state invariants; #738, #976).
     pub fn new(b: Built) -> Result<Verified, Malformed> {
         check(&b)?;
         Ok(Verified(b))
@@ -138,22 +137,10 @@ impl Verified {
         self.0
     }
 
-    /// Check `b`, code read back from the translation cache
-    /// (`crate::tcache`), as [`Verified::new`] checks code.
-    ///
-    /// # Safety
-    /// `b` is code this build's translator made and wrote: an intact entry
-    /// of this binary's own cache for this tree, so that what
-    /// [`Verified::new`] does not check (the stateful operations' register
-    /// invariants, [`Verified`]) holds by construction. Its constants have
-    /// passed `tcache`'s typed check. Bytes from anywhere else (a file
-    /// another build wrote, a hand-edited entry with a checksum made to
-    /// match) carry no such promise: a forged entry can break the VM's
-    /// register invariants (a `ForStep` whose state another instruction
-    /// overwrote reads out of bounds), and this constructor does not detect it.
-    pub(crate) unsafe fn from_cached_translation(b: Built) -> Result<Verified, Malformed> {
-        check(&b)?;
-        Ok(Verified(b))
+    /// Check `b`, code read back from the translation cache (`crate::tcache`),
+    /// with the full [`Verified::new`] verifier (#976).
+    pub(crate) fn from_cached_translation(b: Built) -> Result<Verified, Malformed> {
+        Self::new(b)
     }
 
     /// The checked code.
@@ -182,8 +169,8 @@ fn check(b: &Built) -> Result<(), Malformed> {
     let mut at = 0;
     while at < n {
         let i = &b.ins[at];
-        let reg = |r: u16| (r as usize) < nregs;
-        let regs = |r: u16, k: usize| r as usize + k <= nregs;
+        let reg = |r: u16| (R_FIRST as usize..nregs).contains(&(r as usize));
+        let regs = |r: u16, k: usize| k == 0 || (r >= R_FIRST && r as usize + k <= nregs);
         let k = |x: u16| (FIRST_CONST..npool).contains(&(x as usize));
         let tgt = |t: usize| t < n;
         let window = |r: u16, c: u16| regs(r, c as usize * if i.fl & crate::ir::F_NAMES != 0 { 2 } else { 1 });
@@ -223,12 +210,17 @@ fn check(b: &Built) -> Result<(), Malformed> {
             Op::Missing => reg(i.a) && k(i.e) && k(i.f),
             Op::Return | Op::Ret => reg(i.b),
             Op::PpCheck => reg(i.b) && k(i.e),
-            // (the VM goes on after the region's end, its target)
-            Op::Loop => i.a as usize <= nregs && tgt(i.target() + 1),
+            // (the VM runs `at + 1 ..= end` and resumes at `end + 1`; `end`
+            // must be a forward `LoopEnd` and `i.a` outside fixed registers)
+            Op::Loop => {
+                let end = i.target();
+                i.a >= R_FIRST && i.a as usize <= nregs && end > at && tgt(end + 1) && b.ins[end].op == Op::LoopEnd
+            }
             Op::ForPrep => regs(i.a, crate::compile::FOR_STATE) && k(i.e) && k(i.c),
             Op::ForStep => regs(i.a, crate::compile::FOR_STATE) && k(i.e) && k(i.c) && tgt(i.target()),
-            Op::ForDone | Op::Clear | Op::PpSave => reg(i.a),
-            Op::ClearRange => i.a <= i.b && i.b as usize <= nregs,
+            Op::ForDone => regs(i.a, crate::compile::FOR_STATE),
+            Op::Clear | Op::PpSave => reg(i.a),
+            Op::ClearRange => i.a == i.b || (i.a >= R_FIRST && i.a < i.b && i.b as usize <= nregs),
             Op::Move => reg(i.a) && reg(i.b),
             Op::SetSrcref => match i.g {
                 0 => reg(i.a),
@@ -257,21 +249,38 @@ fn check(b: &Built) -> Result<(), Malformed> {
                     && (i.g >= crate::ir::MATH_SQRT || (i.g as usize) < robigo_rtbuiltins::math::BC_MATH1.len())
             }
             Op::Resume => {
-                reg(i.a)
-                    && (i.b == NO_REG || reg(i.b))
-                    && (i.e == NO_CONST || (k(i.e) && (i.c < 6 || i.c & 2 == 0 || k(i.c >> 2))))
-                    && tgt(i.target())
+                if i.e == NO_CONST {
+                    reg(i.a) && i.b == 0 && (i.c == 0 || i.c == 1) && tgt(i.target())
+                } else if i.c == 2 {
+                    i.a == 0 && (i.b == 0 || i.b == 1) && k(i.e) && tgt(i.target())
+                } else {
+                    reg(i.a)
+                        && (i.b == NO_REG || reg(i.b))
+                        && k(i.e)
+                        && (i.c < 6 || i.c & 2 == 0 || k(i.c >> 2))
+                        && tgt(i.target())
+                }
             }
-            Op::LoopResume => reg(i.a) && k(i.e) && (i.c == NO_CONST || (k(i.c) && k(i.b))) && tgt(i.target() + 1),
+            Op::LoopResume => {
+                ((i.c == NO_CONST && i.a == 0) || reg(i.a))
+                    && k(i.e)
+                    && (i.c == NO_CONST || (k(i.c) && k(i.b)))
+                    && tgt(i.target() + 1)
+            }
             Op::Switch => {
-                if !(reg(i.b) && k(i.e) && k(i.c)) {
+                if !(reg(i.b) && k(i.e) && k(i.c) && i.f >= 1) {
                     false
                 } else {
                     // the jump tables that follow: one per name, then `f`
                     // numeric entries, each a Jmp
                     let names = b.consts[i.c as usize - FIRST_CONST];
                     // SAFETY: a live constant of the pool (as above).
-                    let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
+                    let nc = match unsafe { names.typ() } {
+                        NILSXP => 0,
+                        // SAFETY: checked `STRSXP` just above.
+                        STRSXP => unsafe { names.std_len() as usize },
+                        _ => return bad(at, "a switch names constant of the wrong type"),
+                    };
                     let end = at + 1 + nc + i.f as usize;
                     if end > n || !b.ins[at + 1..end].iter().all(|j| j.op == Op::Jmp) {
                         return bad(at, "a switch without its jump tables");
@@ -304,6 +313,393 @@ fn check(b: &Built) -> Result<(), Malformed> {
             return bad(at, "a value register inside its operands' window");
         }
         at += 1;
+    }
+    // SAFETY: the pool's constants are live (the builder's contract).
+    if !unsafe { typed_ok(b) } {
+        return bad(0, "a constant of the wrong type");
+    }
+    check_cfg(b)?;
+    Ok(())
+}
+
+/// Check that every constant pool entry read raw by `vm.rs` has the SEXP type
+/// and shape the VM assumes (#976).
+///
+/// # Safety
+/// `b`'s constants are live.
+pub(crate) unsafe fn typed_ok(b: &Built) -> bool {
+    use crate::ir::{NO_CONST, Op, SPECIAL_INTERNAL};
+    let k = |x: u16| -> Option<Sexp> {
+        let i = (x as usize).checked_sub(FIRST_CONST)?;
+        b.consts.get(i).copied()
+    };
+    // SAFETY: the caller's contract: each object tested is live.
+    let typ = |x: Option<Sexp>| x.map(|s| unsafe { s.typ() });
+    let is = |x: u16, ts: &[u8]| typ(k(x)).is_some_and(|t| ts.contains(&t));
+    // a call: a LANGSXP whose argument list is a pairlist ending in NULL,
+    // with at least `n` arguments
+    let call = |x: u16, n: usize| -> bool {
+        let Some(c) = k(x) else { return false };
+        // SAFETY: as above; each cell is tested before its words are read.
+        unsafe {
+            if c.typ() != LANGSXP {
+                return false;
+            }
+            let mut a = c.cdr();
+            let mut m = 0usize;
+            while a.typ() == LISTSXP || a.typ() == LANGSXP {
+                m += 1;
+                if m > 1 << 20 {
+                    return false;
+                }
+                a = a.cdr();
+            }
+            a.typ() == NILSXP && m >= n
+        }
+    };
+    let prim = |x: u16, ts: &[u8]| is(x, ts);
+    let sym = |x: u16| is(x, &[SYMSXP]);
+    // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}, each step a
+    // VECSXP[8] of {INTSXP kind, call, what, vexpr, report, LGLSXP final,
+    // NULL or VECSXP of BCODESXP, NULL or VECSXP of BCODESXP/NILSXP}
+    let plan = |x: u16| -> bool {
+        let Some(p) = k(x) else { return false };
+        // SAFETY: as above.
+        unsafe {
+            let vlen = |v: Sexp| if v.typ() == VECSXP { v.std_len() } else { -1 };
+            let el = |v: Sexp, i: usize| *(v.std_data() as *const Sexp).add(i);
+            if vlen(p) != 3 || el(p, 0).typ() != SYMSXP {
+                return false;
+            }
+            for j in [1, 2] {
+                let steps = el(p, j);
+                let n = vlen(steps);
+                if n < 0 {
+                    return false;
+                }
+                for i in 0..n as usize {
+                    let s = el(steps, i);
+                    if vlen(s) != 8 {
+                        return false;
+                    }
+                    let (kind, fin, codes, parts) = (el(s, 0), el(s, 5), el(s, 6), el(s, 7));
+                    if kind.typ() != INTSXP || kind.std_len() < 1 || fin.typ() != LGLSXP || fin.std_len() < 1 {
+                        return false;
+                    }
+                    if codes.typ() != NILSXP {
+                        let m = vlen(codes);
+                        if m < 0 || (0..m as usize).any(|i| !matches!(el(codes, i).typ(), NILSXP | BCODESXP)) {
+                            return false;
+                        }
+                    }
+                    if parts.typ() != NILSXP {
+                        let m = vlen(parts);
+                        if m < 0 || (0..m as usize).any(|i| !matches!(el(parts, i).typ(), NILSXP | VECSXP | BCODESXP)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+    };
+    let codes_vec = |x: u16| -> bool {
+        let Some(v) = k(x) else { return false };
+        // SAFETY: as above.
+        unsafe {
+            if v.typ() != VECSXP {
+                return false;
+            }
+            let n = v.std_len() as usize;
+            (0..n).all(|i| {
+                let e = *(v.std_data() as *const Sexp).add(i);
+                matches!(e.typ(), NILSXP | BCODESXP)
+            })
+        }
+    };
+    b.ins.iter().all(|i: &Ins| match i.op {
+        Op::GetVar | Op::GetVarMissOk | Op::GetDdVar | Op::SetVar | Op::SetVar2 | Op::Missing => sym(i.e),
+        Op::ForPrep | Op::ForStep => sym(i.e),
+        Op::Guard => sym(i.e),
+        Op::GetFun => sym(i.e),
+        Op::Call => call(i.e, 0),
+        Op::CallCodes => call(i.e, 0) && codes_vec(i.f),
+        Op::CallBuiltin => prim(i.f, &[BUILTINSXP]) && (i.c != u16::MAX || call(i.e, 0)),
+        Op::Internal => {
+            prim(i.f, &[BUILTINSXP, SPECIALSXP])
+                && (i.c != u16::MAX || call(i.e, 0))
+                && (i.c != SPECIAL_INTERNAL || !is(i.f, &[BUILTINSXP]) || {
+                    call(i.e, 1) && {
+                        // SAFETY: checked a call with an argument just above.
+                        let a = unsafe { k(i.e).unwrap().cdr().car() };
+                        // SAFETY: as above.
+                        matches!(unsafe { a.typ() }, LANGSXP | LISTSXP)
+                    }
+                })
+        }
+        Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => prim(i.f, &[BUILTINSXP]),
+        Op::Math1 => i.f == 0 || prim(i.f, &[BUILTINSXP]),
+        Op::SpecialFn => i.a == crate::ir::NO_REG || (prim(i.c, &[SPECIALSXP]) && call(i.e, 0)),
+        Op::PpCheck => prim(i.e, &[BUILTINSXP, SPECIALSXP]),
+        Op::ErrorCall => is(i.f, &[CHARSXP]),
+        Op::Resume => i.e == NO_CONST || i.c == 2 || is(i.e, &[LANGSXP, LISTSXP]),
+        Op::BaseGuard => {
+            call(i.e, 0) && {
+                // SAFETY: a call, checked above.
+                let f = unsafe { k(i.e).unwrap().car() };
+                // SAFETY: as above.
+                unsafe { f.typ() == SYMSXP }
+            }
+        }
+        Op::ComplexAssign => call(i.e, 2),
+        Op::StartSubset => call(i.e, 1),
+        Op::Dollar => call(i.e, 2) && sym(i.c),
+        Op::BcAssign | Op::BcAssignTop => plan(i.e),
+        Op::Switch => is(i.c, &[STRSXP, NILSXP]),
+        Op::LoopResume => i.c == NO_CONST || is(i.b, &[LISTSXP, LANGSXP]),
+        Op::MkClosure => {
+            is(i.e, &[LISTSXP, NILSXP]) && (i.c == 0 || is(i.c, &[VECSXP, BCODESXP])) && (i.b == 0 || k(i.b).is_some())
+        }
+        _ => true,
+    })
+}
+
+/// Forward CFG dataflow check for stateful register invariants (#976):
+/// - Every `ForStep(a)` / `ForDone(a)` sees an intact `FOR_STATE` window
+///   initialized by `ForPrep(a)` on all incoming paths, and `ForDone(a)`
+///   invalidates it so the sequence cannot be decref'd twice.
+/// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
+/// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
+fn check_cfg(b: &Built) -> Result<(), Malformed> {
+    use crate::compile::FOR_STATE;
+    use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegState {
+        Any,
+        For { base: u16, off: u8 },
+        PpSaved,
+        Srcref,
+    }
+
+    let n = b.ins.len();
+    let nregs = b.nregs as usize;
+    let slots = nregs - R_FIRST as usize;
+    let bad = |at: usize, why: &'static str| Err(Malformed { at, why });
+    let idx = |r: u16| (r - R_FIRST) as usize;
+
+    let mut in_st: Vec<Option<Vec<RegState>>> = vec![None; n];
+    let mut work: Vec<usize> = Vec::with_capacity(n);
+    in_st[0] = Some(vec![RegState::Any; slots]);
+    work.push(0);
+
+    let edge =
+        |to: usize, st: &[RegState], in_st: &mut [Option<Vec<RegState>>], work: &mut Vec<usize>| match &mut in_st[to] {
+            None => {
+                in_st[to] = Some(st.to_vec());
+                work.push(to);
+            }
+            Some(cur) => {
+                let mut changed = false;
+                for (c, &s) in cur.iter_mut().zip(st) {
+                    if *c != s && *c != RegState::Any {
+                        *c = RegState::Any;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    work.push(to);
+                }
+            }
+        };
+
+    while let Some(at) = work.pop() {
+        let mut st = in_st[at].clone().unwrap();
+        let i = &b.ins[at];
+
+        // 1. Check stateful register preconditions.
+        match i.op {
+            Op::ForStep | Op::ForDone => {
+                for off in 0..FOR_STATE {
+                    if st[idx(i.a) + off] != (RegState::For { base: i.a, off: off as u8 }) {
+                        return bad(at, "for-loop state register not initialized by ForPrep");
+                    }
+                }
+            }
+            Op::PpCheck => {
+                if st[idx(i.b)] != RegState::PpSaved {
+                    return bad(at, "PpCheck register not initialized by PpSave or Guard");
+                }
+            }
+            Op::SetSrcref if i.g == 2 && st[idx(i.b)] != RegState::Srcref => {
+                return bad(at, "SetSrcref restore register not initialized by SetSrcref save");
+            }
+            _ => {}
+        }
+
+        // 2. Apply register writes/clears.
+        if i.fl & F_CLR_B != 0 && i.b >= R_FIRST && (i.b as usize) < nregs {
+            st[idx(i.b)] = RegState::Any;
+        }
+        if i.fl & F_CLR_C != 0 && i.c >= R_FIRST && (i.c as usize) < nregs {
+            st[idx(i.c)] = RegState::Any;
+        }
+        let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
+        match i.op {
+            Op::ForPrep => {
+                for off in 0..FOR_STATE {
+                    st[idx(i.a) + off] = RegState::For { base: i.a, off: off as u8 };
+                }
+            }
+            Op::ForStep => {}
+            Op::ForDone => {
+                for off in 0..FOR_STATE {
+                    st[idx(i.a) + off] = RegState::Any;
+                }
+            }
+            Op::PpSave => st[idx(i.a)] = RegState::PpSaved,
+            Op::SetSrcref => {
+                if i.g == 0 {
+                    st[idx(i.a)] = RegState::Srcref;
+                }
+            }
+            Op::Move => {
+                st[idx(i.a)] = match st[idx(i.b)] {
+                    RegState::PpSaved => RegState::PpSaved,
+                    RegState::Srcref => RegState::Srcref,
+                    _ => RegState::Any,
+                };
+            }
+            Op::Clear => st[idx(i.a)] = RegState::Any,
+            Op::ClearRange => {
+                for r in i.a..i.b {
+                    st[idx(r)] = RegState::Any;
+                }
+            }
+            Op::Switch => {
+                st[idx(i.b)] = RegState::Any;
+            }
+            Op::Arith | Op::Relop | Op::Logic => {
+                st[idx(i.a)] = RegState::Any;
+                st[idx(i.b)] = RegState::Any;
+                st[idx(i.b) + 1] = RegState::Any;
+            }
+            Op::Arith1 | Op::Not => {
+                st[idx(i.a)] = RegState::Any;
+                st[idx(i.b)] = RegState::Any;
+            }
+            Op::DfltSubset => {
+                st[idx(i.a)] = RegState::Any;
+                for off in 0..i.c as usize * wmul {
+                    st[idx(i.b) + off] = RegState::Any;
+                }
+            }
+            Op::Math1 => {
+                st[idx(i.a)] = RegState::Any;
+                for off in 0..i.c as usize {
+                    st[idx(i.b) + off] = RegState::Any;
+                }
+            }
+            Op::CallBuiltin | Op::Internal => {
+                st[idx(i.a)] = RegState::Any;
+                if i.c != SPECIAL_INTERNAL && i.c != u16::MAX {
+                    for off in 0..i.c as usize * wmul {
+                        st[idx(i.b) + off] = RegState::Any;
+                    }
+                }
+            }
+            Op::Guard | Op::Loop => {}
+            Op::LdConst
+            | Op::LdScalar
+            | Op::GetVar
+            | Op::GetDdVar
+            | Op::GetVarMissOk
+            | Op::Quote
+            | Op::EvalConst
+            | Op::GetFun
+            | Op::Call
+            | Op::CallCodes
+            | Op::AndOr1
+            | Op::AndOr2
+            | Op::MkClosure
+            | Op::Missing
+            | Op::ComplexAssign
+            | Op::BcAssign
+            | Op::BcAssignTop
+            | Op::BaseGuard
+            | Op::TopLoop
+            | Op::StartSubset
+            | Op::Dollar => {
+                st[idx(i.a)] = RegState::Any;
+            }
+            Op::Resume | Op::LoopResume => {
+                if i.a >= R_FIRST {
+                    st[idx(i.a)] = RegState::Any;
+                }
+            }
+            Op::SpecialFn => {
+                if i.a != NO_REG {
+                    st[idx(i.a)] = RegState::Any;
+                }
+            }
+            Op::Nop
+            | Op::SetVar
+            | Op::SetVar2
+            | Op::Jmp
+            | Op::BackJmp
+            | Op::BrFalse
+            | Op::Return
+            | Op::Ret
+            | Op::LoopEnd
+            | Op::PpCheck
+            | Op::PpRestore
+            | Op::SetVis
+            | Op::BreakJump
+            | Op::ErrorCall => {}
+        }
+
+        // 3. Propagate to CFG successors.
+        match i.op {
+            Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
+            Op::Jmp | Op::BackJmp => edge(i.target(), &st, &mut in_st, &mut work),
+            Op::Switch => {
+                let names = b.consts[i.c as usize - FIRST_CONST];
+                // SAFETY: checked NILSXP or STRSXP above.
+                let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
+                let end = at + 1 + nc + i.f as usize;
+                for j in at + 1..end {
+                    edge(j, &st, &mut in_st, &mut work);
+                }
+            }
+            Op::Guard => {
+                // Jump taken: `i.a` was NOT written.
+                edge(i.target(), &st, &mut in_st, &mut work);
+                // Fallthrough: `i.a` gets `PpSaved` when non-zero.
+                if i.a != 0 {
+                    st[idx(i.a)] = RegState::PpSaved;
+                }
+                edge(at + 1, &st, &mut in_st, &mut work);
+            }
+            Op::Loop => {
+                // Enter loop body with current state.
+                edge(at + 1, &st, &mut in_st, &mut work);
+                // After loop exits: `loop_region` may have cleared `i.a..nregs`.
+                for r in i.a as usize..nregs {
+                    st[r - R_FIRST as usize] = RegState::Any;
+                }
+                edge(i.target() + 1, &st, &mut in_st, &mut work);
+            }
+            Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
+                edge(i.target(), &st, &mut in_st, &mut work);
+                edge(at + 1, &st, &mut in_st, &mut work);
+            }
+            Op::LoopResume => {
+                edge(i.target(), &st, &mut in_st, &mut work);
+                edge(i.target() + 1, &st, &mut in_st, &mut work);
+                edge(at + 1, &st, &mut in_st, &mut work);
+            }
+            _ => edge(at + 1, &st, &mut in_st, &mut work),
+        }
     }
     Ok(())
 }
@@ -1089,7 +1485,47 @@ mod tests {
         // a loop region whose end is the last instruction: nothing to go on
         // to
         let mut lp = Ins::new(Op::Loop);
+        lp.a = r;
         lp.set_target(1);
-        assert!(why(built(vec![lp, Ins::new(Op::LoopEnd)], r, 0)).is_some());
+        assert!(why(built(vec![lp, Ins::new(Op::LoopEnd)], r + 1, 0)).is_some());
+    }
+
+    #[test]
+    fn the_verifier_enforces_cfg_and_fixed_register_invariants() {
+        let r = R_FIRST;
+        let ret = ins(Op::Ret, 0, r, 0);
+
+        // Writing to fixed registers (R_ENV = 0, R_CODE = 1) is refused.
+        assert_eq!(why(built(vec![ins(Op::Move, 0, r, 0), ret], r + 1, 0)), Some("an operand out of range"));
+        assert_eq!(why(built(vec![ins(Op::Clear, 1, 0, 0), ret], r + 1, 0)), Some("an operand out of range"));
+        assert_eq!(why(built(vec![ins(Op::ClearRange, 0, r + 1, 0), ret], r + 1, 0)), Some("an operand out of range"));
+
+        // ForDone without a full FOR_STATE window is refused.
+        assert_eq!(why(built(vec![ins(Op::ForDone, r, 0, 0), ret], r + 2, 0)), Some("an operand out of range"));
+
+        // ForDone without dominating ForPrep is refused by CFG check.
+        assert_eq!(
+            why(built(vec![ins(Op::ForDone, r, 0, 0), ret], r + crate::compile::FOR_STATE as u16, 0)),
+            Some("for-loop state register not initialized by ForPrep")
+        );
+
+        // SetSrcref restore (g == 2) without dominating save (g == 0) is refused.
+        let mut restore = Ins::new(Op::SetSrcref);
+        restore.b = r;
+        restore.g = 2;
+        assert_eq!(
+            why(built(vec![restore, ret], r + 1, 0)),
+            Some("SetSrcref restore register not initialized by SetSrcref save")
+        );
+        let mut save = Ins::new(Op::SetSrcref);
+        save.a = r;
+        save.g = 0;
+        assert_eq!(why(built(vec![save, restore, ret], r + 1, 0)), None);
+
+        // Op::Loop whose target is not a forward LoopEnd is refused.
+        let mut bad_lp = Ins::new(Op::Loop);
+        bad_lp.a = r;
+        bad_lp.set_target(1);
+        assert_eq!(why(built(vec![bad_lp, Ins::new(Op::Nop), ret], r + 1, 0)), Some("an operand out of range"));
     }
 }

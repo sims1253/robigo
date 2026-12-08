@@ -1249,14 +1249,13 @@ unsafe fn cached_translation(
     // the tree's base.rdb is, since whoever can write one can write the
     // other, and base.rdb's R code can already run anything (`dyn.load`,
     // `system`).
-    let main = match unsafe { crate::code::Verified::from_cached_translation(hit.built) } {
+    let main = match crate::code::Verified::from_cached_translation(hit.built) {
         Ok(v) => v,
         Err(m) => return refused(&m),
     };
     let mut args = Vec::with_capacity(hit.args.len());
     for (call, b) in hit.args {
-        // SAFETY: as above, an argument code of the same entry.
-        match unsafe { crate::code::Verified::from_cached_translation(b) } {
+        match crate::code::Verified::from_cached_translation(b) {
             Ok(v) => args.push((call, v)),
             Err(m) => return refused(&m),
         }

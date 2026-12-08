@@ -356,8 +356,9 @@ def damage_runs(a, pkg, rng, tmp, home, env, cmd, ref):
           + ", ".join(f"{k} {v}" for k, v in outcomes.items()) + f", crashed {len(bad)}")
     for n, kind, rc, err in bad[:5]:
         print(f"  run {n} ({kind}): exit {rc}\n{err}")
-    # forgery (--rehash) has no guarantee to fail: its crashes are reported
-    return 1 if bad and not a.rehash else 0
+    # forged entries (--rehash) may still loop forever (counted in `hang`),
+    # but any crash or Rust panic (`bad`) fails the verifier gate (#976)
+    return 1 if bad else 0
 
 
 def main():
@@ -372,9 +373,8 @@ def main():
                          "function): every entry for them must miss as a stale record, never run")
     ap.add_argument("--swap", action="store_true", help="only the swapped starts (--runs of them), no damage")
     ap.add_argument("--rehash", action="store_true",
-                    help="damage one entry and fix its checksum: forgery, not damage. A forged entry has no "
-                         "safety guarantee (the cache is trusted as base.rdb is, issue #976), so this mode "
-                         "reports crashes, panics and hangs without failing")
+                    help="damage one entry and fix its checksum (forgery): every start must exit 0 or 1 "
+                         "without crashing or panicking (#976); hangs are reported")
     a = ap.parse_args()
     pkgs = a.pkg or ["base"]
     tree = os.path.join(ROOT, ".robigo", "rt-home-db")

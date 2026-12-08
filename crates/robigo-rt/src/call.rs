@@ -148,7 +148,17 @@ pub(crate) unsafe fn call_special_fn(cx: &mut Cx, act: &Act, dst: Reg, mut fun: 
 /// rooted).
 // R: eval.c:eval, eval.c:bcEval CALL
 pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: u16, bc: bool) -> RResult<()> {
-    let fun = act.obj(rf);
+    let Some(fun) = act.get(rf).as_object() else {
+        if bc {
+            // SAFETY: `call` is live (the caller's contract).
+            unsafe { cx.set_bc_expression(call) };
+            let e = cx.error("attempt to apply non-function");
+            // SAFETY: R_NilValue.
+            unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+            return Err(e);
+        }
+        return Err(cx.error("attempt to apply non-function"));
+    };
     // SAFETY: a register's object is live.
     match unsafe { fun.typ() } {
         CLOSXP => {
@@ -234,7 +244,14 @@ pub unsafe fn call_codes(
     codes_k: u16,
     site: u16,
 ) -> RResult<()> {
-    let fun = act.obj(rf);
+    let Some(fun) = act.get(rf).as_object() else {
+        // SAFETY: `call` is live (the caller's contract).
+        unsafe { cx.set_bc_expression(call) };
+        let e = cx.error("attempt to apply non-function");
+        // SAFETY: R_NilValue.
+        unsafe { cx.set_bc_expression(cx.nil().sexp()) };
+        return Err(e);
+    };
     // SAFETY: a register's object is live; the caller's contract.
     unsafe {
         match fun.typ() {
