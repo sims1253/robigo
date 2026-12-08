@@ -89,14 +89,21 @@ runs:
       env:
         MATCHED: ${{ steps.lib.outputs.cache-matched-key }}
         EXACT: ${{ inputs.exact }}
+        KEY: ${{ steps.key.outputs.key }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
           echo "the library $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
+        # (an entry without the stamp, saved before it existed, is no hit:
+        # main saves the library this job completes in its place)
         hit=false
-        if [ -n "$MATCHED" ]; then hit=true; fi
+        if [ -n "$MATCHED" ] && [ -f "$HOME/.cache/robigo-packages/lib/$KEY/.pkglib/complete" ]; then
+          hit=true
+        elif [ -n "$MATCHED" ]; then
+          echo "the restored library has no .pkglib/complete: its build did not finish"
+        fi
         echo "ROBIGO_PKG_CACHE_HIT=$hit" >> "$GITHUB_ENV"
     - if: inputs.mode == 'save' && steps.key.outputs.complete == 'true' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
       id: cache-save

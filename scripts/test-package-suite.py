@@ -967,10 +967,11 @@ class CacheSavesFinishedBuilds(unittest.TestCase):
     naming its output (the cache steps themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
-    def key_step(self):
+    def run_block(self, marker):
+        """The `run: |` script of the action's step whose script has `marker`."""
         lines = open(self.ACTION).read().splitlines()
-        start = lines.index("    - id: key")
-        run = lines.index("      run: |", start)
+        at = next(i for i, ln in enumerate(lines) if marker in ln)
+        run = max(i for i in range(at) if lines[i] == "      run: |")
         body = []
         for line in lines[run + 1:]:
             if line.strip() and not line.startswith("        "):
@@ -988,12 +989,31 @@ class CacheSavesFinishedBuilds(unittest.TestCase):
             out = os.path.join(home, "out")
             env = dict(os.environ, HOME=home, MODE="save", ROBIGO_PKG_LIB_KEY="robigo-k",
                        GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"))
-            subprocess.run(["bash", "-e", "-c", self.key_step()], env=env, check=True, capture_output=True)
+            subprocess.run(["bash", "-e", "-c", self.run_block("complete=false")], env=env, check=True,
+                           capture_output=True)
             return dict(line.split("=", 1) for line in open(out).read().split())
 
     def test_the_stamp_decides(self):
         self.assertEqual(self.save(True)["complete"], "true")
         self.assertEqual(self.save(False)["complete"], "false")
+
+    def restore(self, stamped, matched="package-lib-robigo-k-1-1"):
+        import subprocess
+        with tempfile.TemporaryDirectory() as home:
+            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
+            os.makedirs(os.path.join(lib, ".pkglib"))
+            if stamped:
+                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
+            env = dict(os.environ, HOME=home, MATCHED=matched, EXACT="", KEY="robigo-k",
+                       GITHUB_ENV=os.path.join(home, "env"))
+            subprocess.run(["bash", "-e", "-c", self.run_block('echo "restored:')], env=env, check=True,
+                           capture_output=True)
+            return open(os.path.join(home, "env")).read().strip()
+
+    def test_a_restored_entry_without_the_stamp_is_no_hit(self):
+        self.assertEqual(self.restore(True), "ROBIGO_PKG_CACHE_HIT=true")
+        self.assertEqual(self.restore(False), "ROBIGO_PKG_CACHE_HIT=false")
+        self.assertEqual(self.restore(True, matched=""), "ROBIGO_PKG_CACHE_HIT=false")
 
     def test_the_save_step_requires_it(self):
         text = open(self.ACTION).read()
