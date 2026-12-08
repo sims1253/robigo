@@ -1046,8 +1046,8 @@ class InstallReport(unittest.TestCase):
                 pins[name] = suite.pkglib.Pin.local(src)
             lib = suite.pkglib.Library(suite.pkglib.Engine("fake", r, []), pins, os.path.join(d, "cache"))
             out = os.path.join(d, "report.json")
-            stubs = {"in_oracle": lambda: None, "library": lambda group, engine: lib, "jobs": lambda: 1,
-                     "lock_id": lambda group="cran": "lock", "snapshot": lambda group="cran": "snap", "hand_back": lambda *p: None}
+            stubs = {"in_oracle": lambda: None, "read_lock": lambda group: ("lock", "snap", pins),
+                     "library": lambda group, engine, pinned: lib, "jobs": lambda: 1, "hand_back": lambda *p: None}
             a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=out)
             with mock.patch.multiple(suite, **stubs), mock.patch("builtins.print"):
                 suite.cmd_install(a)
@@ -1114,19 +1114,36 @@ class Sweep(unittest.TestCase):
             with mock.patch.object(suite, "SWEEP", sweep), self.assertRaises(SystemExit):
                 suite.snapshot("sweep")
 
-    def test_an_install_whose_lock_changes_while_read_stops(self):
+    def test_the_sweep_s_lock_snapshot_and_pins_come_from_one_read(self):
         with tempfile.TemporaryDirectory() as d:
             sweep = os.path.join(d, "sweep.tsv")
             with open(sweep, "w") as f:
-                f.write("# snapshot: 2020-01-02\n")
+                f.write("# snapshot: 2020-01-02\na\t1.0\t" + "0" * 64 + "\n")
+            reads = []
+            real = open
 
-            def rewritten(group, engine):
-                with open(sweep, "a") as f:
-                    f.write("a\t1.0\t" + "0" * 64 + "\n")
-            a = argparse.Namespace(sweep=True, engine="robigo", packages=[], fresh=False, out=os.path.join(d, "o"))
-            with mock.patch.multiple(suite, SWEEP=sweep, in_oracle=lambda: None, library=rewritten), \
+            def counting(path, *a, **kw):
+                if path == sweep:
+                    reads.append(path)
+                return real(path, *a, **kw)
+            with mock.patch.object(suite, "SWEEP", sweep), mock.patch("builtins.open", counting):
+                lock, snap, pins = suite.read_lock("sweep")
+            self.assertEqual(len(reads), 1)
+            self.assertEqual((lock, snap, list(pins)), (suite.file_sha(sweep, 12), "2020-01-02", ["a"]))
+
+    def test_a_cran_lock_that_changes_while_read_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "rv.lock")
+            with open(lock, "w") as f:
+                f.write("one\n")
+
+            def rewritten(group):
+                with open(lock, "a") as f:
+                    f.write("two\n")
+                return {}
+            with mock.patch.multiple(suite, LOCK=lock, snapshot=lambda group="cran": "s", pins=rewritten), \
                     self.assertRaises(SystemExit):
-                suite.cmd_install(a)
+                suite.read_lock("cran")
 
     def test_what_needs_a_dropped_package_is_dropped_with_it(self):
         # (b links to a: it loads without it, but cannot install again)

@@ -335,11 +335,7 @@ def snapshot(group="cran"):
         commits = ",".join(f"{k}@{v['commit'][:12]}" for k, v in sorted(pins.items()))
         return f"own:{sha(commits) if commits else 'unlocked'}"
     if group == "sweep":
-        # (lock-sweep's own: the suite's snapshot may move on without it)
-        for line in open(SWEEP):
-            if line.startswith("# snapshot:") and line.split(":", 1)[1].strip():
-                return line.split(":", 1)[1].strip()
-        die(f"{SWEEP} names no snapshot: scripts/package-suite.py lock-sweep")
+        return read_sweep()[1]
     with open(PROJECT, "rb") as f:
         url = tomllib.load(f)["project"]["repositories"][0]["url"]
     return url.rstrip("/").rsplit("/", 1)[1]
@@ -366,14 +362,7 @@ def pins(group="cran"):
     if group == "own":
         die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
     if group == "sweep":
-        if not os.path.exists(SWEEP):
-            die("no sweep list: scripts/package-suite.py lock-sweep")
-        out, snap = {}, snapshot("sweep")
-        for line in open(SWEEP):
-            if line.strip() and not line.startswith("#"):
-                name, version, digest = line.split()
-                out[name] = pkglib.Pin(name, version, tarball_url(name, version, snap), digest)
-        return out
+        return read_sweep()[2]
     digests = sources()
     out = {}
     for p in locked()["packages"]:
@@ -384,9 +373,42 @@ def pins(group="cran"):
     return out
 
 
-def library(group="cran", engine_name="robigo"):
-    """The group's pinned library for an engine (pkglib.Library), not built yet."""
-    return pkglib.Library(engine(engine_name), pins(group), CACHE)
+def read_sweep():
+    """(lock id, snapshot, {name: pkglib.Pin}) of sweep.tsv, all from one read
+    of it. The snapshot is lock-sweep's own: the suite's may move on."""
+    try:
+        with open(SWEEP, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        die("no sweep list: scripts/package-suite.py lock-sweep")
+    lines = data.decode("utf8").splitlines()
+    snap = next((v for v in (ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("# snapshot:")) if v), None)
+    if not snap:
+        die(f"{SWEEP} names no snapshot: scripts/package-suite.py lock-sweep")
+    out = {}
+    for line in lines:
+        if line.strip() and not line.startswith("#"):
+            name, version, digest = line.split()
+            out[name] = pkglib.Pin(name, version, tarball_url(name, version, snap), digest)
+    return sha(data, 12), snap, out
+
+
+def read_lock(group="cran"):
+    """(lock id, snapshot, pins) of a group, read together: what a report
+    names is what was built."""
+    if group == "sweep":
+        return read_sweep()
+    lock, snap = lock_id(group), snapshot(group)
+    out = pins(group)
+    if lock_id(group) != lock:
+        die("the lock changed while it was read (a lock running?): run again")
+    return lock, snap, out
+
+
+def library(group="cran", engine_name="robigo", pinned=None):
+    """The group's pinned library for an engine (pkglib.Library), not built
+    yet; `pinned` the pins already read (`read_lock`)."""
+    return pkglib.Library(engine(engine_name), pinned if pinned is not None else pins(group), CACHE)
 
 
 def canary_library(engine_name="robigo"):
@@ -1414,11 +1436,8 @@ def cmd_install(a):
     loads every one of them."""
     in_oracle()
     group = "sweep" if a.sweep else "cran"
-    # (the report names the lock the pins came from: one copy of it)
-    lock, snap = lock_id(group), snapshot(group)
-    lib = library(group, a.engine)
-    if lock_id(group) != lock:
-        die("the lock changed while it was read (a lock or lock-sweep running?): run again")
+    lock, snap, pinned = read_lock(group)
+    lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
     lib.build(names, jobs=jobs(), fresh=a.fresh)
     triage = check_loads(lib, names)
@@ -1507,9 +1526,10 @@ def cmd_lock_sweep(a):
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
                                      jobs=jobs()))
         dropped = sweep_dropped(triage)
-        # (whole or not at all: install --sweep may be reading it)
-        tmp = f"{SWEEP}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
+        # (whole or not at all: install --sweep may be reading it, another
+        # lock-sweep writing it; a name of this run's own, beside it)
+        fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(SWEEP))
+        with os.fdopen(fd, "w") as f:
             f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
                     f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
                     f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
@@ -1522,6 +1542,7 @@ def cmd_lock_sweep(a):
             for n, (v, d) in rows.items():
                 if n not in dropped:
                     f.write(f"{n}\t{v}\t{d}\n")
+        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
         os.replace(tmp, SWEEP)
     hand_back(SWEEP, CACHE)
     print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
