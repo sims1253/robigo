@@ -6,6 +6,8 @@ ran must not pass, a skip must not improve the score, and a partial run must
 not look like a smaller denominator.
 """
 import argparse
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -1101,10 +1103,11 @@ class ServerHosts(unittest.TestCase):
             suite.SERVERS = real
 
 
-class CacheSavesFinishedBuilds(unittest.TestCase):
-    """.github/actions/package-cache saves a library only with pkglib.COMPLETE.
-    What runs offline: the key step's shell, and the save step's condition
-    naming its output (the cache steps themselves need GitHub)."""
+class CacheSavesTheStore(unittest.TestCase):
+    """.github/actions/package-cache saves the engine's store when it changed
+    (or after a fresh build), prunes it first, and deletes the entry it
+    replaced. What runs offline: the steps' shell (the cache steps
+    themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
     def run_block(self, marker):
@@ -1119,46 +1122,95 @@ class CacheSavesFinishedBuilds(unittest.TestCase):
             body.append(line[8:])
         return "\n".join(body) + "\n"
 
-    def save(self, stamped):
+    def entry(self, home, key, age_days=0):
+        store = suite.pkglib.Store(os.path.join(home, ".cache", "robigo-packages", "store", "robigo"))
+        staged = store.staging(key)
+        store.publish(key, staged, {"state": "installed"})
+        t = time.time() - age_days * 86400
+        os.utime(os.path.join(store.path(key), "entry.json"), (t, t))
+        return store
+
+    def step(self, home, marker, **env):
         import subprocess
+        out = os.path.join(home, "out")
+        open(out, "w").close()
+        env = dict(os.environ, HOME=home, GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"),
+                   ROBIGO_BIN="no-robigo", ENGINE="robigo", **env)
+        env.pop("ROBIGO_PKG_CACHE", None)
+        p = subprocess.run(["bash", "-e", "-c", self.run_block(marker)], env=env, capture_output=True, text=True,
+                           cwd=os.path.join(HERE, ".."))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return dict(line.split("=", 1) for line in open(out).read().split()), p.stdout
+
+    def test_a_save_happens_when_the_store_changed(self):
         with tempfile.TemporaryDirectory() as home:
-            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
-            os.makedirs(os.path.join(lib, ".pkglib"))
-            if stamped:
-                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
-            out = os.path.join(home, "out")
-            env = dict(os.environ, HOME=home, MODE="save", ROBIGO_PKG_LIB_KEY="robigo-k",
-                       GITHUB_OUTPUT=out, GITHUB_ENV=os.path.join(home, "env"))
-            subprocess.run(["bash", "-e", "-c", self.run_block("complete=false")], env=env, check=True,
-                           capture_output=True)
-            return dict(line.split("=", 1) for line in open(out).read().split())
+            store = self.entry(home, "a" * 64)
+            before = store.manifest()
+            outs, _ = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(outs["changed"], "false")
+            self.entry(home, "b" * 64)
+            outs, _ = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(outs["changed"], "true")
 
-    def test_the_stamp_decides(self):
-        self.assertEqual(self.save(True)["complete"], "true")
-        self.assertEqual(self.save(False)["complete"], "false")
-
-    def restore(self, stamped, matched="package-lib-robigo-k-1-1"):
-        import subprocess
+    def test_entries_no_build_used_for_two_weeks_are_pruned_before_a_save(self):
         with tempfile.TemporaryDirectory() as home:
-            lib = os.path.join(home, ".cache", "robigo-packages", "lib", "robigo-k")
-            os.makedirs(os.path.join(lib, ".pkglib"))
-            if stamped:
-                open(os.path.join(lib, suite.pkglib.COMPLETE), "w").close()
-            env = dict(os.environ, HOME=home, MATCHED=matched, EXACT="", KEY="robigo-k",
-                       GITHUB_ENV=os.path.join(home, "env"))
-            subprocess.run(["bash", "-e", "-c", self.run_block('echo "restored:')], env=env, check=True,
-                           capture_output=True)
-            return open(os.path.join(home, "env")).read().strip()
+            store = self.entry(home, "a" * 64, age_days=15)
+            self.entry(home, "b" * 64, age_days=13)
+            before = store.manifest()
+            outs, out = self.step(home, "changed=false", MODE="save", ROBIGO_PKG_STORE_KEY="robigo-k",
+                                  ROBIGO_PKG_STORE_MANIFEST=before)
+            self.assertEqual(sorted(store.entries()), ["b" * 64])
+            self.assertIn("pruned 1", out)
+            self.assertEqual(outs["changed"], "true")
 
-    def test_a_restored_entry_without_the_stamp_is_no_hit(self):
-        self.assertEqual(self.restore(True), "ROBIGO_PKG_CACHE_HIT=true")
-        self.assertEqual(self.restore(False), "ROBIGO_PKG_CACHE_HIT=false")
-        self.assertEqual(self.restore(True, matched=""), "ROBIGO_PKG_CACHE_HIT=false")
+    def test_a_restore_records_what_it_matched_and_the_store_s_manifest(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = self.entry(home, "a" * 64)
+            self.step(home, 'echo "restored:', MATCHED="package-store-robigo-k-1-1", EXACT="")
+            env = open(os.path.join(home, "env")).read()
+            self.assertIn("ROBIGO_PKG_STORE_MATCHED=package-store-robigo-k-1-1\n", env)
+            self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
 
-    def test_the_save_step_requires_it(self):
+    def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
-        self.assertIn("steps.key.outputs.complete == 'true'", save)
+        self.assertIn("inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && "
+                      "steps.key.outputs.changed == 'true')", save)
+
+    def test_the_entry_a_save_replaces_is_deleted_or_warned_about(self):
+        with tempfile.TemporaryDirectory() as home:
+            # (no token: the delete fails, and the save does not)
+            env = dict(SAVED="package-store-robigo-k-2-1", MATCHED="package-store-robigo-k-1-1", FRESH="false",
+                       GH_TOKEN="", GITHUB_REPOSITORY="o/r")
+            _, out = self.step(home, "one entry per store key", **env)
+            self.assertIn("::warning::could not delete the replaced cache entry package-store-robigo-k-1-1", out)
+            _, out = self.step(home, "one entry per store key", **dict(env, MATCHED=env["SAVED"]))
+            self.assertNotIn("delete", out)
+
+    def test_cache_delete_asks_github_to_delete_that_key(self):
+        import http.server
+        import threading
+        seen = []
+
+        class API(http.server.BaseHTTPRequestHandler):
+            def do_DELETE(self):
+                seen.append((self.path, self.headers["Authorization"]))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), API)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = dict(GITHUB_API_URL=f"http://127.0.0.1:{srv.server_port}", GITHUB_REPOSITORY="o/r", GH_TOKEN="t0k")
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                suite.cmd_cache_delete(argparse.Namespace(key="package-store-robigo-k-1-1"))
+        finally:
+            srv.shutdown()
+        self.assertEqual(seen, [("/repos/o/r/actions/caches?key=package-store-robigo-k-1-1", "Bearer t0k")])
 
 
 class InstallReport(unittest.TestCase):

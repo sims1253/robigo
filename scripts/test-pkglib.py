@@ -36,6 +36,9 @@ FAKE_R = textwrap.dedent('''\
                 f.write(name + "\\n")
         if os.path.exists(os.path.join(src, "HANG")):
             time.sleep(60)
+        if name in os.environ.get("FAKE_R_FAIL", "").split():  # (the engine's behaviour, not the pin)
+            print("Error: the engine changed")
+            sys.exit(1)
         if os.path.exists(os.path.join(src, "FAIL")):
             print("* installing *source* package '%s' ..." % name)
             print(open(os.path.join(src, "FAIL")).read().replace("PKG", name), end="")
@@ -190,6 +193,93 @@ class Build(Fixture):
         self.assertNotIn("z", self.installs())
 
 
+class StoreBuild(Fixture):
+    """The store: each package built once per entry key, libraries linking it."""
+
+    def build(self, pins, **kw):
+        lines = []
+        lib = self.library(pins)
+        out = lib.build(progress=lines.append, **kw)
+        return lib, out, lines
+
+    def bump(self, name, deps=()):
+        """`name`'s pin with new content (a new version of its source)."""
+        with open(os.path.join(self.root, "src", name, "NEWS"), "a") as f:
+            f.write("x\n")
+        return pkglib.Pin.local(os.path.join(self.root, "src", name))
+
+    def test_a_second_library_links_what_the_first_built(self):
+        a, b = self.pkg("a"), self.pkg("b", ["a"])
+        first, _, _ = self.build([a, b])
+        second, out, lines = self.build([a, b, self.pkg("c")])
+        self.assertNotEqual(first.path, second.path)
+        self.assertEqual(self.installs(), ["a", "b", "c"], "a and b built once")
+        self.assertEqual(second.counts, {"built": 1, "linked": 2, "kept": 0, "failed": 0})
+        self.assertIn("built 1, linked 2 from the store", lines[-1])
+        f1, f2 = (os.path.join(lib.path, "b", "DESCRIPTION") for lib in (first, second))
+        self.assertEqual(os.stat(f1).st_ino, os.stat(f2).st_ino, "hard links, not copies")
+        self.assertEqual({o["state"] for o in out.values()}, {"installed"})
+
+    def test_a_pin_bump_rebuilds_that_package_and_its_dependents_only(self):
+        a, b, c, d = self.pkg("a"), self.pkg("b", ["a"]), self.pkg("c", ["b"]), self.pkg("d")
+        self.build([a, b, c, d])
+        _, _, lines = self.build([a, self.bump("b"), c, d])
+        self.assertEqual(self.installs()[4:], ["b", "c"])
+        self.assertIn("built 2, linked 2 from the store", lines[-1])
+
+    def test_a_failure_is_final_for_its_entry_and_its_log_comes_with_it(self):
+        pins = [self.pkg("a", FAIL="Error: no\n"), self.pkg("b", ["a"])]
+        self.build(pins)
+        lib, out, lines = self.build(pins + [self.pkg("c")])
+        self.assertEqual(self.installs(), ["a", "c"])
+        self.assertEqual((out["a"]["state"], out["b"]["state"]), ("install-failed", "dependency-failed"))
+        self.assertIn("Error: no", pkglib._read(lib.log("a")))
+        self.assertIn("1 failure(s) from the store", lines[-1])
+
+    def test_the_view_keeps_what_it_holds_without_the_store(self):
+        import shutil
+        pins = [self.pkg("a")]
+        lib, _, _ = self.build(pins)
+        shutil.rmtree(lib.store.root)
+        again, _, lines = self.build(pins)
+        self.assertEqual(self.installs(), ["a"])
+        self.assertEqual(again.counts["kept"], 1)
+
+    def test_a_fresh_build_uses_nothing_from_the_store_and_reports_what_changed(self):
+        pins = [self.pkg("a"), self.pkg("b"), self.pkg("c", ["a"])]
+        self.build(pins)
+        os.environ["FAKE_R_FAIL"] = "a"
+        try:
+            lib, out, lines = self.build(pins, fresh=True)
+        finally:
+            os.environ.pop("FAKE_R_FAIL")
+        self.assertEqual(self.installs(), ["a", "b", "c", "a", "b"])
+        self.assertEqual((lib.cold, lib.cold_same), ({"a": ["installed", "install-failed"]}, 1))
+        self.assertTrue(any("1 the same, 1 differ" in m and "a: store installed, fresh install-failed" in m
+                            for m in lines))
+        with open(os.path.join(lib.path, ".pkglib", "cold.json")) as f:
+            self.assertEqual(json.load(f)["differ"], {"a": ["installed", "install-failed"]})
+        # (the fresh outcome replaced the entry: the next library gets it)
+        _, out, _ = self.build(pins + [self.pkg("d")])
+        self.assertEqual((out["a"]["state"], out["c"]["state"]), ("install-failed", "dependency-failed"))
+        self.assertEqual(self.installs()[5:], ["d"])
+
+    def test_staging_leaves_nothing_behind(self):
+        lib, _, _ = self.build([self.pkg("a"), self.pkg("b", FAIL="Error: no\n")])
+        self.assertEqual(os.listdir(os.path.join(lib.store.root, ".tmp")), [])
+        entry = lib.store.path(lib.outcomes()["b"]["key"])
+        self.assertEqual(sorted(os.listdir(entry)), ["entry.json", "log", "pkg"])
+        self.assertEqual(os.listdir(os.path.join(entry, "pkg")), [])
+
+    def test_the_first_build_to_publish_an_entry_wins(self):
+        store = pkglib.Store(os.path.join(self.root, "store"))
+        for state in ("installed", "install-failed"):
+            staged = store.staging("k" * 64)
+            store.publish("k" * 64, staged, {"state": state})
+        self.assertEqual(store.get("k" * 64)["state"], "installed")
+        self.assertEqual(os.listdir(os.path.join(store.root, ".tmp")), [])
+
+
 class Complete(Fixture):
     """`complete` (the stamp the package cache saves on): a full build that
     returned with every package settled for good."""
@@ -208,10 +298,13 @@ class Complete(Fixture):
         lib.build(progress=lambda m: None)
         again = self.library(pins)
 
-        def dies(name):
+        def dies(*a):
             raise KeyboardInterrupt  # (a cancelled job, an OOM kill: build never returns)
         again._install = dies
-        # (b's outcome lost: the stamped library has work again, not fresh)
+        # (b's outcome lost, and the store without it: the stamped library
+        # has work again, not fresh)
+        import shutil
+        shutil.rmtree(again.store.root)
         with open(os.path.join(again.path, ".pkglib", "outcomes.json")) as f:
             o = json.load(f)
         del o["b"]

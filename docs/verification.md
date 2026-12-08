@@ -583,21 +583,37 @@ tarball by sha256. `scripts/pkglib.py` builds a library from those pins for
 one engine: `R CMD INSTALL` for GNU R's, `robigo CMD INSTALL` for robigo's,
 the default install (staged, byte-compiled, test-loaded), in dependency
 order, several at once. GNU R records on its library and robigo runs on its
-own, so a difference comes from the runtime or from what robigo built. A
-library is cached under a key that hashes the pins and what an install
-depends on besides the runtime's behaviour: the image's definition
-(`suite.Dockerfile`, `apt.txt`, the oracle's), the install recipe
-(`pkglib.RECIPE`) and, for robigo, the headers
-(`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`), the
-symbols its binary exports (`nm -D`), `scripts/rt-home.sh` (its `Makeconf`
-and `bin/R`) and `scripts/rt-home-db.sh` (`package-suite.py key`). A pull
-request that changes none of those restores main's newest library and
-builds nothing; the nightly builds it from nothing and saves it as the
-newest, which bounds how far a cached library drifts from the runtime's
-behaviour. Each package's outcome is kept in the library
-(`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
-first error, normalized), `timeout`, or `dependency-failed`; an outcome is
-final for its key, so a cached failure is not retried. `package-suite.py
+own, so a difference comes from the runtime or from what robigo built.
+
+**One store per engine, libraries as views.** Each package is built once
+per engine and kept in the engine's store (`pkglib.Store`,
+`~/.cache/robigo-packages/store/<engine>`) under an entry key that hashes
+its pin, its dependencies' entry keys, the install recipe
+(`pkglib.RECIPE`) and what an install depends on besides the runtime's
+behaviour: the image's definition (`suite.Dockerfile`, `apt.txt`, the
+oracle's) and, for robigo, the headers (`crates/robigo-rtapi/include`,
+`crates/robigo-rtcore/include`), the symbols its binary exports (`nm -D`),
+`scripts/rt-home.sh` (its `Makeconf` and `bin/R`) and
+`scripts/rt-home-db.sh`. A library (`lib/<engine>-<key>`) is a view of the
+store: every installed package directory hard-linked from its entry (an
+installed package is relocatable on both engines: no RPATH, the build path
+only in debug information and srcref metadata). A build links what the
+store has and installs only what it lacks, against the view, so a pin bump
+rebuilds that package and its dependents, and the suite's, the own
+packages' and the sweep's libraries share every package they pin alike.
+Each build logs `built N, linked M from the store`. Each package's outcome
+is kept in its entry and in the view (`.pkglib/outcomes.json`):
+`installed`, `install-failed` (with the log's first error, normalized),
+`timeout`, or `dependency-failed` (derived each build, never stored); an
+outcome is final for its entry key, so a cached failure is not retried.
+CI caches the store (`.github/actions/package-cache`, one entry per engine
+and store key, `package-suite.py store --key`): main saves it when it
+changed and deletes the entry it replaced; entries no build used for 14
+days are pruned. A store hit never re-runs an install, so the nightly
+builds every package again (`install --fresh`), replaces the entries, and
+reports where its outcome differs from the store's (`fresh build against
+the store: N the same, M differ`, `.pkglib/cold.json`): a cached package
+cannot hide an install-time change of the runtime for longer than a night. `package-suite.py
 install` loads every installed package in a process of its own and ranks
 the causes of what fails by the packages each blocks, through its
 dependents.

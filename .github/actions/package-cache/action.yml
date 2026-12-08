@@ -1,26 +1,29 @@
-# The package suite's source-built library (scripts/pkglib.py) and the
-# pinned source tarballs, cached by the library's key: the pins, the image's
-# definition and what an install depends on besides the runtime's behaviour
-# (for robigo: its R_HOME tree's headers and Makeconf, the symbols its binary
-# exports and the install tooling; `python3 scripts/package-suite.py key`).
-# A pull request that changes none of those restores main's library and
-# builds nothing; one that changes them builds the library again.
+# The engine's package store (scripts/pkglib.py, Store) and the pinned
+# source tarballs. The store keeps every package built once, under a key of
+# its pin, its dependencies' keys and what an install depends on besides
+# the runtime's behaviour (for robigo: its R_HOME tree's headers and
+# Makeconf, the symbols its binary exports and the install tooling); a
+# library is a view of it, made by `sync` in seconds from what the store
+# has. A pull request restores main's store and builds only what it lacks:
+# a pin bump, its dependents.
 #
-# Entries are saved under the key plus the run (`<key>-<run id>-<attempt>`)
-# and restored by prefix, newest first: the nightly's library, built from
-# nothing, replaces older builds of the same key for everyone, which bounds
-# how far a cached library can drift from the runtime's behaviour; its
-# shards restore the very entry it saved (output `saved`, input `exact`). Use
-# `restore` before the suite runs and `save` as the job's last step. Only
-# main saves, once per key, and `fresh` saves (the nightly's `library` job):
-# a pull request's entry is readable by that pull request alone, and those
-# entries pushed main's out of the 10 GB cache (docs/ledger/test-infra.md).
-# A library is saved only when its full build returned (pkglib.COMPLETE,
-# which `sync` writes): a build that died would otherwise be every later
-# run's hit, with its missing installs redone each time. Failed smoke or
-# blocks after a finished build still save.
+# The cache entry is `package-store-<engine>-<store key>-<run id>-<attempt>`
+# (`python3 scripts/package-suite.py store --key`), restored by prefix,
+# newest first. One entry per engine and store key: a save deletes the entry
+# it replaced (the job needs `actions: write`; without it the older entry
+# stays for LRU to evict, with a warning). Only main saves, and only when
+# its store changed (`store --manifest`), and `fresh` saves (the nightly's
+# `library` job, which builds every package again and replaces the entries:
+# a store hit never re-runs an install, so this bounds how long the cache
+# can hide an install-time change of the runtime, to a night; the build
+# reports where its outcomes differ from the store's). Entries no build
+# used for 14 days (old pins) are pruned before a save. A pull request's
+# entry would be readable by that pull request alone, and those entries
+# pushed main's out of the 10 GB cache (docs/ledger/test-infra.md). Entries
+# are written whole (a temporary directory renamed into place), so a store
+# saved after a build that died holds only finished packages.
 name: package-cache
-description: Restore, or on main save, the package suite's source-built library
+description: Restore, or on main save, the engine's package store
 inputs:
   mode:
     description: restore or save
@@ -32,14 +35,14 @@ inputs:
     description: (restore) the robigo executable, whose exported symbols are part of the key
     default: dist/robigo
   fresh:
-    description: (save) the library was built from nothing; save it whatever the cache holds
+    description: (save) the store's packages were all built again; save it whatever the cache holds
     default: "false"
   exact:
     description: (restore) the entry to restore, a `saved` output; anything else fails
     default: ""
 outputs:
   saved:
-    description: (save) the key the library was saved under, if it was
+    description: (save) the key the store was saved under, if it was
     value: ${{ steps.save.outputs.saved }}
 runs:
   using: composite
@@ -55,85 +58,87 @@ runs:
       run: |
         if [ "$MODE" = restore ]; then
           export ROBIGO="$PWD/$ROBIGO_BIN"
-          key=$(python3 scripts/package-suite.py key --engine "$ENGINE")
-          echo "ROBIGO_PKG_LIB_KEY=$key" >> "$GITHUB_ENV"
-          echo "library key: $key"
+          key=$(python3 scripts/package-suite.py store --key --engine "$ENGINE")
+          echo "ROBIGO_PKG_STORE_KEY=$key" >> "$GITHUB_ENV"
+          echo "store key: $key"
         else
-          key=${ROBIGO_PKG_LIB_KEY:-}
+          key=${ROBIGO_PKG_STORE_KEY:-}
           if [ -z "$key" ]; then
             echo "mode: save needs a mode: restore earlier in the job (it computes the key)" >&2
             exit 1
           fi
-          complete=false
-          if [ -f "$HOME/.cache/robigo-packages/lib/$key/.pkglib/complete" ]; then
-            complete=true
-          else
-            echo "the library's build did not finish (no .pkglib/complete): not saved"
-          fi
-          echo "complete=$complete" >> "$GITHUB_OUTPUT"
+          export ROBIGO="$PWD/${ROBIGO_BIN}"
+          python3 scripts/package-suite.py store --prune 14 --engine "$ENGINE"
+          now=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")
+          changed=false
+          [ "$now" != "${ROBIGO_PKG_STORE_MANIFEST:-}" ] && changed=true
+          echo "store changed since restore: $changed"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
-        echo "hit=${ROBIGO_PKG_CACHE_HIT:-false}" >> "$GITHUB_OUTPUT"
+        echo "matched=${ROBIGO_PKG_STORE_MATCHED:-}" >> "$GITHUB_OUTPUT"
     - if: inputs.mode == 'restore'
-      id: lib
+      id: store
       uses: actions/cache/restore@v6
       with:
         path: |
-          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        # (no exact entry: the newest whose key starts with the library's)
-        key: ${{ inputs.exact || format('package-lib-{0}-', steps.key.outputs.key) }}
-        restore-keys: ${{ inputs.exact == '' && format('package-lib-{0}-', steps.key.outputs.key) || '' }}
+        # (no exact entry: the newest whose key starts with the store's)
+        key: ${{ inputs.exact || format('package-store-{0}-', steps.key.outputs.key) }}
+        restore-keys: ${{ inputs.exact == '' && format('package-store-{0}-', steps.key.outputs.key) || '' }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:
-        MATCHED: ${{ steps.lib.outputs.cache-matched-key }}
+        MATCHED: ${{ steps.store.outputs.cache-matched-key }}
         EXACT: ${{ inputs.exact }}
-        KEY: ${{ steps.key.outputs.key }}
+        ENGINE: ${{ inputs.engine }}
+        ROBIGO_BIN: ${{ inputs.robigo }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
-          echo "the library $EXACT is not in the cache (another key, or its save failed)" >&2
+          echo "the store $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
-        # (an entry without the stamp, saved before it existed, is no hit:
-        # main saves the library this job completes in its place)
-        hit=false
-        if [ -n "$MATCHED" ] && [ -f "$HOME/.cache/robigo-packages/lib/$KEY/.pkglib/complete" ]; then
-          hit=true
-        elif [ -n "$MATCHED" ]; then
-          echo "the restored library has no .pkglib/complete: its build did not finish"
-        fi
-        echo "ROBIGO_PKG_CACHE_HIT=$hit" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'save' && steps.key.outputs.complete == 'true' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.hit != 'true'))
+        export ROBIGO="$PWD/$ROBIGO_BIN"
+        echo "ROBIGO_PKG_STORE_MATCHED=$MATCHED" >> "$GITHUB_ENV"
+        echo "ROBIGO_PKG_STORE_MANIFEST=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")" >> "$GITHUB_ENV"
+    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
       id: cache-save
       uses: actions/cache/save@v6
       with:
         path: |
-          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: package-store-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
     # (cache/save only warns when it cannot save: look the entry up)
     - if: steps.cache-save.outcome == 'success'
       id: check
       uses: actions/cache/restore@v6
       with:
         path: |
-          ~/.cache/robigo-packages/lib/${{ steps.key.outputs.key }}
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        key: package-lib-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: package-store-${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
         lookup-only: true
     - if: inputs.mode == 'save'
       id: save
       shell: bash
       env:
-        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-lib-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
+        SAVED: ${{ steps.check.outputs.cache-hit == 'true' && format('package-store-{0}-{1}-{2}', steps.key.outputs.key, github.run_id, github.run_attempt) || '' }}
+        MATCHED: ${{ steps.key.outputs.matched }}
         FRESH: ${{ inputs.fresh }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         echo "saved=$SAVED" >> "$GITHUB_OUTPUT"
-        # (a fresh library the shards cannot restore fails here, where a
+        # (a fresh store the shards cannot restore fails here, where a
         # rerun of the failed jobs saves it again)
         if [ "$FRESH" = true ] && [ -z "$SAVED" ]; then
-          echo "the library was not saved to the cache" >&2
+          echo "the store was not saved to the cache" >&2
           exit 1
+        fi
+        # one entry per store key: the one this save replaces goes
+        if [ -n "$SAVED" ] && [ -n "$MATCHED" ] && [ "$MATCHED" != "$SAVED" ]; then
+          python3 scripts/package-suite.py cache-delete "$MATCHED" ||
+            echo "::warning::could not delete the replaced cache entry $MATCHED (the job needs actions: write); LRU will evict it"
         fi

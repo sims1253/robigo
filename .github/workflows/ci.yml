@@ -1039,6 +1039,11 @@ jobs:
     # 159 x 8,694/2,833 = 488 s: 663 + 488 + 3 + 55 = 1,209 s = 20.1 min,
     # budget 25, timeout 50.
     timeout-minutes: 50
+    # (actions: write: the store's save on main deletes the entry it replaces)
+    permissions:
+      contents: read
+      actions: write
+      packages: read
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_packages }}
