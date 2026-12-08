@@ -710,3 +710,72 @@ fn parse_subcommand_oracle_parity_and_check_mode() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression tests for #1114 (f2, f9, f10, f11, f14): deparse invalid MBCS,
+/// on.exit `add` validation order, 8192-byte identifier overflow, `$` with
+/// `...` as object, and `[[Inf]]<-` / `[[1e300]]<-` out-of-bounds.
+#[test]
+fn shared_auto_always_differences_match_gnu_r() {
+    let script = r#"
+# f2: deparse(call("\xff")) raises invalid multibyte string
+stopifnot(identical(
+  tryCatch(deparse(call("\xff")), error = conditionMessage),
+  "invalid multibyte string at '<ff>'"
+))
+
+# f9: on.exit validates `add` before evaluating `after`
+f9 <- function() on.exit(NULL, add = pairlist(1), after = z_does_not_exist)
+stopifnot(identical(
+  tryCatch(f9(), error = conditionMessage),
+  "invalid 'add' argument"
+))
+
+# f10: identifier >= 8191 bytes raises input buffer overflow (8190 fits with NUL)
+stopifnot(length(parse(text = paste0(strrep("a", 8190), " <- 1"))) == 1L)
+stopifnot(identical(
+  tryCatch(parse(text = paste0(strrep("a", 8191), " <- 1")), error = conditionMessage),
+  "input buffer overflow (<input>:1:8191)"
+))
+stopifnot(identical(
+  tryCatch(parse(text = paste0(strrep("a", 8192), " <- 1")), error = conditionMessage),
+  "input buffer overflow (<input>:1:8192)"
+))
+stopifnot(identical(
+  tryCatch(parse(text = paste0(strrep("a", 8191), "\xc3("), encoding = "UTF-8"), error = conditionMessage),
+  "invalid multibyte character in parser (<input>:1:8193)"
+))
+stopifnot(length(parse(text = paste0(strrep("\u00e9", 4095), " <- 1"))) == 1L)
+stopifnot(identical(
+  tryCatch(parse(text = paste0(strrep("\u00e9", 4096), " <- 1")), error = conditionMessage),
+  "input buffer overflow (<input>:1:4096)"
+))
+
+# f11: `$` with `...` as object (atomic, list, empty, trailing force, S3 tags)
+f11 <- function(...) ...$a
+stopifnot(identical(f11(list(a = 42L)), 42L))
+stopifnot(identical(tryCatch(f11(1), error = conditionMessage), "$ operator is invalid for atomic vectors"))
+stopifnot(identical(tryCatch(f11(), error = conditionMessage), "$ operator is invalid for atomic vectors"))
+stopifnot(identical(tryCatch(f11(list(a = 42L), stop("boom")), error = conditionMessage), "boom"))
+stopifnot(identical(
+  tryCatch(f11(structure(list(a = 42L), class = "nodollarmeth"), stop("boom2")), error = conditionMessage),
+  "boom2"
+))
+`$.dotsbox` <- function(x, name) paste0("s3:", name)
+obj <- structure(list(), class = "dotsbox")
+stopifnot(identical(f11(obj), "s3:a"))
+stopifnot(grepl("unused argument", tryCatch(f11(z = obj), error = conditionMessage)))
+f11_named <- function(...) `$`(..., name = a)
+stopifnot(identical(f11_named(obj), "s3:a"))
+
+# f14: [[Inf]]<- and [[1e300]]<- raise subscript out of bounds (not huge alloc)
+y <- list(1)
+stopifnot(identical(tryCatch({ y[[Inf]] <- 1 }, error = conditionMessage), "[[ ]] subscript out of bounds"))
+stopifnot(identical(tryCatch({ y[[1e300]] <- 1 }, error = conditionMessage), "[[ ]] subscript out of bounds"))
+cat("ALL_1114_OK\n")
+"#;
+    let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
+}

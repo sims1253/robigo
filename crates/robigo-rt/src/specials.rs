@@ -776,7 +776,101 @@ pub fn do_subset3(
         let (input, _) = subset3_name(cx, s, call, ac, rho)?;
         let e = s.root(cx, arg(cx, ac, 0).unwrap().0);
         if e.bind(cx).sexp() == prims::state(cx).syms.dots {
-            return Err(cx.error("robigo: '$' with '...' as its object is not implemented yet"));
+            // R: subset.c:do_subset3 -> R_DispatchOrEvalSP -> evalListKeepMissing
+            // expands `...` from `rho` as the leading argument(s).
+            let d = s.root(cx, e.bind(cx));
+            let h = s.out(cx);
+            let hr = h.root();
+            cx.find_var(d, rho, h)?;
+            let hv = hr.bind(cx);
+            let is_dots = hv.sexptype() == DOTSXP && hv.as_cons().is_some();
+            if is_dots {
+                let (first, first_tag) = {
+                    let c = hv.as_cons().unwrap();
+                    let t = c.tag();
+                    let first_tag = (t.sexptype() != NILSXP).then(|| s.root(cx, t));
+                    (s.root(cx, c.car()), first_tag)
+                };
+                let x = eval_root(cx, s, first, rho)?;
+                let lx = link_root(x);
+                // Collect remaining `...` cells (rooted) for dispatch or fall-through forcing.
+                let mut rest_items = Vec::new();
+                {
+                    let mut cur = hr.bind(cx).as_cons().unwrap().cdr();
+                    while let Some(cell) = cur.as_cons() {
+                        rest_items.push((s.root(cx, cell.car()), s.root(cx, cell.tag())));
+                        cur = cell.cdr();
+                    }
+                }
+                let rest_p_out = s.out(cx);
+                let mut rest_evaled = false;
+                if x.bind(cx).is_object() {
+                    let prom = ev_promise(cx, s, first, x)?;
+                    let str = scalar_string(cx, s, input)?;
+                    let field_tag = {
+                        let c = ac.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr().as_cons().unwrap();
+                        s.root(cx, c.tag())
+                    };
+                    // Build rest of `...` followed by `str(input)` (preserving its tag).
+                    let o = s.out(cx);
+                    let mut rest = o.root();
+                    cx.build(o, |cx| {
+                        if let Some(sym) = field_tag.bind(cx).as_sym() {
+                            cx.cons_tagged(str.bind(cx), cx.nil(), sym)
+                        } else {
+                            cx.cons(str.bind(cx), cx.nil())
+                        }
+                    })?;
+                    for (val, tag) in rest_items.iter().rev() {
+                        let o2 = s.out(cx);
+                        let next = o2.root();
+                        cx.build(o2, |cx| {
+                            if let Some(sym) = tag.bind(cx).as_sym() {
+                                cx.cons_tagged(val.bind(cx), rest.bind(cx), sym)
+                            } else {
+                                cx.cons(val.bind(cx), rest.bind(cx))
+                            }
+                        })?;
+                        rest = next;
+                    }
+                    let r = crate::dispatch::dispatch_special_tagged(
+                        cx,
+                        "$",
+                        call,
+                        prom,
+                        first_tag,
+                        rest,
+                        false,
+                        rho,
+                        &out,
+                        Some((rest_p_out, &mut rest_evaled)),
+                    );
+                    lx.release();
+                    if r? {
+                        return Ok(());
+                    }
+                } else {
+                    lx.release();
+                }
+                // R: eval.c:DispatchOrEval -> evalListKeepMissing forces remaining
+                // `...` promises in order (skipping missing args) before default `$`
+                // (unless S4 decline already forced them via `rest_out`).
+                if !rest_evaled {
+                    let missing = cx.missing_arg().sexp();
+                    for (val, _) in &rest_items {
+                        if val.bind(cx).sexp() != missing {
+                            let _ = eval_root(cx, s, *val, rho)?;
+                        }
+                    }
+                }
+                return subset::subset3_dflt(cx, x, input, call, out);
+            }
+            if hv.sexp() == cx.nil().sexp() || hv.sexp() == cx.missing_arg().sexp() {
+                // Empty `...`: the evaluated arg list starts with `str(input)`.
+                let str = scalar_string(cx, s, input)?;
+                return subset::subset3_dflt(cx, str, input, call, out);
+            }
+            return Err(cx.error("'...' used in an incorrect context"));
         }
         let x = eval_root(cx, s, e, rho)?;
         // x holds a link while the rest is evaluated (or dispatched)
@@ -1481,6 +1575,9 @@ fn onexit_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
             Ok(Some(robigo_rtbuiltins::util::as_logical(cx, v.bind(cx))))
         };
         let add = flag(cx, a[1])?;
+        if add == Some(i32::MIN) {
+            return Err(cx.error_call(Some(call), "invalid 'add' argument"));
+        }
         let after = flag(cx, a[2])?;
         cx.on_exit(call, rho, code, add, after)?;
         out.set(cx, cx.nil());

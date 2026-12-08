@@ -680,7 +680,7 @@ fn mbrtowc_n(s: &[u8], i: usize, n: usize) -> (isize, i32) {
 /// rest of the string written out, each byte that does not start a
 /// character (within the bytes left of `n`) as `<xx>`.
 // R: util.c:Mbrtowc
-fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)> {
+fn r_mbrtowc_msg(s: &[u8], i: usize, n: usize) -> Result<(usize, i32), String> {
     let (used, wc) = mbrtowc_n(s, i, n);
     if used >= 0 {
         return Ok((used as usize, wc));
@@ -704,7 +704,11 @@ fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)>
             n = n.wrapping_sub(1);
         }
     }
-    Err(cx.error(&format!("invalid multibyte string at '{}'", String::from_utf8_lossy(&err))))
+    Err(format!("invalid multibyte string at '{}'", String::from_utf8_lossy(&err)))
+}
+
+fn r_mbrtowc(cx: &mut Cx, s: &[u8], i: usize, n: usize) -> RResult<(usize, i32)> {
+    r_mbrtowc_msg(s, i, n).map_err(|msg| cx.error(&msg))
 }
 
 /// gram.y's reserved words (`keywords[]`, but `...`).
@@ -730,18 +734,15 @@ const RESERVED: [&[u8]; 19] = [
     b"break",
 ];
 
-/// `isValidName(name)`: whether the native string `name` is a syntactic
-/// name (a letter, or a dot not followed by a digit, then letters, digits,
-/// dots and underscores, by the C library's classes) and not a reserved
-/// word. An invalid multibyte string before the first character that
-/// disqualifies it is `Mbrtowc`'s error.
+/// `isValidName(name)` without needing `&mut Cx`: returns `Err(msg)` on
+/// `Mbrtowc`'s invalid multibyte string error.
 // R: gram.y:isValidName
-pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
+pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bool, String> {
     use robigo_text::tre::Class;
-    let loc = crate::text::ctype(cx.locale());
+    let loc = crate::text::ctype(locale);
     if loc.mbcs() {
         let mut n = name.len();
-        let (used, wc) = r_mbrtowc(cx, name, 0, n)?;
+        let (used, wc) = r_mbrtowc_msg(name, 0, n)?;
         let mut p = used;
         n -= used;
         if used == 0 {
@@ -755,7 +756,7 @@ pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
             return Ok(false);
         }
         loop {
-            let (used, wc) = r_mbrtowc(cx, name, p, n)?;
+            let (used, wc) = r_mbrtowc_msg(name, p, n)?;
             if used == 0 {
                 break;
             }
@@ -781,6 +782,16 @@ pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
         }
     }
     Ok(name == b"..." || !RESERVED.contains(&name))
+}
+
+/// `isValidName(name)`: whether the native string `name` is a syntactic
+/// name (a letter, or a dot not followed by a digit, then letters, digits,
+/// dots and underscores, by the C library's classes) and not a reserved
+/// word. An invalid multibyte string before the first character that
+/// disqualifies it is `Mbrtowc`'s error.
+// R: gram.y:isValidName
+pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
+    check_valid_name(cx.locale(), name).map_err(|msg| cx.error(&msg))
 }
 
 /// `.Internal(make.names(names, allow_))`: each string made a syntactic
