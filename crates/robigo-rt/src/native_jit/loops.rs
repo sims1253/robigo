@@ -300,7 +300,13 @@ fn enter_loop(
         }
     };
 
-    let key = LoopKey { stamp, head, end, var_types: plan.vars.iter().map(|vs| vs.ty).collect(), policy: cx.numeric_policy() };
+    let key = LoopKey {
+        stamp,
+        head,
+        end,
+        var_types: plan.vars.iter().map(|vs| vs.ty).collect(),
+        policy: cx.numeric_policy(),
+    };
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
     ensure_engine(cx);

@@ -158,7 +158,15 @@ fn cov_pairwise_one<A: Accumulator>(xx: &[f64], yy: &[f64], sd_0: &mut bool, cor
 }
 
 #[cold]
-fn cov_pairwise1<A: Accumulator>(n: usize, ncx: usize, x: &[f64], ans: &mut [f64], sd_0: &mut bool, cor: bool, kendall: bool) {
+fn cov_pairwise1<A: Accumulator>(
+    n: usize,
+    ncx: usize,
+    x: &[f64],
+    ans: &mut [f64],
+    sd_0: &mut bool,
+    cor: bool,
+    kendall: bool,
+) {
     for i in 0..ncx {
         let xx = &x[i * n..(i + 1) * n];
         for j in 0..=i {
