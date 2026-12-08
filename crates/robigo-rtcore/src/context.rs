@@ -1963,18 +1963,6 @@ impl Cx {
     /// of `env`, not looking past a top-level record; GNU R's error
     /// otherwise.
     pub fn find_context(&mut self, mask: i32, env: Root<'_>, value: Option<Root<'_>>) -> RError {
-        self.find_context_call(mask, env, value, None)
-    }
-
-    /// Like [`Cx::find_context`], reporting a missing non-loop target against
-    /// `call` when `Some` (bytecode `RETURNJMP`, `R: errors.c:getCurrentCall`).
-    pub fn find_context_call(
-        &mut self,
-        mask: i32,
-        env: Root<'_>,
-        value: Option<Root<'_>>,
-        call: Option<Root<'_>>,
-    ) -> RError {
         // R: context.c:findcontext
         let found = {
             let env = env.bind(self);
@@ -1997,10 +1985,7 @@ impl Cx {
         match found {
             Some(t) => self.jump_to(t, mask, value),
             None if mask & ctxt::LOOP != 0 => self.error("no loop for break/next, jumping to top level"),
-            None => match call {
-                Some(c) => self.error_call(Some(c), "no function to return from, jumping to top level"),
-                None => self.error("no function to return from, jumping to top level"),
-            },
+            None => self.error("no function to return from, jumping to top level"),
         }
     }
 

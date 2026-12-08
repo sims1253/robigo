@@ -2146,6 +2146,16 @@ impl<'g> Comp<'g> {
                         _ => None,
                     }) {
                         self.link_flag(f, true);
+                    } else if matches!(
+                        t.ix.get(to).and_then(|k| t.code.get(k)).map(|c| c.op),
+                        Some(STEPFOR | ENDFOR | ENDLOOPCNTXT)
+                    ) {
+                        // Jumping out of an `INCLNKSTK` region directly to a
+                        // stack-sensitive loop step/end without a flagged
+                        // `LoopCtx` leaves the link sentinel above GNU R's
+                        // loop state (`STEPFOR` fails with "invalid sequence
+                        // argument in for loop"); refuse rather than diverge.
+                        return Err(Need::Fail);
                     }
                     let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
                     t.patches.push((at, to));

@@ -800,6 +800,16 @@ f1_live <- compiler::cmpfun(function() {
 })
 stopifnot(identical(f1_live(), 3L))
 
+# Jumping out of INCLNKSTK directly to STEPFOR without a flagged LoopCtx must
+# fail (matching GNU R's error) rather than silently completing the assignment.
+f1_stepfor <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  y[[{ for (k in 1:3) O[[1L]] <- for (i in next) 1; 1L }]] <- 9
+  y
+})
+stopifnot(inherits(tryCatch(f1_stepfor(), error = identity), "error"))
+
 # #1136 (3): `y[[function() return(45)]] <- 1` reports invalid subscript type
 # across vectors, lists, pairlists, and calls.
 for (yinit in list(pairlist(1), quote(a + b), list(1, 2), 1:2)) {
@@ -839,7 +849,9 @@ cat("ALL_1136_OK\n")
         assert!(out_s.contains("ALL_1136_OK"), "mode={mode} stdout={out_s:?}\nstderr={err_s:?}");
     }
 
-    // #1136 (2): top-level RETURNJMP reports `Error in return(i) : ...`
+    // #1136 (2): top-level RETURNJMP reports `Error in return(i) : ...`,
+    // while promise RETURNJMP inside `identity(return(i))` reports
+    // `Error in identity(return(i)) : ...` (R: errors.c:getCurrentCall).
     for mode in ["auto", "always"] {
         let (_out, err, status) = run_env(
             &std::env::temp_dir(),
@@ -852,6 +864,20 @@ cat("ALL_1136_OK\n")
         assert!(
             err_s.contains("Error in return(i) : no function to return from, jumping to top level"),
             "mode={mode} stderr={err_s:?}"
+        );
+
+        let (_out2, err2, status2) = run_env(
+            &std::env::temp_dir(),
+            &["--vanilla", "-e", "for (i in 1:2) { eval(quote(1)); identity(return(i)) }"],
+            None,
+            &[("ROBIGO_RT_COMPILER", mode)],
+        );
+        let err2_s = String::from_utf8_lossy(&err2);
+        assert_ne!(status2, 0);
+        assert!(
+            err2_s.contains("Error in identity(return(i)) :")
+                && err2_s.contains("no function to return from, jumping to top level"),
+            "mode={mode} stderr={err2_s:?}"
         );
     }
 }
