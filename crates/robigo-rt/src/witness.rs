@@ -158,9 +158,9 @@ pub fn signalled(cx: &Cx) {
     }
 }
 
-/// The script this process runs (its first argument), for the report.
+/// The script this process runs (its first non-option argument), for the report.
 fn script() -> String {
-    std::env::args_os().nth(1).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()
+    crate::jit::script_arg().to_string_lossy().into_owned()
 }
 
 /// The process's end: how many compiles it watched, when any.

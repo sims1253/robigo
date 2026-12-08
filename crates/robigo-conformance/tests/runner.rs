@@ -1062,7 +1062,7 @@ fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
     let fake = f.root().join("unwritten-fake");
     std::fs::write(
         &fake,
-        "#!/bin/sh\necho 'robigo: bc crosscheck: record lost: cannot write the report /x (Permission denied) nor \
+        "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho 'robigo: bc crosscheck: record lost: cannot write the report /x (Permission denied) nor \
          /x.lost (Permission denied)' >&2\nexec cat \"$1\"\n",
     )
     .unwrap();
@@ -1084,7 +1084,7 @@ fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
     let lost_made = f.root().join("lost-made-fake");
     std::fs::write(
         &lost_made,
-        "#!/bin/sh\necho 'robigo: bc crosscheck: cannot write the report /x: Permission denied' >&2\nexec cat \"$1\"\n",
+        "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho 'robigo: bc crosscheck: cannot write the report /x: Permission denied' >&2\nexec cat \"$1\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&lost_made, std::fs::Permissions::from_mode(0o755)).unwrap();
