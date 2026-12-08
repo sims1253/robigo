@@ -30,6 +30,7 @@ not been ported; each says so where it applies.
 | does robigo *behave* like GNU R on inputs nobody wrote yet | `scripts/fuzz-eval.py` | not ported to G3 yet: its oracle check requires GNU R 4.5.0 (below) |
 | does code that never runs change what robigo prints | `scripts/fuzz-eval.py --emi` | equivalence modulo inputs, no oracle needed |
 | why did this loop or closure (not) become native code | `ROBIGO_JIT_OPT=trace` / `report` | each decision on stderr; counts at exit |
+| where in a package's C code did this error or crash come from | `ROBIGO_NATIVE_TRACE=1` | native frames to a file of their own; below |
 | what is the smallest script that still fails this way | `scripts/reduce.py FILE.R` | delta debugging on GNU R's parse tree; `--corpus NAME --case ID` for a corpus case |
 | what did LLVM make of this kernel | `llvm-mca`, `cargo asm`, `-C remarks` | PGO: `scripts/pgo-build.sh` |
 
@@ -303,6 +304,89 @@ ROBIGO_JIT_OPT=report .robigo/bin/robigo --vanilla script.R
 The old runtime's per-site report, `-summary`, `-inline`, `sample=` and
 `only=` have no G3 counterpart yet; use `trace` to see which site was
 compiled or refused and why.
+
+## Native backtraces: ROBIGO_NATIVE_TRACE
+
+When an error or a crash comes from a package's compiled code, R's own
+`traceback()` ends at the `.Call`. `ROBIGO_NATIVE_TRACE` adds the native
+frames (issue #202; `crates/robigo-rtapi/src/native_trace`). It is off
+unless set, and robigo's output stays GNU R's byte for byte: the frames go
+to a stream of their own.
+
+| value | where the records go |
+|---|---|
+| unset, empty, `0` | nowhere: nothing is installed |
+| `1` | `robigo-native-trace.<pid>.log` in the working directory |
+| `fd:N` | file descriptor N, already open (`fd:2` is stderr; `fd:3` with `3>t.log`) |
+| anything else | that file, appended to |
+
+The default is a file, not stderr, because stderr is GNU R's (tests and
+scripts compare it). The working directory is where the script's other
+output and a core file land. The pid keeps runs apart, and so are a
+forked child's records in its parent's file (each record names its pid).
+
+It writes a record when:
+
+- **an exit leaves C code through the C API**: `Rf_error`, `Rf_errorcall`,
+  `R_signal_protect_error`, an accessor's type error (`INTEGER()` of a
+  `NULL`), or an R error from R code C called with `Rf_eval`. The head names
+  the exit's kind (`error`, or `jump` for a `tryCatch` handler's jump, a
+  restart, an interrupt) and an error's message. The frames start at the C
+  code that called the API and stop at robigo's native trampoline or at 64.
+- **the process crashes**: `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`. The
+  frames start at the faulting instruction; then the signal does what it
+  would have done without the trace (the default action, or Rust's
+  stack-overflow report).
+
+```
+robigo native trace (pid 4242): error leaving C code through the C API: nt_inner: failing on purpose
+  #0  0x000055d0c1a2b3c4 in Rf_error+0x8c (/path/robigo-rt+0x1b2b3c4)
+  #1  0x00007f3e2a4011a2 in nt_inner+0x22 (/path/native_trace_test.so+0x11a2)
+        nt_inner at /path/native_trace_test.c:12
+  #2  0x00007f3e2a4011d9 in nt_call+0x19 (/path/native_trace_test.so+0x11d9)
+        nt_call at /path/native_trace_test.c:26
+```
+
+Each frame shows its pc, the nearest dynamic symbol `dladdr` finds, and
+the object with the pc's offset in it (`addr2line -e OBJ OFFSET` reads that
+offset). Only exported symbols are in the dynamic table, so a `static`
+function shows under the exported one before it, at a large offset. File,
+line, the real function and the inlined calls come from the object's DWARF
+when robigo is built with the `native-trace-dwarf` feature and the object
+has debug information (R's default `-g`):
+
+```sh
+scripts/build.sh --features robigo-rtapi/native-trace-dwarf
+```
+
+Release binaries, CI and the nightly build without the feature, because it
+adds a DWARF reader (`addr2line`, `gimli`, `object`) that the runtime does
+not otherwise need. CI's lint job still compiles and lints it
+(`--all-features`). `cargo test -p robigo-rtapi --features
+native-trace-dwarf --test native_trace` checks the lines. C++ names are
+demangled only with the feature on; pipe the output through `c++filt`
+otherwise.
+
+How it works, and its limits:
+
+- C API exports are entered through naked stubs that have no unwind tables
+  (`entry.rs`). The unwinder therefore starts from the registers the stub
+  saved, through a thunk whose unwind table describes the export's caller
+  (`native_trace/capture.rs`). It runs before the export's `longjmp`, while
+  the C frames still exist. `api.c` has unwind tables for this. Its three
+  direct calls into package code (`R_UnwindProtect`'s `fun` and cleanup,
+  `R_withCallingErrorHandler`'s body) go through `barrier.c`, which has no
+  tables, so a C++ exception still stops there as before.
+- The crash handler runs on a 1 MiB alternate signal stack. `backtrace` is
+  safe there because libgcc_s was loaded at start; `dladdr` takes the
+  loader's lock, so a crash inside `dlopen` can hang the report. Source
+  lines need allocation, so a child made with `_Fork` reads them, and if it
+  takes more than 10 s, the record is written without them. robigo installs
+  no other handler of these signals. Its C stack check (`R_CStackLimit`) is
+  made before a call deepens the stack, and the JIT uses no signals, so
+  neither is affected. A second crash while reporting is not reported.
+- With the variable unset, the only cost is one load of a flag when an
+  export exits (never when it returns).
 
 ## Fuzzing
 

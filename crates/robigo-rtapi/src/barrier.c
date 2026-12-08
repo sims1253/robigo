@@ -1,0 +1,28 @@
+/* The calls api.c makes straight into package code, each from a frame of
+ * its own here, built without unwind tables (build.rs). api.c has unwind
+ * tables, so that ROBIGO_NATIVE_TRACE walks out of its frames into the
+ * package code that called the API (src/native_trace); a C++ exception
+ * thrown by the package code called here must still not cross api.c's
+ * frames into the package's caller, past robigo's state (R_UnwindProtect's
+ * continuation, R_withCallingErrorHandler's handler stack). libgcc's search
+ * stops at a frame without tables, so it ends in std::terminate here, as
+ * it ended at api.c's own frames before they had tables.
+ *
+ * The empty asm after each call keeps it from being a tail call (a jump
+ * would leave no frame of this file on the stack). The types are GNU R's
+ * (SEXP a pointer, Rboolean an int-sized enum), which api.c passes. */
+
+typedef struct SEXPREC *SEXP;
+
+SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data)
+{
+    SEXP r = f(data);
+    __asm__ volatile("" : "+r"(r) : : "memory");
+    return r;
+}
+
+void robigo_rtapi_barrier_cleanup(void (*f)(void *, int), void *data, int jump)
+{
+    f(data, jump);
+    __asm__ volatile("" : : : "memory");
+}

@@ -1,0 +1,215 @@
+//! `ROBIGO_NATIVE_TRACE`: an opt-in native backtrace, for debugging, when
+//! an R error leaves package C code through the C API or when the process
+//! crashes (issue #202; `docs/profiling.md`, "Native backtraces").
+//!
+//! Off by default: with the variable unset nothing is installed, nothing is
+//! written, and robigo's output is GNU R's byte for byte. Set, it writes to
+//! a stream of its own, never to stderr unless asked (stderr is GNU R's):
+//!
+//! - `1`: the file `robigo-native-trace.<pid>.log` in the working
+//!   directory, where a script's other output (and a core file) goes; the
+//!   pid keeps two runs, or a run and its forked children's own runs, apart.
+//! - `fd:N`: file descriptor N, already open (`fd:2` for stderr, `fd:3`
+//!   with `3>trace.log` in the shell);
+//! - anything else: a file of that name, appended to.
+//!
+//! `0` or an empty value is off. The file is opened once, at start, with
+//! `O_APPEND`, and every record is one `write`, so the records of forked
+//! children (`parallel::mcparallel`) land whole in the parent's file, each
+//! naming its pid.
+//!
+//! What is traced:
+//!
+//! - **An exit from a C API export** ([`crate::entry::run_export`]): an
+//!   `Rf_error`, `Rf_errorcall`, `R_signal_protect_error`, an accessor's
+//!   type error, or an R error from `Rf_eval` of R code that C called; any
+//!   exit (error, a handler's jump, a restart, an interrupt), labelled with
+//!   its kind. The frames start at the C code that called the export and
+//!   end where unwinding ends (robigo's own native trampoline, which has no
+//!   unwind tables) or at [`MAX_FRAMES`]. They are taken before the
+//!   export's `longjmp`, while the C frames are still there
+//!   ([`capture::from_export`]).
+//! - **A crash** ([`crash`]): `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`,
+//!   on an alternate signal stack, then the signal's previous disposition.
+//!
+//! Each frame is the pc, the dynamic symbol `dladdr` finds with its offset,
+//! and the object with the pc's offset in it; with the
+//! `native-trace-dwarf` feature, the function, file and line from the
+//! object's DWARF (`addr2line`), inlined calls included, when the object
+//! has debug information (`-g`), and the `dladdr` line alone when it has
+//! none. Release binaries and CI build without the feature: it adds a DWARF
+//! reader (`addr2line`, `gimli`, `object`) the runtime otherwise has no use
+//! for. Build with `cargo build --features robigo-rtapi/native-trace-dwarf`
+//! (or `scripts/build.sh --features robigo-rtapi/native-trace-dwarf`) to
+//! get source lines.
+
+mod capture;
+mod crash;
+#[cfg(feature = "native-trace-dwarf")]
+mod dwarf;
+mod render;
+
+use robigo_rtcore::{Cx, ExitKind, RError};
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+/// The most frames a record shows.
+pub(crate) const MAX_FRAMES: usize = 64;
+
+/// Whether traces are on: read on an export's exit path only, so with the
+/// variable unset an export pays one load of this when it exits, and
+/// nothing when it returns.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The trace stream's file descriptor (-1 before [`init`]).
+static FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Where `ROBIGO_NATIVE_TRACE`'s value sends the records.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Sink {
+    Off,
+    /// The default file, `robigo-native-trace.<pid>.log`.
+    Default,
+    Fd(i32),
+    File(Vec<u8>),
+}
+
+/// `ROBIGO_NATIVE_TRACE`'s value, read.
+pub(crate) fn parse(v: Option<&OsStr>) -> Sink {
+    let Some(v) = v else { return Sink::Off };
+    match v.as_bytes() {
+        b"" | b"0" => Sink::Off,
+        b"1" => Sink::Default,
+        b => match b.strip_prefix(b"fd:").and_then(|n| std::str::from_utf8(n).ok()?.parse::<i32>().ok()) {
+            Some(n) if n >= 0 => Sink::Fd(n),
+            _ => Sink::File(b.to_vec()),
+        },
+    }
+}
+
+/// Traces are on.
+#[inline(always)]
+pub(crate) fn armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
+/// Read `ROBIGO_NATIVE_TRACE` and, when it is set, open its stream and
+/// install the crash handlers. Called once by the front end, before R
+/// starts; a stream that cannot be opened is said on stderr (the variable
+/// asked for traces) and leaves traces off.
+///
+/// # Safety
+/// Called on the thread that runs R, before any other thread exists: it
+/// sets that thread's alternate signal stack and the process's handlers of
+/// the crash signals.
+pub unsafe fn init() {
+    let sink = parse(std::env::var_os("ROBIGO_NATIVE_TRACE").as_deref());
+    let fd = match open(&sink) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return,
+        Err(m) => {
+            eprintln!("robigo: ROBIGO_NATIVE_TRACE: {m}; native traces are off");
+            return;
+        }
+    };
+    FD.store(fd, Ordering::Relaxed);
+    capture::preload();
+    // SAFETY: the caller's contract.
+    unsafe { crash::install() };
+    ARMED.store(true, Ordering::Relaxed);
+}
+
+/// The stream's descriptor, opened (`O_APPEND`, close-on-exec for a file
+/// robigo opened, so that `system()`'s commands do not inherit it).
+fn open(sink: &Sink) -> Result<Option<i32>, String> {
+    let path = match sink {
+        Sink::Off => return Ok(None),
+        Sink::Fd(n) => {
+            // SAFETY: fcntl(F_GETFD) of any number only reads the table.
+            if unsafe { libc::fcntl(*n, libc::F_GETFD) } < 0 {
+                return Err(format!("file descriptor {n} is not open"));
+            }
+            return Ok(Some(*n));
+        }
+        Sink::Default => format!("robigo-native-trace.{}.log", std::process::id()).into_bytes(),
+        Sink::File(p) => p.clone(),
+    };
+    let shown = String::from_utf8_lossy(&path).into_owned();
+    let c = CString::new(path).map_err(|_| format!("cannot open '{shown}': the name has a NUL"))?;
+    // SAFETY: a NUL-terminated name; the flags and mode are plain values.
+    let fd = unsafe {
+        libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o644 as libc::c_uint)
+    };
+    if fd < 0 {
+        return Err(format!("cannot open '{shown}': {}", std::io::Error::last_os_error()));
+    }
+    Ok(Some(fd))
+}
+
+/// Write one record whole (async-signal-safe: `write` only).
+pub(crate) fn emit(bytes: &[u8]) {
+    let fd = FD.load(Ordering::Relaxed);
+    let mut rest = bytes;
+    while !rest.is_empty() && fd >= 0 {
+        // SAFETY: a valid buffer of rest.len() bytes.
+        let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return;
+        }
+        rest = &rest[n as usize..];
+    }
+}
+
+/// An exit leaving C code through an export: the record of its kind, its
+/// message (an error's), and the C frames that called the export.
+///
+/// `lo` is the export's `lo` ([`crate::entry::run`]): the callee-saved
+/// registers its machine entry pushed, then the return address into C.
+#[cold]
+#[inline(never)]
+pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
+    let frames = capture::from_export(lo);
+    let info = cx.exit_info(e);
+    let kind = match info.kind {
+        ExitKind::Error => "error",
+        ExitKind::Jump => "jump",
+        ExitKind::Restart => "restart",
+        ExitKind::Interrupt => "interrupt",
+        ExitKind::Exec => "exec",
+    };
+    let mut head = format!("robigo native trace (pid {}): {kind} leaving C code through the C API", std::process::id());
+    if info.kind == ExitKind::Error {
+        let (v, _, _) = cx.exit_objects(e);
+        if let Some(s) = v.as_vector::<robigo_rtcore::Char<'_>>()
+            && s.len() == 1
+        {
+            head.push_str(": ");
+            head.push_str(String::from_utf8_lossy(s.get(0).bytes()).trim_end());
+        }
+    }
+    let mut out = String::with_capacity(4096);
+    render::record(&mut out, &head, frames.as_slice(), false, &mut render::lines());
+    emit(out.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_name_the_sink() {
+        let p = |s: &str| parse(Some(OsStr::new(s)));
+        assert_eq!(parse(None), Sink::Off);
+        assert_eq!(p(""), Sink::Off);
+        assert_eq!(p("0"), Sink::Off);
+        assert_eq!(p("1"), Sink::Default);
+        assert_eq!(p("fd:2"), Sink::Fd(2));
+        assert_eq!(p("fd:x"), Sink::File(b"fd:x".to_vec()));
+        assert_eq!(p("fd:-1"), Sink::File(b"fd:-1".to_vec()));
+        assert_eq!(p("/tmp/t.log"), Sink::File(b"/tmp/t.log".to_vec()));
+    }
+}
