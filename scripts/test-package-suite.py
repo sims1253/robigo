@@ -989,6 +989,16 @@ class AbsorbWholeRun(unittest.TestCase):
     def test_a_canary_short_of_its_total_absorbs_nothing_even_marked_valid(self):
         self.assertEqual(self.absorb([self.shard(1), self.shard(2, canary=[2, 3])]), [])
 
+    def test_a_shard_that_is_not_two_integers_absorbs_nothing(self):
+        # (JSON true is a Python bool, an int subclass: [true, true] would
+        # pass for shard 1 of 1)
+        for shard in ([True, True], [1.0, 1.0]):
+            self.assertEqual(self.absorb([self.shard(1, shard=shard)]), [], shard)
+
+    def test_a_canary_that_is_not_two_integers_absorbs_nothing(self):
+        for canary in ([True, True], [3.0, 3.0], ["3", "3"]):
+            self.assertEqual(self.absorb([self.shard(1), self.shard(2, canary=canary)]), [], canary)
+
     def test_a_ratchet_only_result_absorbs_nothing(self):
         self.assertEqual(self.absorb([self.shard(1), self.shard(2, ratchet_only=True)]), [])
 

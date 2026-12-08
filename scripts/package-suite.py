@@ -1389,7 +1389,8 @@ def whole_run(paths, commit, library):
         if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
             return [], f"{path} is not a full package-suite run's result"
         shard = d.get("shard")
-        if not (isinstance(shard, list) and len(shard) == 2 and all(isinstance(x, int) for x in shard)
+        # (exact types: JSON true is a bool, which isinstance takes for an int)
+        if not (isinstance(shard, list) and len(shard) == 2 and all(type(x) is int for x in shard)
                 and 1 <= shard[0] <= shard[1]):
             return [], f"{path} names no shard"
         if d.get("nightly") != {"commit": commit, "library": library, "full": True}:
@@ -1412,6 +1413,7 @@ def whole_run(paths, commit, library):
     for path, d in docs:
         canary = d.get("canary")
         if d.get("valid") is not True or not (isinstance(canary, list) and len(canary) == 2
+                                              and all(type(x) is int for x in canary)
                                               and canary[0] == canary[1] and canary[1] > 0):
             return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
         # (main's lock moved on since the measured commit: the next nightly
