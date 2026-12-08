@@ -271,14 +271,22 @@ on x86_64, software 80-bit elsewhere; never a silent `f64` fallback) or
 *fast* (`f64`, SIMD, reassociation). The mode is a runtime setting and
 part of the compiled-code cache key.
 
-`robigo_numerics::policy::NumericPolicy` and `Accumulator` already exist in
-`robigo-numerics` (`crates/robigo-numerics/src/policy.rs`), supplying generic
+`robigo_numerics::policy` holds `NumericPolicy` and `Accumulator`: generic
 `LDouble` and 4-lane vectorizable `f64` reduction kernels (`sum`, `prod`,
-`mean`, `cumsum`, `cumprod`, column/row sums and means, covariance/correlation)
-with generated tolerance tests against exact kernels. Wiring `NumericPolicy`
-through `OwnedIsolate`, `robigo-rt`, `robigo-rtbuiltins`, and JIT cache keys —
-alongside `aarch64` and `wasm32` CI gates — is **G5** (`docs/design.md` §5.6);
-per-isolate runtime state (F8) already landed in G3.
+`mean`, `cumsum`, `cumprod`, column/row sums and means,
+covariance/correlation) with generated tolerance tests against exact
+kernels and documented fast-mode error bounds. The isolate holds the policy
+(`Cx::numeric_policy`), set at start-up from `ROBIGO_NUMERIC=exact|fast` or
+the `--numeric=exact|fast` option of `robigo`/`robigo-rt` (the option wins
+and is exported, so child processes inherit it; an unknown value exits 2);
+R code cannot change it. Each routed kernel (summary.c's `rsum`, `risum`,
+`csum`, `rprod`, `iprod`, `cprod` and the means, cum.c's `cumsum` and
+`cumprod`, array.c's `do_colsum` and internal matrix products, stats'
+cov.c) reads it once at entry and runs a loop monomorphized over the
+`Accumulator`, the exact instantiation being GNU R's `LDOUBLE` code. The
+byte-code JIT cache and the native JIT's loop and closure keys carry the
+policy, since cmp.R folds `sum`/`prod` of constants into code. Sites left
+exact under both policies, and why: `docs/ledger/g5/2026-12-08-numeric-policy.md`.
 
 ## Text
 
