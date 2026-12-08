@@ -54,6 +54,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIR = os.path.join(ROOT, "tests", "packages")
 SELECTION = os.path.join(DIR, "selection.tsv")
 SOURCES = os.path.join(DIR, "sources.tsv")
+# The load sweep's list (#201): the most depended-on CRAN packages at the
+# suite's snapshot and what they need, each pinned by sha256
+# (`lock-sweep`). Triage only: installed and loaded, never tested.
+SWEEP = os.path.join(DIR, "sweep.tsv")
+SWEEP_TOP = 250
 OWN_SKIPS = os.path.join(DIR, "own-skips.tsv")
 PROJECT = os.path.join(DIR, "rproject.toml")
 LOCK = os.path.join(DIR, "rv.lock")
@@ -320,7 +325,7 @@ def write_own_pins(rows):
 
 
 def lock_id(group="cran"):
-    return file_sha(OWN_LOCK if group == "own" else LOCK, 12)
+    return file_sha({"own": OWN_LOCK, "sweep": SWEEP}.get(group, LOCK), 12)
 
 
 def snapshot(group="cran"):
@@ -353,6 +358,15 @@ def pins(group="cran"):
     checksums, the snapshot's source tarballs."""
     if group == "own":
         die("the own group is not built from source yet (#488): its rv library was GNU R 4.5.0's binaries")
+    if group == "sweep":
+        if not os.path.exists(SWEEP):
+            die("no sweep list: scripts/package-suite.py lock-sweep")
+        out = {}
+        for line in open(SWEEP):
+            if line.strip() and not line.startswith("#"):
+                name, version, digest = line.split()
+                out[name] = pkglib.Pin(name, version, tarball_url(name, version), digest)
+        return out
     digests = sources()
     out = {}
     for p in locked()["packages"]:
@@ -1374,13 +1388,15 @@ def cmd_install(a):
     its dependents (pkglib.rank). Triage, not a score: GNU R installs and
     loads every one of them."""
     in_oracle()
-    lib = library("cran", a.engine)
+    group = "sweep" if a.sweep else "cran"
+    lib = library(group, a.engine)
     lib.build(a.packages or None, jobs=jobs(), fresh=a.fresh)
     triage = check_loads(lib, a.packages)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
-        json.dump({"kind": "package-install", "engine": a.engine, "lock": lock_id(), "library": lib.key,
+        json.dump({"kind": "load-sweep" if a.sweep else "package-install", "engine": a.engine,
+                   "lock": lock_id(group), "snapshot": snapshot(), "library": lib.key,
                    "packages": {k: {"state": v["state"], "cause": v["cause"], "deps": v["deps"]}
                                 for k, v in sorted(triage.items())},
                    "causes": [{"cause": c, "blocks": n, "fails": own, "blocked": allp} for c, n, own, allp in ranked]},
@@ -1393,6 +1409,71 @@ def cmd_install(a):
           + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
     for cause, n, own, _ in ranked:
         print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+
+
+def sweep_list(index, top):
+    """From a repository's PACKAGES index: ({name: fields}, the reverse
+    dependency count of the last of the `top` packages most depended on,
+    those packages and their hard dependencies)."""
+    fields = {}
+    for rec in index.split("\n\n"):
+        f = pkglib.parse_description(rec)
+        if "Package" in f:
+            fields[f["Package"]] = f
+    deps = {n: sorted(d for d in pkglib.depends(f) if d in fields) for n, f in fields.items()}
+    rev = {}
+    for n, ds in deps.items():
+        for d in ds:
+            rev[d] = rev.get(d, 0) + 1
+    first = sorted(rev, key=lambda n: (-rev[n], n))[:top]
+    want, stack = set(), list(first)
+    while stack:
+        n = stack.pop()
+        if n not in want:
+            want.add(n)
+            stack += deps[n]
+    return fields, rev[first[-1]], want
+
+
+def cmd_lock_sweep(a):
+    """sweep.tsv: the `--top` CRAN packages by reverse dependencies (Depends,
+    Imports, LinkingTo) at the suite's snapshot, and their hard
+    dependencies, each pinned by sha256. GNU R must install and load every
+    one in the suite's image: a package it cannot (a system library the
+    image lacks) leaves the list with its dependents, and the file says
+    why, so robigo's failures are robigo's."""
+    in_oracle()
+    snap = snapshot()
+    fields, cut, want = sweep_list(gzip.decompress(fetch(f"{PPM}/{snap}/src/contrib/PACKAGES.gz")).decode("utf8"),
+                                   a.top)
+    with tempfile.TemporaryDirectory(prefix="sweep-lock", dir=CACHE) as work:
+        rows = {}
+        for n in sorted(want, key=str.lower):
+            v = fields[n]["Version"]
+            tar = os.path.join(CACHE, "src", f"{n}_{v}.tar.gz")
+            fetch(tarball_url(n, v), tar)  # (from this snapshot, whatever the cache holds)
+            rows[n] = (v, file_sha(tar))
+        # GNU R's control build, in a library of its own
+        lib = pkglib.Library(engine("gnur"), {n: pkglib.Pin(n, v, tarball_url(n, v), d) for n, (v, d) in rows.items()},
+                             work)
+        lib.build(jobs=jobs())
+        triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
+                                     jobs=jobs()))
+        dropped = {n: t for n, t in triage.items() if t["state"] != "loaded"}
+        with open(SWEEP, "w") as f:
+            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
+                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
+                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
+                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
+                    "# left out because it does not:\n")
+            for n, t in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
+                f.write(f"#   {n}: {t['state']}: {t['cause']}\n")
+            for n, (v, d) in rows.items():
+                if n not in dropped:
+                    f.write(f"{n}\t{v}\t{d}\n")
+    hand_back(SWEEP, CACHE)
+    print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
+          f"dependencies); {len(dropped)} left out because GNU R does not load them")
 
 
 # ------------------------------------------------------------ smoke scripts
@@ -1641,8 +1722,12 @@ def main():
     p.add_argument("packages", nargs="*")
     p.add_argument("--engine", choices=("robigo", "gnur"), default="robigo")
     p.add_argument("--fresh", action="store_true", help="build the library from nothing")
+    p.add_argument("--sweep", action="store_true", help="the load sweep's list (sweep.tsv), not the suite's")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "package-install.json"))
     p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("lock-sweep", help="pin the load sweep's list (sweep.tsv) at the suite's snapshot")
+    p.add_argument("--top", type=int, default=SWEEP_TOP)
+    p.set_defaults(fn=cmd_lock_sweep)
     p = sub.add_parser("smoke")
     p.add_argument("cases", nargs="*")
     p.add_argument("--record", action="store_true")

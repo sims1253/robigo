@@ -912,5 +912,23 @@ class OwnRun(unittest.TestCase):
             self.assertEqual(added, [])
 
 
+
+class Sweep(unittest.TestCase):
+    INDEX = "\n\n".join([
+        "Package: a\nVersion: 1\nImports: c",
+        "Package: b\nVersion: 1\nDepends: R (>= 4.0), a,\n    stats",
+        "Package: c\nVersion: 1",
+        "Package: d\nVersion: 1\nImports: a, b\nLinkingTo: c",
+        "Package: e\nVersion: 1\nSuggests: d\nImports: b",
+    ])
+
+    def test_the_most_depended_on_and_their_hard_dependencies(self):
+        # a: b, d; b: d, e; c: a, d (ties by name): top 1 is a, and a needs c
+        fields, cut, want = suite.sweep_list(self.INDEX, 1)
+        self.assertEqual(sorted(fields), ["a", "b", "c", "d", "e"])
+        self.assertEqual((cut, sorted(want)), (2, ["a", "c"]))
+        # top 2 adds b, which needs a; Suggests and base packages are not deps
+        self.assertEqual(sorted(suite.sweep_list(self.INDEX, 2)[2]), ["a", "b", "c"])
+
 if __name__ == "__main__":
     unittest.main()
