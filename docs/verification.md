@@ -274,7 +274,7 @@ sha256; a version not listed there cannot record.
 | version | image | built from |
 |---|---|---|
 | 4.6.2 | the CI image's `oracle-4.6.2` (`select` output `image_oracle_4_6_2`); locally `robigo-oracle:4.6.2` | the pinned tarball, compiled on Debian trixie as Debian's `debian/rules` configures r-base (`.github/ci-image/oracle.Dockerfile`) |
-| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; still the GNU R of `scripts/cran-gate.py record` and the paused package suite |
+| 4.5.0 (historical) | the CI image's `base` (Debian trixie's `r-base-core 4.5.0-3`); locally `robigo-oracle:4.5.0` (`tests/packages/Dockerfile`) | Debian's package; still the GNU R of the paused package suite |
 
 The 4.6.2 image is a source build because Debian ships 4.6.2 only in
 unstable. Unstable moves: a superseded package leaves the archive. It also
@@ -474,9 +474,11 @@ is no `libR.so`) — and runs their own test files. The manifest
 `tests/cran/packages.tsv` is the ratchet: one line per package (name,
 version, its tests directory); today `fastmap` 1.2.0 and `digest` 0.6.39.
 `tests/cran/expected.json` holds GNU R's result for each, recorded in the
-oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.5.0`:
-the counts were recorded before the flip, and `record` has not been moved
-to 4.6.2 yet).
+oracle image `ROBIGO_ORACLE_IMAGE` names (default `robigo-oracle:4.6.2`,
+GNU R built from source, which compiles the packages too). `record` runs
+the container as the caller's uid, installs into `lib-oracle/IMAGE/` (one
+library per image, so a package built by another GNU R is never reused)
+and takes `ROBIGO_ORACLE_CPUSET` for `--cpuset-cpus` on a shared machine.
 
 ```sh
 scripts/cran-gate.py run                     # install + test, compare
@@ -501,9 +503,9 @@ whole process group killed; the package's outcome is `timeout`, distinct
 from a mismatch or a crash, and the run goes on to the next package.
 `scripts/test-cran-gate.py` checks this.
 
-Package sources are downloaded into `~/.cache/robigo-cran` (`src/`,
-`build/`, `lib/` for robigo, `lib-oracle/` for GNU R) and are never
-committed.
+Package sources are downloaded into `$ROBIGO_CRAN_CACHE` (default
+`~/.cache/robigo-cran`: `src/`, `build/`, `lib-rt/` for robigo,
+`lib-oracle/IMAGE/` for GNU R) and are never committed.
 
 ### Top CRAN packages
 
