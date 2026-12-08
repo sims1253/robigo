@@ -562,6 +562,48 @@ class VolatileTests(unittest.TestCase):
                            for _ in range(rng.randint(0, 8)))
             self.assertEqual(corpus.masked(b, []), corpus.rdiff_ignore(corpus.normalize(b)), b)
 
+    def test_the_end_of_the_output_is_not_a_line(self):
+        anything = {"after": "> y", "expect": "(unexpected)?", "reason": "nothing"}
+        self.assertEqual(corpus.classify(self.rec(self.WANT), self.WANT + b"unexpected\n", b"", 0, [anything]),
+                         ["stdout"])
+        self.assertEqual(corpus.volatile_hits(b"> y\n\n".split(b"\n"), anything), [1])  # a printed blank line
+        self.assertEqual(corpus.volatile_hits(b"> y\n".split(b"\n"), anything), [])
+        self.assertEqual(corpus.volatile_hits(b"> y\nz".split(b"\n"), anything), [])
+        conf = {"volatile": {"case": [anything]}}
+        with self.assertRaises(SystemExit) as cm:
+            corpus.control("fixture", {"case": self.rec(self.WANT)}, [("case", b"src")], set(), conf)
+        self.assertIn("has 0 line(s)", str(cm.exception))
+        with patch.object(corpus, "corpus_conf", return_value=conf), self.assertRaises(SystemExit) as cm:
+            args = argparse.Namespace(name="fixture", profile=None, filter=None, all=True, repeat=1,
+                                      mask_against_previous=False, jobs=1)
+            with patch.object(corpus, "build_corpus"), \
+                 patch.object(corpus, "load_cases", return_value=[("case", b"1")]), \
+                 patch.object(corpus, "load_expected", return_value={}), \
+                 patch.object(corpus.subprocess, "run") as version, \
+                 patch.object(corpus, "run_case", return_value=(self.WANT, b"", 0)), \
+                 patch.object(corpus, "write_expected") as write:
+                version.return_value.stdout = "R version 4.5.0\n"
+                corpus.cmd_record(args)
+        self.assertIn("refusing to record", str(cm.exception))
+        write.assert_not_called()
+
+    def test_a_line_two_declarations_match_only_in_other_output_differs(self):
+        digits = {"after": "value", "expect": "[0-9]+", "reason": "a"}
+        one_or_a = {"after": "value", "expect": "[1A]", "reason": "b"}
+        want = b"value\n2\nvalue\nA\n"
+        self.assertEqual(corpus.volatile_missing("case", [digits, one_or_a], want, b""), [])
+        self.assertEqual(corpus.classify(self.rec(want), b"value\n3\nvalue\nA\n", b"", 0, [digits, one_or_a]), [])
+        self.assertEqual(corpus.classify(self.rec(want), b"value\n1\nvalue\nA\n", b"", 0, [digits, one_or_a]),
+                         ["stdout"])
+
+    def test_an_ignored_block_to_the_end_compares_equal_to_no_output(self):
+        block = corpus.IGNORE_BEGIN + b"\nhost\n"
+        self.assertEqual(corpus.rdiff_ignore(block), corpus.rdiff_ignore(b""))
+        for want, got in ((b"", block), (block, b"")):
+            self.assertEqual(corpus.classify(self.rec(want), got, b"", 0), [], (want, got))
+            self.assertEqual(corpus.classify(self.rec(want), got, b"", 0, [self.CPU]), [], (want, got))
+        self.assertEqual(corpus.classify(self.rec(b""), b"\n", b"", 0), ["stdout"])
+
     def test_two_entries_on_one_line_are_rejected(self):
         twin = dict(self.CPU, reason="twin")
         self.assertEqual(corpus.volatile_missing("case", [self.CPU, twin], self.WANT, b""),
@@ -606,11 +648,13 @@ class VolatileTests(unittest.TestCase):
         self.assertNotEqual(tomorrow, want)
         self.assertEqual(corpus.compared(want, tomorrow, rec.get("mask_out"), declared)[0],
                          corpus.compared(want, tomorrow, rec.get("mask_out"), declared)[1])
-        just_after = want.replace(b" $ sec   : num 11.9\n", b" $ sec   : num 1e-05\n")
-        self.assertNotEqual(just_after, want)
-        x, y = corpus.compared(want, just_after, rec.get("mask_out"), declared)
-        self.assertEqual(x, y)
+        for fine in (b" $ sec   : num 1e-05\n", b" $ sec   : num 60\n", b" $ sec   : num 59.9\n"):
+            other = want.replace(b" $ sec   : num 11.9\n", fine)
+            self.assertNotEqual(other, want)
+            x, y = corpus.compared(want, other, rec.get("mask_out"), declared)
+            self.assertEqual(x, y, fine)
         for wrong in (want.replace(b" $ min   : int 57\n", b" $ hour  : int 57\n"),
+                      want.replace(b" $ sec   : num 11.9\n", b" $ sec   : num 60.5\n"),
                       want.replace(b" $ min   : int 57\n", b" $ min   : int 99\n"),
                       want.replace(b" $ mday  : int 13\n", b" $ mday  : int 0\n"),
                       want.replace(b" $ yday  : int 316\n", b" $ yday  : int 999\n"),

@@ -35,9 +35,14 @@ r-strict-tst = [
   an error, a different label before it), the two sides still differ
   there and the case fails on its own diff.
 - Each side is compared as a tuple of typed lines: `("text", line)`,
-  `("masked",)` for an index mask, and `("volatile", k)` for declaration
-  k. No output, however printed (`writeBin` can write NUL), passes for a
-  masked line.
+  `("masked",)` for an index mask, and `("volatile", ks)` for the
+  declarations ks that match the line (all of them). No output, however
+  printed (`writeBin` can write NUL), passes for a masked line. A line
+  that two declarations match in robigo's output differs from the
+  recording's (which may have one per line). No line left equals one
+  empty line, as with `rdiff_ignore`.
+- The empty element after a final newline is not a line, so no
+  declaration matches it.
 - On each side, a declared line is never an index mask, so the
   declaration decides there and the other side's line must match it.
   Before this, an index mask accepted anything (`NA NA NA` for
@@ -51,9 +56,9 @@ r-strict-tst = [
   lines. reg-examples2 declares 2, so losing one of its two timings fails.
 - reg-examples1's clock gets one entry per field. Each field comes after
   its own predecessor, with its own label, type and POSIXlt's range (sec
-  also in `1e-05` form, which str() prints just after a minute). A run
-  that printed two `hour` fields, `min 99`, `mday 0` or `yday 999` still
-  differs.
+  below 60 or a rounded `60`, also in `1e-05` form, which str() prints
+  just after a minute). A run that printed two `hour` fields, `sec 60.5`,
+  `min 99`, `mday 0` or `yday 999` still differs.
 - Profiles cannot set `volatile`. A profile that replaced the corpus's
   declarations could otherwise record into the corpus's expected file
   without them.
@@ -116,7 +121,7 @@ without that flag.
 
 ## Verification
 
-- `python3 scripts/test_corpus.py`: 61 tests, 22 new in `VolatileTests`.
+- `python3 scripts/test_corpus.py`: 64 tests, 25 new in `VolatileTests`.
   The new tests cover:
   - masked on both sides; another shape on either side still differs,
     including raw `<masked>`, `\0masked` and `\0masked volatile 0`
@@ -131,8 +136,11 @@ without that flag.
     blocks (and their END marker) left alone;
   - a chain of anchors; the real reg-examples1 clock entries against
     4.6.2's recording (another day and `sec 1e-05` pass; a duplicated
-    `hour`, `min 99`, `mday 0`, `yday 999`, `wday 9` or a `chr` year
-    differs);
+    `hour`, `sec 60.5`, `min 99`, `mday 0`, `yday 999`, `wday 9` or a
+    `chr` year differs);
+  - the end of the output is not a line (in `run`, the control and
+    `record`); a line two declarations match only in robigo's output
+    differs; an IGNORE_RDIFF block to the end equals no output;
   - stdout or stderr; entry validation (count included); profiles cannot
     set `volatile`;
   - the run fails on a wrong count, an unstable case or an unrecorded
@@ -146,6 +154,10 @@ without that flag.
   - byte tokens instead of typed lines;
   - IGNORE_RDIFF blocks decided after masking;
   - no check for two entries on one line;
+  - the first declaration winning on a line of robigo's output;
+  - matching the empty element after a final newline;
+  - no line left not equal to one empty line;
+  - sec 60.x accepted;
   - the min range widened to 0-99, and no `1e-05` seconds;
   - checking the first sample only;
   - no check of the final recording;

@@ -702,35 +702,40 @@ def ignored_lines(lines):
 def volatile_hits(lines, v):
     """The (normalized) lines a declaration masks: each that matches
     `expect` and follows a line matching `after`, both outside IGNORE_RDIFF
-    blocks, which are never compared."""
+    blocks, which are never compared. An empty last element is what
+    splitting after a final newline leaves, not a printed line."""
     after, expect = re.compile(v["after"].encode()), re.compile(v["expect"].encode())
     ign = ignored_lines(lines)
-    return [i for i in range(1, len(lines)) if i not in ign and i - 1 not in ign
+    end = len(lines) - 1 if lines and lines[-1] == b"" else len(lines)
+    return [i for i in range(1, end) if i not in ign and i - 1 not in ign
             and after.fullmatch(lines[i - 1]) and expect.fullmatch(lines[i])]
 
 
 def declared_hits(lines, declared, stream):
-    """{line: the declaration that masks it} for `stream`'s declarations
-    (where two match one line, the first; volatile_missing rejects that)."""
+    """{line: the declarations that match it} for `stream`'s declarations.
+    All of them: the recording may have one per line (volatile_missing), so
+    a line of other output that two match differs from it."""
     hits = {}
     for k, v in enumerate(declared):
         if v.get("stream", "out") == stream:
             for i in volatile_hits(lines, v):
-                hits.setdefault(i, k)
+                hits[i] = hits.get(i, ()) + (k,)
     return hits
 
 
 def comparable(b, mask, hits):
     """One side as it is compared, a tuple of lines: ("text", line),
-    ("masked",) for a recorded mask, ("volatile", k) for a line declaration
-    k masks. Typed, so no output passes for a masked line. IGNORE_RDIFF
-    blocks are dropped by the output's own markers before any mask, so a
-    mask cannot open or close one."""
+    ("masked",) for a recorded mask, ("volatile", ks) for a line the
+    declarations ks match. Typed, so no output passes for a masked line.
+    IGNORE_RDIFF blocks are dropped by the output's own markers before any
+    mask, so a mask cannot open or close one. No line left is one empty
+    line, as `rdiff_ignore` has it."""
     lines = normalize(b).split(b"\n")
     kept = rdiff_kept(lines)
     mask = set(mask or ())
-    return tuple(("volatile", hits[i]) if i in hits else ("masked",) if i in mask else ("text", line)
-                 for i, line in enumerate(lines) if i in kept)
+    out = tuple(("volatile", hits[i]) if i in hits else ("masked",) if i in mask else ("text", line)
+                for i, line in enumerate(lines) if i in kept)
+    return out or (("text", b""),)
 
 
 def masked(b, mask, declared=(), stream="out"):
