@@ -825,8 +825,8 @@ class OwnRun(unittest.TestCase):
         self.assertNotEqual(suite.result_path("own"), suite.result_path("cran"))
         self.assertTrue(suite.result_path("own").endswith("own-packages.json"))
 
-    def test_a_cran_run_writes_its_result_and_an_own_run_waits_for_488(self):
-        s = {"m": 1, "n": 1, "green": True, "files": {"done": 1}, "s": 1, "gnu_s": 1}
+    def run_stubs(self, s=None, broken=None, exp=None):
+        s = s or {"m": 1, "n": 1, "green": True, "files": {"done": 1}, "s": 1, "gnu_s": 1}
 
         class Lib:
             path, key, pins = "/lib", "k", {}
@@ -834,51 +834,49 @@ class OwnRun(unittest.TestCase):
             def outcomes(self):
                 return {}
 
-        # (test_needs reads DESCRIPTIONs from PPM: the build list, which the sync stub ignores)
-        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "install_state": lambda lib, pkg: None,
-                 "test_needs": lambda names: names, "check_hosts": lambda names: None,
-                 "check_canary": lambda lib: [9, 9], "read_expected": lambda pkg, group="cran": ({}, {}),
-                 "run_package": lambda *a, **kw: {}, "summarize": lambda *a: (dict(s), set(), {}, []),
-                 "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None}
-        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
+        # (test_needs reads DESCRIPTIONs: the build list, which the sync stub ignores)
+        return {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "check_hosts": lambda names: None,
+                "install_state": lambda lib, pkg: broken, "test_needs": lambda names, group="cran": names,
+                "check_canary": lambda lib: [9, 9],
+                "read_expected": lambda pkg, group="cran": exp or ({}, {}),
+                "run_package": (lambda *a, **kw: self.fail("a package that did not install must not run"))
+                if broken else (lambda *a, **kw: {}),
+                "summarize": suite.summarize if exp else (lambda *a: (dict(s), set(), {}, [])),
+                "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None,
+                "own_skips": lambda pkg, version: set()}
+
+    def test_a_cran_run_then_an_own_run_keep_both_results(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **self.run_stubs()):
             cran = next(iter(suite.selection()))
-            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=None, update=False,
-                                   ratchet_only=False)
-            with self.assertRaises(SystemExit) as done:
-                suite.cmd_run(a)
-            self.assertEqual(done.exception.code, 0)
+            for own, pkg in ((False, cran), (True, "ciecam16")):
+                a = argparse.Namespace(own=own, packages=[pkg], shard=None, out=None, update=False,
+                                       ratchet_only=False)
+                with self.assertRaises(SystemExit) as done:
+                    suite.cmd_run(a)
+                self.assertEqual(done.exception.code, 0)
             with open(os.path.join(d, "results", "packages.json")) as f:
                 r = json.load(f)
-            self.assertEqual((r["kind"], r["library"]), ("packages", "k"))
-            a.own = True
-            with self.assertRaises(SystemExit) as done:
-                suite.cmd_run(a)
-            self.assertIn("#488", str(done.exception.code))
+            self.assertEqual((r["kind"], list(r["pkgs"]), r["library"]), ("packages", [cran], "k"))
+            with open(os.path.join(d, "results", "own-packages.json")) as f:
+                r = json.load(f)
+            self.assertEqual((r["kind"], list(r["pkgs"])), ("own-packages", ["ciecam16"]))
 
     def test_a_package_robigo_cannot_install_fails_every_block_with_its_cause(self):
-        exp = {"f/1": {"file": "f", "test": "t", "n": 1, "outcome": [1, 0, 0, 0, 0, []], "unstable": False}}
-
-        class Lib:
-            path, key, pins = "/lib", "k", {}
-
-        stubs = {"in_oracle": lambda: None, "sync": lambda *a, **kw: Lib(), "test_needs": lambda names: names,
-                 "install_state": lambda lib, pkg: "install-failed: undefined symbol: R_x",
-                 "check_hosts": lambda names: None, "check_canary": lambda lib: [9, 9],
-                 "read_expected": lambda pkg, group="cran": (exp, {"f": {"seconds": 1}}),
-                 "run_package": lambda *a, **kw: self.fail("a package that did not install must not run"),
-                 "markers": lambda pkg, group="cran": set(), "hand_back": lambda *a: None,
-                 "own_skips": lambda pkg, version: set()}
-        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
-            cran = next(iter(suite.selection()))
-            a = argparse.Namespace(own=False, packages=[cran], shard=None, out=os.path.join(d, "r.json"),
-                                   update=False, ratchet_only=False)
-            with self.assertRaises(SystemExit):
-                suite.cmd_run(a)
-            with open(a.out) as f:
-                r = json.load(f)
-        self.assertEqual(r["pkgs"][cran]["m"], 0)
-        self.assertEqual(r["pkgs"][cran]["n"], 1)
-        self.assertEqual(r["causes"][0][0], "install: install-failed: undefined symbol: R_x")
+        # (an own package as a CRAN one: a ranked cause, not an abort)
+        exp = ({"f/1": {"file": "f", "test": "t", "n": 1, "outcome": [1, 0, 0, 0, 0, []], "unstable": False}},
+               {"f": {"seconds": 1}})
+        for own, pkg in ((False, None), (True, "huerd")):
+            stubs = self.run_stubs(broken="install-failed: undefined symbol: R_x", exp=exp)
+            with tempfile.TemporaryDirectory() as d, mock.patch.multiple(suite, CACHE=d, **stubs):
+                pkg = pkg or next(iter(suite.selection()))
+                a = argparse.Namespace(own=own, packages=[pkg], shard=None, out=os.path.join(d, "r.json"),
+                                       update=False, ratchet_only=False)
+                with self.assertRaises(SystemExit):
+                    suite.cmd_run(a)
+                with open(a.out) as f:
+                    r = json.load(f)
+            self.assertEqual((r["pkgs"][pkg]["m"], r["pkgs"][pkg]["n"]), (0, 1))
+            self.assertEqual(r["causes"][0][0], "install: install-failed: undefined symbol: R_x")
 
     def test_the_canary_runs_against_the_groups_library(self):
         calls = []
@@ -923,17 +921,46 @@ class OwnRun(unittest.TestCase):
             with open(log) as f:
                 self.assertEqual(len(f.read().split()), 2, "built once, then again only fresh")
 
-    def test_the_own_group_waits_for_its_source_build(self):
-        with self.assertRaises(SystemExit) as done:
-            suite.sync_own()
-        self.assertIn("#488", str(done.exception.code))
-        with self.assertRaises(SystemExit):
-            suite.pins("own")
-
-    def test_own_packages_are_absent_until_the_own_group_is_built(self):
+    def test_only_an_excluded_own_package_may_be_absent(self):
+        # (excluded: absent; selected and pinned but not installed: missing,
+        # the run reports it as `install`; selected and not pinned: the own
+        # lock is out of date)
         self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
-        self.assertEqual(suite.smoke_absent(["dagriculture"], set()), ["dagriculture"])
+        self.assertEqual(suite.smoke_absent(["dagriculture"], set(), {"dagriculture"}), ["dagriculture"])
+        with self.assertRaises(SystemExit):
+            suite.smoke_absent(["dagriculture"], set())
         self.assertEqual(suite.smoke_absent(["dagriculture", "stats"], {"dagriculture"}), [])
+
+    def test_a_smoke_case_whose_own_package_did_not_install_is_install(self):
+        built = []
+
+        class Lib:
+            path, key, pins = "/own-lib", "k", {"dagriculture": None, "rlang": None}
+
+            def outcomes(self):
+                return {"dagriculture": {"state": "install-failed", "cause": "Rf_x"},
+                        "rlang": {"state": "installed", "cause": None}}
+
+        def sync(engine, names=None, group="cran", fresh=False):
+            built.append((group, names))
+            return Lib()
+        with tempfile.TemporaryDirectory() as d:
+            case = os.path.join(d, "own-dag.R")
+            open(case, "w").close()
+            stubs = {"in_oracle": lambda: None, "smoke_cases": lambda: {"own-dag": (case, ["dagriculture"], 10)},
+                     "library": lambda group="cran", engine_name="robigo": Lib(), "sync": sync,
+                     "run_smoke_case": lambda *a: self.fail("a case whose package did not install must not run"),
+                     "hand_back": lambda *a: None, "lock_id": lambda group="cran": f"lock-{group}",
+                     "snapshot": lambda group="cran": "s", "SMOKE_PASSING": d}
+            out = os.path.join(d, "smoke.json")
+            with mock.patch.multiple(suite, **stubs), self.assertRaises(SystemExit):
+                suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out, keep_logs=None))
+            with open(out) as f:
+                r = json.load(f)
+        self.assertEqual(built, [("own", ["dagriculture"])])
+        self.assertEqual(r["cases"]["own-dag"]["state"], "install")
+        self.assertIn("dagriculture: install-failed: Rf_x", r["cases"]["own-dag"]["why"])
+        self.assertEqual(r["locks"], {"own": "lock-own"})
 
     def test_absorb_refuses_a_result_with_no_lock_to_check(self):
         real = suite.OWN_LOCK
@@ -953,6 +980,103 @@ class OwnRun(unittest.TestCase):
                 suite.OWN_LOCK, suite.add_markers = real, real_add
             self.assertEqual(added, [])
 
+
+
+class OwnPins(unittest.TestCase):
+    """The own group's pins: each own package the source tree of its pinned
+    commit, checked against own-pins.tsv's tree hash; the rest of
+    own-rv.lock tarballs of the CRAN snapshot (own-sources.tsv)."""
+
+    def fixture(self, d, tree_hash=None, commit="c" * 40, sources=True):
+        tree = os.path.join(d, "tree")
+        os.makedirs(tree)
+        with open(os.path.join(tree, "DESCRIPTION"), "w") as f:
+            f.write("Package: ownpkg\nVersion: 1.0\n")
+        files = {
+            "own-selection.tsv": "package\tcommit\trepo\tframework\tfilter\tenv\tserver\treason_excluded\n"
+                                 f"ownpkg\t{'c' * 40}\thttps://x/ownpkg.git\ttestthat\t\t\t\t\n",
+            "own-pins.tsv": "# pins\npackage\tcommit\tdate\tversion\ttree\n"
+                            f"ownpkg\t{commit}\t2026-11-30\t1.0\t{tree_hash or suite.pkglib.Pin.local(tree).sha256}\n",
+            "own-rv.lock": '[[packages]]\nname = "ownpkg"\nversion = "1.0"\n\n'
+                           '[[packages]]\nname = "cranpkg"\nversion = "2.0"\n',
+            "own-rproject.toml": '[project]\nrepositories = [{ alias = "ppm", url = "https://ppm/x/2026-11-01" }]\n',
+        }
+        if sources:
+            files["own-sources.tsv"] = "# sums\ncranpkg\t2.0\t" + "e" * 64 + "\n"
+        for fn, text in files.items():
+            with open(os.path.join(d, fn), "w") as f:
+                f.write(text)
+        return mock.patch.multiple(suite, OWN_SELECTION=os.path.join(d, "own-selection.tsv"),
+                                   OWN_PINS=os.path.join(d, "own-pins.tsv"), OWN_LOCK=os.path.join(d, "own-rv.lock"),
+                                   OWN_PROJECT=os.path.join(d, "own-rproject.toml"),
+                                   OWN_SOURCES=os.path.join(d, "own-sources.tsv"),
+                                   own_source_dir=lambda name, row: tree)
+
+    def test_own_packages_are_their_trees_and_the_rest_tarballs(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d):
+            pins = suite.pins("own")
+            self.assertEqual(sorted(pins), ["cranpkg", "ownpkg"])
+            self.assertEqual(pins["ownpkg"].path, os.path.join(d, "tree"))
+            self.assertEqual((pins["cranpkg"].url, pins["cranpkg"].sha256),
+                             (f"{suite.PPM}/2026-11-01/src/contrib/cranpkg_2.0.tar.gz", "e" * 64))
+            self.assertEqual(suite.own_pins()["ownpkg"]["date"], "2026-11-30")
+
+    def test_a_tree_that_is_not_what_was_pinned_dies(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, tree_hash="0" * 64), \
+                self.assertRaisesRegex(SystemExit, "not what was pinned"):
+            suite.pins("own")
+
+    def test_a_commit_own_pins_does_not_pin_dies(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, commit="d" * 40), \
+                self.assertRaisesRegex(SystemExit, "lock --own"):
+            suite.pins("own")
+
+    def test_a_missing_own_sources_says_how_to_make_one(self):
+        with tempfile.TemporaryDirectory() as d, self.fixture(d, sources=False), \
+                self.assertRaisesRegex(SystemExit, "lock --own"):
+            suite.pins("own")
+
+
+class OwnCheckout(unittest.TestCase):
+    """own_source_dir against a real git repository (file://)."""
+
+    def repo(self, d):
+        import subprocess
+        src = os.path.join(d, "src")
+        os.makedirs(src)
+        env = dict(os.environ, GIT_AUTHOR_DATE="2026-11-30T12:00:00Z", GIT_COMMITTER_DATE="2026-11-30T12:00:00Z",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        for cmd in (["git", "init", "-q", src], ["git", "-C", src, "config", "uploadpack.allowAnySHA1InWant", "true"]):
+            subprocess.run(cmd, check=True, env=env)
+        with open(os.path.join(src, "DESCRIPTION"), "w") as f:
+            f.write("Package: p\nVersion: 1\n")
+        subprocess.run(["git", "-C", src, "add", "DESCRIPTION"], check=True, env=env)
+        subprocess.run(["git", "-C", src, "commit", "-qm", "c"], check=True, env=env)
+        sha = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], check=True, env=env, capture_output=True,
+                             text=True).stdout.strip()
+        return f"file://{src}", sha
+
+    def test_a_checkout_records_its_commit_s_date_beside_the_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            url, sha = self.repo(d)
+            with mock.patch.object(suite, "CACHE", os.path.join(d, "cache")):
+                os.makedirs(suite.CACHE)
+                tree = suite.own_source_dir("p", {"commit": sha, "repo": url})
+            self.assertEqual(sorted(os.listdir(tree)), ["DESCRIPTION"])
+            with open(tree + ".date") as f:
+                self.assertEqual(f.read().strip(), "2026-11-30")
+
+    def test_a_commit_that_cannot_be_fetched_dies_naming_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            url, _ = self.repo(d)
+            cache = os.path.join(d, "cache")
+            os.makedirs(cache)
+            with mock.patch.object(suite, "CACHE", cache), self.assertRaises(SystemExit) as e:
+                suite.own_source_dir("p", {"commit": "0" * 40, "repo": url})
+            self.assertIn(f"{url}@{'0' * 40}", str(e.exception.code))
+            # (no half-made checkout left behind)
+            self.assertEqual(os.listdir(cache), ["own-src"])
+            self.assertEqual(os.listdir(os.path.join(cache, "own-src")), [])
 
 
 class AbsorbWholeRun(unittest.TestCase):
