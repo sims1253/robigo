@@ -260,14 +260,14 @@ class Cli(unittest.TestCase):
 
     def test_summary_lists_run_and_skip(self):
         _, out = self.outputs("--event", "pull_request", "--changed", "tests/r/strings/escape.R")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt, lint and miri", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, package-gate, perf, rt, lint and miri", out)
         self.assertIn("- **skip:** nothing", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "crates/robigo-rt/src/vm.rs")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt, lint and miri", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, package-gate, perf, rt, lint and miri", out)
         self.assertIn("- **skip:** nothing", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "docs/a.md")
         self.assertIn("- **run:** lint and miri", out)
-        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf and rt", out)
+        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, package-gate, perf and rt", out)
 
     def test_other_events_run_everything(self):
         for ev in ("push", "workflow_dispatch", "schedule"):
