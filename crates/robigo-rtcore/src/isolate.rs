@@ -1208,11 +1208,23 @@ impl Cx {
         self.iso().numeric_policy.get()
     }
 
-    /// Set [`Cx::numeric_policy`]: `robigo-rt` sets it at startup from
-    /// `ROBIGO_NUMERIC`; R code cannot change it. Code compiled under one
-    /// policy is never run under the other (the native JIT's keys carry it),
-    /// so an embedder or a test may switch between evaluations.
+    /// Set [`Cx::numeric_policy`] at start-up, before any code exists:
+    /// `robigo-rt`'s install sets it from `ROBIGO_NUMERIC`, and R code cannot
+    /// change it. Panics once a code object has been made: code compiled
+    /// under one policy cannot follow a switch (cmp.R folds `sum` and `prod`
+    /// of constants into byte code, an object closures and R code hold).
     pub fn set_numeric_policy(&mut self, p: NumericPolicy) {
+        assert_eq!(self.iso().code.last.get(), 0, "robigo: the numeric policy is set before any code is compiled");
+        self.iso().numeric_policy.set(p);
+    }
+
+    /// Switch [`Cx::numeric_policy`] after code exists, for tests of the
+    /// compiled-code caches only: the caches never hand code compiled under
+    /// one policy to a compile under the other, but code compiled already
+    /// (a closure's, byte code an R object holds) keeps what its compile
+    /// made under the old one.
+    #[doc(hidden)]
+    pub fn switch_numeric_policy_for_tests(&mut self, p: NumericPolicy) {
         self.iso().numeric_policy.set(p);
     }
 

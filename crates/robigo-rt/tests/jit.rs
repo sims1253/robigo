@@ -237,18 +237,18 @@ fn the_jit_cache_keys_on_the_numeric_policy() {
     assert_eq!(r.val("jitstate(f)"), s("compiled"));
     r.val("`+` <- function(e1, e2) 99");
     // under fast: compiled now, not exact's entry
-    r.cx().set_numeric_policy(Fast);
+    r.cx().switch_numeric_policy_for_tests(Fast);
     r.val("g <- function(x) x + 1");
     assert_eq!(r.val("g(1)"), real(99.0));
     assert_eq!(r.val("g(1)"), real(99.0));
     assert_eq!(r.val("jitstate(g)"), s("compiled"));
     // under exact again: exact's entry, not fast's
-    r.cx().set_numeric_policy(Exact);
+    r.cx().switch_numeric_policy_for_tests(Exact);
     r.val("h <- function(x) x + 1");
     assert_eq!(r.val("h(1)"), real(99.0));
     assert_eq!(r.val("h(1)"), real(2.0));
     // and under fast, fast's
-    r.cx().set_numeric_policy(Fast);
+    r.cx().switch_numeric_policy_for_tests(Fast);
     r.val("k <- function(x) x + 1");
     assert_eq!(r.val("k(1)"), real(99.0));
     assert_eq!(r.val("k(1)"), real(99.0));

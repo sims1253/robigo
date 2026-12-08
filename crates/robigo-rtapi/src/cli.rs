@@ -180,27 +180,24 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             std::process::exit(2);
         }
     }
-    if let Err(m) = select_numeric_policy(&mut args, opts_end) {
-        eprintln!("{}: {m}", meta.name);
-        std::process::exit(2);
-    }
+    let numeric = take_numeric_option(&mut args, opts_end);
     let home = init_r_home();
 
     if front != FrontEnd::Rscript && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
+        if let Err(m) = select_numeric_policy(numeric.as_deref()) {
+            eprintln!("{}: {m}", meta.name);
+            std::process::exit(2);
+        }
         std::process::exit(r_cmd(meta.name, &args[1..], &home));
     }
 
-    std::process::exit(run(meta.name, argv0, args, &home, front));
+    std::process::exit(run(meta.name, argv0, args, numeric.as_deref(), &home, front));
 }
 
-/// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`
-/// among the options before `args[opts_end]` (the last one given; removed,
-/// so `commandArgs()` does not show it), else `ROBIGO_NUMERIC`. A value
-/// other than `exact` or `fast` is an error naming them. The option's
-/// choice is exported as `ROBIGO_NUMERIC`, which the session reads
-/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit.
-fn select_numeric_policy(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> Result<(), String> {
-    use robigo_numerics::policy::NumericPolicy;
+/// `--numeric=`'s value among the options before `args[opts_end]` (the
+/// last one given), removed from `args` so `commandArgs()` does not show
+/// it; [`select_numeric_policy`] applies it.
+fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> Option<Vec<u8>> {
     let mut given = None;
     let mut end = opts_end;
     let mut k = 0;
@@ -213,6 +210,17 @@ fn select_numeric_policy(args: &mut Vec<std::ffi::OsString>, opts_end: usize) ->
             k += 1;
         }
     }
+    given
+}
+
+/// The numeric policy (`docs/architecture.md`, "Numerics"), once the
+/// Renviron files have set the environment: `--numeric=`'s value `given`,
+/// else `ROBIGO_NUMERIC`. A value other than `exact` or `fast` is an error
+/// naming them. The option's choice is exported as `ROBIGO_NUMERIC`, which
+/// the session reads (`robigo_rt::numeric_policy_from_env`) and its child
+/// processes inherit.
+fn select_numeric_policy(given: Option<&[u8]>) -> Result<(), String> {
+    use robigo_numerics::policy::NumericPolicy;
     let Some(v) = given else {
         let v = std::env::var_os("ROBIGO_NUMERIC").unwrap_or_default();
         return match NumericPolicy::parse(v.as_encoded_bytes()) {
@@ -220,9 +228,9 @@ fn select_numeric_policy(args: &mut Vec<std::ffi::OsString>, opts_end: usize) ->
             None => Err(NumericPolicy::unknown("ROBIGO_NUMERIC", v.as_encoded_bytes())),
         };
     };
-    let p = NumericPolicy::parse(&v).ok_or_else(|| NumericPolicy::unknown("--numeric", &v))?;
-    // SAFETY: called from `run_main` before any other thread exists to
-    // read the environment.
+    let p = NumericPolicy::parse(v).ok_or_else(|| NumericPolicy::unknown("--numeric", v))?;
+    // SAFETY: called before the isolate, before any other thread exists to
+    // read the environment (as the Renviron files are processed).
     #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("ROBIGO_NUMERIC", p.name())
@@ -675,7 +683,14 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
     out
 }
 
-fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome, front: FrontEnd) -> i32 {
+fn run(
+    bin_name: &str,
+    argv0: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    numeric: Option<&[u8]>,
+    home: &RHome,
+    front: FrontEnd,
+) -> i32 {
     let r_front = front == FrontEnd::R;
     let rscript_front = front == FrontEnd::Rscript;
     let raw_args = args.clone();
@@ -855,6 +870,10 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
             crate::renviron::process_site_renviron(home.path());
             crate::renviron::process_user_renviron();
         }
+    }
+    if let Err(m) = select_numeric_policy(numeric) {
+        eprintln!("{bin_name}: {m}");
+        return 2;
     }
     enum ScriptInput {
         Bytes(Vec<u8>),

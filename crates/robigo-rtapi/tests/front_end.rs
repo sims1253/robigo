@@ -239,6 +239,19 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     assert_eq!(run(&[], &["--numeric=Fast", "-e", "1"]), bad(r#"--numeric="Fast""#));
     assert_eq!(run(&[], &["--numeric=", "-e", "1"]), ok("[1] 1\n"));
     assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="x87""#));
+    // a user Renviron's value counts, and the option wins over it
+    let dir = std::env::temp_dir().join(format!("robigo-rt-numeric-renviron-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let renv = |v: &str| {
+        let f = dir.join(format!("Renviron-{v}"));
+        std::fs::write(&f, format!("ROBIGO_NUMERIC={v}\n")).unwrap();
+        f.to_str().unwrap().to_owned()
+    };
+    let (fast, exact, bogus) = (renv("fast"), renv("exact"), renv("bogus"));
+    assert_eq!(run(&[("R_ENVIRON_USER", &fast)], &["-e", probe]), ok("0 fast FALSE \n"));
+    assert_eq!(run(&[("R_ENVIRON_USER", &exact)], &["--numeric=fast", "-e", probe]), ok("0 fast FALSE \n"));
+    assert_eq!(run(&[("R_ENVIRON_USER", &bogus)], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="bogus""#));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The default boot (ROBIGO_RT_BOOT unset or empty: base from its
