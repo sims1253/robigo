@@ -7,10 +7,11 @@
 //! across chunks and missing-value runs. In particular, an exact row-sum
 //! buffer must be `Vec<LDouble>`, never a repeatedly rounded `Vec<f64>`.
 //!
-//! The runtime owns the setting per interpreter; this crate has no global
-//! mode or environment access. Compilers that specialize these operations
-//! must include [`NumericPolicy`] in their code cache key. The current VM
-//! calls runtime builtins, so it does not bake the policy into cached code.
+//! The runtime owns the setting per interpreter (`Cx::numeric_policy`, set
+//! from `ROBIGO_NUMERIC` or `--numeric=`); this crate has no global mode or
+//! environment access. Every compiled-code cache keys on [`NumericPolicy`]:
+//! the byte-code compiler folds `sum`/`prod` of constants, and the native
+//! JIT keeps it in its keys for the kernels it will inline.
 //!
 //! ```
 //! use robigo_numerics::policy::{sum, Accumulator, NumericPolicy};
@@ -64,6 +65,33 @@ pub enum NumericPolicy {
     Exact,
     /// Binary64 accumulation, SIMD and reassociation allowed.
     Fast,
+}
+
+impl NumericPolicy {
+    /// The policy a setting (`ROBIGO_NUMERIC`, `--numeric=`) names: `exact` or `fast`, the empty value
+    /// `exact`; None for any other value (a startup error, never a silent
+    /// default).
+    pub fn parse(v: &[u8]) -> Option<NumericPolicy> {
+        match v {
+            b"" | b"exact" => Some(NumericPolicy::Exact),
+            b"fast" => Some(NumericPolicy::Fast),
+            _ => None,
+        }
+    }
+
+    /// The policy's name, as [`NumericPolicy::parse`] reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            NumericPolicy::Exact => "exact",
+            NumericPolicy::Fast => "fast",
+        }
+    }
+
+    /// The error a setting `what` (`ROBIGO_NUMERIC`, `--numeric`) with an
+    /// unknown value `v` reports, naming the accepted values.
+    pub fn unknown(what: &str, v: &[u8]) -> String {
+        format!("robigo: {what}={:?} is neither \"exact\" nor \"fast\"", String::from_utf8_lossy(v))
+    }
 }
 
 mod sealed {
@@ -142,6 +170,10 @@ impl Accumulator for LDouble {
     #[inline]
     fn sqrt(self) -> Self {
         self.sqrt()
+    }
+    #[inline]
+    fn is_nan(self) -> bool {
+        LDouble::is_nan(&self)
     }
     #[inline]
     fn sum_from(self, xs: &[f64]) -> Self {

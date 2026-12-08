@@ -180,6 +180,10 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             std::process::exit(2);
         }
     }
+    if let Err(m) = select_numeric_policy(&mut args, opts_end) {
+        eprintln!("{m}");
+        std::process::exit(2);
+    }
     let home = init_r_home();
 
     if front != FrontEnd::Rscript && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
@@ -187,6 +191,43 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     }
 
     std::process::exit(run(meta.name, argv0, args, &home, front));
+}
+
+/// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`
+/// among the options before `args[opts_end]` (the last one given; removed,
+/// so `commandArgs()` does not show it), else `ROBIGO_NUMERIC`. A value
+/// other than `exact` or `fast` is an error naming them. The option's
+/// choice is exported as `ROBIGO_NUMERIC`, which the session reads
+/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit.
+fn select_numeric_policy(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> Result<(), String> {
+    use robigo_numerics::policy::NumericPolicy;
+    let mut given = None;
+    let mut end = opts_end;
+    let mut k = 0;
+    while k < end {
+        if let Some(v) = args[k].as_encoded_bytes().strip_prefix(b"--numeric=") {
+            given = Some(v.to_vec());
+            args.remove(k);
+            end -= 1;
+        } else {
+            k += 1;
+        }
+    }
+    let Some(v) = given else {
+        let v = std::env::var_os("ROBIGO_NUMERIC").unwrap_or_default();
+        return match NumericPolicy::parse(v.as_encoded_bytes()) {
+            Some(_) => Ok(()),
+            None => Err(NumericPolicy::unknown("ROBIGO_NUMERIC", v.as_encoded_bytes())),
+        };
+    };
+    let p = NumericPolicy::parse(&v).ok_or_else(|| NumericPolicy::unknown("--numeric", &v))?;
+    // SAFETY: called from `run_main` before any other thread exists to
+    // read the environment.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("ROBIGO_NUMERIC", p.name())
+    };
+    Ok(())
 }
 
 /// Index of the first non-option argument (or `-e`, `-f`, `--args`) where

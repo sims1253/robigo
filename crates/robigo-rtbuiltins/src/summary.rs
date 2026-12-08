@@ -9,6 +9,7 @@
 use crate::coerce::vector::{coerce, coerce_vector_with};
 use crate::util::{not_yet, type_to_char};
 use robigo_numerics::ldouble::LDouble as LD;
+use robigo_numerics::policy::{Accumulator, NumericPolicy, mean_with};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{
     Args, Built, Char, Cx, Dispatched, Encoding, Generic, Lgl, Out, RResult, Rcomplex, Ref, Root, View,
@@ -280,78 +281,55 @@ fn summary_items<S: SummarySource>(
 /// complex_mean).
 // R: summary.c:do_summary (op == 1)
 fn mean(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
+    match cx.numeric_policy() {
+        NumericPolicy::Exact => mean_with_policy::<LD>(cx, args, out),
+        NumericPolicy::Fast => mean_with_policy::<f64>(cx, args, out),
+    }
+}
+
+/// `mean(x)` accumulating in `A` (the numeric policy's).
+// R: summary.c:logical_mean, integer_mean, real_mean, complex_mean
+fn mean_with_policy<A: Accumulator>(cx: &mut Cx, args: Args<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0);
     match x.view() {
         View::Lgl(_) | View::Int(_) => {
             let res = {
                 let xs = &*int_data(x);
                 let n = xs.len();
-                let mut s = LD::from(0.0);
+                let mut s = A::ZERO;
                 let mut has_na = false;
                 for &xi in xs {
                     if xi == NA_INTEGER {
                         has_na = true;
                         break;
                     }
-                    s += LD::from(xi as f64);
+                    s += xi as f64;
                 }
-                if has_na { NA_REAL } else { (s / LD::from(n as f64)).to_f64() }
+                if has_na { NA_REAL } else { (s / A::from_f64(n as f64)).to_f64() }
             };
             cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
         }
         View::Real(v) => {
-            let res = {
-                let xs = v.elements();
-                let n = xs.len();
-                let dn = LD::from(n as f64);
-                let mut s = LD::from(0.0);
-                for &xi in xs.iter() {
-                    s += LD::from(xi);
-                }
-                let finite_s = s.to_f64().is_finite();
-                if finite_s {
-                    s /= dn;
-                } else {
-                    s = LD::from(0.0);
-                    let nf = n as f64;
-                    for &xi in xs.iter() {
-                        s += LD::from(xi / nf);
-                    }
-                }
-                if finite_s && s.to_f64().is_finite() {
-                    let mut t = LD::from(0.0);
-                    for &xi in xs.iter() {
-                        t += LD::from(xi) - s;
-                    }
-                    s += t / dn;
-                } else if s.to_f64().is_finite() {
-                    let mut t = LD::from(0.0);
-                    for &xi in xs.iter() {
-                        t += (LD::from(xi) - s) / dn;
-                    }
-                    s += t;
-                }
-                s.to_f64()
-            };
+            let res = mean_with::<A>(&v.elements());
             cx.build(out, |cx| Ok(cx.alloc_copy(&[res])?.finish().into()))
         }
         View::Cplx(v) => {
             let res = {
                 let xs = v.as_slice().unwrap();
                 let n = xs.len();
-                let dn = LD::from(n as f64);
-                let (mut s, mut si) = (LD::from(0.0), LD::from(0.0));
+                let dn = A::from_f64(n as f64);
+                let (mut s, mut si) = (A::ZERO, A::ZERO);
                 for &xi in xs {
-                    s += LD::from(xi.r);
-                    si += LD::from(xi.i);
+                    s += xi.r;
+                    si += xi.i;
                 }
                 s /= dn;
                 si /= dn;
                 if s.to_f64().is_finite() && si.to_f64().is_finite() {
-                    let (mut t, mut ti) = (LD::from(0.0), LD::from(0.0));
+                    let (mut t, mut ti) = (A::ZERO, A::ZERO);
                     for &xi in xs {
-                        t += LD::from(xi.r) - s;
-                        ti += LD::from(xi.i) - si;
+                        t += A::from_f64(xi.r) - s;
+                        ti += A::from_f64(xi.i) - si;
                     }
                     s += t / dn;
                     si += ti / dn;
@@ -416,6 +394,14 @@ pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
 /// `sum`'s accumulation: an integer sum in 64 bits while it fits (`isum`),
 /// doubles (`rsum`) and complex numbers (`csum`) in long double.
 fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
+    match cx.numeric_policy() {
+        NumericPolicy::Exact => sum_with::<S, LD>(cx, items, narm, out),
+        NumericPolicy::Fast => sum_with::<S, f64>(cx, items, narm, out),
+    }
+}
+
+/// [`sum`] accumulating in `A` (the numeric policy's).
+fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut complex_a, mut real_a) = (false, false);
     for i in 0..items.len() {
         match items.get(cx, i).sexptype() {
@@ -458,7 +444,7 @@ fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RRe
                         if ans_type == INTSXP {
                             ans_type = REALSXP;
                         }
-                        zr = il as f64 + risum(xs, narm).1;
+                        zr = il as f64 + risum::<A>(xs, narm).1;
                         updated = true;
                     }
                     Isum::Value(v, up) if use_isum => {
@@ -478,7 +464,7 @@ fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RRe
                         }
                     }
                     _ => {
-                        let (up, t) = risum(xs, narm);
+                        let (up, t) = risum::<A>(xs, narm);
                         updated = up;
                         if up {
                             zr += t;
@@ -493,7 +479,7 @@ fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RRe
                         zr = il as f64;
                     }
                 }
-                let (up, t) = rsum(&v.elements(), narm);
+                let (up, t) = rsum::<A>(&v.elements(), narm);
                 updated = up;
                 if up {
                     zr = add_sse(zr, t);
@@ -508,7 +494,7 @@ fn sum<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RRe
                 } else if ans_type == REALSXP {
                     ans_type = CPLXSXP;
                 }
-                let (up, t) = csum(v.as_slice().unwrap(), narm);
+                let (up, t) = csum::<A>(v.as_slice().unwrap(), narm);
                 updated = up;
                 if up {
                     zr += t.r;
@@ -563,10 +549,10 @@ fn isum(xs: &[i32], narm: bool) -> Isum {
     Isum::Value(s, updated)
 }
 
-/// `risum`: an integer vector's sum in long double.
+/// `risum`: an integer vector's sum in long double (exact).
 // R: summary.c:risum
-fn risum(xs: &[i32], narm: bool) -> (bool, f64) {
-    let mut s = LD::ZERO;
+fn risum<A: Accumulator>(xs: &[i32], narm: bool) -> (bool, f64) {
+    let mut s = A::ZERO;
     let mut updated = false;
     for &x in xs {
         if x != NA_INTEGER {
@@ -576,18 +562,7 @@ fn risum(xs: &[i32], narm: bool) -> (bool, f64) {
             return (true, NA_REAL);
         }
     }
-    (updated, ld_to_double(s))
-}
-
-/// A long double sum as `rsum` returns it: beyond `DBL_MAX` infinite.
-fn ld_to_double(s: LD) -> f64 {
-    if s > LD::from_f64(f64::MAX) {
-        f64::INFINITY
-    } else if s < LD::from_f64(-f64::MAX) {
-        f64::NEG_INFINITY
-    } else {
-        s.to_f64()
-    }
+    (updated, s.to_f64_clamped())
 }
 
 /// Double addition with SSE NaN propagation (first NaN operand wins),
@@ -615,13 +590,13 @@ fn mul_sse(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `rsum`: a double vector's sum in long double.
+/// `rsum`: a double vector's sum in long double (exact).
 // R: summary.c:rsum
-fn rsum(xs: &[f64], narm: bool) -> (bool, f64) {
+fn rsum<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     if !narm {
-        return (!xs.is_empty(), ld_to_double(LD::ZERO.sum_from(xs)));
+        return (!xs.is_empty(), A::ZERO.sum_from(xs).to_f64_clamped());
     }
-    let mut s = LD::ZERO;
+    let mut s = A::ZERO;
     let mut updated = false;
     for run in xs.split(|v| v.is_nan()) {
         if !run.is_empty() {
@@ -629,13 +604,13 @@ fn rsum(xs: &[f64], narm: bool) -> (bool, f64) {
             s = s.sum_from(run);
         }
     }
-    (updated, ld_to_double(s))
+    (updated, s.to_f64_clamped())
 }
 
 /// `csum`.
 // R: summary.c:csum
-fn csum(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
-    let (mut sr, mut si) = (LD::ZERO, LD::ZERO);
+fn csum<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
+    let (mut sr, mut si) = (A::ZERO, A::ZERO);
     let mut updated = false;
     for z in xs {
         if !narm || (!z.r.is_nan() && !z.i.is_nan()) {
@@ -651,6 +626,14 @@ fn csum(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
 /// `cprod`), a double unless an argument is complex (an empty one too).
 // R: summary.c:do_summary (prod), iprod, rprod, cprod
 fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
+    match cx.numeric_policy() {
+        NumericPolicy::Exact => prod_with::<S, LD>(cx, items, narm, out),
+        NumericPolicy::Fast => prod_with::<S, f64>(cx, items, narm, out),
+    }
+}
+
+/// [`prod`] accumulating in `A` (the numeric policy's).
+fn prod_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RResult<()> {
     let (mut zr, mut zi) = (1.0f64, 0.0f64);
     let mut cplx = false;
     for i in 0..items.len() {
@@ -660,12 +643,12 @@ fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RR
             continue;
         }
         let (updated, tmp) = match a.view() {
-            View::Real(v) => rprod(&v.elements(), narm),
-            View::Lgl(v) => iprod(v.as_slice().unwrap().iter().map(|l| l.0), narm),
-            View::Int(v) => iprod(v.elements().iter().copied(), narm),
+            View::Real(v) => rprod::<A>(&v.elements(), narm),
+            View::Lgl(v) => iprod::<A>(v.as_slice().unwrap().iter().map(|l| l.0), narm),
+            View::Int(v) => iprod::<A>(v.elements().iter().copied(), narm),
             View::Cplx(v) => {
                 cplx = true;
-                let (updated, z) = cprod(v.as_slice().unwrap(), narm);
+                let (updated, z) = cprod::<A>(v.as_slice().unwrap(), narm);
                 if updated {
                     let (r, im) = (zr, zi);
                     zr = r * z.r - im * z.i;
@@ -686,12 +669,12 @@ fn prod<S: SummarySource>(cx: &mut Cx, items: S, narm: bool, out: Out<'_>) -> RR
 /// `iprod`: an integer vector's product in long double; NA (and the
 /// product so far NaN) NA.
 // R: summary.c:iprod
-fn iprod(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
-    let mut s = LD::ONE;
+fn iprod<A: Accumulator>(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
+    let mut s = A::ONE;
     let mut updated = false;
     for x in xs {
         if x != NA_INTEGER {
-            s *= x as f64;
+            s *= A::from_f64(x as f64);
             updated = true;
         } else if !narm {
             return (true, NA_REAL);
@@ -700,16 +683,16 @@ fn iprod(xs: impl Iterator<Item = i32>, narm: bool) -> (bool, f64) {
             return (updated, NA_REAL);
         }
     }
-    (updated, ld_to_double(s))
+    (updated, s.to_f64_clamped())
 }
 
 /// `rprod`.
 // R: summary.c:rprod
-fn rprod(xs: &[f64], narm: bool) -> (bool, f64) {
+fn rprod<A: Accumulator>(xs: &[f64], narm: bool) -> (bool, f64) {
     let (s, updated) = if !narm {
-        (LD::ONE.prod_from(xs), !xs.is_empty())
+        (A::ONE.prod_from(xs), !xs.is_empty())
     } else {
-        let mut s = LD::ONE;
+        let mut s = A::ONE;
         let mut updated = false;
         for run in xs.split(|v| v.is_nan()) {
             if !run.is_empty() {
@@ -719,20 +702,21 @@ fn rprod(xs: &[f64], narm: bool) -> (bool, f64) {
         }
         (s, updated)
     };
-    (updated, ld_to_double(s))
+    (updated, s.to_f64_clamped())
 }
 
 /// `cprod`.
 // R: summary.c:cprod
-fn cprod(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
-    let (mut sr, mut si) = (LD::ONE, LD::ZERO);
+fn cprod<A: Accumulator>(xs: &[Rcomplex], narm: bool) -> (bool, Rcomplex) {
+    let (mut sr, mut si) = (A::ONE, A::ZERO);
     let mut updated = false;
     for z in xs {
         if !narm || (!z.r.is_nan() && !z.i.is_nan()) {
             updated = true;
             let (tr, ti) = (sr, si);
-            sr = tr * z.r - ti * z.i;
-            si = tr * z.i + ti * z.r;
+            let (zr, zi) = (A::from_f64(z.r), A::from_f64(z.i));
+            sr = tr * zr - ti * zi;
+            si = tr * zi + ti * zr;
         }
     }
     (updated, Rcomplex { r: sr.to_f64(), i: si.to_f64() })
