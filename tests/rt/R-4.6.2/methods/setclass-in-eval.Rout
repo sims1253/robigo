@@ -1,0 +1,7 @@
+expect_error: invalid_argument ok 
+expect_error: invalid_argument ok 
+isVirtualClass: FALSE 
+[1] FALSE
+RtWrapped 3 
+[1] TRUE
+[1] TRUE
