@@ -30,6 +30,6 @@ describe("S4 in a test", {
     methods::setClass("CanaryS4", slots = c(env = "environment"))
     on.exit(methods::removeClass("CanaryS4"), add = TRUE)
     check <- function(x) if (isS4(x[[1]])) stop("S4") else "ok"
-    expect_error(check(list(methods::new("CanaryS4", env = new.env()))), "S4")
+    expect_error(check(list(methods::new("CanaryS4", env = new.env()))), "^S4$")
   })
 })

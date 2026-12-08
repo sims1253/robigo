@@ -73,7 +73,10 @@ PACKAGES = os.path.join(ROOT, "tests", "packages")
 
 
 def package_block_exists(cid):
-    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording."""
+    """`<pkg>/<file>/<block id>` names a block of GNU R 4.6.2's recording.
+    One the recording no longer has (a new snapshot changed the test) is
+    stale, not an error: the suite reports it and it cannot regress
+    (tests/packages/README.md), so the marker stays and is noted."""
     pkg, _, bid = cid.partition("/")
     path = os.path.join(PACKAGES, "expected", f"{pkg}.jsonl.gz")
     if pkg not in _blocks:
@@ -81,10 +84,13 @@ def package_block_exists(cid):
         if os.path.exists(path):
             with gzip.open(path, "rt", encoding="utf8") as f:
                 _blocks[pkg] = {d["id"] for d in map(json.loads, f) if "id" in d}
-    return bid in _blocks[pkg]
+    if bid not in _blocks[pkg]:
+        _stale.append(cid)
+    return True
 
 
 _blocks = {}
+_stale = []
 
 
 def smoke_case_exists(cid):
@@ -146,6 +152,9 @@ def check():
     # not found (a moved directory, a broken walk), not that nothing passes.
     if not counts.get("conformance"):
         problems.append(f"CONTROL FAILED: no conformance markers found under {rel(CONFORMANCE)}")
+    if _stale:
+        print(f"note: {len(_stale)} package marker(s) name blocks GNU R 4.6.2's recordings no longer have "
+              f"(another snapshot; e.g. {_stale[0]})", file=sys.stderr)
     for p in problems:
         print(f"ratchet: {p}", file=sys.stderr)
     print(f"total: {total} ratcheted case(s)")

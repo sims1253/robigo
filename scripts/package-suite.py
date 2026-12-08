@@ -599,10 +599,12 @@ def write_sources(lock, out, snap):
                 "# what GNU R's and robigo's libraries are built from (rv.lock carries no\n"
                 "# checksums). Written by `scripts/package-suite.py lock`.\n")
         for name in sorted(versions, key=str.lower):
-            tar = os.path.join(CACHE, "src", f"{name}_{versions[name]}.tar.gz")
-            if not os.path.exists(tar):
-                fetch(f"{PPM}/{snap}/src/contrib/{name}_{versions[name]}.tar.gz", tar)
+            # (from this snapshot: a cached tarball of the same version may
+            # be another snapshot's)
+            tar = os.path.join(os.path.dirname(os.path.abspath(out)), f"{name}_{versions[name]}.tar.gz")
+            fetch(f"{PPM}/{snap}/src/contrib/{name}_{versions[name]}.tar.gz", tar)
             f.write(f"{name}\t{versions[name]}\t{file_sha(tar)}\n")
+            os.remove(tar)
 
 
 def tarball_url(name, version):
