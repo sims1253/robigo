@@ -837,7 +837,7 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>, rho: Root<'_>) -
         let jit = &st.jit;
         let old_enabled = cfg.level;
         jit.set(Config { level: 0, ..jit.get() });
-        crate::jitcache::cmpfun(cx, op, cfg.strategy)?;
+        crate::jitcache::cmpfun_in_frame(cx, op, cfg.strategy, Some(rho))?;
         let jit = &prims::state(cx).jit;
         jit.set(Config { level: old_enabled, ..jit.get() });
     }
@@ -1057,6 +1057,49 @@ mod tests {
         assert!(Config::from_vars(None, None, None, Some(1)).disable_bytecode);
         assert!(!Config::from_vars(None, None, None, Some(0)).disable_bytecode);
         assert_eq!(Config::from_vars(Some(0), None, None, None).level, 0);
+    }
+
+    /// #1110: `closure_frame_shape` collects quoted assignment targets
+    /// (`"total" <- ...`, `"x"[1] <- ...`) alongside symbol and `for` targets
+    /// so deferred first calls preserve fixed frame slots for native loops.
+    #[test]
+    fn closure_frame_shape_includes_quoted_targets() {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        cx.scope(|cx, s| {
+            let parsed = s.out(cx);
+            let parsed_r = parsed.root();
+            crate::lower::parse(
+                cx,
+                r#"f <- function(n) { "total" <- 0L; "arr"[1] <- 1L; for (i in 1:n) "total" <- total + i; total }"#,
+                parsed,
+            )
+            .expect("parse");
+            let global = s.root(cx, cx.global_env());
+            let expr_r = s.root(cx, parsed_r.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let out = s.out(cx);
+            crate::eval::eval(cx, expr_r, global, out).expect("eval");
+            let sym = cx.install(b"f").expect("install");
+            let sym_r = s.root(cx, sym.as_ref());
+            let f_out = s.out(cx);
+            let f_r = f_out.root();
+            cx.find_var_in_frame3(global, sym_r, true, f_out).expect("lookup");
+            let sh = cx
+                .retry_alloc(|cx| {
+                    // SAFETY: `f_r` roots a live closure of `cx`'s isolate.
+                    unsafe { crate::compile::closure_frame_shape(cx, f_r.bind(cx).sexp()) }
+                })
+                .expect("shape");
+            // SAFETY: `sh` is a fresh live VECSXP of symbols; nothing allocates
+            // while reading its elements.
+            let syms: Vec<Sexp> =
+                unsafe { (0..sh.std_len() as usize).map(|i| *(sh.std_data() as *const Sexp).add(i)).collect() };
+            for expected in [b"n".as_slice(), b"total", b"arr", b"i", b"*tmp*"] {
+                let s = cx.install(expected).expect("install").as_ref().sexp();
+                assert!(syms.contains(&s), "shape missing {:?}", std::str::from_utf8(expected));
+            }
+        });
     }
 
     /// #1110: `would_compile` is a read-only predicate that matches `check`'s

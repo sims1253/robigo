@@ -396,15 +396,38 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                 locals.push(sym);
             }
         }
-        unsafe fn walk(e: Sexp, nil: Sexp, st: &RtState, locals: &mut Vec<Sexp>, depth: usize) {
+        unsafe fn push_target(cx: &Cx, locals: &mut Vec<Sexp>, x: Sexp) -> Result<(), robigo_heap::NeedGc> {
+            // SAFETY: caller ensures `x` is a live object of `cx`'s isolate.
+            unsafe {
+                if x.typ() == SYMSXP {
+                    push_unique(locals, x);
+                } else if x.typ() == STRSXP && x.std_len() == 1 {
+                    let s = *(x.std_data() as *const Sexp);
+                    match cenv::install_tr(cx, s) {
+                        Ok(Ok((sym, _))) => push_unique(locals, sym),
+                        Err(Need::Gc(e)) => return Err(e),
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        unsafe fn walk(
+            cx: &Cx,
+            e: Sexp,
+            nil: Sexp,
+            st: &RtState,
+            locals: &mut Vec<Sexp>,
+            depth: usize,
+        ) -> Result<(), robigo_heap::NeedGc> {
             // SAFETY: caller ensures `e` is a live object of this isolate.
             unsafe {
                 if depth > 256 || e == nil || e.typ() != LANGSXP {
-                    return;
+                    return Ok(());
                 }
                 let head = e.car();
                 if head == st.syms.function {
-                    return;
+                    return Ok(());
                 }
                 let args = e.cdr();
                 if head == st.syms.for_ {
@@ -415,17 +438,17 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                         }
                         let mut cur = args.cdr();
                         while cur != nil {
-                            walk(cur.car(), nil, st, locals, depth + 1);
+                            walk(cx, cur.car(), nil, st, locals, depth + 1)?;
                             cur = cur.cdr();
                         }
                     }
-                    return;
+                    return Ok(());
                 }
                 if head == st.syms.assign || head == st.syms.assign_eq {
                     if args != nil {
                         let lhs = args.car();
-                        if lhs.typ() == SYMSXP {
-                            push_unique(locals, lhs);
+                        if lhs.typ() == SYMSXP || lhs.typ() == STRSXP {
+                            push_target(cx, locals, lhs)?;
                         } else if lhs.typ() == LANGSXP {
                             let mut target = lhs;
                             let mut steps = 0;
@@ -437,21 +460,20 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                                 target = t_args.car();
                                 steps += 1;
                             }
-                            if target.typ() == SYMSXP {
-                                push_unique(locals, target);
-                            }
+                            push_target(cx, locals, target)?;
                             push_unique(locals, st.syms.tmpval);
                         }
                     }
                 }
                 let mut cur = args;
                 while cur != nil {
-                    walk(cur.car(), nil, st, locals, depth + 1);
+                    walk(cx, cur.car(), nil, st, locals, depth + 1)?;
                     cur = cur.cdr();
                 }
             }
+            Ok(())
         }
-        walk(body, nil, st, &mut locals, 0);
+        walk(cx, body, nil, st, &mut locals, 0)?;
         crate::code::make_shape(cx, formals, &locals)
     }
 }
@@ -626,18 +648,32 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
 /// (one hands off), so it needs no tryCmpfun: an error that leaves it is
 /// one cmp.R would not catch either (an exit of a lazy-load fetch).
 // R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
-pub(crate) fn compile_closure_routed(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
-    compile_closure_routed_inner(cx, op, true)
+/// `R_cmpfun`'s compile of closure `op` (rooted; its body is not byte code)
+/// after a cache miss under `ROBIGO_RT_COMPILER=auto` (the council's ruling
+/// of 2026-12-01, step 3): robigo-rt's compile with cmp.R's decisions for
+/// its environment as it is now ([`compile_closure_bc`]'s), routed
+/// ([`crate::purity`]). When `frame` is `Some`, adopts `frame`'s shape (if
+/// compatible) before indexing argument codes so a deferred first call in
+/// `check_in_call` runs the installed code directly with no temporary copy or
+/// duplicate native loop compilation (#1110).
+// R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
+pub(crate) fn compile_closure_routed_in_frame(cx: &mut Cx, op: Root<'_>, frame: Option<Root<'_>>) -> RResult<Routed> {
+    compile_closure_routed_inner(cx, op, true, frame)
 }
 
 /// Like [`compile_closure_routed`], but refuses to force any promise or run
 /// any constant-fold evaluation in R (`allow_r_code = false`), for pre-context
 /// first-call JIT compilation (#1110).
 pub(crate) fn compile_closure_routed_no_r_code(cx: &mut Cx, op: Root<'_>) -> RResult<Routed> {
-    compile_closure_routed_inner(cx, op, false)
+    compile_closure_routed_inner(cx, op, false, None)
 }
 
-fn compile_closure_routed_inner(cx: &mut Cx, op: Root<'_>, allow_r_code: bool) -> RResult<Routed> {
+fn compile_closure_routed_inner(
+    cx: &mut Cx,
+    op: Root<'_>,
+    allow_r_code: bool,
+    frame: Option<Root<'_>>,
+) -> RResult<Routed> {
     attempt_routed_with(cx, allow_r_code, |cx| {
         let f = op.bind(cx).sexp();
         let st = prims::state(cx);
@@ -677,6 +713,10 @@ fn compile_closure_routed_inner(cx: &mut Cx, op: Root<'_>, allow_r_code: bool) -
             let prior = f.aux();
             if crate::code::is_closure_code(cx, prior, Profile::Eval, formals) {
                 crate::code::adopt_shape(cx, code, crate::code::shape(prior));
+            } else if let Some(rho) = frame
+                && let Some(sh) = cx.frame_shape_raw(rho.bind(cx).sexp())
+            {
+                crate::code::adopt_shape(cx, code, sh);
             }
             index_codes(cx, code, &c.arg_codes, None);
             Ok(code)

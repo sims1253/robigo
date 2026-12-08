@@ -345,6 +345,13 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
 /// marked `NOJIT`.
 // R: eval.c:R_cmpfun
 pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
+    cmpfun_in_frame(cx, op, strategy, None)
+}
+
+/// Like [`cmpfun`], passing the caller's live frame `frame` (when called from
+/// `jit::check_in_call`) so routed compilation can adopt its shape directly
+/// (#1110).
+pub fn cmpfun_in_frame(cx: &mut Cx, op: Root<'_>, strategy: i32, frame: Option<Root<'_>>) -> RResult<()> {
     // the JIT state is a closure's: never another object's (NULL's would be
     // every isolate's, H5)
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: compiling an object that is not a closure");
@@ -390,7 +397,7 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
         jit::Compiler::Always => return cmpfun1_installed(cx, op, hash),
         jit::Compiler::Auto => {
             use crate::compile::Routed;
-            let routed = crate::compile::compile_closure_routed(cx, op)?;
+            let routed = crate::compile::compile_closure_routed_in_frame(cx, op, frame)?;
             // (the witness: cmp.R compiles it too, before V2's outcome is
             // installed)
             let routed = match routed {
