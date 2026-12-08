@@ -1050,12 +1050,6 @@ fn match5(
         if x.bind(cx).sexptype() == NILSXP || crate::coerce::xlength(table.bind(cx)) == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
         }
-        if n == 1 && incomp.is_none() {
-            return cx.build(out, |cx| {
-                let val = scalar_match(cx, table.bind(cx), x.bind(cx), nmatch)?;
-                Ok(cx.alloc_copy(&[val])?.finish().into())
-            });
-        }
         let inc = match incomp {
             None => None,
             Some(i) if i.bind(cx).sexptype() == ty => Some(i),
@@ -1063,6 +1057,15 @@ fn match5(
         };
         match5_lookup(cx, table, x, ty, n, nmatch, inc, out)
     })
+}
+
+/// C API `matchE(itable, ix, nmatch, env)` (`Rf_matchE`; `Rf_match` passes
+/// the base environment): [`match5`] without incomparables. Unlike
+/// `.Internal(match())` it neither checks for vector arguments nor coerces
+/// `nmatch`.
+// R: unique.c:matchE
+pub fn match_e(cx: &mut Cx, itable: Root<'_>, ix: Root<'_>, nmatch: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    match5(cx, itable, ix, nmatch, None, env, out)
 }
 
 /// Hash/scalar lookup phase of `match5` once `table`, `x`, and `inc` are all
@@ -1078,6 +1081,17 @@ fn match5_lookup(
     inc: Option<Root<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    // The key readers take slices: expand own compact vectors, which also
+    // reach here from `mtfrm()` methods and the C API (GNU R's
+    // INTEGER_RO/REAL_RO expand an ALTREP's data the same way).
+    for v in [Some(table), Some(x), inc].into_iter().flatten() {
+        if v.bind(cx).is_package_altrep() {
+            return Err(not_yet(cx, None, "match() of a package ALTREP vector"));
+        }
+        if v.bind(cx).is_altrep() {
+            cx.materialize(v)?;
+        }
+    }
     cx.build_with(out, |cx| {
         let (table, x) = (table.bind(cx), x.bind(cx));
         let inc = inc.map(|r| r.bind(cx));
