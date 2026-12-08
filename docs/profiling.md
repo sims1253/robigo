@@ -316,7 +316,7 @@ to a stream of their own.
 | value | where the records go |
 |---|---|
 | unset, empty, `0` | nowhere: nothing is installed |
-| `1` | `robigo-native-trace.<pid>.log` in the working directory |
+| `1` | `robigo-native-trace.<pid>.log` in the working directory at start |
 | `fd:N` | file descriptor N, already open (`fd:2` is stderr; `fd:3` with `3>t.log`) |
 | anything else | that file, appended to |
 
