@@ -1,4 +1,9 @@
+/* global: before local: GNU ld (the linker on aarch64 Linux) accepts only
+   that order; rustc links x86_64 Linux with its own lld, which takes either.
+   The order does not change the result: a lone `*` matches last. */
 {
+  global:
+    *;
   local:
     _ZN*;
     _R*;
@@ -6,6 +11,4 @@
     __rdl_*;
     __rg_*;
     rust_*;
-  global:
-    *;
 };
