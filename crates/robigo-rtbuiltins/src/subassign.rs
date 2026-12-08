@@ -182,18 +182,132 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
         };
         let o = s.out(cx);
         let r = o.root();
-        cx.build(o, |cx| {
+        let st = x.bind(cx).sexptype();
+        let elem_bytes = match st {
+            LGLSXP | INTSXP => 4,
+            REALSXP | STRSXP | VECSXP | EXPRSXP => 8,
+            CPLXSXP => 16,
+            RAWSXP => 1,
+            _ => unreachable!("robigo: EnlargeVector of a non-vector"),
+        };
+        // Count header + alignment slack (64 bytes) so a payload just under
+        // LARGE whose total allocation size reaches LARGE still uses
+        // alloc_rooted (docs/g3.md §3 item 3).
+        if cap.saturating_mul(elem_bytes).saturating_add(64) >= robigo_rtcore::LARGE {
+            enlarge_rooted(cx, s, x, st, len, newlen, cap, names, o)?;
+        } else {
+            cx.build(o, |cx| {
+                let xv = x.bind(cx);
+                let mut a = Attrs::new();
+                if let Some(nn) = names {
+                    a.install(Attr { tag: cx.sym(RSym::Names), value: nn.bind(cx) });
+                }
+                a.copy_most(xv);
+                enlarged(cx, xv, newlen, cap, &a)
+            })?;
+        }
+        x.replace_from(cx, r);
+        Ok(())
+    })
+}
+
+/// [`enlarged`] for requests of `LARGE` bytes or more: allocates the
+/// replacement vector through [`Cx::alloc_rooted`] (or
+/// [`Cx::alloc_rooted_expression`]) so any due collection runs first, then
+/// copies elements, fills the tail, and applies attributes.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn enlarge_rooted(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    x: Root<'_>,
+    st: u8,
+    len: usize,
+    newlen: usize,
+    cap: usize,
+    names: Option<Root<'_>>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let res = out.root();
+    macro_rules! plain_rooted {
+        ($ty:ty, $na:expr) => {{
+            let mut r = cx.alloc_rooted::<$ty>(cap)?;
+            {
+                let xv = x.bind(r.cx());
+                let xs = xv.as_vector::<$ty>().unwrap().as_slice().unwrap();
+                let dst = r.as_mut_slice();
+                dst[..len].copy_from_slice(&xs[..len]);
+                dst[len..].fill($na);
+            }
+            if newlen < cap {
+                r.set_growable(newlen);
+            }
+            out.set(r.cx(), r.finish());
+        }};
+    }
+    match st {
+        LGLSXP => plain_rooted!(Lgl, Lgl::NA),
+        INTSXP => plain_rooted!(i32, NA_INTEGER),
+        REALSXP => plain_rooted!(f64, NA_REAL),
+        CPLXSXP => plain_rooted!(Rcomplex, Rcomplex { r: NA_REAL, i: NA_REAL }),
+        RAWSXP => plain_rooted!(u8, 0u8),
+        STRSXP => {
+            let mut r = cx.alloc_rooted::<Char<'_>>(cap)?;
+            let rcx = r.cx();
+            let na = rcx.na_string();
+            let xs = x.bind(rcx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+            for i in 0..cap {
+                r.set(i, if i < len { xs[i] } else { na });
+            }
+            if newlen < cap {
+                r.set_growable(newlen);
+            }
+            out.set(rcx, r.finish());
+        }
+        VECSXP | EXPRSXP => {
+            let mut r = if st == EXPRSXP { cx.alloc_rooted_expression(cap)? } else { cx.alloc_rooted::<Ref<'_>>(cap)? };
+            let rcx = r.cx();
+            let xs = x.bind(rcx).as_vector::<Ref<'_>>().unwrap().as_slice().unwrap();
+            for (i, &e) in xs.iter().enumerate() {
+                r.set(i, e);
+            }
+            if newlen < cap {
+                r.set_growable(newlen);
+            }
+            out.set(rcx, r.finish());
+        }
+        _ => unreachable!("robigo: EnlargeVector of a non-vector"),
+    }
+    let xv = x.bind(cx);
+    let need_attrs = names.is_some() || attrib::has_attrib(xv) || xv.is_object() || xv.is_s4();
+    if need_attrs {
+        let mut is_object = false;
+        let mut s4 = None;
+        let al_out = s.out(cx);
+        let al = al_out.root();
+        cx.build(al_out, |cx| {
             let xv = x.bind(cx);
             let mut a = Attrs::new();
             if let Some(nn) = names {
                 a.install(Attr { tag: cx.sym(RSym::Names), value: nn.bind(cx) });
             }
             a.copy_most(xv);
-            enlarged(cx, xv, newlen, cap, &a)
+            is_object = a.object();
+            s4 = a.s4();
+            a.pairlist(cx)
         })?;
-        x.replace_from(cx, r);
-        Ok(())
-    })
+        if al.bind(cx).sexptype() != NILSXP {
+            cx.set_attrib_list(res, al);
+        }
+        if is_object {
+            cx.set_object_bit(res, true);
+        }
+        if let Some(s4) = s4 {
+            cx.set_s4_bit(res, s4);
+        }
+    }
+    Ok(())
 }
 
 /// `EnlargeNames(names, len, newlen)`: the names enlarged as a vector, the
@@ -1644,7 +1758,13 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
         let stretch = indx.stretch;
         if stretch > 0 {
             // allocList(stretch - nx), tagged by a character subscript of
-            // that length, appended (listAppend)
+            // that length, appended (listAppend). GNU R passes `(int)(stretch - nx)`
+            // to `allocList` (subassign.c:1437) and converts `stretch` to `int`,
+            // so bound `stretch` at `i32::MAX` and raise an R error past it
+            // rather than consing without bound (#1123).
+            if stretch > i32::MAX as usize {
+                return Err(cx.error(&format!("cannot allocate vector of length {stretch}")));
+            }
             let extra = stretch - nx;
             // the tags first, with installTrChar's warnings and errors (a
             // "bytes" name is refused, as in GNU R; Sol S2)

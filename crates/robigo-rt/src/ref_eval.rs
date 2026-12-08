@@ -565,16 +565,14 @@ fn for_element<'s>(
                 View::Expr(v) => v.get(i),
                 _ => unreachable!("robigo: checked VECSXP/EXPRSXP"),
             };
-            let r = s.root(cx, x);
-            cx.mark_not_mutable(r);
-            Ok(r)
+            // R: eval.c:do_for: ENSURE_NAMEDMAX is a no-op under REFCNT (#1118).
+            Ok(s.root(cx, x))
         }
         LISTSXP => {
             let c = list_cur.bind(cx).as_cons().expect("robigo: LISTSXP ended early");
             let elem = s.root(cx, c.car());
             let next = s.root(cx, c.cdr());
             list_cur.replace_from(cx, next);
-            cx.mark_not_mutable(elem);
             Ok(elem)
         }
         LGLSXP => s.capture(cx, |cx, o| {

@@ -185,6 +185,23 @@ impl Cx {
         }
     }
 
+    /// [`Cx::alloc_rooted`] for an expression vector (`EXPRSXP`), whose
+    /// elements are `Ref`s like a list (`VECSXP`).
+    pub fn alloc_rooted_expression<'g>(&'g mut self, n: usize) -> RResult<FreshVec<'g, crate::Ref<'g>>> {
+        let r = {
+            let iso = self.iso();
+            // SAFETY: as in `alloc_rooted`: a collection may run here, with
+            // the isolate's roots, while `&mut Cx` has ended every `Ref`.
+            unsafe { iso.core().alloc_rooted(robigo_heap::types::EXPRSXP, n, iso.roots_mut()) }
+        };
+        self.flush_gc_report();
+        match r {
+            // SAFETY: fresh, of this heap, an EXPRSXP of length `n`.
+            Ok(x) => Ok(unsafe { FreshVec::from_fresh(x, n, &*self) }),
+            Err(e) => Err(self.error_call(None, &e.message())),
+        }
+    }
+
     /// The collection trigger's state in GNU R's units (`R_NSize`,
     /// `R_VSize` and what is in use): what `gc()` reports.
     pub fn heap_report(&self) -> robigo_heap::HeapReport {

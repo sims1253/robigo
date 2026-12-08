@@ -2692,20 +2692,14 @@ fn for_step_in<const FIRST: bool>(
     match t {
         EXPRSXP | VECSXP => {
             // SAFETY: an element of a live list.
+            // R: eval.c:STEPFOR: ENSURE_NAMEDMAX(value) is a no-op under REFCNT (Defn.h:334-336).
             let e = unsafe { *(val.std_data() as *const Sexp).add(idx) };
-            // SAFETY: as above: ENSURE_NAMEDMAX
-            unsafe {
-                e.mark_not_mutable();
-            }
             define_loop_var(cx, act, sym, e)?;
         }
         LISTSXP => {
             // SAFETY: a live pairlist node.
+            // R: eval.c:STEPFOR: ENSURE_NAMEDMAX(value) is a no-op under REFCNT.
             let (e, next) = unsafe { (val.car(), val.cdr()) };
-            // SAFETY: as above.
-            unsafe {
-                e.mark_not_mutable();
-            }
             define_loop_var(cx, act, sym, e)?;
             // `val = CDR(val)` (its link count stays on the head, as GNU R
             // leaves it)

@@ -1102,5 +1102,25 @@ fn envir_binding_dot_and_any_duplicated_exports() {
             s.err(".Call('rt_any_duplicated3', c(1L, 1L), integer(), FALSE)")
                 .contains("any_duplicated3(., <0-length incomp>)")
         );
+
+        // #1107: SETCDR / SETCAR / SET_TAG on a compiled closure clear cached code
+        s.val("f_cdr <- compiler::cmpfun(function(x) 1L)");
+        assert_eq!(s.val("f_cdr(0L)"), Val::Int(vec![1]));
+        s.val("invisible(.Call('rt_setcdr', f_cdr, quote(2L)))");
+        assert_eq!(s.val("typeof(.Internal(bodyCode(f_cdr)))"), Val::Str(vec!["integer".into()]));
+        assert_eq!(s.val("f_cdr(0L)"), Val::Int(vec![2]));
+
+        s.val("e1 <- new.env(parent = baseenv()); e1$k <- 10L");
+        s.val("e2 <- new.env(parent = baseenv()); e2$k <- 20L");
+        s.val("f_tag <- compiler::cmpfun(function() k)");
+        s.val("environment(f_tag) <- e1");
+        assert_eq!(s.val("f_tag()"), Val::Int(vec![10]));
+        s.val("invisible(.Call('rt_set_tag', f_tag, e2))");
+        assert_eq!(s.val("f_tag()"), Val::Int(vec![20]));
+
+        s.val("f_car <- compiler::cmpfun(function(a = 1L) a)");
+        assert_eq!(s.val("f_car()"), Val::Int(vec![1]));
+        s.val("invisible(.Call('rt_setcar', f_car, pairlist(a = 7L)))");
+        assert_eq!(s.val("f_car()"), Val::Int(vec![7]));
     });
 }
