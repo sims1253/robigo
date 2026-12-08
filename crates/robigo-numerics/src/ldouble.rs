@@ -30,7 +30,7 @@ impl std::fmt::Debug for LDouble {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
 mod imp {
     use super::LDouble;
     use std::arch::asm;
@@ -491,8 +491,10 @@ mod imp {
 }
 
 // Off x86_64 the same interface comes from the software 80-bit
-// implementation, never a silent f64 fallback.
-#[cfg(not(target_arch = "x86_64"))]
+// implementation, never a silent f64 fallback; on x86_64 too with the
+// `soft-ldouble` feature, which runs another platform's numerics on x86_64
+// (the conformance with the results aarch64 and wasm32 compute).
+#[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
 mod imp {
     pub use super::soft::*;
 }
@@ -554,11 +556,11 @@ impl LDouble {
     /// intermediate 80-bit rounding, without storing temporary operands.
     #[inline]
     pub fn mul_i64_to_f64(a: i64, b: i64) -> f64 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
         {
             imp::mul_i64_to_f64(a, b)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
         {
             (Self::from_i64(a) * Self::from_i64(b)).to_f64()
         }
@@ -568,11 +570,11 @@ impl LDouble {
     /// intermediate rounding as [`Self::mul_i64_to_f64`].
     #[inline]
     pub fn div_i64_to_f64(a: i64, b: i64) -> f64 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
         {
             imp::div_i64_to_f64(a, b)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
         {
             (Self::from_i64(a) / Self::from_i64(b)).to_f64()
         }
@@ -786,7 +788,7 @@ mod tests {
 /// both are available; the counts are controlled by
 /// `ROBIGO_LDPROP_N` (default 1_000_000 random inputs per operation and
 /// generator).
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, target_arch = "x86_64", not(feature = "soft-ldouble")))]
 mod x87_vs_soft {
     use super::LDouble;
     use super::imp;
