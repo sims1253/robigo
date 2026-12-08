@@ -442,7 +442,8 @@ As `.rtc` and the native-code cache (`docs/code-cache.md`):
     segment is ordinary heap). Their objects are immortal and
     frozen, the barrier logs stores into them, and the frozen-reachability
     pass and the late freeze work on them as they do now;
-  - image blocks are never swept;
+  - the image's frozen blocks are never swept; its ordinary blocks are
+    collected as any old-generation block is;
   - a thawed object in an image block stays allocated until the process
     ends: frozen garbage is rare (`freeze-garbage-detach.R`) and bounded
     by the image.
@@ -477,14 +478,20 @@ As `.rtc` and the native-code cache (`docs/code-cache.md`):
 
 ## Staged plan
 
-Every stage keeps the cold numbers: `scripts/rt-startup.py` with images off
-holds the 0.5% gate. Warm numbers are reported beside them, never in place
-of them.
+Every stage keeps the cold numbers, in two measurements:
+- `scripts/rt-startup.py` with images off holds the 0.5% gate;
+- from stage 2 on, a cold start that misses with images on, so that it
+  captures and writes one, is compared with the images-off start:
+  instructions within the same 0.5%, and wall time (the `fork` and the
+  copy-on-write faults are the kernel's, which callgrind does not count)
+  within 1 ms at the median of 30 runs.
+
+Warm numbers are reported beside them, never in place of them.
 
 | stage | content | gate |
 |---|---|---|
 | 0 | The input record: `ROBIGO_START_INPUTS=FILE` writes every input the start reads, with its value and whether it can be compared, and the test that keeps the list complete. | For the three canonical starts (NULL, utils + stats, the default six), under `--vanilla`: the record lists 0 inputs that cannot be compared, or names each one and the change that removes it. |
-| 1 | Heap image in `robigo-heap`: write the frozen boot heap, the ordinary objects the persisted state reaches, arena and shared segment; map at the fixed range, relocate on collision; image blocks frozen and never swept. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
+| 1 | Heap image in `robigo-heap`: write the frozen boot heap, the ordinary objects the persisted state reaches, arena and shared segment; map at the fixed range, relocate on collision; the image's frozen blocks frozen and never swept, its ordinary blocks collected as old-generation blocks. Unit tests round-trip a heap through a file in-process. | Heap tests round-trip; a relocated load and a fixed one give identical heaps; mutation of headers and tables gives a miss. |
 | 2 | `Persist` for the isolate state; start image at boundary 1 for `R_DEFAULT_PACKAGES=NULL`; `ROBIGO_START_IMAGE=verify`. | `rt-startup.py` NULL start, warm: 66.4M → ≤ 15M instructions. Cold: within 0.5%. rdb-boot conformance identical with images on, off and under `verify`. |
 | 3 | Boundary 1 with methods, boundary 2 for starts with no profiles; images in the user cache, captured at the boundary by a forked writer; pruning of other build IDs. | Warm default start (six packages): 578.5M → ≤ 60M instructions, wall ≤ 30 ms on the ledger's VM (162.2 ms today). Warm utils + stats start: 221.6M → ≤ 30M. Peak RSS not above today's (46.1 MB and 32.5 MB). Conformance as in stage 2. |
 | 4 | Tree-built images in `<R_HOME>-cache/start/` for the canonical configurations, the nightly tarball's included. | A fresh unpack runs its first default start from the tree's image when its path matches, else from the user cache's after one run. |
