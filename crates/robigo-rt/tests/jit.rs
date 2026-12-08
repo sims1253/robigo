@@ -317,4 +317,3 @@ fn compiled_complex_assignment_binds_no_tmp() {
     assert_eq!(r.val("h()"), Val::Real(vec![1.0, 7.0]));
     assert_eq!(r.val("y"), Val::Real(vec![1.0, 7.0]));
 }
-

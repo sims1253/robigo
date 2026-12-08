@@ -296,7 +296,6 @@ pub use env::{
     SetVarTarget, SlotInit, bytecode_expr,
 };
 pub use exit::{Exit, ExitInfo, ExitKind, RError, RResult};
-pub use robigo_numerics::policy::NumericPolicy;
 pub use fill::{Fill, FillList, FillPairlist, FillPass, ListKind};
 pub use frames::{Frame, WalkError};
 pub use fresh::{DDVAL, EMBEDDED_NUL, FreshVec, Unique, dd_val, is_dd_name};
@@ -327,6 +326,7 @@ pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
 pub use robigo_heap::unwind::Ret6;
 pub use robigo_heap::{AllocError, AltrepStorage, NeedGc, Rcomplex, Sexp, once_excluding_fork, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
+pub use robigo_numerics::policy::NumericPolicy;
 pub use root::{Args, Global, Out, Root, Scope};
 pub use sym::{RSym, SymId};
 pub use vstack::{Slot, Tag, poison_dead};
