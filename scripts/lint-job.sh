@@ -28,6 +28,7 @@ CHECKS=(
   "python3 scripts/test-rt-bc-mutate.py"
   "python3 scripts/test-readme-claims.py"
   "python3 scripts/test-script-modes.py"
+  "python3 scripts/test-platform-report.py"
 )
 
 failed=()
