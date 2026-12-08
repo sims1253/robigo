@@ -215,6 +215,8 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
 /// replacement vector through [`Cx::alloc_rooted`] (or
 /// [`Cx::alloc_rooted_expression`]) so any due collection runs first, then
 /// copies elements, fills the tail, and applies attributes.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn enlarge_rooted(
     cx: &mut Cx,
