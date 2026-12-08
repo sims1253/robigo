@@ -1081,6 +1081,57 @@ rc9 <- rawConnection(charToRaw(paste0(strrep("a", 9000L), "\n")), "rb")
 stopifnot(grepl("input buffer overflow", tryCatch(parse(rc9, n = 1L), error = conditionMessage)))
 close(rc9)
 
+# #1090 (Sol R6 #1): "\ " accepted; "\400", "\U00110000", and backtick "\u" rejected immediately
+rc10 <- rawConnection(charToRaw('"a\\ b"\n2\n'), "rb")
+stopifnot(identical(eval(parse(rc10, n = 1L)), "a b"))
+stopifnot(identical(readBin(rc10, "raw", 100L), charToRaw("2\n")))
+close(rc10)
+
+rc11 <- rawConnection(charToRaw('"\\400TAIL"\n'), "rb")
+stopifnot(grepl("out of range|octal", tryCatch(parse(rc11, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc11, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc11)
+
+rc12 <- rawConnection(charToRaw('"\\U00110000TAIL"\n'), "rb")
+stopifnot(grepl("invalid \\\\U", tryCatch(parse(rc12, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc12, "raw", 100L), charToRaw('TAIL"\n')))
+close(rc12)
+
+rc13 <- rawConnection(charToRaw('`\\u0041TAIL`\n'), "rb")
+stopifnot(grepl("unicode|escape|backtick|symbol", tolower(tryCatch(parse(rc13, n = 1L), error = conditionMessage))))
+close(rc13)
+
+# #1090 (Sol R6 #2): #line directive with multi-line quoted filename
+rc14 <- rawConnection(charToRaw('#line 10 "foo\n)\nbar"\n2\n3\n'), "rb")
+stopifnot(identical(eval(parse(rc14, n = 1L)), 2))
+stopifnot(identical(readBin(rc14, "raw", 100L), charToRaw("3\n")))
+close(rc14)
+
+# #1090 (Sol R6 #3): hex literal with no mantissa (0xp) stops at p
+rc15 <- rawConnection(charToRaw("0xp123TAIL\n3\n"), "rb")
+stopifnot(grepl("unexpected input", tryCatch(parse(rc15, n = 1L), error = conditionMessage)))
+stopifnot(identical(readBin(rc15, "raw", 100L), charToRaw("123TAIL\n3\n")))
+close(rc15)
+
+# #1090 (Sol R6 #4): 8191-byte ident/number and %...% hit input buffer overflow
+rc16 <- rawConnection(charToRaw(paste0(strrep("a", 8191L), " 1\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc16, n = 1L), error = conditionMessage)))
+close(rc16)
+
+rc17 <- rawConnection(charToRaw(paste0("1 %", strrep("a", 8190L), "% 2\n")), "rb")
+stopifnot(grepl("input buffer overflow", tryCatch(parse(rc17, n = 1L), error = conditionMessage)))
+close(rc17)
+
+# #1090 (Sol R6 #5): seekable open binary file with options(warn = 2L) leaves tail after warning token unread
+f17 <- tempfile()
+writeBin(charToRaw("1.2L + 3\n4\n"), f17)
+c17 <- file(f17, "rb")
+old_w2 <- options(warn = 2L)
+stopifnot(grepl("integer literal", tryCatch(parse(c17, n = 1L), error = conditionMessage)))
+options(old_w2)
+stopifnot(identical(readBin(c17, "raw", 100L), charToRaw(" + 3\n4\n")))
+close(c17); unlink(f17)
+
 cat("CONN_593_1090_OK\n")
 "#;
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);

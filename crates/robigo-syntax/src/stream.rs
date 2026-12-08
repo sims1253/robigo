@@ -13,8 +13,9 @@ use crate::lexer::{Lexer, Tok, Token, is_unicode_blank};
 use crate::parser::{Parser, TokenFeeder};
 use crate::{Source, lexable};
 
-/// GNU R's `yytext[MAXELTSIZE]` limit (`R: gram.y:580, 2453`).
-const MAX_YYTEXT: usize = 8192;
+/// GNU R's `yytext[MAXELTSIZE]` payload limit (`sizeof(yytext) - 1 = 8191`,
+/// leaving room for the trailing NUL; `R: gram.y:580, 2453`).
+const MAX_YYTEXT: usize = 8191;
 
 /// Events emitted by [`stream_program_n`] to its caller.
 pub enum StreamEvent<'a> {
@@ -212,7 +213,7 @@ impl<E> ByteFeeder<'_, E> {
                 };
                 tok.push(esc);
                 match esc {
-                    b'n' | b'r' | b't' | b'b' | b'a' | b'f' | b'v' | b'\\' | b'\'' | b'"' | b'`' | b'\n' => {}
+                    b'n' | b'r' | b't' | b'b' | b'a' | b'f' | b'v' | b'\\' | b'\'' | b'"' | b'`' | b' ' | b'\n' => {}
                     b'0'..=b'7' => {
                         let mut val = (esc - b'0') as u32;
                         for _ in 0..2 {
@@ -228,7 +229,7 @@ impl<E> ByteFeeder<'_, E> {
                                 None => break,
                             }
                         }
-                        if val == 0 {
+                        if val == 0 || val > 0o377 {
                             return Ok(self.invalid_tok(start, true));
                         }
                     }
@@ -254,6 +255,10 @@ impl<E> ByteFeeder<'_, E> {
                         }
                     }
                     b'u' | b'U' => {
+                        // Backtick symbols forbid `\u` / `\U` escapes (R: gram.y:StringValue).
+                        if quote == b'`' {
+                            return Ok(self.invalid_tok(start, true));
+                        }
                         let max_digits = if esc == b'u' { 4 } else { 8 };
                         let Some(first_u) = self.getc_byte()? else {
                             return Ok(self.invalid_tok(start, true));
@@ -276,7 +281,7 @@ impl<E> ByteFeeder<'_, E> {
                                 val = val * 16 + (d as char).to_digit(16).unwrap_or(0);
                                 n += 1;
                             }
-                            if n == 0 || val == 0 {
+                            if n == 0 || val == 0 || val > 0x10_FFFF {
                                 return Ok(self.invalid_tok(start, true));
                             }
                         } else if first_u.is_ascii_hexdigit() {
@@ -294,7 +299,7 @@ impl<E> ByteFeeder<'_, E> {
                                     None => break,
                                 }
                             }
-                            if val == 0 {
+                            if val == 0 || val > 0x10_FFFF {
                                 return Ok(self.invalid_tok(start, true));
                             }
                         } else {
@@ -311,9 +316,15 @@ impl<E> ByteFeeder<'_, E> {
     fn read_special<'a>(&mut self, arena: &'a Arena, start: usize) -> Result<Token<'a>, ParseError> {
         let mut tok = vec![b'%'];
         loop {
+            if tok.len() >= MAX_YYTEXT {
+                return Ok(self.invalid_tok(start, true));
+            }
             match self.getc_byte()? {
                 Some(b'%') => {
                     tok.push(b'%');
+                    if tok.len() >= MAX_YYTEXT {
+                        return Ok(self.invalid_tok(start, true));
+                    }
                     break;
                 }
                 Some(b'\n') => {
@@ -365,6 +376,7 @@ impl<E> ByteFeeder<'_, E> {
             if (c == b'x' || c == b'X') && tok.len() == 1 && last == b'0' {
                 tok.push(c);
                 let mut hex_dot = false;
+                let mut hex_digits = 0usize;
                 loop {
                     if tok.len() >= MAX_YYTEXT {
                         return Ok(self.invalid_tok(start, true));
@@ -373,6 +385,7 @@ impl<E> ByteFeeder<'_, E> {
                         return self.lex_single(arena, &tok, start);
                     };
                     if h.is_ascii_hexdigit() {
+                        hex_digits += 1;
                         tok.push(h);
                     } else if h == b'.' {
                         if hex_dot {
@@ -382,6 +395,9 @@ impl<E> ByteFeeder<'_, E> {
                         tok.push(h);
                     } else if h == b'p' || h == b'P' {
                         tok.push(h);
+                        if hex_digits == 0 {
+                            return Ok(self.invalid_tok(start, false));
+                        }
                         let Some(d) = self.getc_byte()? else {
                             return Ok(self.invalid_tok(start, false));
                         };
@@ -523,6 +539,129 @@ impl<E> ByteFeeder<'_, E> {
         }
         self.lex_single(arena, &tok, start)
     }
+    /// Skip a `#` comment, handling `#line <n> "<file>"` directives whose
+    /// quoted filename may span newlines or contain invalid escapes
+    /// (`R: gram.y:processLineDirective`).
+    fn skip_comment_or_line_directive<'a>(&mut self, arena: &'a Arena) -> Result<Token<'a>, ParseError> {
+        let mut saw_line = true;
+        for &want in b"line" {
+            match self.getc_byte()? {
+                Some(b'\n') => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                }
+                Some(b) if b == want => {}
+                Some(_) => {
+                    saw_line = false;
+                    break;
+                }
+                None => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                }
+            }
+        }
+        if saw_line {
+            // Check for horizontal space after `#line`.
+            let next = match self.getc_byte()? {
+                Some(b' ' | b'\t' | b'\x0c') => Some(true),
+                Some(b'\n') => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                }
+                Some(b) if b >= 0x80 => {
+                    let (bytes, _) = self.read_utf8_char(b)?;
+                    Some(bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]))
+                }
+                Some(_) => Some(false),
+                None => None,
+            };
+            if next == Some(true) {
+                // Skip spaces, then line number, then spaces; if `"`, read quoted filename.
+                let after_ws = loop {
+                    match self.getc_byte()? {
+                        Some(b' ' | b'\t' | b'\x0c') => continue,
+                        Some(b) if b >= 0x80 => {
+                            let (bytes, _) = self.read_utf8_char(b)?;
+                            if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
+                                continue;
+                            }
+                            break Some(b);
+                        }
+                        other => break other,
+                    }
+                };
+                if let Some(b'\n') = after_ws {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                }
+                if after_ws.is_none() {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                }
+                if let Some(d0) = after_ws
+                    && (d0.is_ascii_digit() || d0 == b'+' || d0 == b'-')
+                {
+                    let after_num = loop {
+                        match self.getc_byte()? {
+                            Some(d) if d.is_ascii_digit() => continue,
+                            other => break other,
+                        }
+                    };
+                    let after_ws2 = match after_num {
+                        Some(b' ' | b'\t' | b'\x0c') => loop {
+                            match self.getc_byte()? {
+                                Some(b' ' | b'\t' | b'\x0c') => continue,
+                                Some(b) if b >= 0x80 => {
+                                    let (bytes, _) = self.read_utf8_char(b)?;
+                                    if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {
+                                        continue;
+                                    }
+                                    break Some(b);
+                                }
+                                other => break other,
+                            }
+                        },
+                        other => other,
+                    };
+                    match after_ws2 {
+                        Some(b'\n') => {
+                            let end = self.cur_offset();
+                            return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                        }
+                        None => {
+                            let end = self.cur_offset();
+                            return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                        }
+                        Some(b'"') => {
+                            let qstart = self.cur_offset().saturating_sub(1);
+                            let qtok = self.read_quoted(arena, qstart, b'"')?;
+                            if matches!(qtok.tok, Tok::Invalid(_)) {
+                                return Ok(qtok);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            } else if next.is_none() {
+                let end = self.cur_offset();
+                return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+            }
+        }
+        loop {
+            match self.getc_byte()? {
+                Some(b'\n') => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
+                }
+                Some(_) => continue,
+                None => {
+                    let end = self.cur_offset();
+                    return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
+                }
+            }
+        }
+    }
 }
 
 impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
@@ -531,19 +670,7 @@ impl<'a, E> TokenFeeder<'a> for ByteFeeder<'_, E> {
         let first = loop {
             match self.getc_byte()? {
                 Some(b' ' | b'\t' | b'\x0c') => continue,
-                Some(b'#') => loop {
-                    match self.getc_byte()? {
-                        Some(b'\n') => {
-                            let end = self.cur_offset();
-                            return Ok(Token { tok: Tok::Newline, span: Span::new(end - 1, end) });
-                        }
-                        Some(_) => continue,
-                        None => {
-                            let end = self.cur_offset();
-                            return Ok(Token { tok: Tok::Eof, span: Span::new(end, end) });
-                        }
-                    }
-                },
+                Some(b'#') => return self.skip_comment_or_line_directive(arena),
                 Some(b) if b >= 0x80 => {
                     let (bytes, ch) = self.read_utf8_char(b)?;
                     if bytes.len() == 3 && is_unicode_blank(bytes[0], bytes[1], bytes[2]) {

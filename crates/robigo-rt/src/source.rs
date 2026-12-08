@@ -433,7 +433,10 @@ fn parse_text(
             return Ok(());
         }
         for w in warnings.iter().filter(|w| (w.at as usize) <= upto) {
-            cx.warning(&w.message)?;
+            if let Err(e) = cx.warning(&w.message) {
+                let _ = give_back(cx, w.end as usize);
+                return Err(e);
+            }
         }
         Ok(())
     };
@@ -455,20 +458,12 @@ fn parse_text(
         Ok(r) => r,
         Err(e) => {
             crate::reader::check_non_ascii_locale(cx, src)?;
+            signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             let mut gave = true;
             if !e.incomplete {
-                // where the lexer stopped: through the error token and what
-                // it looked at past it, an action's lookahead, or the
-                // character an escape rejected. (`frontier` is always set:
-                // the lexer folds its errors into invalid tokens, so
-                // Parser::new does not fail; the fallback is the error's
-                // end.)
-                // (past the text when the lexer fetched the end of input,
-                // and a held end with it: nothing to give back)
                 let consumed = frontier.map_or(e.end.max(e.offset).min(src.len()), |f| f.1);
                 gave = give_back(cx, consumed)?;
             }
-            signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             // (raised in place of the parse error: raising that signals it,
             // and an exiting handler is on its way)
             if !gave {
@@ -493,8 +488,8 @@ fn parse_text(
     // end of input: a held end (a final CR's) was read too, and nothing is
     // left to give back
     let ran_out = num < 0 || exprs.len() < num as usize;
-    let gave = give_back(cx, if ran_out { usize::MAX } else { consumed })?;
     signal(cx, if num < 0 { usize::MAX } else { end.saturating_sub(1) })?;
+    let gave = give_back(cx, if ran_out { usize::MAX } else { consumed })?;
     if !gave {
         return Err(lost_rest(cx));
     }

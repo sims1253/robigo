@@ -178,6 +178,9 @@ pub struct LexWarning {
     /// so a warning fires only if the parser asked for its token before
     /// it stopped.
     pub at: u32,
+    /// End offset of the token that raised it (where `Rconn_fgetc` stood when
+    /// GNU R fired the warning).
+    pub end: u32,
     /// The warning is guarded by `GenerateCode` in gram.y (the integer-
     /// literal ones), so the REPL's trial parse (`gencode = 0`) does not
     /// raise it; the others (`wcstoutf8`'s unpaired surrogate) fire on
@@ -461,7 +464,7 @@ impl<'a> Lexer<'a> {
     /// Record a warning against the token being lexed (`at` is filled in
     /// by `tokenize_with_flags` once the token's span is known).
     fn warn(&mut self, message: String, gated: bool) {
-        self.warnings.push(LexWarning { message, at: 0, gated });
+        self.warnings.push(LexWarning { message, at: 0, end: 0, gated });
     }
 
     fn err(&self, message: impl Into<String>, offset: usize, incomplete: bool) -> ParseError {
@@ -527,12 +530,13 @@ impl<'a> Lexer<'a> {
             let warned = self.warnings.len();
             let t = self.next_token();
             if self.warnings.len() > warned {
-                let at = match &t {
-                    Ok(t) => t.span.start,
-                    Err(e) => e.offset as u32,
+                let (at, end) = match &t {
+                    Ok(t) => (t.span.start, t.span.end),
+                    Err(e) => (e.offset as u32, e.end as u32),
                 };
                 for w in &mut self.warnings[warned..] {
                     w.at = at;
+                    w.end = end;
                 }
             }
             let t = match t {
@@ -844,10 +848,6 @@ impl<'a> Lexer<'a> {
             }
             i += step;
         }
-        if i - start >= 8192 {
-            self.pos = start + 8192;
-            return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
-        }
         self.pos = i;
         if bytes.get(i) == Some(&INVALID_BYTE) && self.invalid_at(i).is_some() {
             // `SymbolValue` reads the character with `mbcs_get_next`:
@@ -1028,8 +1028,8 @@ impl<'a> Lexer<'a> {
             pos += 1;
             is_complex = true;
         }
-        if pos - start >= 8192 {
-            self.pos = start + 8192;
+        if pos - start >= 8191 {
+            self.pos = start + 8191;
             return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
         }
         self.pos = pos;
@@ -1609,6 +1609,10 @@ impl<'a> Lexer<'a> {
                         }
                         Some(_) => i += 1,
                     }
+                }
+                if i - start >= 8191 {
+                    self.pos = start + 8191;
+                    return Err(self.lex_err("bufferOverflow", "input buffer overflow"));
                 }
                 self.pos = i;
                 return Ok(Tok::Special(&self.source.raw()[start..i]));
