@@ -2208,6 +2208,10 @@ impl<'g> Comp<'g> {
                         // GNU R's stack-consuming ops; refuse rather than diverge.
                         return Err(Need::Fail);
                     }
+                    let mut lk = Ins::new(Op::LeakLink);
+                    lk.a = left.min(u16::MAX as usize) as u16;
+                    lk.fl |= F_LINK;
+                    self.emit(lk);
                     let at = self.emit(Ins::new(if to <= i.at { Op::BackJmp } else { Op::Jmp }));
                     t.patches.push((at, to));
                     // (no value carried: the loop's label)

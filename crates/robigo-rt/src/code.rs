@@ -192,7 +192,7 @@ fn check(b: &Built) -> Result<(), Malformed> {
             return bad(at, "a cleared register out of range");
         }
         let ok = match i.op {
-            Op::Nop | Op::LoopEnd | Op::PpRestore | Op::SetVis | Op::BreakJump => true,
+            Op::Nop | Op::LoopEnd | Op::PpRestore | Op::SetVis | Op::BreakJump | Op::LeakLink => true,
             Op::LdConst | Op::GetVar | Op::GetDdVar | Op::GetVarMissOk | Op::Quote | Op::EvalConst => {
                 reg(i.a) && k(i.e)
             }

@@ -800,6 +800,14 @@ f1_live <- compiler::cmpfun(function() {
 })
 stopifnot(identical(f1_live(), 3L))
 
+f1_overflow <- compiler::cmpfun(function() {
+  y <- list(1, 2)
+  O <- list()
+  k <- 0L
+  y[[{ repeat { k <- k + 1L; if (k > 300005L) return(k); O[[1L]] <- for (i in next) 1 }; 1 }]] <- 9
+})
+stopifnot(identical(tryCatch(f1_overflow(), error = conditionMessage), "node stack overflow"))
+
 # Jumping out of INCLNKSTK to STEPFOR or breaking out of the loop without a
 # flagged LoopCtx must fail rather than silently completing the assignment.
 f1_stepfor <- compiler::cmpfun(function() {

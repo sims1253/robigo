@@ -346,6 +346,10 @@ pub enum Op {
     /// there with its value, as bcEval's RETURN, inline in the code, ends
     /// the code.
     BcAssignTop,
+    /// Jump leaving `a` `INCLNKSTK` regions: accounts for GNU R's leaked
+    /// `R_BCNodeStackTop` entries and raises `"node stack overflow"` once
+    /// the activation's leaked entries reach `R_BCNODESTACKSIZE` (300,000).
+    LeakLink,
 }
 }
 
