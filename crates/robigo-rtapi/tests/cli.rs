@@ -779,3 +779,69 @@ cat("ALL_1114_OK\n")
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 }
+
+/// Regression tests for #1090 (streaming `parse(con)` stops at first syntax
+/// error on closed and open connections) and #593 (binary reads after
+/// `parse(n=)` / parse error return raw pre-CR-mapping, pre-iconv bytes).
+#[test]
+fn parse_conn_streaming_and_raw_binary_unread() {
+    let script = r#"
+# #1090: closed gzfile with corrupt CRC32 stops at first syntax error with 0 warnings
+f <- tempfile(fileext = ".gz")
+con <- gzfile(f, "wb")
+writeBin(charToRaw(")\n1\n"), con)
+close(con)
+raw <- readBin(f, "raw", file.info(f)$size)
+raw[length(raw) - 7L] <- as.raw(bitwXor(as.integer(raw[length(raw) - 7L]), 1L))
+writeBin(raw, f)
+warns <- character()
+err <- tryCatch(
+  withCallingHandlers(parse(gzfile(f)), warning = function(w) {
+    warns <<- c(warns, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }),
+  error = conditionMessage
+)
+stopifnot(length(warns) == 0L, grepl("unexpected '\\)'", err))
+unlink(f)
+
+# #593: gzfile("rb") readChar after parse error preserves raw CR and lookahead byte
+f2 <- tempfile(fileext = ".gz")
+c2 <- gzfile(f2, "wb")
+writeBin(charToRaw("1 )z\r7\r"), c2)
+close(c2)
+c2 <- gzfile(f2, "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c2, n = 1), error = conditionMessage)))
+stopifnot(identical(readChar(c2, 2, useBytes = TRUE), "z\r"))
+stopifnot(identical(readChar(c2, 2, useBytes = TRUE), "7\r"))
+close(c2)
+unlink(f2)
+
+# #593: file("rb", encoding = "latin1") readBin after parse error returns raw 0xe9
+f3 <- tempfile()
+writeBin(c(charToRaw("1 )z\r"), as.raw(0xe9), charToRaw("\r")), f3)
+c3 <- file(f3, "rb", encoding = "latin1")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c3, n = 1), error = conditionMessage)))
+stopifnot(identical(readBin(c3, "raw", 10), c(charToRaw("z\r"), as.raw(0xe9), charToRaw("\r"))))
+close(c3)
+unlink(f3)
+
+# #593: text readLines after parse error still maps CR to lines
+f4 <- tempfile(fileext = ".gz")
+c4 <- gzfile(f4, "wb")
+writeBin(charToRaw("1 )z\r7\r"), c4)
+close(c4)
+c4 <- gzfile(f4, "rb")
+stopifnot(grepl("unexpected '\\)'", tryCatch(parse(c4, n = 1), error = conditionMessage)))
+stopifnot(identical(readLines(c4), c("z", "7")))
+close(c4)
+unlink(f4)
+
+cat("CONN_593_1090_OK\n")
+"#;
+    let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", script], None, &[]);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
+}

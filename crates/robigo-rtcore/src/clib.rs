@@ -1814,6 +1814,13 @@ fn resolve(cat: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Normalize a locale's `CODESET` string: on macOS, GNU R (`platform.c:R_check_locale`)
+/// treats an empty `CODESET` with `MB_CUR_MAX == 4` or `6` as UTF-8.
+// R: platform.c:R_check_locale
+fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
+    if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
+}
+
 /// [`EnvLocale`] of the process's environment.
 // R: main.c:setup_Rmainloop (the setlocale calls), platform.c:R_check_locale
 pub fn env_locale() -> EnvLocale {
@@ -1836,7 +1843,19 @@ pub fn env_locale() -> EnvLocale {
             if mask == libc::LC_CTYPE_MASK {
                 let p = libc::nl_langinfo_l(libc::CODESET, l);
                 if !p.is_null() {
-                    codeset = Some(std::ffi::CStr::from_ptr(p).to_bytes().to_vec());
+                    let cs = std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+                    #[cfg(target_os = "macos")]
+                    let mb = if cs.is_empty() {
+                        unsafe extern "C" {
+                            fn ___mb_cur_max_l(loc: libc::locale_t) -> libc::c_int;
+                        }
+                        usize::try_from(___mb_cur_max_l(l)).ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let mb = None;
+                    codeset = Some(normalize_codeset(cs, mb));
                 }
             }
             let p = libc::nl_langinfo_l(nl_locale_name(cat), l);
@@ -2404,6 +2423,15 @@ mod tests {
         // the thread's locale is as it was
         // SAFETY: as above.
         assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, before);
+    }
+
+    #[test]
+    fn normalize_codeset_macos_utf8_fallback() {
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(4)), b"UTF-8");
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(6)), b"UTF-8");
+        assert_eq!(super::normalize_codeset(Vec::new(), Some(1)), b"");
+        assert_eq!(super::normalize_codeset(Vec::new(), None), b"");
+        assert_eq!(super::normalize_codeset(b"ANSI_X3.4-1968".to_vec(), Some(6)), b"ANSI_X3.4-1968");
     }
 
     #[test]

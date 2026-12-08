@@ -138,6 +138,7 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     raw: raw_saved,
                     snap,
                     demand: false,
+                    demand_raw_offsets: Vec::new(),
                 });
                 parse_text(cx, &src, known_utf8, num, &srcname, srcfile, conn, out)
             })();
@@ -190,40 +191,53 @@ fn parse_conn_demand(
     if limit == 0 {
         return parse_text(cx, b"", known_utf8, 0, srcname, srcfile, None, out);
     }
-    let incremental = limit != usize::MAX || wasopen;
+    let stop_semi = limit != usize::MAX || wasopen;
     let mut src = Vec::new();
+    let mut raw_all = Vec::new();
+    let mut raw_offsets = Vec::new();
     let mut read = 0usize;
+    let mut expr_start = 0usize;
+    let mut n_done = 0usize;
     loop {
-        match crate::connections::read_line_demand(cx, ifile, incremental)? {
+        match crate::connections::read_line_demand(cx, ifile, stop_semi, wasopen)? {
             Some(line) => {
-                src.extend_from_slice(&line);
+                if wasopen {
+                    let base = raw_all.len();
+                    raw_all.extend_from_slice(&line.raw);
+                    raw_offsets.extend(line.raw_offsets.into_iter().map(|o| base + o));
+                }
+                src.extend_from_slice(&line.mapped);
                 read = src.len();
-                if incremental {
-                    let text = robigo_syntax::lexable(&src);
-                    let source = robigo_syntax::Source::new(&text, &src).known_to_be_utf8(known_utf8);
-                    let arena = robigo_syntax::Arena::new();
-                    let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
-                    match robigo_syntax::parser::Parser::new(&arena, source)
-                        .and_then(|p| p.with_stack_check(&stack_ok).program_n(limit))
-                    {
-                        Ok(exprs) if exprs.len() >= limit => {
-                            // If we stopped at `;` (not `\n`), only accept if `;` was an actual
-                            // statement-terminating token (not inside a `# ...;` comment).
-                            let terminated = src.ends_with(b"\n")
-                                || robigo_syntax::lexer::Lexer::new(source).lex().ok().is_some_and(|l| {
-                                    l.toks
-                                        .iter()
-                                        .rev()
-                                        .find(|t| !matches!(t.tok, robigo_syntax::lexer::Tok::Eof))
-                                        .is_some_and(|t| matches!(t.tok, robigo_syntax::lexer::Tok::Semi))
-                                });
-                            if terminated {
+                let tail = &src[expr_start..];
+                let text = robigo_syntax::lexable(tail);
+                let source = robigo_syntax::Source::new(&text, tail).known_to_be_utf8(known_utf8);
+                let arena = robigo_syntax::Arena::new();
+                let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
+                let rem = if limit == usize::MAX { usize::MAX } else { limit.saturating_sub(n_done) };
+                match robigo_syntax::parser::Parser::new(&arena, source)
+                    .and_then(|p| p.with_stack_check(&stack_ok).program_n(rem))
+                {
+                    Ok(exprs) => {
+                        // If we stopped at `;` (not `\n`), only accept if `;` was an actual
+                        // statement-terminating token (not inside a `# ...;` comment).
+                        let terminated = src.ends_with(b"\n")
+                            || robigo_syntax::lexer::Lexer::new(source).lex().ok().is_some_and(|l| {
+                                l.toks
+                                    .iter()
+                                    .rev()
+                                    .find(|t| !matches!(t.tok, robigo_syntax::lexer::Tok::Eof))
+                                    .is_some_and(|t| matches!(t.tok, robigo_syntax::lexer::Tok::Semi))
+                            });
+                        if terminated {
+                            n_done += exprs.len();
+                            expr_start = src.len();
+                            if n_done >= limit {
                                 break;
                             }
                         }
-                        Err(e) if !e.incomplete => break,
-                        _ => {}
                     }
+                    Err(e) if !e.incomplete => break,
+                    _ => {}
                 }
             }
             None => {
@@ -240,9 +254,10 @@ fn parse_conn_demand(
         given: 0,
         raw_len: 0,
         line_ends: None,
-        raw: Vec::new(),
+        raw: raw_all,
         snap: None,
         demand: true,
+        demand_raw_offsets: raw_offsets,
     });
     parse_text(cx, &src, known_utf8, num, srcname, srcfile, conn, out)
 }
@@ -261,6 +276,7 @@ struct ConnRead {
     raw: Vec<u8>,
     snap: Option<crate::connections::FileBuffSnap>,
     demand: bool,
+    demand_raw_offsets: Vec<usize>,
 }
 
 /// [`map_line_ends`]'s record of each byte of its result: `behind[i]`
@@ -461,9 +477,10 @@ fn parse_text(
     let give_back = |cx: &mut Cx, consumed: usize| -> RResult<bool> {
         match &conn {
             Some(c) if c.demand => {
-                if consumed < c.read {
-                    crate::connections::push_unread_bytes(cx, c.ifile, &src[consumed..c.read])?;
-                }
+                let unread_mapped = if consumed < c.read { &src[consumed..c.read] } else { &[] };
+                let unread_raw =
+                    if consumed < c.demand_raw_offsets.len() { &c.raw[c.demand_raw_offsets[consumed]..] } else { &[] };
+                crate::connections::push_unread_bytes(cx, c.ifile, unread_mapped, unread_raw)?;
                 Ok(true)
             }
             Some(c) => match c.rest(src, consumed) {
