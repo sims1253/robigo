@@ -26,6 +26,16 @@
 
 #![allow(unsafe_code)]
 
+// On WASI the libc crate's module and what it leaves out of wasi-libc.
+#[cfg(target_os = "wasi")]
+#[path = "clib/wasi_libc.rs"]
+mod libc;
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "wasi")]
+use std::os::wasi::ffi::OsStrExt;
+
 /// C's `struct tm` as GNU R reads it (with glibc's `tm_gmtoff` and
 /// `tm_zone`, `HAVE_TM_GMTOFF` and `HAVE_TM_ZONE`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,7 +66,7 @@ impl Tm {
         t.tm_wday = self.wday;
         t.tm_yday = self.yday;
         t.tm_isdst = self.isdst;
-        t.tm_gmtoff = self.gmtoff;
+        set_gmtoff(&mut t, self.gmtoff);
         t
     }
 
@@ -71,8 +81,39 @@ impl Tm {
             wday: t.tm_wday,
             yday: t.tm_yday,
             isdst: t.tm_isdst,
-            gmtoff: t.tm_gmtoff,
+            gmtoff: gmtoff(t),
         }
+    }
+}
+
+/// `tm_gmtoff` (wasi-libc's `__tm_gmtoff`, an `int`: offsets fit).
+fn gmtoff(t: &libc::tm) -> i64 {
+    #[cfg(not(target_os = "wasi"))]
+    return t.tm_gmtoff;
+    #[cfg(target_os = "wasi")]
+    return t.__tm_gmtoff as i64;
+}
+
+fn set_gmtoff(t: &mut libc::tm, off: i64) {
+    #[cfg(not(target_os = "wasi"))]
+    {
+        t.tm_gmtoff = off;
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        t.__tm_gmtoff = off as libc::c_int;
+    }
+}
+
+/// `tm_zone` set (wasi-libc's `__tm_zone`).
+fn set_zone(t: &mut libc::tm, zone: *const libc::c_char) {
+    #[cfg(not(target_os = "wasi"))]
+    {
+        t.tm_zone = zone;
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        t.__tm_zone = zone;
     }
 }
 
@@ -85,6 +126,11 @@ pub fn time_now() -> i64 {
 /// `localtime_r(&t, &tm)`: `None` when the C library fails (a year that
 /// does not fit).
 pub fn localtime(t: i64) -> Option<Tm> {
+    // (wasi-libc converts in UTC whatever TZ says)
+    #[cfg(target_os = "wasi")]
+    if !wasi_zone_is_utc(std::env::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
+        return None;
+    }
     // localtime_r reads the zone glibc last loaded and writes tzname, so
     // under ENV exclusive, in the process's zone: no other thread's session
     // between its set and its reset
@@ -123,6 +169,7 @@ pub fn gmtime(t: i64) -> Option<Tm> {
 }
 
 unsafe extern "C" {
+    #[cfg(not(target_os = "wasi"))]
     fn wcstod_l(nptr: *const libc::wchar_t, endptr: *mut *mut libc::wchar_t, loc: libc::locale_t) -> f64;
     fn wctype_l(property: *const libc::c_char, loc: libc::locale_t) -> libc::c_ulong;
     fn iswctype_l(wc: libc::c_uint, desc: libc::c_ulong, loc: libc::locale_t) -> libc::c_int;
@@ -212,6 +259,7 @@ impl Drop for ThreadLocale {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// `wcstod(s, &end)` in a UTF-8 locale (white space as `iswspace` reads it
 /// there; `.` the decimal point) of the wide characters `s` (a NUL is
 /// appended): the number and how many of `s` it read. `None` when the C
@@ -231,6 +279,7 @@ pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
     Some((v, used.min(s.len())))
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The home directory in the password database of `user` (`getpwnam`), or
 /// of the process's user (`getpwuid(getuid())`) for `None`; `None` when
 /// there is no such entry. (The reentrant lookups, with the buffer grown
@@ -268,6 +317,7 @@ pub fn passwd_home(user: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The user name of `uid` in the password database (`getpwuid(uid)->
 /// pw_name`), `None` when there is no such entry (the reentrant lookup,
 /// its buffer grown on `ERANGE`).
@@ -296,6 +346,7 @@ pub fn passwd_name(uid: u32) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The group name of `gid` in the group database (`getgrgid(gid)->
 /// gr_name`), `None` when there is no such entry (the reentrant lookup,
 /// its buffer grown on `ERANGE`).
@@ -339,6 +390,7 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The name of the user logged in on the process's controlling terminal
 /// (`getlogin()`, here its reentrant `getlogin_r`, which glibc's `getlogin`
 /// calls), `None` when there is none.
@@ -365,6 +417,7 @@ pub fn login_name() -> Option<Vec<u8>> {
 }
 
 // (POSIX's, in glibc's libc; the libc crate does not declare it)
+#[cfg(not(target_os = "wasi"))]
 unsafe extern "C" {
     fn getlogin_r(name: *mut libc::c_char, size: libc::size_t) -> libc::c_int;
 }
@@ -378,6 +431,7 @@ pub enum Ready {
     Input,
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// Wait until `fd` has input (or its end, or an error) to read, as
 /// `R_checkActivityEx` waits with `select` on the console, unless `pending`
 /// says there is an interrupt to take ([`Ready`]). `pending` runs with
@@ -440,12 +494,14 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
     if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(r as usize) }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The process's real user id (`getuid()`).
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The process's effective user id (`geteuid()`).
 pub fn euid() -> u32 {
     // SAFETY: as for getuid.
@@ -544,8 +600,10 @@ impl Drop for Glob {
 
 /// Serializes the non-procfs `umask(0); umask(um)` fallback and `umask_set`
 /// so two concurrent callers can never leave the process umask at 0.
+#[cfg(not(target_os = "wasi"))]
 static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(not(target_os = "wasi"))]
 /// The process's file mode creation mask, read from `/proc/self/status`
 /// (`Umask:`, parsed as raw bytes so non-UTF-8 process names cannot fail)
 /// without mutating the process mask; falls back to `umask(0); umask(um)`
@@ -569,6 +627,7 @@ pub fn umask_get() -> u32 {
     um as u32
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// Set the process's file mode creation mask (`umask(mode)`), returning the
 /// previous mask.
 // R: platform.c:do_sysumask
@@ -629,10 +688,14 @@ pub fn utimensat(path: &[u8], sec: i64, nsec: i64) -> bool {
 }
 
 /// POSIX signals for `system(..., timeout = ...)` (`unix/sys-unix.c`).
+#[cfg(not(target_os = "wasi"))]
 pub const SIGINT: i32 = libc::SIGINT;
+#[cfg(not(target_os = "wasi"))]
 pub const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(not(target_os = "wasi"))]
 pub const SIGKILL: i32 = libc::SIGKILL;
 
+#[cfg(not(target_os = "wasi"))]
 /// Send `sig` (plus `SIGCONT` when `sig != SIGKILL`) to `pid` and its process
 /// group `-pid`, matching `unix/sys-unix.c:timeout_handler`.
 // R: unix/sys-unix.c:timeout_handler
@@ -676,21 +739,15 @@ pub fn poll_readable(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) {
 }
 
 /// `getrusage(RUSAGE_SELF)` and `getrusage(RUSAGE_CHILDREN)` in seconds
-/// rounded to milliseconds, as `R_getProcTime` computes them.
+/// rounded to milliseconds, as `R_getProcTime` computes them
+/// (robigo-heap's [`robigo_heap::cpu_times`], which has the WASI arm).
 // R: unix/sys-unix.c:R_getProcTime
 pub fn getrusage_times() -> (f64, f64, f64, f64) {
     if cfg!(miri) {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let to_sec = |tv: libc::timeval| tv.tv_sec as f64 + 1e-3 * (tv.tv_usec / 1000) as f64;
-    // SAFETY: zeroed rusage structs are valid out-arguments for getrusage.
-    unsafe {
-        let mut self_ru: libc::rusage = std::mem::zeroed();
-        let mut child_ru: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut self_ru);
-        libc::getrusage(libc::RUSAGE_CHILDREN, &mut child_ru);
-        (to_sec(self_ru.ru_utime), to_sec(self_ru.ru_stime), to_sec(child_ru.ru_utime), to_sec(child_ru.ru_stime))
-    }
+    let [u, s, cu, cs] = robigo_heap::cpu_times();
+    (u, s, cu, cs)
 }
 
 /// The 18 fields of C's `struct lconv` that `Sys.localeconv()` returns.
@@ -809,7 +866,7 @@ pub fn localeconv_for(numeric: &[u8], monetary: &[u8]) -> LocaleConv {
 // `__ctype_get_mb_cur_max`), the environment writer below is for Linux
 // with glibc: its soundness rests on glibc's `getenv` (MIN_GLIBC), so
 // another C library must not build it silently.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "wasi")))]
 compile_error!(
     "robigo-rtcore's clib is for Linux with glibc (the environment writer relies on glibc's getenv); a port to another C library starts here"
 );
@@ -893,7 +950,7 @@ pub fn with_env_shared<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// [`ENV`]'s address, for a fork test's report of a hung child.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn env_lock_addr() -> *const () {
     (&raw const ENV).cast()
 }
@@ -915,7 +972,7 @@ pub(crate) fn env_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
 }
 
 /// [`ENV`] shared, held by a test as a reader in a C call would hold it.
-#[cfg(all(test, not(miri)))]
+#[cfg(all(test, not(miri), not(target_family = "wasm")))]
 pub(crate) fn env_read_for_test() -> std::sync::RwLockReadGuard<'static, ()> {
     env_read()
 }
@@ -948,6 +1005,7 @@ fn parse_glibc_version(v: &[u8]) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The running C library's version string (`gnu_get_libc_version`), read once.
 pub fn glibc_version_str() -> &'static str {
     unsafe extern "C" {
@@ -1112,6 +1170,7 @@ fn assert_env_not_held() {
     );
 }
 
+#[cfg(not(target_os = "wasi"))]
 unsafe extern "C" {
     /// glibc's `tzset(3)`: the time zone read again from `TZ`.
     fn tzset();
@@ -1170,9 +1229,9 @@ fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc
     let f = std::ffi::CString::new(fmt).unwrap_or_default();
     let z = zone.map(|z| std::ffi::CString::new(z).unwrap_or_default());
     let mut c = tm.to_c();
-    c.tm_zone = z.as_ref().map_or(std::ptr::null(), |z| z.as_ptr());
+    set_zone(&mut c, z.as_ref().map_or(std::ptr::null(), |z| z.as_ptr()));
     if mktime_first {
-        c.tm_gmtoff = 0;
+        set_gmtoff(&mut c, 0);
         // SAFETY: a valid tm, written by mktime (tm_zone then points at
         // glibc's own static name); the time zone is held by the caller.
         unsafe { libc::mktime(&mut c) };
@@ -1227,6 +1286,9 @@ pub enum TzError {
     /// must report rather than carry on as if the call had ended as GNU R's
     /// does.
     NotRestored(EnvWriteRefused),
+    /// The C library has no time zone data to convert in this zone (on
+    /// WASI, whose C library knows UTC only: [`with_tz`] refuses any other).
+    NoZoneData,
 }
 
 impl TzSession {
@@ -1239,7 +1301,7 @@ impl TzSession {
         // holds. Its entries are NUL-terminated names glibc keeps for the
         // process (never freed or rewritten).
         unsafe {
-            let cur = std::ptr::addr_of!(tzname).read();
+            let cur = current_tzname();
             if cur == self.ptrs {
                 return;
             }
@@ -1252,6 +1314,14 @@ impl TzSession {
             self.ptrs = cur;
         }
     }
+}
+
+/// glibc's `tzname` now. The caller holds [`ENV`] exclusive.
+#[cfg(not(target_os = "wasi"))]
+unsafe fn current_tzname() -> [*const libc::c_char; 2] {
+    // SAFETY: the caller holds ENV exclusive: no tzset or conversion of
+    // robigo's writes tzname meanwhile.
+    unsafe { std::ptr::addr_of!(tzname).read() }
 }
 
 /// The thread holding [`ENV`] exclusive through an [`EnvExclusive`] (its
@@ -1298,7 +1368,7 @@ pub(crate) static TZ_SESSION_WAITS: std::sync::atomic::AtomicUsize = std::sync::
 /// only inside the condition variable's wait, with the owner unchanged, so
 /// a waiter that took the session instead of waiting shows here (the fork
 /// tests' check, after [`TZ_SESSION_WAITS`] grew).
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn tz_session_still_mine() -> bool {
     let _g = TZ_SESSION_WAIT.lock().unwrap_or_else(|e| e.into_inner());
     TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst) == this_thread_id()
@@ -1382,8 +1452,7 @@ fn in_process_zone<G, R>(lock: fn() -> G, f: impl FnOnce() -> R) -> R {
 /// process's id, to tell the child in [`tz_session_fork_release`].
 pub(crate) fn tz_session_fork_take() -> (std::sync::MutexGuard<'static, ()>, libc::pid_t) {
     let g = TZ_SESSION_WAIT.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: no arguments; the calling process's id.
-    (g, unsafe { libc::getpid() })
+    (g, process_id())
 }
 
 /// The fork handlers' `parent` and `child`: in the child, a session held by
@@ -1391,8 +1460,7 @@ pub(crate) fn tz_session_fork_take() -> (std::sync::MutexGuard<'static, ()>, lib
 /// child; the forking thread's own stays, its depth with it). The child
 /// keeps the environment as it was, `TZ` that session's included.
 pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, parent: libc::pid_t) {
-    // SAFETY: no arguments; the calling process's id.
-    if unsafe { libc::getpid() } != parent {
+    if process_id() != parent {
         let me = this_thread_id();
         if TZ_SESSION_OWNER.load(std::sync::atomic::Ordering::SeqCst) != me {
             TZ_SESSION_DEPTH.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1400,6 +1468,16 @@ pub(crate) fn tz_session_fork_release(g: std::sync::MutexGuard<'static, ()>, par
         }
     }
     drop(g);
+}
+
+/// The calling process's id (`getpid`). WASI has no `getpid` (only an
+/// emulation library) and no `fork`, whose handlers alone ask: 0.
+fn process_id() -> libc::pid_t {
+    #[cfg(not(target_os = "wasi"))]
+    // SAFETY: no arguments; the calling process's id.
+    return unsafe { libc::getpid() };
+    #[cfg(target_os = "wasi")]
+    return 0;
 }
 
 /// The calling thread's id (`pthread_self`; never 0 on glibc).
@@ -1501,6 +1579,10 @@ pub fn with_tz<R>(
         if old.as_ref().is_some_and(|p| p.len() > 1000) {
             return Err(TzError::TooLong);
         }
+        #[cfg(target_os = "wasi")]
+        if !wasi_zone_is_utc(if tz.is_empty() { old.as_deref() } else { Some(tz) }) {
+            return Err(TzError::NoZoneData);
+        }
         let mut sess = TzSession { names: [Vec::new(), Vec::new()], ptrs: [std::ptr::null(); 2], set_failed: false };
         let mut settz = false;
         // (setenv of TZ=UTC does not fail)
@@ -1582,7 +1664,6 @@ impl TzSession {
 impl<'a> EnvWriter<'a> {
     /// `getenv(name)`, read while this writer holds the environment.
     pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
-        use std::os::unix::ffi::OsStrExt;
         if name.contains(&0) || name.contains(&b'=') || name.is_empty() {
             return None;
         }
@@ -1655,7 +1736,6 @@ impl EnvWriter<'_> {
     /// `getenv(name) != NULL`: whether the environment has `name`, read
     /// while this writer holds it still.
     pub fn has(&self, name: &[u8]) -> bool {
-        use std::os::unix::ffi::OsStrExt;
         !name.contains(&0) && std::env::var_os(std::ffi::OsStr::from_bytes(name)).is_some()
     }
 }
@@ -1680,13 +1760,16 @@ pub struct EnvLocale {
 
 /// The C library's locale category numbers (`LocaleNames` takes them).
 pub mod category {
-    pub use libc::{
-        LC_ALL, LC_COLLATE, LC_CTYPE, LC_MEASUREMENT, LC_MESSAGES, LC_MONETARY, LC_NUMERIC, LC_PAPER, LC_TIME, c_int,
-    };
+    pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MESSAGES, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
+    /// glibc's, which GNU R's `Sys.setlocale` takes when the C library has
+    /// them (`#ifdef LC_PAPER`); wasi-libc (musl) has neither.
+    #[cfg(not(target_os = "wasi"))]
+    pub use libc::{LC_MEASUREMENT, LC_PAPER};
 }
 
 /// The C library's category numbers (glibc's `__LC_LAST` of them, `LC_ALL`
 /// among them) and names, in its order.
+#[cfg(not(target_os = "wasi"))]
 const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_CTYPE, "LC_CTYPE"),
     (libc::LC_NUMERIC, "LC_NUMERIC"),
@@ -1701,6 +1784,18 @@ const CATEGORIES: [(libc::c_int, &str); 13] = [
     (libc::LC_TELEPHONE, "LC_TELEPHONE"),
     (libc::LC_MEASUREMENT, "LC_MEASUREMENT"),
     (libc::LC_IDENTIFICATION, "LC_IDENTIFICATION"),
+];
+
+/// wasi-libc's (musl's) categories: C's six and `LC_ALL`.
+#[cfg(target_os = "wasi")]
+const CATEGORIES: [(libc::c_int, &str); 7] = [
+    (libc::LC_CTYPE, "LC_CTYPE"),
+    (libc::LC_NUMERIC, "LC_NUMERIC"),
+    (libc::LC_TIME, "LC_TIME"),
+    (libc::LC_COLLATE, "LC_COLLATE"),
+    (libc::LC_MONETARY, "LC_MONETARY"),
+    (libc::LC_MESSAGES, "LC_MESSAGES"),
+    (libc::LC_ALL, "LC_ALL"),
 ];
 
 /// The locale's name per category, as the C library's `setlocale` keeps
@@ -1727,7 +1822,9 @@ impl Default for LocaleNames {
 }
 
 /// The categories GNU R's startup sets from the environment, in its
-/// order (main.c's `setlocale(<category>, "")` calls).
+/// order (main.c's `setlocale(<category>, "")` calls; `LC_PAPER` and
+/// `LC_MEASUREMENT` where the C library has them).
+#[cfg(not(target_os = "wasi"))]
 const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 7] = [
     ("LC_CTYPE", libc::LC_CTYPE, libc::LC_CTYPE_MASK),
     ("LC_COLLATE", libc::LC_COLLATE, libc::LC_COLLATE_MASK),
@@ -1736,6 +1833,15 @@ const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 7] = [
     ("LC_MONETARY", libc::LC_MONETARY, libc::LC_MONETARY_MASK),
     ("LC_PAPER", libc::LC_PAPER, libc::LC_PAPER_MASK),
     ("LC_MEASUREMENT", libc::LC_MEASUREMENT, libc::LC_MEASUREMENT_MASK),
+];
+
+#[cfg(target_os = "wasi")]
+const STARTUP_CATEGORIES: [(&str, libc::c_int, libc::c_int); 5] = [
+    ("LC_CTYPE", libc::LC_CTYPE, libc::LC_CTYPE_MASK),
+    ("LC_COLLATE", libc::LC_COLLATE, libc::LC_COLLATE_MASK),
+    ("LC_TIME", libc::LC_TIME, libc::LC_TIME_MASK),
+    ("LC_MESSAGES", libc::LC_MESSAGES, libc::LC_MESSAGES_MASK),
+    ("LC_MONETARY", libc::LC_MONETARY, libc::LC_MONETARY_MASK),
 ];
 
 /// glibc's `_NL_LOCALE_NAME(category)`: the `nl_langinfo` item of a
@@ -2021,10 +2127,12 @@ impl Drop for Iconv {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 unsafe extern "C" {
     fn bindtextdomain(domainname: *const libc::c_char, dirname: *const libc::c_char) -> *mut libc::c_char;
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// The C library's default directory of message catalogues
 /// (`_nl_default_dirname`): what `bindtextdomain(domain, NULL)` gives for a
 /// domain nothing has bound (glibc: `LOCALEDIR`, e.g. "/usr/share/locale");
@@ -2070,15 +2178,26 @@ pub fn remove_temp_dir(dir: &[u8]) {
 /// does not.)
 // R: platform.c:R_CleanTempDir
 fn remove_tree(dir: &[u8]) {
-    use std::os::unix::ffi::OsStrExt;
     r_unlink(std::path::Path::new(std::ffi::OsStr::from_bytes(dir)), true, true);
+}
+
+/// `chmod(path, mode | bits)` of `path`, whose `lstat` is `m`, its failure
+/// ignored (`R_unlink`'s `force`). WASI's files have no permission bits:
+/// nothing to add.
+fn add_mode(path: &std::path::Path, m: &std::fs::Metadata, bits: u32) {
+    #[cfg(not(target_os = "wasi"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(m.permissions().mode() | bits));
+    }
+    #[cfg(target_os = "wasi")]
+    let _ = (path, m, bits);
 }
 
 /// `R_unlink(name, recursive, force)`: the number of entries it could not
 /// remove (0 also when `name` did not exist).
 // R: platform.c:R_unlink
 pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
-    use std::os::unix::fs::PermissionsExt;
     if name.as_os_str() == "." || name.as_os_str() == ".." {
         return 0;
     }
@@ -2087,7 +2206,7 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
     if let Ok(m) = &md
         && force
     {
-        let _ = std::fs::set_permissions(name, std::fs::Permissions::from_mode(m.permissions().mode() | 0o200));
+        add_mode(name, m, 0o200);
     }
     if let Ok(m) = &md
         && recursive
@@ -2101,15 +2220,13 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
                     match std::fs::symlink_metadata(&p) {
                         Ok(sm) if sm.file_type().is_dir() => {
                             if force {
-                                let mode = sm.permissions().mode() | 0o300;
-                                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
+                                add_mode(&p, &sm, 0o300);
                             }
                             ans += r_unlink(&p, recursive, force);
                         }
                         sm => {
                             if force && let Ok(sm) = sm {
-                                let mode = sm.permissions().mode() | 0o200;
-                                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
+                                add_mode(&p, &sm, 0o200);
                             }
                             ans += std::fs::remove_file(&p).is_err() as usize;
                         }
@@ -2131,7 +2248,6 @@ pub fn r_unlink(name: &std::path::Path, recursive: bool, force: bool) -> usize {
 /// (`stat`, then `access(path, W_OK)`); false for None.
 // R: sysutils.c:R_isWriteableDir
 pub fn is_writeable_dir(path: Option<&[u8]>) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     let Some(p) = path else { return false };
     let Ok(m) = std::fs::metadata(std::ffi::OsStr::from_bytes(p)) else { return false };
     if !m.is_dir() {
@@ -2199,6 +2315,7 @@ pub fn close_file(f: std::fs::File) -> std::io::Result<()> {
     if unsafe { libc::close(fd) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+#[cfg(not(target_os = "wasi"))]
 /// `mkdtemp(template)`: the directory made from `template` (its trailing
 /// `XXXXXX` replaced), or None when it could not be.
 pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
@@ -2253,6 +2370,194 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
     unsafe { iswctype_l(wc, desc, loc) }
 }
 
+// WASI (wasi-libc): what its C library does not have. It has no password or
+// group database, no user ids, no `umask`, no signals, no processes to
+// signal, no `mkdtemp`, no libintl and no time zones but UTC; each arm says
+// what GNU R built without the feature does, or answers as that C library
+// would.
+
+/// The zone `TZ` names (None: unset) is UTC to wasi-libc, the only zone it
+/// converts in: unset or empty (no system zone: UTC), or "UTC".
+#[cfg(target_os = "wasi")]
+fn wasi_zone_is_utc(tz: Option<&[u8]>) -> bool {
+    matches!(tz, None | Some(b"" | b"UTC"))
+}
+
+/// WASI has no `tzset`: wasi-libc's zone is UTC whatever `TZ` says
+/// ([`wasi_zone_is_utc`] keeps every conversion to UTC).
+#[cfg(target_os = "wasi")]
+unsafe fn tzset() {}
+
+/// UTC's `tzname`, the only zone wasi-libc has (static names, so the same
+/// pointers each time).
+#[cfg(target_os = "wasi")]
+unsafe fn current_tzname() -> [*const libc::c_char; 2] {
+    [c"UTC".as_ptr(), c"UTC".as_ptr()]
+}
+
+/// WASI has no password database: no entry (`R_ExpandFileName_unix` then
+/// keeps `~` as it is, as GNU R does when `getpwnam` finds none).
+#[cfg(target_os = "wasi")]
+pub fn passwd_home(_user: Option<&[u8]>) -> Option<Vec<u8>> {
+    None
+}
+
+/// WASI has no password database: no entry ("unknown" in `Sys.info()`, as
+/// GNU R built without `getpwuid`).
+#[cfg(target_os = "wasi")]
+pub fn passwd_name(_uid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// WASI has no group database: no entry.
+#[cfg(target_os = "wasi")]
+pub fn group_name(_gid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// WASI has no login name.
+#[cfg(target_os = "wasi")]
+pub fn login_name() -> Option<Vec<u8>> {
+    None
+}
+
+/// WASI has no user ids: `(uid_t)-1`, POSIX's "no user", which no database
+/// entry has ([`passwd_name`] has none on WASI anyway).
+#[cfg(target_os = "wasi")]
+pub fn uid() -> u32 {
+    u32::MAX
+}
+
+/// See [`uid`].
+#[cfg(target_os = "wasi")]
+pub fn euid() -> u32 {
+    u32::MAX
+}
+
+/// Whether the C library has `umask` (GNU R's `HAVE_UMASK`): not on WASI,
+/// whose files have no permission bits. Without it `Sys.umask` warns
+/// "insufficient OS support on this platform" and gives 0, and `Sys.chmod`
+/// masks with 0 (platform.c).
+pub const HAVE_UMASK: bool = cfg!(not(target_os = "wasi"));
+
+/// No `umask` on WASI ([`HAVE_UMASK`]): 0, GNU R's value without it.
+#[cfg(target_os = "wasi")]
+pub fn umask_get() -> u32 {
+    0
+}
+
+/// No `umask` on WASI ([`HAVE_UMASK`]): nothing set, 0 returned.
+#[cfg(target_os = "wasi")]
+pub fn umask_set(_mode: u32) -> u32 {
+    0
+}
+
+/// POSIX's signal numbers, which wasi-libc's headers define too (its
+/// `wasi-emulated-signal`), for [`signal_pg`]'s callers.
+#[cfg(target_os = "wasi")]
+pub const SIGINT: i32 = 2;
+#[cfg(target_os = "wasi")]
+pub const SIGTERM: i32 = 15;
+#[cfg(target_os = "wasi")]
+pub const SIGKILL: i32 = 9;
+
+/// WASI starts no processes, so there is none to signal: nothing done.
+#[cfg(target_os = "wasi")]
+pub fn signal_pg(_pid: i32, _sig: i32) {}
+
+/// [`wait_readable_or`] without signals: WASI delivers none, so no SIGINT
+/// can arrive during the wait; `pending` is asked before it.
+#[cfg(target_os = "wasi")]
+pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::Result<Ready> {
+    if pending() {
+        return Ok(Ready::Interrupt);
+    }
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: one valid pollfd, its count 1, no timeout.
+        if unsafe { libc::poll(&mut p, 1, -1) } >= 0 {
+            return Ok(Ready::Input);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// `mkdtemp(template)` as musl's (wasi-libc has none): the trailing
+/// `XXXXXX` replaced by six letters and digits, the directory made (0700),
+/// tried again on `EEXIST`, up to 100 times.
+// (musl: src/misc/mkdtemp.c, src/temp/__randname.c)
+#[cfg(target_os = "wasi")]
+pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
+    let n = template.len();
+    if n < 6 || &template[n - 6..] != b"XXXXXX" || template.contains(&0) {
+        set_errno(libc::EINVAL);
+        return None;
+    }
+    let mut buf = template.to_vec();
+    for _ in 0..100 {
+        // musl's __randname: the clock's seconds and nanoseconds (and the
+        // thread's id times 65537: one thread, 0), then six of 'A'..'P'
+        // and 'a'..'p'
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime writes the timespec it is given.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        let mut r = (ts.tv_sec as u64).wrapping_add(ts.tv_nsec as u64);
+        for b in &mut buf[n - 6..] {
+            *b = b'A' + (r & 15) as u8 + (r & 16) as u8 * 2;
+            r >>= 5;
+        }
+        match std::fs::create_dir(std::ffi::OsStr::from_bytes(&buf)) {
+            Ok(()) => return Some(buf),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                set_errno(e.raw_os_error().unwrap_or(libc::EIO));
+                return None;
+            }
+        }
+    }
+    set_errno(libc::EEXIST);
+    None
+}
+
+/// WASI has no libintl: no default message directory.
+#[cfg(target_os = "wasi")]
+pub fn default_textdomain_dir() -> Option<Vec<u8>> {
+    None
+}
+
+/// wasi-libc's C library, for [`MIN_GLIBC`]'s callers: no glibc (the
+/// environment writer's soundness there is the single thread's, not
+/// `getenv`'s).
+#[cfg(target_os = "wasi")]
+pub fn glibc_version_str() -> &'static str {
+    ""
+}
+
+/// [`wcstod_of`] with the thread's locale switched (wasi-libc has no
+/// `wcstod_l`; it reads the thread's locale, `C.UTF-8` for the call).
+#[cfg(target_os = "wasi")]
+pub fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
+    let _this = ThreadLocale::switch(c_utf8()?)?;
+    let mut buf: Vec<libc::wchar_t> = Vec::with_capacity(s.len() + 1);
+    buf.extend(s.iter().map(|&c| c as libc::wchar_t));
+    buf.push(0);
+    let mut end: *mut libc::wchar_t = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated wide string, alive for the call; `end` is set
+    // to a position inside it.
+    let v = unsafe { wcstod(buf.as_ptr(), &mut end) };
+    // SAFETY: `end` points into `buf` (at its start when nothing was read).
+    let used = unsafe { end.offset_from(buf.as_ptr()) } as usize;
+    Some((v, used.min(s.len())))
+}
+
+#[cfg(target_os = "wasi")]
+unsafe extern "C" {
+    fn wcstod(nptr: *const libc::wchar_t, endptr: *mut *mut libc::wchar_t) -> f64;
+}
+
 #[cfg(test)]
 mod tests {
     /// `with_env_shared` holds ENV shared for its whole call: a writer
@@ -2271,6 +2576,7 @@ mod tests {
     /// otherwise waits for input, checking again after a signal.
     #[test]
     #[cfg_attr(miri, ignore)] // (ppoll and the signal mask are not Miri's)
+    #[cfg(not(target_os = "wasi"))] // (no signals, no threads)
     fn wait_readable_or_checks_before_it_waits() {
         use std::os::fd::{FromRawFd, OwnedFd};
         let mut fds = [0; 2];

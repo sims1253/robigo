@@ -1640,7 +1640,7 @@ static LIVE_ISOLATES: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 /// [`LIVE_ISOLATES`] locked (a panic while it was held left a count that
 /// is still right: nothing panics between its reads and writes).
 /// [`LIVE_ISOLATES`]' address, for a fork test's report of a hung child.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn live_isolates_addr() -> *const () {
     (&raw const LIVE_ISOLATES).cast()
 }

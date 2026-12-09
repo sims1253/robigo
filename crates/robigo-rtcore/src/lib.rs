@@ -262,7 +262,8 @@ mod vstack;
 // R1b: collection points and in-place writes
 mod collect;
 mod edit;
-#[cfg(all(test, not(miri)))]
+// (WASI has no fork)
+#[cfg(all(test, not(miri), not(target_family = "wasm")))]
 mod fork_tests;
 #[cfg(all(test, not(miri)))]
 mod freeze_tests;
@@ -331,8 +332,9 @@ const _: () = {
     // exit carries too
     assert!(size_of::<ContextId>() == WORD);
     assert!(size_of::<RResult<ContextId>>() == WORD);
-    assert!(size_of::<Landing>() == 16);
+    assert!(size_of::<Landing>() == 2 * WORD);
     assert!(size_of::<RResult<bool>>() == 1);
     assert!(size_of::<RResult<i32>>() == 8);
-    assert!(size_of::<Result<(), Left>>() == 16);
+    // (an ExitInfo: its kind and mask in 8 bytes, its target a word)
+    assert!(size_of::<Result<(), Left>>() == 8 + WORD);
 };

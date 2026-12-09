@@ -4190,10 +4190,12 @@ impl Cx {
 mod loc_tests {
     use super::*;
 
-    /// A 16-byte aligned owner address below 2^48, never read.
+    /// A 16-byte aligned owner address below 2^48 (2^32 on a 32-bit
+    /// target), never read.
     fn owner() -> Sexp {
+        const ADDR: usize = if usize::BITS == 64 { 0x7ff1_2345_6780_u64 as usize } else { 0x7ff1_2340 };
         // SAFETY: never read through: the tests encode and decode it only.
-        unsafe { Sexp::from_word(std::ptr::without_provenance_mut(0x7ff1_2345_6780)) }
+        unsafe { Sexp::from_word(std::ptr::without_provenance_mut(ADDR)) }
     }
 
     /// Every slot index below [`MAX_SLOTS`] comes back from its location,

@@ -48,7 +48,7 @@ pub(crate) unsafe fn protect(_base: usize, _len: usize, _access: Access) {}
 /// millisecond: user, system, children's user, children's system.
 // R: sys-unix.c:R_getProcTime (HAVE_GETRUSAGE)
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn cpu_times() -> [f64; 4] {
+pub fn cpu_times() -> [f64; 4] {
     let ms = |t: libc::timeval| t.tv_sec as f64 + 1e-3 * (t.tv_usec / 1000) as f64;
     // SAFETY: getrusage writes the struct it is given.
     let (me, ch) = unsafe {
@@ -70,7 +70,7 @@ pub(crate) fn cpu_times() -> [f64; 4] {
 /// so `clk_tck` is 1e9.
 // R: sys-unix.c:R_getProcTime (no HAVE_GETRUSAGE)
 #[cfg(target_family = "wasm")]
-pub(crate) fn cpu_times() -> [f64; 4] {
+pub fn cpu_times() -> [f64; 4] {
     #[link(wasm_import_module = "wasi_snapshot_preview1")]
     unsafe extern "C" {
         /// WASI preview 1's `clock_time_get`: an errno, the time through

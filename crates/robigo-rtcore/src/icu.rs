@@ -9,7 +9,7 @@
 #![allow(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::sync::{Mutex, OnceLock};
 
 type UErrorCode = i32;
@@ -86,6 +86,7 @@ fn cached() -> &'static [Option<u32>] {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 const CACHE_FLAGS: Option<i32> = if cfg!(not(all(target_os = "linux", target_env = "gnu"))) {
     None
 } else if cfg!(target_arch = "x86_64") {
@@ -183,13 +184,13 @@ fn load() -> Option<Lib> {
             };
             macro_rules! sym {
                 ($n:literal) => {{
-                    let p: *mut c_void = sym($n);
+                    let p: *mut std::ffi::c_void = sym($n);
                     if p.is_null() {
                         libc::dlclose(h);
                         continue;
                     }
                     #[allow(clippy::missing_transmute_annotations)]
-                    std::mem::transmute::<*mut c_void, _>(p)
+                    std::mem::transmute::<*mut std::ffi::c_void, _>(p)
                 }};
             }
             return Some(Lib {
