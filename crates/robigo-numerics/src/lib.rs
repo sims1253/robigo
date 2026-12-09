@@ -48,6 +48,7 @@ pub mod polygamma;
 pub mod rand;
 pub mod rng;
 pub mod signrank;
+pub mod sse;
 pub mod tdist;
 pub mod toms708;
 pub mod tukey;

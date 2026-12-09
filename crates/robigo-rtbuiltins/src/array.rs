@@ -1449,29 +1449,32 @@ fn cmay_have_nan_or_inf(x: &[Rcomplex]) -> bool {
 // R: array.c:simple_cmatprod, simple_ccrossprod, simple_tccrossprod
 #[inline]
 fn cmul_matprod(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
-    let re = a.r * b.r - a.i * b.i;
-    let im = a.r * b.i + a.i * b.r;
+    // (the hardware's NaNs on x86-64, x86-64's elsewhere: robigo_numerics::sse)
+    use robigo_numerics::sse::{hw_add, hw_mul, hw_sub};
+    let re = hw_sub(hw_mul(a.r, b.r), hw_mul(a.i, b.i));
+    let im = hw_add(hw_mul(a.r, b.i), hw_mul(a.i, b.r));
     if re.is_nan() && im.is_nan() { cmul_matprod_nonfinite(a, b, reverse) } else { Rcomplex { r: re, i: im } }
 }
 
 #[cold]
 #[inline(never)]
 fn cmul_matprod_nonfinite(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
+    use robigo_numerics::sse::{hw_add, hw_mul, hw_sub};
     let (mut ar, mut ai, mut br, mut bi) = (a.r, a.i, b.r, b.i);
-    let products = [ar * br, ai * bi, ar * bi, ai * br];
-    let mut result = Rcomplex { r: products[0] - products[1], i: products[2] + products[3] };
+    let products = [hw_mul(ar, br), hw_mul(ai, bi), hw_mul(ar, bi), hw_mul(ai, br)];
+    let mut result = Rcomplex { r: hw_sub(products[0], products[1]), i: hw_add(products[2], products[3]) };
     if result.r.is_nan() && result.i.is_nan() {
         if reverse {
             std::mem::swap(&mut ar, &mut br);
             std::mem::swap(&mut ai, &mut bi);
         }
         let mul_b = |x: f64, y: f64| {
-            if y.is_nan() { f64::from_bits(y.to_bits() | (1_u64 << 51)) } else { x * y }
+            if y.is_nan() { f64::from_bits(y.to_bits() | (1_u64 << 51)) } else { hw_mul(x, y) }
         };
         let ac = mul_b(ar, br);
         let bc = mul_b(ai, br);
-        result.r = if ac.is_nan() { ac } else { ac - mul_b(ai, bi) };
-        result.i = if bc.is_nan() { bc } else { bc + mul_b(bi, ar) };
+        result.r = if ac.is_nan() { ac } else { hw_sub(ac, mul_b(ai, bi)) };
+        result.i = if bc.is_nan() { bc } else { hw_add(bc, mul_b(bi, ar)) };
         let mut recover = false;
         let normalize = |v: f64| (if v.is_infinite() { 1.0_f64 } else { 0.0_f64 }).copysign(v);
         let zero_nan = |v: f64| if v.is_nan() { 0.0_f64.copysign(v) } else { v };
@@ -1497,7 +1500,10 @@ fn cmul_matprod_nonfinite(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
             recover = true;
         }
         if recover {
-            result = Rcomplex { r: f64::INFINITY * (ar * br - ai * bi), i: f64::INFINITY * (ar * bi + ai * br) };
+            result = Rcomplex {
+                r: hw_mul(f64::INFINITY, hw_sub(hw_mul(ar, br), hw_mul(ai, bi))),
+                i: hw_mul(f64::INFINITY, hw_add(hw_mul(ar, bi), hw_mul(ai, br))),
+            };
         }
     }
     result

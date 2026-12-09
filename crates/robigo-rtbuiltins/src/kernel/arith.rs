@@ -121,7 +121,7 @@ pub fn int_times(x: i32, y: i32, naflag: &mut bool) -> i32 {
 // R: arithmetic.c:R_integer_divide
 #[inline(always)]
 pub fn int_divide(x: i32, y: i32) -> f64 {
-    if x == NA_INTEGER || y == NA_INTEGER { NA_REAL } else { x as f64 / y as f64 }
+    if x == NA_INTEGER || y == NA_INTEGER { NA_REAL } else { nan::hw_div(x as f64, y as f64) }
 }
 
 /// `x ^ y` on integers (integer_binary's POWOP): a double.
@@ -229,7 +229,7 @@ fn r_pow_inner(x: f64, y: f64) -> f64 {
         };
     }
     if x.is_finite() && y.is_finite() {
-        return x.powf(y);
+        return nan::libm2(x.powf(y), x, y);
     }
     if x.is_nan() || y.is_nan() {
         return nan::add(y, x);
