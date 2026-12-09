@@ -2734,7 +2734,7 @@ fn compile_loop(
                     let lb = emit_to_lgl(&mut fb, vb, tb);
                     let vc = read_reg(&mut fb, ins.c, tc);
                     let lc = emit_to_lgl(&mut fb, vc, tc);
-                    let res = emit_logic(&mut fb, ins.g == 1, lb, lc);
+                    let res = emit_logic(&mut fb, ins.g & !crate::ir::G_ESCAPES == 1, lb, lc);
                     write_reg(&mut fb, ins.a, JType::Lgl, res);
                     if ins.fl & F_VIS != 0 {
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);

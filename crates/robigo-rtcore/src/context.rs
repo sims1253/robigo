@@ -1696,11 +1696,6 @@ impl Cx {
                         *(x.std_data() as *mut i32) = s.as_int().unwrap();
                         x
                     }
-                    Tag::Logical if s.is_fresh_logical() => {
-                        let x = core.alloc_vector(types::LGLSXP, 1)?;
-                        *(x.std_data() as *mut i32) = s.as_int().unwrap();
-                        x
-                    }
                     Tag::Logical => core.logical_value(s.as_int().unwrap()),
                     t => unreachable!("robigo: box_in_place of a {t:?} slot (not an unboxed scalar)"),
                 })

@@ -74,6 +74,17 @@ pub const F_LINK: u8 = 64;
 /// builtin's (`do_is`) is a new vector.
 pub const F_ISTEST: u8 = 128;
 
+/// In `g` of a `Relop`, `Logic`, `Not` or `Missing` (whose codes fit the
+/// low byte): the value can escape, that is the next instruction is not
+/// an `if`'s `BrFalse` on it that clears it. GNU R makes some of these
+/// values with allocVector (`&` and `|`, `missing()`, `!` on a number, a
+/// comparison of two strings or with a logical); an unboxed logical boxes
+/// as ScalarLogical's shared value, so where the value can escape those
+/// cases take the path that makes a new vector. In an `if`, asLogicalNoNA
+/// reads it and nothing else can, so the two cannot be told apart.
+/// Set by [`crate::code::build`].
+pub const G_ESCAPES: u16 = 0x8000;
+
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).
 pub const SPECIAL_INTERNAL: u16 = u16::MAX - 1;

@@ -393,6 +393,7 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         (p as *mut Header).write(hdr);
         let ins = p.add(INS_OFFSET) as *mut Ins;
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
+        mark_escapes(std::slice::from_raw_parts_mut(ins, b.ins.len()));
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
         code.set_elt(0, blob);
         code.set_elt(1, source);
@@ -429,6 +430,10 @@ pub unsafe fn decode(code: Sexp) -> Built {
             if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::SetVar | crate::ir::Op::GetFun) {
                 i.f = 0;
             }
+            // (`build`'s mark, not the compiler's)
+            if escape_marked(i.op) {
+                i.g &= !crate::ir::G_ESCAPES;
+            }
         }
         let n = code.std_len() as usize;
         Built {
@@ -450,6 +455,32 @@ pub unsafe fn decode(code: Sexp) -> Built {
 /// reads and stores the slot directly when the frame is of this shape. A
 /// `GetFun`'s `f` is 1 when `shape` holds symbols and not its name.
 ///
+/// Whether `op` carries [`crate::ir::G_ESCAPES`].
+fn escape_marked(op: crate::ir::Op) -> bool {
+    use crate::ir::Op;
+    matches!(op, Op::Relop | Op::Logic | Op::Not | Op::Missing)
+}
+
+/// Sets [`crate::ir::G_ESCAPES`] on each `Relop`, `Logic`, `Not` and
+/// `Missing` whose value the next instruction does not consume as an
+/// `if`'s condition (a `BrFalse` on its register that clears it).
+fn mark_escapes(ins: &mut [Ins]) {
+    use crate::ir::{F_CLR_B, F_LINK, G_ESCAPES, Op};
+    for k in 0..ins.len() {
+        let i = ins[k];
+        if !escape_marked(i.op) {
+            continue;
+        }
+        debug_assert!(i.g < G_ESCAPES, "robigo: an operator code past G_ESCAPES");
+        let dies = ins
+            .get(k + 1)
+            .is_some_and(|n| n.op == Op::BrFalse && n.b == i.a && n.fl & (F_CLR_B | F_LINK) == F_CLR_B);
+        if !dies {
+            ins[k].g |= G_ESCAPES;
+        }
+    }
+}
+
 /// # Safety
 /// `ins` points to `n` instructions; `shape` is R_NilValue or a live shape
 /// (a VECSXP of symbols).
