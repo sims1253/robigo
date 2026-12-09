@@ -61,7 +61,8 @@ def head_of(entries, root=ROOT):
     for p in paths:
         header_end = out.index(b"\n", at)
         header = out[at:header_end].split()
-        if len(header) != 3:
+        # "<sha> blob <size>", else ":<path> missing", whose path may hold spaces
+        if header[-1] == b"missing" or len(header) != 3 or header[1] != b"blob":
             raise SystemExit(f"test-script-modes: {p} is not one staged blob ({b' '.join(header).decode()}): "
                              "an unmerged path? Resolve it first")
         size = int(header[2])
@@ -129,9 +130,10 @@ class ScriptModes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             git(d, "init", "-q")
             os.makedirs(os.path.join(d, "scripts"))
-            with self.assertRaises(SystemExit) as cm:
-                head_of([("100644", "scripts/gone.py")], d)
-            self.assertIn("scripts/gone.py is not one staged blob", str(cm.exception))
+            for gone in ("scripts/gone.py", "scripts/a b.py"):
+                with self.assertRaises(SystemExit) as cm:
+                    head_of([("100644", gone)], d)
+                self.assertIn(f"{gone} is not one staged blob", str(cm.exception))
 
     def test_every_tracked_script_agrees(self):
         entries = tracked()

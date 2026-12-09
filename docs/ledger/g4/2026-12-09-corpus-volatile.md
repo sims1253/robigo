@@ -111,6 +111,17 @@ The last four depend on the host. 4.5.0's masks for them came from
 `record --mask-against-previous`, and the 4.6.2 recording was made
 without that flag.
 
+## Accepted divergences
+
+Declared lines that differ between GNU R and robigo-rt by design, not by
+time or host:
+
+- capi/errors, `R_Reprotect: only N protected item(s), can't reprotect
+  index 7`: N is R_PPStackTop. GNU R counts the interpreter's own PROTECTs
+  below the C function's (19 at this call); robigo-rt counts only what
+  native code protected (0). No package can rely on it, so N is a class;
+  the index is the caller's and is compared.
+
 ## Verification
 
 - `python3 scripts/test_corpus.py`: 65 tests, 26 new in `VolatileTests`.

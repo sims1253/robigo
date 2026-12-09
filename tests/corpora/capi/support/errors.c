@@ -8,7 +8,7 @@
 void Rf_onintr(void);
 void R_BadLongVector(SEXP x, const char *file, int line);
 void R_signal_protect_error(void);
-void R_signal_reprotect_error(void);
+void R_signal_reprotect_error(PROTECT_INDEX i);
 
 SEXP capi_warn(SEXP call) {
     warning("a plain warning, %d of %d", 1, 2);
@@ -39,7 +39,7 @@ SEXP capi_protect_overflow(void) {
 }
 
 SEXP capi_reprotect_error(void) {
-    R_signal_reprotect_error();  // errors on REPROTECT misuse
+    R_signal_reprotect_error(7);  // errors on REPROTECT misuse, naming index 7
     return R_NilValue;
 }
 

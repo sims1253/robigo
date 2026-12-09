@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -773,12 +774,27 @@ class VolatileTests(unittest.TestCase):
             self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, out, b""), [], out)
             for other in (six, five, sci):
                 self.assertEqual(corpus.classify(self.rec(out), other, b"", 0, d), [], (out, other))
-        # what the layouts' rows pin: labels, counts, decimals
-        for wrong in (six.replace(b" [7] ", b" [8] "),                            # a label
-                      six.replace(b"  0.48490143", b""),                           # a count
-                      six.replace(b"-2.57529106", b"-2.575291064"),                # decimals
-                      five.replace(b" [6] ", b" [7] ")):
-            self.assertEqual(corpus.classify(self.rec(six), wrong, b"", 0, d), ["stdout"], wrong)
+        # what every row of both layouts pins: its label, its count, and the
+        # bounds of its decimals (six: at most 8; five: 9 or 10)
+        def rows(out):
+            return out.split(b"\n")[1:5]
+
+        def first(row):
+            return row.split()[1]
+
+        for out, decimals in ((six, (first(r) + b"1" for r in rows(six))),
+                              (five, (first(r)[:-1] for r in rows(five))),
+                              (five, (first(r) + b"12" for r in rows(five)))):
+            for row, wider in zip(rows(out), decimals):
+                label = re.match(rb" *\[([0-9]+)\]", row)
+                n = int(label[1])
+                for wrong_row in (row.replace(b"[%d]" % n, b"[%d]" % (n + 1), 1),  # the label
+                                  row.rsplit(b" ", 1)[0].rstrip(),                 # one number fewer
+                                  row + b" " + row.split()[-1],                    # one more
+                                  row.replace(first(row), wider, 1)):              # the decimals
+                    wrong = out.replace(row, wrong_row)
+                    self.assertNotEqual(wrong, out)
+                    self.assertEqual(corpus.classify(self.rec(out), wrong, b"", 0, d), ["stdout"], wrong_row)
         # a missing line, or one that is not numbers, still differs
         self.assertEqual(corpus.classify(self.rec(six), six.replace(b"[19] -0.13393187  0.48490143\n", b""),
                                          b"", 0, d), ["stdout"])

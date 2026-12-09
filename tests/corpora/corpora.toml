@@ -141,12 +141,12 @@ rt_build = true
 expected_file = "expected"
 
 [capi.volatile]
-# The index is whatever a register held: the case calls
-# R_signal_reprotect_error() without it. The depth is not volatile in GNU R
-# (19 here), but robigo-rt prints 0, which the line's recorded mask hid;
-# it stays a class, no weaker than that mask, until robigo-rt reports it.
+# The number of protected items is R_PPStackTop, which no package can rely
+# on: GNU R counts the interpreter's own PROTECTs below the C function's
+# (19 at this call), robigo-rt only what native code protected (0). The
+# index is the caller's (7) and is compared.
 errors = [
-    { after = '\[1\] "protect\(\): protection stack overflow"', expect = '''\[1\] "R_Reprotect: only [0-9]+ protected items, can't reprotect index -?[0-9]+"''', reason = "the reprotect index: an uninitialized register; the protect-stack depth: robigo-rt's differs" },
+    { after = '\[1\] "protect\(\): protection stack overflow"', expect = '''\[1\] "R_Reprotect: only [0-9]+ protected items?, can't reprotect index 7"''', reason = "R_PPStackTop: GNU R's counts the interpreter's PROTECTs below the C function's (19 here), robigo-rt's only native code's (0)" },
 ]
 
 [gnur-examples]
