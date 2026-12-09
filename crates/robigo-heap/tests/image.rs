@@ -1,0 +1,328 @@
+//! Heap images (`robigo_heap::image`, G6 stage 1): a heap after the freeze
+//! written, loaded at its link address and elsewhere, and collected.
+//!
+//! The gates (docs/ledger/g6/2026-12-09-heap-image.md):
+//! - a load is the written graph from the roots ([`graph_digest`]: types,
+//!   lengths, payloads, attributes, header bits, symbol identity, CHARSXP
+//!   cache identity), at the link address and relocated;
+//! - the loaded heap collects: churn under gctorture, its ordinary objects
+//!   freed when unreachable, its frozen ones never swept, a store into a
+//!   frozen object keeping its value alive;
+//! - in a fresh process (a child of this test binary) a load at the link
+//!   address takes over the image's constants and symbols and rewrites no
+//!   word.
+//!
+//! Each test writes for its own range, since one process's loads keep the
+//! process objects they took over.
+
+#![allow(clippy::undocumented_unsafe_blocks)]
+
+use robigo_heap::image::{self, GraphDigest, Loaded, Miss, Spec, graph_digest};
+use robigo_heap::types::*;
+use robigo_heap::{Core, Sexp, Trace, Visitor};
+
+const KEY: [u8; 16] = *b"image-test-key!!";
+const BUILD: [u8; 32] = [0x42; 32];
+/// The child process's mode: the image to load and the digest it must be.
+const CHILD: &str = "ROBIGO_IMAGE_TEST_CHILD";
+
+fn spec(base: usize) -> Spec {
+    Spec { base, span: 1 << 32, build_id: BUILD, key: KEY }
+}
+
+struct Roots(Vec<Sexp>);
+
+impl Trace for Roots {
+    fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
+        for r in &mut self.0 {
+            v.edge(r);
+        }
+    }
+}
+
+/// A function of this binary that an external pointer names.
+#[unsafe(no_mangle)]
+pub extern "C" fn robigo_image_test_target() -> i32 {
+    42
+}
+
+/// Root indexes of [`build`]'s graph.
+const FROZEN_VEC: usize = 0;
+const ORDINARY: usize = 1;
+const EXTPTR: usize = 2;
+const DOOMED: usize = 3;
+const SYMBOL: usize = 4;
+
+/// A heap after a freeze: a frozen part (a list of vectors, strings,
+/// attributes, a call, a large vector), an ordinary part reachable from
+/// the roots, an external pointer to a function of this binary, a vector
+/// only one root holds, and a symbol.
+fn build(c: &mut Core, salt: &str) -> Roots {
+    unsafe {
+        let nil = c.nil();
+        let mut frozen = Vec::new();
+        // strings, symbols, attributes
+        let names_sym = c.install(b"names").unwrap();
+        let f = c.install(format!("f_{salt}").as_bytes()).unwrap();
+        for i in 0..400 {
+            let sv = c.alloc_vector(STRSXP, 3).unwrap();
+            for k in 0..3 {
+                let s = c.mk_char(format!("{salt}-s{i}-{k}").as_bytes(), 0).unwrap();
+                sv.set_elt(k, s);
+            }
+            let rv = c.alloc_vector(REALSXP, 1 + i % 37).unwrap();
+            for k in 0..(1 + i % 37) {
+                *(rv.std_data() as *mut f64).add(k) = i as f64 * 0.5 + k as f64;
+            }
+            let attr = c.alloc_node(LISTSXP, sv, nil, names_sym).unwrap();
+            rv.set_attrib(attr);
+            let args = c.alloc_node(LISTSXP, rv, nil, nil).unwrap();
+            let call = c.alloc_node(LANGSXP, f, args, nil).unwrap();
+            frozen.push(call);
+        }
+        let big = c.alloc_vector(INTSXP, 40_000).unwrap();
+        for k in 0..40_000 {
+            *(big.std_data() as *mut i32).add(k) = (k as i32).wrapping_mul(2_654_435_761u32 as i32);
+        }
+        frozen.push(big);
+        let fv = c.alloc_vector(VECSXP, frozen.len() + 1).unwrap();
+        for (k, &x) in frozen.iter().enumerate() {
+            fv.set_elt(k, x);
+        }
+        // the ordinary part
+        let ov = c.alloc_vector(VECSXP, 200).unwrap();
+        for i in 0..200 {
+            let iv = c.alloc_vector(INTSXP, i % 11).unwrap();
+            for k in 0..i % 11 {
+                *(iv.std_data() as *mut i32).add(k) = (i * 100 + k) as i32;
+            }
+            let s = c.mk_char(format!("{salt}-o{i}").as_bytes(), 0).unwrap();
+            let tail = c.alloc_node(LISTSXP, s, nil, nil).unwrap();
+            let l = c.alloc_node(LISTSXP, iv, tail, nil).unwrap();
+            ov.set_elt(i, l);
+        }
+        let e = c.alloc_node(EXTPTRSXP, Sexp::NULL, nil, nil).unwrap();
+        e.set_extptr_addr(robigo_image_test_target as *const () as *mut u8);
+        let doomed = c.alloc_vector(CPLXSXP, 64).unwrap();
+        let sym = c.install(format!("sym_{salt}").as_bytes()).unwrap();
+        let mut roots = Roots(vec![fv, ov, e, doomed, sym]);
+        // a full collection, then the freeze of the frozen part alone
+        c.collect(&mut roots);
+        let mut part = Roots(vec![fv]);
+        let n = c.freeze(&mut part, |_| false);
+        assert!(n > frozen.len(), "froze {n}");
+        c.collect(&mut roots);
+        // a store into a frozen object: logged by the barrier
+        let young = c.mk_char(format!("{salt}-stored").as_bytes(), 0).unwrap();
+        fv.store(fv.std_data().cast::<Sexp>().add(frozen.len()), young);
+        roots
+    }
+}
+
+fn digest(c: &Core, roots: &[Sexp]) -> GraphDigest {
+    unsafe { graph_digest(c, roots) }
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("robigo-heap-image-{}-{name}.img", std::process::id()))
+}
+
+/// Make the range at `base` taken, so that a load must go elsewhere.
+fn occupy(base: usize, len: usize) {
+    let p = unsafe {
+        libc::mmap(
+            base as *mut libc::c_void,
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_eq!(p as usize, base, "the range to occupy is free");
+}
+
+/// Collections with churn under gctorture (freed memory poisoned), then a
+/// check that the graph is still the written one.
+fn churn(l: &mut Loaded, want: GraphDigest) {
+    let mut roots = Roots(l.roots.clone());
+    l.core.gc_torture(1, 0);
+    for round in 0..12 {
+        for k in 0..2_000 {
+            // garbage, and a short-lived young object held by a root
+            let g = l.core.alloc_vector(INTSXP, k % 50).unwrap();
+            if k == 0 {
+                roots.0.push(g);
+            }
+        }
+        unsafe { l.core.collect(&mut roots) };
+        roots.0.truncate(l.roots.len());
+        assert_eq!(digest(&l.core, &roots.0), want, "round {round}");
+    }
+    l.core.gc_torture(0, 0);
+}
+
+fn write(c: &mut Core, roots: &mut Roots, base: usize, name: &str) -> std::path::PathBuf {
+    let bytes = unsafe { c.write_image(roots, &spec(base)) }.expect("the heap is written");
+    let path = temp(name);
+    image::publish(&path, &bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_load_at_the_link_address_and_a_relocated_one_are_the_written_graph() {
+    let mut c = Core::new();
+    let mut roots = build(&mut c, "a");
+    let want = digest(&c, &roots.0);
+    assert!(want.frozen > 400 && want.objects > want.frozen, "{want:?}");
+
+    // at the link address
+    let fixed_base = 0x2400_0000_0000;
+    let path = write(&mut c, &mut roots, fixed_base, "fixed");
+    let mut fixed = image::load(&path, &spec(fixed_base)).expect("a load");
+    assert!(fixed.report.fixed, "{:?}", fixed.report);
+    assert_eq!(digest(&fixed.core, &fixed.roots), want);
+
+    // elsewhere: the range taken
+    let moved_base = 0x2500_0000_0000;
+    let path2 = write(&mut c, &mut roots, moved_base, "moved");
+    occupy(moved_base, 1 << 30);
+    let mut moved = image::load(&path2, &spec(moved_base)).expect("a relocated load");
+    assert!(!moved.report.fixed && moved.report.words_rewritten > 0, "{:?}", moved.report);
+    assert_eq!(digest(&moved.core, &moved.roots), want);
+    assert_eq!(moved.report.binary_words, 1);
+
+    // the external pointer names this binary's function in both
+    for l in [&fixed, &moved] {
+        let p = unsafe { l.roots[EXTPTR].car() }.as_ptr();
+        assert_eq!(p as usize, robigo_image_test_target as *const () as usize);
+    }
+    // the symbol is the process's
+    assert_eq!(fixed.roots[SYMBOL], roots.0[SYMBOL]);
+    assert_eq!(moved.roots[SYMBOL], roots.0[SYMBOL]);
+
+    // both collect, and stay the graph
+    churn(&mut fixed, want);
+    churn(&mut moved, want);
+    for p in [path, path2] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn a_loaded_heap_frees_its_unreachable_ordinary_objects_and_keeps_its_frozen_ones() {
+    let mut c = Core::new();
+    let mut roots = build(&mut c, "b");
+    let base = 0x2600_0000_0000;
+    let path = write(&mut c, &mut roots, base, "free");
+    let mut l = image::load(&path, &spec(base)).unwrap();
+    let cplx = |c: &Core| c.census_by_type()[CPLXSXP as usize];
+    assert_eq!(cplx(&l.core), 1, "the doomed vector is in the image");
+    let frozen_vec = l.roots[FROZEN_VEC];
+    assert!(unsafe { l.core.is_frozen(frozen_vec) });
+    // no root holds the doomed vector, nor the ordinary part: both go
+    let mut kept = Roots(l.roots.clone());
+    kept.0[ORDINARY] = Sexp::NULL;
+    kept.0[DOOMED] = Sexp::NULL;
+    let want = digest(&l.core, &kept.0);
+    l.core.gc_torture(1, 0);
+    for _ in 0..4 {
+        unsafe { l.core.collect(&mut kept) };
+    }
+    assert_eq!(cplx(&l.core), 0, "an unreachable ordinary object of the image is freed");
+    // the frozen part (and the logged store's string) survive every sweep,
+    // read after freed memory was poisoned
+    assert_eq!(digest(&l.core, &kept.0), want);
+    unsafe {
+        let n = frozen_vec.std_len() as usize;
+        let stored = *(frozen_vec.std_data() as *const Sexp).add(n - 1);
+        assert_eq!(stored.char_bytes(), b"b-stored");
+        // a new store into the frozen vector, its value held only by it
+        let fresh = l.core.mk_char(b"b-stored-after-load", 0).unwrap();
+        frozen_vec.store((frozen_vec.std_data() as *mut Sexp).add(n - 1), fresh);
+        for _ in 0..6 {
+            for k in 0..3_000 {
+                let _ = l.core.alloc_vector(RAWSXP, k % 200).unwrap();
+            }
+            l.core.collect(&mut kept);
+        }
+        let stored = *(frozen_vec.std_data() as *const Sexp).add(n - 1);
+        assert_eq!(stored.char_bytes(), b"b-stored-after-load", "a barrier-logged store keeps its value alive");
+        assert!(l.core.is_frozen(frozen_vec));
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_damaged_or_foreign_image_is_a_miss() {
+    let mut c = Core::new();
+    let mut roots = build(&mut c, "c");
+    let base = 0x2700_0000_0000;
+    let path = write(&mut c, &mut roots, base, "miss");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut other = spec(base);
+    other.key[0] ^= 1;
+    assert_eq!(image::load(&path, &other).err(), Some(Miss::Checksum));
+    other = spec(base);
+    other.build_id[0] ^= 1;
+    assert_eq!(image::load(&path, &other).err(), Some(Miss::Build));
+    let short = temp("short");
+    image::publish(&short, &bytes[..bytes.len() - 4096]).unwrap();
+    assert_eq!(image::load(&short, &spec(base)).err(), Some(Miss::Truncated));
+    assert!(matches!(image::load(&temp("absent"), &spec(base)), Err(Miss::Io(_))));
+    for p in [path, short] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn the_mover_refuses_a_loaded_heap() {
+    let mut c = Core::new();
+    let mut roots = build(&mut c, "d");
+    let base = 0x2800_0000_0000;
+    let path = write(&mut c, &mut roots, base, "mover");
+    let mut l = image::load(&path, &spec(base)).unwrap();
+    assert!(l.core.from_image());
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { l.core.set_gc_move(true) }));
+    assert!(r.is_err(), "the moving collector on a loaded heap");
+    let _ = std::fs::remove_file(path);
+}
+
+/// In a fresh process (no shared constants, no symbols), a load at the
+/// link address takes over the image's process objects with their ids and
+/// rewrites no object word.
+#[test]
+fn a_fresh_process_loads_at_the_link_address_without_relocating() {
+    if let Ok(arg) = std::env::var(CHILD) {
+        // the child: nothing of robigo-heap has run in this process
+        let (path, want) = arg.split_once(';').unwrap();
+        let base = 0x2900_0000_0000;
+        let mut l = image::load(std::path::Path::new(path), &spec(base)).expect("the child's load");
+        let r = l.report.clone();
+        assert!(r.fixed && r.shared_adopted && r.symbols_existing == 0 && !r.ids_changed, "{r:?}");
+        assert_eq!(r.words_rewritten, 0, "{r:?}");
+        let d = digest(&l.core, &l.roots);
+        assert_eq!(format!("{d:?}"), want);
+        churn(&mut l, d);
+        println!("child: {r:?}");
+        return;
+    }
+    let mut c = Core::new();
+    let mut roots = build(&mut c, "e");
+    let base = 0x2900_0000_0000;
+    let path = write(&mut c, &mut roots, base, "fresh");
+    let want = digest(&c, &roots.0);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_fresh_process_loads_at_the_link_address_without_relocating",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, format!("{};{want:?}", path.display()))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("child: "), "the child failed:\n{text}");
+}
