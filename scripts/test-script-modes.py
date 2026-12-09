@@ -4,14 +4,15 @@
 AGENTS.md and the docs run scripts as commands (`scripts/perf.py run ...`),
 which fail with "permission denied" when the mode is 100644, and a
 mutation check that rewrites a file can drop its mode unseen (#1214's
-cran-gate.py). Reads the index's modes (`git ls-files -s scripts`) and
-the files' first two bytes.
+cran-gate.py). Reads the index: its modes (`git ls-files -s scripts`) and
+the staged content's first two bytes, so mode and content are one state.
 
     python3 scripts/test-script-modes.py
 """
 
 import os
 import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,11 +43,19 @@ def tracked(root=ROOT):
             (line.partition(b"\t") for line in lines if line)]
 
 
-def head_of(root=ROOT):
-    def head(path):
-        with open(os.path.join(root, path), "rb") as f:
-            return f.read(2)
-    return head
+def head_of(entries, root=ROOT):
+    """`head(path)`: the first two bytes of `path`'s staged blob, for the
+    regular files of `entries` (one `git cat-file --batch`)."""
+    paths = [p for m, p in entries if m in ("100644", "100755")]
+    out = subprocess.run(["git", "-c", "safe.directory=*", "cat-file", "--batch"], cwd=root, check=True,
+                         input=b"".join(b":" + p.encode() + b"\n" for p in paths), capture_output=True).stdout
+    heads, at = {}, 0
+    for p in paths:
+        header_end = out.index(b"\n", at)
+        size = int(out[at:header_end].split()[2])
+        heads[p] = out[header_end + 1:header_end + 1 + min(size, 2)]
+        at = header_end + 1 + size + 1
+    return heads.__getitem__
 
 
 class ScriptModes(unittest.TestCase):
@@ -75,8 +84,32 @@ class ScriptModes(unittest.TestCase):
         self.assertEqual(entries.get("scripts/test-script-modes.py"), "100755")
         self.assertIn(entries.get("scripts/corpus.py"), ("100644", "100755"))
 
+    def test_the_heads_are_the_staged_content(self):
+        entries = tracked()
+        head = head_of(entries)
+        self.assertEqual(head("scripts/test-script-modes.py"), b"#!")
+        self.assertEqual(len({p for m, p in entries if m in ("100644", "100755")}),
+                         sum(1 for m, p in entries if m in ("100644", "100755")))
+
+    def test_the_staged_content_decides_not_the_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            git = lambda *a: subprocess.run(["git", "-c", "safe.directory=*", *a], cwd=d, check=True,
+                                            capture_output=True)
+            git("init", "-q")
+            os.makedirs(os.path.join(d, "scripts"))
+            path = os.path.join(d, "scripts", "x.py")
+            with open(path, "w") as f:
+                f.write("#!/usr/bin/env python3\n")
+            git("add", "scripts/x.py")
+            with open(path, "w") as f:
+                f.write("print(1)\n")  # unstaged: the index still has the shebang at 100644
+            entries = tracked(d)
+            self.assertEqual(entries, [("100644", "scripts/x.py")])
+            self.assertEqual(len(mode_errors(entries, head_of(entries, d))), 1)
+
     def test_every_tracked_script_agrees(self):
-        self.assertEqual(mode_errors(tracked(), head_of()), [])
+        entries = tracked()
+        self.assertEqual(mode_errors(entries, head_of(entries)), [])
 
 
 if __name__ == "__main__":

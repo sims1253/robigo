@@ -451,7 +451,6 @@ class TierTests(unittest.TestCase):
             corpus.run_case("fixture", {}, "case", b"1", "robigo", "robigo", "jit")
         self.assertEqual(captured["ROBIGO_JIT"], "1")
 
-
     def test_rt_gets_the_corpus_default_packages(self):
         # All 6 default packages are now in robigo-rt's tree, so rt runs get
         # the corpus's R_DEFAULT_PACKAGES just like GNU R and robigo (e.g.
@@ -718,10 +717,61 @@ class VolatileTests(unittest.TestCase):
 
     def test_a_table_where_an_array_of_tables_belongs_is_refused(self):
         # `[volatile.case]` or `case = { ... }`
-        self.bad(dict(self.CPU), "must be an array of tables")
+        self.bad(dict(self.CPU), "must be a non-empty array of tables")
 
     def test_a_scalar_where_an_array_of_tables_belongs_is_refused(self):
-        self.bad("user.self", "must be an array of tables")
+        self.bad("user.self", "must be a non-empty array of tables")
+
+    def test_an_empty_array_is_refused(self):
+        # (declares nothing, so it protects nothing)
+        self.bad([], "must be a non-empty array of tables")
+
+    def test_a_blank_reason_is_refused(self):
+        self.bad([dict(self.CPU, reason=" ")], "and a reason as strings")
+
+    def test_a_regex_too_large_to_compile_is_refused(self):
+        self.bad([dict(self.CPU, expect="b{99999999999999999999}")], "invalid expect regex")
+
+    def test_volatile_that_is_not_a_table_of_cases_is_refused(self):
+        for table in ([], "x"):
+            with self.assertRaises(SystemExit) as cm:
+                corpus.volatile({"volatile": table}, "case")
+            self.assertIn("volatile must be a table of cases", str(cm.exception))
+            with patch.object(corpus, "manifest", return_value={"c": {"volatile": table}}), \
+                    self.assertRaises(SystemExit) as cm:
+                corpus.corpus_conf("c")
+            self.assertIn("must be a table of cases", str(cm.exception))
+
+    def test_every_entry_is_checked_before_any_run(self):
+        # corpus_conf, which every command reads first: a bad entry of any
+        # case, not only of the cases a run reaches
+        m = {"c": {"volatile": {"ok": [self.CPU], "other": [dict(self.CPU, after="[0-9+")]}}}
+        with patch.object(corpus, "manifest", return_value=m), self.assertRaises(SystemExit) as cm:
+            corpus.corpus_conf("c")
+        self.assertIn("volatile entry of other has an invalid after regex", str(cm.exception))
+
+    def test_the_rnorm_lines_hold_five_or_six_numbers_a_line(self):
+        # reg-S4-examples: how many numbers a line holds follows their width
+        conf = corpus.manifest()["gnur-tests"]
+        d = corpus.volatile(conf, "reg-S4-examples")
+        six = (b'An object of class "trackData"\n'
+               b' [1] -2.57529106  0.61297041 -0.08880479  2.24359859  0.13830549 -0.79456435\n'
+               b' [7]  0.13842041 -0.36386873  0.05231253  1.06148086  0.95824630 -0.53272306\n'
+               b'[13]  1.25133538 -0.38317444  0.82963344 -0.87964954  1.22191986 -0.81215822\n'
+               b'[19] -0.13393187  0.48490143\nSlot "x":\n')
+        five = (b'An object of class "trackData"\n'
+                b' [1] -0.003291231  1.024718200 -0.519837204  0.430214009  1.410337613\n'
+                b' [6]  0.198271264 -1.204417781  0.715119430 -0.067813325  0.329911204\n'
+                b'[11]  0.802247123 -0.150930451  1.110293384 -0.871140229  0.551209347\n'
+                b'[16] -0.304821933  0.040193412  0.912384721 -1.300125991  0.226601847\nSlot "x":\n')
+        self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, six, b""), [])
+        self.assertEqual(corpus.volatile_missing("reg-S4-examples", d, five, b""), [])
+        self.assertEqual(corpus.classify(self.rec(six), five, b"", 0, d), [])
+        self.assertEqual(corpus.classify(self.rec(five), six, b"", 0, d), [])
+        # a missing line, or one that is not numbers, still differs
+        self.assertEqual(corpus.classify(self.rec(six), six.replace(b"[19] -0.13393187  0.48490143\n", b""),
+                                         b"", 0, d), ["stdout"])
+        self.assertEqual(corpus.classify(self.rec(six), six.replace(b"0.48490143", b"NA"), b"", 0, d), ["stdout"])
 
     def test_an_entry_that_is_not_a_table_is_refused(self):
         self.bad(["user.self"], "must be a table")

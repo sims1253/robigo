@@ -219,6 +219,12 @@ def corpus_conf(name, profile=None):
             # that may share the corpus's expected file
             sys.exit(f"profile {profile!r} of corpus {name!r} sets volatile: declare it for the corpus")
         conf = dict(conf, **conf["profiles"][profile])
+    # every declaration, before any run or recording: a malformed one met
+    # first by a worker would exit only after the queued cases ran
+    if not isinstance(conf.get("volatile", {}), dict):
+        sys.exit(f"corpora.toml: volatile of corpus {name!r} must be a table of cases ([{name}.volatile])")
+    for cid in conf.get("volatile", {}):
+        volatile(conf, cid)
     return conf
 
 
@@ -697,10 +703,15 @@ def volatile(conf, cid):
     hold only the lines its own runs saw differ; a declaration holds in
     every recording, and `record` refuses output that does not have it. A
     malformed entry exits naming it, before any run or recording."""
-    entries = conf.get("volatile", {}).get(cid, [])
-    if not isinstance(entries, list):
+    table = conf.get("volatile", {})
+    if not isinstance(table, dict):
+        sys.exit(f"corpora.toml: volatile must be a table of cases: {table!r}")
+    if cid not in table:
+        return []
+    entries = table[cid]
+    if not isinstance(entries, list) or not entries:
         # (`[volatile.case]` or `case = { ... }`: a table, not an array of them)
-        sys.exit(f"corpora.toml: volatile entry of {cid} must be an array of tables "
+        sys.exit(f"corpora.toml: volatile entry of {cid} must be a non-empty array of tables "
                  f"(`{cid} = [{{ after = ..., expect = ..., reason = ... }}]`): {entries!r}")
     out = []
     for v in entries:
@@ -708,15 +719,15 @@ def volatile(conf, cid):
             sys.exit(f"corpora.toml: volatile entry of {cid} must be a table: {v!r}")
         count = v.get("count", 1)
         if (bad := set(v) - VOLATILE_KEYS) or not {"after", "expect", "reason"} <= set(v) \
-                or not all(type(v[k]) is str for k in ("after", "expect", "reason")) \
+                or not all(type(v[k]) is str for k in ("after", "expect", "reason")) or not v["reason"].strip() \
                 or v.get("stream", "out") not in ("out", "err") or type(count) is not int or count < 1:
-            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and reason as strings, stream out "
+            sys.exit(f"corpora.toml: volatile entry of {cid} needs after, expect and a reason as strings, stream out "
                      f"or err and a count of at least 1: {v}" + (f" (unknown: {', '.join(sorted(bad))})" if bad else ""))
         compiled = {}
         for k in ("after", "expect"):
             try:
                 compiled[k] = re.compile(v[k].encode())
-            except re.error as e:
+            except (re.error, OverflowError) as e:
                 sys.exit(f"corpora.toml: volatile entry of {cid} has an invalid {k} regex /{v[k]}/ ({e}): {v}")
         out.append(Volatile(v["after"], v["expect"], v["reason"], v.get("stream", "out"), count,
                             compiled["after"], compiled["expect"]))
