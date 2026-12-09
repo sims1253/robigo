@@ -226,8 +226,10 @@ class Layout(unittest.TestCase):
     def test_the_starts_drops_spend_one_budget_through_rss(self):
         # _prepare_rss and _drop_rss hand the start's budget to rss.py's
         # drops: the first spends 7.0 s of 10, the second is refused by what
-        # is left, naming what the first used
-        mod = su._rss_module()
+        # is left, naming what the first used. A copy of rss.py of its own:
+        # su._rss_module() is cached, so stubs set on it would reach every
+        # later test in the process
+        mod = load("rss_stubbed", "rss.py")
         counts, now = iter([5, 5, 5, 5, 5, 0] + [5] * 4), [0.0]
 
         class Clock:
@@ -249,6 +251,12 @@ class Layout(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 su._drop_rss(prepared, [], budget)
         self.assertIn("then what was left of the row's 10 s: earlier drops of the row had used 7.0 s", str(e.exception))
+        # the cached module is untouched
+        real = su._rss_module()
+        self.assertIsNot(real, mod)
+        self.assertIs(real.time, time)
+        fresh = load("rss_fresh", "rss.py")
+        self.assertEqual((real.DROP_TRIES, real.DROP_PAUSE), (fresh.DROP_TRIES, fresh.DROP_PAUSE))
 
     def test_measure_boots_each_shift_and_takes_its_figures(self):
         seen = {"instr": [], "memory": []}
