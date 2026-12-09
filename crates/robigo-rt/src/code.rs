@@ -542,75 +542,138 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegState {
+    Any,
+    For { base: u16, off: u8 },
+    PpSaved,
+    Srcref,
+}
+
+#[derive(Default)]
+struct CfgScratch {
+    tracked: Vec<u16>,
+    loops: Vec<usize>,
+    loop_id: Vec<u32>,
+    in_st: Vec<RegState>,
+    in_loops: Vec<u64>,
+    min_depth: Vec<u32>,
+    in_work: Vec<bool>,
+    work: Vec<usize>,
+    st_before: Vec<RegState>,
+    st_clobbered: Vec<RegState>,
+    st_clr: Vec<RegState>,
+    active: Vec<u64>,
+    edge_loops: Vec<u64>,
+}
+
+thread_local! {
+    static CFG_SCRATCH: std::cell::RefCell<CfgScratch> = std::cell::RefCell::new(CfgScratch::default());
+}
+
 /// Forward CFG dataflow check for stateful register invariants (#976):
 /// - Every `ForStep(a)` / `ForDone(a)` sees an intact `FOR_STATE` window
 ///   initialized by `ForPrep(a)` on all incoming paths, and `ForDone(a)`
 ///   invalidates it so the sequence cannot be decref'd twice.
 /// - Every `PpCheck(b)` sees an integer saved by `PpSave` or `Guard`.
 /// - Every `SetSrcref(g == 2, b)` sees an object saved by `SetSrcref(g == 0)`.
+/// - Every `LoopEnd` is inside at least one active `Op::Loop`.
 fn check_cfg(b: &Built) -> Result<(), Malformed> {
-    use crate::compile::FOR_STATE;
-    use crate::ir::{F_CLR_B, F_CLR_C, F_DEPTH, F_NAMES, F_TICK, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+    use crate::ir::Op;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RegState {
-        Any,
-        For { base: u16, off: u8 },
-        PpSaved,
-        Srcref,
-    }
-
-    // Fast pre-scan: collect the small set of registers that can ever receive a
-    // stateful value (`ForPrep`, `PpSave`, `Guard`, `SetSrcref(g == 0)`, plus
-    // transitive `Move` targets), and check whether any CFG consumer or
-    // `LoopEnd` exists at all. Keeps memory O(ins * tracked) instead of
-    // O(ins * nregs) even when `nregs` is large.
-    let mut tracked: Vec<u16> = Vec::new();
+    // Fast pre-scan: detect which CFG checks exist in this unit before
+    // borrowing scratch buffers or tracking registers.
+    let mut has_for = false;
+    let mut has_pp = false;
+    let mut has_srcref = false;
+    let mut has_loop_end = false;
     let mut has_moves = false;
-    let mut has_check = false;
     let mut nloops = 0usize;
     for ins in &b.ins {
         match ins.op {
-            Op::ForPrep => {
-                for off in 0..FOR_STATE {
-                    tracked.push(ins.a + off as u16);
-                }
-            }
-            Op::PpSave => tracked.push(ins.a),
-            Op::Guard if ins.a != 0 => tracked.push(ins.a),
-            Op::SetSrcref if ins.g == 0 => tracked.push(ins.a),
+            Op::ForStep | Op::ForDone => has_for = true,
+            Op::PpCheck => has_pp = true,
+            Op::SetSrcref if ins.g == 2 => has_srcref = true,
+            Op::LoopEnd => has_loop_end = true,
             Op::Move => has_moves = true,
-            Op::ForStep | Op::ForDone | Op::PpCheck | Op::LoopEnd => has_check = true,
-            Op::SetSrcref if ins.g == 2 => has_check = true,
             Op::Loop => nloops += 1,
             _ => {}
         }
     }
-    if !has_check {
+    if !(has_for || has_pp || has_srcref || has_loop_end) {
         return Ok(());
     }
-    tracked.sort_unstable();
-    tracked.dedup();
-    if has_moves && !tracked.is_empty() {
-        let mut seen: std::collections::HashSet<u16> = tracked.iter().copied().collect();
-        let mut adj: std::collections::HashMap<u16, Vec<u16>> = std::collections::HashMap::new();
-        for ins in &b.ins {
-            if ins.op == Op::Move {
-                adj.entry(ins.b).or_default().push(ins.a);
-            }
+
+    CFG_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let res = check_cfg_with(b, &mut sc, has_for, has_pp, has_srcref, has_moves, nloops);
+        // Release oversized scratch tables from unusually large functions so
+        // TLS memory stays bounded.
+        const MAX_KEEP: usize = 65_536;
+        if sc.in_st.capacity() > MAX_KEEP {
+            sc.in_st = Vec::new();
         }
-        let mut q = tracked.clone();
-        while let Some(r) = q.pop() {
-            if let Some(dsts) = adj.get(&r) {
-                for &d in dsts {
-                    if seen.insert(d) {
-                        tracked.push(d);
-                        q.push(d);
+        if sc.in_loops.capacity() > MAX_KEEP {
+            sc.in_loops = Vec::new();
+        }
+        res
+    })
+}
+
+fn check_cfg_with(
+    b: &Built,
+    sc: &mut CfgScratch,
+    has_for: bool,
+    has_pp: bool,
+    has_srcref: bool,
+    has_moves: bool,
+    nloops: usize,
+) -> Result<(), Malformed> {
+    use crate::compile::FOR_STATE;
+    use crate::ir::{F_CLR_B, F_CLR_C, F_DEPTH, F_NAMES, F_TICK, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
+
+    let tracked = &mut sc.tracked;
+    tracked.clear();
+    if has_for || has_pp || has_srcref {
+        for ins in &b.ins {
+            match ins.op {
+                Op::ForPrep if has_for => {
+                    for off in 0..FOR_STATE {
+                        tracked.push(ins.a + off as u16);
                     }
                 }
+                Op::PpSave if has_pp => tracked.push(ins.a),
+                Op::Guard if has_pp && ins.a != 0 => tracked.push(ins.a),
+                Op::SetSrcref if has_srcref && ins.g == 0 => tracked.push(ins.a),
+                _ => {}
             }
         }
         tracked.sort_unstable();
+        tracked.dedup();
+        if has_moves
+            && !tracked.is_empty()
+            && b.ins.iter().any(|i| i.op == Op::Move && tracked.binary_search(&i.b).is_ok())
+        {
+            let mut seen: std::collections::HashSet<u16> = tracked.iter().copied().collect();
+            let mut adj: std::collections::HashMap<u16, Vec<u16>> = std::collections::HashMap::new();
+            for ins in &b.ins {
+                if ins.op == Op::Move {
+                    adj.entry(ins.b).or_default().push(ins.a);
+                }
+            }
+            let mut q = tracked.clone();
+            while let Some(r) = q.pop() {
+                if let Some(dsts) = adj.get(&r) {
+                    for &d in dsts {
+                        if seen.insert(d) {
+                            tracked.push(d);
+                            q.push(d);
+                        }
+                    }
+                }
+            }
+            tracked.sort_unstable();
+        }
     }
 
     // Ops that cannot evaluate R code or raise an error (and therefore cannot
@@ -657,9 +720,12 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         }
     };
 
-    let mut loops: Vec<usize> = Vec::with_capacity(nloops);
-    let mut loop_id: Vec<u32> = if nloops > 0 { vec![u32::MAX; n] } else { Vec::new() };
+    let loops = &mut sc.loops;
+    let loop_id = &mut sc.loop_id;
+    loops.clear();
+    loop_id.clear();
     if nloops > 0 {
+        loop_id.resize(n, u32::MAX);
         for (pc, ins) in b.ins.iter().enumerate() {
             if ins.op == Op::Loop {
                 loop_id[pc] = loops.len() as u32;
@@ -671,18 +737,14 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     // (0 words when `nloops == 0`, 1 word for the common `1..=64` loops).
     let words = nloops.div_ceil(64);
 
-    // Flat state tables (zero heap allocations inside the fixpoint loop):
-    // - `min_depth[pc] == u32::MAX` marks an unvisited instruction.
-    // - `in_st[pc * slots .. (pc + 1) * slots]` holds the incoming register states.
-    // - `in_loops[pc * words .. (pc + 1) * words]` holds the incoming loop bitset.
-    // Fallible reservation so a hostile cache entry cannot OOM-abort the
-    // process, without rejecting legitimate deep functions (e.g. pool.R's
-    // 1500-deep expression tree).
+    // Flat state tables (reused via `CFG_SCRATCH`, zero heap allocations on
+    // repeated calls; fallible reservation prevents OOM abort on hostile input).
     let Some(st_cells) = n.checked_mul(slots) else {
         return bad(0, "too many stateful registers");
     };
-    let mut in_st: Vec<RegState> = Vec::new();
-    if in_st.try_reserve_exact(st_cells).is_err() {
+    let in_st = &mut sc.in_st;
+    in_st.clear();
+    if st_cells > in_st.capacity() && in_st.try_reserve_exact(st_cells).is_err() {
         return bad(0, "too many stateful registers");
     }
     in_st.resize(st_cells, RegState::Any);
@@ -690,24 +752,40 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
     let Some(loop_cells) = n.checked_mul(words) else {
         return bad(0, "too many loops");
     };
-    let mut in_loops: Vec<u64> = Vec::new();
-    if in_loops.try_reserve_exact(loop_cells).is_err() {
+    let in_loops = &mut sc.in_loops;
+    in_loops.clear();
+    if loop_cells > in_loops.capacity() && in_loops.try_reserve_exact(loop_cells).is_err() {
         return bad(0, "too many loops");
     }
     in_loops.resize(loop_cells, 0u64);
-    let mut min_depth: Vec<u32> = vec![u32::MAX; n];
-    let mut in_work: Vec<bool> = vec![false; n];
-    let mut work: Vec<usize> = Vec::with_capacity(n.min(64));
+    let min_depth = &mut sc.min_depth;
+    let in_work = &mut sc.in_work;
+    let work = &mut sc.work;
+    min_depth.clear();
+    min_depth.resize(n, u32::MAX);
+    in_work.clear();
+    in_work.resize(n, false);
+    work.clear();
     min_depth[0] = 0;
     in_work[0] = true;
     work.push(0);
 
-    // Reusable per-visit scratch buffers (allocated once).
-    let mut st_before: Vec<RegState> = vec![RegState::Any; slots];
-    let mut st_clobbered: Vec<RegState> = vec![RegState::Any; slots];
-    let mut st_clr: Vec<RegState> = vec![RegState::Any; slots];
-    let mut active: Vec<u64> = vec![0u64; words];
-    let mut edge_loops: Vec<u64> = vec![0u64; words];
+    // Reusable per-visit scratch buffers.
+    let st_before = &mut sc.st_before;
+    let st_clobbered = &mut sc.st_clobbered;
+    let st_clr = &mut sc.st_clr;
+    let active = &mut sc.active;
+    let edge_loops = &mut sc.edge_loops;
+    st_before.clear();
+    st_before.resize(slots, RegState::Any);
+    st_clobbered.clear();
+    st_clobbered.resize(slots, RegState::Any);
+    st_clr.clear();
+    st_clr.resize(slots, RegState::Any);
+    active.clear();
+    active.resize(words, 0u64);
+    edge_loops.clear();
+    edge_loops.resize(words, 0u64);
 
     #[allow(clippy::too_many_arguments)]
     let edge = |to: usize,
@@ -786,7 +864,7 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         if slots > 0 {
             let st_off = at * slots;
             st_before.copy_from_slice(&in_st[st_off..st_off + slots]);
-            st_clobbered.copy_from_slice(&st_before);
+            st_clobbered.copy_from_slice(st_before);
         }
         if words > 0 {
             let l_off = at * words;
@@ -826,22 +904,22 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         // for normal fallthrough.
         if slots > 0 {
             if i.fl & F_CLR_B != 0 && i.b >= R_FIRST {
-                clobber(&mut st_clobbered, i.b);
+                clobber(st_clobbered, i.b);
             }
             if i.fl & F_CLR_C != 0 && i.c >= R_FIRST {
-                clobber(&mut st_clobbered, i.c);
+                clobber(st_clobbered, i.c);
             }
             let wmul = if i.fl & F_NAMES != 0 { 2 } else { 1 };
             match i.op {
                 Op::ForPrep | Op::ForDone => {
                     for off in 0..FOR_STATE {
-                        clobber(&mut st_clobbered, i.a + off as u16);
+                        clobber(st_clobbered, i.a + off as u16);
                     }
                 }
-                Op::PpSave | Op::Move | Op::Clear => clobber(&mut st_clobbered, i.a),
+                Op::PpSave | Op::Move | Op::Clear => clobber(st_clobbered, i.a),
                 Op::SetSrcref => {
                     if i.g == 0 {
-                        clobber(&mut st_clobbered, i.a);
+                        clobber(st_clobbered, i.a);
                     }
                 }
                 Op::ClearRange => {
@@ -851,43 +929,43 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                         *s = RegState::Any;
                     }
                 }
-                Op::Ret | Op::Switch | Op::SetVar2 => clobber(&mut st_clobbered, i.b),
+                Op::Ret | Op::Switch | Op::SetVar2 => clobber(st_clobbered, i.b),
                 Op::StartSubset | Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop => {
-                    clobber(&mut st_clobbered, i.a);
-                    clobber(&mut st_clobbered, i.b);
+                    clobber(st_clobbered, i.a);
+                    clobber(st_clobbered, i.b);
                 }
                 Op::Arith | Op::Relop | Op::Logic => {
-                    clobber(&mut st_clobbered, i.a);
-                    clobber(&mut st_clobbered, i.b);
-                    clobber(&mut st_clobbered, i.b + 1);
+                    clobber(st_clobbered, i.a);
+                    clobber(st_clobbered, i.b);
+                    clobber(st_clobbered, i.b + 1);
                 }
                 Op::Arith1 | Op::Not => {
-                    clobber(&mut st_clobbered, i.a);
-                    clobber(&mut st_clobbered, i.b);
+                    clobber(st_clobbered, i.a);
+                    clobber(st_clobbered, i.b);
                 }
                 Op::DfltSubset => {
-                    clobber(&mut st_clobbered, i.a);
+                    clobber(st_clobbered, i.a);
                     for off in 0..i.c as usize * wmul {
-                        clobber(&mut st_clobbered, i.b + off as u16);
+                        clobber(st_clobbered, i.b + off as u16);
                     }
                 }
                 Op::Math1 => {
-                    clobber(&mut st_clobbered, i.a);
+                    clobber(st_clobbered, i.a);
                     for off in 0..i.c as usize {
-                        clobber(&mut st_clobbered, i.b + off as u16);
+                        clobber(st_clobbered, i.b + off as u16);
                     }
                 }
                 Op::CallBuiltin | Op::Internal => {
-                    clobber(&mut st_clobbered, i.a);
+                    clobber(st_clobbered, i.a);
                     if i.c != SPECIAL_INTERNAL && i.c != u16::MAX {
                         for off in 0..i.c as usize * wmul {
-                            clobber(&mut st_clobbered, i.b + off as u16);
+                            clobber(st_clobbered, i.b + off as u16);
                         }
                     }
                 }
                 Op::Guard => {
                     if i.a != 0 {
-                        clobber(&mut st_clobbered, i.a);
+                        clobber(st_clobbered, i.a);
                     }
                 }
                 Op::LdConst
@@ -907,19 +985,19 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                 | Op::BaseGuard
                 | Op::TopLoop
                 | Op::LoopResume => {
-                    clobber(&mut st_clobbered, i.a);
+                    clobber(st_clobbered, i.a);
                 }
                 Op::Resume => {
                     if i.a >= R_FIRST {
-                        clobber(&mut st_clobbered, i.a);
+                        clobber(st_clobbered, i.a);
                     }
                     if i.e != NO_CONST && i.c != 2 && i.c != 3 && i.b != NO_REG {
-                        clobber(&mut st_clobbered, i.b);
+                        clobber(st_clobbered, i.b);
                     }
                 }
                 Op::SpecialFn => {
                     if i.a != NO_REG {
-                        clobber(&mut st_clobbered, i.a);
+                        clobber(st_clobbered, i.a);
                     }
                 }
                 Op::Nop
@@ -957,78 +1035,28 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
                     let body_depth = outer_depth.saturating_add(1);
                     if matches!(i.op, Op::LoopEnd | Op::Ret) {
                         edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
-                        edge(
-                            end + 1,
-                            &st_clobbered,
-                            &edge_loops,
-                            outer_depth,
-                            &mut in_st,
-                            &mut in_loops,
-                            &mut min_depth,
-                            &mut in_work,
-                            &mut work,
-                        );
+                        edge(end + 1, st_clobbered, edge_loops, outer_depth, in_st, in_loops, min_depth, in_work, work);
                     } else if i.op == Op::BreakJump {
                         if slots > 0 {
-                            st_clr.copy_from_slice(&st_clobbered);
-                            clobber_from(&mut st_clr, regs);
+                            st_clr.copy_from_slice(st_clobbered);
+                            clobber_from(st_clr, regs);
                         }
                         edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
                         if i.g == 2 {
-                            edge(
-                                end + 1,
-                                &st_clr,
-                                &edge_loops,
-                                outer_depth,
-                                &mut in_st,
-                                &mut in_loops,
-                                &mut min_depth,
-                                &mut in_work,
-                                &mut work,
-                            );
+                            edge(end + 1, st_clr, edge_loops, outer_depth, in_st, in_loops, min_depth, in_work, work);
                         } else {
                             edge_loops[w] |= 1u64 << tz;
-                            edge(
-                                lp + 1,
-                                &st_clr,
-                                &edge_loops,
-                                body_depth,
-                                &mut in_st,
-                                &mut in_loops,
-                                &mut min_depth,
-                                &mut in_work,
-                                &mut work,
-                            );
+                            edge(lp + 1, st_clr, edge_loops, body_depth, in_st, in_loops, min_depth, in_work, work);
                         }
                     } else if may_signal_loop(i) {
                         if slots > 0 {
-                            st_clr.copy_from_slice(&st_clobbered);
-                            clobber_from(&mut st_clr, regs);
+                            st_clr.copy_from_slice(st_clobbered);
+                            clobber_from(st_clr, regs);
                         }
                         edge_loops.copy_from_slice(&in_loops[lp_off..lp_off + words]);
-                        edge(
-                            end + 1,
-                            &st_clr,
-                            &edge_loops,
-                            outer_depth,
-                            &mut in_st,
-                            &mut in_loops,
-                            &mut min_depth,
-                            &mut in_work,
-                            &mut work,
-                        );
+                        edge(end + 1, st_clr, edge_loops, outer_depth, in_st, in_loops, min_depth, in_work, work);
                         edge_loops[w] |= 1u64 << tz;
-                        edge(
-                            lp + 1,
-                            &st_clr,
-                            &edge_loops,
-                            body_depth,
-                            &mut in_st,
-                            &mut in_loops,
-                            &mut min_depth,
-                            &mut in_work,
-                            &mut work,
-                        );
+                        edge(lp + 1, st_clr, edge_loops, body_depth, in_st, in_loops, min_depth, in_work, work);
                     }
                 }
             }
@@ -1071,155 +1099,57 @@ fn check_cfg(b: &Built) -> Result<(), Malformed> {
         // 4. Propagate to normal CFG successors.
         match i.op {
             Op::Ret | Op::Return | Op::LoopEnd | Op::BreakJump | Op::ErrorCall => {}
-            Op::Jmp | Op::BackJmp => edge(
-                i.target(),
-                &st_clobbered,
-                &active,
-                depth_here,
-                &mut in_st,
-                &mut in_loops,
-                &mut min_depth,
-                &mut in_work,
-                &mut work,
-            ),
+            Op::Jmp | Op::BackJmp => {
+                edge(i.target(), st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work)
+            }
             Op::Switch => {
                 let names = b.consts[i.c as usize - FIRST_CONST];
                 // SAFETY: checked NILSXP or non-ALTREP STRSXP above.
                 let nc = unsafe { if names.typ() == NILSXP { 0 } else { names.std_len() as usize } };
                 let end = at + 1 + nc + i.f as usize;
                 for j in at + 1..end {
-                    edge(
-                        j,
-                        &st_clobbered,
-                        &active,
-                        depth_here,
-                        &mut in_st,
-                        &mut in_loops,
-                        &mut min_depth,
-                        &mut in_work,
-                        &mut work,
-                    );
+                    edge(j, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
                 }
             }
             Op::Guard => {
                 // Jump taken: `i.a` was NOT written (preserve `st_before`).
-                edge(
-                    i.target(),
-                    &st_before,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
+                edge(i.target(), st_before, active, depth_here, in_st, in_loops, min_depth, in_work, work);
                 // Fallthrough: `i.a` gets `PpSaved` when non-zero.
                 if i.a != 0
                     && let Some(idx) = slot_of(i.a)
                 {
                     st_clobbered[idx] = RegState::PpSaved;
                 }
-                edge(
-                    at + 1,
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
+                edge(at + 1, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
             }
             Op::Loop => {
                 // Enter loop body with this loop active. Exits to `end + 1`
                 // are propagated from `LoopEnd`/`Ret`/`BreakJump`/calls above.
-                edge_loops.copy_from_slice(&active);
+                edge_loops.copy_from_slice(active);
                 let k = loop_id[at] as usize;
                 edge_loops[k / 64] |= 1u64 << (k % 64);
                 edge(
                     at + 1,
-                    &st_clobbered,
-                    &edge_loops,
+                    st_clobbered,
+                    edge_loops,
                     depth_here.saturating_add(1),
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
+                    in_st,
+                    in_loops,
+                    min_depth,
+                    in_work,
+                    work,
                 );
             }
             Op::BrFalse | Op::AndOr1 | Op::ForStep | Op::BaseGuard | Op::TopLoop | Op::StartSubset | Op::Resume => {
-                edge(
-                    i.target(),
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
-                edge(
-                    at + 1,
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
+                edge(i.target(), st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
+                edge(at + 1, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
             }
             Op::LoopResume => {
-                edge(
-                    i.target(),
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
-                edge(
-                    i.target() + 1,
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
-                edge(
-                    at + 1,
-                    &st_clobbered,
-                    &active,
-                    depth_here,
-                    &mut in_st,
-                    &mut in_loops,
-                    &mut min_depth,
-                    &mut in_work,
-                    &mut work,
-                );
+                edge(i.target(), st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
+                edge(i.target() + 1, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
+                edge(at + 1, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work);
             }
-            _ => edge(
-                at + 1,
-                &st_clobbered,
-                &active,
-                depth_here,
-                &mut in_st,
-                &mut in_loops,
-                &mut min_depth,
-                &mut in_work,
-                &mut work,
-            ),
+            _ => edge(at + 1, st_clobbered, active, depth_here, in_st, in_loops, min_depth, in_work, work),
         }
     }
     Ok(())

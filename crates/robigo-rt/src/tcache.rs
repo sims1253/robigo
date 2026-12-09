@@ -732,8 +732,9 @@ unsafe fn decode_resolve_body(
     }
     let Some(n_args) = r.count(2) else { return Ok(None) };
     let b = Built { ins, consts, nregs, max_depth, profile: crate::ir::Profile::Bc, locals, nsites, ppk: Vec::new() };
+    // Cache-only invariants (`code::typed_ok` runs in `Verified::from_cached_translation`).
     // SAFETY: the constants just resolved are live.
-    if !unsafe { typed_ok(&b) } {
+    if !unsafe { cache_typed_ok(&b) } {
         return Ok(None);
     }
     Ok(Some((b, n_args)))
@@ -1058,18 +1059,15 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
     unsafe { (v.typ() == VECSXP && (i as isize) < v.std_len()).then(|| *(v.std_data() as *const Sexp).add(i as usize)) }
 }
 
-/// Check that `b`'s constants have the types `vm.rs` reads raw
-/// ([`crate::code::typed_ok`]), plus the cache-only invariants (`MkClosure`
-/// `c == 0` and `BcAssign` steps without in-memory `S_PARTS` codes).
+/// Cache-only constant invariants (`MkClosure` `c == 0` and `BcAssign` steps
+/// without in-memory `S_PARTS` codes). Used on the hot `decode_unit_stream`
+/// path right before `Verified::from_cached_translation` runs the full
+/// [`crate::code::typed_ok`] check, avoiding a duplicate scan over `b.ins`.
 ///
 /// # Safety
 /// `b`'s constants are live.
-unsafe fn typed_ok(b: &Built) -> bool {
+unsafe fn cache_typed_ok(b: &Built) -> bool {
     use robigo_heap::types::*;
-    // SAFETY: the caller's contract.
-    if unsafe { crate::code::typed_ok(b) }.is_some() {
-        return false;
-    }
     let k = |x: u16| -> Option<Sexp> {
         let i = (x as usize).checked_sub(crate::code::FIRST_CONST)?;
         b.consts.get(i).copied()
@@ -1078,18 +1076,37 @@ unsafe fn typed_ok(b: &Built) -> bool {
         Op::MkClosure => i.c == 0,
         Op::BcAssign | Op::BcAssignTop => {
             let Some(p) = k(i.e) else { return false };
-            // SAFETY: `crate::code::typed_ok` already verified `p` is a valid plan.
+            // SAFETY: caller's contract (`p` is live); check types/lengths before reading.
             unsafe {
+                let vlen = |v: Sexp| if v.typ() == VECSXP && !v.is_altrep() { v.std_len() } else { -1 };
                 let el = |v: Sexp, idx: usize| *(v.std_data() as *const Sexp).add(idx);
+                if vlen(p) != 3 {
+                    return false;
+                }
                 [1, 2].into_iter().all(|j| {
                     let steps = el(p, j);
-                    let n = steps.std_len() as usize;
-                    (0..n).all(|idx| el(el(steps, idx), 7).typ() == NILSXP)
+                    let n = vlen(steps);
+                    n >= 0
+                        && (0..n as usize).all(|idx| {
+                            let s = el(steps, idx);
+                            vlen(s) == 8 && el(s, 7).typ() == NILSXP
+                        })
                 })
             }
         }
         _ => true,
     })
+}
+
+/// Check that `b`'s constants have the types `vm.rs` reads raw
+/// ([`crate::code::typed_ok`]), plus the cache-only invariants
+/// ([`cache_typed_ok`]).
+///
+/// # Safety
+/// `b`'s constants are live.
+unsafe fn typed_ok(b: &Built) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { crate::code::typed_ok(b).is_none() && cache_typed_ok(b) }
 }
 
 // ---- writing ---------------------------------------------------------------------
