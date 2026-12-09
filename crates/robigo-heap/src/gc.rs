@@ -2150,6 +2150,93 @@ impl Core {
         self.alloc_vector_slow(t, n)
     }
 
+    /// [`Core::alloc_vector`]'s small-vector path when it is all there is to
+    /// do: a vector of an atomic type, or a character vector or list, whose
+    /// payload is at most 224 bytes (a slot of at most 256: the scalars and
+    /// short vectors packages make most), from the current block of its
+    /// size class, below the trigger. `t` and `n` are C's: any value. The
+    /// vector when all of that holds. Otherwise None, with nothing changed
+    /// (another type or length; the trigger reached: a collection due,
+    /// gctorture, the statistics, a limit; no free slot in the current
+    /// block), and the caller takes the full path. Never collects. C's `allocVector` takes
+    /// it before its machine entry, as GNU R's `allocVector3` takes a node
+    /// of its page's free list.
+    // R: memory.c:allocVector3 (the small-vector branch, `CLASS_GET_FREE_NODE`)
+    #[inline(always)]
+    pub fn alloc_vector_quiet(&mut self, t: u32, n: usize) -> Option<Sexp> {
+        use crate::heapsize::VSFAC;
+        // the element size of each type this path makes (0: not one; not
+        // CHARSXP, EXPRSXP or WEAKREFSXP), the allocator's own `elt_size`,
+        // so that the two cannot drift
+        const ESZ: [u8; 32] = {
+            const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
+            let mut e = [0u8; 32];
+            let mut i = 0;
+            while i < MADE.len() {
+                let size = crate::elt_size(MADE[i]);
+                // (what the overflow note below relies on)
+                assert!(size >= 1 && size <= 16);
+                e[MADE[i] as usize] = size as u8;
+                i += 1;
+            }
+            e
+        };
+        // (the largest payload whose slot is a small class's at most 256
+        // bytes: class_index's first branch)
+        const MAX_BYTES: usize = 256 - crate::layout::vector::OFF_DATA;
+        // (CELLS below has an entry for every VECREC count up to
+        // MAX_BYTES's, which its length covers only while this holds)
+        const _: () = assert!(MAX_BYTES.is_multiple_of(VSFAC));
+        // (and each of its entries fits a u8: the count grows with the
+        // payload, so MAX_BYTES's bounds the rest)
+        const _: () = assert!(crate::heapsize::payload_cells(MAX_BYTES) <= u8::MAX as usize);
+        let esz = *ESZ.get(t as usize)? as usize;
+        // (n * esz cannot wrap: esz is at most 16 and n at most 224 here)
+        if esz == 0 || n > MAX_BYTES || n * esz > MAX_BYTES {
+            return None;
+        }
+        // payload_cells of a payload of up to MAX_BYTES, by its VECRECs
+        const CELLS: [u8; MAX_BYTES / VSFAC + 1] = {
+            let mut c = [0u8; MAX_BYTES / VSFAC + 1];
+            let mut i = 0;
+            while i < c.len() {
+                c[i] = crate::heapsize::payload_cells(i * VSFAC) as u8;
+                i += 1;
+            }
+            c
+        };
+        let (t, bytes) = (t as u8, n * esz);
+        // (none of these types is a CHARSXP: data_off(t) is a vector's)
+        let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
+        let cells = CELLS[bytes.div_ceil(VSFAC)] as usize;
+        debug_assert_eq!(cells, vec_cells(t, n));
+        // a small class's slots are its size's granules: class_index's
+        // first branch
+        let ci = size / GRANULE - 1;
+        debug_assert_eq!(ci, crate::heap::class_index(size));
+        if self.sizes.over_trigger(cells) {
+            return None;
+        }
+        let p = self.heap.alloc_fast_class(ci, cells)?.as_ptr();
+        // SAFETY: `p` is fresh, of `size` bytes: a header, the lengths and
+        // room for `n` elements of `t` (pointers for STRSXP and VECSXP).
+        let x = unsafe {
+            let x = self.init_header(p, t);
+            x.set_std_len(n as isize);
+            x.set_truelen(0);
+            if t == STRSXP || t == VECSXP {
+                let fill = if t == STRSXP { self.blank_string } else { self.nil };
+                let d = x.0.add(data_off(t)) as *mut Sexp;
+                for i in 0..n {
+                    *d.add(i) = fill;
+                }
+            }
+            x
+        };
+        self.count(size, cells);
+        Some(x)
+    }
+
     fn alloc_vector_slow(&mut self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
         if crate::elt_size(t) == 0 {
             not_a_vector_type(t);

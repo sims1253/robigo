@@ -11,7 +11,8 @@ Usage: scripts/idiom-vs-r.py 'SETUP' 'BODY' [N] [--no-r] [--keep DIR]
 Runs `g <- function() { for (i in 1:N) { BODY }; NULL }; g()` after SETUP,
 for N and 2N iterations, under callgrind in robigo and in GNU R, and prints
 the instruction count per iteration (the difference of the two runs over
-N, so startup and setup cancel). Both run with R_DEFAULT_PACKAGES=NULL.
+N, so startup and setup cancel). Both run with R_DEFAULT_PACKAGES=NULL and
+ROBIGO_BENCHMARKS, the checkout's benchmarks directory (RUN_ENV).
 Example:
 
     scripts/idiom-vs-r.py 'f <- function(x) x' 'f(i)' 2000
@@ -85,6 +86,11 @@ sys.path.insert(0, HERE)
 import perf  # noqa: E402
 from corpus import robigo_path  # noqa: E402
 
+# Every run's environment beyond perf.BASE_ENV, on both sides: no default
+# packages, and the checkout's benchmarks directory, where a row's setup
+# finds the files it needs (the capi rows' C source, benchmarks/rt/capi/).
+RUN_ENV = {"R_DEFAULT_PACKAGES": "NULL", "ROBIGO_BENCHMARKS": os.path.join(os.path.dirname(HERE), "benchmarks")}
+
 # The C version of an idiom: its fields fill this. SINK keeps a value or the
 # memory behind a pointer alive without costing an instruction, so the
 # compiler cannot drop work whose result nothing reads (nor print it, whose
@@ -154,7 +160,7 @@ class Meter:
         """Instructions of one run, or (instructions, estimated cycles) with --cycles."""
         sim = ["--cache-sim=yes", "--branch-sim=yes", *self.cache] if self.cycles else []
         p = subprocess.run([self.valgrind, "--tool=callgrind", *sim, f"--callgrind-out-file={out}"] + cmd,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL", **env},
+                           env={**os.environ, **perf.BASE_ENV, **RUN_ENV, **env},
                            capture_output=True, text=True)
         m = re.search(r"refs:\s+([\d,]+)", p.stderr)
         if not m or p.returncode:
@@ -208,7 +214,7 @@ class Meter:
         robigo, not robigo-rt). RowFailed if the run fails (row_failure)."""
         script = self.r_script(setup, body, k)
         p = subprocess.run([self.robigo, script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL",
+                           env={**os.environ, **perf.BASE_ENV, **RUN_ENV,
                                 **self.robigo_env, **(env or {}), "ROBIGO_GC_STATS": "1"})
         if e := row_failure("robigo-rt", p):
             raise RowFailed("robigo", e)
@@ -225,7 +231,7 @@ class Meter:
             f.write(f"invisible(gcinfo(TRUE))\n{setup}\n"
                     f"g <- function() {{ for (i in 1:{k}) {{ {body} }}; NULL }}\ng()\n")
         p = subprocess.run([self.r_bin, "--vanilla", "--no-echo", "-f", script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL", **self.gnur_run_env(env)})
+                           env={**os.environ, **perf.BASE_ENV, **RUN_ENV, **self.gnur_run_env(env)})
         if e := row_failure("GNU R", p):
             raise RowFailed("gnur", e)
         return len(re.findall(r"^Garbage collection \d+ ", p.stderr, re.M))
@@ -233,7 +239,7 @@ class Meter:
     def alloc_counts(self, script):
         """{SEXPTYPE or "total": (objects, bytes)} allocated by one run (ROBIGO_GC_STATS=1)."""
         p = subprocess.run([self.robigo, script], capture_output=True, text=True,
-                           env={**os.environ, **perf.BASE_ENV, "R_DEFAULT_PACKAGES": "NULL",
+                           env={**os.environ, **perf.BASE_ENV, **RUN_ENV,
                                 **self.robigo_env, "ROBIGO_GC_STATS": "1"})
         if p.returncode:
             raise SystemExit(f"{self.robigo} {script} failed:\n{p.stderr[-2000:]}")

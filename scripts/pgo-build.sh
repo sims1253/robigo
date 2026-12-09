@@ -71,7 +71,9 @@ PY
   # (a row robigo-rt cannot run yet, d0-cbind say, trains what it reaches)
   local f failed=()
   for f in "$work"/rows/*.R benchmarks/suite/calls.R benchmarks/suite/fib.R benchmarks/suite/binarytrees.R; do
-    env -u R_HOME "$bin" "$f" > /dev/null 2>&1 || failed+=("$(basename "$f" .R)")
+    # (ROBIGO_BENCHMARKS: where the capi rows' setup finds its C, as
+    # scripts/idiom-vs-r.py sets it)
+    env -u R_HOME ROBIGO_BENCHMARKS="$PWD/benchmarks" "$bin" "$f" > /dev/null 2>&1 || failed+=("$(basename "$f" .R)")
   done
   [ ${#failed[@]} -eq 0 ] || echo "pgo-build.sh: ${#failed[@]} program(s) stop with an error under robigo-rt: ${failed[*]}" >&2
   for _ in 1 2 3 4 5; do env -u R_HOME "$bin" -e 1 > /dev/null; done
