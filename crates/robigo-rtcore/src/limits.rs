@@ -14,7 +14,7 @@
 
 use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
 /// (`sysutils.c`: `cpuLimit`, `elapsedLimit`, `cpuLimitValue`,
@@ -220,24 +220,24 @@ impl Cx {
     /// probe that signals nothing (a caller choosing a path that uses less
     /// stack than one that checks).
     pub fn c_stack_headroom(&self, bytes: usize) -> bool {
-        let st = self.ctxs();
-        let limit = st.cstack_limit.get();
+        let g = &self.ctxs().cstack;
+        let limit = g.limit();
         if limit == usize::MAX {
             return true;
         }
-        let usage = c_stack_usage(st.cstack_start, st.cstack_dir);
+        let usage = c_stack_usage(g.start(), g.dir());
         isize::try_from(bytes).ok().and_then(|b| usage.checked_add(b)).is_some_and(|u| u <= limit as isize)
     }
 
     /// `R_CheckStack2(extra)`: [`Cx::check_c_stack`] for a caller about to
     /// use `extra` more bytes.
     pub fn check_c_stack_extra(&mut self, extra: usize) -> RResult<()> {
-        let st = self.ctxs();
-        let limit = st.cstack_limit.get();
+        let g = &self.ctxs().cstack;
+        let limit = g.limit();
         if limit == usize::MAX {
             return Ok(());
         }
-        let usage = c_stack_usage(st.cstack_start, st.cstack_dir);
+        let usage = c_stack_usage(g.start(), g.dir());
         // R: errors.c:R_CheckStack2 (an `extra` or a sum past isize::MAX is
         // "too much")
         let usage = isize::try_from(extra).ok().and_then(|x| usage.checked_add(x)).unwrap_or(isize::MAX);
@@ -253,12 +253,12 @@ impl Cx {
 
     /// `Cstack_info()`'s numbers.
     pub fn c_stack_info(&self) -> CStackInfo {
-        let st = self.ctxs();
-        let limit = st.cstack_limit.get();
+        let g = &self.ctxs().cstack;
+        let limit = g.limit();
         CStackInfo {
             limit: (limit != usize::MAX).then_some(limit),
-            usage: c_stack_usage(st.cstack_start, st.cstack_dir),
-            dir: st.cstack_dir,
+            usage: c_stack_usage(g.start(), g.dir()),
+            dir: g.dir() as isize,
         }
     }
 
@@ -269,8 +269,8 @@ impl Cx {
         let st = self.ctxs();
         // R: errors.c:R_SignalCStackOverflow
         if st.old_cstack_limit.get() == 0 {
-            st.old_cstack_limit.set(st.cstack_limit.get());
-            st.cstack_limit.set((st.cstack_limit.get() as f64 / 0.95) as usize);
+            st.old_cstack_limit.set(st.cstack.limit());
+            st.cstack.set_limit((st.cstack.limit() as f64 / 0.95) as usize);
         }
         // R: errors.c:R_makeCStackOverflowError (C_SO_msg_fmt, not
         // translated; a NULL call), the usage a double field; calling
@@ -616,8 +616,109 @@ pub fn sigint_pending() -> bool {
 /// `R_CStackDir * (R_CStackStart - (uintptr_t) &dummy)`: the C stack in
 /// use, measured at the caller's frame.
 #[inline(always)]
-fn c_stack_usage(start: usize, dir: isize) -> isize {
+fn c_stack_usage(start: usize, dir: std::ffi::c_int) -> isize {
     let dummy = 0u8;
     let here = std::hint::black_box(&dummy) as *const u8 as usize;
-    dir * (start as isize).wrapping_sub(here as isize)
+    dir as isize * (start as isize).wrapping_sub(here as isize)
+}
+
+/// GNU R's `R_CStackStart`, `R_CStackLimit` (`(uintptr_t) -1`: none) and
+/// `R_CStackDir` (Rinterface.h, Defn.h): process data that packages declare
+/// `extern` themselves, read, and set (rJava's `init.c` measures the stack
+/// from them and lowers `R_CStackLimit` after the JVM adds guard pages).
+/// They are the words of the isolate that holds them ([`CStack`]): the
+/// first one made while no other holds them, so in a session the main one.
+// SAFETY: unique C API data symbols exported for native R packages
+// (Rinterface.h, Defn.h); atomics of uintptr_t's and int's layout.
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackStart: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackLimit: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[allow(unsafe_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static R_CStackDir: AtomicI32 = AtomicI32::new(1);
+
+/// Whether an isolate holds the process's C stack words.
+static CSTACK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// One isolate's C stack words: `R_CStackStart`, `R_CStackLimit`,
+/// `R_CStackDir`.
+struct CStackWords {
+    start: AtomicUsize,
+    limit: AtomicUsize,
+    dir: AtomicI32,
+}
+
+/// An isolate's C stack check: the process's words ([`R_CStackLimit`] and
+/// the others) if it holds them, else its own, which no C code sees.
+pub(crate) struct CStack {
+    /// None: the process's
+    own: Option<Box<CStackWords>>,
+}
+
+impl CStack {
+    /// The words of an isolate made on a thread whose C stack spans
+    /// `stack` (lowest, highest address).
+    pub(crate) fn new(stack: (usize, usize)) -> CStack {
+        // R: unix/system.c (the stack's size) and main.c:879-881
+        let (lo, hi) = stack;
+        let mut limit = hi.wrapping_sub(lo);
+        if limit == 0 || limit > 100_000_000 {
+            limit = usize::MAX;
+        }
+        if limit != usize::MAX {
+            limit = (0.95 * limit as f64) as usize;
+        }
+        let w = CStackWords { start: AtomicUsize::new(hi), limit: AtomicUsize::new(limit), dir: AtomicI32::new(1) };
+        if CSTACK_HELD.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            R_CStackStart.store(hi, Ordering::Relaxed);
+            R_CStackLimit.store(limit, Ordering::Relaxed);
+            R_CStackDir.store(1, Ordering::Relaxed);
+            CStack { own: None }
+        } else {
+            CStack { own: Some(Box::new(w)) }
+        }
+    }
+
+    #[inline(always)]
+    fn words(&self) -> (&AtomicUsize, &AtomicUsize, &AtomicI32) {
+        match &self.own {
+            Some(w) => (&w.start, &w.limit, &w.dir),
+            None => (&R_CStackStart, &R_CStackLimit, &R_CStackDir),
+        }
+    }
+
+    /// `R_CStackStart`.
+    #[inline(always)]
+    pub(crate) fn start(&self) -> usize {
+        self.words().0.load(Ordering::Relaxed)
+    }
+
+    /// `R_CStackLimit` (`usize::MAX`: none).
+    #[inline(always)]
+    pub(crate) fn limit(&self) -> usize {
+        self.words().1.load(Ordering::Relaxed)
+    }
+
+    /// `R_CStackDir`.
+    #[inline(always)]
+    pub(crate) fn dir(&self) -> std::ffi::c_int {
+        self.words().2.load(Ordering::Relaxed)
+    }
+
+    /// Set `R_CStackLimit`.
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.words().1.store(limit, Ordering::Relaxed)
+    }
+}
+
+impl Drop for CStack {
+    fn drop(&mut self) {
+        if self.own.is_none() {
+            // the next isolate made may hold them
+            CSTACK_HELD.store(false, Ordering::Release);
+        }
+    }
 }

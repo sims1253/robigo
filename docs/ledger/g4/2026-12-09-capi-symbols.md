@@ -42,8 +42,13 @@ Of the 106 data symbols, 15 are defined and 91 are not:
   robigo's headers never imports them: every
   `R_*Symbol`, `R_GlobalEnv`, `R_BaseEnv`, `R_EmptyEnv`, `R_NaString`,
   `R_BlankString`, `R_MissingArg` and `R_UnboundValue`.
-- 43 need real definitions and get none here. They are listed under "Left"
-  below.
+- 43 need real definitions. A data symbol cannot be stubbed: a package
+  that imports one fails when it loads, not when it calls. This PR ports
+  the three of them that a package uses and that are plain globals in
+  GNU R (`R_NamespaceRegistry`, `R_CStackLimit`, `R_CStackStart`), plus
+  `R_CStackDir`, which no installed header declares but rJava declares
+  itself. The other 40 are listed under "Left" below, with the reason
+  each one stays undefined.
 
 ## Stubs
 
@@ -132,6 +137,21 @@ Each port follows GNU R's source:
   - `IS_SCALAR`.
   - `Rf_logspace_add`, `Rf_logspace_sub` (Matrix), `Rf_log1mexp`,
     `Rf_pow1p`, `Rf_dpois_raw`, `Rtanpi` and `Rf_dpsifn`.
+  - `R_NamespaceRegistry` (named by cpp11, Rcpp, rlang and QuickJSR's copy
+    of cpp11, behind `R_VERSION` guards; GNU R 4.6 declares it only under
+    `ENABLE_LEGACY_NONAPI_VARS`). It is a field of the isolate's C globals
+    block, with a macro in robigo's `Rinternals.h`, like `R_BaseNamespace`.
+  - `R_CStackLimit`, `R_CStackStart` and `R_CStackDir` (rJava's `init.c`).
+    rJava declares them `extern` itself, without `Rinterface.h`, so a
+    header macro cannot reach them: they are process data symbols
+    (`robigo-rtcore`'s `limits.rs`). rJava measures the stack from them and
+    lowers `R_CStackLimit` after the JVM adds guard pages, so robigo's own C
+    stack check reads the same words: a limit that C sets is the one that
+    `Cstack_info()` reports and the check enforces. The words belong to the
+    first isolate made while no other holds them, which in a session is
+    the main one. Any later isolate keeps its own words, which C cannot
+    see. The case checks that the words agree with `Cstack_info()`, and
+    that a limit set from C is the one R reports.
 
 ## Left, by use
 
@@ -157,21 +177,34 @@ that import them sit behind other failures.
   it on a path that runs.
 - **Embedding API (`Rembedded.h`, `Rinterface.h`, `RStartup.h`):** stubs.
   Robigo is not embeddable through them.
-- **Data symbols without definitions (43):**
-  - Console and front-end globals: `ptr_R_*` (15), `R_Interactive`,
-    `R_Home`, `R_TempDir`, `R_HistoryFile`, `R_HistorySize`,
-    `R_RestoreHistory`, `R_NoEcho`, `R_Consolefile`, `R_Outputfile`,
-    `R_GUIType`, `R_DirtyImage`, `SaveAction`, `RestoreAction`,
-    `R_SignalHandlers`, `R_running_as_main_program`.
-  - Event loop: `R_InputHandlers`, `R_PolledEvents`, `R_wait_usec`,
-    `R_timeout_handler`, `R_timeout_val`.
-  - Evaluator state: `R_GlobalContext`, `R_Srcref`, `R_NamespaceRegistry`,
-    `R_CStackLimit`, `R_CStackStart`.
-  - Math threads: `R_num_math_threads`, `R_max_num_math_threads`.
-  - RNG: `N01_kind`.
+- **Data symbols without definitions (40).** Uses are given as (sources
+  that name it, GNU-R-built libraries that import it). None is imported by
+  a library built against robigo's headers.
+  - Console and front-end globals: `ptr_R_*` (15; 11 named once, all by
+    rJava's JRI), `R_Interactive` (3, 0), `R_Home`, `R_HistoryFile`,
+    `R_HistorySize`, `R_Consolefile`, `R_DirtyImage`, `SaveAction`,
+    `RestoreAction`, `R_SignalHandlers` (1, 0 each, all JRI),
+    `R_Outputfile` (2, 0), `R_TempDir`, `R_RestoreHistory`, `R_NoEcho`,
+    `R_GUIType`, `R_running_as_main_program` (0, 0).
 
-  Each will be defined when a package needs it: a data symbol can't be
-  stubbed.
+    The named uses come from rJava's JRI (`src/jri`), which embeds R into
+    Java: it sets these hooks before it starts R, and robigo's front end
+    reads none of them. Defining them would let JRI build and then ignore
+    what it sets. Robigo is not embeddable through `Rembedded.h`, whose
+    functions are stubs. The other hits are comments: pak's and yaml's
+    `R_Interactive`, and geometry's `R_Outputfile`.
+  - Event loop: `R_InputHandlers` (5, 2: Cairo, later, rJava, reticulate,
+    rgl), `R_PolledEvents`, `R_wait_usec`, `R_timeout_handler`,
+    `R_timeout_val` (0, 0). These go to A2b with `addInputHandler` and
+    `removeInputHandler`: the symbol's value is `&BasicInputHandler`, a
+    list that eventloop.c's handlers walk, so a bare definition would
+    register handlers that never run.
+  - `R_GlobalContext` (1, 0: later declares it as `void *` itself). It
+    points to GNU R's `RCNTXT`, whose layout robigo's contexts do not have.
+  - `R_Srcref` (0, 0). It is evaluator state (the current srcref, which
+    robigo keeps per context), not a plain value.
+  - Math threads: `R_num_math_threads`, `R_max_num_math_threads` (0, 0).
+  - RNG: `N01_kind` (0, 0).
 - **Fortran and printing helpers no header declares:** `xerbla_` (named
   by 4 sources) and `dblepr1_`, `intpr1_`, `realpr1_`, `labelpr_`. These
   are undefined, as the foreman's rule says.
