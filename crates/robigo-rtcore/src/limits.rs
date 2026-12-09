@@ -806,11 +806,14 @@ impl crate::context::Contexts {
         self.cstack_limit.set(self.cstack_words.limit_word().load(Ordering::Relaxed));
     }
 
-    /// Set `R_CStackLimit`: the field and the isolate's word, so native
-    /// code reading the process's word sees GNU R's value.
+    /// Set `R_CStackLimit`: the isolate's word, then its field, so native
+    /// code reading the process's word sees GNU R's value. The word comes
+    /// first: C that interrupts between the two stores and reads the word
+    /// back into the field (`enter_raw`) finds the new limit there, so
+    /// the field cannot end up with the old one.
     pub(crate) fn set_c_stack_limit(&self, limit: usize) {
-        self.cstack_limit.set(limit);
         self.cstack_words.limit_word().store(limit, Ordering::Relaxed);
+        self.cstack_limit.set(limit);
     }
 
     /// Become the holder of the process's words if they are free: the
@@ -853,5 +856,32 @@ mod tests {
             slot.give_back();
             assert!(slot.take(), "the slot given back is not free");
         }
+    }
+
+    /// A C export's entry refused because the isolate's R code is running
+    /// (C in a signal handler that interrupts it) leaves the limit field as
+    /// it was, though the limit word differs: the entry reads the word back
+    /// only once it is let in.
+    #[test]
+    fn a_refused_entry_leaves_the_limit_field() {
+        let mut iso = crate::OwnedIsolate::new();
+        let cx = iso.cx();
+        let field = cx.ctxs().cstack_limit.get();
+        let word = cx.ctxs().cstack_words.limit_word();
+        let was = word.load(Relaxed);
+        word.store(field.wrapping_sub(4096), Relaxed);
+        let p = cx.iso_ptr().as_ptr();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the isolate is live, on this thread; its capability
+            // is running, which is the case `enter_raw` refuses before it
+            // does anything else with it.
+            #[allow(unsafe_code)]
+            unsafe {
+                crate::isolate::enter_raw(p, |_| ())
+            }
+        }));
+        cx.ctxs().cstack_words.limit_word().store(was, Relaxed);
+        assert!(refused.is_err(), "an entry while the capability runs was let in");
+        assert_eq!(cx.ctxs().cstack_limit.get(), field, "a refused entry read the limit word");
     }
 }

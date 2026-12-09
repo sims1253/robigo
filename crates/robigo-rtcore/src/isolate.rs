@@ -1594,11 +1594,14 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     if i.has_name_cache.get() || i.has_attr_cache.get() {
         i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
     }
-    // ... and R_CStackLimit, before code that checks it
-    i.contexts().sync_c_stack_limit();
     if i.active.replace(true) {
         reentered_while_active();
     }
+    // ... and R_CStackLimit, before code that checks it. After the re-entry
+    // check: C that enters while R code runs (a signal handler) is refused
+    // with the limit field as it was, not half way through
+    // `set_c_stack_limit`'s two stores.
+    i.contexts().sync_c_stack_limit();
     let _end = EndCallback { iso, frame: i.frame() };
     // No scope is open in the callback: a scope of the suspended capability
     // cannot root anything here, where the callback's end would drop it.
