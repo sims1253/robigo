@@ -79,7 +79,9 @@ impl OwnClass {
     /// class named by the base type. Every reader that sees only
     /// [`OWN_ALTREP`] takes an instance to be one, without reading the
     /// class: api.c's `own_seq`, `own_seq_info`, `own_intseq_elt`,
-    /// `own_realseq_elt`, `xlength` and `LENGTH`, and in Rust
+    /// `own_realseq_elt`, `own_intseq_region`, `own_realseq_region`
+    /// (`INTEGER_GET_REGION`, `REAL_GET_REGION`), `xlength` and `LENGTH`,
+    /// and in Rust
     /// [`own_class`] (the class from the base type), [`own_len`],
     /// `handle.rs`'s length, and robigo-rt's `native_jit/loops.rs`.
     ///

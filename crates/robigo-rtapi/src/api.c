@@ -763,10 +763,43 @@ const Rbyte *(RAW_OR_NULL)(SEXP x)
     return (const Rbyte *) DATAPTR_OR_NULL(x);
 }
 
+/* A region of one of robigo's own compact sequences that is not expanded
+ * (an expanded one's data is read as a standard vector's), read through
+ * own_seq's info as altclasses.c's Get_region methods read theirs, without
+ * entering the isolate: 1 and *ncopy set, or 0 for an increment other than
+ * +-1, whose error robigo_rtapi_alt_get_region raises. The loop is GNU R's
+ * (n1 + k + i, left to right), not own_*seq_elt's formula, so a real
+ * sequence's rounding is altclasses.c's.
+ * R: altclasses.c:compact_intseq_Get_region, compact_realseq_Get_region */
+#define OWN_REGION(NAME, T, N1)                                           \
+    static inline int NAME(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf, R_xlen_t *ncopy) \
+    {                                                                     \
+        const double *info = own_seq_info(sx);                            \
+        double inc = info[RB_SEQ_INC];                                    \
+        if (inc != 1 && inc != -1)                                        \
+            return 0;                                                     \
+        R_xlen_t size = (R_xlen_t) info[RB_SEQ_LEN];                      \
+        N1 n1 = (N1) info[RB_SEQ_FIRST];                                  \
+        R_xlen_t m = size - i > n ? n : size - i;                         \
+        if (inc == 1)                                                     \
+            for (R_xlen_t k = 0; k < m; k++)                              \
+                buf[k] = (T) (n1 + k + i);                                \
+        else                                                              \
+            for (R_xlen_t k = 0; k < m; k++)                              \
+                buf[k] = (T) (n1 - k - i);                                \
+        *ncopy = m;                                                       \
+        return 1;                                                         \
+    }
+OWN_REGION(own_intseq_region, int, R_xlen_t)
+OWN_REGION(own_realseq_region, double, double)
+#undef OWN_REGION
+/* (no own class has these types) */
+#define no_own_region(sx, i, n, buf, ncopy) 0
+
 /* R: altrep.c:INTEGER_GET_REGION, REAL_GET_REGION, LOGICAL_GET_REGION,
  * RAW_GET_REGION, COMPLEX_GET_REGION. GNU R's reads x[k + i] for i < 0;
  * here nothing is read then. */
-#define GET_REGION(NAME, T, OR_NULL)                                      \
+#define GET_REGION(NAME, T, OR_NULL, OWN)                                 \
     R_xlen_t(NAME)(SEXP sx, R_xlen_t i, R_xlen_t n, T *buf)               \
     {                                                                     \
         const T *x = OR_NULL(sx);                                         \
@@ -779,14 +812,18 @@ const Rbyte *(RAW_OR_NULL)(SEXP x)
                 buf[k] = x[k + i];                                        \
             return ncopy;                                                 \
         }                                                                 \
+        R_xlen_t ncopy;                                                   \
+        if (own_seq(sx) && OWN(sx, i, n, buf, &ncopy))                    \
+            return ncopy;                                                 \
         return robigo_rtapi_alt_get_region(sx, i, n, buf);                \
     }
-GET_REGION(INTEGER_GET_REGION, int, INTEGER_OR_NULL)
-GET_REGION(REAL_GET_REGION, double, REAL_OR_NULL)
-GET_REGION(LOGICAL_GET_REGION, int, DATAPTR_OR_NULL)
-GET_REGION(RAW_GET_REGION, Rbyte, DATAPTR_OR_NULL)
-GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL)
+GET_REGION(INTEGER_GET_REGION, int, INTEGER_OR_NULL, own_intseq_region)
+GET_REGION(REAL_GET_REGION, double, REAL_OR_NULL, own_realseq_region)
+GET_REGION(LOGICAL_GET_REGION, int, DATAPTR_OR_NULL, no_own_region)
+GET_REGION(RAW_GET_REGION, Rbyte, DATAPTR_OR_NULL, no_own_region)
+GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL, no_own_region)
 #undef GET_REGION
+#undef no_own_region
 
 /* R: altrep.c:INTEGER_IS_SORTED, INTEGER_NO_NA and the others' */
 #define IS_SORTED(TYPE)                                                   \
