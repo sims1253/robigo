@@ -635,19 +635,23 @@ store: N the same, M differ`, `.pkglib/cold.json`, each package compared
 with the entry its previous dependencies gave it).
 
 CI caches the store (`.github/actions/package-cache`, entries named by
-engine and store key, `package-suite.py store --key`, restored newest
-first). Two kinds of run write what main's runs restore: main's push runs,
-when their store changed and no store was saved under the key after their
-restore (a lookup just before the save), and the nightly's `library` job
-after its fresh build. Pull request runs never save (a pull request's
-entries are readable by that pull request alone, and they pushed main's out
-of the 10 GB once, docs/ledger/test-infra.md); a dispatch on another branch
-saves into that branch's scope. The lookup leaves seconds before the save;
-a save that loses that race, so that the cache's newest store is an older
-generation set than another run built, costs rebuilds and never a stale
-package: keys name dependency generations and views relink what is not
-current (`StoreBuild` in scripts/test-pkglib.py restores an older store
-over a newer view). Before a save, prune keeps each entry's current
+engine and store key, `package-suite.py store --key`). Two kinds of run
+write what main's runs restore. The nightly's `library` job saves its fresh
+store as a night (`package-store-<key>-n-<run>-<attempt>`); main's push runs
+save when their store changed, named by the night they restored it from
+(`package-store-<key>-m-<night>-<run>-<attempt>`). A restore looks up the
+newest night and takes the newest main store built on it, else the night
+itself, so every store main restores descends from the newest night: a main
+save built on an older night is never restored again, and no save can roll a
+night back (a failure the night corrected, say). Two main saves on one night
+race only for additions: the newer wins and the next run builds what the
+older one added; an entry one replaced (a new export list, a longer timeout)
+is checked again on every use, so the other's older one is retried, not
+linked (`StoreBuild` in scripts/test-pkglib.py restores an older store over
+a newer view). Pull request runs never save (a pull request's entries are
+readable by that pull request alone, and they pushed main's out of the 10
+GB once, docs/ledger/test-infra.md); a dispatch on another branch saves
+into that branch's scope. Before a save, prune keeps each entry's current
 generation if a build used it in the last 14 days and it is not built on a
 replaced dependency (no build computes that key again), so the store holds
 one generation set. Nothing deletes a replaced cache entry: the jobs that
