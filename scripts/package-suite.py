@@ -743,9 +743,40 @@ def pick_store(keys, key):
     return f"{night[0]}-{night[1]}", max(built)[1] if built else night_key, ignored
 
 
+def list_caches(repo, prefix, token, api=None):
+    """The keys of main's Actions cache entries of `repo` whose names start
+    with `prefix`, every page, oldest-created order not mattering (the
+    listing is sorted by creation, so a read between pages moves nothing)."""
+    import urllib.parse
+    import urllib.request
+    api = api or os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    keys, page = [], 1
+    while True:
+        q = urllib.parse.urlencode({"key": prefix, "ref": "refs/heads/main", "sort": "created_at",
+                                    "direction": "desc", "per_page": 100, "page": page})
+        req = urllib.request.Request(f"{api}/repos/{repo}/actions/caches?{q}",
+                                     headers={"Authorization": f"Bearer {token}",
+                                              "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            batch = [c["key"] for c in json.load(r).get("actions_caches", [])]
+        keys += batch
+        if len(batch) < 100:
+            return keys
+        page += 1
+
+
 def cmd_store(a):
     if a.pick:
-        night, chosen, ignored = pick_store(sys.stdin.read().split(), a.pick)
+        if a.repo:
+            try:
+                keys = list_caches(a.repo, f"package-store-{a.pick}-",
+                                   os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
+            except (OSError, ValueError, KeyError) as e:
+                print(f"cannot list the cache: {e}", file=sys.stderr)
+                keys = []
+        else:
+            keys = [k for k in sys.stdin.read().split("\n") if k.strip()]
+        night, chosen, ignored = pick_store(keys, a.pick)
         for k in ignored:
             print(f"store: ignoring the cache entry {k}: not a night's or a main store's name", file=sys.stderr)
         if night is None:
@@ -1912,6 +1943,7 @@ def main():
     what.add_argument("--key", action="store_true", help="the store's cache key")
     what.add_argument("--pick", metavar="KEY", help="of the cache entries named on stdin, the one to restore for "
                       "the store KEY (`--key`): the newest night's newest main store, by run; prints base= and key=")
+    p.add_argument("--repo", help="(--pick) list the entries of this repository's cache (GH_TOKEN) instead of stdin")
     what.add_argument("--manifest", action="store_true", help="a hash of its entries and their outcomes")
     what.add_argument("--prune", type=int, metavar="DAYS", help="drop the entries no build used for DAYS days")
     p.set_defaults(fn=cmd_store)

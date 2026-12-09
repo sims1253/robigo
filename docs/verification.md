@@ -640,11 +640,15 @@ write what main's runs restore. The nightly's `library` job saves its fresh
 store as a night (`package-store-<key>-n-<run>-<attempt>`); main's push runs
 save when their store changed, named by the night they restored it from
 (`package-store-<key>-m-<night>-<run>-<attempt>`). A restore lists main's
-entries of the store (one REST call, `actions: read`) and picks by the run
+entries of the store (the REST API from Python, `actions: read`, every page,
+sorted by creation so a read between pages moves nothing; the package image
+has no gh) and picks by the run
 that saved each, never by when the save landed (`package-suite.py store
 --pick`): the newest night by run id, then attempt, and the newest main
 store built on it, else the night itself; a name that does not parse is
-reported and never chosen. So every store main restores descends from the
+reported and never chosen. Main saves under the night only a store it
+restored: a restore that missed the picked entry (or a failed listing) is a
+cold build that saves nothing. So every store main restores descends from the
 newest night (a main save built on an older night is never restored again,
 and no save rolls a night back), and on one night the newest commit's run
 wins: run ids follow push order on main, so an older commit's run that

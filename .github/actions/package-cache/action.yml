@@ -117,16 +117,10 @@ runs:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
       run: |
-        if ! keys=$(gh api -X GET "repos/$REPO/actions/caches" -f key="package-store-$KEY-" -f ref=refs/heads/main \
-            -f per_page=100 --paginate --jq '.actions_caches[].key'); then
-          echo "cannot list the cache: cold build, nothing saved"
-          keys=""
-        fi
-        picked=$(printf '%s\n' "$keys" | python3 scripts/package-suite.py store --pick "$KEY")
+        # (python, not gh: the package image has no gh)
+        picked=$(python3 scripts/package-suite.py store --pick "$KEY" --repo "$REPO")
         echo "$picked" >> "$GITHUB_OUTPUT"
-        base=$(printf '%s\n' "$picked" | sed -n 's/^base=//p')
-        echo "night base: $base; restoring: $(printf '%s\n' "$picked" | sed -n 's/^key=//p')"
-        echo "ROBIGO_PKG_STORE_BASE=$base" >> "$GITHUB_ENV"
+        echo "night base: $(printf '%s\n' "$picked" | sed -n 's/^base=//p'); restoring: $(printf '%s\n' "$picked" | sed -n 's/^key=//p')"
     # (no night: nothing to restore; main stores exist only on nights)
     - if: inputs.mode == 'restore' && (inputs.exact != '' || steps.base.outputs.key != '')
       id: store
@@ -141,10 +135,22 @@ runs:
       env:
         MATCHED: ${{ steps.store.outputs.cache-matched-key }}
         EXACT: ${{ inputs.exact }}
+        PICKED: ${{ steps.base.outputs.key }}
+        BASE: ${{ steps.base.outputs.base }}
         ENGINE: ${{ inputs.engine }}
         ROBIGO_BIN: ${{ inputs.robigo }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
+        # (main saves under the night only what it restored from it: a
+        # store built after a miss is a cold build, not that night's)
+        if [ -z "$EXACT" ]; then
+          if [ -n "$PICKED" ] && [ "$MATCHED" = "$PICKED" ]; then
+            echo "ROBIGO_PKG_STORE_BASE=$BASE" >> "$GITHUB_ENV"
+          else
+            [ -n "$PICKED" ] && echo "$PICKED was not restored: cold build, nothing saved"
+            echo "ROBIGO_PKG_STORE_BASE=0" >> "$GITHUB_ENV"
+          fi
+        fi
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
           echo "the store $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
