@@ -264,13 +264,18 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
     }
 }
 
-/// The numeric policy's part of an entry's hash: none for exact (GNU R's
-/// hash and slots), a constant for fast. Two identical bodies hash alike,
-/// so one hashed under each policy never matches the other's entry.
+/// The salt mixed into an entry's hash under the fast policy (the golden
+/// ratio's bits: any constant that is not 0 would do). Exact salts with 0,
+/// so its hashes and slots stay GNU R's bit for bit.
+const FAST_POLICY_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The numeric policy's part of an entry's hash: none for exact, the
+/// salt for fast. Two identical bodies hash alike, so one hashed under
+/// each policy never matches the other's entry.
 fn policy_salt(cx: &Cx) -> u64 {
     match cx.numeric_policy() {
         robigo_rtcore::NumericPolicy::Exact => 0,
-        robigo_rtcore::NumericPolicy::Fast => 0x9e37_79b9_7f4a_7c15,
+        robigo_rtcore::NumericPolicy::Fast => FAST_POLICY_SALT,
     }
 }
 
