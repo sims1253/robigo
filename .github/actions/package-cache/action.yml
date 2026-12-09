@@ -23,10 +23,12 @@
 # change of what an install writes, to a night, and the build reports where
 # its outcomes differ from the night before's), and main's push runs when
 # their store changed (`store --manifest`), named by the night they restored
-# (`package-store-<key>-m-<night>-<run>-<attempt>`). A restore takes the
-# newest main store of the newest night, else that night: no save rolls a
-# night back, and two main saves of one night differ only in what they
-# added (an entry is checked against the exports and limits on every use).
+# (`package-store-<key>-m-<night>-<run>-<attempt>`). A restore lists main's
+# entries and takes the newest main store of the newest night, else that
+# night, ordered by the run that saved each (`store --pick`), never by when
+# the save landed: no save rolls a night back, and on a night a later save
+# of an older commit's run never wins over a newer commit's. With no night
+# in the cache nothing is restored and main does not save.
 # Pull request runs never save: their entry would be readable by that pull
 # request alone, and those entries pushed main's out of the 10 GB cache
 # (docs/ledger/test-infra.md); a dispatch on another branch saves into
@@ -99,49 +101,41 @@ runs:
           elif [ "${ROBIGO_PKG_STORE_BASE:-0}" != 0 ]; then
             echo "save-key=package-store-$key-m-$ROBIGO_PKG_STORE_BASE-$RUN" >> "$GITHUB_OUTPUT"
           else
-            echo "no night's store to build on: not saving"
+            echo "no night store in the cache: cold build, nothing saved"
             echo "save-key=" >> "$GITHUB_OUTPUT"
           fi
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"
-    # (the newest night's store: the base every store main restores
-    # descends from)
-    - if: inputs.mode == 'restore' && inputs.exact == ''
-      id: night
-      uses: actions/cache/restore@v6
-      with:
-        path: |
-          ~/.cache/robigo-packages/store/${{ inputs.engine }}
-          ~/.cache/robigo-packages/src
-        key: package-store-${{ steps.key.outputs.key }}-n-
-        restore-keys: package-store-${{ steps.key.outputs.key }}-n-
-        lookup-only: true
+    # (the store to restore: main's cache entries of this store, listed,
+    # and the newest night's newest main store picked by the run that saved
+    # each, not by when the save landed; `store --pick`)
     - if: inputs.mode == 'restore' && inputs.exact == ''
       id: base
       shell: bash
       env:
         KEY: ${{ steps.key.outputs.key }}
-        NIGHT: ${{ steps.night.outputs.cache-matched-key }}
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
       run: |
-        base=0
-        [ -n "$NIGHT" ] && base=${NIGHT#"package-store-$KEY-n-"}
-        echo "night base: $base"
-        echo "base=$base" >> "$GITHUB_OUTPUT"
+        if ! keys=$(gh api -X GET "repos/$REPO/actions/caches" -f key="package-store-$KEY-" -f ref=refs/heads/main \
+            -f per_page=100 --paginate --jq '.actions_caches[].key'); then
+          echo "cannot list the cache: cold build, nothing saved"
+          keys=""
+        fi
+        picked=$(printf '%s\n' "$keys" | python3 scripts/package-suite.py store --pick "$KEY")
+        echo "$picked" >> "$GITHUB_OUTPUT"
+        base=$(printf '%s\n' "$picked" | sed -n 's/^base=//p')
+        echo "night base: $base; restoring: $(printf '%s\n' "$picked" | sed -n 's/^key=//p')"
         echo "ROBIGO_PKG_STORE_BASE=$base" >> "$GITHUB_ENV"
     # (no night: nothing to restore; main stores exist only on nights)
-    - if: inputs.mode == 'restore' && (inputs.exact != '' || steps.base.outputs.base != '0')
+    - if: inputs.mode == 'restore' && (inputs.exact != '' || steps.base.outputs.key != '')
       id: store
       uses: actions/cache/restore@v6
       with:
         path: |
           ~/.cache/robigo-packages/store/${{ inputs.engine }}
           ~/.cache/robigo-packages/src
-        # (no exact entry: the newest main store built on the newest night,
-        # else that night's)
-        key: ${{ inputs.exact || format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base) }}
-        restore-keys: |
-          ${{ inputs.exact == '' && format('package-store-{0}-m-{1}-', steps.key.outputs.key, steps.base.outputs.base) || '' }}
-          ${{ inputs.exact == '' && format('package-store-{0}-n-{1}', steps.key.outputs.key, steps.base.outputs.base) || '' }}
+        key: ${{ inputs.exact || steps.base.outputs.key }}
     - if: inputs.mode == 'restore'
       shell: bash
       env:
