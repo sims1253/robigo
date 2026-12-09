@@ -268,7 +268,8 @@ impl Sexp {
     /// The word at byte offset `off`: 64 bits on every target (D1).
     ///
     /// # Safety
-    /// `self` must be live and `off` inside its allocation.
+    /// `self` must be live, `off` a multiple of 8, and the word's bytes
+    /// `[off, off + 8)` inside its allocation.
     #[inline(always)]
     pub(crate) unsafe fn word(self, off: usize) -> *mut u64 {
         // SAFETY: the caller keeps `off` inside the object's allocation.

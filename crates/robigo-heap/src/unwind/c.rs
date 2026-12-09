@@ -1,5 +1,7 @@
-//! The native entries on a target that runs C: the trampolines of
-//! `shim.c`, their jump records, and the conservative scan's C loads.
+//! The native entries on a target that runs C (every target but build.rs's
+//! `robigo_no_c`): the trampolines of `shim.c`, their jump records, and the
+//! conservative scan's C loads. Linux and Apple only: `JmpBuf`'s word is
+//! named for those two C libraries.
 
 use super::Ret6;
 use std::ffi::{c_int, c_void};

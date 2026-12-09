@@ -1063,7 +1063,7 @@ impl Default for ScanSegment {
 /// later frames below would otherwise save out of the scan's reach.
 #[inline(always)]
 fn spill_callee_saved(buf: &mut [usize; 12]) {
-    #[cfg(target_family = "wasm")]
+    #[cfg(robigo_no_c)]
     let _ = buf;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: stores six registers into the twelve words `buf` points at;
@@ -1094,9 +1094,10 @@ fn spill_callee_saved(buf: &mut [usize; 12]) {
             options(nostack, preserves_flags),
         );
     }
-    // WebAssembly runs no C code: no segment to spill registers into for
-    // (and no machine registers a frame below could hide a value in)
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_family = "wasm")))]
+    // A target that runs no C (build.rs's `robigo_no_c`): no segment to
+    // spill registers into for (and on wasm no machine registers a frame
+    // below could hide a value in)
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", robigo_no_c)))]
     compile_error!("spill_callee_saved: name this architecture's callee-saved registers");
 }
 
