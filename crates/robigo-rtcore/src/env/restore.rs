@@ -113,6 +113,9 @@ impl Cx {
         let nil = iso.nil;
         // SAFETY: `e` is rooted and live.
         match unsafe { kind(iso, e) } {
+            // a hashed shell for an unhashed environment (robigo-rt's
+            // reader could not look past a native stream's hooked object)
+            Kind::Hashed(_) if t == nil => self.restore_frame_hashed(env, frame),
             Kind::Hashed(_) => self.restore_hashed(env, frame, table),
             Kind::Frame => {
                 // restore_frame's precondition: a shell with nothing bound
@@ -179,6 +182,63 @@ impl Cx {
         unsafe {
             env::set_hashtab(e, t);
             t.set_truelen(count);
+        }
+        Ok(())
+    }
+
+    /// [`Cx::restore_env`] of FRAME into a hashed shell: each binding cell
+    /// relinked into its chain (value, symbol and gp bits kept), oldest
+    /// first so the newest heads its chain, in a table grown first to hold
+    /// them all. The environment is then hashed where GNU R's is not: it
+    /// serializes again with a HASHTAB, and lists in its table's order.
+    fn restore_frame_hashed(&mut self, env: Root<'_>, frame: Root<'_>) -> RResult<()> {
+        let nil = self.iso().nil;
+        let f = frame.bind(self).sexp();
+        // SAFETY: `frame` is rooted and live.
+        if !unsafe { is_binding_list(f, nil) } {
+            return Err(env_error(self, "robigo: an environment's serialized frame is not a frame"));
+        }
+        // SAFETY: as above, now checked to be a pairlist of binding cells.
+        let n = unsafe { binding_cells(f, nil) }.len();
+        let dup = {
+            // SAFETY: `f` is rooted and checked to be a pairlist of binding cells.
+            let cells = unsafe { binding_cells(f, nil) };
+            let mut seen: std::collections::HashSet<Ref<'_>> = std::collections::HashSet::with_capacity(n);
+            // SAFETY: the cells are live binding cells (checked); their tags
+            // are live symbols for this shared borrow of `self`.
+            !cells.iter().all(|c| seen.insert(unsafe { Ref::from_sexp(c.tag(), self) }))
+        };
+        if dup {
+            return Err(env_error(
+                self,
+                "robigo: a serialized frame that binds a variable twice is not implemented yet",
+            ));
+        }
+        // the table, grown as R_HashResize would until the bindings fit
+        // SAFETY: the rooted shell is hashed (its table a live VECSXP).
+        let size = unsafe { hashtab::size(env::hashtab(env.bind(self).sexp())) };
+        let mut want = size;
+        while n as f64 > want as f64 * 0.85 {
+            want = hashtab::grown_size(want);
+        }
+        if want != size {
+            // SAFETY: one call into the core, which calls nothing of ours.
+            let t = self.retry_alloc(|cx| unsafe { cx.iso().core().alloc_vector(VECSXP, want) })?;
+            // SAFETY: the rooted shell; `t` fresh and empty, stored through
+            // the barrier before anything else allocates.
+            unsafe { env::set_hashtab(env.bind(self).sexp(), t) };
+        }
+        let (e, f) = (env.bind(self).sexp(), frame.bind(self).sexp());
+        // the cells again: the table's allocation may have collected and
+        // moved them; `f` is rooted and unchanged.
+        // SAFETY: as stated; nothing below allocates.
+        unsafe {
+            let t = env::hashtab(e);
+            for &c in binding_cells(f, nil).iter().rev() {
+                let i = hashtab::index(c.tag(), t);
+                c.set_cdr(hashtab::chain_at(t, i));
+                hashtab::insert(t, i, c);
+            }
         }
         Ok(())
     }

@@ -27,7 +27,35 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
 
 /// [`Reader::skip_item`]'s error at a native stream's hooked object.
-const HOOKED_PERSIST: &str = "a hooked object of a native stream";
+/// Why [`Reader::skip_item`]'s look-ahead stopped.
+pub(super) enum SkipErr {
+    /// A native stream's hooked object: what follows is the hook's to
+    /// read, by its own grammar, so nothing past it can be skipped.
+    Hooked,
+    /// An error the read would signal.
+    Msg(String),
+}
+
+impl From<String> for SkipErr {
+    fn from(m: String) -> SkipErr {
+        SkipErr::Msg(m)
+    }
+}
+
+impl From<&str> for SkipErr {
+    fn from(m: &str) -> SkipErr {
+        SkipErr::Msg(m.into())
+    }
+}
+
+impl From<SkipErr> for String {
+    fn from(e: SkipErr) -> String {
+        match e {
+            SkipErr::Hooked => "a hooked object of a native stream".into(),
+            SkipErr::Msg(m) => m,
+        }
+    }
+}
 
 /// `INITIAL_REFREAD_TABLE_SIZE`.
 const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
@@ -1013,7 +1041,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     // R: serialize.c:ReadItem_Recursive (ENVSXP)
     fn env(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let locked = self.int(cx)?;
-        let (hashed, guessed) = self.peek_env_hashed(cx);
+        let hashed = self.peek_env_hashed(cx);
         cx.scope(|cx, s| {
             let o = s.out(cx);
             let env = o.root();
@@ -1028,12 +1056,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.depth -= 1;
             let (enclos, frame, table, attrib) = (parts[0], parts[1], parts[2], parts[3]);
-            if guessed && table.bind(cx).sexp() == cx.nil().sexp() {
-                return Err(self.inp.error(
-                    cx,
-                    "robigo: an unhashed environment whose enclosure holds an object a stream's hook restores is not implemented yet",
-                ));
-            }
+            // (a hashed shell the look-ahead guessed for an unhashed
+            // environment takes FRAME's bindings into its table)
             cx.restore_env(env, frame, table)?;
             let a = attrib.bind(cx).sexp();
             // SAFETY: the rooted environment and attributes.
@@ -1064,10 +1088,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// enclosure that holds a native stream's hooked object cannot be
     /// skipped (the hook reads what follows it, by its own grammar): the
     /// look-ahead stops there, and the environment is taken as hashed, as
-    /// `new.env()` makes it and GNU R writes it (the second value: guessed).
-    fn peek_env_hashed(&mut self, cx: &mut Cx) -> (bool, bool) {
+    /// `new.env()` makes it and GNU R writes it. An unhashed one restores
+    /// into that shell all the same ([`Cx::restore_env`]): its kind is
+    /// then not GNU R's.
+    fn peek_env_hashed(&mut self, cx: &mut Cx) -> bool {
         let m = self.inp.mark();
-        let r = (|| -> Result<bool, String> {
+        let r = (|| -> Result<bool, SkipErr> {
             self.skip_item(cx)?;
             let f = self.inp.integer(cx)?;
             if f & 255 != NILVALUE_SXP {
@@ -1078,9 +1104,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })();
         self.inp.reset(m);
         match r {
-            Ok(h) => (h, false),
-            Err(e) if e == HOOKED_PERSIST => (true, true),
-            Err(_) => (false, false),
+            Ok(h) => h,
+            Err(SkipErr::Hooked) => true,
+            Err(SkipErr::Msg(_)) => false,
         }
     }
 
@@ -1153,7 +1179,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     }
 
     /// Skip an item: the stream's grammar, building nothing.
-    pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), String> {
+    pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
         let flags = self.inp.integer(cx)?;
         self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags))
     }
@@ -1166,8 +1192,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         &mut self,
         cx: &mut Cx,
         level: usize,
-        f: impl FnOnce(&mut Self, &mut Cx) -> Result<T, String>,
-    ) -> Result<T, String> {
+        f: impl FnOnce(&mut Self, &mut Cx) -> Result<T, SkipErr>,
+    ) -> Result<T, SkipErr> {
         if !self.scanning {
             return f(self, cx);
         }
@@ -1183,7 +1209,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(v)
     }
 
-    fn skip_flags(&mut self, cx: &mut Cx, mut flags: i32) -> Result<(), String> {
+    fn skip_flags(&mut self, cx: &mut Cx, mut flags: i32) -> Result<(), SkipErr> {
         loop {
             let (t, _, _, hasattr, hastag) = unpack(flags);
             match t {
@@ -1216,7 +1242,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 PERSISTSXP if !self.scanning && self.inp.native_has_hook() => {
                     // what follows is the hook's to read (nanonext writes
                     // its own bytes there): no grammar to skip it by
-                    return Err(HOOKED_PERSIST.into());
+                    return Err(SkipErr::Hooked);
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
                     self.runs_code |= self.scanning;
@@ -1350,7 +1376,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
 
     /// The elements of a vector of type `t` and length `n` (its flags and
     /// length read), skipped.
-    fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), String> {
+    fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), SkipErr> {
         match (t, self.inp.fmt) {
             (LGLSXP | INTSXP, Format::Xdr | Format::Binary) => {
                 self.inp.in_bytes(cx, 4 * n)?;
@@ -1458,8 +1484,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// maybe load its package) and call its method, robigo-rt's reader
     /// raises an error; the fetch is cmp.R's to force.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
-    fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), String> {
-        let refuse = || Err("an ALTREP object the reader does not read".to_string());
+    fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
+        let refuse = || Err(SkipErr::from("an ALTREP object the reader does not read"));
         let mut names: Vec<Vec<u8>> = Vec::with_capacity(2);
         let mut ty = None;
         for k in 0..3 {
@@ -1538,7 +1564,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.skip_item(cx)
     }
 
-    fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, String> {
+    fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, SkipErr> {
         let len = self.inp.integer(cx)?;
         if len == -1 {
             let a = self.inp.integer(cx)? as u32 as usize;
@@ -1549,10 +1575,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             return Ok((a << 32) + b);
         }
-        usize::try_from(len).map_err(|_| "negative length".to_string())
+        usize::try_from(len).map_err(|_| "negative length".into())
     }
 
-    fn skip_string_vec(&mut self, cx: &mut Cx) -> Result<(), String> {
+    fn skip_string_vec(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
         self.inp.integer(cx)?;
         let n = self.inp.integer(cx)?;
         for _ in 0..n.max(0) {
@@ -1570,7 +1596,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// The scan's answer whether bcEval runs the code
     /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
-    fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, String> {
+    fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, SkipErr> {
         let runs = if self.scanning {
             self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.scan_bc_code(cx))?
         } else {
@@ -1600,7 +1626,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// takes a logical or double vector, which byte code GNU R writes never
     /// is: Err, as for the rest. Whether bcEval runs the code.
     // R: serialize.c:ReadBC1, eval.c:R_bcEncode
-    fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, String> {
+    fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, SkipErr> {
         let flags = self.inp.integer(cx)?;
         let (t, _, _, hasattr, _) = unpack(flags);
         if t == NILVALUE_SXP {
@@ -1633,13 +1659,13 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// CDR in the same representation, one level of nesting down
     /// ([`Reader::scan_nested`]).
     // R: serialize.c:ReadBCLang (the grammar)
-    fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), String> {
+    fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), SkipErr> {
         self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd, cx| rd.skip_bc_lang_cell(cx, t, reps))
     }
 
     // R: serialize.c:ReadBCLang (the grammar), memory.c:VECTOR_ELT,
     // SET_VECTOR_ELT (a shared cell's index)
-    fn skip_bc_lang_cell(&mut self, cx: &mut Cx, mut t: i32, reps: usize) -> Result<(), String> {
+    fn skip_bc_lang_cell(&mut self, cx: &mut Cx, mut t: i32, reps: usize) -> Result<(), SkipErr> {
         let rep_ok = |rd: &Self, i: i32| !rd.scanning || usize::try_from(i).is_ok_and(|i| i < reps);
         if t == BCREPREF {
             let i = self.inp.integer(cx)?;

@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": ""
+ },
+ "id": "serialize_pstream_env_guess_kind",
+ "out": {
+  "t": "serialized 614 bytes: 148 OutBytes, 0 OutChar\nunserialized 614 of 614 bytes\n[1] \"w\" \"z\" \"y\" \"x\"\nserialized 624 bytes: 153 OutBytes, 0 OutChar\n[1]     624 4778088\n"
+ },
+ "sha": "260c5d06c444ea0a",
+ "status": 0
+}
