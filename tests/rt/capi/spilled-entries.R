@@ -13,8 +13,9 @@ f <- function(a, b) a * exp(b * (1:4))
 r <- numericDeriv(quote(f(a, b)), c("a", "b"), list2env(list(a = 2, b = 0.5)))
 print(round(attr(r, "gradient"), 6))
 
-# .Call from R code, eight integer arguments in C (rcont2 through r2dtable:
-# two on x86-64's stack)
+# r2dtable runs rcont2's kernel directly; the rcont2 entry itself (eight
+# integer arguments, two on x86-64's stack) is called by robigo-rtapi's
+# stats_part1 test through call_stats_rcont2_stub_for_test
 set.seed(1)
 print(r2dtable(2, c(3, 2, 4), c(5, 4)))
 
