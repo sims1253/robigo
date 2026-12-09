@@ -588,46 +588,83 @@ own, so a difference comes from the runtime or from what robigo built.
 **One store per engine, libraries as views.** Each package is built once
 per engine and kept in the engine's store (`pkglib.Store`,
 `~/.cache/robigo-packages/store/<engine>`) under an entry key that hashes
-its pin, its dependencies' entry keys, the install recipe
-(`pkglib.RECIPE`) and what an install depends on besides the runtime's
-behaviour: the image's definition (`suite.Dockerfile`, `apt.txt`, the
-oracle's) and, for robigo, the headers (`crates/robigo-rtapi/include`,
-`crates/robigo-rtcore/include`), the symbols its binary exports (`nm -D`),
+its pin, the entries it was built on (each dependency's key and
+generation), the install recipe (`pkglib.RECIPE`), the format versions the
+executable reports (`pkglib.VERSIONS`: R's version string, the byte-code
+version, the header `serialize` writes) and what an install depends on
+besides the runtime's behaviour: the image's definition
+(`suite.Dockerfile`, `apt.txt`, the oracle's) and, for robigo, the headers
+(`crates/robigo-rtapi/include`, `crates/robigo-rtcore/include`),
 `scripts/rt-home.sh` (its `Makeconf` and `bin/R`) and
-`scripts/rt-home-db.sh`. A library (`lib/<engine>-<key>`) is a view of the
-store: every installed package directory hard-linked from its entry (an
-installed package is relocatable on both engines: no RPATH, the build path
-only in debug information and srcref metadata). A build links what the
-store has and installs only what it lacks, against the view, so a pin bump
-rebuilds that package and its dependents, and the suite's, the own
-packages' and the sweep's libraries share every package they pin alike.
-Each build logs `built N, linked M from the store`. Each package's outcome
-is kept in its entry and in the view (`.pkglib/outcomes.json`):
-`installed`, `install-failed` (with the log's first error, normalized),
-`timeout`, or `dependency-failed` (derived each build, never stored); an
-outcome is final for its entry key, so a cached failure is not retried.
+`scripts/rt-home-db.sh`. robigo's exports (`nm -D`) are checked per entry
+instead: an installed entry records the runtime symbols its shared objects
+import (every ELF shared object in the package, whatever its name) and
+holds while each is exported; a failure, or an install whose objects could
+not be read, holds while the export list is the one it was built with, so
+a new export retries every failure and nothing else. An entry is a
+sequence of generations, each written whole and never changed, and a
+`current` link, swapped atomically under the entry's lock, names the one it
+holds: two builds publishing one key agree on the first, a reader keeps the
+generation it resolved, and a build killed before the swap leaves the key
+as it was. A library (`lib/<engine>-<key>`) is a view of the store: every
+installed package directory hard-linked from its entry's current generation
+(an installed package is relocatable on both engines: no RPATH, the build
+path only in debug information and srcref metadata). A build links what the
+store has, relinks what the store has since replaced (a dependency's new
+generation is a new key for its dependents, so they are linked or built
+again too), and installs only what it lacks, each install against a library
+of its dependencies alone (a package the view holds besides, which a
+configure script could probe, is not in the key). A pin bump rebuilds that
+package and its dependents, and the suite's, the own packages' and the
+sweep's libraries share every package they pin alike. Each build logs
+`built N, linked M from the store, kept K, F failure(s) from the store`.
+Each package's outcome is kept in its entry and in the view
+(`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
+first error, normalized), `timeout`, or `dependency-failed` (derived each
+build, never stored).
+
+Two kinds of runtime change reach what an install writes. One that bumps a
+format version (`R.version.string`, `bcVersion()`, the serialization
+header) is in every key: the pull request that makes it builds every
+package again in its own gate. One that changes install output without a
+bump (what the compiler emits within a byte-code version, say) is in no
+key; the nightly bounds it to a night: it builds every package again
+(`install --fresh`, the canary included), replaces every entry, and reports
+where an outcome differs from the night before's (`fresh build against the
+store: N the same, M differ`, `.pkglib/cold.json`, each package compared
+with the entry its previous dependencies gave it).
+
 CI caches the store (`.github/actions/package-cache`, entries named by
 engine and store key, `package-suite.py store --key`, restored newest
-first): main saves it when it changed, the nightly after its fresh build,
-and entries no build used for 14 days are pruned inside it. Nothing deletes
-a replaced cache entry: the jobs that save run package code (configure
-scripts, install-time R code, a pull request's tree), so their token stays
-read-only. A replaced entry is never restored again, so GitHub's eviction
-(least recently used first once the repository passes 10 GB, and anything
-unused for 7 days) takes it before any entry in use. The arithmetic
-(2026-12-09): a robigo store with the suite's 221 packages and the own
-packages' 59 more is about 380 MB compressed (the suite's library entry
-was 257 MB, the own-only packages 122 MB under GNU R); the nightly saves one
-a night and main one per change of the store (a pin bump, a new export:
-a few a day), so at most about 2.5 GB of replaced entries a day, all gone
-within 7 days. Entries in use are the newest of each cache: the Rust
-caches' (about 2.3 GB) and the store's, about 2.7 GB of the 10 GB, so the
-replaced store entries compete only with the Rust caches' older generations,
-which are just as unused, and evict those, not anything a job restores. A store hit never re-runs an install, so the nightly
-builds every package again (`install --fresh`), replaces the entries, and
-reports where its outcome differs from the store's (`fresh build against
-the store: N the same, M differ`, `.pkglib/cold.json`): a cached package
-cannot hide an install-time change of the runtime for longer than a night. `package-suite.py
+first). Two kinds of run write what main's runs restore: main's push runs,
+when their store changed and no store was saved under the key after their
+restore (a lookup just before the save), and the nightly's `library` job
+after its fresh build. Pull request runs never save (a pull request's
+entries are readable by that pull request alone, and they pushed main's out
+of the 10 GB once, docs/ledger/test-infra.md); a dispatch on another branch
+saves into that branch's scope. The lookup leaves seconds before the save;
+a save that loses that race, so that the cache's newest store is an older
+generation set than another run built, costs rebuilds and never a stale
+package: keys name dependency generations and views relink what is not
+current (`StoreBuild` in scripts/test-pkglib.py restores an older store
+over a newer view). Before a save, prune keeps each entry's current
+generation if a build used it in the last 14 days and it is not built on a
+replaced dependency (no build computes that key again), so the store holds
+one generation set. Nothing deletes a replaced cache entry: the jobs that
+save run package code (configure scripts, install-time R code, a pull
+request's tree), so their token stays read-only. A replaced entry is never
+restored again, so GitHub's eviction (least recently used first once the
+repository passes 10 GB, and anything unused for 7 days) takes it before
+any entry in use. The arithmetic (2026-12-09): a robigo store with the
+suite's 221 packages and the own packages' 59 more is about 380 MB
+compressed (the suite's library entry was 257 MB, the own-only packages
+122 MB under GNU R); the nightly saves one a night and main one per change
+of the store (a pin bump, a new export: a few a day), so at most about 2.5
+GB of replaced entries a day, all gone within 7 days. Entries in use are
+the newest of each cache: the Rust caches' (about 2.3 GB) and the store's,
+about 2.7 GB of the 10 GB, so the replaced store entries compete only with
+the Rust caches' older generations, which are just as unused, and evict
+those, not anything a job restores. `package-suite.py
 install` loads every installed package in a process of its own and ranks
 the causes of what fails by the packages each blocks, through its
 dependents.

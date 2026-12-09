@@ -7,9 +7,11 @@ import http.server
 import io
 import json
 import os
+import shutil
 import stat
 import tarfile
 import threading
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -22,6 +24,9 @@ FAKE_R = textwrap.dedent('''\
     #!/usr/bin/env python3
     import os, re, shutil, signal, sys, time
     a = sys.argv[1:]
+    if "bcVersion" in a[-1]:  # (Engine.versions)
+        print(os.environ.get("FAKE_R_VERSIONS", "R version 0.0 (fake)\\n12\\nx"))
+        sys.exit(0)
     if a[:2] == ["CMD", "INSTALL"]:
         lib, src = a[2].split("=", 1)[1], a[3]
         if os.path.isfile(src):  # a fetched tarball
@@ -51,6 +56,12 @@ FAKE_R = textwrap.dedent('''\
             print(open(os.path.join(src, "FAIL")).read().replace("PKG", name), end="")
             sys.exit(1)
         shutil.copytree(src, os.path.join(lib, name))
+        if os.environ.get("FAKE_R_STAMP"):  # (what this install wrote: a night's bytes)
+            with open(os.path.join(lib, name, "STAMP"), "w") as f:
+                f.write(os.environ["FAKE_R_STAMP"])
+        if os.path.exists(os.path.join(src, "SEES")):  # (the libraries the install could see)
+            with open(os.path.join(lib, name, "SEEN"), "w") as f:
+                f.write(" ".join(sorted(os.listdir(os.environ["R_LIBS"]))))
         sys.exit(0)
     name = re.search(r'loadNamespace\\("([^"]+)"\\)', a[-1])[1]
     d = os.path.join(os.environ["R_LIBS"].split(":")[0], name)
@@ -274,17 +285,141 @@ class StoreBuild(Fixture):
     def test_staging_leaves_nothing_behind(self):
         lib, _, _ = self.build([self.pkg("a"), self.pkg("b", FAIL="Error: no\n")])
         self.assertEqual(os.listdir(os.path.join(lib.store.root, ".tmp")), [])
-        entry = lib.store.path(lib.outcomes()["b"]["key"])
-        self.assertEqual(sorted(os.listdir(entry)), ["entry.json", "log", "pkg"])
-        self.assertEqual(os.listdir(os.path.join(entry, "pkg")), [])
+        b = lib.outcomes()["b"]
+        self.assertEqual(sorted(os.listdir(lib.store.path(b["key"]))), ["current", "g", "lock"])
+        gen = lib.store.generation(b["key"], b["gen"])
+        self.assertEqual(sorted(os.listdir(gen)), ["entry.json", "log", "pkg"])
+        self.assertEqual(os.listdir(os.path.join(gen, "pkg")), [])
 
-    def test_the_first_build_to_publish_an_entry_wins(self):
-        store = pkglib.Store(os.path.join(self.root, "store"))
-        for state in ("installed", "install-failed"):
-            staged = store.staging("k" * 64)
-            store.publish("k" * 64, staged, {"state": state})
-        self.assertEqual(store.get("k" * 64)["state"], "installed")
+    def test_concurrent_publishers_of_one_key_agree_on_the_first(self):
+        store, key = pkglib.Store(os.path.join(self.root, "store")), "k" * 64
+        start, got = threading.Barrier(8), []
+
+        def publish(i):
+            staged = store.staging(key)
+            with open(os.path.join(staged, "pkg", "who"), "w") as f:
+                f.write(str(i))
+            start.wait()
+            got.append(store.publish(key, staged, {"state": "installed", "who": i})[0])
+        threads = [threading.Thread(target=publish, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(got), 8, "no publisher failed")
+        held = store.get(key)
+        self.assertEqual({e["gen"] for e in got}, {held["gen"]}, "every publisher was told the one entry")
+        self.assertEqual(os.listdir(os.path.join(store.path(key), "g")), [held["gen"]])
+        with open(os.path.join(store.generation(key, held["gen"]), "pkg", "who")) as f:
+            self.assertEqual(f.read(), str(held["who"]), "the entry's files are the publisher's")
         self.assertEqual(os.listdir(os.path.join(store.root, ".tmp")), [])
+
+    def test_a_reader_keeps_the_generation_it_resolved_while_it_is_replaced(self):
+        store, key = pkglib.Store(os.path.join(self.root, "store")), "k" * 64
+        store.publish(key, store.staging(key), {"state": "installed", "n": 1})
+        old = store.get(key)
+        store.publish(key, store.staging(key), {"state": "install-failed", "n": 2}, log="no", replace=lambda h: True)
+        self.assertEqual(store.get(key)["n"], 2)
+        with open(os.path.join(store.generation(key, old["gen"]), "entry.json")) as f:
+            self.assertEqual(json.load(f)["n"], 1, "a replaced generation stays whole until prune")
+        self.assertEqual(store.prune(14), 0)
+        self.assertEqual(os.listdir(os.path.join(store.path(key), "g")), [store.get(key)["gen"]])
+
+    def test_a_publisher_killed_before_the_swap_leaves_the_key_as_it_was(self):
+        store, key = pkglib.Store(os.path.join(self.root, "store")), "k" * 64
+        store.publish(key, store.staging(key), {"state": "installed", "n": 1})
+        real = os.replace
+        os.replace = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                store.publish(key, store.staging(key), {"state": "installed", "n": 2}, replace=lambda h: True)
+        finally:
+            os.replace = real
+        self.assertEqual(store.get(key)["n"], 1)
+        store.prune(14)
+        self.assertEqual(os.listdir(os.path.join(store.path(key), "g")), [store.get(key)["gen"]])
+
+    def stamped(self, pins, stamp, **kw):
+        os.environ["FAKE_R_STAMP"] = stamp
+        try:
+            return self.build(pins, **kw)
+        finally:
+            os.environ.pop("FAKE_R_STAMP")
+
+    def read(self, lib, name, f="STAMP"):
+        with open(os.path.join(lib.path, name, f)) as fh:
+            return fh.read()
+
+    def test_a_replaced_dependency_rebuilds_its_dependents_and_reaches_every_view(self):
+        a, b = self.pkg("a"), self.pkg("b", ["a"])
+        first, _, _ = self.stamped([a, b], "1")
+        # (a new library, fresh: a's entry is replaced by other bytes)
+        second, _, _ = self.stamped([a, b, self.pkg("c")], "2", fresh=True)
+        self.assertEqual((self.read(second, "a"), self.read(second, "b")), ("2", "2"))
+        # (the first view's a is no longer the store's: both are relinked,
+        # b from the entry built on the new a)
+        again, out, lines = self.stamped([a, b], "3")
+        self.assertEqual(again.path, first.path)
+        self.assertEqual((self.read(again, "a"), self.read(again, "b")), ("2", "2"))
+        self.assertEqual(again.counts, {"built": 0, "linked": 2, "kept": 0, "failed": 0})
+        self.assertEqual(out["b"]["deps"], {out["a"]["key"]: out["a"]["gen"]})
+        for n in "ab":
+            f1, f2 = (os.path.join(lib.path, n, "STAMP") for lib in (again, second))
+            self.assertEqual(os.stat(f1).st_ino, os.stat(f2).st_ino)
+
+    def test_two_identical_nights_leave_one_generation_set(self):
+        pins = [self.pkg("a"), self.pkg("b", ["a"]), self.pkg("c", ["b"]), self.pkg("d")]
+        first, _, _ = self.stamped(pins, "1", fresh=True)
+        one = first.store.entries()
+        lib, _, lines = self.stamped(pins, "2", fresh=True)
+        self.assertTrue(any("4 the same, 0 differ" in m for m in lines))
+        first.store.prune(14)
+        two = lib.store.entries()
+        self.assertEqual(len(two), len(one), "the store holds one night's entries")
+        for k in two:
+            self.assertEqual(os.listdir(os.path.join(lib.store.path(k), "g")), [two[k]["gen"]])
+        # (a library made from it links the second night's packages, nothing older)
+        view, out, _ = self.stamped(pins + [self.pkg("e")], "3")
+        self.assertEqual(view.counts, {"built": 1, "linked": 4, "kept": 0, "failed": 0})
+        self.assertEqual({self.read(view, n) for n in "abcd"}, {"2"})
+
+    def test_a_fresh_build_reports_a_dependent_whose_state_changed(self):
+        pins = [self.pkg("a"), self.pkg("b", ["a"]), self.pkg("c", ["b"])]
+        self.stamped(pins, "1", fresh=True)
+        os.environ["FAKE_R_FAIL"] = "c"
+        try:
+            lib, _, lines = self.stamped(pins, "2", fresh=True)
+        finally:
+            os.environ.pop("FAKE_R_FAIL")
+        # (b and c have new keys, a's generation being new: the report
+        # compares each with the entry the night before built)
+        self.assertEqual((lib.cold, lib.cold_same), ({"c": ["installed", "install-failed"]}, 2))
+        self.assertTrue(any("2 the same, 1 differ" in m for m in lines))
+
+    def test_a_store_rolled_back_to_an_older_save_gives_the_same_library(self):
+        import shutil
+        pins = [self.pkg("a"), self.pkg("b", ["a"])]
+        lib, _, _ = self.stamped(pins, "1", fresh=True)
+        older = os.path.join(self.root, "older")
+        shutil.copytree(lib.store.root, older, symlinks=True)
+        # (the next night adds c and replaces everything; a library is built from it)
+        newer, want, _ = self.stamped(pins + [self.pkg("c", ["a"])], "2", fresh=True)
+        # (then a save made from the older store wins the cache)
+        shutil.rmtree(lib.store.root)
+        shutil.copytree(older, lib.store.root, symlinks=True)
+        got_lib, got, _ = self.stamped(pins + [self.pkg("c", ["a"])], "3")
+        self.assertEqual(got_lib.path, newer.path)
+        self.assertEqual({n: o["state"] for n, o in got.items()}, {n: o["state"] for n, o in want.items()})
+        # (the view's newer a and b are not the store's: relinked, and c,
+        # which the older store lacks, built on the older a)
+        self.assertEqual({n: self.read(got_lib, n) for n in "abc"}, {"a": "1", "b": "1", "c": "3"})
+        self.assertEqual(got_lib.counts, {"built": 1, "linked": 2, "kept": 0, "failed": 0})
+        self.assertEqual(got["c"]["deps"], {got["a"]["key"]: lib.store.get(got["a"]["key"])["gen"]})
+
+    def test_an_install_sees_its_dependencies_and_nothing_else_of_the_view(self):
+        pins = [self.pkg("a"), self.pkg("z"), self.pkg("b", ["a"], SEES="")]
+        lib, _, _ = self.build(pins)
+        self.assertEqual(self.read(lib, "b", "SEEN"), "a")
 
 
 class ExportKeys(Fixture):
@@ -335,6 +470,20 @@ class ExportKeys(Fixture):
         self.assertEqual(out["b"]["state"], "installed")
         self.assertEqual(second.counts, {"built": 1, "linked": 4, "kept": 0, "failed": 0})
 
+    def test_an_install_whose_imports_cannot_be_read_holds_for_its_export_list_only(self):
+        from unittest import mock
+        pins = [self.pkg("a"), self.pkg("b")]
+        with mock.patch.object(pkglib, "imported", lambda path: None if path.endswith("/a") else set()):
+            first, out = self.build(pins)
+        entry = first.store.get(out["a"]["key"])
+        self.assertNotIn("imports", entry)
+        self.assertEqual(entry["exports"], first._exports_id)
+        self.build(pins)
+        self.assertEqual(self.installs(), ["a", "b"], "the same exports: a holds")
+        self.export("Rf_x", "Rf_y", "Rf_z")
+        self.build(pins)
+        self.assertEqual(self.installs()[2:], ["a"], "a new export list: a is built again, b holds")
+
     def test_a_removed_export_rebuilds_exactly_its_importers(self):
         pins = self.pins()
         self.build(pins)
@@ -348,6 +497,63 @@ class ExportKeys(Fixture):
         _, again = self.build(pins + [self.pkg("f")])
         self.assertEqual(again["a"]["state"], "install-failed")
         self.assertEqual(self.installs()[7:], ["f"])
+
+
+class Imported(unittest.TestCase):
+    """`imported` reads real ELF shared objects, whatever their names."""
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("nm"), "needs cc and nm")
+    def test_a_versioned_shared_object_counts_and_other_files_do_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            lib = os.path.join(d, "pkg", "libs")
+            os.makedirs(lib)
+            c = os.path.join(d, "dep.c")
+            with open(c, "w") as f:
+                f.write("extern int Rf_case(int);\nint dep(int x) { return Rf_case(x); }\n")
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", os.path.join(lib, "libdep.so.1"), c], check=True)
+            os.symlink("libdep.so.1", os.path.join(lib, "libdep.so"))
+            with open(os.path.join(lib, "notes.so"), "w") as f:
+                f.write("not an object\n")
+            self.assertIn(b"Rf_case", pkglib.imported(os.path.join(d, "pkg")))
+            # (an object nm cannot read: unknown, not empty)
+            with open(os.path.join(lib, "libdep.so.1"), "r+b") as f:
+                f.truncate(64)
+            self.assertIsNone(pkglib.imported(os.path.join(d, "pkg")))
+
+
+class EngineVersions(Fixture):
+    """The format versions the executable reports are in every key."""
+
+    def test_a_version_bump_is_a_new_store_and_library(self):
+        a = self.pkg("a")
+        lib = self.library([a])
+        k1, s1 = lib.key, lib.engine.store_key()
+        os.environ["FAKE_R_VERSIONS"] = "R version 0.0 (fake)\n13\nx"
+        try:
+            lib = self.library([a])
+            self.assertNotEqual(lib.key, k1)
+            self.assertNotEqual(lib.engine.store_key(), s1)
+        finally:
+            os.environ.pop("FAKE_R_VERSIONS")
+
+    def test_an_executable_that_cannot_report_them_is_an_error(self):
+        broken = os.path.join(self.root, "broken")
+        with open(broken, "w") as f:
+            f.write("#!/bin/sh\necho 'Error: no bcVersion' >&2\nexit 1\n")
+        os.chmod(broken, 0o755)
+        with self.assertRaisesRegex(RuntimeError, "cannot report its format versions.*no bcVersion"):
+            pkglib.Engine("fake", broken, [self.input]).base_key()
+
+
+class Tarballs(Fixture):
+    def test_two_pins_of_one_version_with_other_bytes_are_two_files(self):
+        from unittest import mock
+        pins = [pkglib.Pin("a", "1.0", "http://x/a_1.0.tar.gz", "1" * 64),
+                pkglib.Pin("a", "1.0", "http://x/a_1.0.tar.gz", "2" * 64)]
+        with mock.patch.object(pkglib, "fetch", lambda url, dest, sha: dest):
+            paths = {pkglib.Library(pkglib.Engine("fake", self.fake, [self.input]), {"a": p}, self.cache)
+                     .tarball("a") for p in pins}
+        self.assertEqual(len(paths), 2)
 
 
 class Complete(Fixture):

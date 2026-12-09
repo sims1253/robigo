@@ -402,12 +402,14 @@ def library(group="cran", engine_name="robigo", pinned=None):
     return pkglib.Library(engine(engine_name), pinned if pinned is not None else pins(group), CACHE)
 
 
-def canary_library(engine_name="robigo"):
+def canary_library(engine_name="robigo", fresh=False):
     """The canary package's library for an engine, installed on first use
     with that engine's CMD INSTALL (robigo loads only what robigo built). It
-    has no dependencies, so one install serves every group's run."""
+    has no dependencies, so one install serves every group's run. `fresh`
+    builds it again, replacing its store entry (the nightly's fresh build:
+    the canary's entry is bounded to a night like every other)."""
     lib = pkglib.Library(engine(engine_name), {"pkgsuitecanary": pkglib.Pin.local(CANARY_SRC)}, CACHE)
-    out = lib.build(progress=lambda msg: None)["pkgsuitecanary"]
+    out = lib.build(progress=lambda msg: None, fresh=fresh)["pkgsuitecanary"]
     if out["state"] != "installed":
         print(f"canary: {engine_name} cannot install it: {out['state']}: {out['cause']}", flush=True)
     return lib.path
@@ -1518,6 +1520,11 @@ def cmd_install(a):
     lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
     lib.build(names, jobs=jobs(), fresh=a.fresh)
+    if a.fresh and names is None and group == "cran":
+        # (the runs' canary comes from the store too: the nightly's shards
+        # take this build's)
+        canary_library(a.engine, fresh=True)
+        print("canary: built again", flush=True)
     triage = check_loads(lib, names)
     ranked = pkglib.rank(triage)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

@@ -895,7 +895,8 @@ class OwnRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "R")
             with open(fake, "w") as f:
-                f.write("#!/bin/sh\n[ \"$1 $2\" = \"CMD INSTALL\" ] && mkdir -p \"${3#--library=}/pkgsuitecanary\" "
+                f.write("#!/bin/sh\ncase \"$*\" in *bcVersion*) echo fake-versions; exit 0;; esac\n"
+                        "[ \"$1 $2\" = \"CMD INSTALL\" ] && mkdir -p \"${3#--library=}/pkgsuitecanary\" "
                         "&& echo \"$0\" > \"${3#--library=}/pkgsuitecanary/by\"\n")
             os.chmod(fake, 0o755)
             with mock.patch.multiple(suite, CACHE=d, engine=lambda name: suite.pkglib.Engine(name, fake, [])):
@@ -903,6 +904,24 @@ class OwnRun(unittest.TestCase):
             self.assertTrue(lib.startswith(d))
             with open(os.path.join(lib, "pkgsuitecanary", "by")) as f:
                 self.assertEqual(f.read().strip(), fake)
+
+    def test_a_fresh_canary_is_built_again_and_replaces_its_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, log = os.path.join(d, "R"), os.path.join(d, "installs")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\ncase \"$*\" in *bcVersion*) echo fake-versions; exit 0;; esac\n"
+                        f"[ \"$1 $2\" = \"CMD INSTALL\" ] && echo x >> {log} "
+                        "&& mkdir -p \"${3#--library=}/pkgsuitecanary\"\n")
+            os.chmod(fake, 0o755)
+            with mock.patch.multiple(suite, CACHE=d, engine=lambda name: suite.pkglib.Engine(name, fake, [])):
+                suite.canary_library("robigo")
+                store = suite.pkglib.Store(os.path.join(d, "store", "robigo"))
+                (key, first), = store.entries().items()
+                suite.canary_library("robigo")
+                suite.canary_library("robigo", fresh=True)
+                self.assertNotEqual(store.get(key)["gen"], first["gen"])
+            with open(log) as f:
+                self.assertEqual(len(f.read().split()), 2, "built once, then again only fresh")
 
     def test_the_own_group_waits_for_its_source_build(self):
         with self.assertRaises(SystemExit) as done:
@@ -1103,8 +1122,9 @@ class ServerHosts(unittest.TestCase):
 
 class CacheSavesTheStore(unittest.TestCase):
     """.github/actions/package-cache saves the engine's store when it changed
-    (or after a fresh build) and prunes it first; nothing in it deletes a
-    cache entry (the jobs that save run package code). What runs offline: the steps' shell (the cache steps
+    (or after a fresh build) and prunes it first, and main does not save
+    over a store saved after its restore; nothing in it deletes a cache
+    entry (the jobs that save run package code). What runs offline: the steps' shell (the cache steps
     themselves need GitHub)."""
     ACTION = os.path.join(HERE, "..", ".github", "actions", "package-cache", "action.yml")
 
@@ -1123,9 +1143,9 @@ class CacheSavesTheStore(unittest.TestCase):
     def entry(self, home, key, age_days=0):
         store = suite.pkglib.Store(os.path.join(home, ".cache", "robigo-packages", "store", "robigo"))
         staged = store.staging(key)
-        store.publish(key, staged, {"state": "installed"})
+        entry, _ = store.publish(key, staged, {"state": "installed"})
         t = time.time() - age_days * 86400
-        os.utime(os.path.join(store.path(key), "entry.json"), (t, t))
+        os.utime(os.path.join(store.generation(key, entry["gen"]), "entry.json"), (t, t))
         return store
 
     def step(self, home, marker, **env):
@@ -1169,12 +1189,26 @@ class CacheSavesTheStore(unittest.TestCase):
             self.step(home, 'echo "restored:', MATCHED="package-store-robigo-k-1-1", EXACT="")
             env = open(os.path.join(home, "env")).read()
             self.assertIn(f"ROBIGO_PKG_STORE_MANIFEST={store.manifest()}\n", env)
+            self.assertIn("ROBIGO_PKG_STORE_RESTORED=package-store-robigo-k-1-1\n", env)
+
+    def test_main_does_not_save_over_a_store_saved_after_its_restore(self):
+        with tempfile.TemporaryDirectory() as home:
+            mine = "package-store-robigo-k-1-1"
+            outs, _ = self.step(home, "not saving:", NEWEST=mine, ROBIGO_PKG_STORE_RESTORED=mine)
+            self.assertEqual(outs["current"], "true")
+            outs, out = self.step(home, "not saving:", NEWEST="package-store-robigo-k-2-1",
+                                  ROBIGO_PKG_STORE_RESTORED=mine)
+            self.assertEqual(outs["current"], "false")
+            self.assertIn("package-store-robigo-k-2-1 was saved after this job restored " + mine, out)
+            # (a job that restored nothing, when one was saved since)
+            outs, _ = self.step(home, "not saving:", NEWEST=mine, ROBIGO_PKG_STORE_RESTORED="")
+            self.assertEqual(outs["current"], "false")
 
     def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
         self.assertIn("inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && "
-                      "steps.key.outputs.changed == 'true')", save)
+                      "steps.key.outputs.changed == 'true' && steps.current.outputs.current == 'true')", save)
 
 
 class InstallReport(unittest.TestCase):
