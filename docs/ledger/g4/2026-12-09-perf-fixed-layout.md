@@ -1,7 +1,8 @@
 # 2026-12-09: rt-bars runs both binaries with one argv and one environment
 
 Track C (`g4-packages`, #1190). Branch `fix/g4-perf-fixed-layout`, on
-`main` at 811f56721.
+`main` at f8fef87d5 (the measurements below ran on 811f56721; main has
+touched none of this branch's files since).
 
 ## Why
 
@@ -82,9 +83,12 @@ the translation cache is written by the same binary).
   `meta.work`). GNU R's LD_LIBRARY_PATH is its own lib only. The
   uncounted runs of a row (the collections check, --allocs) get the same
   environment, so a caller's ROBIGO_* variable reaches none of them; a
-  setting goes by --robigo-env. valgrind is found on the caller's PATH
-  first (by its absolute path, or a refusal naming VALGRIND), since the
-  measured runs' PATH is the system's.
+  setting goes by --robigo-env. The caller's ROBIGO_* and R_* variables
+  the runs will not get (other than the ones the tool reads itself) are
+  named in one stderr line, so a ROBIGO_JIT=0 in the shell is not
+  silently ignored; a note, not an error. valgrind is found on the
+  caller's PATH first (by its absolute path, or a refusal naming
+  VALGRIND), since the measured runs' PATH is the system's.
 - Each binary's trees home is in its runs' environment
   (ROBIGO_RT_CHECKOUT): rt-bars refuses homes of different lengths. They
   are equal in length, not in bytes (two `new_home()` names).
@@ -154,7 +158,7 @@ and environment together that place a run, not one length. With this
 branch's, every count is the same for both paths: the measured run's
 argv and environment no longer hold them.
 
-Script suites: `scripts/test-perf-rt-bars.py` (91 tests, 8 new in
+Script suites: `scripts/test-perf-rt-bars.py` (92 tests, 9 new in
 `FixedLayout`, one in `EveryRunNamesItsBoot`), `scripts/test-rt-startup.py`.
 Each of these mutations fails `test-perf-rt-bars.py`: rt_instr passing the
 binary itself, no `--work`, a symbolic link in measured_binary, VALGRIND_OPTS
@@ -165,7 +169,9 @@ ignored, `--work` with `--keep` allowed, a bare valgrind name passed on,
 the boot hint read from os.environ, `meta.measured_env` dropped, HOME from
 the caller, homes of different lengths allowed, valgrind not looked up
 on the caller's PATH, a relative valgrind path passed on, a failing row
-not naming its binary, and a symbolic link linked itself (no realpath:
+not naming its binary, the stderr note naming variables given by
+--robigo-env / --gnur-env, naming ones equal to what the runs get, or not
+printed, and a symbolic link linked itself (no realpath:
 the test checks the path given to os.link, since on Python 3.14 os.link
 follows the link anyway; the measured binary is then a symbolic link
 under Python 3.13, CI's, run in

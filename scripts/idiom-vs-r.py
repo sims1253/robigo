@@ -109,6 +109,29 @@ int main(int argc, char **argv) {{
 C_FLAGS = ["-O2"]
 
 
+# The caller's variables this tool reads itself (the binaries, GNU R's home,
+# the source and cache directories), not ones meant for the measured runs
+TOOL_ENV = frozenset({"ROBIGO", "ROBIGO_RT_BIN", "R_HOME_DIR", "ROBIGO_BENCH_CACHE", "ROBIGO_RSRC",
+                      "ROBIGO_RT_ORACLE_RSCRIPT"})
+
+
+def note_unpassed_env(m, environ=None, out=None):
+    """One stderr line naming the caller's ROBIGO_* and R_* variables the
+    measured runs do not get (they get perf.MEASURED_ENV and --robigo-env /
+    --gnur-env only): a ROBIGO_JIT=0 in the shell would otherwise measure
+    the default without a word. A note, not an error: CI and the suites set
+    such variables for other reasons. Returns the names."""
+    environ = os.environ if environ is None else environ
+    given = set(m.robigo_env) | set(m.gnur_env) | TOOL_ENV
+    names = sorted(k for k, v in environ.items()
+                   if k.startswith(("ROBIGO_", "R_")) and k not in given and perf.MEASURED_ENV.get(k) != v)
+    if names:
+        print(f"idiom-vs-r: the measured runs do not get the caller's {', '.join(names)} (they get "
+              "perf.MEASURED_ENV only); pass one with --robigo-env K=V or --gnur-env K=V",
+              file=out or sys.stderr)
+    return names
+
+
 def load_idioms(rx=None):
     with open(IDIOMS, "rb") as f:
         idioms = tomllib.load(f)["idiom"]
@@ -645,6 +668,7 @@ def main():
     # --floors measures C versions only: no robigo binary to name
     m = Meter(a.keep, a.robigo, a.robigo_env, a.cycles and a.rows is not None, need_robigo=not a.no_robigo,
               identify=a.floors is None, cache_model=a.cache_model, gnur_env=a.gnur_env, work=a.work)
+    note_unpassed_env(m)
     try:
         if a.rows is not None and a.allocs:
             cmd_allocs(a, m)

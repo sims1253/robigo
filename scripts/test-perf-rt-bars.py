@@ -6,12 +6,12 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from shutil import which
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1241,6 +1241,23 @@ class FixedLayout(unittest.TestCase):
         self.assertEqual(Path(path).read_bytes(), self.main.read_bytes())
         self.assertNotEqual(os.stat(path).st_ino, os.stat(self.main).st_ino)
 
+    def test_the_callers_variables_the_runs_do_not_get_are_named(self):
+        m = SimpleNamespace(robigo_env={"ROBIGO_COMPILE": "1", "ROBIGO_RT_BOOT": "rdb"}, gnur_env={"R_VSIZE": "1G"})
+        caller = {"ROBIGO_JIT": "0", "R_LIBS": "/lib", "ROBIGO_RT_BOOT": "eval", "R_VSIZE": "2G",
+                  "ROBIGO": "/bin/robigo-rt", "R_HOME_DIR": "/usr/lib/R", "LC_ALL": "C.UTF-8",
+                  "R_DEFAULT_PACKAGES": "NULL", "R_PROFILE_USER": "/home/someone/.Rprofile", "HOME": "/home/x"}
+        err = io.StringIO()
+        names = ivr.note_unpassed_env(m, caller, err)
+        # not the ones given by argument, read by the tool, equal to what the
+        # runs get, or not ROBIGO_* / R_*
+        self.assertEqual(names, ["ROBIGO_JIT", "R_LIBS", "R_PROFILE_USER"])
+        self.assertIn("ROBIGO_JIT, R_LIBS, R_PROFILE_USER", err.getvalue())
+        self.assertIn("--robigo-env K=V or --gnur-env K=V", err.getvalue())
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        quiet = io.StringIO()
+        self.assertEqual(ivr.note_unpassed_env(m, {"ROBIGO_RT_BOOT": "eval", "PATH": "/x"}, quiet), [])
+        self.assertEqual(quiet.getvalue(), "")
+
     def test_a_failing_run_names_the_binary_it_measured(self):
         # the measured path is the same for every binary: the message names
         # the one given
@@ -1311,8 +1328,8 @@ class FixedLayout(unittest.TestCase):
         # valgrind by its absolute path, found on the caller's PATH (the
         # measured runs' PATH is MEASURED_ENV's)
         with patch.object(ivr.perf, "valgrind_path", lambda: "sh"):
-            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, shutil.which("sh"))
-        rel = os.path.relpath(shutil.which("sh"))
+            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, which("sh"))
+        rel = os.path.relpath(which("sh"))
         with patch.object(ivr.perf, "valgrind_path", lambda: rel):
             self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, os.path.abspath(rel))
         with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
