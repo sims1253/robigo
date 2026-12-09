@@ -12,7 +12,7 @@ use super::abi::{
 use super::devices::current_device_impl;
 use super::state::{graphics_state, sync_device_roots};
 use crate::entry;
-use robigo_rtcore::{Char, Cons, Cx, Encoding, Native6, RResult, Ref, Ret6, Root, Sexp, View};
+use robigo_rtcore::{Char, Cons, Cx, Encoding, Native6, RResult, Ref, Root, Sexp, View};
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
 
 fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
@@ -1885,15 +1885,12 @@ pub(crate) fn compute_xspline(
     // Draw through `GEPolyline`/`GEPolygon` (preserving blank-line / clipping guards)
     // with aspect-scaled coordinates BEFORE dividing `oy` by `asp`, matching `engine.c:GEXspline`.
     if draw && !ox.is_empty() && !dd.is_null() {
-        let f = if open { GEPolyline as *const c_void } else { GEPolygon as *const c_void };
-        // SAFETY: `GEPolyline` / `GEPolygon` takes 5 word args `(c_int, *mut f64, *mut f64, *const RGeGcontext, *mut GEDevDesc)`.
+        type Draw = unsafe extern "C" fn(c_int, *mut c_double, *mut c_double, *const RGeGcontext, *mut GEDevDesc);
+        let f: Draw = if open { GEPolyline } else { GEPolygon };
+        // SAFETY: `GEPolyline` / `GEPolygon` with the spline's points, its
+        // context and device.
         let _ = unsafe {
-            cx.call_native6(
-                f,
-                [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize],
-                0,
-                Ret6::Void,
-            )?
+            cx.call_c(f, [ox.len(), ox.as_mut_ptr() as usize, oy.as_mut_ptr() as usize, gc as usize, dd as usize], 0)?
         };
     }
 
