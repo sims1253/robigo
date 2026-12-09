@@ -903,8 +903,10 @@ fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
 /// same way) and never collects.
 ///
 /// # Safety
-/// `g` is the thread's block (`robigo_cg`), not null, and C code a native
-/// entry of its isolate runs calls this.
+/// As [`robigo_rtcore::alloc_vector_for_c`]: `g` is the thread's block
+/// (`robigo_cg`), not null, and no signal handler or other asynchronous
+/// code calls this. Outside a native entry it returns null, and the export
+/// aborts.
 // R: memory.c:allocVector3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(g: *mut robigo_rtcore::CGlobals, t: c_uint, n: isize) -> Sexp {
