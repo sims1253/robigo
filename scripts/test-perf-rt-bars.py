@@ -211,6 +211,74 @@ class Rows(unittest.TestCase):
             perf.rows_with_setups({"row": [{"name": "jit-c", "setup_ref": "nope"}]})
         self.assertEqual(e.exception.args[0], "row `jit-c`: no setup named `nope` in the [setups] table")
 
+    def _rt_rss(self, code, stderr):
+        """perf.rt_rss on one program with rss.py faked: exit `code`,
+        `stderr`, a 4,000 KiB median written to its --json file."""
+        import subprocess
+
+        def run(cmd, **kw):
+            out = cmd[cmd.index("--json") + 1]
+            with open(out, "w") as f:
+                json.dump({"results": {"p.R": {"robigo": {"median_kib": 4000}}}}, f)
+            return subprocess.CompletedProcess(cmd, code, "", stderr)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, patch.object(perf.subprocess, "run", run), \
+                __import__("contextlib").redirect_stderr(err):
+            got = perf.rt_rss("/bin/robigo-rt", ["p.R"], 3, d, "pr")
+        return got, err.getvalue()
+
+    def test_rss_notes_are_echoed_when_rss_passes(self):
+        # (a drop that needed rss.py's longer wait: its evidence in the log
+        # of a passing run, where rss.py's stderr is not otherwise shown)
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait, 2.0 s"
+        got, err = self._rt_rss(0, f"noise\n{note}\nmore noise\n")
+        self.assertEqual(got, {"p.R": 4000})
+        self.assertEqual(err, note + "\n")
+
+    def test_a_failed_rss_keeps_its_own_lines_whole_past_the_tail(self):
+        refusal = "rss.py: these files keep pages in the page cache after 30 drops"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, refusal + "\n" + "x" * 5000 + "\n")
+        msg = str(e.exception)
+        self.assertTrue(msg.endswith("\n" + refusal))  # (the 3,000-character tail cut it)
+        self.assertNotIn(refusal, msg[:-len(refusal)])
+
+    def test_a_failed_rss_whose_tail_holds_its_lines_shows_them_once(self):
+        refusal = "rss.py: these files keep pages in the page cache after 30 drops"
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, f"noise\n{note}\n{refusal}\n")
+        msg = str(e.exception)
+        self.assertEqual((msg.count(refusal), msg.count(note)), (1, 1))
+
+    def test_a_failed_rss_of_one_line_shows_it_once(self):
+        # (the overlayfs refusal: rss.py's only line, the first of the tail)
+        refusal = "rss.py: these files are on an overlayfs"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, refusal + "\n")
+        self.assertEqual(str(e.exception).count(refusal), 1)
+
+    def test_a_cut_tail_shows_each_of_rss_lines_once(self):
+        # over 3,000 characters, the cut inside the note: the note is added
+        # whole, the refusal the tail holds whole is not repeated
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        refusal = "rss.py: these files keep pages in the page cache after 30 drops"
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, note + "\n" + "x" * 2900 + "\n" + refusal + "\n")
+        msg = str(e.exception)
+        self.assertNotIn(note, msg.split("failed:\n", 1)[1][:3000])  # (the cut falls inside it)
+        self.assertEqual((msg.count(note), msg.count(refusal)), (1, 1))
+
+    def test_a_tail_cut_on_a_line_start_shows_its_first_line_once(self):
+        # the cut falls exactly on the note's start: the tail holds it whole
+        note = "rss.py: note: robigo-rt p.R: 1 drop(s) of its own files needed the longer wait"
+        rest = note + "\n" + "y" * (3000 - len(note) - 2) + "\n"
+        stderr = "x" * 100 + "\n" + rest
+        self.assertEqual(len(rest), 3000)
+        with self.assertRaises(SystemExit) as e:
+            self._rt_rss(1, stderr)
+        self.assertEqual(str(e.exception).count(note), 1)
+
     def test_no_program_means_no_rss_run(self):
         # (rss.py refuses a call without files; /nonexistent would fail if run)
         self.assertEqual(perf.rt_rss(None, [], 1, "/nonexistent", "gnur"), {})
@@ -996,7 +1064,7 @@ class EveryRunNamesItsBoot(unittest.TestCase):
             envs.append(env)
             return None
 
-        def prep(cmd, env, roots, warmup=False, direct=False):
+        def prep(cmd, env, roots, budget, warmup=False, direct=False):
             envs.append(env)
             return []
         with tempfile.TemporaryDirectory() as home, patch.object(su, "instructions", instr), \

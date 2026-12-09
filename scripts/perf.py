@@ -685,7 +685,18 @@ def rt_rss(binary, files, runs, outdir, tag, renv=None, cold=False):
            "--json", out, *files]
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     if p.returncode:
-        raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{p.stderr[-3000:]}")
+        # (rss.py's own lines whole, whatever the tail cuts: a refusal names
+        # every file it found pages of; a line the tail holds whole is not
+        # repeated; a line the cut falls in is only its end there, so it is
+        # not one of the tail's lines and comes whole)
+        tail = p.stderr[-3000:]
+        shown = set(tail.splitlines())
+        own = "\n".join(line for line in p.stderr.splitlines() if line.startswith("rss.py:") and line not in shown)
+        raise SystemExit(f"rt-bars: {' '.join(cmd)} failed:\n{tail}" + (f"\n{own}" if own else ""))
+    # (a drop of the cache that needed rss.py's longer wait: its evidence)
+    for line in p.stderr.splitlines():
+        if line.startswith("rss.py: note:"):
+            print(line, file=sys.stderr, flush=True)
     with open(out) as f:
         results = json.load(f)["results"]
     return {name: results[name]["robigo" if binary else "gnur"]["median_kib"] for name in files}

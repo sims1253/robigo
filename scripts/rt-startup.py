@@ -627,24 +627,24 @@ def _rss_roots(var, home):
     return [os.path.join(h, ".robigo")] if var == "ROBIGO_RT_CHECKOUT" else [h]
 
 
-def _prepare_rss(cmd, env, roots, warmup=False, direct=False):
+def _prepare_rss(cmd, env, roots, budget, warmup=False, direct=False):
     """Bring the program's own files to rss.py's verifiably cold (or warm-up)
     cache state before peak-RSS runs (#1105)."""
-    return _rss_module().prepare(cmd, env, roots, warmup=warmup, direct=direct)
+    return _rss_module().prepare(cmd, env, roots, warmup=warmup, direct=direct, budget=budget)
 
 
-def _drop_rss(prepared, roots):
+def _drop_rss(prepared, roots, budget):
     """Re-drop and verify the program's own files (plus any transient cached
     root files) empty before each subsequent cold peak-RSS run (#1105)."""
     mod = _rss_module()
     extra = mod.cached_under_roots(roots)
     if extra:
         prepared = sorted(set(prepared) | extra)
-    mod.drop_and_verify(prepared)
+    mod.drop_and_verify(prepared, budget)
     return prepared
 
 
-def measure(cmd, env, runs, valgrind, var, home):
+def measure(cmd, env, runs, valgrind, var, home, label):
     """One start's numbers: {"instr", "instr_shifts", "anon_kib",
     "anon_shifts", "rss_kib", "rss_runs", "children", "heap_bytes",
     "gc_peak"}, booting from `home` through the environment variable `var`
@@ -687,12 +687,17 @@ def measure(cmd, env, runs, valgrind, var, home):
     anon_shifts = {str(n): run(shifted(n), True) for n in homes}
     rss_env = dict(env, **{var: os.path.abspath(home)})
     roots = _rss_roots(var, home)
-    prepared = _prepare_rss(cmd, rss_env, roots, warmup=False, direct=(var == "R_HOME"))
-    rss = []
-    for i in range(runs):
-        if i > 0:
-            prepared = _drop_rss(prepared, roots)
-        rss.append(run(rss_env, False))
+    # one drop budget for this start's drops (rss.py's DropBudget: a row),
+    # its note printed on the way out, a refusal included, and named by the
+    # start (`label`): a binary's starts share one command
+    row = f"{' '.join(cmd)} (start {label})"
+    with _rss_module().DropBudget(row) as budget:
+        prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
+        rss = []
+        for i in range(runs):
+            if i > 0:
+                prepared = _drop_rss(prepared, roots, budget)
+            rss.append(run(rss_env, False))
     # memory as allocation: one run at the first shift (the figure moves
     # across shifts only by the home path's own strings, so both binaries
     # are held to the same one), and robigo-heap's own peak where the
@@ -976,7 +981,7 @@ def run(binary, starts=None, checkout=ROOT, runs=9, trees=False, valgrind=None):
         if cached and env.get("ROBIGO_RT_BOOT") == "rdb" and env.get("ROBIGO_TRANSLATION_CACHE") != "0":
             require_cache_used(n, cmd, dict(env, ROBIGO_RT_CHECKOUT=os.path.abspath(home)))
         out[n] = measure(cmd, env, runs, valgrind or os.environ.get("VALGRIND", "valgrind"), "ROBIGO_RT_CHECKOUT",
-                         home)
+                         home, label=n)
     return out
 
 
@@ -994,7 +999,7 @@ def run_gnur(runs=9, valgrind=None):
         lib = os.path.join(home, "lib")
         env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         res[n] = measure([exe, "--vanilla", "--no-echo", "-e", "1"], env, runs,
-                         valgrind or os.environ.get("VALGRIND", "valgrind"), "R_HOME", home)
+                         valgrind or os.environ.get("VALGRIND", "valgrind"), "R_HOME", home, label=n)
     return res
 
 

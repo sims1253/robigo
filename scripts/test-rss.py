@@ -13,6 +13,7 @@ import mmap
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -220,12 +221,15 @@ class Prepare(unittest.TestCase):
         rss.drop = lambda paths: calls.append("drop")
         rss.cached_pages = lambda p: calls.append(("check", next(counts))) or calls[-1][1]
         rss.on_overlayfs = lambda p: False
+        err = io.StringIO()
         try:
-            rss.prepare(["/bin/true"], dict(os.environ), [])
+            with contextlib.redirect_stderr(err):
+                rss.prepare(["/bin/true"], dict(os.environ), [])
         finally:
             rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE = saved
             rss.on_overlayfs = ON_OVERLAYFS
         self.assertEqual(calls, ["list", "drop", ("check", 25), "drop", ("check", 0), "run"])
+        self.assertEqual(err.getvalue(), "")  # (a quick drop is no note)
 
     def test_own_files_are_the_executable_and_those_under_its_roots(self):
         with tempfile.TemporaryDirectory() as root:
@@ -279,8 +283,8 @@ class Prepare(unittest.TestCase):
             self.assertEqual(rss.cached_pages(f.name), 0)
 
     def test_a_file_another_process_maps_is_refused_naming_it(self):
-        saved = rss.DROP_PAUSE
-        rss.DROP_PAUSE = 0.01
+        saved = rss.DROP_PAUSE, rss.DROP_WAIT
+        rss.DROP_PAUSE, rss.DROP_WAIT = 0.01, 0.2
         try:
             with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as tmp:
                 prog = tool(tmp, "rss-test-mapped", "exit 0")
@@ -289,11 +293,17 @@ class Prepare(unittest.TestCase):
                     with self.assertRaises(SystemExit) as e:
                         rss.prepare([prog], dict(os.environ), [])
         finally:
-            rss.DROP_PAUSE = saved
+            rss.DROP_PAUSE, rss.DROP_WAIT = saved
         with open("/proc/self/comm") as f:
             me = f"pid {os.getpid()} ({f.read().strip()})"
-        self.assertIn(f"{os.path.realpath(prog)} (1 pages; mapped by {me})", str(e.exception))
-        self.assertIn(f"after {rss.DROP_TRIES} drops", str(e.exception))
+        msg = str(e.exception)
+        self.assertIn(f"{os.path.realpath(prog)} (1 pages; mapped by {me}; dirty 0, writeback 0; pages in the "
+                      f"256 KiB ranges at 0 KiB, of ", msg)
+        # how long it waited, and the pages after each drop (the schedule
+        # itself: the tests of settle() on a fake clock)
+        self.assertRegex(msg, r"after \d+ drops over [0-9.]+ s \(10 0.01 s apart, then what was left of the row's "
+                              r"0\.2 s: earlier drops of the row had used 0\.0 s\)")
+        self.assertRegex(msg, r"pages left after each drop: \d+\.\d\d s: rss-test-mapped 1;")
 
     def spy_settle(self, counts):
         """settle() with drop() counted and cached_pages() reading `counts`
@@ -303,7 +313,7 @@ class Prepare(unittest.TestCase):
         rss.drop = lambda paths: drops.append(list(paths))
         rss.cached_pages = lambda p: next(seen, counts[-1])
         try:
-            left = rss.settle(["/x"], tries=4, pause=0)
+            left = rss.settle(["/x"], tries=4, pause=0, wait=0)
         finally:
             rss.drop, rss.cached_pages = saved
         return len(drops), left
@@ -318,6 +328,110 @@ class Prepare(unittest.TestCase):
 
     def test_the_drops_are_bounded(self):
         self.assertEqual(self.spy_settle([25]), (4, {"/x": 25}))
+
+    def test_pages_that_stay_past_the_first_tries_get_the_longer_wait(self):
+        # #1111, #1203, #1206: pages that stayed through ten drops 0.1 s
+        # apart. The pauses after the first `tries` double, up to
+        # DROP_PAUSE_MAX, until `wait` has passed; each check that found
+        # pages is in the trail
+        drops, sleeps, counts, now = [], [], iter([25, 10, 10, 4, 4, 0]), [0.0]
+        saved = rss.drop, rss.cached_pages, rss.time
+        rss.drop = lambda paths: drops.append(1)
+        rss.cached_pages = lambda p: next(counts)
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                sleeps.append(s)
+                now[0] += s
+        rss.time = Clock()
+        trail = []
+        try:
+            left = rss.settle(["/x"], tries=2, pause=0.5, wait=10, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual((left, len(drops)), ({}, 6))
+        self.assertEqual(sleeps, [0.5, 1.0, 2.0, 2.0, 2.0])
+        self.assertEqual(trail, [(0.0, {"/x": 25}), (0.5, {"/x": 10}), (1.5, {"/x": 10}), (3.5, {"/x": 4}),
+                                 (5.5, {"/x": 4}), (7.5, {})])
+
+    def test_the_longer_wait_counts_from_the_last_quick_try_and_never_sleeps_past_it(self):
+        # `wait` is what the longer wait may spend after the `tries`-th
+        # check (at 0.5 s here), and its last sleep is cut to end at the
+        # bound: checks at 0, 0.5 | 1.5, then 1.5 s (not 2) to 3.0
+        saved = rss.drop, rss.cached_pages, rss.time
+        now = [0.0]
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: 3
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                now[0] += s
+        rss.time = Clock()
+        trail = []
+        try:
+            rss.settle(["/x"], tries=2, pause=0.5, wait=2.5, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual([at for at, _ in trail], [0.0, 0.5, 1.5, 3.0])
+        # a quick phase longer than `wait` still gets the whole longer wait
+        # after it: 0, 2 | 3 (not a stop at 2 s, `wait` from the first drop)
+        now[0], trail = 0.0, []
+        rss.drop, rss.cached_pages, rss.time = (lambda paths: None), (lambda p: 3), Clock()
+        try:
+            rss.settle(["/x"], tries=2, pause=2.0, wait=1.0, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual([at for at, _ in trail], [0.0, 2.0, 3.0])
+
+    def test_the_longer_wait_ends_at_its_bound(self):
+        saved = rss.drop, rss.cached_pages, rss.time
+        now = [0.0]
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: 3
+
+        class Clock:
+            def monotonic(self):
+                return now[0]
+
+            def sleep(self, s):
+                now[0] += s
+        rss.time = Clock()
+        trail = []
+        try:
+            left = rss.settle(["/x"], tries=2, pause=0.5, wait=7, trail=trail)
+        finally:
+            rss.drop, rss.cached_pages, rss.time = saved
+        self.assertEqual(left, {"/x": 3})
+        # 0, 0.5, 1.5, 3.5, 5.5, 7.5: the first check at or past 7 s is the last
+        self.assertEqual([at for at, _ in trail], [0.0, 0.5, 1.5, 3.5, 5.5, 7.5])
+
+    def test_a_drop_that_needed_the_longer_wait_is_reported_with_its_trail(self):
+        saved = rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES
+        counts = iter([5, 5, 2, 0])
+        rss.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: next(counts)
+        rss.DROP_PAUSE, rss.DROP_TRIES = 0, 2
+        rss.on_overlayfs = lambda p: False
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                rss.prepare(["/bin/true", "--x"], dict(os.environ), [])
+        finally:
+            rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        # (labelled by the whole command: a program's runs differ by arguments)
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/true --x: 1 drop\(s\) of its own files needed the "
+                                         r"longer wait, [0-9.]+ s in it \(the row's drops spent [0-9.]+ s of its 30 "
+                                         r"s\); the slowest took 4 drops over [0-9.]+ s, "
+                                         r"pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
+                                         r"[0-9.]+ s: true 2; [0-9.]+ s: none\n$")
 
     def test_a_process_mapping_a_file_is_named(self):
         with tempfile.NamedTemporaryFile() as f:
@@ -400,7 +514,7 @@ class Syscalls(unittest.TestCase):
             try:
                 with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
                     with self.assertRaises(OSError) as e:
-                        rss.settle([f.name], tries=3, pause=0)
+                        rss.settle([f.name], tries=3, pause=0, wait=0)
             finally:
                 rss._libc = real
             self.assertEqual(e.exception.errno, err)
@@ -423,7 +537,7 @@ class Syscalls(unittest.TestCase):
         try:
             with tempfile.NamedTemporaryFile(dir=os.path.dirname(HERE)) as f:
                 self.assertEqual(rss.cached_pages(f.name), 512)
-                self.assertEqual(rss.settle([f.name], tries=2, pause=0), {f.name: 512})
+                self.assertEqual(rss.settle([f.name], tries=2, pause=0, wait=0), {f.name: 512})
         finally:
             rss._libc, rss._mincore_pages, rss.drop = real, real_mincore, saved_drop
 
@@ -464,7 +578,7 @@ class Mappers(unittest.TestCase):
 
     def test_nothing_found_is_said_so(self):
         saved = rss.settle, rss.mappers, rss.on_overlayfs, rss.peak
-        rss.settle = lambda own: {own[0]: 3}
+        rss.settle = lambda own, trail, wait=None, tries=None: trail.append((0.0, {own[0]: 3})) or {own[0]: 3}
         rss.mappers = lambda p: []
         rss.on_overlayfs = lambda p: False
         rss.peak = lambda cmd, env, at_exit=None: (1000, 0, "")
@@ -473,7 +587,7 @@ class Mappers(unittest.TestCase):
                 rss.prepare(["/bin/true"], dict(os.environ), [])
         finally:
             rss.settle, rss.mappers, rss.on_overlayfs, rss.peak = saved
-        self.assertIn("(3 pages; no visible mapping found)", str(e.exception))
+        self.assertIn("(3 pages; no visible mapping found; ", str(e.exception))
 
 
 class FloorCheck(unittest.TestCase):
@@ -542,6 +656,153 @@ class ColdAndLaunchers(unittest.TestCase):
         ])
         self.assertEqual(m["runs_kib"], [1000, 1000, 1000])
         self.assertEqual(m["method"], rss.RSS_METHOD_COLD)
+
+    # #1225's verify path (drop_and_verify(), cold runs, the direct check)
+    # with settle()'s longer wait, trail, and the row's DropBudget (#1111)
+    def _counting(self, counts, tries=2, pause=0, wait=None, clock=False):
+        """drop() a no-op and cached_pages() reading `counts`; with `clock`,
+        time on a fake clock that sleeps move (returns its `now`)."""
+        saved = (rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES, rss.DROP_WAIT,
+                 rss.DROP_PAUSE_MAX, rss.time)
+        it = iter(counts)
+        rss.drop = lambda paths: None
+        rss.cached_pages = lambda p: next(it)
+        rss.DROP_PAUSE, rss.DROP_TRIES, rss.DROP_PAUSE_MAX = pause, tries, 2.0
+        if wait is not None:
+            rss.DROP_WAIT = wait
+        rss.on_overlayfs = lambda p: False
+        rss.peak = lambda cmd, env, at_exit=None: (at_exit and at_exit(os.getpid()), (1000, 0, ""))[1]
+        now = [0.0]
+        if clock:
+            class Clock:
+                def monotonic(self):
+                    return now[0]
+
+                def sleep(self, s):
+                    now[0] += s
+            rss.time = Clock()
+
+        def restore():
+            (rss.peak, rss.drop, rss.cached_pages, rss.DROP_PAUSE, rss.DROP_TRIES, rss.DROP_WAIT,
+             rss.DROP_PAUSE_MAX, rss.time) = saved
+            rss.on_overlayfs = ON_OVERLAYFS
+        self.addCleanup(restore)
+        return now
+
+    def test_a_cold_runs_slow_drop_is_noted_with_its_trail(self):
+        # prepare's drop empties at once; the drop before the second run
+        # needs the longer wait: the row's note names the program
+        self._counting([0, 5, 5, 0])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m = rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+        self.assertEqual(m["runs_kib"], [1000, 1000])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/true: 1 drop\(s\) of its own files needed the longer "
+                                         r"wait, [0-9.]+ s in it \(the row's drops spent [0-9.]+ s of its 30 s\); "
+                                         r"the slowest took 3 drops over [0-9.]+ s, "
+                                         r"pages left after each: [0-9.]+ s: true 5; [0-9.]+ s: true 5; "
+                                         r"[0-9.]+ s: none\n$")
+
+    def test_one_note_for_two_slow_drops_of_a_row(self):
+        # a slow prepare and a slow re-drop: one note, the count, the total,
+        # and the slowest drop's trail (a log of identical notes hides the one
+        # that matters)
+        self._counting([4, 4, 4, 4, 0, 6, 6, 0], pause=0.5, wait=30, clock=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rss.measure(["/bin/true", "--x"], dict(os.environ), 2, cold=True)
+        notes = err.getvalue().splitlines()
+        self.assertEqual(len(notes), 1)
+        # prepare: checks at 0, 0.5 | 1.5, 3.5, 5.5 (5.0 s past the first two);
+        # the re-drop: 0, 0.5 | 1.5 (1.0 s): 6.0 s in the longer wait, both
+        # drops' (no refusal: the row's total is the same 6.0 of its 30), the
+        # slowest the first
+        self.assertEqual(notes[0], "rss.py: note: /bin/true --x: 2 drop(s) of its own files needed the longer "
+                                   "wait, 6.0 s in it (the row's drops spent 6.0 s of its 30 s); the slowest took "
+                                   "5 drops over 5.5 s, pages left after each: 0.00 s: true 4; 0.50 s: true 4; "
+                                   "1.50 s: true 4; 3.50 s: true 4; 5.50 s: none")
+
+    def test_a_rows_second_slow_drop_is_refused_by_what_is_left(self):
+        # the row's 10 s: prepare's drop spends 7.0 of them (0, 0.5 | 1.5,
+        # 3.5, 5.5, 7.5); the re-drop has 3.0 left (0, 0.5 | 1.5, 3.5) and
+        # is refused, saying what the earlier drops used
+        self._counting([5, 5, 5, 5, 5, 0] + [5] * 4, pause=0.5, wait=10, clock=True)
+        rss_cache_detail, rss.cache_detail = rss.cache_detail, lambda p: "detail"
+        self.addCleanup(setattr, rss, "cache_detail", rss_cache_detail)
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(err):
+            rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+        # the row's note still comes out: the drop that emptied in the longer
+        # wait is the data the refusal alone would lose. Its 7.0 s are its
+        # own; the 10.0 s spent include the refused drop's 3.0
+        self.assertEqual(err.getvalue(), "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer "
+                                         "wait, 7.0 s in it (the row's drops spent 10.0 s of its 10 s); the slowest "
+                                         "took 6 drops over 7.5 s, pages "
+                                         "left after each: 0.00 s: true 5; 0.50 s: true 5; 1.50 s: true 5; 3.50 s: "
+                                         "true 5; 5.50 s: true 5; 7.50 s: none\n")
+        self.assertRegex(str(e.exception), r"^rss\.py: /bin/true: these files keep pages in the page cache after 4 "
+                                           r"drops over "
+                                           r"3\.5 s \(2 0\.5 s apart, then what was left of the row's 10 s: earlier "
+                                           r"drops of the row had used 7\.0 s\), .*; detail\); pages left after each "
+                                           r"drop: 0\.00 s: true 5; 0\.50 s: true 5; 1\.50 s: true 5; 3\.50 s: true 5$")
+
+    def test_a_new_row_gets_a_whole_budget(self):
+        # two rows of 10 s each, measured one after the other in a process
+        # (as rt-startup.py's starts are): the first spends 7.0 s, and the
+        # second's 9.0 s drop still fits its own 10 s
+        self._counting([5, 5, 5, 5, 5, 0] + [5, 5, 5, 5, 5, 5, 0], pause=0.5, wait=10, clock=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rss.measure(["/bin/true"], dict(os.environ), 1, cold=True)
+            rss.measure(["/bin/true"], dict(os.environ), 1, cold=True)
+        notes = err.getvalue().splitlines()
+        self.assertEqual([n.split(";")[0] for n in notes], [
+            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 7.0 s in it (the row's "
+            "drops spent 7.0 s of its 10 s)",
+            "rss.py: note: /bin/true: 1 drop(s) of its own files needed the longer wait, 9.0 s in it (the row's "
+            "drops spent 9.0 s of its 10 s)"])
+
+    def test_a_cold_run_whose_pages_stay_is_refused_with_the_trail(self):
+        self._counting([0, 3, 3, 3, 3], wait=0)
+        rss_cache_detail, rss.cache_detail = rss.cache_detail, lambda p: "detail"
+        self.addCleanup(setattr, rss, "cache_detail", rss_cache_detail)
+        with self.assertRaises(SystemExit) as e:
+            rss.measure(["/bin/true"], dict(os.environ), 2, cold=True)
+        self.assertRegex(str(e.exception), r"^rss\.py: /bin/true: these files keep pages in the page cache after 2 "
+                                           r"drops over "
+                                           r"[0-9.]+ s \(2 0 s apart, then what was left of the row's 0 s: earlier "
+                                           r"drops of the row had used 0\.0 s\), .*; detail\); pages left after each "
+                                           r"drop: [0-9.]+ s: true 3; [0-9.]+ s: true 3$")
+
+    def test_a_direct_prepare_keeps_its_exit_check_through_the_longer_wait(self):
+        # main's at_exit=inspect_exit reads the listing run's executable; the
+        # longer wait then empties the cache, noted, and the run is measured
+        sleeper = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        self._counting([4, 4, 0])
+        calls = []
+
+        def peak(cmd, env, at_exit=None):
+            calls.append("list" if at_exit else "run")
+            if at_exit:
+                at_exit(sleeper.pid)
+            return 1000, 0, ""
+        rss.peak = peak
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            own = rss.prepare(["/bin/sleep"], dict(os.environ), [], direct=True)
+        self.assertIn(os.path.realpath("/bin/sleep"), own)
+        self.assertEqual(calls, ["list", "run"])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: /bin/sleep: 1 drop\(s\) of its own files needed the longer")
+
+    def test_a_drop_without_a_budget_notes_the_program(self):
+        # (a caller that passes no budget gets one of its own, and its note)
+        self._counting([2, 2, 0])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rss.drop_and_verify([os.path.realpath("/bin/true")])
+        self.assertRegex(err.getvalue(), r"^rss\.py: note: the program: 1 drop\(s\) of its own files needed the longer")
 
     def test_main_cold_records_cold_method_in_json(self):
         seen_cold = []
