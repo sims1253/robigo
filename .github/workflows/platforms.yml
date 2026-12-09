@@ -133,6 +133,15 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      # aarch64: the oracle's reference LAPACK and BLAS, built without FMA
+      # contraction (scripts/lapack-build.sh); x86_64 keeps the system's
+      - name: LAPACK
+        if: runner.arch == 'ARM64'
+        run: |
+          update-alternatives --display "liblapack.so.3-$(gcc -dumpmachine)" || true
+          update-alternatives --display "libblas.so.3-$(gcc -dumpmachine)" || true
+          lib=$(scripts/lapack-build.sh)
+          echo "ROBIGO_LAPACK=$lib" >> "$GITHUB_ENV"
       # A4's GNU R records (ci.yml's builtin-diff-data, from the oracle
       # image, which is x86_64 only): main's cache entry for this tree's key
       - name: The builtin differential records' cache key
@@ -164,6 +173,7 @@ jobs:
             echo "::endgroup::"
             df -h /
           }
+          part call65-probe bash .github/probe/call65-probe.sh
           part rt python3 scripts/rt-ci.py --keep-going
           part rt-debug-assertions python3 scripts/rt-ci.py --shard debug-assertions --keep-going
           part rt-release-crate-tests python3 scripts/rt-ci.py --shard release-crate-tests --keep-going
