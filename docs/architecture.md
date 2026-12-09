@@ -278,7 +278,10 @@ covariance/correlation) with generated tolerance tests against exact
 kernels and documented fast-mode error bounds. The isolate holds the policy
 (`Cx::numeric_policy`), set at start-up from `ROBIGO_NUMERIC=exact|fast` or
 the `--numeric=exact|fast` option of `robigo`/`robigo-rt` (the option wins
-and is exported, so child processes inherit it; an unknown value exits 2);
+over the environment and the Renviron files and is exported as
+`ROBIGO_NUMERIC`, so child processes inherit it; `R CMD` forwards it to the
+session its `bin/R` runs as `ROBIGO_NUMERIC_OPTION`, which that session
+takes as its option and removes; an unknown value exits 2);
 R code cannot change it. Each routed kernel (summary.c's `rsum`, `risum`,
 `csum`, `rprod`, `iprod`, `cprod` and the means, cum.c's `cumsum` and
 `cumprod`, array.c's `do_colsum` and internal matrix products, stats'

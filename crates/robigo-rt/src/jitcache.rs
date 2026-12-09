@@ -264,10 +264,12 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
     }
 }
 
-/// The salt mixed into an entry's hash under the fast policy (the golden
-/// ratio's bits: any constant that is not 0 would do). Exact salts with 0,
-/// so its hashes and slots stay GNU R's bit for bit.
-const FAST_POLICY_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+/// The salt mixed into an entry's hash under the fast policy (any constant
+/// that is not 0 would do; it is deliberately distinct from the golden-ratio
+/// mixing constant the native JIT's hot-table keys use, so a future
+/// `^ policy_salt(cx)` there cannot cancel with it). Exact salts with 0, so
+/// its hashes and slots stay GNU R's bit for bit.
+const FAST_POLICY_SALT: u64 = 0xd6e8_feb8_6659_7b93;
 
 /// The numeric policy's part of an entry's hash: none for exact, the
 /// salt for fast. Two identical bodies hash alike, so one hashed under

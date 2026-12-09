@@ -1612,10 +1612,10 @@ fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode
     })
 }
 
-/// Internal long-double matrix product loop (`array.c`: `LDOUBLE`
-/// accumulator; `A` the numeric policy's).
+/// Internal matrix product loop in the numeric policy's accumulator `A`
+/// (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:matprod, crossprod, tcrossprod (MATPROD_INTERNAL)
-fn simple_ldouble<A: Accumulator>(
+fn simple_matprod<A: Accumulator>(
     x: &[f64],
     y: &[f64],
     z: &mut [f64],
@@ -1634,10 +1634,10 @@ fn simple_ldouble<A: Accumulator>(
     }
 }
 
-/// Internal long-double complex matrix product loop (`array.c`: `LDOUBLE`
-/// accumulators; `A` the numeric policy's).
+/// Internal complex matrix product loop in the numeric policy's
+/// accumulator `A` (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:cmatprod, ccrossprod, tccrossprod (MATPROD_INTERNAL)
-fn csimple_ldouble<A: Accumulator>(
+fn csimple_matprod<A: Accumulator>(
     x: &[Rcomplex],
     y: &[Rcomplex],
     z: &mut [Rcomplex],
@@ -1675,11 +1675,11 @@ fn internal_real<A: Accumulator>(
     z: &mut [f64],
 ) {
     match (op, sym) {
-        (0, _) => simple_ldouble::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
-        (1, true) => simple_ldouble::<A>(x, x, z, (ncx, ncx, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nrx),
-        (1, false) => simple_ldouble::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
-        (_, true) => simple_ldouble::<A>(x, x, z, (nrx, nrx, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nrx),
-        (_, false) => simple_ldouble::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+        (0, _) => simple_matprod::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+        (1, true) => simple_matprod::<A>(x, x, z, (ncx, ncx, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nrx),
+        (1, false) => simple_matprod::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+        (_, true) => simple_matprod::<A>(x, x, z, (nrx, nrx, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nrx),
+        (_, false) => simple_matprod::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
     }
 }
 
@@ -1697,9 +1697,9 @@ fn internal_complex<A: Accumulator>(
     z: &mut [Rcomplex],
 ) {
     match op {
-        0 => csimple_ldouble::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
-        1 => csimple_ldouble::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
-        _ => csimple_ldouble::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+        0 => csimple_matprod::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+        1 => csimple_matprod::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+        _ => csimple_matprod::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
     }
 }
 

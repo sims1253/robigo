@@ -189,16 +189,27 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             std::process::exit(2);
         }
     }
-    let numeric = take_numeric_option(&mut args, opts_end);
+    // (this command line's option, else the one an `R CMD` forwarded)
+    let numeric = take_numeric_option(&mut args, opts_end)
+        .or_else(|| std::env::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
     let home = init_r_home();
 
     if front != FrontEnd::Rscript && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
-        // (unlike `run`, no Renviron has been read on this path: only the
-        // process environment and the option are checked, and the exec'd
-        // `bin/R` checks again after its own Renviron)
-        if let Err(m) = select_numeric_policy(numeric.as_deref()) {
-            eprintln!("{}: {m}", meta.name);
-            std::process::exit(2);
+        // no Renviron has been read on this path: only the process
+        // environment and the option are checked here. The exec'd `bin/R`
+        // runs a session that reads its Renviron files (the system one even
+        // under --vanilla), which may set ROBIGO_NUMERIC, so the option's
+        // choice goes on under NUMERIC_OPTION_VAR, which that session
+        // applies as its own option after them.
+        match select_numeric_policy(numeric.as_deref()) {
+            Err(m) => {
+                eprintln!("{}: {m}", meta.name);
+                std::process::exit(2);
+            }
+            // SAFETY: as in select_numeric_policy: no other thread yet.
+            #[allow(unsafe_code)]
+            Ok(Some(p)) => unsafe { std::env::set_var(NUMERIC_OPTION_VAR, p.name()) },
+            Ok(None) => {}
         }
         std::process::exit(r_cmd(meta.name, &args[1..], &home));
     }
@@ -225,21 +236,29 @@ fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> O
     given
 }
 
+/// `R CMD`'s `--numeric=` choice, forwarded through the exec'd `bin/R` to
+/// the session it runs, which takes it as its own `--numeric=` (unless its
+/// command line has one) and removes it, so that it outranks the session's
+/// Renviron files as the option does in `run`. The session's child
+/// processes inherit the choice as `ROBIGO_NUMERIC`, as `run`'s do.
+const NUMERIC_OPTION_VAR: &str = "ROBIGO_NUMERIC_OPTION";
+
 /// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`'s
 /// value `given`, else `ROBIGO_NUMERIC` as the environment holds it when
 /// called. `run` calls it once the Renviron files have set the
 /// environment; `R CMD` and `--list-builtins` call it before any Renviron
-/// is read, so there it checks the process environment only (`R CMD`'s
-/// exec'd `bin/R` checks again after its own). A value other than `exact`
-/// or `fast` is an error naming them. The option's choice is exported as
-/// `ROBIGO_NUMERIC`, which the session reads
-/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit.
-fn select_numeric_policy(given: Option<&[u8]>) -> Result<(), String> {
+/// is read, so there it checks the process environment only (`R CMD`
+/// forwards the option under [`NUMERIC_OPTION_VAR`]). A value other than
+/// `exact` or `fast` is an error naming them. The option's choice is
+/// exported as `ROBIGO_NUMERIC`, which the session reads
+/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit,
+/// and returned.
+fn select_numeric_policy(given: Option<&[u8]>) -> Result<Option<robigo_numerics::policy::NumericPolicy>, String> {
     use robigo_numerics::policy::NumericPolicy;
     let Some(v) = given else {
         let v = std::env::var_os("ROBIGO_NUMERIC").unwrap_or_default();
         return match NumericPolicy::parse(v.as_encoded_bytes()) {
-            Some(_) => Ok(()),
+            Some(_) => Ok(None),
             None => Err(NumericPolicy::unknown("ROBIGO_NUMERIC", v.as_encoded_bytes())),
         };
     };
@@ -251,7 +270,7 @@ fn select_numeric_policy(given: Option<&[u8]>) -> Result<(), String> {
     unsafe {
         std::env::set_var("ROBIGO_NUMERIC", p.name())
     };
-    Ok(())
+    Ok(Some(p))
 }
 
 /// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
@@ -891,6 +910,13 @@ fn run(
         eprintln!("{bin_name}: {m}");
         return 2;
     }
+    // a forwarded option (taken as `numeric`) is this session's alone, and
+    // an Renviron's is none
+    // SAFETY: as for the Renviron files above.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::remove_var(NUMERIC_OPTION_VAR)
+    };
     enum ScriptInput {
         Bytes(Vec<u8>),
         File(std::fs::File),
