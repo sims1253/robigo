@@ -9,6 +9,7 @@
 //! One test, as the two variables are process-wide: the poison's is read
 //! once, the plant's at each compile.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(feature = "poison-dead")]
 
 mod common;

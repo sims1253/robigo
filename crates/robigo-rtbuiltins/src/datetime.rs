@@ -261,7 +261,7 @@ fn gmtime0(d: f64) -> Option<Tm> {
 // R: datetime.c:glibc_fix
 fn glibc_fix(tm: &mut Tm, invalid: &mut bool, local: Option<&mut clib::TzSession>) {
     // localtime_r(time(NULL)): in the time zone set_tz set, if any
-    let now = clib::time_now();
+    let now = clib::time_now(robigo_inputs::Why::blocks("glibc_fix: the current date fills a date's missing fields"));
     let tm0 = match local {
         Some(s) => s.localtime(now),
         None => clib::localtime(now),
@@ -909,7 +909,7 @@ fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
     };
     let tz = if tz.is_empty() {
         use std::os::unix::ffi::OsStrExt;
-        std::env::var_os("TZ").map(|p| p.as_bytes().to_vec()).unwrap_or_default()
+        robigo_inputs::var_os("TZ").map(|p| p.as_bytes().to_vec()).unwrap_or_default()
     } else {
         tz
     };
@@ -1019,7 +1019,7 @@ fn tz_error(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
 // R: datetime.c:set_tz
 fn set_tz_check(cx: &mut Cx, is_utc: bool) -> RResult<()> {
     use std::os::unix::ffi::OsStrExt;
-    if !is_utc && std::env::var_os("TZ").is_some_and(|p| p.as_bytes().len() > 1000) {
+    if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| p.as_bytes().len() > 1000) {
         return Err(tz_error(cx, "time zone specification is too long"));
     }
     Ok(())

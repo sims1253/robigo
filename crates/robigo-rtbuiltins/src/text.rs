@@ -327,8 +327,8 @@ enum Collation {
 fn collation(loc: Locale, icu_override: bool) -> Collation {
     static ENV: OnceLock<(bool, Option<Vec<u8>>, bool)> = OnceLock::new();
     let (use_c, icu, root) = ENV.get_or_init(|| {
-        let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-        let envl = get("LC_ALL").or_else(|| std::env::var_os("LC_COLLATE"));
+        let get = |n: &str| robigo_inputs::var_os(n).filter(|v| !v.is_empty());
+        let envl = get("LC_ALL").or_else(|| robigo_inputs::var_os("LC_COLLATE"));
         let use_c = envl.is_some_and(|v| v.as_encoded_bytes() == b"C");
         // setlocale(LC_COLLATE, NULL) as startup set it (LC_ALL, else
         // LC_COLLATE, else LANG): the collations robigo has are root's,

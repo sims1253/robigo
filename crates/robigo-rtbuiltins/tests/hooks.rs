@@ -2,6 +2,7 @@
 //! through the isolate's hook table (docs/g3.md §10), and the registry's
 //! names.c columns.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::{decode, enc, make};

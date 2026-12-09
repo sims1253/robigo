@@ -1,6 +1,7 @@
 //! Wave 8C-4 (M8 L4) integration tests for the pure-Rust `grid` base-package
 //! native implementation replacing `grid.so`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 

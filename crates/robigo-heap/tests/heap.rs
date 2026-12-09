@@ -3,6 +3,7 @@
 
 // Tests poke objects directly: a safety comment on each block would say "this
 // test built that object" a hundred times.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 // WebAssembly runs no C, has no fork and loads no library: the tests that
 // need them are `cfg(not(target_family = "wasm"))`, which leaves their

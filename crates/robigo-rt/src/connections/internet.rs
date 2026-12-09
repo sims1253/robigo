@@ -118,7 +118,7 @@ fn lib() -> Option<&'static Lib> {
     LIB.get_or_init(|| unsafe {
         let mut h = std::ptr::null_mut();
         for name in [c"libcurl.so.4", c"libcurl.so", c"libcurl-gnutls.so.4"] {
-            h = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
+            h = robigo_inputs::dlopen(name, libc::RTLD_NOW);
             if !h.is_null() {
                 break;
             }
@@ -410,7 +410,13 @@ fn ftp_errstr(status: c_long) -> &'static str {
 }
 
 fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    robigo_inputs::system_time(robigo_inputs::Why::process(
+        "a download's progress and timeout",
+        "a duration measured, never kept",
+    ))
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs_f64())
+    .unwrap_or(0.0)
 }
 
 fn read_options(cx: &mut Cx) -> RResult<(Option<CString>, c_int, bool)> {
@@ -536,7 +542,7 @@ unsafe fn curl_common(l: &Lib, hnd: *mut Curl, user_agent: &Option<CString>, tim
     // SAFETY: `hnd` is a live easy handle; libcurl copies string options.
     unsafe {
         if let Some(c) =
-            std::env::var("CURL_CA_BUNDLE").ok().filter(|s| !s.is_empty()).and_then(|s| CString::new(s).ok())
+            robigo_inputs::var("CURL_CA_BUNDLE").ok().filter(|s| !s.is_empty()).and_then(|s| CString::new(s).ok())
         {
             (l.easy_setopt)(hnd, CURLOPT_CAINFO, c.as_ptr());
         }
@@ -1007,7 +1013,10 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             (l.easy_setopt)(h, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
             (l.easy_setopt)(h, CURLOPT_HTTPHEADER, d.headers);
             let file = &d.paths[k];
-            d.out[k] = libc::fopen(file.as_ptr(), mode_c.as_ptr()).cast();
+            robigo_inputs::note_fopen(file, &mode_c);
+            #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
+            let out = libc::fopen(file.as_ptr(), mode_c.as_ptr()).cast();
+            d.out[k] = out;
             if d.out[k].is_null() {
                 (l.easy_cleanup)(d.hnd[k]);
                 d.hnd[k] = std::ptr::null_mut();

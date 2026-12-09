@@ -15,6 +15,7 @@ keywords = ["r", "garbage-collection", "runtime"]
 categories = ["memory-management", "science"]
 
 [dependencies]
+robigo-inputs.workspace = true
 libc = "0.2"
 robigo-heap-derive = { path = "../robigo-heap-derive" }
 

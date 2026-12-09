@@ -59,7 +59,7 @@ pub fn relop_dflt(cx: &mut Cx, op: RelOp, call: Root<'_>, x: Root<'_>, y: Root<'
     // symbols and calls (compute_language_relop, its default "eqonly")
     let lang = |r: Ref<'_>| matches!(r.sexptype(), SYMSXP | LANGSXP);
     if lang(x.bind(cx)) || lang(y.bind(cx)) {
-        if std::env::var_os("_R_COMPARE_LANG_OBJECTS").is_some_and(|v| v != "eqonly") {
+        if robigo_inputs::var_os("_R_COMPARE_LANG_OBJECTS").is_some_and(|v| v != "eqonly") {
             return Err(not_yet(cx, Some(call), "_R_COMPARE_LANG_OBJECTS other than \"eqonly\""));
         }
         if !matches!(op, RelOp::Eq | RelOp::Ne) {

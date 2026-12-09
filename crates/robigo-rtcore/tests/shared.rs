@@ -3,6 +3,7 @@
 //! (robigo-heap's `shared.rs`). Run under Miri as well: the isolates are
 //! made at once on two threads, and none collects.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::{Encoding, OwnedIsolate};
 use std::sync::{Arc, Barrier};
 

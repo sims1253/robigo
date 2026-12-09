@@ -30,7 +30,7 @@ pub unsafe fn export_r_home(home: &Path) {
     ];
     for (var, value) in vars {
         // SAFETY: the caller's contract.
-        unsafe { std::env::set_var(var, value) };
+        unsafe { robigo_inputs::set_var(var, value) };
     }
 }
 
@@ -109,7 +109,7 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
     // profile's Sys.unsetenv does not unqueue them): quiet when neither
     // LANG nor LC_ALL is set and not empty
     // R: main.c:setup_Rmainloop
-    let set = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+    let set = |n: &str| robigo_inputs::var_os(n).is_some_and(|v| !v.is_empty());
     let deferred: Vec<String> = if set("LANG") || set("LC_ALL") {
         o.failed_locales.iter().map(|c| format!("Setting {c} failed, using \"C\"\n")).collect()
     } else {
@@ -135,7 +135,7 @@ pub fn start(cx: &mut Cx, home: &Path, o: Opts) -> Result<Started, String> {
                 cx.reprintf(b"Execution halted\n");
                 return Ok(Started::Halt);
             }
-            if std::env::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
+            if robigo_inputs::var_os("ROBIGO_BOOT_VERBOSE").is_some() {
                 eprintln!("robigo-rt: stage 0: {exprs} expressions; {stubs} names.c entries not implemented");
             }
         }
@@ -174,6 +174,10 @@ fn finish(cx: &mut Cx, deferred: &[String]) -> Started {
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,
     }
+    // the start's second boundary (docs/namespace-snapshot.md): the whole
+    // start, where GNU R's R_init_jit_enabled ends setup_Rmainloop; the
+    // inputs it read written under ROBIGO_START_INPUTS, and no more recorded
+    robigo_inputs::boundary("start", true);
     // the boot is over. With the freeze on (the default; ROBIGO_GC_FREEZE=0
     // turns it off) this is the boot boundary: the first collection after
     // it freezes what the boot left reachable, so no later collection traces

@@ -72,13 +72,13 @@ pub(super) struct Diag {
 
 impl Diag {
     pub(super) fn from_env() -> Option<Box<Diag>> {
-        let report = match std::env::var("ROBIGO_GC_PIN_REPORT") {
+        let report = match robigo_inputs::var("ROBIGO_GC_PIN_REPORT") {
             Ok(v) if v.is_empty() || v == "0" => None,
             Ok(v) if v == "1" => Some(PinReportTo::Stderr),
             Ok(path) => Some(PinReportTo::Path(path.into())),
             Err(_) => None,
         };
-        let strong = std::env::var("ROBIGO_GC_STRONG_DLL").ok().filter(|s| !s.is_empty());
+        let strong = robigo_inputs::var("ROBIGO_GC_STRONG_DLL").ok().filter(|s| !s.is_empty());
         Diag::new(report, strong)
     }
 
@@ -89,7 +89,9 @@ impl Diag {
         let to = report.clone();
         let report = report.map(|to| match to {
             PinReportTo::Stderr => None,
-            PinReportTo::Path(p) => std::fs::OpenOptions::new().create(true).append(true).open(p).ok(),
+            PinReportTo::Path(p) => {
+                robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), p, false).ok()
+            }
         });
         Some(Box::new(Diag {
             to,
@@ -139,7 +141,7 @@ impl Diag {
             h.weak.addr(),
             h.word,
             h.at,
-            std::process::id(),
+            robigo_inputs::pid(robigo_inputs::Why::process("ROBIGO_GC_PIN_REPORT", "a line of a report file")),
         );
         match self.report.as_mut() {
             Some(Some(f)) => {

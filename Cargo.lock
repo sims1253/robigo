@@ -645,6 +645,7 @@ dependencies = [
  "cc",
  "libc",
  "robigo-heap-derive",
+ "robigo-inputs",
  "robigo-numerics",
 ]
 
@@ -658,8 +659,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "robigo-inputs"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "robigo-numerics"
 version = "0.0.1"
+dependencies = [
+ "robigo-inputs",
+]
 
 [[package]]
 name = "robigo-rt"
@@ -677,6 +688,7 @@ dependencies = [
  "liblzma",
  "memchr",
  "robigo-heap",
+ "robigo-inputs",
  "robigo-numerics",
  "robigo-rtbuiltins",
  "robigo-rtcore",
@@ -694,6 +706,7 @@ dependencies = [
  "libc",
  "robigo-conformance",
  "robigo-heap",
+ "robigo-inputs",
  "robigo-numerics",
  "robigo-rt",
  "robigo-rtbuiltins",
@@ -708,6 +721,7 @@ version = "0.0.1"
 dependencies = [
  "memchr",
  "pcre2",
+ "robigo-inputs",
  "robigo-numerics",
  "robigo-rtcore",
  "robigo-text",
@@ -720,6 +734,7 @@ dependencies = [
  "cc",
  "libc",
  "robigo-heap",
+ "robigo-inputs",
  "trybuild",
 ]
 
@@ -728,6 +743,7 @@ name = "robigo-syntax"
 version = "0.0.1"
 dependencies = [
  "bumpalo",
+ "robigo-inputs",
 ]
 
 [[package]]

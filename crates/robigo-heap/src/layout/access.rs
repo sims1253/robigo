@@ -835,8 +835,30 @@ impl Sexp {
     ///
     /// # Safety
     /// `self` must be a live EXTPTRSXP.
+    ///
+    /// Every external pointer's address is set here, so a start's record
+    /// names each one made before its boundary ([`robigo_inputs::note_extptr`]:
+    /// one relaxed load when no start is recorded).
     #[inline(always)]
+    #[track_caller]
     pub unsafe fn set_extptr_addr(self, p: *mut u8) {
+        robigo_inputs::note_extptr(p as usize);
+        // SAFETY: an EXTPTRSXP's address is an untraced word.
+        unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp(p)) }
+    }
+
+    /// [`Self::set_extptr_addr`] for a maker that says what its pointer is
+    /// to a start's input record (`why`), where the address alone cannot
+    /// (a count, a copy on the C heap, a handle).
+    ///
+    /// # Safety
+    /// `self` must be a live EXTPTRSXP.
+    #[inline(always)]
+    #[track_caller]
+    pub unsafe fn set_extptr_addr_for(self, p: *mut u8, why: robigo_inputs::Why) {
+        if !p.is_null() {
+            robigo_inputs::volatile(robigo_inputs::Kind::ExtPtr, why);
+        }
         // SAFETY: an EXTPTRSXP's address is an untraced word.
         unsafe { self.set_sexp_at(extptr::OFF_ADDR, Sexp::of(p)) }
     }

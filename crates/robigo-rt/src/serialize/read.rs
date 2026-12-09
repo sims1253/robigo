@@ -1925,6 +1925,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     x
                 }
                 WEAKREFSXP => {
+                    robigo_inputs::volatile(
+                        robigo_inputs::Kind::WeakRef,
+                        robigo_inputs::Why::blocks("a weak reference read by unserialize()"),
+                    );
                     let mut retried = false;
                     let w = loop {
                         // SAFETY: nil is immortal; the reference is rooted by

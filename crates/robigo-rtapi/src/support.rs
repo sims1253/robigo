@@ -14,7 +14,6 @@ use robigo_text::PrintParams;
 use robigo_text::num::{self, RealFormat};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,6 +82,21 @@ fn print_params_from_c(cx: &Cx) -> PrintParams<'static> {
     }
 }
 
+/// `R_opendir`'s (api.c) directory listed: recorded as a start's input
+/// (robigo-inputs) before the C library lists it.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn robigo_rtapi_note_dir_listed(name: *const c_char) {
+    if name.is_null() || !robigo_inputs::recording() {
+        return;
+    }
+    // SAFETY: the caller's contract: a NUL-terminated string.
+    let n = unsafe { CStr::from_ptr(name) };
+    robigo_inputs::note_dir_listed(std::path::Path::new(std::ffi::OsStr::from_bytes(n.to_bytes())));
+}
+
 // ---- Per-isolate C global getters (leaf) ------------------------------------
 
 /// `R_Home`: returns a NUL-terminated path to `R_HOME`.
@@ -94,7 +108,7 @@ pub unsafe extern "C" fn robigo_rtapi_R_Home() -> *const c_char {
             let st = state(cx);
             let mut slot = st.r_home.borrow_mut();
             if slot.is_none() {
-                let bytes = std::env::var_os("R_HOME").map(|v| v.as_bytes().to_vec()).unwrap_or_default();
+                let bytes = robigo_inputs::var_os("R_HOME").map(|v| v.as_bytes().to_vec()).unwrap_or_default();
                 let clean: Vec<u8> = bytes.into_iter().take_while(|&b| b != 0).collect();
                 *slot = Some(CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap()));
             }
@@ -109,7 +123,7 @@ pub unsafe extern "C" fn robigo_rtapi_R_TempDir() -> *const c_char {
     // SAFETY: called from C on this isolate's thread.
     unsafe {
         robigo_rtcore::enter_leaf(|cx| {
-            let dir = cx.temp_dir().unwrap_or_else(|| std::env::temp_dir().as_os_str().as_bytes().to_vec());
+            let dir = cx.temp_dir().unwrap_or_else(|| robigo_inputs::temp_dir().as_os_str().as_bytes().to_vec());
             let st = state(cx);
             let mut slot = st.r_tempdir.borrow_mut();
             let clean: Vec<u8> = dir.into_iter().take_while(|&b| b != 0).collect();
@@ -191,8 +205,15 @@ pub unsafe extern "C" fn R_fopen(filename: *const c_char, mode: *const c_char) -
     if filename.is_null() || mode.is_null() {
         return std::ptr::null_mut();
     }
+    if robigo_inputs::recording() {
+        // SAFETY: C's contract: NUL-terminated strings.
+        let (f, m) = unsafe { (CStr::from_ptr(filename), CStr::from_ptr(mode)) };
+        robigo_inputs::note_fopen(f, m);
+    }
+    #[allow(clippy::disallowed_methods)] // inputs: recorded by note_fopen above
     // SAFETY: C's contract: NUL-terminated strings.
-    unsafe { libc::fopen(filename, mode) }
+    let f = unsafe { libc::fopen(filename, mode) };
+    f
 }
 
 /// `R_popen(command, type)`.
@@ -202,8 +223,14 @@ pub unsafe extern "C" fn R_popen(command: *const c_char, mode: *const c_char) ->
     if command.is_null() || mode.is_null() {
         return std::ptr::null_mut();
     }
+    robigo_inputs::volatile(
+        robigo_inputs::Kind::Child,
+        robigo_inputs::Why::blocks("R_popen(): a C package's child process"),
+    );
+    #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: C's contract: NUL-terminated strings.
-    unsafe { libc::popen(command, mode) }
+    let f = unsafe { libc::popen(command, mode) };
+    f
 }
 
 /// `R_system(command)`.
@@ -213,8 +240,14 @@ pub unsafe extern "C" fn R_system(command: *const c_char) -> c_int {
     if command.is_null() {
         return 0;
     }
+    robigo_inputs::volatile(
+        robigo_inputs::Kind::Child,
+        robigo_inputs::Why::blocks("R_system(): a C package's command"),
+    );
+    #[allow(clippy::disallowed_methods)] // inputs: recorded as volatile above
     // SAFETY: C's contract: NUL-terminated string.
-    unsafe { libc::system(command) }
+    let r = unsafe { libc::system(command) };
+    r
 }
 
 /// `R_tmpnam(prefix, tempdir)`: returns a `malloc`-allocated unique filename
@@ -235,11 +268,11 @@ pub unsafe extern "C" fn R_tmpnam(prefix: *const c_char, tempdir: *const c_char)
         // SAFETY: non-null NUL-terminated C string.
         unsafe { CStr::from_ptr(tempdir) }.to_str().unwrap_or("/tmp")
     };
-    let pid = std::process::id();
+    let pid = robigo_inputs::pid(robigo_inputs::Why::blocks("R_tmpnam2 (the C API): a temporary file's name"));
     for _ in 0..1000 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = format!("{dir}/{pfx}{pid:x}_{n:x}");
-        if !std::path::Path::new(&candidate).exists() {
+        if !robigo_inputs::exists(&candidate) {
             let len = candidate.len();
             // SAFETY: libc::malloc with NUL terminator; caller frees with free().
             let ptr = unsafe { libc::malloc(len + 1).cast::<u8>() };
@@ -272,7 +305,7 @@ pub unsafe extern "C" fn R_gzopen(path: *const c_char, _mode: *const c_char) -> 
     }
     // SAFETY: non-null NUL-terminated C string.
     let path_os = std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes());
-    let Ok(mut file) = File::open(path_os) else {
+    let Ok(mut file) = robigo_inputs::open(path_os) else {
         return std::ptr::null_mut();
     };
     let mut magic = [0u8; 2];
@@ -849,7 +882,7 @@ entry! {
 /// Load `R_HOME/library/grDevices/libs/cairo.so` into the isolate's DLL table.
 // R: Rdynload.c:R_cairoCdynload
 pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool) -> robigo_rtcore::RResult<c_int> {
-    let Some(r_home) = std::env::var_os("R_HOME") else {
+    let Some(r_home) = robigo_inputs::var_os("R_HOME") else {
         return Ok(0);
     };
     let r_home = r_home.to_string_lossy();

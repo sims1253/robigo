@@ -16,6 +16,7 @@
 //! The object is built twice: `dl_plain`, whose init only registers, and
 //! `dl_force`, whose init also turns dynamic lookup off and forces symbols.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 mod common;

@@ -115,6 +115,9 @@ fn usage(name: &str, front: FrontEnd) -> String {
 /// environment (`init_r_home`, `process_*_renviron`, `EnvWrites::assume`) and
 /// installs a `SIGINT` signal handler under that single-threaded precondition.
 pub unsafe fn run_main(meta: CliMeta) -> ! {
+    // ROBIGO_START_INPUTS: the start's inputs recorded from here on (G6,
+    // docs/namespace-snapshot.md); first, before anything reads one
+    robigo_inputs::init_from_env();
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
@@ -186,7 +189,7 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         std::process::exit(r_cmd(meta.name, &args[1..], &home));
     }
 
-    std::process::exit(run(meta.name, argv0, args, &home, front));
+    std::process::exit(run(meta.name, meta.build_id, argv0, args, &home, front));
 }
 
 /// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
@@ -227,7 +230,7 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
         return 2;
     };
     // (as parse(file) reads it, through a text connection)
-    let raw = match std::fs::read(path) {
+    let raw = match robigo_inputs::read(path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{name}: cannot read '{}': {e}", path.to_string_lossy());
@@ -307,6 +310,7 @@ fn r_cmd(name: &str, args: &[std::ffi::OsString], home: &RHome) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[allow(clippy::disallowed_methods)] // inputs: `CMD` replaces this process with R's script; no start runs
         let err = std::process::Command::new(&r_bin).arg("CMD").args(args).exec();
         eprintln!("{name}: cannot run {}: {err}", r_bin.display());
     }
@@ -353,7 +357,7 @@ impl RHome {
 // R: scripts/R.sh.in
 fn init_r_home() -> RHome {
     let home = default_r_home();
-    if std::env::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
+    if robigo_inputs::var_os("R_HOME").is_some_and(|h| !h.is_empty() && h != home.path().as_os_str()) {
         println!("WARNING: ignoring environment value of R_HOME");
     }
     // SAFETY: the first thing main does, before any other thread exists
@@ -361,12 +365,12 @@ fn init_r_home() -> RHome {
     #[allow(unsafe_code)]
     unsafe {
         crate::boot::export_r_home(home.path());
-        if let Ok(exe) = std::env::current_exe() {
-            if std::env::var_os("ROBIGO_RT_BIN").is_none() {
-                std::env::set_var("ROBIGO_RT_BIN", &exe);
+        if let Ok(exe) = robigo_inputs::current_exe() {
+            if robigo_inputs::var_os("ROBIGO_RT_BIN").is_none() {
+                robigo_inputs::set_var("ROBIGO_RT_BIN", &exe);
             }
-            if std::env::var_os("ROBIGO").is_none() {
-                std::env::set_var("ROBIGO", &exe);
+            if robigo_inputs::var_os("ROBIGO").is_none() {
+                robigo_inputs::set_var("ROBIGO", &exe);
             }
         }
     };
@@ -379,7 +383,7 @@ fn init_r_home() -> RHome {
 /// `R.home()` names where the tree belongs), and what reads the tree says it
 /// is missing ([`missing_tree`]).
 fn default_r_home() -> RHome {
-    let installed = std::env::current_exe()
+    let installed = robigo_inputs::current_exe()
         .ok()
         .and_then(|e| Some(e.parent()?.parent()?.join("lib/robigo")))
         .filter(|h| has_base(h));
@@ -388,7 +392,7 @@ fn default_r_home() -> RHome {
     }
     // the build checkout, or the one `ROBIGO_RT_CHECKOUT` names (robigo's
     // own control, not GNU R's R_HOME: a relocated binary, a test)
-    let checkout = match std::env::var_os("ROBIGO_RT_CHECKOUT").filter(|c| !c.is_empty()) {
+    let checkout = match robigo_inputs::var_os("ROBIGO_RT_CHECKOUT").filter(|c| !c.is_empty()) {
         Some(c) => std::path::PathBuf::from(c),
         None => match option_env!("ROBIGO_WORKTREE") {
             Some(w) if !w.is_empty() => std::path::PathBuf::from(w),
@@ -431,7 +435,7 @@ enum Boot {
 /// database (`rdb`), any other value than `rdb` or `stage0` an error (a
 /// typo must not choose a boot silently).
 fn boot_checked() -> Result<Boot, String> {
-    match std::env::var_os("ROBIGO_RT_BOOT") {
+    match robigo_inputs::var_os("ROBIGO_RT_BOOT") {
         None => Ok(Boot::Rdb),
         Some(v) if v.is_empty() || v == "rdb" => Ok(Boot::Rdb),
         Some(v) if v == "stage0" => Ok(Boot::Stage0),
@@ -453,13 +457,13 @@ fn boot() -> Boot {
 /// Whether `h` holds base's tree: the file stage 0 reads first,
 /// `library/base/R/base`.
 fn has_base(h: &std::path::Path) -> bool {
-    h.join("library/base/R/base").is_file()
+    robigo_inputs::is_file(h.join("library/base/R/base"))
 }
 
 /// Whether the checkout's database tree is whole: its base file
 /// (baseloader.R) and the database it loads.
 fn has_base_db(h: &std::path::Path) -> bool {
-    has_base(h) && ["base.rdb", "base.rdx"].iter().all(|f| h.join("library/base/R").join(f).is_file())
+    has_base(h) && ["base.rdb", "base.rdx"].iter().all(|f| robigo_inputs::is_file(h.join("library/base/R").join(f)))
 }
 
 /// The start-up error when robigo's tree is not there: GNU R's script's
@@ -478,7 +482,7 @@ fn missing_tree(home: &RHome, boot: Boot) -> Option<String> {
             if boot == Boot::Rdb {
                 // (a path the shell reads back as one word; BIN for one that is
                 // not text)
-                let exe = std::env::current_exe()
+                let exe = robigo_inputs::current_exe()
                     .ok()
                     .and_then(|e| e.to_str().map(shell_word))
                     .unwrap_or_else(|| "BIN".into());
@@ -634,7 +638,14 @@ fn build_command_args(argv0: &std::ffi::OsStr, raw: &[std::ffi::OsString], r_mod
     out
 }
 
-fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>, home: &RHome, front: FrontEnd) -> i32 {
+fn run(
+    bin_name: &str,
+    build_id: &str,
+    argv0: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    home: &RHome,
+    front: FrontEnd,
+) -> i32 {
     let r_front = front == FrontEnd::R;
     let rscript_front = front == FrontEnd::Rscript;
     let raw_args = args.clone();
@@ -773,7 +784,7 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     // R: unix/system.c:Rf_initialize_R
     let mut interactive = false;
     if exprs.is_empty() && file.is_none() && r_file.is_none() {
-        interactive = force_interactive || std::io::IsTerminal::is_terminal(&std::io::stdin());
+        interactive = force_interactive || robigo_inputs::is_terminal(0);
         r_file = Some(None);
     }
     // R (invoked as `R` / `--r-front`, or `-f`, `--file`, stdin), not Rscript
@@ -845,7 +856,11 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
         // branch above made it `stdin`). Open the file here (matching GNU R's
         // Rf_initialize_R) and stream it once the session begins (#1087).
         let f = file.expect("robigo: a start with no -e and no FILE is the console's");
-        match std::fs::File::open(&f) {
+        // (the script is read after the start's boundary, and its open
+        // decides only whether the start runs: no input of the start)
+        #[allow(clippy::disallowed_methods)] // inputs: the script, read after the start's last boundary
+        let opened = std::fs::File::open(&f);
+        match opened {
             Ok(file) => ScriptInput::File(file),
             Err(e) => {
                 // R: unix/system.c:Rf_initialize_R, R_INIT_TREAT_F's
@@ -877,6 +892,43 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     if let Err(m) = robigo_rt::torture_after_start_check() {
         eprintln!("{bin_name}: {m}");
         return 2;
+    }
+    // what the front end settled, which the start's R code sees (its
+    // command line's options, the boot, the tree, the build): the start's
+    // inputs from the front end (robigo-inputs), and where a start image
+    // would be looked for (ROBIGO_START_INPUTS_COMPARE compares there)
+    let command_args = build_command_args(&argv0, &raw_args, r_mode);
+    {
+        let b = |v: bool| if v { b"1".to_vec() } else { b"0".to_vec() };
+        let mut given: Vec<(String, Vec<u8>)> = vec![
+            ("build".into(), format!("{} {}", build_id, env!("CARGO_PKG_VERSION")).into_bytes()),
+            (
+                "front".into(),
+                match front {
+                    FrontEnd::Robigo => b"robigo".to_vec(),
+                    FrontEnd::R => b"R".to_vec(),
+                    FrontEnd::Rscript => b"Rscript".to_vec(),
+                },
+            ),
+            ("boot".into(), if boot() == Boot::Rdb { b"rdb".to_vec() } else { b"stage0".to_vec() }),
+            ("R_HOME".into(), home.path().as_os_str().as_bytes().to_vec()),
+            ("opt.environ".into(), b(st.environ)),
+            ("opt.site-file".into(), b(st.site_file)),
+            ("opt.init-file".into(), b(st.init_file)),
+            ("opt.restore".into(), b(st.restore)),
+            ("opt.quiet".into(), b(r_quiet)),
+            ("opt.echo".into(), b(echo)),
+            ("opt.interactive".into(), b(interactive)),
+            ("opt.r-mode".into(), b(r_mode)),
+        ];
+        for (k, v) in &given {
+            robigo_inputs::given(k, v);
+        }
+        // the whole command line is an input only where `commandArgs()`
+        // reads it before a boundary (that read records it), so another
+        // `-e` or script still compares equal
+        given.push(("argv".into(), command_args.join(&0u8)));
+        robigo_inputs::compare_if_asked(&given);
     }
     let mut iso = OwnedIsolate::new();
     // The process environment is this isolate's to write (Sys.setenv,
@@ -920,7 +972,7 @@ fn run(bin_name: &str, argv0: std::ffi::OsString, args: Vec<std::ffi::OsString>,
     robigo_rt::install(cx);
     // Install `CommandArgs` after `robigo_rt::install` so `RtState` stays at
     // `ext_index[0]` (every hot `prims::state(cx)` lookup scans `ext_index`).
-    robigo_rtbuiltins::sysutils::set_command_args(cx, build_command_args(&argv0, &raw_args, r_mode));
+    robigo_rtbuiltins::sysutils::set_command_args(cx, command_args);
     // R_Interactive, as Rf_initialize_R left it, before base and the profiles
     robigo_rtbuiltins::sysutils::set_interactive(cx, interactive);
     // `.Call` and `dyn.load`, before base binds its stubs
@@ -1091,7 +1143,7 @@ mod tests {
                  (<prefix>/lib/robigo) has library/base/R/base, and the checkout's is not made (scripts/rt-home.sh)"
             )
         );
-        let exe = std::env::current_exe().unwrap();
+        let exe = robigo_inputs::current_exe().unwrap();
         assert!(
             missing_tree(&RHome::MissingDefault(h.clone()), Boot::Rdb)
                 .unwrap()

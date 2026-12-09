@@ -6,6 +6,7 @@
 //! for bit (NA against NaN) and the strings byte for byte with their
 //! encoding mark. The format is described in `tests/oracle/helpers.R`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::{Core, V, decode, enc, hex, make};

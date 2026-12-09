@@ -147,7 +147,7 @@ const BP_POSTFIX: u8 = 38;
 fn pipebind_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("_R_USE_PIPEBIND_").is_ok_and(|v| {
+        robigo_inputs::var("_R_USE_PIPEBIND_").is_ok_and(|v| {
             let v = v.trim();
             !v.is_empty() && v != "FALSE" && v != "false" && v != "0"
         })

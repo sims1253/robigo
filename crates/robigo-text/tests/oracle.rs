@@ -13,6 +13,7 @@
 //! - `P enc bytes quote out`: `print()` of one string (native encoding).
 //! - `N quote justify width out`: `encodeString(NA_character_)`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_text::num::{
     RealFormat, encode_integer, encode_logical, encode_real_drop0, encode_real0, format_integer, format_logical,
     format_real,

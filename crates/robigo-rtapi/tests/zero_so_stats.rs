@@ -7,6 +7,7 @@
 //! 3. Sub-arch paths (`<R_HOME>/library/stats/libs/x86_64/stats.so`) are intercepted
 //!    while traversal paths (`<R_HOME>/library/stats/libs/../stats.so`) are rejected.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 #[path = "common/db_tree.rs"]

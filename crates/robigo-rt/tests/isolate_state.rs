@@ -10,6 +10,7 @@
 //! character literals are blanked before matching, so neither a `//` inside
 //! a string nor a mention of the macro in a message changes the verdict.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::fs;
 use std::path::{Path, PathBuf};
 

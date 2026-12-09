@@ -3,6 +3,7 @@
 //! longer used must be finalized at the same `gc()` as in GNU R, and the
 //! evaluation-count poll runs pending finalizers in GNU R's unit.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

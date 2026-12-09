@@ -2,6 +2,7 @@
 //!
 //! Reference values were recorded from GNU R 4.6.2 via `scripts/oracle-run.sh 4.6.2`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtapi::stats_kernels::{
     eureka::eureka,
     hclust::{hcass2, hclust},

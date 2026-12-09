@@ -325,7 +325,7 @@ pub enum StatsMode {
 
 impl StatsMode {
     fn from_env() -> StatsMode {
-        match std::env::var("ROBIGO_GC_STATS").as_deref() {
+        match robigo_inputs::var("ROBIGO_GC_STATS").as_deref() {
             Ok("check") => StatsMode::Check,
             Ok("") | Ok("0") | Err(_) => StatsMode::Off,
             Ok(_) => StatsMode::Report,
@@ -402,14 +402,14 @@ fn atoi(s: &str) -> i32 {
 // R: memory.c:init_gctorture (R_GCTORTURE, R_GCTORTURE_WAIT; robigo's
 // ROBIGO_GCTORTURE is read when R_GCTORTURE is not set)
 fn torture_from_env() -> (i32, i32) {
-    let Some(arg) = std::env::var("R_GCTORTURE").or_else(|_| std::env::var("ROBIGO_GCTORTURE")).ok() else {
+    let Some(arg) = robigo_inputs::var("R_GCTORTURE").or_else(|_| robigo_inputs::var("ROBIGO_GCTORTURE")).ok() else {
         return (0, 0);
     };
     let gap = atoi(&arg);
     if gap <= 0 {
         return (0, 0);
     }
-    let wait = std::env::var("R_GCTORTURE_WAIT").map(|w| atoi(&w)).unwrap_or(0);
+    let wait = robigo_inputs::var("R_GCTORTURE_WAIT").map(|w| atoi(&w)).unwrap_or(0);
     (if wait > 0 { wait } else { gap }, gap)
 }
 
@@ -426,7 +426,7 @@ fn torture_from_env() -> (i32, i32) {
 /// # Panics
 /// On a value other than unset, empty, `0` or `1`.
 pub fn torture_after_start_from_env() -> bool {
-    match std::env::var("ROBIGO_TORTURE_AFTER_START").as_deref() {
+    match robigo_inputs::var("ROBIGO_TORTURE_AFTER_START").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,
         Ok(other) => panic!("robigo: ROBIGO_TORTURE_AFTER_START={other:?} is neither \"0\" nor \"1\""),
@@ -1108,7 +1108,7 @@ const CONSTANTS: &str = "robigo: cannot allocate R's constants";
 /// is `true`, `"0"` is `false`, and anything else panics so a typo never
 /// silently leaves the switch in the wrong state.
 pub fn env_bool_default_on(var: &str, on_desc: &str) -> bool {
-    match std::env::var(var) {
+    match robigo_inputs::var(var) {
         Err(std::env::VarError::NotPresent) => true,
         Ok(v) if v.is_empty() || v == "1" => true,
         Ok(v) if v == "0" => false,
@@ -1132,7 +1132,7 @@ fn freeze_from_env() -> bool {
 /// the process's first `K` collections (`M >= 1`, `K >= 1`). Anything else
 /// is refused, so a typo never turns the check off unseen.
 fn freeze_check_from_env() -> (u32, u32, u64) {
-    match std::env::var("ROBIGO_GC_FREEZE_CHECK") {
+    match robigo_inputs::var("ROBIGO_GC_FREEZE_CHECK") {
         Err(std::env::VarError::NotPresent) => (0, 1, 0),
         Ok(v) if v.is_empty() => (0, 1, 0),
         Ok(v) => parse_freeze_check(&v).unwrap_or_else(|| {
@@ -1186,7 +1186,7 @@ impl Core {
             mark_stack: Vec::new(),
             epoch: 0,
             full_epoch: 1,
-            gen_gc_enabled: !matches!(std::env::var("ROBIGO_GC_GEN").as_deref(), Ok("0")),
+            gen_gc_enabled: !matches!(robigo_inputs::var("ROBIGO_GC_GEN").as_deref(), Ok("0")),
             minor_since_major: 0,
             next_major: false,
             has_sticky_marks: false,
@@ -1219,7 +1219,7 @@ impl Core {
             scan_chain: std::ptr::null(),
             force_wait: 0,
             force_gap: 0,
-            fail_at: std::env::var("ROBIGO_FAIL_ALLOC_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            fail_at: robigo_inputs::var("ROBIGO_FAIL_ALLOC_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             fail_armed: false,
             fail_seen: 0,
             stats: GcStats::default(),
@@ -1239,7 +1239,7 @@ impl Core {
             gctime_enabled: false,
             gctimes: [0.0; 5],
             gcstarttimes: [0.0; 5],
-            call65_plain: std::env::var_os("ROBIGO_CALL65_PLAIN").is_some_and(|v| v == "1"),
+            call65_plain: robigo_inputs::var_os("ROBIGO_CALL65_PLAIN").is_some_and(|v| v == "1"),
             gc_move: mover::policy_from_env().is_some(),
             moves_armed: true,
             torture_held: None,
@@ -3685,7 +3685,13 @@ impl Core {
         self.stats.bytes_allocated += allocated as u64;
         self.epoch += 1;
         self.marked_chars = 0;
-        (Instant::now(), allocated)
+        (
+            robigo_inputs::instant(robigo_inputs::Why::process(
+                "a collection's start",
+                "its duration, for ROBIGO_GC_STATS's report; never kept in the heap",
+            )),
+            allocated,
+        )
     }
 
     /// Mark the heap's own precise roots: the precious set, the weak
@@ -4679,7 +4685,10 @@ static SYMBOL_BITS: std::sync::OnceLock<SymbolBits> = std::sync::OnceLock::new()
 // R: sys-unix.c:R_getProcTime
 fn proc_times() -> [f64; 5] {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let et = crate::fork::once_excluding_fork(&START, Instant::now).elapsed().as_secs_f64();
+    // (only with gc.time() on: the times it adds up are the heap's)
+    let why = robigo_inputs::Why::blocks("gc.time(): a collection's times");
+    let et = crate::fork::once_excluding_fork(&START, || robigo_inputs::instant(why)).elapsed().as_secs_f64();
+    robigo_inputs::volatile(robigo_inputs::Kind::Clock, why);
     let [user, sys, child_user, child_sys] = crate::os::cpu_times();
     [user, sys, 1e-3 * (1000.0 * et).round_ties_even(), child_user, child_sys]
 }

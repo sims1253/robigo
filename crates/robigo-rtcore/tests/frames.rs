@@ -5,6 +5,7 @@
 
 // Tests build closures and promises in the raw layer (their constructors
 // are C1's) and read frame words to check what the API keeps private.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use robigo_rtcore::types::*;

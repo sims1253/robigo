@@ -5,6 +5,7 @@
 //! through `Hooks`, the tests' stand-ins for robigo-rtapi's exports, which
 //! jump as export wrappers do. Not under Miri (C code).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(not(miri))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 

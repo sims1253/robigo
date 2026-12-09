@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Every read of the process's outside world goes through robigo-inputs, so
+a start's input record (ROBIGO_START_INPUTS, #1219) stays complete.
+
+    scripts/check-start-inputs.py            # check the tree, exit 1 on a hit
+    scripts/check-start-inputs.py FILE...    # check these Rust or C files
+
+robigo-inputs (crates/robigo-inputs) is the one way the runtime reads the
+environment, the file system, the clock, the process id, randomness, the
+machine and the C library's locales: each read it makes while a start
+records is an entry of the record, and a later start recomputes and
+compares them (docs/namespace-snapshot.md, "The boundary and the key").
+What keeps it the only way is the compiler, not this script: each gated
+crate's `clippy.toml` disallows the `std` and `libc` functions robigo-inputs
+replaces (clippy resolves each call's path by type, so `Path::exists` on
+any path, a `use`d `File::open` or a re-exported `libc::getenv` are all
+caught), and CI's clippy runs with warnings as errors. This script keeps
+that gate from eroding:
+
+1. every gated crate has a `clippy.toml` that lists every function of
+   `REQUIRED` (the inventory of process-state reads) and every entry of the
+   workspace's own `clippy.toml` (which the crate's file replaces);
+2. every workspace crate the binaries link is gated, or `EXEMPT` says why
+   it cannot read the outside world;
+3. every `#[allow(clippy::disallowed_methods)]` in a gated crate's sources
+   says why the read is no input of a start, or is recorded otherwise: an
+   `// inputs: REASON` comment on its line (std's stdout and stderr locks,
+   which the workspace's file disallows for another reason, keep theirs);
+   a crate-wide allow is a test's, an example's, a build script's or a
+   tool binary's (its first line says so), or `cfg_attr(test, ...)`'s in
+   `lib.rs`/`main.rs`, for unit tests;
+4. no C source of a gated crate calls a C library function that reads the
+   outside world (clippy does not see C): `C_READS`;
+5. no Rust source of a gated crate declares one of `C_READS` itself (an
+   `extern "C"` block clippy's list, which names libc's bindings, misses),
+   unless its line says `// inputs: REASON`.
+"""
+
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The crates whose code a start runs, each with its own clippy.toml.
+GATED = [
+    "robigo-heap",
+    "robigo-rtcore",
+    "robigo-rtbuiltins",
+    "robigo-rt",
+    "robigo-rtapi",
+    "robigo-syntax",
+    "robigo-numerics",
+    "robigo-text",
+]
+
+# Workspace crates that are not gated, and why none reads the outside world
+# at a start.
+EXEMPT = {
+    "robigo-inputs": "the recorder itself: the one crate that reads the outside world directly",
+    "robigo-heap-derive": "a procedural macro: it runs in the compiler, never in a start",
+    "robigo-collate-data": "baked ICU data: constants, no code that reads",
+    "robigo-conformance": "the conformance runner: a dev-dependency of the tests, never in a binary",
+    "robigo-cli": "the `robigo` binary's main, which calls robigo-rtapi's run_main and nothing else",
+}
+
+# The functions that read process state (or write the environment, which a
+# record must know about), each replaced by robigo-inputs.
+REQUIRED = [
+    # the environment
+    "std::env::var", "std::env::var_os", "std::env::vars", "std::env::vars_os",
+    "std::env::set_var", "std::env::remove_var", "std::env::temp_dir",
+    "std::env::current_dir", "std::env::set_current_dir", "std::env::current_exe",
+    "std::env::home_dir",
+    "libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv",
+    "libc::clearenv",
+    # the file system
+    "std::fs::read", "std::fs::read_to_string", "std::fs::read_dir", "std::fs::metadata",
+    "std::fs::symlink_metadata", "std::fs::canonicalize", "std::fs::read_link", "std::fs::exists",
+    "std::fs::DirEntry::metadata",
+    "std::fs::File::open", "std::fs::OpenOptions::open",
+    "std::path::Path::exists", "std::path::Path::try_exists", "std::path::Path::is_file",
+    "std::path::Path::is_dir", "std::path::Path::is_symlink", "std::path::Path::metadata",
+    "std::path::Path::symlink_metadata", "std::path::Path::read_dir",
+    "std::path::Path::canonicalize", "std::path::Path::read_link",
+    "libc::open", "libc::openat", "libc::fopen", "libc::opendir", "libc::stat", "libc::lstat",
+    "libc::access", "libc::faccessat", "libc::readlink", "libc::realpath", "libc::getcwd",
+    "libc::glob", "libc::dlopen",
+    # the clock, the process, randomness, the machine, the locale
+    "std::time::SystemTime::now", "std::time::Instant::now", "std::process::id",
+    "libc::time", "libc::clock_gettime", "libc::gettimeofday", "libc::getrusage", "libc::times",
+    "libc::getpid", "libc::getppid", "libc::getuid", "libc::geteuid",
+    "libc::getgid", "libc::getegid", "libc::gethostname", "libc::uname", "libc::sysconf",
+    "libc::getpwuid_r", "libc::getpwnam_r", "libc::getgrgid_r",
+    "libc::rand", "libc::getrandom", "libc::mkdtemp", "libc::mkstemp",
+    "libc::localtime_r", "libc::newlocale", "libc::isatty",
+    "std::io::IsTerminal::is_terminal", "std::thread::available_parallelism",
+    # a child process (what it reads and prints)
+    "std::process::Command::new", "libc::popen", "libc::system", "libc::execv", "libc::execvp",
+    "libc::execve", "libc::posix_spawn", "libc::posix_spawnp",
+]
+
+# C library calls that read the outside world, refused in a gated crate's C
+# and as a Rust crate's own foreign declaration (clippy's list names only
+# what the libc crate binds: `libc::clock`, `secure_getenv`, `random`,
+# `tzset` and `getlogin_r` are not bound for linux-gnu, and a crate's own
+# `extern "C" { fn tzset(); }` would pass clippy).
+C_READS = [
+    "getenv", "secure_getenv", "fopen", "open", "openat", "stat", "lstat", "access", "opendir",
+    "readlink", "realpath", "getcwd", "time", "clock_gettime", "gettimeofday", "getpid", "getuid",
+    "rand", "random", "getrandom", "localtime", "localtime_r", "setlocale", "newlocale", "uname",
+    "gethostname", "dlopen", "isatty", "sysconf", "getrusage", "clock", "tzset", "getlogin_r",
+    "getpwuid_r", "getpwnam_r", "mkdtemp", "mkstemp", "glob", "times",
+    "popen", "system", "execv", "execvp", "execve", "posix_spawn", "posix_spawnp",
+]
+# an `extern "C"` block's start, and a foreign function's declaration in it
+EXTERN = re.compile(r'\bextern\s+"C"\s*\{')
+FOREIGN = re.compile(r"\bfn\s+(" + "|".join(C_READS) + r")\s*\([^{]*;\s*$")
+
+ALLOW = re.compile(r"#\s*\[\s*allow\s*\(\s*clippy::disallowed_methods\s*\)\s*\]")
+CRATE_ALLOW = re.compile(r"#!\s*\[\s*allow\s*\(\s*clippy::disallowed_methods\s*\)\s*\]")
+UNIT_ALLOW = "#![cfg_attr(test, allow(clippy::disallowed_methods))]"
+REASON = re.compile(r"//\s*inputs:\s*(?P<reason>\S.{9,})")
+LOCK = re.compile(r"\b(?:stdout|stderr)\s*(?:\(\s*\))?\s*\.\s*lock\s*\(")
+TOOL = "// inputs: a test, an example or a build script reads the machine directly, no start"
+
+
+def disallowed(path):
+    """The `path` entries of a clippy.toml's disallowed-methods."""
+    with open(path) as f:
+        return re.findall(r'path\s*=\s*"([^"]+)"', f.read())
+
+
+def check_config(root=ROOT):
+    """Rules 1 and 2."""
+    out = []
+    workspace = disallowed(os.path.join(root, "clippy.toml"))
+    for c in GATED:
+        p = os.path.join(root, "crates", c, "clippy.toml")
+        if not os.path.exists(p):
+            out.append(f"crates/{c}: no clippy.toml disallowing the outside world's reads")
+            continue
+        have = set(disallowed(p))
+        for want in workspace + REQUIRED:
+            if want not in have:
+                out.append(f"crates/{c}/clippy.toml: does not disallow {want}")
+    with open(os.path.join(root, "Cargo.toml")) as f:
+        members = re.findall(r'"crates/([\w-]+)"', f.read())
+    for m in members:
+        if m not in GATED and m not in EXEMPT:
+            out.append(f"crates/{m}: a workspace crate neither gated (check-start-inputs.py GATED) nor EXEMPT")
+    return out
+
+
+def blank_comments(src):
+    """`src` with every `//` comment but `// inputs:` ones blanked, and
+    string literals emptied (line numbers kept)."""
+    src = re.sub(r'"(?:\\.|[^"\\\n])*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', src)
+    return src
+
+
+def rust_hits(path, src, entry):
+    """Rule 3 for one Rust file; `entry` when it is a crate root (lib.rs,
+    main.rs) or a whole-file tool (tests, examples, build.rs, src/bin)."""
+    lines = src.split("\n")
+    out = []
+    foreign = 0  # brace depth inside an `extern "C" { ... }` block
+    for i, line in enumerate(lines):
+        code = line.split("//", 1)[0]
+        if foreign == 0 and EXTERN.search(code):
+            foreign = max(code.count("{") - code.count("}"), 0)
+        elif foreign:
+            foreign = max(foreign + code.count("{") - code.count("}"), 0)
+        if CRATE_ALLOW.search(code):
+            if entry != "tool" or TOOL not in line:
+                out.append(f"{path}:{i + 1}: a crate-wide allow of the outside world's reads outside a test, example, build script or tool")
+            continue
+        if "cfg_attr" in code and "disallowed_methods" in code:
+            if entry != "root" or line.split("//", 1)[0].strip() != UNIT_ALLOW:
+                out.append(f"{path}:{i + 1}: only a crate root may allow the reads, for its unit tests ({UNIT_ALLOW})")
+            continue
+        m = FOREIGN.search(code) if foreign else None
+        if m and not REASON.search(line) and entry != "tool":
+            out.append(f"{path}:{i + 1}: declares the C library's {m.group(1)}(), which reads the outside world past robigo-inputs")
+            continue
+        if not ALLOW.search(code):
+            continue
+        if REASON.search(line):
+            continue
+        after = "\n".join(lines[i + 1 : i + 3])
+        if LOCK.search(after):
+            continue
+        out.append(f"{path}:{i + 1}: allows a read of the outside world without an `// inputs: REASON` comment")
+    return out
+
+
+REASON_C = re.compile(r"/\*\s*inputs:\s*\S.{9,}\*/")
+
+
+def c_hits(path, src):
+    """Rule 4 for one C file (a call whose line says `/* inputs: REASON */`
+    is recorded otherwise)."""
+    raw = src.split("\n")
+    src = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
+    src = re.sub(r"//[^\n]*", "", src)
+    src = blank_comments(src)
+    out = []
+    call = re.compile(r"(?<![\w.>])(" + "|".join(C_READS) + r")\s*\(")
+    for i, line in enumerate(src.split("\n")):
+        if REASON_C.search(raw[i]):
+            continue
+        for m in call.finditer(line):
+            out.append(f"{path}:{i + 1}: C calls {m.group(1)}(), which reads the outside world past robigo-inputs")
+    return out
+
+
+def kind(rel):
+    """How a file of a gated crate is checked: `root`, `tool`, `src`, or
+    None (not a source of the crate)."""
+    parts = rel.split(os.sep)
+    if len(parts) < 3:
+        return None
+    rest = parts[2:]
+    if rest[0] in ("tests", "examples", "benches") or rest == ["build.rs"]:
+        return "tool"
+    if rest[0] == "src":
+        if len(rest) >= 2 and rest[1] == "bin":
+            return "tool"
+        if rest[1:] in (["lib.rs"], ["main.rs"]):
+            return "root"
+        return "src"
+    return None
+
+
+def files(root=ROOT):
+    for c in GATED:
+        base = os.path.join(root, "crates", c)
+        for dirpath, _, names in os.walk(base):
+            if "target" in dirpath.split(os.sep):
+                continue
+            for n in sorted(names):
+                if n.endswith((".rs", ".c")):
+                    yield os.path.join(dirpath, n)
+
+
+def check_file(path, root=ROOT):
+    rel = os.path.relpath(path, root)
+    with open(path, errors="replace") as f:
+        src = f.read()
+    if path.endswith(".c"):
+        # (a test's C support may read what it likes)
+        return [] if kind(rel) == "tool" else c_hits(rel, src)
+    return rust_hits(rel, src, kind(rel))
+
+
+def main(argv):
+    found = []
+    if argv[1:]:
+        for p in argv[1:]:
+            found += check_file(os.path.abspath(p))
+    else:
+        found += check_config()
+        for p in files():
+            found += check_file(p)
+    for h in found:
+        print(h)
+    if found:
+        print(
+            f"{len(found)} read(s) of the outside world past robigo-inputs: read through robigo-inputs "
+            "(the start's input record, docs/namespace-snapshot.md), or allow the call with an "
+            "`// inputs: REASON` comment saying why it is no input of a start (scripts/check-start-inputs.py, #1219)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

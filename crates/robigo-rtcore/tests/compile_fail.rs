@@ -5,6 +5,7 @@
 //! `tests/ui`); regenerate the records with `TRYBUILD=overwrite` after a
 //! compiler update, and read the diff.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 #[test]
 fn misuse_does_not_compile() {

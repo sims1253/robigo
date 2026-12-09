@@ -7,6 +7,7 @@
 //! before the exec, since a shell starts a background job with it ignored,
 //! and GNU R keeps an ignored SIGINT ignored).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(unsafe_code)]
 
 use std::io::Read;

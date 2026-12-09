@@ -160,7 +160,14 @@ impl PostScriptDesc {
             // written, invoke `<command> <file>` after closing the file.
             if self.printit && !self.current_file.is_empty() && !self.current_file.starts_with('|') {
                 let cmdline = format!("{} {}", self.command, self.current_file);
-                let ok = std::process::Command::new("sh").arg("-c").arg(&cmdline).status().is_ok_and(|s| s.success());
+                let ok = robigo_inputs::command(
+                    "sh",
+                    robigo_inputs::Why::blocks("postscript(print.it = TRUE): the print command"),
+                )
+                .arg("-c")
+                .arg(&cmdline)
+                .status()
+                .is_ok_and(|s| s.success());
                 if !ok {
                     return Some(format!("error from postscript() in running:\n    {cmdline}"));
                 }

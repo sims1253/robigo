@@ -10,6 +10,7 @@ keywords = ["r", "statistics", "numerics", "special-functions"]
 categories = ["science", "mathematics"]
 
 [dependencies]
+robigo-inputs.workspace = true
 
 [lints]
 workspace = true

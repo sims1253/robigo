@@ -20,6 +20,7 @@
 //! `hold(x, f)` below is that shape: an `.Internal` builtin (its arguments
 //! in the caller's registers) that calls `f()` and then reads its own `x`.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;

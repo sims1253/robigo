@@ -226,7 +226,7 @@ pub(crate) fn install(cx: &mut Cx) {
         cx.build(o, |cx| cx.cons(cx.nil(), cx.nil())).expect("robigo-rtapi: allocating the DLL table's symbol list");
         cx.global(r.bind(cx))
     });
-    let boot_r_home = std::env::var_os("R_HOME").filter(|h| !h.is_empty());
+    let boot_r_home = robigo_inputs::var_os("R_HOME").filter(|h| !h.is_empty());
     cx.set_ext(Dlls {
         list: RefCell::new(vec![Box::new(base)]),
         symbol_eptrs,
@@ -567,7 +567,7 @@ fn matches_builtin_root(base: &std::path::Path, pkg: &str, path: &[u8]) -> bool 
     if matches_builtin_under_libs(&libs, pkg, path) {
         return true;
     }
-    std::fs::canonicalize(&libs)
+    robigo_inputs::canonicalize(&libs)
         .ok()
         .is_some_and(|canon| canon != libs && matches_builtin_under_libs(&canon, pkg, path))
 }
@@ -595,13 +595,13 @@ fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::Buil
 
     // 2. Also check a runtime `R_HOME` override (if different from boot) ONLY when
     //    that tree actually has the package installed (`library/<pkg>/DESCRIPTION`).
-    let env_raw = std::env::var_os("R_HOME").filter(|h| !h.is_empty())?;
+    let env_raw = robigo_inputs::var_os("R_HOME").filter(|h| !h.is_empty())?;
     if boot_r_home == Some(&env_raw) {
         return None;
     }
     let env_path = std::path::Path::new(&env_raw);
     if matches_builtin_root(env_path, pkg.name, path)
-        && env_path.join("library").join(pkg.name).join("DESCRIPTION").is_file()
+        && robigo_inputs::is_file(env_path.join("library").join(pkg.name).join("DESCRIPTION"))
     {
         return Some(pkg);
     }
@@ -761,6 +761,16 @@ fn strs<'g>(cx: &'g Cx, names: &[&[u8]]) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
+/// The DLL table's objects a start makes (`getLoadedDLLs()`, the
+/// registered routines' `NativeSymbolInfo`s and their weak references):
+/// pointers into the records `R_registerRoutines` copied and the dynamic
+/// linker's handles, which an image of the start makes again by loading
+/// the same DLLs (`dlopen` and `R_init_<pkg>`, each recorded).
+const DLL_TABLE: robigo_inputs::Why = robigo_inputs::Why::rebuilt(
+    "the DLL table (getLoadedDLLs(), NativeSymbolInfo)",
+    "made again by loading the same DLLs (dlopen, R_init_<pkg>)",
+);
+
 /// `R_MakeExternalPtr(p, install(tag), R_NilValue)` with class `class`.
 fn extptr<'g>(cx: &'g Cx, p: *mut c_void, tag: &[u8], class: &[u8]) -> Result<Ref<'g>, NeedGc> {
     let nil = cx.nil().sexp();
@@ -771,7 +781,7 @@ fn extptr<'g>(cx: &'g Cx, p: *mut c_void, tag: &[u8], class: &[u8]) -> Result<Re
     // (untraced); the fresh object takes its attributes without a barrier.
     unsafe {
         let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, t)?;
-        x.set_extptr_addr(p.cast());
+        x.set_extptr_addr_for(p.cast(), DLL_TABLE);
         x.set_attrib(attrs.sexp());
         x.set_object(true);
         Ok(Ref::from_sexp(x, cx))
@@ -956,7 +966,7 @@ fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> 
             // SAFETY: live objects of this heap; fresh EXTPTRSXP takes its attrs without a barrier.
             let address = unsafe {
                 let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, reg_tag)?;
-                x.set_extptr_addr(copy.cast());
+                x.set_extptr_addr_for(copy.cast(), DLL_TABLE);
                 x.set_attrib(e_attrs.sexp());
                 x.set_object(true);
                 Ref::from_sexp(x, cx)
@@ -967,7 +977,7 @@ fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> 
             // SAFETY: as above; each routine gets its own DLLHandle EXTPTRSXP.
             let ehandle = unsafe {
                 let x = cx.alloc_node_raw(EXTPTRSXP, nil, nil, handle_tag)?;
-                x.set_extptr_addr(info.handle.cast());
+                x.set_extptr_addr_for(info.handle.cast(), DLL_TABLE);
                 x.set_attrib(h_attrs.sexp());
                 x.set_object(true);
                 Ref::from_sexp(x, cx)
@@ -1031,7 +1041,7 @@ impl Made {
         // (one whose registration fails below is leaked, never freed twice)
         self.all.clear();
         for &r in regs {
-            crate::memory::register_c_finalizer(cx, r, free_registered_symbol as *const c_void)?;
+            crate::memory::register_c_finalizer(cx, r, free_registered_symbol as *const c_void, DLL_TABLE)?;
         }
         for &(e, i) in eptrs {
             register_symbol_eptr(cx, e, i)?;
@@ -1126,7 +1136,7 @@ fn register_symbol_eptr(cx: &mut Cx, eptr: Root<'_>, einfo: Root<'_>) -> RResult
     }
     cx.scope(|cx, s| {
         let nil = s.root(cx, cx.nil());
-        let w = crate::memory::new_weak_ref(cx, s, eptr, einfo, nil, false)?;
+        let w = crate::memory::new_weak_ref(cx, s, eptr, einfo, nil, false, DLL_TABLE)?;
         // SAFETY: the fresh reference, rooted by the collector's list.
         let w = s.root(cx, unsafe { Ref::from_sexp(w, cx) });
         let head = s.root(cx, dlls(cx).symbol_eptrs.bind(cx));
@@ -1284,13 +1294,13 @@ fn string1(cx: &Cx, x: Ref<'_>) -> Option<Vec<u8>> {
 // R: unix/dynload.c:getFullDLLPath
 fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     if let Some(rest) = path.strip_prefix('~') {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = robigo_inputs::var("HOME").unwrap_or_default();
         return Ok(format!("{home}{rest}"));
     }
     if path.starts_with('/') {
         return Ok(path.to_owned());
     }
-    match std::env::current_dir() {
+    match robigo_inputs::current_dir() {
         Ok(d) => Ok(format!("{}/{path}", d.display())),
         Err(_) => Err(cx.error_call(Some(call), "cannot get working directory!")),
     }
@@ -1342,7 +1352,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         Plan::Listed(k) => Ok(k),
         Plan::Refused(m) => Err(m),
         Plan::Open { cpath, flags } => {
-            // SAFETY: a NUL-terminated path. The library's initializers
+            // (a NUL-terminated path.) The library's initializers
             // run inside dlopen as GNU R runs them: with the C API's
             // thread-local naming this isolate (a C++ package's static
             // initializers read R_NilValue, as Rcpp's barrier.cpp does), and
@@ -1351,8 +1361,7 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             // R_init_<pkg> runs after, outside it. There is no native entry
             // here: an allocating export aborts, and a longjmp or C++
             // exception out of an initializer is as undefined as in GNU R.
-            let h = cx
-                .call_out(|_| robigo_rtcore::clib::with_env_shared(|| unsafe { libc::dlopen(cpath.as_ptr(), flags) }));
+            let h = cx.call_out(|_| robigo_rtcore::clib::with_env_shared(|| robigo_inputs::dlopen(&cpath, flags)));
             if h.is_null() {
                 // SAFETY: dlerror returns the thread's message.
                 let e = unsafe { libc::dlerror() };

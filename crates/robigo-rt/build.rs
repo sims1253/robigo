@@ -3,6 +3,7 @@
 // (serialize::inflate). Built with upstream's release flags (CMakeLists.txt:
 // `-O2 -DNDEBUG`), fixed here rather than taken from cargo's profile, so the
 // decoder's instructions are the same in every profile the perf rows build.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 fn main() {
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");

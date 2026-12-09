@@ -2524,7 +2524,7 @@ fn forward_locals(cx: &mut Cx, op: Root<'_>, cptr: ContextId) -> RResult<()> {
     let st = prims::state(cx).cond.clone();
     if st.forward_locals.get() == -1 {
         st.forward_locals.set(2); // none: the default
-        if let Some(val) = std::env::var_os("R_USEMETHOD_FORWARD_LOCALS") {
+        if let Some(val) = robigo_inputs::var_os("R_USEMETHOD_FORWARD_LOCALS") {
             match val.as_encoded_bytes() {
                 b"all" => st.forward_locals.set(0),
                 b"S4" => st.forward_locals.set(1),

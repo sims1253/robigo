@@ -4,6 +4,7 @@
 //! builds, root reset with a live view, scope escape and nested native
 //! re-entry"; the compile-time halves are in `compile_fail.rs`).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{
     Char, Cx, Encoding, Exit, ExitKind, Lgl, Options, OwnedIsolate, RError, RResult, Ref, Root, Sexp, Slot, View,

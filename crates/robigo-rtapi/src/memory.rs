@@ -199,7 +199,12 @@ fn duplicates(t: u8) -> bool {
 /// `R_MakeWeakRef`'s and `R_MakeWeakRefC`'s `NewWeakRef(key, val, fin,
 /// onexit)`: GNU R's key check, the value duplicated if it is referenced,
 /// then the reference, registered with the collector.
+///
+/// `why` says what the reference is to a start's input record: one a
+/// start makes is registered with this process's collector, so an image of
+/// the start must make it again (robigo_inputs::Kind::WeakRef).
 // R: memory.c:NewWeakRef
+#[track_caller]
 pub(crate) fn new_weak_ref<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -207,10 +212,12 @@ pub(crate) fn new_weak_ref<'s>(
     val: Root<'_>,
     fin: Root<'_>,
     onexit: bool,
+    why: robigo_inputs::Why,
 ) -> RResult<Sexp> {
     if !matches!(key.bind(cx).sexptype(), NILSXP | ENVSXP | EXTPTRSXP | BCODESXP) {
         return Err(cx.error("can only weakly reference/finalize reference objects"));
     }
+    robigo_inputs::volatile(robigo_inputs::Kind::WeakRef, why);
     safepoint(cx)?;
     let val = if val.bind(cx).maybe_referenced() {
         let o = s.out(cx);
@@ -240,17 +247,20 @@ pub(crate) fn new_weak_ref<'s>(
 }
 
 /// Register a C finalizer `fun` on `x` (shared by `R_RegisterCFinalizerEx`
-/// and `R_new_custom_connection`), returning the created weak reference.
+/// and `R_new_custom_connection`), returning the created weak reference;
+/// `why` as for [`new_weak_ref`].
+#[track_caller]
 pub(crate) fn register_c_finalizer_ex<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
     x: Root<'_>,
     fun: *const c_void,
     onexit: bool,
+    why: robigo_inputs::Why,
 ) -> RResult<Root<'s>> {
     let f = c_finalizer(cx, s, fun)?;
     let nil = s.root(cx, cx.nil());
-    let wr = new_weak_ref(cx, s, x, nil, f, onexit)?;
+    let wr = new_weak_ref(cx, s, x, nil, f, onexit, why)?;
     // SAFETY: `wr` is the freshly allocated live WEAKREFSXP of this isolate.
     Ok(s.root(cx, unsafe { Ref::from_sexp(wr, cx) }))
 }
@@ -259,6 +269,8 @@ pub(crate) fn register_c_finalizer_ex<'s>(
 /// vector, which `R_RunWeakRefFinalizer` recognizes.
 // R: memory.c:MakeCFinalizer
 fn c_finalizer<'s>(cx: &mut Cx, s: Scope<'s>, fun: *const c_void) -> RResult<Root<'s>> {
+    // (a code address kept in the heap, as an external pointer's)
+    robigo_inputs::note_extptr(fun as usize);
     let bytes = (fun as usize).to_ne_bytes();
     let out = s.out(cx);
     let r = out.root();
@@ -269,11 +281,18 @@ fn c_finalizer<'s>(cx: &mut Cx, s: Scope<'s>, fun: *const c_void) -> RResult<Roo
 /// `R_RegisterCFinalizer(s, fun)` from Rust: `fun` runs when `s` is
 /// collected.
 // R: memory.c:R_RegisterCFinalizer
-pub(crate) fn register_c_finalizer(cx: &mut Cx, x: Root<'_>, fun: *const c_void) -> RResult<()> {
+/// `why` as for [`new_weak_ref`].
+#[track_caller]
+pub(crate) fn register_c_finalizer(
+    cx: &mut Cx,
+    x: Root<'_>,
+    fun: *const c_void,
+    why: robigo_inputs::Why,
+) -> RResult<()> {
     cx.scope(|cx, s| {
         let f = c_finalizer(cx, s, fun)?;
         let nil = s.root(cx, cx.nil());
-        new_weak_ref(cx, s, x, nil, f, false).map(|_| ())
+        new_weak_ref(cx, s, x, nil, f, false, why).map(|_| ())
     })
 }
 
@@ -738,7 +757,7 @@ entry! {
         if !matches!(fin.bind(cx).sexptype(), NILSXP | CLOSXP | BUILTINSXP | SPECIALSXP) {
             return Err(cx.error("finalizer must be a function or NULL"));
         }
-        new_weak_ref(cx, s, key, val, fin, onexit != 0)
+        new_weak_ref(cx, s, key, val, fin, onexit != 0, robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)"))
     }
 
     /// `R_MakeWeakRefC(key, val, fin, onexit)`.
@@ -746,7 +765,7 @@ entry! {
     [4] fn R_MakeWeakRefC(key: Sexp, val: Sexp, fin: *const c_void, onexit: c_int) -> Sexp => |cx, s| {
         safepoint(cx)?;
         let f = c_finalizer(cx, s, fin)?;
-        new_weak_ref(cx, s, key, val, f, onexit != 0)
+        new_weak_ref(cx, s, key, val, f, onexit != 0, robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)"))
     }
 
     /// `R_RegisterCFinalizerEx(s, fun, onexit)`: `R_MakeWeakRefC(s,
@@ -756,7 +775,7 @@ entry! {
         safepoint(cx)?;
         let f = c_finalizer(cx, s, fun)?;
         let nil = s.root(cx, cx.nil());
-        new_weak_ref(cx, s, x, nil, f, onexit != 0).map(|_| ())
+        new_weak_ref(cx, s, x, nil, f, onexit != 0, robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)")).map(|_| ())
     }
 
     /// `R_RegisterCFinalizer(s, fun)`.
@@ -765,7 +784,7 @@ entry! {
         safepoint(cx)?;
         let f = c_finalizer(cx, s, fun)?;
         let nil = s.root(cx, cx.nil());
-        new_weak_ref(cx, s, x, nil, f, false).map(|_| ())
+        new_weak_ref(cx, s, x, nil, f, false, robigo_inputs::Why::blocks("a weak reference made by C code (R_MakeWeakRef, R_RegisterCFinalizer)")).map(|_| ())
     }
 
     /// `R_RegisterFinalizerEx(s, fun, onexit)` of an R function.

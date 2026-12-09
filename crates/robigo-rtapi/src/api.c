@@ -1516,6 +1516,8 @@ R_DIR *R_opendir(const char *name);
 struct R_dirent *R_readdir(R_DIR *rdir);
 int R_closedir(R_DIR *rdir);
 
+void robigo_rtapi_note_dir_listed(const char *name);
+
 R_DIR *R_opendir(const char *name)
 {
     R_DIR *rdir = malloc(sizeof(R_DIR));
@@ -1523,7 +1525,8 @@ R_DIR *R_opendir(const char *name)
         errno = ENOMEM;
         return NULL;
     }
-    rdir->dirp = opendir(name);
+    robigo_rtapi_note_dir_listed(name);
+    rdir->dirp = opendir(name); /* inputs: recorded by robigo_rtapi_note_dir_listed above */
     if (!rdir->dirp) {
         free(rdir);
         return NULL;

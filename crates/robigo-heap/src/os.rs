@@ -50,6 +50,7 @@ pub(crate) unsafe fn protect(_base: usize, _len: usize, _access: Access) {}
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn cpu_times() -> [f64; 4] {
     let ms = |t: libc::timeval| t.tv_sec as f64 + 1e-3 * (t.tv_usec / 1000) as f64;
+    #[allow(clippy::disallowed_methods)] // inputs: gc.rs:proc_times records it as volatile
     // SAFETY: getrusage writes the struct it is given.
     let (me, ch) = unsafe {
         let mut me: libc::rusage = std::mem::zeroed();

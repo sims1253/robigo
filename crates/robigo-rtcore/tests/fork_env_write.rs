@@ -14,6 +14,7 @@
 //!   for `FORK`, and the holder cannot get it: the test sees the deadlock
 //!   (after 2 s) instead of hanging, because the holder then lets `FORK` go.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
 fn the_first_environment_write_does_not_hold_the_live_isolates_while_it_waits_for_fork() {

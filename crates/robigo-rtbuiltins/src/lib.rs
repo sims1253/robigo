@@ -21,6 +21,7 @@
 //!
 //! No `unsafe` here, ever: what a builtin cannot say safely belongs in the
 //! facade.
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

@@ -1,4 +1,5 @@
 //! Direct exact-kernel baseline; kept independent of the policy dispatcher.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_numerics::ldouble::LDouble as A;
 use std::{hint::black_box, time::Instant};
 fn main() {

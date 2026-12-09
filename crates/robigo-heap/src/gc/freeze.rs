@@ -1644,14 +1644,17 @@ pub(super) const FULL_CHECK_TALLY: &str = "robigo: ROBIGO_GC_FREEZE_CHECK: full 
 /// `ROBIGO_GC_FREEZE_CHECK_REPORT`, written then, so a process that ends
 /// however it ends has counted the full checks it completed.
 pub(super) fn note_full_check(n: u64) {
-    if let Some(path) = std::env::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
+    if let Some(path) = robigo_inputs::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
         // one write of the whole line: appends from the slice's processes
         // running at once interleave whole lines only (a regular file's
         // O_APPEND write is short only on an error, and a record torn by
         // one reads as a failure line in rt-ci, which fails the step)
-        let line = format!("{FULL_CHECK_TALLY}{n} in process {}\n", std::process::id());
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let pid =
+            robigo_inputs::pid(robigo_inputs::Why::process("the freeze check's report", "a line of a report file"));
+        let line = format!("{FULL_CHECK_TALLY}{n} in process {pid}\n");
+        if let Ok(mut f) = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), path, false)
+        {
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -1677,10 +1680,11 @@ pub(super) fn refuse_check_under_mover(freeze_on: bool, freeze_check: u32, gc_mo
 /// when it names a file (scripts/rt-ci.py fails a step whose report has a
 /// line, whatever the case's own output: Sol r7 S14), then a panic.
 pub(super) fn check_failed(msg: String) -> ! {
-    if let Some(path) = std::env::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
+    if let Some(path) = robigo_inputs::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
         // (one write of the whole line, as `note_full_check`'s)
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), path, false)
+        {
             let _ = f.write_all(format!("{msg}\n").as_bytes());
         }
     }
@@ -1731,7 +1735,7 @@ mod tests {
     #[test]
     fn the_freeze_is_on_by_default_and_off_draws_no_boundary() {
         let mut c = Core::new();
-        if std::env::var_os("ROBIGO_GC_FREEZE").is_none() {
+        if robigo_inputs::var_os("ROBIGO_GC_FREEZE").is_none() {
             assert!(c.freeze_enabled(), "on by default");
         }
         c.set_freeze_enabled(false);

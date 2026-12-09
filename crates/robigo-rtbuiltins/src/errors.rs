@@ -166,10 +166,10 @@ pub struct TextDomains {
 // R: main.c:BindDomain
 pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
     use std::os::unix::ffi::OsStrExt;
-    let localedir = match std::env::var_os("R_TRANSLATIONS") {
+    let localedir = match robigo_inputs::var_os("R_TRANSLATIONS") {
         Some(p) if p.is_empty() => return Err("allocation failure in BindDomain"),
         Some(p) => Some(p.as_bytes().to_vec()),
-        None => std::env::var_os("R_HOME").map(|h| {
+        None => robigo_inputs::var_os("R_HOME").map(|h| {
             let mut v = h.as_bytes().to_vec();
             v.extend_from_slice(b"/library/translations");
             v

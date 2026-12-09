@@ -3,6 +3,7 @@
 //! another's symbol finds the name, as GNU R's one CHARSXP per string
 //! requires (unique.c hashes strings by address).
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtbuiltins::registry;
 use robigo_rtcore::{Char, Cx, Encoding, OwnedIsolate, Ref, Sexp};
 

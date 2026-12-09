@@ -15,6 +15,7 @@
 //! collector's modes set by the test: a collection at every allocation
 //! (gctorture) would promote a value before the test sees it ordinary.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 

@@ -12,6 +12,7 @@ publish = false
 autotests = false
 
 [dependencies]
+robigo-inputs.workspace = true
 flate2.workspace = true
 libc = "0.2"
 robigo-heap = { path = "../robigo-heap" }

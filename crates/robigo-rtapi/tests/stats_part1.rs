@@ -5,6 +5,7 @@
 //! `robigo-rt` session, verifying exact GNU R 4.6.2 semantics, edge cases,
 //! NAs, verbatim error messages, and `ROBIGO_GC_MOVE=young:16` callback safety.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 mod common;

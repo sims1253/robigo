@@ -3,6 +3,7 @@
 //! default VM (`R_ENABLE_JIT=0`) on stdout, stderr, and exit status, plus a
 //! targeted `ROBIGO_GCTORTURE=1` run.
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::{Command, Output};
 

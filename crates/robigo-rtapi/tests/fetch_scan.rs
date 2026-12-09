@@ -6,6 +6,7 @@
 //! signal an error, and "code-free" for a record whose read does none of
 //! these. Each record is in GNU R's ASCII format (`serialize(ascii =
 //! TRUE)`), version 3 written by R 4.6.2 unless it says otherwise.
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
 mod common;

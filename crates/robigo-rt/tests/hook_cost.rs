@@ -22,6 +22,7 @@
 //!     <the `all` test binary> --ignored --exact hook_cost::hook_cost
 //! ```
 
+#![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;
