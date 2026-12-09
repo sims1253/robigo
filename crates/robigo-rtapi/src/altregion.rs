@@ -34,7 +34,8 @@ fn compact_get_region(
         }));
     }
     for k in 0..ncopy.max(0) {
-        let v = n1 + inc * (k + i) as f64;
+        // GNU R's order: (n1 + k) + i, or (n1 - k) - i
+        let v = if inc == 1.0 { n1 + k as f64 + i as f64 } else { n1 - k as f64 - i as f64 };
         // SAFETY: C's contract: `buf` holds `n >= ncopy` elements of the
         // sequence's type.
         unsafe {

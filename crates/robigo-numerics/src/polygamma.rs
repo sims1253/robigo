@@ -51,8 +51,25 @@ const BVALUES: [f64; 22] = [
     -1.92965793419400681e+16,
 ];
 
-/// R: nmath/polygamma.c:dpsifn. Returns `ierr`; results go to `ans[0..m]`.
-pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i32) -> i32 {
+/// Where [`dpsifn`] writes its results: a slice, or storage of C's that
+/// holds nothing until written (GNU R's callers pass it uninitialized).
+pub trait Slots {
+    fn get(&self, i: usize) -> f64;
+    fn set(&mut self, i: usize, v: f64);
+}
+
+impl Slots for [f64] {
+    fn get(&self, i: usize) -> f64 {
+        self[i]
+    }
+    fn set(&mut self, i: usize, v: f64) {
+        self[i] = v;
+    }
+}
+
+/// R: nmath/polygamma.c:dpsifn. Returns `ierr`; results go to `ans[0..m]`,
+/// only the elements GNU R's writes (read only after they are written).
+pub fn dpsifn<A: Slots + ?Sized>(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut A, nz: &mut i32) -> i32 {
     *nz = 0;
     if n < 0 || !(1..=2).contains(&kode) || m < 1 {
         return 1;
@@ -60,7 +77,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
     if x <= 0.0 {
         if x == c_round(x) {
             for j in 0..m {
-                ans[j as usize] = if (j + n) % 2 != 0 { ML_POSINF } else { ML_NAN };
+                ans.set(j as usize, if (j + n) % 2 != 0 { ML_POSINF } else { ML_NAN });
             }
             return 0;
         }
@@ -78,7 +95,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
                 t2 *= k as f64;
             }
             if j >= 0 {
-                ans[j as usize] = s * (ans[j as usize] + t1 / t2 * d_n_cot(x, k));
+                ans.set(j as usize, s * (ans.get(j as usize) + t1 / t2 * d_n_cot(x, k)));
             }
             k += 1;
             j += 1;
@@ -91,10 +108,10 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
     if kode == 1 && m == 1 {
         let lrg = 1.0 / (2.0 * DBL_EPSILON);
         if n == 0 && x * xln > lrg {
-            ans[0] = -xln;
+            ans.set(0, -xln);
             return 0;
         } else if n >= 1 && x > n as f64 * lrg {
-            ans[0] = (-(n as f64) * xln).exp() / n as f64;
+            ans.set(0, (-(n as f64) * xln).exp() / n as f64);
             return 0;
         }
     }
@@ -128,14 +145,14 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
             }
         } else {
             if x < wdtol {
-                ans[0] = r_pow_di(x, -n - 1);
+                ans.set(0, r_pow_di(x, -n - 1));
                 if mm != 1 {
                     for k in 1..mm as usize {
-                        ans[k] = ans[k - 1] / x;
+                        ans.set(k, ans.get(k - 1) / x);
                     }
                 }
                 if n == 0 && kode == 2 {
-                    ans[0] += xln;
+                    ans.set(0, ans.get(0) + xln);
                 }
                 return 0;
             }
@@ -173,7 +190,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
         }
         // underflow ("nz++" in C increments the pointer, not the count)
         mm -= 1;
-        ans[mm as usize] = 0.0;
+        ans.set(mm as usize, 0.0);
         if mm == 0 {
             return 0;
         }
@@ -192,9 +209,9 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
             trm[i] = den.powf(-(np as f64));
             s += trm[i];
         }
-        ans[0] = s;
+        ans.set(0, s);
         if n == 0 && kode == 2 {
-            ans[0] = s + xln;
+            ans.set(0, s + xln);
         }
         if mm != 1 {
             let tol = wdtol / 5.0;
@@ -211,7 +228,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
                         break;
                     }
                 }
-                ans[j] = s;
+                ans.set(j, s);
             }
         }
         return 0;
@@ -262,7 +279,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
         }
     }
     if !goto_l20 {
-        ans[(mm - 1) as usize] = s;
+        ans.set((mm - 1) as usize, s);
         if fn_ != 0.0 {
             // generate lower derivatives, j < n+mm-1
             let mut finished = false;
@@ -302,7 +319,7 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
                         fx = x + xm;
                     }
                 }
-                ans[(mm - j) as usize] = s;
+                ans.set((mm - j) as usize, s);
                 if fn_ == 0.0 {
                     finished = true;
                     break;
@@ -320,10 +337,10 @@ pub fn dpsifn(mut x: f64, n: i32, kode: i32, m: i32, ans: &mut [f64], nz: &mut i
     }
     // L30:
     if kode != 2 {
-        ans[0] = s - xdmln;
+        ans.set(0, s - xdmln);
     } else if xdmy != x {
         let xq = xdmy / x;
-        ans[0] = s - xq.ln();
+        ans.set(0, s - xq.ln());
     }
     0
 }
@@ -341,7 +358,7 @@ pub fn psigamma(x: f64, deriv: f64) -> f64 {
     }
     let mut ans = [0.0];
     let mut nz = 0;
-    if dpsifn(x, n, 1, 1, &mut ans, &mut nz) != 0 {
+    if dpsifn(x, n, 1, 1, &mut ans[..], &mut nz) != 0 {
         return ML_NAN;
     }
     let mut a = -ans[0];
@@ -358,7 +375,7 @@ pub fn digamma(x: f64) -> f64 {
     }
     let mut ans = [0.0];
     let mut nz = 0;
-    if dpsifn(x, 0, 1, 1, &mut ans, &mut nz) != 0 {
+    if dpsifn(x, 0, 1, 1, &mut ans[..], &mut nz) != 0 {
         return ML_NAN;
     }
     -ans[0]
@@ -371,7 +388,7 @@ pub fn trigamma(x: f64) -> f64 {
     }
     let mut ans = [0.0];
     let mut nz = 0;
-    if dpsifn(x, 1, 1, 1, &mut ans, &mut nz) != 0 {
+    if dpsifn(x, 1, 1, 1, &mut ans[..], &mut nz) != 0 {
         return ML_NAN;
     }
     ans[0]
@@ -384,7 +401,7 @@ pub fn tetragamma(x: f64) -> f64 {
     }
     let mut ans = [0.0];
     let mut nz = 0;
-    if dpsifn(x, 2, 1, 1, &mut ans, &mut nz) != 0 {
+    if dpsifn(x, 2, 1, 1, &mut ans[..], &mut nz) != 0 {
         return ML_NAN;
     }
     -2.0 * ans[0]
@@ -397,7 +414,7 @@ pub fn pentagamma(x: f64) -> f64 {
     }
     let mut ans = [0.0];
     let mut nz = 0;
-    if dpsifn(x, 3, 1, 1, &mut ans, &mut nz) != 0 {
+    if dpsifn(x, 3, 1, 1, &mut ans[..], &mut nz) != 0 {
         return ML_NAN;
     }
     6.0 * ans[0]

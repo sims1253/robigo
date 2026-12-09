@@ -77,7 +77,6 @@ struct robigo_cglobals {
     SEXP R_NaString;
     SEXP R_BlankString;
     SEXP R_BlankScalarString;
-    SEXP R_NamespaceRegistry;
     ROBIGO_CAPI_SYMBOLS(ROBIGO_CAPI_FIELD)
     /* the protect stack: R_PPStack[0 .. R_PPStackTop) are roots */
     SEXP *R_PPStack;
@@ -103,6 +102,9 @@ struct robigo_cglobals {
     int R_MB_CUR_MAX;
     /* the isolate (opaque to C) */
     void *isolate;
+    /* Rinternals.h's legacy non-API R_NamespaceRegistry: last, so a library
+     * built against an older block reads every other field where it was */
+    SEXP R_NamespaceRegistry;
 };
 
 #undef ROBIGO_CAPI_FIELD

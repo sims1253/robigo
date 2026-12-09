@@ -83,6 +83,9 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
 /// finalizer on the key in the global environment.
 // R: memory.c:R_RunWeakRefFinalizer
 pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
+    if w.bind(cx).sexptype() != WEAKREFSXP {
+        return Err(cx.error("not a weak reference"));
+    }
     cx.scope(|cx, s| {
         let ws = w.bind(cx).sexp();
         let nil = cx.nil().sexp();

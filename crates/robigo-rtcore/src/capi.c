@@ -56,7 +56,6 @@ const size_t robigo_cglobals_layout[] = {
     F(R_NaString)
     F(R_BlankString)
     F(R_BlankScalarString)
-    F(R_NamespaceRegistry)
     ROBIGO_CAPI_SYMBOLS(SYMF)
     F(R_PPStack)
     F(R_PPStackTop)
@@ -71,6 +70,7 @@ const size_t robigo_cglobals_layout[] = {
     F(mbcslocale)
     F(R_MB_CUR_MAX)
     F(isolate)
+    F(R_NamespaceRegistry)
 };
 
 const size_t robigo_cglobals_layout_len = sizeof robigo_cglobals_layout / sizeof robigo_cglobals_layout[0];

@@ -700,7 +700,9 @@ impl Cx {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             self.check_package_altrep_elt(x, &[INTSXP, LGLSXP], i, true, "altinteger_elt")?;
-            let p = self.altvec_dataptr(x, false)? as *const i32;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
+            let p = self.altvec_dataptr(x, true)? as *const i32;
             // SAFETY: `p` is the materialized INTSXP/LGLSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
@@ -729,7 +731,9 @@ impl Cx {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             self.check_package_altrep_elt(x, &[REALSXP], i, true, "altreal_elt")?;
-            let p = self.altvec_dataptr(x, false)? as *const f64;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
+            let p = self.altvec_dataptr(x, true)? as *const f64;
             // SAFETY: `p` is the materialized REALSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
@@ -750,7 +754,9 @@ impl Cx {
         self.check_package_altrep_elt(x, &[RAWSXP], i, true, "altraw_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
-            let p = self.altvec_dataptr(x, false)? as *const u8;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
+            let p = self.altvec_dataptr(x, true)? as *const u8;
             // SAFETY: `p` is the materialized RAWSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }
@@ -771,7 +777,9 @@ impl Cx {
         self.check_package_altrep_elt(x, &[CPLXSXP], i, true, "altcomplex_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
-            let p = self.altvec_dataptr(x, false)? as *const Rcomplex;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
+            let p = self.altvec_dataptr(x, true)? as *const Rcomplex;
             // SAFETY: `p` is the materialized CPLXSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
         }

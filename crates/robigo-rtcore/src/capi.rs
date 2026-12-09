@@ -54,7 +54,6 @@ pub struct CGlobals {
     pub(crate) na_string: Sexp,
     pub(crate) blank_string: Sexp,
     pub(crate) blank_scalar_string: Sexp,
-    pub(crate) namespace_registry: Sexp,
     pub(crate) symbols: [Sexp; SYMBOLS],
     pub(crate) ppstack: *mut Cell<Sexp>,
     pub(crate) pptop: Cell<c_int>,
@@ -78,6 +77,10 @@ pub struct CGlobals {
     pub(crate) mb_cur_max: Cell<c_int>,
     /// the isolate (`*mut Isolate`, opaque to C)
     pub(crate) isolate: *mut std::ffi::c_void,
+    /// `R_NamespaceRegistry` (Rinternals.h's legacy non-API variable): last,
+    /// so a library built against an older robigo_capi.h reads every other
+    /// field where it was
+    pub(crate) namespace_registry: Sexp,
 }
 
 /// A copy of GNU R's parser globals (`Cx::c_parse_state`).
@@ -208,10 +211,10 @@ const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
     RSym::Srcref,
 ];
 
-/// The layout table's length: size, alignment, the eleven constants' offsets,
-/// the symbols', and the thirteen fields after them (`capi.c` exports its own
+/// The layout table's length: size, alignment, the ten constants' offsets,
+/// the symbols', and the fourteen fields after them (`capi.c` exports its own
 /// length, checked against this before the table is read).
-const LAYOUT_LEN: usize = 2 + 11 + SYMBOLS + 13;
+const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 14;
 
 /// The layout `capi.c` exports: size, alignment, each field's offset.
 /// Miri runs no C: there the Rust table stands in.
@@ -242,7 +245,6 @@ fn rust_layout() -> Vec<usize> {
         offset_of!(CGlobals, na_string),
         offset_of!(CGlobals, blank_string),
         offset_of!(CGlobals, blank_scalar_string),
-        offset_of!(CGlobals, namespace_registry),
     ]);
     v.extend((0..SYMBOLS).map(|i| offset_of!(CGlobals, symbols) + i * size_of::<Sexp>()));
     v.extend([
@@ -259,6 +261,7 @@ fn rust_layout() -> Vec<usize> {
         offset_of!(CGlobals, mbcslocale),
         offset_of!(CGlobals, mb_cur_max),
         offset_of!(CGlobals, isolate),
+        offset_of!(CGlobals, namespace_registry),
     ]);
     v
 }
@@ -445,7 +448,6 @@ impl CApi {
                 na_string,
                 blank_string,
                 blank_scalar_string: bss,
-                namespace_registry,
                 symbols,
                 ppstack: std::ptr::null_mut(),
                 pptop: Cell::new(0),
@@ -460,6 +462,7 @@ impl CApi {
                 mbcslocale: Cell::new(INITIAL_MBCSLOCALE),
                 mb_cur_max: Cell::new(INITIAL_MB_CUR_MAX),
                 isolate: std::ptr::null_mut(),
+                namespace_registry,
             },
             stack,
             logicals,
@@ -500,7 +503,6 @@ impl CApi {
             na_string,
             blank_string,
             blank_scalar_string,
-            namespace_registry,
             symbols,
             // the session's (`Trace for CApi`): the protect stack, R_VStack
             ppstack: _,
@@ -517,6 +519,7 @@ impl CApi {
             mbcslocale: _,
             mb_cur_max: _,
             isolate: _,
+            namespace_registry,
         } = g;
         for x in [
             nil,
