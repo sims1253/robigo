@@ -618,6 +618,11 @@ configure script could probe, is not in the key). A pin bump rebuilds that
 package and its dependents, and the suite's, the own packages' and the
 sweep's libraries share every package they pin alike. Each build logs
 `built N, linked M from the store, kept K, F failure(s) from the store`.
+On six CPUs (2026-12-09) the suite's library builds cold in 449 s (150
+packages built), again in 6 s (all kept), from the store
+into an empty view in 7 s (132 linked, 18 failures from the store), and with
+a binary that exports one more symbol (`Rf_match`) in 194 s: the 42 packages
+whose imports it changes are built, the other 132 linked.
 Each package's outcome is kept in its entry and in the view
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
 first error, normalized), `timeout`, or `dependency-failed` (derived each
@@ -688,14 +693,14 @@ save run package code (configure scripts, install-time R code, a pull
 request's tree), so their token stays read-only. A replaced entry is never
 restored again, so GitHub's eviction (least recently used first once the
 repository passes 10 GB, and anything unused for 7 days) takes it before
-any entry in use. The arithmetic (2026-12-09): a robigo store with the
-suite's 221 packages and the own packages' 59 more is about 380 MB
-compressed (the suite's library entry was 257 MB, the own-only packages
-122 MB under GNU R); the nightly saves one a night and main one per change
-of the store (a pin bump, a new export: a few a day), so at most about 2.5
-GB of replaced entries a day, all gone within 7 days. Entries in use are
-the newest of each cache: the Rust caches' (about 2.3 GB) and the store's,
-about 2.7 GB of the 10 GB, so the replaced store entries compete only with
+any entry in use. The arithmetic (2026-12-09): the suite's store, 151
+entries, measured 159 MB on disk and 82 MB compressed; with the own
+packages' 59 more (122 MB under GNU R) a store is at most about 200 MB
+compressed. The nightly saves one a night and main one per change of the
+store (a pin bump, a new export: a few a day), so at most about 1.5 GB of
+replaced entries a day, all gone within 7 days. Entries in use are the
+newest of each cache: the Rust caches' (about 2.3 GB) and the store's,
+about 2.5 GB of the 10 GB, so the replaced store entries compete only with
 the Rust caches' older generations, which are just as unused, and evict
 those, not anything a job restores. `package-suite.py
 install` loads every installed package in a process of its own and ranks
