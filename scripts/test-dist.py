@@ -317,5 +317,75 @@ class DistTestHelpersTest(unittest.TestCase):
         self.assertIn("sh", names)
 
 
+DIST = HERE / "dist.sh"
+
+# a binary for scripts/dist.sh's smoke tests: `--version`, `-e 'cat(1+1...'`
+# and bin/Rscript's `-e 'cat(R.home()...'` as robigo answers them (FAIL: a
+# test's failing case)
+FAKE_ROBIGO = """#!/bin/sh
+d=$(dirname "$0")
+if false FAIL; then echo "boom: $*" >&2; exit 3; fi
+case "$*" in
+  --version) echo "robigo 0 (fake)" ;;
+  *R.home*) echo "$(cd "$d/../lib/robigo" && pwd -P) " ;;
+  *) echo "2 " ;;
+esac
+"""
+
+
+class DistShTest(unittest.TestCase):
+    """scripts/dist.sh with a fake binary and tree: its arguments, its smoke
+    tests' failures, and what it leaves behind when it fails."""
+
+    def setUp(self):
+        self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+        self.bin = self.d / "bin" / "robigo"
+        self.bin.parent.mkdir()
+        self.tree = self.d / "tree"
+        self.tree.mkdir()
+        (self.d / "tree-cache").mkdir()
+        self.binary(FAKE_ROBIGO)
+
+    def binary(self, text):
+        """BIN, and the tree's stamp naming it."""
+        self.bin.write_text(text)
+        self.bin.chmod(0o755)
+        sha = subprocess.run(["sha256sum", str(self.bin)], capture_output=True, text=True, check=True).stdout[:16]
+        (self.tree / ".rt-home-db").write_text(f"stamp {sha}\n")
+
+    def dist(self, *args, path=None):
+        env = dict(os.environ)
+        if path:
+            env["PATH"] = f"{path}:{env['PATH']}"
+        return subprocess.run(["bash", str(DIST), *map(str, args)], capture_output=True, text=True, env=env)
+
+    def test_a_tree_with_a_trailing_slash(self):
+        out = self.d / "out" / "robigo-x.tar.gz"
+        p = self.dist("--tree", f"{self.tree}//", self.bin, out)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with tarfile.open(out) as t:
+            names = t.getnames()
+        self.assertIn("robigo-x/lib/robigo/.rt-home-db", names)
+        self.assertIn("robigo-x/lib/robigo-cache", names)
+        self.assertEqual(sorted(os.listdir(out.parent)), ["robigo-x.tar.gz"])
+
+    def test_a_failing_smoke_test_says_what_failed(self):
+        self.binary(FAKE_ROBIGO.replace("false FAIL", '[ "$1" = --vanilla ]'))
+        p = self.dist("--tree", self.tree, self.bin, self.d / "out" / "r.tar.gz")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("/bin/robigo --vanilla -e cat(1+1, \"\\n\")' exited with status 3; its stderr:", p.stderr)
+        self.assertIn("boom: --vanilla -e", p.stderr)
+        self.assertEqual(os.listdir(self.d / "out"), [])
+
+    def test_a_failing_tar_leaves_nothing(self):
+        tools = self.d / "tools"
+        tools.mkdir()
+        fake_tool(tools, "tar", 'echo partial > "$2"; exit 1')
+        p = self.dist("--tree", self.tree, self.bin, self.d / "out" / "r.tar.gz", path=tools)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(os.listdir(self.d / "out"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

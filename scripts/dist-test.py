@@ -130,15 +130,14 @@ def path_without_r(shim):
 
 
 class Checks:
-    def __init__(self, prefix, env, cwd):
-        self.prefix, self.env, self.cwd = prefix, env, cwd
+    def __init__(self, env, cwd):
+        self.env, self.cwd = env, cwd
         self.failed = []
 
-    def run(self, what, cmd, limit=600, stdin=None):
+    def run(self, what, cmd, limit=600):
         print(f"\n$ {' '.join(cmd)}", flush=True)
         try:
-            p = subprocess.run(cmd, env=self.env, cwd=self.cwd, capture_output=True, text=True, timeout=limit,
-                               input=stdin)
+            p = subprocess.run(cmd, env=self.env, cwd=self.cwd, capture_output=True, text=True, timeout=limit)
         except subprocess.TimeoutExpired:
             self.fail(what, f"timed out after {limit}s")
             return None
@@ -208,7 +207,7 @@ def elsewhere(tarball, work, env, tars, lib1):
             c.check(f"{what}: library({INSTALL}) and its C code", ["Rscript", "-e", DIGEST % lib], status0)
 
     def checks(prefix_bin):
-        return Checks(None, {**env, "PATH": f"{prefix_bin}:{env['PATH'].split(':', 1)[1]}"}, work)
+        return Checks({**env, "PATH": f"{prefix_bin}:{env['PATH'].split(':', 1)[1]}"}, work)
 
     # through a symbolic link: PATH names the link's bin/
     prefix = unpack(tarball, os.path.join(work, "linked-target"))
@@ -285,7 +284,7 @@ def main():
         shim = path_without_r(os.path.join(work, "path"))
         env = {"PATH": f"{prefix}/bin:{shim}", "HOME": home, "TMPDIR": tmp, "LANG": "C.UTF-8",
                "LC_ALL": "C.UTF-8", "TZ": "UTC", "MAKEFLAGS": f"-j{os.cpu_count() or 1}"}
-        c = Checks(prefix, env, work)
+        c = Checks(env, work)
         R, Rscript = os.path.join(prefix, "bin", "R"), os.path.join(prefix, "bin", "Rscript")
         r_home = os.path.realpath(os.path.join(prefix, "lib", "robigo"))
 
