@@ -1449,13 +1449,19 @@ pub(crate) fn apply(
     {
         let fun = op.bind(cx).sexp();
         // SAFETY: `fun` is the rooted closure; `call` is rooted; `out` is a live empty slot.
-        if unsafe { crate::native_jit::closures::may_be_native(fun) }
+        if unsafe { <crate::native_jit::Active as crate::native_jit::Tier>::may_be_native(fun) }
             && unsafe {
                 // SAFETY: `out.root()` wraps a `NonNull<Slot>` (`Root` is
                 // `#[repr(transparent)]`), so the pointer is never null and
                 // points to a live empty value-stack slot.
                 let slot = NonNull::new_unchecked(out.root().as_ptr().cast_mut());
-                crate::native_jit::closures::try_call(cx, act, slot, fun, call.bind(cx).sexp())
+                <crate::native_jit::Active as crate::native_jit::Tier>::try_call(
+                    cx,
+                    act,
+                    slot,
+                    fun,
+                    call.bind(cx).sexp(),
+                )
             }?
         {
             return Ok(());

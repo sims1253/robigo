@@ -195,7 +195,10 @@ class RtCi(unittest.TestCase):
                           "a translation-cache verification under ROBIGO_RETRY_TORTURE=1 compares nothing for a "
                           "retry (tests/boot_db.rs)",
                           "ROBIGO_POISON_DEAD=1 (dead slots poisoned), robigo-rt's tests and the planted early clear",
-                          "ROBIGO_POISON_DEAD=1, conformance"])
+                          "ROBIGO_POISON_DEAD=1, conformance",
+                          f"{rt.NO_JIT}, built (cargo test --release --no-run --no-default-features)",
+                          f"base's database tree for {rt.NO_JIT} (scripts/rt-home-db.sh)",
+                          f"conformance of {rt.NO_JIT}"])
 
     def test_each_step_builds_in_its_profile(self):
         # the crates' tests in the quick profile; everything that runs the
@@ -291,7 +294,8 @@ class RtCi(unittest.TestCase):
         boot_keys = {"ROBIGO_RT_BOOT", "ROBIGO_CONF_JOBS", "ROBIGO_CONF_TIMEOUTS", "ROBIGO_BC_CROSSCHECK",
                      "ROBIGO_BC_CROSSCHECK_REPORT", "ROBIGO_GC_FREEZE", "ROBIGO_TRANSLATION_CACHE"}
         rdb = [i for i, (_, e, c) in enumerate(steps) if e.get("ROBIGO_RT_BOOT", "rdb") == "rdb"
-               and rt.CONFORMANCE in c and "--skip" not in c and set(e) <= boot_keys]
+               and rt.CONFORMANCE in c and "--skip" not in c and "--no-default-features" not in c
+               and set(e) <= boot_keys]
         # plain, crosschecked, with the boot heap's freeze off, and without
         # the translation cache
         self.assertEqual(len(rdb), 4)
@@ -305,6 +309,28 @@ class RtCi(unittest.TestCase):
                           ["ROBIGO_CONF_JOBS", "ROBIGO_GC_FREEZE"],
                           ["ROBIGO_CONF_JOBS", "ROBIGO_RT_BOOT", "ROBIGO_TRANSLATION_CACHE"]])
         self.assertEqual(sum(steps[i][1].get("ROBIGO_TRANSLATION_CACHE") == "0" for i in rdb), 1)
+
+    def test_the_build_without_the_native_jit_runs_the_plain_conformance_on_its_own_tree(self):
+        # G5 W1: robigo-rt without its `jit` feature, built, its tree written
+        # by its binary, then the conformance in no mode, all in that build
+        # (every command --no-default-features), all in feature-builds, last:
+        # every step before it runs a build with the native JIT
+        steps = rt.steps(["robigo-rt", "robigo-rtapi"])
+        titles = [t for t, _, _ in steps]
+        mine = [i for i, t in enumerate(titles) if rt.NO_JIT in t]
+        self.assertEqual(len(mine), 3)
+        build, tree, conf = (steps[i] for i in mine)
+        self.assertEqual(mine, list(range(mine[0], mine[0] + 3)))
+        self.assertIn("--no-run", build[2])
+        self.assertEqual(tree[2], ["scripts/rt-home-db.sh", "--robigo-rt", rt.rt_binary()])
+        for _, env, cmd in (build, conf):
+            self.assertIn("--no-default-features", cmd)
+            self.assertEqual(cmd[cmd.index("--test") + 1], "conformance")
+        self.assertEqual(build[2][:build[2].index("--no-run")], conf[2][:conf[2].index("--")])
+        self.assertEqual({k for k in conf[1] if k not in ("ROBIGO_CONF_JOBS", "ROBIGO_CONF_TIMEOUTS")}, set())
+        self.assertEqual(conf[2][conf[2].index("--"):], ["--", "--exact", rt.CONFORMANCE, "--nocapture"])
+        self.assertEqual({rt.shard_of(titles[i]) for i in mine}, {"feature-builds"})
+        self.assertEqual(mine[-1], len(steps) - 1)
 
     def test_every_crate_test_step_builds_what_the_first_built(self):
         # cargo turns a selected crate's dev-dependency features on, so a
@@ -1222,8 +1248,8 @@ class RtCi(unittest.TestCase):
         # the case allowances every default-timeout step names)
         own = [({k: v for k, v in env.items() if k not in ("ROBIGO_CONF_JOBS", "ROBIGO_CONF_TIMEOUTS")}, cmd)
                for _, env, cmd in steps
-               if rt.CONFORMANCE in cmd and "--skip" not in cmd]
-        # once plain, once under each observation mode, then only under a
+               if rt.CONFORMANCE in cmd and "--skip" not in cmd and "--no-default-features" not in cmd]
+        # once plain (the build without the native JIT has its own, below), once under each observation mode, then only under a
         # collector mode or the byte-code crosscheck (V3: every translated
         # closure also compiled from source and compared, its report read by
         # `main`; kept out of the plain run, which it would not leave plain)
@@ -1358,8 +1384,9 @@ class RtCi(unittest.TestCase):
         # every other step tests the binary users get; the last ones, the
         # modes compiled in (one build for all of them) and each step's on:
         # ROBIGO_RETRY_TORTURE with the collector modes' case timeout, then
-        # ROBIGO_POISON_DEAD on robigo-rt's tests and the conformance
-        steps = rt.steps(["robigo-rt", "robigo-rtcore"])
+        # ROBIGO_POISON_DEAD on robigo-rt's tests and the conformance (then
+        # the build without the native JIT, its own test above)
+        steps = [s for s in rt.steps(["robigo-rt", "robigo-rtcore"]) if rt.NO_JIT not in s[0]]
         featured = [i for i, (_, _, cmd) in enumerate(steps) if "--features" in cmd]
         # the feature builds come last: the build (its binary replaces the
         # release one), the database tree that binary writes (no flag of its
