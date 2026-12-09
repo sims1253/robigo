@@ -139,6 +139,16 @@ pub fn install(cx: &mut Cx) {
     install_with(cx, forced);
 }
 
+/// `ROBIGO_NUMERIC`'s policy (`exact` when unset or empty). Panics on any
+/// other value: the CLI has refused it already (exit 2), so only an
+/// embedder that skips the CLI gets here with one.
+pub fn numeric_policy_from_env() -> robigo_rtcore::NumericPolicy {
+    let v = std::env::var_os("ROBIGO_NUMERIC").unwrap_or_default();
+    let v = v.as_encoded_bytes();
+    robigo_rtcore::NumericPolicy::parse(v)
+        .unwrap_or_else(|| panic!("robigo: {}", robigo_rtcore::NumericPolicy::unknown("ROBIGO_NUMERIC", v)))
+}
+
 /// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     let syms = prims::Syms::new(cx);
@@ -163,6 +173,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         Ok(other) => panic!("robigo: ROBIGO_NO_INPLACE={other:?} is neither \"0\" nor \"1\""),
     };
     cx.set_no_inplace(no_inplace);
+    cx.set_numeric_policy(numeric_policy_from_env());
     let retry_torture = match std::env::var("ROBIGO_RETRY_TORTURE").as_deref() {
         Ok("1") => true,
         Ok("0") | Ok("") | Err(_) => false,

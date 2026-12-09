@@ -28,6 +28,13 @@
 //! jit_cache_code(entry))`), its translation shared through the BCODESXP.
 //! Either kind is found whatever the switch says.
 //!
+//! The numeric policy ([`Cx::numeric_policy`]) is part of the key: cmp.R
+//! folds `sum`, `prod` and `c` of constants into the code
+//! (`constantFoldCall`), and those values depend on it (`sum(c(1e16, 1,
+//! -1e16))` is 1 under exact, 0 under fast). Exact's hash is GNU R's;
+//! fast's is salted ([`policy_salt`]), and [`lookup`] compares the whole
+//! hash, so identical bodies compiled under the two never share an entry.
+//!
 //! The cache's objects hang off one VECSXP the isolate roots (GNU R's
 //! `R_PreserveObject(JIT_cache)`).
 
@@ -257,6 +264,23 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
     }
 }
 
+/// The salt mixed into an entry's hash under the fast policy (any constant
+/// that is not 0 would do; it is deliberately distinct from the golden-ratio
+/// mixing constant the native JIT's hot-table keys use, so a future
+/// `^ policy_salt(cx)` there cannot cancel with it). Exact salts with 0, so
+/// its hashes and slots stay GNU R's bit for bit.
+const FAST_POLICY_SALT: u64 = 0xd6e8_feb8_6659_7b93;
+
+/// The numeric policy's part of an entry's hash: none for exact, the
+/// salt for fast. Two identical bodies hash alike, so one hashed under
+/// each policy never matches the other's entry.
+fn policy_salt(cx: &Cx) -> u64 {
+    match cx.numeric_policy() {
+        robigo_rtcore::NumericPolicy::Exact => 0,
+        robigo_rtcore::NumericPolicy::Fast => FAST_POLICY_SALT,
+    }
+}
+
 // ---- R_cmpfun --------------------------------------------------------------------
 
 /// `R_cmpfun(fun)`: closure `op` (rooted) is compiled, in place: its body
@@ -271,7 +295,7 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: compiling an object that is not a closure");
     let cached = strategy != jit::STRATEGY_NO_CACHE;
     // SAFETY: a rooted closure.
-    let hash = cached.then(|| unsafe { hashfun(cx, op.bind(cx).sexp()) });
+    let hash = cached.then(|| unsafe { hashfun(cx, op.bind(cx).sexp()) } ^ policy_salt(cx));
     if let Some(h) = hash {
         match lookup(cx, op, h) {
             Hit::Code(code) => {

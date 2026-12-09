@@ -246,7 +246,13 @@ assembly, and the conservative stack scan.
   trip. Native code deoptimizes back to the VM on any slow path (overflow,
   NA condition, out-of-range index, guard failure, reflection), so results,
   warnings, and errors are always the VM's. `ROBIGO_JIT=0` disables native
-  code. On `wasm32` (G5), the VM is the top tier.
+  code. The tier is robigo-rt's `jit` cargo feature (default on; robigo-rtapi
+  and robigo-cli forward it), which owns the Cranelift dependencies: the VM
+  calls the tier only through `native_jit::Tier` (`native_jit/mod.rs`, the
+  one place that names the feature), whose build without it (`off.rs`)
+  declines every entry, so that build runs as `ROBIGO_JIT=0` does. On
+  `wasm32` (G5) the feature is off and the VM is the top tier; rt-ci's
+  feature-builds shard runs the conformance on the x86_64 build without it.
 - **Optimizing tier (G8):** whole-closure speculative optimizing JIT,
   contextual dispatch, LLVM where measured to pay, spare-core parallelism,
   and `ry` static type hints only if G8 JIT rejection data meets `#286`'s
@@ -265,14 +271,25 @@ on x86_64, software 80-bit elsewhere; never a silent `f64` fallback) or
 *fast* (`f64`, SIMD, reassociation). The mode is a runtime setting and
 part of the compiled-code cache key.
 
-`robigo_numerics::policy::NumericPolicy` and `Accumulator` already exist in
-`robigo-numerics` (`crates/robigo-numerics/src/policy.rs`), supplying generic
+`robigo_numerics::policy` holds `NumericPolicy` and `Accumulator`: generic
 `LDouble` and 4-lane vectorizable `f64` reduction kernels (`sum`, `prod`,
-`mean`, `cumsum`, `cumprod`, column/row sums and means, covariance/correlation)
-with generated tolerance tests against exact kernels. Wiring `NumericPolicy`
-through `OwnedIsolate`, `robigo-rt`, `robigo-rtbuiltins`, and JIT cache keys —
-alongside `aarch64` and `wasm32` CI gates — is **G5** (`docs/design.md` §5.6);
-per-isolate runtime state (F8) already landed in G3.
+`mean`, `cumsum`, `cumprod`, column/row sums and means,
+covariance/correlation) with generated tolerance tests against exact
+kernels and documented fast-mode error bounds. The isolate holds the policy
+(`Cx::numeric_policy`), set at start-up from `ROBIGO_NUMERIC=exact|fast` or
+the `--numeric=exact|fast` option of `robigo`/`robigo-rt` (the option wins
+over the environment and the Renviron files and is exported as
+`ROBIGO_NUMERIC`, so child processes inherit it; `R CMD` forwards it to the
+session its `bin/R` runs as `ROBIGO_NUMERIC_OPTION`, which that session
+takes as its option and removes; an unknown value exits 2);
+R code cannot change it. Each routed kernel (summary.c's `rsum`, `risum`,
+`csum`, `rprod`, `iprod`, `cprod` and the means, cum.c's `cumsum` and
+`cumprod`, array.c's `do_colsum` and internal matrix products, stats'
+cov.c) reads it once at entry and runs a loop monomorphized over the
+`Accumulator`, the exact instantiation being GNU R's `LDOUBLE` code. The
+byte-code JIT cache and the native JIT's loop and closure keys carry the
+policy, since cmp.R folds `sum`/`prod` of constants into code. Sites left
+exact under both policies, and why: `docs/ledger/g5/2026-12-08-numeric-policy.md`.
 
 ## Text
 

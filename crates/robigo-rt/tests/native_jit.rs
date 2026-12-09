@@ -2,6 +2,9 @@
 //! invalidation, `ROBIGO_NO_INPLACE`, `ROBIGO_MATERIALIZE`, and zero startup
 //! overhead).
 
+// (robigo-rt built without its `jit` feature has no native tier to test)
+#![cfg(feature = "jit")]
+
 mod common;
 
 use common::*;
@@ -30,6 +33,40 @@ fn zero_startup_engine_overhead() {
     assert_eq!(s.val("1 + 1"), real(2.0));
     // Evaluating cold expressions must never lazily allocate the Cranelift JITModule.
     assert!(s.cx().ext::<native_jit::Engine>().is_none());
+}
+
+#[test]
+fn compiled_code_keys_on_the_numeric_policy() {
+    // A reduction loop compiled under one numeric policy never runs under
+    // the other: switching compiles it again, switching back reuses the
+    // first policy's code.
+    use robigo_rtcore::NumericPolicy::{Exact, Fast};
+    let mut s = jit_session(eager_verify_cfg());
+    s.val("f <- function(n) { k <- 0L; t <- 0; while (k < n) { k <- k + 1L; t <- t + k * 0.5 }; t }");
+    let compiled = |s: &mut Session| {
+        let st = native_jit::stats(s.cx());
+        st.loops_compiled + st.closures_compiled
+    };
+    let entries = |s: &mut Session| {
+        let st = native_jit::stats(s.cx());
+        st.loop_entries + st.closure_entries
+    };
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    let exact = compiled(&mut s);
+    assert!(exact >= 1);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), exact, "reused under the same policy");
+    s.cx().switch_numeric_policy_for_tests(Fast);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    let fast = compiled(&mut s);
+    assert!(fast > exact, "exact's code ran under fast");
+    let e = entries(&mut s);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), fast, "reused under the same policy");
+    assert!(entries(&mut s) > e, "fast's code ran");
+    s.cx().switch_numeric_policy_for_tests(Exact);
+    assert_eq!(s.val("f(100L)"), real(2525.0));
+    assert_eq!(compiled(&mut s), fast, "exact's code again, not fast's and not a new compile");
 }
 
 #[test]

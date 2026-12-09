@@ -317,6 +317,7 @@ pub use records::{FILL_ALIGN, FILL_SIZE, Reserved};
 pub use robigo_heap::unwind::Ret6;
 pub use robigo_heap::{AllocError, NeedGc, Rcomplex, Sexp, types};
 pub use robigo_heap::{GcStats, LARGE, Safepoint, ScanSegment};
+pub use robigo_numerics::policy::NumericPolicy;
 pub use root::{Args, Global, Out, Root, Scope};
 pub use sym::{RSym, SymId};
 pub use vstack::{Slot, Tag, poison_dead};

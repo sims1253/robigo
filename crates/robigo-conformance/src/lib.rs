@@ -690,6 +690,9 @@ pub const STARTUP_VARS: &[&str] = &[
     "R_COMPILER_SUPPRESS_ALL",
     "R_COMPILER_SUPPRESS_UNDEFINED",
     "R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR",
+    // `R CMD`'s forwarded `--numeric=` (cli.rs's NUMERIC_OPTION_VAR), an
+    // option, not a mode: a step sets `ROBIGO_NUMERIC` instead
+    "ROBIGO_NUMERIC_OPTION",
 ];
 
 /// The command that runs `script` with `bin` as GNU R was recorded: base

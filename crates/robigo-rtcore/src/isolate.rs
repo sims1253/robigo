@@ -24,6 +24,7 @@ use crate::root::Globals;
 use crate::vstack::{Slot, ValueStack};
 use robigo_heap::types::{DOTSXP, ENVSXP, LANGSXP, LISTSXP};
 use robigo_heap::{Core, HeapId, Sexp, Trace};
+use robigo_numerics::policy::NumericPolicy;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -158,6 +159,8 @@ pub struct Isolate {
     pub(crate) no_inplace: Cell<bool>,
     /// `ROBIGO_RETRY_TORTURE=1` ([`Cx::retry_torture`]).
     pub(crate) retry_torture: Cell<bool>,
+    /// The numeric policy of reductions ([`Cx::numeric_policy`]).
+    pub(crate) numeric_policy: Cell<NumericPolicy>,
     /// The code stamps and floors ([`Cx::next_code_stamp`]).
     pub(crate) code: CodeStamps,
     /// The C state `options()` sets for the error and warning reports.
@@ -1194,6 +1197,37 @@ impl Cx {
         self.iso().no_inplace.set(on);
     }
 
+    /// The numeric policy every order- or long-double-dependent reduction
+    /// follows (`ROBIGO_NUMERIC`, `--numeric=`; `docs/architecture.md`,
+    /// "Numerics"): [`NumericPolicy::Exact`], GNU R's results bit for bit,
+    /// unless the session chose [`NumericPolicy::Fast`]. A kernel reads it
+    /// once at its entry and runs a loop monomorphized for it
+    /// ([`robigo_numerics::policy::Accumulator`]), never a check per element.
+    #[inline(always)]
+    pub fn numeric_policy(&self) -> NumericPolicy {
+        self.iso().numeric_policy.get()
+    }
+
+    /// Set [`Cx::numeric_policy`] at start-up, before any code exists:
+    /// `robigo-rt`'s install sets it from `ROBIGO_NUMERIC`, and R code cannot
+    /// change it. Panics once a code object has been made: code compiled
+    /// under one policy cannot follow a switch (cmp.R folds `sum` and `prod`
+    /// of constants into byte code, an object closures and R code hold).
+    pub fn set_numeric_policy(&mut self, p: NumericPolicy) {
+        assert_eq!(self.iso().code.last.get(), 0, "robigo: the numeric policy is set before any code is compiled");
+        self.iso().numeric_policy.set(p);
+    }
+
+    /// Switch [`Cx::numeric_policy`] after code exists, for tests of the
+    /// compiled-code caches only: the caches never hand code compiled under
+    /// one policy to a compile under the other, but code compiled already
+    /// (a closure's, byte code an R object holds) keeps what its compile
+    /// made under the old one.
+    #[doc(hidden)]
+    pub fn switch_numeric_policy_for_tests(&mut self, p: NumericPolicy) {
+        self.iso().numeric_policy.set(p);
+    }
+
     /// `ROBIGO_RETRY_TORTURE=1` (docs/g3.md §16, E9): the first allocation
     /// of every [`Cx::build_with`] and [`Cx::retry_alloc`] call is refused
     /// once, so each build's retry runs (a collection, then the attempt
@@ -1833,6 +1867,7 @@ impl OwnedIsolate {
             index_cache: std::cell::RefCell::new(crate::index_cache::IndexCache::new()),
             no_inplace: Cell::new(false),
             retry_torture: Cell::new(false),
+            numeric_policy: Cell::new(NumericPolicy::Exact),
             code: CodeStamps::default(),
             report_options: ReportOptions::default(),
             no_echo: Cell::new(true),

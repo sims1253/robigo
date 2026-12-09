@@ -1240,8 +1240,11 @@ size classes, the symbol arena and the boot heap's freeze.
    `ROBIGO_POISON_DEAD=1` (C1-PZ: a dead slot, a register after its last
    use or a slot a scope's restore freed, holds a poison naming where it
    died, and a read of it panics; `tests/poison.rs` plants an early clear
-   and checks that it is caught). Every pull request but a docs-only one
-   runs it.
+   and checks that it is caught). After them, the conformance of robigo-rt
+   built without its `jit` feature (`--no-default-features`: no Cranelift,
+   the VM the top tier, as on wasm32), on the same recordings with its own
+   binary and tree: the build without the native tier runs as `ROBIGO_JIT=0`
+   does. Every pull request but a docs-only one runs it.
 
    The modes of `docs/g3.md` §16 add steps here.
 

@@ -11,6 +11,8 @@ use crate::coerce::vector::as_integer_warn;
 use crate::kernel::nan::{add, mul};
 use crate::util::{as_logical, not_yet, type_to_char};
 use robigo_numerics::blas::{self, Trans};
+use robigo_numerics::ldouble::LDouble;
+use robigo_numerics::policy::{Accumulator, NumericPolicy};
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Dispatched, Generic, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
@@ -388,7 +390,8 @@ fn dispatch_subset2<'s>(
 
 /// `.Internal(colSums(x, n, p, na.rm))` (`CODE` 0), `colMeans` (1),
 /// `rowSums` (2), `rowMeans` (3): over the `n` by `p` matrix in `x`'s
-/// first `n * p` elements, in long double.
+/// first `n * p` elements, in long double (or double under the fast
+/// numeric policy).
 // R: array.c:do_colsum
 pub fn do_colsum<const CODE: i32>(
     cx: &mut Cx,
@@ -430,37 +433,98 @@ pub fn do_colsum<const CODE: i32>(
     if x.is_package_altrep() {
         return Err(not_yet(cx, Some(call), "colSums() of a package ALTREP vector"));
     }
-    use robigo_numerics::ldouble::LDouble as LD;
     let na_real = robigo_numerics::NA_REAL;
-    let mean = CODE == 1 || CODE == 3;
-    // a column (or row) of values as the C reads it: (real, imaginary or
-    // None, is NA)
-    enum Data<'a> {
-        Real(&'a [f64]),
-        Int(&'a [i32]),
-        Lgl(&'a [Lgl]),
-        Cplx(&'a [Rcomplex]),
-    }
     let data = match x.view() {
-        View::Real(v) => Data::Real(v.as_slice().unwrap()),
-        View::Int(v) => Data::Int(v.as_slice().unwrap()),
-        View::Lgl(v) => Data::Lgl(v.as_slice().unwrap()),
-        View::Cplx(v) => Data::Cplx(v.as_slice().unwrap()),
+        View::Real(v) => ColData::Real(v.as_slice().unwrap()),
+        View::Int(v) => ColData::Int(v.as_slice().unwrap()),
+        View::Lgl(v) => ColData::Lgl(v.as_slice().unwrap()),
+        View::Cplx(v) => ColData::Cplx(v.as_slice().unwrap()),
         _ => unreachable!(),
     };
+    match cx.numeric_policy() {
+        NumericPolicy::Exact => {
+            let sums = colsums::<LDouble, CODE>(&data, n, p, keep_na, na_real);
+            build_sums(cx, out, sums, t == CPLXSXP)
+        }
+        NumericPolicy::Fast => {
+            let sums = colsums::<f64, CODE>(&data, n, p, keep_na, na_real);
+            build_sums(cx, out, sums, t == CPLXSXP)
+        }
+    }
+}
+
+/// [`colsums`]' result: the column sums (or means) as doubles, or the row
+/// sums (or means) in the accumulator's precision; each with the imaginary
+/// parts of complex data (else empty). Row sums are converted where the
+/// result is written, as array.c converts its `rans` buffer.
+enum Sums<A> {
+    Cols(Vec<f64>, Vec<f64>),
+    Rows(Vec<A>, Vec<A>),
+}
+
+/// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
+#[inline(always)]
+fn build_sums<A: Accumulator>(cx: &mut Cx, out: Out<'_>, sums: Sums<A>, cplx: bool) -> RResult<()> {
+    // One small `build` per shape, as main's do_colsum had: a single
+    // closure over the whole enum is not inlined and costs colSums ~1%.
+    match sums {
+        Sums::Cols(re, im) if cplx => {
+            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
+            cx.build(out, |cx| Ok(cx.alloc_copy(&z)?.finish().into()))
+        }
+        Sums::Cols(re, _) => cx.build(out, |cx| Ok(cx.alloc_copy(&re)?.finish().into())),
+        Sums::Rows(re, im) if cplx => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<Rcomplex>(re.len())?;
+            for (d, (r, i)) in v.as_mut_slice().iter_mut().zip(re.iter().zip(&im)) {
+                *d = Rcomplex { r: r.to_f64(), i: i.to_f64() };
+            }
+            Ok(v.finish().into())
+        }),
+        Sums::Rows(re, _) => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<f64>(re.len())?;
+            for (d, r) in v.as_mut_slice().iter_mut().zip(&re) {
+                *d = r.to_f64();
+            }
+            Ok(v.finish().into())
+        }),
+    }
+}
+
+/// A column (or row) of values as the C reads it.
+enum ColData<'a> {
+    Real(&'a [f64]),
+    Int(&'a [i32]),
+    Lgl(&'a [Lgl]),
+    Cplx(&'a [Rcomplex]),
+}
+
+/// [`do_colsum`]'s sums of `data` (`n` by `p`), accumulated in `A` (the
+/// numeric policy's; GNU R's `LDOUBLE` is exact's): the real parts and,
+/// for complex data, the imaginary parts.
+// R: array.c:do_colsum
+#[inline(always)]
+fn colsums<A: Accumulator, const CODE: i32>(
+    data: &ColData<'_>,
+    n: usize,
+    p: usize,
+    keep_na: bool,
+    na_real: f64,
+) -> Sums<A> {
+    let mean = CODE == 1 || CODE == 3;
+    let cplx = matches!(data, ColData::Cplx(_));
     let (mut re, mut im): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     if CODE <= 1 {
         re.reserve(p);
-        if t == CPLXSXP {
+        if cplx {
             im.reserve(p);
         }
         for j in 0..p {
             let off = n * j;
-            match &data {
-                Data::Real(x) => {
-                    let (mut sum, mut cnt) = (LD::ZERO, n);
+            match data {
+                ColData::Real(x) => {
+                    let (mut sum, mut cnt) = (A::ZERO, n);
                     if keep_na {
-                        sum = LD::ZERO.sum_from(&x[off..off + n]);
+                        sum = A::ZERO.sum_from(&x[off..off + n]);
                     } else {
                         cnt = 0;
                         for &v in &x[off..off + n] {
@@ -471,45 +535,45 @@ pub fn do_colsum<const CODE: i32>(
                         }
                     }
                     if mean {
-                        sum /= cnt as f64;
+                        sum /= A::from_f64(cnt as f64);
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Int(x) => {
-                    let (mut sum, mut cnt) = (LD::ZERO, 0usize);
+                ColData::Int(x) => {
+                    let (mut sum, mut cnt) = (A::ZERO, 0usize);
                     for &v in &x[off..off + n] {
                         if v != i32::MIN {
                             cnt += 1;
                             sum += v as f64;
                         } else if keep_na {
-                            sum = LD::from_f64(na_real);
+                            sum = A::from_f64(na_real);
                             break;
                         }
                     }
                     if mean {
-                        sum /= cnt as f64;
+                        sum /= A::from_f64(cnt as f64);
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Lgl(x) => {
-                    let (mut sum, mut cnt) = (LD::ZERO, 0usize);
+                ColData::Lgl(x) => {
+                    let (mut sum, mut cnt) = (A::ZERO, 0usize);
                     for &l in &x[off..off + n] {
                         let v = l.0;
                         if v != i32::MIN {
                             cnt += 1;
                             sum += v as f64;
                         } else if keep_na {
-                            sum = LD::from_f64(na_real);
+                            sum = A::from_f64(na_real);
                             break;
                         }
                     }
                     if mean {
-                        sum /= cnt as f64;
+                        sum /= A::from_f64(cnt as f64);
                     }
                     re.push(sum.to_f64());
                 }
-                Data::Cplx(x) => {
-                    let (mut sr, mut si, mut cnt) = (LD::ZERO, LD::ZERO, n);
+                ColData::Cplx(x) => {
+                    let (mut sr, mut si, mut cnt) = (A::ZERO, A::ZERO, n);
                     if keep_na {
                         for z in &x[off..off + n] {
                             sr += z.r;
@@ -526,8 +590,8 @@ pub fn do_colsum<const CODE: i32>(
                         }
                     }
                     if mean {
-                        sr /= cnt as f64;
-                        si /= cnt as f64;
+                        sr /= A::from_f64(cnt as f64);
+                        si /= A::from_f64(cnt as f64);
                     }
                     re.push(sr.to_f64());
                     im.push(si.to_f64());
@@ -535,16 +599,16 @@ pub fn do_colsum<const CODE: i32>(
             }
         }
     } else {
-        let mut rans = vec![LD::ZERO; n];
-        let mut ians = if t == CPLXSXP { vec![LD::ZERO; n] } else { Vec::new() };
+        let mut rans = vec![A::ZERO; n];
+        let mut ians = if cplx { vec![A::ZERO; n] } else { Vec::new() };
         let mut cnt = if !keep_na { vec![0usize; n] } else { Vec::new() };
         for j in 0..p {
             let off = n * j;
-            match &data {
-                Data::Real(x) if keep_na => {
-                    LD::add_each(&mut rans, &x[off..off + n]);
+            match data {
+                ColData::Real(x) if keep_na => {
+                    A::add_each(&mut rans, &x[off..off + n]);
                 }
-                Data::Real(x) => {
+                ColData::Real(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
@@ -554,18 +618,18 @@ pub fn do_colsum<const CODE: i32>(
                         }
                     }
                 }
-                Data::Int(x) if keep_na => {
+                ColData::Int(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
                         if v != i32::MIN {
                             rans[i] += v as f64;
                         } else {
-                            rans[i] = LD::from_f64(na_real);
+                            rans[i] = A::from_f64(na_real);
                         }
                     }
                 }
-                Data::Int(x) => {
+                ColData::Int(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i];
@@ -575,18 +639,18 @@ pub fn do_colsum<const CODE: i32>(
                         }
                     }
                 }
-                Data::Lgl(x) if keep_na => {
+                ColData::Lgl(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i].0;
                         if v != i32::MIN {
                             rans[i] += v as f64;
                         } else {
-                            rans[i] = LD::from_f64(na_real);
+                            rans[i] = A::from_f64(na_real);
                         }
                     }
                 }
-                Data::Lgl(x) => {
+                ColData::Lgl(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let v = col[i].0;
@@ -596,7 +660,7 @@ pub fn do_colsum<const CODE: i32>(
                         }
                     }
                 }
-                Data::Cplx(x) if keep_na => {
+                ColData::Cplx(x) if keep_na => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let z = col[i];
@@ -604,7 +668,7 @@ pub fn do_colsum<const CODE: i32>(
                         ians[i] += z.i;
                     }
                 }
-                Data::Cplx(x) => {
+                ColData::Cplx(x) => {
                     let col = &x[off..off + n];
                     for i in 0..n {
                         let z = col[i];
@@ -620,39 +684,15 @@ pub fn do_colsum<const CODE: i32>(
         if CODE == 3 {
             for i in 0..n {
                 let d = if keep_na { p as f64 } else { cnt[i] as f64 };
-                rans[i] /= d;
-                if t == CPLXSXP {
-                    ians[i] /= d;
+                rans[i] /= A::from_f64(d);
+                if cplx {
+                    ians[i] /= A::from_f64(d);
                 }
             }
         }
-        if t == CPLXSXP {
-            return cx.build(out, |cx| {
-                let mut v = cx.alloc_vector::<Rcomplex>(n)?;
-                let dst = v.as_mut_slice();
-                for i in 0..n {
-                    dst[i] = Rcomplex { r: rans[i].to_f64(), i: ians[i].to_f64() };
-                }
-                Ok(v.finish().into())
-            });
-        }
-        return cx.build(out, |cx| {
-            let mut v = cx.alloc_vector::<f64>(n)?;
-            let dst = v.as_mut_slice();
-            for i in 0..n {
-                dst[i] = rans[i].to_f64();
-            }
-            Ok(v.finish().into())
-        });
+        return Sums::Rows(rans, ians);
     }
-    cx.build(out, |cx| {
-        Ok(if t == CPLXSXP {
-            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
-            cx.alloc_copy(&z)?.finish().into()
-        } else {
-            cx.alloc_copy(&re)?.finish().into()
-        })
-    })
+    Sums::Cols(re, im)
 }
 
 /// `DropDims(x)`: `x` (fresh, or a copy) without its extents of length
@@ -1551,26 +1591,31 @@ fn csimple(
     }
 }
 
-/// `matprod` option mode (`R_Matprod` in GNU R `array.c`).
+/// `matprod` option mode (`R_Matprod` in GNU R `array.c`). The
+/// internal mode's `LDOUBLE` sums follow the numeric policy; the BLAS
+/// (reference BLAS in double, robigo-numerics' `blas`) is the same under
+/// both, and is where a SIMD kernel for the fast policy plugs in (G8,
+/// #512, #515).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MatprodMode {
     Default,
-    Internal,
+    Internal(NumericPolicy),
     Blas,
 }
 
 fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode> {
     let opt = crate::options::get_option(cx, s, b"matprod")?;
     Ok(match crate::options::matprod_name(cx, opt.bind(cx)) {
-        Some(b"internal") => MatprodMode::Internal,
+        Some(b"internal") => MatprodMode::Internal(cx.numeric_policy()),
         Some(b"blas") => MatprodMode::Blas,
         _ => MatprodMode::Default,
     })
 }
 
-/// Internal long-double matrix product loop (`array.c`: `LDOUBLE` accumulator).
+/// Internal matrix product loop in the numeric policy's accumulator `A`
+/// (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:matprod, crossprod, tcrossprod (MATPROD_INTERNAL)
-fn simple_ldouble(
+fn simple_matprod<A: Accumulator>(
     x: &[f64],
     y: &[f64],
     z: &mut [f64],
@@ -1578,21 +1623,21 @@ fn simple_ldouble(
     xi: impl Fn(usize, usize) -> usize,
     yi: impl Fn(usize, usize) -> usize,
 ) {
-    use robigo_numerics::ldouble::LDouble;
     for i in 0..ni {
         for k in 0..nk {
-            let mut sum = LDouble::from_f64(0.0);
+            let mut sum = A::from_f64(0.0);
             for j in 0..nj {
-                sum += LDouble::from_f64(x[xi(i, j)] * y[yi(j, k)]);
+                sum += A::from_f64(x[xi(i, j)] * y[yi(j, k)]);
             }
             z[i + k * ldz] = sum.to_f64();
         }
     }
 }
 
-/// Internal long-double complex matrix product loop (`array.c`: `LDOUBLE` accumulators).
+/// Internal complex matrix product loop in the numeric policy's
+/// accumulator `A` (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:cmatprod, ccrossprod, tccrossprod (MATPROD_INTERNAL)
-fn csimple_ldouble(
+fn csimple_matprod<A: Accumulator>(
     x: &[Rcomplex],
     y: &[Rcomplex],
     z: &mut [Rcomplex],
@@ -1601,18 +1646,60 @@ fn csimple_ldouble(
     yi: impl Fn(usize, usize) -> usize,
 ) {
     use crate::kernel::complex::cmul;
-    use robigo_numerics::ldouble::LDouble;
     for i in 0..ni {
         for k in 0..nk {
-            let mut sr = LDouble::from_f64(0.0);
-            let mut si = LDouble::from_f64(0.0);
+            let mut sr = A::from_f64(0.0);
+            let mut si = A::from_f64(0.0);
             for j in 0..nj {
                 let p = cmul(x[xi(i, j)], y[yi(j, k)]);
-                sr += LDouble::from_f64(p.r);
-                si += LDouble::from_f64(p.i);
+                sr += A::from_f64(p.r);
+                si += A::from_f64(p.i);
             }
             z[i + k * ldz] = Rcomplex { r: sr.to_f64(), i: si.to_f64() };
         }
+    }
+}
+
+/// [`real_product`] under `MATPROD_INTERNAL`, accumulating in `A`.
+// R: array.c:internal_matprod, internal_crossprod, internal_tcrossprod
+#[allow(clippy::too_many_arguments)]
+fn internal_real<A: Accumulator>(
+    op: i32,
+    sym: bool,
+    x: &[f64],
+    nrx: usize,
+    ncx: usize,
+    y: &[f64],
+    nry: usize,
+    ncy: usize,
+    z: &mut [f64],
+) {
+    match (op, sym) {
+        (0, _) => simple_matprod::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+        (1, true) => simple_matprod::<A>(x, x, z, (ncx, ncx, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nrx),
+        (1, false) => simple_matprod::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+        (_, true) => simple_matprod::<A>(x, x, z, (nrx, nrx, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nrx),
+        (_, false) => simple_matprod::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+    }
+}
+
+/// [`complex_product`] under `MATPROD_INTERNAL`, accumulating in `A`.
+// R: array.c:internal_cmatprod, internal_ccrossprod, internal_tccrossprod
+#[allow(clippy::too_many_arguments)]
+fn internal_complex<A: Accumulator>(
+    op: i32,
+    x: &[Rcomplex],
+    nrx: usize,
+    ncx: usize,
+    y: &[Rcomplex],
+    nry: usize,
+    ncy: usize,
+    z: &mut [Rcomplex],
+) {
+    match op {
+        0 => csimple_matprod::<A>(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
+        1 => csimple_matprod::<A>(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
+        _ => csimple_matprod::<A>(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
     }
 }
 
@@ -1637,13 +1724,10 @@ fn real_product(
         z.fill(0.0);
         return;
     }
-    if mode == MatprodMode::Internal {
-        match (op, sym) {
-            (0, _) => simple_ldouble(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
-            (1, true) => simple_ldouble(x, x, z, (ncx, ncx, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nrx),
-            (1, false) => simple_ldouble(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
-            (_, true) => simple_ldouble(x, x, z, (nrx, nrx, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nrx),
-            (_, false) => simple_ldouble(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+    if let MatprodMode::Internal(policy) = mode {
+        match policy {
+            NumericPolicy::Exact => internal_real::<LDouble>(op, sym, x, nrx, ncx, y, nry, ncy, z),
+            NumericPolicy::Fast => internal_real::<f64>(op, sym, x, nrx, ncx, y, nry, ncy, z),
         }
         return;
     }
@@ -1734,11 +1818,10 @@ fn complex_product(
         z.fill(Rcomplex { r: 0.0, i: 0.0 });
         return;
     }
-    if mode == MatprodMode::Internal {
-        match op {
-            0 => csimple_ldouble(x, y, z, (nrx, ncy, ncx, nrx), |i, j| i + j * nrx, |j, k| j + k * nry),
-            1 => csimple_ldouble(x, y, z, (ncx, ncy, nrx, ncx), |i, j| j + i * nrx, |j, k| j + k * nry),
-            _ => csimple_ldouble(x, y, z, (nrx, nry, ncx, nrx), |i, j| i + j * nrx, |j, k| k + j * nry),
+    if let MatprodMode::Internal(policy) = mode {
+        match policy {
+            NumericPolicy::Exact => internal_complex::<LDouble>(op, x, nrx, ncx, y, nry, ncy, z),
+            NumericPolicy::Fast => internal_complex::<f64>(op, x, nrx, ncx, y, nry, ncy, z),
         }
         return;
     }

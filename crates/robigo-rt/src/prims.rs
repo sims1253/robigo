@@ -695,7 +695,7 @@ pub struct RtState {
     /// Tier 1 Cranelift native JIT configuration (`ROBIGO_JIT`, `ROBIGO_JIT_OPT`).
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).
-    pub native_hot: crate::native_jit::HotTable,
+    pub native_hot: crate::native_jit::Hot,
     /// Cached base-namespace intrinsic closure handles (populated lazily on first
     /// base-closure call, invalidated when `search_epoch` moves).
     pub(crate) intrinsics: crate::intrinsic::Cache,

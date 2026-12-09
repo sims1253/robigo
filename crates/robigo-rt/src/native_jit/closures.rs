@@ -48,12 +48,16 @@ pub(crate) const MAX_ARGS: usize = 4;
 /// (keeps C stack usage strictly bounded well below `R_CStackLimit`).
 pub(crate) const MAX_NATIVE_DEPTH: i32 = 2000;
 
-/// Cache key: code stamp (never bare pointer, §9.3) + specialized argument types.
+/// Cache key: code stamp (never bare pointer, §9.3) + specialized argument
+/// types + the numeric policy the code was compiled under
+/// ([`Cx::numeric_policy`]: code compiled under one never runs under the
+/// other).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ClosureKey {
     pub stamp: u64,
     pub nargs: u8,
     pub arg_types: [JType; MAX_ARGS],
+    pub policy: robigo_rtcore::NumericPolicy,
 }
 
 /// Native closure entry point: uniform 5-arg ABI `(ctx, a0, a1, a2, a3) -> u64`
@@ -246,7 +250,7 @@ pub(crate) unsafe fn compile_pure_callee(
     arg_types: &[JType; MAX_ARGS],
     cfg: super::Config,
 ) -> Option<PureCallee> {
-    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types };
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types, policy: cx.numeric_policy() };
     if let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key)
         && cc.watched == cx.watched_changes()
         // SAFETY: `fun.tag()` is `fun`'s live enclosure.
@@ -452,7 +456,7 @@ unsafe fn try_call_hot(
         arg_vals[k] = raw;
     }
 
-    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types };
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types, policy: cx.numeric_policy() };
     // Check existing engine cache (if `Engine` is already initialized) BEFORE
     // lazily allocating `JITModule`!
     let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
@@ -660,7 +664,7 @@ pub(crate) unsafe fn resolve_apply_closure(
     let hdr = unsafe { (*(code.inline_data() as *const Sexp)).inline_data() as *const crate::ir::Header };
     // SAFETY: `hdr` points to `code`'s live `Header`.
     let stamp = unsafe { (*hdr).stamp };
-    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types };
+    let key = ClosureKey { stamp, nargs: nargs as u8, arg_types: *arg_types, policy: cx.numeric_policy() };
     let mut apply_hot_key = stamp ^ 0x9e37_79b9_7f4a_7c15 ^ ((nargs as u64) << 48);
     for (k, &ty) in arg_types.iter().take(nargs).enumerate() {
         apply_hot_key ^= (ty as u64).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left((k * 13) as u32);

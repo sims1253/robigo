@@ -41,13 +41,16 @@ use robigo_rtcore::{Cx, Lgl, Lookup, RResult, RawBinding, Ref, Scalar, Slot};
 use std::collections::HashMap;
 
 /// Cache key for a compiled loop: code stamp (never bare pointer, §9.3),
-/// loop header PC, back-edge PC, and the entry type signature of its variables.
+/// loop header PC, back-edge PC, the entry type signature of its variables,
+/// and the numeric policy it was compiled under ([`Cx::numeric_policy`]:
+/// code compiled under one never runs under the other).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LoopKey {
     pub stamp: u64,
     pub head: usize,
     pub end: usize,
     pub var_types: Vec<JType>,
+    pub policy: robigo_rtcore::NumericPolicy,
 }
 
 /// Native function signature for compiled loops:
@@ -265,7 +268,7 @@ fn enter_loop(
     // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
     let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
-        let key = inner.loop_sites.get(&(stamp, head, end))?;
+        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
         match inner.loops.get(key) {
             Some(LoopEntry::Compiled(cl))
                 if cl.watched == cx.watched_changes() && !(cl.deopts > 16 && cl.deopts > cl.entries / 2) =>
@@ -297,7 +300,13 @@ fn enter_loop(
         }
     };
 
-    let key = LoopKey { stamp, head, end, var_types: plan.vars.iter().map(|vs| vs.ty).collect() };
+    let key = LoopKey {
+        stamp,
+        head,
+        end,
+        var_types: plan.vars.iter().map(|vs| vs.ty).collect(),
+        policy: cx.numeric_policy(),
+    };
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
     ensure_engine(cx);
@@ -333,7 +342,7 @@ fn enter_loop(
                     eprintln!("robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?}", key.var_types);
                 }
                 inner.loops.insert(key.clone(), LoopEntry::Compiled(compiled));
-                inner.loop_sites.insert((stamp, head, end), key.clone());
+                inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
             }
             None => {
                 inner.stats.loops_rejected += 1;
@@ -1226,7 +1235,7 @@ fn analyze_loop(
                 // SAFETY: plan constant of the code object.
                 let plan = unsafe { v.k(ins.e) };
                 // SAFETY: `plan` is a live subassign plan from `v`.
-                if let Some((sym, idx_expr, sub2)) = unsafe { crate::bcassign::simple_subassign_info(cx, plan) } {
+                if let Some((sym, idx_expr, sub2)) = unsafe { simple_subassign_info(cx, plan) } {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
                             return None;
@@ -1272,7 +1281,7 @@ fn analyze_loop(
                     reg_getfun[ins.a as usize] = None;
                 } else if let Some((sym, r_expr, c_expr)) =
                     // SAFETY: `plan` is a live subassign plan from `v`.
-                    unsafe { crate::bcassign::simple_subassign2_info(cx, plan) }
+                    unsafe { simple_subassign2_info(cx, plan) }
                 {
                     let target_slot = if is_super {
                         if is_slot_frame && find_slot_in_shape(v.shape, sym).is_some() {
@@ -4899,4 +4908,46 @@ fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64) -> RResult<()> {
     let res = cx.define_scalar(s, sc, act.root(crate::ir::R_ENV));
     act.kill(crate::ir::R_SCRATCH, u32::MAX);
     res
+}
+
+/// Extract `(target_sym, idx_expr, is_sub2)` from a simple 1-index
+/// subassignment plan (`x[i] <- v` or `x[[i]] <- v`), or `None` for any other
+/// plan shape.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+unsafe fn simple_subassign_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, bool)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: caller's contract.
+    unsafe {
+        let (sym, a2, sub2) = crate::bcassign::simple_subassign_head(cx, plan)?;
+        let a3 = a2.cdr(); // value = vexpr
+        if a3 == nil || a3.typ() != LISTSXP || a3.cdr() != nil {
+            return None;
+        }
+        Some((sym, a2.car(), sub2))
+    }
+}
+
+/// Extract `(target_sym, row_expr, col_expr)` from a simple 2-index
+/// matrix subassignment plan (`x[i, j] <- v` or `x[[i, j]] <- v`), or `None`
+/// for any other plan shape.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate.
+unsafe fn simple_subassign2_info(cx: &Cx, plan: Sexp) -> Option<(Sexp, Sexp, Sexp)> {
+    let nil = cx.nil().sexp();
+    // SAFETY: caller's contract.
+    unsafe {
+        let (sym, a2, _) = crate::bcassign::simple_subassign_head(cx, plan)?;
+        let a3 = a2.cdr(); // idx2
+        if a3 == nil || a3.typ() != LISTSXP || a3.tag() != nil {
+            return None;
+        }
+        let a4 = a3.cdr(); // value = vexpr
+        if a4 == nil || a4.typ() != LISTSXP || a4.cdr() != nil {
+            return None;
+        }
+        Some((sym, a2.car(), a3.car()))
+    }
 }
