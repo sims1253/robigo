@@ -1899,8 +1899,12 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// (native-endian), before the vector is made: the stream's reads run
     /// C code, which may collect.
     // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
-    fn native_ascii_elements(&mut self, cx: &mut Cx, t: u8, len: usize) -> Result<Vec<u8>, String> {
+    fn native_ascii_elements(&mut self, cx: &mut Cx, t: u8, len: usize, width: usize) -> Result<Vec<u8>, String> {
         let mut b = Vec::new();
+        // the decoded size is known: one allocation, unless a length read
+        // from the stream asks for more than there is (then the reads below
+        // meet the stream's end, as without the reservation)
+        let _ = b.try_reserve_exact(len.saturating_mul(width));
         match t {
             LGLSXP | INTSXP => {
                 for _ in 0..len {
@@ -2106,7 +2110,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                         let r = if matches!(self.inp.fmt, Format::Binary | Format::Xdr) {
                             self.inp.prefetch(cx, len.saturating_mul(width))
                         } else {
-                            self.native_ascii_elements(cx, t, len).map(|b| decoded = Some(b))
+                            self.native_ascii_elements(cx, t, len, width).map(|b| decoded = Some(b))
                         };
                         if let Err(m) = r {
                             return Err(self.inp.error(cx, &m));
