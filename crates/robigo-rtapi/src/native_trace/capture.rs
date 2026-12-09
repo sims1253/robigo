@@ -184,9 +184,10 @@ unsafe extern "C" fn grab(arg: *mut c_void) {
 /// between that object's segments are mapped `PROT_NONE`, so a read there
 /// faults. `dl_iterate_phdr` gives each object's program headers, and a
 /// range inside one `PT_LOAD`'s `[p_vaddr, p_vaddr + p_memsz)` is mapped
-/// (the file's bytes, then zero-filled pages) and readable (`PF_R`, or
-/// `PF_X`, which x86-64 maps readable), unless the object changed its own
-/// pages' protection, which nothing robigo or R loads does. Like `dladdr`,
+/// (the file's bytes, then zero-filled pages) and readable if it has
+/// `PF_R`, unless the object changed its own pages' protection, which
+/// nothing robigo or R loads does. (`PF_X` alone is not enough: with
+/// protection keys Linux maps an execute-only segment unreadable.) Like `dladdr`,
 /// it takes the loader's lock: a crash inside the loader can hang here.
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
     struct Want {
@@ -204,11 +205,7 @@ pub(crate) fn readable(addr: usize, len: usize) -> bool {
                 let ph = &*info.dlpi_phdr.add(i);
                 let start = (info.dlpi_addr as usize).wrapping_add(ph.p_vaddr as usize);
                 let end = start.wrapping_add(ph.p_memsz as usize);
-                if ph.p_type == libc::PT_LOAD
-                    && ph.p_flags & (libc::PF_R | libc::PF_X) != 0
-                    && start <= w.lo
-                    && w.hi <= end
-                {
+                if ph.p_type == libc::PT_LOAD && ph.p_flags & libc::PF_R != 0 && start <= w.lo && w.hi <= end {
                     w.ok = true;
                     return 1;
                 }
@@ -226,7 +223,9 @@ pub(crate) fn readable(addr: usize, len: usize) -> bool {
 
 /// The C frames from `b`'s caller up, into `f`: its return address first.
 pub(crate) fn walk(b: &Block, f: &mut Frames) {
-    if !readable(b.ra, 1) {
+    // 9 bytes: with no unwind entry for the pc, libgcc's x86-64 fallback
+    // reads the instruction there (a 0x48 byte and the 8 after it).
+    if !readable(b.ra, 9) {
         f.push(b.ra);
         return;
     }

@@ -318,10 +318,15 @@ fn a_callbacks_error_shows_the_code_around_the_api_call() {
 #[test]
 fn a_closed_pipe_sink_kills_nothing() {
     let mut fds = [0; 2];
-    // SAFETY: a valid array of two descriptors for pipe to fill.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    // SAFETY: our own descriptor: the reader is gone before any write.
-    unsafe { libc::close(fds[0]) };
+    // Close-on-exec at first: a test spawning a child in parallel must not
+    // keep the reader alive. Only the writer is passed on.
+    // SAFETY: a valid array of two descriptors for pipe2 to fill; then our
+    // own descriptors: the reader is gone before any write.
+    unsafe {
+        assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        libc::close(fds[0]);
+        assert_eq!(libc::fcntl(fds[1], libc::F_SETFD, 0), 0);
+    }
     let sink = format!("fd:{}", fds[1]);
     let call = |code: i32| {
         let expr = format!("invisible(.Call(\"nt_pipe_default\")); .Call(\"nt_call\", {code}L)");
@@ -333,7 +338,9 @@ fn a_closed_pipe_sink_kills_nothing() {
     unsafe { libc::close(fds[1]) };
     assert_eq!(crash.signal, Some(libc::SIGSEGV), "{}", String::from_utf8_lossy(&crash.stderr));
     assert_eq!((error.code, error.signal), (Some(1), None), "{}", String::from_utf8_lossy(&error.stderr));
-    assert!(String::from_utf8_lossy(&error.stderr).contains("nt_inner: failing on purpose"));
+    let said = String::from_utf8_lossy(&error.stderr);
+    assert!(said.contains("nt_inner: failing on purpose"), "{said}");
+    assert!(!said.contains("native traces are off"), "the sink was refused: {said}");
 }
 
 /// A run that records nothing leaves no file.
