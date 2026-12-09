@@ -1,8 +1,9 @@
-# Vectors past GNU R's write blocks through a C stream: the bytes are
+# Vectors past GNU R's blocks through a C stream: the bytes are
 # serialize()'s, written by GNU R's OutBytes calls (8096-element blocks, a
-# raw vector's CHUNK_SIZE of 8096 bytes), and a writer that hands the
-# stream its bytes as it goes (R: serialize.c:WriteItem, OutIntegerVec,
-# OutRealVec, OutComplexVec)
+# raw vector's CHUNK_SIZE of 8096 bytes) by a writer that hands the stream
+# its bytes as it goes, and read back by GNU R's InBytes calls (the same
+# blocks) (R: serialize.c:WriteItem, OutIntegerVec, OutRealVec,
+# OutComplexVec, InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive)
 dyn.load("serialize_pstream.so")
 
 ser <- function(x, type = 2L, version = 3L, hook = 0L, fun = NULL)
@@ -18,4 +19,5 @@ for (type in 1:3) {
     cat("type", type, ": identical to serialize():",
         identical(r, serialize(big, NULL, ascii = type == 1L, xdr = type != 2L)), "\n")
     print(identical(unser(r), big))
+    print(.Call("ps_in_info"))
 }

@@ -1894,6 +1894,73 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
+    /// A LGLSXP, INTSXP, REALSXP, CPLXSXP or RAWSXP of `len` elements
+    /// from a C API stream, as GNU R reads it: the vector made first, then
+    /// its elements by blocks of `CHUNK_SIZE` (8096), one `InBytes` call
+    /// each in the binary formats. The stream's reads run C code, which may
+    /// collect: the vector is rooted across them, and each block is read
+    /// into the stream's buffer (or decoded, ascii) before it is copied in.
+    // R: serialize.c:InIntegerVec, InRealVec, InComplexVec, ReadItem_Recursive (RAWSXP)
+    fn native_vector(&mut self, cx: &mut Cx, t: u8, len: usize) -> RResult<Sexp> {
+        const CHUNK_SIZE: usize = 8096;
+        let width = match t {
+            LGLSXP | INTSXP => 4,
+            REALSXP => 8,
+            CPLXSXP => 16,
+            _ => 1,
+        };
+        cx.scope(|cx, s| {
+            let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(t, len))?;
+            // SAFETY: fresh, of `len` elements of `t`, filled below before
+            // it is read.
+            let x = s.root(cx, unsafe { r(cx, v) });
+            let binary = matches!(self.inp.fmt, Format::Binary | Format::Xdr);
+            let mut done = 0;
+            while done < len {
+                let this = CHUNK_SIZE.min(len - done);
+                let res = if binary {
+                    self.inp.prefetch(cx, this * width).and_then(|()| {
+                        // SAFETY: the rooted vector's elements `done..done + this`;
+                        // the block is in the stream's buffer, so these reads
+                        // run no C code.
+                        unsafe {
+                            let data = x.bind(cx).sexp().std_data();
+                            match t {
+                                LGLSXP | INTSXP => self
+                                    .inp
+                                    .ints_into(cx, std::slice::from_raw_parts_mut((data as *mut i32).add(done), this)),
+                                REALSXP => self
+                                    .inp
+                                    .reals_into(cx, std::slice::from_raw_parts_mut((data as *mut f64).add(done), this)),
+                                CPLXSXP => self.inp.reals_into(
+                                    cx,
+                                    std::slice::from_raw_parts_mut((data as *mut f64).add(2 * done), 2 * this),
+                                ),
+                                _ => self.inp.in_bytes(cx, this).map(|b| {
+                                    std::ptr::copy_nonoverlapping(b.as_ptr(), data.add(done), this);
+                                }),
+                            }
+                        }
+                    })
+                } else {
+                    self.native_ascii_elements(cx, t, this, width).map(|b| {
+                        // SAFETY: the rooted vector's bytes for elements
+                        // `done..done + this`, read after the block's reads.
+                        unsafe {
+                            let data = x.bind(cx).sexp().std_data();
+                            std::ptr::copy_nonoverlapping(b.as_ptr(), data.add(done * width), b.len());
+                        }
+                    })
+                };
+                if let Err(m) = res {
+                    return Err(self.inp.error(cx, &m));
+                }
+                done += this;
+            }
+            Ok(x.bind(cx).sexp())
+        })
+    }
+
     /// The elements of an atomic vector of type `t` and length `len` read
     /// from a C API stream in an ascii format, as the vector holds them
     /// (native-endian), before the vector is made: the stream's reads run
@@ -2093,67 +2160,46 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     let _ = objf;
                     return Ok(x.bind(cx).sexp());
                 }
+                LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP if self.inp.is_native() => {
+                    let len = self.read_length(cx)?;
+                    let v = self.native_vector(cx, t, len)?;
+                    // SAFETY: the vector just read.
+                    let x = s.root(cx, unsafe { r(cx, v) });
+                    self.sync(cx)?;
+                    x
+                }
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP => {
                     let len = self.read_length(cx)?;
-                    // A C API stream's reads run C code, which may collect:
-                    // its bytes are taken before the vector is made, the
-                    // binary formats' into the stream's buffer, the ascii
-                    // formats' decoded here.
-                    let mut decoded = None;
-                    if self.inp.is_native() {
-                        let width = match t {
-                            LGLSXP | INTSXP => 4,
-                            REALSXP => 8,
-                            CPLXSXP => 16,
-                            _ => 1,
-                        };
-                        let r = if matches!(self.inp.fmt, Format::Binary | Format::Xdr) {
-                            self.inp.prefetch(cx, len.saturating_mul(width))
-                        } else {
-                            self.native_ascii_elements(cx, t, len, width).map(|b| decoded = Some(b))
-                        };
-                        if let Err(m) = r {
-                            return Err(self.inp.error(cx, &m));
-                        }
-                    }
                     let v = cx.retry_alloc(|cx| cx.alloc_vector_raw(t, len))?;
                     // SAFETY: fresh, of `len` elements of `t`; filled before
-                    // anything else allocates (a C API stream's bytes are in
-                    // hand: its reads below run no C code).
+                    // anything else allocates.
                     let res = unsafe {
                         let data = v.std_data();
-                        if let Some(b) = &decoded {
-                            std::ptr::copy_nonoverlapping(b.as_ptr(), data, b.len());
-                            Ok(())
-                        } else {
-                            match t {
-                                LGLSXP | INTSXP => {
-                                    self.inp.ints_into(cx, std::slice::from_raw_parts_mut(data as *mut i32, len))
-                                }
-                                REALSXP => {
-                                    self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, len))
-                                }
-                                CPLXSXP => {
-                                    self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, 2 * len))
-                                }
-                                _ => {
-                                    let out = std::slice::from_raw_parts_mut(data, len);
-                                    match self.inp.fmt {
-                                        Format::Ascii | Format::AsciiHex => {
-                                            let mut r = Ok(());
-                                            for o in out.iter_mut() {
-                                                match self.inp.hex_byte(cx) {
-                                                    Ok(b) => *o = b,
-                                                    Err(e) => {
-                                                        r = Err(e);
-                                                        break;
-                                                    }
+                        match t {
+                            LGLSXP | INTSXP => {
+                                self.inp.ints_into(cx, std::slice::from_raw_parts_mut(data as *mut i32, len))
+                            }
+                            REALSXP => self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, len)),
+                            CPLXSXP => {
+                                self.inp.reals_into(cx, std::slice::from_raw_parts_mut(data as *mut f64, 2 * len))
+                            }
+                            _ => {
+                                let out = std::slice::from_raw_parts_mut(data, len);
+                                match self.inp.fmt {
+                                    Format::Ascii | Format::AsciiHex => {
+                                        let mut r = Ok(());
+                                        for o in out.iter_mut() {
+                                            match self.inp.hex_byte(cx) {
+                                                Ok(b) => *o = b,
+                                                Err(e) => {
+                                                    r = Err(e);
+                                                    break;
                                                 }
                                             }
-                                            r
                                         }
-                                        _ => self.inp.in_bytes(cx, len).map(|b| out.copy_from_slice(b)),
+                                        r
                                     }
+                                    _ => self.inp.in_bytes(cx, len).map(|b| out.copy_from_slice(b)),
                                 }
                             }
                         }
