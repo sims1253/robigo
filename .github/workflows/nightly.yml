@@ -221,20 +221,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Profile-guided optimization needs GNU R 4.5.0's library to train on, and
-  # the oracle's container has it. Its newer glibc must not reach the binaries,
-  # so only the profile leaves this job. macOS has no such R and stays without
-  # (scripts/pgo-build.sh).
+  # Profile-guided optimization: the instrumented binary runs the benchmark
+  # suite booting from its own R_HOME tree (scripts/pgo-build.sh), in
+  # trixie's container; its newer glibc must not reach the binaries, so only
+  # the profile leaves this job. One target: G3's runtime builds for x86-64
+  # Linux with glibc only (docs/distribution.md, Platforms); the others come
+  # back with G5's ports.
   profile:
     needs: check
     if: needs.check.outputs.proceed == 'true'
     timeout-minutes: 60
     strategy:
-      fail-fast: true
       matrix:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     container: debian:trixie
     steps:
@@ -256,62 +256,50 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The binary with the profile, its R_HOME tree, the tarball
+  # (scripts/dist.sh), and the tarball's test on this runner, which has no GNU
+  # R on the test's PATH: unpacked elsewhere, it installs source packages
+  # with compiled code (scripts/dist-test.py).
   build:
     needs: [check, profile]
     if: needs.check.outputs.proceed == 'true'
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.check.outputs.sha }}
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zlib1g-dev libbz2-dev
-      - if: runner.os == 'macOS'
-        run: |
-          brew install bash coreutils util-linux
-          prefix=$(brew --prefix)
-          printf '%s\n' "$prefix/opt/coreutils/libexec/gnubin" "$prefix/opt/util-linux/bin" "$prefix/bin" >> "$GITHUB_PATH"
+      # libcairo and friends: the tree's grDevices/libs/cairo.so (png(),
+      # svg(), cairo_pdf()) builds against them; a machine without libcairo
+      # still starts and png() warns "failed to load cairo DLL", as GNU R's
+      # does (docs/ledger/g6/2026-12-08-tarball-install.md). LAPACK: robigo
+      # loads the system's liblapack.so.3 (robigo-rtcore's lapack.rs), and
+      # building grDevices' database calls solve()
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zlib1g-dev libbz2-dev libpcre2-dev liblzma-dev pkg-config liblapack-dev libblas-dev libcairo2-dev libpango1.0-dev libpng-dev libjpeg-dev libtiff-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - if: runner.os == 'Linux'
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
           name: profile-${{ matrix.target }}
           path: .robigo/profile
       - name: Build
         env:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
-        run: |
-          if [ -f .robigo/profile/robigo.profdata ]; then
-            scripts/pgo-build.sh use .robigo/profile/robigo.profdata ${{ matrix.target }}
-          else
-            cargo build --release --locked -p robigo-cli --target ${{ matrix.target }}
-          fi
+        run: scripts/pgo-build.sh use .robigo/profile/robigo.profdata ${{ matrix.target }}
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
-      - name: Package and smoke test (installed bin/robigo + lib/robigo layout)
+      - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)
         run: |
-          bin="target/${{ matrix.target }}/release/robigo"
-          scripts/rt-home-db.sh --robigo-rt "$bin"
-          staging="dist/robigo-${{ matrix.target }}"
-          mkdir -p "$staging/bin" "$staging/lib"
-          cp "$bin" "$staging/bin/robigo"
-          cp -a .robigo/rt-home-db "$staging/lib/robigo"
-          cp -a .robigo/rt-home-db-cache "$staging/lib/robigo-cache"
-          cp README.md LICENSE "$staging/"
-          "$staging/bin/robigo" --version
-          out=$(env -u R_HOME "$staging/bin/robigo" --vanilla -e 'cat(1+1, "\n")' 2>/dev/null)
-          [ "$out" = "2 " ] || { echo "smoke test failed: got '$out'"; exit 1; }
-          tar -czf "dist/robigo-${{ matrix.target }}.tar.gz" -C dist "robigo-${{ matrix.target }}"
+          scripts/dist.sh "target/${{ matrix.target }}/release/robigo" "dist/robigo-${{ matrix.target }}.tar.gz"
+          # (grep -c reads the whole list: -q's early exit kills tar under pipefail)
+          tar tzf "dist/robigo-${{ matrix.target }}.tar.gz" | grep -c '/lib/robigo/library/grDevices/libs/cairo\.so$'
+      - name: The tarball installs packages with no GNU R (scripts/dist-test.py)
+        run: python3 scripts/dist-test.py "dist/robigo-${{ matrix.target }}.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
           name: nightly-${{ matrix.target }}
@@ -352,9 +340,9 @@ jobs:
           git tag -f nightly "$sha"
           git push -f origin nightly
           gh release delete nightly --yes || true
-          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date).
-          Built with \`cargo build --release -p robigo-cli\` (\`robigo --version\` reports \`nightly-$date-${sha:0:7}\`).
-          Runs on its own with the vendored base library; with GNU R 4.5 installed it also loads the rest of the library (see docs/distribution.md)."
+          notes="Nightly build of \`main\` @ \`${sha:0:12}\` ($date), x86-64 Linux (glibc).
+          Built with \`scripts/pgo-build.sh\` (\`robigo --version\` reports \`nightly-$date-${sha:0:7}\`).
+          Unpack anywhere and run \`bin/robigo\`, \`bin/R\` or \`bin/Rscript\`: no GNU R is needed. Base and the standard packages boot from \`lib/robigo\`, built from GNU R 4.6.2's sources; source packages with compiled code install with \`install.packages()\` or \`R CMD INSTALL\` given a C/C++ (and, for Fortran code, Fortran) toolchain and make, under a directory whose path has no spaces (make cannot use such a path; R and Rscript run there, but \`R CMD INSTALL\` and the other tools that run make stop with an error saying so). See docs/distribution.md."
           gh release create nightly --prerelease \
             --title "Nightly ($date)" --notes "$notes" \
             dist/robigo-*.tar.gz dist/SHA256SUMS.txt

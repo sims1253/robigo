@@ -3,7 +3,7 @@
 # (scripts/publish-crates.py; CI's lint job packages and builds the same set
 # out of the tree on every push). The runtime crates, the C API and the CLI
 # are `publish = false` (docs/distribution.md, crates.io status says what
-# each needs); the binary ships via nightly.yml.
+# each needs); the binary ships as nightly.yml's tarball.
 name: publish
 
 on:

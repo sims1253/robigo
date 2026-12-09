@@ -864,7 +864,6 @@ class RtCi(unittest.TestCase):
                                  "ROBIGO_RT_CHECKOUT (perf.rt_env); by hand, the binary boots the checkout's "
                                  ".robigo/rt-home-db (scripts/rt-home-db.sh)",
         "scripts/rt_trees.py": "is the way",
-        "scripts/rt-home.sh": "writes the stage0 tree (installs bin/Rscript wrapper pointing at ROBIGO_RT_BIN)",
         "scripts/rt-home-db.sh": "writes the tree (boots stage0 itself)",
         "scripts/rt-test-tree.sh": "writes a test binary's own tree (rt-home-db.sh into .robigo/test-trees/<key>, "
                                    "never the checkout's): tests/common/db_tree.rs and CI's test job",
@@ -885,7 +884,9 @@ class RtCi(unittest.TestCase):
         ".github/workflows/ci.yml": "rt-ci's shards; perf-rt boots --trees dist/rt-trees.tar",
         ".github/workflows/platforms.yml": "suite full: rt-ci's plans (their trees), and the corpora's binary "
                                            "boots dist/rt-trees.tar (rt-startup.py --pack-trees), as ci.yml's build",
-        ".github/workflows/nightly.yml": "builds .robigo/rt-home-db with scripts/rt-home-db.sh --robigo-rt and stages lib/robigo beside bin/robigo",
+        "scripts/dist.sh": "builds the binary's tree with scripts/rt-home-db.sh --robigo-rt BIN, or takes --tree DIR "
+                           "when its stamp names BIN (CI's cran job: the unpacked dist/rt-trees.tar); stages it as "
+                           "lib/robigo beside bin/robigo (the nightly calls it)",
     }
 
     def test_every_robigo_rt_caller_says_how_its_binary_gets_its_tree(self):
