@@ -40,9 +40,10 @@
 //! is put back before the handler returns: a fault re-executed gets its
 //! original delivery again, and a signal whose delivery does not repeat
 //! (`kill`, `sigqueue`, `abort`) is raised again, with new siginfo that
-//! names this process as the sender. The four signals are blocked while
-//! the handler runs, so a second one waits for the report to end; a crash
-//! inside the report is not reported. Forked children inherit the handlers
+//! names this process as the sender. The four signals are blocked on the
+//! reporting thread while the handler runs, so a second one there waits
+//! for the report to end; a crash inside the report, or on another thread
+//! meanwhile, is not reported (it finds the report busy and chains). Forked children inherit the handlers
 //! and report with their own pid.
 
 use super::capture::{self, Block, Frames, Grab};

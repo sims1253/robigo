@@ -405,8 +405,9 @@ How it works, and its limits:
   again. robigo installs
   no other handler of these signals. Its C stack check (`R_CStackLimit`) is
   made before a call deepens the stack, and the JIT uses no signals, so
-  neither is affected. The four signals are blocked while a report is
-  written; a crash inside the report is not reported.
+  neither is affected. The four signals are blocked on the reporting
+  thread while a report is written; a crash inside the report, or on
+  another thread meanwhile, is not reported.
 - A relative file name is made absolute at start, so `setwd()` does not
   move the log.
 - The callers of `R_withCallingErrorHandler`, `R_mapAttrib`, and of an
