@@ -178,7 +178,7 @@ class Propose(unittest.TestCase):
         got, said, removed, fake, gone, _ = self.stale_night({M + "a/f/2.pass"})
         self.assertEqual(removed, [gone])
         self.assertEqual(got, "updated")
-        self.assertTrue(any(s.startswith("dropped 1 proposed marker(s) whose block main no longer records") for s in said))
+        self.assertTrue(any(s.startswith(f"dropped 1 marker(s) on {pm.BRANCH} whose block main no longer records") for s in said))
         commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
         self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
 

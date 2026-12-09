@@ -366,8 +366,14 @@ class Entry(unittest.TestCase):
         own = {"score": [1, 2], "complete": True, "valid": True, "snapshot": "s"}
         entries = [{"sha": "abc", "date": "2026-12-09", "title": "t", "own_packages": own,
                     "own_smoke": {"pass": 5, "scored": 7, "cases": {}, "pending": []}}]
+        # (a later night whose own run left no result: its smoke count is not
+        # the panel's commit's)
+        entries.append({"sha": "def", "date": "2026-12-10", "title": "t",
+                        "own_smoke": {"pass": 1, "scored": 7, "cases": {}, "pending": []}})
         with mock.patch.object(h, "suite_panel", lambda entries, key, title, what, notes, extra="": "".join(notes)):
-            self.assertIn("5 of 7 of their smoke scripts", h.own_packages_section(entries, "https://r"))
+            got = h.own_packages_section(entries, "https://r")
+        self.assertIn("5 of 7 of their smoke scripts", got)
+        self.assertNotIn("1 of 7", got)
 
 
 if __name__ == "__main__":

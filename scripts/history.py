@@ -1034,7 +1034,8 @@ def own_packages_section(entries, repo_url):
         extra = f'<details><summary>{len(excluded)} own package(s) not run in CI</summary><ul class="gaps">{items}</ul></details>'
     notes = [f""". Pinned by git commit, scored and ratcheted as a group separate from the CRAN selection (see
 <a href="{repo_url}/blob/main/tests/packages/README.md">tests/packages/README.md</a>)."""]
-    sm = next((e["own_smoke"] for e in reversed(entries) if "own_smoke" in e), None)
+    # (the smoke cases of the panel's own commit, not a later night's)
+    sm = next(e for e in reversed(entries) if "own_packages" in e).get("own_smoke")
     if sm is not None:
         notes.append(f""" {sm["pass"]} of {sm["scored"]} of their smoke scripts produce GNU R's recorded transcript
 (nightly).""")

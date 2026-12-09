@@ -1740,7 +1740,8 @@ def install_union(a):
     row, a package pinned unlike the suite), the build is the suite's alone
     and says why. The own entry of `measure` reads the same pins and fails
     on all but the last; that one cannot reach main, where the unit tests
-    hold both locks' rows alike (OwnPinsAgree in test-package-suite.py)."""
+    hold both locks' rows alike and keep the own selection out of the
+    suite's pins (OwnPinsAgree in test-package-suite.py)."""
     eng = engine(a.engine)
     lock, snap, cran = read_lock("cran")
     try:

@@ -1386,6 +1386,15 @@ class OwnPinsAgree(unittest.TestCase):
         self.assertEqual({n: own[n] for n in shared}, {n: cran[n] for n in shared},
                          "rv.lock and own-rv.lock pin these differently: lock both against one snapshot")
 
+    def test_no_own_selection_package_is_one_of_the_suite_s_pins(self):
+        # (an own package pinned by git commit and by the suite's tarball is
+        # two pins of one name: the union build would leave the group out)
+        if not os.path.exists(suite.OWN_SOURCES):
+            self.skipTest("no own group at this commit")
+        own = set(suite.own_selection())
+        self.assertTrue(own)
+        self.assertEqual(sorted(own & set(suite.sources(suite.SOURCES))), [])
+
 
 class WorkflowStep:
     """Runs a packages.yml step's text as Actions does (bash -eo pipefail)
