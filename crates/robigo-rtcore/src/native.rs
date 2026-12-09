@@ -316,7 +316,9 @@ impl Cx {
         let mut a6 = [0usize; 6];
         a6[..N].copy_from_slice(&a);
         // SAFETY: the caller's contract, for `N` of the six words.
-        unsafe { self.call_native_n(f, a6, N, objects, ret) }
+        // (the arity rides above the object bits: the entry keeps x86-64's six
+        // argument registers, `self` being two)
+        unsafe { self.call_native_n(f, a6, objects as u32 | (N as u32) << 8, ret) }
     }
 
     /// [`Cx::call_native6`] for a typed function: `N` and the return kind
@@ -336,17 +338,12 @@ impl Cx {
     /// [`Cx::call_native6`] once the words are six.
     ///
     /// # Safety
-    /// As [`Cx::call_native6`], `f` taking `n` arguments, `a[n..]` zero.
-    unsafe fn call_native_n(
-        &mut self,
-        f: *const c_void,
-        a: [usize; 6],
-        n: usize,
-        objects: u8,
-        ret: Ret6,
-    ) -> RResult<Native6> {
+    /// As [`Cx::call_native6`]: bit `i` of `objects_n` says that `a[i]` is
+    /// an object, bits 8 and up are `f`'s arity `n`, and `a[n..]` is zero.
+    unsafe fn call_native_n(&mut self, f: *const c_void, a: [usize; 6], objects_n: u32, ret: Ret6) -> RResult<Native6> {
+        let n = (objects_n >> 8) as usize;
         for (i, &w) in a.iter().enumerate() {
-            if objects & (1 << i) != 0 {
+            if objects_n & (1 << i) != 0 {
                 // SAFETY: the caller's contract: the words `objects` marks
                 // are live objects of this isolate.
                 unsafe { self.hand_to_c(Sexp::from_ptr(w as *mut u8)) };
