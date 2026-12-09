@@ -1,0 +1,201 @@
+//! A heap image driver (`robigo_heap::image`) for the checks that need a
+//! process of their own: `scripts/heap-image-mutate.py` (damaged images
+//! must be misses) and the loader's measurement under callgrind
+//! (docs/ledger/g6/2026-12-09-heap-image.md).
+//!
+//! ```text
+//! heap_image write OUT [--objects N] [--base HEX]
+//!     a synthetic heap after the freeze (about N objects, R's boot-heap
+//!     mix: nodes, strings, small vectors), written to OUT; prints its
+//!     digest
+//! heap_image load IMG [--base HEX] [--occupy] [--expect DIGEST]
+//!     load it (with --occupy, its range taken first, so the load
+//!     relocates); exit 0 with the report and digest on a hit, 3 with
+//!     "miss: <reason>" on a miss
+//! heap_image check IMG [--base HEX]
+//!     the header's and tables' checks only (exit 0 or 3, as load)
+//! heap_image reseal IMG
+//!     recompute the checksum in place (the forging mode's step)
+//! ```
+//!
+//! The key and build id are fixed test values.
+
+#![allow(clippy::undocumented_unsafe_blocks)]
+
+use robigo_heap::image::{self, Spec};
+use robigo_heap::types::*;
+use robigo_heap::{Core, Sexp, Trace, Visitor};
+
+const KEY: [u8; 16] = *b"heap-image-tool!";
+const BUILD: [u8; 32] = [0x17; 32];
+const DEFAULT_BASE: usize = 0x2a00_0000_0000;
+
+struct Roots(Vec<Sexp>);
+
+impl Trace for Roots {
+    fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
+        for r in &mut self.0 {
+            v.edge(r);
+        }
+    }
+}
+
+fn spec(base: usize) -> Spec {
+    Spec { base, span: 1 << 32, build_id: BUILD, key: KEY }
+}
+
+/// A deterministic generator (xorshift).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// About `n` objects in R's boot-heap mix (the default start's freeze:
+/// mostly pairlist and call nodes, then strings and short vectors; 57
+/// bytes an object on average), frozen, plus a few ordinary ones.
+fn synthetic(c: &mut Core, n: usize) -> Roots {
+    unsafe {
+        let nil = c.nil();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut pool: Vec<Sexp> = Vec::with_capacity(n);
+        let syms: Vec<Sexp> = (0..n / 40).map(|i| c.install(format!("sym{i}").as_bytes()).unwrap()).collect();
+        let pick = |rng: &mut Rng, pool: &[Sexp]| if pool.is_empty() { nil } else { pool[rng.below(pool.len())] };
+        while pool.len() < n {
+            let k = rng.below(100);
+            let x = if k < 62 {
+                // a node: a call or pairlist cell over earlier objects
+                let t = if k < 30 { LANGSXP } else { LISTSXP };
+                let car = if k % 3 == 0 { syms[rng.below(syms.len())] } else { pick(&mut rng, &pool) };
+                let tag = if k % 5 == 0 { syms[rng.below(syms.len())] } else { nil };
+                let cdr = pick(&mut rng, &pool);
+                c.alloc_node(t, car, cdr, tag).unwrap()
+            } else if k < 80 {
+                // (distinct: the cache would fold equal strings)
+                let len = rng.below(32);
+                let s: String = format!("s{}", pool.len())
+                    + &(0..len).map(|i| (b'a' + ((i * 7 + pool.len()) % 26) as u8) as char).collect::<String>();
+                c.mk_char(s.as_bytes(), 0).unwrap()
+            } else if k < 92 {
+                let t = if k % 2 == 0 { INTSXP } else { REALSXP };
+                let v = c.alloc_vector(t, 1 + rng.below(8)).unwrap();
+                for b in 0..v.std_len() as usize * robigo_heap::elt_size(t) {
+                    *v.std_data().add(b) = rng.next() as u8;
+                }
+                v
+            } else {
+                let t = if k % 2 == 0 { STRSXP } else { VECSXP };
+                let len = 1 + rng.below(6);
+                let v = c.alloc_vector(t, len).unwrap();
+                for e in 0..len {
+                    let x = pick(&mut rng, &pool);
+                    let x = if t == STRSXP && x.typ() != CHARSXP { c.blank_string() } else { x };
+                    v.set_elt(e, x);
+                }
+                v
+            };
+            pool.push(x);
+        }
+        // one vector reaches them all (the "namespace"), frozen
+        let all = c.alloc_vector(VECSXP, pool.len()).unwrap();
+        for (i, &x) in pool.iter().enumerate() {
+            all.set_elt(i, x);
+        }
+        let ordinary = c.alloc_vector(VECSXP, 64).unwrap();
+        for i in 0..64 {
+            let v = c.alloc_vector(INTSXP, i).unwrap();
+            ordinary.set_elt(i, v);
+        }
+        let mut roots = Roots(vec![all, ordinary]);
+        c.collect(&mut roots);
+        c.freeze(&mut Roots(vec![all]), |_| false);
+        c.collect(&mut roots);
+        roots
+    }
+}
+
+fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+fn base_of(args: &[String]) -> usize {
+    arg(args, "--base").map_or(DEFAULT_BASE, |h| usize::from_str_radix(h.trim_start_matches("0x"), 16).unwrap())
+}
+
+fn miss(m: image::Miss) -> ! {
+    println!("miss: {m}");
+    std::process::exit(3)
+}
+
+/// The load the measurement counts (callgrind's `--toggle-collect`).
+#[inline(never)]
+fn timed_load(path: &std::path::Path, s: &Spec) -> Result<image::Loaded, image::Miss> {
+    image::load(path, s)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let path = std::path::PathBuf::from(args.get(1).expect("an image path"));
+    let base = base_of(&args);
+    match cmd {
+        "write" => {
+            // (the default: the default start's boot heap's 276,320 objects, less
+            // the two vectors the roots hold)
+            let n = arg(&args, "--objects").map_or(276_318, |s| s.parse().unwrap());
+            let mut c = Core::new();
+            let mut roots = synthetic(&mut c, n);
+            let d = unsafe { image::graph_digest(&c, &roots.0) };
+            let bytes = unsafe { c.write_image(&mut roots, &spec(base)) }.unwrap_or_else(|r| panic!("refused: {r}"));
+            image::publish(&path, &bytes).unwrap();
+            println!("wrote {} bytes; digest {d:?}", bytes.len());
+        }
+        "load" => {
+            if args.iter().any(|a| a == "--occupy") {
+                let p = unsafe {
+                    libc::mmap(
+                        base as *mut libc::c_void,
+                        1 << 30,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | libc::MAP_NORESERVE,
+                        -1,
+                        0,
+                    )
+                };
+                assert_eq!(p as usize, base, "the range to occupy is free");
+            }
+            let l = timed_load(&path, &spec(base)).unwrap_or_else(|m| miss(m));
+            let d = unsafe { image::graph_digest(&l.core, &l.roots) };
+            println!("hit: {:?}", l.report);
+            println!("digest {d:?}");
+            if let Some(want) = arg(&args, "--expect")
+                && format!("{d:?}") != want
+            {
+                println!("digest mismatch");
+                std::process::exit(4);
+            }
+        }
+        "check" => {
+            let bytes = std::fs::read(&path).unwrap();
+            image::check_bytes(&bytes, &spec(base)).unwrap_or_else(|m| miss(m));
+            println!("ok");
+        }
+        "reseal" => {
+            let mut bytes = std::fs::read(&path).unwrap();
+            assert!(image::reseal(&mut bytes, &KEY), "too short to reseal");
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        _ => {
+            eprintln!("usage: heap_image write|load|check|reseal IMG [options]");
+            std::process::exit(2);
+        }
+    }
+}

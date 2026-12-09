@@ -931,6 +931,14 @@ def steps(crates):
         ("the translation cache as damaged input (scripts/rt-tcache-mutate.py)", {},
          ["python3", "scripts/rt-tcache-mutate.py", "--robigo-rt", rt_binary(), "--pkg", "base", "--pkg", "compiler",
           "--runs", "300", "--seed", "1", "--swap-runs", "40"]),
+        # G6's heap images (crates/robigo-heap/src/image) as damaged input:
+        # an image whose header or tables are damaged, or whose length
+        # changed, is a miss with a reason, never a load, a signal, a panic
+        # or a hang; tables forged under the key end the tables' own checks
+        # as a miss or an accepted table. The image is robigo-heap's
+        # (its heap_image example, which the script builds), not a tree's
+        ("heap images as damaged input (scripts/heap-image-mutate.py)", {},
+         ["python3", "scripts/heap-image-mutate.py", "--runs", "300", "--rehash-runs", "150", "--seed", "1"]),
         # #976: hostile byte code (mutated code vectors through mkCode and
         # bcClose) ends as R code ends: no signal, no panic, and a start
         # still running at the limit stops at SIGINT. The corpus (the
