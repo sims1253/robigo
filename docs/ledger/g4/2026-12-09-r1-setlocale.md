@@ -1,0 +1,78 @@
+# G4 R1: Sys.setlocale for R CMD INSTALL, per isolate (2026-12-09)
+
+Track R1 (`docs/briefs/g4-packages.md`). `R CMD INSTALL` from a session
+started in a locale other than C or C.UTF-8 stopped at
+`.install_packages`' `Sys.setlocale("LC_COLLATE", "C")`: robigo-rt refused
+any change between locales that were not both C-like. #1240's front-end
+test sets `LC_ALL=C.UTF-8` to get past it.
+
+## What changed
+
+- `bin/R`'s `INSTALL` arm sets `LC_COLLATE=C` and `R_DEFAULT_PACKAGES=`,
+  and its `SHLIB` arm sets `R_DEFAULT_PACKAGES=NULL`. These are the
+  environments of `src/scripts/INSTALL` and `src/scripts/SHLIB`.
+- Scollate's collator is the isolate's. `Locale::collation` (`Unset` until
+  decided) is decided by the first comparison after startup or a reset
+  (`text::collate_locale`). The decision reads the environment's `LC_ALL`,
+  `LC_COLLATE` and `R_ICU_LOCALE` again each time, as util.c's `Scollate`
+  does, and reads the session's `LC_COLLATE` name. It used to be a process
+  `OnceLock`.
+- `do_setlocale` ports `resetICUcollator(!strcmp(l, "C"))`: for
+  `LC_COLLATE` always, and for `LC_ALL` when `LC_CTYPE` was set. It also
+  ports `R_check_locale`'s codeset (`clib::ctype_codeset`, glibc's
+  `nl_langinfo_l(CODESET)` of the new name), so R's UTF-8 switch follows
+  `LC_CTYPE`. robigo-rt keeps no cached recodings
+  (`invalidate_cached_recodings` has nothing to drop): each `iconv`
+  conversion opens its own.
+- Interim rule: a change is modelled when the name stays the same, when
+  the new name is C-like (C, POSIX, C.UTF-8), or when it is the name the
+  session started with for that category (`Cx::startup_locale_name`). Any
+  other change is still refused as not implemented. PR 2 (process locale)
+  replaces the rule with whatever the host honours.
+
+## Verification
+
+- `tests/rt/platform/setlocale-collate.R` (C.UTF-8) and
+  `setlocale-collate-c.R` (`LC_ALL=C`) are recorded with GNU R 4.6.2. They
+  check sort and `icuGetCollate()` before, under and after `LC_COLLATE`
+  "C" and `LC_ALL` "C", R's UTF-8 switch, that a failed `LC_ALL` keeps the
+  collator while a failed `LC_COLLATE` resets it, and that the environment
+  (`LC_ALL=C`, `R_ICU_LOCALE=C`) is read again after a reset.
+- `tests/rt/platform/setlocale-en-us.R` covers a session started in
+  en_US.UTF-8, through the new `glibc-locpath` fixtures
+  (`scripts/locale-path.sh`, docs/verification.md "Locale fixtures").
+- `front_end::r_cmd_install_runs_in_an_en_us_session` runs `CMD INSTALL`
+  and `Sys.setlocale("LC_COLLATE", "C")` from that session. It fails with
+  the old rule.
+
+## Gap left for PR 2: native code sees the process's C locale
+
+robigo-rt never calls `setlocale(3)`, so the process locale stays "C"
+whatever the session's names are. Native code that calls the C library's
+locale-dependent functions therefore converts and classifies as ASCII. A
+scan of the 474 source tarballs in the package suite's snapshot
+(`src/` and `inst/include/`, for `mbstowcs`, `wcstombs`, `mbrtowc`,
+`MB_CUR_MAX`, `nl_langinfo`, `strcoll`, `wcscoll`, `isw*` and `tow*`)
+finds 17 that call them: BH, Cairo, Matrix, RSQLite, Rcpp, curl, fansi,
+httpuv, pak, rdtools, readxl, reticulate, rgl, sourcetools, stringi, tzdb
+and uuid.
+
+- Rcpp 1.1.2 `inst/include/Rcpp/internal/wrap.h:45` and `:51` turn a
+  `std::wstring` or `wchar_t` into a CHARSXP with `wcstombs`. Under the
+  C locale a non-ASCII wide character fails to convert.
+- Rcpp's own `test_wstring.R` (`inst/tinytest/cpp/wstring.cpp`) uses
+  ASCII-only strings (`L"foo"`, `L"bar"`), so it passes either way and
+  does not catch this.
+
+PR 2 (`track/g4-r1-process-locale`) sets the process's locale from the
+session's names. Until then a `Sys.setlocale` that the host honours but the
+rule above does not cover keeps its "not implemented" error, and a GNU R
+session's warning for a name the host lacks ("OS reports request to set
+locale to ... cannot be honored") is already matched.
+
+## Open item from #1242
+
+When a thread's home isolate is dropped while a second isolate on that
+thread lives, a signal that arrives between the second isolate's native
+calls finds no home. That does not happen today: outside tests there is
+one isolate per thread.
