@@ -2140,15 +2140,11 @@ pub(crate) fn drive_need(cx: &mut Cx, n: i32) -> RResult<Result<(), String>> {
         Some(crate::repl::stdin_fgetc(cx)?)
     } else if let Some((con_ptr, fgetc_fn, fgetc_int_fn)) = custom {
         let ours = our_fgetc(cx);
-        let call_f = if fgetc_fn.map(|f| f as usize) != ours && fgetc_fn.is_some() {
-            fgetc_fn.map(|f| f as *const c_void)
-        } else {
-            fgetc_int_fn.map(|f| f as *const c_void)
-        };
+        let call_f = if fgetc_fn.map(|f| f as usize) != ours && fgetc_fn.is_some() { fgetc_fn } else { fgetc_int_fn };
         if let Some(f) = call_f {
             // SAFETY: `f` is `int (*)(Rconnection)`.
             #[allow(unsafe_code)]
-            let w = match unsafe { cx.call_native6(f, [con_ptr as usize], 0, robigo_rtcore::Ret6::Word) }? {
+            let w = match unsafe { cx.call_c(f, [con_ptr as usize], 0) }? {
                 robigo_rtcore::Native6::Word(w) => w as c_int,
                 _ => unreachable!(),
             };

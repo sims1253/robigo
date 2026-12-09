@@ -1410,9 +1410,8 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
             }
             if !f.is_null() {
                 // SAFETY: GNU R's contract for R_init_<name>: `void f(DllInfo *)`,
-                // a word argument returning nothing (Ret6::Word reads a register
-                // the callee may leave anything in, and the value is dropped).
-                // GNU R calls it directly, with no context: a hidden record.
+                // a word argument returning nothing. GNU R calls it directly,
+                // with no context: a hidden record.
                 unsafe { cx.call_native6(f, [rec as usize], 0, robigo_rtcore::Ret6::Void) }?;
             }
         }

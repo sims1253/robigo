@@ -67,6 +67,10 @@ macro_rules! c_words {
 c_words!(usize, isize, i32, u32, i16, u16, i8, u8);
 // SAFETY: an object word is a pointer word on a 64-bit target (a 32-bit
 // one passes C's SEXP, a 32-bit pointer, instead).
+//
+// A bridge, for the callbacks typed with `Sexp` on main until CSexp stage 1
+// (G5 W4a) types them with `CSexp`: whichever of W4a and this change merges
+// second removes it, and CSexp is then the only object word here.
 #[cfg(target_pointer_width = "64")]
 unsafe impl CWord for Sexp {}
 
