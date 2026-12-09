@@ -159,11 +159,13 @@ class Layout(unittest.TestCase):
             seen["gc"] = env
             return None
 
-        def prep(cmd, env, roots, warmup=False, direct=False):
+        def prep(cmd, env, roots, budget, warmup=False, direct=False):
+            seen.setdefault("budgets", []).append(budget)
             seen["prep"] = (cmd, env["HOME_VAR"], list(roots), warmup, len(seen["memory"]))
             return ["prepared-file"]
 
-        def drop(prepared, roots):
+        def drop(prepared, roots, budget):
+            seen["budgets"].append(budget)
             seen.setdefault("drops", []).append((list(prepared), list(roots), len(seen["memory"])))
             return prepared
         with tempfile.TemporaryDirectory() as home, \
@@ -193,6 +195,11 @@ class Layout(unittest.TestCase):
             (["prepared-file"], [os.path.abspath(home)], len(anon) + 2),
         ])
         self.assertEqual([m for m in seen["memory"] if not m[0]], [(False, os.path.abspath(home), None)] * 3)
+        # one drop budget for the start's prepare and its re-drops (rss.py's
+        # DropBudget, a row), labelled with its binary
+        self.assertEqual(len(seen["budgets"]), 3)
+        self.assertTrue(all(b is seen["budgets"][0] for b in seen["budgets"]))
+        self.assertEqual(seen["budgets"][0].label, "bin")
         # _rss_roots maps ROBIGO_RT_CHECKOUT to <home>/.robigo and R_HOME to <home>
         self.assertEqual(su._rss_roots("ROBIGO_RT_CHECKOUT", "/tmp/h"), ["/tmp/h/.robigo"])
         self.assertEqual(su._rss_roots("R_HOME", "/tmp/r"), ["/tmp/r"])

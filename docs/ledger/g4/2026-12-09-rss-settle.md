@@ -58,17 +58,29 @@ a longer, bounded wait, and evidence from CI itself.
 
 - `settle()` keeps the ten drops 0.1 s apart (`DROP_TRIES`, `DROP_PAUSE`).
   While pages stay, it goes on dropping with the pause doubled each time,
-  at most `DROP_PAUSE_MAX` = 2 s, until `DROP_WAIT` = 30 s have passed since
-  the first drop. It records every check in a trail: time, then pages per
-  file.
+  at most `DROP_PAUSE_MAX` = 2 s. The longer wait comes out of a budget of
+  `DROP_WAIT` = 30 s per row (`DropBudget`): one measured program, that is
+  rss.py's `measure()` or one start of rt-startup.py, whatever its number of
+  drops. It records every check in a trail: time, then pages per file.
+- Since #1225 a cold row drops before every measured run, in rss.py and in
+  rt-startup.py's `_drop_rss`. A bound per drop would make a row of slow
+  drops take minutes without failing, and a perf-rt job time out with no
+  cause in its log. The caller holds the budget for the row and passes it to
+  each drop. It is not a module global: rt-startup.py runs many rows in one
+  process, and one row's slow drop must not eat the next row's time. A drop
+  that needs more than the row has left is refused. The refusal says how much
+  of the row's budget earlier drops had used. So the bound is what it was
+  before #1225: 30 s per program at most.
 - A refusal now says how many drops over how long. For each file it gives
   the mappers as before, plus `cache_detail()`: cachestat's dirty and
   writeback counts, and the 256 KiB ranges of the file that hold the pages.
   The trail follows. So the next refusal says whether the pages are dirty or
   under writeback, where in the binary they sit (the ELF header and notes, or
   text pages), and whether their number changes over 30 s.
-- A drop that emptied only during the longer wait prints an `rss.py: note:`
-  line with its trail. `perf.py rt-bars` shows rss.py's stderr only when
+- A row whose drops needed the longer wait prints one `rss.py: note:` line
+  at its end: how many drops did, the time they took in all, and the
+  slowest one's trail. It prints one line per row, not one per run, because
+  a log of identical notes hides the one that matters. `perf.py rt-bars` shows rss.py's stderr only when
   rss.py fails, so it now echoes these notes on success too. A passing run
   that needed the wait leaves the evidence in the log. A refusal keeps
   rss.py's own lines whole after the 3,000-character tail of its stderr.
@@ -80,14 +92,29 @@ ranges at 256 KiB, of 95838 KiB)", then the trail. Without the holder:
 churn.R 88,912 KiB, binarytrees.R 31,920 KiB, no note.
 
 Cost: nothing when the first drop empties the cache, which is the normal
-case. A refusal now takes 30 s instead of 1 s.
+case. A refusal now takes up to 30 s per row instead of 1 s.
+
+**Where the 30 s comes from: not from data.** No slow drop has been seen
+to empty. #1111's three cases (4, 10 and 25 pages of main's binary) were
+refused after the first ten drops, about 1 s. No run has yet shown how long
+such pages take to go, if they go at all. So `DROP_WAIT` is a bound, not a
+measurement. The row's note, with the slowest drop's trail, is the data that
+will set it. If the slowest drop seen takes 3 s, the constant comes down to
+fit it.
 
 ## Tests
 
 `scripts/test-rss.py`: the doubling pause and the bound, on a fake clock
 (`settle()`'s schedule and trail); the note after a slow drop and none
 after a quick one; the refusal's text with a real mapping, which now
-includes cache_detail and the trail. 38 tests on the host (3 overlay ones
+includes cache_detail and the trail. After the rebase onto #1225, on a fake
+clock: a row's second slow drop is refused by what is left, naming what the
+earlier drops used; a new row gets a whole budget; two slow drops make one
+note. Also: a cold run's slow drop is noted, a cold refusal carries the
+trail, a direct prepare (`inspect_exit` on a real pid) passes through the
+longer wait, and a drop without a budget gets one of its own. Mutations
+each fail them: a budget that ignores what was spent, a note per drop, and
+a budget shared across rows. 38 tests on the host (3 overlay ones
 skipped), and all 38 with `ROBIGO_TEST_OVERLAY=1` in `robigo-oracle:4.6.2`,
 as perf-rt runs them. `scripts/test-perf-rt-bars.py` passes.
 

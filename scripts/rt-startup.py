@@ -627,20 +627,20 @@ def _rss_roots(var, home):
     return [os.path.join(h, ".robigo")] if var == "ROBIGO_RT_CHECKOUT" else [h]
 
 
-def _prepare_rss(cmd, env, roots, warmup=False, direct=False):
+def _prepare_rss(cmd, env, roots, budget, warmup=False, direct=False):
     """Bring the program's own files to rss.py's verifiably cold (or warm-up)
     cache state before peak-RSS runs (#1105)."""
-    return _rss_module().prepare(cmd, env, roots, warmup=warmup, direct=direct)
+    return _rss_module().prepare(cmd, env, roots, warmup=warmup, direct=direct, budget=budget)
 
 
-def _drop_rss(prepared, roots):
+def _drop_rss(prepared, roots, budget):
     """Re-drop and verify the program's own files (plus any transient cached
     root files) empty before each subsequent cold peak-RSS run (#1105)."""
     mod = _rss_module()
     extra = mod.cached_under_roots(roots)
     if extra:
         prepared = sorted(set(prepared) | extra)
-    mod.drop_and_verify(prepared)
+    mod.drop_and_verify(prepared, budget)
     return prepared
 
 
@@ -687,12 +687,15 @@ def measure(cmd, env, runs, valgrind, var, home):
     anon_shifts = {str(n): run(shifted(n), True) for n in homes}
     rss_env = dict(env, **{var: os.path.abspath(home)})
     roots = _rss_roots(var, home)
-    prepared = _prepare_rss(cmd, rss_env, roots, warmup=False, direct=(var == "R_HOME"))
+    # one drop budget for this start's drops (rss.py's DropBudget: a row)
+    budget = _rss_module().DropBudget(cmd[0])
+    prepared = _prepare_rss(cmd, rss_env, roots, budget, warmup=False, direct=(var == "R_HOME"))
     rss = []
     for i in range(runs):
         if i > 0:
-            prepared = _drop_rss(prepared, roots)
+            prepared = _drop_rss(prepared, roots, budget)
         rss.append(run(rss_env, False))
+    budget.report()
     # memory as allocation: one run at the first shift (the figure moves
     # across shifts only by the home path's own strings, so both binaries
     # are held to the same one), and robigo-heap's own peak where the
