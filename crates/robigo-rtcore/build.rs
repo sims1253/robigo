@@ -14,6 +14,11 @@ fn main() {
         panic!("robigo-rtcore: DEP_ROBIGO_HEAP_INCLUDE: {e} (robigo-heap's `links` key and its `cargo:include` line set it)")
     });
     println!("cargo:rerun-if-changed={layout}/robigo_layout.h");
+    // A WebAssembly target runs no C (robigo-heap's build.rs): the context
+    // records' C view and the C API's helpers exist only for C code.
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("wasm") {
+        return;
+    }
     cc::Build::new()
         .file("src/context.c")
         .file("src/capi.c")

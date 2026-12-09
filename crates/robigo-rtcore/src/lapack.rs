@@ -399,6 +399,9 @@ struct SystemLapack {
     ilaver_addr: usize,
 }
 
+/// The platform's LAPACK: the one seam between the routines below and where
+/// they come from. Native: the system library, opened with `dlopen`.
+#[cfg(not(target_family = "wasm"))]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     const NAMES: [&[u8]; 3] = [b"liblapack.so.3\0", b"liblapack.so\0", b"libRlapack.so\0"];
     let mut handle = std::ptr::null_mut();
@@ -461,6 +464,14 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
             ilaver_addr,
         })
     }
+}
+
+/// WebAssembly loads no library: every routine raises robigo's
+/// not-implemented error (a LAPACK compiled into the module would load
+/// here).
+#[cfg(target_family = "wasm")]
+fn load_system_lapack() -> Result<SystemLapack, &'static str> {
+    Err("robigo: 'LAPACK' is not implemented yet")
 }
 
 fn lib() -> Result<&'static SystemLapack, &'static str> {
@@ -592,6 +603,7 @@ pub fn library_path() -> Result<String, &'static str> {
     }
     // SAFETY: `addr` is a live function pointer from `dlsym`; `dladdr` writes
     // into `info` and `realpath` writes at most `PATH_MAX + 1` bytes into `buf`.
+    #[cfg(not(target_family = "wasm"))]
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null() {
