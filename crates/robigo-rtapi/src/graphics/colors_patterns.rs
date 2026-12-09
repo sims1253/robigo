@@ -89,7 +89,7 @@ fn check_pattern_type(cx: &mut Cx, pattern: Root<'_>, want: c_int, msg: &str) ->
     Ok(())
 }
 
-/// Call `ptr_rgb_par3(x, i, bg)` via `call_native6`.
+/// Call `ptr_rgb_par3(x, i, bg)` via `Cx::call_c`.
 pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResult<c_uint> {
     let Some(f) = graphics_state(cx).ptr_rgb_par3.get() else {
         return Err(cx.error("package grDevices must be loaded"));
@@ -102,7 +102,7 @@ pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResu
     }
 }
 
-/// Call `ptr_col2name(col)` via `call_native6`.
+/// Call `ptr_col2name(col)` via `Cx::call_c`.
 pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> {
     let Some(f) = graphics_state(cx).ptr_col2name.get() else {
         return Err(cx.error("package grDevices must be loaded"));
@@ -115,7 +115,7 @@ pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> 
     }
 }
 
-/// Call `ptr_str2col(s)` via `call_native6`.
+/// Call `ptr_str2col(s)` via `Cx::call_c`.
 pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
     let Some(f) = graphics_state(cx).ptr_str2col.get() else {
         return Err(cx.error("package grDevices must be loaded"));
