@@ -104,7 +104,7 @@ def package_ratchets():
     return [
         ("packages", os.path.join(PACKAGES, "passing-rt"), none, package_block_exists),
         ("packages smoke", os.path.join(PACKAGES, "smoke", "passing-rt"), none, smoke_case_exists),
-        # (scripts/package-suite.py's passing_dir("own"); empty until #488 runs the group again)
+        # (scripts/package-suite.py's passing_dir("own"), which the nightly's markers PR fills, #488)
         ("own packages", os.path.join(PACKAGES, "own-passing-rt"), none, own_block_exists),
         # (exists None: counted, never validated, and not in the total)
         ("packages (historical 4.5.0)", os.path.join(PACKAGES, "passing"), none, None),
