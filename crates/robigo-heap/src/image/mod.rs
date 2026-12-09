@@ -43,9 +43,19 @@ pub use format::{BODY_ALIGN, HEADER_LEN};
 /// The address range an image is written for, unless the writer names
 /// another: 64 KiB-aligned, far from where Linux puts the heap, the stack,
 /// `mmap`s and a PIE binary (x86-64's 47-bit user space).
+#[cfg(target_pointer_width = "64")]
 pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
 /// The range's length: an image whose body is larger is refused.
+#[cfg(target_pointer_width = "64")]
 pub const DEFAULT_SPAN: usize = 1 << 32;
+/// (A 32-bit target: a link address its words can hold. WebAssembly maps
+/// no image, so every load there is a miss and the range is only the
+/// writer's numbering.)
+#[cfg(target_pointer_width = "32")]
+pub const DEFAULT_BASE: usize = 0x8000_0000;
+/// (A 32-bit target: see [`DEFAULT_BASE`].)
+#[cfg(target_pointer_width = "32")]
+pub const DEFAULT_SPAN: usize = 1 << 30;
 
 /// What an image is written for and checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +155,9 @@ pub enum Miss {
     Map(i32),
     /// The moving collector is on: it cannot run with an image.
     Mover,
+    /// This target maps no files (WebAssembly: WASI has no `mmap`), so no
+    /// image file is loaded there; [`load_bytes`] still is.
+    NoMappedImages,
     /// The image has frozen objects and the freeze is off
     /// (`ROBIGO_GC_FREEZE=0`).
     FreezeOff,
@@ -164,6 +177,7 @@ impl std::fmt::Display for Miss {
             Miss::Table(why) => write!(f, "the tables are damaged: {why}"),
             Miss::Map(e) => write!(f, "cannot map the image ({})", std::io::Error::from_raw_os_error(*e)),
             Miss::Mover => write!(f, "the moving collector (ROBIGO_GC_MOVE) does not run with an image"),
+            Miss::NoMappedImages => write!(f, "this target (WebAssembly) has no mapped heap images"),
             Miss::FreezeOff => write!(f, "the image is of a frozen heap and the freeze is off (ROBIGO_GC_FREEZE=0)"),
         }
     }
@@ -201,18 +215,22 @@ pub struct Loaded {
 
 /// Write `bytes` to `path` as a new file: a temporary file in the same
 /// directory, then a rename, so a mapping of the old file never sees it
-/// change and a reader never sees half of it. Mode 0600.
+/// change and a reader never sees half of it. Mode 0600 (WASI has no
+/// permission bits: the host's default there).
 pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let name = path.file_name().ok_or_else(|| std::io::Error::other("robigo: an image path names no file"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    tmp_name.push(format!(".{}.tmp", crate::os::temp_tag()));
     let tmp = dir.join(tmp_name);
     let r = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -234,7 +252,9 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// and installs the tables and the unhashed body as a heap. The file is not
 /// truncated or rewritten in place while the returned heap lives (`publish`
 /// never does either).
-#[cfg(not(miri))]
+///
+/// WebAssembly maps no files: there it is always [`Miss::NoMappedImages`].
+#[cfg(not(any(target_family = "wasm", miri)))]
 pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
     use std::os::unix::fs::FileExt;
     let io = |e: std::io::Error| Miss::Io(e.raw_os_error().unwrap_or(0));
@@ -257,6 +277,15 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     let (mapping, fixed) = map::Mapping::file(f.as_raw_fd(), h.body_off, h.body_len as usize, h.link_base as usize)?;
     // SAFETY: the mapping holds the body the checked tables describe.
     unsafe { crate::gc::image::install(tables, mapping, fixed) }
+}
+
+/// See the native [`load`]: this target maps no files.
+///
+/// # Safety
+/// None needed here (nothing is read); kept `unsafe` as the native one is.
+#[cfg(target_family = "wasm")]
+pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss> {
+    Err(Miss::NoMappedImages)
 }
 
 /// [`load`] from the image's bytes in memory: the body is copied into
@@ -325,3 +354,16 @@ pub fn checked_ranges(bytes: &[u8]) -> Option<(usize, usize, usize)> {
 }
 
 pub use crate::gc::image::{GraphDigest, graph_digest};
+
+#[cfg(all(test, target_family = "wasm"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_load_is_a_miss_on_webassembly() {
+        let spec = Spec::new([0; 32], [0; 16]);
+        // SAFETY: nothing is read.
+        let r = unsafe { load(std::path::Path::new("absent.img"), &spec) };
+        assert_eq!(r.err(), Some(Miss::NoMappedImages));
+    }
+}

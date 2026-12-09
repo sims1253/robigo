@@ -396,14 +396,22 @@ pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
 /// Store `v`, an address, in the body's word `p` as a pointer: the same
 /// bits, and under Miri the provenance of the allocation it points into
 /// (one the loader exposed: the body, the process's objects), so that the
-/// heap's pointer reads of the word are valid there too.
+/// heap's pointer reads of the word are valid there too. The whole 64-bit
+/// word ([`crate::put_ptr_word`], D1): on a 32-bit target the address and a
+/// zero high half. A value no address of this target can be (only a
+/// damaged body's, on a 32-bit target) is stored as the bits it is.
 ///
 /// # Safety
 /// `p` is a writable, aligned word.
 #[inline(always)]
 unsafe fn put_word(p: *mut u64, v: u64) {
     // SAFETY: the caller's.
-    unsafe { *(p as *mut *mut u8) = std::ptr::with_exposed_provenance_mut(v as usize) }
+    unsafe {
+        match usize::try_from(v) {
+            Ok(a) => crate::put_ptr_word(p.cast(), std::ptr::with_exposed_provenance_mut(a)),
+            Err(_) => *p = v,
+        }
+    }
 }
 
 /// Rewrite each word that `bitmap` names (little-endian u64 words, a bit a
@@ -923,7 +931,7 @@ impl Core {
         if spec.base == 0
             || !spec.base.is_multiple_of(BLOCK)
             || !spec.span.is_multiple_of(BLOCK)
-            || spec.base.checked_add(spec.span).is_none_or(|e| e > 1 << 47)
+            || spec.base.checked_add(spec.span).is_none_or(|e| e as u64 > 1 << 47)
         {
             return Err(Refusal::BadRange);
         }
@@ -1108,7 +1116,7 @@ impl Core {
             for (k, offs) in SHARED_WORDS.iter().enumerate() {
                 let o = crate::shared::OFFSETS[k];
                 for &f in *offs {
-                    set(o + f, to(Sexp((w.shared_base + o) as *mut u8).sexp_at(f)), &mut bitmap);
+                    set(o + f, to(Sexp::of((w.shared_base + o) as *mut u8).sexp_at(f)), &mut bitmap);
                 }
             }
             // symbols and their names
@@ -1170,10 +1178,16 @@ impl Core {
                     bump_next: (members.len() * SIZES[*ci] / GRANULE) as u32,
                     granules: BLOCK_GRANULES,
                     freelist: std::ptr::null_mut(),
+                    #[cfg(target_pointer_width = "32")]
+                    freelist_hi: 0,
                     chunk_base: std::ptr::null_mut(),
+                    #[cfg(target_pointer_width = "32")]
+                    chunk_base_hi: 0,
                     marked: 0,
                     immortals: 0,
                     remembered: std::ptr::null_mut(),
+                    #[cfg(target_pointer_width = "32")]
+                    remembered_hi: 0,
                     boot_bump: 0,
                     cells: 0,
                     starts: [0; START_WORDS],
@@ -1505,8 +1519,11 @@ mod tests {
         }
     }
 
-    fn spec(base: usize) -> Spec {
-        Spec { base, span: 1 << 28, build_id: [9; 32], key: [5; 16] }
+    /// A range for test `n`: `n` TiB on a 64-bit target, `n` x 16 MiB on
+    /// a 32-bit one, 256 MiB long.
+    fn spec(n: usize) -> Spec {
+        let shift = if cfg!(target_pointer_width = "64") { 40 } else { 24 };
+        Spec { base: n << shift, span: 1 << 28, build_id: [9; 32], key: [5; 16] }
     }
 
     /// A small graph: (symbol, integer vector with names, string vector),
@@ -1553,9 +1570,9 @@ mod tests {
         // SAFETY: the roots are live objects of `c`.
         let before = unsafe { graph_digest(&c, &roots) };
         // SAFETY: outside a collection; the roots are live.
-        let bytes = unsafe { c.write_image(&mut Roots(roots.clone()), &spec(0x3e00_0000_0000)) }.unwrap();
+        let bytes = unsafe { c.write_image(&mut Roots(roots.clone()), &spec(0x3e)) }.unwrap();
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-        let l = unsafe { load_bytes(&bytes, &spec(0x3e00_0000_0000)) }.unwrap();
+        let l = unsafe { load_bytes(&bytes, &spec(0x3e)) }.unwrap();
         assert!(!l.report.fixed);
         assert!(l.report.words_rewritten > 0);
         // SAFETY: the loaded roots are live objects of the loaded heap.
@@ -1582,7 +1599,7 @@ mod tests {
         }
         let roots = graph(&mut c);
         // SAFETY: as above.
-        let bytes = unsafe { c.write_image(&mut Roots(roots), &spec(0x3f00_0000_0000)) }.unwrap();
+        let bytes = unsafe { c.write_image(&mut Roots(roots), &spec(0x3f)) }.unwrap();
         let (hl, toff, tlen) = crate::image::checked_ranges(&bytes).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         for k in 0..64u32 {
@@ -1593,15 +1610,15 @@ mod tests {
             let at = if k.is_multiple_of(2) { seed as usize % hl } else { toff + seed as usize % tlen };
             b[at] ^= 1 << (seed >> 61);
             // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-            assert!(unsafe { load_bytes(&b, &spec(0x3f00_0000_0000)) }.is_err(), "byte {at} flipped");
+            assert!(unsafe { load_bytes(&b, &spec(0x3f)) }.is_err(), "byte {at} flipped");
         }
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
-        assert!(unsafe { load_bytes(&bytes[..bytes.len() - 1], &spec(0x3f00_0000_0000)) }.is_err());
-        let mut other = spec(0x3f00_0000_0000);
+        assert!(unsafe { load_bytes(&bytes[..bytes.len() - 1], &spec(0x3f)) }.is_err());
+        let mut other = spec(0x3f);
         other.key[0] ^= 1;
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
         assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Checksum));
-        other = spec(0x3f00_0000_0000);
+        other = spec(0x3f);
         other.build_id[3] ^= 1;
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
         assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Build));
@@ -1624,7 +1641,7 @@ mod tests {
         };
         // SAFETY: as above.
         unsafe {
-            let at = spec(0x3d00_0000_0000);
+            let at = spec(0x3d);
             assert_eq!(c.write_image(&mut Roots(vec![e]), &at).err(), Some(Refusal::ExternalPointer));
             assert_eq!(c.write_image(&mut Roots(vec![w]), &at).err(), Some(Refusal::WeakReference));
             let mut bad = at.clone();
