@@ -151,10 +151,11 @@ class Propose(unittest.TestCase):
         self.assertLess(fake.calls.index(readme), fake.calls.index(commit))
         self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
 
-    def test_a_carried_marker_whose_block_main_no_longer_records_is_dropped(self):
-        # (Fable r1: it would fail ratchet.py check, which readme-claims runs)
+    def stale_night(self, index):
+        """A night whose open pull request #7 carries `gone`, a marker of a
+        block main no longer records, and `kept`; the checkout holds `index`."""
         gone, kept = M + "a/f/old.pass", M + "a/f/1.pass"
-        fake = Fake(main=set(), index={M + "a/f/2.pass"}, bot={gone, kept}, open_pr=("7",))
+        fake = Fake(main=set(), index=index, bot={gone, kept}, open_pr=("7",))
         removed = []
         real = fake.__call__
 
@@ -163,16 +164,40 @@ class Propose(unittest.TestCase):
             if argv[:2] == ["git", "ls-files"]:
                 out = (0, "".join(f"{x}\n" for x in sorted(fake.index - set(removed))), "")
             return out
-        with mock.patch.object(pm, "recorded", lambda p: p != gone), \
-                mock.patch("os.path.exists", lambda p: p == gone), mock.patch("os.remove", removed.append), \
+        with mock.patch.object(pm, "recorded", lambda p: p not in (gone, kept) or p == kept and self.kept), \
+                mock.patch("os.path.exists", lambda p: p in (gone, kept)), mock.patch("os.remove", removed.append), \
                 mock.patch("os.path.isdir", lambda p: p in pm.MARKERS):
             said = []
             got = pm.propose("o/r", "c" * 40, "https://run", "ghs_job", run=run, say=said.append)
+        return got, said, removed, fake, gone, kept
+
+    kept = True
+
+    def test_a_carried_marker_whose_block_main_no_longer_records_is_dropped(self):
+        # (Fable r1: it would fail ratchet.py check, which readme-claims runs)
+        got, said, removed, fake, gone, _ = self.stale_night({M + "a/f/2.pass"})
         self.assertEqual(removed, [gone])
         self.assertEqual(got, "updated")
         self.assertTrue(any(s.startswith("dropped 1 proposed marker(s) whose block main no longer records") for s in said))
         commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
         self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
+
+    def test_a_dropped_marker_is_pushed_on_a_night_with_nothing_new(self):
+        # (Fable r2: the drop alone is a change; without the push the pull
+        # request keeps the marker and its failing check every night)
+        got, _, removed, fake, gone, _ = self.stale_night(set())
+        self.assertEqual((got, removed), ("updated", [gone]))
+        commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
+        self.assertIn("1 ratchet markers (0 new)", commit[commit.index("-m") + 1])
+        self.assertTrue(fake.did("git", "push"))
+
+    def test_a_pull_request_whose_markers_are_all_stale_is_closed(self):
+        self.kept = False
+        got, _, removed, fake, gone, kept = self.stale_night(set())
+        self.assertEqual((got, sorted(removed)), ("closed", sorted([gone, kept])))
+        close, = fake.did("gh", "pr", "close")
+        self.assertEqual(close[3:6], ["7", "--repo", "o/r"])
+        self.assertFalse(fake.did("git", "push") or fake.did("git", "commit"))
 
     def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
         fake = Fake(main=set(), index={M + "a/1.pass"}, bot={M + "a/1.pass"}, open_pr=("7",))

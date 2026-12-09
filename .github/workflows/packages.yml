@@ -152,8 +152,10 @@ jobs:
     # runner class is unmeasured, the 109 that do not build today are the
     # expensive tail (compiled Stan and Eigen dependencies, minutes each),
     # and the time grows with every fix that builds more of them; a timeout
-    # loses the night's store save. The first three nightlies on main set
-    # it by the rule from the slowest (the step's summary gives the time).
+    # loses the night's store save. It does not cover hung installs: each
+    # may take pkglib's install limit (3,600 s) on one of the 4 jobs, so
+    # five of them outlast it. The first three nightlies on main set it by
+    # the rule from the slowest (the step's summary gives the time).
     timeout-minutes: 120
     outputs:
       saved: ${{ steps.save.outputs.saved }}

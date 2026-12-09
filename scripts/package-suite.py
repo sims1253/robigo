@@ -234,10 +234,11 @@ def in_oracle():
         # (a checkout's build: its R_HOME is that checkout's .robigo/rt-home-db,
         # the path built into it)
         extra.add(os.path.dirname(bindir))
-    # where --out writes, so the result outlives the container
+    # where --out and --own-out write, so the results outlive the container
     for i, arg in enumerate(sys.argv):
-        out = arg.split("=", 1)[1] if arg.startswith("--out=") else \
-            sys.argv[i + 1] if arg == "--out" and i + 1 < len(sys.argv) else None
+        flag = next((f for f in ("--out", "--own-out") if arg == f or arg.startswith(f + "=")), None)
+        out = None if flag is None else arg.split("=", 1)[1] if "=" in arg else \
+            sys.argv[i + 1] if i + 1 < len(sys.argv) else None
         if out:
             d = os.path.dirname(os.path.abspath(out))
             os.makedirs(d, exist_ok=True)
@@ -1665,9 +1666,14 @@ def cmd_install(a):
     loads every one of them. `--union` is the nightly's (#488): one fresh
     build over the suite's and the own group's pins, then each group's
     library from the store."""
-    in_oracle()
     if getattr(a, "union", False):
+        given = [f for f, v in (("--own", a.own), ("--sweep", a.sweep), ("--fresh", a.fresh),
+                                ("package names", a.packages)) if v]
+        if given:
+            die(f"install --union builds both groups whole and fresh: {', '.join(given)} do not go with it")
+        in_oracle()
         return install_union(a)
+    in_oracle()
     group = "sweep" if a.sweep else group_of(a)
     lock, snap, pinned = read_lock(group)
     lib = library(group, a.engine, pinned)
@@ -1727,19 +1733,22 @@ def install_union(a):
     Not two fresh builds, one per group: an entry's key names its
     dependencies' generations, so the second build's new generation of a
     package both pin re-keys every package of the first group built on it,
-    and prune then drops them (test-package-suite.py's UnionBuild shows it).
+    and prune then drops them (test-pkglib.py's UnionBuild shows it).
 
     The own group cannot cost the suite its night: when its pins cannot be
-    read (a commit gone, a tree that does not hash as pinned, a package
-    pinned unlike the suite), the build is the suite's alone and says why;
-    the own entry of `measure` then fails on its own."""
+    read (a commit gone, a tree that does not hash as pinned, a malformed
+    row, a package pinned unlike the suite), the build is the suite's alone
+    and says why. The own entry of `measure` reads the same pins and fails
+    on all but the last; that one cannot reach main, where the unit tests
+    hold both locks' rows alike (OwnPinsAgree in test-package-suite.py)."""
     eng = engine(a.engine)
     lock, snap, cran = read_lock("cran")
     try:
         own_lock, own_snap, own = read_lock("own")
         both = union_pins(cran, own)
-    except SystemExit as e:
-        print(f"::error::own: not built tonight: {e.code}", flush=True)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the suite's night is built regardless
+        why = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        print(f"::error::own: not built tonight: {why}", flush=True)
         own, both = None, cran
     union = pkglib.Library(eng, both, CACHE)
     union.build(None, jobs=jobs(), fresh=True)
@@ -1756,9 +1765,10 @@ def install_union(a):
             report_install(olib, None, a.own_out, "own-package-install", own_lock, own_snap, a.engine, say)
         except (Exception, SystemExit) as e:  # noqa: BLE001 - the suite's night is saved regardless
             print(f"::error::own: its library failed after the union build: {type(e).__name__}: {e}", flush=True)
-    # (the union's view is a build's scratch: the store holds what it built)
-    import shutil
-    shutil.rmtree(union.path, ignore_errors=True)
+    # (the union's view is a build's scratch: the store holds what it built;
+    # without the own group it is the suite's library, just reported on)
+    if own is not None:
+        shutil.rmtree(union.path, ignore_errors=True)
 
 
 def sweep_list(index, top):

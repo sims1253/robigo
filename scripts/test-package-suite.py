@@ -11,6 +11,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -1021,7 +1022,9 @@ class OwnRun(unittest.TestCase):
 
     def union(self, own_fails=None, own_pins=None, report=None):
         """install_union with fakes: (builds as (pins, fresh), reports as
-        (kind, out), printed lines)."""
+        (kind, out), printed lines); `own_fails` a message (SystemExit) or an
+        exception the own pins' read raises. `self.removed`: the views it
+        deleted."""
         pin = lambda n, v="1": suite.pkglib.Pin(n, v, None, "s" * 64)
         cran = {"L": pin("L"), "S": pin("S")}
         own = own_pins or {"L": pin("L"), "O": pin("O")}
@@ -1036,13 +1039,15 @@ class OwnRun(unittest.TestCase):
 
         def read_lock(group="cran"):
             if group == "own" and own_fails:
-                raise SystemExit(own_fails)
+                raise own_fails if isinstance(own_fails, BaseException) else SystemExit(own_fails)
             return f"lock-{group}", f"snap-{group}", cran if group == "cran" else own
         stubs = {"engine": lambda name: None, "read_lock": read_lock, "jobs": lambda: 4,
                  "library": lambda group, eng, pins: Lib(None, pins, None),
                  "canary_library": lambda *a, **k: None,
                  "report_install": report or (lambda lib, names, out, kind, *a, **k: reports.append((kind, out)))}
+        self.removed = []
         with mock.patch.multiple(suite, **stubs), mock.patch.object(suite.pkglib, "Library", Lib), \
+                mock.patch.object(suite.shutil, "rmtree", lambda p, **k: self.removed.append(p)), \
                 mock.patch("builtins.print", lambda *a, **k: printed.append(a[0])):
             suite.install_union(argparse.Namespace(engine="robigo", out="c.json", own_out="o.json"))
         return builds, reports, printed
@@ -1057,6 +1062,32 @@ class OwnRun(unittest.TestCase):
         self.assertEqual(builds, [(["L", "S"], True), (["L", "S"], False)])
         self.assertEqual(reports, [("package-install", "c.json")])
         self.assertIn("::error::own: not built tonight: own-pins.tsv does not pin dag", printed)
+        # (the union's view is then the suite's library: it stays)
+        self.assertEqual(self.removed, [])
+
+    def test_any_failure_to_read_the_own_pins_costs_the_suite_nothing(self):
+        # (Fable r2: a git call, a missing file, a malformed row)
+        for err in (subprocess.CalledProcessError(128, ["git", "fetch"]), FileNotFoundError("own-rv.lock"),
+                    ValueError("not enough values to unpack")):
+            builds, reports, printed = self.union(own_fails=err)
+            self.assertEqual(builds, [(["L", "S"], True), (["L", "S"], False)], err)
+            self.assertEqual(reports, [("package-install", "c.json")])
+            self.assertTrue(any(p.startswith(f"::error::own: not built tonight: {type(err).__name__}: ")
+                                for p in printed), printed)
+
+    def test_the_union_view_is_removed_after_both_groups_are_reported(self):
+        self.union()
+        self.assertEqual(self.removed, ["/nowhere"])
+
+    def test_union_refuses_what_it_does_not_build(self):
+        base = dict(engine="robigo", out="c.json", own_out="o.json", union=True, own=False, sweep=False,
+                    fresh=False, packages=[])
+        for extra, named in (({"own": True}, "--own"), ({"sweep": True}, "--sweep"), ({"fresh": True}, "--fresh"),
+                             ({"packages": ["rlang"]}, "package names")):
+            with mock.patch.object(suite, "in_oracle", lambda: self.fail("checked after the oracle")), \
+                    self.assertRaises(SystemExit) as done:
+                suite.cmd_install(argparse.Namespace(**dict(base, **extra)))
+            self.assertIn(f"{named} do not go with it", str(done.exception.code))
 
     def test_an_own_view_that_fails_after_the_union_build_still_ends_well(self):
         # (the step goes on to the save: the suite's night is kept)
@@ -1317,6 +1348,43 @@ class AbsorbWholeRun(unittest.TestCase):
             self.absorb([self.shard(1), self.shard(2)], commit=None)
         with self.assertRaises(SystemExit):
             self.absorb([self.shard(1), self.shard(2)], library=None)
+
+
+class InOracle(unittest.TestCase):
+    """in_oracle's container mounts where the results are written."""
+
+    def mounts(self, argv):
+        got = []
+        env = {k: v for k, v in os.environ.items() if k != "ROBIGO_PKG_ORACLE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(suite, "suite_image", lambda: "img"), \
+                mock.patch.object(suite.shutil, "which", lambda n: "/usr/bin/" + n if n == "docker" else None), \
+                mock.patch.object(suite.os, "makedirs", lambda *a, **k: None), \
+                mock.patch.object(suite.os.path, "isdir", lambda p: True), \
+                mock.patch.object(suite.sys, "argv", ["package-suite.py", *argv]), \
+                mock.patch.object(suite.os, "execvp", lambda f, cmd: got.extend(cmd)):
+            suite.in_oracle()
+        return {got[i + 1] for i, x in enumerate(got) if x == "-v"}
+
+    def test_both_reports_of_a_union_build_outlive_the_container(self):
+        # (Fable r2: --own-out outside --out's directory lost the own report)
+        got = self.mounts(["install", "--union", "--out", "/elsewhere/a/c.json", "--own-out=/elsewhere/b/o.json"])
+        self.assertIn("/elsewhere/a:/elsewhere/a", got)
+        self.assertIn("/elsewhere/b:/elsewhere/b", got)
+
+
+class OwnPinsAgree(unittest.TestCase):
+    """The checked-in locks: every package both groups pin is pinned alike,
+    or the nightly's union build leaves the own group out (install_union).
+    A snapshot moves both (tests/packages/README.md)."""
+
+    def test_the_shared_packages_have_the_same_source_rows(self):
+        if not os.path.exists(suite.OWN_SOURCES):
+            self.skipTest("no own group at this commit")
+        cran, own = suite.sources(suite.SOURCES), suite.sources(suite.OWN_SOURCES)
+        shared = sorted(set(cran) & set(own))
+        self.assertTrue(shared)
+        self.assertEqual({n: own[n] for n in shared}, {n: cran[n] for n in shared},
+                         "rv.lock and own-rv.lock pin these differently: lock both against one snapshot")
 
 
 class WorkflowStep:
