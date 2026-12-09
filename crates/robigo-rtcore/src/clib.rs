@@ -2830,6 +2830,16 @@ mod tests {
         assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, before);
     }
 
+    /// WASI takes `normalize_codeset`'s non-macOS arm (no `MB_CUR_MAX`
+    /// probe): wasi-libc's (musl's) `nl_langinfo_l(CODESET)` is never empty,
+    /// "UTF-8" or "ASCII", so the macOS fallback has nothing to decide there.
+    #[test]
+    #[cfg(target_os = "wasi")]
+    fn the_wasi_codeset_is_never_empty() {
+        let cs = super::env_locale().codeset;
+        assert!(matches!(&cs[..], b"UTF-8" | b"ASCII"), "{:?}", String::from_utf8_lossy(&cs));
+    }
+
     #[test]
     fn normalize_codeset_macos_utf8_fallback() {
         assert_eq!(super::normalize_codeset(Vec::new(), Some(4)), b"UTF-8");
