@@ -181,11 +181,34 @@ Each port follows GNU R's source:
     the 474 writes the start. JRI cannot link today (its hooks are left
     undefined above), so take this up with embedding.
 
+    **Gap: `R_CStackDir` written by native code.** The words' direction
+    is fixed at 1, the direction robigo's stacks grow on every target it
+    builds for. GNU R sets it once, at startup (`R_CStackDir` in
+    `unix/system.c`); a package that writes it would change GNU R's check
+    and not robigo's. No package in the 474 writes it (rJava reads it).
+
+    **Gap: a GNU IFUNC resolver run by `dlsym`.** On ELF, `dlsym` for an
+    indirect function runs its resolver, which is a package's code; R's
+    symbol lookup (`R_dlsym`, dynamic lookup only) does not read the words
+    back after it. A resolver that sets `R_CStackLimit` would be seen at the
+    next native call's return instead.
+
+    **Not covered: package code of two isolates at once.** The words are
+    the process's: C code of a second isolate, on its own thread, that
+    stores to `R_CStackLimit` while the holder reads it is a data race in
+    C's model, as it would be with two threads in one GNU R. GNU R runs
+    package code on one thread; robigo's second isolates are not yet given
+    packages that touch the words. This is part of the multi-isolate
+    follow-up named in the PR.
+
     The capi case `cstack_sync` lowers the limit from C and recurses to
     GNU R's C stack error after each way native code reaches R: a `.Call`'s
     return, `Rf_eval`, `R_ToplevelExec`, an ALTREP method's return, and a
     shared object's initializer and finalizer (`dyn.load`, `dyn.unload`).
-    Its `Rf_eval` row also shows the depth: the same recursion through
+    Case (a) also checks that the error's raise of the limit is undone
+    when it unwinds, in `Cstack_info()` and in the word C reads, and the
+    case prints the same lines when the stack has no limit (a stack over
+    100 MB, as GNU R treats it). Its `Rf_eval` row also shows the depth: the same recursion through
     `Rf_eval` stops at fewer frames after the write than before it. Without
     the read in `enter_raw`, its `Rf_eval` and `R_ToplevelExec` rows fail.
 
