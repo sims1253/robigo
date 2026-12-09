@@ -377,6 +377,9 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     .unwrap();
     let run_in = |var: &str, args: &[&str]| {
         let mut cmd = front_end(&[(var, std::ffi::OsStr::new("en_US.UTF-8")), ("LOCPATH", locpath.as_os_str())]);
+        // (what it tests is the locale and the front end, not the collector:
+        // an INSTALL under the gctorture step's modes runs for an hour)
+        db_tree::without_modes(&mut cmd);
         for v in ["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_TIME", "LC_MONETARY", "LC_MESSAGES", "R_ICU_LOCALE"] {
             if v != var {
                 cmd.env_remove(v);
@@ -423,7 +426,7 @@ fn r_cmd_install_runs_in_an_en_us_session() {
 /// startup, then a reset), whose ICU collator robigo does not have.
 #[test]
 fn sort_vector_raises_a_collation_refusal() {
-    let out = front_end(&[("LC_ALL", "C.UTF-8")])
+    let out = db_tree::without_modes(&mut front_end(&[("LC_ALL", "C.UTF-8")]))
         .args([
             "--vanilla",
             "-e",
@@ -447,7 +450,7 @@ fn sort_vector_raises_a_collation_refusal() {
 /// failing pairs only made Rust's `sort_by` panic (not a total order).
 #[test]
 fn sort_vector_stops_at_the_first_refusal() {
-    let out = front_end(&[("LC_ALL", "C.UTF-8")])
+    let out = db_tree::without_modes(&mut front_end(&[("LC_ALL", "C.UTF-8")]))
         .args([
             "--vanilla",
             "-e",
@@ -483,7 +486,7 @@ fn icu_none_collates_with_strcoll() {
         eprintln!("SKIPPED icu_none_collates_with_strcoll: this machine has no en_US.UTF-8 locale data");
         return;
     }
-    let out = front_end(&[("LC_ALL", "en_US.UTF-8")])
+    let out = db_tree::without_modes(&mut front_end(&[("LC_ALL", "en_US.UTF-8")]))
         .env_remove("LOCPATH")
         .args([
             "--vanilla",
