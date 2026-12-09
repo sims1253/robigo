@@ -1924,6 +1924,7 @@ impl OwnedIsolate {
         let cx: &Cx = &self.cx;
         let g = cx.cglobals_ptr();
         let cg = crate::capi::set_current(g);
+        let was_home = crate::capi::is_home(cg);
         let iso = cx.iso();
         assert!(iso.active.get(), "robigo: a suspended capability handed to the host");
         let frame = iso.frame();
@@ -1934,7 +1935,7 @@ impl OwnedIsolate {
         let old = core.set_scan_top(top);
         assert_eq!(old, 0, "robigo: the host's C segment opened inside another");
         iso.active.set(false);
-        Hosted { frame, cg, g, _thread: std::marker::PhantomData }
+        Hosted { frame, cg, was_home, g, _thread: std::marker::PhantomData }
     }
 
     /// Take the isolate back from the host ([`OwnedIsolate::enter_host`]):
@@ -1951,7 +1952,7 @@ impl OwnedIsolate {
         // SAFETY: no capability runs, so no other reference into the core.
         unsafe { iso.core() }.set_scan_top(0);
         iso.restore(h.frame);
-        crate::capi::restore_current(h.cg, h.g);
+        crate::capi::restore_current(h.cg, h.was_home, h.g);
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
@@ -1965,8 +1966,10 @@ impl OwnedIsolate {
 #[must_use = "the host's isolate is taken back with OwnedIsolate::leave_host"]
 pub struct Hosted {
     frame: Frame,
-    /// the thread-local's value before, and this isolate's block
+    /// the thread-local's value before (and whether it was the thread's
+    /// home block, as a native entry keeps it), and this isolate's block
     cg: *mut crate::capi::CGlobals,
+    was_home: bool,
     g: *mut crate::capi::CGlobals,
     _thread: std::marker::PhantomData<*mut ()>,
 }
