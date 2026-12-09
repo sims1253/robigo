@@ -1,0 +1,11 @@
+{
+ "err": {
+  "t": ""
+ },
+ "id": "dlopen_init",
+ "out": {
+  "t": "[1] TRUE TRUE TRUE\n"
+ },
+ "sha": "1ccf7b657c791e13",
+ "status": 0
+}
