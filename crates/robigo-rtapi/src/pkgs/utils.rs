@@ -155,7 +155,8 @@ fn crc64(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: O
 // R: stubs.c:flushconsole
 #[cold]
 fn flushconsole(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    cx.flush_console();
+    // R_FlushConsole()
+    cx.r_flush_console();
     out.set(cx, cx.nil());
     Ok(())
 }
@@ -163,6 +164,8 @@ fn flushconsole(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>
 // R: stubs.c:processevents
 #[cold]
 fn processevents(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // R_ProcessEvents(): an embedding application's callbacks
+    cx.process_events();
     out.set(cx, cx.nil());
     Ok(())
 }

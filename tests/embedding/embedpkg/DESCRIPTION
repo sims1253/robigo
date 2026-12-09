@@ -1,0 +1,7 @@
+Package: embedpkg
+Version: 0.1
+Title: Compiled Code in an Embedded Session
+Description: A package with C code that tests/embedding loads inside a
+    program that embeds R (crates/robigo-cli/tests/embedding.rs).
+License: GPL-2
+NeedsCompilation: yes

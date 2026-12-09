@@ -1,0 +1,44 @@
+--- stdout
+[out] [profile] C stack size: NA 
+[host] R_CStackLimit after setup_Rmainloop: -1
+[host] R_Interactive = 1
+[out] [1] TRUE
+[host] R_Interactive = 0
+[out] [1] FALSE
+[host] R_Interactive = 1
+[out] [1] TRUE
+[message] from the host
+[flush]
+[out] NULL
+[out] NULL
+[host] R_ProcessEvents in a loop: yes
+[out] NULL
+[host] R_ProcessEvents in process.events(): yes
+[out] [1] 2
+[out]   x y
+[out] 1 1 a
+[out] 2 2 b
+[err] to stderr
+[out] NULL
+[out] [1] "a warning"
+[err] Error: boom
+[err] In addition: Warning message:
+[err] a warning 
+[reset]
+[flush]
+[clearerr]
+[host] argument 4 failed
+[out] [1] TRUE
+[out] [1] 5
+[err] Error in checkpos(0L) : 'n' must be positive, not 0
+[reset]
+[flush]
+[clearerr]
+[host] argument 7 failed
+[out] [1] TRUE
+[out] [1] TRUE
+[out] in .Last
+[out] exit finalizer
+[host] R_TempDir removed: yes
+--- stderr
+--- status 0

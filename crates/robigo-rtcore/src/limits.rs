@@ -207,6 +207,30 @@ impl Cx {
         st.expressions_keep.set(n);
     }
 
+    /// `R_CStackLimit` as an embedding application left it before
+    /// `setup_Rmainloop` (`Rinterface.h`'s; `None` is its `(uintptr_t)-1`,
+    /// no check), with `setup_Rmainloop`'s adjustments: a limit above
+    /// 100,000,000 bytes is none, and one kept is cut to 95% for the
+    /// error's head room. Returns the limit set, as GNU R leaves the
+    /// global. The isolate measured its own thread's stack when it was
+    /// made; this replaces that limit.
+    // R: main.c:setup_Rmainloop
+    pub fn set_cstack_limit(&mut self, limit: Option<usize>) -> Option<usize> {
+        let limit = limit.filter(|&l| l <= 100_000_000).map(|l| (0.95 * l as f64) as usize);
+        self.ctxs().cstack_limit.set(limit.unwrap_or(usize::MAX));
+        limit
+    }
+
+    /// `R_CStackStart` as an embedding application left it before
+    /// `setup_Rmainloop` (`Rinterface.h`'s): where the C stack's use is
+    /// measured from. Its `(uintptr_t)-1` (not known) keeps the isolate's
+    /// own measurement of its thread's stack.
+    pub fn set_cstack_start(&mut self, start: usize) {
+        if start != usize::MAX {
+            self.ctxs().cstack_start.set(start);
+        }
+    }
+
     /// `R_CheckStack()`: GNU R's error when the C stack in use exceeds
     /// `R_CStackLimit` (95% of the thread's stack). While the error is
     /// handled the limit is divided by 0.95, back to the whole stack
@@ -399,8 +423,12 @@ impl Cx {
     #[cold]
     #[inline(never)]
     fn check_user_interrupt_slow(&mut self) -> RResult<()> {
-        // R: errors.c:R_CheckUserInterrupt — R_ProcessEvents (time limits)
-        // runs before checking R_interrupts_pending.
+        // R: errors.c:R_CheckUserInterrupt — R_ProcessEvents (an embedding
+        // application's callbacks, then the time limits) runs before
+        // checking R_interrupts_pending.
+        if (self.ctxs().intr_flags.get() & FRONT_END_EVENTS) != 0 {
+            self.process_events();
+        }
         if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) != 0 {
             self.check_time_limits_slow()?;
         }
@@ -559,6 +587,16 @@ impl Cx {
         Ok(())
     }
 
+    /// Make every poll ([`Cx::check_user_interrupt`]) run `R_ProcessEvents`'
+    /// callbacks, an embedding application's (`crate::set_front_end`), as
+    /// GNU R's `R_CheckUserInterrupt` does: the session of `libR.so`. The
+    /// executable never sets it, so its polls stay on the fast path.
+    // R: errors.c:R_CheckUserInterrupt
+    pub fn arm_front_end_events(&mut self) {
+        let st = self.ctxs();
+        st.intr_flags.set(st.intr_flags.get() | FRONT_END_EVENTS);
+    }
+
     /// Take a pending user interrupt (a SIGINT [`note_sigint`] noted, or
     /// [`Cx::set_interrupt_pending`]) unless interrupts are suspended,
     /// without running the hook: true when there was one, which the caller
@@ -601,6 +639,9 @@ impl Cx {
 
 const INTR_PENDING: u8 = 1 << 0;
 const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
+/// An embedding application's front end is installed: every poll runs
+/// `R_ProcessEvents`' callbacks ([`Cx::arm_front_end_events`]).
+const FRONT_END_EVENTS: u8 = 1 << 2;
 
 /// GNU R's `R_interrupts_suspended` (`extern Rboolean R_interrupts_suspended`):
 /// mirrored from the active isolate's `intr_suspended` for C packages that read

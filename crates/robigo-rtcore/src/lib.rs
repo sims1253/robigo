@@ -241,6 +241,7 @@ mod exit;
 mod fill;
 mod frames;
 mod fresh;
+mod front_end;
 mod handle;
 mod hooks;
 pub mod icu;
@@ -304,6 +305,7 @@ pub use exit::{Exit, ExitInfo, ExitKind, RError, RResult};
 pub use fill::{Fill, FillList, FillPairlist, FillPass, ListKind};
 pub use frames::{Frame, WalkError};
 pub use fresh::{DDVAL, EMBEDDED_NUL, FreshVec, Unique, dd_val, is_dd_name};
+pub use front_end::{FrontEnd, Unhonoured, front_end, set_front_end};
 pub use handle::{
     AltVec, Bytecode, Char, Clo, Cons, Elt, Encoding, EnvRef, ExtPtr, Lgl, Plain, Prom, Ref, StdVec, Sym, Vector, View,
 };
@@ -312,8 +314,8 @@ pub use hooks::{
     GettextFn, Hooks, InterruptFn, MAX_WARNINGS, WarningCond, WarningCondFn, WarningFn, c_str_bytes,
 };
 pub use isolate::{
-    Capability, CodeSource, Collation, Cx, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry, ReportOptions,
-    enter_raw, live_isolate_count,
+    Capability, CodeSource, Collation, Cx, Hosted, IcuCollate, Isolate, Locale, Options, OwnedIsolate, Reentry,
+    ReportOptions, enter_raw, live_isolate_count,
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,

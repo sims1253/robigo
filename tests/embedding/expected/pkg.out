@@ -1,0 +1,14 @@
+--- stdout
+[1] TRUE
+[1] 2 4 6
+[1] 2
+[1] TRUE
+[1] 42
+[1] 1
+[1] 2
+--- stderr
+Error in checkpos(-1L) : 'n' must be positive, not -1
+[host] argument 3 failed
+Error: from the host
+[host] argument 6 failed
+--- status 0

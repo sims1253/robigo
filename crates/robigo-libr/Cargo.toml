@@ -1,0 +1,28 @@
+[package]
+name = "robigo-libr"
+description = "libR.so: robigo's runtime as GNU R's shared library, with GNU R's embedding API (Rembedded.h, Rinterface.h); scripts/libr.sh links it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# The static archive is what scripts/libr.sh links into libR.so (the
+# executable's version script and section order: docs/distribution.md);
+# the rlib lets robigo-cli's embedding test build it as a dev-dependency.
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+libc = "0.2"
+robigo-rt = { path = "../robigo-rt" }
+robigo-rtapi = { path = "../robigo-rtapi" }
+robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
+robigo-rtcore = { path = "../robigo-rtcore" }
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
