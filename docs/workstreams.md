@@ -246,6 +246,9 @@ any, is in `docs/briefs/`.
 - **Metric:** a fresh machine without GNU R installs and loads the G4
   gate packages from the release tarball; start and `library()`
   instructions (`scripts/rt-startup.py`, `scripts/code-cache-census.py`).
+- **Start image:** the decision on #1210 (`docs/namespace-snapshot.md`):
+  snapshot the whole session after a deterministic start; no per-package
+  namespace images for now.
 
 ### g7-repl-debug: interactive R — open
 

@@ -2,6 +2,8 @@
 
 One file per track (`docs/workstreams.md`): every experiment, kept or
 rejected, with what was tried, why, and the measured result. Newest first.
+G6's entries are files in `g6/` (`YYYY-MM-DD-<topic>.md`), with raw data
+in `g6/data/`.
 
 ```markdown
 ## 2026-10-27: <what>
