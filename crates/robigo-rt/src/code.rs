@@ -1904,6 +1904,35 @@ mod tests {
             )),
             Some("LoopEnd outside any Loop")
         );
+        // Same as above, but pc 2 jumps directly into L2's body (pc 5) at
+        // depth 1 so lowering L2's outer depth from 1 to 0 does not change
+        // pc 5's own min_depth; the loop-metadata re-queue must still re-visit
+        // pc 6 and propagate depth 0 to pc 7.
+        let mut br5 = Ins::new(Op::Resume);
+        br5.a = r;
+        br5.e = crate::ir::NO_CONST;
+        br5.set_target(5);
+        assert_eq!(
+            why(built(
+                vec![
+                    br,
+                    l1,
+                    br5,
+                    j4,
+                    l2,
+                    Ins::new(Op::Nop),
+                    Ins::new(Op::LoopEnd),
+                    Ins::new(Op::LoopEnd),
+                    ret,
+                    Ins::new(Op::LoopEnd),
+                    ret,
+                    j4,
+                ],
+                r + 1,
+                0,
+            )),
+            Some("LoopEnd outside any Loop")
+        );
 
         // Op::LoopResume targeting fixed register R_ENV (0) is refused.
         let mut lr = Ins::new(Op::LoopResume);
