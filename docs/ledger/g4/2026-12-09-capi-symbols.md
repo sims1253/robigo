@@ -313,6 +313,39 @@ Each port follows GNU R's source:
     read on a base without #1212; with #1212 those exports take its quiet
     paths, which do not enter the isolate.
 
+    The gate measured this against its base, main with #1214, #1212 and
+    #1242 (main afe729344 plus those three, 01efa2865), and this PR on it
+    (fa52f4e76). Both binaries were built the same way (`cargo build
+    --release -p robigo-rtapi --bin robigo-rt`) and run from one directory
+    under names of equal length. The rows are the same `capi-*` rows, each
+    1000 crossings, run with #1212's setup:
+
+    | row | base | A2 | A2 − base |
+    |---|---:|---:|---:|
+    | capi-call-noop3 | 4,836 | 4,844 | +8 |
+    | capi-external-noop | 6,482 | 6,490 | +8 |
+    | capi-protect | 32,643 | 32,653 | +10 |
+    | capi-alloc-real1 | 128,203 | 128,211 | +8 |
+    | capi-alloc-int1 | 128,205 | 128,204 | −1 |
+    | capi-alloc-lgl1 | 128,204 | 128,210 | +6 |
+    | capi-alloc-str1 | 139,220 | 139,226 | +6 |
+    | capi-scalar-real | 129,003 | 129,010 | +7 |
+    | capi-scalar-integer | 129,055 | 129,065 | +10 |
+    | capi-scalar-logical | 33,721 | 33,731 | +10 |
+    | capi-mkstring | 530,446 | 533,456 | +3,010 |
+    | capi-eval | 3,815,614 | 3,818,617 | +3,003 |
+    | capi-tryeval | 4,042,612 | 4,045,652 | +3,040 |
+    | capi-integer-elt-intseq | 38,968 | 38,974 | +6 |
+    | capi-real-elt-realseq | 39,960 | 39,972 | +12 |
+    | capi-integer-elt-plain | 31,934 | 31,943 | +9 |
+    | capi-real-elt-plain | 32,930 | 32,937 | +7 |
+
+    With #1212 the alloc, scalar and elt rows are flat: what is left is
+    the one `.Call` that runs the loop, +6 to +12, the same as on the
+    no-op rows. `mkChar`, `Rf_eval` and `R_tryEval` still enter the
+    isolate once per crossing, so they still pay the limit read-back, +3
+    each.
+
     **A signal handler between native calls.** processx's SIGCHLD handler
     (`src/unix/sigchld.c`) calls `R_WeakRefKey`, `isNull` and
     `R_ExternalPtrAddr`, which are plain C in `robigo-rtapi`'s `api.c`:
