@@ -417,3 +417,26 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     );
     assert_eq!(load, ("[1] \"a\" \"A\" \"b\"\n[1] \"A\" \"a\" \"b\"\n".to_owned(), String::new(), Some(0)));
 }
+
+/// sortVector (a factor's levels) raises `Scollate`'s refusal, as `sort`
+/// does, rather than ordering the bytes: under `R_ICU_LOCALE=de` (set after
+/// startup, then a reset), whose ICU collator robigo does not have.
+#[test]
+fn sort_vector_raises_a_collation_refusal() {
+    let out = front_end(&[("LC_ALL", "C.UTF-8")])
+        .args([
+            "--vanilla",
+            "-e",
+            r#"invisible(loadNamespace("utils")); Sys.setenv(R_ICU_LOCALE = "de")
+               invisible(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
+               for (f in list(function(x) levels(utils::type.convert(x, as.is = FALSE)), sort))
+                   print(tryCatch(f(c("b", "a")), error = conditionMessage))"#,
+        ])
+        .output()
+        .expect("running robigo-rt");
+    let m = "[1] \"robigo: ICU collation in the locale R_ICU_LOCALE names is not implemented yet\"\n";
+    assert_eq!(
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()),
+        (format!("{m}{m}"), String::new())
+    );
+}

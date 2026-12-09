@@ -22,11 +22,17 @@ test sets `LC_ALL=C.UTF-8` to get past it.
   for ties, as `rank(c("a", "a"))` shows). The decision reads the
   environment's `LC_ALL`, `LC_COLLATE` and `R_ICU_LOCALE` again each time,
   and the session's `LC_COLLATE` name. It used to be a process `OnceLock`.
-- With the collator off (`Collation::C`), GNU R calls `strcoll` in the
-  session's `LC_COLLATE`. That is `strcmp` in C and C.UTF-8; in any other
-  locale (reachable when the environment's `LC_ALL` or `R_ICU_LOCALE` is
-  "C" while the name is, say, en_US.UTF-8) robigo-rt now refuses it as not
-  implemented instead of comparing bytes.
+- With no collator, GNU R calls `strcoll` in the session's `LC_COLLATE`.
+  That is `strcmp` in C and C.UTF-8 (`Collation::C`). In another locale
+  (the environment's `LC_ALL` or `R_ICU_LOCALE` is "C" while the name is,
+  say, en_US.UTF-8, or `icuSetCollate(locale = "none")`) robigo-rt now
+  calls the C library's `strcoll_l` in that locale (`Collation::Strcoll`,
+  `clib::CollateLocale`) without setting the process's locale; it used to
+  compare bytes. `icuSetCollate(locale = "ASCII")` stays `strcmp`
+  (`collationLocaleSet` 2).
+- `sortVector` (a factor's levels, the C API's `sortVector`) raises
+  Scollate's error after the sort, as `sort` does; it used to fall back to
+  comparing bytes.
 - A composite name (`LC_CTYPE=...;LC_COLLATE=...`) for one category is
   refused as glibc's `setlocale` refuses it, so `Sys.setlocale("LC_ALL",
   <composite>)` gives "" and GNU R's warning.
@@ -55,8 +61,15 @@ test sets `LC_ALL=C.UTF-8` to get past it.
   `list.files` / `dir` as the first comparison after a reset.
 - `setlocale-first-compare.R` pins when the decision is made: the
   environment's `LC_ALL=C` set before the session's first comparison
-  counts, and nine operations that make no `Scollate` call leave ICU
-  unused until one that does.
+  counts, and eight operations that make no `Scollate` call (`list.dirs`
+  of one directory twice among them) leave ICU unused until `rank`'s
+  ties, which do.
+- `setlocale-en-us.R` also sorts, and takes a factor's levels, with no
+  collator in en_US.UTF-8 (`strcoll_l`), over lower-case letters only,
+  whose order every locale's `strcoll` shares, so the recording reads none
+  of the C.UTF-8 data behind the fixture.
+- `front_end::sort_vector_raises_a_collation_refusal`: sortVector raises
+  the refusal under `R_ICU_LOCALE=de`; removing the raise fails it.
 - `tests/rt/platform/setlocale-en-us.R` covers a session started in
   en_US.UTF-8, through the new `glibc-locpath` fixtures
   (`scripts/locale-path.sh`, docs/verification.md "Locale fixtures").
@@ -91,6 +104,17 @@ session's names. Until then a `Sys.setlocale` that the host honours but the
 rule above does not cover keeps its "not implemented" error, and a GNU R
 session's warning for a name the host lacks ("OS reports request to set
 locale to ... cannot be honored") is already matched.
+
+## Left open in this PR
+
+- `order()` with several keys and 32 or more rows ranks each string key up
+  front (`sort.rs` `order_vector`'s fast path), so it can make the first
+  `Scollate` call where GNU R's `listgreater` never reaches the string key
+  (`order(40:1, rep(c("b", "a"), 20))` after a reset). Only the moment of
+  the decision differs, and only when the environment changes between a
+  reset and that call; the order is the same.
+- SHLIB's `R_DEFAULT_PACKAGES=NULL` in `bin/R` is GNU R's but untested:
+  the install test's package has no `src/`.
 
 ## Open item from #1242
 

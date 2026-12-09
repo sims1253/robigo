@@ -271,7 +271,8 @@ pub enum CollateError {
     /// The environment's `LC_COLLATE` is a locale whose ICU collation may
     /// tailor the root one (not C, `C.UTF-8` or English).
     EnvLocale,
-    /// `strcoll` in an `LC_COLLATE` locale other than C and C.UTF-8.
+    /// The C library has no locale of the session's `LC_COLLATE` name
+    /// (which it had when the name was set).
     Strcoll,
     /// `ucol_strcollUTF8` returned an ICU error status (e.g. invalid UTF-8).
     IcuFailed,
@@ -290,7 +291,7 @@ impl CollateError {
                 "ordering strings not in FCD form (ICU collates them unnormalized, ICU4X only normalized)"
             }
             CollateError::IcuLocale => "ICU collation in the locale R_ICU_LOCALE names",
-            CollateError::Strcoll => "strcoll in the locale LC_COLLATE names (other than C and C.UTF-8)",
+            CollateError::Strcoll => "strcoll in an LC_COLLATE locale the C library no longer has",
             CollateError::EnvLocale => {
                 "ICU collation in the locale LC_COLLATE names (other than C, C.UTF-8 and English)"
             }
@@ -318,8 +319,18 @@ enum Collation {
     /// tailor the root collation.
     OtherEnv,
     /// `strcoll` (no collator) in an `LC_COLLATE` locale that is not C or
-    /// C.UTF-8 (the environment's `LC_ALL` or `R_ICU_LOCALE` is "C").
+    /// C.UTF-8 (the environment's `LC_ALL` or `R_ICU_LOCALE` is "C", or
+    /// `icuSetCollate(locale = "none")`).
     Strcoll,
+}
+
+/// The session's `LC_COLLATE` is one in which `strcoll` is `strcmp`
+/// (C, POSIX, C.UTF-8).
+fn c_like_collate(cx: &Cx) -> bool {
+    matches!(
+        cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE).as_slice(),
+        b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
+    )
 }
 
 /// The decision `Scollate` makes at its first call after startup or a
@@ -332,13 +343,14 @@ enum Collation {
 // R: util.c:Scollate, getLocale
 fn decide(cx: &Cx) -> robigo_rtcore::Collation {
     use robigo_rtcore::Collation as D;
+    let no_collator = || if c_like_collate(cx) { D::C } else { D::Strcoll };
     let get = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
     let envl = get("LC_ALL").or_else(|| std::env::var_os("LC_COLLATE"));
     if envl.is_some_and(|v| v.as_encoded_bytes() == b"C") {
-        return D::C;
+        return no_collator();
     }
     if let Some(p) = get("R_ICU_LOCALE") {
-        return if p.as_encoded_bytes() == b"C" { D::C } else { D::IcuLocale };
+        return if p.as_encoded_bytes() == b"C" { no_collator() } else { D::IcuLocale };
     }
     let name = cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE);
     let b = name.as_slice();
@@ -366,12 +378,21 @@ pub struct Scollator<'c> {
     custom: Option<std::rc::Rc<robigo_rtcore::icu::Collator>>,
     /// This handle's decision, once made (the isolate's is the same).
     decided: std::cell::Cell<Option<Collation>>,
+    /// The `LC_COLLATE` locale `strcoll` compares in, made at the first
+    /// such comparison.
+    strcoll: std::cell::OnceCell<Option<robigo_rtcore::clib::CollateLocale>>,
 }
 
 impl<'c> Scollator<'c> {
     /// The isolate's collator, undecided until a comparison needs it.
     pub fn new(cx: &'c Cx) -> Scollator<'c> {
-        Scollator { cx, loc: cx.locale(), custom: cx.icu_collator(), decided: std::cell::Cell::new(None) }
+        Scollator {
+            cx,
+            loc: cx.locale(),
+            custom: cx.icu_collator(),
+            decided: std::cell::Cell::new(None),
+            strcoll: std::cell::OnceCell::new(),
+        }
     }
 
     /// The session's locale (the translations' native encoding).
@@ -386,7 +407,15 @@ impl<'c> Scollator<'c> {
         }
         let cx = self.cx;
         let c = if cx.icu_override() {
-            if cx.locale().collate_c { Collation::C } else { Collation::Root }
+            // icuSetCollate: "ASCII" is strcmp (collationLocaleSet 2),
+            // "none" no collator (strcoll), a locale ICU's
+            match cx.icu_collate() {
+                IcuCollate::Ascii => Collation::C,
+                IcuCollate::None if c_like_collate(cx) => Collation::C,
+                IcuCollate::None => Collation::Strcoll,
+                _ if cx.locale().collate_c => Collation::C,
+                _ => Collation::Root,
+            }
         } else {
             let mut d = cx.locale().collation;
             if d == robigo_rtcore::Collation::Unset {
@@ -394,16 +423,8 @@ impl<'c> Scollator<'c> {
                 cx.cache_collation(d);
             }
             match d {
-                // (strcoll is strcmp in the C locales only)
-                robigo_rtcore::Collation::C
-                    if !matches!(
-                        cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE).as_slice(),
-                        b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8"
-                    ) =>
-                {
-                    Collation::Strcoll
-                }
                 robigo_rtcore::Collation::C => Collation::C,
+                robigo_rtcore::Collation::Strcoll => Collation::Strcoll,
                 robigo_rtcore::Collation::IcuRoot => Collation::Root,
                 robigo_rtcore::Collation::IcuLocale => Collation::Other,
                 robigo_rtcore::Collation::EnvLocale => Collation::OtherEnv,
@@ -443,7 +464,14 @@ impl<'c> Scollator<'c> {
             }
             Collation::Other => Err(CollateError::IcuLocale),
             Collation::OtherEnv => Err(CollateError::EnvLocale),
-            Collation::Strcoll => Err(CollateError::Strcoll),
+            Collation::Strcoll => {
+                let name = || self.cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE);
+                let l = self.strcoll.get_or_init(|| robigo_rtcore::clib::CollateLocale::new(&name()));
+                let Some(l) = l else { return Err(CollateError::Strcoll) };
+                let p = to_native(a, loc).map_err(|_| CollateError::Bytes)?;
+                let q = to_native(b, loc).map_err(|_| CollateError::Bytes)?;
+                Ok(l.strcoll(p.as_ref(), q.as_ref()))
+            }
         }
     }
 }

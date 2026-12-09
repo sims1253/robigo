@@ -681,7 +681,8 @@ pub fn do_listdirs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     let coll = crate::text::Scollator::new(cx);
     let mut sort_err = None;
     found.sort_by(|a, b| {
-        if sort_err.is_some() {
+        // (scmp: the same CHARSXP is equal, without Scollate)
+        if sort_err.is_some() || a == b {
             return std::cmp::Ordering::Equal;
         }
         let sa = robigo_text::Str::new(a, robigo_text::Enc::Native);

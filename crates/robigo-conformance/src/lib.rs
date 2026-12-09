@@ -1304,7 +1304,10 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         ));
     }
     let filtered = |p: &Path| o.filter.as_ref().is_none_or(|f| p.display().to_string().contains(f.as_str()));
-    let withheld = std::env::var("ROBIGO_CONF_WITHHOLD").unwrap_or_default();
+    let withheld = match std::env::var_os("ROBIGO_CONF_WITHHOLD") {
+        None => String::new(),
+        Some(v) => v.into_string().map_err(|v| format!("ROBIGO_CONF_WITHHOLD={v:?} is not UTF-8"))?,
+    };
     let features = withhold(&o.features, &withheld)?;
 
     // (suite, script) to run. The ratchet selects a `Marked` suite's cases

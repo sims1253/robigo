@@ -1841,6 +1841,54 @@ fn normalize_codeset(cs: Vec<u8>, mb_cur_max: Option<usize>) -> Vec<u8> {
     if cs.is_empty() && matches!(mb_cur_max, Some(4 | 6)) { b"UTF-8".to_vec() } else { cs }
 }
 
+/// An `LC_COLLATE` locale of the C library, for `strcoll` in it
+/// (`strcoll_l`) without setting the process's locale: what GNU R's
+/// `Scollate` compares with when no ICU collator is in use.
+pub struct CollateLocale(libc::locale_t);
+
+// POSIX.1-2008's strcoll_l (glibc's string.h), which the libc crate does
+// not bind for Linux.
+unsafe extern "C" {
+    fn strcoll_l(a: *const libc::c_char, b: *const libc::c_char, l: libc::locale_t) -> libc::c_int;
+}
+
+impl CollateLocale {
+    /// The `LC_COLLATE` locale `name` (`None` when the C library has no
+    /// such locale, or for a composite name, which one category refuses).
+    pub fn new(name: &[u8]) -> Option<CollateLocale> {
+        if name.contains(&b';') {
+            return None;
+        }
+        let name = std::ffi::CString::new(name).ok()?;
+        // newlocale(mask, "") reads the environment
+        let _env = env_read();
+        // SAFETY: newlocale makes a new object from a NUL-terminated name and
+        // no base; the object is owned here and freed in Drop.
+        let l = unsafe { libc::newlocale(libc::LC_COLLATE_MASK, name.as_ptr(), std::ptr::null_mut()) };
+        (!l.is_null()).then_some(CollateLocale(l))
+    }
+
+    /// `strcoll(a, b)` in this locale (`a` and `b` without NULs, as a
+    /// CHARSXP's bytes are).
+    pub fn strcoll(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        let (a, b) = (
+            std::ffi::CString::new(a).expect("a CHARSXP has no NUL"),
+            std::ffi::CString::new(b).expect("a CHARSXP has no NUL"),
+        );
+        // SAFETY: two NUL-terminated strings and a live locale object owned
+        // by `self`; strcoll_l only reads them.
+        let r = unsafe { strcoll_l(a.as_ptr(), b.as_ptr(), self.0) };
+        r.cmp(&0)
+    }
+}
+
+impl Drop for CollateLocale {
+    fn drop(&mut self) {
+        // SAFETY: the object newlocale returned, freed once.
+        unsafe { libc::freelocale(self.0) }
+    }
+}
+
 /// `nl_langinfo(CODESET)` of the `LC_CTYPE` locale `name` (`None` when the
 /// C library has no such locale): what `R_check_locale` reads after a
 /// `setlocale(LC_CTYPE, name)` (on macOS an empty one with `MB_CUR_MAX`
