@@ -4028,6 +4028,30 @@ pub(crate) fn emit_logic(fb: &mut FunctionBuilder, is_and: bool, a: CValue, b: C
     }
 }
 
+/// `r`, the result of `a op b` for one of `+ - * /`, with the NaN x86-64
+/// SSE gives when it is one (robigo_numerics::sse, `a` the destination, as
+/// Cranelift's x64 lowering makes it): `a`'s quieted, else `b`'s, else the
+/// QNaN indefinite. Branch-free; emitted off x86-64 only, whose hardware
+/// gives that NaN itself (aarch64's gives the positive default NaN, and a
+/// signalling NaN, R's NA, wins over a quiet one there).
+fn emit_x86_nan(fb: &mut FunctionBuilder, r: CValue, a: CValue, b: CValue) -> CValue {
+    const QUIET: i64 = 0x0008_0000_0000_0000;
+    let indefinite = robigo_numerics::sse::INDEFINITE.to_bits() as i64;
+    let ai = fb.ins().bitcast(types::I64, MemFlagsData::new(), a);
+    let bi = fb.ins().bitcast(types::I64, MemFlagsData::new(), b);
+    let ri = fb.ins().bitcast(types::I64, MemFlagsData::new(), r);
+    let qa = fb.ins().bor_imm_s(ai, QUIET);
+    let qb = fb.ins().bor_imm_s(bi, QUIET);
+    let ind = fb.ins().iconst(types::I64, indefinite);
+    let a_nan = fb.ins().fcmp(FloatCC::Unordered, a, a);
+    let b_nan = fb.ins().fcmp(FloatCC::Unordered, b, b);
+    let r_nan = fb.ins().fcmp(FloatCC::Unordered, r, r);
+    let from_b = fb.ins().select(b_nan, qb, ind);
+    let nan = fb.ins().select(a_nan, qa, from_b);
+    let out = fb.ins().select(r_nan, nan, ri);
+    fb.ins().bitcast(types::F64, MemFlagsData::new(), out)
+}
+
 /// Emit scalar binary arithmetic with exact R NA & overflow checks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_arith(
@@ -4047,11 +4071,26 @@ pub(crate) fn emit_arith(
     if real_path {
         let fa = if ta == JType::Real { a } else { emit_int_to_real(fb, a) };
         let fbv = if tb == JType::Real { b } else { emit_int_to_real(fb, b) };
+        let x86_nan = |fb: &mut FunctionBuilder, r: CValue| {
+            if cfg!(target_arch = "x86_64") { r } else { emit_x86_nan(fb, r, fa, fbv) }
+        };
         match op {
-            PLUSOP => fb.ins().fadd(fa, fbv),
-            MINUSOP => fb.ins().fsub(fa, fbv),
-            TIMESOP => fb.ins().fmul(fa, fbv),
-            DIVOP => fb.ins().fdiv(fa, fbv),
+            PLUSOP => {
+                let r = fb.ins().fadd(fa, fbv);
+                x86_nan(fb, r)
+            }
+            MINUSOP => {
+                let r = fb.ins().fsub(fa, fbv);
+                x86_nan(fb, r)
+            }
+            TIMESOP => {
+                let r = fb.ins().fmul(fa, fbv);
+                x86_nan(fb, r)
+            }
+            DIVOP => {
+                let r = fb.ins().fdiv(fa, fbv);
+                x86_nan(fb, r)
+            }
             POWOP | MODOP => {
                 let helper = if op == POWOP { pow_ref } else { fmod_ref };
                 let c = fb.ins().call(helper, &[ctx_ptr, fa, fbv]);

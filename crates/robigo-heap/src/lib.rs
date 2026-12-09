@@ -490,16 +490,18 @@ pub mod env {
 
 /// GNU R's `R_Newhashpjw` (envir.c, the Dragon Book's hashpjw): the hash
 /// of a name that the symbol table, hashed environments and saved images
-/// use, so listing orders depend on it. Each byte enters as C's `char`, which
-/// is signed on x86-64 and unsigned on aarch64 Linux, as GNU R's does. The
-/// result is below 2^28: the top nibble is folded away at every step.
+/// use, so listing orders depend on it. Each byte enters as C's `char`:
+/// signed, as on x86-64, where GNU R's output is the spec, on every target
+/// (aarch64 Linux's `char` is unsigned, and GNU R built there orders
+/// environments with non-ASCII names differently). The result is below
+/// 2^28: the top nibble is folded away at every step.
 // R: envir.c:R_Newhashpjw
 #[inline]
 pub fn sym_hash(name: &[u8]) -> u32 {
     let mut h: u32 = 0;
     for &b in name {
-        // `(*p)` is a `char`, converted to unsigned for the addition
-        h = (h << 4).wrapping_add(b as std::ffi::c_char as i32 as u32);
+        // `(*p)` is a (signed) `char`, converted to unsigned for the addition
+        h = (h << 4).wrapping_add(b as i8 as i32 as u32);
         let g = h & 0xf000_0000;
         if g != 0 {
             h ^= g >> 24;

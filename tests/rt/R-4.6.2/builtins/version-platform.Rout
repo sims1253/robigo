@@ -1,0 +1,4 @@
+platform : x86_64-pc-linux-gnu 
+arch : x86_64 
+os : linux-gnu 
+x86_64-pc-linux-gnu x86_64 

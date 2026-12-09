@@ -95,3 +95,21 @@ pub fn do_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         Ok(value.finish().into())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// configure's R_CPU, R_OS and config.guess's triplet for the targets
+    /// robigo-rt runs on: what GNU R 4.6.2 built there reports (x86_64's is
+    /// also tests/rt/builtins/version-platform.R's recording).
+    #[test]
+    fn the_platform_is_configures() {
+        let want = if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")) {
+            Some(("x86_64", "linux-gnu", "x86_64-pc-linux-gnu".to_string()))
+        } else if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64")) {
+            Some(("aarch64", "linux-gnu", "aarch64-unknown-linux-gnu".to_string()))
+        } else {
+            return;
+        };
+        assert_eq!(super::platform(), want);
+    }
+}
