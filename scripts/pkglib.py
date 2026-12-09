@@ -15,24 +15,30 @@ between them is the engine's.
 
 Every package is built once per engine and kept in the engine's store,
 `<cache>/store/<engine>/`, under its entry key: the install recipe
-(`RECIPE`), what an install depends on besides the runtime's behaviour (for
-GNU R the oracle's definition, for robigo the R_HOME tree's headers, export
-list, `Makeconf` and the install tooling: `Engine.inputs`), the package's
-pin, and its dependencies' entry keys. A library, `<cache>/lib/<engine>-<key>`
-(the key hashes the engine's and the pins'), is a view of the store: each
-package's installed directory hard-linked from its entry. A build links
-what the store has and installs only what it lacks, against the view, so a
-pin bump rebuilds that package and its dependents and nothing else, and two
-libraries share every package they pin alike. An installed package's
+(`RECIPE`), the format versions the executable reports (`VERSIONS`), what
+an install depends on besides the runtime's behaviour (for GNU R the
+oracle's definition, for robigo the R_HOME tree's headers, `Makeconf` and
+the install tooling: `Engine.inputs`), the package's pin, and the entries
+it was built on (each dependency's key and generation). robigo's export
+list is checked per entry (`Library._valid`). An entry holds generations,
+each written whole and never changed, and `current` names the one it holds
+(`Store`). A library, `<cache>/lib/<engine>-<key>` (the key hashes the
+engine's and the pins'), is a view of the store: each package's installed
+directory hard-linked from its entry's current generation. A build links
+what the store has, relinks what it has replaced since, and installs only
+what it lacks, each install against a library of its dependencies alone, so
+a pin bump rebuilds that package and its dependents and nothing else, and
+two libraries share every package they pin alike. An installed package's
 directory is relocatable (GNU R's and robigo's: no RPATH; the build path
 survives only in debug information and srcref metadata). Every outcome is
-final for its entry key: an install that failed is not retried (the same
-inputs fail the same way), except a failed download, which says nothing
-about the package and is never stored. A fresh build (`fresh=True`, the
-nightly's) uses nothing from the store: it installs every package again,
-replaces its entries, and records where its outcome differs from the entry
-it replaced (`Library.cold`), so a cache cannot hide an install-time
-change of the runtime for longer than a night.
+final for its entry while the exports hold it: an install that failed is
+not retried (the same inputs fail the same way), except a failed download,
+which says nothing about the package and is never stored. A fresh build
+(`fresh=True`, the nightly's) uses nothing from the store: it installs
+every package again, replaces every entry with a new generation, and
+records where its outcome differs from the entry the night before built
+(`Library.cold`), so a cache cannot hide a change of what an install
+writes for longer than a night.
 
 Outcomes (`.pkglib/outcomes.json` in the library, written after every
 package, so an interrupted build resumes):
@@ -75,7 +81,7 @@ FAILED = ("install-failed", "timeout", "dependency-failed")
 # installs in. Part of every library's key; bump it when any of them changes
 # (an edit elsewhere in this file, such as the cause normalizer, rebuilds
 # nothing).
-RECIPE = 2
+RECIPE = 3  # (3: generations, dependency generations in the key, installs see their dependencies alone)
 
 
 def link_tree(src, dst):
@@ -99,12 +105,19 @@ def link_tree(src, dst):
 
 
 class Store:
-    """One engine's built packages, each kept once under its entry key:
-    `<root>/<key[:2]>/<key>/` holds `entry.json` (the outcome), the
-    installed package directory (`pkg/<name>`) when it installed, and the
-    install log (`log`) when it did not. Entries are made whole in a
-    temporary directory under the root and renamed into place, so a reader
-    never sees half of one."""
+    """One engine's built packages, each kept once under its entry key.
+
+    `<root>/<key[:2]>/<key>/` holds the entry's generations, `g/<gen>/`,
+    each made whole in a temporary directory and renamed into place, and
+    never changed after: `entry.json` (the outcome, with the dependency
+    generations it was built on, `deps`), the installed package directory
+    (`pkg/<name>`) when it installed, and the install log (`log`) when it
+    did not. `current`, a symlink swapped atomically, names the generation
+    the key holds. A reader resolves `current` once and reads that
+    generation, so it never sees half of one, whatever is published
+    meanwhile. Publishing takes the key's lock (`lock`), so two builds of
+    one key agree on which generation holds; builds hold the store's lock
+    shared (`using`) and `prune`, which deletes generations, exclusive."""
 
     def __init__(self, root):
         self.root = root
@@ -112,21 +125,43 @@ class Store:
     def path(self, key):
         return os.path.join(self.root, key[:2], key)
 
+    def generation(self, key, gen):
+        return os.path.join(self.path(key), "g", gen)
+
+    def package(self, key, gen, name):
+        return os.path.join(self.generation(key, gen), "pkg", name)
+
+    def log(self, key, gen):
+        return os.path.join(self.generation(key, gen), "log")
+
+    @contextlib.contextmanager
+    def _flock(self, path, how):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            fcntl.flock(f, how)
+            yield
+
+    def using(self):
+        """Held (shared) while a build reads or publishes: `prune` waits."""
+        return self._flock(os.path.join(self.root, ".lock"), fcntl.LOCK_SH)
+
     def get(self, key):
-        """The entry's outcome, or None."""
+        """The outcome the key's current generation holds, with its `gen`,
+        or None."""
         try:
-            with open(os.path.join(self.path(key), "entry.json")) as f:
-                return json.load(f)
+            gen = os.path.basename(os.readlink(os.path.join(self.path(key), "current")))
+            with open(os.path.join(self.generation(key, gen), "entry.json")) as f:
+                return dict(json.load(f), gen=gen)
         except (FileNotFoundError, ValueError):
             return None
 
-    def touch(self, key):
-        """Mark the entry used now (`prune` drops what no build used)."""
+    def touch(self, key, gen):
+        """Mark the generation used now (`prune` drops what no build used)."""
         with contextlib.suppress(FileNotFoundError):
-            os.utime(os.path.join(self.path(key), "entry.json"))
+            os.utime(os.path.join(self.generation(key, gen), "entry.json"))
 
     def entries(self):
-        """{key: outcome} of every entry."""
+        """{key: outcome} of every entry's current generation."""
         out = {}
         for d in sorted(os.listdir(self.root)) if os.path.isdir(self.root) else []:
             if len(d) != 2:
@@ -143,56 +178,74 @@ class Store:
         return hashlib.sha256(json.dumps(self.entries(), sort_keys=True).encode()).hexdigest()
 
     def prune(self, days):
-        """Drop the entries no build used for `days` days (old pins'), and
-        staging directories older than that (a build killed mid-install).
-        Returns how many entries went."""
+        """Keep the current generation of each entry a build used in the last
+        `days` days and nothing else: other generations (replaced ones), the
+        entries built on a dependency generation that is no longer current
+        (no build computes their key again: a key names its dependencies'
+        generations), staging directories (a build killed mid-install) and
+        the entries no build used for `days` days (old pins'). Returns how
+        many entries went. Waits for running builds."""
         import shutil
-        cutoff, gone = time.time() - days * 86400, 0
-        for k in self.entries():
-            if os.path.getmtime(os.path.join(self.path(k), "entry.json")) < cutoff:
-                shutil.rmtree(self.path(k))
-                gone += 1
-        tmp = os.path.join(self.root, ".tmp")
-        for d in os.listdir(tmp) if os.path.isdir(tmp) else []:
-            if os.path.getmtime(os.path.join(tmp, d)) < cutoff:
-                shutil.rmtree(os.path.join(tmp, d), ignore_errors=True)
-        return gone
-
-    def package(self, key, name):
-        return os.path.join(self.path(key), "pkg", name)
+        with self._flock(os.path.join(self.root, ".lock"), fcntl.LOCK_EX):
+            entries = self.entries()
+            cutoff = time.time() - days * 86400
+            drop = {k for k, e in entries.items()
+                    if os.path.getmtime(os.path.join(self.generation(k, e["gen"]), "entry.json")) < cutoff}
+            grew = True
+            while grew:
+                grew = False
+                for k, e in entries.items():
+                    if k not in drop and any(dk in drop or entries.get(dk, {}).get("gen") != dg
+                                             for dk, dg in (e.get("deps") or {}).items()):
+                        drop.add(k)
+                        grew = True
+            for d in os.listdir(self.root) if os.path.isdir(self.root) else []:
+                if len(d) != 2:
+                    continue
+                for k in os.listdir(os.path.join(self.root, d)):
+                    if k in drop or k not in entries:
+                        shutil.rmtree(self.path(k))
+                        continue
+                    for g in os.listdir(os.path.join(self.path(k), "g")):
+                        if g != entries[k]["gen"]:
+                            shutil.rmtree(self.generation(k, g))
+                    for f in os.listdir(self.path(k)):
+                        if f.startswith("current."):  # (a publisher killed before its swap)
+                            os.remove(os.path.join(self.path(k), f))
+            shutil.rmtree(os.path.join(self.root, ".tmp"), ignore_errors=True)
+            return len(drop)
 
     def staging(self, key):
-        """A new directory to make the entry `key` in (`publish` takes it)."""
+        """A new generation of `key` to make (`publish` takes it)."""
         os.makedirs(os.path.join(self.root, ".tmp"), exist_ok=True)
         d = tempfile.mkdtemp(dir=os.path.join(self.root, ".tmp"), prefix=key[:16] + "-")
         os.makedirs(os.path.join(d, "pkg"))
         return d
 
-    def publish(self, key, staged, outcome, log=None, replace=False):
-        """Make `staged` (from `staging`) the entry `key`. Without `replace`,
-        an entry another build published first wins and `staged` goes.
-        Returns the outcome the entry it replaced held (None: there was none)."""
+    def publish(self, key, staged, outcome, log=None, replace=lambda held: False):
+        """Make `staged` (from `staging`) a generation of `key`, and the
+        current one unless the key holds one that `replace(held)` keeps (a
+        generation another build published first; one the engine still
+        holds). Returns (the outcome the key now holds, the one it held
+        before or None)."""
         import shutil
         with open(os.path.join(staged, "entry.json"), "w") as f:
             json.dump(outcome, f, indent=1, sort_keys=True)
         if log is not None:
             with open(os.path.join(staged, "log"), "w", encoding="utf8") as f:
                 f.write(log[-20000:])
-        final = self.path(key)
-        os.makedirs(os.path.dirname(final), exist_ok=True)
-        old = self.get(key)
-        if old is not None and not replace:
-            shutil.rmtree(staged)
-            return old
-        if os.path.exists(final):
-            trash = staged + ".old"
-            os.rename(final, trash)
-            os.rename(staged, final)
-            shutil.rmtree(trash)
-        else:
-            os.rename(staged, final)
-        return old
-
+        with self._flock(os.path.join(self.path(key), "lock"), fcntl.LOCK_EX):
+            held = self.get(key)
+            if held is not None and not replace(held):
+                shutil.rmtree(staged)
+                return held, held
+            gen = os.path.basename(staged)
+            os.makedirs(os.path.join(self.path(key), "g"), exist_ok=True)
+            os.rename(staged, self.generation(key, gen))
+            link = os.path.join(self.path(key), f"current.{gen}")
+            os.symlink(os.path.join("g", gen), link)
+            os.replace(link, os.path.join(self.path(key), "current"))
+            return dict(outcome, gen=gen), held
 
 
 class Pin:
@@ -222,7 +275,8 @@ class Engine:
     robigo binary), `env` what its processes need on top of ENV, and
     `inputs` the files (or directories) an install's result depends on
     besides the pins, hashed into the library's key, with the symbols the
-    executable `exports` (if given) defines for packages to link against."""
+    executable `exports` (if given) defines for packages to link against,
+    and the format versions the executable reports (`versions`)."""
 
     def __init__(self, name, r, inputs, env=None, exports=None):
         self.name, self.r, self.inputs, self.env = name, r, list(inputs), dict(env or {})
@@ -239,13 +293,31 @@ class Engine:
     def base_key(self):
         """The inputs without the export list: a store entry's part of the
         engine (the exports are checked per entry, `symbols`)."""
-        h = hashlib.sha256(f"{self.name}\0{RECIPE}\0".encode())
+        h = hashlib.sha256(f"{self.name}\0{RECIPE}\0{self.versions}\0".encode())
         for path in self.inputs:
             for f in _files(path):
                 h.update(os.path.relpath(f, ROOT).encode() + b"\0")
                 with open(f, "rb") as fh:
                     h.update(hashlib.sha256(fh.read()).digest())
         return h.hexdigest()
+
+    @functools.cached_property
+    def versions(self):
+        """What the executable says of the formats an install writes (R's
+        version string, the byte-code version its compiler stamps, the
+        serialization header it writes), part of every key: a runtime
+        that bumps one rebuilds every package against itself. A change of
+        what an install writes without a version bump is not in a key; the
+        nightly's fresh build replaces every entry, which bounds it to a
+        night."""
+        env = dict(os.environ, **ENV, **self.env)
+        env.pop("R_HOME", None)
+        p = subprocess.run([self.r, "--vanilla", "--quiet", "--no-echo", "-e", VERSIONS],
+                           capture_output=True, text=True, env=env, timeout=120)
+        if p.returncode != 0 or not p.stdout.strip():
+            raise RuntimeError(f"pkglib: {self.r} cannot report its format versions "
+                               f"(status {p.returncode}): {(p.stdout + p.stderr).strip()[-2000:]}")
+        return p.stdout.strip()
 
     @functools.cached_property
     def symbols(self):
@@ -263,16 +335,38 @@ class Engine:
         return hashlib.sha256(f"{RECIPE}\0{self.base_key()}".encode()).hexdigest()[:16]
 
 
+# What `Engine.versions` asks the executable: R's version string, the
+# byte-code version (eval.c's R_bcVersion, which the compiler stamps on
+# what it compiles) and the header `serialize` writes (format, its version,
+# the writer's R version and the oldest that reads it).
+VERSIONS = ('cat(R.version.string, .Internal(bcVersion()), '
+            'paste(serialize(NULL, NULL)[1:14], collapse = ""), sep = "\\n")')
+
+
 def imported(path):
     """The dynamic symbols the shared objects under `path` (an installed
     package) leave undefined, as bytes: what they need from the runtime,
-    among others."""
+    among others. Every ELF shared object counts, whatever its name (a
+    bundled `libdep.so.1`). None when one cannot be read: what it needs is
+    unknown."""
     out = set()
     for f in _files(path):
-        if f.endswith(".so"):
-            p = subprocess.run(["nm", "-D", "--undefined-only", "--format=just-symbols", f], capture_output=True)
-            out |= set(p.stdout.split())
+        if os.path.islink(f) or not _shared_object(f):
+            continue
+        p = subprocess.run(["nm", "-D", "--undefined-only", "--format=just-symbols", f], capture_output=True)
+        if p.returncode != 0:
+            return None
+        out |= set(p.stdout.split())
     return out
+
+
+def _shared_object(path):
+    """Whether `path` is an ELF shared object (`e_type` ET_DYN)."""
+    with open(path, "rb") as f:
+        head = f.read(18)
+    if len(head) < 18 or head[:4] != b"\x7fELF":
+        return False
+    return int.from_bytes(head[16:18], "little" if head[5] == 1 else "big") == 3
 
 
 def gnur(image=()):
@@ -491,8 +585,8 @@ class Library:
         self._lock = threading.Lock()
         self._deps, self._unfetched = {}, {}
         # the last build's counts, {"built", "linked", "kept", "failed"},
-        # and a fresh build's differences from the entries it replaced
-        # ({package: [the entry's state, the fresh build's]}; `cold_same`
+        # and a fresh build's differences from the entries the build before
+        # made ({package: [the entry's state, the fresh build's]}; `cold_same`
         # counts the rest)
         self.counts, self.cold, self.cold_same = {}, {}, 0
 
@@ -508,21 +602,24 @@ class Library:
     def _valid(self, entry):
         """Whether a store entry holds for this engine's exports: an
         installed package while every runtime symbol it imported is still
-        exported; a failure while the export list is the one it failed
-        with (any new export may be what it lacked)."""
+        exported; a failure, or an install whose imports could not be read,
+        while the export list is the one it was built with (any new export
+        may be what it lacked)."""
         syms = self.engine.symbols
         if syms is None:
             return True
-        if entry["state"] == "installed":
-            return "imports" in entry and all(s.encode() in syms for s in entry["imports"])
+        if entry["state"] == "installed" and "imports" in entry:
+            return all(s.encode() in syms for s in entry["imports"])
         return entry.get("exports") == self._exports_id
 
-    def entry_key(self, name, dep_keys):
-        """The store key of `name` built on dependencies with entry keys
-        `dep_keys` ({dependency: key})."""
+    def entry_key(self, name, deps):
+        """The store key of `name` built on the dependency entries `deps`
+        ({dependency: (key, generation)}): a dependency replaced by a new
+        generation is a new key for each package built on it."""
         h = hashlib.sha256(f"{RECIPE}\0{self._engine_key}\0{self.pins[name].ident()}\0".encode())
-        for d in sorted(dep_keys):
-            h.update(f"{d}\0{dep_keys[d]}\n".encode())
+        for d in sorted(deps):
+            key, gen = deps[d]
+            h.update(f"{d}\0{key}\0{gen}\n".encode())
         return h.hexdigest()
 
     # (on first use: reading the pins' dependencies needs no engine)
@@ -548,7 +645,9 @@ class Library:
         pin = self.pins[name]
         if pin.path:
             return pin.path
-        return fetch(pin.url, os.path.join(self.cache, "src", f"{name}_{pin.version}.tar.gz"), pin.sha256)
+        # (by digest: two pins of one version with other bytes never share a file)
+        digest = f"-{pin.sha256[:16]}" if pin.sha256 else ""
+        return fetch(pin.url, os.path.join(self.cache, "src", f"{name}_{pin.version}{digest}.tar.gz"), pin.sha256)
 
     def description(self, name):
         if self.pins[name].path:
@@ -639,7 +738,7 @@ class Library:
         each as soon as its dependencies are in."""
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         # one build of a library at a time, across processes
-        with open(self.path + ".lock", "w") as lock:
+        with open(self.path + ".lock", "w") as lock, self.store.using():
             fcntl.flock(lock, fcntl.LOCK_EX)
             return self._build(names, jobs, fresh, progress)
 
@@ -663,6 +762,9 @@ class Library:
         order = self.closure(names, unfetched)
         have = {} if fresh else self.outcomes()
         done, keys = {}, {}
+        # (a fresh build: each package's entry before this build replaced it,
+        # under the key its dependencies' entries then gave it, for the report)
+        prior = {}
         self.counts = {"built": 0, "linked": 0, "kept": 0, "failed": 0}
         self.cold, self.cold_same = {}, 0
         # (no tarball, no DESCRIPTION: its dependents derive from this outcome)
@@ -692,12 +794,18 @@ class Library:
                         done[n] = out
                         progress(f"{n}: dependency-failed ({', '.join(bad)})")
                         continue
-                    keys[n] = self.entry_key(n, {d: keys[d] for d in deps})
+                    keys[n] = self.entry_key(n, {d: (keys[d], done[d]["gen"]) for d in deps})
                     out = self._reuse(n, keys[n], have.get(n), fresh)
                     if out is not None:
                         done[n] = out
                         continue
-                    running[ex.submit(self._install, n, keys[n], fresh)] = n
+                    if fresh and all(d in prior for d in deps):
+                        pk = self.entry_key(n, {d: (prior[d]["key"], prior[d]["gen"]) for d in deps})
+                        was = self.store.get(pk)
+                        if was is not None:
+                            prior[n] = dict(was, key=pk)
+                    running[ex.submit(self._install, n, keys[n], {keys[d]: done[d]["gen"] for d in deps},
+                                      fresh, prior.get(n))] = n
                 if not running:
                     if todo:
                         raise RuntimeError(f"pkglib: nothing can start: {todo}")
@@ -724,28 +832,36 @@ class Library:
 
     def _reuse(self, name, key, had, fresh):
         """The outcome of `name` without installing it, or None: what the
-        view already holds for `key`, else the store's entry, linked into
-        the view."""
-        import shutil
+        view already holds for `key` while that is the store's current
+        generation (or the store lost the entry), else the store's entry,
+        linked into the view."""
+        entry = None if fresh else self.store.get(key)
         view = os.path.join(self.path, name)
-        if had and had.get("key") == key and (had["state"] != "installed" or os.path.isdir(view)):
-            self.store.touch(key)
+        if (had and had.get("key") == key and "gen" in had and (entry is None or entry["gen"] == had["gen"])
+                and (had["state"] != "installed" or os.path.isdir(view))):
+            self.store.touch(key, had["gen"])
             self.counts["kept"] += 1
             return had
-        entry = None if fresh else self.store.get(key)
         if entry is None or not self._valid(entry):
             return None
+        self.store.touch(key, entry["gen"])
+        out = self._link(name, key, entry, store=True)
+        self.counts["linked" if entry["state"] == "installed" else "failed"] += 1
+        return out
+
+    def _link(self, name, key, entry, **extra):
+        """Make the view's `name` the store generation `entry` (its package,
+        or its failure's log) and record it."""
+        import shutil
+        view = os.path.join(self.path, name)
         if os.path.lexists(view):
             shutil.rmtree(view)
-        self.store.touch(key)
-        out = dict(entry, key=key, store=True)
         if entry["state"] == "installed":
-            link_tree(self.store.package(key, name), view)
-            self.counts["linked"] += 1
+            link_tree(self.store.package(key, entry["gen"], name), view)
         else:
             os.makedirs(os.path.dirname(self.log(name)), exist_ok=True)
-            shutil.copyfile(os.path.join(self.store.path(key), "log"), self.log(name))
-            self.counts["failed"] += 1
+            shutil.copyfile(self.store.log(key, entry["gen"]), self.log(name))
+        out = dict(entry, key=key, **extra)
         self._record(name, out)
         return out
 
@@ -757,9 +873,14 @@ class Library:
         self._record(name, out)
         return out
 
-    def _install(self, name, key, fresh):
-        """Install `name` into a new store entry against the view (its
-        dependencies are there), publish the entry and link it in."""
+    def _install(self, name, key, deps, fresh, prior=None):
+        """Install `name` into a new store generation, against a library of
+        its dependencies alone (`deps`, {key: generation} of the direct
+        ones, is recorded for `Store.prune`), publish it and link it in.
+        What the view holds besides (a package the configure script could
+        probe for, say) is not in the key, so the install never sees it.
+        A fresh build reports how its outcome compares with `prior`, the
+        entry the store held for the package before."""
         import shutil
         version = self.pins[name].version
         try:
@@ -768,9 +889,12 @@ class Library:
             return self._fetch_failed(name, e)
         staged = self.store.staging(key)
         with tempfile.TemporaryDirectory(prefix="pkglib-") as tmp:
+            needs = os.path.join(tmp, "deps")
+            os.makedirs(needs)
+            for d in self.closure([name])[:-1]:
+                os.symlink(os.path.join(self.path, d), os.path.join(needs, d))
             log = os.path.join(tmp, "log")
-            env = self.env()
-            env["TMPDIR"] = tmp
+            env = dict(self.env(), R_LIBS=needs, TMPDIR=tmp)
             rc, secs = run_limited([self.engine.r, "CMD", "INSTALL", f"--library={os.path.join(staged, 'pkg')}", tar],
                                    env, tmp, log, INSTALL_LIMIT)
             text = _read(log)
@@ -778,8 +902,14 @@ class Library:
         if rc == 0:
             out = {"state": "installed", "cause": None, "seconds": round(secs, 1), "version": version}
             if syms is not None:
-                # (what it takes from the runtime: an entry holds while each is exported)
-                out["imports"] = sorted(s.decode() for s in imported(os.path.join(staged, "pkg", name)) & syms)
+                # (what it takes from the runtime: an entry holds while each
+                # is exported; if that cannot be read, while the export list
+                # is this one)
+                imp = imported(os.path.join(staged, "pkg", name))
+                if imp is None:
+                    out["exports"] = self._exports_id
+                else:
+                    out["imports"] = sorted(s.decode() for s in imp & syms)
         else:
             state = "timeout" if rc is None else "install-failed"
             cause = f"install timed out after {INSTALL_LIMIT}s" if rc is None else first_error(text, name)
@@ -791,31 +921,21 @@ class Library:
             # (an install that failed leaves its 00LOCK and partial files)
             for d in os.listdir(os.path.join(staged, "pkg")):
                 shutil.rmtree(os.path.join(staged, "pkg", d), ignore_errors=True)
-        # (an entry the exports no longer hold is replaced, as a fresh build's is)
-        held = self.store.get(key)
-        stale = held is not None and not self._valid(held)
-        old = self.store.publish(key, staged, out, log=None if rc == 0 else text, replace=fresh or stale)
+        out["deps"] = deps
+        # A fresh build replaces every entry (a change of what an install
+        # writes is in no key: this bounds how long the store can hide one);
+        # otherwise a generation the exports no longer hold is replaced, and
+        # one another build published first, which they hold, is the entry.
+        entry, _ = self.store.publish(key, staged, out, log=None if rc == 0 else text,
+                                         replace=lambda held: fresh or not self._valid(held))
         with self._lock:
-            if fresh:
-                if old is not None and old["state"] == out["state"]:
+            if fresh and prior is not None:
+                if prior["state"] == out["state"]:
                     self.cold_same += 1
-                elif old is not None:
-                    self.cold[name] = [old["state"], out["state"]]
-            elif old is not None and not stale:
-                # (another build published it first: that one is the entry)
-                out = old
+                else:
+                    self.cold[name] = [prior["state"], out["state"]]
             self.counts["built"] += 1
-        view = os.path.join(self.path, name)
-        if os.path.lexists(view):
-            shutil.rmtree(view)
-        if out["state"] == "installed":
-            link_tree(self.store.package(key, name), view)
-        else:
-            os.makedirs(os.path.dirname(self.log(name)), exist_ok=True)
-            shutil.copyfile(os.path.join(self.store.path(key), "log"), self.log(name))
-        out = dict(out, key=key)
-        self._record(name, out)
-        return out
+        return self._link(name, key, entry)
 
     # ---------------------------------------------------------------- load
 

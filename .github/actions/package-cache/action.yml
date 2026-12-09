@@ -1,8 +1,9 @@
 # The engine's package store (scripts/pkglib.py, Store) and the pinned
 # source tarballs. The store keeps every package built once, under a key of
-# its pin, its dependencies' keys and what an install depends on besides
-# the runtime's behaviour (for robigo: its R_HOME tree's headers and
-# Makeconf, the symbols its binary exports and the install tooling); a
+# its pin, the entries it was built on, the format versions the executable
+# reports and what an install depends on besides the runtime's behaviour
+# (for robigo: its R_HOME tree's headers and Makeconf and the install
+# tooling; its exports are checked per entry); a
 # library is a view of it, made by `sync` in seconds from what the store
 # has. A pull request restores main's store and builds only what it lacks:
 # a pin bump, its dependents.
@@ -14,17 +15,28 @@
 # token stays read-only. A replaced entry is never restored again, so it is
 # the least recently used and GitHub's eviction takes it first when the
 # 10 GB limit presses (or after 7 days unused); see docs/verification.md
-# for the arithmetic. Only main saves, and only when
-# its store changed (`store --manifest`), and `fresh` saves (the nightly's
-# `library` job, which builds every package again and replaces the entries:
-# a store hit never re-runs an install, so this bounds how long the cache
-# can hide an install-time change of the runtime, to a night; the build
-# reports where its outcomes differ from the store's). Entries no build
-# used for 14 days (old pins) are pruned before a save. A pull request's
-# entry would be readable by that pull request alone, and those entries
-# pushed main's out of the 10 GB cache (docs/ledger/test-infra.md). Entries
-# are written whole (a temporary directory renamed into place), so a store
-# saved after a build that died holds only finished packages.
+# for the arithmetic.
+#
+# Who writes what main's runs restore: main's push runs, when their store
+# changed (`store --manifest`) and no newer store was saved since their
+# restore, and `fresh` saves (the nightly's `library` job, dispatched on
+# main or scheduled, which builds every package again and replaces every
+# entry: a store hit never re-runs an install, so this bounds how long the
+# cache can hide a change of what an install writes, to a night; the build
+# reports where its outcomes differ from the night before's). Pull request
+# runs never save: their entry would be readable by that pull request alone,
+# and those entries pushed main's out of the 10 GB cache
+# (docs/ledger/test-infra.md); a dispatch on another branch saves into
+# that branch's scope. The check for a newer store leaves seconds between
+# its lookup and the save; a save lost there, or a store rolled back to an
+# older one, costs rebuilds, never a stale package: an entry's key names
+# its dependencies' generations, and a view relinks what is not the store's
+# current generation (scripts/test-pkglib.py, StoreBuild). Prune runs
+# before a save: it keeps each entry's current generation that a build used
+# in 14 days and is not built on a replaced dependency. Generations are
+# written whole (a temporary directory renamed into place, then the
+# `current` link swapped), so a store saved after a build that died holds
+# only finished packages.
 name: package-cache
 description: Restore, or on main save, the engine's package store
 inputs:
@@ -98,13 +110,40 @@ runs:
         ROBIGO_BIN: ${{ inputs.robigo }}
       run: |
         echo "restored: ${MATCHED:-nothing}"
+        # (a save checks that nothing newer was saved meanwhile)
+        echo "ROBIGO_PKG_STORE_RESTORED=$MATCHED" >> "$GITHUB_ENV"
         if [ -n "$EXACT" ] && [ "$MATCHED" != "$EXACT" ]; then
           echo "the store $EXACT is not in the cache (another key, or its save failed)" >&2
           exit 1
         fi
         export ROBIGO="$PWD/$ROBIGO_BIN"
         echo "ROBIGO_PKG_STORE_MANIFEST=$(python3 scripts/package-suite.py store --manifest --engine "$ENGINE")" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))
+    # (the newest store under the key now: a run that saved after this job's
+    # restore, the nightly's fresh store say, must not be shadowed by this
+    # job's older one plus its additions)
+    - if: inputs.mode == 'save' && inputs.fresh != 'true' && github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'
+      id: newest
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/robigo-packages/store/${{ inputs.engine }}
+          ~/.cache/robigo-packages/src
+        key: package-store-${{ steps.key.outputs.key }}-
+        restore-keys: package-store-${{ steps.key.outputs.key }}-
+        lookup-only: true
+    - if: steps.newest.outcome == 'success'
+      id: current
+      shell: bash
+      env:
+        NEWEST: ${{ steps.newest.outputs.cache-matched-key }}
+      run: |
+        if [ "$NEWEST" = "${ROBIGO_PKG_STORE_RESTORED:-}" ]; then
+          echo "current=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "not saving: $NEWEST was saved after this job restored ${ROBIGO_PKG_STORE_RESTORED:-nothing}; its next run adds what this one built"
+          echo "current=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: inputs.mode == 'save' && (inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true' && steps.current.outputs.current == 'true'))
       id: cache-save
       uses: actions/cache/save@v6
       with:

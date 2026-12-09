@@ -295,5 +295,16 @@ class Entry(unittest.TestCase):
         self.assertFalse(e["packages"]["complete"])
 
 
+    def test_shards_of_two_library_builds_need_library_to_say_which(self):
+        # (a manual add over a directory holding both attempts' shards)
+        with tempfile.TemporaryDirectory() as d:
+            self.nightly(d, "packages.shard1of2.json", (1, 2), commit="abc", library="L2")
+            os.makedirs(os.path.join(d, "old"))
+            self.nightly(os.path.join(d, "old"), "packages.shard2of2.json", (2, 2), commit="abc", library="L1")
+            with self.assertRaises(SystemExit) as no:
+                h.entry_from(d, "abc", "2026-12-09", "t")
+            self.assertIn("2 library builds (L1, L2): pass --library", str(no.exception.code))
+            self.assertFalse(h.entry_from(d, "abc", "2026-12-09", "t", library="L1")["packages"]["complete"])
+
 if __name__ == "__main__":
     unittest.main()

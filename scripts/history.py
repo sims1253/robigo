@@ -240,6 +240,12 @@ def entry_from(d, sha, date, title, run=None, library=None):
                     have = {line.split("\t")[0] for line in p.stdout.splitlines() if line}
                     names = builtin_names()
                     e["builtins"] = [sum(1 for x in names if x in have), len(names)]
+    # (without `library`, every stamped shard is taken: shards of two library
+    # builds of one commit would merge into a run that never happened)
+    builds = sorted({doc["nightly"]["library"] for doc in package_docs if (doc.get("nightly") or {}).get("library")})
+    if library is None and len(builds) > 1:
+        raise SystemExit(f"history: {d} has package shards of {len(builds)} library builds ({', '.join(builds)}): "
+                         "pass --library to name the one the run took")
     # A corpus counts only if every shard reported.
     done = {k: v for k, v in corpora.items() if len(shards[k][1]) == shards[k][0]}
     if done:
