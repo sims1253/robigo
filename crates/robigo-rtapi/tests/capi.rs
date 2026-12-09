@@ -109,7 +109,10 @@ fn every_export_is_a_dynamic_symbol() {
 /// installed header declares and no other track owns is a dynamic symbol,
 /// which is either robigo's export of that name or its "not implemented yet"
 /// stub, and the stubs are exactly those rows. A function no header declares
-/// is never a stub.
+/// is never a stub. On ELF a stub has an address of its own, so a strong
+/// definition missing from `EXPORTS` shows. Where there are no aliases
+/// (Mach-O), the table names the symbol itself, which follows a strong
+/// definition: there the test cannot tell such a definition from a stub.
 #[test]
 fn libr_table_exports_and_stubs_agree() {
     let text = std::fs::read_to_string(root().join("tests/capi/libr-4.6.tsv")).unwrap();
