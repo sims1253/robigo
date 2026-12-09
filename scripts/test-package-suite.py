@@ -1218,9 +1218,10 @@ class CacheSavesTheStore(unittest.TestCase):
         self.assertEqual(suite.pick_store(keys, "robigo-k"), ("40-1", "package-store-robigo-k-n-40-1", bad))
         self.assertEqual(suite.pick_store(bad, "robigo-k"), (None, None, bad))
 
-    def fake_api(self, keys=None):
+    def fake_api(self, keys=None, page2=None):
         """A cache API on loopback listing `keys` 100 a page (None: every
-        request fails); returns its URL and the queries it got."""
+        request fails; `page2` "short" ends page 2 before its length, "null"
+        answers it with JSON null); returns its URL and the queries it got."""
         import http.server
         import threading
         import urllib.parse
@@ -1234,6 +1235,17 @@ class CacheSavesTheStore(unittest.TestCase):
                     self.send_error(500)
                     return
                 page = int(q.get("page", 1))
+                if page == 2 and page2 == "short":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b'{"actions_caches": [')
+                    return
+                if page == 2 and page2 == "null":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"null")
+                    return
                 body = json.dumps({"actions_caches": [{"key": k} for k in keys[(page - 1) * 100:page * 100]]})
                 self.send_response(200)
                 self.end_headers()
@@ -1279,6 +1291,26 @@ class CacheSavesTheStore(unittest.TestCase):
                 if keys is None:
                     self.assertIn("cannot list the cache", p.stderr)
 
+    def test_a_broken_listing_is_a_cold_build_and_never_shows_the_token(self):
+        # (Sol r5: a short page 2, a page 2 of null, a token no header takes)
+        import subprocess
+        full = [f"package-store-robigo-k-m-40-1-{r}-1" for r in range(100)] + ["package-store-robigo-k-n-40-1"]
+        token = "ghs_SECRETTOKEN0123"
+        for page2, tok, why in (("short", "t", "IncompleteRead"), ("null", "t", "ValueError"),
+                                (None, token + "\n", "ValueError")):
+            url, _ = self.fake_api(full, page2)
+            with tempfile.TemporaryDirectory() as home:
+                env = dict(os.environ, HOME=home, GITHUB_OUTPUT=os.path.join(home, "out"), GH_TOKEN=tok,
+                           GITHUB_ENV=os.path.join(home, "env"), KEY="robigo-k", REPO="o/r", GITHUB_API_URL=url)
+                open(env["GITHUB_OUTPUT"], "w").close()
+                p = subprocess.run(["bash", "-eo", "pipefail", "-c", self.run_block('echo "night base:')],
+                                   env=env, capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                outs = dict(line.split("=", 1) for line in open(env["GITHUB_OUTPUT"]).read().split())
+                self.assertEqual((outs["base"], outs["key"]), ("0", ""))
+                self.assertIn(f"cannot list the cache: {why}\n", p.stderr)
+                self.assertNotIn("SECRET", p.stderr + p.stdout)
+
     def test_a_store_not_restored_is_not_saved_under_the_night(self):
         # (Sol r4: the picked entry missed; what this job builds is cold)
         picked = "package-store-robigo-k-m-42-1-101-1"
@@ -1317,7 +1349,7 @@ class CacheSavesTheStore(unittest.TestCase):
             # (no night restored: main does not save; a fresh store still does)
             outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0", **common)
             self.assertEqual(outs["save-key"], "")
-            self.assertIn("no night store in the cache: cold build, nothing saved", out)
+            self.assertIn("no night store restored: nothing saved", out)
             outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="0", **common)
             self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
 

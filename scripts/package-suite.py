@@ -758,7 +758,12 @@ def list_caches(repo, prefix, token, api=None):
                                      headers={"Authorization": f"Bearer {token}",
                                               "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=60) as r:
-            batch = [c["key"] for c in json.load(r).get("actions_caches", [])]
+            listing = json.load(r)
+        entries = listing.get("actions_caches") if isinstance(listing, dict) else None
+        if not isinstance(entries, list) or not all(
+                isinstance(c, dict) and isinstance(c.get("key"), str) for c in entries):
+            raise ValueError("not a cache listing")
+        batch = [c["key"] for c in entries]
         keys += batch
         if len(batch) < 100:
             return keys
@@ -771,8 +776,12 @@ def cmd_store(a):
             try:
                 keys = list_caches(a.repo, f"package-store-{a.pick}-",
                                    os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
-            except (OSError, ValueError, KeyError) as e:
-                print(f"cannot list the cache: {e}", file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 - any failure is a cold build
+                # (the status, or the kind of failure, never the message: an
+                # invalid header's message carries the token)
+                import urllib.error
+                why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                print(f"cannot list the cache: {why}", file=sys.stderr)
                 keys = []
         else:
             keys = [k for k in sys.stdin.read().split("\n") if k.strip()]
