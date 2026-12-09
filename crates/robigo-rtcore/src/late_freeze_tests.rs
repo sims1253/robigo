@@ -146,6 +146,7 @@ fn a_late_frozen_value_is_counted_as_with_the_late_freeze_off() {
 /// takes the barrier, so the stored object survives; growing to its own
 /// length is allowed; a shrink panics.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
 fn a_late_frozen_growable_list_grows_in_place_and_refuses_a_shrink() {
     let mut iso = OwnedIsolate::new();

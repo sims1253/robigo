@@ -33,8 +33,9 @@ fn small() -> OwnedIsolate {
 #[test]
 fn handles_are_one_word() {
     let word = size_of::<usize>();
-    assert_eq!(size_of::<Ref<'static>>(), word);
-    assert_eq!(size_of::<RResult<Ref<'static>>>(), word);
+    // (a `Ref` is an object field's word: 8 bytes on every target)
+    assert_eq!(size_of::<Ref<'static>>(), size_of::<Sexp>());
+    assert_eq!(size_of::<RResult<Ref<'static>>>(), size_of::<Sexp>());
     assert_eq!(size_of::<Root<'static>>(), word);
     assert_eq!(size_of::<RError>(), 0);
     // (an `align(16)` slot: 16 bytes whatever the word)
@@ -141,6 +142,7 @@ fn roots_are_precise_roots_until_their_scope_ends() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn scopes_restore_the_stack_on_err_and_on_panic() {
     let mut iso = small();
     let cx = iso.cx();
@@ -207,6 +209,7 @@ fn a_reset_root_is_empty_and_rewritable() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn args_are_a_window_with_names() {
     let mut iso = small();
     let cx = iso.cx();
@@ -311,6 +314,7 @@ fn an_allocation_the_heap_refuses_is_need_gc_then_gnu_rs_error() {
 // ---- owner checks: two isolates on one thread (release builds too) ----
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn handles_and_objects_of_another_isolate_are_refused() {
     let mut a = small();
     let mut b = small();
@@ -360,6 +364,7 @@ fn handles_and_objects_of_another_isolate_are_refused() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_global_is_released_only_by_its_isolate() {
     let mut a = small();
     let mut b = small();
@@ -370,6 +375,7 @@ fn a_global_is_released_only_by_its_isolate() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn only_the_innermost_scope_takes_roots() {
     let mut iso = small();
     let cx = iso.cx();
@@ -425,6 +431,7 @@ fn nested_reentry_gets_fresh_capabilities_and_restores_the_stack() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_callback_needs_the_capability_suspended() {
     let mut iso = small();
     let cx = iso.cx();
@@ -457,6 +464,7 @@ fn a_callback_needs_the_capability_suspended() {
 }
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_callback_cannot_root_into_the_suspended_scope() {
     let mut iso = small();
     let cx = iso.cx();
@@ -487,6 +495,7 @@ fn the_raw_entry_is_the_same_capability() {
 // ---- the value stack ----
 
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_full_value_stack_panics_and_recovers() {
     let mut iso = OwnedIsolate::with_options(Options { value_stack_slots: 1, ..Options::default() });
     let cx = iso.cx();
@@ -554,6 +563,7 @@ fn roots_are_exactly_the_live_object_slots() {
 /// A second `Out` for one slot, made by `Root::reset`, cannot replace the
 /// value the first wrote (Sol R1a S3).
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn an_out_writes_its_slot_once() {
     let mut iso = small();
     let cx = iso.cx();

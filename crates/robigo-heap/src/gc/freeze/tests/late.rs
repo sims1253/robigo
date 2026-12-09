@@ -958,6 +958,7 @@ fn a_path_note_with_an_unknown_snapshot_defers_without_freeze_roots() {
 /// later due check off the full stride with the unchanged path, the note
 /// clears without a walk and I2 runs and names the orphan.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
 fn i2_stays_pending_until_a_check_can_run_it() {
     // SAFETY: fresh objects of this heap, rooted by the roots; the orphan
@@ -1034,6 +1035,7 @@ fn a_batch_makes_its_collection_a_full_check() {
 /// (the independent trace); a late-frozen value cut without a note (I2);
 /// one left off the frozen list, and one listed twice (I3).
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
 fn the_check_names_a_defect_of_the_batch_at_its_collection() {
     for (fault, skip, expect) in [
@@ -1141,6 +1143,7 @@ fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
 /// that freeze may not have walked from the freeze roots. Nothing is
 /// changed: the late freeze stays off.
 #[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn turning_the_late_freeze_on_after_a_freeze_is_refused() {
     let mut c = freeze_core();
     if !c.freeze_enabled() {
