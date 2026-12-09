@@ -1477,7 +1477,7 @@ impl Cx {
     pub(crate) fn call_cend(&mut self, cend: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> RResult<()> {
         // SAFETY: a `cend` takes one pointer, its `cenddata`, and returns
         // nothing (GNU R's contract for `RCNTXT::cend`).
-        unsafe { self.call_native6(cend as *const c_void, [data as usize], 0, crate::Ret6::Void) }.map(|_| ())
+        unsafe { self.call_c(cend, [data as usize], 0) }.map(|_| ())
     }
 
     // ---- function records ------------------------------------------------

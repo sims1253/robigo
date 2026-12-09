@@ -46,6 +46,86 @@ pub enum Native6 {
     Void,
 }
 
+/// A parameter type that is one integer or pointer word of the C ABI: what
+/// a callee of [`Cx::call_native6`] may take. Not `f64` (a target such as
+/// x86-64 passes it elsewhere), not a struct.
+///
+/// # Safety
+/// The type is passed as one integer register or stack word on every
+/// target robigo builds for.
+pub unsafe trait CWord {}
+// SAFETY: pointers and integers of at most a word are one integer word.
+unsafe impl<T: ?Sized> CWord for *const T {}
+// SAFETY: as above.
+unsafe impl<T: ?Sized> CWord for *mut T {}
+macro_rules! c_words {
+    ($($t:ty),*) => { $(
+        // SAFETY: an integer of at most a word is one integer word.
+        unsafe impl CWord for $t {}
+    )* };
+}
+c_words!(usize, isize, i32, u32, i16, u16, i8, u8);
+// SAFETY: an object word is a pointer word on a 64-bit target (a 32-bit
+// one passes C's SEXP, a 32-bit pointer, instead).
+#[cfg(target_pointer_width = "64")]
+unsafe impl CWord for Sexp {}
+
+/// A return type of a callee of [`Cx::call_native6`], and how it returns.
+///
+/// # Safety
+/// `RET` names how the C ABI returns the type.
+pub unsafe trait CRet {
+    const RET: Ret6;
+}
+// SAFETY: nothing is returned.
+unsafe impl CRet for () {
+    const RET: Ret6 = Ret6::Void;
+}
+// SAFETY: a `double` is returned as one.
+unsafe impl CRet for f64 {
+    const RET: Ret6 = Ret6::Double;
+}
+// SAFETY: a word is returned in the integer register.
+unsafe impl<T: CWord> CRet for T {
+    const RET: Ret6 = Ret6::Word;
+}
+
+/// A typed C function whose whole signature is `N` [`CWord`]s and a
+/// [`CRet`]: what [`Cx::call_c`] calls. The arity and the return kind
+/// come from the type, so a call site cannot pass the wrong count.
+///
+/// # Safety
+/// `addr` is the function's address.
+pub unsafe trait CFn<const N: usize>: Copy {
+    const RET: Ret6;
+    fn addr(self) -> *const c_void;
+}
+macro_rules! c_fns {
+    ($n:literal; $($a:ident),*) => {
+        // SAFETY: a function pointer's address; its parameters are words.
+        unsafe impl<R: CRet, $($a: CWord),*> CFn<$n> for unsafe extern "C" fn($($a),*) -> R {
+            const RET: Ret6 = R::RET;
+            fn addr(self) -> *const c_void {
+                self as *const c_void
+            }
+        }
+        // SAFETY: as above.
+        unsafe impl<R: CRet, $($a: CWord),*> CFn<$n> for extern "C" fn($($a),*) -> R {
+            const RET: Ret6 = R::RET;
+            fn addr(self) -> *const c_void {
+                self as *const c_void
+            }
+        }
+    };
+}
+c_fns!(0;);
+c_fns!(1; A);
+c_fns!(2; A, B);
+c_fns!(3; A, B, C);
+c_fns!(4; A, B, C, D);
+c_fns!(5; A, B, C, D, E);
+c_fns!(6; A, B, C, D, E, F);
+
 /// Where an export wrapper jumps: the innermost native entry's record,
 /// which [`Cx::prepare_jump`] made `R_GlobalContext`. The exit stays
 /// pending; the trampoline's owner picks it up.
@@ -237,6 +317,20 @@ impl Cx {
         a6[..N].copy_from_slice(&a);
         // SAFETY: the caller's contract, for `N` of the six words.
         unsafe { self.call_native_n(f, a6, N, objects, ret) }
+    }
+
+    /// [`Cx::call_native6`] for a typed function: `N` and the return kind
+    /// are `f`'s type ([`CFn`]). Callees known only by address (a method
+    /// table's `void *`, a routine resolved by name) go through
+    /// `call_native6` with the signature in a `SAFETY` comment.
+    ///
+    /// # Safety
+    /// As [`Cx::call_native6`].
+    #[inline(always)]
+    pub unsafe fn call_c<const N: usize, F: CFn<N>>(&mut self, f: F, a: [usize; N], objects: u8) -> RResult<Native6> {
+        // SAFETY: the caller's contract; `f` takes `N` words and returns
+        // as `F::RET` says.
+        unsafe { self.call_native6(f.addr(), a, objects, F::RET) }
     }
 
     /// [`Cx::call_native6`] once the words are six.

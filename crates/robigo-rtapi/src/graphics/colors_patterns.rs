@@ -5,8 +5,8 @@
 use super::abi::R_TRANWHITE;
 use super::state::{FnCol2Name, FnRgbPar3, FnSavePalette, FnStr2Col, graphics_state};
 use crate::entry;
-use robigo_rtcore::{Cx, Native6, RResult, Ref, Ret6, Root, Sexp};
-use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
+use robigo_rtcore::{Cx, Native6, RResult, Ref, Root, Sexp};
+use std::ffi::{c_char, c_double, c_int, c_uint};
 
 const R_GE_LINEAR_GRADIENT_PATTERN: c_int = 1;
 const R_GE_RADIAL_GRADIENT_PATTERN: c_int = 2;
@@ -95,9 +95,7 @@ pub(crate) fn call_rgb_par3(cx: &mut Cx, x: Sexp, i: c_int, bg: c_uint) -> RResu
         return Err(cx.error("package grDevices must be loaded"));
     };
     // SAFETY: `f` is `inRGBpar3` registered by `grDevices`.
-    let res = unsafe {
-        cx.call_native6(f as *const c_void, [x.as_ptr() as usize, i as usize, bg as usize], 1 << 0, Ret6::Word)?
-    };
+    let res = unsafe { cx.call_c(f, [x.as_ptr() as usize, i as usize, bg as usize], 1 << 0)? };
     match res {
         Native6::Word(w) => Ok(w as c_uint),
         _ => unreachable!(),
@@ -110,7 +108,7 @@ pub(crate) fn call_col2name(cx: &mut Cx, col: c_uint) -> RResult<*const c_char> 
         return Err(cx.error("package grDevices must be loaded"));
     };
     // SAFETY: `f` is `incol2name` registered by `grDevices`.
-    let res = unsafe { cx.call_native6(f as *const c_void, [col as usize], 0, Ret6::Word)? };
+    let res = unsafe { cx.call_c(f, [col as usize], 0)? };
     match res {
         Native6::Word(w) => Ok(w as *const c_char),
         _ => unreachable!(),
@@ -123,7 +121,7 @@ pub(crate) fn call_str2col(cx: &mut Cx, s: *const c_char) -> RResult<c_uint> {
         return Err(cx.error("package grDevices must be loaded"));
     };
     // SAFETY: `f` is `inR_GE_str2col` registered by `grDevices`.
-    let res = unsafe { cx.call_native6(f as *const c_void, [s as usize], 0, Ret6::Word)? };
+    let res = unsafe { cx.call_c(f, [s as usize], 0)? };
     match res {
         Native6::Word(w) => Ok(w as c_uint),
         _ => unreachable!(),

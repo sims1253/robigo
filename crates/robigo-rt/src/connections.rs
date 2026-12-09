@@ -1702,14 +1702,7 @@ pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RR
         let nitems = buf.len().checked_div(size).unwrap_or(0);
         // SAFETY: `f` is `size_t (*read)(void *, size_t, size_t, Rconnection)`.
         #[allow(unsafe_code)]
-        let w = match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf.as_mut_ptr() as usize, size, nitems, con_ptr as usize],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
-        }? {
+        let w = match unsafe { cx.call_c(f, [buf.as_mut_ptr() as usize, size, nitems, con_ptr as usize], 0) }? {
             robigo_rtcore::Native6::Word(w) => w,
             _ => unreachable!(),
         };
@@ -1813,7 +1806,7 @@ pub(crate) fn close_quiet(cx: &mut Cx, n: i32, id: usize) -> Option<String> {
         if let Some(f) = close_fn {
             // SAFETY: `f` is `void (*close)(Rconnection)`.
             #[allow(unsafe_code)]
-            let _ = unsafe { cx.call_native6(f as *const c_void, [con_ptr as usize], 0, robigo_rtcore::Ret6::Void) };
+            let _ = unsafe { cx.call_c(f, [con_ptr as usize], 0) };
         }
         return None;
     }
@@ -4573,14 +4566,7 @@ pub fn write_all(cx: &mut Cx, n: i32, buf: &[u8], msg: &str) -> RResult<()> {
         };
         // SAFETY: `f` is `size_t (*write)(const void *, size_t, size_t, Rconnection)`.
         #[allow(unsafe_code)]
-        let w = match unsafe {
-            cx.call_native6(
-                f as *const c_void,
-                [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize],
-                0,
-                robigo_rtcore::Ret6::Word,
-            )
-        }? {
+        let w = match unsafe { cx.call_c(f, [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize], 0) }? {
             robigo_rtcore::Native6::Word(w) => w,
             _ => unreachable!(),
         };
@@ -4739,14 +4725,7 @@ fn custom_printf_bytes(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
     // GNU R's `dummy_vfprintf` ignores `con->write`'s return value (only propagating
     // errors raised inside the callback).
     #[allow(unsafe_code)]
-    let _ = unsafe {
-        cx.call_native6(
-            f as *const c_void,
-            [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize],
-            0,
-            robigo_rtcore::Ret6::Word,
-        )?
-    };
+    let _ = unsafe { cx.call_c(f, [buf.as_ptr() as usize, 1, buf.len(), con_ptr as usize], 0)? };
     Ok(())
 }
 
@@ -4784,9 +4763,7 @@ fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RRe
         };
         // SAFETY: `open_f` is `Rboolean (*open)(Rconnection)`.
         #[allow(unsafe_code)]
-        let ok = match unsafe {
-            cx.call_native6(open_f as *const c_void, [con_ptr as usize], 0, robigo_rtcore::Ret6::Word)
-        }? {
+        let ok = match unsafe { cx.call_c(open_f, [con_ptr as usize], 0) }? {
             robigo_rtcore::Native6::Word(w) => (w as c_int) != 0,
             _ => unreachable!(),
         };
@@ -4869,7 +4846,7 @@ pub fn close_only(cx: &mut Cx, n: i32) -> RResult<()> {
             // SAFETY: `f` is `void (*close)(Rconnection)`.
             #[allow(unsafe_code)]
             unsafe {
-                cx.call_native6(f as *const c_void, [con_ptr as usize], 0, robigo_rtcore::Ret6::Void)?;
+                cx.call_c(f, [con_ptr as usize], 0)?;
             }
             let e = robigo_rtcore::clib::errno();
             let status = with_conn(cx, n, |c| c.status())?;
@@ -4915,14 +4892,14 @@ fn con_destroy(cx: &mut Cx, i: usize) -> RResult<i32> {
         {
             // SAFETY: `f` is `void (*close)(Rconnection)` and `c` is alive on the stack.
             #[allow(unsafe_code)]
-            let _ = unsafe { cx.call_native6(f as *const c_void, [con_ptr as usize], 0, robigo_rtcore::Ret6::Void) };
+            let _ = unsafe { cx.call_c(f, [con_ptr as usize], 0) };
         }
         let status = c.status();
         c.clear_push_back();
         if let Some(f) = c.c.destroy {
             // SAFETY: `f` is `void (*destroy)(Rconnection)` and `c` is alive on the stack.
             #[allow(unsafe_code)]
-            let _ = unsafe { cx.call_native6(f as *const c_void, [con_ptr as usize], 0, robigo_rtcore::Ret6::Void) };
+            let _ = unsafe { cx.call_c(f, [con_ptr as usize], 0) };
         }
         if let Some(g) = c.ex_ptr.take() {
             cx.release_global(g);
