@@ -1075,7 +1075,7 @@ jobs:
       - name: robigo's library of the pinned tree
         run: ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py sync | tail -40
       - name: Smoke scripts
-        run: ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py smoke --out out/smoke/smoke.json | tee -a "$GITHUB_STEP_SUMMARY"
+        run: ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py smoke --group cran --out out/smoke/smoke.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Ratcheted test blocks
         if: ${{ !cancelled() }}
         run: |

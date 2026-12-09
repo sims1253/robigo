@@ -1528,16 +1528,17 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
-def whole_run(paths, commit, library):
+def whole_run(paths, commit, library, group="cran"):
     """(the files of `paths` that are one whole nightly run of `commit` on the
     library the `library` job saved as `library`, why not or None): the run
     may move the ratchet only with no why. packages.yml's `measure` stamps
     each result with that (`nightly`: commit, library, full), so a harness
     of any age is stamped alike. Checked in full before a marker is
     written: every shard 1..n exactly once, each a full (not ratchet-only)
-    `packages` result of the whole selection (not a spot check), of that
-    commit and library, against this checkout's rv.lock, its canary held,
-    and every matched block a recorded one. Shards of another commit or
+    result of `group` (`packages`, or `own-packages`: the own group is a
+    whole run of its own) of the whole selection (not a spot check), of
+    that commit and library, against this checkout's lock of the group,
+    its canary held, and every matched block a recorded one. Shards of another commit or
     library (an earlier attempt of the same workflow run, which
     download-artifact keeps where this attempt's is missing) leave a gap."""
     docs = []
@@ -1547,8 +1548,9 @@ def whole_run(paths, commit, library):
                 d = json.load(f)
         except (OSError, ValueError) as e:
             return [], f"{path} is unreadable ({e})"
-        if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
-            return [], f"{path} is not a full package-suite run's result"
+        kind = "own-packages" if group == "own" else "packages"
+        if not isinstance(d, dict) or d.get("kind") != kind or d.get("ratchet_only") is not False:
+            return [], f"{path} is not a full {kind} run's result"
         shard = d.get("shard")
         # (exact types: JSON true is a bool, which isinstance takes for an int)
         if not (isinstance(shard, list) and len(shard) == 2 and all(type(x) is int for x in shard)
@@ -1579,10 +1581,10 @@ def whole_run(paths, commit, library):
             return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
         # (main's lock moved on since the measured commit: the next nightly
         # measures it)
-        if d.get("lock") != lock_id():
-            return [], f"{path} was measured against another rv.lock than this checkout's"
+        if d.get("lock") != lock_id(group):
+            return [], f"{path} was measured against another {group} lock than this checkout's"
         for pkg, ids in (d.get("matching") or {}).items():
-            exp, _ = read_expected(pkg)
+            exp, _ = read_expected(pkg, group)
             unknown = sorted(set(ids) - exp.keys())
             if unknown:
                 return [], f"{pkg}/{unknown[0]} in {path} is not a recorded block"
@@ -1601,7 +1603,7 @@ def cmd_absorb(a):
             die("absorb --whole-run needs --commit")
         if not a.library:
             die("absorb --whole-run needs --library")
-        results, why = whole_run(a.results, a.commit, a.library)
+        results, why = whole_run(a.results, a.commit, a.library, group_of(a))
         if why:
             print(f"nothing absorbed: {why}")
             return
@@ -1664,7 +1666,12 @@ def cmd_install(a):
     lock, snap, pinned = read_lock(group)
     lib = library(group, a.engine, pinned)
     names = a.packages or None  # (none named: the whole library)
-    lib.build(names, jobs=jobs(), fresh=a.fresh)
+    # (the own group's lines say so: the nightly builds it after the suite's,
+    # in the same log)
+    say = print if group != "own" else lambda m: print("\n".join(f"own: {x}" for x in m.split("\n")), flush=True)
+    lib.build(names, jobs=jobs(), fresh=a.fresh, progress=say)
+    if a.fresh and group == "own":
+        own_fresh_report(lib, read_lock("cran")[2] if os.path.exists(LOCK) else {})
     if a.fresh and names is None and group == "cran":
         # (the runs' canary comes from the store too: the nightly's shards
         # take this build's)
@@ -1688,6 +1695,24 @@ def cmd_install(a):
           + ", ".join(f"{k} {v}" for k, v in sorted(states.items())))
     for cause, n, own, _ in ranked:
         print(f"{n:4}  {cause}\n      fails in: {', '.join(own)}")
+
+
+def own_fresh_report(lib, cran_pins):
+    """After the own group's fresh build, which the nightly runs after the
+    suite's: its differences split by what they compared with. A package
+    the suite pins alike has the same store key, so its entry was tonight's
+    fresh build of the suite's library: an outcome that differs there is an
+    install that does not repeat, not a changed binary. The own-only ones
+    compare with the night before, as the suite's do."""
+    shared = {n for n, p in lib.pins.items() if n in cran_pins and cran_pins[n].ident() == p.ident()}
+    again = sorted(n for n in lib.cold if n in shared)
+    print(f"own: fresh build: {len(shared)} package(s) pinned alike by the suite, compared with tonight's build "
+          f"of the suite's library: {len(again)} differ" + (" (an install that does not repeat)" if again else ""),
+          flush=True)
+    for n in again:
+        print(f"own:   did not repeat: {n}: suite's build {lib.cold[n][0]}, own's {lib.cold[n][1]}", flush=True)
+    rest = sorted(n for n in lib.cold if n not in shared)
+    print(f"own: fresh build: {len(rest)} own-only package(s) differ from the night before", flush=True)
 
 
 def sweep_list(index, top):
@@ -1929,6 +1954,17 @@ def cmd_smoke(a):
     unknown = [n for n in names if n not in cases]
     if unknown:
         die(f"unknown smoke case(s): {', '.join(unknown)} (in {SMOKE_CASES})")
+    only = getattr(a, "group", None)
+    if only:
+        # (package-gate runs the suite's cases only; the own group's run in
+        # the nightly, #488: a green gate says nothing of them)
+        left = [n for n in names if smoke_group(cases[n][1]) != only]
+        names = [n for n in names if smoke_group(cases[n][1]) == only]
+        if not names:
+            die(f"no {only} smoke cases to run")
+        print(f"{len(names)} {only} smoke case(s)" + (
+            f"; {len(left)} other case(s) not run here (own cases run in the nightly, packages.yml)"
+            if left else ""), flush=True)
     # each case on its group's library, built for what its cases need
     eng = "gnur" if a.record else "robigo"
     by_group = {}
@@ -2064,6 +2100,7 @@ def main():
                    help="absorb nothing unless the files are every shard of one valid run of --commit")
     p.add_argument("--commit", help="with --whole-run: the commit the run measured")
     p.add_argument("--library", help="with --whole-run: the library cache entry it ran on (`library`'s `saved`)")
+    p.add_argument("--own", action="store_true", help="with --whole-run: a whole run of the own group")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")
@@ -2087,6 +2124,7 @@ def main():
     p.add_argument("--record", action="store_true")
     p.add_argument("--update", action="store_true")
     p.add_argument("--out", default=os.path.join(CACHE, "results", "smoke.json"))
+    p.add_argument("--group", choices=("cran", "own"), help="only the cases on this group's library")
     p.add_argument("--keep-logs")
     p.set_defaults(fn=cmd_smoke)
     a = ap.parse_args()

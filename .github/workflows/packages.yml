@@ -51,6 +51,7 @@ jobs:
       packages: ${{ steps.find.outputs.packages }}
       image: ${{ steps.image.outputs.packages }}
       sweep: ${{ steps.image.outputs.sweep }}
+      own: ${{ steps.image.outputs.own }}
     steps:
       # (main's picker: the commit to measure is not known yet)
       - uses: actions/checkout@v7
@@ -84,6 +85,7 @@ jobs:
             tests/packages/apt.txt
             tests/packages/suite.Dockerfile
             tests/packages/sweep.tsv
+            tests/packages/own-pins.tsv
             rust-toolchain.toml
           sparse-checkout-cone-mode: false
       # the suite's image (scripts/ci-image.sh's `packages`): main's CI
@@ -100,6 +102,10 @@ jobs:
           sweep=false
           if [ -f tests/packages/sweep.tsv ]; then sweep=true; fi
           echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
+          # (the own group, #488, from the commit that pinned it by commit)
+          own=false
+          if [ -f tests/packages/own-pins.tsv ]; then own=true; fi
+          echo "own=$own" >> "$GITHUB_OUTPUT"
       # The binary into this run: ci.yml's copy expires 7 days after its
       # run, possibly while `library` builds for hours; every job below
       # takes this copy.
@@ -170,6 +176,14 @@ jobs:
         run: |
           ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
             --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
+      # The own group's library (#488), fresh after the suite's: the packages
+      # both pin alike are built a second time tonight, and the report names
+      # any whose outcome did not repeat (lines prefixed `own:`).
+      - name: Build, load and rank the own group
+        if: ${{ needs.binary.outputs.own == 'true' }}
+        run: |
+          ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --own --fresh \
+            --out out/own-package-install.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -247,7 +261,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # four shards of the suite and the own group's whole run (#488),
+        # which also runs the own smoke cases: package-gate runs only the
+        # suite's (own tier nightly-only)
+        shard: [1, 2, 3, 4, own]
     # Above the suite's own budget of 30 minutes a package, plus setup.
     timeout-minutes: 240
     runs-on: ubuntu-24.04
@@ -287,11 +304,25 @@ jobs:
       - name: Run
         env:
           PACKAGES: ${{ needs.binary.outputs.packages }}
+          OWN: ${{ needs.binary.outputs.own }}
           SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ strategy.job-total }}
+          JOBS: ${{ strategy.job-total }}
         run: |
           export ROBIGO="$PWD/dist/robigo"
-          if [ -z "$PACKAGES" ]; then
+          SHARDS=$((JOBS - 1))  # (the suite's shards: the matrix less its own entry)
+          if [ "$SHARD" = own ]; then
+            # (a spot check, or a commit before #488's pins: nothing to run)
+            if [ -n "$PACKAGES" ] || [ "$OWN" != true ]; then
+              echo "the own group is not run here (a spot check, or no own-pins.tsv at this commit)"
+              exit 0
+            fi
+            status=0
+            python3 scripts/package-suite.py run --own --out out/own-packages.shard1of1.json |
+              tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+            python3 scripts/package-suite.py smoke --group own --out out/own-smoke.json |
+              tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+            exit "$status"
+          elif [ -z "$PACKAGES" ]; then
             python3 scripts/package-suite.py run --shard "$SHARD/$SHARDS" --out "out/packages.shard${SHARD}of${SHARDS}.json" |
               tee -a "$GITHUB_STEP_SUMMARY"
           elif [ "$SHARD" = 1 ]; then
@@ -328,10 +359,6 @@ jobs:
           name: packages-${{ matrix.shard }}
           path: out
           if-no-files-found: ignore
-
-  # The user's own packages (tests/packages/own-selection.tsv) return when
-  # #488 builds their library from source for GNU R 4.6.2 and robigo; their
-  # rv library was GNU R 4.5.0's binaries.
 
   # #489: the night's matching blocks as ratchet markers, proposed in one
   # pull request from bot/package-markers, updated in place each night
@@ -375,9 +402,17 @@ jobs:
           SHA: ${{ needs.binary.outputs.sha }}
           LIBRARY: ${{ needs.library.outputs.saved }}
         run: |
+          # each group a whole run of its own: one that is not whole holds
+          # back its own markers only
           mapfile -t results < <(find artifacts -name 'packages.shard*.json' | sort)
-          if [ "${#results[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
-          python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
+          mapfile -t own < <(find artifacts -name 'own-packages.shard*.json' | sort)
+          if [ "${#results[@]}" = 0 ] && [ "${#own[@]}" = 0 ]; then echo "no shard results"; exit 0; fi
+          if [ "${#results[@]}" != 0 ]; then
+            python3 scripts/package-suite.py absorb --whole-run --commit "$SHA" --library "$LIBRARY" "${results[@]}"
+          fi
+          if [ "${#own[@]}" != 0 ]; then
+            python3 scripts/package-suite.py absorb --whole-run --own --commit "$SHA" --library "$LIBRARY" "${own[@]}"
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 scripts/packages-markers.py --commit "$SHA" \

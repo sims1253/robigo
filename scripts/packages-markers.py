@@ -44,7 +44,8 @@ import subprocess
 import sys
 
 BRANCH = "bot/package-markers"
-MARKERS = "tests/packages/passing-rt"
+# the suite's markers and the own group's (#488)
+MARKERS = ("tests/packages/passing-rt", "tests/packages/own-passing-rt")
 REFUSED = "not permitted to create or approve pull requests"
 # what git and gh get of this process's environment; nothing else
 KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "GITHUB_REPOSITORY", "GH_REPO")
@@ -152,17 +153,23 @@ def _propose(repo, commit, run_url, bot, run, say, note):
     open_pr = next(iter(prs), None)
     _, out, _ = run(["git", "ls-remote", "origin", f"refs/heads/{BRANCH}"])
     remote = out.split()[0] if out.strip() else ""
-    _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", MARKERS])
+    _, out, _ = run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", *MARKERS])
     main = lines(out)
     proposed = set()
     if open_pr and remote:
         run(["git", "fetch", "-q", "origin", f"refs/heads/{BRANCH}"])
-        _, out, _ = run(["git", "ls-tree", "-r", "--name-only", remote, "--", MARKERS])
+        _, out, _ = run(["git", "ls-tree", "-r", "--name-only", remote, "--", *MARKERS])
         proposed = lines(out)
-        # (main's own markers stay; checkout of a path adds, never deletes)
-        run(["git", "checkout", remote, "--", MARKERS])
-    run(["git", "add", "--", MARKERS])
-    _, out, _ = run(["git", "ls-files", "--", MARKERS])
+        # (main's own markers stay; checkout of a path adds, never deletes;
+        # only the directories the branch has: a pathspec matching nothing
+        # is an error)
+        held = [m for m in MARKERS if any(p.startswith(m + "/") for p in proposed)]
+        if held:
+            run(["git", "checkout", remote, "--", *held])
+    present = [m for m in MARKERS if os.path.isdir(m)]
+    if present:
+        run(["git", "add", "--", *present])
+    _, out, _ = run(["git", "ls-files", "--", *MARKERS])
     total = lines(out) - main
     fresh = total - proposed
     if not total:
@@ -181,6 +188,11 @@ def _propose(repo, commit, run_url, bot, run, say, note):
         run(["gh", "pr", "edit", open_pr, "--repo", repo, "--title", title, "--body", body])
         note(f"updated #{open_pr}'s text: {len(total)} markers, none new; {approve}")
         return "updated"
+    # README's marker counts are floors that only this pull request moves
+    # (scripts/readme-claims.py, #1217): measured on main plus what it
+    # proposes, so the hunk is written afresh each night and never conflicts
+    run([sys.executable, "scripts/readme-claims.py", "--update"])
+    run(["git", "add", "--", "README.md"])
     run(["git", "switch", "-q", "-c", BRANCH])
     run(["git", "commit", "-q", "-m", f"test(packages): {len(total)} ratchet markers ({len(fresh)} new) "
          f"from the nightly at {commit[:12]}", "-m", f"Absorbed from {run_url}."])
