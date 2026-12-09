@@ -88,3 +88,29 @@ Small items, in batch 2's first commit:
 - **I.** `get_attributes`'s doc says that the caller does the
   environment C-stack check (`R_getAttributes` does it; `attributes()`
   matches GNU R, which has none).
+
+## Done so far
+
+- Round 3 (test support, `serialize_pstream.c`): hook data and the
+  restore hook's tag PROTECTed; `realloc`/`malloc` checked; INT_MAX
+  guards; named PERSISTSXP constants; the buffer freed through
+  `R_ExecWithCleanup` on every exit. `in_check` was already `void`.
+  GNU R 4.6.2 re-recorded the four pstream cases byte-identical
+  (`corpus.py record --all` on `robigo-oracle:4.6.2`). robigo passes
+  the same 3 of 4 plainly, under `ROBIGO_GCTORTURE=1`, and under
+  gctorture with `ROBIGO_GC_MOVE=1`.
+- E, F: done. Neither changes output, so no test can fail first; the
+  pstream cases cover both paths.
+- G: done. Callgrind, `R_Serialize` inclusive, 9 serializations (xdr,
+  binary, ascii) of a 25,000-element list of small objects through a C
+  stream: 657,191,475 to 576,524,890 instructions (-12.3%).
+- H: done. The callbacks are stored with the types `R_InitOutPStream`
+  receives (the stream argument as an address, as `RInPStreamSt`'s are).
+  Typing them with the struct instead would expose a private type
+  through the export table.
+- I and the `CAR(env)` contract: comments.
+
+Round 4 declines (GNU R 4.6.2 source lines in the thread replies):
+OutChar-only ascii streams (serialize.c:569), InChar NULL (383, 389,
+495), version 0 (1430, 1451), asciihex kind 4 (586, 611-612),
+`SETCDR(env, non-env)`, `R_tryEvalSilent`'s restore on unwind.
