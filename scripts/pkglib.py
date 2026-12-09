@@ -754,6 +754,8 @@ class Library:
         for d in os.listdir(self.path):
             if d.startswith("00LOCK"):
                 shutil.rmtree(os.path.join(self.path, d))
+        # (and what a killed build was taking out of the view)
+        shutil.rmtree(os.path.join(self._meta, "trash"), ignore_errors=True)
         stamp = os.path.join(self.path, COMPLETE)
         if names is None and os.path.exists(stamp):
             os.remove(stamp)
@@ -840,10 +842,10 @@ class Library:
         snap, prior = self.store.entries(), {}
         for n in order:
             deps = self.deps(n)
-            if not all(d in prior for d in deps):
-                continue
-            if any(prior[d]["state"] in FAILED for d in deps):
+            if any(d in prior and prior[d]["state"] in FAILED for d in deps):
                 prior[n] = {"state": "dependency-failed"}
+                continue
+            if not all(d in prior for d in deps):
                 continue
             pk = self.entry_key(n, {d: (prior[d]["key"], prior[d]["gen"]) for d in deps})
             if pk in snap:
@@ -859,7 +861,7 @@ class Library:
         entry = None if fresh else self.store.get(key)
         view = os.path.join(self.path, name)
         if (had and entry is not None and had.get("key") == key and had.get("gen") == entry["gen"]
-                and (had["state"] != "installed" or os.path.isdir(view))):
+                and self._valid(had) and (had["state"] != "installed" or os.path.isdir(view))):
             self.store.touch(key, had["gen"])
             self.counts["kept"] += 1
             return had
@@ -892,10 +894,16 @@ class Library:
         return out
 
     def _unlink(self, name):
+        """Take `name` out of the view: renamed away first, then deleted, so
+        a build killed midway leaves the name absent, never half a package."""
         import shutil
         view = os.path.join(self.path, name)
         if os.path.lexists(view):
-            shutil.rmtree(view)
+            trash = os.path.join(self._meta, "trash")
+            os.makedirs(trash, exist_ok=True)
+            gone = tempfile.mkdtemp(dir=trash, prefix=name + "-")
+            os.rename(view, os.path.join(gone, name))
+            shutil.rmtree(gone)
 
     def _fetch_failed(self, name, error):
         """The outcome of a package whose tarball could not be fetched: not

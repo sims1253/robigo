@@ -1208,6 +1208,12 @@ class CacheSavesTheStore(unittest.TestCase):
             self.assertEqual(outs["save-key"], "package-store-robigo-k-m-41-2-7-1")
             outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="41-2", **common)
             self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
+            # (no night restored: main does not save; a fresh store still does)
+            outs, out = self.step(home, "changed=false", FRESH="false", ROBIGO_PKG_STORE_BASE="0", **common)
+            self.assertEqual(outs["save-key"], "")
+            self.assertIn("no night's store to build on: not saving", out)
+            outs, _ = self.step(home, "changed=false", FRESH="true", ROBIGO_PKG_STORE_BASE="0", **common)
+            self.assertEqual(outs["save-key"], "package-store-robigo-k-n-7-1")
 
     def test_a_restore_reads_main_s_stores_of_the_newest_night_only(self):
         text = open(self.ACTION).read()
@@ -1219,8 +1225,10 @@ class CacheSavesTheStore(unittest.TestCase):
     def test_the_save_step_needs_a_change_on_main_or_a_fresh_build(self):
         text = open(self.ACTION).read()
         save = text[:text.index("id: cache-save")].rsplit("    - if:", 1)[1]
-        self.assertIn("inputs.fresh == 'true' || (github.ref == 'refs/heads/main' && "
-                      "steps.key.outputs.changed == 'true')", save)
+        self.assertIn("steps.key.outputs.save-key != '' && (inputs.fresh == 'true' || "
+                      "(github.ref == 'refs/heads/main' && steps.key.outputs.changed == 'true'))", save)
+        restore = text[text.index("      id: night\n"):text.index("      id: store\n")]
+        self.assertIn("inputs.exact != '' || steps.base.outputs.base != '0'", restore)
 
 
 class InstallReport(unittest.TestCase):

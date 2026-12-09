@@ -16,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pkglib  # noqa: E402
@@ -291,6 +292,30 @@ class StoreBuild(Fixture):
         self.assertEqual(sorted(os.listdir(os.path.join(again.path, "a"))), ["DESCRIPTION", "NEWS", "README"])
         self.assertEqual(again.counts["linked"], 1)
 
+    def test_a_removal_killed_midway_leaves_no_partial_package(self):
+        import shutil
+        a, b = self.pkg("a", NEWS="x\n"), self.pkg("b", ["a"])
+        first, _, _ = self.stamped([a, b], "1")
+        self.stamped([a, b, self.pkg("c")], "2", fresh=True)  # (a and b replaced)
+        real = shutil.rmtree
+
+        def dies(path, *args, **kw):
+            if os.path.basename(path).startswith("a-"):  # (one file of the outgoing a gone, then killed)
+                os.remove(os.path.join(path, "a", "NEWS"))
+                raise KeyboardInterrupt
+            return real(path, *args, **kw)
+        shutil.rmtree = dies
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.stamped([a, b], "3")
+        finally:
+            shutil.rmtree = real
+        self.assertFalse(os.path.exists(os.path.join(first.path, "a")), "a renamed away before its deletion")
+        again, _, _ = self.stamped([a, b], "3")
+        self.assertEqual(sorted(os.listdir(os.path.join(again.path, "a"))), ["DESCRIPTION", "NEWS", "STAMP"])
+        trash = os.path.join(again.path, ".pkglib", "trash")
+        self.assertEqual(os.listdir(trash) if os.path.isdir(trash) else [], [], "the killed removal is cleared")
+
     def test_a_package_blocked_since_the_last_build_leaves_the_view(self):
         a, b = self.pkg("a"), self.pkg("b", ["a"])
         first, _, _ = self.build([a, b])
@@ -303,6 +328,19 @@ class StoreBuild(Fixture):
         self.assertEqual(out["b"]["state"], "dependency-failed")
         self.assertFalse(os.path.exists(os.path.join(again.path, "b")))
         self.assertFalse(os.path.exists(os.path.join(again.path, "a")))
+
+    def test_the_view_that_holds_a_timeout_tries_again_under_a_longer_limit(self):
+        pins = [self.pkg("a", HANG="")]
+        real = pkglib.INSTALL_LIMIT
+        try:
+            pkglib.INSTALL_LIMIT = 1
+            first, _, _ = self.build(pins)
+            pkglib.INSTALL_LIMIT = 2
+            again, out, _ = self.build(pins)
+        finally:
+            pkglib.INSTALL_LIMIT = real
+        self.assertEqual(again.path, first.path)
+        self.assertEqual((self.installs(), again.counts["kept"], out["a"]["limit"]), (["a", "a"], 0, 2))
 
     def test_a_timeout_holds_for_shorter_limits_only(self):
         pins = [self.pkg("a", HANG="")]
@@ -317,6 +355,11 @@ class StoreBuild(Fixture):
             _, out, _ = self.build(pins + [self.pkg("b")])
             self.assertEqual(self.installs(), ["a", "a", "b"], "a longer limit tries again")
             self.assertEqual(out["a"]["limit"], 2)
+            # (the view that holds the shorter timeout too)
+            pkglib.INSTALL_LIMIT = 3
+            lib, out, _ = self.build(pins)
+            self.assertEqual(self.installs()[3:], ["a"])
+            self.assertEqual((lib.counts["kept"], out["a"]["limit"]), (0, 3))
         finally:
             pkglib.INSTALL_LIMIT = real
 
@@ -465,6 +508,27 @@ class StoreBuild(Fixture):
         lib, _, lines = self.stamped(pins, "5", fresh=True)
         self.assertEqual(lib.cold, {"a": ["install-failed", "installed"], "b": ["dependency-failed", "installed"],
                                     "c": ["dependency-failed", "installed"]})
+
+    def test_a_dependent_recovered_with_a_dependency_new_to_the_store_is_reported(self):
+        # (c needs a, whose install failed, and b, whose download failed:
+        # b has no entry, but a's failure alone blocked c)
+        from unittest import mock
+        pins = [self.pkg("a"), self.pkg("b"), self.pkg("c", ["a", "b"])]
+        real = pkglib.Library.tarball
+
+        def no_b(lib, name):
+            if name == "b":
+                raise urllib.error.URLError("mirror down")
+            return real(lib, name)
+        os.environ["FAKE_R_FAIL"] = "a"
+        try:
+            with mock.patch.object(pkglib.Library, "tarball", no_b):
+                _, out, _ = self.stamped(pins, "1", fresh=True)
+        finally:
+            os.environ.pop("FAKE_R_FAIL")
+        self.assertEqual([out[n]["state"] for n in "abc"], ["install-failed", "install-failed", "dependency-failed"])
+        lib, _, _ = self.stamped(pins, "2", fresh=True)
+        self.assertEqual(lib.cold["c"], ["dependency-failed", "installed"])
 
     def test_a_store_rolled_back_to_an_older_save_gives_the_same_library(self):
         import shutil

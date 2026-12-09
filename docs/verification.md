@@ -662,7 +662,10 @@ one name for every save, that store would be the newest and the next
 restore would bring `a`'s failure back for a day; here the next restore
 looks up the newest night, 42, and takes `m-42-1-` stores or `n-42-1`, so
 the push run's save is never restored and its new pin is built once more
-on night 42's store. Before a save, prune keeps each entry's current
+on night 42's store. Main stores exist only on a night: with no night in
+the cache (none ran yet, or it was evicted) a run restores nothing and main
+does not save, so a store made before a night can never outlive the night
+that corrected it. Before a save, prune keeps each entry's current
 generation if a build used it in the last 14 days and it is not built on a
 replaced dependency (no build computes that key again), so the store holds
 one generation set. Nothing deletes a replaced cache entry: the jobs that
