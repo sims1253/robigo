@@ -2,8 +2,6 @@
  [5] "status"         "major"          "minor"          "year"          
  [9] "month"          "day"            "svn rev"        "language"      
 [13] "version.string" "nickname"      
-platform : x86_64-pc-linux-gnu 
-arch : x86_64 
 os : linux-gnu 
 system : x86_64, linux-gnu 
 status :  

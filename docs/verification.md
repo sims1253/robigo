@@ -893,7 +893,8 @@ a case out of a mode that multiplies the cost of each step past the case
 timeout, its values unchanged; the work it names lives in a case of its
 own, so the rest of the assertions still run there.
 The tags with no table yet (`volume`, `default-vsize`, `promise-identity`,
-`bytecode-fidelity`, `r-home-tools`, `pcre2-pre-10-49`) are described by
+`bytecode-fidelity`, `r-home-tools`, `pcre2-pre-10-49`, `arch-x86_64`,
+`arch-aarch64`) are described by
 `robigo_conformance::KNOWN_FEATURES`.
 
 **`inplace-identity`**: the recording depends on GNU R writing an object in
