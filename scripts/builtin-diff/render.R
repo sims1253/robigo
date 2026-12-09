@@ -4,6 +4,10 @@
 ##   Rscript render.R LIST          # LIST: lines "id<TAB>gnur.rds<TAB>rt.rds"
 ##                                  # out:  "id<TAB>field<TAB>GNU R's<TAB>robigo-rt's"
 ##   Rscript render.R --full A B    # both records, field by field
+##   Rscript render.R --same-without NAMES LIST
+##                                  # the ids whose records are the same once
+##                                  # the value's elements NAMES (comma-separated)
+##                                  # are dropped: base's platform bindings
 local({
     args <- commandArgs(TRUE)
     rd <- function(f) tryCatch(readRDS(f), error = function(e) list(unreadable = conditionMessage(e)))
@@ -49,6 +53,18 @@ local({
         ## every field the same once read back: the bytes differ in how they
         ## were written (a hashed environment's table, a reference's order)
         "(serialization only)"
+    }
+    if (identical(args[[1L]], "--same-without")) {
+        drop <- strsplit(args[[2L]], ",", fixed = TRUE)[[1L]]
+        cut <- function(r) {
+            if (is.list(r$value) && !is.null(names(r$value))) r$value <- r$value[!names(r$value) %in% drop]
+            r
+        }
+        for (line in readLines(args[[3L]])) {
+            p <- strsplit(line, "\t", fixed = TRUE)[[1L]]
+            if (same(cut(rd(p[[2L]])), cut(rd(p[[3L]])))) cat(p[[1L]], "\n")
+        }
+        return(invisible())
     }
     if (identical(args[[1L]], "--full")) {
         a <- rd(args[[2L]]); b <- rd(args[[3L]])
