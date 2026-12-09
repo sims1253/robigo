@@ -155,8 +155,8 @@ PINNED_CACHE = "--I1=32768,8,64 --D1=32768,8,64 --LL=33554432,16,64"
 # robigo's --robigo-env (ROBIGO_RT_BOOT, ROBIGO_RT_CHECKOUT), GNU R's R_HOME
 # and LD_LIBRARY_PATH (idiom-vs-r.py's gnur_run_env), a row's heap sizing.
 MEASURED_ENV = {
-    # valgrind is run by perf_suite.valgrind_path() ($VALGRIND, the private
-    # build, else "valgrind" looked up here), and GNU R looks up the
+    # valgrind is run by its absolute path (idiom-vs-r.py finds
+    # perf_suite.valgrind_path() on the caller's PATH), and GNU R looks up the
     # programs it starts (sh, uname) here: the system's directories only
     "PATH": "/usr/local/bin:/usr/bin:/bin",
     # nothing read from a user's home: valgrind reads ~/.valgrindrc, and a

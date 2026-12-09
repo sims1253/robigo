@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -1227,7 +1228,10 @@ class FixedLayout(unittest.TestCase):
         # a binary given by a symbolic link: its target, linked
         sym = self.dir / "sym-robigo-rt"
         sym.symlink_to(self.new)
-        path = perf.measured_binary(str(sym), self.out)
+        # (before Python 3.14 os.link links a symbolic link itself)
+        with patch.object(perf.os, "link", wraps=os.link) as link:
+            path = perf.measured_binary(str(sym), self.out)
+        self.assertEqual(link.call_args.args[0], os.path.realpath(self.new))
         self.assertFalse(os.path.islink(path))
         self.assertEqual(os.stat(path).st_ino, os.stat(self.new).st_ino)
         # across file systems: a copy of the same bytes
@@ -1236,6 +1240,15 @@ class FixedLayout(unittest.TestCase):
         self.assertFalse(os.path.islink(path))
         self.assertEqual(Path(path).read_bytes(), self.main.read_bytes())
         self.assertNotEqual(os.stat(path).st_ino, os.stat(self.main).st_ino)
+
+    def test_a_failing_run_names_the_binary_it_measured(self):
+        # the measured path is the same for every binary: the message names
+        # the one given
+        with patch.object(perf.subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr="boom")):
+            with self.assertRaises(SystemExit) as cm:
+                perf.rt_instr(str(self.main), ["plain"], 1, self.out, "x")
+        self.assertIn(f"(measuring {self.main}) failed", str(cm.exception))
+        self.assertIn("boom", str(cm.exception))
 
     def test_rt_instr_hands_idiom_vs_r_no_environment_of_its_own(self):
         # the cycles' cache model goes by argument, not by VALGRIND_OPTS in an
@@ -1295,6 +1308,13 @@ class FixedLayout(unittest.TestCase):
 
     def test_work_is_the_scripts_directory_made_by_the_run(self):
         work = self.dir / "w" / "0"
+        # valgrind by its absolute path, found on the caller's PATH (the
+        # measured runs' PATH is MEASURED_ENV's)
+        with patch.object(ivr.perf, "valgrind_path", lambda: "sh"):
+            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, shutil.which("sh"))
+        rel = os.path.relpath(shutil.which("sh"))
+        with patch.object(ivr.perf, "valgrind_path", lambda: rel):
+            self.assertEqual(ivr.Meter(need_robigo=False, identify=False).valgrind, os.path.abspath(rel))
         with patch.object(ivr.perf, "valgrind_path", lambda: "valgrind"):
             m = ivr.Meter(need_robigo=False, identify=False, work=str(work))
             self.assertEqual(Path(m.r_script("x <- 1", "x", 3)).parent, work)

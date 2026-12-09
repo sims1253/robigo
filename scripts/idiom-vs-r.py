@@ -6,7 +6,7 @@ Usage: scripts/idiom-vs-r.py 'SETUP' 'BODY' [N] [--no-r] [--keep DIR]
        scripts/idiom-vs-r.py --floors [REGEX]
        scripts/idiom-vs-r.py --rows FILE [--filter REGEX] [--cycles] [--json OUT] [--no-r | --no-robigo]
        scripts/idiom-vs-r.py --rows FILE --allocs [--filter REGEX] [--json OUT]
-       (all: [--robigo BIN] [--robigo-env K=V ...] [--gnur-env K=V ...])
+       (all: [--robigo BIN] [--robigo-env K=V ...] [--gnur-env K=V ...] [--work DIR])
 
 Runs `g <- function() { for (i in 1:N) { BODY }; NULL }; g()` after SETUP,
 for N and 2N iterations, under callgrind in robigo and in GNU R, and prints
@@ -65,6 +65,10 @@ RSCRIPT_BIN (GNU R's `exec/R`, default /usr/lib/R/bin/exec/R), R_HOME_DIR
 (default /usr/lib/R), VALGRIND (default as scripts/perf.py chooses it), CC
 (default cc). --keep DIR keeps the callgrind files there (as [IDIOM-]NAME-N.cg) for
 scripts/callgrind-diff.py-style analysis.
+
+The runs get perf.MEASURED_ENV and --robigo-env / --gnur-env only, not the
+caller's environment: a variable such as ROBIGO_JIT=0 or ROBIGO_RT_CHECKOUT
+set in the shell does not reach them (docs/ledger/g4/2026-12-09-perf-fixed-layout.md).
 """
 import argparse
 import json
@@ -128,7 +132,8 @@ class Meter:
                  cache_model=None, gnur_env=(), work=None):
         # by its absolute path, found on the caller's PATH: the measured
         # runs' PATH is perf.MEASURED_ENV's, the system's directories only
-        self.valgrind = shutil.which(perf.valgrind_path()) or perf.valgrind_path()
+        found = shutil.which(perf.valgrind_path())
+        self.valgrind = os.path.abspath(found) if found else perf.valgrind_path()
         self.robigo = robigo_path(robigo) if need_robigo else None
         # which binary this measures, in the report and the JSON (a stale
         # build is warned about: perf.binary_identity)
@@ -626,9 +631,10 @@ def main():
     ap.add_argument("--no-r", action="store_true", help="measure robigo only")
     ap.add_argument("--no-robigo", action="store_true", help="with --rows: measure GNU R only")
     ap.add_argument("--keep", help="directory for the callgrind output files")
-    ap.add_argument("--work", metavar="DIR", help="the scripts' and callgrind files' directory, new or empty, "
-                                                  "removed at the end (default a fresh one under $TMPDIR): its "
-                                                  "path is in every measured run's argv (perf.py rt-bars)")
+    ap.add_argument("--work", metavar="DIR", help="the scripts' and callgrind files' directory, made by the run "
+                                                  "(it must not exist) and removed at the end (default a fresh one "
+                                                  "under $TMPDIR): its path is in every measured run's argv "
+                                                  "(perf.py rt-bars)")
     a = ap.parse_args()
     if a.no_robigo and (a.no_r or a.rows is None or a.allocs):
         ap.error("--no-robigo goes with --rows (not --allocs), and not with --no-r")

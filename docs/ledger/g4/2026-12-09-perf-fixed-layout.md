@@ -103,8 +103,9 @@ band. Nor does one argv give two binaries one layout: a change that adds
 or removes an allocation at start, or changes one's size, can put new and
 main on opposite sides of a band, a +210 step on d0-paste (+1.8%) with no
 regression in the row. Only the runtime change (the per-call temporary
-off malloc, queued to P) removes that. New against main is compared under the same argv; numbers from
-different scratch paths are not comparable to the instruction.
+off malloc, queued to P) removes that. New against main is compared
+under the same argv; numbers from different scratch paths are not
+comparable to the instruction.
 
 `rt-startup.py` is unchanged: its starts already run with a fixed
 environment (`clean_env()`) and average over 15 layouts (home lengths
@@ -153,7 +154,7 @@ and environment together that place a run, not one length. With this
 branch's, every count is the same for both paths: the measured run's
 argv and environment no longer hold them.
 
-Script suites: `scripts/test-perf-rt-bars.py` (90 tests, 7 new in
+Script suites: `scripts/test-perf-rt-bars.py` (91 tests, 8 new in
 `FixedLayout`, one in `EveryRunNamesItsBoot`), `scripts/test-rt-startup.py`.
 Each of these mutations fails `test-perf-rt-bars.py`: rt_instr passing the
 binary itself, no `--work`, a symbolic link in measured_binary, VALGRIND_OPTS
@@ -162,8 +163,12 @@ in the environment again, `refs()` over os.environ, the collections and
 from the caller, `--work` taking a directory that exists, `--work`
 ignored, `--work` with `--keep` allowed, a bare valgrind name passed on,
 the boot hint read from os.environ, `meta.measured_env` dropped, HOME from
-the caller, homes of different lengths allowed. Linking a symbolic link
-itself (no realpath) fails it under Python 3.13, CI's
-(ghcr.io/sims1253/robigo-ci:base-af47f92e26d65fe9, run there); on 3.14
-`os.link` follows the link anyway. GNU R still runs with MEASURED_ENV (idiom-vs-r.py --no-robigo on
-`plain`, the host's R).
+the caller, homes of different lengths allowed, valgrind not looked up
+on the caller's PATH, a relative valgrind path passed on, a failing row
+not naming its binary, and a symbolic link linked itself (no realpath:
+the test checks the path given to os.link, since on Python 3.14 os.link
+follows the link anyway; the measured binary is then a symbolic link
+under Python 3.13, CI's, run in
+ghcr.io/sims1253/robigo-ci:base-af47f92e26d65fe9).
+GNU R still runs with MEASURED_ENV
+(idiom-vs-r.py --no-robigo on `plain`, the host's R).
