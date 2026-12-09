@@ -43,8 +43,11 @@ on:
         options: [crates, full]
         default: crates
       parts:
-        description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm"
+        description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm (A batch: rt-modes rt-builtin-diff heap-call65 dgemm-cost)"
         default: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm
+      corpora:
+        description: "(full) the corpora the corpora parts run"
+        default: gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr
   pull_request:
     paths:
       - .github/workflows/platforms.yml
@@ -115,6 +118,7 @@ jobs:
     timeout-minutes: 350
     env:
       PARTS: ${{ inputs.parts }}
+      CORPORA: ${{ inputs.corpora }}
       REPORT: ${{ github.workspace }}/.robigo/platform-report
       # every conformance step prints each failing case's first difference
       ROBIGO_CONF_DIFF: "1"
@@ -173,7 +177,22 @@ jobs:
             echo "::endgroup::"
             df -h /
           }
-          part call65-probe bash .github/probe/call65-probe.sh
+          # (A batch, not for merging: the parts the arm report asked for)
+          part rt-modes python3 scripts/rt-ci.py --shard modes --keep-going
+          part rt-builtin-diff python3 scripts/rt-ci.py --shard builtin-diff --keep-going
+          part heap-call65 cargo test --locked --profile quick -p robigo-heap --test heap -- --exact a_foreign_exception_stops_at_the_c_shim --nocapture
+          dgemm_cost() {
+            cargo test --locked --release -p robigo-numerics --lib dgemm_nan_rules_cost -- --ignored --nocapture || return 1
+            local bin
+            bin=$(cargo test --locked --release -p robigo-numerics --lib --no-run --message-format=json |
+              python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][0])')
+            # (nn_bare: the bare loops; nn_rules: x86-64's NaN rules per element)
+            for f in nn_bare nn_rules; do
+              objdump -d --no-show-raw-insn -C "$bin" | awk -v f="$f" '$0 ~ "^[0-9a-f]+ <.*blas::tests::.*" f ">:$" {p=1; next} /^[0-9a-f]+ </ {p=0} p' > "$f.s"
+              echo "$f: $(grep -cE '[[:space:]]v[0-9]+\.2d' "$f.s") instructions on .2d vector lanes, $(wc -l < "$f.s") in all"
+            done
+          }
+          part dgemm-cost dgemm_cost
           part rt python3 scripts/rt-ci.py --keep-going
           part rt-debug-assertions python3 scripts/rt-ci.py --shard debug-assertions --keep-going
           part rt-release-crate-tests python3 scripts/rt-ci.py --shard release-crate-tests --keep-going
@@ -193,7 +212,7 @@ jobs:
             mkdir -p dist
             cp "$target/release/robigo" dist/robigo
             python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar && tar -xf dist/rt-trees.tar || return 1
-            for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr; do
+            for corpus in $CORPORA; do
               python3 scripts/corpus.py run "$corpus" "${tier[@]}" --net-fixture --robigo dist/robigo --jobs "$(nproc)" || status=1
             done
             return $status
