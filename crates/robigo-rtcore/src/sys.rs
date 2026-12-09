@@ -24,13 +24,19 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// `bytes` (not 0) aligned to `align` (at most a page).
+    /// `n` (not 0) elements of `size` bytes, aligned to `align` (at most a
+    /// page). Aborts as a refusal does when the bytes do not fit the
+    /// address space (a count a caller chose: `Options::value_stack_slots`).
+    pub(crate) fn new(n: usize, size: usize, align: usize) -> Reservation {
+        debug_assert!(n > 0 && size > 0);
+        Reservation::of_bytes(n, size, align)
+    }
+
     #[cfg(not(any(miri, target_family = "wasm")))]
-    pub(crate) fn new(bytes: usize, align: usize) -> Reservation {
+    fn of_bytes(n: usize, size: usize, align: usize) -> Reservation {
         let page = page_size();
-        debug_assert!(bytes > 0 && align <= page);
-        let usable = bytes.next_multiple_of(page);
-        let map_bytes = usable + page;
+        debug_assert!(align <= page);
+        let (usable, map_bytes) = mapped_sizes(n, size, page).unwrap_or_else(|| too_large(n, size));
         Reservation { base: reserve(map_bytes, usable), usable, map_bytes }
     }
 
@@ -38,8 +44,10 @@ impl Reservation {
     /// memory, no guard page (the value stack checks its limit on every
     /// push; the guard only stops a write past it that a bug let through).
     #[cfg(any(miri, target_family = "wasm"))]
-    pub(crate) fn new(bytes: usize, align: usize) -> Reservation {
-        let layout = std::alloc::Layout::from_size_align(bytes, align).expect("robigo: a reservation's layout");
+    fn of_bytes(n: usize, size: usize, align: usize) -> Reservation {
+        // (more than isize::MAX bytes is no layout)
+        let bytes = n.checked_mul(size).unwrap_or_else(|| too_large(n, size));
+        let layout = std::alloc::Layout::from_size_align(bytes, align).unwrap_or_else(|_| too_large(n, size));
         // SAFETY: the layout is not zero-sized (the caller's contract).
         let p = unsafe { std::alloc::alloc_zeroed(layout) };
         let base = NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
@@ -118,6 +126,23 @@ fn release(p: NonNull<u8>, len: usize) {
     unsafe { libc::munmap(p.as_ptr().cast(), len) };
 }
 
+/// The writable bytes and the mapping's length (a guard page after them)
+/// for `n` elements of `size` bytes on pages of `page`; None past
+/// `isize::MAX` bytes, which no allocation spans (`ptr::add`'s bound).
+#[cfg_attr(any(miri, target_family = "wasm"), allow(dead_code))]
+fn mapped_sizes(n: usize, size: usize, page: usize) -> Option<(usize, usize)> {
+    let usable = n.checked_mul(size)?.checked_next_multiple_of(page)?;
+    let map_bytes = usable.checked_add(page).filter(|&b| b <= isize::MAX as usize)?;
+    Some((usable, map_bytes))
+}
+
+/// A reservation whose byte count does not fit the address space.
+#[cold]
+fn too_large(n: usize, size: usize) -> ! {
+    eprintln!("robigo: cannot reserve {n} elements of {size} bytes for the value stack");
+    std::process::abort()
+}
+
 #[cfg(not(any(miri, target_family = "wasm")))]
 #[cold]
 fn no_memory(len: usize) -> ! {
@@ -171,4 +196,21 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     let b = std::fs::read(path).ok()?;
     (!b.is_empty()).then(|| &*Box::leak(b.into_boxed_slice()))
+}
+
+#[cfg(test)]
+mod tests {
+    /// A count a caller chose cannot wrap the reservation's size: on a
+    /// 32-bit target 2^28 slots of 16 bytes are 2^32 bytes, which do not fit.
+    #[test]
+    fn reservation_sizes_do_not_wrap() {
+        use super::mapped_sizes;
+        assert_eq!(mapped_sizes(1, 16, 4096), Some((4096, 8192)));
+        assert_eq!(mapped_sizes(257, 16, 4096), Some((8192, 12288)));
+        assert_eq!(mapped_sizes(usize::MAX / 16 + 1, 16, 4096), None);
+        assert_eq!(mapped_sizes(usize::MAX / 16, 16, 4096), None, "no room for the guard page");
+        assert_eq!(mapped_sizes(1 << (usize::BITS - 5), 16, 4096), None, "2^{} bytes", usize::BITS - 1);
+        let big = 1usize << (usize::BITS - 4);
+        assert_eq!(mapped_sizes(big, 16, 4096), None, "2^{} slots of 16 bytes", usize::BITS - 4);
+    }
 }
