@@ -520,8 +520,11 @@ pub unsafe fn call_builtin_regs(
     for r in base..base + if names { 2 * n } else { n } as Reg {
         act.kill(r, u32::MAX);
     }
-    if fl & F_ISTEST != 0 && r.is_ok() {
-        istest_value(act, dst);
+    // (F_ISTEST is the sign bit: one test on the hot path, the rest out of
+    // line)
+    const _: () = assert!(F_ISTEST == 0x80);
+    if (fl as i8) < 0 {
+        istest_value(act, dst, &r);
     }
     r
 }
@@ -532,7 +535,10 @@ pub unsafe fn call_builtin_regs(
 // R: eval.c:DO_ISTEST, DO_ISTYPE
 #[cold]
 #[inline(never)]
-fn istest_value(act: &Act, dst: Reg) {
+fn istest_value(act: &Act, dst: Reg, r: &RResult<()>) {
+    if r.is_err() {
+        return;
+    }
     let x = act.obj(dst);
     // SAFETY: the builtin's value, live in its register: an `is.*` test's
     // is a logical of length 1.
