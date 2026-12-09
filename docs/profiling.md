@@ -370,8 +370,9 @@ scripts/build.sh --features robigo-rtapi/native-trace-dwarf
 Release binaries, CI and the nightly build without the feature, because it
 adds a DWARF reader (`addr2line`, `gimli`, `object`) that the runtime does
 not otherwise need. CI's lint job still compiles and lints it
-(`--all-features`). `cargo test -p robigo-rtapi --features
-native-trace-dwarf --test native_trace` checks the lines. C++ names are
+(`--all-features`). With the feature, the tests check the lines:
+`cargo test --features native-trace-dwarf -p robigo-rtapi --test all -- native_trace::`.
+C++ names are
 demangled only with the feature on; pipe the output through `c++filt`
 otherwise.
 
