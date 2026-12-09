@@ -4,5 +4,5 @@
 # version tests check those), so this case runs on the architecture it was
 # recorded on (version-platform.requires).
 v <- .Internal(Version())
-for (n in c("platform", "arch", "os")) cat(n, ":", v[[n]], "\n")
+for (n in c("platform", "arch", "os", "system")) cat(n, ":", v[[n]], "\n")
 cat(R.version$platform, R.version$arch, "\n")
