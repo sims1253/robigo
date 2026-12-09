@@ -397,24 +397,6 @@ pub(crate) fn num_slot(v: Num) -> Slot {
     }
 }
 
-/// A byte-code relop's value: `ScalarLogical`, the shared value, when both
-/// operands are integer or double scalars (FastRelop2), a new vector when
-/// either is a logical (do_relop_dflt's allocVector).
-// R: eval.c:FastRelop2, relop.c:numeric_relop
-#[inline(always)]
-pub(crate) fn relop_slot(x: Num, y: Num, r: i32) -> Slot {
-    if matches!(x, Num::Lgl(_)) || matches!(y, Num::Lgl(_)) { Slot::logical_fresh(r) } else { Slot::logical(r) }
-}
-
-/// A byte-code `!`'s value: a logical scalar's is `ScalarLogical`'s shared
-/// value, a number's a new vector (lunary's allocVector).
-// R: logic.c:lnot / lunary
-#[inline(always)]
-pub(crate) fn not_slot(x: Num) -> Slot {
-    let r = ops::not1(x);
-    if matches!(x, Num::Lgl(_)) { Slot::logical(r) } else { Slot::logical_fresh(r) }
-}
-
 #[cold]
 #[inline(never)]
 fn exec_set_srcref(cx: &mut Cx, act: &mut Act, v: &View, i: Ins) {
@@ -802,17 +784,18 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // SAFETY: registers of the running activation: their objects are live, rooted.
                     let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
                     let fast = match (x, y) {
-                        (Some(x), Some(y)) => Some(relop_slot(x, y, ops::relop2(i.g as u8, x, y))),
+                        (Some(x), Some(y)) => Some(ops::relop_word(i.g as u8, x, y)),
                         _ if matches!(i.g as u8, EQOP | NEOP) => {
                             match (act.get(i.b).as_object(), act.get(i.c).as_object()) {
                                 // SAFETY: registers' objects are live.
                                 (Some(a), Some(b)) => unsafe {
                                     // R: relop.c:do_relop_dflt (string_relop's allocVector)
                                     ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx)).map(|e| {
-                                        Slot::logical_fresh(match e {
+                                        (match e {
                                             None => ops::NA_LOGICAL,
                                             Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
-                                        })
+                                        }) as u32 as u64
+                                            | robigo_rtcore::FRESH_LOGICAL
                                     })
                                 },
                                 _ => None,
@@ -823,7 +806,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     match fast {
                         Some(r) => {
                             // SAFETY: an unboxed value.
-                            unsafe { act.set(i.a, r) };
+                            unsafe { act.set(i.a, Slot::logical_word(r)) };
                             clear_operands(act, &i, pc);
                             if i.fl & F_VIS != 0 {
                                 cx.set_visible(true);
@@ -839,7 +822,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::Not => match unsafe { num(cx, act.get(i.b)) } {
                     Some(x) => {
                         // SAFETY: an unboxed value.
-                        unsafe { act.set(i.a, not_slot(x)) };
+                        unsafe { act.set(i.a, Slot::logical_word(ops::not_word(x))) };
                         clear_operands(act, &i, pc);
                         if i.fl & F_VIS != 0 {
                             cx.set_visible(true);
@@ -853,10 +836,9 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 // SAFETY: registers of the running activation: their objects are live, rooted.
                 Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
                     (Some(x), Some(y)) => {
-                        let r = ops::logic2(i.g, x, y);
-                        // SAFETY: an unboxed value (R: logic.c:lbinary's
-                        // allocVector, through FastLogic2's do_logic).
-                        unsafe { act.set(i.a, Slot::logical_fresh(r)) };
+                        let r = ops::logic_word(i.g, x, y);
+                        // SAFETY: an unboxed value.
+                        unsafe { act.set(i.a, Slot::logical_word(r)) };
                         clear_operands(act, &i, pc);
                         if i.fl & F_VIS != 0 {
                             cx.set_visible(true);

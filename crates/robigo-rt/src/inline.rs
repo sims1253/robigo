@@ -1576,7 +1576,7 @@ unsafe fn body_loop<const FUSED: bool>(
             Op::Relop => {
                 let (x, y) = (r(i.b)?, r(i.c)?);
                 match relop_slots(cx, i.g as u8, x, y) {
-                    // the VM's sharing (vm::relop_slot): fresh for a logical operand
+                    // the VM's sharing (ops::relop_word): fresh for a logical operand
                     Some(t) if lgl_operand(x) || lgl_operand(y) => Slot::logical_fresh(t),
                     Some(t) => Slot::logical(t),
                     None if matches!(i.g as u8, EQOP | NEOP) => {
@@ -1594,11 +1594,11 @@ unsafe fn body_loop<const FUSED: bool>(
             }
             // SAFETY: `num` only reads: an inline run gives up before anything could
             // collect, so the frame's register objects (a local array) stay live.
-            Op::Not => crate::vm::not_slot(unsafe { num(cx, r(i.b)?) }?),
+            Op::Not => Slot::logical_word(ops::not_word(unsafe { num(cx, r(i.b)?) }?)),
             // SAFETY: `num` only reads: an inline run gives up before anything could
             // collect, so the frame's register objects (a local array) stay live.
             Op::Logic => {
-                Slot::logical_fresh(ops::logic2(i.g, unsafe { num(cx, r(i.b)?) }?, unsafe { num(cx, r(i.c)?) }?))
+                Slot::logical_word(ops::logic_word(i.g, unsafe { num(cx, r(i.b)?) }?, unsafe { num(cx, r(i.c)?) }?))
             }
             Op::AndOr1 | Op::AndOr2 => {
                 // logical operands only (others are do_logic2's to check)
@@ -1991,7 +1991,7 @@ fn relop_slots(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
 
 /// Whether a relop operand is a logical, unboxed or a plain vector, as
 /// [`num`] reads it: GNU R's relop on it allocates its value
-/// ([`crate::vm::relop_slot`]).
+/// ([`ops::relop_word`]).
 #[inline(always)]
 fn lgl_operand(x: Slot) -> bool {
     // SAFETY: (read only for an object slot) the registers' objects are

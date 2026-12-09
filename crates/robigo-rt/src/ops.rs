@@ -106,6 +106,47 @@ pub fn relop2(op: u8, x: Num, y: Num) -> i32 {
     }
 }
 
+/// [`relop2`]'s value as a logical slot's word (`Slot::logical_word`):
+/// marked fresh when either operand is a logical. GNU R's byte code takes
+/// only integer and double scalars in FastRelop2, whose value is
+/// ScalarLogical's shared one; a logical operand goes to do_relop, whose
+/// value is a new vector.
+// R: eval.c:FastRelop2, relop.c:numeric_relop
+#[inline]
+pub fn relop_word(op: u8, x: Num, y: Num) -> u64 {
+    let o = RelOp::from_code(op);
+    let fresh = robigo_rtcore::FRESH_LOGICAL;
+    match (x, y) {
+        (Num::Real(a), Num::Real(b)) => relop::real(o, a, b) as u32 as u64,
+        (Num::Real(a), Num::Int(b)) => relop::real_int(o, a, b) as u32 as u64,
+        (Num::Real(a), Num::Lgl(b)) => relop::real_int(o, a, b) as u32 as u64 | fresh,
+        (Num::Int(a), Num::Real(b)) => relop::int_real(o, a, b) as u32 as u64,
+        (Num::Lgl(a), Num::Real(b)) => relop::int_real(o, a, b) as u32 as u64 | fresh,
+        (Num::Int(a), Num::Int(b)) => relop::int(o, a, b) as u32 as u64,
+        (Num::Int(a) | Num::Lgl(a), Num::Int(b) | Num::Lgl(b)) => relop::int(o, a, b) as u32 as u64 | fresh,
+    }
+}
+
+/// [`not1`]'s value as a logical slot's word: a logical's is ScalarLogical's
+/// shared value (lnot), a number's a new vector (lunary's allocVector).
+// R: logic.c:lunary
+#[inline]
+pub fn not_word(x: Num) -> u64 {
+    match x {
+        Num::Real(a) => logic::not_real(a) as u32 as u64 | robigo_rtcore::FRESH_LOGICAL,
+        Num::Int(a) => logic::not(a) as u32 as u64 | robigo_rtcore::FRESH_LOGICAL,
+        Num::Lgl(a) => logic::not(a) as u32 as u64,
+    }
+}
+
+/// [`logic2`]'s value as a logical slot's word: always a new vector
+/// (FastLogic2 calls do_logic, whose lbinary allocates).
+// R: eval.c:FastLogic2, logic.c:lbinary
+#[inline]
+pub fn logic_word(op: u16, x: Num, y: Num) -> u64 {
+    logic2(op, x, y) as u32 as u64 | robigo_rtcore::FRESH_LOGICAL
+}
+
 /// `!x` for a scalar.
 // R: logic.c:lunary
 #[inline]

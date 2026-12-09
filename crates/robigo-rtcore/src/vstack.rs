@@ -49,7 +49,7 @@ pub struct Slot {
 
 /// [`Slot::logical_fresh`]'s mark: past an `i32`'s bits, so only a 64-bit
 /// payload word holds it.
-const FRESH_LOGICAL: u64 = 1 << 32;
+pub const FRESH_LOGICAL: u64 = 1 << 32;
 const _: () = assert!(usize::BITS == 64, "robigo: a slot's payload word is 64 bits");
 
 impl Slot {
@@ -88,6 +88,13 @@ impl Slot {
             tag: Tag::Logical as u64,
             word: std::ptr::without_provenance_mut((v as u32 as u64 | FRESH_LOGICAL) as usize),
         }
+    }
+    /// A logical from its payload word: the value in the low 32 bits, and
+    /// [`FRESH_LOGICAL`] or not (a kernel that knows which, `ops::relop_word`).
+    #[inline(always)]
+    pub fn logical_word(w: u64) -> Slot {
+        debug_assert!(w >> 33 == 0, "robigo: a logical's word with bits past its mark");
+        Slot { tag: Tag::Logical as u64, word: std::ptr::without_provenance_mut(w as usize) }
     }
     /// Whether the slot holds a logical made by [`Slot::logical_fresh`].
     #[inline(always)]
