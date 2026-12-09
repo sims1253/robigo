@@ -618,16 +618,17 @@ configure script could probe, is not in the key). A pin bump rebuilds that
 package and its dependents, and the suite's, the own packages' and the
 sweep's libraries share every package they pin alike. Each build logs
 `built N, linked M from the store, kept K, F failure(s) from the store`.
-On six CPUs (2026-12-09) the suite's library builds cold in 449 s (150
+On six CPUs (2026-12-09, main at a285938a1, before #1207 exported
+`Rf_match`) the suite's library builds cold in 449 s (150
 packages built: 132 install, 18 fail; 71 more wait on those as
 dependency-failed), again in 6 s (all kept), from the store into an empty
-view in 7 s (132 linked, 18 failures from the store), and with a binary that
-exports one more symbol (`Rf_match`) in 194 s, 132 linked and 42 built: the
+view in 7 s (132 linked, 18 failures from the store), and with #1207's binary,
+which exports one more symbol (`Rf_match`), in 194 s, 132 linked and 42 built: the
 18 failures, each recorded against the old export list (3 lacked `Rf_match`
 and install now, 15 fail again for other causes), and the 24 of the 71 whose
 dependencies now install (16 install, 8 fail). The binary is not in the store
-key, so those entries now hold that binary's results: a fresh build with the
-old binary afterwards fails them again and reports them (`194 the same, 27
+key, so those entries now hold that binary's results: a fresh build with
+a285938a1's binary afterwards fails them again and reports them (`194 the same, 27
 differ`: the 3 and the 24 they unblocked).
 Each package's outcome is kept in its entry and in the view
 (`.pkglib/outcomes.json`): `installed`, `install-failed` (with the log's
