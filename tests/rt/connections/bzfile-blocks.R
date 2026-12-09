@@ -42,3 +42,38 @@ rds <- tempfile(fileext = ".rds")
 saveRDS(big, rds, compress = "bzip2")
 identical(readRDS(rds), big)
 unlink(c(f, f2, rda, rds))
+
+# Damaged input: bzfile_read's loop over BZ2_bzRead, whose stream has
+# consumed the bad bytes when it fails and goes on from there at the next
+# read. Bytes after a stream that start no other warn (BZ_DATA_ERROR_MAGIC)
+# for as long as bad bytes are left, keeping what the read decoded before
+# them; other errors read nothing for that request, silently.
+setwd(tempdir())
+rd <- function(f, n, times) {
+  con <- bzfile(f, "rb")
+  on.exit(close(con))
+  for (i in seq_len(times)) {
+    k <- withCallingHandlers(length(readBin(con, "raw", n)),
+      warning = function(w) { cat("warning:", conditionMessage(w), "\n"); invokeRestart("muffleWarning") })
+    cat(f, n, ":", k, "\n")
+  }
+}
+z <- memCompress(as.raw(1:200), "bzip2")
+junk <- as.raw(c(1:9, 250))
+writeBin(c(z, junk), "trail.bz2")
+rd("trail.bz2", 1e6, 3); rd("trail.bz2", 100, 4)
+writeBin(c(z, as.raw(7)), "byte.bz2")
+rd("byte.bz2", 1e6, 3)
+writeBin(c(z, as.raw(7), z), "between.bz2")
+rd("between.bz2", 1e6, 4); rd("between.bz2", 150, 5)
+writeBin(c(z, z, junk), "two.bz2")
+rd("two.bz2", 150, 5)
+writeBin(junk, "garbage.bz2")
+rd("garbage.bz2", 1e6, 2)
+writeBin(c(z[1:4], as.raw(7), z[-(1:4)]), "header.bz2")
+rd("header.bz2", 1e6, 3)
+writeBin(z[seq_len(length(z) %/% 2)], "half.bz2")
+rd("half.bz2", 1e6, 2)
+writeBin(z[-length(z)], "last.bz2")
+rd("last.bz2", 1e6, 2); rd("last.bz2", 100, 3)
+unlink(c("trail.bz2", "byte.bz2", "between.bz2", "two.bz2", "garbage.bz2", "header.bz2", "half.bz2", "last.bz2"))

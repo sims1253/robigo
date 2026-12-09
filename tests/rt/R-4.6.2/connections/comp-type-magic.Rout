@@ -1,0 +1,14 @@
+[1] "BZh9 is not bzip2" "second line"      
+[1] "BZh9 is not bzip2" "second line"      
+[1] 0
+[1] 42 5a 68
+[1] "this is a lzop-compressed file which this build of R does not support"
+[1] "this is a lzop-compressed file which this build of R does not support"
+[1] "file"
+[1] "file"
+[1] 42
+[1] "file"
+[1] "bzfile"
+warning: initializing bzip2 compression for file 'v.bz2' failed 
+error: cannot open the connection 
+[1] 0

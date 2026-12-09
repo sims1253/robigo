@@ -5,3 +5,52 @@
 [1] TRUE
 [1] TRUE
 [1] TRUE
+warning: file 'trail.bz2' appears not to be compressed by bzip2 
+trail.bz2 1e+06 : 200 
+warning: file 'trail.bz2' appears not to be compressed by bzip2 
+trail.bz2 1e+06 : 0 
+warning: file 'trail.bz2' appears not to be compressed by bzip2 
+trail.bz2 1e+06 : 0 
+trail.bz2 100 : 100 
+trail.bz2 100 : 100 
+warning: file 'trail.bz2' appears not to be compressed by bzip2 
+trail.bz2 100 : 0 
+warning: file 'trail.bz2' appears not to be compressed by bzip2 
+trail.bz2 100 : 0 
+warning: file 'byte.bz2' appears not to be compressed by bzip2 
+byte.bz2 1e+06 : 200 
+byte.bz2 1e+06 : 0 
+byte.bz2 1e+06 : 0 
+warning: file 'between.bz2' appears not to be compressed by bzip2 
+between.bz2 1e+06 : 200 
+between.bz2 1e+06 : 200 
+between.bz2 1e+06 : 0 
+between.bz2 1e+06 : 0 
+between.bz2 150 : 150 
+warning: file 'between.bz2' appears not to be compressed by bzip2 
+between.bz2 150 : 50 
+between.bz2 150 : 150 
+between.bz2 150 : 50 
+between.bz2 150 : 0 
+two.bz2 150 : 150 
+two.bz2 150 : 150 
+warning: file 'two.bz2' appears not to be compressed by bzip2 
+two.bz2 150 : 100 
+warning: file 'two.bz2' appears not to be compressed by bzip2 
+two.bz2 150 : 0 
+warning: file 'two.bz2' appears not to be compressed by bzip2 
+two.bz2 150 : 0 
+warning: file 'garbage.bz2' appears not to be compressed by bzip2 
+garbage.bz2 1e+06 : 0 
+warning: file 'garbage.bz2' appears not to be compressed by bzip2 
+garbage.bz2 1e+06 : 0 
+header.bz2 1e+06 : 0 
+header.bz2 1e+06 : 200 
+header.bz2 1e+06 : 0 
+half.bz2 1e+06 : 0 
+half.bz2 1e+06 : 0 
+last.bz2 1e+06 : 0 
+last.bz2 1e+06 : 0 
+last.bz2 100 : 100 
+last.bz2 100 : 100 
+last.bz2 100 : 0 
