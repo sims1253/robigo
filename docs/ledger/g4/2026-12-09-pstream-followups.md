@@ -110,6 +110,35 @@ Small items, in batch 2's first commit:
   through the export table.
 - I and the `CAR(env)` contract: comments.
 
+- A: done. The writer gives a C stream its bytes once there are 64 KB
+  of them, between GNU R's blocks of a vector and between a list's
+  elements, and drops them; the absolute counts make a restarted walk
+  drop its writes up to them. Draining fit the restart design as it was;
+  nothing clever was needed. A raw vector is now written in GNU R's
+  8096-byte `OutBytes` calls.
+
+  | `R_Serialize`, 1 GB numeric vector, counting `OutBytes` | VmHWM growth |
+  |---|---|
+  | GNU R 4.6.2 | 3 MB |
+  | robigo before | 954 MB |
+  | robigo after | 0 MB |
+
+  Case `serialize_pstream_large`: GNU R's `OutBytes` counts (41 before,
+  where GNU R makes 43).
+- D: done, as GNU R reads: the vector is made first and rooted, then
+  filled by 8096-element blocks, one `InBytes` call each in the binary
+  formats. `serialize_pstream_large` prints the `InBytes` counts: 25
+  before, where GNU R makes 43.
+- B, C: done (the fallback). The guessed hashed shell takes FRAME's
+  binding cells into its table; the look-ahead's stop is
+  `SkipErr::Hooked`. `serialize_pstream_env_guess` (f/g/h, and the
+  R6-shaped control that stays unhashed and serializes again as GNU R's)
+  passes; `serialize_pstream_enclos_unhashed` passes;
+  `serialize_pstream_env_guess_kind` records the kind's divergence (no
+  marker): `ls(sorted = FALSE)` gives w x y z where GNU R gives w z y x,
+  and the environment serializes again in 744 bytes (HASHTAB) where GNU
+  R's takes 624 (FRAME). The refusal's baseline line is gone.
+
 Round 4 declines (GNU R 4.6.2 source lines in the thread replies):
 OutChar-only ascii streams (serialize.c:569), InChar NULL (383, 389,
 495), version 0 (1430, 1451), asciihex kind 4 (586, 611-612),
