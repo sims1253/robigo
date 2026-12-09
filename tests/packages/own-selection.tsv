@@ -1,5 +1,5 @@
 # User's own R packages (github.com/sims1253), run as a separate suite group.
-# Pinned by commit; their test suites scored against GNU R 4.5.0 like the
+# Pinned by commit; their test suites scored against GNU R 4.6.2 like the
 # CRAN selection, but this group does not change the CRAN selection's
 # numbers. Packages whose dependency tree is impractical in CI are listed
 # with reason_excluded and not run. Written and maintained by hand.

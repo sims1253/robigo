@@ -115,22 +115,20 @@ ROBIGO=/path/to/trixie/robigo ROBIGO_RT_CHECKOUT=/its/checkout scripts/package-s
 
 ## Own R packages (dogfooding)
 
-The own group waits for #488, which builds its library from source for GNU
-R 4.6.2 and robigo as the CRAN group's is built; its rv library was GNU R
-4.5.0's binaries, which robigo cannot load. What follows describes it as it
-ran before.
-
 The user's own R packages (github.com/sims1253) run as a separate group
 (`--own`), scored and ratcheted like the CRAN selection but never mixed into
-its numbers. They are pinned by git commit, not a PPM snapshot.
+its numbers. They are pinned by git commit (each commit's source tree
+hashed), their dependencies by the CRAN selection's snapshot, and their
+library is built from source in the package store like the suite's (#488).
 
 | file | what | written by |
 |---|---|---|
 | `own-selection.tsv` | the packages, pinned commits, test framework/filter, and exclusion reasons | by hand |
 | `own-rproject.toml`, `own-rv.lock` | the non-excluded own packages and their dependencies, resolved from the CRAN snapshot plus git sources | `lock --own` |
-| `own-pins.tsv` | each own package's version at its pinned commit | `lock --own` |
+| `own-pins.tsv` | each own package's commit, its date, its version and the sha256 of its source tree, checked whenever it is built | `lock --own` |
+| `own-sources.tsv` | the sha256 of each CRAN tarball the own closure adds | `lock --own` |
 | `own-expected/<pkg>.jsonl.gz` | GNU R's outcome of every test file and block | `record --own`, which runs GNU R only |
-| `own-passing/<pkg>/<file>/<id>.pass` | the ratchet | `run --own --update` |
+| `own-passing-rt/<pkg>/<file>/<id>.pass` | the ratchet (`own-passing/` is GNU R 4.5.0's, kept as history) | `run --own --update`, the nightly's markers pull request |
 | `smoke/cases/own-*.R` | user-level README/example scripts per own package | by hand |
 
 ```sh
@@ -148,5 +146,6 @@ a test file only when GNU R itself cannot run it within the budget or it
 dominates the nightly; docs/ledger/packages.md gives the measured time of
 every file a filter drops. bayesfam keeps 8 files (33 s under GNU R, against
 3,679 s and seven unfinished files unfiltered) and bayesgrove drops two
-(245 s against 1,166 s). The nightly runs all six; a pull request runs
-ciecam16.
+(245 s against 1,166 s). The nightly builds the group after the suite's
+(`install --own --fresh`) and runs all seven and the own smoke cases; pull
+requests run none of them (package-gate runs `smoke --group cran`).
