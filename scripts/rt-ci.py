@@ -49,7 +49,8 @@ robigo-rtcore's `retry-torture` feature made for the last steps alone, and in
 the same build robigo-rt's tests and the conformance with every dead slot
 poisoned (`ROBIGO_POISON_DEAD=1`, robigo-rt's `poison-dead` feature); then
 the build without the native JIT (no `jit` feature), the database tree its
-binary writes and the conformance on it. The verification modes of g3.md §16 add their steps here as they land.
+binary writes and the conformance on it. The verification modes of g3.md
+§16 add their steps here as they land.
 """
 import argparse
 import importlib.util

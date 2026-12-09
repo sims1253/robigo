@@ -20,8 +20,10 @@ robigo-syntax.workspace = true
 
 [features]
 default = ["jit"]
-# robigo-rt's Tier 1 Cranelift native JIT. Each dependency declared here
-# directly gets the feature named, not by unification through another.
+# robigo-rt's Tier 1 Cranelift native JIT. Naming robigo-rt/jit is
+# deliberate redundancy: robigo-rtapi/jit already forwards to it. A crate
+# names the feature of each dependency it declares directly, so the feature
+# stays right if that forwarding changes.
 jit = ["robigo-rt/jit", "robigo-rtapi/jit"]
 
 [dev-dependencies]
