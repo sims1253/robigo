@@ -1168,7 +1168,7 @@ pub fn translation_gaps(cx: &mut Cx, f: Root<'_>) -> RResult<Vec<String>> {
                         let mut i = Ins::new(Op::Ret);
                         i.b = r;
                         c.emit(i);
-                        if let Err(e) = crate::code::Verified::new(c.finish()) {
+                        if let Err((e, _)) = crate::code::Verified::try_new_with(c.finish(), &st.cfg_scratch) {
                             gaps.push(format!("the verifier refuses the translation: {e}"));
                         }
                     }
@@ -2262,8 +2262,11 @@ impl<'g> Comp<'g> {
     /// # Safety
     /// As [`crate::code::build`]'s: `source` and `formals` are live.
     unsafe fn build(&mut self, b: Built, source: Sexp, formals: Option<Sexp>) -> Result<Sexp, robigo_heap::NeedGc> {
+        // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
+        let v = unsafe { crate::code::Verified::try_new_with(b, &self.st.cfg_scratch) }
+            .unwrap_or_else(|(e, _)| panic!("{e}"));
         // SAFETY: the caller's contract.
-        unsafe { self.build_verified(verified(b), source, formals) }
+        unsafe { self.build_verified(v, source, formals) }
     }
 
     /// [`Comp::build`] of code already through the verifier
@@ -5826,13 +5829,6 @@ unsafe fn plain_scalar_const(x: Sexp) -> Option<()> {
     // so `inline::scalar` reads `LdScalar`'s operand without the test)
     // SAFETY: the caller's contract.
     unsafe { crate::code::plain_scalar(x) }.then_some(())
-}
-
-/// `b` through [`crate::code::Verified`]'s gate, the one every code object
-/// passes (#738): a check that fails is a compiler bug.
-fn verified(b: Built) -> crate::code::Verified {
-    // SAFETY: `b`'s constant pool holds live SEXPs rooted in this compile.
-    unsafe { crate::code::Verified::new(b) }.unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// `checkArity`'s message for a special (`crate::prims::arity_message`).
