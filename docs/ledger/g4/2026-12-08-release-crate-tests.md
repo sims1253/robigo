@@ -1,0 +1,155 @@
+# 2026-12-08: one integration test binary per rt crate (rt-release-crate-tests)
+
+Track C (`g4-packages`, #1190). Branch `ci/g4-release-crate-tests`, base
+`main` at a1652ca9b.
+
+## Why
+
+`rt-release-crate-tests` (`scripts/rt-ci.py --shard release-crate-tests`,
+main's push runs and manual dispatches only) was cancelled at its 34-minute
+timeout on every main run from 2026-12-07 on (13 runs from 37633c9f9 to
+a1652ca9b). `Check` needs it, so main had no green run after 163b5bd61
+(run 47724312340), and `packages.yml` builds main's newest green commit.
+The last green run took 33m47s of its 34 minutes.
+
+## Where the time went (measured, a1652ca9b)
+
+It was slow, not stuck. The job spent its time in `cargo test --release
+--locked -p <rt crates> --no-run`:
+
+| run | test binaries | the build | the shard |
+|---|---:|---:|---:|
+| 45104024474 (2026-11-23, 02578c37a era) | 66 | 13m08s | 14.03 min |
+| 47724312340 (2026-12-07, 163b5bd61, last green) | 87 | 30m16s | 32.96 min |
+| 48147967499 (2026-12-08, a1652ca9b) | — | cancelled at 32 min | — |
+
+The same build locally, cold target, `taskset -c 20-23`, `-j4` (the runner
+has 4 CPUs), box load 10-19 of 24 CPUs, cgroup `memory.peak`:
+**40m13s, 90 executables, 6.8 GB peak** (no memory problem on a 16 GB
+runner). `--timings`, 9,605 unit-seconds in all, about 3.9 in parallel:
+
+| units | unit-seconds |
+|---|---:|
+| 134 dependencies (all done at 89 s) | 162 |
+| robigo-rt's 22 integration test binaries (each up to 230 s) | 3,975 |
+| robigo-rtapi's 29 integration test binaries (each up to 316 s) | 3,342 |
+| lib test binaries: rtapi 321, rt 306, rtbuiltins 121 | 748 |
+| the robigo-rt binary, plain and as a test | 553 |
+| rtbuiltins 6 / rtcore 21 / heap 5 integration binaries | 246 / 228 / 55 |
+
+Each test binary is a whole-program link under release's thin LTO with one
+codegen unit, so its cost is the size of the graph it links, not of its
+own test code. The rt and rtapi integration binaries were 77% of the
+build. Since 2026-11-23 (02578c37a) robigo-rtapi's sources grew from 6.0k
+to 106k lines and its test files from 9 to 29; robigo-rt's sources from 51k
+to 97k lines; robigo-rtbuiltins' from 36k to 57k.
+
+Options, measured or bounded by the table:
+
+- **A release-profile cache for the job** (it restores `rt`'s quick-profile
+  cache, "No cache found" in every run, also on 2026-11-23): the
+  dependencies are 162 unit-seconds, done 89 s into the build. It would save
+  about 1.5 minutes of 30. Not taken.
+- **Fewer LTO links**: one integration test binary per crate. Taken.
+
+## The change
+
+robigo-rt, robigo-rtapi and robigo-rtbuiltins set `autotests = false` and
+declare `tests/all.rs`, a root with a `#[path = "x.rs"] mod x;` line per
+test file. No test file moved: a branch that edits one merges cleanly, and
+one that adds a file adds one line. `#[path]` makes each file's own
+`mod common;` resolve in `tests/` as before, so each module keeps its own
+copy of the helpers (statics included, as in its own binary);
+`#![allow(clippy::duplicate_mod)]` says so. The files that need a process of
+their own keep a `[[test]]` with the reason above it:
+
+| crate | own binary | why |
+|---|---|---|
+| robigo-rt | poison | sets ROBIGO_POISON_DEAD / ROBIGO_POISON_PLANT, process-wide |
+| robigo-rtapi | boot_db | run alone by rt-ci.py (`--test boot_db`), release and retry-torture builds |
+| robigo-rtapi | conformance | the conformance runner, run alone by every step and script |
+| robigo-rtapi | lazyload | built in release by the rt job's lazy-load step alone |
+
+robigo-rtcore and robigo-heap keep one binary per file. Their 26
+integration binaries cost 283 unit-seconds (3%). Nine of rtcore's files
+document a process of their own (fork handlers, the live-isolate count,
+environment knobs, a panic hook), and Miri runs `-p robigo-rtcore` whole.
+
+`scripts/test-rt-ci.py` checks every crate with `autotests = false`: each
+`tests/*.rs` is a `[[test]]` or a `#[path]` module of one, and each
+`[[test]]` that is not such a root has a comment line above it. It runs in
+the `rt` job, which runs when an rt crate changes, as adding a test file
+does. Verified: a new `tests/zz_new.rs` fails it with the line to add, and
+a `[[test]]` without its comment fails it too.
+
+What the merge changed, and what was done about it:
+
+- Test names gain their module (`toplevel::a_booted_...`). Three places
+  named a test by its bare name. `toplevel.rs`'s
+  `a_booted_session_outside_its_child_panics` asserted its own name in
+  booted()'s message: it now reads libtest's name. capi.rs's misuse tests
+  rerun the binary with `--exact child_...`: `child()` now prefixes the
+  file's module path. Both pass in the merged binary, and capi.rs would
+  pass alone too. `cost.rs` and the two `hook_cost.rs` doc commands and
+  docs/g3.md's `--test ref_eval` now name `all` and the module.
+- rdb_roundtrip and rdb_crosscheck are modules of `all`. ci.yml's lazy-load
+  step and `scripts/rt-rdb-roundtrip.sh` run them as `--test all --
+  rdb_roundtrip:: --nocapture`. In the `rt` job the quick `all` binaries
+  are already built by then.
+- No test needed a process of its own beyond the table above. None failed
+  in the merged binaries except `toplevel`'s self-name (fixed above).
+
+## Proof that nothing got lost
+
+`cargo test --profile quick -p <the six rt crates> --no-run
+--message-format=json`, then each test executable's `--list` (and
+`--list --ignored`), before (a1652ca9b) and after (7827e786c), names
+compared per crate with an integration file's tests prefixed by its file:
+
+| crate | test binaries before → after | tests | ignored |
+|---|---|---:|---:|
+| robigo-heap | 6 → 6 | 212 = 212 | 0 = 0 |
+| robigo-rt | 23 → 3 | 244 = 244 | 2 = 2 |
+| robigo-rtapi | 31 → 6 | 184 = 184 | 0 = 0 |
+| robigo-rtbuiltins | 7 → 2 | 36 = 36 | 1 = 1 |
+| robigo-rtcore | 22 → 22 | 241 = 241 | 7 = 7 |
+
+The same sets, name for name. `cargo test --no-fail-fast --profile quick -p
+<the six> -- --skip rt_conformance` with `ROBIGO_RT_HOME_DB=1`: every
+binary ok.
+
+## After
+
+Cold, the same machine and command as above:
+
+| build | before | after |
+|---|---:|---:|
+| release (the shard's), wall | 40m13s | **14m51s** |
+| release, unit-seconds | 9,605 | 3,359 |
+| release, test binaries | 90 | 40 |
+| release, peak memory | 6.8 GB | 6.2 GB |
+| quick (every other shard's), wall | 3m24s | 4m00s |
+| quick, unit-seconds | 787 | 880 |
+
+The quick profile gains nothing (no LTO: a test binary there is cheap) and
+measured slightly slower, under a higher box load (14 against 6); the
+quick-profile shards' budgets are not changed.
+
+CI, dispatched once on 7827e786c (run 48181395593), job
+`rt-release-crate-tests` 147890681956: success, 23:28:41 → 23:41:33Z,
+**12m52s** (main's push run on a285938a1 hit the 34-minute timeout again
+the same hour, 23:15:37 → 23:49:42Z). The log's steps:
+
+| step | before (main, cancelled) | after |
+|---|---:|---:|
+| setup (container, checkout, caches) | | 0m39s |
+| the R_HOME tree | | 0m05s |
+| the crates' tests (release profile), built | over 30m | 8m57s |
+| base's database tree (rt-home-db.sh) | | 1m12s |
+| the crates' tests (release profile), run | | 1m54s |
+| rt-ci.py's own total | | 12.13 min |
+
+Budget (`scripts/rt-ci.py` BUDGETS, the rule: ⌈measured × 1.2⌉, timeout
+twice that, at least TIMEOUT_FLOOR): ⌈12.13 × 1.2⌉ = **15** minutes (was
+17), timeout 2 × 15 = **30** minutes in ci.yml (was 34); scripts/test-rt-ci.py
+checks the relation.

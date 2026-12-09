@@ -1018,7 +1018,16 @@ size classes, the symbol arena and the boot heap's freeze.
    stays on `--release`: every conformance step and mode, the boot_db step,
    lazyload, the scripts that run the binary, the builtin differential, perf
    (the crate tests that spawn the binary, alloc, front_end, sigint, cli,
-   spawn the quick one). A
+   spawn the quick one). **robigo-rt's, robigo-rtapi's and
+   robigo-rtbuiltins' integration tests are one test binary per crate**
+   (`tests/all.rs`, a `#[path]` module per file, `autotests = false`):
+   under release's thin LTO each test binary is a whole-program link, so
+   one per file made the release-crate-tests build outgrow its timeout
+   (docs/ledger/g4/2026-12-08-release-crate-tests.md). A new test file gets
+   a `mod` line in its crate's `tests/all.rs`; one that needs a process of
+   its own (it sets the environment, counts isolates, or a script runs it
+   alone) gets a `[[test]]` of its own with the reason above it.
+   `scripts/test-rt-ci.py` fails on a file that is in neither. A
    crate-test failure that only release's codegen shows is found on main,
    within one main run of its merge. Each job builds what its steps need
    and prints its steps' times at the end of its log, against its budget

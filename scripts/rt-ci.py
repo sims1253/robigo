@@ -472,9 +472,10 @@ def case_timeouts(slow):
 
 # The crates' own tests build in the `quick` profile (release's opt-level,
 # no LTO, 256 codegen units): with release's thin LTO and one codegen unit
-# each of the ~64 test binaries costs ~70-110 s to build (a cold build of all
-# of them: 766 s at -j6, against 106 s in `quick`; their run takes the same
-# time in both, 20 s). Everything that judges the binary users get stays on
+# each test binary of robigo-rt or robigo-rtapi costs ~4-6 min of a CPU to
+# build (one per crate since 2026-12-09, tests/all.rs: a cold build of all
+# of them 14m51s at -j4, against 4m00s in `quick`;
+# docs/ledger/g4/2026-12-08-release-crate-tests.md). Everything that judges the binary users get stays on
 # release: every conformance step and mode, the boot_db step and the
 # scripts that run the binary, the differential, perf. (The crates' tests
 # that spawn the binary through CARGO_BIN_EXE_robigo-rt, alloc, front_end,
@@ -1158,7 +1159,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     "feature-builds": (28, 23.32, "2026-12-05, run 47580896207 (job 145881386519, PR #1148 / main ab9846483): 17.25 retry-torture conformance + 6.07 build/tree/poison-dead (29.36 on a slower runner in run 47580891609)"),
     "builtin-diff": (12, 9.34, "2026-11-23, run 45106626186 (8.01 and 7.49 in the other two)"),
     "debug-assertions": (5, 3.85, "2026-11-23, run 45108072544 (2.58 and 2.94 in the other two)"),
-    "release-crate-tests": (17, 14.03, "2026-11-23, run 45104024474 (10.26 and 10.19 in the other two)"),
+    # one integration test binary per rt crate since 2026-12-09 (from 90
+    # LTO-linked release test binaries to 40; main's runs hit the 34-minute
+    # timeout: docs/ledger/g4/2026-12-08-release-crate-tests.md)
+    "release-crate-tests": (15, 12.13, "2026-12-09, run 48181395593 (job 147890681956): 0.6 setup + 8.95 build + 1.20 home-db tree + 1.90 tests"),
 }
 # A job's timeout is twice its budget, but no less than this: a build from a
 # cold cache (a Cargo.lock change, an evicted entry) takes up to about 12
