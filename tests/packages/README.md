@@ -126,7 +126,7 @@ library is built from source in the package store like the suite's (#488).
 | `own-selection.tsv` | the packages, pinned commits, test framework/filter, and exclusion reasons | by hand |
 | `own-rproject.toml`, `own-rv.lock` | the non-excluded own packages and their dependencies, resolved from the CRAN snapshot plus git sources | `lock --own` |
 | `own-pins.tsv` | each own package's commit, its date, its version and the sha256 of its source tree, checked whenever it is built | `lock --own` |
-| `own-sources.tsv` | the sha256 of each CRAN tarball the own closure adds | `lock --own` |
+| `own-sources.tsv` | the sha256 of each CRAN tarball of the own closure (174, 102 of them pinned alike by the suite) | `lock --own` |
 | `own-expected/<pkg>.jsonl.gz` | GNU R's outcome of every test file and block | `record --own`, which runs GNU R only |
 | `own-passing-rt/<pkg>/<file>/<id>.pass` | the ratchet (`own-passing/` is GNU R 4.5.0's, kept as history) | `run --own --update`, the nightly's markers pull request |
 | `smoke/cases/own-*.R` | user-level README/example scripts per own package | by hand |

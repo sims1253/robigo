@@ -996,8 +996,18 @@ class OwnRun(unittest.TestCase):
                 except SystemExit:
                     pass
                 with open(out) as f:
-                    self.assertEqual(sorted(json.load(f)["cases"]), ["rlang-abort"])
+                    doc = json.load(f)
+                self.assertEqual((doc["kind"], sorted(doc["cases"])), ("smoke", ["rlang-abort"]))
                 self.assertEqual(built, ["cran"])
+                # (the nightly's own cases: a report of their own kind for history.py)
+                try:
+                    suite.cmd_smoke(argparse.Namespace(cases=None, record=False, update=False, out=out,
+                                                       keep_logs=None, group="own"))
+                except SystemExit:
+                    pass
+                with open(out) as f:
+                    doc = json.load(f)
+                self.assertEqual((doc["kind"], sorted(doc["cases"])), ("own-smoke", ["own-dag"]))
                 self.assertIn("1 cran smoke case(s); 1 other case(s) not run here "
                               "(own cases run in the nightly, packages.yml)", printed)
                 # (no case of the group: an error, never a green run of nothing)
@@ -1237,6 +1247,11 @@ class AbsorbWholeRun(unittest.TestCase):
         self.assertEqual(self.absorb([self.shard(1, n=1)], own=True), [])
         # (an own result measured against the cran lock's id: another lock)
         self.assertEqual(self.absorb([self.shard(1, n=1, group="own", lock="lock-cran")], own=True), [])
+
+    def test_own_without_whole_run_is_refused(self):
+        with self.assertRaises(SystemExit) as done:
+            suite.cmd_absorb(argparse.Namespace(results=["x.json"], whole_run=False, own=True))
+        self.assertIn("--own goes with --whole-run", str(done.exception.code))
 
     def test_a_missing_shard_absorbs_nothing(self):
         self.assertEqual(self.absorb([self.shard(1)]), [])

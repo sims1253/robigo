@@ -1598,6 +1598,8 @@ def cmd_absorb(a):
     run reported with a sound canary: a partial run's markers are not
     wrong, but a run that is not whole is no run to trust."""
     results = a.results
+    if getattr(a, "own", False) and not getattr(a, "whole_run", False):
+        die("absorb --own goes with --whole-run; without it each result's kind names its group")
     if getattr(a, "whole_run", False):
         if not a.commit:
             die("absorb --whole-run needs --commit")
@@ -2020,7 +2022,9 @@ def cmd_smoke(a):
         pinned = library(group, eng).pins
         built = sync(eng, names=[p for p in needs if p in pinned], group=group)
         libs[group] = (built, {n for n, o in built.outcomes().items() if o["state"] == "installed"})
-    result = {"kind": "smoke", "snapshot": snapshot(), "lock": lock_id(), "cases": {},
+    # (the nightly's own cases are a report of their own kind: history.py
+    # keeps package-gate's `smoke` apart from them)
+    result = {"kind": "own-smoke" if only == "own" else "smoke", "snapshot": snapshot(), "lock": lock_id(), "cases": {},
               "locks": {g: lock_id(g) for g in sorted(libs)}}
     states = {}
     for name in names:

@@ -59,6 +59,13 @@ class Fake:
 
 
 class Propose(unittest.TestCase):
+    def setUp(self):
+        # (the fakes' markers name no real recording: every one counts as
+        # recorded unless a test says otherwise)
+        patch = mock.patch.object(pm, "recorded", lambda p: True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def propose(self, fake, summary=None, token="ghs_job", bot=False):
         said = []
         got = pm.propose("o/r", "c" * 40, "https://run", token, bot=bot, run=fake, say=said.append, summary=summary)
@@ -135,11 +142,36 @@ class Propose(unittest.TestCase):
         self.assertEqual(checkout, ["git", "checkout", "b0b", "--", own.rstrip("/")])
         add, = fake.did("git", "add", "--", *pm.MARKERS)
         update, = [c for c in fake.calls if c[1:] == ["scripts/readme-claims.py", "--update"]]
+        # (no token where none is needed)
+        self.assertEqual(fake.envs[fake.calls.index(update)], {})
         readme, = fake.did("git", "add", "--", "README.md")
         commit, = fake.did("git", "commit")
         self.assertLess(fake.calls.index(add), fake.calls.index(update))
         self.assertLess(fake.calls.index(update), fake.calls.index(readme))
         self.assertLess(fake.calls.index(readme), fake.calls.index(commit))
+        self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
+
+    def test_a_carried_marker_whose_block_main_no_longer_records_is_dropped(self):
+        # (Fable r1: it would fail ratchet.py check, which readme-claims runs)
+        gone, kept = M + "a/f/old.pass", M + "a/f/1.pass"
+        fake = Fake(main=set(), index={M + "a/f/2.pass"}, bot={gone, kept}, open_pr=("7",))
+        removed = []
+        real = fake.__call__
+
+        def run(argv, check=True, env=None, redact=str):
+            out = real(argv, check, env, redact)
+            if argv[:2] == ["git", "ls-files"]:
+                out = (0, "".join(f"{x}\n" for x in sorted(fake.index - set(removed))), "")
+            return out
+        with mock.patch.object(pm, "recorded", lambda p: p != gone), \
+                mock.patch("os.path.exists", lambda p: p == gone), mock.patch("os.remove", removed.append), \
+                mock.patch("os.path.isdir", lambda p: p in pm.MARKERS):
+            said = []
+            got = pm.propose("o/r", "c" * 40, "https://run", "ghs_job", run=run, say=said.append)
+        self.assertEqual(removed, [gone])
+        self.assertEqual(got, "updated")
+        self.assertTrue(any(s.startswith("dropped 1 proposed marker(s) whose block main no longer records") for s in said))
+        commit, = [c for c in fake.calls if c[:2] == ["git", "commit"]]
         self.assertIn("2 ratchet markers (1 new)", commit[commit.index("-m") + 1])
 
     def test_nothing_new_for_an_open_pull_request_pushes_nothing(self):
@@ -199,6 +231,23 @@ class Propose(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pm.sh(["false"])
         self.assertEqual(pm.sh(["false"], check=False)[0], 1)
+
+
+class Recorded(unittest.TestCase):
+    """packages-markers.recorded, against this checkout's recordings."""
+
+    def test_a_main_marker_is_recorded_and_an_unknown_block_is_not(self):
+        root = os.path.join(HERE, "..")
+        some = next(os.path.relpath(os.path.join(top, f), root) for top, _, fs in os.walk(os.path.join(root, M))
+                    for f in fs if f.endswith(".pass"))
+        cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            self.assertTrue(pm.recorded(some), some)
+            self.assertFalse(pm.recorded(M + "nosuchpackage/f/x.pass"))
+            self.assertFalse(pm.recorded("tests/packages/own-passing-rt/nosuchpackage/f/x.pass"))
+        finally:
+            os.chdir(cwd)
 
 
 class Token(unittest.TestCase):
