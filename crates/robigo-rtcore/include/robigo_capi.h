@@ -2,7 +2,8 @@
  * process globals that C code reads (R_NilValue, R_GlobalEnv, the symbol
  * shortcuts, R_PPStack and R_PPStackTop, R_VStack), one block per isolate,
  * reached through the one thread-local the C API has, robigo_cg: the block
- * of the isolate whose native code runs on this thread. robigo's
+ * of the isolate whose native code runs on this thread, else of the
+ * isolate made on this thread (a signal handler finds it). robigo's
  * Rinternals.h (robigo-rtapi's include/) makes GNU R's names macros over
  * it, after GNU R 4.6.2's own declarations.
  *

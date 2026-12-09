@@ -620,7 +620,8 @@ pub unsafe fn enter_export<R>(
         no_isolate();
     }
     // SAFETY: a non-null block is a live isolate's (the thread-local names
-    // one only while a native entry of it runs, which keeps it alive).
+    // one while a native entry of it runs, or while it lives on the thread
+    // that made it: either keeps it alive).
     let iso = unsafe { (*g).isolate.cast::<crate::isolate::Isolate>() };
     // SAFETY: as above.
     let core = unsafe { (*iso).core() };
