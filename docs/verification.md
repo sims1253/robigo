@@ -388,6 +388,7 @@ recorded from an older source:
 scripts/oracle-diff.py                  # per-suite counts
 scripts/oracle-diff.py --ids fastr      # the changed cases of one suite
 scripts/oracle-diff.py --check          # exit 1 if 4.6.2 lacks a case or recorded a stale one
+scripts/oracle-diff.py --check conformance-rt   # tests/rt only (lint runs it)
 ```
 
 **GNU R's own databases.** `scripts/rt-rdb-roundtrip.sh` copies base's,
@@ -1035,7 +1036,10 @@ size classes, the symbol arena and the boot heap's freeze.
    --check`, `scripts/lint.sh` (clippy, the Sexp rule, and the address-key rule), and the tooling's
    script suites (test_corpus, test-oracle-diff, test-check-sexp-safety,
    test-check-address-keys, test-wall13, test-pgo-build, test-prune-target,
-   test-scratch, test-rt-bc-mutate, test-readme-claims, test-platform-report).
+   test-scratch, test-rt-bc-mutate, test-readme-claims, test-platform-report). It also runs
+   `scripts/oracle-diff.py --check conformance-rt`: every tests/rt script
+   is recorded for 4.6.2, and none changed after its recording (`.Rsha`),
+   which only a conformance run found before (#1237).
    **Before pushing, run `scripts/lint-job.sh`**: a green run is a green lint
    job. `scripts/test-rt-ci.py` checks that the workflow runs the script and
    nothing else, and that this list names every suite the script runs.
