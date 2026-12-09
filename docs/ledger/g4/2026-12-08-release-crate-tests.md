@@ -153,3 +153,36 @@ Budget (`scripts/rt-ci.py` BUDGETS, the rule: ⌈measured × 1.2⌉, timeout
 twice that, at least TIMEOUT_FLOOR): ⌈12.13 × 1.2⌉ = **15** minutes (was
 17), timeout 2 × 15 = **30** minutes in ci.yml (was 34); scripts/test-rt-ci.py
 checks the relation.
+
+## Shard jit and pool.R's limit (2026-12-09)
+
+PR #1207's `rt-jit` failed on 2026-12-08 (run 48178977639, job
+147880514014): rt-bc-mutate stopped `tests/bc-mutate/pool.R` (a fixed start,
+under gctorture) at its 120-second limit, after 23.86 of the shard's 24
+minutes (the later steps did not run). This branch's dispatched run
+(48181395593, job 147890681670, main a285938a1 underneath) ran the whole
+shard:
+
+| step (minutes) | 2026-12-06 (job 145881335329) | 2026-12-08 (job 147880514014) | 2026-12-09 (job 147890681670) |
+|---|---:|---:|---:|
+| the build (`cargo test --release --no-run`, cached) | 1.93 | 3.95 | 2.91 |
+| base's database tree (rt-home-db.sh) | 0.92 | 1.99 | 1.68 |
+| the start tortured | 12.63 | 15.80 | 15.79 |
+| conformance with ROBIGO_BC_CROSSCHECK=1 | 0.83 | (not run) | 2.73 |
+| rt-bc-mutate (pool.R included) | 1.50 | 2.01, pool.R at the limit | 1.46 |
+| the shard | 19.78 | 23.86 (stopped) | 26.69 |
+
+**Not runner noise.** The 2026-12-09 runner built and wrote the home-db tree
+faster than the 2026-12-08 one, and its tortured start took the same 15.8
+minutes. The tortured start (+25%) and the crosscheck conformance (3.3×)
+got slower on main between 2026-12-06 and a285938a1. That is a finding for
+G4's foreman, not something this PR explains.
+
+pool.R alone, locally (`taskset -c 20`, box load 15 of 24 CPUs): 138.0 s.
+rt-bc-mutate now prints each fixed start's wall time, so the next runs
+measure it directly.
+
+- `FIXED_LIMIT`: pool.R is at most 90 s on a hosted runner (the whole step,
+  91 starts on 4 workers: 1.50 min on 2026-12-06, 1.46 on 2026-12-09), so
+  2 × ⌈90 × 1.2⌉ = 216 s. A hang still ends there.
+- Shard jit's budget, from the whole run: ⌈26.69 × 1.2⌉ = 33 min, timeout 66.

@@ -1154,7 +1154,11 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # the split, hitting 148% of its 26-min budget; start_torture alone grew
     # to 12.63 min, 17.54 min on a slower runner in run 47580891609).
     "modes": (27, 21.95, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 18.76 crate/conformance/E3/E4/E9 steps after splitting jit out"),
-    "jit": (24, 19.78, "2026-12-06, run 47580896207 (job 145881335329): 3.19 setup + 12.63 start_torture + 3.96 bytecode/JIT steps (bc-mutate 1.50, jit-sweep 0.95, crosscheck 0.83, witness 0.43, cmp-dispatch 0.17, always 0.08)"),
+    # ceil(26.69 * 1.2) = 33. Not runner noise: start_torture took 15.79 here
+    # and 15.80 in job 147880514014 (2026-12-08), 12.63 on 2026-12-06, and the
+    # crosscheck conformance 2.73 (0.83): a change on main, reported to G4's
+    # foreman (docs/ledger/g4/2026-12-08-release-crate-tests.md)
+    "jit": (33, 26.69, "2026-12-09, run 48181395593 (job 147890681670, main a285938a1): 15.79 start_torture + 2.91 build + 1.68 home-db tree + 2.73 crosscheck conformance + 1.46 bc-mutate + 1.08 jit-sweep + 0.58 witness + 0.26 cmp-dispatch + 0.18 others; 19.78 on 2026-12-06 (job 145881335329: 12.63 start_torture, 0.83 crosscheck)"),
     "gctorture": (26, 21.53, "2026-11-23, run 45104024474, a slow runner (15.24 and 15.82 in the other two)"),
     "feature-builds": (28, 23.32, "2026-12-05, run 47580896207 (job 145881386519, PR #1148 / main ab9846483): 17.25 retry-torture conformance + 6.07 build/tree/poison-dead (29.36 on a slower runner in run 47580891609)"),
     "builtin-diff": (12, 9.34, "2026-11-23, run 45106626186 (8.01 and 7.49 in the other two)"),

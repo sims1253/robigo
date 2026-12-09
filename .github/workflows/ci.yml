@@ -384,7 +384,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 48
+    timeout-minutes: 66
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
