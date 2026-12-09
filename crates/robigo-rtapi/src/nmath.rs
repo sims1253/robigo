@@ -262,9 +262,26 @@ pub unsafe extern "C" fn Rf_dpsifn(
     nz: *mut c_int,
     ierr: *mut c_int,
 ) {
-    // SAFETY: the caller's contract.
-    let (ans, nz, ierr) = unsafe { (std::slice::from_raw_parts_mut(ans, m.max(0) as usize), &mut *nz, &mut *ierr) };
-    *ierr = polygamma::dpsifn(x, n, kode, m, ans, nz);
+    // C's storage, written before it is read: no Rust reference to it
+    struct CSlots(*mut f64);
+    impl polygamma::Slots for CSlots {
+        fn get(&self, i: usize) -> f64 {
+            // SAFETY: the caller's contract (`ans` holds `m` doubles), and
+            // dpsifn reads only elements it wrote.
+            unsafe { self.0.add(i).read() }
+        }
+        fn set(&mut self, i: usize, v: f64) {
+            // SAFETY: the caller's contract: `i < m`.
+            unsafe { self.0.add(i).write(v) }
+        }
+    }
+    let mut z = 0;
+    let e = polygamma::dpsifn(x, n, kode, m, &mut CSlots(ans), &mut z);
+    // SAFETY: the caller's contract: `nz` and `ierr` hold one int each.
+    unsafe {
+        nz.write(z);
+        ierr.write(e);
+    }
 }
 
 /// `signrank_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.

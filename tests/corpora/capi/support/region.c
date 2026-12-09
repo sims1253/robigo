@@ -6,6 +6,9 @@
 // elt_vec: a vector of any atomic type whose data1 is a plain vector of that
 // type and whose only methods are Length and Elt, so GET_REGION copies
 // through Elt (the default Get_region) and the hints are the defaults.
+// dp_int: an integer vector with Length and Dataptr only, whose Dataptr
+// refuses a read-only request: GNU R's default Elt (`INTEGER(x)[i]`) asks
+// for the writable pointer.
 // hinted: a double vector with its own Get_region (a reversed copy, so a
 // read through it is told from one through Elt), Is_sorted and No_NA.
 #include <R.h>
@@ -13,7 +16,7 @@
 #include <R_ext/Altrep.h>
 #include <R_ext/Rdynload.h>
 
-static R_altrep_class_t elt_int, elt_real, elt_lgl, elt_raw, elt_cplx, elt_str, hinted;
+static R_altrep_class_t elt_int, elt_real, elt_lgl, elt_raw, elt_cplx, elt_str, dp_int, hinted;
 
 static R_xlen_t ev_Length(SEXP x) { return XLENGTH(R_altrep_data1(x)); }
 static int ei_Elt(SEXP x, R_xlen_t i) { return INTEGER(R_altrep_data1(x))[i]; }
@@ -23,6 +26,10 @@ static Rbyte eb_Elt(SEXP x, R_xlen_t i) { return RAW(R_altrep_data1(x))[i]; }
 static Rcomplex ec_Elt(SEXP x, R_xlen_t i) { return COMPLEX(R_altrep_data1(x))[i]; }
 static SEXP es_Elt(SEXP x, R_xlen_t i) { return STRING_ELT(R_altrep_data1(x), i); }
 static void *ev_Dataptr(SEXP x, Rboolean writeable) { return DATAPTR_RW(R_altrep_data1(x)); }
+static void *dp_Dataptr(SEXP x, Rboolean writeable) {
+    if (!writeable) error("dp_int: a read-only Dataptr request");
+    return DATAPTR_RW(R_altrep_data1(x));
+}
 
 static R_xlen_t h_Get_region(SEXP x, R_xlen_t i, R_xlen_t n, double *buf) {
     SEXP d = R_altrep_data1(x);
@@ -121,6 +128,7 @@ SEXP capi_elt_vec(SEXP data) {
 }
 
 SEXP capi_hinted(SEXP data) { return R_new_altrep(hinted, data, R_NilValue); }
+SEXP capi_dp_int(SEXP data) { return R_new_altrep(dp_int, data, R_NilValue); }
 
 static const R_CallMethodDef calls[] = {
     {"capi_region", (DL_FUNC) &capi_region, 3},
@@ -129,6 +137,7 @@ static const R_CallMethodDef calls[] = {
     {"capi_dataptr_rw", (DL_FUNC) &capi_dataptr_rw, 1},
     {"capi_elt_vec", (DL_FUNC) &capi_elt_vec, 1},
     {"capi_hinted", (DL_FUNC) &capi_hinted, 1},
+    {"capi_dp_int", (DL_FUNC) &capi_dp_int, 1},
     {NULL, NULL, 0}
 };
 
@@ -159,6 +168,9 @@ void R_init_region(DllInfo *dll) {
     R_set_altvec_Dataptr_method(elt_str, ev_Dataptr);
     R_set_altstring_Elt_method(elt_str, es_Elt);
     R_set_altstring_Is_sorted_method(elt_str, s_Is_sorted);
+    dp_int = R_make_altinteger_class("dp_int", "region", dll);
+    R_set_altrep_Length_method(dp_int, ev_Length);
+    R_set_altvec_Dataptr_method(dp_int, dp_Dataptr);
     hinted = R_make_altreal_class("hinted", "region", dll);
     R_set_altrep_Length_method(hinted, ev_Length);
     R_set_altvec_Dataptr_method(hinted, ev_Dataptr);

@@ -57,6 +57,12 @@ st <- .Call("capi_elt_vec", c("b", "a"))
 print(hints(st))
 print(hints(c("a", "b")))
 
+# a class with Dataptr only: the default Elt reads through the writable
+# DATAPTR, as INTEGER(x)[i] does
+p <- .Call("capi_dp_int", c(7L, 8L, 9L))
+region(p, 1, 2)
+region(p, 3, 1)
+
 # a class with its own Get_region (it negates) and hints
 h <- .Call("capi_hinted", c(1, 2, 3, 4))
 region(h, 1, 2)

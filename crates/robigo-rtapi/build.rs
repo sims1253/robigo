@@ -74,6 +74,9 @@ fn main() {
 /// is a strong definition and replaces it at link time. `robigo_libr_stubs`
 /// lists them all ({name, stub}), which keeps them linked
 /// (`robigo_rtapi::libr_stubs`) and lets the tests tell a stub from a port.
+/// Where there are no aliases (Mach-O), the stub is a weak definition of the
+/// name itself, and the table names it: the name resolves to the table's
+/// entry there whichever definition wins.
 /// No header is included: a stub's type is never the declared one, and no
 /// caller in robigo sees it.
 fn libr_stubs() -> std::path::PathBuf {
@@ -111,17 +114,19 @@ fn libr_stubs() -> std::path::PathBuf {
     );
     for n in &names {
         c.push_str(&format!(
-            "void robigo_libr_stub_{n}(void) {{ robigo_libr_stub_called(\"{n}\"); }}\n\
-             #ifdef __ELF__\n\
+            "#ifdef __ELF__\n\
+             void robigo_libr_stub_{n}(void) {{ robigo_libr_stub_called(\"{n}\"); }}\n\
              void {n}(void) __attribute__((weak, alias(\"robigo_libr_stub_{n}\")));\n\
+             #define ROBIGO_STUB_{n} robigo_libr_stub_{n}\n\
              #else\n\
              __attribute__((weak)) void {n}(void) {{ robigo_libr_stub_called(\"{n}\"); }}\n\
+             #define ROBIGO_STUB_{n} {n}\n\
              #endif\n"
         ));
     }
     c.push_str("const struct robigo_libr_stub robigo_libr_stubs[] = {\n");
     for n in &names {
-        c.push_str(&format!("    {{\"{n}\", robigo_libr_stub_{n}}},\n"));
+        c.push_str(&format!("    {{\"{n}\", ROBIGO_STUB_{n}}},\n"));
     }
     c.push_str(&format!("}};\nconst size_t robigo_libr_stubs_len = {};\n", names.len()));
     let out =

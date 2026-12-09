@@ -742,9 +742,6 @@ entry! {
     /// finalizer now.
     // R: memory.c:R_RunWeakRefFinalizer
     [1] fn R_RunWeakRefFinalizer(w: Sexp) -> () => |cx, _s| {
-        if w.bind(cx).sexptype() != WEAKREFSXP {
-            return Err(cx.error("not a weak reference"));
-        }
         robigo_rt::fin::run_weak_ref_finalizer(cx, w)
     }
 
