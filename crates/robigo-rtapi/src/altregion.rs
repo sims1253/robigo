@@ -15,37 +15,16 @@ use robigo_rtcore::{Cx, RResult, Sexp};
 use std::ffi::{c_int, c_void};
 
 /// `compact_intseq_Get_region` / `compact_realseq_Get_region` of an
-/// instance not expanded (api.c reads an expanded one's data).
+/// instance not expanded whose increment is not +-1: altclasses.c's error.
+/// api.c reads every other region of an own sequence itself
+/// (`own_intseq_region`, `own_realseq_region`).
 // R: altclasses.c:compact_intseq_Get_region, compact_realseq_Get_region
-fn compact_get_region(
-    cx: &mut Cx,
-    c: OwnClass,
-    info: (usize, f64, f64),
-    i: isize,
-    n: isize,
-    buf: *mut c_void,
-) -> RResult<isize> {
-    let (size, n1, inc) = info;
-    let ncopy = if size as isize - i > n { n } else { size as isize - i };
-    if inc != 1.0 && inc != -1.0 {
-        return Err(cx.error(&match c {
-            OwnClass::CompactIntseq => format!("compact sequences with increment {} not supported yet", inc as i32),
-            OwnClass::CompactRealseq => format!("compact sequences with increment {inc:.6} not supported yet"),
-        }));
-    }
-    for k in 0..ncopy.max(0) {
-        // GNU R's order: (n1 + k) + i, or (n1 - k) - i
-        let v = if inc == 1.0 { n1 + k as f64 + i as f64 } else { n1 - k as f64 - i as f64 };
-        // SAFETY: C's contract: `buf` holds `n >= ncopy` elements of the
-        // sequence's type.
-        unsafe {
-            match c {
-                OwnClass::CompactIntseq => *buf.cast::<i32>().add(k as usize) = v as i32,
-                OwnClass::CompactRealseq => *buf.cast::<f64>().add(k as usize) = v,
-            }
-        }
-    }
-    Ok(ncopy)
+fn compact_get_region(cx: &mut Cx, c: OwnClass, inc: f64) -> RResult<isize> {
+    debug_assert!(inc != 1.0 && inc != -1.0, "api.c reads a +-1 sequence's region itself");
+    Err(cx.error(&match c {
+        OwnClass::CompactIntseq => format!("compact sequences with increment {} not supported yet", inc as i32),
+        OwnClass::CompactRealseq => format!("compact sequences with increment {inc:.6} not supported yet"),
+    }))
 }
 
 entry! {
@@ -57,8 +36,7 @@ entry! {
     [4] fn robigo_rtapi_alt_get_region(x: Sexp, i: isize, n: isize, buf: *mut c_void) -> isize => |cx, _s| {
         let r = x.bind(cx);
         if let Some(c) = r.own_class() {
-            let info = r.compact_info();
-            return compact_get_region(cx, c, info, i, n, buf);
+            return compact_get_region(cx, c, r.compact_info().2);
         }
         let t = r.sexptype();
         if !matches!(t, INTSXP | LGLSXP | REALSXP | RAWSXP | CPLXSXP) {
