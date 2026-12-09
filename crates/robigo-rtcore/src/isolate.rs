@@ -1753,6 +1753,15 @@ impl Drop for Registration {
 
 /// An isolate and its first capability: what an embedder (the `robigo-rt`
 /// binary, a test) creates. Dropping it frees the isolate and its heap.
+///
+/// It stays on the thread that made it: the C API's thread-locals
+/// (`robigo_cg`, the home block) name that thread's isolate, so it is not
+/// `Send`:
+///
+/// ```compile_fail,E0277
+/// let iso = robigo_rtcore::OwnedIsolate::new();
+/// std::thread::spawn(move || drop(iso));
+/// ```
 pub struct OwnedIsolate {
     // dropped after `Drop::drop`'s teardown (or during its unwinding)
     _registration: Registration,
