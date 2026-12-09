@@ -2291,6 +2291,16 @@ fn alloc_rooted_rejects_a_non_vector_type() {
 /// 1 stops at the shim; otherwise it finds a handler above the shim
 /// (libtest's `catch_unwind` here, a package's `catch` in real life) and
 /// phase 2 takes the exception through Rust frames.
+///
+/// AArch64's libgcc with GCC bug 114843 returns its argument there instead
+/// of the code: the epilogue reloads x0, saved for `__builtin_eh_return`,
+/// over it (Debian trixie's libgcc-s1 14.2.0-19 for arm64, disassembled:
+/// `mov w0, w2` at 0x17618, then `ldp x0, x1, [sp, #0x10]`). The raise then
+/// returns the exception's address, truncated to an `int`, and the test
+/// checks the reason libgcc ends phase 1 with end-of-stack instead: the
+/// shim has no FDE. Any other code is checked as everywhere, so a fixed
+/// libgcc takes the plain branch; the aarch64 branch can go once the
+/// runners' libgcc carries the fix.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_foreign_exception_stops_at_the_c_shim() {
@@ -2306,19 +2316,24 @@ fn a_foreign_exception_stops_at_the_c_shim() {
     unsafe extern "C-unwind" {
         fn _Unwind_RaiseException(e: *mut UnwindException) -> c_int;
     }
+    /// What the raise returned, and the exception's address.
+    struct Raised {
+        code: c_int,
+        exception: usize,
+    }
     /// A package callback that throws: reports what the raise returned.
-    unsafe extern "C-unwind" fn throw(result: *mut c_int) {
+    unsafe extern "C-unwind" fn throw(result: *mut Raised) {
         let mut e = UnwindException { class: u64::from_be_bytes(*b"robigoT\0"), cleanup: 0, private: [0; 6] };
         // SAFETY: `e` is a well-formed exception object that outlives the
         // call, and `result` is the caller's local.
-        unsafe { *result = _Unwind_RaiseException(&mut e) };
+        unsafe { *result = Raised { code: _Unwind_RaiseException(&mut e), exception: (&raw mut e).addr() } };
     }
 
-    let mut raised: c_int = -1;
+    let mut raised = Raised { code: -1, exception: 0 };
     let mut args = [std::ptr::null_mut::<c_void>(); 65];
     args[0] = (&raw mut raised).cast();
     let mut out = std::ptr::null_mut();
-    let thrower = throw as unsafe extern "C-unwind" fn(*mut c_int);
+    let thrower = throw as unsafe extern "C-unwind" fn(*mut Raised);
     // SAFETY: `throw` reads one argument of the 65 and returns nothing, so
     // `out` receives a meaningless word that is never read.
     let mut jb = robigo_heap::unwind::JmpBuf::UNSET;
@@ -2334,7 +2349,20 @@ fn a_foreign_exception_stops_at_the_c_shim() {
         )
     };
     assert_eq!(unwound, 0, "the callback returned");
-    assert_eq!(raised, URC_END_OF_STACK);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    if cfg!(target_arch = "aarch64") && raised.code == raised.exception as c_int {
+        unsafe extern "C" {
+            fn _Unwind_Find_FDE(pc: *const c_void, bases: *mut [usize; 3]) -> *const c_void;
+        }
+        let shim = robigo_heap::unwind::robigo_heap_try_call65 as *const c_void;
+        let mut bases = [0usize; 3];
+        // SAFETY: libgcc's lookup reads its own FDE tables and writes the
+        // three words of `bases`; a pc inside the shim's body.
+        let fde = unsafe { _Unwind_Find_FDE(shim.wrapping_byte_add(4), &mut bases) };
+        assert!(fde.is_null(), "the shim has unwind tables");
+    } else {
+        assert_eq!(raised.code, URC_END_OF_STACK);
+    }
 }
 
 /// Free slots have no start bit, so a sweep that walks the bitmap cannot
