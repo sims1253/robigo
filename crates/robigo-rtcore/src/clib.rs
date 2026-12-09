@@ -126,15 +126,16 @@ pub fn time_now() -> i64 {
 /// `localtime_r(&t, &tm)`: `None` when the C library fails (a year that
 /// does not fit).
 pub fn localtime(t: i64) -> Option<Tm> {
-    // (wasi-libc converts in UTC whatever TZ says)
-    #[cfg(target_os = "wasi")]
-    if !wasi_zone_is_utc(std::env::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
-        return None;
-    }
     // localtime_r reads the zone glibc last loaded and writes tzname, so
     // under ENV exclusive, in the process's zone: no other thread's session
     // between its set and its reset
     in_process_zone(tz_lock, || {
+        // (wasi-libc converts in UTC whatever TZ says; TZ read under ENV,
+        // as every read of it is)
+        #[cfg(target_os = "wasi")]
+        if !wasi_zone_is_utc(std::env::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
+            return None;
+        }
         // SAFETY: a zeroed tm is a valid out-argument; localtime_r writes it
         // and tzname, and reads the time zone glibc loaded (no tzset, write
         // or other conversion of robigo's meanwhile: ENV held exclusive).
@@ -2377,10 +2378,15 @@ pub unsafe fn iswctype_in_locale(wc: u32, desc: libc::c_ulong, utf8: bool) -> li
 // would.
 
 /// The zone `TZ` names (None: unset) is UTC to wasi-libc, the only zone it
-/// converts in: unset or empty (no system zone: UTC), or "UTC".
+/// converts in, under the name it gives (`tzname` "UTC",
+/// [`current_tzname`]): unset or empty (no system zone: UTC), and the
+/// spellings that GNU R 4.6.2 with glibc and tzdata converts with offset 0
+/// and names "UTC" (`format(x, "%Z")`). Those it names otherwise ("GMT",
+/// "Etc/GMT", "GMT0", "UCT", "Zulu", "Universal", "Greenwich", ...) are
+/// refused: converted here they would print "UTC".
 #[cfg(target_os = "wasi")]
 fn wasi_zone_is_utc(tz: Option<&[u8]>) -> bool {
-    matches!(tz, None | Some(b"" | b"UTC"))
+    matches!(tz, None | Some(b"" | b"UTC" | b"UTC0" | b"Etc/UTC" | b"Etc/UCT" | b"Etc/Zulu" | b"Etc/Universal"))
 }
 
 /// WASI has no `tzset`: wasi-libc's zone is UTC whatever `TZ` says
@@ -2486,8 +2492,9 @@ pub fn wait_readable_or(fd: i32, mut pending: impl FnMut() -> bool) -> std::io::
 }
 
 /// `mkdtemp(template)` as musl's (wasi-libc has none): the trailing
-/// `XXXXXX` replaced by six letters and digits, the directory made (0700),
-/// tried again on `EEXIST`, up to 100 times.
+/// `XXXXXX` replaced by six letters and digits, the directory made, tried
+/// again on `EEXIST`, up to 100 times. musl makes it 0700; WASI files have
+/// no permission bits, so there is no mode to give.
 // (musl: src/misc/mkdtemp.c, src/temp/__randname.c)
 #[cfg(target_os = "wasi")]
 pub fn mkdtemp(template: &[u8]) -> Option<Vec<u8>> {
@@ -2658,8 +2665,17 @@ mod tests {
     fn wasi_answers_as_its_c_library() {
         use super::OsStrExt;
         use super::wasi_zone_is_utc as utc;
-        assert!(utc(None) && utc(Some(b"")) && utc(Some(b"UTC")));
-        assert!(!utc(Some(b"Europe/Berlin")) && !utc(Some(b"GMT")) && !utc(Some(b"UTC0")));
+        // what GNU R 4.6.2 converts with offset 0 and names "UTC"
+        for z in [&b""[..], b"UTC", b"UTC0", b"Etc/UTC", b"Etc/UCT", b"Etc/Zulu", b"Etc/Universal"] {
+            assert!(utc(Some(z)), "{}", String::from_utf8_lossy(z));
+        }
+        assert!(utc(None));
+        // other zones, and offset 0 under another name
+        for z in
+            [&b"Europe/Berlin"[..], b"GMT", b"Etc/GMT", b"GMT0", b"UCT", b"Zulu", b"Universal", b"Greenwich", b"utc"]
+        {
+            assert!(!utc(Some(z)), "{}", String::from_utf8_lossy(z));
+        }
         // a conversion in UTC, and its names
         let t = super::gmtime(86_400 * 365 + 3600).unwrap();
         assert_eq!((t.year, t.yday, t.hour, t.gmtoff), (71, 0, 1, 0));
