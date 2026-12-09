@@ -1551,7 +1551,8 @@ mod tests {
         let before = unsafe { graph_digest(&c, &roots) };
         // SAFETY: outside a collection; the roots are live.
         let bytes = unsafe { c.write_image(&mut Roots(roots.clone()), &spec(0x3e00_0000_0000)) }.unwrap();
-        let l = load_bytes(&bytes, &spec(0x3e00_0000_0000)).unwrap();
+        // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+        let l = unsafe { load_bytes(&bytes, &spec(0x3e00_0000_0000)) }.unwrap();
         assert!(!l.report.fixed);
         assert!(l.report.words_rewritten > 0);
         // SAFETY: the loaded roots are live objects of the loaded heap.
@@ -1585,15 +1586,19 @@ mod tests {
             let mut b = bytes.clone();
             let at = if k.is_multiple_of(2) { seed as usize % hl } else { toff + seed as usize % tlen };
             b[at] ^= 1 << (seed >> 61);
-            assert!(load_bytes(&b, &spec(0x3f00_0000_0000)).is_err(), "byte {at} flipped");
+            // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+            assert!(unsafe { load_bytes(&b, &spec(0x3f00_0000_0000)) }.is_err(), "byte {at} flipped");
         }
-        assert!(load_bytes(&bytes[..bytes.len() - 1], &spec(0x3f00_0000_0000)).is_err());
+        // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+        assert!(unsafe { load_bytes(&bytes[..bytes.len() - 1], &spec(0x3f00_0000_0000)) }.is_err());
         let mut other = spec(0x3f00_0000_0000);
         other.key[0] ^= 1;
-        assert_eq!(load_bytes(&bytes, &other).err(), Some(Miss::Checksum));
+        // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+        assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Checksum));
         other = spec(0x3f00_0000_0000);
         other.build_id[3] ^= 1;
-        assert_eq!(load_bytes(&bytes, &other).err(), Some(Miss::Build));
+        // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
+        assert_eq!(unsafe { load_bytes(&bytes, &other) }.err(), Some(Miss::Build));
     }
 
     #[test]

@@ -71,7 +71,8 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let spec = Spec { base: 0x3c00_0000_0000, span: 1 << 32, build_id: [1; 32], key: [2; 16] };
     // SAFETY: no other reference into the core or the roots is live, and
     // nothing runs on the isolate meanwhile; the roots are the isolate's
-    // (every edge live after the collection).
+    // (every edge live after the collection); the image loaded is the one
+    // just written.
     unsafe {
         let core = iso_ref.core();
         let roots = iso_ref.roots_mut();

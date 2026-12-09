@@ -225,8 +225,17 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Load the image at `path` written for `spec`: map it, check it, relocate
 /// it if it could not be mapped at its link address, and make a heap of it.
+///
+/// # Safety
+///
+/// If the file passes the keyed checksum for `spec.key`, its header, tables
+/// and body are what [`Core::write_image`](crate::Core::write_image) of this build
+/// wrote, unchanged since [`publish`]: the loader checks damage, not intent,
+/// and installs the tables and the unhashed body as a heap. The file is not
+/// truncated or rewritten in place while the returned heap lives (`publish`
+/// never does either).
 #[cfg(not(miri))]
-pub fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
+pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
     use std::os::unix::fs::FileExt;
     let io = |e: std::io::Error| Miss::Io(e.raw_os_error().unwrap_or(0));
     let f = std::fs::File::open(path).map_err(io)?;
@@ -253,7 +262,12 @@ pub fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> {
 /// [`load`] from the image's bytes in memory: the body is copied into
 /// allocated memory, which is never at the link address, so every load
 /// through this relocates (the in-memory seam for tests and Miri).
-pub fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
+///
+/// # Safety
+///
+/// As [`load`]: bytes that pass the keyed checksum for `spec.key` are
+/// `write_image`'s of this build, unchanged.
+pub unsafe fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
     let (h, tables) = tables_of(bytes, spec)?;
     crate::gc::image::preflight(&tables)?;
     let mapping = map::Mapping::memory(&bytes[h.body_off as usize..])?;
