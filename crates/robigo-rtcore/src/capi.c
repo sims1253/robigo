@@ -22,6 +22,20 @@ void robigo_rtcore_set_cg(struct robigo_cglobals *g)
     robigo_cg = g;
 }
 
+/* The block of the isolate made on this thread, while it lives (capi.rs
+ * adopt_home): what robigo_cg names between native calls. Not exported. */
+static ROBIGO_TLS struct robigo_cglobals *robigo_home;
+
+struct robigo_cglobals *robigo_rtcore_home(void)
+{
+    return robigo_home;
+}
+
+void robigo_rtcore_set_home(struct robigo_cglobals *g)
+{
+    robigo_home = g;
+}
+
 #define F(f) offsetof(struct robigo_cglobals, f),
 #define SYMF(name, str) offsetof(struct robigo_cglobals, name),
 
