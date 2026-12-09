@@ -3,9 +3,9 @@ dyn.load("cstack_sync.so")
 # A limit native code sets is the one R checks against next, however the
 # native code reaches R: (a) a .Call's return, (b) Rf_eval, (c)
 # R_ToplevelExec, (d) an ALTREP method's return, (e) a shared object's
-# initializer (dyn.load) and finalizer (dyn.unload). Each lowers the limit to
-# 256 KiB past the current usage, recurses to the C stack error, checks the
-# error is against the lowered limit, and restores the limit.
+# initializer (dyn.load) and finalizer (dyn.unload). Each lowers the limit
+# (low()), recurses to the C stack error, checks the error is against the
+# lowered limit, and restores the limit.
 options(expressions = 500000)
 f <- function(n) lapply(1, function(i) f(n + 1))
 deep <- quote(c(size = Cstack_info()[["size"]], usage = tryCatch(f(0), error = function(e) {
@@ -23,7 +23,12 @@ depth <- quote({
     d
 })
 orig <- Cstack_info()[["size"]]
-low <- function() Cstack_info()[["current"]] + 262144
+# 256 KiB past the current usage, or half the headroom left below the
+# original limit on a smaller stack, so the lowered limit is real stack
+low <- function() {
+    cur <- Cstack_info()[["current"]]
+    cur + min(262144, (orig - cur) %/% 2)
+}
 ok <- function(r, l) {
     print(unname(r[["size"]] == l))
     print(unname(r[["usage"]] > l && r[["usage"]] < l + 262144))
@@ -67,7 +72,7 @@ if (!is.na(orig)) {
 
     # (e)
     l <- low()
-    l2 <- l + 65536
+    l2 <- l + min(65536, (orig - l) %/% 2)
     Sys.setenv(CSTACK_CTOR_LIMIT = format(l, scientific = FALSE),
                CSTACK_DTOR_LIMIT = format(l2, scientific = FALSE))
     dyn.load("cstack_ctor.so")

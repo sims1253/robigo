@@ -191,7 +191,8 @@ Each port follows GNU R's source:
     indirect function runs its resolver, which is a package's code; R's
     symbol lookup (`R_dlsym`, dynamic lookup only) does not read the words
     back after it. A resolver that sets `R_CStackLimit` would be seen at the
-    next native call's return instead.
+    next point the words are read back instead: the native call's return,
+    or a C API entry before it (`enter_raw` reads the limit).
 
     **Not covered: package code of two isolates at once.** The words are
     the process's: C code of a second isolate, on its own thread, that
