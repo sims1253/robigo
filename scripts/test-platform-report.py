@@ -49,6 +49,9 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 FAIL tests/rt/a/two.R
     timed out
 robigo-rt conformance against GNU R 4.6.2: 0/1 pass; 0 stdout, 0 stderr, 0 exit status match
+1 ratcheted or required (ROBIGO_CONF_REQUIRE) script(s) regressed:
+  tests/rt/a/two.R
+    timed out
 ::endgroup::
 rt: step times (wall), slowest first:
     3.00 min  FAILED  conformance under gctorture (E3)
@@ -88,7 +91,8 @@ class PlatformReport(unittest.TestCase):
         self.assertEqual((conf["failed"], conf["conformance"], conf["cases_failed"]),
                          (False, [1, 3], ["tests/rt/a/two.R", "tests/r/b/three.R", "tests/rt/a/four.R"]))
         # the ratcheted ones: those the runner lists as regressed
-        self.assertEqual((conf["regressed"], torture["regressed"]), (["tests/rt/a/two.R"], []))
+        # (a mode's run names its required cases in the same list)
+        self.assertEqual((conf["regressed"], torture["regressed"]), (["tests/rt/a/two.R"], ["tests/rt/a/two.R"]))
         self.assertTrue(torture["failed"])
         # each failing case's diff in a file of its own, under its step
         with open(os.path.join(out, "diffs", "02-conformance-tests-rt", "tests__rt__a__two.R.diff")) as f:
@@ -101,10 +105,9 @@ class PlatformReport(unittest.TestCase):
             md = f.read()
         self.assertIn("| conformance (tests/rt) | 1/3 | 1 | 2 |", md)
         regressed = md[md.index("## Regressed ratcheted"):md.index("## Failing known gaps")].splitlines()
-        self.assertEqual([l for l in regressed if l.startswith("- ")], ["-   1  `tests/rt/a/two.R`"])
+        self.assertEqual([l for l in regressed if l.startswith("- ")], ["-   2  `tests/rt/a/two.R`"])
         gaps = md[md.index("## Failing known gaps"):md.index("## Failing crate tests")].splitlines()
-        self.assertEqual([l for l in gaps if l.startswith("- ")],
-                         ["-   1  `tests/r/b/three.R`", "-   1  `tests/rt/a/four.R`", "-   1  `tests/rt/a/two.R`"])
+        self.assertEqual([l for l in gaps if l.startswith("- ")], ["-   1  `tests/r/b/three.R`", "-   1  `tests/rt/a/four.R`"])
 
     def test_a_log_without_groups_is_one_step_named_after_its_file(self):
         _, steps = self.run_report({"corpora-vm.log": CORPUS_LOG})
@@ -112,6 +115,11 @@ class PlatformReport(unittest.TestCase):
         self.assertEqual(steps[0]["title"], "corpora-vm")
         self.assertEqual(steps[0]["corpora"],
                          [{"corpus": "fastr on robigo-rt [vm]", "pass": 90, "cases": 100, "regressions": 2}])
+
+    def test_a_part_that_failed_is_a_failed_step_with_or_without_counts(self):
+        _, steps = self.run_report({"workspace.log": "error[E0425]: cannot find value `x`\n::error::part workspace failed\n",
+                                    "corpora.log": CORPUS_LOG})
+        self.assertEqual([(s["title"], s["failed"]) for s in steps], [("workspace", True), ("corpora", False)])
 
 
 if __name__ == "__main__":
