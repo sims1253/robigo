@@ -115,11 +115,13 @@ Each port follows GNU R's source:
     `DATAPTR_RW`.
 
   `api.c` copies a standard vector's region itself, as `altrep.c` does.
-  For an ALTREP vector it calls `robigo_rtapi_alt_get_region`
-  (`altregion.rs`). Robigo's own compact sequences answer as
-  `compact_*_Get_region` does. A package's class answers through its
-  `Get_region` method, or else through the default copy via `Elt`
-  (`Cx::altvec_get_region`).
+  Robigo's own compact integer and real sequences (+-1 increments) it
+  reads there too, through `own_seq`'s info (#1212), in
+  `compact_*_Get_region`'s loop order. Every other ALTREP vector goes to
+  `robigo_rtapi_alt_get_region` (`altregion.rs`): an own sequence with
+  another increment gets `compact_*_Get_region`'s error, and a package's
+  class answers through its `Get_region` method, or else through the
+  default copy via `Elt` (`Cx::altvec_get_region`).
 
   The count is GNU R's `min(n, length - i)`, which is negative past the
   end. `INTEGER_GET_REGION` moved from Rust to the same C, because the
