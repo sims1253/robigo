@@ -537,7 +537,7 @@ def cmd_test(a):
     for spec in a.pkgs:
         e = resolve(spec, a.tests)
         got = robigo_test(e if e.tests else e._replace(tests="tests/testthat"))
-        show(spec, got)
+        show(e.name, got)
         for f in got.fails:
             print(f" - {f}")
 
@@ -714,7 +714,8 @@ def cmd_run(a):
             continue
         except SystemExit as ex:
             # an install that failed, or a test run that exited nonzero
-            why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0]
+            # the headline alone, without the colon that led to its tail
+            why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0].rstrip(":")
             bad.append((name, why))
             print(f"{name} {version}: FAIL ({why})")
             if a.diff:

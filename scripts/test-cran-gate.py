@@ -104,6 +104,20 @@ class Timeouts(unittest.TestCase):
         self.assertIn('hung 1.0: TIMEOUT (test after 600s)', out.getvalue())
         self.assertIn(' - hung: timeout (test after 600s)', out.getvalue())
 
+    def test_run_failure_headline(self):
+        """A failed step is summed up by its die() headline, without the
+        colon that introduced its diagnostic tail."""
+        def test(pkg):
+            gate.die('the test run exited with status 1:\nError in f() : boom')
+
+        out = io.StringIO()
+        with patch.object(gate, 'robigo_test', test), patch.object(gate, 'entry', lambda _: None), \
+                patch('json.load', lambda _: {}), contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            gate.cmd_run(SimpleNamespace(pkgs=['x@1.0'], tests='tests', diff=False))
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn('x 1.0: FAIL (the test run exited with status 1)\n', out.getvalue())
+        self.assertIn(' - x: the test run exited with status 1\n', out.getvalue())
+
     def test_run_needs_a_tests_directory(self):
         """An unlisted package without --tests stops before anything runs,
         as record does, instead of testing the tarball's root."""
