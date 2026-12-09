@@ -120,15 +120,6 @@ impl Frames {
         }
     }
 
-    /// Mark the record [`CUT`]: frames are missing after the last one.
-    fn cut(&mut self) {
-        if self.n < MAX_FRAMES {
-            self.push(CUT);
-        } else {
-            self.pcs[MAX_FRAMES - 1] = CUT;
-        }
-    }
-
     pub(crate) fn extend(&mut self, pcs: &[usize]) {
         for &p in pcs {
             self.push(p);
@@ -264,6 +255,6 @@ pub(crate) fn segments(f: &mut Frames, sp: usize) {
         }
     }
     if c.cut {
-        f.cut();
+        f.push(CUT);
     }
 }

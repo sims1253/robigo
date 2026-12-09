@@ -1117,7 +1117,7 @@ impl ScanSegment {
         let mut seg = head as usize;
         let mut n = 0;
         while seg != 0 {
-            let inside = seg % 8 == 0 && seg >= lo && seg <= hi.saturating_sub(size);
+            let inside = seg.is_multiple_of(8) && seg >= lo && seg <= hi.saturating_sub(size);
             if n == out.len() || !inside || (n > 0 && seg <= out[n - 1].1) {
                 return (n, true);
             }
@@ -1126,7 +1126,7 @@ impl ScanSegment {
                 let s = &*(seg as *const ScanSegment);
                 (s.lo, s.prev)
             };
-            if seg_lo % 8 != 0 || seg_lo < lo || seg_lo >= hi {
+            if !seg_lo.is_multiple_of(8) || seg_lo < lo || seg_lo >= hi {
                 return (n, true);
             }
             out[n] = (seg_lo, seg);

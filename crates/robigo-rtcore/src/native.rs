@@ -685,7 +685,9 @@ pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegm
     }
     // SAFETY: [sp, hi) is the live part of the thread's stack (from the
     // current or interrupted stack pointer to the top the heap scans), so
-    // mapped.
+    // mapped, except the guard page an overflow's interrupted rsp may have
+    // entered: only a damaged chain points there, and that read faults
+    // inside the report, which is then lost (as before this check).
     let (n, cut) = unsafe { robigo_heap::ScanSegment::walk_chain(core.scan_state().chain, stack, out) };
     ClosedSegments { n, cut, stack }
 }

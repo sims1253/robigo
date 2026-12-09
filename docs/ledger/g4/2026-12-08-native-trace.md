@@ -131,6 +131,10 @@ native-trace-dwarf --test native_trace`) and without it.
   stack's scope (the R thread), the re-raise's siginfo, and the loader lock.
 - Tests: a `TraceTo` enum in place of `Option<&str>`; directories removed
   before the assertions; a note on the link flags.
+- Review of the delta (Fable 5.2 high; Sol was cut off twice on this PR by
+  its content filter): APPROVE, three nits taken. `Frames::cut` folded into
+  `push(CUT)`; the signal-mask claim scoped to the reporting thread; the
+  SAFETY comment names the guard page an overflow's rsp may be in.
 
 ## Open
 
