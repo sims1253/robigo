@@ -516,17 +516,22 @@ impl Cx {
         })
     }
 
-    /// Whether a cell or symbol from [`Cx::find_var_loc_in_frame`] is an active
-    /// binding (`IS_ACTIVE_BINDING`), without re-looking up the symbol in the
-    /// frame.
+    /// Like [`Cx::var_loc_value`], but writes `R_UnboundValue` for an active
+    /// binding without calling its function (GNU R's `BINDING_VALUE` macro in
+    /// `eval.c:STARTASSIGN`).
+    // R: eval.c:BINDING_VALUE
     #[inline]
-    pub fn var_loc_is_active(&self, cell: Root<'_>) -> bool {
+    pub fn var_loc_value_non_active(&self, cell: Root<'_>, out: Out<'_>) {
         let c = cell.bind(self);
         assert!(matches!(c.sexptype(), LISTSXP | SYMSXP), "robigo: not a binding cell");
-        self.iso().check_owns(c.sexp());
+        let iso = self.iso();
+        iso.check_owns(c.sexp());
         let l = if c.sexptype() == SYMSXP { Loc::base(c.sexp()) } else { Loc::cell(c.sexp()) };
         // SAFETY: `cell` is rooted and its type and isolate ownership were checked above.
-        unsafe { l.bits(self.iso()) & super::ACTIVE_BINDING != 0 }
+        unsafe {
+            let v = if l.bits(iso) & super::ACTIVE_BINDING != 0 { self.unbound().sexp() } else { l.raw(iso) };
+            out.set(self, Ref::from_sexp(v, self));
+        }
     }
 
     /// GNU R's `R_GetVarLocValue(vl)` for a cell or symbol from
