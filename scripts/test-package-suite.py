@@ -925,7 +925,7 @@ class OwnRun(unittest.TestCase):
         # (excluded: absent; selected and pinned but not installed: missing,
         # the run reports it as `install`; selected and not pinned: the own
         # lock is out of date)
-        self.assertEqual(suite.smoke_absent(["bayeshear"], set()), ["bayeshear"])
+        self.assertEqual(suite.smoke_absent(["bever"], set()), ["bever"])
         self.assertEqual(suite.smoke_absent(["dagriculture"], set(), {"dagriculture"}), ["dagriculture"])
         with self.assertRaises(SystemExit):
             suite.smoke_absent(["dagriculture"], set())
