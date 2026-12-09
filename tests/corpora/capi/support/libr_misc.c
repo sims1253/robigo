@@ -3,7 +3,10 @@
 // the log-space sums (Matrix), R_forceAndCall (purrr), R_atof (foreign),
 // R_RunWeakRefFinalizer (igraph), and the rest of Rmath's and util.c's
 // that sources name: R_strtod, IS_SCALAR, log1mexp, pow1p, dpois_raw,
-// Rtanpi, dpsifn.
+// Rtanpi, dpsifn; and the data symbols R_CStackLimit, R_CStackStart,
+// R_CStackDir (rJava) and R_NamespaceRegistry (cpp11, Rcpp, rlang).
+#define ENABLE_LEGACY_NONAPI_VARS // R_NamespaceRegistry (Rinternals.h:1252)
+#include <stdint.h>
 #include <R.h>
 #include <Rinternals.h>
 #include <Rmath.h>
@@ -77,6 +80,31 @@ SEXP capi_weakref_c(SEXP key) { return R_MakeWeakRefC(key, R_NilValue, c_fin, FA
 
 SEXP capi_is_scalar(SEXP x, SEXP type) { return ScalarLogical(IS_SCALAR(x, asInteger(type))); }
 
+// The data symbols packages use (rJava, cpp11, Rcpp, rlang): declared
+// the way rJava's init.c declares the C stack words, its own extern.
+extern uintptr_t R_CStackLimit;
+extern uintptr_t R_CStackStart;
+extern int R_CStackDir;
+
+SEXP capi_cstack(void) {
+    char here;
+    SEXP ans = PROTECT(allocVector(INTSXP, 3));
+    INTEGER(ans)[0] = R_CStackLimit == (uintptr_t) -1 ? NA_INTEGER : (int) R_CStackLimit;
+    INTEGER(ans)[1] = R_CStackDir;
+    intptr_t usage = R_CStackDir * (intptr_t) (R_CStackStart - (uintptr_t) &here);
+    INTEGER(ans)[2] = usage > 0 && (R_CStackLimit == (uintptr_t) -1 || usage < (intptr_t) R_CStackLimit);
+    UNPROTECT(1);
+    return ans;
+}
+
+SEXP capi_cstack_set(SEXP lim) {
+    uintptr_t old = R_CStackLimit;
+    R_CStackLimit = (uintptr_t) asInteger(lim);
+    return ScalarInteger((int) old);
+}
+
+SEXP capi_ns_registry(void) { return R_NamespaceRegistry; }
+
 static const R_CallMethodDef calls[] = {
     {"capi_width", (DL_FUNC) &capi_width, 0},
     {"capi_setvar", (DL_FUNC) &capi_setvar, 3},
@@ -90,6 +118,9 @@ static const R_CallMethodDef calls[] = {
     {"capi_weakref", (DL_FUNC) &capi_weakref, 2},
     {"capi_weakref_c", (DL_FUNC) &capi_weakref_c, 1},
     {"capi_is_scalar", (DL_FUNC) &capi_is_scalar, 2},
+    {"capi_cstack", (DL_FUNC) &capi_cstack, 0},
+    {"capi_cstack_set", (DL_FUNC) &capi_cstack_set, 1},
+    {"capi_ns_registry", (DL_FUNC) &capi_ns_registry, 0},
     {NULL, NULL, 0}
 };
 

@@ -71,3 +71,21 @@ print(.Call("capi_is_scalar", 1L, 13L))
 print(.Call("capi_is_scalar", 1:2, 13L))
 print(.Call("capi_is_scalar", 1, 13L))
 print(.Call("capi_is_scalar", "a", 16L))
+
+# R_NamespaceRegistry
+print(identical(.Call("capi_ns_registry"), .Internal(getNamespaceRegistry())))
+
+# the C stack words: what Cstack_info() reports, and a limit C sets is the
+# one R checks against (rJava lowers it after the JVM's guard pages)
+w <- .Call("capi_cstack")
+print(identical(w[1], Cstack_info()[["size"]]))
+print(w[2] == Cstack_info()[["direction"]])
+print(w[3] == 1L)
+if (!is.na(w[1])) {
+    old <- .Call("capi_cstack_set", w[1] - 4096L)
+    print(Cstack_info()[["size"]] == old - 4096L)
+    invisible(.Call("capi_cstack_set", old))
+    print(Cstack_info()[["size"]] == old)
+} else {
+    print(TRUE); print(TRUE)
+}
