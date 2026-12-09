@@ -8,8 +8,10 @@ into main, updated in place. Each night the branch is rebuilt from main with
 the open pull request's markers kept (a block matched once and not tonight
 is the package gate's to report, not the bot's to drop) plus tonight's. A
 person who closes the pull request without merging drops what it proposed.
-Nothing is pushed when tonight adds nothing to an open pull request. Never a
-push to main, never a merge.
+A carried marker of a block main no longer records is dropped (it would
+fail `ratchet.py check`), and a pull request left with none is closed.
+Nothing is pushed when tonight adds nothing to an open pull request and
+drops nothing from it. Never a push to main, never a merge.
 
 Only the pull request's own `pull_request` runs can satisfy main's required
 checks (a `workflow_dispatch` run's checks are not evaluated for a pull
@@ -123,7 +125,8 @@ def redactor(token):
 def propose(repo, commit, run_url, token, bot=False, run=sh, say=print, summary=None):
     """What the script does, as `token` (`bot`: PACKAGES_BOT_TOKEN's, else
     GITHUB_TOKEN's); `run` is sh() (tests pass a fake). Returns what
-    happened: "nothing", "unchanged", "created", "updated" or "refused".
+    happened: "nothing", "unchanged", "created", "updated", "closed" or
+    "refused".
     Nothing it prints, writes or raises carries the token."""
     env = credentials(token)
     redact = redactor(token)
@@ -198,7 +201,9 @@ def _propose(repo, commit, run_url, bot, run, say, note, plain=None):
             if os.path.exists(p):
                 os.remove(p)
         if stale:
-            say(f"dropped {len(stale)} proposed marker(s) whose block main no longer records, e.g. {stale[0]}")
+            # (after a snapshot move these include the old main's markers the
+            # branch still holds, not only what the pull request proposed)
+            say(f"dropped {len(stale)} marker(s) on {BRANCH} whose block main no longer records, e.g. {stale[0]}")
         proposed -= set(stale)
     present = [m for m in MARKERS if os.path.isdir(m)]
     if present:
@@ -210,7 +215,7 @@ def _propose(repo, commit, run_url, bot, run, say, note, plain=None):
         if open_pr and stale:
             # (every marker it proposed names a block main no longer records)
             run(["gh", "pr", "close", open_pr, "--repo", repo, "--comment",
-                 f"Main no longer records the blocks of the {len(stale)} marker(s) this pull request proposed, "
+                 f"Main no longer records the block of any marker this pull request proposed, "
                  f"and the nightly at {commit[:12]} ({run_url}) matched none beyond main's. Closed by "
                  f"scripts/packages-markers.py; the next night that matches a block opens a new one."])
             note(f"closed #{open_pr}: main no longer records any block it proposed")
