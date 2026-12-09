@@ -247,13 +247,15 @@ impl OutputSink {
 
     /// Spawn `sh -c <cmd>` with a piped stdin (used for `|cmd` and `postscript(print.it = TRUE)`).
     pub fn open_pipe(cmd: &str) -> Result<Self, String> {
-        let mut child =
-            robigo_inputs::command("sh", robigo_inputs::Why::blocks("postscript(): printing through a command"))
-                .arg("-c")
-                .arg(cmd)
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|_| format!("cannot open pipe '{cmd}'"))?;
+        let mut child = robigo_inputs::command(
+            "sh",
+            robigo_inputs::Why::blocks("a graphics device (postscript(), pdf()) writing through a command"),
+        )
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| format!("cannot open pipe '{cmd}'"))?;
         let stdin = child.stdin.take().ok_or_else(|| format!("cannot open pipe '{cmd}'"))?;
         Ok(Self::Pipe(child, Some(BufWriter::new(stdin))))
     }
