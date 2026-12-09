@@ -139,7 +139,16 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         if let Some(first) = args.first().and_then(|a| a.to_str()) {
             match first {
                 "parse" => std::process::exit(parse_cmd(meta.name, &args[1..])),
-                "--list-builtins" => std::process::exit(list_builtins()),
+                "--list-builtins" => {
+                    // (it installs the runtime, which reads ROBIGO_NUMERIC:
+                    // an unknown value is refused here, as in `run`, not by
+                    // `robigo_rt::numeric_policy_from_env`'s panic)
+                    if let Err(m) = select_numeric_policy(None) {
+                        eprintln!("{}: {m}", meta.name);
+                        std::process::exit(2);
+                    }
+                    std::process::exit(list_builtins())
+                }
                 _ => {}
             }
         }
@@ -184,6 +193,9 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let home = init_r_home();
 
     if front != FrontEnd::Rscript && args.first().is_some_and(|a| a.as_encoded_bytes() == b"CMD") {
+        // (unlike `run`, no Renviron has been read on this path: only the
+        // process environment and the option are checked, and the exec'd
+        // `bin/R` checks again after its own Renviron)
         if let Err(m) = select_numeric_policy(numeric.as_deref()) {
             eprintln!("{}: {m}", meta.name);
             std::process::exit(2);
@@ -213,12 +225,15 @@ fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> O
     given
 }
 
-/// The numeric policy (`docs/architecture.md`, "Numerics"), once the
-/// Renviron files have set the environment: `--numeric=`'s value `given`,
-/// else `ROBIGO_NUMERIC`. A value other than `exact` or `fast` is an error
-/// naming them. The option's choice is exported as `ROBIGO_NUMERIC`, which
-/// the session reads (`robigo_rt::numeric_policy_from_env`) and its child
-/// processes inherit.
+/// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`'s
+/// value `given`, else `ROBIGO_NUMERIC` as the environment holds it when
+/// called. `run` calls it once the Renviron files have set the
+/// environment; `R CMD` and `--list-builtins` call it before any Renviron
+/// is read, so there it checks the process environment only (`R CMD`'s
+/// exec'd `bin/R` checks again after its own). A value other than `exact`
+/// or `fast` is an error naming them. The option's choice is exported as
+/// `ROBIGO_NUMERIC`, which the session reads
+/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit.
 fn select_numeric_policy(given: Option<&[u8]>) -> Result<(), String> {
     use robigo_numerics::policy::NumericPolicy;
     let Some(v) = given else {
@@ -230,7 +245,8 @@ fn select_numeric_policy(given: Option<&[u8]>) -> Result<(), String> {
     };
     let p = NumericPolicy::parse(v).ok_or_else(|| NumericPolicy::unknown("--numeric", v))?;
     // SAFETY: called before the isolate, before any other thread exists to
-    // read the environment (as the Renviron files are processed).
+    // read the environment (as the Renviron files are processed, or before
+    // them).
     #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("ROBIGO_NUMERIC", p.name())
