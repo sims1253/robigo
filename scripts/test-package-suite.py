@@ -1476,6 +1476,11 @@ class LibraryStep(WorkflowStep, unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertRegex(self.summary.splitlines()[0], r"^library step: \d+ s, exit 3$")
 
+    def test_the_log_is_in_the_summary_once(self):
+        # (streamed while the step runs, then rewritten with the time first)
+        self.run_step(OWN="true")
+        self.assertEqual(self.summary.count("DBI: installed (4s)"), 1)
+
     def test_a_log_without_build_lines_is_not_an_error(self):
         self.OUTPUT = "package-suite: no pins\n"
         rc, _, _ = self.run_step(OWN="false")
