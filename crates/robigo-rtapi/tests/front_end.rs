@@ -453,7 +453,7 @@ fn sort_vector_stops_at_the_first_refusal() {
             "-e",
             r#"invisible(loadNamespace("utils"))
                for (k in c(7, 11, 17, 23)) {
-                   x <- sprintf("s%02d", (1:40 * k) %% 41); x[20] <- "á̧"
+                   x <- sprintf("s%02d", (1:40 * k) %% 41); x[20] <- "a\u0301\u0327"
                    print(tryCatch(levels(utils::type.convert(x, as.is = FALSE)), error = conditionMessage))
                }"#,
         ])

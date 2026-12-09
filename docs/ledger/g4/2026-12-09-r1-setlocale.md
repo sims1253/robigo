@@ -72,7 +72,11 @@ test sets `LC_ALL=C.UTF-8` to get past it.
   en_US.UTF-8, `icuSetCollate(locale = "none")` sorts `"a" "A" "b" "B"`,
   as GNU R 4.6.2 does with `localedef`'s en_US.UTF-8 (bytes give the
   capitals first). It skips, saying so on stderr, on a machine without
-  en_US.UTF-8 data; no recorded case tests the strcoll order.
+  en_US.UTF-8 data, and CI's `test` job is such a machine: the
+  `image_rust` container has only C, C.utf8 and POSIX and no
+  `/usr/share/i18n`, so there the test passes without running. No recorded
+  case tests the strcoll order either; until the follow-up below, it is
+  checked on developer machines only.
 - `front_end::sort_vector_raises_a_collation_refusal`: sortVector raises
   the refusal under `R_ICU_LOCALE=de`; removing the raise fails it.
 - `front_end::sort_vector_stops_at_the_first_refusal`: sortVector is GNU
@@ -135,6 +139,9 @@ locale to ... cannot be honored") is already matched.
   (`order(40:1, rep(c("b", "a"), 20))` after a reset). Only the moment of
   the decision differs, and only when the environment changes between a
   reset and that call; the order is the same.
+- The follow-up for the above (PR 2 or the foreman's choice): `locales`
+  in the CI image, and the test builds its own `LOCPATH` with
+  `localedef -i en_US -f UTF-8` so it cannot skip.
 - SHLIB's `R_DEFAULT_PACKAGES=NULL` in `bin/R` is GNU R's but untested:
   the install test's package has no `src/`.
 
