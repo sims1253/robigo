@@ -756,6 +756,7 @@ mod tests {
     /// calls, and nothing names its block once it is dropped, also when it
     /// is dropped inside another isolate's native call.
     #[test]
+    #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn home_block_follows_the_isolate_made_on_the_thread() {
         std::thread::spawn(|| {
             let mut a = crate::OwnedIsolate::new();
