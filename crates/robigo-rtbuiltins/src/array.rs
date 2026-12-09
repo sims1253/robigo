@@ -463,32 +463,31 @@ enum Sums<A> {
 }
 
 /// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
-// Inlined: as a call it cost colSums ~2% of its instructions (ledger).
 #[inline(always)]
 fn build_sums<A: Accumulator>(cx: &mut Cx, out: Out<'_>, sums: Sums<A>, cplx: bool) -> RResult<()> {
-    cx.build(out, |cx| {
-        Ok(match &sums {
-            Sums::Cols(re, im) if cplx => {
-                let z: Vec<Rcomplex> = re.iter().zip(im).map(|(&r, &i)| Rcomplex { r, i }).collect();
-                cx.alloc_copy(&z)?.finish().into()
+    // One small `build` per shape, as main's do_colsum had: a single
+    // closure over the whole enum is not inlined and costs colSums ~1%.
+    match sums {
+        Sums::Cols(re, im) if cplx => {
+            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
+            cx.build(out, |cx| Ok(cx.alloc_copy(&z)?.finish().into()))
+        }
+        Sums::Cols(re, _) => cx.build(out, |cx| Ok(cx.alloc_copy(&re)?.finish().into())),
+        Sums::Rows(re, im) if cplx => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<Rcomplex>(re.len())?;
+            for (d, (r, i)) in v.as_mut_slice().iter_mut().zip(re.iter().zip(&im)) {
+                *d = Rcomplex { r: r.to_f64(), i: i.to_f64() };
             }
-            Sums::Cols(re, _) => cx.alloc_copy(re)?.finish().into(),
-            Sums::Rows(re, im) if cplx => {
-                let mut v = cx.alloc_vector::<Rcomplex>(re.len())?;
-                for (d, (r, i)) in v.as_mut_slice().iter_mut().zip(re.iter().zip(im)) {
-                    *d = Rcomplex { r: r.to_f64(), i: i.to_f64() };
-                }
-                v.finish().into()
+            Ok(v.finish().into())
+        }),
+        Sums::Rows(re, _) => cx.build(out, |cx| {
+            let mut v = cx.alloc_vector::<f64>(re.len())?;
+            for (d, r) in v.as_mut_slice().iter_mut().zip(&re) {
+                *d = r.to_f64();
             }
-            Sums::Rows(re, _) => {
-                let mut v = cx.alloc_vector::<f64>(re.len())?;
-                for (d, r) in v.as_mut_slice().iter_mut().zip(re) {
-                    *d = r.to_f64();
-                }
-                v.finish().into()
-            }
-        })
-    })
+            Ok(v.finish().into())
+        }),
+    }
 }
 
 /// A column (or row) of values as the C reads it.
