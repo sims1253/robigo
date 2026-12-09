@@ -546,7 +546,9 @@ jobs:
         run: python3 scripts/rt-ci.py --shard release-crate-tests
 
   # retry-torture's conformance (robigo-rtcore/retry-torture), then in its
-  # build (CHECK_FEATURES) the poison-dead steps (robigo-rt/poison-dead)
+  # build (CHECK_FEATURES) the poison-dead steps (robigo-rt/poison-dead);
+  # then the build without the native JIT (no `jit` feature), its tree and
+  # its conformance
   rt-feature-builds:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}
