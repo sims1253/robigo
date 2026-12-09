@@ -30,11 +30,16 @@ struct ROutPStreamSt {
     data: *mut c_void,
     kind: c_int,
     version: c_int,
-    out_char: Option<unsafe extern "C" fn(*mut ROutPStreamSt, c_int)>,
-    out_bytes: Option<unsafe extern "C" fn(*mut ROutPStreamSt, *mut c_void, c_int)>,
+    out_char: Option<OutCharFn>,
+    out_bytes: Option<OutBytesFn>,
     out_persist_hook_func: Option<PHook>,
     out_persist_hook_data: Sexp,
 }
+
+// (the callbacks' stream argument is C's `R_outpstream_t`, this struct;
+// typed by address as `R_InitOutPStream` receives them)
+type OutCharFn = unsafe extern "C" fn(*mut c_void, c_int);
+type OutBytesFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
 
 /// `R_CODESET_MAX`.
 const R_CODESET_MAX: usize = 63;
@@ -118,16 +123,20 @@ impl NativeOut for COut {
         let Some(f) = out_bytes else {
             return Err(not_yet(cx, "R_Serialize to a stream without OutBytes"));
         };
-        // (a write of no bytes is a call all the same: OutString's of "")
-        let pieces: Vec<&[u8]> =
-            if bytes.is_empty() { vec![bytes] } else { bytes.chunks(c_int::MAX as usize).collect() };
-        for piece in pieces {
+        // one call per write (a write of no bytes too: OutString's of ""),
+        // split only past an int's range
+        let mut rest = bytes;
+        loop {
+            let (piece, tail) = rest.split_at(rest.len().min(c_int::MAX as usize));
             let a = [self.0 as usize, piece.as_ptr() as usize, piece.len(), 0, 0, 0];
             // SAFETY: `f` is `void (*)(R_outpstream_t, void *, int)`; the
             // bytes are the writer's, valid for the call.
             unsafe { cx.call_native6(f as *const c_void, a, 0, Ret6::Word) }?;
+            if tail.is_empty() {
+                return Ok(());
+            }
+            rest = tail;
         }
-        Ok(())
     }
 
     fn has_hook(&self) -> bool {
@@ -258,8 +267,8 @@ pub unsafe extern "C" fn R_InitOutPStream(
     data: *mut c_void,
     kind: c_int,
     version: c_int,
-    out_char: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
-    out_bytes: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+    out_char: Option<OutCharFn>,
+    out_bytes: Option<OutBytesFn>,
     phook: Option<PHook>,
     pdata: Sexp,
 ) {
@@ -271,14 +280,8 @@ pub unsafe extern "C" fn R_InitOutPStream(
             data,
             kind,
             version: ver,
-            out_char: std::mem::transmute::<
-                Option<unsafe extern "C" fn(*mut c_void, c_int)>,
-                Option<unsafe extern "C" fn(*mut ROutPStreamSt, c_int)>,
-            >(out_char),
-            out_bytes: std::mem::transmute::<
-                Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
-                Option<unsafe extern "C" fn(*mut ROutPStreamSt, *mut c_void, c_int)>,
-            >(out_bytes),
+            out_char,
+            out_bytes,
             out_persist_hook_func: phook,
             out_persist_hook_data: pdata,
         };
