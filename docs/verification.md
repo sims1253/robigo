@@ -612,7 +612,7 @@ a process of its own, and ranks the causes (`install-failed`, `timeout`,
 `dependency-failed`, `load-error`, `crash`, `load-timeout`) by the packages
 each blocks, transitively. Loaded is not passing: a package passes when its
 tests match GNU R's. `packages.yml`'s `sweep` job runs it nightly on the
-binary the suite measures (the newest main commit whose CI finished) and
+binary the suite measures and
 publishes the ranked list (artifact `load-sweep`, a line per cause in the
 job summary).
 
@@ -673,8 +673,13 @@ a difference that does not repeat is reported as `flaky`, not as a regression.
 A failing block is not a gap to record under protocol rule 8 by itself; the
 cause it points to is (`docs/workstreams.md`).
 
-The suites take hours, so they run nightly on the binary of main's newest
-green CI run (`.github/workflows/packages.yml`) and do not gate merges: a
+The suites take hours, so they run nightly (`.github/workflows/packages.yml`)
+and do not gate merges. They measure the binary of the newest commit on main
+whose `ci.yml` run passed `build` and `package-gate`, even when another job of
+that run failed (`scripts/packages-commit.py`): a red job elsewhere does not
+stop the measurement, and the history line records the run's conclusion. When
+main's newest fully green run is more than a day old, the job says so in a
+warning and the summary. A
 `library` job builds robigo's library from nothing, loads it and ranks the
 causes (artifact `packages-install`), saves it under its key and the run,
 and four shards run the suites on exactly that library, checked out at the
@@ -683,7 +688,20 @@ Time limits scale with GNU R's recorded times, so a faster machine loses fewer
 files to timeouts: the same main binary scores 5,222 blocks on 2 cores and
 5,729 on 8. The nightly always runs on the same runner type, so its trend is
 consistent; compare a local run with a local run. The result merges into that
-commit's line of the history. Every pull request that runs the heavy jobs
+commit's line of the history. The `markers` job turns the night's matches into
+ratchet markers (`package-suite.py absorb --whole-run`, which absorbs nothing
+unless the shards, stamped by `measure`, are one whole run of the measured
+commit and library on the current `rv.lock` with every canary held) and proposes them in one pull request from
+the branch `bot/package-markers`, updated in place each night and keeping
+what it already proposed (`scripts/packages-markers.py`). Two optional
+switches, both Max's: a `PACKAGES_BOT_TOKEN` secret (a fine-grained token
+for this repository with contents and pull requests read and write) makes
+the bot push and open the pull request as that token's identity, so its CI
+starts by itself. Without it the job's GITHUB_TOKEN does, and the pull
+request's CI waits for a maintainer's "Approve workflows to run". With
+GITHUB_TOKEN, Settings > Actions > General > "Allow GitHub Actions to create
+and approve pull requests" lets it open the pull request; without that the
+branch is still pushed and the job warns with the compare URL. Every pull request that runs the heavy jobs
 runs the smoke tier and the ratcheted blocks (`package-suite.py run
 --ratchet-only`) in one job, `package-gate`, on robigo's library restored
 from main's cache (`.github/actions/package-cache`; its result is not a

@@ -46,7 +46,6 @@ import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.request
 
 import pkglib
 
@@ -169,17 +168,8 @@ def file_sha(path, n=64):
 
 
 def fetch(url, dest=None):
-    """Bytes of `url`, or the path `dest`; CRAN mirrors drop connections now and then."""
-    for attempt in range(1, 4):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "robigo-package-suite"})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            break
-        except OSError:
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
+    """Bytes of `url`, or the path `dest` (pkglib.download: its retries)."""
+    data = pkglib.download(url, "robigo-package-suite")
     if dest is None:
         return data
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1377,11 +1367,85 @@ def add_markers(pkg, ids, group="cran"):
         open(marker(pkg, b, group), "w").close()
 
 
+def whole_run(paths, commit, library):
+    """(the files of `paths` that are one whole nightly run of `commit` on the
+    library the `library` job saved as `library`, why not or None): the run
+    may move the ratchet only with no why. packages.yml's `measure` stamps
+    each result with that (`nightly`: commit, library, full), so a harness
+    of any age is stamped alike. Checked in full before a marker is
+    written: every shard 1..n exactly once, each a full (not ratchet-only)
+    `packages` result of the whole selection (not a spot check), of that
+    commit and library, against this checkout's rv.lock, its canary held,
+    and every matched block a recorded one. Shards of another commit or
+    library (an earlier attempt of the same workflow run, which
+    download-artifact keeps where this attempt's is missing) leave a gap."""
+    docs = []
+    for path in paths:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            return [], f"{path} is unreadable ({e})"
+        if not isinstance(d, dict) or d.get("kind") != "packages" or d.get("ratchet_only") is not False:
+            return [], f"{path} is not a full package-suite run's result"
+        shard = d.get("shard")
+        # (exact types: JSON true is a bool, which isinstance takes for an int)
+        if not (isinstance(shard, list) and len(shard) == 2 and all(type(x) is int for x in shard)
+                and 1 <= shard[0] <= shard[1]):
+            return [], f"{path} names no shard"
+        if d.get("nightly") != {"commit": commit, "library": library, "full": True}:
+            continue
+        docs.append((path, d))
+    if not docs:
+        return [], f"no full shard result of {commit[:12]} on {library}"
+    n = docs[0][1]["shard"][1]
+    seen = {}
+    for path, d in docs:
+        i, m = d["shard"]
+        if m != n:
+            return [], f"{path} is shard {i} of {m}, others of {n}"
+        if i in seen:
+            return [], f"shard {i} of {n} reported twice ({seen[i]}, {path})"
+        seen[i] = path
+    missing = [i for i in range(1, n + 1) if i not in seen]
+    if missing:
+        return [], f"shard(s) {', '.join(map(str, missing))} of {n} of {commit[:12]} on {library} did not report"
+    for path, d in docs:
+        canary = d.get("canary")
+        if d.get("valid") is not True or not (isinstance(canary, list) and len(canary) == 2
+                                              and all(type(x) is int for x in canary)
+                                              and canary[0] == canary[1] and canary[1] > 0):
+            return [], f"the canary failed in shard {d['shard'][0]} ({canary})"
+        # (main's lock moved on since the measured commit: the next nightly
+        # measures it)
+        if d.get("lock") != lock_id():
+            return [], f"{path} was measured against another rv.lock than this checkout's"
+        for pkg, ids in (d.get("matching") or {}).items():
+            exp, _ = read_expected(pkg)
+            unknown = sorted(set(ids) - exp.keys())
+            if unknown:
+                return [], f"{pkg}/{unknown[0]} in {path} is not a recorded block"
+    return [path for path, _ in docs], None
+
+
 def cmd_absorb(a):
     """Markers for what a run matched, from its result files (the nightly's
-    `packages-*` artifacts): no need to run the suites again locally."""
+    `packages-*` artifacts): no need to run the suites again locally. With
+    `--whole-run` (the nightly's bot), nothing unless every shard of the
+    run reported with a sound canary: a partial run's markers are not
+    wrong, but a run that is not whole is no run to trust."""
+    results = a.results
+    if getattr(a, "whole_run", False):
+        if not a.commit:
+            die("absorb --whole-run needs --commit")
+        if not a.library:
+            die("absorb --whole-run needs --library")
+        results, why = whole_run(a.results, a.commit, a.library)
+        if why:
+            print(f"nothing absorbed: {why}")
+            return
     added = 0
-    for path in a.results:
+    for path in results:
         with open(path) as f:
             r = json.load(f)
         kind = r.get("kind")
@@ -1464,6 +1528,8 @@ def sweep_list(index, top):
     """From a repository's PACKAGES index: ({name: fields}, the reverse
     dependency count of the last of the `top` packages most depended on,
     those packages and their hard dependencies)."""
+    if top < 1:
+        die(f"--top {top}: the sweep needs at least one package")
     fields = {}
     for rec in index.split("\n\n"):
         f = pkglib.parse_description(rec)
@@ -1475,6 +1541,8 @@ def sweep_list(index, top):
         for d in ds:
             rev[d] = rev.get(d, 0) + 1
     first = sorted(rev, key=lambda n: (-rev[n], n))[:top]
+    if not first:
+        die("no package in the index has a reverse dependency")
     want, stack = set(), list(first)
     while stack:
         n = stack.pop()
@@ -1500,6 +1568,32 @@ def sweep_dropped(triage):
     return dropped
 
 
+def write_sweep(path, top, cut, snap, rows, dropped):
+    """sweep.tsv at `path`, whole or not at all: install --sweep may be
+    reading it, another lock-sweep writing it. Written under a name of this
+    call's own beside it, then renamed; removed if anything fails first."""
+    fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {top} CRAN\n"
+                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
+                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
+                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
+                    "# left out because it does not:\n")
+            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
+                f.write(f"#   {n}: {why}\n")
+            # (the snapshot the pins download from: the suite's may move on)
+            f.write(f"# snapshot: {snap}\n")
+            for n, (v, d) in rows.items():
+                if n not in dropped:
+                    f.write(f"{n}\t{v}\t{d}\n")
+        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def cmd_lock_sweep(a):
     """sweep.tsv: the `--top` CRAN packages by reverse dependencies (Depends,
     Imports, LinkingTo) at the suite's snapshot, and their hard
@@ -1507,6 +1601,8 @@ def cmd_lock_sweep(a):
     one in the suite's image: a package it cannot (a system library the
     image lacks) leaves the list with its dependents, and the file says
     why, so robigo's failures are robigo's."""
+    if a.top < 1:
+        die(f"--top {a.top}: the sweep needs at least one package")
     in_oracle()
     snap = snapshot()
     fields, cut, want = sweep_list(gzip.decompress(fetch(f"{PPM}/{snap}/src/contrib/PACKAGES.gz")).decode("utf8"),
@@ -1526,24 +1622,7 @@ def cmd_lock_sweep(a):
         triage = lib.triage(lib.load(sorted(n for n, o in lib.outcomes().items() if o["state"] == "installed"),
                                      jobs=jobs()))
         dropped = sweep_dropped(triage)
-        # (whole or not at all: install --sweep may be reading it, another
-        # lock-sweep writing it; a name of this run's own, beside it)
-        fd, tmp = tempfile.mkstemp(prefix=".sweep-", suffix=".tsv", dir=os.path.dirname(SWEEP))
-        with os.fdopen(fd, "w") as f:
-            f.write(f"# The load sweep's list (scripts/package-suite.py lock-sweep, #201): the {a.top} CRAN\n"
-                    f"# packages most depended on (Depends, Imports, LinkingTo; at least {cut} reverse\n"
-                    f"# dependencies) at snapshot {snap}, and their hard dependencies, with the sha256 of\n"
-                    "# each source tarball. GNU R 4.6.2 installs and loads all of them in the suite's image;\n"
-                    "# left out because it does not:\n")
-            for n, why in sorted(dropped.items(), key=lambda kv: kv[0].lower()):
-                f.write(f"#   {n}: {why}\n")
-            # (the snapshot the pins download from: the suite's may move on)
-            f.write(f"# snapshot: {snap}\n")
-            for n, (v, d) in rows.items():
-                if n not in dropped:
-                    f.write(f"{n}\t{v}\t{d}\n")
-        os.chmod(tmp, 0o644)  # (mkstemp's is the owner's alone)
-        os.replace(tmp, SWEEP)
+        write_sweep(SWEEP, a.top, cut, snap, rows, dropped)
     hand_back(SWEEP, CACHE)
     print(f"{len(rows) - len(dropped)} packages pinned at {snap} ({a.top} by reverse dependencies and their "
           f"dependencies); {len(dropped)} left out because GNU R does not load them")
@@ -1784,6 +1863,10 @@ def main():
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("absorb")
     p.add_argument("results", nargs="+")
+    p.add_argument("--whole-run", action="store_true",
+                   help="absorb nothing unless the files are every shard of one valid run of --commit")
+    p.add_argument("--commit", help="with --whole-run: the commit the run measured")
+    p.add_argument("--library", help="with --whole-run: the library cache entry it ran on (`library`'s `saved`)")
     p.set_defaults(fn=cmd_absorb)
     p = sub.add_parser("show")
     p.add_argument("package")

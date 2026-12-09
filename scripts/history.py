@@ -165,8 +165,9 @@ def packages_from(docs, install):
     return out
 
 
-def entry_from(d, sha, date, title, run=None):
-    """One history line from a directory of CI artifacts (any layout)."""
+def entry_from(d, sha, date, title, run=None, library=None):
+    """One history line from a directory of CI artifacts (any layout).
+    `library`: the package library cache entry the nightly's shards ran on."""
     e = {"sha": sha, "date": date, "title": title}
     if run:
         e["run"] = int(run)
@@ -196,8 +197,14 @@ def entry_from(d, sha, date, title, run=None):
                         continue
                 if doc.get("kind") == "packages":
                     # (ci.yml's package-gate runs only the ratcheted blocks:
-                    # not a score of the suite)
-                    if not doc.get("ratchet_only"):
+                    # not a score of the suite. A shard stamped with another
+                    # commit or library (packages.yml's `measure`) is an
+                    # earlier attempt's of the same workflow run, kept by
+                    # download-artifact where this attempt's is missing: it
+                    # leaves a gap, so the run is incomplete.)
+                    stamp = doc.get("nightly") or {}
+                    ours = stamp.get("commit", sha) == sha and (library is None or stamp.get("library") == library)
+                    if not doc.get("ratchet_only") and ours:
                         package_docs.append(doc)
                     continue
                 if doc.get("kind") == "own-packages":
@@ -267,13 +274,21 @@ def merge_entry(old, new):
     if "own_packages" in old and "own_packages" in new and old["own_packages"].get("valid") and old["own_packages"].get("complete") \
             and not (new["own_packages"].get("valid") and new["own_packages"].get("complete")):
         out["own_packages"] = old["own_packages"]
+    # the commit's CI conclusion describes the commit, not a measurement: a
+    # re-add without --ci-conclusion keeps it
+    if "ci" in old.get("packages", {}) and "packages" in out and "ci" not in out["packages"]:
+        out["packages"] = {**out["packages"], "ci": old["packages"]["ci"]}
     return out
 
 
 def cmd_add(a):
     entries = load(a.history)
     date, title = commit_meta(a.commit, a.repo)
-    e = entry_from(a.dir, a.commit, date, title, a.run)
+    e = entry_from(a.dir, a.commit, date, title, a.run, getattr(a, "library", None))
+    if getattr(a, "ci_conclusion", None) and "packages" in e:
+        # (the nightly measures a commit whose build and package-gate
+        # passed: its ci.yml run as a whole may not have)
+        e["packages"]["ci"] = a.ci_conclusion
     if not ({"perf", "corpora", "builtins", "packages", "own_packages", "smoke"} & e.keys()):
         sys.exit(f"nothing to record in {a.dir}")
     old = next((x for x in entries if x["sha"] == a.commit), None)
@@ -1008,6 +1023,9 @@ recorded one, and a package is green when every block does (see
         if previous:
             notes.append(f" The packages moved from snapshot {E(previous)} to {E(last['snapshot'])}: "
                          "new versions bring new tests, so the score is not comparable across that step.")
+        if last.get("ci", "success") != "success":
+            notes.append(f" Measured on a commit whose main CI run ended {E(last['ci'])} (its build and "
+                         "package-gate passed).")
         cran = suite_panel(entries, "packages", "Top CRAN packages", "behave as under GNU R", notes)
     return cran + own_packages_section(entries, repo_url) + smoke_section(entries, repo_url)
 
@@ -1133,6 +1151,8 @@ def main():
     p.add_argument("--commit", required=True)
     p.add_argument("--run")
     p.add_argument("--repo", default=DEFAULT_REPO)
+    p.add_argument("--ci-conclusion", help="the ci.yml run's conclusion of the commit the package suite measured")
+    p.add_argument("--library", help="the package library cache entry the nightly's shards ran on: others are left out")
     p = sub.add_parser("sync")
     p.add_argument("history")
     p.add_argument("--repo", default=DEFAULT_REPO)
