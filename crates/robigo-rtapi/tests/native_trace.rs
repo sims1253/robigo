@@ -199,9 +199,9 @@ fn a_stack_overflow_is_traced_and_rusts_report_follows() {
         assert!(err.contains("has overflowed its stack\nfatal runtime error: stack overflow"), "{err}");
     }
     assert!(t.lines().next().unwrap().contains("caught SIGSEGV (11), fault address 0x"), "{t}");
-    // more frames than a record holds: the last slot marks the cut
+    // more frames than a record holds: all 64, then the cut
     let n = names(&t);
-    assert_eq!(n.len(), 63, "63 frames:\n{t}");
+    assert_eq!(n.len(), 64, "64 frames:\n{t}");
     assert!(n.iter().all(|f| f == "nt_deep"), "{t}");
     assert_eq!(t.lines().last(), Some("  ..  (the trace stops here: not all frames shown)"), "{t}");
 }
@@ -309,6 +309,31 @@ fn a_callbacks_error_shows_the_code_around_the_api_call() {
     assert!(first.contains(" in Rf_error+"), "{first}");
     assert!(first.contains("\n  ..  (robigo's own frames)\n"), "{first}");
     check_frames(first, None, "NT_UNWIND");
+}
+
+/// A pipe sink whose reader is gone, with SIGPIPE's default disposition
+/// (a package can restore it): the record's write fails, and the process
+/// does what it would have done without traces, a crash dies of its own
+/// signal and an error is an error (not SIGPIPE).
+#[test]
+fn a_closed_pipe_sink_kills_nothing() {
+    let mut fds = [0; 2];
+    // SAFETY: a valid array of two descriptors for pipe to fill.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: our own descriptor: the reader is gone before any write.
+    unsafe { libc::close(fds[0]) };
+    let sink = format!("fd:{}", fds[1]);
+    let call = |code: i32| {
+        let expr = format!("invisible(.Call(\"nt_pipe_default\")); .Call(\"nt_call\", {code}L)");
+        run_expr(&object(), &expr, TraceTo::NoFile(&sink))
+    };
+    let crash = call(2);
+    let error = call(1);
+    // SAFETY: our own descriptor, no longer used.
+    unsafe { libc::close(fds[1]) };
+    assert_eq!(crash.signal, Some(libc::SIGSEGV), "{}", String::from_utf8_lossy(&crash.stderr));
+    assert_eq!((error.code, error.signal), (Some(1), None), "{}", String::from_utf8_lossy(&error.stderr));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("nt_inner: failing on purpose"));
 }
 
 /// A run that records nothing leaves no file.

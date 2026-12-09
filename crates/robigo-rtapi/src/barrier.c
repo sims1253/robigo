@@ -11,7 +11,8 @@
  * it ended at api.c's own frames before they had tables.
  *
  * The empty asm after each call keeps it from being a tail call (a jump
- * would leave no frame of this file on the stack). The types are GNU R's
+ * would leave no frame of this file on the stack), and `noinline` keeps
+ * it out of api.c's frames under a link-time optimization. The types are GNU R's
  * (SEXP a pointer, Rboolean an int-sized enum), which api.c passes.
  *
  * Hidden: robigo's executable exports every C symbol to packages, and
@@ -20,7 +21,7 @@
 
 typedef struct SEXPREC *SEXP;
 
-#define BARRIER __attribute__((visibility("hidden")))
+#define BARRIER __attribute__((visibility("hidden"), noinline))
 
 BARRIER SEXP robigo_rtapi_barrier_body(SEXP (*f)(void *), void *data)
 {

@@ -681,7 +681,8 @@ pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegm
     let (lo, hi) = core.stack_bounds();
     let stack = (lo.max(sp), hi);
     if stack.0 >= stack.1 {
-        return ClosedSegments { stack, ..ClosedSegments::default() };
+        // (an `sp` above the stack, a damaged one: an empty range, ordered)
+        return ClosedSegments { stack: (hi, hi), ..ClosedSegments::default() };
     }
     // SAFETY: [sp, hi) is the live part of the thread's stack (from the
     // current or interrupted stack pointer to the top the heap scans), so

@@ -2,7 +2,7 @@
 //! here (a crash handler renders into a buffer on its stack): `dladdr1` and
 //! `core::fmt` into the caller's writer.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::fmt::Write;
 
 use super::capture::{CUT, GAP};
@@ -48,38 +48,80 @@ unsafe extern "C" {
 /// `RTLD_DL_LINKMAP` (dlfcn.h).
 const RTLD_DL_LINKMAP: c_int = 2;
 
+/// A C string copied into a buffer of `N` bytes (cut there), so a record
+/// does not hold the loader's own strings.
+struct Text<const N: usize> {
+    b: [u8; N],
+    n: usize,
+}
+
+impl<const N: usize> Text<N> {
+    /// The string at `p` (empty if null), at most `N` bytes of it.
+    ///
+    /// # Safety
+    /// `p` is null or a NUL-terminated string, readable up to its NUL or
+    /// `N` bytes.
+    unsafe fn copy(p: *const c_char) -> Self {
+        let mut t = Text { b: [0; N], n: 0 };
+        if !p.is_null() {
+            while t.n < N {
+                // SAFETY: the caller's contract; this stops at the NUL.
+                let c = unsafe { *p.add(t.n) } as u8;
+                if c == 0 {
+                    break;
+                }
+                t.b[t.n] = c;
+                t.n += 1;
+            }
+        }
+        t
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
 /// Where a pc is: the object's file name as loaded, the file to read its
-/// DWARF from, its load bias, and the nearest dynamic symbol below.
+/// DWARF from (empty for the executable, whose map has no name), its load
+/// bias, and the nearest dynamic symbol below. Copies: the loader's strings
+/// die with the object.
 struct Place {
-    shown: &'static [u8],
-    file: &'static [u8],
+    shown: Text<4096>,
+    name: Text<4096>,
     bias: usize,
-    sym: Option<(&'static [u8], usize)>,
+    sym: Option<(Text<1024>, usize)>,
+}
+
+impl Place {
+    fn file(&self) -> &[u8] {
+        let name = self.name.get();
+        if name.is_empty() { b"/proc/self/exe" } else { name }
+    }
 }
 
 /// `dladdr1`'s answer for `pc`. (Not async-signal-safe by POSIX: glibc
 /// takes the loader's lock, so a crash inside the loader can hang here.)
 fn place(pc: usize) -> Option<Place> {
     // SAFETY: Dl_info is plain C data; dladdr1 fills it and the link map
-    // pointer for an address it finds, and its strings and the map live
-    // as long as the object stays loaded (the record is written before
-    // anything can unload it).
+    // pointer for an address it finds. Its strings and the map belong to
+    // the loader and live while the object stays loaded: they are copied at
+    // once, but dladdr1 has dropped the loader's lock by then, so another
+    // thread's dlclose (the R thread's dyn.unload while a worker crashes)
+    // can still free them between the call and the copy. The copy narrows
+    // that window to these few loads; only holding the loader's lock would
+    // close it.
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         let mut map: *mut c_void = std::ptr::null_mut();
         if dladdr1(pc as *const c_void, &mut info, &mut map, RTLD_DL_LINKMAP) == 0 || map.is_null() {
             return None;
         }
-        let map = &*map.cast::<LinkMap>();
-        let bytes =
-            |p: *const c_char| -> &'static [u8] { if p.is_null() { b"" } else { CStr::from_ptr(p).to_bytes() } };
-        let shown = bytes(info.dli_fname);
-        let name = bytes(map.l_name);
-        // (the executable's map has an empty name)
-        let file: &'static [u8] = if name.is_empty() { b"/proc/self/exe" } else { name };
+        let map = map.cast::<LinkMap>();
+        let (bias, name) = ((*map).l_addr, Text::copy((*map).l_name));
         let sym = (!info.dli_sname.is_null() && !info.dli_saddr.is_null())
-            .then(|| (bytes(info.dli_sname), info.dli_saddr as usize));
-        Some(Place { shown, file, bias: map.l_addr, sym })
+            .then(|| (Text::copy(info.dli_sname), info.dli_saddr as usize));
+        Some(Place { shown: Text::copy(info.dli_fname), name, bias, sym })
     }
 }
 
@@ -114,15 +156,15 @@ pub(crate) fn record(w: &mut dyn Write, head: &str, pcs: &[usize], first_exact: 
         let _ = write!(w, "  #{i:<2} 0x{pc:016x}");
         match place(probe) {
             Some(p) => {
-                if let Some((name, at)) = p.sym {
+                if let Some((name, at)) = &p.sym {
                     let _ = w.write_str(" in ");
-                    bytes(w, name);
-                    let _ = write!(w, "+0x{:x}", pc.wrapping_sub(at));
+                    bytes(w, name.get());
+                    let _ = write!(w, "+0x{:x}", pc.wrapping_sub(*at));
                 }
                 let _ = w.write_str(" (");
-                bytes(w, p.shown);
+                bytes(w, p.shown.get());
                 let _ = writeln!(w, "+0x{:x})", pc.wrapping_sub(p.bias));
-                lines.write(p.file, probe.wrapping_sub(p.bias) as u64, w);
+                lines.write(p.file(), probe.wrapping_sub(p.bias) as u64, w);
             }
             None => {
                 let _ = writeln!(w, " (in no loaded object)");

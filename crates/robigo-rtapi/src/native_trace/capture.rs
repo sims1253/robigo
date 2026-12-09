@@ -86,7 +86,8 @@ core::arch::global_asm!(
 /// [`GAP`] between the walks of two native calls, and [`CUT`] last if the
 /// walk stopped early.
 pub(crate) struct Frames {
-    pcs: [usize; MAX_FRAMES],
+    /// MAX_FRAMES frames and a slot for [`CUT`].
+    pcs: [usize; MAX_FRAMES + 1],
     n: usize,
 }
 
@@ -99,25 +100,21 @@ pub(crate) const CUT: usize = usize::MAX - 1;
 
 impl Frames {
     pub(crate) const fn new() -> Frames {
-        Frames { pcs: [0; MAX_FRAMES], n: 0 }
+        Frames { pcs: [0; MAX_FRAMES + 1], n: 0 }
     }
 
     pub(crate) fn as_slice(&self) -> &[usize] {
         &self.pcs[..self.n]
     }
 
-    /// Add a frame; one past the room left marks the record [`CUT`] (in
-    /// its last slot), and nothing is added after that.
+    /// Add a frame; one past [`MAX_FRAMES`] (or a [`CUT`] pushed) marks
+    /// the record cut, in the slot kept for it, and nothing is added after.
     pub(crate) fn push(&mut self, pc: usize) {
         if self.n > 0 && self.pcs[self.n - 1] == CUT {
             return;
         }
-        if self.n < MAX_FRAMES {
-            self.pcs[self.n] = pc;
-            self.n += 1;
-        } else {
-            self.pcs[MAX_FRAMES - 1] = CUT;
-        }
+        self.pcs[self.n] = if self.n < MAX_FRAMES { pc } else { CUT };
+        self.n += 1;
     }
 
     pub(crate) fn extend(&mut self, pcs: &[usize]) {
@@ -148,9 +145,9 @@ impl Grab {
 
     /// Fill from the calling frame up. After [`preload`] nothing allocates
     /// or loads lazily (libgcc_s is in, and its unwinder reads the unwind
-    /// tables in place), but the unwinder and [`mapped`] still take the
-    /// dynamic loader's lock (`dl_iterate_phdr`, `dladdr`): a signal inside
-    /// the loader's own `dlopen` can hang, as crash.rs says of `dladdr1`.
+    /// tables in place), but the unwinder and [`readable`] still take the
+    /// dynamic loader's lock (`dl_iterate_phdr`): a signal inside the
+    /// loader's own `dlopen` can hang, as crash.rs says of `dladdr1`.
     #[inline(never)]
     pub(crate) fn fill(&mut self) {
         // SAFETY: a buffer of pcs.len() pointer-sized slots.
@@ -176,19 +173,60 @@ unsafe extern "C" fn grab(arg: *mut c_void) {
     unsafe { (*arg.cast::<Grab>()).fill() };
 }
 
-/// `addr` is in a loaded object (so its bytes are mapped: libgcc reads the
-/// code at a pc it finds no unwind table for).
-pub(crate) fn mapped(addr: usize) -> bool {
-    // SAFETY: Dl_info is plain C data that dladdr fills.
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        libc::dladdr(addr as *const c_void, &mut info) != 0
+/// `[addr, addr + len)` lies inside one loaded `PT_LOAD` segment, so it is
+/// mapped and readable: libgcc reads the code at a pc it finds no unwind
+/// table for, and [`stub_block`] reads a stub's epilogue.
+///
+/// `dladdr` would not prove that. glibc (`_dl_find_dso_for_object`,
+/// elf/dl-open.c) accepts any address in an object's
+/// `[l_map_start, l_map_end)` when `l_contiguous` is set, and the loader
+/// sets it for every shared object (elf/dl-map-segments.h). The holes
+/// between that object's segments are mapped `PROT_NONE`, so a read there
+/// faults. `dl_iterate_phdr` gives each object's program headers, and a
+/// range inside one `PT_LOAD`'s `[p_vaddr, p_vaddr + p_memsz)` is mapped
+/// (the file's bytes, then zero-filled pages) and readable (`PF_R`, or
+/// `PF_X`, which x86-64 maps readable), unless the object changed its own
+/// pages' protection, which nothing robigo or R loads does. Like `dladdr`,
+/// it takes the loader's lock: a crash inside the loader can hang here.
+pub(crate) fn readable(addr: usize, len: usize) -> bool {
+    struct Want {
+        lo: usize,
+        hi: usize,
+        ok: bool,
     }
+    unsafe extern "C" fn each(info: *mut libc::dl_phdr_info, _size: libc::size_t, data: *mut c_void) -> c_int {
+        // SAFETY: dl_iterate_phdr hands each object's info, valid for the
+        // call, and our own Want.
+        unsafe {
+            let w = &mut *data.cast::<Want>();
+            let info = &*info;
+            for i in 0..info.dlpi_phnum as usize {
+                let ph = &*info.dlpi_phdr.add(i);
+                let start = (info.dlpi_addr as usize).wrapping_add(ph.p_vaddr as usize);
+                let end = start.wrapping_add(ph.p_memsz as usize);
+                if ph.p_type == libc::PT_LOAD
+                    && ph.p_flags & (libc::PF_R | libc::PF_X) != 0
+                    && start <= w.lo
+                    && w.hi <= end
+                {
+                    w.ok = true;
+                    return 1;
+                }
+            }
+            0
+        }
+    }
+    let Some(hi) = addr.checked_add(len) else { return false };
+    let mut w = Want { lo: addr, hi, ok: false };
+    // SAFETY: the callback only reads what it is handed and writes w,
+    // which outlives the call.
+    unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut w).cast()) };
+    w.ok
 }
 
 /// The C frames from `b`'s caller up, into `f`: its return address first.
 pub(crate) fn walk(b: &Block, f: &mut Frames) {
-    if !mapped(b.ra) {
+    if !readable(b.ra, 1) {
         f.push(b.ra);
         return;
     }
@@ -220,11 +258,12 @@ fn stub_block(lo: usize, stack: (usize, usize)) -> Option<Block> {
     }
     // SAFETY: lo - 16 is in the live stack range, checked above.
     let ret = unsafe { *((lo - 16) as *const usize) };
-    if !mapped(ret) {
+    if !readable(ret, STUB_EPILOGUE.len()) {
         return None;
     }
-    // SAFETY: ret is in a loaded object, whose code is mapped; a stub's
-    // return address has its 15-byte epilogue after it.
+    // SAFETY: the 15 bytes are inside one loaded segment ([`readable`]): a
+    // fault here would be inside the report, losing the record and the
+    // signal's identity. A stub's return address has its epilogue after it.
     let code = unsafe { std::slice::from_raw_parts(ret as *const u8, STUB_EPILOGUE.len()) };
     if code != STUB_EPILOGUE {
         return None;

@@ -1122,9 +1122,10 @@ impl ScanSegment {
                 return (n, true);
             }
             // SAFETY: the node is whole in [lo, hi), the caller's contract.
+            // Raw reads, no reference: the words may be a half-updated node.
             let (seg_lo, prev) = unsafe {
-                let s = &*(seg as *const ScanSegment);
-                (s.lo, s.prev)
+                let s = seg as *const ScanSegment;
+                (std::ptr::addr_of!((*s).lo).read(), std::ptr::addr_of!((*s).prev).read())
             };
             if !seg_lo.is_multiple_of(8) || seg_lo < lo || seg_lo >= hi {
                 return (n, true);

@@ -52,7 +52,7 @@ mod dwarf;
 mod render;
 
 use robigo_rtcore::{Cx, ExitKind, RError};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -209,26 +209,62 @@ fn stream() -> i32 {
     }
 }
 
-/// Write one record whole (async-signal-safe: [`stream`] and `write`);
-/// whether all of it was written.
+/// Write one record whole (async-signal-safe: [`stream`], `write` and the
+/// signal-mask calls of [`write_all`]); whether all of it was written.
 pub(crate) fn emit(bytes: &[u8]) -> bool {
     let fd = stream();
-    if fd < 0 {
-        return false;
-    }
+    fd >= 0 && write_all(fd, bytes)
+}
+
+/// `bytes` to `fd` with `SIGPIPE` blocked: a pipe sink (`fd:N`) whose
+/// reader is gone must not kill the process while it reports, in a crash
+/// handler before the crash's own signal takes over. The write then fails
+/// with `EPIPE`, and the `SIGPIPE` it made, pending while blocked, is taken
+/// before the mask is put back, unless one was pending already (someone
+/// else's, which stays). The thread's mask is `pthread_sigmask`'s;
+/// `sigtimedwait` with a zero timeout is the kernel's `rt_sigtimedwait`
+/// and does not wait (not on POSIX's list of async-signal-safe calls, but
+/// a bare system call in glibc).
+fn write_all(fd: c_int, bytes: &[u8]) -> bool {
+    // SAFETY: sigset_t is plain C data the sig* calls fill; the masks are
+    // this thread's own, put back before returning.
+    let (pipe, old, was_pending) = unsafe {
+        let mut pipe: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut pipe);
+        libc::sigaddset(&mut pipe, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &pipe, &mut old);
+        libc::sigemptyset(&mut pending);
+        libc::sigpending(&mut pending);
+        (pipe, old, libc::sigismember(&pending, libc::SIGPIPE) == 1)
+    };
     let mut rest = bytes;
+    let mut broke = false;
     while !rest.is_empty() {
         // SAFETY: a valid buffer of rest.len() bytes.
         let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        if n < 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EPIPE) => broke = true,
+                _ => {}
+            }
         }
         if n <= 0 {
-            return false;
+            break;
         }
         rest = &rest[n as usize..];
     }
-    true
+    // SAFETY: as above; a zero timeout does not wait.
+    unsafe {
+        if broke && !was_pending {
+            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            libc::sigtimedwait(&pipe, std::ptr::null_mut(), &zero);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+    rest.is_empty()
 }
 
 /// An exit leaving C code through an export: the record of its kind, its

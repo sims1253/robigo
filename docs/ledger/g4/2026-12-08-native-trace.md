@@ -137,6 +137,31 @@ file is its module `native_trace`.)
   `push(CUT)`; the signal-mask claim scoped to the reporting thread; the
   SAFETY comment names the guard page an overflow's rsp may be in.
 
+## Bot review on #1241, round 2 (8 threads, at 2e4663e2e)
+
+- A pipe sink with no reader no longer kills the process. `write_all`
+  blocks SIGPIPE around the write loop and notes whether one was already
+  pending. After an EPIPE that it raised itself, it consumes the signal
+  (`sigtimedwait`, zero timeout) and then restores the mask. Test:
+  `a_closed_pipe_sink_kills_nothing`. A crash still dies of its own
+  signal, and an export's error still exits 1. Each of two mutations makes
+  the crash case die of SIGPIPE (13): no mask, and no consume.
+- The stub epilogue's 15 bytes are read only if `capture::readable` finds
+  them inside one loaded PT_LOAD segment (`dl_iterate_phdr`). `dladdr`
+  proves less. glibc's `_dl_find_dso_for_object` accepts any address in
+  `[l_map_start, l_map_end)` of a shared object (`l_contiguous` is set for
+  every ET_DYN object), and the holes between segments are mapped
+  `PROT_NONE`. A return address in such a hole passed `dladdr` and then
+  faulted on the read.
+- `render::place` copies the loader's strings into stack buffers right
+  after `dladdr1`. This narrows the window for another thread's `dlclose`
+  but does not close it; only the loader lock would.
+- A record keeps all 64 frames and marks the cut in a 65th slot.
+- `walk_chain` reads the node with raw `addr_of!` reads, not through a
+  reference. `barrier.c`'s functions are `noinline` (LTO). An `sp` above
+  the stack gives an empty, ordered range.
+- Review of the delta: see the PR body.
+
 ## Open
 
 - The S3 limit above (barrier calls' callers).
@@ -145,3 +170,8 @@ file is its module `native_trace`.)
   message (the exit record of a handler's jump carries no message string).
 - Without the feature, names come from the dynamic symbol table only, so a
   `static` function shows as the preceding export.
+- The file sink is checked at start (`access(W_OK)`) but opened at the
+  first record. If that open fails later (the file's directory removed, no
+  descriptors left), every record is dropped without a word. An export's
+  exit, which runs outside a signal handler, could say so once on stderr.
+  Follow-up (bot round 2 on #1241).
