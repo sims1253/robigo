@@ -200,19 +200,21 @@ jobs:
           mkdir -p out
           if [ "$OWN" = true ]; then
             ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --union \
-              --out out/package-install.json --own-out out/own-package-install.json | tee out/install.log || status=$?
+              --out out/package-install.json --own-out out/own-package-install.json | tee -a "$GITHUB_STEP_SUMMARY" out/install.log || status=$?
           else
             ROBIGO="$PWD/dist/robigo" python3 scripts/package-suite.py install --fresh \
-              --out out/package-install.json | tee out/install.log || status=$?
+              --out out/package-install.json | tee -a "$GITHUB_STEP_SUMMARY" out/install.log || status=$?
           fi
-          # the timeout's numbers first (the comment above it), then the log
+          # (streamed while it runs, so a step the timeout ends keeps its
+          # log; then rewritten with the timeout's numbers, the comment
+          # above it, first)
           {
             echo "library step: $((SECONDS - start)) s, exit $status"
             echo
             grep -E 'library [0-9a-f]+: built|fresh build against the store' out/install.log | sed 's/^/    /' || true
             echo
             cat out/install.log
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
