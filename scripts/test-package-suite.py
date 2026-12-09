@@ -1221,7 +1221,9 @@ class CacheSavesTheStore(unittest.TestCase):
     def fake_api(self, keys=None, page2=None):
         """A cache API on loopback listing `keys` 100 a page (None: every
         request fails; `page2` "short" ends page 2 before its length, "null"
-        answers it with JSON null); returns its URL and the queries it got."""
+        answers it with JSON null, "moved" redirects page 1 elsewhere on the same
+        server); returns its URL and the queries it got, each with the
+        Authorization header it carried as "auth"."""
         import http.server
         import threading
         import urllib.parse
@@ -1230,7 +1232,13 @@ class CacheSavesTheStore(unittest.TestCase):
         class Api(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+                q["auth"] = self.headers.get("Authorization")
                 got.append(q)
+                if page2 == "moved" and "moved" not in q:
+                    self.send_response(302)
+                    self.send_header("Location", self.path + "&moved=1")
+                    self.end_headers()
+                    return
                 if keys is None:
                     self.send_error(500)
                     return
@@ -1310,6 +1318,18 @@ class CacheSavesTheStore(unittest.TestCase):
                 self.assertEqual((outs["base"], outs["key"]), ("0", ""))
                 self.assertIn(f"cannot list the cache: {why}\n", p.stderr)
                 self.assertNotIn("SECRET", p.stderr + p.stdout)
+
+    def test_the_listing_stops_after_ten_pages(self):
+        # (the foreman's cap: a listing whose pages never run short)
+        url, got = self.fake_api([f"package-store-robigo-k-m-40-1-{r}-1" for r in range(1100)])
+        with self.assertRaisesRegex(ValueError, "more than ten pages"):
+            suite.list_caches("o/r", "package-store-robigo-k-", "t", api=url)
+        self.assertEqual([q["page"] for q in got], [str(p) for p in range(1, 11)])
+
+    def test_the_token_never_follows_a_redirect(self):
+        url, got = self.fake_api(["package-store-robigo-k-n-40-1"], "moved")
+        suite.list_caches("o/r", "package-store-robigo-k-", "t", api=url)
+        self.assertEqual([(q["auth"], "moved" in q) for q in got], [("Bearer t", False), (None, True)])
 
     def test_a_store_not_restored_is_not_saved_under_the_night(self):
         # (Sol r4: the picked entry missed; what this job builds is cold)

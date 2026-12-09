@@ -750,13 +750,17 @@ def list_caches(repo, prefix, token, api=None):
     import urllib.parse
     import urllib.request
     api = api or os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    keys, page = [], 1
-    while True:
+    keys = []
+    # (ten pages, 1,000 entries under one store key, is past anything the
+    # store's names allow: prune leaves one night and main's saves on it)
+    for page in range(1, 11):
         q = urllib.parse.urlencode({"key": prefix, "ref": "refs/heads/main", "sort": "created_at",
                                     "direction": "desc", "per_page": 100, "page": page})
         req = urllib.request.Request(f"{api}/repos/{repo}/actions/caches?{q}",
-                                     headers={"Authorization": f"Bearer {token}",
-                                              "Accept": "application/vnd.github+json"})
+                                     headers={"Accept": "application/vnd.github+json"})
+        # (unredirected: urllib would resend the token to wherever a
+        # redirect points; without it a redirected listing fails, a cold build)
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req, timeout=60) as r:
             listing = json.load(r)
         entries = listing.get("actions_caches") if isinstance(listing, dict) else None
@@ -767,7 +771,7 @@ def list_caches(repo, prefix, token, api=None):
         keys += batch
         if len(batch) < 100:
             return keys
-        page += 1
+    raise ValueError("not a cache listing: more than ten pages")
 
 
 def cmd_store(a):
