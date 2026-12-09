@@ -1,0 +1,620 @@
+{
+"results": {
+"expr/1": {
+"closures": 0,
+"instr": 220892848,
+"ircomp": 2203862,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 857, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 247; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11447617
+},
+"rbench/awf/Mandelbrot": {
+"closures": 0,
+"instr": 243857932,
+"ircomp": 2404287,
+"loops": 1,
+"native": 4991161,
+"rjit": 0,
+"stats": [
+"translation cache: hit 868, no stub 97, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 259; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=2 entries=196 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15969037
+},
+"rbench/real/convolution": {
+"closures": 0,
+"instr": 360090704,
+"ircomp": 2349590,
+"loops": 2,
+"native": 21539996,
+"rjit": 0,
+"stats": [
+"translation cache: hit 866, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 2: closures 2, loops 0; hand-offs 0:; translations 257; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=2 rejected=1 entries=20 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15897876
+},
+"rbench/real/convolution_slow": {
+"closures": 0,
+"instr": 549696644,
+"ircomp": 2358075,
+"loops": 1,
+"native": 8471624,
+"rjit": 0,
+"stats": [
+"translation cache: hit 869, no stub 94, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 2: closures 2, loops 0; hand-offs 0:; translations 260; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=2 entries=3000 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16319341
+},
+"rbench/shootout/fannkuchredux": {
+"closures": 0,
+"instr": 830686612,
+"ircomp": 2359054,
+"loops": 1,
+"native": 13922518,
+"rjit": 0,
+"stats": [
+"translation cache: hit 866, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 257; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1099 deopts=259; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15920972
+},
+"rbench/shootout/fannkuchredux_naive": {
+"closures": 0,
+"instr": 544887993,
+"ircomp": 2359560,
+"loops": 4,
+"native": 50585200,
+"rjit": 0,
+"stats": [
+"translation cache: hit 865, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 256; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=4 rejected=0 entries=8880 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15892969
+},
+"rbench/shootout/fasta_naive": {
+"closures": 0,
+"instr": 866594487,
+"ircomp": 2464518,
+"loops": 1,
+"native": 2328707,
+"rjit": 0,
+"stats": [
+"translation cache: hit 865, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 256; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=3 entries=27985 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15916454
+},
+"rbench/shootout/fasta_naive_2": {
+"closures": 0,
+"instr": 764740622,
+"ircomp": 2467487,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 865, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 256; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15896177
+},
+"rbench/shootout/fastaredux": {
+"closures": 0,
+"instr": 553185146,
+"ircomp": 2488504,
+"loops": 1,
+"native": 6991449,
+"rjit": 0,
+"stats": [
+"translation cache: hit 867, no stub 94, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 258; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=3 entries=2 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15941747
+},
+"rbench/shootout/fastaredux_naive": {
+"closures": 0,
+"instr": 935154011,
+"ircomp": 2483902,
+"loops": 1,
+"native": 6991523,
+"rjit": 0,
+"stats": [
+"translation cache: hit 865, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 256; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=2 entries=2 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15894187
+},
+"rbench/shootout/nbody_naive": {
+"closures": 0,
+"instr": 643585097,
+"ircomp": 2600295,
+"loops": 5,
+"native": 118697447,
+"rjit": 0,
+"stats": [
+"translation cache: hit 872, no stub 102, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 263; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=5 rejected=1 entries=5950 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16106283
+},
+"rbench/shootout/pidigits": {
+"closures": 0,
+"instr": 496469361,
+"ircomp": 2837048,
+"loops": 8,
+"native": 32205212,
+"rjit": 0,
+"stats": [
+"translation cache: hit 871, no stub 96, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 27: closures 27, loops 0; hand-offs 0:; translations 262; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=8 rejected=51 entries=324 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16374133
+},
+"rbench/shootout/spectralnorm": {
+"closures": 1,
+"instr": 315371591,
+"ircomp": 2345380,
+"loops": 2,
+"native": 9823772,
+"rjit": 0,
+"stats": [
+"translation cache: hit 866, no stub 94, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 257; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=2 rejected=4 entries=828 deopts=0; closures compiled=1 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16291282
+},
+"rbench/shootout/spectralnorm_alt_3": {
+"closures": 0,
+"instr": 1583095531,
+"ircomp": 2357132,
+"loops": 2,
+"native": 20274254,
+"rjit": 0,
+"stats": [
+"translation cache: hit 869, no stub 94, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 260; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=2 rejected=5 entries=2 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16317847
+},
+"rbench/shootout/spectralnorm_naive": {
+"closures": 2,
+"instr": 313357174,
+"ircomp": 2350094,
+"loops": 4,
+"native": 41886020,
+"rjit": 0,
+"stats": [
+"translation cache: hit 867, no stub 94, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 258; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=4 rejected=1 entries=80 deopts=0; closures compiled=2 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16284939
+},
+"rbench/simple/bytecodes": {
+"closures": 0,
+"instr": 246147141,
+"ircomp": 2328489,
+"loops": 1,
+"native": 8681579,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15892254
+},
+"rbench/simple/emptyFor": {
+"closures": 0,
+"instr": 460647586,
+"ircomp": 2323082,
+"loops": 1,
+"native": 2278124,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15875054
+},
+"rbench/simple/emptyWhile": {
+"closures": 0,
+"instr": 292323050,
+"ircomp": 2322258,
+"loops": 1,
+"native": 1327903,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15895601
+},
+"rbench/simple/lapply": {
+"closures": 1,
+"instr": 280124658,
+"ircomp": 2323248,
+"loops": 0,
+"native": 238464,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=1 rejected=0 entries=98213 bails=0"
+],
+"status": 0,
+"transl": 15875054
+},
+"rbench/simple/lapplyDots": {
+"closures": 1,
+"instr": 270583018,
+"ircomp": 2323654,
+"loops": 0,
+"native": 281608,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=1 rejected=0 entries=71585 bails=0"
+],
+"status": 0,
+"transl": 15872476
+},
+"rbench/simple/listFor": {
+"closures": 0,
+"instr": 1118690389,
+"ircomp": 2323283,
+"loops": 1,
+"native": 3242179,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=17 deopts=17; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15875128
+},
+"rbench/simple/listWhile": {
+"closures": 0,
+"instr": 1581894183,
+"ircomp": 2323110,
+"loops": 1,
+"native": 2310585,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=17 deopts=17; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15872060
+},
+"rbench/simple/matrixFor": {
+"closures": 0,
+"instr": 288527217,
+"ircomp": 2323165,
+"loops": 2,
+"native": 13754184,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=2 rejected=0 entries=2 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15872060
+},
+"rbench/simple/profiler-rsa": {
+"closures": 0,
+"instr": 524267601,
+"ircomp": 2339862,
+"loops": 2,
+"native": 6894469,
+"rjit": 0,
+"stats": [
+"translation cache: hit 867, no stub 96, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 258; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=2 rejected=2 entries=14562 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16014945
+},
+"rbench/simple/profiler-shared": {
+"closures": 3,
+"instr": 328268338,
+"ircomp": 2367847,
+"loops": 1,
+"native": 6367965,
+"rjit": 0,
+"stats": [
+"translation cache: hit 867, no stub 96, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 4: closures 4, loops 0; hand-offs 0:; translations 258; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=1 entries=1 deopts=0; closures compiled=3 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 16016986
+},
+"rbench/simple/scalarFor": {
+"closures": 0,
+"instr": 287857578,
+"ircomp": 2322856,
+"loops": 1,
+"native": 2652959,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15872060
+},
+"rbench/simple/scalarWhile": {
+"closures": 0,
+"instr": 271098385,
+"ircomp": 2322227,
+"loops": 1,
+"native": 1545723,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15895601
+},
+"rbench/simple/superWhile": {
+"closures": 0,
+"instr": 238085394,
+"ircomp": 2322574,
+"loops": 1,
+"native": 1328016,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15895601
+},
+"rbench/simple/vectorFor": {
+"closures": 0,
+"instr": 351561665,
+"ircomp": 2325106,
+"loops": 1,
+"native": 3152631,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15893897
+},
+"rbench/simple/vectorWhile": {
+"closures": 0,
+"instr": 321261374,
+"ircomp": 2325335,
+"loops": 1,
+"native": 2079360,
+"rjit": 0,
+"stats": [
+"translation cache: hit 863, no stub 93, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=0 entries=1 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 15895601
+},
+"robigo/apply": {
+"closures": 2,
+"instr": 838234472,
+"ircomp": 2356704,
+"loops": 0,
+"native": 1821182,
+"rjit": 0,
+"stats": [
+"translation cache: hit 864, no stub 81, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 5: closures 5, loops 0; hand-offs 0:; translations 254; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=1 entries=0 deopts=0; closures compiled=2 rejected=2 entries=228924 bails=0"
+],
+"status": 0,
+"transl": 11766874
+},
+"robigo/fannkuch": {
+"closures": 0,
+"instr": 2943134098,
+"ircomp": 2225551,
+"loops": 4,
+"native": 32958268,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=4 rejected=1 entries=115920 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11468875
+},
+"robigo/fib": {
+"closures": 1,
+"instr": 237312713,
+"ircomp": 2225060,
+"loops": 0,
+"native": 1399240,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=1 rejected=0 entries=3 bails=0"
+],
+"status": 0,
+"transl": 11468875
+},
+"robigo/mandelbrot": {
+"closures": 0,
+"instr": 295714999,
+"ircomp": 2222215,
+"loops": 3,
+"native": 44533396,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=3 rejected=0 entries=3 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11468872
+},
+"robigo/na-entry-alternation": {
+"closures": 0,
+"instr": 348695426,
+"ircomp": 2267238,
+"loops": 1,
+"native": 9685310,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 2: closures 1, loops 1; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=1 rejected=1 entries=513 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11468729
+},
+"robigo/nbody": {
+"closures": 0,
+"instr": 540839766,
+"ircomp": 2283963,
+"loops": 6,
+"native": 223259319,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=6 rejected=0 entries=8 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11468872
+},
+"robigo/spectralnorm": {
+"closures": 1,
+"instr": 336798137,
+"ircomp": 2254848,
+"loops": 4,
+"native": 39999325,
+"rjit": 0,
+"stats": [
+"translation cache: hit 859, no stub 70, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 4: closures 4, loops 0; hand-offs 0:; translations 249; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=4 rejected=1 entries=80 deopts=0; closures compiled=1 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 11468911
+},
+"script/rscript-apply": {
+"closures": 0,
+"instr": 2361078568,
+"ircomp": 2652264,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 910, no stub 212, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 5: closures 5, loops 0; hand-offs 0:; translations 307; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 18720336
+},
+"script/rscript-data": {
+"closures": 0,
+"instr": 372404311,
+"ircomp": 3221319,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 950, no stub 512, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 0: closures 0, loops 0; hand-offs 0:; translations 387; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 35247177
+},
+"script/rscript-sim": {
+"closures": 0,
+"instr": 558306604,
+"ircomp": 2484725,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 890, no stub 163, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 3: closures 3, loops 0; hand-offs 0:; translations 287; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 17029058
+},
+"script/rscript-text": {
+"closures": 0,
+"instr": 484092588,
+"ircomp": 2488305,
+"loops": 0,
+"native": 0,
+"rjit": 0,
+"stats": [
+"translation cache: hit 890, no stub 146, no database 0, no entry 0, undecodable 0, unresolved or mistyped 0, verified 0, differing 0, stale record 0, verify retried 0, refused by the verifier 0",
+"robigo: ROBIGO_JIT_STATS: cmp.R compiles 0: closures 0, loops 0; V2 compiles 1: closures 1, loops 0; hand-offs 0:; translations 287; promise codes compiled 0; unrouted 0",
+"robigo: ROBIGO_JIT_OPT=report: loops compiled=0 rejected=0 entries=0 deopts=0; closures compiled=0 rejected=0 entries=0 bails=0"
+],
+"status": 0,
+"transl": 14182602
+}
+},
+"robigo": ".robigo/bin/robigo"
+}
